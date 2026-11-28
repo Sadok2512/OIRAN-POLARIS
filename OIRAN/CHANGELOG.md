@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.211 — require a unique observed PFCP SEID allocation
+
+Reject and count supplementary PFCP events whose SEID supplies no unique establishment, while retaining independently confirmed request/response pairs.
+
 ## oiran-api 2.21.208 — dataset-scoped session lists
 
 Apply the requested dataset scope before deduplicating sessions so that each dataset list keeps its own row for a shared session identifier.

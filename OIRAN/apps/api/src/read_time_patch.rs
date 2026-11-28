@@ -24,7 +24,7 @@
 //! modified and is not counted.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1568,12 +1568,28 @@ pub fn pfcp_manifest_shards(root: &Path) -> Result<Vec<live_probe::EventShard>, 
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PfcpSiblingCounts {
+    pub added: usize,
+    pub rejected_seid: usize,
+}
+
 pub fn extend_items_with_pfcp_siblings_for_shards(
     items: &mut Vec<Value>,
     dataset_root: &Path,
     shards: &[live_probe::EventShard],
     session_keys: &PfcpSessionKeys,
 ) -> Result<usize, String> {
+    reconcile_pfcp_siblings_for_shards(items, dataset_root, shards, session_keys)
+        .map(|counts| counts.added)
+}
+
+pub(crate) fn reconcile_pfcp_siblings_for_shards(
+    items: &mut Vec<Value>,
+    dataset_root: &Path,
+    shards: &[live_probe::EventShard],
+    session_keys: &PfcpSessionKeys,
+) -> Result<PfcpSiblingCounts, String> {
     let known_sequences = &session_keys.known_sequences;
     let known_seids = &session_keys.known_seids;
     let known_interfaces = &session_keys.known_interfaces;
@@ -1586,13 +1602,14 @@ pub fn extend_items_with_pfcp_siblings_for_shards(
         }
     }
     if known_sequences.is_empty() && known_seids.is_empty() {
-        return Ok(0);
+        return Ok(PfcpSiblingCounts::default());
     }
     let mut keys: BTreeSet<String> = known_sequences.iter().map(|s| format!("seq:{s}")).collect();
     keys.extend(known_seids.iter().map(|s| format!("seid:{s}")));
     let index = cached_pfcp_index_for_shards(dataset_root, shards)?;
-    let candidates = pfcp_events_for_keys(&index, &keys);
-    let mut added = 0usize;
+    let candidates = pfcp_events_for_keys(&index, &keys)?;
+    let evidence = PfcpSiblingEvidence::from_events(&candidates);
+    let mut counts = PfcpSiblingCounts::default();
     for value in candidates.iter() {
         let Some(event_id) = value.get("event_id").and_then(Value::as_str) else {
             continue;
@@ -1605,22 +1622,35 @@ pub fn extend_items_with_pfcp_siblings_for_shards(
             Some(interface) => known_interfaces.contains(&interface),
             None => known_interfaces.is_empty(),
         };
-        if same_interface && pfcp_event_matches(value, known_sequences, known_seids) {
-            known_event_ids.insert(event_id.to_owned());
-            // 2.21.115 (ordre #9 7050925249) — un frère PFCP lu dans le
-            // JSONL brut d'un dataset d'avant 2.21.91 n'a pas de
-            // `stable_event_key` : elle est posée ici, pour les deux
-            // routes qui étendent une session (`/events` et `/callflow`).
-            let mut sibling = value.clone();
-            stamp_stable_event_key_if_missing(items, &mut sibling);
-            items.push(sibling);
-            added += 1;
+        if !same_interface {
+            continue;
         }
+        let (sequences, seids) = matching_pfcp_keys(value, known_sequences, known_seids);
+        if sequences.is_empty() && seids.is_empty() {
+            continue;
+        }
+        known_event_ids.insert(event_id.to_owned());
+        let interface = pfcp_interface_of(value);
+        let allowed = if seids.is_empty() {
+            // Preserve the existing sequence-only path.
+            true
+        } else {
+            seids.iter().any(|seid| evidence.uniquely_allocated(&interface, seid))
+                || sequences.iter().any(|seq| evidence.confirmed_pair(&interface, seq, value))
+        };
+        if !allowed {
+            counts.rejected_seid += 1;
+            continue;
+        }
+        let mut sibling = value.clone();
+        stamp_stable_event_key_if_missing(items, &mut sibling);
+        items.push(sibling);
+        counts.added += 1;
     }
-    if added > 0 {
+    if counts.added > 0 {
         items.sort_by(|a, b| canonical_sort_tuple(a).cmp(&canonical_sort_tuple(b)));
     }
-    Ok(added)
+    Ok(counts)
 }
 
 /// 2.21.70 (ordre #9 7006855142) — Compte les siblings PFCP du JSONL
@@ -1645,11 +1675,17 @@ pub fn count_pfcp_siblings_for_shards(
     dataset_root: &Path,
     shards: &[live_probe::EventShard],
 ) -> Result<usize, String> {
+    pfcp_sibling_counts_for_shards(events, dataset_root, shards).map(|counts| counts.added)
+}
+
+pub(crate) fn pfcp_sibling_counts_for_shards(
+    events: &[Value],
+    dataset_root: &Path,
+    shards: &[live_probe::EventShard],
+) -> Result<PfcpSiblingCounts, String> {
     let mut scratch = events.to_vec();
-    let before = scratch.len();
-    let keys = collect_pfcp_session_keys(&scratch);
-    extend_items_with_pfcp_siblings_for_shards(&mut scratch, dataset_root, shards, &keys)?;
-    Ok(scratch.len().saturating_sub(before))
+    let keys = collect_pfcp_session_keys(events);
+    reconcile_pfcp_siblings_for_shards(&mut scratch, dataset_root, shards, &keys)
 }
 
 /// 2.18.8 — messages PFCP de NŒUD (TS 29.244 §7.4 : Heartbeat,
@@ -1760,35 +1796,129 @@ fn canonical_sort_tuple(item: &Value) -> (String, u64, String) {
     (capture_id, packet_number, event_id)
 }
 
-fn pfcp_event_matches(
-    value: &Value,
+fn matching_pfcp_keys(
+    event: &Value,
     known_sequences: &BTreeSet<String>,
     known_seids: &BTreeSet<String>,
-) -> bool {
-    if let Some(seq) = value.get("pfcp_sequence").and_then(Value::as_str) {
-        if known_sequences.contains(seq) {
-            return true;
+) -> (Vec<String>, Vec<String>) {
+    let mut sequences = Vec::new();
+    let mut seids = Vec::new();
+    for key in pfcp_keys(event) {
+        if let Some(sequence) = key.strip_prefix("seq:").filter(|seq| known_sequences.contains(*seq)) {
+            sequences.push(sequence.to_owned());
+        }
+        if let Some(seid) = key.strip_prefix("seid:").filter(|seid| known_seids.contains(*seid)) {
+            seids.push(seid.to_owned());
         }
     }
-    if let Some(ids) = value.get("session_identifiers").and_then(Value::as_array) {
-        for id in ids {
-            let name = id.get("name").and_then(Value::as_str).unwrap_or("");
-            let val = id.get("value").and_then(Value::as_str).unwrap_or("");
-            if val.is_empty() {
+    (sequences, seids)
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct PfcpExchange<'a> {
+    message: &'a str,
+    initiator: &'a str,
+    responder: &'a str,
+}
+
+fn pfcp_exchange(event: &Value) -> Option<(PfcpExchange<'_>, bool)> {
+    let (message, kind) = event["message_name"].as_str()?.rsplit_once(' ')?;
+    let source = event["source_endpoint"]["address"].as_str()?;
+    let destination = event["destination_endpoint"]["address"].as_str()?;
+    if source.is_empty() || destination.is_empty() || source == destination {
+        return None;
+    }
+    match kind {
+        "Request" => Some((PfcpExchange { message, initiator: source, responder: destination }, true)),
+        "Response" => Some((PfcpExchange { message, initiator: destination, responder: source }, false)),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct PfcpExchangeObservations<'a> {
+    requests: BTreeSet<&'a str>,
+    responses: BTreeSet<&'a str>,
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum SeidAllocation<'a> {
+    Exchange(PfcpExchange<'a>, String),
+    Unresolved(&'a str),
+}
+
+#[derive(Default)]
+struct PfcpSiblingEvidence<'a> {
+    allocations: BTreeMap<(Option<String>, String), BTreeSet<SeidAllocation<'a>>>,
+    exchanges: BTreeMap<(Option<String>, String), BTreeMap<PfcpExchange<'a>, PfcpExchangeObservations<'a>>>,
+}
+
+impl<'a> PfcpSiblingEvidence<'a> {
+    fn from_events(events: &'a [Value]) -> Self {
+        let mut evidence = Self::default();
+        for event in events.iter().filter(|event| !is_pfcp_node_message(event)) {
+            let Some(id) = event["event_id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let interface = pfcp_interface_of(event);
+            let sequences = pfcp_keys(event).into_iter().filter_map(|key| {
+                key.strip_prefix("seq:").map(str::to_owned)
+            }).collect::<Vec<_>>();
+            let exchange = pfcp_exchange(event);
+            if let Some((exchange, request)) = exchange {
+                for sequence in &sequences {
+                    let members = evidence.exchanges.entry((interface.clone(), sequence.clone()))
+                        .or_default().entry(exchange).or_default();
+                    if request {
+                        members.requests.insert(id);
+                    } else {
+                        members.responses.insert(id);
+                    }
+                }
+            }
+            if !matches!(event["message_name"].as_str(),
+                Some("PFCP Session Establishment Request" | "PFCP Session Establishment Response"))
+            {
                 continue;
             }
-            if name == "pfcp_sequence" && known_sequences.contains(val) {
-                return true;
-            }
-            if (name == "seid" || name == "f_seid")
-                && val != "0x0000000000000000"
-                && known_seids.contains(val)
+            for seid in event["session_identifiers"].as_array().into_iter().flatten()
+                .filter(|identifier| identifier["name"] == "f_seid")
+                .filter_map(|identifier| identifier["value"].as_str())
+                .filter(|seid| !seid.is_empty() && *seid != "0x0000000000000000")
             {
-                return true;
+                let allocation = match (exchange, sequences.as_slice()) {
+                    (Some((exchange, _)), [sequence]) => SeidAllocation::Exchange(exchange, sequence.clone()),
+                    _ => SeidAllocation::Unresolved(id),
+                };
+                evidence.allocations.entry((interface.clone(), seid.to_owned()))
+                    .or_default().insert(allocation);
             }
         }
+        evidence
     }
-    false
+
+    fn uniquely_allocated(&self, interface: &Option<String>, seid: &str) -> bool {
+        let Some(allocations) = self.allocations.get(&(interface.clone(), seid.to_owned())) else {
+            return false;
+        };
+        let mut allocations = allocations.iter();
+        match (allocations.next(), allocations.next()) {
+            (Some(SeidAllocation::Exchange(exchange, seq)), None) => self.exchanges
+                .get(&(interface.clone(), seq.clone())).and_then(|exchanges| exchanges.get(exchange))
+                .is_some_and(|members| members.requests.len() <= 1 && members.responses.len() <= 1),
+            (Some(SeidAllocation::Unresolved(_)), None) => true,
+            _ => false,
+        }
+    }
+
+    fn confirmed_pair(&self, interface: &Option<String>, seq: &str, candidate: &Value) -> bool {
+        let Some((exchange, _)) = pfcp_exchange(candidate) else { return false; };
+        let Some(exchanges) = self.exchanges.get(&(interface.clone(), seq.to_owned())) else {
+            return false;
+        };
+        exchanges.len() == 1 && exchanges.get(&exchange)
+            .is_some_and(|members| members.requests.len() == 1 && members.responses.len() == 1)
+    }
 }
 
 /// 2.15.5 — index LÉGER des events PFCP d'un dataset : pour chaque event,
@@ -2029,7 +2159,7 @@ fn advise_read_range(file: &std::fs::File, offset: u64, len: u64) {
 fn advise_read_range(_file: &std::fs::File, _offset: u64, _len: u64) {}
 
 /// Relit sur disque les events PFCP qui partagent une clé connue.
-fn pfcp_events_for_keys(index: &PfcpIndex, keys: &BTreeSet<String>) -> Vec<Value> {
+fn pfcp_events_for_keys(index: &PfcpIndex, keys: &BTreeSet<String>) -> Result<Vec<Value>, String> {
     use std::io::{Seek, SeekFrom};
     let mut positions: BTreeSet<(u32, u64)> = BTreeSet::new();
     for key in keys {
@@ -2039,23 +2169,15 @@ fn pfcp_events_for_keys(index: &PfcpIndex, keys: &BTreeSet<String>) -> Vec<Value
     }
     let mut out = Vec::new();
     for (file_idx, offset) in positions {
-        let Some(path) = index.files.get(file_idx as usize) else {
-            continue;
-        };
-        let Ok(mut file) = std::fs::File::open(path) else {
-            continue;
-        };
-        if file.seek(SeekFrom::Start(offset)).is_err() {
-            continue;
-        }
+        let path = index.files.get(file_idx as usize).ok_or("PFCP_INDEX_INVALID_FILE")?;
+        let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        file.seek(SeekFrom::Start(offset)).map_err(|error| error.to_string())?;
         let mut line = String::new();
-        if std::io::BufRead::read_line(&mut BufReader::new(file), &mut line).is_ok() {
-            if let Ok(value) = serde_json::from_str::<Value>(line.trim_end()) {
-                out.push(value);
-            }
-        }
+        std::io::BufRead::read_line(&mut BufReader::new(file), &mut line)
+            .map_err(|error| error.to_string())?;
+        out.push(serde_json::from_str::<Value>(line.trim_end()).map_err(|error| error.to_string())?);
     }
-    out
+    Ok(out)
 }
 
 #[allow(dead_code)]
@@ -3510,7 +3632,7 @@ mod pfcp_interface_guard_tests {
         let second = cached_pfcp_index(&dir).unwrap();
         assert_eq!(second.entries(), 2, "seule la ligne complète est indexée");
         assert!(second.scanned[0] > scanned_before);
-        let found = pfcp_events_for_keys(&second, &["seq:2".to_string()].into_iter().collect());
+        let found = pfcp_events_for_keys(&second, &["seq:2".to_string()].into_iter().collect()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0]["event_id"], "e2");
         drop(second);
@@ -3518,7 +3640,7 @@ mod pfcp_interface_guard_tests {
         std::fs::write(&path, format!("{}\n", line("e9", "9"))).unwrap();
         let third = cached_pfcp_index(&dir).unwrap();
         assert_eq!(third.entries(), 1);
-        assert_eq!(pfcp_events_for_keys(&third, &["seq:9".to_string()].into_iter().collect()).len(), 1);
+        assert_eq!(pfcp_events_for_keys(&third, &["seq:9".to_string()].into_iter().collect()).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3634,10 +3756,10 @@ mod pfcp_cache_tests {
         ).unwrap();
         let keys = BTreeSet::from(["seq:7".to_owned()]);
         let both = cached_pfcp_index_for_shards(&root, &shards).unwrap();
-        assert_eq!(pfcp_events_for_keys(&both, &keys).len(), 2);
+        assert_eq!(pfcp_events_for_keys(&both, &keys).unwrap().len(), 2);
 
         let active = cached_pfcp_index_for_shards(&root, &shards[..1]).unwrap();
-        let events = pfcp_events_for_keys(&active, &keys);
+        let events = pfcp_events_for_keys(&active, &keys).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["event_id"], "active");
         assert!(root.join(&shards[1].path).is_file());
@@ -3664,7 +3786,7 @@ mod pfcp_cache_tests {
             "unchanged files must reuse the index"
         );
         let keys: BTreeSet<String> = ["seq:1".to_string()].into_iter().collect();
-        let found = pfcp_events_for_keys(&first, &keys);
+        let found = pfcp_events_for_keys(&first, &keys).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0]["event_id"], "evt-a");
         std::thread::sleep(std::time::Duration::from_millis(20));
