@@ -10931,6 +10931,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sessions_filter_paginates_shared_sessions_by_dataset() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "sessions-filter-shared-session");
+        config.reference_dataset_enabled = false;
+        config.capture_root = temporary_directory("sessions-filter-shared-session");
+        let mut flow: Value = serde_json::from_slice(
+            &fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap(),
+        ).unwrap();
+        let session_id = "5g-session-shared";
+        flow["session_id"] = json!(session_id);
+
+        for (capture_id, dataset_id) in [("capture-a", "dataset-a"), ("capture-b", "dataset-b")] {
+            flow["events"][0]["message_name"] = json!(format!("marker-{dataset_id}"));
+            let base = config.capture_root.join(capture_id);
+            let dataset = base.join("dataset");
+            fs::create_dir_all(dataset.join("callflows")).unwrap();
+            let job = json!({
+                "capture_id": capture_id, "probe_id": "fixture", "name": "fixture",
+                "profile": "fixture", "interfaces": [], "state": "COMPLETED",
+                "created_epoch_ms": 0, "owner": "fixture",
+                "metrics": live_probe::CaptureMetrics::default(),
+                "output_directory": base, "dataset_id": dataset_id,
+                "session_ids": [session_id], "process_ids": []
+            });
+            let manifest = json!({
+                "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
+                "event_count": 0, "session_ids": [session_id], "decode_reports": {},
+                "checksums": {}, "state": "PUBLISHED"
+            });
+            fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+            fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            fs::write(
+                dataset.join("callflows").join(format!("{session_id}.json")),
+                serde_json::to_vec(&flow).unwrap(),
+            ).unwrap();
+        }
+
+        let state = AppState::load(config).unwrap();
+        for dataset_id in ["dataset-a", "dataset-b"] {
+            assert!(state.inner.capture_manager.callflow(dataset_id, session_id).is_some());
+        }
+        for ready in [false, true] {
+            if ready {
+                let _publication = state.inner.capture_manager.heavy_memory_enter();
+                prewarm_session_filter_caches_locked(&state, "test-shared-session");
+                assert!(state.inner.generation_slot.read().unwrap().is_some());
+            }
+            let (status, first) = post_sessions_filter(&state, json!({"limit":1}), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(first["meta"]["total"], 2, "both games must be indexed");
+            let cursor = first["meta"]["next_cursor"].as_str().expect("next game");
+            let (status, second) = post_sessions_filter(&state, json!({"limit":1,"cursor":cursor}), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(second["meta"]["total"], 2);
+            assert!(second["meta"]["next_cursor"].is_null());
+            let games: BTreeSet<_> = [&first, &second].into_iter()
+                .map(|page| page["data"][0]["dataset_id"].as_str().unwrap()).collect();
+            assert_eq!(games, BTreeSet::from(["dataset-a", "dataset-b"]));
+            for dataset in games {
+                let (status, matched) = post_sessions_filter(&state, json!({
+                    "messages":[{"name":format!("marker-{dataset}")}]
+                }), None).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(matched["meta"]["total"], 1);
+                assert_eq!(matched["data"][0]["dataset_id"], dataset);
+                assert_eq!(matched["data"][0]["session_id"], session_id);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sessions_list_keeps_the_shared_session_in_each_requested_live_dataset() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let mut config = test_config(workspace, "sessions-list-shared-session");
