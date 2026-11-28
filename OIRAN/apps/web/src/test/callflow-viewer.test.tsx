@@ -17,9 +17,9 @@ const summary={session_id:'s1',dataset_id:'dataset-a',ue_context_id:'ue-a',techn
 describe('directional Call Flow viewer',()=>{
   beforeEach(()=>vi.mocked(api).mockImplementation(async(path?:string)=>{
     if(path===undefined)return {data:[],meta:{}} as never;
-    if(path==='/sessions/s1')return {data:{summary},meta:{}} as never;
-    if(path==='/sessions/s1/callflow?limit=100')return {data:flow,meta:{}} as never;
-    if(path==='/sessions/s1/correlations')return {data:{status:flow.correlation_status,edges:flow.correlation_edges},meta:{}} as never;
+    if(path==='/sessions/s1?dataset_id=dataset-a')return {data:{summary},meta:{}} as never;
+    if(path==='/sessions/s1/callflow?limit=100&dataset_id=dataset-a')return {data:flow,meta:{}} as never;
+    if(path==='/sessions/s1/correlations?dataset_id=dataset-a')return {data:{status:flow.correlation_status,edges:flow.correlation_edges},meta:{}} as never;
     throw new Error(`unexpected path ${path}`);
   }));
   const renderFlow=()=>{const client=new QueryClient({defaultOptions:{queries:{retry:false}}});return render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/investigation/callflow/s1?dataset_id=dataset-a&capture_id=cap-certified&probe_id=probe-a']}><Routes><Route path="/investigation/callflow/:sessionId" element={<CallFlowViewer/>}/></Routes></MemoryRouter></QueryClientProvider>)};
@@ -85,9 +85,9 @@ describe('directional Call Flow viewer',()=>{
     const lteSummary={...summary,session_id:'lte-s1',technology:'LTE',interfaces:['S1-MME','S11','S1-U']};
     vi.mocked(api).mockImplementation(async(path?:string)=>{
       if(path===undefined)return {data:[],meta:{}} as never;
-      if(path==='/sessions/lte-s1')return {data:{summary:lteSummary},meta:{}} as never;
-      if(path==='/sessions/lte-s1/callflow?limit=100')return {data:lteFlow,meta:{}} as never;
-      if(path==='/sessions/lte-s1/correlations')return {data:{status:lteFlow.correlation_status,edges:[]},meta:{}} as never;
+      if(path==='/sessions/lte-s1?dataset_id=dataset-a')return {data:{summary:lteSummary},meta:{}} as never;
+      if(path==='/sessions/lte-s1/callflow?limit=100&dataset_id=dataset-a')return {data:lteFlow,meta:{}} as never;
+      if(path==='/sessions/lte-s1/correlations?dataset_id=dataset-a')return {data:{status:lteFlow.correlation_status,edges:[]},meta:{}} as never;
       throw new Error(`unexpected path ${path}`);
     });
     const client=new QueryClient({defaultOptions:{queries:{retry:false}}});
@@ -111,9 +111,9 @@ describe('directional Call Flow viewer',()=>{
     const incompleteLteSummary={...summary,session_id:'lte-incomplete',technology:'LTE',interfaces:['S1-MME','S11','S1-U']};
     vi.mocked(api).mockImplementation(async(path?:string)=>{
       if(path===undefined)return {data:[],meta:{}} as never;
-      if(path==='/sessions/lte-incomplete')return {data:{summary:incompleteLteSummary},meta:{}} as never;
-      if(path==='/sessions/lte-incomplete/callflow?limit=100')return {data:incompleteLteFlow,meta:{}} as never;
-      if(path==='/sessions/lte-incomplete/correlations')return {data:{status:incompleteLteFlow.correlation_status,edges:[]},meta:{}} as never;
+      if(path==='/sessions/lte-incomplete?dataset_id=dataset-a')return {data:{summary:incompleteLteSummary},meta:{}} as never;
+      if(path==='/sessions/lte-incomplete/callflow?limit=100&dataset_id=dataset-a')return {data:incompleteLteFlow,meta:{}} as never;
+      if(path==='/sessions/lte-incomplete/correlations?dataset_id=dataset-a')return {data:{status:incompleteLteFlow.correlation_status,edges:[]},meta:{}} as never;
       throw new Error(`unexpected path ${path}`);
     });
     const client=new QueryClient({defaultOptions:{queries:{retry:false}}});
@@ -134,9 +134,9 @@ describe('directional Call Flow viewer',()=>{
     const sbin4={...flow.correlation_edges[0],edge_id:'edge-sbi-n4',source_interface:'SBI',target_interface:'N4',source_event_id:'sbi-create',target_event_id:'pfcp',matching_identifiers:['sm_context=ctx-1','seid=0x1234'],packet_references:[{...packet,source_file:'capture://n4-real.pcapng',packet_number:44}],confidence:'STRONG'};
     vi.mocked(api).mockImplementation(async(path?:string)=>{
       if(path===undefined)return {data:[],meta:{}} as never;
-      if(path==='/sessions/real-5g')return {data:{summary:realSummary},meta:{}} as never;
-      if(path==='/sessions/real-5g/callflow?limit=100')return {data:realFlow,meta:{}} as never;
-      if(path==='/sessions/real-5g/correlations')return {data:{status:realFlow.correlation_status,edges:[n2sbi,sbin4]},meta:{}} as never;
+      if(path==='/sessions/real-5g?dataset_id=dataset-a')return {data:{summary:realSummary},meta:{}} as never;
+      if(path==='/sessions/real-5g/callflow?limit=100&dataset_id=dataset-a')return {data:realFlow,meta:{}} as never;
+      if(path==='/sessions/real-5g/correlations?dataset_id=dataset-a')return {data:{status:realFlow.correlation_status,edges:[n2sbi,sbin4]},meta:{}} as never;
       throw new Error(`unexpected path ${path}`);
     });
     const client=new QueryClient({defaultOptions:{queries:{retry:false}}});
@@ -167,10 +167,10 @@ describe('directional Call Flow viewer',()=>{
     const secondPage={...flow,pagination:{cursor:'ng-down',limit:100,next_cursor:null,returned_events:1,total_events:101},events:[events[1]]};
     vi.mocked(api).mockImplementation(async(path?:string)=>{
       if(path===undefined)return {data:[],meta:{}} as never;
-      if(path==='/sessions/s1')return {data:{summary},meta:{}} as never;
-      if(path==='/sessions/s1/callflow?limit=100')return {data:pagedFlow,meta:{}} as never;
-      if(path==='/sessions/s1/callflow?limit=100&cursor=ng-down')return {data:secondPage,meta:{}} as never;
-      if(path==='/sessions/s1/correlations')return {data:{status:flow.correlation_status,edges:flow.correlation_edges},meta:{}} as never;
+      if(path==='/sessions/s1?dataset_id=dataset-a')return {data:{summary},meta:{}} as never;
+      if(path==='/sessions/s1/callflow?limit=100&dataset_id=dataset-a')return {data:pagedFlow,meta:{}} as never;
+      if(path==='/sessions/s1/callflow?limit=100&cursor=ng-down&dataset_id=dataset-a')return {data:secondPage,meta:{}} as never;
+      if(path==='/sessions/s1/correlations?dataset_id=dataset-a')return {data:{status:flow.correlation_status,edges:flow.correlation_edges},meta:{}} as never;
       throw new Error(`unexpected path ${path}`);
     });
     renderFlow();
@@ -215,9 +215,9 @@ describe('Call Flow viewer — identity IEs withheld (LOT 3)',()=>{
 
   beforeEach(()=>vi.mocked(api).mockImplementation(async(path?:string)=>{
     if(path===undefined)return {data:[],meta:{}} as never;
-    if(path==='/sessions/identity')return {data:{summary:identitySummary},meta:{}} as never;
-    if(path==='/sessions/identity/callflow?limit=100')return {data:identityFlow,meta:{}} as never;
-    if(path==='/sessions/identity/correlations')return {data:{status:identityFlow.correlation_status,edges:[]},meta:{}} as never;
+    if(path==='/sessions/identity?dataset_id=dataset-a')return {data:{summary:identitySummary},meta:{}} as never;
+    if(path==='/sessions/identity/callflow?limit=100&dataset_id=dataset-a')return {data:identityFlow,meta:{}} as never;
+    if(path==='/sessions/identity/correlations?dataset_id=dataset-a')return {data:{status:identityFlow.correlation_status,edges:[]},meta:{}} as never;
     throw new Error(`unexpected path ${path}`);
   }));
 

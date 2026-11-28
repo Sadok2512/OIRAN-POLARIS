@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.212 / web 2.14.7 — dataset-scoped investigation
+
+Resolve shared session, event and packet identifiers within their dataset. Reject ambiguous lookups and bind pagination, exports, trace links and web caches to the dataset.
+
 ## oiran-api 2.21.210 / live-probe 0.7.13 — configured probe identities
 
 Configured startup requires one local probe. vTAP directories are compared by their canonical paths. The mono-probe guard asserts fingerprints against the production fixture.

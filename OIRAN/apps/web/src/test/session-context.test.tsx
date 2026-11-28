@@ -50,7 +50,7 @@ describe('capture dataset session context',()=>{
       if(path==='/datasets?page_size=100')return {data:[{...dataset,session_count:2}],meta:{}} as never;
       if(path==='/ues?page_size=100')return {data:[],meta:{}} as never;
       if(path?.startsWith('/sessions?'))return {data:[session],meta:{page:1,total_pages:2,total:2}} as never;
-      if(path==='/sessions/session-a')return {data:{summary:session,procedures:[],accounting:{},capture_references:[],
+      if(path==='/sessions/session-a?dataset_id=dataset-zero')return {data:{summary:session,procedures:[],accounting:{},capture_references:[],
         sctp_continuity_links:[{predecessor_session_id:'session-a',successor_session_id:'session-b'}]},meta:{}} as never;
       throw new Error(`unexpected path ${path}`);
     });

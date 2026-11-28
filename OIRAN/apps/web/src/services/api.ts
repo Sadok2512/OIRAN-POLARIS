@@ -1,3 +1,4 @@
+import { withDataset } from './datasetScope';
 import type { ApiEnvelope } from '../types/api';
 
 export class ApiError extends Error { constructor(public status:number, public code:string, message:string){super(message)} }
@@ -64,9 +65,9 @@ export async function api<T>(path:string,init:RequestInit={}):Promise<ApiEnvelop
   unchangedStreaks.delete(cacheKey);
   return body as ApiEnvelope<T>;
 }
-export async function downloadExport(sessionId:string,format:'json'|'html'){
+export async function downloadExport(sessionId:string,format:'json'|'html',datasetId?:string){
   const token=getAccessToken();const headers=new Headers();if(token)headers.set('Authorization',`Bearer ${token}`);
-  const response=await fetch(`/api/v1/exports/callflow/${encodeURIComponent(sessionId)}?format=${format}`,{headers});
+  const response=await fetch(withDataset(`/api/v1/exports/callflow/${encodeURIComponent(sessionId)}?format=${format}`,datasetId),{headers});
   if(!response.ok)throw new ApiError(response.status,'EXPORT_FAILED','Export failed');
   const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=`OIRAN_5G_E2E_CALLFLOW.${format}`;a.click();URL.revokeObjectURL(url);
 }
