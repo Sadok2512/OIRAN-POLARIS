@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.209 / live-probe 0.7.12 — dataset-qualified session filtering
+
+Keep separate rows, filter evidence and pagination cursors for sessions sharing an identifier across datasets. Read LTE filter evidence from the selected run.
+
 ## oiran-api 2.21.208 — dataset-scoped session lists
 
 Apply the requested dataset scope before deduplicating sessions so that each dataset list keeps its own row for a shared session identifier.

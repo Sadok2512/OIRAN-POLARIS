@@ -790,7 +790,9 @@ impl AppState {
                 })
             );
         }
-        let session_filter_index = session_filters::SessionFilterIndex::from_flows(flows.values());
+        let session_filter_index = session_filters::SessionFilterIndex::from_flows(
+            manifest.get("scenario_id").and_then(Value::as_str).unwrap_or_default(), flows.values(),
+        );
         Ok(Self {
             inner: Arc::new(Inner {
                 flows,
@@ -979,6 +981,10 @@ impl AppState {
     /// partir des `flows` statiques + des `callflows/` de chaque
     /// dataset publié par le `CaptureManager` (continuous +
     /// derived). Appelé à chaque rafraîchissement opérationnel.
+    fn reference_filter_dataset_id(&self) -> &str {
+        self.inner.manifest.get("scenario_id").and_then(Value::as_str).unwrap_or_default()
+    }
+
     fn refresh_session_filter_index(&self) {
         let audit = std::env::var_os("OIRAN_SESSIONS_FILTER_PHASE_AUDIT").is_some();
         let started = std::time::Instant::now();
@@ -1000,7 +1006,7 @@ impl AppState {
         }
         let mut index = session_filters::SessionFilterIndex::empty();
         for flow in self.inner.flows.values() {
-            index.upsert_flow(flow);
+            index.upsert_flow(self.reference_filter_dataset_id(), flow);
         }
         for dataset in self.inner.capture_manager.datasets() {
             for session_id in &dataset.session_ids {
@@ -1009,7 +1015,7 @@ impl AppState {
                     .capture_manager
                     .callflow(&dataset.dataset_id, session_id)
                 {
-                    index.upsert_flow(&flow);
+                    index.upsert_flow(&dataset.dataset_id, &flow);
                 }
             }
         }
@@ -1031,12 +1037,12 @@ impl AppState {
                     let Some(session_id) = record.get("session_id").and_then(Value::as_str) else {
                         continue;
                     };
-                    if let Ok(Some(flow)) = self
+                    if let Ok(flow) = self
                         .inner
                         .lte_evidence_store
-                        .callflow_for_export_by_session(session_id)
+                        .callflow_for_export_in_run(&manifest.run_id, session_id)
                     {
-                        index.upsert_flow(&flow);
+                        index.upsert_flow(&manifest.dataset_id, &flow);
                     }
                 }
             }
@@ -1448,7 +1454,7 @@ fn apply_read_time_patch(
     state: &AppState,
     items: &mut Vec<Value>,
     dataset_root: &std::path::Path,
-    session_id: &str,
+    pfcp_source: Option<(PathBuf, Vec<live_probe::EventShard>)>,
 ) -> read_time_patch::PatchStatus {
     if items.is_empty() {
         return read_time_patch::PatchStatus::NotApplicable;
@@ -1465,13 +1471,6 @@ fn apply_read_time_patch(
         .inner
         .compact_index_registry
         .ensure_tracking(dataset_root);
-    // Spawn des workers de construction / d'extension (idempotent).
-    let pfcp_source = state.inner.capture_manager.dataset_id_for_session(session_id)
-        .and_then(|id| state.inner.capture_manager.dataset_events_source(&id))
-        .or_else(|| {
-            (state.inner.reference_dataset_root.as_deref() == Some(dataset_root))
-                .then(|| reference_pfcp_sources(state)).flatten()
-        });
     spawn_compact_index_workers(&state.inner.compact_index_registry, &bundle, pfcp_source);
     if !bundle.all_ready() {
         state
@@ -4138,17 +4137,6 @@ pub(crate) struct FilterGeneration {
     /// HashMap et NE FAIT JAMAIS d'accès disque via
     /// `capture_manager.callflow(...)`.
     pub list_rows: Arc<std::collections::HashMap<(String, String), (Value, Value)>>,
-    /// 2.21.85 (CLAUDE1, ordre #9 7016931409, condition 2 "GC-survival") —
-    /// index secondaire `session_id → (prebuilt_summary, events_identities)`
-    /// construit atomiquement avec `list_rows` au moment du swap. La route
-    /// résout chaque ligne de page par `rows_by_session.get(session_id)`
-    /// sans jamais consulter `state.inner.capture_manager.datasets()` ni
-    /// `callflow(...)` : une génération READY continue donc à servir une
-    /// réponse identique même après GC des fichiers du dataset qui l'a
-    /// nourrie (préchauffage de la génération suivante échoué → `ready`
-    /// reste pointé sur `gen`). Les identités dynamiques (vault +
-    /// hydratation tshark) sont rejointes à la lecture comme avant.
-    pub rows_by_session: Arc<std::collections::HashMap<String, (Value, Value)>>,
     /// Lower-bound de la taille mémoire de la génération, exposée en
     /// trace `SESSIONS_FILTER_GENERATION_SWAP bytes_estimate=…`.
     pub bytes_estimate: u64,
@@ -4710,20 +4698,6 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
                 }
             };
         let list_rows_arc = Arc::new(list_rows_map);
-        // 2.21.85 — projection inverse `session_id → row` pour la condition
-        // 2. Chaque session_id n'apparaît qu'une fois dans `list_rows` (clé
-        // `(dataset_id, session_id)` et un session_id ne vit que dans un
-        // dataset à la fois), on peut collapse sans perte. Si un doublon
-        // survenait, on conserve la première entrée observée (deterministe
-        // dans l'ordre de l'iterator HashMap du build).
-        let mut rows_by_session_map: std::collections::HashMap<String, (Value, Value)> =
-            std::collections::HashMap::with_capacity(list_rows_arc.len());
-        for ((_dataset_id, session_id), row) in list_rows_arc.iter() {
-            rows_by_session_map
-                .entry(session_id.clone())
-                .or_insert_with(|| row.clone());
-        }
-        let rows_by_session_arc = Arc::new(rows_by_session_map);
         let bytes_filter = filter_index_arc.estimated_bytes();
         let bytes_journey = (list_rows_arc.len() * std::mem::size_of::<(String, String)>()) as u64
             + list_rows_arc
@@ -4749,7 +4723,7 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         // (flows OU continuous) sous-comptait les autres datasets capturés,
         // ce qui faisait refuser à tort une génération cohérente en prod
         // (329 interrogeables vs 327 publiées, 503 permanent).
-        let reference_session_count = queryable_session_ids(state).len() as u64;
+        let reference_session_count = queryable_session_keys(state).len() as u64;
         // 2.21.92 raffinement (ordre #9 7036719807 trou 1) — règle
         // « empty_after_nonempty_unconfirmed » via la fonction pure
         // `empty_after_nonempty_decision`.
@@ -4895,7 +4869,6 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
             filter_index: filter_index_arc,
             journey_index: journey_index_arc,
             list_rows: list_rows_arc,
-            rows_by_session: rows_by_session_arc,
             bytes_estimate,
             session_count,
         });
@@ -5165,15 +5138,15 @@ fn queryable_flows(state: &AppState) -> BTreeMap<String, CallFlow> {
     flows
 }
 
-fn queryable_session_ids(state: &AppState) -> BTreeSet<String> {
-    let mut ids = state.inner.flows.keys().cloned().collect::<BTreeSet<_>>();
+fn queryable_session_keys(state: &AppState) -> BTreeSet<session_filters::SessionKey> {
+    let mut ids = state.inner.flows.keys().map(|id| (state.reference_filter_dataset_id().to_owned(), id.clone())).collect::<BTreeSet<_>>();
     for dataset in state.inner.capture_manager.datasets() {
         ids.extend(dataset.session_ids.iter().filter_map(|session_id| {
             state
                 .inner
                 .capture_manager
                 .callflow(&dataset.dataset_id, session_id)
-                .map(|_| session_id.clone())
+                .map(|_| (dataset.dataset_id.clone(), session_id.clone()))
         }));
     }
     if let Ok(catalog) = state.inner.lte_evidence_store.catalog() {
@@ -5188,13 +5161,17 @@ fn queryable_session_ids(state: &AppState) -> BTreeSet<String> {
                         record
                             .get("session_id")
                             .and_then(Value::as_str)
-                            .map(str::to_owned)
+                            .map(|id| (manifest.dataset_id.clone(), id.to_owned()))
                     }));
                 }
             }
         }
     }
     ids
+}
+
+fn queryable_session_ids(state: &AppState) -> BTreeSet<String> {
+    queryable_session_keys(state).into_iter().map(|(_, id)| id).collect()
 }
 
 fn decorate_subscriber_summary(
@@ -5362,7 +5339,6 @@ fn subscriber_tmsi_blocking(state: &AppState, pseudo: &str) -> Response {
 fn live_list_row(
     state: &AppState,
     dataset: &live_probe::LiveDataset,
-    session_id: &str,
     flow: &CallFlow,
 ) -> (Value, Value, bool) {
     let state = state.clone();
@@ -5381,7 +5357,10 @@ fn live_list_row(
             serde_json::to_value(&flow.events)
         {
             let status =
-                apply_read_time_patch(&state, &mut items, &dataset_root, session_id);
+                apply_read_time_patch(
+                    &state, &mut items, &dataset_root,
+                    state.inner.capture_manager.dataset_events_source(&dataset.dataset_id),
+                );
             if matches!(status, read_time_patch::PatchStatus::Applied) {
                 let (serving_node, serving_ran_node, core_node) =
                     read_time_patch::recompute_session_participants(&items);
@@ -5571,7 +5550,7 @@ fn cached_live_list_row_base_with(
     let flow_ms = flow_started.elapsed().as_millis();
     let build_started = std::time::Instant::now();
     let (summary, events_identities, cacheable) =
-        live_list_row(state, dataset, session_id, &flow);
+        live_list_row(state, dataset, &flow);
     let build_ms = build_started.elapsed().as_millis();
     if let (Some(signature), true) = (signature, cacheable) {
         if let Ok(mut cache) = state.inner.list_row_cache.lock() {
@@ -6039,53 +6018,35 @@ fn sessions_filter_blocking(
     // JAMAIS un timestamp. Elle vient de `SessionFilterIndex`,
     // qui l'a calculée à partir des events (capture_id min +
     // packet_number min sur ce capture_id).
-    let (matching_keys, sorted_ids): (
-        std::collections::BTreeMap<String, (String, u64, String)>,
-        Vec<String>,
-    ) = {
-        // 2.21.85 — lecture depuis l'Arc'd snapshot si enforcement ;
-        // sinon (tests), repli sur le cache live en RwLock.
+    use session_filters::SessionKey;
+
+    let (matching_keys, sorted_keys, shared_session_ids) = {
         let fallback_guard;
-        let guard: &session_filters::SessionFilterIndex = match generation.as_ref() {
-            Some(gen) => &gen.filter_index,
+        let index = match generation.as_ref() {
+            Some(gen) => gen.filter_index.as_ref(),
             None => {
-                fallback_guard = state
-                    .inner
-                    .session_filter_index
-                    .read()
+                fallback_guard = state.inner.session_filter_index.read()
                     .expect("session_filter_index poisoned");
                 &*fallback_guard
             }
         };
-        let matching: Vec<String> = guard
-            .filter(
-                &messages,
-                &causes,
-                request.failures_only,
-                identity_pseudonym.as_deref(),
-            )
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let keys: std::collections::BTreeMap<String, (String, u64, String)> = matching
-            .iter()
-            .filter_map(|id| {
-                guard
-                    .pagination_key(id)
-                    .map(|(cap, pkt, sid)| (id.clone(), (cap.to_owned(), pkt, sid.to_owned())))
-            })
-            .collect();
-        let mut rows: Vec<(String, (String, u64, String))> = matching
-            .into_iter()
-            .filter_map(|id| keys.get(&id).map(|k| (id.clone(), k.clone())))
-            .collect();
-        rows.sort_by(|a, b| a.1.cmp(&b.1));
-        let sorted: Vec<String> = rows.into_iter().map(|(id, _)| id).collect();
-        (keys, sorted)
+        let matching = index.matching_keys(
+            &messages, &causes, request.failures_only, identity_pseudonym.as_deref(),
+        );
+        let keys: BTreeMap<_, _> = matching.into_iter().filter_map(|key| {
+            index.pagination_key(key).map(|(capture, seq, session, dataset)| (
+                key.clone(), (capture.to_owned(), seq, session.to_owned(), dataset.to_owned()),
+            ))
+        }).collect();
+        let mut sorted: Vec<_> = keys.keys().cloned().collect();
+        sorted.sort_by(|left, right| keys[left].cmp(&keys[right]));
+        let shared = sorted.iter().filter(|key| index.contains_shared_session_id(&key.1))
+            .map(|key| key.1.clone()).collect::<BTreeSet<_>>();
+        (keys, sorted, shared)
     };
 
-    // Curseur : index à démarrer DANS `sorted_ids`. Si fourni,
-    // on cherche le session_id post-curseur strict (clé
+    // Curseur : index à démarrer DANS `sorted_keys`. Si fourni,
+    // on cherche la première clé strictement supérieure au curseur (clé
     // canonique strictement supérieure).
     // 2.19.1 — `limit=0` est un aperçu : on renvoie meta.total
     // seul, sans construire aucune ligne. `limit=None` conserve le
@@ -6211,103 +6172,82 @@ fn sessions_filter_blocking(
         || !correlation_statuses.is_empty()
         || has_2191_filter;
 
-    // Helper local : récupère/construit le summary complet d'une
-    // session par id. Jamais d'ajout de clé — retourne None si
-    // aucune source ne connaît l'id (session supprimée entre
-    // l'index et la résolution).
-    // 2.21.85 (CLAUDE1, ordre #9 7016931409, condition 2) — si la
-    // génération READY est servie, on prend la ligne pré-rendue dans
-    // `gen.rows_by_session` AVANT toute lecture disque. Garantie
-    // GC-survival : l'index secondaire est Arc'd avec la génération,
-    // il survit à la suppression des fichiers du dataset. Les sources
-    // live (`state.inner.flows`, `capture_manager.datasets()` +
-    // `cached_live_list_row`, LTE evidence) restent accessibles pour
-    // les tests isolés (enforcement off) et les sessions absentes du
-    // snapshot (régression de corpus entre l'index et la lecture).
-    let resolve_from_generation = |session_id: &str| -> Option<Value> {
-        let gen = generation.as_ref()?;
-        let (prebuilt_summary, events_identities) = gen.rows_by_session.get(session_id)?;
-        let mut summary = prebuilt_summary.clone();
+    let decorate_live = |mut summary: Value, events_identities: Value, session_id: &str| {
+        if shared_session_ids.contains(session_id) {
+            summary["identities"] = events_identities;
+            return summary;
+        }
         decorate_subscriber_summary_by_id(&mut summary, session_id, &journey_index);
-        if let Some(object) = summary.as_object_mut() {
-            let mut identities = identity_summary_for_session(&state, session_id);
-            if identities.is_null() {
-                schedule_identity_hydration(&state, session_id);
-                identities = events_identities.clone();
-            } else {
-                fill_missing_identities(&mut identities, events_identities);
-            }
-            object.insert("identities".into(), identities);
-            // 2.21.168 — l'état de lecture des identités, pour ne jamais lire un vide comme « non observé ».
-            object.insert("identities_status".into(), identities_status(&state, session_id));
+        let mut identities = identity_summary_for_session(&state, session_id);
+        if identities.is_null() {
+            schedule_identity_hydration(&state, session_id);
+            identities = events_identities;
+        } else {
+            fill_missing_identities(&mut identities, &events_identities);
         }
-        Some(summary)
+        summary["identities"] = identities;
+        summary["identities_status"] = identities_status(&state, session_id);
+        summary
     };
-    let resolve_summary = |session_id: &str| -> Option<Value> {
-        if let Some(from_gen) = resolve_from_generation(session_id) {
-            return Some(from_gen);
+    let lte_summaries = std::cell::OnceCell::new();
+    let resolve_summary = |key: &SessionKey| -> Option<Value> {
+        let (dataset_id, session_id) = key;
+        if let Some((summary, identities)) = generation.as_ref().and_then(|gen| gen.list_rows.get(key)) {
+            return Some(decorate_live(summary.clone(), identities.clone(), session_id));
         }
-        if let Some(flow) = state.inner.flows.get(session_id) {
-            let mut summary = session_summary(&state, flow);
-            decorate_subscriber_summary(&mut summary, flow, &journey_index);
-            insert_list_identities(&state, &mut summary, &flow.session_id, Some(&flow.events));
-            return Some(summary);
+        if dataset_id == state.reference_filter_dataset_id() {
+            if let Some(flow) = state.inner.flows.get(session_id) {
+                let mut summary = session_summary(&state, flow);
+                if !shared_session_ids.contains(session_id) {
+                    decorate_subscriber_summary(&mut summary, flow, &journey_index);
+                    insert_list_identities(&state, &mut summary, session_id, Some(&flow.events));
+                }
+                return Some(summary);
+            }
         }
-        for dataset in state.inner.capture_manager.datasets() {
-            let matching_id = dataset
-                .session_ids
-                .iter()
-                .find(|id| id.as_str() == session_id);
-            if let Some(owned_id) = matching_id {
-                if let Some(summary) =
-                    cached_live_list_row(&state, &dataset, owned_id, &journey_index)
-                {
-                    return Some(summary);
+        if generation.is_none() {
+            if let Some(dataset) = state.inner.capture_manager.dataset(dataset_id) {
+                if let Some((summary, identities)) = cached_live_list_row_base(&state, &dataset, session_id) {
+                    return Some(decorate_live(summary, identities, session_id));
                 }
             }
         }
-        if let Ok(catalog) = state.inner.lte_evidence_store.catalog() {
-            for manifest in catalog {
-                if let Ok(page) = state
-                    .inner
-                    .lte_evidence_store
-                    .session_page(&manifest.run_id, 1, 100)
-                {
-                    if let Some(records) = page["data"].as_array() {
-                        for record in records {
-                            if let Ok(session) = serde_json::from_value::<LteSession>(record.clone())
-                            {
-                                if session.session_id == session_id {
-                                    let mut summary = lte_session_summary(&manifest, &session);
-                                    insert_list_identities(
-                                        &state,
-                                        &mut summary,
-                                        &session.session_id,
-                                        None,
-                                    );
-                                    return Some(summary);
-                                }
-                            }
-                        }
+        lte_summaries.get_or_init(|| {
+            let mut summaries = BTreeMap::new();
+            if let Ok(catalog) = state.inner.lte_evidence_store.catalog() {
+                for manifest in catalog {
+                    let Ok(page) = state.inner.lte_evidence_store.session_page(&manifest.run_id, 1, 100) else {
+                        continue;
+                    };
+                    for record in page["data"].as_array().into_iter().flatten() {
+                        let Ok(session) = serde_json::from_value::<LteSession>(record.clone()) else {
+                            continue;
+                        };
+                        let summary = lte_session_summary(&manifest, &session);
+                        summaries.insert((manifest.dataset_id.clone(), session.session_id), summary);
                     }
                 }
             }
-        }
-        None
+            summaries
+        }).get(key).cloned().map(|mut summary| {
+            if !shared_session_ids.contains(session_id) {
+                insert_list_identities(&state, &mut summary, session_id, None);
+            }
+            summary
+        })
     };
 
-    // 2.19.0/2.19.1 — si extended filters présents, on filtre puis on
-    // re-trie par clé canonique conservée dans matching_keys (jamais par
-    // ts). 2.21.52 : le prédicat `time_window` lit les bornes déjà calculées
+    // Les filtres étendus parcourent les clés dans leur ordre canonique. 2.21.52 : le prédicat `time_window` lit les bornes déjà calculées
     // dans `SessionFilterIndex`, avant toute résolution de callflow ou de
     // summary. L'ordre canonique de sortie reste identique.
-    let mut matched_hits_by_session: BTreeMap<String, Vec<session_catalog::CriterionHit>> =
+    let mut matched_hits: BTreeMap<SessionKey, Vec<session_catalog::CriterionHit>> =
         BTreeMap::new();
-    let (effective_sorted_ids, prebuilt_items): (Vec<String>, Option<BTreeMap<String, Value>>) =
+    let (effective_sorted_keys, prebuilt_items): (Vec<SessionKey>, Option<BTreeMap<SessionKey, Value>>) =
         if has_extended_filter {
-            let mut built: BTreeMap<String, Value> = BTreeMap::new();
+            let mut built: BTreeMap<SessionKey, Value> = BTreeMap::new();
             let mut matching_extended = Vec::new();
-            for session_id in &sorted_ids {
+            for key in &sorted_keys {
+                let (dataset_id, session_id) = key;
                 // 2.21.52 : la fenêtre lit les bornes de l'index. Aucun
                 // callflow n'est relu pour ce prédicat, y compris sur
                 // `limit=0` (aperçu exact).
@@ -6317,13 +6257,13 @@ fn sessions_filter_blocking(
                     let overlaps = match generation.as_ref() {
                         Some(gen) => gen
                             .filter_index
-                            .overlaps_time_window(session_id, from_ns, to_ns),
+                            .overlaps_time_window(key, from_ns, to_ns),
                         None => state
                             .inner
                             .session_filter_index
                             .read()
                             .expect("session_filter_index poisoned")
-                            .overlaps_time_window(session_id, from_ns, to_ns),
+                            .overlaps_time_window(key, from_ns, to_ns),
                     };
                     if !overlaps {
                         continue;
@@ -6336,13 +6276,13 @@ fn sessions_filter_blocking(
                 let search_decided_by_index = match pseudonym_search_token.as_deref() {
                     Some(token) => {
                         let presence = match generation.as_ref() {
-                            Some(gen) => gen.filter_index.pseudonym_token_presence(session_id, token),
+                            Some(gen) => gen.filter_index.pseudonym_token_presence(key, token),
                             None => state
                                 .inner
                                 .session_filter_index
                                 .read()
                                 .expect("session_filter_index poisoned")
-                                .pseudonym_token_presence(session_id, token),
+                                .pseudonym_token_presence(key, token),
                         };
                         match presence {
                             Some(false) => continue,
@@ -6364,14 +6304,17 @@ fn sessions_filter_blocking(
                         .filter_flow_resolutions
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
-                let flow_for_match: Option<&CallFlow> = if needs_flow_for_match {
+                let flow_for_match: Option<&CallFlow> = if needs_flow_for_match && dataset_id == state.reference_filter_dataset_id() {
                     state.inner.flows.get(session_id)
                 } else {
                     None
                 };
                 let owned_live_flow: Option<CallFlow> =
                     if needs_flow_for_match && flow_for_match.is_none() {
-                        live_flow_for(&state, session_id).map(|(_, flow)| flow)
+                        state.inner.capture_manager.callflow(dataset_id, session_id).or_else(|| {
+                            let run_id = dataset_id.strip_prefix("dataset-")?;
+                            state.inner.lte_evidence_store.callflow_for_export_in_run(run_id, session_id).ok()
+                        })
                     } else {
                         None
                     };
@@ -6382,7 +6325,7 @@ fn sessions_filter_blocking(
                         _ => &[],
                     };
                 let summary = if needs_summary_for_match {
-                    let Some(summary) = resolve_summary(session_id) else {
+                    let Some(summary) = resolve_summary(key) else {
                         continue;
                     };
                     if !passes_extended_filter(
@@ -6465,50 +6408,37 @@ fn sessions_filter_blocking(
                     continue;
                 }
                 if !hits.is_empty() {
-                    matched_hits_by_session.insert(session_id.clone(), hits);
+                    matched_hits.insert(key.clone(), hits);
                 }
-                matching_extended.push(session_id.clone());
+                matching_extended.push(key.clone());
                 if let Some(summary) = summary {
-                    built.insert(session_id.clone(), summary);
+                    built.insert(key.clone(), summary);
                 }
             }
-            let mut rows: Vec<(String, (String, u64, String))> = matching_extended
-                .iter()
-                .filter_map(|id| matching_keys.get(id).map(|k| (id.clone(), k.clone())))
-                .collect();
-            rows.sort_by(|a, b| a.1.cmp(&b.1));
-            (
-                rows.into_iter().map(|(id, _)| id).collect(),
-                needs_summary_for_match.then_some(built),
-            )
+            (matching_extended, needs_summary_for_match.then_some(built))
         } else {
-            (sorted_ids.clone(), None)
+            (sorted_keys.clone(), None)
         };
     audit_phase("match_and_order");
 
     let start_index = match request.cursor.as_deref() {
         None => 0,
-        Some(cursor_sid) => match matching_keys.get(cursor_sid) {
-            Some(cursor_key) => effective_sorted_ids
-                .iter()
-                .position(|id| {
-                    matching_keys
-                        .get(id)
-                        .map(|k| k > cursor_key)
-                        .unwrap_or(false)
-                })
-                .unwrap_or(effective_sorted_ids.len()),
-            None => {
-                // Curseur pointant vers une session qui n'est
-                // plus dans le set filtré : traité comme
-                // fin-de-flux.
-                effective_sorted_ids.len()
-            }
-        },
+        Some(cursor) => {
+            let composite = cursor.strip_prefix("pair:").and_then(|value| serde_json::from_str::<SessionKey>(value).ok());
+            let cursor_key = composite.as_ref().and_then(|key| matching_keys.get(key)).or_else(|| {
+                // Accept legacy cursors when the session id still selects one row.
+                let mut matches = matching_keys.iter().filter(|(key, _)| key.1 == cursor);
+                let (_, first) = matches.next()?;
+                matches.next().is_none().then_some(first)
+            });
+            cursor_key.and_then(|cursor_key| effective_sorted_keys.iter()
+                .position(|key| matching_keys[key] > *cursor_key))
+                .unwrap_or(effective_sorted_keys.len())
+        }
     };
     // 2.19.1 — `limit=0` : aperçu, on renvoie meta.total seul.
     if limit == 0 {
-        let total = effective_sorted_ids.len();
+        let total = effective_sorted_keys.len();
         let mut response = serde_json::json!({
             "data": Vec::<Value>::new(),
             "meta": {
@@ -6517,7 +6447,7 @@ fn sessions_filter_blocking(
                 "total": total,
                 "role": role.name(),
                 "next_cursor": Value::Null,
-                "pagination_key": "(anchor_capture_id, first_packet_number, session_id)",
+                "pagination_key": "(anchor_capture_id, first_packet_number, session_id, dataset_id)",
                 "preview": true,
             }
         });
@@ -6536,125 +6466,37 @@ fn sessions_filter_blocking(
         };
     }
 
-    let page_ids: Vec<&str> = effective_sorted_ids
-        .iter()
-        .skip(start_index)
-        .take(limit)
-        .map(String::as_str)
-        .collect();
-    let next_cursor: Option<&str> =
-        if start_index + page_ids.len() < effective_sorted_ids.len() {
-            page_ids.last().copied()
-        } else {
-            None
-        };
-
-    // Reconstitue les summaries sessions pour les ids de la
-    // page. Même ordre canonique qu'au tri (pas de re-sort par
-    // `ts` dans cette étape). Fast path : build paresseux par
-    // page. Extended filter : on réutilise `prebuilt_items`.
-    let page_set: std::collections::BTreeSet<&str> = page_ids.iter().copied().collect();
-    let page_construction_started = std::time::Instant::now();
-    let list_cache_before = state
-        .inner
-        .list_row_cache
-        .lock()
-        .map(|cache| cache.len())
-        .unwrap_or(0);
-    let mut items_by_id: std::collections::BTreeMap<String, Value> =
-        std::collections::BTreeMap::new();
-    if let Some(mut prebuilt) = prebuilt_items {
-        for session_id in page_ids.iter() {
-            if let Some(summary) = prebuilt.remove(*session_id) {
-                items_by_id.insert((*session_id).to_owned(), summary);
-            }
-        }
+    let page_keys: Vec<_> = effective_sorted_keys.iter().skip(start_index).take(limit).collect();
+    let next_cursor = if start_index + page_keys.len() < effective_sorted_keys.len() {
+        page_keys.last().map(|key| format!("pair:{}", json!(key)))
     } else {
-        // 2.21.85 (CLAUDE1, ordre #9 7016931409, condition 2) — si une
-        // génération READY est servie, on tire d'abord les lignes
-        // pré-rendues de `gen.rows_by_session` (Arc immuable, survit à
-        // un GC des fichiers du dataset qui l'a nourrie). On complète
-        // ensuite avec `state.inner.flows` qui est un BTreeMap en
-        // mémoire (dataset de référence construit à `AppState::load`,
-        // jamais GC'd) : ni l'un ni l'autre ne touche le disque.
-        // Les lignes live manquantes NE SONT lues du disque que si
-        // aucune génération n'est servie (fallback tests isolés).
-        for session_id in page_ids.iter() {
-            if let Some(summary) = resolve_from_generation(session_id) {
-                items_by_id.insert((*session_id).to_owned(), summary);
-            }
+        None
+    };
+
+    let page_construction_started = std::time::Instant::now();
+    let list_cache_before = state.inner.list_row_cache.lock().map(|cache| cache.len()).unwrap_or(0);
+    let mut prebuilt_items = prebuilt_items.unwrap_or_default();
+    let mut data = Vec::with_capacity(page_keys.len());
+    for key in &page_keys {
+        let Some(mut item) = prebuilt_items.remove(*key).or_else(|| resolve_summary(key)) else {
+            continue;
+        };
+        if let Some(ref requested) = projected_columns {
+            session_catalog::project_columns(&mut item, requested);
         }
-        for flow in state.inner.flows.values() {
-            if page_set.contains(flow.session_id.as_str())
-                && !items_by_id.contains_key(flow.session_id.as_str())
-            {
-                let mut summary = session_summary(&state, flow);
-                decorate_subscriber_summary(&mut summary, flow, &journey_index);
-                insert_list_identities(
-                    &state,
-                    &mut summary,
-                    &flow.session_id,
-                    Some(&flow.events),
-                );
-                items_by_id.insert(flow.session_id.clone(), summary);
-            }
+        if !criteria.is_empty() {
+            let hits: Vec<_> = matched_hits.get(*key).into_iter().flatten()
+                .map(session_catalog::criterion_hit_to_json).collect();
+            item["matched_criteria"] = Value::Array(hits);
         }
-        if generation.is_none() {
-            for dataset in state.inner.capture_manager.datasets() {
-                for session_id in &dataset.session_ids {
-                    if !page_set.contains(session_id.as_str())
-                        || items_by_id.contains_key(session_id.as_str())
-                    {
-                        continue;
-                    }
-                    if let Some(summary) =
-                        cached_live_list_row(&state, &dataset, session_id, &journey_index)
-                    {
-                        items_by_id.insert(session_id.clone(), summary);
-                    }
-                }
-            }
-        }
-        if let Ok(catalog) = state.inner.lte_evidence_store.catalog() {
-            for manifest in catalog {
-                if let Ok(page) = state
-                    .inner
-                    .lte_evidence_store
-                    .session_page(&manifest.run_id, 1, 100)
-                {
-                    if let Some(records) = page["data"].as_array() {
-                        for record in records {
-                            if let Ok(session) =
-                                serde_json::from_value::<LteSession>(record.clone())
-                            {
-                                if page_set.contains(session.session_id.as_str()) {
-                                    let mut summary = lte_session_summary(&manifest, &session);
-                                    insert_list_identities(
-                                        &state,
-                                        &mut summary,
-                                        &session.session_id,
-                                        None,
-                                    );
-                                    items_by_id.insert(session.session_id.clone(), summary);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        data.push(item);
     }
     if audit_enabled {
-        let list_cache_after = state
-            .inner
-            .list_row_cache
-            .lock()
-            .map(|cache| cache.len())
-            .unwrap_or(0);
+        let list_cache_after = state.inner.list_row_cache.lock().map(|cache| cache.len()).unwrap_or(0);
         eprintln!(
             "SESSIONS_FILTER_PAGE_CONSTRUCTION requested_rows={} resolved_rows={} cache_before={} cache_after={} identity_hydrations_running={} elapsed_ms={}",
-            page_ids.len(),
-            items_by_id.len(),
+            page_keys.len(),
+            data.len(),
             list_cache_before,
             list_cache_after,
             IDENTITY_HYDRATION_RUNNING.load(std::sync::atomic::Ordering::Relaxed),
@@ -6662,41 +6504,9 @@ fn sessions_filter_blocking(
         );
     }
     audit_phase("page_summaries");
-    // Assemble la page DANS l'ordre canonique page_ids — pas
-    // de re-sort sur `ts` ou autre après ça.
-    let mut data: Vec<Value> = page_ids
-        .iter()
-        .filter_map(|id| items_by_id.remove(*id))
-        .collect();
-    // 2.19.0 — projection colonnes (serveur) avant sanitize.
-    if let Some(ref requested) = projected_columns {
-        for item in data.iter_mut() {
-            session_catalog::project_columns(item, requested);
-        }
-    }
-    // 2.19.1 — injecter matched_criteria APRÈS projection : c'est
-    // une preuve de match (pas une colonne), toujours publiée
-    // quand `criteria` est fourni.
-    if !criteria.is_empty() {
-        for item in data.iter_mut() {
-            let session_id_opt = item["session_id"].as_str().map(str::to_owned);
-            let Some(session_id) = session_id_opt else { continue };
-            let arr: Vec<Value> = matched_hits_by_session
-                .get(&session_id)
-                .map(|hits| {
-                    hits.iter()
-                        .map(session_catalog::criterion_hit_to_json)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Some(object) = item.as_object_mut() {
-                object.insert("matched_criteria".into(), Value::Array(arr));
-            }
-        }
-    }
     sanitize_all(&mut data);
 
-    let total = effective_sorted_ids.len();
+    let total = effective_sorted_keys.len();
     let mut response = serde_json::json!({
         "data": data,
         "meta": {
@@ -6707,7 +6517,7 @@ fn sessions_filter_blocking(
             "next_cursor": next_cursor,
             // 2.10.1 : clé de pagination documentée en réponse —
             // reviewers peuvent auditer l'invariant "jamais ts".
-            "pagination_key": "(anchor_capture_id, first_packet_number, session_id)",
+            "pagination_key": "(anchor_capture_id, first_packet_number, session_id, dataset_id)",
         }
     });
     if let Some(pseudo) = identity_pseudonym.as_deref() {
@@ -8960,7 +8770,7 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
     // persistée dans son ordre de stockage et AVANT tout ajout.
     read_time_patch::backfill_stable_event_keys_in_items(&mut items);
     let patch_status = if let Some((root, _)) = sources.as_ref() {
-        apply_read_time_patch(state, &mut items, root, id)
+        apply_read_time_patch(state, &mut items, root, sources.clone())
     } else {
         read_time_patch::PatchStatus::NotApplicable
     };
@@ -10919,6 +10729,77 @@ mod tests {
             "identities must be null when vault has no observation, got {:?}",
             target["identities"]
         );
+    }
+
+    #[tokio::test]
+    async fn sessions_filter_paginates_shared_sessions_by_dataset() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "sessions-filter-shared-session");
+        config.reference_dataset_enabled = false;
+        config.capture_root = temporary_directory("sessions-filter-shared-session");
+        let mut flow: Value = serde_json::from_slice(
+            &fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap(),
+        ).unwrap();
+        let session_id = "5g-session-shared";
+        flow["session_id"] = json!(session_id);
+
+        for (capture_id, dataset_id) in [("capture-a", "dataset-a"), ("capture-b", "dataset-b")] {
+            flow["events"][0]["message_name"] = json!(format!("marker-{dataset_id}"));
+            let base = config.capture_root.join(capture_id);
+            let dataset = base.join("dataset");
+            fs::create_dir_all(dataset.join("callflows")).unwrap();
+            let job = json!({
+                "capture_id": capture_id, "probe_id": "fixture", "name": "fixture",
+                "profile": "fixture", "interfaces": [], "state": "COMPLETED",
+                "created_epoch_ms": 0, "owner": "fixture",
+                "metrics": live_probe::CaptureMetrics::default(),
+                "output_directory": base, "dataset_id": dataset_id,
+                "session_ids": [session_id], "process_ids": []
+            });
+            let manifest = json!({
+                "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
+                "event_count": 0, "session_ids": [session_id], "decode_reports": {},
+                "checksums": {}, "state": "PUBLISHED"
+            });
+            fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+            fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            fs::write(
+                dataset.join("callflows").join(format!("{session_id}.json")),
+                serde_json::to_vec(&flow).unwrap(),
+            ).unwrap();
+        }
+
+        let state = AppState::load(config).unwrap();
+        for dataset_id in ["dataset-a", "dataset-b"] {
+            assert!(state.inner.capture_manager.callflow(dataset_id, session_id).is_some());
+        }
+        for ready in [false, true] {
+            if ready {
+                let _publication = state.inner.capture_manager.heavy_memory_enter();
+                prewarm_session_filter_caches_locked(&state, "test-shared-session");
+                assert!(state.inner.generation_slot.read().unwrap().is_some());
+            }
+            let (status, first) = post_sessions_filter(&state, json!({"limit":1}), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(first["meta"]["total"], 2, "both games must be indexed");
+            let cursor = first["meta"]["next_cursor"].as_str().expect("next game");
+            let (status, second) = post_sessions_filter(&state, json!({"limit":1,"cursor":cursor}), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(second["meta"]["total"], 2);
+            assert!(second["meta"]["next_cursor"].is_null());
+            let games: BTreeSet<_> = [&first, &second].into_iter()
+                .map(|page| page["data"][0]["dataset_id"].as_str().unwrap()).collect();
+            assert_eq!(games, BTreeSet::from(["dataset-a", "dataset-b"]));
+            for dataset in games {
+                let (status, matched) = post_sessions_filter(&state, json!({
+                    "messages":[{"name":format!("marker-{dataset}")}]
+                }), None).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(matched["meta"]["total"], 1);
+                assert_eq!(matched["data"][0]["dataset_id"], dataset);
+                assert_eq!(matched["data"][0]["session_id"], session_id);
+            }
+        }
     }
 
     #[tokio::test]
@@ -16796,7 +16677,7 @@ mod tests {
     /// aucun swap. La route doit continuer à répondre `200`, en-tête
     /// `x-oiran-generation=N`, corps identique à `before` (modulo
     /// `meta.stale_since_ms` qui augmente avec le temps écoulé) — preuve qu'elle
-    /// lit `gen.rows_by_session` et jamais `callflow(...)` disque.
+    /// lit `gen.list_rows` et jamais `callflow(...)` disque.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sessions_filter_serves_generation_after_file_gc_2_21_85() {
         use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
@@ -18448,7 +18329,7 @@ mod tests {
         // meta.pagination_key inchangée.
         assert_eq!(
             body["meta"]["pagination_key"],
-            "(anchor_capture_id, first_packet_number, session_id)"
+            "(anchor_capture_id, first_packet_number, session_id, dataset_id)"
         );
         // matched_criteria ABSENT si criteria vide (compat).
         for item in body["data"].as_array().unwrap() {
@@ -18496,7 +18377,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body["meta"]["pagination_key"],
-            "(anchor_capture_id, first_packet_number, session_id)"
+            "(anchor_capture_id, first_packet_number, session_id, dataset_id)"
         );
         // next_cursor doit être une string de session_id ou
         // null — JAMAIS un timestamp.

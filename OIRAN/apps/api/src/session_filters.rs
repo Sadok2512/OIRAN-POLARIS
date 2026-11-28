@@ -75,7 +75,6 @@ const PSEUDONYM_IE_NAMES: &[&str] = &[
 
 #[derive(Clone, Debug)]
 pub struct SessionFilterEntry {
-    pub session_id: String,
     pub interfaces: Vec<String>,
     pub messages: BTreeSet<(String, String)>, // (interface, message_name)
     pub causes: BTreeSet<(String, String, bool)>, // (domain, value, is_failure)
@@ -106,21 +105,24 @@ pub struct SessionFilterEntry {
     pub first_packet_number: u64,
 }
 
+pub(crate) type SessionKey = (String, String);
+
 /// 2.21.85 (CLAUDE1, ordre #9 7015585561) — `Clone` dérivé pour permettre
 /// au `Generation` double-tampon de capturer un snapshot Arc'd atomique
 /// de l'index au moment du swap, pendant que la ligne de prewarm continue
 /// à muter la copie travail dans `AppState`. Clone = deep copy des entrées
-/// (`BTreeMap<String, SessionFilterEntry>`) ; `SessionFilterEntry: Clone`
+/// (`BTreeMap<SessionKey, SessionFilterEntry>`) ; `SessionFilterEntry: Clone`
 /// était déjà posé depuis 2.10.0. Sur 327 sessions prod (ANR2 7014844628),
 /// un clone ≈ 0,8 MB, exécuté une fois par cycle de publication réussi.
 #[derive(Clone)]
 pub struct SessionFilterIndex {
-    sessions: BTreeMap<String, SessionFilterEntry>,
+    sessions: BTreeMap<SessionKey, SessionFilterEntry>,
+    session_game_counts: BTreeMap<String, usize>,
 }
 
 impl SessionFilterIndex {
     /// 2.21.85 — somme octets lower-bound du contenu de l'index.
-    /// Chaque `SessionFilterEntry` contient `session_id`, `interfaces`,
+    /// Chaque `SessionFilterEntry` contient `interfaces`,
     /// `messages`, `causes`, `pseudonyms`, `anchor_capture_id`
     /// (toutes des `String`/`BTreeSet<String>`), plus les bornes
     /// timestamps et le packet_number. On somme les capacités String
@@ -129,8 +131,7 @@ impl SessionFilterIndex {
     pub fn estimated_bytes(&self) -> u64 {
         let mut total: u64 = 0;
         for (id, entry) in &self.sessions {
-            total = total.saturating_add(id.capacity() as u64);
-            total = total.saturating_add(entry.session_id.capacity() as u64);
+            total = total.saturating_add((id.0.capacity() + id.1.capacity()) as u64);
             total = total.saturating_add(entry.anchor_capture_id.capacity() as u64);
             for iface in &entry.interfaces {
                 total = total.saturating_add(iface.capacity() as u64);
@@ -151,6 +152,9 @@ impl SessionFilterIndex {
             }
             total = total.saturating_add(std::mem::size_of::<SessionFilterEntry>() as u64);
         }
+        for id in self.session_game_counts.keys() {
+            total = total.saturating_add((id.capacity() + std::mem::size_of::<(String, usize)>()) as u64);
+        }
         total.saturating_add(std::mem::size_of::<Self>() as u64)
     }
 
@@ -165,18 +169,19 @@ impl SessionFilterIndex {
     pub fn empty() -> Self {
         Self {
             sessions: BTreeMap::new(),
+            session_game_counts: BTreeMap::new(),
         }
     }
 
-    pub fn from_flows<'a>(flows: impl IntoIterator<Item = &'a CallFlow>) -> Self {
+    pub fn from_flows<'a>(dataset_id: &str, flows: impl IntoIterator<Item = &'a CallFlow>) -> Self {
         let mut index = Self::empty();
         for flow in flows {
-            index.upsert_flow(flow);
+            index.upsert_flow(dataset_id, flow);
         }
         index
     }
 
-    pub fn upsert_flow(&mut self, flow: &CallFlow) {
+    pub fn upsert_flow(&mut self, dataset_id: &str, flow: &CallFlow) {
         // Ancre canonique : min(capture_id) sur TOUS les events de
         // la session. `first_packet_number` = plus petit
         // packet_number OBSERVÉ sur cet anchor_capture_id.
@@ -209,7 +214,6 @@ impl SessionFilterIndex {
             None => (None, None),
         };
         let mut entry = SessionFilterEntry {
-            session_id: flow.session_id.clone(),
             interfaces: flow.interfaces.clone(),
             messages: BTreeSet::new(),
             causes: BTreeSet::new(),
@@ -242,49 +246,35 @@ impl SessionFilterIndex {
             collect_pseudonyms(&event.decoded_ie_tree, &mut entry.pseudonyms);
             collect_pseudonym_tokens(&event.decoded_ie_tree, &mut entry.pseudonym_tokens);
         }
-        self.sessions.insert(flow.session_id.clone(), entry);
+        let key = (dataset_id.to_owned(), flow.session_id.clone());
+        if self.sessions.insert(key, entry).is_none() {
+            *self.session_game_counts.entry(flow.session_id.clone()).or_default() += 1;
+        }
     }
 
-    /// 2.10.1 : clé de tri canonique de pagination. Jamais de `ts`.
-    pub fn pagination_key<'a>(&'a self, session_id: &str) -> Option<(&'a str, u64, &'a str)> {
-        self.sessions.get(session_id).map(|entry| {
-            (
-                entry.anchor_capture_id.as_str(),
-                entry.first_packet_number,
-                entry.session_id.as_str(),
-            )
-        })
+    pub fn pagination_key<'a>(&'a self, key: &'a SessionKey) -> Option<(&'a str, u64, &'a str, &'a str)> {
+        self.sessions.get(key).map(|entry| (
+            entry.anchor_capture_id.as_str(),
+            entry.first_packet_number,
+            key.1.as_str(),
+            key.0.as_str(),
+        ))
     }
 
-    /// 2.10.1 : itération ordonnée par clé canonique pour
-    /// pagination curseur. Retourne (session_id) dans l'ordre
-    /// `(anchor_capture_id, first_packet_number, session_id)`.
-    pub fn ids_sorted(&self) -> Vec<&str> {
-        let mut rows: Vec<(&str, u64, &str)> = self
-            .sessions
-            .values()
-            .map(|entry| {
-                (
-                    entry.anchor_capture_id.as_str(),
-                    entry.first_packet_number,
-                    entry.session_id.as_str(),
-                )
-            })
-            .collect();
-        rows.sort();
-        rows.into_iter().map(|(_, _, id)| id).collect()
+    pub fn entries(&self) -> impl Iterator<Item = &SessionFilterEntry> {
+        self.sessions.values()
     }
 
-    pub fn entry(&self, session_id: &str) -> Option<&SessionFilterEntry> {
-        self.sessions.get(session_id)
+    pub fn contains_shared_session_id(&self, session_id: &str) -> bool {
+        self.session_game_counts.get(session_id).is_some_and(|count| *count > 1)
     }
 
     /// 2.21.140 — la session porte-t-elle ce pseudonyme, où que ce soit
     /// dans ses IE décodés ? `None` si la session n'est pas indexée :
     /// l'appelant retombe alors sur la lecture du call flow.
-    pub fn pseudonym_token_presence(&self, session_id: &str, token: &str) -> Option<bool> {
+    pub fn pseudonym_token_presence(&self, key: &SessionKey, token: &str) -> Option<bool> {
         self.sessions
-            .get(session_id)
+            .get(key)
             .map(|entry| entry.pseudonym_tokens.contains(token))
     }
 
@@ -293,11 +283,11 @@ impl SessionFilterIndex {
     /// chevauche la fenêtre demandée.
     pub fn overlaps_time_window(
         &self,
-        session_id: &str,
+        key: &SessionKey,
         from_ns: Option<i128>,
         to_ns: Option<i128>,
     ) -> bool {
-        let Some(entry) = self.sessions.get(session_id) else {
+        let Some(entry) = self.sessions.get(key) else {
             return false;
         };
         let (Some(first), Some(last)) = (entry.first_timestamp_ns, entry.last_timestamp_ns) else {
@@ -309,16 +299,16 @@ impl SessionFilterIndex {
     /// Filtre les sessions en ET logique. `messages` et `causes`
     /// acceptent un filtre optionnel sur l'interface/domain
     /// (`Some(..)`) ou laissent la recherche ouverte (`None`).
-    pub fn filter(
+    pub fn matching_keys(
         &self,
         messages: &[(Option<String>, String)],
         causes: &[(Option<String>, String)],
         failures_only: bool,
         pseudonym_match: Option<&str>,
-    ) -> Vec<&str> {
+    ) -> Vec<&SessionKey> {
         self.sessions
-            .values()
-            .filter(|entry| {
+            .iter()
+            .filter(|(_, entry)| {
                 if failures_only && !entry.has_failure {
                     return false;
                 }
@@ -349,7 +339,7 @@ impl SessionFilterIndex {
                 }
                 true
             })
-            .map(|entry| entry.session_id.as_str())
+            .map(|(key, _)| key)
             .collect()
     }
 
@@ -541,6 +531,21 @@ fn classify_failure(domain: &str, value: &str, semantic_status: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn fixture_key(session_id: &str) -> SessionKey {
+        ("fixture".into(), session_id.into())
+    }
+
+    fn filter<'a>(
+        index: &'a SessionFilterIndex,
+        messages: &[(Option<String>, String)],
+        causes: &[(Option<String>, String)],
+        failures_only: bool,
+        pseudonym_match: Option<&str>,
+    ) -> Vec<&'a str> {
+        index.matching_keys(messages, causes, failures_only, pseudonym_match)
+            .into_iter().map(|key| key.1.as_str()).collect()
+    }
+
     use super::*;
     use callflow_schema::{CallFlow, CallFlowEvent, EventAccounting, Participant};
     use session_engine::{Association, PacketRef};
@@ -658,16 +663,15 @@ mod tests {
             )],
             vec!["N2"],
         )];
-        let index = SessionFilterIndex::from_flows(&flows);
-        let matches = index.filter(
+        let index = SessionFilterIndex::from_flows("fixture", &flows);
+        let matches = filter(&index,
             &[(Some("N2".into()), "PDUSessionResourceSetupRequest".into())],
             &[],
             false,
             None,
         );
         assert_eq!(matches, vec!["s1"]);
-        assert!(index
-            .filter(&[(None, "AbsentMessage".into())], &[], false, None)
+        assert!(filter(&index, &[(None, "AbsentMessage".into())], &[], false, None)
             .is_empty());
     }
 
@@ -685,11 +689,10 @@ mod tests {
             )],
             vec!["N2"],
         )];
-        let index = SessionFilterIndex::from_flows(&flows);
-        let matches = index.filter(&[], &[(Some("NGAP".into()), "cause=64".into())], true, None);
+        let index = SessionFilterIndex::from_flows("fixture", &flows);
+        let matches = filter(&index, &[], &[(Some("NGAP".into()), "cause=64".into())], true, None);
         assert_eq!(matches, vec!["s1"]);
-        assert!(index
-            .filter(
+        assert!(filter(&index,
                 &[],
                 &[(Some("PFCP".into()), "cause=64".into())],
                 false,
@@ -726,8 +729,8 @@ mod tests {
                 vec!["N2"],
             ),
         ];
-        let index = SessionFilterIndex::from_flows(&flows);
-        let matches = index.filter(&[], &[], true, None);
+        let index = SessionFilterIndex::from_flows("fixture", &flows);
+        let matches = filter(&index, &[], &[], true, None);
         assert_eq!(matches, vec!["failed"]);
     }
 
@@ -745,13 +748,12 @@ mod tests {
             )],
             vec!["N2"],
         )];
-        let index = SessionFilterIndex::from_flows(&flows);
+        let index = SessionFilterIndex::from_flows("fixture", &flows);
         assert_eq!(
-            index.filter(&[], &[], false, Some("psn-cafe-123")),
+            filter(&index, &[], &[], false, Some("psn-cafe-123")),
             vec!["s1"]
         );
-        assert!(index
-            .filter(&[], &[], false, Some("psn-unknown"))
+        assert!(filter(&index, &[], &[], false, Some("psn-unknown"))
             .is_empty());
     }
 
@@ -783,7 +785,7 @@ mod tests {
                 vec!["N2"],
             ),
         ];
-        let index = SessionFilterIndex::from_flows(&flows);
+        let index = SessionFilterIndex::from_flows("fixture", &flows);
         let causes = index.available_causes();
         assert_eq!(causes.len(), 1);
         assert_eq!(causes[0]["domain"], "NGAP");
@@ -855,19 +857,23 @@ mod tests {
                 vec!["N2"],
             ),
         ];
-        let index = SessionFilterIndex::from_flows(&flows);
+        let index = SessionFilterIndex::from_flows("fixture", &flows);
         // zeta : (cap-a, 7, zeta)
         // alpha : (cap-a, 100, alpha)
         // mid : (cap-b, 1, mid)
         // Ordre attendu : zeta, alpha, mid.
-        assert_eq!(index.ids_sorted(), vec!["zeta", "alpha", "mid"]);
+        assert_eq!({
+            let mut keys = index.matching_keys(&[], &[], false, None);
+            keys.sort_by_key(|key| index.pagination_key(key));
+            keys.iter().map(|key| key.1.as_str()).collect::<Vec<_>>()
+        }, vec!["zeta", "alpha", "mid"]);
         // Clé publique cohérente.
-        assert_eq!(index.pagination_key("zeta"), Some(("cap-a", 7u64, "zeta")));
+        assert_eq!(index.pagination_key(&fixture_key("zeta")), Some(("cap-a", 7u64, "zeta", "fixture")));
         assert_eq!(
-            index.pagination_key("alpha"),
-            Some(("cap-a", 100u64, "alpha"))
+            index.pagination_key(&fixture_key("alpha")),
+            Some(("cap-a", 100u64, "alpha", "fixture"))
         );
-        assert_eq!(index.pagination_key("mid"), Some(("cap-b", 1u64, "mid")));
+        assert_eq!(index.pagination_key(&fixture_key("mid")), Some(("cap-b", 1u64, "mid", "fixture")));
     }
 
     #[test]
@@ -891,13 +897,13 @@ mod tests {
         );
         last.timestamp_ns = "200".into();
         let index =
-            SessionFilterIndex::from_flows(&[flow("bounded", vec![first, last], vec!["N2"])]);
+            SessionFilterIndex::from_flows("fixture", &[flow("bounded", vec![first, last], vec!["N2"])]);
 
-        assert!(index.overlaps_time_window("bounded", Some(100), Some(200)));
-        assert!(index.overlaps_time_window("bounded", Some(150), Some(150)));
-        assert!(!index.overlaps_time_window("bounded", Some(201), None));
-        assert!(!index.overlaps_time_window("bounded", None, Some(99)));
-        assert!(!index.overlaps_time_window("missing", None, None));
+        assert!(index.overlaps_time_window(&fixture_key("bounded"), Some(100), Some(200)));
+        assert!(index.overlaps_time_window(&fixture_key("bounded"), Some(150), Some(150)));
+        assert!(!index.overlaps_time_window(&fixture_key("bounded"), Some(201), None));
+        assert!(!index.overlaps_time_window(&fixture_key("bounded"), None, Some(99)));
+        assert!(!index.overlaps_time_window(&fixture_key("missing"), None, None));
     }
 
     #[test]
@@ -931,8 +937,8 @@ mod tests {
                 vec!["N2"],
             ),
         ];
-        let index = SessionFilterIndex::from_flows(&flows);
-        let matches = index.filter(
+        let index = SessionFilterIndex::from_flows("fixture", &flows);
+        let matches = filter(&index,
             &[(Some("N2".into()), "PDUSessionResourceSetupFailure".into())],
             &[(Some("NGAP".into()), "cause=64".into())],
             true,
