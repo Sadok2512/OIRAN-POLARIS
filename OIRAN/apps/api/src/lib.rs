@@ -10764,9 +10764,10 @@ mod tests {
     #[tokio::test]
     async fn session_population_routes_preserve_shared_session_pairs() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-        let mut config = test_config(workspace, "session-population-v2");
+        let mut config = test_config(workspace, "session-detail-scope");
         config.reference_dataset_enabled = false;
-        config.capture_root = temporary_directory("session-population-v2");
+        config.operator_token_sha256 = Some(sha256_hex(b"fixture-operator"));
+        config.capture_root = temporary_directory("session-detail-scope");
         let mut flow: Value = serde_json::from_slice(
             &fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap(),
         ).unwrap();
@@ -10804,6 +10805,44 @@ mod tests {
             assert!(state.inner.capture_manager.callflow(dataset_id, session_id).is_some());
         }
         let app = router(state.clone(), None);
+        let detail_routes = [
+            "", "/procedures", "/events", "/callflow", "/correlations", "/identities",
+            "/throughput/stream",
+        ];
+        for route in detail_routes {
+            let response = app.clone().oneshot(Request::builder()
+                .uri(format!("/api/v1/sessions/{session_id}{route}"))
+                .header(header::AUTHORIZATION, "Bearer fixture-operator")
+                .body(Body::empty()).unwrap()).await.unwrap();
+            let status = response.status();
+            assert_eq!(status, StatusCode::CONFLICT, "ambiguous route {route}");
+            let body = json_body(response).await;
+            assert_eq!(body["error"]["code"], "SESSION_AMBIGUOUS");
+            assert_eq!(body["error"]["candidates"], json!(["dataset-a", "dataset-b"]));
+            assert!(body.get("data").is_none());
+        }
+        for route in ["", "/procedures", "/events", "/callflow", "/correlations", "/identities"] {
+            for dataset in ["dataset-a", "dataset-b"] {
+                let response = app.clone().oneshot(Request::builder()
+                    .uri(format!("/api/v1/sessions/{session_id}{route}?dataset_id={dataset}"))
+                    .header(header::AUTHORIZATION, "Bearer fixture-operator")
+                    .body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "route {route}, qualified by {dataset}");
+                let body = json_body(response).await;
+                match route {
+                    "" => assert_eq!(body["data"]["summary"]["dataset_id"], dataset),
+                    "/events" => assert_eq!(body["data"][0]["message_name"], format!("marker-{dataset}")),
+                    "/callflow" => assert_eq!(body["data"]["events"][0]["message_name"], format!("marker-{dataset}")),
+                    "/identities" => assert_eq!(body["meta"]["identities_status"], "dataset_scoped_events_only"),
+                    _ => {}
+                }
+            }
+        }
+        let missing = app.clone().oneshot(req(
+            &format!("/api/v1/sessions/{session_id}?dataset_id=unknown"), false,
+        )).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_body(missing).await["error"]["code"], "DATASET_NOT_FOUND");
         let pairs = |page: &Value| -> Vec<(String, String)> {
             page["data"].as_array().unwrap().iter().map(|row| (
                 row["dataset_id"].as_str().unwrap().to_owned(),
