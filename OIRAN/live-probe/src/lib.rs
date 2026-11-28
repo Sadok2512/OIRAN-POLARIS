@@ -2,6 +2,7 @@
 
 mod callflow_page;
 mod event_shard_inventory;
+mod pfcp_publication;
 pub mod capture_source;
 pub mod commit_seq;
 pub mod event_id_set;
@@ -1226,6 +1227,9 @@ pub struct LiveDataset {
     /// Absent d'un manifeste antérieur : tout est alors reconstruit.
     #[serde(default)]
     pub callflow_reuse_keys: BTreeMap<String, String>,
+    /// Sessions whose published callflows already include PFCP siblings.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pfcp_reconciled_session_ids: BTreeSet<String>,
     /// 2.21.154 (décision du cœur #9 7099347809) — jetons d'IMEISV masqué
     /// (IE NGAP 34) relevés par la passe des représentants sur les events
     /// bruts, avant la compaction qui retire cette IE des call flows. Ils
@@ -2980,6 +2984,11 @@ impl CaptureManager {
         ))
     }
 
+    pub fn pfcp_membership_is_persisted(&self, dataset_id: &str, session_id: &str) -> bool {
+        self.datasets.lock().unwrap().get(dataset_id)
+            .is_some_and(|dataset| dataset.pfcp_reconciled_session_ids.contains(session_id))
+    }
+
     fn dataset_root_for(&self, stored_dataset_id: &str, capture_id: &str) -> PathBuf {
         if stored_dataset_id.starts_with("derived-") {
             self.root
@@ -3331,6 +3340,7 @@ impl CaptureManager {
             publication_files_created: 0,
             callflows_path: None,
             callflow_reuse_keys: BTreeMap::new(),
+            pfcp_reconciled_session_ids: BTreeSet::new(),
             masked_imeisv_tokens: BTreeSet::new(),
             s_tmsi_tokens: BTreeSet::new(),
             subscriber_alias_pairs: BTreeSet::new(),
@@ -7849,7 +7859,8 @@ impl CaptureManager {
         let representative_staging = dataset_dir
             .join(".publish-staging")
             .join("representatives");
-        let index = session_engine::load_paths_spilling_representatives_with_progress(
+        let mut pfcp_index = pfcp_publication::Index::default();
+        let index = session_engine::load_paths_spilling_representatives_with_observer(
             &event_paths,
             &representative_staging,
             PUBLICATION_REPRESENTATIVE_RUN_MEMORY_BYTES,
@@ -7861,6 +7872,7 @@ impl CaptureManager {
                     retained_events,
                 );
             },
+            |file, offset, event| pfcp_index.observe(file, offset, event),
         )?;
         // 2.21.63 — la passe streaming vient de lire tous les shards
         // immuables. Ces pages propres ne sont plus nécessaires à la
@@ -8155,8 +8167,8 @@ impl CaptureManager {
                 .join(".publish-staging")
                 .join("session-plan")
                 .join(format!("{global_idx:06}"));
-            let (ids, ids_digest, edges_digest) =
-                session_event_id_set(&plan_tmp, session, context, &global_edges).map_err(display_error)?;
+            let (ids, ids_digest, edges_digest, _) =
+                session_event_id_set(&plan_tmp, session, context, &global_edges, &pfcp_index).map_err(display_error)?;
             let key = callflow_reuse_key(
                 &session.session_id,
                 context.map(|context| context.pseudonym.as_str()),
@@ -8207,6 +8219,7 @@ impl CaptureManager {
                 ids: SpillingEventIdSet,
                 scratch_path: PathBuf,
                 reuse_key: Option<String>,
+                pfcp_added: Vec<String>,
             }
             let mut entries: Vec<BatchEntry> = Vec::with_capacity(chunk.len());
             for (global_idx, session, planned_key) in chunk.iter() {
@@ -8216,7 +8229,7 @@ impl CaptureManager {
                     .find(|context| context.context_id == session.ue_context_id);
                 let session_ids_tmp =
                     session_ids_staging_root.join(format!("{global_idx:06}"));
-                let (ids, _, _) = session_event_id_set(&session_ids_tmp, session, context, &global_edges)
+                let (ids, _, _, pfcp_added) = session_event_id_set(&session_ids_tmp, session, context, &global_edges, &pfcp_index)
                     .map_err(display_error)?;
                 let scratch_path =
                     session_scratch_staging_root.join(format!("{global_idx:06}.jsonl"));
@@ -8227,6 +8240,7 @@ impl CaptureManager {
                     ids,
                     scratch_path,
                     reuse_key: planned_key.clone(),
+                    pfcp_added,
                 });
             }
 
@@ -8302,14 +8316,17 @@ impl CaptureManager {
                     ids,
                     scratch_path,
                     reuse_key: planned_key,
+                    pfcp_added,
                 } = entry;
-                let selected = phase_ten_session_events(
+                let mut selected = phase_ten_session_events(
                     retained_publication_events.as_deref(),
                     &ids,
                     &scratch_path,
                 )?;
                 if retained_publication_events.is_none() {
                     let _ = fs::remove_file(&scratch_path);
+                } else {
+                    pfcp_index.read_missing(&event_paths, &pfcp_added, &mut selected)?;
                 }
                 drop(ids); // libère chunks + tmp_dir avant le reconstruct.
                 let selected_ids: std::collections::BTreeSet<String> = selected
@@ -8326,8 +8343,7 @@ impl CaptureManager {
                     .collect();
                 // 2.21.143 — chemin en mémoire : la clé se calcule sur
                 // les events réellement choisis (ils comprennent les
-                // membres PFCP ajoutés par `expand_pfcp_session_members`,
-                // qui dépendent de tout le jeu) ; la reprise se décide ici.
+                // membres PFCP de la source) ; la reprise se décide ici.
                 let reuse_key = match planned_key {
                     Some(key) => key,
                     None => {
@@ -8413,6 +8429,7 @@ impl CaptureManager {
             );
         }
         drop(retained_publication_events);
+        drop(pfcp_index);
         // 2.21.143 — une ligne par cycle : sans elle, le gain de la
         // reprise ne se mesure pas.
         eprintln!(
@@ -8592,6 +8609,7 @@ impl CaptureManager {
             publication_bytes_written,
             publication_files_created: 0,
             callflows_path: None,
+            pfcp_reconciled_session_ids: callflow_reuse_keys.keys().cloned().collect(),
             callflow_reuse_keys,
             masked_imeisv_tokens,
             s_tmsi_tokens,
@@ -12269,29 +12287,32 @@ fn session_event_id_set(
     session: &session_engine::DiscoveredPduSession,
     context: Option<&session_engine::DiscoveredUeContext>,
     global_edges: &[CorrelationEdge],
-) -> std::io::Result<(SpillingEventIdSet, SetDigest, SetDigest)> {
+    pfcp_index: &pfcp_publication::Index,
+) -> std::io::Result<(SpillingEventIdSet, SetDigest, SetDigest, Vec<String>)> {
     let mut ids = SpillingEventIdSet::new(staging, event_id_set_mem_cap())?;
     let mut digest = SetDigest::default();
-    for event_id in &session.event_ids {
+    let mut pfcp_keys = BTreeSet::new();
+    let mut record_seed = |event_id: &str| {
+        digest.add(event_id);
+        pfcp_index.collect_keys(event_id, &mut pfcp_keys);
+    };
+    for event_id in session.event_ids.iter().chain(context.into_iter().flat_map(|ue| &ue.event_ids)) {
         if ids.insert(event_id)? {
-            digest.add(event_id);
+            record_seed(event_id);
         }
     }
-    if let Some(context) = context {
-        for event_id in &context.event_ids {
-            if ids.insert(event_id)? {
-                digest.add(event_id);
-            }
-        }
+    expand_session_evidence_ids_disk(&mut ids, global_edges, &mut record_seed)?;
+    let pfcp_added = pfcp_index.expand(&mut ids, pfcp_keys)?;
+    for event_id in &pfcp_added {
+        digest.add(event_id);
     }
-    expand_session_evidence_ids_disk(&mut ids, global_edges, &mut |event_id| digest.add(event_id))?;
     let mut edges = SetDigest::default();
     for edge in global_edges {
         if ids.contains(&edge.source_event_id)? && ids.contains(&edge.target_event_id)? {
             edges.add(&serde_json::to_string(edge).unwrap_or_default());
         }
     }
-    Ok((ids, digest, edges))
+    Ok((ids, digest, edges, pfcp_added))
 }
 
 fn expand_session_evidence_ids_disk(
@@ -12817,37 +12838,16 @@ fn event_id_from_json_line(line: &str) -> Option<Cow<'_, str>> {
         .map(|value| Cow::Owned(value.event_id))
 }
 
-/// Phase 10 has two storage strategies but one selection contract. Keeping
-/// this operation shared prevents the in-memory fast path and disk fallback
-/// from producing different callflows for the same event-id set.
-///
-/// 2.15.0 (ANR1 #10 6883006379) — sur le chemin in-memory, on
-/// étend la sélection avec les PFCP siblings
-/// (`session_engine::expand_pfcp_session_members`) pour récupérer
-/// la `PFCP Session Establishment Request` (type 50) que la
-/// découverte 5G n'inclut pas dans `session.event_ids`. Sur le
-/// chemin disque (scratch), l'expansion n'est pas appliquée pour
-/// cette version : le scratch ne contient que les events déjà
-/// filtrés et il n'y a pas de backing memory des autres events.
-/// Ce chemin reste OUVERT pour un lot ultérieur
-/// (voir CHANGELOG oiran-api 2.15.0).
+/// Read the session plan from retained representatives or from the batch scratch.
 fn phase_ten_session_events(
     retained_publication_events: Option<&[EventRecord]>,
     ids: &SpillingEventIdSet,
     scratch_path: &Path,
 ) -> Result<Vec<EventRecord>, String> {
     if let Some(indexed) = retained_publication_events {
-        let mut selected_ids: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
-        for event in indexed {
-            if ids.contains(&event.event_id).map_err(display_error)? {
-                selected_ids.insert(event.event_id.clone());
-            }
-        }
-        let expanded = session_engine::expand_pfcp_session_members(indexed, &selected_ids);
         let mut selected = Vec::new();
         for event in indexed {
-            if expanded.contains(&event.event_id) {
+            if ids.contains(&event.event_id).map_err(display_error)? {
                 selected.push(event.clone());
             }
         }
@@ -17571,6 +17571,7 @@ mod tests {
                 publication_files_created: 0,
                 callflows_path: None,
                 callflow_reuse_keys: BTreeMap::new(),
+                pfcp_reconciled_session_ids: BTreeSet::new(),
             masked_imeisv_tokens: BTreeSet::new(),
             s_tmsi_tokens: BTreeSet::new(),
             subscriber_alias_pairs: BTreeSet::new(),
@@ -19866,6 +19867,7 @@ Content-Length: 0\r\n\
             publication_files_created: 0,
             callflows_path: None,
             callflow_reuse_keys: BTreeMap::new(),
+            pfcp_reconciled_session_ids: BTreeSet::new(),
             masked_imeisv_tokens: BTreeSet::new(),
             s_tmsi_tokens: BTreeSet::new(),
             subscriber_alias_pairs: BTreeSet::new(),
@@ -22112,6 +22114,34 @@ Content-Length: 0\r\n\
             evidence_references: vec![],
             sbi: None,
         }
+    }
+
+    #[test]
+    fn sibling_lookup_respects_pfcp_peer_pairs_and_message_scope() {
+        let event = |id, source, destination, message| {
+            serde_json::json!({
+                "protocol": "PFCP", "message_name": message, "event_id": id, "interface": "N4",
+                "source_endpoint": {"address": source},
+                "destination_endpoint": {"address": destination},
+                "session_identifiers": [{"name": "pfcp_sequence", "value": "1"}]
+            })
+        };
+        let mut index = pfcp_publication::Index::default();
+        for (offset, raw) in [
+            event("seed", "peer-a", "peer-b", "PFCP Session Establishment Response"),
+            event("sibling", "peer-b", "peer-a", "PFCP Session Establishment Request"),
+            event("foreign", "peer-a", "peer-c", "PFCP Session Establishment Request"),
+            event("node", "peer-b", "peer-a", "PFCP Heartbeat Request"),
+        ].iter().enumerate() {
+            index.observe(0, offset as u64, raw);
+        }
+
+        let root = temporary_root("pfcp-publication-peer-scope");
+        let mut ids = SpillingEventIdSet::new(&root.join("ids"), 16).unwrap();
+        ids.insert("seed").unwrap();
+        let mut keys = BTreeSet::new();
+        index.collect_keys("seed", &mut keys);
+        assert_eq!(index.expand(&mut ids, keys).unwrap(), ["sibling"]);
     }
 
     #[test]

@@ -8920,19 +8920,23 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
     // C (LTE evidence) → pas de JSONL raw cross-référençable, on
     // sert tel quel (les callflows LTE sont produits dans un autre
     // flux et n'ont pas le mélange old/new shards).
-    let (mut items, sources) =
+    let (mut items, sources, reconcile_pfcp) =
         if let Some(flow_value) = flow_value_for(state, id) {
             // Path A : events déjà patchés à `AppState::load` ; la
             // ré-application depuis le dataset_dir configuré reste
             // idempotente (compteurs inchangés).
             let items = flow_value["events"].as_array().cloned().unwrap_or_default();
-            (items, reference_pfcp_sources(state))
+            (items, reference_pfcp_sources(state), true)
         } else if let Some((dataset_id, flow)) = live_flow_for(state, id) {
             let items = serde_json::to_value(flow.events)
                 .ok()
                 .and_then(|value| value.as_array().cloned())
                 .unwrap_or_default();
-            (items, state.inner.capture_manager.dataset_events_source(&dataset_id))
+            (
+                items,
+                state.inner.capture_manager.dataset_events_source(&dataset_id),
+                !state.inner.capture_manager.pfcp_membership_is_persisted(&dataset_id, id),
+            )
         } else {
             match state.inner.lte_evidence_store.callflow_page_by_session(
                 id,
@@ -8942,6 +8946,7 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
                 Ok(Some(value)) => (
                     value["events"].as_array().cloned().unwrap_or_default(),
                     None,
+                    false,
                 ),
                 Ok(None) => {
                     return api_error(
@@ -8964,7 +8969,7 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
     } else {
         read_time_patch::PatchStatus::NotApplicable
     };
-    if let Some((root, shards)) = sources.as_ref() {
+    if let Some((root, shards)) = sources.as_ref().filter(|_| reconcile_pfcp) {
         let keys = read_time_patch::collect_pfcp_session_keys(&items);
         let _ = read_time_patch::extend_items_with_pfcp_siblings_for_shards(&mut items, root, shards, &keys);
     }
@@ -9195,7 +9200,12 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
                 reference_pfcp_sources(state)
             } else {
                 live_flow_for(state, id).and_then(|(dataset_id, _)| {
-                    state.inner.capture_manager.dataset_events_source(&dataset_id)
+                    let manager = &state.inner.capture_manager;
+                    if manager.pfcp_membership_is_persisted(&dataset_id, id) {
+                        None
+                    } else {
+                        manager.dataset_events_source(&dataset_id)
+                    }
                 })
             };
             let session_keys = if sources.is_some() {
@@ -12393,7 +12403,7 @@ mod tests {
         .unwrap();
         fs::write(callflows_dir.join(format!("{session_id}.html")), b"<html/>").unwrap();
 
-        let manifest = json!({
+        let mut manifest = json!({
             "dataset_id": CONTINUOUS_DATASET_ID,
             "capture_id": CONTINUOUS_CAPTURE_ID,
             "path": "runtime/live-captures/continuous-lab-import/dataset",
@@ -12498,6 +12508,37 @@ mod tests {
         assert_eq!(callflow_body["data"]["events"].as_array().unwrap().len(), 3);
         assert_eq!(callflow_body["data"]["pagination"]["returned_events"], 3);
         assert_eq!(callflow_body["data"]["pagination"]["total_events"], 3);
+
+        // A reconciled callflow is the membership authority. Raw PFCP
+        // candidates outside it must not be added by either route.
+        manifest["pfcp_reconciled_session_ids"] = json!([session_id]);
+        fs::write(
+            dataset_dir.join("dataset_manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        ).unwrap();
+        state.inner.capture_manager.recover_continuous_dataset_from_disk(&base).unwrap();
+        assert!(state.inner.capture_manager.pfcp_membership_is_persisted(
+            CONTINUOUS_DATASET_ID, session_id,
+        ));
+        for route in ["events?protocol=PFCP", "callflow?limit=256"] {
+            let response = router(state.clone(), None)
+                .oneshot(req(&format!("/api/v1/sessions/{session_id}/{route}"), true))
+                .await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = json_body(response).await;
+            let (events, total) = if route.starts_with("callflow") {
+                (&body["data"]["events"], &body["data"]["pagination"]["total_events"])
+            } else {
+                (&body["data"], &body["meta"]["total"])
+            };
+            assert_eq!(*total, 2);
+            let mut ids: Vec<_> = events.as_array().unwrap().iter()
+                .map(|event| event["event_id"].as_str().unwrap()).collect();
+            ids.sort_unstable();
+            let mut expected = [response_id, modif_id];
+            expected.sort_unstable();
+            assert_eq!(ids, expected);
+        }
     }
 
     /// 2.15.2 (ANR1 #10 6885876387, D3) — test de régression du FAIL

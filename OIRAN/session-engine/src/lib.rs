@@ -1514,10 +1514,28 @@ pub fn load_paths_spilling_representatives_with_progress<F>(
     paths: &[PathBuf],
     staging_root: &Path,
     memory_cap_bytes: usize,
-    mut progress: F,
+    progress: F,
 ) -> Result<StreamingRepresentativesIndex, String>
 where
     F: FnMut(usize, usize),
+{
+    load_paths_spilling_representatives_with_observer(
+        paths, staging_root, memory_cap_bytes, progress, |_, _, _| {},
+    )
+}
+
+/// Observe source records before semantic compaction, with their file index
+/// and byte offset, while building the same bounded representative runs.
+pub fn load_paths_spilling_representatives_with_observer<F, O>(
+    paths: &[PathBuf],
+    staging_root: &Path,
+    memory_cap_bytes: usize,
+    mut progress: F,
+    mut observe: O,
+) -> Result<StreamingRepresentativesIndex, String>
+where
+    F: FnMut(usize, usize),
+    O: FnMut(usize, u64, &Value),
 {
     if memory_cap_bytes == 0 {
         return Err("representative run memory cap must be greater than zero".into());
@@ -1540,7 +1558,7 @@ where
     let mut run_paths = Vec::<PathBuf>::new();
     let mut source_event_count = 0usize;
     let mut ordinal = 0u64;
-    for path in paths {
+    for (file_index, path) in paths.iter().enumerate() {
         let file = fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let mut reader = BufReader::new(&file);
         let mut line = String::new();
@@ -1563,6 +1581,7 @@ where
             let value: Value = serde_json::from_str(&line).map_err(|error| {
                 format!("{} line {}: invalid JSON: {error}", path.display(), line_no)
             })?;
+            observe(file_index, consumed_bytes - read as u64, &value);
             let mut event = parse_event(value)
                 .map_err(|error| format!("{} line {}: {error}", path.display(), line_no))?;
             source_event_count = source_event_count.saturating_add(1);

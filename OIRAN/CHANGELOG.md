@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.209 / live-probe 0.7.12 / session-engine 0.5.40 — persist PFCP siblings
+
+Include PFCP siblings from the selected source shards when building a session callflow. Include their membership in the reuse key, and retain read-time reconciliation for historical callflows.
+
 ## oiran-api 2.21.208 — dataset-scoped session lists
 
 Apply the requested dataset scope before deduplicating sessions so that each dataset list keeps its own row for a shared session identifier.
