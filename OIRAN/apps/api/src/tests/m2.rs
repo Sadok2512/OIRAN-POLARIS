@@ -1,0 +1,279 @@
+use super::*;
+
+fn isolated(test: &str, run: impl FnOnce()) {
+    const CHILD: &str = "OIRAN_M2_GUARD_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        run();
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, "1")
+        .env_remove("POLARIS_CONFIG")
+        .status().unwrap();
+    assert!(status.success());
+}
+
+fn workspace() -> &'static FsPath {
+    FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap()
+}
+
+fn config(root: &FsPath) -> ApiConfig {
+    let mut config = test_config(workspace(), "m2");
+    config.reference_dataset_enabled = false;
+    config.capture_root = root.join("captures");
+    config
+}
+
+fn declare(root: &FsPath, body: &str) {
+    let path = root.join("polaris.toml");
+    fs::write(&path, body).unwrap();
+    std::env::set_var("POLARIS_CONFIG", path);
+}
+
+fn local(id: &str, stamp: bool) -> String {
+    format!("[[probes]]\nid = {id:?}\nengine = \"pcap_rotating\"\nlocal = true\nstamp_events = {stamp}\n")
+}
+
+#[test]
+fn capture_start_accepts_declared_local_id_and_refuses_undeclared() {
+    isolated("tests::m2::capture_start_accepts_declared_local_id_and_refuses_undeclared", || {
+        let root = temporary_directory("m2-allowlist");
+        declare(&root, &local("lab-a", false));
+        let mut config = config(&root);
+        config.operator_token_sha256 = Some(sha256_hex(b"m2-operator"));
+        let state = AppState::load(config).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let app = router(state, None);
+            for (probe_id, blocked) in [("lab-a", false), ("lab-z", true)] {
+                let response = app.clone().oneshot(Request::builder()
+                    .method("POST").uri("/api/v1/captures/start")
+                    .header(header::AUTHORIZATION, "Bearer m2-operator")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!(CaptureRequest {
+                        probe_id: probe_id.into(), ..CaptureRequest::default()
+                    }).to_string())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let body = json_body(response).await;
+                assert_eq!(body.to_string().contains("PROBE_NOT_ALLOWLISTED"), blocked);
+            }
+        });
+    });
+}
+
+fn fixture() -> PathBuf {
+    workspace().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1")
+}
+
+fn publish(state: &AppState, base: &FsPath) -> live_probe::LiveDataset {
+    let pcap = base.join("pcap");
+    fs::create_dir_all(&pcap).unwrap();
+    for plane in ["N2", "N3", "N4"] {
+        fs::copy(fixture().join(format!("{plane}.pcapng")), pcap.join(format!("{plane}.pcapng"))).unwrap();
+    }
+    write_sbi_pcap(&pcap.join("SBI.pcap"), 51001, 7777,
+        &sbi_block1_preface_and_literal_headers(b"/nnrf-nfm/v1/nf-instances/lab"));
+    let interfaces: Vec<_> = [
+        ("N2", "NGAP"), ("N3", "GTP-U"), ("N4", "PFCP"), ("SBI", "SBI-HTTP2"),
+    ].into_iter().map(|(plane, protocol)| live_probe::CaptureInterface {
+        interface: plane.into(), role: None, device: plane.into(), protocol: protocol.into(),
+        capture_point: plane.into(), bpf_filter: String::new(), available: true,
+        operstate: "up".into(), reason: None,
+    }).collect();
+    state.inner.capture_manager.process_continuous_capture(base, &interfaces, 512 * 1024 * 1024).unwrap()
+}
+
+fn files(dataset: &live_probe::LiveDataset, base: &FsPath) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let root = base.join("dataset");
+    let mut fragments = dataset.event_shards.iter().map(|shard| fs::read(root.join(&shard.path)).unwrap()).collect::<Vec<_>>();
+    if fragments.is_empty() {
+        fragments.push(fs::read(root.join("oiran_events.jsonl")).unwrap());
+    }
+    let callflows = root.join(dataset.callflows_path.as_deref().unwrap_or("callflows"));
+    let flows = dataset.session_ids.iter().map(|id| fs::read(callflows.join(format!("{id}.json"))).unwrap()).collect();
+    (fragments, flows)
+}
+
+#[test]
+fn stamped_local_probe_marks_every_protocol() {
+    isolated("tests::m2::stamped_local_probe_marks_every_protocol", || {
+        let root = temporary_directory("m2-stamp");
+        declare(&root, &local("lab-a", true));
+        let config = config(&root);
+        let base = config.capture_root.join(live_probe::CONTINUOUS_CAPTURE_ID);
+        let state = AppState::load(config).unwrap();
+        let dataset = publish(&state, &base);
+        let (fragments, _) = files(&dataset, &base);
+        let mut protocols = BTreeSet::new();
+        for fragment in fragments {
+            for line in fragment.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+                let event: Value = serde_json::from_slice(line).unwrap();
+                assert_eq!(event["probe_id"], "lab-a");
+                protocols.insert(event["protocol"].as_str().unwrap().to_owned());
+            }
+        }
+        for protocol in ["NGAP", "GTP-U", "PFCP", "SBI-HTTP2"] {
+            assert!(protocols.contains(protocol), "fixture must exercise {protocol}");
+        }
+    });
+}
+
+#[test]
+fn vtap_manifest_with_undeclared_probe_is_refused() {
+    isolated("tests::m2::vtap_manifest_with_undeclared_probe_is_refused", || {
+        let root = temporary_directory("m2-vtap");
+        let vtap = root.join("vtap");
+        let source = root.join("source");
+        fs::create_dir_all(&vtap).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        let pcap = vtap.join("vtap_SBI_20261117T170000Z.pcap");
+        write_sbi_pcap(&pcap, 51001, 7777,
+            &sbi_block1_preface_and_literal_headers(b"/nnrf-nfm/v1/nf-instances/lab"));
+        fs::write(live_probe::capture_source::append_vtap_manifest_suffix(&pcap), json!({
+            "schema":"polaris.vtap.manifest.v1","probe_id":"intruder","probe_type":"vtap","interface":"SBI",
+            "timestamp_source":"ebpf_monotonic","pcap":"vtap_SBI_20261117T170000Z.pcap",
+            "counters":{},"connections":[],"open_items":[]
+        }).to_string()).unwrap();
+        declare(&root, &format!("{}\n[[probes]]\nid = \"lab-vtap\"\nengine = \"vtap\"\nout_dir = {:?}\n",
+            local("oiran-vprobe-local-01", false), vtap.to_str().unwrap()));
+        let config = config(&root);
+        let base = config.capture_root.join(live_probe::CONTINUOUS_CAPTURE_ID);
+        let state = AppState::load(config).unwrap();
+        let manager = &state.inner.capture_manager;
+        let mut continuous = ContinuousImportConfig::bounded(source);
+        continuous.vtap_out_dirs = vec![vtap];
+        continuous.scan_interval = std::time::Duration::from_millis(200);
+        continuous.stable_age = continuous.scan_interval;
+        manager.start_continuous_import(continuous).unwrap();
+        let started = std::time::Instant::now();
+        let mut rejected = false;
+        while started.elapsed() < std::time::Duration::from_secs(12) {
+            if fs::read_to_string(base.join("import_state.json")).is_ok_and(|body| body.contains("VTAP_PROBE_NOT_DECLARED")) {
+                rejected = true;
+                break;
+            }
+            if manager.dataset(live_probe::CONTINUOUS_DATASET_ID).is_some_and(|ds| {
+                ds.checksums.keys().any(|name| name.starts_with("vtap_SBI_"))
+            }) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        manager.stop(live_probe::CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        assert!(rejected, "undeclared vTAP must be rejected in the importer");
+    });
+}
+
+#[test]
+fn single_probe_without_config_is_byte_identical() {
+    isolated("tests::m2::single_probe_without_config_is_byte_identical", || {
+        let root = std::env::var_os("OIRAN_M2_INVARIANCE_ROOT").map(PathBuf::from)
+            .unwrap_or_else(|| temporary_directory("m2-invariance"));
+        let mut config = config(&root);
+        config.pseudonym_key_path = Some(root.join("fixture-pseudonym.key"));
+        let base = config.capture_root.join(live_probe::CONTINUOUS_CAPTURE_ID);
+        if base.exists() {
+            fs::rename(&base, root.join(format!("previous-{}", std::process::id()))).unwrap();
+        }
+        let baseline = AppState::load(config.clone()).unwrap();
+        let dataset = publish(&baseline, &base);
+        let normal = files(&dataset, &base);
+        assert!(!normal.0.is_empty() && !normal.1.is_empty());
+        std::fs::rename(&base, root.join(format!("baseline-{}", std::process::id()))).unwrap();
+        declare(&root, &local("oiran-vprobe-local-01", false));
+        let configured = AppState::load(config.clone()).unwrap();
+        let dataset = publish(&configured, &base);
+        let observed = files(&dataset, &base);
+        let hashes = |items: &[Vec<u8>]| items.iter().map(|bytes| sha256_hex(bytes)).collect::<Vec<_>>();
+        assert_eq!(hashes(&normal.0), hashes(&observed.0));
+        assert_eq!(hashes(&normal.1), hashes(&observed.1));
+        eprintln!("M2_INVARIANCE fragments={:?} callflows={:?}", hashes(&normal.0), hashes(&normal.1));
+        // Also prove the file was consumed after the byte equivalence checks.
+        declare(&root, "invalid toml = [");
+        assert!(AppState::load(config).is_err(), "configured mode must read its file");
+    });
+}
+
+#[test]
+fn config_rejects_bad_probe_ids() {
+    isolated("tests::m2::config_rejects_bad_probe_ids", || {
+        let root = temporary_directory("m2-invalid-config");
+        for id in ["lab:a", "lab|a", "lab.a", "127.0.0.1", "lab123456"] {
+            declare(&root, &local(id, false));
+            assert!(AppState::load(config(&root)).is_err(), "invalid probe id accepted");
+        }
+        for body in [
+            format!("{}\n{}", local("lab-a", false), local("lab-a", false)),
+            format!("{}\n{}", local("lab-a", false), local("lab-b", false)),
+            format!("{}legacy_event_probe_ids=[\"lab-b\"]\n[[probes]]\nid=\"lab-b\"\nengine=\"pcap_rotating\"",
+                    local("lab-a", false)),
+        ] {
+            declare(&root, &body);
+            assert!(AppState::load(config(&root)).is_err());
+        }
+    });
+}
+
+    fn write_pcap(path: &FsPath, packets: &[Vec<u8>]) {
+        let mut bytes = vec![
+            0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 1, 0, 0, 0,
+        ];
+        for (index, packet) in packets.iter().enumerate() {
+            bytes.extend_from_slice(&(index as u32 + 1).to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(packet);
+        }
+        fs::write(path, bytes).unwrap();
+    }
+    fn write_sbi_pcap(path: &FsPath, src_port: u16, dst_port: u16, tcp_payload: &[u8]) {
+        let total_len = (20 + 20 + tcp_payload.len()) as u16;
+        let mut ip = Vec::new();
+        ip.extend_from_slice(&[
+            0x45, 0, (total_len >> 8) as u8, total_len as u8, 0, 0, 0x40, 0, 0x40, 0x06, 0, 0, 10,
+            0, 0, 1, 10, 0, 0, 2,
+        ]);
+        let mut tcp = Vec::new();
+        tcp.extend_from_slice(&src_port.to_be_bytes());
+        tcp.extend_from_slice(&dst_port.to_be_bytes());
+        tcp.extend_from_slice(&1000u32.to_be_bytes());
+        tcp.extend_from_slice(&0u32.to_be_bytes());
+        tcp.extend_from_slice(&[0x50, 0x18, 0x00, 0xff, 0, 0, 0, 0]);
+        tcp.extend_from_slice(tcp_payload);
+        let mut eth = Vec::new();
+        eth.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x08, 0x00]);
+        eth.extend_from_slice(&ip);
+        eth.extend_from_slice(&tcp);
+        write_pcap(path, &[eth]);
+    }
+    fn sbi_block1_preface_and_literal_headers(path: &[u8]) -> Vec<u8> {
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        let mut headers_block: Vec<u8> = Vec::new();
+        headers_block.push(0x40 | 2);
+        headers_block.push(b"PATCH".len() as u8);
+        headers_block.extend_from_slice(b"PATCH");
+        headers_block.push(0x40 | 1);
+        headers_block.push(b"nrf.oiran.local".len() as u8);
+        headers_block.extend_from_slice(b"nrf.oiran.local");
+        headers_block.push(0x40 | 4);
+        headers_block.push(path.len() as u8);
+        headers_block.extend_from_slice(path);
+        headers_block.push(0x40 | 6);
+        headers_block.push(b"http".len() as u8);
+        headers_block.extend_from_slice(b"http");
+        let mut frame: Vec<u8> = Vec::new();
+        let len = headers_block.len() as u32;
+        frame.push(((len >> 16) & 0xff) as u8);
+        frame.push(((len >> 8) & 0xff) as u8);
+        frame.push((len & 0xff) as u8);
+        frame.push(0x01);
+        frame.push(0x05);
+        frame.extend_from_slice(&1u32.to_be_bytes());
+        frame.extend_from_slice(&headers_block);
+        let mut out = Vec::new();
+        out.extend_from_slice(PREFACE);
+        out.extend_from_slice(&frame);
+        out
+    }

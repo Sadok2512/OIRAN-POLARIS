@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.210 / live-probe 0.7.13 — configured probe identities
+
+Use declared probe identities for local capture authorization and vTAP ingestion. Preserve legacy event bytes when configuration is absent or local stamping is disabled, including the unchanged aggregate decoder version.
+
 ## oiran-api 2.21.208 — dataset-scoped session lists
 
 Apply the requested dataset scope before deduplicating sessions so that each dataset list keeps its own row for a shared session identifier.

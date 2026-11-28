@@ -493,6 +493,19 @@ impl AppState {
         {
             return Err("capture root escapes workspace".into());
         }
+        if !config.probe_registry_path.starts_with(&workspace)
+            && !config.probe_registry_path.starts_with("/var/lib/oiran")
+            && !cfg!(test)
+        {
+            return Err("probe registry path escapes the allowlist".into());
+        }
+        let probe_identity = polaris_config::PolarisConfig::load_default()
+            .map_err(|error| error.to_string())?
+            .map(|config| config.probe_identity())
+            .unwrap_or_default();
+        if probe_identity.is_configured() {
+            ProbeRegistry::check_configured_local_id(&config.probe_registry_path, probe_identity.local_id())?;
+        }
         let capture_manager = CaptureManager::with_pseudonym_key_path(
             config.capture_root.clone(),
             config.capture_execution_enabled,
@@ -500,13 +513,7 @@ impl AppState {
                 .pseudonym_key_path
                 .clone()
                 .unwrap_or_else(event_schema::PseudonymKey::resolve_default_path),
-        )?;
-        if !config.probe_registry_path.starts_with(&workspace)
-            && !config.probe_registry_path.starts_with("/var/lib/oiran")
-            && !cfg!(test)
-        {
-            return Err("probe registry path escapes the allowlist".into());
-        }
+        )?.with_probe_identity(probe_identity);
         if config.continuous_import_enabled {
             if config.continuous_native_capture && config.continuous_import_source.is_some() {
                 return Err("native continuous capture cannot also import collector files".into());
@@ -558,7 +565,7 @@ impl AppState {
         let callflow_json = config.callflow_json.canonicalize().map_err(io_error)?;
         let html_export = config.callflow_html.canonicalize().map_err(io_error)?;
         let capture_root = config.capture_root;
-        let probe_registry = ProbeRegistry::load(config.probe_registry_path)?;
+        let probe_registry = ProbeRegistry::load_for_probe(config.probe_registry_path, capture_manager.probe_identity())?;
         let derived_import_root = config
             .derived_import_root
             .canonicalize()
@@ -703,10 +710,11 @@ impl AppState {
                     capture_id: capture["capture_id"].as_str().unwrap_or("").to_owned(),
                     file_name: capture["name"].as_str().unwrap_or("").to_owned(),
                     capture_point_id: format!(
-                        "oiran-vprobe-local-01:{}",
+                        "{}:{}",
+                        capture_manager.probe_identity().local_id(),
                         capture["interface"].as_str().unwrap_or("UNKNOWN")
                     ),
-                    probe_id: "oiran-vprobe-local-01".into(),
+                    probe_id: capture_manager.probe_identity().local_id().into(),
                     interface_type: capture["interface"].as_str().unwrap_or("UNKNOWN").into(),
                     start_timestamp: None,
                     end_timestamp: None,
@@ -878,7 +886,7 @@ impl AppState {
         {
             return Err("probe registry path escapes the allowlist".into());
         }
-        let probe_registry = ProbeRegistry::load(config.probe_registry_path)?;
+        let probe_registry = ProbeRegistry::load_for_probe(config.probe_registry_path, capture_manager.probe_identity())?;
         let derived_import_root = config
             .derived_import_root
             .canonicalize()
@@ -2520,7 +2528,7 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         .filter_map(|capture| capture["packet_count"].as_u64())
         .sum::<u64>();
     let jobs = state.inner.capture_manager.list();
-    let local = record.probe_id == "oiran-vprobe-local-01";
+    let local = record.probe_id == state.inner.capture_manager.probe_identity().local_id();
     let active = local
         .then(|| jobs.iter().find(|job| job.state.active()))
         .flatten();
@@ -2617,9 +2625,9 @@ async fn probe_interfaces(State(state): State<AppState>, Path(id): Path<String>)
 }
 
 async fn interfaces(State(state): State<AppState>) -> Json<Value> {
-    let items = capture_interfaces_with_roles(&state, "oiran-vprobe-local-01").into_iter().map(|item| json!({
+    let items = capture_interfaces_with_roles(&state, state.inner.capture_manager.probe_identity().local_id()).into_iter().map(|item| json!({
         "interface":item.interface,"role":item.role,"protocol":item.protocol,"capture_point":item.capture_point,
-        "device":item.device,"source":"oiran-vprobe-local-01","status":if item.available{"AVAILABLE"}else{"UNAVAILABLE"},
+        "device":item.device,"source":state.inner.capture_manager.probe_identity().local_id(),"status":if item.available{"AVAILABLE"}else{"UNAVAILABLE"},
         "packet_count":Value::Null,"file_size":Value::Null,"capture_start":Value::Null,"capture_end":Value::Null,
         "live_capture_available":item.available && state.inner.capture_manager.execution_enabled(),"reason":item.reason
     })).collect::<Vec<_>>();
@@ -2633,7 +2641,7 @@ fn capture_interfaces_with_roles(
     let Some(record) = state.inner.probe_registry.get(probe_id) else {
         return Vec::new();
     };
-    if probe_id == "oiran-vprobe-local-01" {
+    if probe_id == state.inner.capture_manager.probe_identity().local_id() {
         return state
             .inner
             .capture_manager
@@ -2911,7 +2919,7 @@ fn dataset_values(state: &AppState) -> Vec<Value> {
                     "source":if derived {"OFFLINE_DERIVED_REPLAY"} else if recovered {"OFFLINE_RECOVERY"} else {"LIVE_CAPTURE"},
                     "technology":technology_for_live_dataset(&dataset, job.as_ref()),
                     "capture_id":dataset.capture_id,
-                    "captures":[{"capture_id":dataset.capture_id,"probe_id":job.as_ref().map(|item|item.probe_id.as_str()).unwrap_or("oiran-vprobe-local-01"),"interface_type":interface_type,"packet_count":packet_count,"size_bytes":size_bytes}],
+                    "captures":[{"capture_id":dataset.capture_id,"probe_id":job.as_ref().map(|item|item.probe_id.as_str()).unwrap_or(state.inner.capture_manager.probe_identity().local_id()),"interface_type":interface_type,"packet_count":packet_count,"size_bytes":size_bytes}],
                     "capture_start_timestamp":job.as_ref().and_then(|item|item.started_epoch_ms),
                     "capture_end_timestamp":job.as_ref().and_then(|item|item.ended_epoch_ms),
                     "ingestion_status":dataset.state,
@@ -3139,7 +3147,7 @@ fn enrich_capture(state: &AppState, mut capture: Value) -> Value {
                     .find(|item| item["capture_id"] == capture_id)
             })
             .and_then(|item| item["probe_id"].as_str())
-            .unwrap_or("oiran-vprobe-local-01");
+            .unwrap_or(state.inner.capture_manager.probe_identity().local_id());
         object.insert("probe_id".into(), Value::String(probe_id.into()));
     }
     capture
@@ -10308,6 +10316,7 @@ mod sbi_identity_wiring_tests {
 
 #[cfg(test)]
 mod tests {
+    mod m2;
     use super::*;
     use axum::http::{Request, StatusCode};
     use capture_helper::{
