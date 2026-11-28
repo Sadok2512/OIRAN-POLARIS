@@ -10922,6 +10922,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sessions_filter_shared_session_reports_pair_count_identity_scope_and_cursor_error() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "sessions-filter-shared-contract");
+        config.reference_dataset_enabled = false;
+        config.capture_root = temporary_directory("sessions-filter-shared-contract");
+        let mut flow: Value = serde_json::from_slice(
+            &fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap(),
+        ).unwrap();
+        let session_id = "5g-session-shared";
+        flow["session_id"] = json!(session_id);
+
+        for (capture_id, dataset_id) in [("capture-a", "dataset-a"), ("capture-b", "dataset-b")] {
+            flow["events"][0]["message_name"] = json!(format!("marker-{dataset_id}"));
+            let base = config.capture_root.join(capture_id);
+            let dataset = base.join("dataset");
+            fs::create_dir_all(dataset.join("callflows")).unwrap();
+            let job = json!({
+                "capture_id": capture_id, "probe_id": "fixture", "name": "fixture",
+                "profile": "fixture", "interfaces": [], "state": "COMPLETED",
+                "created_epoch_ms": 0, "owner": "fixture",
+                "metrics": live_probe::CaptureMetrics::default(),
+                "output_directory": base, "dataset_id": dataset_id,
+                "session_ids": [session_id], "process_ids": []
+            });
+            let manifest = json!({
+                "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
+                "event_count": 0, "session_ids": [session_id], "decode_reports": {},
+                "checksums": {}, "state": "PUBLISHED"
+            });
+            fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+            fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            fs::write(
+                dataset.join("callflows").join(format!("{session_id}.json")),
+                serde_json::to_vec(&flow).unwrap(),
+            ).unwrap();
+        }
+
+        let state = AppState::load(config).unwrap();
+        for dataset_id in ["dataset-a", "dataset-b"] {
+            assert!(state.inner.capture_manager.callflow(dataset_id, session_id).is_some());
+        }
+        let (status, error) = post_sessions_filter(&state, json!({"cursor":session_id}), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"]["code"], "CURSOR_AMBIGUOUS");
+        let (status, body) = post_sessions_filter(&state, json!({"limit":100}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let health = compute_health_counters(&state);
+        assert_eq!(health["session_count"], 1);
+        assert_eq!(health["queryable_session_pair_count"], body["meta"]["total"]);
+        assert_eq!(health["queryable_session_pair_count"], 2);
+        for row in body["data"].as_array().unwrap() {
+            assert_eq!(row["identities_status"], "dataset_scoped_events_only");
+        }
+    }
+
+    #[tokio::test]
     async fn sessions_list_keeps_the_shared_session_in_each_requested_live_dataset() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let mut config = test_config(workspace, "sessions-list-shared-session");
