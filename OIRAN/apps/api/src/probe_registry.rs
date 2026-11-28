@@ -81,18 +81,31 @@ pub enum CreateError {
 }
 
 impl ProbeRegistry {
-    pub fn load(path: PathBuf) -> Result<Self, String> {
+    pub fn check_configured_local_id(path: &Path, local_id: &str) -> Result<(), String> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let bytes = fs::read(path).map_err(|error| error.to_string())?;
+        let document: RegistryDocument = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        validate_document(&document)?;
+        check_local_id(&document, local_id)
+    }
+
+    pub fn load_for_probe(path: PathBuf, identity: &live_probe::ProbeIdentity) -> Result<Self, String> {
         let document = if path.exists() {
             let bytes = fs::read(&path).map_err(|error| error.to_string())?;
             let parsed: RegistryDocument =
                 serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
             validate_document(&parsed)?;
+            if identity.is_configured() {
+                check_local_id(&parsed, identity.local_id())?;
+            }
             enforce_private_mode(&path)?;
             parsed
         } else {
             let document = RegistryDocument {
                 schema_version: REGISTRY_SCHEMA_VERSION.into(),
-                probes: vec![initial_local_probe()],
+                probes: vec![initial_local_probe(identity.local_id())],
             };
             write_atomic(&path, &document)?;
             document
@@ -223,9 +236,20 @@ fn validate_document(document: &RegistryDocument) -> Result<(), String> {
     Ok(())
 }
 
-fn initial_local_probe() -> ProbeRecord {
+fn check_local_id(document: &RegistryDocument, expected: &str) -> Result<(), String> {
+    if document.probes.iter().any(|probe| {
+        (probe.host == "localhost" && probe.mgmt_ip == "127.0.0.1"
+            || probe.probe_id == live_probe::LEGACY_LOCAL_PROBE_ID)
+            && probe.probe_id != expected
+    }) {
+        return Err("PROBE_REGISTRY_LOCAL_ID_MISMATCH".into());
+    }
+    Ok(())
+}
+
+fn initial_local_probe(local_id: &str) -> ProbeRecord {
     ProbeRecord {
-        probe_id: "oiran-vprobe-local-01".into(),
+        probe_id: local_id.into(),
         probe_type: "virtual".into(),
         name: "OIRAN Local Rust vProbe".into(),
         host: "localhost".into(),

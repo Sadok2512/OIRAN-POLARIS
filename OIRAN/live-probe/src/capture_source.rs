@@ -706,8 +706,12 @@ impl CaptureSource for VtapSource {
 /// posait `probe_id="lab-vprobe"` et écrasait le `probe_id` du
 /// décodeur sur CHAQUE event vProbe. 2.21.6 ne l'écrase plus.
 pub fn vprobe_stamp() -> ProbeStamp {
+    vprobe_stamp_for(None)
+}
+
+pub(crate) fn vprobe_stamp_for(probe_id: Option<&str>) -> ProbeStamp {
     ProbeStamp {
-        probe_id: None,
+        probe_id: probe_id.map(str::to_owned),
         probe_type: Some(CaptureSourceKind::PcapRotating.probe_type().into()),
         physical_link: None,
         timestamp_source: Some("kernel".into()),

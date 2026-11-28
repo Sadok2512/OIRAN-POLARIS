@@ -5,7 +5,7 @@
 //!
 //! * Si aucun fichier `polaris.toml` n'est présent (env
 //!   `POLARIS_CONFIG` non défini ET fichier par défaut absent),
-//!   `load_default()` renvoie `None` et l'application utilise les
+//!   `resolve_default_path()` renvoie `None` et l'application utilise les
 //!   constantes historiques (bridges `br-oiran-*`, IPs lab,
 //!   `CONTINUOUS_CAPTURE_ID`, …).
 //!
@@ -19,6 +19,7 @@
 //! ```toml
 //! [[probes]]
 //! id       = "lab-vprobe"
+//! local    = true
 //! engine   = "pcap_rotating"          # ou live_pcap|af_xdp|dpdk
 //! probe_type = "vprobe"               # ou "phy"
 //! rotation_dir = "/var/lib/oiran/rotation"   # pcap_rotating only
@@ -38,7 +39,7 @@
 //! probe_id dupliqué déclenche une erreur de parsing (pas de fusion
 //! silencieuse).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,12 @@ pub struct PolarisConfig {
 pub struct ProbeConfig {
     pub id: String,
     pub engine: String,
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default)]
+    pub stamp_events: bool,
+    #[serde(default)]
+    pub legacy_event_probe_ids: Vec<String>,
     #[serde(default)]
     pub probe_type: Option<String>,
     #[serde(default)]
@@ -101,6 +108,7 @@ pub enum PolarisConfigError {
     Io(std::io::Error, PathBuf),
     Parse(toml::de::Error, PathBuf),
     DuplicateProbeId(String),
+    InvalidProbeIdentity(&'static str),
     UnknownEngine { probe_id: String, engine: String },
     /// 2.21.0 — `probe_type` déclaré incohérent avec le moteur (ex.
     /// `engine = "vtap"` + `probe_type = "phy"`) : refus, pas de
@@ -115,6 +123,7 @@ impl std::fmt::Display for PolarisConfigError {
         match self {
             Self::Io(e, p) => write!(f, "polaris.toml io error at {}: {e}", p.display()),
             Self::Parse(e, p) => write!(f, "polaris.toml parse error at {}: {e}", p.display()),
+            Self::InvalidProbeIdentity(reason) => write!(f, "polaris.toml: {reason}"),
             Self::DuplicateProbeId(id) => {
                 write!(f, "polaris.toml: duplicate probe id `{id}`")
             }
@@ -160,12 +169,9 @@ impl PolarisConfig {
 
     /// Lit la var env `POLARIS_CONFIG` puis le chemin par défaut.
     /// Aucun fichier → `Ok(None)` (iso-comportement 2.19.x).
-    pub fn load_default() -> Result<Option<Self>, PolarisConfigError> {
+    pub fn resolve_default_path() -> Option<PathBuf> {
         let env_value = std::env::var(CONFIG_ENV_VAR).ok();
-        let Some(path) = Self::resolve_path(env_value.as_deref()) else {
-            return Ok(None);
-        };
-        Self::load_from_file(&path).map(Some)
+        Self::resolve_path(env_value.as_deref())
     }
 
     /// Charge depuis un fichier précis + validation. Renvoie
@@ -185,9 +191,43 @@ impl PolarisConfig {
         Ok(config)
     }
 
+    pub(crate) fn probe_identity(&self) -> live_probe::ProbeIdentity {
+        let local = self.probes.iter().find(|probe| probe.local)
+            .map(|probe| (probe.id.clone(), probe.stamp_events));
+        let declared = self.probes.iter().map(|probe| probe.id.clone()).collect();
+        let vtap = self.probes.iter().filter(|probe| {
+            live_probe::capture_source::CaptureSourceKind::parse(&probe.engine)
+                == Some(live_probe::capture_source::CaptureSourceKind::Vtap)
+        }).filter_map(|probe| probe.out_dir.clone().map(|dir| (probe.id.clone(), dir))).collect();
+        live_probe::ProbeIdentity::configured(local, declared, vtap)
+    }
+
     fn validate(&self) -> Result<(), PolarisConfigError> {
-        let mut seen = std::collections::BTreeSet::new();
+        let valid_id = |id: &str| {
+            let bytes = id.as_bytes();
+            (3..=63).contains(&bytes.len())
+                && bytes[0].is_ascii_lowercase()
+                && bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+                && !bytes.windows(6).any(|window| window.iter().all(u8::is_ascii_digit))
+        };
+        if self.probes.iter().filter(|probe| probe.local).count() > 1 {
+            return Err(PolarisConfigError::InvalidProbeIdentity("multiple local probes"));
+        }
+        let declared: BTreeSet<_> = self.probes.iter().map(|probe| probe.id.as_str()).collect();
+        let mut aliases = BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for probe in &self.probes {
+            if !valid_id(&probe.id) {
+                return Err(PolarisConfigError::InvalidProbeIdentity("invalid probe id"));
+            }
+            if !probe.local && (probe.stamp_events || !probe.legacy_event_probe_ids.is_empty()) {
+                return Err(PolarisConfigError::InvalidProbeIdentity("local stamp options on a nonlocal probe"));
+            }
+            for id in &probe.legacy_event_probe_ids {
+                if !valid_id(id) || declared.contains(id.as_str()) || !aliases.insert(id) {
+                    return Err(PolarisConfigError::InvalidProbeIdentity("invalid or conflicting legacy probe id"));
+                }
+            }
             if !seen.insert(probe.id.clone()) {
                 return Err(PolarisConfigError::DuplicateProbeId(probe.id.clone()));
             }
@@ -214,6 +254,9 @@ impl PolarisConfig {
                 });
             }
         }
+        if !self.probes.iter().any(|probe| probe.local) {
+            return Err(PolarisConfigError::InvalidProbeIdentity("missing local = true probe"));
+        }
         Ok(())
     }
 
@@ -238,12 +281,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_config_is_valid_and_probe_count_zero() {
+    fn empty_config_requires_a_local_probe() {
         let text = "";
-        let config =
-            PolarisConfig::load_from_str(text, &tmp_path("empty")).expect("empty parses");
-        assert_eq!(config.probe_count(), 0);
-        assert!(config.endpoints.is_empty());
+        assert!(matches!(
+            PolarisConfig::load_from_str(text, &tmp_path("empty")),
+            Err(PolarisConfigError::InvalidProbeIdentity("missing local = true probe"))
+        ));
     }
 
     #[test]
@@ -251,6 +294,7 @@ mod tests {
         let text = r#"
 [[probes]]
 id = "lab-vprobe"
+local = true
 engine = "pcap_rotating"
 probe_type = "vprobe"
 rotation_dir = "/var/lib/oiran/rotation"
@@ -334,6 +378,7 @@ engine = "magic_pipe"
         let ok = r#"
 [[probes]]
 id = "lab-vtap"
+local = true
 engine = "vtap"
 probe_type = "vtap"
 out_dir = "/var/lib/oiran/vtap"
@@ -341,17 +386,17 @@ interfaces = [ { label = "SBI", device = "vtap", decoder = "sbi" } ]
 "#;
         let config = PolarisConfig::load_from_str(ok, &tmp_path("vtap-ok")).expect("vtap ok");
         assert_eq!(config.probes[0].out_dir.as_deref(), Some(Path::new("/var/lib/oiran/vtap")));
-        let missing = "[[probes]]\nid = \"v\"\nengine = \"vtap\"\n";
+        let missing = "[[probes]]\nid = \"lab-vtap\"\nengine = \"vtap\"\n";
         assert!(matches!(
             PolarisConfig::load_from_str(missing, &tmp_path("vtap-missing")),
             Err(PolarisConfigError::MissingField { field: "out_dir", .. })
         ));
-        let mismatch = "[[probes]]\nid = \"v\"\nengine = \"vtap\"\nprobe_type = \"phy\"\nout_dir = \"/x\"\n";
+        let mismatch = "[[probes]]\nid = \"lab-vtap\"\nengine = \"vtap\"\nprobe_type = \"phy\"\nout_dir = \"/x\"\n";
         assert!(matches!(
             PolarisConfig::load_from_str(mismatch, &tmp_path("vtap-mismatch")),
             Err(PolarisConfigError::ProbeTypeMismatch { .. })
         ));
-        let pcap_phy = "[[probes]]\nid = \"p\"\nengine = \"pcap_rotating\"\nprobe_type = \"phy\"\n";
+        let pcap_phy = "[[probes]]\nid = \"lab-pcap\"\nengine = \"pcap_rotating\"\nprobe_type = \"phy\"\n";
         assert!(matches!(
             PolarisConfig::load_from_str(pcap_phy, &tmp_path("pcap-phy")),
             Err(PolarisConfigError::ProbeTypeMismatch { .. })
@@ -377,7 +422,8 @@ interfaces = [ { label = "SBI", device = "vtap", decoder = "sbi" } ]
             let text = format!(
                 r#"
 [[probes]]
-id = "p"
+id = "lab-probe"
+local = true
 engine = "{engine}"
 out_dir = "/tmp/vtap"
 "#

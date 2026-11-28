@@ -21,7 +21,7 @@ async fn run() -> Result<(), String> {
         return Err("S4 permits loopback binding only".into());
     }
     let workspace = PathBuf::from(workspace);
-    let state = AppState::load(ApiConfig::from_workspace(&workspace))?;
+    let state = AppState::load(ApiConfig::from_workspace(&workspace).with_default_polaris_config())?;
     install_session_filter_cache_prewarm(&state);
     let dist = workspace.join("apps/web/dist");
     let frontend = dist.is_dir().then_some(dist);
