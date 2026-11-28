@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.210 / live-probe 0.7.13 — dataset-qualified session filtering
+
+Keep separate rows, filter evidence and pagination cursors for sessions sharing an identifier across datasets. Read LTE filter evidence from the selected run.
+
 ## oiran-api 2.21.209 / live-probe 0.7.12 / session-engine 0.5.40 — persist PFCP siblings
 
 Include PFCP siblings from the selected source shards when building a session callflow. Include their membership in the reuse key, and retain read-time reconciliation for historical callflows.

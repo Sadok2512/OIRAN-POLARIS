@@ -674,10 +674,22 @@ impl LteEvidenceStore {
         let Some((manifest, _)) = self.find_session(session_id)? else {
             return Ok(None);
         };
+        self.callflow_for_export_in_run(&manifest.run_id, session_id).map(Some)
+    }
+
+    pub fn callflow_for_export_in_run(
+        &self,
+        run_id: &str,
+        session_id: &str,
+    ) -> Result<CallFlow, LteEvidenceError> {
+        validate_run_id(run_id)?;
+        if !safe_id(session_id) {
+            return Err(LteEvidenceError::new("LTE_SESSION_ID_INVALID", session_id));
+        }
         let path = self
             .root
             .join("datasets")
-            .join(&manifest.dataset_id)
+            .join(format!("dataset-{run_id}"))
             .join("callflows")
             .join(format!("{session_id}.json"));
         let length = fs::metadata(&path)
@@ -689,7 +701,7 @@ impl LteEvidenceStore {
                 length.to_string(),
             ));
         }
-        read_json(&path).map(Some)
+        read_json(&path)
     }
 
     pub fn session_page(
