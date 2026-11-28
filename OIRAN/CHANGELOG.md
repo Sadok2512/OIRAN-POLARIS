@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.21.211 — require a unique observed PFCP SEID allocation
+
+Unresolved PFCP Establishment evidence does not authorize a sibling attachment by SEID and contributes to the existing rejection count.
+
+Reject and count supplementary PFCP events whose SEID supplies no unique establishment, while retaining independently confirmed request/response pairs.
+
 ## oiran-api 2.21.209 / live-probe 0.7.12 — dataset-qualified session filtering
 
 Keep separate rows in GET and POST session lists, along with dataset-qualified filter evidence and pagination cursors. Read LTE filter evidence from the selected run. Report queryable pairs separately in health, show the identity source for shared session IDs, and reject ambiguous legacy cursors.

@@ -8804,14 +8804,18 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
     } else {
         read_time_patch::PatchStatus::NotApplicable
     };
-    if let Some((root, shards)) = sources.as_ref() {
+    let pfcp_counts = if let Some((root, shards)) = sources.as_ref() {
         let keys = read_time_patch::collect_pfcp_session_keys(&items);
-        let _ = read_time_patch::extend_items_with_pfcp_siblings_for_shards(&mut items, root, shards, &keys);
-    }
+        read_time_patch::reconcile_pfcp_siblings_for_shards(&mut items, root, shards, &keys).ok()
+    } else {
+        Some(read_time_patch::PfcpSiblingCounts::default())
+    };
     read_time_patch::fill_unknown_participants_by_interface(&mut items);
     filter_events(&mut items, query);
     sanitize_all(&mut items);
-    paginated_with_patch_status(items, query, patch_status).into_response()
+    let Json(mut response) = paginated_with_patch_status(items, query, patch_status);
+    response["meta"]["pfcp_siblings_rejected_seid"] = json!(pfcp_counts.map(|counts| counts.rejected_seid));
+    Json(response).into_response()
 }
 
 /// 2.21.70 (ordre #9 7006855142) — Charge la liste COMPLÈTE des events
@@ -8843,16 +8847,10 @@ fn load_persisted_callflow_events(state: &AppState, id: &str) -> Vec<Value> {
             .cloned()
             .unwrap_or_default();
     }
-    if let Ok(Some(value)) = state
-        .inner
-        .capture_manager
-        .callflow_page_by_session(id, None, MAX_CALLFLOW_PAGE_EVENTS)
-    {
-        return value
-            .get("events")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+    if let Some((_, flow)) = live_flow_for(state, id) {
+        if let Ok(Value::Array(events)) = serde_json::to_value(flow.events) {
+            return events;
+        }
     }
     if let Ok(Some(value)) = state
         .inner
@@ -9038,13 +9036,9 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
                     state.inner.capture_manager.dataset_events_source(&dataset_id)
                 })
             };
-            let session_keys = if sources.is_some() {
-                read_time_patch::collect_pfcp_session_keys(
-                    &load_persisted_callflow_events(state, id),
-                )
-            } else {
-                read_time_patch::PfcpSessionKeys::default()
-            };
+            let persisted_events = sources.as_ref().map(|_| load_persisted_callflow_events(state, id));
+            let session_keys = persisted_events.as_deref()
+                .map(read_time_patch::collect_pfcp_session_keys).unwrap_or_default();
             // 2.15.3 — réconciliation PFCP sur la page 1. 2.21.70 : clés
             // de session complète → les siblings sont insérés en page 1
             // même si cette page ne contient pas les events PFCP porteurs.
@@ -9069,16 +9063,17 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
             // est le MÊME sur toutes les pages. Preuve par test :
             // `multi_page_total_events_is_coherent_and_no_event_id_duplicate_2_21_70`
             // dans `read_time_patch::callflow_pfcp_insert_tests`.
-            let session_sibling_count: usize = if let Some((root, shards)) = sources.as_ref() {
-                read_time_patch::count_pfcp_siblings_for_shards(
-                    &load_persisted_callflow_events(state, id),
-                    root,
-                    shards,
-                )
-                .unwrap_or(0)
+            let counts = if let Some((root, shards)) = sources.as_ref() {
+                read_time_patch::pfcp_sibling_counts_for_shards(
+                    persisted_events.as_deref().unwrap_or_default(), root, shards,
+                ).ok()
             } else {
-                0
+                Some(read_time_patch::PfcpSiblingCounts::default())
             };
+            if let Some(pagination) = value.get_mut("pagination").and_then(Value::as_object_mut) {
+                pagination.insert("pfcp_siblings_rejected_seid".into(), json!(counts.map(|counts| counts.rejected_seid)));
+            }
+            let session_sibling_count = counts.map_or(0, |counts| counts.added);
             if session_sibling_count > 0 {
                 let returned_events = value
                     .get("events")
@@ -12172,6 +12167,98 @@ mod tests {
         assert_eq!(before_jsonl, before_sha(&jsonl_path));
 
         fs::remove_dir_all(&capture_root).ok();
+    }
+
+    #[tokio::test]
+    async fn pfcp_routes_count_siblings_rejected_without_a_unique_seid_establishment() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "pfcp-seid-allocation");
+        config.reference_dataset_enabled = false;
+        config.capture_root = temporary_directory("pfcp-seid-allocation");
+        let session_id = "5g-session-seid-allocation";
+        let capture_id = "capture-seid-allocation";
+        let dataset_id = "dataset-seid-allocation";
+        let base = config.capture_root.join(capture_id);
+        let dataset = base.join("dataset");
+        fs::create_dir_all(dataset.join("callflows")).unwrap();
+        let mut flow: Value = serde_json::from_slice(
+            &fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap(),
+        ).unwrap();
+        let anchor = |id: &str, seid: &str| {
+            let mut event = flow["events"][0].clone();
+            event["event_id"] = json!(id);
+            event["protocol"] = json!("PFCP");
+            event["interface"] = json!("N4");
+            event["message_name"] = json!("PFCP Session Modification Response");
+            event["decoded_ie_tree"] = json!([{"name":"f_seid","value":seid}]);
+            event
+        };
+        flow["events"] = json!([anchor("anchor-a","0xaa"), anchor("anchor-b","0xbb"), anchor("anchor-c","0xcc"), anchor("anchor-d","0xdd")]);
+        flow["session_id"] = json!(session_id);
+        fs::write(dataset.join("callflows").join(format!("{session_id}.json")),
+            serde_json::to_vec(&flow).unwrap()).unwrap();
+        let job = json!({
+            "capture_id": capture_id, "probe_id": "fixture", "name": "fixture",
+            "profile": "fixture", "interfaces": [], "state": "COMPLETED",
+            "created_epoch_ms": 0, "owner": "fixture",
+            "metrics": live_probe::CaptureMetrics::default(), "output_directory": base,
+            "dataset_id": dataset_id, "session_ids": [session_id], "process_ids": []
+        });
+        let manifest = json!({
+            "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
+            "event_count": 9, "session_ids": [session_id], "decode_reports": {},
+            "checksums": {}, "state": "PUBLISHED"
+        });
+        fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+        fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let event = |id, name, seq, seid, reverse| {
+            let endpoints = ["192.0.2.1", "192.0.2.2"];
+            let source = usize::from(reverse);
+            json!({
+                "event_id":id, "capture_id":"fixture", "interface":"N4",
+                "protocol":"PFCP", "message_name":name,
+                "source_endpoint":{"address":endpoints[source]},
+                "destination_endpoint":{"address":endpoints[1-source]},
+                "session_identifiers":[{"name":"pfcp_sequence","value":seq},
+                                       {"name":"f_seid","value":seid}],
+            })
+        };
+        let mut unresolved = event("d-establishment", "PFCP Session Establishment Request", "401", "0xdd", false);
+        unresolved.as_object_mut().unwrap().remove("source_endpoint");
+        let raw = [
+            event("a-first", "PFCP Session Establishment Request", "101", "0xaa", false),
+            event("a-second", "PFCP Session Establishment Request", "102", "0xaa", false),
+            event("a-sibling", "PFCP Session Modification Request", "103", "0xaa", false),
+            event("b-request", "PFCP Session Establishment Request", "201", "0xbb", false),
+            event("b-response", "PFCP Session Establishment Response", "201", "0xbb", true),
+            event("b-sibling", "PFCP Session Modification Request", "202", "0xbb", false),
+            event("c-sibling", "PFCP Session Modification Request", "301", "0xcc", false),
+            unresolved,
+            event("d-sibling", "PFCP Session Modification Request", "402", "0xdd", false),
+        ];
+        let jsonl = raw.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+        fs::write(dataset.join("oiran_events.jsonl"), jsonl).unwrap();
+
+        let state = AppState::load(config).unwrap();
+        let app = router(state, None);
+        for route in ["events?protocol=PFCP", "callflow?limit=100"] {
+            let response = app.clone().oneshot(req(
+                &format!("/api/v1/sessions/{session_id}/{route}"), false,
+            )).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = json_body(response).await;
+            let (events, rejected) = if route.starts_with("callflow") {
+                (&body["data"]["events"], &body["data"]["pagination"]["pfcp_siblings_rejected_seid"])
+            } else {
+                (&body["data"], &body["meta"]["pfcp_siblings_rejected_seid"])
+            };
+            let ids = events.as_array().unwrap().iter().map(|event| event["event_id"].as_str().unwrap())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(ids, BTreeSet::from([
+                "anchor-a", "anchor-b", "anchor-c", "anchor-d", "b-request", "b-response", "b-sibling",
+            ]), "{route}: only uniquely allocated SEID members");
+            assert_eq!(*rejected, 6);
+        }
     }
 
     /// 2.15.2 (ANR1 #10 6885876387) — test de régression du FAIL
