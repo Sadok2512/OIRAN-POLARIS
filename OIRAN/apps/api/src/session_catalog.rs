@@ -340,12 +340,8 @@ pub fn validate_columns(requested: &[String]) -> Result<BTreeSet<String>, String
 /// l'index filtres. Trie canonique pour stabilité snapshot.
 pub fn distinct_interfaces(index: &crate::session_filters::SessionFilterIndex) -> Vec<String> {
     let mut set: BTreeSet<String> = BTreeSet::new();
-    for session_id in index.ids_sorted() {
-        if let Some(entry) = index.entry(session_id) {
-            for iface in &entry.interfaces {
-                set.insert(iface.clone());
-            }
-        }
+    for entry in index.entries() {
+        set.extend(entry.interfaces.iter().cloned());
     }
     set.into_iter().collect()
 }
@@ -354,11 +350,9 @@ pub fn distinct_interfaces(index: &crate::session_filters::SessionFilterIndex) -
 /// agrégée en ordre canonique BTree.
 pub fn distinct_messages(index: &crate::session_filters::SessionFilterIndex) -> Vec<Value> {
     let mut set: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for session_id in index.ids_sorted() {
-        if let Some(entry) = index.entry(session_id) {
-            for (iface, name) in &entry.messages {
-                *set.entry((iface.clone(), name.clone())).or_insert(0) += 1;
-            }
+    for entry in index.entries() {
+        for (iface, name) in &entry.messages {
+            *set.entry((iface.clone(), name.clone())).or_insert(0) += 1;
         }
     }
     set.into_iter()
