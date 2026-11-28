@@ -10148,6 +10148,7 @@ mod sbi_identity_wiring_tests {
 
 #[cfg(test)]
 mod tests {
+    mod m2;
     use super::*;
     use axum::http::{Request, StatusCode};
     use capture_helper::{
