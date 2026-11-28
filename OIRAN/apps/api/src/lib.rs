@@ -10922,6 +10922,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_population_routes_preserve_shared_session_pairs() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "session-detail-scope");
+        config.reference_dataset_enabled = false;
+        config.operator_token_sha256 = Some(sha256_hex(b"fixture-operator"));
+        config.capture_root = temporary_directory("session-detail-scope");
+        let mut flow: Value = serde_json::from_slice(
+            &fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap(),
+        ).unwrap();
+        let session_id = "5g-session-shared";
+        flow["session_id"] = json!(session_id);
+
+        for (capture_id, dataset_id) in [("capture-a", "dataset-a"), ("capture-b", "dataset-b")] {
+            flow["events"][0]["message_name"] = json!(format!("marker-{dataset_id}"));
+            let base = config.capture_root.join(capture_id);
+            let dataset = base.join("dataset");
+            fs::create_dir_all(dataset.join("callflows")).unwrap();
+            let job = json!({
+                "capture_id": capture_id, "probe_id": "fixture", "name": "fixture",
+                "profile": "fixture", "interfaces": [], "state": "COMPLETED",
+                "created_epoch_ms": 0, "owner": "fixture",
+                "metrics": live_probe::CaptureMetrics::default(),
+                "output_directory": base, "dataset_id": dataset_id,
+                "session_ids": [session_id], "process_ids": []
+            });
+            let manifest = json!({
+                "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
+                "event_count": 0, "session_ids": [session_id], "decode_reports": {},
+                "checksums": {}, "state": "PUBLISHED"
+            });
+            fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+            fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            fs::write(
+                dataset.join("callflows").join(format!("{session_id}.json")),
+                serde_json::to_vec(&flow).unwrap(),
+            ).unwrap();
+        }
+
+        let state = AppState::load(config).unwrap();
+        for dataset_id in ["dataset-a", "dataset-b"] {
+            assert!(state.inner.capture_manager.callflow(dataset_id, session_id).is_some());
+        }
+        let app = router(state.clone(), None);
+        let detail_routes = [
+            "", "/procedures", "/events", "/callflow", "/correlations", "/identities",
+            "/throughput/stream",
+        ];
+        for route in detail_routes {
+            let response = app.clone().oneshot(Request::builder()
+                .uri(format!("/api/v1/sessions/{session_id}{route}"))
+                .header(header::AUTHORIZATION, "Bearer fixture-operator")
+                .body(Body::empty()).unwrap()).await.unwrap();
+            let status = response.status();
+            assert_eq!(status, StatusCode::CONFLICT, "ambiguous route {route}");
+            let body = json_body(response).await;
+            assert_eq!(body["error"]["code"], "SESSION_AMBIGUOUS");
+            assert_eq!(body["error"]["candidates"], json!(["dataset-a", "dataset-b"]));
+            assert!(body.get("data").is_none());
+        }
+        for route in ["", "/procedures", "/events", "/callflow", "/correlations", "/identities"] {
+            for dataset in ["dataset-a", "dataset-b"] {
+                let response = app.clone().oneshot(Request::builder()
+                    .uri(format!("/api/v1/sessions/{session_id}{route}?dataset_id={dataset}"))
+                    .header(header::AUTHORIZATION, "Bearer fixture-operator")
+                    .body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "route {route}, qualified by {dataset}");
+                let body = json_body(response).await;
+                match route {
+                    "" => assert_eq!(body["data"]["summary"]["dataset_id"], dataset),
+                    "/events" => assert_eq!(body["data"][0]["message_name"], format!("marker-{dataset}")),
+                    "/callflow" => assert_eq!(body["data"]["events"][0]["message_name"], format!("marker-{dataset}")),
+                    "/identities" => assert_eq!(body["meta"]["identities_status"], "dataset_scoped_events_only"),
+                    _ => {}
+                }
+            }
+        }
+        let missing = app.clone().oneshot(req(
+            &format!("/api/v1/sessions/{session_id}?dataset_id=unknown"), false,
+        )).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_body(missing).await["error"]["code"], "DATASET_NOT_FOUND");
+        let pairs = |page: &Value| -> Vec<(String, String)> {
+            page["data"].as_array().unwrap().iter().map(|row| (
+                row["dataset_id"].as_str().unwrap().to_owned(),
+                row["session_id"].as_str().unwrap().to_owned(),
+            )).collect()
+        };
+        let mut global = Vec::new();
+        let mut global_totals = Vec::new();
+        let mut scoped = Vec::new();
+        for page in [1, 2] {
+            let response = app.clone().oneshot(req(
+                &format!("/api/v1/sessions?page_size=1&page={page}"), false,
+            )).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = json_body(response).await;
+            global_totals.push(body["meta"]["total"].clone());
+            global.extend(pairs(&body));
+        }
+        for dataset_id in ["dataset-a", "dataset-b"] {
+            let response = app.clone().oneshot(req(
+                &format!("/api/v1/sessions?dataset_id={dataset_id}"), false,
+            )).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            scoped.extend(pairs(&json_body(response).await));
+        }
+        let health_response = app.oneshot(req("/api/v1/health", false)).await.unwrap();
+        assert_eq!(health_response.status(), StatusCode::OK);
+        let health = json_body(health_response).await;
+        let expected = vec![("dataset-a".to_owned(), session_id.to_owned()),
+                            ("dataset-b".to_owned(), session_id.to_owned())];
+        for ready in [false, true] {
+            if ready {
+                let _publication = state.inner.capture_manager.heavy_memory_enter();
+                prewarm_session_filter_caches_locked(&state, "test-population-pairs");
+                assert!(state.inner.generation_slot.read().unwrap().is_some());
+            }
+            let (status, first) = post_sessions_filter(&state, json!({"limit":1}), None).await;
+            assert_eq!(status, StatusCode::OK);
+            let cursor = first["meta"]["next_cursor"].as_str();
+            let mut filtered = pairs(&first);
+            let second = if let Some(cursor) = cursor {
+                let (status, second) = post_sessions_filter(&state, json!({"limit":1,"cursor":cursor}), None).await;
+                assert_eq!(status, StatusCode::OK);
+                filtered.extend(pairs(&second));
+                Some(second)
+            } else {
+                None
+            };
+            let (legacy_status, legacy) = post_sessions_filter(&state, json!({"cursor":session_id}), None).await;
+            assert_eq!((&global, &filtered, &scoped), (&expected, &expected, &expected),
+                "GET global, POST filtered and GET scoped must expose the same ordered fixture pairs");
+            assert_eq!(global_totals, [json!(2), json!(2)]);
+            assert_eq!(first["meta"]["total"], 2);
+            assert_eq!(second.as_ref().unwrap()["meta"]["total"], 2);
+            assert!(second.as_ref().unwrap()["meta"]["next_cursor"].is_null());
+            assert_eq!(legacy_status, StatusCode::BAD_REQUEST);
+            assert_eq!(legacy["error"]["code"], "CURSOR_AMBIGUOUS");
+            assert_eq!(health["data"]["queryable_session_pair_count"], 2);
+            for route_page in [&first, second.as_ref().unwrap()] {
+                assert_eq!(route_page["data"][0]["identities_status"], "dataset_scoped_events_only");
+            }
+            for dataset in ["dataset-a", "dataset-b"] {
+                let (status, matched) = post_sessions_filter(&state, json!({
+                    "messages":[{"name":format!("marker-{dataset}")}]
+                }), None).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(pairs(&matched), [(dataset.to_owned(), session_id.to_owned())]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sessions_list_keeps_the_shared_session_in_each_requested_live_dataset() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let mut config = test_config(workspace, "sessions-list-shared-session");
