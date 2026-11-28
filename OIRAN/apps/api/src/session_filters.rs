@@ -877,6 +877,35 @@ mod tests {
     }
 
     #[test]
+    fn pagination_preserves_the_production_anchor_for_shared_sessions() {
+        let make_flow = |id, capture, packet| {
+            flow(
+                id,
+                vec![event_at(
+                    id, "N2", "NGAP", "A", serde_json::json!([]), "NORMAL", capture, packet,
+                )],
+                vec!["N2"],
+            )
+        };
+        let mut index = SessionFilterIndex::empty();
+        // The production index overwrites by session ID as it loads datasets.
+        // Its row for the shared ID uses the later anchor, even if served from A.
+        index.upsert_flow("dataset-a", &make_flow("shared", "cap-a", 1));
+        index.upsert_flow("dataset-a", &make_flow("before", "cap-b", 8));
+        index.upsert_flow("dataset-b", &make_flow("shared", "cap-b", 9));
+        index.upsert_flow("dataset-b", &make_flow("after", "cap-b", 10));
+        let mut keys = index.matching_keys(&[], &[], false, None);
+        keys.sort_by_key(|key| index.pagination_key(key));
+        let ordered: Vec<_> = keys.iter().map(|(dataset, session)| {
+            (dataset.as_str(), session.as_str())
+        }).collect();
+        let production = [("dataset-a", "before"), ("dataset-a", "shared"), ("dataset-b", "after")];
+        let common: Vec<_> = ordered.iter().copied().filter(|pair| production.contains(pair)).collect();
+        assert_eq!(common, production, "existing POST pairs must keep the witness order");
+        assert_eq!(ordered, [production[0], production[1], ("dataset-b", "shared"), production[2]]);
+    }
+
+    #[test]
     fn time_window_uses_indexed_session_bounds_without_events_reload() {
         let mut first = event(
             "e-first",
