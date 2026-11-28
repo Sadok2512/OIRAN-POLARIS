@@ -1906,7 +1906,6 @@ impl<'a> PfcpSiblingEvidence<'a> {
             (Some(SeidAllocation::Exchange(exchange, seq)), None) => self.exchanges
                 .get(&(interface.clone(), seq.clone())).and_then(|exchanges| exchanges.get(exchange))
                 .is_some_and(|members| members.requests.len() <= 1 && members.responses.len() <= 1),
-            (Some(SeidAllocation::Unresolved(_)), None) => true,
             _ => false,
         }
     }
