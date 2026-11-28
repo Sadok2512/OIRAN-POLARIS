@@ -12239,7 +12239,7 @@ mod tests {
             event["decoded_ie_tree"] = json!([{"name":"f_seid","value":seid}]);
             event
         };
-        flow["events"] = json!([anchor("anchor-a","0xaa"), anchor("anchor-b","0xbb"), anchor("anchor-c","0xcc")]);
+        flow["events"] = json!([anchor("anchor-a","0xaa"), anchor("anchor-b","0xbb"), anchor("anchor-c","0xcc"), anchor("anchor-d","0xdd")]);
         flow["session_id"] = json!(session_id);
         fs::write(dataset.join("callflows").join(format!("{session_id}.json")),
             serde_json::to_vec(&flow).unwrap()).unwrap();
@@ -12252,7 +12252,7 @@ mod tests {
         });
         let manifest = json!({
             "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
-            "event_count": 7, "session_ids": [session_id], "decode_reports": {},
+            "event_count": 9, "session_ids": [session_id], "decode_reports": {},
             "checksums": {}, "state": "PUBLISHED"
         });
         fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
@@ -12269,6 +12269,8 @@ mod tests {
                                        {"name":"f_seid","value":seid}],
             })
         };
+        let mut unresolved = event("d-establishment", "PFCP Session Establishment Request", "401", "0xdd", false);
+        unresolved.as_object_mut().unwrap().remove("source_endpoint");
         let raw = [
             event("a-first", "PFCP Session Establishment Request", "101", "0xaa", false),
             event("a-second", "PFCP Session Establishment Request", "102", "0xaa", false),
@@ -12277,6 +12279,8 @@ mod tests {
             event("b-response", "PFCP Session Establishment Response", "201", "0xbb", true),
             event("b-sibling", "PFCP Session Modification Request", "202", "0xbb", false),
             event("c-sibling", "PFCP Session Modification Request", "301", "0xcc", false),
+            unresolved,
+            event("d-sibling", "PFCP Session Modification Request", "402", "0xdd", false),
         ];
         let jsonl = raw.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
         fs::write(dataset.join("oiran_events.jsonl"), jsonl).unwrap();
@@ -12297,9 +12301,9 @@ mod tests {
             let ids = events.as_array().unwrap().iter().map(|event| event["event_id"].as_str().unwrap())
                 .collect::<BTreeSet<_>>();
             assert_eq!(ids, BTreeSet::from([
-                "anchor-a", "anchor-b", "anchor-c", "b-request", "b-response", "b-sibling",
+                "anchor-a", "anchor-b", "anchor-c", "anchor-d", "b-request", "b-response", "b-sibling",
             ]), "{route}: only uniquely allocated SEID members");
-            assert_eq!(*rejected, 4);
+            assert_eq!(*rejected, 6);
         }
     }
 
