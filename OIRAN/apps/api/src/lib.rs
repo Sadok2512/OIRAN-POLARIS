@@ -1678,7 +1678,9 @@ fn compute_health_counters(state: &AppState) -> Value {
             }
         }
     }
-    let queryable_session_count = queryable_session_ids(state).len();
+    let session_pairs = queryable_session_keys(state);
+    let queryable_session_count = session_pairs.iter()
+        .map(|(_, session_id)| session_id.as_str()).collect::<BTreeSet<_>>().len();
     json!({
         "dataset":dataset,
         "archive":state.inner.capture_manager.archive_inventory(),
@@ -1687,6 +1689,7 @@ fn compute_health_counters(state: &AppState) -> Value {
         // manifest count is named explicitly instead of overloading this key.
         "session_count":queryable_session_count,
         "queryable_session_count":queryable_session_count,
+        "queryable_session_pair_count":session_pairs.len(),
         "published_session_count":published_session_count,
         "ue_context_count":ue_context_count,
         "capabilities":{"live_capture":true,"capture_control":state.inner.capture_manager.execution_enabled(),"session_analysis":true,"multi_session":true,"dataset_registry":true,"packet_analysis":true,"exports":true,"future_sse":false}
@@ -4716,13 +4719,8 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         // Évite la bascule observée en recette 2.21.89 :
         // `SESSIONS_FILTER_GENERATION_SWAP generation=2 session_count=0`
         // alors que `/health.published_session_count=325`.
-        // 2.21.94 (défaut bloquant prod ANR1 #10 7040235279, ordre #9
-        // 7040291627) — référence = `queryable_session_ids(state).len()`,
-        // la même source que `/health.session_count` et que le `total` de
-        // `/sessions/filter`. L'ancienne référence `published_session_count`
-        // (flows OU continuous) sous-comptait les autres datasets capturés,
-        // ce qui faisait refuser à tort une génération cohérente en prod
-        // (329 interrogeables vs 327 publiées, 503 permanent).
+        // The generation and /health.queryable_session_pair_count use the
+        // same dataset/session pair population. session_count counts IDs.
         let reference_session_count = queryable_session_keys(state).len() as u64;
         // 2.21.92 raffinement (ordre #9 7036719807 trou 1) — règle
         // « empty_after_nonempty_unconfirmed » via la fonction pure
@@ -5170,6 +5168,7 @@ fn queryable_session_keys(state: &AppState) -> BTreeSet<session_filters::Session
     ids
 }
 
+#[cfg(test)]
 fn queryable_session_ids(state: &AppState) -> BTreeSet<String> {
     queryable_session_keys(state).into_iter().map(|(_, id)| id).collect()
 }
@@ -6175,6 +6174,7 @@ fn sessions_filter_blocking(
     let decorate_live = |mut summary: Value, events_identities: Value, session_id: &str| {
         if shared_session_ids.contains(session_id) {
             summary["identities"] = events_identities;
+            summary["identities_status"] = json!("dataset_scoped_events_only");
             return summary;
         }
         decorate_subscriber_summary_by_id(&mut summary, session_id, &journey_index);
@@ -6198,7 +6198,9 @@ fn sessions_filter_blocking(
         if dataset_id == state.reference_filter_dataset_id() {
             if let Some(flow) = state.inner.flows.get(session_id) {
                 let mut summary = session_summary(&state, flow);
-                if !shared_session_ids.contains(session_id) {
+                if shared_session_ids.contains(session_id) {
+                    summary["identities_status"] = json!("unavailable_ambiguous_session_id");
+                } else {
                     decorate_subscriber_summary(&mut summary, flow, &journey_index);
                     insert_list_identities(&state, &mut summary, session_id, Some(&flow.events));
                 }
@@ -6230,7 +6232,9 @@ fn sessions_filter_blocking(
             }
             summaries
         }).get(key).cloned().map(|mut summary| {
-            if !shared_session_ids.contains(session_id) {
+            if shared_session_ids.contains(session_id) {
+                summary["identities_status"] = json!("unavailable_ambiguous_session_id");
+            } else {
                 insert_list_identities(&state, &mut summary, session_id, None);
             }
             summary
@@ -6424,13 +6428,21 @@ fn sessions_filter_blocking(
     let start_index = match request.cursor.as_deref() {
         None => 0,
         Some(cursor) => {
-            let composite = cursor.strip_prefix("pair:").and_then(|value| serde_json::from_str::<SessionKey>(value).ok());
-            let cursor_key = composite.as_ref().and_then(|key| matching_keys.get(key)).or_else(|| {
-                // Accept legacy cursors when the session id still selects one row.
+            let cursor_key = if let Some(encoded) = cursor.strip_prefix("pair:") {
+                serde_json::from_str::<SessionKey>(encoded).ok()
+                    .and_then(|key| matching_keys.get(&key))
+            } else {
                 let mut matches = matching_keys.iter().filter(|(key, _)| key.1 == cursor);
-                let (_, first) = matches.next()?;
-                matches.next().is_none().then_some(first)
-            });
+                let first = matches.next().map(|(_, sort_key)| sort_key);
+                if matches.next().is_some() {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "CURSOR_AMBIGUOUS",
+                        "Legacy cursor matches more than one dataset. Restart pagination.",
+                    );
+                }
+                first
+            };
             cursor_key.and_then(|cursor_key| effective_sorted_keys.iter()
                 .position(|key| matching_keys[key] > *cursor_key))
                 .unwrap_or(effective_sorted_keys.len())
@@ -10799,6 +10811,62 @@ mod tests {
                 assert_eq!(matched["data"][0]["dataset_id"], dataset);
                 assert_eq!(matched["data"][0]["session_id"], session_id);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_filter_shared_session_reports_pair_count_identity_scope_and_cursor_error() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "sessions-filter-shared-contract");
+        config.reference_dataset_enabled = false;
+        config.capture_root = temporary_directory("sessions-filter-shared-contract");
+        let mut flow: Value = serde_json::from_slice(
+            &fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap(),
+        ).unwrap();
+        let session_id = "5g-session-shared";
+        flow["session_id"] = json!(session_id);
+
+        for (capture_id, dataset_id) in [("capture-a", "dataset-a"), ("capture-b", "dataset-b")] {
+            flow["events"][0]["message_name"] = json!(format!("marker-{dataset_id}"));
+            let base = config.capture_root.join(capture_id);
+            let dataset = base.join("dataset");
+            fs::create_dir_all(dataset.join("callflows")).unwrap();
+            let job = json!({
+                "capture_id": capture_id, "probe_id": "fixture", "name": "fixture",
+                "profile": "fixture", "interfaces": [], "state": "COMPLETED",
+                "created_epoch_ms": 0, "owner": "fixture",
+                "metrics": live_probe::CaptureMetrics::default(),
+                "output_directory": base, "dataset_id": dataset_id,
+                "session_ids": [session_id], "process_ids": []
+            });
+            let manifest = json!({
+                "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
+                "event_count": 0, "session_ids": [session_id], "decode_reports": {},
+                "checksums": {}, "state": "PUBLISHED"
+            });
+            fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+            fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            fs::write(
+                dataset.join("callflows").join(format!("{session_id}.json")),
+                serde_json::to_vec(&flow).unwrap(),
+            ).unwrap();
+        }
+
+        let state = AppState::load(config).unwrap();
+        for dataset_id in ["dataset-a", "dataset-b"] {
+            assert!(state.inner.capture_manager.callflow(dataset_id, session_id).is_some());
+        }
+        let (status, error) = post_sessions_filter(&state, json!({"cursor":session_id}), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"]["code"], "CURSOR_AMBIGUOUS");
+        let (status, body) = post_sessions_filter(&state, json!({"limit":100}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let health = compute_health_counters(&state);
+        assert_eq!(health["session_count"], 1);
+        assert_eq!(health["queryable_session_pair_count"], body["meta"]["total"]);
+        assert_eq!(health["queryable_session_pair_count"], 2);
+        for row in body["data"].as_array().unwrap() {
+            assert_eq!(row["identities_status"], "dataset_scoped_events_only");
         }
     }
 

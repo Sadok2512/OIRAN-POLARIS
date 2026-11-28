@@ -2,7 +2,7 @@
 
 ## oiran-api 2.21.209 / live-probe 0.7.12 — dataset-qualified session filtering
 
-Keep separate rows, filter evidence and pagination cursors for sessions sharing an identifier across datasets. Read LTE filter evidence from the selected run.
+Keep separate rows, filter evidence and pagination cursors for sessions sharing an identifier across datasets. Read LTE filter evidence from the selected run. Report queryable pairs separately in health, show the identity source for shared session IDs, and reject ambiguous legacy cursors.
 
 The withdrawn N4 candidate ccdf25e also declared 2.21.209 and was never deployed.
 
