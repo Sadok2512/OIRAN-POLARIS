@@ -79,7 +79,11 @@ const DISK_RECOVERY_MAX_WAIT: Duration = Duration::from_secs(10);
 /// Bounded read-chunk size for streaming file I/O; chosen so SHA-256 and pcap
 /// record counting operate on ≤ 1 MiB in memory regardless of input file size.
 const STREAM_CHUNK_BYTES: usize = 1 << 20;
-const PROBE_ID: &str = "oiran-vprobe-local-01";
+pub const LEGACY_LOCAL_PROBE_ID: &str = "oiran-vprobe-local-01";
+// The serialized aggregate decoder version tracks the event format, not the
+// live-probe release. M2 does not change either aggregate decoder.
+const AGGREGATE_EVENT_DECODER_VERSION: &str = "0.7.12";
+const VTAP_PROBE_NOT_DECLARED: &str = "VTAP_PROBE_NOT_DECLARED";
 const MIN_CAPTURE_BYTES: u64 = 1024 * 1024;
 const MAX_N3_FLOW_AGGREGATES: usize = 4096;
 /// Reserve kept free during the per-candidate eviction / budget guards so
@@ -500,7 +504,7 @@ impl N3FlowAggregator {
                     })
                     .collect();
                 flow.event.decoder_name = "live-probe-n3-flow-aggregator".into();
-                flow.event.decoder_version = VERSION.into();
+                flow.event.decoder_version = AGGREGATE_EVENT_DECODER_VERSION.into();
                 flow.event.assign_deterministic_id();
                 flow.event
             })
@@ -853,7 +857,7 @@ impl KeepaliveAggregator {
                     .collect();
                 flow.event.decoder_name =
                     "live-probe-keepalive-aggregator".into();
-                flow.event.decoder_version = VERSION.into();
+                flow.event.decoder_version = AGGREGATE_EVENT_DECODER_VERSION.into();
                 flow.event.assign_deterministic_id();
                 flow.event
             })
@@ -929,6 +933,60 @@ pub struct CaptureInterface {
     pub reason: Option<String>,
 }
 
+/// Probe identifiers declared by the Analyzer configuration.
+#[derive(Clone)]
+pub struct ProbeIdentity {
+    local_id: String,
+    declared: BTreeSet<String>,
+    stamp_local: bool,
+    vtap: Option<BTreeMap<String, PathBuf>>,
+}
+
+impl Default for ProbeIdentity {
+    fn default() -> Self {
+        Self {
+            local_id: LEGACY_LOCAL_PROBE_ID.into(),
+            declared: BTreeSet::from([LEGACY_LOCAL_PROBE_ID.into()]),
+            stamp_local: false,
+            vtap: None,
+        }
+    }
+}
+
+impl ProbeIdentity {
+    pub fn configured(
+        local: Option<(String, bool)>,
+        declared: BTreeSet<String>,
+        vtap: BTreeMap<String, PathBuf>,
+    ) -> Self {
+        let (local_id, stamp_local) = local.unwrap_or_else(|| (LEGACY_LOCAL_PROBE_ID.into(), false));
+        Self { local_id, declared, stamp_local, vtap: Some(vtap) }
+    }
+
+    pub fn local_id(&self) -> &str {
+        &self.local_id
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.vtap.is_some()
+    }
+
+    fn local_stamp(&self) -> Option<&str> {
+        self.stamp_local.then_some(self.local_id())
+    }
+
+    fn allows_vtap(&self, directory: &Path, probe_id: Option<&str>) -> bool {
+        self.vtap.as_ref().is_none_or(|sources| {
+            probe_id.and_then(|id| sources.get(id)).is_some_and(|path| {
+                match (path.canonicalize(), directory.canonicalize()) {
+                    (Ok(declared), Ok(observed)) => declared == observed,
+                    _ => false,
+                }
+            })
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaptureRequest {
     pub probe_id: String,
@@ -948,7 +1006,7 @@ pub struct CaptureRequest {
 impl Default for CaptureRequest {
     fn default() -> Self {
         Self {
-            probe_id: PROBE_ID.into(),
+            probe_id: LEGACY_LOCAL_PROBE_ID.into(),
             name: "POLARIS-5G-SA".into(),
             interfaces: vec!["N2".into(), "SBI".into(), "N4".into(), "N3".into()],
             duration_seconds: 60,
@@ -1836,6 +1894,7 @@ impl InterfaceProbe for SysfsInterfaceProbe {
 
 #[derive(Clone)]
 pub struct CaptureManager {
+    probe_identity: ProbeIdentity,
     root: PathBuf,
     interface_root: PathBuf,
     helper: CaptureHelperClient,
@@ -2373,6 +2432,7 @@ impl CaptureManager {
         // AVANT de move `root` dans la struct (sinon emprunt après move).
         let quarantined_segments = load_quarantined_segments(&root);
         let manager = Self {
+            probe_identity: ProbeIdentity::default(),
             root,
             interface_root,
             helper,
@@ -2461,10 +2521,22 @@ impl CaptureManager {
         self.pseudonym_key.clone()
     }
 
+    pub fn with_probe_identity(mut self, identity: ProbeIdentity) -> Self {
+        self.probe_identity = identity;
+        self
+    }
+
+    pub fn probe_identity(&self) -> &ProbeIdentity {
+        &self.probe_identity
+    }
+
     pub fn start_continuous_import(
         &self,
-        config: ContinuousImportConfig,
+        mut config: ContinuousImportConfig,
     ) -> Result<CaptureJob, String> {
+        if let Some(sources) = &self.probe_identity.vtap {
+            config.vtap_out_dirs = sources.values().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+        }
         config.validate(self.policy)?;
         if self
             .get(CONTINUOUS_CAPTURE_ID)
@@ -2488,7 +2560,7 @@ impl CaptureManager {
         self.recover_continuous_dataset_from_disk(&base)?;
         let job = CaptureJob {
             capture_id: CONTINUOUS_CAPTURE_ID.into(),
-            probe_id: PROBE_ID.into(),
+            probe_id: self.probe_identity.local_id().into(),
             name: "POLARIS continuous lab collector".into(),
             profile: "POLARIS_5G_SA_CONTINUOUS_IMPORT".into(),
             interfaces: vec!["N2".into(), "N3".into(), "N4".into()],
@@ -2602,7 +2674,7 @@ impl CaptureManager {
 
     pub fn validate(&self, request: &CaptureRequest) -> ValidationResult {
         let interfaces = self.interfaces();
-        let mut blockers = validate_request(request, &interfaces, self.policy);
+        let mut blockers = validate_request(request, &interfaces, self.policy, &self.probe_identity);
         if !self.execution_enabled() {
             blockers.push("CAPTURE_EXECUTION_NOT_ENABLED".into());
         }
@@ -4830,13 +4902,36 @@ impl CaptureManager {
                     &state_path,
                     &serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?,
                 )?;
-                match self.process_continuous_capture_selected_at(
+                let publication_result = self.process_continuous_capture_selected_at(
                     &base,
                     &import_interface_specs(),
                     config.max_owned_bytes,
                     &selected_files,
                     PublicationContext { started_epoch_ms: publication_started_epoch_ms, original_segments: &original_segments },
-                ) {
+                );
+                // The vTAP decoder writes its failures to the import state
+                // on disk. Keep configured-probe refusals when this worker
+                // subsequently writes its in-memory checkpoint.
+                if self.probe_identity.is_configured() {
+                    let checkpoint: ContinuousImportState = serde_json::from_slice(
+                        &fs::read(&state_path).map_err(display_error)?,
+                    ).map_err(|error| error.to_string())?;
+                    for failure in checkpoint.failed_ingestions {
+                        if failure.error_code == VTAP_PROBE_NOT_DECLARED
+                            && !state.failed_ingestions.iter().any(|prior| {
+                                prior.error_code == failure.error_code
+                                    && prior.source_path == failure.source_path
+                                    && prior.source_size_bytes == failure.source_size_bytes
+                            })
+                        {
+                            record_ingestion_failure_with_size(
+                                &mut state.failed_ingestions, failure.source_path,
+                                failure.source_size_bytes, failure.error_code, failure.occurred_epoch_ms,
+                            );
+                        }
+                    }
+                }
+                match publication_result {
                     Ok(dataset) => {
                         // 2.21.63 — extraire uniquement les petites valeurs
                         // nécessaires après le commit, puis DÉPLACER le dataset
@@ -6624,7 +6719,7 @@ impl CaptureManager {
                     // sinon vprobe). Évite tout état global pendant le
                     // fresh-import.
                     let probe_stamp =
-                        crate::capture_source::vprobe_stamp();
+                        crate::capture_source::vprobe_stamp_for(self.probe_identity.local_stamp());
                     let config = DecodeConfig {
                         input: on_disk_path.clone(),
                         capture_id: full_capture_id.clone(),
@@ -7100,7 +7195,7 @@ impl CaptureManager {
                 // 2.21.6 — vprobe stamp SANS override probe_id : préserve
                 // le `probe_id` posé par le décodeur (ex. `oiran-vprobe-local-01`).
                 // Les pcaps vTAP suivent un chemin séparé en fin de fonction.
-                let probe_stamp = crate::capture_source::vprobe_stamp();
+                let probe_stamp = crate::capture_source::vprobe_stamp_for(self.probe_identity.local_stamp());
                 // 2.11.5: all GTP-U user planes use the same bounded flow
                 // aggregation. Restricting this to N3 left S1-U/S5-U as
                 // packet events and made their tunnel evidence disappear
@@ -7515,10 +7610,18 @@ impl CaptureManager {
                     continue;
                 }
                 // Lecture du manifeste — jamais de repli.
-                let probe_stamp = match crate::capture_source::read_vtap_manifest_stamp(&vtap_pcap) {
+                let stamp = crate::capture_source::read_vtap_manifest_stamp(&vtap_pcap)
+                    .map_err(|error| (crate::capture_source::VTAP_MANIFEST_MISSING, error.to_string()))
+                    .and_then(|stamp| {
+                        if self.probe_identity.allows_vtap(&vtap_dir, stamp.probe_id.as_deref()) {
+                            Ok(stamp)
+                        } else {
+                            Err((VTAP_PROBE_NOT_DECLARED, VTAP_PROBE_NOT_DECLARED.to_owned()))
+                        }
+                    });
+                let probe_stamp = match stamp {
                     Ok(stamp) => stamp,
-                    Err(e) => {
-                        let msg = format!("{e}");
+                    Err((code, msg)) => {
                         let path_str = vtap_pcap.display().to_string();
                         // 2.21.7 — dédup par `(path, size)` dans
                         // `state.failed_ingestions` : un même fichier
@@ -7530,7 +7633,7 @@ impl CaptureManager {
                         let already_recorded = vtap_state.failed_ingestions.iter().any(|f| {
                             f.source_path == path_str
                                 && f.source_size_bytes == Some(vtap_size)
-                                && f.error_code.starts_with(crate::capture_source::VTAP_MANIFEST_MISSING)
+                                && f.error_code.starts_with(code)
                         });
                         if !already_recorded {
                             let _ = self.update(CONTINUOUS_CAPTURE_ID, |job| {
@@ -7551,7 +7654,7 @@ impl CaptureManager {
                                 "event": "CONTINUOUS_VTAP_INGESTION_FAILED",
                                 "path": path_str,
                                 "size_bytes": vtap_size,
-                                "error_code": crate::capture_source::VTAP_MANIFEST_MISSING,
+                                "error_code": code,
                                 "error": msg,
                                 "deduplicated": already_recorded,
                             })
@@ -10426,10 +10529,13 @@ fn validate_request(
     request: &CaptureRequest,
     interfaces: &[CaptureInterface],
     policy: Policy,
+    identity: &ProbeIdentity,
 ) -> Vec<String> {
     let mut blockers = Vec::new();
-    if request.probe_id != PROBE_ID {
+    if !identity.declared.contains(&request.probe_id) {
         blockers.push("PROBE_NOT_ALLOWLISTED".into());
+    } else if request.probe_id != identity.local_id() {
+        blockers.push("PROBE_NOT_LOCAL".into());
     }
     if request.name.is_empty()
         || request.name.len() > 64
@@ -14343,6 +14449,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vtap_probe_compares_canonical_directories() {
+        let root = temporary_root("canonical-vtap");
+        let directory = root.join("actual");
+        let alias = root.join("alias");
+        fs::create_dir_all(&directory).unwrap();
+        std::os::unix::fs::symlink(&directory, &alias).unwrap();
+        let identity = ProbeIdentity::configured(
+            None,
+            BTreeSet::from(["lab-vtap".to_owned()]),
+            BTreeMap::from([("lab-vtap".to_owned(), alias)]),
+        );
+        assert!(identity.allows_vtap(&directory.join("."), Some("lab-vtap")));
+        assert!(!identity.allows_vtap(&root.join("absent"), Some("lab-vtap")));
+    }
+
+
+    #[test]
     fn publication_spill_path_matches_legacy_fixture_end_to_end() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -17580,7 +17703,7 @@ mod tests {
             CONTINUOUS_CAPTURE_ID.into(),
             CaptureJob {
                 capture_id: CONTINUOUS_CAPTURE_ID.into(),
-                probe_id: PROBE_ID.into(),
+                probe_id: LEGACY_LOCAL_PROBE_ID.into(),
                 name: "aged cached activity".into(),
                 profile: "POLARIS_5G_SA_CONTINUOUS_IMPORT".into(),
                 interfaces: vec!["N2".into(), "N3".into(), "N4".into()],
@@ -18483,7 +18606,7 @@ Content-Length: 0\r\n\
         *manager.continuous_runtime_evidence.lock().unwrap() = Some(evidence);
         let job = CaptureJob {
             capture_id: CONTINUOUS_CAPTURE_ID.into(),
-            probe_id: PROBE_ID.into(),
+            probe_id: LEGACY_LOCAL_PROBE_ID.into(),
             name: "production pipeline test".into(),
             profile: "POLARIS_5G_SA_CONTINUOUS_IMPORT".into(),
             interfaces: vec!["N2".into(), "N3".into(), "N4".into()],
@@ -19278,7 +19401,7 @@ Content-Length: 0\r\n\
                 .iter()
                 .map(|plane| (*plane).to_string())
                 .collect();
-            let blockers = validate_request(&request, &interfaces, Policy::default());
+            let blockers = validate_request(&request, &interfaces, Policy::default(), &ProbeIdentity::default());
             assert!(blockers.is_empty(), "{count}-plane blockers: {blockers:?}");
         }
     }
@@ -19294,17 +19417,17 @@ Content-Length: 0\r\n\
 
         let mut five = CaptureRequest::default();
         five.interfaces.push("N2".into());
-        assert!(validate_request(&five, &interfaces, Policy::default())
+        assert!(validate_request(&five, &interfaces, Policy::default(), &ProbeIdentity::default())
             .contains(&"INVALID_INTERFACE_COUNT".to_string()));
 
         let mut duplicate = CaptureRequest::default();
         duplicate.interfaces = vec!["N2".into(), "N2".into()];
-        assert!(validate_request(&duplicate, &interfaces, Policy::default())
+        assert!(validate_request(&duplicate, &interfaces, Policy::default(), &ProbeIdentity::default())
             .contains(&"DUPLICATE_INTERFACE".to_string()));
 
         let mut unknown = CaptureRequest::default();
         unknown.interfaces = vec!["N2".into(), "UNKNOWN".into()];
-        assert!(validate_request(&unknown, &interfaces, Policy::default())
+        assert!(validate_request(&unknown, &interfaces, Policy::default(), &ProbeIdentity::default())
             .contains(&"INTERFACE_UNKNOWN_NOT_ALLOWLISTED".to_string()));
 
         interfaces
@@ -19312,7 +19435,7 @@ Content-Length: 0\r\n\
             .find(|interface| interface.interface == "SBI")
             .unwrap()
             .available = false;
-        let blockers = validate_request(&CaptureRequest::default(), &interfaces, Policy::default());
+        let blockers = validate_request(&CaptureRequest::default(), &interfaces, Policy::default(), &ProbeIdentity::default());
         assert!(blockers.contains(&"INTERFACE_SBI_UNAVAILABLE".to_string()));
     }
 
@@ -19349,7 +19472,7 @@ Content-Length: 0\r\n\
         let id = "live-owned-0001".to_string();
         let job = CaptureJob {
             capture_id: id.clone(),
-            probe_id: PROBE_ID.into(),
+            probe_id: LEGACY_LOCAL_PROBE_ID.into(),
             name: "OWNED-TEST".into(),
             profile: "POLARIS_5G_SA".into(),
             interfaces: vec!["N3".into()],
@@ -19496,7 +19619,7 @@ Content-Length: 0\r\n\
         .unwrap();
         let job = CaptureJob {
             capture_id: id.into(),
-            probe_id: PROBE_ID.into(),
+            probe_id: LEGACY_LOCAL_PROBE_ID.into(),
             name: "RECOVERABLE".into(),
             profile: "POLARIS_5G_SA".into(),
             interfaces: vec!["N3".into()],
@@ -19637,7 +19760,7 @@ Content-Length: 0\r\n\
         let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join(".oiran-pseudonym.key")).unwrap();
         let job = CaptureJob {
             capture_id: id.into(),
-            probe_id: PROBE_ID.into(),
+            probe_id: LEGACY_LOCAL_PROBE_ID.into(),
             name: "RECOVERY".into(),
             profile: "POLARIS_5G_SA".into(),
             interfaces: vec!["N2".into(), "N3".into(), "N4".into()],
@@ -19712,7 +19835,7 @@ Content-Length: 0\r\n\
         let id = "live-legacy-failure";
         let job = CaptureJob {
             capture_id: id.into(),
-            probe_id: PROBE_ID.into(),
+            probe_id: LEGACY_LOCAL_PROBE_ID.into(),
             name: "LEGACY".into(),
             profile: "POLARIS_5G_SA".into(),
             interfaces: vec!["N2".into()],
@@ -19751,7 +19874,7 @@ Content-Length: 0\r\n\
         let id = "live-lifecycle";
         let mut job = CaptureJob {
             capture_id: id.into(),
-            probe_id: PROBE_ID.into(),
+            probe_id: LEGACY_LOCAL_PROBE_ID.into(),
             name: "LIFECYCLE".into(),
             profile: "POLARIS_5G_SA".into(),
             interfaces: vec!["N3".into()],
@@ -23590,7 +23713,7 @@ Content-Length: 0\r\n\
                 CONTINUOUS_CAPTURE_ID.into(),
                 CaptureJob {
                     capture_id: CONTINUOUS_CAPTURE_ID.into(),
-                    probe_id: PROBE_ID.into(),
+                    probe_id: LEGACY_LOCAL_PROBE_ID.into(),
                     name: "test continuous".into(),
                     profile: "POLARIS_5G_SA_CONTINUOUS_IMPORT".into(),
                     interfaces: vec!["SBI".into()],
