@@ -45,6 +45,7 @@ use live_probe::{
 use probe_registry::{CreateError as ProbeCreateError, ProbeInput, ProbeRecord, ProbeRegistry};
 use serde::Deserialize;
 use serde_json::{json, Value};
+
 use session_engine::{
     discover_sessions, reconstruct, Association, DiscoveryResult, LteSession, ReconstructionHints,
 };
@@ -1048,10 +1049,10 @@ impl AppState {
             }
         }
         if let Ok(mut last) = self.inner.session_filter_signature.lock() {
-            *last = Some(signature);
-        }
-        if let Ok(mut guard) = self.inner.session_filter_index.write() {
-            *guard = index;
+            if let Ok(mut guard) = self.inner.session_filter_index.write() {
+                *guard = index;
+                *last = Some(signature);
+            }
         }
         #[cfg(test)]
         self.inner
@@ -1358,13 +1359,37 @@ fn resolve_published_seed(state: &AppState, pseudonyms: &[String]) -> live_trace
         stats.reason = "journey_index_not_built";
         return live_trace::PublishedSeed { events, stats };
     };
-    let mut sessions: Vec<subscriber_journey::JourneySession> =
-        pseudonyms.iter().flat_map(|pseudonym| journey.sessions(pseudonym)).collect();
-    sessions.sort_by(|a, b| {
-        (a.anchor_capture_id.as_str(), a.first_packet_number, a.session_id.as_str())
-            .cmp(&(b.anchor_capture_id.as_str(), b.first_packet_number, b.session_id.as_str()))
+    let sessions: BTreeMap<_, _> = pseudonyms.iter()
+        .flat_map(|pseudonym| journey.sessions(pseudonym))
+        .map(|session| (session.session_id.clone(), session))
+        .collect();
+    let (datasets, lte) = session_population_sources(state);
+    let reference = state.inner.manifest.get("scenario_id").and_then(Value::as_str);
+    let owners = session_population_owners(state, reference, &datasets, &lte);
+    let wanted = pseudonyms.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let mut sessions = datasets.iter().flat_map(|dataset| {
+        dataset.session_ids.iter().filter_map(|id| {
+            let historical = sessions.get(id);
+            let shared = owners.get(id.as_str()).is_some_and(|owners| owners.len() > 1);
+            let chronology = if shared {
+                let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, id)?;
+                let scoped = subscriber_journey::JourneyIndex::from_flows(std::iter::once(&flow));
+                if !scoped.subscriber_for_session(id).is_some_and(|pseudo| wanted.contains(pseudo)) {
+                    return None;
+                }
+                wanted.iter().flat_map(|pseudonym| scoped.sessions(pseudonym))
+                    .find(|session| session.session_id == *id)?
+            } else {
+                historical?.clone()
+            };
+            Some((dataset.dataset_id.as_str(), chronology))
+        }).collect::<Vec<_>>()
+    }).collect::<Vec<_>>();
+    sessions.sort_by(|(game_a, a), (game_b, b)| {
+        (&a.anchor_capture_id, a.first_packet_number, &a.session_id, game_a)
+            .cmp(&(&b.anchor_capture_id, b.first_packet_number, &b.session_id, game_b))
     });
-    sessions.dedup_by(|a, b| a.session_id == b.session_id);
+    sessions.dedup_by(|(game_a, a), (game_b, b)| game_a == game_b && a.session_id == b.session_id);
     stats.consulted = true;
     stats.sessions_found = sessions.len() as u64;
     if sessions.len() > PUBLISHED_SEED_MAX_SESSIONS {
@@ -1372,17 +1397,17 @@ fn resolve_published_seed(state: &AppState, pseudonyms: &[String]) -> live_trace
         sessions.drain(..sessions.len() - PUBLISHED_SEED_MAX_SESSIONS);
     }
     let mut reason = "ok";
-    for session in &sessions {
+    for (dataset_id, session) in &sessions {
         if events.len() >= PUBLISHED_SEED_MAX_EVENTS {
             stats.bounded = true;
             break;
         }
         // Sessions des jeux publiés seulement (continu, dérivé) ; le jeu de
         // référence statique n'est pas relu ici.
-        let Some((dataset_id, flow)) = live_flow_for(state, &session.session_id) else {
+        let Some(flow) = state.inner.capture_manager.callflow(dataset_id, &session.session_id) else {
             continue;
         };
-        let Some(root) = state.inner.capture_manager.dataset_root(&dataset_id) else {
+        let Some(root) = state.inner.capture_manager.dataset_root(dataset_id) else {
             continue;
         };
         // 2.21.177 (refus ANR1 #10 7146440592) — l'index est lié à la
@@ -1394,7 +1419,7 @@ fn resolve_published_seed(state: &AppState, pseudonyms: &[String]) -> live_trace
             .capture_manager
             .datasets()
             .into_iter()
-            .find(|dataset| dataset.dataset_id == dataset_id)
+            .find(|dataset| dataset.dataset_id == *dataset_id)
             .map(|dataset| {
                 if dataset.event_shards.is_empty() {
                     vec![root.join("oiran_events.jsonl")]
@@ -1407,7 +1432,7 @@ fn resolve_published_seed(state: &AppState, pseudonyms: &[String]) -> live_trace
         spawn_compact_index_workers(
             &state.inner.compact_index_registry,
             &bundle,
-            state.inner.capture_manager.dataset_events_source(&dataset_id),
+            state.inner.capture_manager.dataset_events_source(dataset_id),
         );
         if !bundle.all_ready() {
             reason = "compact_index_building";
@@ -2810,6 +2835,7 @@ struct ListQuery {
 
 #[derive(Deserialize, Default, Clone)]
 struct CallflowQuery {
+    dataset_id: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
 }
@@ -3065,22 +3091,41 @@ fn capture_observation(job: Option<&live_probe::CaptureJob>) -> (Option<String>,
     )
 }
 
-fn dataset_for_capture(state: &AppState, capture_id: &str) -> Option<Value> {
-    dataset_values(state).into_iter().find(|dataset| {
+fn datasets_for_capture(state: &AppState, capture_id: &str) -> Vec<Value> {
+    let owners = state.inner.capture_manager.datasets().into_iter().filter_map(|dataset| {
+        dataset.event_shards.iter().any(|shard| shard.capture_ends.contains_key(capture_id))
+            .then_some(dataset.dataset_id)
+    }).collect::<BTreeSet<_>>();
+    dataset_values(state).into_iter().filter(|dataset| {
         dataset["capture_id"].as_str() == Some(capture_id)
+            || dataset["dataset_id"].as_str().is_some_and(|id| owners.contains(id))
             || dataset["captures"].as_array().is_some_and(|captures| {
-                captures
-                    .iter()
-                    .any(|capture| capture["capture_id"].as_str() == Some(capture_id))
+                captures.iter().any(|capture| capture["capture_id"].as_str() == Some(capture_id))
             })
-    })
+    }).collect()
+}
+
+fn capture_session_pairs(state: &AppState, datasets: &[Value]) -> Vec<Value> {
+    let mut pairs = BTreeSet::new();
+    for dataset in datasets {
+        let Some(dataset_id) = dataset["dataset_id"].as_str() else { continue };
+        if let Some(ids) = dataset["session_ids"].as_array() {
+            pairs.extend(ids.iter().filter_map(Value::as_str).map(|id| (dataset_id, id)));
+        } else if dataset_id == state.reference_filter_dataset_id() {
+            pairs.extend(state.inner.flows.keys().map(|id| (dataset_id, id.as_str())));
+        }
+    }
+    pairs.into_iter().map(|(dataset_id, session_id)| json!({
+        "dataset_id": dataset_id, "session_id": session_id
+    })).collect()
 }
 
 fn enrich_capture(state: &AppState, mut capture: Value) -> Value {
     let Some(capture_id) = capture["capture_id"].as_str().map(str::to_owned) else {
         return capture;
     };
-    let Some(dataset) = dataset_for_capture(state, &capture_id) else {
+    let datasets = datasets_for_capture(state, &capture_id);
+    let Some(dataset) = datasets.first() else {
         return capture;
     };
     let Some(object) = capture.as_object_mut() else {
@@ -3572,11 +3617,25 @@ async fn capture_group(State(state): State<AppState>, Path(id): Path<String>) ->
     ok(json!({"capture_group_id":id,"jobs":jobs})).into_response()
 }
 
+fn capture_with_session_pairs(state: &AppState, id: &str, capture: Value) -> Value {
+    let mut value = enrich_capture(state, capture);
+    let datasets = datasets_for_capture(state, id);
+    value["session_ids"] = json!(capture_session_pairs(state, &datasets));
+    if datasets.len() > 1 {
+        if let Some(fields) = value.as_object_mut() {
+            for key in ["dataset_id", "dataset_state", "dataset_kind"] {
+                fields.remove(key);
+            }
+        }
+    }
+    value["datasets"] = json!(datasets);
+    value
+}
+
 async fn capture(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     if let Some(job) = state.inner.capture_manager.get(&id) {
-        return ok(enrich_capture(
-            &state,
-            serde_json::to_value(job).unwrap_or(Value::Null),
+        return ok(capture_with_session_pairs(
+            &state, &id, serde_json::to_value(job).unwrap_or(Value::Null),
         ))
         .into_response();
     }
@@ -3586,7 +3645,7 @@ async fn capture(State(state): State<AppState>, Path(id): Path<String>) -> Respo
         .iter()
         .find(|x| x["capture_id"] == id)
         .cloned()
-        .map(|x| ok(enrich_capture(&state, x)).into_response())
+        .map(|x| ok(capture_with_session_pairs(&state, &id, x)).into_response())
         .unwrap_or_else(|| {
             api_error(
                 StatusCode::NOT_FOUND,
@@ -3622,15 +3681,13 @@ async fn capture_context(State(state): State<AppState>, Path(id): Path<String>) 
             "unknown capture id",
         );
     };
-    let capture = enrich_capture(&state, capture);
-    let dataset = dataset_for_capture(&state, &id);
-    let session_ids = capture["session_ids"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let resolution = if dataset.is_none() {
+    let capture = capture_with_session_pairs(&state, &id, capture);
+    let datasets = capture["datasets"].as_array().cloned().unwrap_or_default();
+    let dataset = if datasets.len() == 1 { datasets.first() } else { None };
+    let session_ids = &capture["session_ids"];
+    let resolution = if datasets.is_empty() {
         "DATASET_UNAVAILABLE"
-    } else if session_ids.is_empty() {
+    } else if session_ids.as_array().is_none_or(Vec::is_empty) {
         "NO_RECONSTRUCTED_SESSIONS"
     } else {
         "SESSIONS_AVAILABLE"
@@ -3638,6 +3695,7 @@ async fn capture_context(State(state): State<AppState>, Path(id): Path<String>) 
     ok(json!({
         "capture": capture,
         "dataset": dataset,
+        "datasets": datasets,
         "resolution": resolution,
         "session_ids": session_ids,
         "reason": if resolution == "DATASET_UNAVAILABLE" {
@@ -5601,33 +5659,8 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Value {
         query.dataset_id.as_deref().is_none_or(|requested| Some(requested) == dataset_id)
     };
     let reference_dataset = state.inner.manifest.get("scenario_id").and_then(Value::as_str);
-    let live_datasets = state.inner.capture_manager.datasets();
-    let mut lte_sessions = Vec::new();
-    if let Ok(catalog) = state.inner.lte_evidence_store.catalog() {
-        for manifest in catalog {
-            let Ok(page) = state.inner.lte_evidence_store.session_page(&manifest.run_id, 1, 100) else {
-                continue;
-            };
-            let records = page["data"].as_array().into_iter().flatten()
-                .filter_map(|record| serde_json::from_value::<LteSession>(record.clone()).ok())
-                .collect::<Vec<_>>();
-            lte_sessions.push((manifest, records));
-        }
-    }
-    let mut owners = BTreeMap::<&str, BTreeSet<&str>>::new();
-    for session_id in state.inner.flows.keys() {
-        owners.entry(session_id).or_default().insert(reference_dataset.unwrap_or_default());
-    }
-    for dataset in &live_datasets {
-        for session_id in &dataset.session_ids {
-            owners.entry(session_id).or_default().insert(&dataset.dataset_id);
-        }
-    }
-    for (manifest, sessions) in &lte_sessions {
-        for session in sessions {
-            owners.entry(&session.session_id).or_default().insert(&manifest.dataset_id);
-        }
-    }
+    let (live_datasets, lte_sessions) = session_population_sources(state);
+    let owners = session_population_owners(state, reference_dataset, &live_datasets, &lte_sessions);
     let shared = |session_id: &str| owners.get(session_id).is_some_and(|datasets| datasets.len() > 1);
     let mut unique = BTreeMap::<session_filters::SessionKey, Value>::new();
     if dataset_matches(reference_dataset) {
@@ -7056,37 +7089,74 @@ fn sessions_columns_blocking(
     if let Err(msg) = session_catalog::validate_fields(&request.fields) {
         return api_error(StatusCode::BAD_REQUEST, "INVALID_FIELD", &msg);
     }
-    if request.session_ids.is_empty() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "SESSION_IDS_REQUIRED",
-            "session_ids must be a non-empty array",
-        );
+    if (request.session_ids.is_empty() && request.pairs.is_empty())
+        || (!request.pairs.is_empty() && (!request.session_ids.is_empty() || request.dataset_id.is_some()))
+    {
+        return api_error(StatusCode::BAD_REQUEST, "SESSION_IDS_REQUIRED",
+            "provide session_ids with an optional dataset_id, or pairs");
     }
+    let requested: Vec<_> = if request.pairs.is_empty() {
+        request.session_ids.iter().map(|id| (request.dataset_id.as_deref(), id.as_str())).collect()
+    } else {
+        request.pairs.iter().map(|(dataset_id, id)| (Some(dataset_id.as_str()), id.as_str())).collect()
+    };
     // 2.21.30 (ordres #9 6952054201 + 6952664027) — verrou mémoire du
     // gestionnaire. `cached_journey_index` + lookups per session
     // coexistent mal avec la publication.
     let Some(_heavy_memory_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
         return heavy_work_in_progress();
     };
+    let mut ambiguous = BTreeMap::new();
+    for (dataset_id, session_id) in &requested {
+        if dataset_id.is_none() {
+            let (owners, _) = session_owners(&state, session_id, None);
+            if owners.len() > 1 {
+                ambiguous.insert(*session_id, owners.into_keys().collect::<Vec<_>>());
+            }
+        }
+    }
+    if !ambiguous.is_empty() {
+        let ids = ambiguous.keys().collect::<Vec<_>>();
+        return (StatusCode::CONFLICT, Json(json!({
+            "error": {
+                "code": "SESSION_AMBIGUOUS",
+                "message": "sessions exist in multiple datasets",
+                "ambiguous_session_ids": ids,
+                "candidates": ambiguous
+            },
+            "meta": {"api_version": API_VERSION}
+        }))).into_response();
+    }
     let journey_index = cached_journey_index(&state);
-    let mut data: Vec<Value> = Vec::with_capacity(request.session_ids.len());
+    let mut data: Vec<Value> = Vec::with_capacity(requested.len());
     let mut missing: Vec<String> = Vec::new();
-    for session_id in &request.session_ids {
-        let summary_opt = resolve_summary_for_columns(&state, session_id, &journey_index);
+    for (dataset_id, session_id) in requested {
+        let owner = match resolve_session_owner(&state, session_id, dataset_id) {
+            Ok(owner) => owner,
+            Err(error) if dataset_id.is_none() && error.status() == StatusCode::NOT_FOUND => {
+                missing.push(session_id.to_owned());
+                continue;
+            }
+            Err(error) => return error,
+        };
+        let summary_opt = if owner.shared {
+            match &owner.source {
+                SessionSource::Reference => flow_for(&state, session_id).map(|flow| session_summary(&state, flow)),
+                SessionSource::Live(dataset) => owner.flow(&state,session_id).map(|flow| live_session_summary(dataset, &flow)),
+                SessionSource::Lte(manifest, lte) => Some(lte_session_summary(manifest,lte)),
+            }.map(|mut row| {
+                row["identities_status"] = json!("dataset_scoped_events_only");
+                row
+            })
+        } else {
+            resolve_summary_for_columns(&state, session_id, &journey_index)
+        };
         match summary_opt {
             Some(mut summary) => {
                 session_catalog::project_columns(&mut summary, &requested_columns);
                 // 2.19.1 — colonnes protocolaires + preuve.
                 if !request.fields.is_empty() {
-                    let events: Vec<callflow_schema::CallFlowEvent> =
-                        if let Some(flow) = state.inner.flows.get(session_id) {
-                            flow.events.clone()
-                        } else if let Some((_, live)) = live_flow_for(&state, session_id) {
-                            live.events
-                        } else {
-                            Vec::new()
-                        };
+                    let events = owner.flow(&state, session_id).map(|flow| flow.events).unwrap_or_default();
                     let mut field_values: Vec<Value> = Vec::new();
                     for field in &request.fields {
                         if let Some(result) =
@@ -7103,7 +7173,7 @@ fn sessions_columns_blocking(
                 }
                 data.push(summary);
             }
-            None => missing.push(session_id.clone()),
+            None => missing.push(session_id.to_owned()),
         }
     }
     sanitize_all(&mut data);
@@ -7175,9 +7245,172 @@ fn resolve_summary_for_columns(
     None
 }
 
-async fn session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+#[derive(Deserialize, Default)]
+struct SessionDatasetQuery {
+    dataset_id: Option<String>,
+}
+
+#[derive(Clone)]
+enum SessionSource {
+    Reference,
+    Live(live_probe::LiveDataset),
+    Lte(LteDatasetManifest, LteSession),
+}
+
+pub(crate) struct SessionOwner {
+    pub(crate) dataset_id: String,
+    source: SessionSource,
+    shared: bool,
+}
+
+fn scoped_failure(status: StatusCode, code: &str, message: &str, candidates: &[String]) -> Response {
+    (status, Json(json!({
+        "error": {"code":code,"message":message,"candidates":candidates},
+        "meta": {"api_version":API_VERSION}
+    }))).into_response()
+}
+
+fn session_population_sources(
+    state: &AppState,
+) -> (Vec<live_probe::LiveDataset>, Vec<(LteDatasetManifest, Vec<LteSession>)>) {
+    let live_datasets = state.inner.capture_manager.datasets();
+    let mut lte_sessions = Vec::new();
+    if let Ok(catalog) = state.inner.lte_evidence_store.catalog() {
+        for manifest in catalog {
+            let Ok(page) = state.inner.lte_evidence_store.session_page(&manifest.run_id, 1, 100) else {
+                continue;
+            };
+            let records = page["data"].as_array().into_iter().flatten()
+                .filter_map(|record| serde_json::from_value::<LteSession>(record.clone()).ok())
+                .collect::<Vec<_>>();
+            lte_sessions.push((manifest, records));
+        }
+    }
+    (live_datasets, lte_sessions)
+}
+
+fn session_population_owners<'a>(
+    state: &'a AppState,
+    reference_dataset: Option<&'a str>,
+    live_datasets: &'a [live_probe::LiveDataset],
+    lte_sessions: &'a [(LteDatasetManifest, Vec<LteSession>)],
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    let mut owners = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for session_id in state.inner.flows.keys() {
+        owners.entry(session_id).or_default().insert(reference_dataset.unwrap_or_default());
+    }
+    for dataset in live_datasets {
+        for session_id in &dataset.session_ids {
+            owners.entry(session_id).or_default().insert(&dataset.dataset_id);
+        }
+    }
+    for (manifest, sessions) in lte_sessions {
+        for session in sessions {
+            owners.entry(&session.session_id).or_default().insert(&manifest.dataset_id);
+        }
+    }
+    owners
+}
+
+fn unknown_dataset(state: &AppState, requested: Option<&str>) -> Option<Response> {
+    let requested = requested?;
+    let found = state.inner.manifest.get("scenario_id").and_then(Value::as_str) == Some(requested)
+        || state.inner.capture_manager.dataset(requested).is_some()
+        || state.inner.lte_evidence_store.catalog().is_ok_and(|catalog| {
+            catalog.iter().any(|manifest| manifest.dataset_id == requested)
+        });
+    (!found).then(|| api_error(StatusCode::NOT_FOUND, "DATASET_NOT_FOUND", "unknown dataset id"))
+}
+
+fn session_owners(
+    state: &AppState,
+    session_id: &str,
+    requested: Option<&str>,
+) -> (BTreeMap<String, SessionSource>, bool) {
+    let reference_id = state.inner.manifest.get("scenario_id").and_then(Value::as_str);
+    let (live_datasets, lte_sessions) = session_population_sources(state);
+    let known = requested.is_some_and(|id| {
+        reference_id == Some(id)
+            || live_datasets.iter().any(|dataset| dataset.dataset_id == id)
+            || lte_sessions.iter().any(|(manifest, _)| manifest.dataset_id == id)
+    });
+    let mut population = session_population_owners(state, reference_id, &live_datasets, &lte_sessions);
+    let Some(dataset_ids) = population.remove(session_id) else {
+        return (BTreeMap::new(), known);
+    };
+    let mut owners = BTreeMap::new();
+    if state.inner.flows.contains_key(session_id) {
+        owners.insert(reference_id.unwrap_or_default().to_owned(), SessionSource::Reference);
+    }
+    for dataset in &live_datasets {
+        if dataset_ids.contains(dataset.dataset_id.as_str())
+            && dataset.session_ids.iter().any(|id| id == session_id)
+        {
+            owners.insert(dataset.dataset_id.clone(), SessionSource::Live(dataset.clone()));
+        }
+    }
+    for (manifest, sessions) in &lte_sessions {
+        if dataset_ids.contains(manifest.dataset_id.as_str()) {
+            if let Some(session) = sessions.iter().find(|session| session.session_id == session_id) {
+                owners.insert(manifest.dataset_id.clone(), SessionSource::Lte(manifest.clone(), session.clone()));
+            }
+        }
+    }
+    (owners, known)
+}
+
+pub(crate) fn resolve_session_owner(
+    state: &AppState,
+    session_id: &str,
+    requested: Option<&str>,
+) -> Result<SessionOwner, Response> {
+    let (mut owners, known) = session_owners(state, session_id, requested);
+    let shared = owners.len() > 1;
+    let selected = if let Some(dataset_id) = requested {
+        if !known {
+            return Err(api_error(StatusCode::NOT_FOUND, "DATASET_NOT_FOUND", "unknown dataset id"));
+        }
+        owners.remove_entry(dataset_id)
+    } else if shared {
+        return Err(scoped_failure(
+            StatusCode::CONFLICT, "SESSION_AMBIGUOUS", "session exists in multiple datasets",
+            &owners.into_keys().collect::<Vec<_>>(),
+        ));
+    } else {
+        owners.pop_first()
+    };
+    selected.map(|(dataset_id, source)| SessionOwner { dataset_id, source, shared }).ok_or_else(|| {
+        api_error(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND", "unknown session id")
+    })
+}
+
+impl SessionOwner {
+    fn flow(&self, state: &AppState, session_id: &str) -> Option<CallFlow> {
+        match &self.source {
+            SessionSource::Reference => flow_for(state, session_id).cloned(),
+            SessionSource::Live(dataset) => state.inner.capture_manager.callflow(&dataset.dataset_id, session_id),
+            SessionSource::Lte(manifest, _) => {
+                state.inner.lte_evidence_store.callflow_for_export_in_run(
+                    &manifest.run_id, session_id,
+                ).ok()
+            }
+        }
+    }
+
+    fn pfcp_source(&self, state: &AppState) -> Option<(PathBuf, Vec<live_probe::EventShard>)> {
+        match &self.source {
+            SessionSource::Reference => reference_pfcp_sources(state),
+            SessionSource::Live(dataset) => state.inner.capture_manager.dataset_events_source(&dataset.dataset_id),
+            SessionSource::Lte(..) => None,
+        }
+    }
+}
+
+async fn session(
+    State(state): State<AppState>, Path(id): Path<String>, Query(query): Query<SessionDatasetQuery>,
+) -> Response {
     // 2.21.17 — iteration datasets + callflow() + lte catalog en sync.
-    tokio::task::spawn_blocking(move || session_blocking(&state, &id))
+    tokio::task::spawn_blocking(move || session_blocking(&state, &id, query.dataset_id.as_deref()))
         .await
         .unwrap_or_else(|_| {
             api_error(
@@ -7188,19 +7421,24 @@ async fn session(State(state): State<AppState>, Path(id): Path<String>) -> Respo
         })
 }
 
-fn session_blocking(state: &AppState, id: &str) -> Response {
-    if let Some(flow) = flow_for(state, id) {
+fn session_blocking(state: &AppState, id: &str, dataset_id: Option<&str>) -> Response {
+    let owner = match resolve_session_owner(state, id, dataset_id) {
+        Ok(owner) => owner,
+        Err(error) => return error,
+    };
+    if let SessionSource::Reference = &owner.source {
+        let flow = flow_for(state, id).expect("resolved reference session");
         let journey_index = cached_journey_index(state);
         let mut summary = session_summary(state, flow);
-        decorate_subscriber_summary(&mut summary, flow, &journey_index);
+        if !owner.shared {
+            decorate_subscriber_summary(&mut summary, flow, &journey_index);
+        }
         return ok(json!({"summary":summary,"procedures":flow.procedures,"accounting":flow.accounting,"capture_references":flow.capture_references})).into_response();
     }
-    if let Some((dataset_id, flow)) = live_flow_for(state, id) {
-        let dataset = state
-            .inner
-            .capture_manager
-            .dataset(&dataset_id)
-            .expect("live flow dataset remains registered");
+    if let SessionSource::Live(dataset) = &owner.source {
+        let Some(flow) = owner.flow(state, id) else {
+            return api_error(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND", "unknown session id");
+        };
         let mut summary = live_session_summary(&dataset, &flow);
         // 2.21.154 (ordre cœur #9 7097032838, point 3) — l'index des
         // parcours abonné n'est plus reconstruit pendant la requête dès
@@ -7211,8 +7449,15 @@ fn session_blocking(state: &AppState, id: &str) -> Response {
         // servis sont les mêmes ; leurs valeurs peuvent avoir une
         // génération de retard jusqu'à la fin du préchauffage. Sans aucun
         // index encore construit (démarrage), il est construit comme avant.
-        let journey_index = journey_index_for_detail(state).unwrap_or_else(|| cached_journey_index(state));
-        decorate_subscriber_summary(&mut summary, &flow, &journey_index);
+        if owner.shared {
+            let (scoped, identities, _) = live_list_row(state, dataset, &flow);
+            summary = scoped;
+            summary["identities"] = identities;
+            summary["identities_status"] = json!("dataset_scoped_events_only");
+        } else {
+            let journey_index = journey_index_for_detail(state).unwrap_or_else(|| cached_journey_index(state));
+            decorate_subscriber_summary(&mut summary, &flow, &journey_index);
+        }
         let mut detail = json!({"summary":summary,"procedures":flow.procedures,"accounting":flow.accounting,"capture_references":flow.capture_references});
         if let Some(discovery) = &dataset.discovery {
             let links: Vec<_> = discovery.sctp_continuity_links.iter().filter(|link| {
@@ -7224,7 +7469,7 @@ fn session_blocking(state: &AppState, id: &str) -> Response {
         }
         return ok(detail).into_response();
     }
-    if let Ok(Some((manifest, lte))) = state.inner.lte_evidence_store.find_session(id) {
+    if let SessionSource::Lte(manifest, lte) = &owner.source {
         let procedures = lte.procedures.iter().enumerate().map(|(index, name)| json!({
             "id":format!("lte-procedure-{index}"),"name":name,"event_ids":[],"status":"OBSERVED"
         })).collect::<Vec<_>>();
@@ -8544,9 +8789,27 @@ async fn session_identities(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<SessionDatasetQuery>,
 ) -> Response {
     if let Err(response) = require_operator(&state, &headers) {
         return response;
+    }
+    let owner = match resolve_session_owner(&state, &id, query.dataset_id.as_deref()) {
+        Ok(owner) => owner,
+        Err(error) => return error,
+    };
+    if owner.shared {
+        let mut identities = identity_bundle(Vec::new(), &[]);
+        if let Some(flow) = owner.flow(&state, &id) {
+            identities = identity_bundle(Vec::new(), &flow.events);
+            let scoped = subscriber_journey::JourneyIndex::from_flows(std::iter::once(&flow));
+            identities["subscriber_pseudonym"] = json!(scoped.subscriber_for_session(&id));
+        }
+        return Json(json!({
+            "data":identities,
+            "meta":{"api_version":API_VERSION,"identity_access":"operator",
+                    "identities_status":"dataset_scoped_events_only","dataset_id":owner.dataset_id}
+        })).into_response();
     }
     // 2.21.10 (défaut 3 #9 6929162657) — `hydrate_identities` lance
     // tshark et peut prendre plus de 25 s au premier appel « froid ».
@@ -8694,14 +8957,14 @@ async fn identity_lookup(
     )
 }
 
-async fn session_procedures(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if let Some(flow) = flow_for(&state, &id) {
-        return ok(json!(flow.procedures)).into_response();
-    }
-    if let Some((_dataset, flow)) = live_flow_for(&state, &id) {
-        return ok(json!(flow.procedures)).into_response();
-    }
-    if let Ok(Some((_manifest, lte))) = state.inner.lte_evidence_store.find_session(&id) {
+async fn session_procedures(
+    State(state): State<AppState>, Path(id): Path<String>, Query(query): Query<SessionDatasetQuery>,
+) -> Response {
+    let owner = match resolve_session_owner(&state, &id, query.dataset_id.as_deref()) {
+        Ok(owner) => owner,
+        Err(error) => return error,
+    };
+    if let SessionSource::Lte(_, lte) = &owner.source {
         return ok(json!(lte
             .procedures
             .iter()
@@ -8711,6 +8974,9 @@ async fn session_procedures(State(state): State<AppState>, Path(id): Path<String
             }))
             .collect::<Vec<_>>()))
         .into_response();
+    }
+    if let Some(flow) = owner.flow(&state, &id) {
+        return ok(json!(flow.procedures)).into_response();
     }
     api_error(
         StatusCode::NOT_FOUND,
@@ -8751,48 +9017,27 @@ fn reference_pfcp_sources(state: &AppState) -> Option<(PathBuf, Vec<live_probe::
 }
 
 fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Response {
-    // 2.14.8 (ANR1 #10) — chaque chemin fournit (items, dataset_root
-    // optionnel) : A (reference_dataset_enabled) → `state.inner.storage_path`
-    // joint à `datasets/<id>` indirect, on résout ici via la config
-    // stockée au chargement (`storage_path` pointe sur le workspace,
-    // les JSONL sont déjà patchés au démarrage, donc idempotent) ;
-    // B (continuous/derived/recovered) → `capture_manager.dataset_root(dataset_id)` ;
-    // C (LTE evidence) → pas de JSONL raw cross-référençable, on
-    // sert tel quel (les callflows LTE sont produits dans un autre
-    // flux et n'ont pas le mélange old/new shards).
-    let (mut items, sources) =
-        if let Some(flow_value) = flow_value_for(state, id) {
-            // Path A : events déjà patchés à `AppState::load` ; la
-            // ré-application depuis le dataset_dir configuré reste
-            // idempotente (compteurs inchangés).
-            let items = flow_value["events"].as_array().cloned().unwrap_or_default();
-            (items, reference_pfcp_sources(state))
-        } else if let Some((dataset_id, flow)) = live_flow_for(state, id) {
-            let items = serde_json::to_value(flow.events)
-                .ok()
-                .and_then(|value| value.as_array().cloned())
-                .unwrap_or_default();
-            (items, state.inner.capture_manager.dataset_events_source(&dataset_id))
-        } else {
-            match state.inner.lte_evidence_store.callflow_page_by_session(
-                id,
-                None,
-                MAX_CALLFLOW_PAGE_EVENTS,
-            ) {
-                Ok(Some(value)) => (
-                    value["events"].as_array().cloned().unwrap_or_default(),
-                    None,
-                ),
-                Ok(None) => {
-                    return api_error(
-                        StatusCode::NOT_FOUND,
-                        "SESSION_NOT_FOUND",
-                        "unknown session id",
-                    )
-                }
-                Err(error) => return lte_evidence_error(error),
-            }
-        };
+    let owner = match resolve_session_owner(state, id, query.dataset_id.as_deref()) {
+        Ok(owner) => owner,
+        Err(error) => return error,
+    };
+    let events = match &owner.source {
+        SessionSource::Reference => flow_value_for(state, id)
+            .and_then(|flow| flow["events"].as_array().cloned()),
+        SessionSource::Live(_) => owner.flow(state, id)
+            .and_then(|flow| serde_json::to_value(flow.events).ok())
+            .and_then(|events| events.as_array().cloned()),
+        SessionSource::Lte(manifest, _) => match state.inner.lte_evidence_store.callflow_page(
+            &manifest.run_id, id, None, MAX_CALLFLOW_PAGE_EVENTS,
+        ) {
+            Ok(page) => page["events"].as_array().cloned(),
+            Err(error) => return lte_evidence_error(error),
+        },
+    };
+    let Some(mut items) = events else {
+        return api_error(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND", "unknown session id");
+    };
+    let sources = owner.pfcp_source(state);
     // 2.21.118 (ordre #9 7051448601 point 2) — une correction couvre les
     // données stockées : les events persistés d'un dataset d'avant
     // 2.21.91 n'ont pas de `stable_event_key`. Elle est dérivée ici, à la
@@ -8811,7 +9056,11 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
     read_time_patch::fill_unknown_participants_by_interface(&mut items);
     filter_events(&mut items, query);
     sanitize_all(&mut items);
-    paginated_with_patch_status(items, query, patch_status).into_response()
+    let mut response = paginated_with_patch_status(items, query, patch_status);
+    if query.dataset_id.is_some() {
+        response.0["meta"]["dataset_id"] = json!(owner.dataset_id);
+    }
+    response.into_response()
 }
 
 /// 2.21.70 (ordre #9 7006855142) — Charge la liste COMPLÈTE des events
@@ -9004,25 +9253,29 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
     if !(1..=MAX_CALLFLOW_PAGE_EVENTS).contains(&limit) {
         return callflow_read_error("CALLFLOW_LIMIT_INVALID");
     }
-    let cursor = query.cursor.as_deref();
-    let result = if let Some(path) = flow_path_for(state, id) {
-        read_callflow_page(path, cursor, limit).map(Some)
-    } else if let Some(flow_value) = flow_value_for(state, id) {
-        callflow_page_from_value(flow_value, cursor, limit).map(Some)
-    } else {
-        match state
-            .inner
-            .capture_manager
-            .callflow_page_by_session(id, cursor, limit)
-        {
-            Ok(Some(value)) => Ok(Some(value)),
-            Ok(None) => state
-                .inner
-                .lte_evidence_store
-                .callflow_page_by_session(id, cursor, limit)
-                .map_err(|error| error.to_string()),
-            Err(error) => Err(error),
+    let owner = match resolve_session_owner(state, id, query.dataset_id.as_deref()) {
+        Ok(owner) => owner,
+        Err(error) => return error,
+    };
+    let tagged = query.cursor.as_deref().and_then(|cursor| cursor.strip_prefix("dataset:"));
+    let parsed = tagged.and_then(|cursor| serde_json::from_str::<(String, String)>(cursor).ok());
+    if tagged.is_some() && parsed.as_ref().is_none_or(|(dataset, _)| dataset != &owner.dataset_id) {
+        return api_error(StatusCode::BAD_REQUEST, "CURSOR_DATASET_MISMATCH", "cursor belongs to another dataset");
+    }
+    let cursor = parsed.as_ref().map(|(_, cursor)| cursor.as_str()).or(query.cursor.as_deref());
+    let result = match &owner.source {
+        SessionSource::Reference => {
+            if let Some(path) = flow_path_for(state, id) {
+                read_callflow_page(path, cursor, limit).map(Some)
+            } else if let Some(value) = flow_value_for(state, id) {
+                callflow_page_from_value(value, cursor, limit).map(Some)
+            } else {
+                Ok(None)
+            }
         }
+        SessionSource::Live(dataset) => state.inner.capture_manager.callflow_page(&dataset.dataset_id, id, cursor, limit),
+        SessionSource::Lte(manifest, _) => state.inner.lte_evidence_store.callflow_page(&manifest.run_id, id, cursor, limit)
+            .map(Some).map_err(|error| error.to_string()),
     };
     match result {
         Ok(Some(mut value)) => {
@@ -9031,16 +9284,15 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
             // indépendamment du curseur. Les deux chemins (insertion page 1,
             // comptage total pour toutes les pages) utilisent les MÊMES
             // clés — garantie que `total_events` est cohérent.
-            let sources = if flow_value_for(state, id).is_some() {
-                reference_pfcp_sources(state)
-            } else {
-                live_flow_for(state, id).and_then(|(dataset_id, _)| {
-                    state.inner.capture_manager.dataset_events_source(&dataset_id)
-                })
+            let sources = owner.pfcp_source(state);
+            let persisted = match &owner.source {
+                SessionSource::Reference => load_persisted_callflow_events(state, id),
+                _ => owner.flow(state,id).and_then(|flow| serde_json::to_value(flow.events).ok())
+                    .and_then(|events| events.as_array().cloned()).unwrap_or_default(),
             };
             let session_keys = if sources.is_some() {
                 read_time_patch::collect_pfcp_session_keys(
-                    &load_persisted_callflow_events(state, id),
+                    &persisted,
                 )
             } else {
                 read_time_patch::PfcpSessionKeys::default()
@@ -9071,7 +9323,7 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
             // dans `read_time_patch::callflow_pfcp_insert_tests`.
             let session_sibling_count: usize = if let Some((root, shards)) = sources.as_ref() {
                 read_time_patch::count_pfcp_siblings_for_shards(
-                    &load_persisted_callflow_events(state, id),
+                    &persisted,
                     root,
                     shards,
                 )
@@ -9106,6 +9358,12 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
             if let Some(events) = value.get_mut("events").and_then(Value::as_array_mut) {
                 read_time_patch::fill_unknown_participants_by_interface(events);
             }
+            if query.dataset_id.is_some() {
+                if let Some(cursor) = value["pagination"]["next_cursor"].as_str() {
+                    value["pagination"]["next_cursor"] = json!(format!("dataset:{}", json!([owner.dataset_id, cursor])));
+                }
+                value["dataset_id"] = json!(owner.dataset_id);
+            }
             sanitize_value(&mut value);
             ok(value).into_response()
         }
@@ -9118,9 +9376,11 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
     }
 }
 
-async fn session_correlations(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn session_correlations(
+    State(state): State<AppState>, Path(id): Path<String>, Query(query): Query<SessionDatasetQuery>,
+) -> Response {
     // 2.21.19 — flow_for / live_flow_for / lte_evidence_store.callflow_page_by_session sync.
-    tokio::task::spawn_blocking(move || session_correlations_blocking(&state, &id))
+    tokio::task::spawn_blocking(move || session_correlations_blocking(&state, &id, query.dataset_id.as_deref()))
         .await
         .unwrap_or_else(|_| {
             api_error(
@@ -9131,17 +9391,17 @@ async fn session_correlations(State(state): State<AppState>, Path(id): Path<Stri
         })
 }
 
-fn session_correlations_blocking(state: &AppState, id: &str) -> Response {
-    let flow = if let Some(flow) = flow_for(state, id) {
-        flow.clone()
-    } else if let Some((_dataset, flow)) = live_flow_for(state, id) {
+fn session_correlations_blocking(state: &AppState, id: &str, dataset_id: Option<&str>) -> Response {
+    let owner = match resolve_session_owner(state, id, dataset_id) {
+        Ok(owner) => owner,
+        Err(error) => return error,
+    };
+    let flow = if let Some(flow) = owner.flow(state, id) {
         flow
-    } else {
-        return match state.inner.lte_evidence_store.callflow_page_by_session(
-            id,
-            None,
-            MAX_CALLFLOW_PAGE_EVENTS,
-        ) {
+    } else if let SessionSource::Lte(manifest, _) = &owner.source {
+        return match state.inner.lte_evidence_store.callflow_page(
+            &manifest.run_id, id, None, MAX_CALLFLOW_PAGE_EVENTS,
+        ).map(Some) {
             Ok(Some(mut flow)) => {
                 let mut value = json!({
                     "status":flow["correlation_status"].take(),
@@ -9157,23 +9417,56 @@ fn session_correlations_blocking(state: &AppState, id: &str) -> Response {
             ),
             Err(error) => lte_evidence_error(error),
         };
+    } else {
+        return api_error(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND", "unknown session id");
     };
     let mut value = json!({"status":flow.correlation_status,"edges":flow.correlation_edges});
     sanitize_value(&mut value);
     ok(value).into_response()
 }
 
-async fn event(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    find_event(&state, &id)
-        .map(|mut x| {
-            sanitize_value(&mut x);
-            ok(x).into_response()
-        })
-        .unwrap_or_else(|| api_error(StatusCode::NOT_FOUND, "EVENT_NOT_FOUND", "unknown event id"))
+async fn event(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SessionDatasetQuery>,
+) -> Response {
+    scoped_event(state, id, query, false).await
 }
 
-async fn provenance(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    find_event(&state,&id).map(|x|{let mut v=json!({"event_id":id,"capture_id":x["capture_id"],"packet_references":x["packet_references"],"raw_payload_reference":x["raw_payload_reference"]});sanitize_value(&mut v);ok(v).into_response()}).unwrap_or_else(||api_error(StatusCode::NOT_FOUND,"EVENT_NOT_FOUND","unknown event id"))
+async fn provenance(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SessionDatasetQuery>,
+) -> Response {
+    scoped_event(state, id, query, true).await
+}
+
+async fn scoped_event(state: AppState, id: String, query: SessionDatasetQuery, provenance: bool) -> Response {
+    tokio::task::spawn_blocking(move || {
+        let dataset = query.dataset_id.as_deref();
+        if let Some(error) = unknown_dataset(&state, dataset) {
+            return error;
+        }
+        let (dataset_id, session_id, event) = match find_event(&state, &id, dataset) {
+            Ok(event) => event,
+            Err(error) => return error,
+        };
+        let mut data = if provenance {
+            json!({"event_id":id,"capture_id":event["capture_id"],
+                "packet_references":event["packet_references"],
+                "raw_payload_reference":event["raw_payload_reference"]})
+        } else {
+            event
+        };
+        if dataset.is_some() {
+            data["dataset_id"] = json!(dataset_id);
+            data["session_id"] = json!(session_id);
+        }
+        sanitize_value(&mut data);
+        ok(data).into_response()
+    }).await.unwrap_or_else(|_| {
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "EVENT_LOOKUP_FAILED", "event lookup failed")
+    })
 }
 
 /// 2.21.21 — source d'un flow requêtable, résolue sans le charger.
@@ -9259,19 +9552,35 @@ fn find_queryable_callflow(
 /// `false` pour arrêter le parcours.
 fn for_each_packet_reference(
     state: &AppState,
+    requested: Option<&str>,
     only_sessions: Option<&BTreeSet<usize>>,
-    mut visit: impl FnMut(usize, &Value, &Value) -> bool,
+    mut visit: impl FnMut(usize, &str, &str, &Value, &Value) -> bool,
 ) {
-    for (index, (session_id, sources)) in queryable_flow_sources(state).iter().enumerate() {
-        if only_sessions.is_some_and(|wanted| !wanted.contains(&index)) {
+    let reference_id = state.inner.manifest.get("scenario_id").and_then(Value::as_str);
+    let (live, lte) = session_population_sources(state);
+    let owners = session_population_owners(state, reference_id, &live, &lte);
+    for (index, (session_id, dataset_id)) in owners.into_iter()
+        .flat_map(|(session_id, datasets)| datasets.into_iter().map(move |dataset_id| (session_id, dataset_id)))
+        .enumerate()
+    {
+        if requested.is_some_and(|wanted| wanted != dataset_id)
+            || only_sessions.is_some_and(|wanted| !wanted.contains(&index))
+        {
             continue;
         }
-        let Some(flow) = load_queryable_flow(state, session_id, sources) else {
+        let flow = if Some(dataset_id) == reference_id {
+            flow_for(state, session_id).cloned()
+        } else if let Some((manifest, _)) = lte.iter().find(|(manifest, _)| manifest.dataset_id == dataset_id) {
+            state.inner.lte_evidence_store.callflow_for_export_in_run(&manifest.run_id, session_id).ok()
+        } else {
+            state.inner.capture_manager.callflow(dataset_id, session_id)
+        };
+        let Some(flow) = flow.and_then(|flow| serde_json::to_value(flow).ok()) else {
             continue;
         };
         for event in flow["events"].as_array().into_iter().flatten() {
             for reference in event["packet_references"].as_array().into_iter().flatten() {
-                if !visit(index, event, reference) {
+                if !visit(index, dataset_id, session_id, event, reference) {
                     return;
                 }
             }
@@ -9309,22 +9618,25 @@ fn packet_value_for(event: &Value, reference: &Value) -> Value {
     })
 }
 
-/// Premier paquet (après dédoublonnage par `packet_id`) qui satisfait `matches`.
-fn find_packet(state: &AppState, matches: impl Fn(&str, &Value, &Value) -> bool) -> Option<Value> {
-    let mut seen = HashSet::<String>::new();
-    let mut found = None;
-    for_each_packet_reference(state, None, |_, event, reference| {
-        let packet_id = packet_id_for(event, reference);
-        if !seen.insert(packet_id.clone()) {
-            return true;
-        }
-        if matches(&packet_id, event, reference) {
-            found = Some(packet_value_for(event, reference));
-            return false;
+fn packet_owners(
+    state: &AppState,
+    requested: Option<&str>,
+    matches: impl Fn(&str, &Value, &Value) -> bool,
+) -> BTreeMap<String, (String, Value)> {
+    let mut owners = BTreeMap::new();
+    for_each_packet_reference(state, requested, None, |_, dataset, session, event, reference| {
+        if matches(&packet_id_for(event, reference), event, reference) {
+            owners.entry(dataset.to_owned())
+                .or_insert_with(|| (session.to_owned(), packet_value_for(event, reference)));
         }
         true
     });
-    found
+    owners
+}
+
+#[cfg(test)]
+fn find_packet(state: &AppState, matches: impl Fn(&str, &Value, &Value) -> bool) -> Option<Value> {
+    packet_owners(state, None, matches).into_values().next().map(|(_, packet)| packet)
 }
 
 struct PacketKey {
@@ -9344,11 +9656,11 @@ struct PacketKey {
 /// sont matérialisés, en rechargeant uniquement leurs sessions.
 fn packets_page(state: &AppState, query: &ListQuery) -> Json<Value> {
     let search = query.search.as_deref().map(str::to_ascii_lowercase);
-    let mut seen = HashSet::<String>::new();
+    let mut seen = HashSet::<(usize, String)>::new();
     let mut keys = Vec::<PacketKey>::new();
-    for_each_packet_reference(state, None, |session_index, event, reference| {
+    for_each_packet_reference(state, query.dataset_id.as_deref(), None, |session_index, _, _, event, reference| {
         let packet_id = packet_id_for(event, reference);
-        if !seen.insert(packet_id.clone()) {
+        if !seen.insert((session_index, packet_id.clone())) {
             return true;
         }
         let capture_id = event["capture_id"].as_str().unwrap_or("unknown");
@@ -9388,6 +9700,7 @@ fn packets_page(state: &AppState, query: &ListQuery) -> Json<Value> {
             .then_with(|| a.is_child.cmp(&b.is_child))
             .then_with(|| a.emission_ordinal.cmp(&b.emission_ordinal))
             .then_with(|| a.event_id.cmp(&b.event_id))
+            .then_with(|| a.session_index.cmp(&b.session_index))
     });
     let total = keys.len();
     let page = query.page.unwrap_or(1).max(1);
@@ -9397,21 +9710,26 @@ fn packets_page(state: &AppState, query: &ListQuery) -> Json<Value> {
     let sessions = page_keys.iter().map(|key| key.session_index).collect::<BTreeSet<_>>();
     let wanted = page_keys
         .iter()
-        .map(|key| (key.packet_id.clone(), key.session_index))
-        .collect::<HashMap<_, _>>();
-    let mut built = HashMap::<String, Value>::new();
+        .map(|key| (key.session_index, key.packet_id.clone()))
+        .collect::<HashSet<_>>();
+    let mut built = HashMap::<(usize, String), Value>::new();
     if !page_keys.is_empty() {
-        for_each_packet_reference(state, Some(&sessions), |session_index, event, reference| {
-            let packet_id = packet_id_for(event, reference);
-            if wanted.get(&packet_id) == Some(&session_index) && !built.contains_key(&packet_id) {
-                built.insert(packet_id, packet_value_for(event, reference));
+        for_each_packet_reference(state, query.dataset_id.as_deref(), Some(&sessions), |session_index, dataset, session, event, reference| {
+            let key = (session_index, packet_id_for(event, reference));
+            if wanted.contains(&key) {
+                built.entry(key).or_insert_with(|| {
+                    let mut packet = packet_value_for(event, reference);
+                    packet["dataset_id"] = json!(dataset);
+                    packet["session_id"] = json!(session);
+                    packet
+                });
             }
             built.len() < wanted.len()
         });
     }
     let mut data = page_keys
         .iter()
-        .filter_map(|key| built.remove(&key.packet_id))
+        .filter_map(|key| built.remove(&(key.session_index, key.packet_id.clone())))
         .collect::<Vec<_>>();
     sanitize_all(&mut data);
     Json(
@@ -9419,6 +9737,7 @@ fn packets_page(state: &AppState, query: &ListQuery) -> Json<Value> {
     )
 }
 
+#[cfg(test)]
 fn queryable_flow_values(state: &AppState) -> Vec<Value> {
     queryable_flows(state)
         .into_values()
@@ -9458,43 +9777,63 @@ async fn packets(State(state): State<AppState>, Query(query): Query<ListQuery>) 
         .unwrap_or_else(|_| Json(json!({"error": "packets handler panicked"})))
 }
 
-async fn packet(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    // 2.21.21 — recherche flow par flow, arrêt au premier match, hors runtime.
+async fn packet(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SessionDatasetQuery>,
+) -> Response {
     tokio::task::spawn_blocking(move || {
-        find_packet(&state, |packet_id, _, _| packet_id == id)
-            .map(|mut packet| {
-                sanitize_value(&mut packet);
-                ok(packet).into_response()
-            })
-            .unwrap_or_else(|| {
-                api_error(
-                    StatusCode::NOT_FOUND,
-                    "PACKET_NOT_FOUND",
-                    "unknown packet id",
-                )
-            })
+        if let Some(error) = unknown_dataset(&state, query.dataset_id.as_deref()) {
+            return error;
+        }
+        let mut owners = packet_owners(&state, query.dataset_id.as_deref(), |packet_id, _, _| packet_id == id);
+        if owners.len() > 1 {
+            return scoped_failure(StatusCode::CONFLICT, "SESSION_AMBIGUOUS",
+                "packet exists in multiple datasets", &owners.into_keys().collect::<Vec<_>>());
+        }
+        let Some((dataset, (session, mut packet))) = owners.pop_first() else {
+            return api_error(StatusCode::NOT_FOUND, "PACKET_NOT_FOUND", "unknown packet id");
+        };
+        if query.dataset_id.is_some() {
+            packet["dataset_id"] = json!(dataset);
+            packet["session_id"] = json!(session);
+        }
+        sanitize_value(&mut packet);
+        ok(packet).into_response()
     })
     .await
     .unwrap_or_else(|_| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "PACKET_LOOKUP_FAILED",
-            "packet handler panicked",
-        )
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "PACKET_LOOKUP_FAILED", "packet handler panicked")
     })
+}
+
+fn packet_source_digest(path: &FsPath) -> Option<String> {
+    use std::io::Read;
+
+    let mut file = fs::File::open(path).ok()?;
+    let mut digest = event_schema::Sha256Hasher::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let size = file.read(&mut chunk).ok()?;
+        if size == 0 {
+            return Some(digest.finish_hex());
+        }
+        digest.update(&chunk[..size]);
+    }
 }
 
 async fn packet_dissect(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((capture_id, packet_number)): Path<(String, u64)>,
+    Query(query): Query<SessionDatasetQuery>,
 ) -> Response {
     if let Err(response) = require_operator(&state, &headers) {
         return response;
     }
     // 2.21.17 — tshark sub-process + fs::read paquets. Déport dans
     // spawn_blocking (sinon le runtime bloque pendant l'invocation tshark).
-    tokio::task::spawn_blocking(move || packet_dissect_blocking(&state, &capture_id, packet_number))
+    tokio::task::spawn_blocking(move || packet_dissect_blocking(&state, &capture_id, packet_number, query.dataset_id.as_deref()))
         .await
         .unwrap_or_else(|_| {
             api_error(
@@ -9505,12 +9844,26 @@ async fn packet_dissect(
         })
 }
 
-fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u64) -> Response {
-    let packet = find_packet(state, |_, event, reference| {
+fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u64, dataset_id: Option<&str>) -> Response {
+    if let Some(error) = unknown_dataset(state, dataset_id) {
+        return error;
+    }
+    let mut owners = packet_owners(state, dataset_id, |_, event, reference| {
         event["capture_id"] == capture_id
             && reference["packet_number"].as_u64().unwrap_or(0) == packet_number
     });
-    let Some(packet) = packet else {
+    if owners.len() > 1 {
+        let mut digest = None;
+        for (_, packet) in owners.values() {
+            let actual = packet_source_path(state, packet).and_then(|path| packet_source_digest(&path));
+            if actual.is_none() || digest.as_ref().is_some_and(|previous| Some(previous) != actual.as_ref()) {
+                return scoped_failure(StatusCode::CONFLICT, "SESSION_AMBIGUOUS",
+                    "packet capture differs across datasets", &owners.into_keys().collect::<Vec<_>>());
+            }
+            digest = actual;
+        }
+    }
+    let Some((_, (_, packet))) = owners.pop_first() else {
         return if capture_is_known(state, capture_id) {
             api_error(
                 StatusCode::RANGE_NOT_SATISFIABLE,
@@ -9582,14 +9935,32 @@ fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u6
     }))
 }
 
-fn find_event(state: &AppState, id: &str) -> Option<Value> {
-    queryable_flow_values(state).into_iter().find_map(|flow| {
-        flow["events"]
-            .as_array()?
-            .iter()
-            .find(|event| event["event_id"] == id)
-            .cloned()
-    })
+fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(String, String, Value), Response> {
+    state.refresh_session_filter_index();
+    let mut candidates = state.inner.session_filter_index.read()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "EVENT_LOOKUP_FAILED", "event index unavailable"))?
+        .event_candidates(id);
+    candidates.sort_by(|left, right| (&left.1, &left.0).cmp(&(&right.1, &right.0)));
+    candidates.dedup();
+    let mut owners = BTreeMap::new();
+    for (dataset, session) in candidates {
+        if requested.is_some_and(|requested| requested != dataset) || owners.contains_key(&dataset) {
+            continue;
+        }
+        let Ok(owner) = resolve_session_owner(state, &session, Some(&dataset)) else { continue };
+        let Some(flow) = owner.flow(state, &session) else { continue };
+        // A hash is only a prefilter. Verify the full ID in the exact flow.
+        if let Some(event) = flow.events.iter().find(|event| event.event_id == id) {
+            let Ok(value) = serde_json::to_value(event) else { continue };
+            owners.insert(dataset, (session, value));
+        }
+    }
+    if owners.len() > 1 {
+        return Err(scoped_failure(StatusCode::CONFLICT, "SESSION_AMBIGUOUS",
+            "event exists in multiple datasets", &owners.into_keys().collect::<Vec<_>>()));
+    }
+    owners.pop_first().map(|(dataset, (session, event))| (dataset, session, event))
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "EVENT_NOT_FOUND", "unknown event id"))
 }
 
 async fn correlation_edges(
@@ -9626,6 +9997,7 @@ async fn correlation_rules() -> Json<Value> {
 
 #[derive(Deserialize, Default, Clone)]
 struct ExportQuery {
+    dataset_id: Option<String>,
     format: Option<String>,
 }
 async fn export_callflow(
@@ -9646,29 +10018,28 @@ async fn export_callflow(
 }
 
 fn export_callflow_blocking(state: &AppState, id: &str, query: &ExportQuery) -> Response {
-    let mut value = if let Some(flow) = flow_for(state, id) {
-        flow_value_for(&state, &id)
-            .cloned()
-            .unwrap_or_else(|| serde_json::to_value(flow).unwrap_or(json!({})))
-    } else if let Some((_dataset, flow)) = live_flow_for(&state, &id) {
-        serde_json::to_value(flow).unwrap_or(json!({}))
-    } else {
-        match state
-            .inner
-            .lte_evidence_store
-            .callflow_for_export_by_session(&id)
-        {
-            Ok(Some(flow)) => serde_json::to_value(flow).unwrap_or(json!({})),
-            Ok(None) => {
-                return api_error(
-                    StatusCode::NOT_FOUND,
-                    "SESSION_NOT_FOUND",
-                    "unknown session id",
-                )
-            }
-            Err(error) => return lte_evidence_error(error),
-        }
+    let owner = match resolve_session_owner(state, id, query.dataset_id.as_deref()) {
+        Ok(owner) => owner,
+        Err(error) => return error,
     };
+    let flow = match &owner.source {
+        SessionSource::Lte(manifest, _) => match state.inner.lte_evidence_store.callflow_for_export_in_run(&manifest.run_id, id) {
+            Ok(flow) => Some(flow),
+            Err(error) => return lte_evidence_error(error),
+        },
+        _ => owner.flow(state, id),
+    };
+    let Some(flow) = flow else {
+        return api_error(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND", "unknown session id");
+    };
+    let mut value = match &owner.source {
+        SessionSource::Reference => flow_value_for(state, id).cloned()
+            .unwrap_or_else(|| serde_json::to_value(flow).unwrap_or_default()),
+        _ => serde_json::to_value(flow).unwrap_or_default(),
+    };
+    if query.dataset_id.is_some() {
+        value["dataset_id"] = json!(owner.dataset_id);
+    }
     let format = query.format.as_deref().unwrap_or("json");
     eprintln!(
         "audit action=callflow_export session={} format={format}",
@@ -10764,15 +11135,67 @@ mod tests {
     #[tokio::test]
     async fn session_population_routes_preserve_shared_session_pairs() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        if let Some(snapshot) = std::env::var_os("OIRAN_LOT24_STABLE_SNAPSHOT") {
+            let baseline_workspace = std::env::var_os("OIRAN_LOT24_WORKSPACE").map(PathBuf::from);
+            let baseline_workspace = baseline_workspace.as_deref().unwrap_or(workspace);
+            let mut singleton = test_config(baseline_workspace, "session-single-owner");
+            singleton.capture_root = temporary_directory("session-single-owner");
+            singleton.operator_token_sha256 = Some(sha256_hex(b"fixture-operator"));
+            let singleton = AppState::load(singleton).unwrap();
+            let id = singleton.inner.primary_session_id.clone();
+            let singleton = router(singleton, None);
+            let mut observed = BTreeMap::new();
+            for uri in [
+                format!("/api/v1/sessions/{id}"),
+                format!("/api/v1/sessions/{id}/procedures"),
+                format!("/api/v1/sessions/{id}/events"),
+                format!("/api/v1/sessions/{id}/callflow"),
+                format!("/api/v1/sessions/{id}/correlations"),
+                format!("/api/v1/exports/callflow/{id}?format=json"),
+            ] {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut value = loop {
+                    let response = singleton.clone().oneshot(Request::builder()
+                        .uri(&uri).body(Body::empty()).unwrap()).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                    let value = json_body(response).await;
+                    if value["meta"]["read_time_patch"]["status"] != "index_building" {
+                        break value;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "read-time index did not warm");
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                };
+                if let Some(meta) = value["meta"].as_object_mut() {
+                    meta.remove("api_version");
+                    if let Some(patch) = meta.get_mut("read_time_patch").and_then(Value::as_object_mut) {
+                        assert_eq!(patch.remove("version"), Some(json!(API_VERSION)));
+                    }
+                } else if value["meta"].is_null() {
+                    value.as_object_mut().unwrap().remove("meta");
+                }
+                observed.insert(uri, sha256_hex(&serde_json::to_vec(&value).unwrap()));
+            }
+            if std::env::var_os("OIRAN_LOT24_WRITE_STABLE_SNAPSHOT").is_some() {
+                fs::write(snapshot, serde_json::to_vec(&observed).unwrap()).unwrap();
+            } else {
+                let expected = serde_json::from_slice::<BTreeMap<String, String>>(&fs::read(snapshot).unwrap()).unwrap();
+                assert_eq!(observed, expected, "single-owner responses differ from the baseline");
+            }
+        }
         let mut config = test_config(workspace, "session-detail-scope");
         config.reference_dataset_enabled = false;
         config.operator_token_sha256 = Some(sha256_hex(b"fixture-operator"));
         config.capture_root = temporary_directory("session-detail-scope");
+        let vault = config.identity_vault_path.clone();
+        let pseudonym = "psn-fixture-shared-scope";
         let mut flow: Value = serde_json::from_slice(
             &fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap(),
         ).unwrap();
         let session_id = "5g-session-shared";
         flow["session_id"] = json!(session_id);
+        flow["events"][0]["decoded_ie_tree"] = json!([{"name":"subscriber_pseudonym","value":pseudonym}]);
+        let pcap = workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N2.pcapng");
+        flow["events"][0]["packet_references"][0]["source_file"] = json!(pcap);
 
         for (capture_id, dataset_id) in [("capture-a", "dataset-a"), ("capture-b", "dataset-b")] {
             flow["events"][0]["message_name"] = json!(format!("marker-{dataset_id}"));
@@ -10804,6 +11227,7 @@ mod tests {
         for dataset_id in ["dataset-a", "dataset-b"] {
             assert!(state.inner.capture_manager.callflow(dataset_id, session_id).is_some());
         }
+        let vault_size = fs::metadata(&vault).unwrap().len();
         let app = router(state.clone(), None);
         let detail_routes = [
             "", "/procedures", "/events", "/callflow", "/correlations", "/identities",
@@ -10833,11 +11257,132 @@ mod tests {
                     "" => assert_eq!(body["data"]["summary"]["dataset_id"], dataset),
                     "/events" => assert_eq!(body["data"][0]["message_name"], format!("marker-{dataset}")),
                     "/callflow" => assert_eq!(body["data"]["events"][0]["message_name"], format!("marker-{dataset}")),
-                    "/identities" => assert_eq!(body["meta"]["identities_status"], "dataset_scoped_events_only"),
+                    "/identities" => {
+                        assert_eq!(body["meta"]["identities_status"], "dataset_scoped_events_only");
+                        assert_eq!(body["data"]["subscriber_pseudonym"], pseudonym);
+                    }
                     _ => {}
                 }
             }
         }
+        assert_eq!(fs::metadata(vault).unwrap().len(), vault_size);
+        let create_trace = Request::builder().method("POST").uri("/api/v1/live/traces")
+            .header(header::AUTHORIZATION, "Bearer fixture-operator")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:fixture-operator"))
+            .body(Body::from(json!({
+                "key_type":"pseudonym", "value":pseudonym, "duration_s":60, "interfaces":[]
+            }).to_string())).unwrap();
+        let created = app.clone().oneshot(create_trace).await.unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created = json_body(created).await;
+        let trace_id = created["data"]["trace_id"].as_str().unwrap();
+        let observations = app.clone().oneshot(req(
+            &format!("/api/v1/live/traces/{trace_id}/sessions"), false,
+        )).await.unwrap();
+        assert_eq!(observations.status(), StatusCode::OK);
+        let observations = json_body(observations).await;
+        let trace_pairs: BTreeSet<_> = observations["data"]["sessions"].as_array().unwrap().iter().map(|row| (
+            row["dataset_id"].as_str().unwrap(), row["session_id"].as_str().unwrap(),
+        )).collect();
+        assert_eq!(trace_pairs, BTreeSet::from([("dataset-a", session_id), ("dataset-b", session_id)]));
+        let request = |uri: String| Request::builder()
+            .uri(uri)
+            .header(header::AUTHORIZATION, "Bearer fixture-operator")
+            .body(Body::empty()).unwrap();
+        let fixture_event = &flow["events"][0];
+        let fixture_ref = &fixture_event["packet_references"][0];
+        let event_id = fixture_event["event_id"].as_str().unwrap();
+        let packet_id = packet_id_for(fixture_event, fixture_ref);
+        let export = format!("/api/v1/exports/callflow/{session_id}?format=json");
+        for (uri, join, takes_marker) in [
+            (export.as_str(), "&", true),
+            (&format!("/api/v1/events/{event_id}"), "?", true),
+            (&format!("/api/v1/events/{event_id}/provenance"), "?", false),
+            (&format!("/api/v1/packets/{packet_id}"), "?", true),
+        ] {
+            let ambiguous = app.clone().oneshot(request(uri.to_owned())).await.unwrap();
+            assert_eq!(ambiguous.status(), StatusCode::CONFLICT, "{uri}");
+            let error = json_body(ambiguous).await;
+            assert_eq!(error["error"]["code"], "SESSION_AMBIGUOUS");
+            assert_eq!(error["error"]["candidates"], json!(["dataset-a", "dataset-b"]));
+            assert!(error.get("data").is_none());
+            for dataset in ["dataset-a", "dataset-b"] {
+                let response = app.clone().oneshot(request(format!("{uri}{join}dataset_id={dataset}"))).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{uri} for {dataset}");
+                let body = json_body(response).await;
+                let body = body.get("data").unwrap_or(&body);
+                assert_eq!(body["dataset_id"], dataset, "{uri}");
+                assert_eq!(body["session_id"], session_id, "{uri}");
+                if takes_marker {
+                    let event = body["events"].as_array().map(|events| &events[0]).unwrap_or(body);
+                    assert_eq!(event["message_name"], format!("marker-{dataset}"), "{uri}");
+                }
+            }
+        }
+        let packet_population = app.clone().oneshot(request(format!(
+            "/api/v1/packets?event_id={event_id}&page_size=100",
+        ))).await.unwrap();
+        let packet_population = json_body(packet_population).await;
+        assert_eq!(packet_population["meta"]["total"], 2);
+        let triples: BTreeSet<_> = packet_population["data"].as_array().unwrap().iter().map(|row| (
+            row["dataset_id"].as_str().unwrap(),
+            row["session_id"].as_str().unwrap(),
+            row["packet_id"].as_str().unwrap(),
+        )).collect();
+        assert_eq!(triples, BTreeSet::from([
+            ("dataset-a", session_id, packet_id.as_str()), ("dataset-b", session_id, packet_id.as_str()),
+        ]));
+        let capture_id = fixture_event["capture_id"].as_str().unwrap();
+        let packet_number = fixture_ref["packet_number"].as_u64().unwrap();
+        let dissect = format!("/api/v1/packets/{capture_id}/{packet_number}/dissect");
+        let mut matching = None;
+        for suffix in ["", "?dataset_id=dataset-a", "?dataset_id=dataset-b"] {
+            let response = app.clone().oneshot(request(format!("{dissect}{suffix}"))).await.unwrap();
+            let status = response.status();
+            assert!(matches!(status, StatusCode::OK | StatusCode::NOT_IMPLEMENTED), "{dissect}{suffix} returned {status}");
+            let body = json_body(response).await;
+            if let Some(expected) = &matching {
+                assert_eq!(&body, expected);
+            } else {
+                matching = Some(body);
+            }
+        }
+        for uri in ["/api/v1/captures/capture-a", "/api/v1/captures/capture-a/context"] {
+            let response = app.clone().oneshot(request(uri.to_owned())).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_body(response).await["data"]["session_ids"],
+                json!([{"dataset_id":"dataset-a","session_id":session_id}]));
+        }
+        let first = app.clone().oneshot(request(format!(
+            "/api/v1/sessions/{session_id}/callflow?dataset_id=dataset-b&limit=1",
+        ))).await.unwrap();
+        let first = json_body(first).await;
+        let cursor = first["data"]["pagination"]["next_cursor"].as_str().unwrap()
+            .bytes().map(|byte| format!("%{byte:02X}")).collect::<String>();
+        let page_uri = format!("/api/v1/sessions/{session_id}/callflow?limit=1&cursor={cursor}");
+        let wrong = app.clone().oneshot(request(format!("{page_uri}&dataset_id=dataset-a"))).await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(wrong).await["error"]["code"], "CURSOR_DATASET_MISMATCH");
+        let next = app.clone().oneshot(request(format!("{page_uri}&dataset_id=dataset-b"))).await.unwrap();
+        assert_eq!(next.status(), StatusCode::OK);
+        let next = json_body(next).await;
+        assert_ne!(next["data"]["events"][0]["event_id"], first["data"]["events"][0]["event_id"]);
+        assert_eq!(next["data"]["pagination"]["total_events"], first["data"]["pagination"]["total_events"]);
+        let columns = |payload: Value| Request::builder()
+            .method("POST").uri("/api/v1/sessions/columns")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string())).unwrap();
+        let ambiguous = app.clone().oneshot(columns(json!({
+            "session_ids": [session_id], "columns": ["dataset_id", "session_id"],
+        }))).await.unwrap();
+        assert_eq!(ambiguous.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(ambiguous).await["error"]["ambiguous_session_ids"], json!([session_id]));
+        let scoped_columns = app.clone().oneshot(columns(json!({
+            "pairs": [["dataset-b", session_id]], "columns": ["dataset_id", "session_id"],
+        }))).await.unwrap();
+        assert_eq!(scoped_columns.status(), StatusCode::OK);
+        assert_eq!(json_body(scoped_columns).await["data"][0]["dataset_id"], "dataset-b");
         let missing = app.clone().oneshot(req(
             &format!("/api/v1/sessions/{session_id}?dataset_id=unknown"), false,
         )).await.unwrap();
@@ -13375,7 +13920,8 @@ mod tests {
         )
     }
 
-    async fn assert_listed_events_resolve(app: &Router, session_id: &str) -> usize {
+    async fn assert_listed_events_resolve(app: &Router, session_id: &str, dataset: Option<&str>) -> usize {
+        let query = dataset.map(|id| format!("?dataset_id={id}")).unwrap_or_default();
         let listed = app
             .clone()
             .oneshot(req(
@@ -13393,7 +13939,7 @@ mod tests {
             for suffix in ["", "/provenance"] {
                 let response = app
                     .clone()
-                    .oneshot(req(&format!("/api/v1/events/{event_id}{suffix}"), false))
+                    .oneshot(req(&format!("/api/v1/events/{event_id}{suffix}{query}"), false))
                     .await
                     .unwrap();
                 assert_eq!(
@@ -13411,7 +13957,7 @@ mod tests {
         let reference = state();
         let reference_session = reference.inner.primary_session_id.clone();
         assert!(
-            assert_listed_events_resolve(&router(reference, None), &reference_session).await > 0
+            assert_listed_events_resolve(&router(reference, None), &reference_session, None).await > 0
         );
 
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
@@ -13424,7 +13970,7 @@ mod tests {
         let full_bundle = temporary_directory("event-index-full-lte-bundle");
         let (_, full_session) = ingest_lte_evidence_fixture(&full_state, &full_bundle);
         assert!(
-            assert_listed_events_resolve(&router(full_state.clone(), None), &full_session).await
+            assert_listed_events_resolve(&router(full_state.clone(), None), &full_session, None).await
                 >= 3
         );
 
@@ -13477,7 +14023,7 @@ mod tests {
                 .len(),
             7
         );
-        assert_eq!(assert_listed_events_resolve(&full_app, &seven_id).await, 7);
+        assert_eq!(assert_listed_events_resolve(&full_app, &seven_id, Some("OIRAN_5G_PDU_SESSION_DATA_V1")).await, 7);
 
         let mut single_state = state();
         let mut single = single_state.inner.flows.values().next().unwrap().clone();
@@ -13498,7 +14044,7 @@ mod tests {
             .insert(single_session.clone(), single_value);
         inner.flows.insert(single_session.clone(), single);
         assert_eq!(
-            assert_listed_events_resolve(&router(single_state, None), &single_session).await,
+            assert_listed_events_resolve(&router(single_state, None), &single_session, None).await,
             1
         );
     }
@@ -13527,17 +14073,31 @@ mod tests {
     #[test]
     fn packets_page_streams_flows_and_matches_legacy_materialized_listing() {
         let state = operator_state();
-        let legacy = legacy_packet_values(&state);
+        let mut legacy = legacy_packet_values(&state);
+        sanitize_all(&mut legacy);
         assert!(legacy.len() > 3, "reference dataset must expose packets");
         let mut query = ListQuery::default();
         query.page_size = Some(2);
-        for page in 1..=legacy.len().div_ceil(2) {
+        let Json(first_page) = packets_page(&state, &query);
+        let total = first_page["meta"]["total"].as_u64().unwrap() as usize;
+        let mut triples = BTreeSet::new();
+        let mut comparable = Vec::new();
+        for page in 1..=total.div_ceil(2) {
             query.page = Some(page);
             let Json(value) = packets_page(&state, &query);
-            assert_eq!(value["meta"]["total"].as_u64(), Some(legacy.len() as u64));
-            let Json(expected) = paginated(legacy.clone(), &query);
-            assert_eq!(value["data"], expected["data"], "page {page}");
+            assert_eq!(value["meta"]["total"].as_u64(), Some(total as u64));
+            for row in value["data"].as_array().unwrap() {
+                let key = ["dataset_id", "session_id", "packet_id"].map(|field| row[field].as_str().unwrap().to_owned());
+                assert!(triples.insert(key));
+                let mut row = row.clone();
+                row.as_object_mut().unwrap().remove("dataset_id");
+                row.as_object_mut().unwrap().remove("session_id");
+                comparable.push(row);
+            }
         }
+        assert_eq!(triples.len(), total);
+        assert!(legacy.iter().all(|packet| comparable.contains(packet)));
+        assert!(comparable.iter().all(|packet| legacy.iter().any(|old| old["packet_id"] == packet["packet_id"])));
         let first = legacy[0].clone();
         query.page = Some(1);
         query.page_size = Some(100);
@@ -14432,7 +14992,8 @@ mod tests {
             "OIRAN_5G_PDU_SESSION_DATA_V1"
         );
         assert_eq!(value["data"]["resolution"], "SESSIONS_AVAILABLE");
-        assert_eq!(value["data"]["session_ids"][0], "5g-UE-A-pdu-1");
+        assert_eq!(value["data"]["session_ids"][0],
+            json!({"dataset_id":"OIRAN_5G_PDU_SESSION_DATA_V1","session_id":"5g-UE-A-pdu-1"}));
         assert_eq!(
             value["data"]["capture"]["dataset_id"],
             "OIRAN_5G_PDU_SESSION_DATA_V1"

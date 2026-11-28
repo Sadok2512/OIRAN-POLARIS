@@ -69,9 +69,9 @@ describe('OIRAN 2.8.0 analyzer pillar 7',()=>{
       const summary={session_id:flow.session_id,dataset_id:'dataset-a',ue_context_id:'ue-a',technology:'5G SA',ue_pseudonym:'UE-A',pdu_session_id:'1',procedure:'PDU',start_timestamp:flow.start_timestamp,end_timestamp:flow.end_timestamp,duration_ns:'0',interfaces:['N3'],message_count:1,source_event_count:1,background_event_count:0,correlation_status:'UNKNOWN' as const,decode_completeness:{decoded:1,partial:0,unresolved_fields:0},state:'ACTIVE'};
       vi.mocked(api).mockImplementation(async(path?:string)=>{
         if(path===undefined)return {data:[],meta:{}} as never;
-        if(path===`/sessions/${flow.session_id}`)return {data:{summary},meta:{}} as never;
-        if(path===`/sessions/${flow.session_id}/callflow?limit=100`)return {data:flow,meta:{}} as never;
-        if(path===`/sessions/${flow.session_id}/correlations`)return {data:{status:flow.correlation_status,edges:[]},meta:{}} as never;
+        if(path===`/sessions/${flow.session_id}?dataset_id=dataset-a`)return {data:{summary},meta:{}} as never;
+        if(path===`/sessions/${flow.session_id}/callflow?limit=100&dataset_id=dataset-a`)return {data:flow,meta:{}} as never;
+        if(path===`/sessions/${flow.session_id}/correlations?dataset_id=dataset-a`)return {data:{status:flow.correlation_status,edges:[]},meta:{}} as never;
         throw new Error(`unexpected path ${path}`);
       });
       const client=new QueryClient({defaultOptions:{queries:{retry:false}}});
@@ -95,10 +95,10 @@ describe('OIRAN 2.8.0 analyzer pillar 7',()=>{
       const summary={session_id:'paged',dataset_id:'dataset-a',ue_context_id:'ue-a',technology:'5G SA',ue_pseudonym:'UE-A',pdu_session_id:'1',procedure:'PDU',start_timestamp:'1.0Z',end_timestamp:'1.0Z',duration_ns:'0',interfaces:['N2'],message_count:4,source_event_count:4,background_event_count:0,correlation_status:'UNKNOWN' as const,decode_completeness:{decoded:4,partial:0,unresolved_fields:0},state:'ACTIVE'};
       vi.mocked(api).mockImplementation(async(path?:string)=>{
         if(path===undefined)return {data:[],meta:{}} as never;
-        if(path==='/sessions/paged')return {data:{summary},meta:{}} as never;
-        if(path==='/sessions/paged/callflow?limit=100')return {data:page([makeEvent('evt-A-001',1),makeEvent('evt-A-002',2)],null,'evt-A-002'),meta:{}} as never;
-        if(path==='/sessions/paged/callflow?limit=100&cursor=evt-A-002')return {data:page([makeEvent('evt-A-003',3),makeEvent('evt-A-004',4)],'evt-A-002',null),meta:{}} as never;
-        if(path==='/sessions/paged/correlations')return {data:{status:{N2_N4:'UNKNOWN',N4_N3:'UNKNOWN',E2E:'UNKNOWN'},edges:[]},meta:{}} as never;
+        if(path==='/sessions/paged?dataset_id=dataset-a')return {data:{summary},meta:{}} as never;
+        if(path==='/sessions/paged/callflow?limit=100&dataset_id=dataset-a')return {data:page([makeEvent('evt-A-001',1),makeEvent('evt-A-002',2)],null,'evt-A-002'),meta:{}} as never;
+        if(path==='/sessions/paged/callflow?limit=100&cursor=evt-A-002&dataset_id=dataset-a')return {data:page([makeEvent('evt-A-003',3),makeEvent('evt-A-004',4)],'evt-A-002',null),meta:{}} as never;
+        if(path==='/sessions/paged/correlations?dataset_id=dataset-a')return {data:{status:{N2_N4:'UNKNOWN',N4_N3:'UNKNOWN',E2E:'UNKNOWN'},edges:[]},meta:{}} as never;
         throw new Error(`unexpected path ${path}`);
       });
     });
@@ -110,7 +110,7 @@ describe('OIRAN 2.8.0 analyzer pillar 7',()=>{
       await userEvent.click(screen.getByRole('button',{name:'Next'}));
       expect(await screen.findByText(/3–4 of 4 Served events/)).toBeVisible();
       // No duplicate: page 2's first event is strictly after the cursor.
-      expect(vi.mocked(api)).toHaveBeenCalledWith('/sessions/paged/callflow?limit=100&cursor=evt-A-002');
+      expect(vi.mocked(api)).toHaveBeenCalledWith('/sessions/paged/callflow?limit=100&cursor=evt-A-002&dataset_id=dataset-a');
       // Previous returns to page 1, still ordered by (capture_id, packet, event_id).
       await userEvent.click(screen.getByRole('button',{name:'Previous'}));
       expect(await screen.findByText(/1–2 of 4 Served events/)).toBeVisible();

@@ -925,7 +925,7 @@ pub fn recompute_session_participants(events: &[Value]) -> (String, String, Stri
 /// de 10⁻⁷ (borne d'anniversaire). Si la lecture par seek renvoie un
 /// `event_id` différent de celui demandé, la détection est faite
 /// côté `get_raw_value` et comptée dans `index_hash_collisions`.
-fn hash_event_id(event_id: &str) -> u64 {
+pub(crate) fn hash_event_id(event_id: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     event_id.hash(&mut hasher);
     hasher.finish()

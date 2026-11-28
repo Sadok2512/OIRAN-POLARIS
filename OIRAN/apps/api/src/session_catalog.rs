@@ -371,6 +371,9 @@ pub fn distinct_messages(index: &crate::session_filters::SessionFilterIndex) -> 
 /// protocole, message, param_path, mode).
 #[derive(Deserialize, Default)]
 pub struct SessionsColumnsRequest {
+    pub dataset_id: Option<String>,
+    #[serde(default)]
+    pub pairs: Vec<(String, String)>,
     #[serde(default)]
     pub session_ids: Vec<String>,
     #[serde(default)]

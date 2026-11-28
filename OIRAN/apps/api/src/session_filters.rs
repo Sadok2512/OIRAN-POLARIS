@@ -114,11 +114,39 @@ pub(crate) type SessionKey = (String, String);
 /// (`BTreeMap<SessionKey, SessionFilterEntry>`) ; `SessionFilterEntry: Clone`
 /// était déjà posé depuis 2.10.0. Sur 327 sessions prod (ANR2 7014844628),
 /// un clone ≈ 0,8 MB, exécuté une fois par cycle de publication réussi.
+#[derive(Clone, Default)]
+struct EventOwners {
+    sessions: Vec<SessionKey>,
+    by_hash: std::collections::HashMap<u64, u32>,
+    additional: std::collections::HashMap<u64, Vec<u32>>,
+}
+
+impl EventOwners {
+    fn index_flow(&mut self, key: &SessionKey, flow: &CallFlow) {
+        let Ok(slot) = u32::try_from(self.sessions.len()) else { return };
+        self.sessions.push(key.clone());
+        for event in &flow.events {
+            let hash = crate::read_time_patch::hash_event_id(&event.event_id);
+            match self.by_hash.entry(hash) {
+                std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(slot); }
+                std::collections::hash_map::Entry::Occupied(entry) if *entry.get() != slot => {
+                    let other = self.additional.entry(hash).or_default();
+                    if other.last() != Some(&slot) {
+                        other.push(slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionFilterIndex {
     sessions: BTreeMap<SessionKey, SessionFilterEntry>,
     session_game_counts: BTreeMap<String, usize>,
     pagination_anchors: BTreeMap<String, (String, u64)>,
+    event_owners: std::sync::Arc<EventOwners>,
 }
 
 impl SessionFilterIndex {
@@ -178,6 +206,7 @@ impl SessionFilterIndex {
             sessions: BTreeMap::new(),
             session_game_counts: BTreeMap::new(),
             pagination_anchors: BTreeMap::new(),
+            event_owners: Default::default(),
         }
     }
 
@@ -261,9 +290,19 @@ impl SessionFilterIndex {
             (entry.anchor_capture_id.clone(), entry.first_packet_number),
         );
         let key = (dataset_id.to_owned(), flow.session_id.clone());
+        std::sync::Arc::make_mut(&mut self.event_owners).index_flow(&key, flow);
         if self.sessions.insert(key, entry).is_none() {
             *self.session_game_counts.entry(flow.session_id.clone()).or_default() += 1;
         }
+    }
+
+    pub fn event_candidates(&self, id: &str) -> Vec<SessionKey> {
+        let hash = crate::read_time_patch::hash_event_id(id);
+        let index = &self.event_owners;
+        index.by_hash.get(&hash).into_iter()
+            .chain(index.additional.get(&hash).into_iter().flatten())
+            .map(|slot| index.sessions[*slot as usize].clone())
+            .collect()
     }
 
     pub fn pagination_key<'a>(&'a self, key: &'a SessionKey) -> Option<(&'a str, u64, &'a str, &'a str)> {

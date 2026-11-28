@@ -1,3 +1,4 @@
+import { withDataset } from '../services/datasetScope';
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
@@ -63,6 +64,7 @@ export function SessionExplorer(){
 
   const captureContext=useQuery({queryKey:['capture-context',captureId],queryFn:()=>api<CaptureContext>(`/captures/${encodeURIComponent(captureId)}/context`).then(x=>x.data),enabled:!!captureId});
   const datasetId=requestedDataset||captureContext.data?.dataset?.dataset_id||'';
+  const captureDatasets=captureContext.data?.datasets??[];
   const datasets=useQuery({queryKey:['datasets'],queryFn:()=>api<Dataset[]>('/datasets?page_size=100').then(x=>x.data)});
   const ues=useQuery({queryKey:['ues'],queryFn:()=>api<UeContext[]>('/ues?page_size=100').then(x=>x.data)});
   useEffect(()=>{if(!requestedDataset&&captureContext.data?.dataset?.dataset_id){const next=new URLSearchParams(params);next.delete('dataset');next.delete('dataset_scope');next.set('dataset_id',captureContext.data.dataset.dataset_id);setParams(next,{replace:true})}},[captureContext.data?.dataset?.dataset_id,requestedDataset,params,setParams]);
@@ -109,9 +111,11 @@ export function SessionExplorer(){
   const activeError = advancedActive ? filteredSessions.error : sessions.error;
 
   const selectedId=route.sessionId??activeData?.data[0]?.session_id;
-  const selectedBelongs=!selectedId||activeData?.data.some(session=>session.session_id===selectedId);
-  const detail=useQuery({queryKey:['session',selectedId],queryFn:()=>api<Detail>(`/sessions/${selectedId}`).then(x=>x.data),enabled:!!selectedId&&selectedBelongs});
-  const events=useQuery({queryKey:['session-events',selectedId,eventPage,tab],queryFn:()=>api<CallFlowEvent[]>(`/sessions/${selectedId}/events?page=${eventPage}&page_size=12&association=${tab==='background'?'BACKGROUND':'SESSION'}`),enabled:!!selectedId&&selectedBelongs&&(tab==='messages'||tab==='background')});
+  const selectedDatasetId=datasetId||(!route.sessionId?activeData?.data[0]?.dataset_id:undefined);
+  const selectedBelongs=!selectedId||activeData?.data.some(session=>session.session_id===selectedId&&(!selectedDatasetId||session.dataset_id===selectedDatasetId));
+  const sessionPath=`/sessions/${encodeURIComponent(selectedId??'')}`;
+  const detail=useQuery({queryKey:['session',selectedDatasetId,selectedId],queryFn:()=>api<Detail>(withDataset(sessionPath,selectedDatasetId)).then(x=>x.data),enabled:!!selectedId&&selectedBelongs});
+  const events=useQuery({queryKey:['session-events',selectedDatasetId,selectedId,eventPage,tab],queryFn:()=>api<CallFlowEvent[]>(withDataset(`${sessionPath}/events?page=${eventPage}&page_size=12&association=${tab==='background'?'BACKGROUND':'SESSION'}`,selectedDatasetId)),enabled:!!selectedId&&selectedBelongs&&(tab==='messages'||tab==='background')});
   const update=(key:string,value:string,clearCapture=false)=>{const next=new URLSearchParams(params);value?next.set(key,value):next.delete(key);next.delete('dataset');next.delete('page');next.delete('session_id');if(clearCapture){next.delete('capture_id');next.delete('probe_id')}setSessionPage(1);setEventPage(1);setParams(next)};
   const updateDataset=(value:string)=>{const next=new URLSearchParams(params);next.delete('dataset');next.delete('dataset_id');next.delete('dataset_scope');next.delete('capture_id');next.delete('probe_id');next.delete('page');next.delete('session_id');if(value.startsWith('scope:'))next.set('dataset_scope',value.slice(6));else if(value)next.set('dataset_id',value);setSessionPage(1);setEventPage(1);setParams(next)};
   const contextParams=useMemo(()=>{const next=new URLSearchParams(params);next.delete('page');next.delete('search');return next},[params]);
@@ -162,6 +166,9 @@ export function SessionExplorer(){
   ],[contextParams]);
   if(activeLoading||datasets.isLoading||ues.isLoading||captureContext.isLoading)return <LoadingState/>;
   const error=activeError||datasets.error||ues.error||captureContext.error;if(error)return <ErrorState error={error as Error} retry={()=>{void (advancedActive ? filteredSessions.refetch() : sessions.refetch());void datasets.refetch();void ues.refetch();void captureContext.refetch()}}/>;
+  if(captureId&&!datasetId&&captureDatasets.length>1)return <section className="panel page-intro">
+    <div><h1>Select a dataset</h1>{captureDatasets.map(item=><button key={item.dataset_id} className="btn" onClick={()=>{const next=new URLSearchParams(params);next.set('dataset_id',item.dataset_id);setParams(next)}}>{item.display_name||item.dataset_id}</button>)}</div>
+  </section>;
   if(captureId&&captureContext.data?.resolution==='DATASET_UNAVAILABLE')return <DatasetUnavailable captureId={captureId} reason={captureContext.data.capture.error??captureContext.data.reason}/>;
   const selectedDataset=datasets.data?.find(item=>item.dataset_id===datasetId);
   const hasObservedLte=datasets.data?.some(item=>item.technology==='LTE')??false;

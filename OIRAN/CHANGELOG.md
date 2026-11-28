@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.212 / web 2.14.7 — dataset-scoped investigation
+
+Resolve shared session, event and packet identifiers within their dataset. Reject ambiguous lookups and bind pagination, exports, trace links and web caches to the dataset.
+
 ## oiran-api 2.21.209 / live-probe 0.7.12 — dataset-qualified session filtering
 
 Keep separate rows in GET and POST session lists, along with dataset-qualified filter evidence and pagination cursors. Read LTE filter evidence from the selected run. Report queryable pairs separately in health, show the identity source for shared session IDs, and reject ambiguous legacy cursors.
