@@ -22115,6 +22115,84 @@ Content-Length: 0\r\n\
     }
 
     #[test]
+    fn disk_publication_persists_the_n4_sibling_from_the_source() {
+        let root = temporary_root("n4-siblings-persisted");
+        let dataset_dir = root.join("dataset");
+        prepare_dataset_directory(&dataset_dir).unwrap();
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(), false, root.join("key"),
+        ).unwrap();
+
+        manager.in_memory_session_events_limit.store(0, Ordering::SeqCst);
+        let identifier = |name: &str, value: &str| NamedValue {
+            name: name.into(), value: value.into(), pseudonymized: false,
+        };
+        let tunnel = |teid: &str, ip: &str| InformationElement {
+            id: None, name: "F-TEID".into(), length: 0,
+            value: Some(format!("teid={teid},ipv4={ip}")), raw_sha256: None,
+            status: DecodeStatus::Decoded,
+        };
+        let mut anchor = keepalive_event(
+            "n2-anchor", "N2", Protocol::Ngap, "PDUSessionResourceSetupRequest",
+            "192.0.2.10", "192.0.2.30", "n2-fixture", 1,
+        );
+        anchor.session_identifiers = vec![
+            identifier("ran_ue_ngap_id", "1"), identifier("pdu_session_id", "1"),
+        ];
+        anchor.information_elements = vec![tunnel("0x000064d3", "192.0.2.20")];
+        let pfcp = |id, name, interface, packet| keepalive_event(
+            id, interface, Protocol::Pfcp, name, "192.0.2.30", "192.0.2.20",
+            "n4-fixture", packet,
+        );
+        let sequence = || identifier("pfcp_sequence", "2209");
+        let mut sibling = pfcp("n4-sibling", "PFCP Session Establishment Response", "N4", 1);
+        sibling.session_identifiers = vec![sequence()];
+        let mut seed = pfcp("n4-seed", "PFCP Session Establishment Request", "N4", 2);
+        seed.session_identifiers = vec![sequence(), identifier("f_seid", "0x10")];
+        seed.information_elements = vec![tunnel("0x000064d3", "192.0.2.20")];
+        let mut heartbeat = pfcp("n4-heartbeat", "PFCP Heartbeat Request", "N4", 3);
+        heartbeat.session_identifiers = vec![sequence()];
+        let mut other = pfcp("other-interface", "PFCP Session Establishment Request", "Sxa", 4);
+        other.session_identifiers = vec![sequence()];
+        let mut aggregator = N3FlowAggregator::default();
+        let mut packet = keepalive_event(
+            "gpdu", "N3", Protocol::Gtpu, "G-PDU", "192.0.2.10", "192.0.2.20",
+            "n3-fixture", 1,
+        );
+        packet.direction = event_schema::Direction::Uplink;
+        packet.message_type = 255;
+        packet.session_identifiers = vec![
+            identifier("teid", "0x000064d3"), identifier("ue_ip", "198.51.100.4"),
+        ];
+        aggregator.observe(packet).unwrap();
+        let mut events = vec![anchor, sibling, seed, heartbeat, other];
+        events.extend(aggregator.finish());
+        for event in &mut events {
+            event.packet_references[0].source_file =
+                format!("/captures/fixture/{}.pcapng", event.capture_id);
+        }
+        write_jsonl(
+            &dataset_dir.join("oiran_events.jsonl"),
+            &events.iter().map(NormalizedEvent::to_json).collect::<Vec<_>>(),
+        );
+        let dataset = manager.publish_events_to_dataset_dir(
+            CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &dataset_dir,
+            "dataset".into(), None, BTreeMap::new(), BTreeMap::new(), Vec::new(),
+            None, Vec::new(), 0, None, Vec::new(),
+        ).unwrap();
+        assert_eq!(dataset.session_ids.len(), 1);
+        let flow: CallFlow = serde_json::from_slice(&fs::read(
+            dataset_dir.join("callflows").join(format!("{}.json", dataset.session_ids[0])),
+        ).unwrap()).unwrap();
+        assert!(flow.events.iter().any(|event| event.event_id == "n4-seed"));
+        let pfcp_ids: Vec<_> = flow.events.iter()
+            .filter(|event| event.protocol == "PFCP")
+            .map(|event| event.event_id.as_str())
+            .collect();
+        assert_eq!(pfcp_ids, ["n4-sibling", "n4-seed"]);
+    }
+
+    #[test]
     fn published_n3_callflow_counts_both_directions_when_downlink_teid_is_reused() {
         use event_schema::Direction;
         let root = temporary_root("n3-duplex-published-counts");
