@@ -2875,7 +2875,11 @@ impl CaptureManager {
     }
 
     pub fn callflow(&self, dataset_id: &str, session_id: &str) -> Option<CallFlow> {
-        let path = self.callflow_path(dataset_id, session_id)?;
+        self.callflow_with_pfcp_status(dataset_id, session_id).map(|(flow, _)| flow)
+    }
+
+    pub fn callflow_with_pfcp_status(&self, dataset_id: &str, session_id: &str) -> Option<(CallFlow, bool)> {
+        let (path, reconciled) = self.callflow_location(dataset_id, session_id)?;
         let mut flow: CallFlow = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
         // 2.21.154 — l'IMEISV masqué est servi sous son nom d'équipement,
         // pas sous `subscriber_pseudonym` (correction à la lecture) : jetons
@@ -2888,7 +2892,7 @@ impl CaptureManager {
             // 2.21.155 — la 5G-S-TMSI sous son nom d'identité temporaire.
             callflow_schema::relabel_subscriber_tokens(&mut event.decoded_ie_tree, &temporary, callflow_schema::S_TMSI_PSEUDONYM);
         }
-        Some(flow)
+        Some((flow, reconciled))
     }
 
     /// 2.18.12 — signature (taille, mtime ns) du fichier callflow d'une
@@ -2916,24 +2920,30 @@ impl CaptureManager {
     }
 
     fn callflow_path(&self, dataset_id: &str, session_id: &str) -> Option<PathBuf> {
+        self.callflow_location(dataset_id, session_id).map(|(path, _)| path)
+    }
+
+    fn callflow_location(&self, dataset_id: &str, session_id: &str) -> Option<(PathBuf, bool)> {
         if !safe_identifier(session_id) {
             return None;
         }
-        let (stored_dataset_id, capture_id, callflows_path) = {
+        let (stored_dataset_id, capture_id, callflows_path, reconciled) = {
             let datasets = self.datasets.lock().unwrap();
             let dataset = datasets.get(dataset_id)?;
             (
                 dataset.dataset_id.clone(),
                 dataset.capture_id.clone(),
                 dataset.callflows_path.clone().unwrap_or_else(|| "callflows".into()),
+                dataset.pfcp_reconciled_session_ids.contains(session_id),
             )
         };
         let dataset_root = self.dataset_root_for(&stored_dataset_id, &capture_id);
-        Some(
+        Some((
             dataset_root
                 .join(callflows_path)
                 .join(format!("{session_id}.json")),
-        )
+            reconciled,
+        ))
     }
 
     /// 2.14.8 (ANR1 #10) — chemin du répertoire racine du dataset
@@ -2984,11 +2994,6 @@ impl CaptureManager {
         ))
     }
 
-    pub fn pfcp_membership_is_persisted(&self, dataset_id: &str, session_id: &str) -> bool {
-        self.datasets.lock().unwrap().get(dataset_id)
-            .is_some_and(|dataset| dataset.pfcp_reconciled_session_ids.contains(session_id))
-    }
-
     fn dataset_root_for(&self, stored_dataset_id: &str, capture_id: &str) -> PathBuf {
         if stored_dataset_id.starts_with("derived-") {
             self.root
@@ -3012,7 +3017,18 @@ impl CaptureManager {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<Option<Value>, String> {
-        let Some(path) = self.callflow_path(dataset_id, session_id) else {
+        self.callflow_page_with_pfcp_status(dataset_id, session_id, cursor, limit)
+            .map(|page| page.map(|(value, _)| value))
+    }
+
+    pub fn callflow_page_with_pfcp_status(
+        &self,
+        dataset_id: &str,
+        session_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Option<(Value, bool)>, String> {
+        let Some((path, reconciled)) = self.callflow_location(dataset_id, session_id) else {
             return Ok(None);
         };
         if !path.is_file() {
@@ -3032,7 +3048,7 @@ impl CaptureManager {
             callflow_schema::relabel_masked_imeisv(events, &tokens);
             callflow_schema::relabel_subscriber_tokens(events, &temporary, callflow_schema::S_TMSI_PSEUDONYM);
         }
-        Ok(Some(page))
+        Ok(Some((page, reconciled)))
     }
 
     /// Resolves a persisted call flow without cloning `LiveDataset.discovery`.

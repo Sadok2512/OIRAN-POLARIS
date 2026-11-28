@@ -8927,7 +8927,13 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
             // idempotente (compteurs inchangés).
             let items = flow_value["events"].as_array().cloned().unwrap_or_default();
             (items, reference_pfcp_sources(state), true)
-        } else if let Some((dataset_id, flow)) = live_flow_for(state, id) {
+        } else if let Some((dataset_id, flow, reconciled)) = state.inner.capture_manager
+            .dataset_id_for_session(id)
+            .and_then(|dataset_id| {
+                state.inner.capture_manager.callflow_with_pfcp_status(&dataset_id, id)
+                    .map(|(flow, reconciled)| (dataset_id, flow, reconciled))
+            })
+        {
             let items = serde_json::to_value(flow.events)
                 .ok()
                 .and_then(|value| value.as_array().cloned())
@@ -8935,7 +8941,7 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
             (
                 items,
                 state.inner.capture_manager.dataset_events_source(&dataset_id),
-                !state.inner.capture_manager.pfcp_membership_is_persisted(&dataset_id, id),
+                !reconciled,
             )
         } else {
             match state.inner.lte_evidence_store.callflow_page_by_session(
@@ -9170,42 +9176,35 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
         return callflow_read_error("CALLFLOW_LIMIT_INVALID");
     }
     let cursor = query.cursor.as_deref();
+    let manager = &state.inner.capture_manager;
     let result = if let Some(path) = flow_path_for(state, id) {
-        read_callflow_page(path, cursor, limit).map(Some)
+        read_callflow_page(path, cursor, limit).map(|value| Some((value, false)))
     } else if let Some(flow_value) = flow_value_for(state, id) {
-        callflow_page_from_value(flow_value, cursor, limit).map(Some)
+        callflow_page_from_value(flow_value, cursor, limit).map(|value| Some((value, false)))
     } else {
-        match state
-            .inner
-            .capture_manager
-            .callflow_page_by_session(id, cursor, limit)
-        {
-            Ok(Some(value)) => Ok(Some(value)),
-            Ok(None) => state
-                .inner
-                .lte_evidence_store
+        let live_page = manager.dataset_id_for_session(id).map_or(Ok(None), |dataset_id| {
+            manager.callflow_page_with_pfcp_status(&dataset_id, id, cursor, limit)
+        });
+        match live_page {
+            Ok(Some(page)) => Ok(Some(page)),
+            Ok(None) => state.inner.lte_evidence_store
                 .callflow_page_by_session(id, cursor, limit)
+                .map(|page| page.map(|value| (value, false)))
                 .map_err(|error| error.to_string()),
             Err(error) => Err(error),
         }
     };
     match result {
-        Ok(Some(mut value)) => {
-            // 2.21.70 (ordre #9 7006855142) — dataset root et clés PFCP
-            // de la SESSION COMPLÈTE calculées UNE fois par requête,
-            // indépendamment du curseur. Les deux chemins (insertion page 1,
-            // comptage total pour toutes les pages) utilisent les MÊMES
-            // clés — garantie que `total_events` est cohérent.
-            let sources = if flow_value_for(state, id).is_some() {
+        Ok(Some((mut value, reconciled))) => {
+            // Legacy callflows reconcile against the full persisted session,
+            // so membership counts remain stable across pages.
+            let sources = if reconciled {
+                None
+            } else if flow_value_for(state, id).is_some() {
                 reference_pfcp_sources(state)
             } else {
                 live_flow_for(state, id).and_then(|(dataset_id, _)| {
-                    let manager = &state.inner.capture_manager;
-                    if manager.pfcp_membership_is_persisted(&dataset_id, id) {
-                        None
-                    } else {
-                        manager.dataset_events_source(&dataset_id)
-                    }
+                    manager.dataset_events_source(&dataset_id)
                 })
             };
             let session_keys = if sources.is_some() {
@@ -12517,9 +12516,6 @@ mod tests {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         ).unwrap();
         state.inner.capture_manager.recover_continuous_dataset_from_disk(&base).unwrap();
-        assert!(state.inner.capture_manager.pfcp_membership_is_persisted(
-            CONTINUOUS_DATASET_ID, session_id,
-        ));
         for route in ["events?protocol=PFCP", "callflow?limit=256"] {
             let response = router(state.clone(), None)
                 .oneshot(req(&format!("/api/v1/sessions/{session_id}/{route}"), true))
