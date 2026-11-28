@@ -10764,14 +10764,64 @@ mod tests {
     #[tokio::test]
     async fn session_population_routes_preserve_shared_session_pairs() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-        let mut config = test_config(workspace, "session-population-v2");
+        if let Some(snapshot) = std::env::var_os("OIRAN_LOT24_STABLE_SNAPSHOT") {
+            let baseline_workspace = std::env::var_os("OIRAN_LOT24_WORKSPACE").map(PathBuf::from);
+            let baseline_workspace = baseline_workspace.as_deref().unwrap_or(workspace);
+            let mut singleton = test_config(baseline_workspace, "session-single-owner");
+            singleton.capture_root = temporary_directory("session-single-owner");
+            singleton.operator_token_sha256 = Some(sha256_hex(b"fixture-operator"));
+            let singleton = AppState::load(singleton).unwrap();
+            let id = singleton.inner.primary_session_id.clone();
+            let singleton = router(singleton, None);
+            let mut observed = BTreeMap::new();
+            for uri in [
+                format!("/api/v1/sessions/{id}"),
+                format!("/api/v1/sessions/{id}/procedures"),
+                format!("/api/v1/sessions/{id}/events"),
+                format!("/api/v1/sessions/{id}/callflow"),
+                format!("/api/v1/sessions/{id}/correlations"),
+                format!("/api/v1/exports/callflow/{id}?format=json"),
+            ] {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut value = loop {
+                    let response = singleton.clone().oneshot(Request::builder()
+                        .uri(&uri).body(Body::empty()).unwrap()).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                    let value = json_body(response).await;
+                    if value["meta"]["read_time_patch"]["status"] != "index_building" {
+                        break value;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "read-time index did not warm");
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                };
+                if let Some(meta) = value["meta"].as_object_mut() {
+                    meta.remove("api_version");
+                } else if value["meta"].is_null() {
+                    value.as_object_mut().unwrap().remove("meta");
+                }
+                observed.insert(uri, sha256_hex(&serde_json::to_vec(&value).unwrap()));
+            }
+            if std::env::var_os("OIRAN_LOT24_WRITE_STABLE_SNAPSHOT").is_some() {
+                fs::write(snapshot, serde_json::to_vec(&observed).unwrap()).unwrap();
+            } else {
+                let expected = serde_json::from_slice::<BTreeMap<String, String>>(&fs::read(snapshot).unwrap()).unwrap();
+                assert_eq!(observed, expected, "single-owner responses differ from the baseline");
+            }
+        }
+        let mut config = test_config(workspace, "session-detail-scope");
         config.reference_dataset_enabled = false;
-        config.capture_root = temporary_directory("session-population-v2");
+        config.operator_token_sha256 = Some(sha256_hex(b"fixture-operator"));
+        config.capture_root = temporary_directory("session-detail-scope");
+        let vault = config.identity_vault_path.clone();
+        let pseudonym = "psn-fixture-shared-scope";
         let mut flow: Value = serde_json::from_slice(
             &fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap(),
         ).unwrap();
         let session_id = "5g-session-shared";
         flow["session_id"] = json!(session_id);
+        flow["events"][0]["decoded_ie_tree"] = json!([{"name":"subscriber_pseudonym","value":pseudonym}]);
+        let pcap = workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N2.pcapng");
+        flow["events"][0]["packet_references"][0]["source_file"] = json!(pcap);
 
         for (capture_id, dataset_id) in [("capture-a", "dataset-a"), ("capture-b", "dataset-b")] {
             flow["events"][0]["message_name"] = json!(format!("marker-{dataset_id}"));
@@ -10803,7 +10853,167 @@ mod tests {
         for dataset_id in ["dataset-a", "dataset-b"] {
             assert!(state.inner.capture_manager.callflow(dataset_id, session_id).is_some());
         }
+        let vault_size = fs::metadata(&vault).unwrap().len();
         let app = router(state.clone(), None);
+        let detail_routes = [
+            "", "/procedures", "/events", "/callflow", "/correlations", "/identities",
+            "/throughput/stream",
+        ];
+        for route in detail_routes {
+            let response = app.clone().oneshot(Request::builder()
+                .uri(format!("/api/v1/sessions/{session_id}{route}"))
+                .header(header::AUTHORIZATION, "Bearer fixture-operator")
+                .body(Body::empty()).unwrap()).await.unwrap();
+            let status = response.status();
+            assert_eq!(status, StatusCode::CONFLICT, "ambiguous route {route}");
+            let body = json_body(response).await;
+            assert_eq!(body["error"]["code"], "SESSION_AMBIGUOUS");
+            assert_eq!(body["error"]["candidates"], json!(["dataset-a", "dataset-b"]));
+            assert!(body.get("data").is_none());
+        }
+        for route in ["", "/procedures", "/events", "/callflow", "/correlations", "/identities"] {
+            for dataset in ["dataset-a", "dataset-b"] {
+                let response = app.clone().oneshot(Request::builder()
+                    .uri(format!("/api/v1/sessions/{session_id}{route}?dataset_id={dataset}"))
+                    .header(header::AUTHORIZATION, "Bearer fixture-operator")
+                    .body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "route {route}, qualified by {dataset}");
+                let body = json_body(response).await;
+                match route {
+                    "" => assert_eq!(body["data"]["summary"]["dataset_id"], dataset),
+                    "/events" => assert_eq!(body["data"][0]["message_name"], format!("marker-{dataset}")),
+                    "/callflow" => assert_eq!(body["data"]["events"][0]["message_name"], format!("marker-{dataset}")),
+                    "/identities" => {
+                        assert_eq!(body["meta"]["identities_status"], "dataset_scoped_events_only");
+                        assert_eq!(body["data"]["subscriber_pseudonym"], pseudonym);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(fs::metadata(vault).unwrap().len(), vault_size);
+        let create_trace = Request::builder().method("POST").uri("/api/v1/live/traces")
+            .header(header::AUTHORIZATION, "Bearer fixture-operator")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:fixture-operator"))
+            .body(Body::from(json!({
+                "key_type":"pseudonym", "value":pseudonym, "duration_s":60, "interfaces":[]
+            }).to_string())).unwrap();
+        let created = app.clone().oneshot(create_trace).await.unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created = json_body(created).await;
+        let trace_id = created["data"]["trace_id"].as_str().unwrap();
+        let observations = app.clone().oneshot(req(
+            &format!("/api/v1/live/traces/{trace_id}/sessions"), false,
+        )).await.unwrap();
+        assert_eq!(observations.status(), StatusCode::OK);
+        let observations = json_body(observations).await;
+        let trace_pairs: BTreeSet<_> = observations["data"]["sessions"].as_array().unwrap().iter().map(|row| (
+            row["dataset_id"].as_str().unwrap(), row["session_id"].as_str().unwrap(),
+        )).collect();
+        assert_eq!(trace_pairs, BTreeSet::from([("dataset-a", session_id), ("dataset-b", session_id)]));
+        let request = |uri: String| Request::builder()
+            .uri(uri)
+            .header(header::AUTHORIZATION, "Bearer fixture-operator")
+            .body(Body::empty()).unwrap();
+        let fixture_event = &flow["events"][0];
+        let fixture_ref = &fixture_event["packet_references"][0];
+        let event_id = fixture_event["event_id"].as_str().unwrap();
+        let packet_id = packet_id_for(fixture_event, fixture_ref);
+        let export = format!("/api/v1/exports/callflow/{session_id}?format=json");
+        for (uri, join, takes_marker) in [
+            (export.as_str(), "&", true),
+            (&format!("/api/v1/events/{event_id}"), "?", true),
+            (&format!("/api/v1/events/{event_id}/provenance"), "?", false),
+            (&format!("/api/v1/packets/{packet_id}"), "?", true),
+        ] {
+            let ambiguous = app.clone().oneshot(request(uri.to_owned())).await.unwrap();
+            assert_eq!(ambiguous.status(), StatusCode::CONFLICT, "{uri}");
+            let error = json_body(ambiguous).await;
+            assert_eq!(error["error"]["code"], "SESSION_AMBIGUOUS");
+            assert_eq!(error["error"]["candidates"], json!(["dataset-a", "dataset-b"]));
+            assert!(error.get("data").is_none());
+            for dataset in ["dataset-a", "dataset-b"] {
+                let response = app.clone().oneshot(request(format!("{uri}{join}dataset_id={dataset}"))).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{uri} for {dataset}");
+                let body = json_body(response).await;
+                let body = body.get("data").unwrap_or(&body);
+                assert_eq!(body["dataset_id"], dataset, "{uri}");
+                assert_eq!(body["session_id"], session_id, "{uri}");
+                if takes_marker {
+                    let event = body["events"].as_array().map(|events| &events[0]).unwrap_or(body);
+                    assert_eq!(event["message_name"], format!("marker-{dataset}"), "{uri}");
+                }
+            }
+        }
+        let packet_population = app.clone().oneshot(request(format!(
+            "/api/v1/packets?event_id={event_id}&page_size=100",
+        ))).await.unwrap();
+        let packet_population = json_body(packet_population).await;
+        assert_eq!(packet_population["meta"]["total"], 2);
+        let triples: BTreeSet<_> = packet_population["data"].as_array().unwrap().iter().map(|row| (
+            row["dataset_id"].as_str().unwrap(),
+            row["session_id"].as_str().unwrap(),
+            row["packet_id"].as_str().unwrap(),
+        )).collect();
+        assert_eq!(triples, BTreeSet::from([
+            ("dataset-a", session_id, packet_id.as_str()), ("dataset-b", session_id, packet_id.as_str()),
+        ]));
+        let capture_id = fixture_event["capture_id"].as_str().unwrap();
+        let packet_number = fixture_ref["packet_number"].as_u64().unwrap();
+        let dissect = format!("/api/v1/packets/{capture_id}/{packet_number}/dissect");
+        let mut matching = None;
+        for suffix in ["", "?dataset_id=dataset-a", "?dataset_id=dataset-b"] {
+            let response = app.clone().oneshot(request(format!("{dissect}{suffix}"))).await.unwrap();
+            let status = response.status();
+            assert!(matches!(status, StatusCode::OK | StatusCode::NOT_IMPLEMENTED), "{dissect}{suffix} returned {status}");
+            let body = json_body(response).await;
+            if let Some(expected) = &matching {
+                assert_eq!(&body, expected);
+            } else {
+                matching = Some(body);
+            }
+        }
+        for uri in ["/api/v1/captures/capture-a", "/api/v1/captures/capture-a/context"] {
+            let response = app.clone().oneshot(request(uri.to_owned())).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_body(response).await["data"]["session_ids"],
+                json!([{"dataset_id":"dataset-a","session_id":session_id}]));
+        }
+        let first = app.clone().oneshot(request(format!(
+            "/api/v1/sessions/{session_id}/callflow?dataset_id=dataset-b&limit=1",
+        ))).await.unwrap();
+        let first = json_body(first).await;
+        let cursor = first["data"]["pagination"]["next_cursor"].as_str().unwrap()
+            .bytes().map(|byte| format!("%{byte:02X}")).collect::<String>();
+        let page_uri = format!("/api/v1/sessions/{session_id}/callflow?limit=1&cursor={cursor}");
+        let wrong = app.clone().oneshot(request(format!("{page_uri}&dataset_id=dataset-a"))).await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(wrong).await["error"]["code"], "CURSOR_DATASET_MISMATCH");
+        let next = app.clone().oneshot(request(format!("{page_uri}&dataset_id=dataset-b"))).await.unwrap();
+        assert_eq!(next.status(), StatusCode::OK);
+        let next = json_body(next).await;
+        assert_ne!(next["data"]["events"][0]["event_id"], first["data"]["events"][0]["event_id"]);
+        assert_eq!(next["data"]["pagination"]["total_events"], first["data"]["pagination"]["total_events"]);
+        let columns = |payload: Value| Request::builder()
+            .method("POST").uri("/api/v1/sessions/columns")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string())).unwrap();
+        let ambiguous = app.clone().oneshot(columns(json!({
+            "session_ids": [session_id], "columns": ["dataset_id", "session_id"],
+        }))).await.unwrap();
+        assert_eq!(ambiguous.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(ambiguous).await["error"]["ambiguous_session_ids"], json!([session_id]));
+        let scoped_columns = app.clone().oneshot(columns(json!({
+            "pairs": [["dataset-b", session_id]], "columns": ["dataset_id", "session_id"],
+        }))).await.unwrap();
+        assert_eq!(scoped_columns.status(), StatusCode::OK);
+        assert_eq!(json_body(scoped_columns).await["data"][0]["dataset_id"], "dataset-b");
+        let missing = app.clone().oneshot(req(
+            &format!("/api/v1/sessions/{session_id}?dataset_id=unknown"), false,
+        )).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_body(missing).await["error"]["code"], "DATASET_NOT_FOUND");
         let pairs = |page: &Value| -> Vec<(String, String)> {
             page["data"].as_array().unwrap().iter().map(|row| (
                 row["dataset_id"].as_str().unwrap().to_owned(),
