@@ -4186,10 +4186,11 @@ impl ReaderHooks for ThroughputHooks<'_> {
     }
     fn observe(&mut self, event: &event_schema::NormalizedEvent) {
         let session_id = crate::throughput::resolve_session_id_for_event(self.state, event);
-        self.state
-            .inner
-            .throughput
-            .observe_event(event, session_id.as_deref());
+        let dataset_id = self.state.inner.manifest.get("scenario_id")
+            .and_then(Value::as_str).unwrap_or_default();
+        self.state.inner.throughput.observe_event(
+            event, session_id.as_deref().map(|session| (dataset_id, session)),
+        );
     }
 }
 
@@ -5457,7 +5458,7 @@ pub(crate) async fn sessions_for_trace(
 }
 
 fn correlate_sessions_by_pseudonyms(state: &AppState, pseudos: &HashSet<String>) -> Vec<Value> {
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut matches: Vec<Value> = Vec::new();
     let session_matches = |session_id: &str| -> bool {
         match state.inner.identity_vault.for_session(session_id) {
@@ -5469,22 +5470,35 @@ fn correlate_sessions_by_pseudonyms(state: &AppState, pseudos: &HashSet<String>)
             Err(_) => false,
         }
     };
+    let reference = state.reference_filter_dataset_id();
+    let (live, lte) = crate::session_population_sources(state);
+    let owners = crate::session_population_owners(state, Some(reference), &live, &lte);
+    let shared = |id: &str| owners.get(id).is_some_and(|owners| owners.len() > 1);
+    let scoped_matches = |flow: &callflow_schema::CallFlow| {
+        let journey = crate::subscriber_journey::JourneyIndex::from_flows(std::iter::once(flow));
+        pseudos.iter().any(|pseudonym| !journey.sessions(pseudonym).is_empty())
+    };
     for flow in state.inner.flows.values() {
-        if session_matches(&flow.session_id) && seen.insert(flow.session_id.clone()) {
+        if (if shared(&flow.session_id) { scoped_matches(flow) } else { session_matches(&flow.session_id) })
+            && seen.insert((reference.to_owned(), flow.session_id.clone()))
+        {
             matches.push(json!({
                 "session_id": flow.session_id,
+                "dataset_id": reference,
                 "technology": flow.technology,
                 "source": "flows",
             }));
         }
     }
-    for dataset in state.inner.capture_manager.datasets() {
+    for dataset in &live {
         for session_id in &dataset.session_ids {
-            if seen.contains(session_id) {
-                continue;
-            }
-            if session_matches(session_id) {
-                seen.insert(session_id.clone());
+            let matches_scoped = if shared(session_id) {
+                state.inner.capture_manager.callflow(&dataset.dataset_id, session_id)
+                    .is_some_and(|flow| scoped_matches(&flow))
+            } else {
+                session_matches(session_id)
+            };
+            if matches_scoped && seen.insert((dataset.dataset_id.clone(), session_id.clone())) {
                 matches.push(json!({
                     "session_id": session_id,
                     "dataset_id": dataset.dataset_id,

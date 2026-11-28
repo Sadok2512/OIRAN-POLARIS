@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.212 / web 2.14.7 — dataset-scoped investigation
+
+Resolve shared session, event and packet identifiers within their dataset. Reject ambiguous lookups and bind pagination, exports, trace links and web caches to the dataset.
+
 ## oiran-api 2.21.211 — require a unique observed PFCP SEID allocation
 
 Session events and callflow return HTTP 503 with `PFCP_INDEX_UNAVAILABLE` if PFCP sibling reconciliation cannot read the index or the reference manifest is unreadable or invalid. Failures log their operation and cause without session identifiers.

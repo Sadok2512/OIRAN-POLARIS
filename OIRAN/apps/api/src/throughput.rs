@@ -38,7 +38,7 @@ use std::{
 use tokio::sync::broadcast;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 
-use crate::{api_error, epoch_seconds, flow_for, live_flow_for, AppState};
+use crate::{api_error, epoch_seconds, AppState};
 
 /// Nombre maximum de sessions avec un stream actif (aligné sur
 /// `MAX_INGESTED_SEGMENTS_PER_SCAN` pour cohérence).
@@ -159,7 +159,7 @@ impl SessionStreamState {
 }
 
 pub(crate) struct ThroughputRegistry {
-    sessions: Mutex<HashMap<String, SessionStreamState>>,
+    sessions: Mutex<HashMap<(String, String), SessionStreamState>>,
     /// Compteur monotone des octets perdus lors de la rotation des
     /// fichiers pcap (= fichiers disparus avant lecture complète).
     /// 2.21.78 (correction 7013902603) : ne compte **que** la partie
@@ -313,7 +313,7 @@ impl ThroughputRegistry {
         self.unmapped_teid_events.load(Ordering::Relaxed)
     }
 
-    fn purge(map: &mut HashMap<String, SessionStreamState>) {
+    fn purge(map: &mut HashMap<(String, String), SessionStreamState>) {
         let now = epoch_seconds();
         map.retain(|_, state| state.expires_at > now);
     }
@@ -321,11 +321,11 @@ impl ThroughputRegistry {
     /// Consomme un `NormalizedEvent` GTP-U décodé ; met à jour les
     /// buckets de la session associée (si le TEID est mappé).
     /// Appelé par `live_trace::start_reader` juste après `route_normalized`.
-    pub(crate) fn observe_event(&self, event: &NormalizedEvent, session_id: Option<&str>) {
+    pub(crate) fn observe_event(&self, event: &NormalizedEvent, owner: Option<(&str, &str)>) {
         if event.protocol.as_str() != "GTP-U" {
             return;
         }
-        let Some(session_id) = session_id else {
+        let Some((dataset_id, session_id)) = owner else {
             self.bump_unmapped_teid();
             return;
         };
@@ -359,7 +359,7 @@ impl ThroughputRegistry {
             / 1_000_000;
 
         let mut sessions = self.sessions.lock().unwrap();
-        let Some(state) = sessions.get_mut(session_id) else {
+        let Some(state) = sessions.get_mut(&(dataset_id.to_owned(),session_id.to_owned())) else {
             // Aucun stream actif pour cette session — on n'alimente pas
             // (évite un accumulateur sans consommateur).
             return;
@@ -439,15 +439,9 @@ impl ThroughputRegistry {
 
 #[derive(Deserialize, Default)]
 pub(crate) struct StreamQuery {
+    dataset_id: Option<String>,
     #[serde(default)]
     last_event_id: Option<u64>,
-}
-
-/// Résout un `session_id` connu — flow en mémoire ou live flow ingéré.
-/// Si inconnu, 404 symétrique (même code et payload qu'une session
-/// existante sans trafic).
-fn session_exists(state: &AppState, id: &str) -> bool {
-    flow_for(state, id).is_some() || live_flow_for(state, id).is_some()
 }
 
 /// 2.21.78 (ordre #9 7013448739) — Résolution TEID → `session_id`
@@ -526,13 +520,17 @@ pub(crate) async fn stream_for_session(
                 .and_then(|v| v.parse::<u64>().ok())
         })
         .unwrap_or(0);
-    if !session_exists(&state, &id) {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "SESSION_NOT_FOUND",
-            "unknown session id",
-        );
-    }
+    let state_for_owner = state.clone();
+    let session_for_owner = id.clone();
+    let owner = tokio::task::spawn_blocking(move || {
+        crate::resolve_session_owner(&state_for_owner, &session_for_owner, query.dataset_id.as_deref())
+    }).await;
+    let dataset_id = match owner {
+        Ok(Ok(owner)) => owner.dataset_id,
+        Ok(Err(error)) => return error,
+        Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "SESSION_FAILED", "session resolver failed"),
+    };
+    let key = (dataset_id, id.clone());
     let now = epoch_seconds();
     // 2.21.78 — démarre (ou laisse tourner) le lecteur partagé dès
     // qu'un stream de débit est demandé, même sans trace live active.
@@ -541,7 +539,7 @@ pub(crate) async fn stream_for_session(
     let (replay, cutoff_id, rx) = {
         let mut sessions = state.inner.throughput.sessions.lock().unwrap();
         ThroughputRegistry::purge(&mut sessions);
-        if !sessions.contains_key(&id) && sessions.len() >= MAX_TRACKED_SESSIONS {
+        if !sessions.contains_key(&key) && sessions.len() >= MAX_TRACKED_SESSIONS {
             return api_error(
                 StatusCode::CONFLICT,
                 "THROUGHPUT_SESSION_LIMIT",
@@ -549,7 +547,7 @@ pub(crate) async fn stream_for_session(
             );
         }
         let state_entry = sessions
-            .entry(id.clone())
+            .entry(key)
             .or_insert_with(|| SessionStreamState::new(id.clone(), now));
         state_entry.expires_at = now + SESSION_IDLE_TIMEOUT_S;
         if state_entry.tx.receiver_count() >= MAX_STREAM_SUBSCRIBERS {
@@ -688,14 +686,14 @@ mod tests {
 
     fn register_session(reg: &ThroughputRegistry, id: &str) {
         let mut sessions = reg.sessions.lock().unwrap();
-        sessions.insert(id.to_owned(), SessionStreamState::new(id.to_owned(), epoch_seconds()));
+        sessions.insert((String::new(),id.to_owned()), SessionStreamState::new(id.to_owned(), epoch_seconds()));
     }
 
     fn collect_events(reg: &ThroughputRegistry, id: &str) -> Vec<Value> {
         reg.sessions
             .lock()
             .unwrap()
-            .get(id)
+            .get(&(String::new(), id.to_owned()))
             .unwrap()
             .events
             .iter()
@@ -711,11 +709,11 @@ mod tests {
     fn session_bucket_accumulates_bytes_within_a_second() {
         let reg = ThroughputRegistry::new();
         register_session(&reg, "s1");
-        reg.observe_event(&gtpu_event("a", Direction::Uplink, Some(9), 100, 10), Some("s1"));
-        reg.observe_event(&gtpu_event("b", Direction::Uplink, Some(9), 50, 10), Some("s1"));
-        reg.observe_event(&gtpu_event("c", Direction::Uplink, Some(9), 25, 10), Some("s1"));
+        reg.observe_event(&gtpu_event("a", Direction::Uplink, Some(9), 100, 10), Some(("", "s1")));
+        reg.observe_event(&gtpu_event("b", Direction::Uplink, Some(9), 50, 10), Some(("", "s1")));
+        reg.observe_event(&gtpu_event("c", Direction::Uplink, Some(9), 25, 10), Some(("", "s1")));
         // Événement seconde 11 → déclenche le flush de la seconde 10.
-        reg.observe_event(&gtpu_event("d", Direction::Uplink, Some(9), 10, 11), Some("s1"));
+        reg.observe_event(&gtpu_event("d", Direction::Uplink, Some(9), 10, 11), Some(("", "s1")));
         let events = collect_events(&reg, "s1");
         assert_eq!(events.len(), 1, "un seul bucket flushé pour la seconde 10");
         let p = &events[0]["payload"];
@@ -736,8 +734,8 @@ mod tests {
         // Construit un event avec captured_length < original_length.
         let mut event = gtpu_event("a", Direction::Downlink, Some(1), 1500, 10);
         event.packet_references[0].captured_length = 128; // snaplen tronqué
-        reg.observe_event(&event, Some("s2"));
-        reg.observe_event(&gtpu_event("b", Direction::Downlink, Some(1), 10, 11), Some("s2"));
+        reg.observe_event(&event, Some(("", "s2")));
+        reg.observe_event(&gtpu_event("b", Direction::Downlink, Some(1), 10, 11), Some(("", "s2")));
         let events = collect_events(&reg, "s2");
         let p = &events[0]["payload"];
         assert_eq!(p["bytes_s"], 1500, "la source est original_length (1500)");
@@ -750,10 +748,10 @@ mod tests {
     fn unknown_direction_is_a_distinct_bucket() {
         let reg = ThroughputRegistry::new();
         register_session(&reg, "s3");
-        reg.observe_event(&gtpu_event("a", Direction::Uplink, Some(9), 100, 10), Some("s3"));
-        reg.observe_event(&gtpu_event("b", Direction::Downlink, Some(9), 200, 10), Some("s3"));
-        reg.observe_event(&gtpu_event("c", Direction::Unknown, Some(9), 50, 10), Some("s3"));
-        reg.observe_event(&gtpu_event("d", Direction::Uplink, Some(9), 1, 11), Some("s3"));
+        reg.observe_event(&gtpu_event("a", Direction::Uplink, Some(9), 100, 10), Some(("", "s3")));
+        reg.observe_event(&gtpu_event("b", Direction::Downlink, Some(9), 200, 10), Some(("", "s3")));
+        reg.observe_event(&gtpu_event("c", Direction::Unknown, Some(9), 50, 10), Some(("", "s3")));
+        reg.observe_event(&gtpu_event("d", Direction::Uplink, Some(9), 1, 11), Some(("", "s3")));
         let events = collect_events(&reg, "s3");
         assert_eq!(events.len(), 3, "trois buckets UL/DL/UNKNOWN");
         let dirs: Vec<&str> = events
@@ -771,9 +769,9 @@ mod tests {
     fn qfi_split_produces_two_buckets_per_second() {
         let reg = ThroughputRegistry::new();
         register_session(&reg, "s4");
-        reg.observe_event(&gtpu_event("a", Direction::Uplink, Some(1), 100, 10), Some("s4"));
-        reg.observe_event(&gtpu_event("b", Direction::Uplink, Some(9), 200, 10), Some("s4"));
-        reg.observe_event(&gtpu_event("c", Direction::Uplink, Some(1), 1, 11), Some("s4"));
+        reg.observe_event(&gtpu_event("a", Direction::Uplink, Some(1), 100, 10), Some(("", "s4")));
+        reg.observe_event(&gtpu_event("b", Direction::Uplink, Some(9), 200, 10), Some(("", "s4")));
+        reg.observe_event(&gtpu_event("c", Direction::Uplink, Some(1), 1, 11), Some(("", "s4")));
         let events = collect_events(&reg, "s4");
         assert_eq!(events.len(), 2, "un bucket par QFI");
         let qfis: Vec<u64> = events
@@ -795,7 +793,7 @@ mod tests {
         reg.observe_event(&gtpu_event("a", Direction::Uplink, Some(9), 100, 10), None);
         assert_eq!(reg.unmapped_teid_count(), 1);
         // La session connue n'a reçu aucun event.
-        assert!(reg.sessions.lock().unwrap()["s5"].events.is_empty());
+        assert!(reg.sessions.lock().unwrap()[&(String::new(), "s5".to_owned())].events.is_empty());
     }
 
     /// Condition 1 cœur — `bump_bytes_gap` incrémente le gauge cumulatif
@@ -826,12 +824,12 @@ mod tests {
         let old_ts = (now_s as i64).saturating_sub(6);
         reg.observe_event(
             &gtpu_event("old", Direction::Uplink, Some(9), 100, old_ts),
-            Some("s7"),
+            Some(("", "s7")),
         );
         // Event de la seconde suivante → flush.
         reg.observe_event(
             &gtpu_event("new", Direction::Uplink, Some(9), 1, old_ts + 1),
-            Some("s7"),
+            Some(("", "s7")),
         );
         let events = collect_events(&reg, "s7");
         let bucket = &events[0]["payload"];
@@ -849,10 +847,10 @@ mod tests {
     fn flush_emits_buckets_in_canonical_qfi_direction_order() {
         let reg = ThroughputRegistry::new();
         register_session(&reg, "s8");
-        reg.observe_event(&gtpu_event("a", Direction::Downlink, Some(9), 1, 10), Some("s8"));
-        reg.observe_event(&gtpu_event("b", Direction::Uplink, Some(1), 1, 10), Some("s8"));
-        reg.observe_event(&gtpu_event("c", Direction::Uplink, Some(9), 1, 10), Some("s8"));
-        reg.observe_event(&gtpu_event("d", Direction::Uplink, Some(1), 1, 11), Some("s8"));
+        reg.observe_event(&gtpu_event("a", Direction::Downlink, Some(9), 1, 10), Some(("", "s8")));
+        reg.observe_event(&gtpu_event("b", Direction::Uplink, Some(1), 1, 10), Some(("", "s8")));
+        reg.observe_event(&gtpu_event("c", Direction::Uplink, Some(9), 1, 10), Some(("", "s8")));
+        reg.observe_event(&gtpu_event("d", Direction::Uplink, Some(1), 1, 11), Some(("", "s8")));
         let events = collect_events(&reg, "s8");
         let keys: Vec<(u64, String)> = events
             .iter()
@@ -1084,12 +1082,12 @@ mod tests {
         for q in 0..MAX_ACTIVE_BUCKETS_PER_SESSION as u32 {
             reg.observe_event(
                 &gtpu_event("fill", Direction::Uplink, Some(q), 10, 10),
-                Some("s9"),
+                Some(("", "s9")),
             );
         }
         // Le 33e (QFI=99) devrait tomber dans le gap.
         let gap_before = reg.bytes_gap_from_disappeared_files.load(Ordering::Relaxed);
-        reg.observe_event(&gtpu_event("x", Direction::Uplink, Some(99), 42, 10), Some("s9"));
+        reg.observe_event(&gtpu_event("x", Direction::Uplink, Some(99), 42, 10), Some(("", "s9")));
         let gap_after = reg.bytes_gap_from_disappeared_files.load(Ordering::Relaxed);
         assert_eq!(gap_after - gap_before, 42);
     }
