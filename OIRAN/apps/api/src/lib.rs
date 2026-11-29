@@ -8769,6 +8769,14 @@ fn reference_pfcp_sources(state: &AppState) -> Option<(PathBuf, Vec<live_probe::
     Some((root.clone(), shards))
 }
 
+fn pfcp_index_unavailable() -> Response {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "PFCP_INDEX_UNAVAILABLE",
+        "Could not read the PFCP sibling index for this session",
+    )
+}
+
 fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Response {
     // 2.14.8 (ANR1 #10) — chaque chemin fournit (items, dataset_root
     // optionnel) : A (reference_dataset_enabled) → `state.inner.storage_path`
@@ -8825,15 +8833,18 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
     };
     let pfcp_counts = if let Some((root, shards)) = sources.as_ref() {
         let keys = read_time_patch::collect_pfcp_session_keys(&items);
-        read_time_patch::reconcile_pfcp_siblings_for_shards(&mut items, root, shards, &keys).ok()
+        match read_time_patch::reconcile_pfcp_siblings_for_shards(&mut items, root, shards, &keys) {
+            Ok(counts) => counts,
+            Err(_) => return pfcp_index_unavailable(),
+        }
     } else {
-        Some(read_time_patch::PfcpSiblingCounts::default())
+        read_time_patch::PfcpSiblingCounts::default()
     };
     read_time_patch::fill_unknown_participants_by_interface(&mut items);
     filter_events(&mut items, query);
     sanitize_all(&mut items);
     let Json(mut response) = paginated_with_patch_status(items, query, patch_status);
-    response["meta"]["pfcp_siblings_rejected_seid"] = json!(pfcp_counts.map(|counts| counts.rejected_seid));
+    response["meta"]["pfcp_siblings_rejected_seid"] = json!(pfcp_counts.rejected_seid);
     Json(response).into_response()
 }
 
@@ -9068,13 +9079,15 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
                     value.get_mut("events").and_then(Value::as_array_mut),
                 ) {
                     pfcp_siblings_added =
-                        read_time_patch::insert_pfcp_siblings_into_callflow_for_shards(
+                        match read_time_patch::insert_pfcp_siblings_into_callflow_for_shards(
                             events,
                             root,
                             shards,
                             &session_keys,
-                        )
-                        .unwrap_or_default();
+                        ) {
+                            Ok(added) => added,
+                            Err(_) => return pfcp_index_unavailable(),
+                        };
                 }
             }
             // 2.21.70 — comptage canonique du sibling count (session
@@ -9083,16 +9096,21 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
             // `multi_page_total_events_is_coherent_and_no_event_id_duplicate_2_21_70`
             // dans `read_time_patch::callflow_pfcp_insert_tests`.
             let counts = if let Some((root, shards)) = sources.as_ref() {
-                read_time_patch::pfcp_sibling_counts_for_shards(
-                    persisted_events.as_deref().unwrap_or_default(), root, shards,
-                ).ok()
+                match read_time_patch::pfcp_sibling_counts_for_shards(
+                    persisted_events.as_deref().unwrap_or_default(),
+                    root,
+                    shards,
+                ) {
+                    Ok(counts) => counts,
+                    Err(_) => return pfcp_index_unavailable(),
+                }
             } else {
-                Some(read_time_patch::PfcpSiblingCounts::default())
+                read_time_patch::PfcpSiblingCounts::default()
             };
             if let Some(pagination) = value.get_mut("pagination").and_then(Value::as_object_mut) {
-                pagination.insert("pfcp_siblings_rejected_seid".into(), json!(counts.map(|counts| counts.rejected_seid)));
+                pagination.insert("pfcp_siblings_rejected_seid".into(), json!(counts.rejected_seid));
             }
-            let session_sibling_count = counts.map_or(0, |counts| counts.added);
+            let session_sibling_count = counts.added;
             if session_sibling_count > 0 {
                 let returned_events = value
                     .get("events")
