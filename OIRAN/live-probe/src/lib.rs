@@ -10052,6 +10052,13 @@ fn count_valid_event_records(path: &Path) -> Result<usize, String> {
     Ok(count)
 }
 
+pub fn valid_probe_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+        })
+}
+
 fn safe_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128

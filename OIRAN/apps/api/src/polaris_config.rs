@@ -203,13 +203,6 @@ impl PolarisConfig {
     }
 
     fn validate(&self) -> Result<(), PolarisConfigError> {
-        let valid_id = |id: &str| {
-            let bytes = id.as_bytes();
-            (3..=63).contains(&bytes.len())
-                && bytes[0].is_ascii_lowercase()
-                && bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-                && !bytes.windows(6).any(|window| window.iter().all(u8::is_ascii_digit))
-        };
         if self.probes.iter().filter(|probe| probe.local).count() > 1 {
             return Err(PolarisConfigError::InvalidProbeIdentity("multiple local probes"));
         }
@@ -217,14 +210,14 @@ impl PolarisConfig {
         let mut aliases = BTreeSet::new();
         let mut seen = BTreeSet::new();
         for probe in &self.probes {
-            if !valid_id(&probe.id) {
+            if !live_probe::valid_probe_id(&probe.id) {
                 return Err(PolarisConfigError::InvalidProbeIdentity("invalid probe id"));
             }
             if !probe.local && (probe.stamp_events || !probe.legacy_event_probe_ids.is_empty()) {
                 return Err(PolarisConfigError::InvalidProbeIdentity("local stamp options on a nonlocal probe"));
             }
             for id in &probe.legacy_event_probe_ids {
-                if !valid_id(id) || declared.contains(id.as_str()) || !aliases.insert(id) {
+                if !live_probe::valid_probe_id(id) || declared.contains(id.as_str()) || !aliases.insert(id) {
                     return Err(PolarisConfigError::InvalidProbeIdentity("invalid or conflicting legacy probe id"));
                 }
             }

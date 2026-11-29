@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.214 / live-probe 0.7.16 — scope LTE evidence by probe
+
+Accept optional capture probe IDs in LTE evidence, qualify references and persisted capture artifacts by probe and plane, and preserve the wire and artifact layouts for captures without a probe. Each proof belongs to one probe or uses legacy unqualified captures. Distinct probes can import the same run into separate datasets. Align Analyzer probe identifiers with Control.
+
 ## oiran-api 2.21.213 / live-probe 0.7.15 — lazy publication membership index
 
 Build the retained-event membership index only when a prior call flow needs it. Membership inserts skip lookups in spilled chunks. `PUBLICATION_RETAINED_IDS` reports `membership_inserts`, counting repeated IDs across chunks separately. The line follows phase 10a and the numeric fields are zero when no prior call flow needs a membership check. Compare publication timings and memory peaks across both revisions because the membership index now coexists with the phase 10 structures. Log LTE, runtime, and copied prior session counts once per publication.
