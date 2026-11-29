@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.39.0 — 2026-11-29 — Une preuve LTE par sonde et par run ; `probe_id` dans `CaptureRef` (lot M1b, contrat partagé, NON POSABLE sans GO du cœur)
+
+Mineure. Ordre cœur #10 7247230757 §4 B, reconduit par 7254496892. Audit CLAUDE2 7244838926, points 3, 4 et 5. Base : production 0.37.5 @ `18667e6`. Le lot est **indépendant de M1 (0.38.0)**, non empilé dessus. Preuve rouge : `proof/control-m1b-probe-evidence-on-18667e6`.
+
+- **Point 4** : `CaptureRef` gagne `probe_id`, optionnel. C'est une chaîne opaque déclarée, au format `[A-Za-z0-9._-]{1,64}`, et Control ne la déduit jamais. Absent, il n'est pas écrit : la référence reste à l'octet celle de 0.37.5.
+  - Un ensemble de références forme **une preuve d'une seule sonde**. Mêler des sondes, ou des références avec et sans sonde, est refusé par `LTE_EVIDENCE_BUNDLE_SPANS_PROBES`. Un `probe_id` mal formé est refusé par `LTE_EVIDENCE_PROBE_ID_INVALID`.
+  - L'unicité du plan reste vérifiée dans chaque preuve (`LTE_EVIDENCE_PLANE_DUPLICATE`). Deux sondes qui voient le même plan publient deux preuves : l'unicité `(probe_id, plane)` se tient au niveau du run.
+- **Point 3** : `RunRecord.probe_evidence` contient une preuve par sonde, `bundle_id` et `capture_refs`, indexée par `probe_id`. Le champ n'est pas écrit quand il est vide, et `public_json` ne l'expose que s'il est rempli.
+  - Une seconde sonde publie pour le même run.
+  - La même sonde qui republie la même preuve est idempotente ; une preuve différente rend `LTE_EVIDENCE_PUBLICATION_CONFLICT`, comme un identifiant de preuve déjà pris par une autre sonde.
+  - Une preuve sans sonde et des preuves par sonde ne coexistent jamais sur un run : `LTE_EVIDENCE_PUBLICATION_CONFLICT`.
+  - `run.capture_refs` devient l'union des preuves des sondes, dans l'ordre des `probe_id`.
+- **Point 5** : avec une sonde, les références d'étape et de liaison s'écrivent `capture:{probe_id}:{plane}`. Sans sonde, elles restent `capture:{plane}`. L'enveloppe d'une sonde ne reprend pas les références déjà publiées par une autre sonde du run.
+- **Choix prudent, OUVERT** : pour un run réussi, **chaque** preuve de sonde doit porter les trois plans (`LTE_EVIDENCE_REQUIRED_PLANE_MISSING`). Le cas de sondes qui observent des plans disjoints n'est pas couvert.
+- **Contrat partagé, OUVERT** : à `8beb58a`, l'Analyzer (`live-probe/src/lte_evidence.rs`) déclare `LteCaptureRef` en `deny_unknown_fields` et exige `evidence_ref == capture:{plane}` (`:1089`). Une enveloppe qui porte une sonde y serait refusée tant qu'ANR1 n'a pas livré le pendant. Le mono-sonde est inchangé.
+
 ## 0.37.5 — 2026-11-27 — Une clé n'est jamais assainie, jusqu'à la plus longue clé que le système génère ; un marqueur d'abonné est refusé à l'entrée ; une recherche perdue n'est plus avalée (lot C5bis, reprise de C5)
 
 Patch. Ordres cœur #9 7218377047, 7218858535 (règles arbitrées), 7225711657 (C5bis, base et version), refus ANR2 #10 7225668191 de C5 `8ca508b` (0.37.4, jamais posé). Base : 0.37.4 @ `4e848fd` (C10, CLAUDE2), elle-même au-dessus de la production `995a173` (C9). Antériorité mesurée par ANR2 : 1 échec sur 42 passages sur `55f480d`.

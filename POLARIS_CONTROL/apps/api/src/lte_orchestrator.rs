@@ -89,6 +89,34 @@ pub struct CaptureRef {
     #[serde(alias = "schema_version")]
     pub event_schema_version: String,
     pub sanitization_state: String,
+    /// 0.39.0 (lot M1b) — sonde qui a observé cette capture : chaîne opaque
+    /// DÉCLARÉE en configuration, jamais déduite d'un hôte ou d'une
+    /// interface. Absente = la sonde unique de 0.37.5, et la référence
+    /// s'écrit à l'octet comme avant. Champ partagé avec l'Analyzer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_id: Option<String>,
+}
+
+/// 0.39.0 (lot M1b) — preuve publiée par UNE sonde déclarée pour un run.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeEvidence {
+    pub bundle_id: String,
+    pub capture_refs: Vec<CaptureRef>,
+}
+
+/// Référence d'étape d'une capture. Sans sonde : `capture:{plane}`, comme
+/// 0.37.5. Avec sonde : `capture:{probe_id}:{plane}` (audit, point 5).
+pub fn capture_evidence_ref(reference: &CaptureRef) -> String {
+    match &reference.probe_id {
+        None => format!("capture:{}", reference.plane),
+        Some(probe) => format!("capture:{probe}:{}", reference.plane),
+    }
+}
+
+/// Sonde commune d'un ensemble de références déjà validé.
+fn capture_refs_probe(refs: &[CaptureRef]) -> Option<&str> {
+    refs.first().and_then(|reference| reference.probe_id.as_deref())
 }
 
 /// Capture proof supplied by the trusted OIRAN finalization boundary.  It is
@@ -230,12 +258,18 @@ pub struct RunRecord {
     pub capture_refs: Vec<CaptureRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_bundle_id: Option<String>,
+    /// 0.39.0 (lot M1b) — une preuve par sonde déclarée, indexée par
+    /// `probe_id`. Vide = run mono-sonde de 0.37.5 (champ non écrit). Une
+    /// preuve sans sonde (`evidence_bundle_id`) et des preuves par sonde ne
+    /// coexistent jamais sur un même run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub probe_evidence: BTreeMap<String, ProbeEvidence>,
     pub cleanup: CleanupEvidence,
 }
 
 impl RunRecord {
     pub fn public_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "schema_version": self.schema_version,
             "run_id": self.run_id,
             "profile_id": self.profile_id,
@@ -253,7 +287,11 @@ impl RunRecord {
             "capture_refs": self.capture_refs,
             "evidence_bundle_id": self.evidence_bundle_id,
             "cleanup": self.cleanup,
-        })
+        });
+        if !self.probe_evidence.is_empty() {
+            value["probe_evidence"] = serde_json::json!(self.probe_evidence);
+        }
+        value
     }
 }
 
@@ -354,6 +392,7 @@ impl RunStore {
             observations: vec![],
             capture_refs: vec![],
             evidence_bundle_id: None,
+            probe_evidence: BTreeMap::new(),
             cleanup: CleanupEvidence::default(),
         };
         self.runs.push(run.clone());
@@ -544,6 +583,58 @@ impl RunStore {
         if run.outcome == Some(RunOutcome::Completed) && !capture_refs_complete(&refs) {
             return Err("LTE_EVIDENCE_REQUIRED_PLANE_MISSING".into());
         }
+        if let Some(probe) = capture_refs_probe(&refs).map(str::to_string) {
+            // 0.39.0 (lot M1b) — une preuve par sonde et par run.
+            if run.evidence_bundle_id.is_some() {
+                return Err("LTE_EVIDENCE_PUBLICATION_CONFLICT".into());
+            }
+            if let Some(existing) = run.probe_evidence.get(&probe) {
+                return if existing.bundle_id == bundle_id && existing.capture_refs == refs {
+                    Ok(true)
+                } else {
+                    Err("LTE_EVIDENCE_PUBLICATION_CONFLICT".into())
+                };
+            }
+            if run
+                .probe_evidence
+                .values()
+                .any(|evidence| evidence.bundle_id == bundle_id)
+            {
+                return Err("LTE_EVIDENCE_PUBLICATION_CONFLICT".into());
+            }
+            run.probe_evidence.insert(
+                probe,
+                ProbeEvidence {
+                    bundle_id: bundle_id.into(),
+                    capture_refs: refs,
+                },
+            );
+            run.capture_refs = run
+                .probe_evidence
+                .values()
+                .flat_map(|evidence| evidence.capture_refs.iter().cloned())
+                .collect();
+            for (step, plane) in CAPTURE_STEP_PLANES {
+                let references = run
+                    .capture_refs
+                    .iter()
+                    .filter(|reference| reference.plane == plane)
+                    .map(capture_evidence_ref)
+                    .collect::<Vec<_>>();
+                if let Some(item) = run.steps.get_mut(step) {
+                    for reference in references {
+                        if !item.evidence_refs.contains(&reference) {
+                            item.evidence_refs.push(reference);
+                        }
+                    }
+                }
+            }
+            self.persist()?;
+            return Ok(false);
+        }
+        if !run.probe_evidence.is_empty() {
+            return Err("LTE_EVIDENCE_PUBLICATION_CONFLICT".into());
+        }
         if let Some(existing) = &run.evidence_bundle_id {
             return if existing == bundle_id && run.capture_refs == refs {
                 Ok(true)
@@ -553,13 +644,7 @@ impl RunStore {
         }
         run.capture_refs = refs;
         run.evidence_bundle_id = Some(bundle_id.into());
-        for (step, plane) in [
-            (2_usize, "S1_MME"),
-            (4, "S1_MME"),
-            (8, "S1_U"),
-            (9, "S1_U"),
-            (10, "S11"),
-        ] {
+        for (step, plane) in CAPTURE_STEP_PLANES {
             let reference = format!("capture:{plane}");
             if let Some(item) = run.steps.get_mut(step) {
                 if !item.evidence_refs.contains(&reference) {
@@ -598,6 +683,22 @@ pub fn validate_capture_refs(refs: &[CaptureRef]) -> Result<(), String> {
     if refs.is_empty() {
         return Err("LTE_EVIDENCE_NO_OBSERVED_CAPTURE".into());
     }
+    // 0.39.0 (lot M1b) — un ensemble de références = UNE preuve = UNE sonde.
+    // Toutes sans `probe_id` (0.37.5) ou toutes avec le même ; deux sondes
+    // qui voient le même plan publient deux preuves, et l'unicité
+    // (probe_id, plane) se tient au niveau du run (`probe_evidence`).
+    let probe = refs[0].probe_id.as_deref();
+    if let Some(probe) = probe {
+        if !valid_probe_id(probe) {
+            return Err("LTE_EVIDENCE_PROBE_ID_INVALID".into());
+        }
+    }
+    if refs
+        .iter()
+        .any(|reference| reference.probe_id.as_deref() != probe)
+    {
+        return Err("LTE_EVIDENCE_BUNDLE_SPANS_PROBES".into());
+    }
     let mut planes = BTreeSet::new();
     for reference in refs {
         if !supported.contains(&reference.plane.as_str()) {
@@ -623,6 +724,24 @@ pub fn validate_capture_refs(refs: &[CaptureRef]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Étapes qui citent une capture, et le plan qu'elles citent.
+const CAPTURE_STEP_PLANES: [(usize, &str); 5] = [
+    (2, "S1_MME"),
+    (4, "S1_MME"),
+    (8, "S1_U"),
+    (9, "S1_U"),
+    (10, "S11"),
+];
+
+/// Même forme que `probe_id` de la configuration (lot M1) : opaque,
+/// `[A-Za-z0-9._-]{1,64}`.
+fn valid_probe_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 fn capture_refs_complete(refs: &[CaptureRef]) -> bool {
@@ -1147,7 +1266,7 @@ pub fn build_oiran_evidence_envelope(
             }
             session_refs.insert(session_ref.clone());
         }
-        let evidence_ref = format!("capture:{}", proof.capture_ref.plane);
+        let evidence_ref = capture_evidence_ref(&proof.capture_ref);
         provenance.insert(
             evidence_ref.clone(),
             serde_json::json!({
@@ -1176,20 +1295,34 @@ pub fn build_oiran_evidence_envelope(
         .map(|reference| reference.plane.as_str())
         .collect::<BTreeSet<_>>();
     let mut steps = run.steps.clone();
-    for (step_index, plane) in [
-        (2_usize, "S1_MME"),
-        (4, "S1_MME"),
-        (8, "S1_U"),
-        (9, "S1_U"),
-        (10, "S11"),
-    ] {
+    // 0.39.0 (lot M1b) — l'enveloppe d'une sonde ne porte que ses propres
+    // références : celles qu'une AUTRE sonde déclarée a déjà publiées sur ce
+    // run sont retirées. Sans sonde, rien n'est retiré (0.37.5).
+    if let Some(probe) = capture_refs_probe(&capture_refs) {
+        let foreign = run
+            .probe_evidence
+            .iter()
+            .filter(|(other, _)| other.as_str() != probe)
+            .flat_map(|(_, evidence)| evidence.capture_refs.iter().map(capture_evidence_ref))
+            .collect::<BTreeSet<_>>();
+        for step in &mut steps {
+            step.evidence_refs
+                .retain(|reference| !foreign.contains(reference));
+        }
+    }
+    for (step_index, plane) in CAPTURE_STEP_PLANES {
         if !available_planes.contains(plane) {
             continue;
         }
         if let Some(step) = steps.get_mut(step_index) {
-            let evidence_ref = format!("capture:{plane}");
-            if !step.evidence_refs.contains(&evidence_ref) {
-                step.evidence_refs.push(evidence_ref);
+            for evidence_ref in capture_refs
+                .iter()
+                .filter(|reference| reference.plane == plane)
+                .map(capture_evidence_ref)
+            {
+                if !step.evidence_refs.contains(&evidence_ref) {
+                    step.evidence_refs.push(evidence_ref);
+                }
             }
         }
     }
@@ -1477,6 +1610,7 @@ mod tests {
             decoder_version: "test".into(),
             event_schema_version: "1.5.0".into(),
             sanitization_state: "SANITIZED_APPROVED".into(),
+            probe_id: None,
         }
     }
     fn capture_proof(plane: &str) -> ObservedCaptureProof {
@@ -2046,6 +2180,215 @@ mod tests {
         );
         let _ = fs::remove_file(p);
     }
+    /// M1b — référence de capture d'une sonde déclarée : `probe_id` est lu
+    /// comme une chaîne opaque. Le JSON passe par `serde_json` pour que le
+    /// garde compile aussi sur 0.37.5.
+    fn m1b_probe_capture(probe: &str, plane: &str) -> CaptureRef {
+        let mut value = serde_json::to_value(capture(plane)).unwrap();
+        value["probe_id"] = serde_json::json!(probe);
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn m1b_completed_run(store: &mut RunStore, run_id: &str) {
+        store
+            .create(run_id.into(), format!("grant-{run_id}"), 1, 999_999, &format!("key-{run_id}"))
+            .unwrap();
+        store
+            .finalize(
+                run_id,
+                RunOutcome::Completed,
+                CleanupEvidence {
+                    srsue_stopped: true,
+                    srsenb_stopped: true,
+                    sidecars_removed: true,
+                    epc_healthy: true,
+                    dumpcaps_preserved: true,
+                },
+                2,
+            )
+            .unwrap();
+    }
+
+    /// M1b (points 3 et 4 de l'audit #10 7244838926) — deux sondes qui voient
+    /// les mêmes plans publient chacune sa preuve pour le même run ; les deux
+    /// survivent au rechargement avec leur `probe_id`. À 0.37.5, `probe_id`
+    /// est effacé à la lecture et la seconde preuve rend
+    /// `LTE_EVIDENCE_PUBLICATION_CONFLICT`.
+    #[test]
+    fn m1b_two_probes_publish_one_bundle_each_for_the_same_run() {
+        let p = path("m1b-two-probes");
+        let _ = fs::remove_file(&p);
+        let run_id = "lte-run-m1b";
+        let mut store = RunStore::load(p.clone()).unwrap();
+        m1b_completed_run(&mut store, run_id);
+        let refs = |probe: &str| {
+            ["S1_MME", "S11", "S1_U"]
+                .into_iter()
+                .map(|plane| m1b_probe_capture(probe, plane))
+                .collect::<Vec<_>>()
+        };
+        let first = store.publish_capture_refs(run_id, "bundle-m1b-a", refs("lab-a"));
+        assert_eq!(first, Ok(false));
+        let second = store.publish_capture_refs(run_id, "bundle-m1b-b", refs("lab-b"));
+        assert_eq!(second, Ok(false), "second probe evidence must be published");
+        assert_eq!(store.publish_capture_refs(run_id, "bundle-m1b-a", refs("lab-a")), Ok(true));
+        assert_eq!(
+            store.publish_capture_refs(run_id, "bundle-m1b-c", refs("lab-a")),
+            Err("LTE_EVIDENCE_PUBLICATION_CONFLICT".into())
+        );
+        drop(store);
+        let store = RunStore::load(p.clone()).unwrap();
+        let run = serde_json::to_value(store.get(run_id).unwrap()).unwrap();
+        let _ = fs::remove_file(&p);
+        let probes = run["capture_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reference| reference["probe_id"].as_str().unwrap_or("").to_string())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(probes, BTreeSet::from(["lab-a".to_string(), "lab-b".to_string()]));
+    }
+
+    /// M1b — une preuve = une sonde ; `probe_id` borné ; preuve sans sonde
+    /// et preuves par sonde jamais mêlées sur un run.
+    #[test]
+    fn m1b_probe_scoped_evidence_rules() {
+        assert_eq!(
+            validate_capture_refs(&[m1b_probe_capture("lab-a", "S1_MME"), m1b_probe_capture("lab-b", "S11")]),
+            Err("LTE_EVIDENCE_BUNDLE_SPANS_PROBES".into())
+        );
+        assert_eq!(
+            validate_capture_refs(&[m1b_probe_capture("lab-a", "S1_MME"), capture("S11")]),
+            Err("LTE_EVIDENCE_BUNDLE_SPANS_PROBES".into())
+        );
+        assert_eq!(
+            validate_capture_refs(&[capture("S11"), m1b_probe_capture("lab-a", "S1_MME")]),
+            Err("LTE_EVIDENCE_BUNDLE_SPANS_PROBES".into())
+        );
+        let too_long = "p".repeat(65);
+        for invalid in ["", "lab a", "lab/a", too_long.as_str()] {
+            assert_eq!(
+                validate_capture_refs(&[m1b_probe_capture(invalid, "S1_MME")]),
+                Err("LTE_EVIDENCE_PROBE_ID_INVALID".into()),
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(
+            validate_capture_refs(&[m1b_probe_capture("lab-a", "S1_MME"), m1b_probe_capture("lab-a", "S1_MME")]),
+            Err("LTE_EVIDENCE_PLANE_DUPLICATE".into())
+        );
+        let full = |probe: Option<&str>| {
+            ["S1_MME", "S11", "S1_U"]
+                .into_iter()
+                .map(|plane| probe.map_or_else(|| capture(plane), |id| m1b_probe_capture(id, plane)))
+                .collect::<Vec<_>>()
+        };
+        // Sans sonde d'abord, puis une sonde : refus.
+        let p = path("m1b-mixed-a");
+        let mut store = RunStore::load(p.clone()).unwrap();
+        m1b_completed_run(&mut store, "lte-run-m1b-mixed-a");
+        assert_eq!(store.publish_capture_refs("lte-run-m1b-mixed-a", "bundle-legacy", full(None)), Ok(false));
+        assert_eq!(
+            store.publish_capture_refs("lte-run-m1b-mixed-a", "bundle-probe", full(Some("lab-a"))),
+            Err("LTE_EVIDENCE_PUBLICATION_CONFLICT".into())
+        );
+        let _ = fs::remove_file(&p);
+        // Une sonde d'abord, puis sans sonde : refus.
+        let p = path("m1b-mixed-b");
+        let mut store = RunStore::load(p.clone()).unwrap();
+        m1b_completed_run(&mut store, "lte-run-m1b-mixed-b");
+        assert_eq!(store.publish_capture_refs("lte-run-m1b-mixed-b", "bundle-probe", full(Some("lab-a"))), Ok(false));
+        assert_eq!(
+            store.publish_capture_refs("lte-run-m1b-mixed-b", "bundle-legacy", full(None)),
+            Err("LTE_EVIDENCE_PUBLICATION_CONFLICT".into())
+        );
+        // Deux sondes ne partagent jamais un identifiant de preuve.
+        assert_eq!(
+            store.publish_capture_refs("lte-run-m1b-mixed-b", "bundle-probe", full(Some("lab-b"))),
+            Err("LTE_EVIDENCE_PUBLICATION_CONFLICT".into())
+        );
+        // Run réussi : chaque preuve de sonde porte les trois plans (option
+        // prudente, OUVERT : sondes à plans disjoints).
+        assert_eq!(
+            store.publish_capture_refs("lte-run-m1b-mixed-b", "bundle-probe-b", vec![m1b_probe_capture("lab-b", "S1_MME")]),
+            Err("LTE_EVIDENCE_REQUIRED_PLANE_MISSING".into())
+        );
+        let _ = fs::remove_file(&p);
+    }
+
+    /// M1b (point 5) — enveloppe d'une sonde : références d'étape
+    /// `capture:{probe}:{plane}`, seulement les siennes, même quand une autre
+    /// sonde a déjà publié sur le run ; aucune `LTE_EVIDENCE_REF_UNRESOLVED`.
+    /// Sans sonde, les références restent `capture:{plane}`.
+    #[test]
+    fn m1b_envelope_step_refs_are_probe_scoped() {
+        let probe_proof = |probe: &str, plane: &str| {
+            let mut proof = capture_proof(plane);
+            proof.capture_ref.probe_id = Some(probe.into());
+            proof
+        };
+        let proofs = |probe: &str| ["S1_MME", "S11", "S1_U"].map(|plane| probe_proof(probe, plane)).to_vec();
+        let mut run = completed_run("m1b-envelope");
+        let a = build_oiran_evidence_envelope(
+            &run,
+            EvidenceEnvelopeInput { bundle_id: "bundle-m1b-env-a".into(), capture_proofs: proofs("lab-a") },
+        )
+        .unwrap();
+        assert_eq!(a.evidence.steps[2].evidence_refs, vec!["capture:lab-a:S1_MME".to_string()]);
+        assert_eq!(a.evidence.steps[10].evidence_refs, vec!["capture:lab-a:S11".to_string()]);
+        assert_eq!(a.capture_bindings[0].evidence_ref, "capture:lab-a:S1_MME");
+        // Le run porte maintenant la preuve de lab-a, comme après publication.
+        run.probe_evidence.insert(
+            "lab-a".into(),
+            ProbeEvidence { bundle_id: "bundle-m1b-env-a".into(), capture_refs: a.evidence.capture_refs.clone() },
+        );
+        for step in [2_usize, 4, 8, 9, 10] {
+            run.steps[step].evidence_refs = a.evidence.steps[step].evidence_refs.clone();
+        }
+        let b = build_oiran_evidence_envelope(
+            &run,
+            EvidenceEnvelopeInput { bundle_id: "bundle-m1b-env-b".into(), capture_proofs: proofs("lab-b") },
+        )
+        .unwrap();
+        assert_eq!(b.evidence.steps[2].evidence_refs, vec!["capture:lab-b:S1_MME".to_string()]);
+        assert!(b
+            .evidence
+            .steps
+            .iter()
+            .flat_map(|step| &step.evidence_refs)
+            .all(|reference| !reference.contains("lab-a")));
+        let legacy = build_oiran_evidence_envelope(
+            &completed_run("m1b-envelope-legacy"),
+            EvidenceEnvelopeInput {
+                bundle_id: "bundle-m1b-env-legacy".into(),
+                capture_proofs: ["S1_MME", "S11", "S1_U"].map(capture_proof).to_vec(),
+            },
+        )
+        .unwrap();
+        assert_eq!(legacy.evidence.steps[2].evidence_refs, vec!["capture:S1_MME".to_string()]);
+        assert!(serde_json::to_string(&legacy).unwrap().find("probe_id").is_none());
+        assert!(completed_run("m1b-public").public_json().get("probe_evidence").is_none());
+    }
+
+    /// M1b — invariance mono-sonde : une référence sans `probe_id` s'écrit à
+    /// l'octet comme 0.37.5, et un plan en double dans une même preuve reste
+    /// `LTE_EVIDENCE_PLANE_DUPLICATE`. VERT attendu sur 18667e6 et sur le
+    /// candidat.
+    #[test]
+    fn m1b_single_probe_capture_ref_is_byte_identical_to_0_37_5() {
+        assert_eq!(
+            serde_json::to_string(&capture("S1_MME")).unwrap(),
+            format!(
+                "{{\"plane\":\"S1_MME\",\"source_file_sha256\":\"{}\",\"first_frame\":1,\"last_frame\":2,\"decoder_version\":\"test\",\"event_schema_version\":\"1.5.0\",\"sanitization_state\":\"SANITIZED_APPROVED\"}}",
+                "a".repeat(64)
+            )
+        );
+        assert_eq!(
+            validate_capture_refs(&[capture("S1_MME"), capture("S1_MME")]),
+            Err("LTE_EVIDENCE_PLANE_DUPLICATE".into())
+        );
+    }
+
     #[test]
     fn timeout_cleanup_keeps_observed_capture_refs_publishable_after_reload() {
         let p = path("timeout-publication");
