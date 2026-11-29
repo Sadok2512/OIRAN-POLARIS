@@ -8187,8 +8187,9 @@ mod tests {
                 .filter_map(|e| e.payload["event_id"].as_str().map(str::to_owned))
                 .collect()
         };
-        // Vérité terrain : une trace seule, ordre de la capture (le gate
-        // de 2.21.124 : 70 / 68 / 67 / 69 / 65).
+        // Vérité terrain : une trace seule, dans l'ordre de la capture.
+        // Depuis 2.21.185, le pseudonyme tiré de supiOrSuci permet le
+        // rattachement des messages d'authentification N12 de l'abonné.
         let mut owner: HashMap<String, usize> = HashMap::new();
         for (k, sub) in subs.iter().enumerate() {
             let r = trace_on(sub);
@@ -8199,7 +8200,7 @@ mod tests {
                 assert!(owner.insert(id, k).is_none());
             }
         }
-        assert_eq!(owner.len(), 339);
+        assert_eq!(owner.len(), 348);
         let names: Vec<String> = (0..subs.len()).map(|k| format!("t{k}")).collect();
         // Renvoie, par trace : (rattachés, étrangers, manquants, pseudonymes
         // tiers exposés, oublis d'état périmé).
@@ -8278,7 +8279,7 @@ mod tests {
         let result = run(&interleaved, None, &truth);
         assert_eq!(
             result.iter().map(|r| (r.0, r.1, r.2, r.3)).collect::<Vec<_>>(),
-            [(70, 0, 0, 0), (68, 0, 0, 0), (67, 0, 0, 0), (69, 0, 0, 0), (65, 0, 0, 0)]
+            [(72, 0, 0, 0), (70, 0, 0, 0), (69, 0, 0, 0), (71, 0, 0, 0), (66, 0, 0, 0)]
         );
 
         // Cas 2 et 3 — rejeu avec les abonnés décalés d'un rang.
@@ -8348,7 +8349,7 @@ mod tests {
             seeded.iter().map(|r| r.0).collect::<Vec<_>>(),
             witness.iter().map(|r| r.0).collect::<Vec<_>>()
         );
-        assert_eq!(witness.iter().map(|r| r.0).collect::<Vec<_>>(), [65, 70, 68, 67, 69]);
+        assert_eq!(witness.iter().map(|r| r.0).collect::<Vec<_>>(), [66, 72, 70, 69, 71]);
         // L'abonné dont l'ancien contexte UE est repris avant son propre
         // enregistrement voit son état périmé oublié.
         assert_eq!(seeded[0].4, 1);
@@ -10014,7 +10015,7 @@ mod tests {
             events.len() - attached_total,
             events.len()
         );
-        assert_eq!(counts, vec![70, 68, 67, 69, 65], "comptes par abonné, stables");
+        assert_eq!(counts, vec![72, 70, 69, 71, 66], "comptes par abonné, stables");
     }
 
     /// 2.21.130 (recette lab 2.21.114, ordre #9 7052731132) — un plan sans
@@ -12664,7 +12665,7 @@ mod tests {
             totals.push(flow_events.len());
         }
         totals.sort_unstable();
-        assert_eq!(totals, vec![65, 67, 68, 69, 70], "les cinq traces de la capture réelle");
+        assert_eq!(totals, vec![66, 69, 70, 71, 72], "les cinq traces de la capture réelle");
     }
 
     /// 2.21.142 — voix : REGISTER, INVITE, réponses, flux RTP et BYE

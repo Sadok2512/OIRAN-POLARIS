@@ -8,6 +8,8 @@ Unresolved PFCP Establishment evidence does not authorize a sibling attachment b
 
 Reject and count supplementary PFCP events whose SEID supplies no unique establishment, while retaining independently confirmed request/response pairs.
 
+Update live trace fixture counts for the N12 messages joined by subscriber pseudonym since 2.21.185.
+
 ## oiran-api 2.21.210 / live-probe 0.7.13 — configured probe identities
 
 Configured startup requires one local probe. vTAP directories are compared by their canonical paths. The mono-probe guard asserts fingerprints against the production fixture.
