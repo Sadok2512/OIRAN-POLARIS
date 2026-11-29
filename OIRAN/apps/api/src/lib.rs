@@ -8761,15 +8761,26 @@ async fn session_events(
         })
 }
 
-fn reference_pfcp_sources(state: &AppState) -> Option<(PathBuf, Vec<live_probe::EventShard>)> {
-    let root = state.inner.reference_dataset_root.as_ref()?;
-    let shards = read_time_patch::pfcp_manifest_shards(root).map_err(|error| {
-        eprintln!("PFCP_INDEX_REFERENCE_MANIFEST_FAILED: {error}");
-    }).ok()?;
-    Some((root.clone(), shards))
+fn reference_pfcp_sources(
+    state: &AppState,
+) -> Result<Option<(PathBuf, Vec<live_probe::EventShard>)>, String> {
+    let Some(root) = state.inner.reference_dataset_root.as_ref() else {
+        return Ok(None);
+    };
+    let shards = read_time_patch::pfcp_manifest_shards(root)?;
+    Ok(Some((root.clone(), shards)))
 }
 
-fn pfcp_index_unavailable() -> Response {
+fn pfcp_index_unavailable(route: &str, operation: &str, error: &str) -> Response {
+    eprintln!(
+        "{}",
+        json!({
+            "event": "PFCP_INDEX_UNAVAILABLE",
+            "route": route,
+            "operation": operation,
+            "error": error,
+        })
+    );
     api_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "PFCP_INDEX_UNAVAILABLE",
@@ -8793,7 +8804,13 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
             // ré-application depuis le dataset_dir configuré reste
             // idempotente (compteurs inchangés).
             let items = flow_value["events"].as_array().cloned().unwrap_or_default();
-            (items, reference_pfcp_sources(state))
+            let sources = match reference_pfcp_sources(state) {
+                Ok(sources) => sources,
+                Err(error) => {
+                    return pfcp_index_unavailable("events", "reference_manifest", &error)
+                }
+            };
+            (items, sources)
         } else if let Some((dataset_id, flow)) = live_flow_for(state, id) {
             let items = serde_json::to_value(flow.events)
                 .ok()
@@ -8835,7 +8852,9 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
         let keys = read_time_patch::collect_pfcp_session_keys(&items);
         match read_time_patch::reconcile_pfcp_siblings_for_shards(&mut items, root, shards, &keys) {
             Ok(counts) => counts,
-            Err(_) => return pfcp_index_unavailable(),
+            Err(error) => {
+                return pfcp_index_unavailable("events", "reconcile_siblings", &error)
+            }
         }
     } else {
         read_time_patch::PfcpSiblingCounts::default()
@@ -9060,7 +9079,12 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
             // comptage total pour toutes les pages) utilisent les MÊMES
             // clés — garantie que `total_events` est cohérent.
             let sources = if flow_value_for(state, id).is_some() {
-                reference_pfcp_sources(state)
+                match reference_pfcp_sources(state) {
+                    Ok(sources) => sources,
+                    Err(error) => {
+                        return pfcp_index_unavailable("callflow", "reference_manifest", &error)
+                    }
+                }
             } else {
                 live_flow_for(state, id).and_then(|(dataset_id, _)| {
                     state.inner.capture_manager.dataset_events_source(&dataset_id)
@@ -9086,7 +9110,9 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
                             &session_keys,
                         ) {
                             Ok(added) => added,
-                            Err(_) => return pfcp_index_unavailable(),
+                            Err(error) => {
+                                return pfcp_index_unavailable("callflow", "insert_siblings", &error)
+                            }
                         };
                 }
             }
@@ -9102,7 +9128,9 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
                     shards,
                 ) {
                     Ok(counts) => counts,
-                    Err(_) => return pfcp_index_unavailable(),
+                    Err(error) => {
+                        return pfcp_index_unavailable("callflow", "count_siblings", &error)
+                    }
                 }
             } else {
                 read_time_patch::PfcpSiblingCounts::default()

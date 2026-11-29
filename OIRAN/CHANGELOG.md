@@ -2,7 +2,7 @@
 
 ## oiran-api 2.21.211 — require a unique observed PFCP SEID allocation
 
-Session events and callflow return HTTP 503 with `PFCP_INDEX_UNAVAILABLE` if PFCP sibling reconciliation cannot read the index.
+Session events and callflow return HTTP 503 with `PFCP_INDEX_UNAVAILABLE` if PFCP sibling reconciliation cannot read the index or the reference manifest is unreadable or invalid. Failures log their operation and cause without session identifiers.
 
 Unresolved PFCP Establishment evidence does not authorize a sibling attachment by SEID and contributes to the existing rejection count.
 
