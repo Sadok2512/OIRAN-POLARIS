@@ -601,7 +601,6 @@ const DEFAULT_PROBE_DUMPCAP_COUNT: usize = 13;
 const DEFAULT_PROBE_CAPTURE_CONTAINER: &str = "oiran-lab-capture-1";
 const MAX_PROBES: usize = 16;
 const MAX_PROBE_DUMPCAP_COUNT: usize = 64;
-const MAX_PROBE_ID_LEN: usize = 64;
 const MAX_CAPTURE_CONTAINER_NAME_LEN: usize = 128;
 
 fn default_probe_declarations() -> Vec<ProbeDeclaration> {
@@ -631,16 +630,8 @@ fn validate_probe_declarations(probes: &[ProbeDeclaration]) -> Result<(), String
     let mut ids = BTreeSet::new();
     let mut containers = BTreeSet::new();
     for probe in probes {
-        // 0.38.1 — même alphabet que `safe_id` de l'Analyzer
-        // (`live-probe/src/lte_evidence.rs`) : minuscules, chiffres, tiret.
-        // Un identifiant accepté ici est donc accepté de bout en bout.
         let id = probe.probe_id.as_str();
-        if id.is_empty()
-            || id.len() > MAX_PROBE_ID_LEN
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
+        if !valid_probe_id(id) {
             return Err("PROBE_ID_INVALID".into());
         }
         if scenario_definitions::carries_subscriber_marker(id) {
@@ -672,6 +663,21 @@ fn validate_probe_declarations(probes: &[ProbeDeclaration]) -> Result<(), String
         }
     }
     Ok(())
+}
+
+/// 0.38.2 — règle de `probe_id` de la configuration M2 de l'Analyzer posée en
+/// 2.21.210 (`OIRAN/apps/api/src/polaris_config.rs`, `8beb58a`) : 3 à 63
+/// octets, première lettre minuscule, `[a-z0-9-]`, jamais 6 chiffres
+/// consécutifs (pas de suite de chiffres de forme abonné). C'est la plus
+/// stricte des règles du projet : un identifiant accepté ici l'est partout.
+fn valid_probe_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && !bytes.windows(6).any(|window| window.iter().all(u8::is_ascii_digit))
 }
 
 /// Compte exact de `dumpcap` attendu sur l'hôte : somme des sondes déclarées.
@@ -17986,27 +17992,34 @@ mod p0_tests {
         assert!(validate_probe_declarations(&default_probe_declarations()).is_ok());
         let cases: Vec<(Vec<ProbeDeclaration>, &str)> = vec![
             (vec![], "PROBE_SET_EMPTY"),
-            ((0..17).map(|i| m1_probe(&format!("p{i}"), 1, &[format!("c{i}").as_str()])).collect(), "PROBE_COUNT_OUT_OF_RANGE"),
+            ((0..17).map(|i| m1_probe(&format!("probe-{i}"), 1, &[format!("c{i}").as_str()])).collect(), "PROBE_COUNT_OUT_OF_RANGE"),
             (vec![ok("")], "PROBE_ID_INVALID"),
-            (vec![ok(&"p".repeat(65))], "PROBE_ID_INVALID"),
+            (vec![ok("ab")], "PROBE_ID_INVALID"),
+            (vec![ok(&"p".repeat(64))], "PROBE_ID_INVALID"),
+            (vec![ok("1ab")], "PROBE_ID_INVALID"),
+            (vec![ok("-ab")], "PROBE_ID_INVALID"),
+            (vec![ok("lab123456")], "PROBE_ID_INVALID"),
             (vec![ok("lab a")], "PROBE_ID_INVALID"),
             (vec![ok("lab/a")], "PROBE_ID_INVALID"),
             (vec![ok("Lab-A")], "PROBE_ID_INVALID"),
             (vec![ok("lab_a")], "PROBE_ID_INVALID"),
             (vec![ok("lab.a")], "PROBE_ID_INVALID"),
             (vec![ok("probe-imsi")], "PROBE_ID_SUBSCRIBER_MARKER"),
-            (vec![ok("a"), m1_probe("a", 1, &["cap-y"])], "PROBE_ID_DUPLICATE"),
-            (vec![m1_probe("a", 0, &["cap-x"])], "PROBE_DUMPCAP_COUNT_OUT_OF_RANGE"),
-            (vec![m1_probe("a", 65, &["cap-x"])], "PROBE_DUMPCAP_COUNT_OUT_OF_RANGE"),
-            (vec![m1_probe("a", 1, &[])], "PROBE_CAPTURE_CONTAINER_REQUIRED"),
-            (vec![m1_probe("a", 1, &["-cap"])], "PROBE_CAPTURE_CONTAINER_INVALID"),
-            (vec![m1_probe("a", 1, &["cap x"])], "PROBE_CAPTURE_CONTAINER_INVALID"),
-            (vec![m1_probe("a", 1, &["cap-x"]), m1_probe("b", 1, &["cap-x"])], "PROBE_CAPTURE_CONTAINER_DUPLICATE"),
+            (vec![ok("lab-a"), m1_probe("lab-a", 1, &["cap-y"])], "PROBE_ID_DUPLICATE"),
+            (vec![m1_probe("lab-a", 0, &["cap-x"])], "PROBE_DUMPCAP_COUNT_OUT_OF_RANGE"),
+            (vec![m1_probe("lab-a", 65, &["cap-x"])], "PROBE_DUMPCAP_COUNT_OUT_OF_RANGE"),
+            (vec![m1_probe("lab-a", 1, &[])], "PROBE_CAPTURE_CONTAINER_REQUIRED"),
+            (vec![m1_probe("lab-a", 1, &["-cap"])], "PROBE_CAPTURE_CONTAINER_INVALID"),
+            (vec![m1_probe("lab-a", 1, &["cap x"])], "PROBE_CAPTURE_CONTAINER_INVALID"),
+            (vec![m1_probe("lab-a", 1, &["cap-x"]), m1_probe("lab-b", 1, &["cap-x"])], "PROBE_CAPTURE_CONTAINER_DUPLICATE"),
         ];
         for (probes, expected) in cases {
             assert_eq!(validate_probe_declarations(&probes), Err(expected.to_string()), "{probes:?}");
         }
-        assert!(validate_probe_declarations(&[ok(&"p".repeat(64))]).is_ok());
+        let longest = format!("p{}", "a".repeat(62));
+        for valid in ["lab", "lab-a", "probe-01", "lab12345", longest.as_str()] {
+            assert!(validate_probe_declarations(&[ok(valid)]).is_ok(), "{valid}");
+        }
         // Champ inconnu dans une sonde = fichier refusé, pas ignoré.
         assert!(serde_json::from_value::<DesiredConfiguration>(json!({
             "ue_count":1,"gnb_count":1,"updated_at_epoch_s":0,"updated_by":"x",

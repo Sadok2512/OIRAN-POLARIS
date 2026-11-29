@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.38.2 — 2026-11-29 — `probe_id` suit la règle de M2 posée en 2.21.210 (lot M1, correction avant pose)
+
+Patch, sur 0.38.1 `a957ee3`, jamais posée. Relecture CLAUDE2 #10 7258361312. La règle stricte de l'Analyzer en production (`OIRAN/apps/api/src/polaris_config.rs`, `8beb58a`) impose :
+- 3 à 63 octets ;
+- une première lettre minuscule ;
+- l'alphabet `[a-z0-9-]` ;
+- **jamais 6 chiffres consécutifs**, pour qu'un identifiant de sonde ne porte jamais une suite de chiffres de forme abonné.
+
+Elle est plus stricte que `[a-z0-9-]{1,64}` : tout `probe_id` accepté par Control l'est donc par l'Analyzer, quelle que soit la règle qu'il retienne. `PROBE_ID_INVALID` sinon. La sonde implicite `probe-01` est conforme et le mono-sonde est inchangé.
+
 ## 0.38.1 — 2026-11-29 — `probe_id` prend l'alphabet de l'Analyzer (lot M1, correction avant pose)
 
 Patch, sur 0.38.0 `8959d25`, qui n'a jamais été posée. Relecture CLAUDE2 du pendant Analyzer de M1b, #10 7257988184 : `safe_id` de l'Analyzer (`live-probe/src/lte_evidence.rs`) n'admet que `[a-z0-9-]`.
