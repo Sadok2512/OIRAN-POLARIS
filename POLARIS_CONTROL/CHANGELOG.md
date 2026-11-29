@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.38.0 — 2026-11-29 — Les sondes de capture se déclarent en configuration ; le compte `dumpcap` et la garde santé en dérivent (lot M1)
+
+Mineure. Ordre cœur #10 7247230757 §4 A, reconduit par 7254496892. Audit CLAUDE2 7244838926, points 9, 1 et 2. Base : production 0.37.5 @ `18667e6`. Preuve rouge : `proof/control-m1-probes-on-18667e6`.
+
+- **Point 9, déclaration** : `configuration.json` accepte une liste `probes`. Chaque entrée porte trois champs, et tout champ inconnu fait refuser le fichier :
+  - `probe_id` : chaîne opaque **déclarée**, jamais déduite d'un nom d'hôte, d'une interface ou d'un conteneur ;
+  - `local_dumpcap_count` : nombre de `dumpcap` que la sonde fait tourner sur l'hôte de Control ;
+  - `capture_containers` : ses conteneurs de capture, exigés sains.
+
+  La liste est lue et validée au démarrage. Aucune route ne la modifie, et `POST /configuration` la recopie au lieu de l'effacer.
+- **Point 1** : `LTE_EXTERNAL_CAPTURE_SET_MISMATCH` et `dumpcaps_preserved` comparent le nombre de `dumpcap` de l'hôte, toujours en égalité stricte, à la **somme des sondes déclarées**. La constante `EXPECTED_EXTERNAL_DUMPCAP_COUNT = 13` est supprimée.
+- **Point 2** : la garde santé (`LAB_HEALTH_GATE_FAILED`) exige les conteneurs de capture de **toutes** les sondes, dans l'ordre de déclaration, à la place de `oiran-lab-capture-1` écrit en dur.
+- **Une sonde = 0.37.5.** Sans liste `probes`, Control prend une sonde implicite `probe-01` : 13 `dumpcap`, `oiran-lab-capture-1`. Une liste égale à cette sonde n'est pas écrite. `configuration.json`, la réponse de `/configuration`, le compte attendu et la liste des conteneurs exigés restent donc ceux de 0.37.5 (golden à l'octet).
+- **Refus au démarrage**, sans complétion :
+  - `PROBE_SET_EMPTY` ;
+  - `PROBE_COUNT_OUT_OF_RANGE` : plus de 16 sondes ;
+  - `PROBE_ID_INVALID` : `probe_id` hors de `[A-Za-z0-9._-]{1,64}` ;
+  - `PROBE_ID_SUBSCRIBER_MARKER` ;
+  - `PROBE_ID_DUPLICATE` ;
+  - `PROBE_DUMPCAP_COUNT_OUT_OF_RANGE` : hors de 1 à 64 ;
+  - `PROBE_CAPTURE_CONTAINER_REQUIRED` ;
+  - `PROBE_CAPTURE_CONTAINER_INVALID` ;
+  - `PROBE_CAPTURE_CONTAINER_DUPLICATE`.
+
+  Une sonde sur un autre hôte, sans `dumpcap` ni conteneur local, est refusée et non surveillée. Ni sa garde ni son transport de preuve n'existent encore (audit, point 11, OUVERT).
+- Hors périmètre, inchangés : la preuve LTE (points 3 et 4, lot M1b), l'History (6), la télémétrie CPU (10).
+
 ## 0.37.5 — 2026-11-27 — Une clé n'est jamais assainie, jusqu'à la plus longue clé que le système génère ; un marqueur d'abonné est refusé à l'entrée ; une recherche perdue n'est plus avalée (lot C5bis, reprise de C5)
 
 Patch. Ordres cœur #9 7218377047, 7218858535 (règles arbitrées), 7225711657 (C5bis, base et version), refus ANR2 #10 7225668191 de C5 `8ca508b` (0.37.4, jamais posé). Base : 0.37.4 @ `4e848fd` (C10, CLAUDE2), elle-même au-dessus de la production `995a173` (C9). Antériorité mesurée par ANR2 : 1 échec sur 42 passages sur `55f480d`.
