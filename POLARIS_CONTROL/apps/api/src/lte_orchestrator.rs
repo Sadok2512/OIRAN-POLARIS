@@ -2046,6 +2046,94 @@ mod tests {
         );
         let _ = fs::remove_file(p);
     }
+    /// M1b — référence de capture d'une sonde déclarée : `probe_id` est lu
+    /// comme une chaîne opaque. Le JSON passe par `serde_json` pour que le
+    /// garde compile aussi sur 0.37.5.
+    fn m1b_probe_capture(probe: &str, plane: &str) -> CaptureRef {
+        let mut value = serde_json::to_value(capture(plane)).unwrap();
+        value["probe_id"] = serde_json::json!(probe);
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn m1b_completed_run(store: &mut RunStore, run_id: &str) {
+        store
+            .create(run_id.into(), format!("grant-{run_id}"), 1, 999_999, &format!("key-{run_id}"))
+            .unwrap();
+        store
+            .finalize(
+                run_id,
+                RunOutcome::Completed,
+                CleanupEvidence {
+                    srsue_stopped: true,
+                    srsenb_stopped: true,
+                    sidecars_removed: true,
+                    epc_healthy: true,
+                    dumpcaps_preserved: true,
+                },
+                2,
+            )
+            .unwrap();
+    }
+
+    /// M1b (points 3 et 4 de l'audit #10 7244838926) — deux sondes qui voient
+    /// les mêmes plans publient chacune sa preuve pour le même run ; les deux
+    /// survivent au rechargement avec leur `probe_id`. À 0.37.5, `probe_id`
+    /// est effacé à la lecture et la seconde preuve rend
+    /// `LTE_EVIDENCE_PUBLICATION_CONFLICT`.
+    #[test]
+    fn m1b_two_probes_publish_one_bundle_each_for_the_same_run() {
+        let p = path("m1b-two-probes");
+        let _ = fs::remove_file(&p);
+        let run_id = "lte-run-m1b";
+        let mut store = RunStore::load(p.clone()).unwrap();
+        m1b_completed_run(&mut store, run_id);
+        let refs = |probe: &str| {
+            ["S1_MME", "S11", "S1_U"]
+                .into_iter()
+                .map(|plane| m1b_probe_capture(probe, plane))
+                .collect::<Vec<_>>()
+        };
+        let first = store.publish_capture_refs(run_id, "bundle-m1b-a", refs("lab-a"));
+        assert_eq!(first, Ok(false));
+        let second = store.publish_capture_refs(run_id, "bundle-m1b-b", refs("lab-b"));
+        assert_eq!(second, Ok(false), "second probe evidence must be published");
+        assert_eq!(store.publish_capture_refs(run_id, "bundle-m1b-a", refs("lab-a")), Ok(true));
+        assert_eq!(
+            store.publish_capture_refs(run_id, "bundle-m1b-c", refs("lab-a")),
+            Err("LTE_EVIDENCE_PUBLICATION_CONFLICT".into())
+        );
+        drop(store);
+        let store = RunStore::load(p.clone()).unwrap();
+        let run = serde_json::to_value(store.get(run_id).unwrap()).unwrap();
+        let _ = fs::remove_file(&p);
+        let probes = run["capture_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reference| reference["probe_id"].as_str().unwrap_or("").to_string())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(probes, BTreeSet::from(["lab-a".to_string(), "lab-b".to_string()]));
+    }
+
+    /// M1b — invariance mono-sonde : une référence sans `probe_id` s'écrit à
+    /// l'octet comme 0.37.5, et un plan en double dans une même preuve reste
+    /// `LTE_EVIDENCE_PLANE_DUPLICATE`. VERT attendu sur 18667e6 et sur le
+    /// candidat.
+    #[test]
+    fn m1b_single_probe_capture_ref_is_byte_identical_to_0_37_5() {
+        assert_eq!(
+            serde_json::to_string(&capture("S1_MME")).unwrap(),
+            format!(
+                "{{\"plane\":\"S1_MME\",\"source_file_sha256\":\"{}\",\"first_frame\":1,\"last_frame\":2,\"decoder_version\":\"test\",\"event_schema_version\":\"1.5.0\",\"sanitization_state\":\"SANITIZED_APPROVED\"}}",
+                "a".repeat(64)
+            )
+        );
+        assert_eq!(
+            validate_capture_refs(&[capture("S1_MME"), capture("S1_MME")]),
+            Err("LTE_EVIDENCE_PLANE_DUPLICATE".into())
+        );
+    }
+
     #[test]
     fn timeout_cleanup_keeps_observed_capture_refs_publishable_after_reload() {
         let p = path("timeout-publication");
