@@ -119,6 +119,11 @@ pub struct AppState {
     dl_sender_health_override: Option<Result<(), String>>,
     resource_override: Option<Result<(), String>>,
     dumpcap_count_override: Option<usize>,
+    /// 0.38.0 (lot M1) — sondes déclarées, figées au démarrage depuis
+    /// `configuration.json` (aucune route ne les modifie). Les gardes
+    /// dumpcap et santé en dérivent ; copie hors du verrou `configuration`
+    /// pour n'ajouter aucun ordre de verrouillage.
+    probes: Vec<ProbeDeclaration>,
     cpu_safety: Arc<Mutex<CpuSafetyMonitor>>,
     runtime: Arc<Mutex<ControlRuntime>>,
     multi_ue: Arc<Mutex<MultiUeController>>,
@@ -548,6 +553,16 @@ struct DesiredConfiguration {
     gnb_count: usize,
     updated_at_epoch_s: u64,
     updated_by: String,
+    /// 0.38.0 (lot M1) — sondes de capture déclarées. Absente du fichier =
+    /// la sonde unique de 0.37.5 ; égale à cette sonde unique = non écrite,
+    /// donc `configuration.json` reste à l'octet celui de 0.37.5. Lue au
+    /// démarrage seulement : aucune route ne la modifie, `PUT
+    /// /configuration` la recopie telle quelle.
+    #[serde(
+        default = "default_probe_declarations",
+        skip_serializing_if = "probe_declarations_are_default"
+    )]
+    probes: Vec<ProbeDeclaration>,
 }
 
 impl Default for DesiredConfiguration {
@@ -557,8 +572,117 @@ impl Default for DesiredConfiguration {
             gnb_count: 1,
             updated_at_epoch_s: 0,
             updated_by: "SYSTEM_DEFAULT".into(),
+            probes: default_probe_declarations(),
         }
     }
+}
+
+/// 0.38.0 (lot M1) — une sonde de capture, telle que l'opérateur la DÉCLARE.
+/// `probe_id` est une chaîne opaque de configuration : Control ne la déduit
+/// jamais d'un nom d'hôte, d'une interface ou d'un conteneur. Les deux
+/// autres champs décrivent ce que la sonde fait tourner sur l'hôte de
+/// Control et que Control surveille : ses processus `dumpcap` et ses
+/// conteneurs de capture.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ProbeDeclaration {
+    probe_id: String,
+    local_dumpcap_count: usize,
+    capture_containers: Vec<String>,
+}
+
+/// Identifiant de la sonde unique implicite. Constante de configuration,
+/// pas une déduction.
+const DEFAULT_PROBE_ID: &str = "probe-01";
+/// Compte de 0.37.5 (`be66bf3` : les 12 interfaces de capture de la
+/// plateforme et la capture IMS).
+const DEFAULT_PROBE_DUMPCAP_COUNT: usize = 13;
+/// Conteneur de capture exigé sain par la garde santé de 0.37.5.
+const DEFAULT_PROBE_CAPTURE_CONTAINER: &str = "oiran-lab-capture-1";
+const MAX_PROBES: usize = 16;
+const MAX_PROBE_DUMPCAP_COUNT: usize = 64;
+const MAX_CAPTURE_CONTAINER_NAME_LEN: usize = 128;
+
+fn default_probe_declarations() -> Vec<ProbeDeclaration> {
+    vec![ProbeDeclaration {
+        probe_id: DEFAULT_PROBE_ID.into(),
+        local_dumpcap_count: DEFAULT_PROBE_DUMPCAP_COUNT,
+        capture_containers: vec![DEFAULT_PROBE_CAPTURE_CONTAINER.into()],
+    }]
+}
+
+fn probe_declarations_are_default(probes: &Vec<ProbeDeclaration>) -> bool {
+    *probes == default_probe_declarations()
+}
+
+/// Refuse au démarrage toute déclaration que les gardes ne sauraient pas
+/// appliquer. Chaque sonde doit être surveillable sur cet hôte (au moins un
+/// `dumpcap` et un conteneur de capture) : une sonde distante n'a encore ni
+/// garde ni transport de preuve (audit 7244838926, point 11), elle est donc
+/// refusée plutôt que déclarée sans surveillance.
+fn validate_probe_declarations(probes: &[ProbeDeclaration]) -> Result<(), String> {
+    if probes.is_empty() {
+        return Err("PROBE_SET_EMPTY".into());
+    }
+    if probes.len() > MAX_PROBES {
+        return Err("PROBE_COUNT_OUT_OF_RANGE".into());
+    }
+    let mut ids = BTreeSet::new();
+    let mut containers = BTreeSet::new();
+    for probe in probes {
+        let id = probe.probe_id.as_str();
+        if !valid_probe_id(id) {
+            return Err("PROBE_ID_INVALID".into());
+        }
+        if scenario_definitions::carries_subscriber_marker(id) {
+            return Err("PROBE_ID_SUBSCRIBER_MARKER".into());
+        }
+        if !ids.insert(id) {
+            return Err("PROBE_ID_DUPLICATE".into());
+        }
+        if !(1..=MAX_PROBE_DUMPCAP_COUNT).contains(&probe.local_dumpcap_count) {
+            return Err("PROBE_DUMPCAP_COUNT_OUT_OF_RANGE".into());
+        }
+        if probe.capture_containers.is_empty() {
+            return Err("PROBE_CAPTURE_CONTAINER_REQUIRED".into());
+        }
+        for name in &probe.capture_containers {
+            let bytes = name.as_bytes();
+            if bytes.is_empty()
+                || bytes.len() > MAX_CAPTURE_CONTAINER_NAME_LEN
+                || !bytes[0].is_ascii_alphanumeric()
+                || !bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err("PROBE_CAPTURE_CONTAINER_INVALID".into());
+            }
+            if !containers.insert(name.as_str()) {
+                return Err("PROBE_CAPTURE_CONTAINER_DUPLICATE".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 0.38.2 — règle de `probe_id` de la configuration M2 de l'Analyzer posée en
+/// 2.21.210 (`OIRAN/apps/api/src/polaris_config.rs`, `8beb58a`) : 3 à 63
+/// octets, première lettre minuscule, `[a-z0-9-]`, jamais 6 chiffres
+/// consécutifs (pas de suite de chiffres de forme abonné). C'est la plus
+/// stricte des règles du projet : un identifiant accepté ici l'est partout.
+fn valid_probe_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && !bytes.windows(6).any(|window| window.iter().all(u8::is_ascii_digit))
+}
+
+/// Compte exact de `dumpcap` attendu sur l'hôte : somme des sondes déclarées.
+fn expected_external_dumpcap_count(probes: &[ProbeDeclaration]) -> usize {
+    probes.iter().map(|probe| probe.local_dumpcap_count).sum()
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -3538,6 +3662,8 @@ impl AppState {
             Err(_) => return Err("CONFIGURATION_REGISTRY_UNREADABLE".into()),
         };
         validate_configuration(configuration.ue_count, configuration.gnb_count)?;
+        validate_probe_declarations(&configuration.probes)?;
+        let probes = configuration.probes.clone();
         let ownership_id = std::env::var("POLARIS_UE_OWNERSHIP_ID").ok();
         let ue01_controller_owned =
             DockerUeRuntime::ue01_transfer_is_active(ownership_id.as_deref())?;
@@ -3713,6 +3839,7 @@ impl AppState {
             dl_sender_health_override: None,
             resource_override: None,
             dumpcap_count_override: None,
+            probes,
             cpu_safety: Arc::new(Mutex::new(CpuSafetyMonitor::default())),
             runtime: Arc::new(Mutex::new(runtime)),
             multi_ue: Arc::new(Mutex::new(multi_ue)),
@@ -4363,6 +4490,7 @@ async fn apply_configuration(
             .username
             .clone()
             .unwrap_or_else(|| identity.role.clone()),
+        probes: previous.probes.clone(),
     };
     let mut desired_profiles = state.multi_ue.lock().unwrap().profiles();
     desired_profiles
@@ -6412,6 +6540,7 @@ async fn cleanup_lte_run(
         sidecars_removed,
         epc_healthy,
         dumpcaps_preserved: external_dumpcap_set_is_expected(
+            &state.probes,
             state
                 .dumpcap_count_override
                 .unwrap_or_else(external_dumpcap_count),
@@ -7339,7 +7468,7 @@ fn lte_start_resource_gate(state: &AppState) -> Result<Value, String> {
     let memory = memory_stats();
     let (used, available) = validate_lte_memory(&memory)?;
     let dumpcaps = external_dumpcap_count();
-    if !external_dumpcap_set_is_expected(dumpcaps) {
+    if !external_dumpcap_set_is_expected(&state.probes, dumpcaps) {
         return Err("LTE_EXTERNAL_CAPTURE_SET_MISMATCH".into());
     }
     Ok(json!({
@@ -7355,10 +7484,10 @@ fn lte_start_resource_gate(state: &AppState) -> Result<Value, String> {
     }))
 }
 
-const EXPECTED_EXTERNAL_DUMPCAP_COUNT: usize = 13;
-
-fn external_dumpcap_set_is_expected(count: usize) -> bool {
-    count == EXPECTED_EXTERNAL_DUMPCAP_COUNT
+/// 0.38.0 (lot M1) — égalité stricte, comme 0.37.5, mais contre la somme
+/// des sondes déclarées au lieu de la constante 13.
+fn external_dumpcap_set_is_expected(probes: &[ProbeDeclaration], count: usize) -> bool {
+    count == expected_external_dumpcap_count(probes)
 }
 
 fn validate_lte_memory(memory: &Value) -> Result<(u64, u64), String> {
@@ -13360,16 +13489,24 @@ fn cpu_safety_evidence(state: &AppState, budget: ScenarioResourceBudget) -> CpuS
         .evaluate(budget)
 }
 
-fn required_runtime_containers(
+/// 0.38.0 (lot M1) — les conteneurs de capture viennent des sondes
+/// déclarées, dans l'ordre de déclaration, à la place de
+/// `oiran-lab-capture-1` en dur. Une sonde = la liste exacte de 0.37.5.
+fn required_runtime_containers<'a>(
     require_legacy_ue: bool,
     ue01_controller_owned: bool,
-) -> Vec<&'static str> {
+    probes: &'a [ProbeDeclaration],
+) -> Vec<&'a str> {
     let mut required = vec![
         "oiran-lab-amf-1",
         "oiran-lab-upf-1",
         "oiran-lab-ueransim-gnb-1",
-        "oiran-lab-capture-1",
     ];
+    required.extend(
+        probes
+            .iter()
+            .flat_map(|probe| probe.capture_containers.iter().map(String::as_str)),
+    );
     if require_legacy_ue && !ue01_controller_owned {
         required.push("oiran-lab-ueransim-ue-1");
     }
@@ -13407,7 +13544,7 @@ fn resource_gate_for_budget(
         return Err(cpu.state.clone());
     }
     let required_containers =
-        required_runtime_containers(require_legacy_ue, state.ue01_controller_owned);
+        required_runtime_containers(require_legacy_ue, state.ue01_controller_owned, &state.probes);
     if !required_containers
         .iter()
         .all(|name| container_is_healthy(name))
@@ -17767,9 +17904,154 @@ mod p0_tests {
 
     #[test]
     fn lte_preflight_requires_exactly_thirteen_external_dumpcaps() {
-        assert!(!external_dumpcap_set_is_expected(12));
-        assert!(external_dumpcap_set_is_expected(13));
-        assert!(!external_dumpcap_set_is_expected(14));
+        let probes = default_probe_declarations();
+        assert!(!external_dumpcap_set_is_expected(&probes, 12));
+        assert!(external_dumpcap_set_is_expected(&probes, 13));
+        assert!(!external_dumpcap_set_is_expected(&probes, 14));
+    }
+
+    fn m1_scratch_configuration_path(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "polaris-m1-{tag}-{}-{}",
+            std::process::id(),
+            TEST_ID.fetch_add(1, AtomicOrdering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        root.join("configuration.json")
+    }
+
+    /// M1 (point 9 de l'audit #10 7244838926) — une liste de sondes déclarée
+    /// dans `configuration.json` est lue, gardée et réécrite telle quelle.
+    /// À 0.37.5 le champ est ignoré à la lecture puis effacé à la première
+    /// écriture : la déclaration disparaît sans erreur.
+    #[test]
+    fn m1_declared_probe_list_survives_load_and_persist() {
+        let probes = json!([
+            {"probe_id":"lab-a","local_dumpcap_count":13,"capture_containers":["oiran-lab-capture-1"]},
+            {"probe_id":"lab-b","local_dumpcap_count":2,"capture_containers":["oiran-lab-capture-2"]}
+        ]);
+        let declared = json!({
+            "ue_count":1,"gnb_count":1,"updated_at_epoch_s":0,"updated_by":"SYSTEM_DEFAULT",
+            "probes":probes.clone()
+        });
+        let configuration: DesiredConfiguration = serde_json::from_value(declared).unwrap();
+        let path = m1_scratch_configuration_path("declared");
+        persist_configuration(&path, &configuration).unwrap();
+        let persisted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(persisted["probes"], probes, "declared probe list was dropped");
+    }
+
+    fn m1_probe(id: &str, dumpcaps: usize, containers: &[&str]) -> ProbeDeclaration {
+        ProbeDeclaration {
+            probe_id: id.into(),
+            local_dumpcap_count: dumpcaps,
+            capture_containers: containers.iter().map(|name| (*name).to_string()).collect(),
+        }
+    }
+
+    /// M1 (points 1 et 2) — compte dumpcap et garde santé dérivés de la
+    /// liste déclarée. Une sonde implicite = 13 et la liste exacte de 0.37.5,
+    /// dans le même ordre ; deux sondes = somme et union ordonnée.
+    #[test]
+    fn m1_dumpcap_count_and_health_gate_derive_from_declared_probes() {
+        let single = default_probe_declarations();
+        assert_eq!(expected_external_dumpcap_count(&single), 13);
+        assert_eq!(
+            required_runtime_containers(false, false, &single),
+            vec!["oiran-lab-amf-1", "oiran-lab-upf-1", "oiran-lab-ueransim-gnb-1", "oiran-lab-capture-1"]
+        );
+        assert_eq!(
+            required_runtime_containers(true, false, &single),
+            vec!["oiran-lab-amf-1", "oiran-lab-upf-1", "oiran-lab-ueransim-gnb-1", "oiran-lab-capture-1", "oiran-lab-ueransim-ue-1"]
+        );
+        assert_eq!(
+            required_runtime_containers(true, true, &single),
+            required_runtime_containers(false, false, &single)
+        );
+        let two = vec![
+            m1_probe("lab-a", 13, &["oiran-lab-capture-1"]),
+            m1_probe("lab-b", 2, &["oiran-lab-capture-2"]),
+        ];
+        assert!(validate_probe_declarations(&two).is_ok());
+        assert_eq!(expected_external_dumpcap_count(&two), 15);
+        assert!(!external_dumpcap_set_is_expected(&two, 13), "13 must no longer pass with two probes");
+        assert!(external_dumpcap_set_is_expected(&two, 15));
+        assert!(!external_dumpcap_set_is_expected(&two, 16));
+        assert_eq!(
+            required_runtime_containers(false, false, &two),
+            vec!["oiran-lab-amf-1", "oiran-lab-upf-1", "oiran-lab-ueransim-gnb-1", "oiran-lab-capture-1", "oiran-lab-capture-2"]
+        );
+    }
+
+    /// M1 — `probe_id` est opaque mais borné ; une déclaration que les
+    /// gardes ne sauraient pas appliquer est refusée, jamais complétée.
+    #[test]
+    fn m1_probe_declarations_are_validated() {
+        let ok = |id: &str| m1_probe(id, 1, &["cap-x"]);
+        assert!(validate_probe_declarations(&default_probe_declarations()).is_ok());
+        let cases: Vec<(Vec<ProbeDeclaration>, &str)> = vec![
+            (vec![], "PROBE_SET_EMPTY"),
+            ((0..17).map(|i| m1_probe(&format!("probe-{i}"), 1, &[format!("c{i}").as_str()])).collect(), "PROBE_COUNT_OUT_OF_RANGE"),
+            (vec![ok("")], "PROBE_ID_INVALID"),
+            (vec![ok("ab")], "PROBE_ID_INVALID"),
+            (vec![ok(&"p".repeat(64))], "PROBE_ID_INVALID"),
+            (vec![ok("1ab")], "PROBE_ID_INVALID"),
+            (vec![ok("-ab")], "PROBE_ID_INVALID"),
+            (vec![ok("lab123456")], "PROBE_ID_INVALID"),
+            (vec![ok("lab a")], "PROBE_ID_INVALID"),
+            (vec![ok("lab/a")], "PROBE_ID_INVALID"),
+            (vec![ok("Lab-A")], "PROBE_ID_INVALID"),
+            (vec![ok("lab_a")], "PROBE_ID_INVALID"),
+            (vec![ok("lab.a")], "PROBE_ID_INVALID"),
+            (vec![ok("probe-imsi")], "PROBE_ID_SUBSCRIBER_MARKER"),
+            (vec![ok("lab-a"), m1_probe("lab-a", 1, &["cap-y"])], "PROBE_ID_DUPLICATE"),
+            (vec![m1_probe("lab-a", 0, &["cap-x"])], "PROBE_DUMPCAP_COUNT_OUT_OF_RANGE"),
+            (vec![m1_probe("lab-a", 65, &["cap-x"])], "PROBE_DUMPCAP_COUNT_OUT_OF_RANGE"),
+            (vec![m1_probe("lab-a", 1, &[])], "PROBE_CAPTURE_CONTAINER_REQUIRED"),
+            (vec![m1_probe("lab-a", 1, &["-cap"])], "PROBE_CAPTURE_CONTAINER_INVALID"),
+            (vec![m1_probe("lab-a", 1, &["cap x"])], "PROBE_CAPTURE_CONTAINER_INVALID"),
+            (vec![m1_probe("lab-a", 1, &["cap-x"]), m1_probe("lab-b", 1, &["cap-x"])], "PROBE_CAPTURE_CONTAINER_DUPLICATE"),
+        ];
+        for (probes, expected) in cases {
+            assert_eq!(validate_probe_declarations(&probes), Err(expected.to_string()), "{probes:?}");
+        }
+        let longest = format!("p{}", "a".repeat(62));
+        for valid in ["lab", "lab-a", "probe-01", "lab12345", longest.as_str()] {
+            assert!(validate_probe_declarations(&[ok(valid)]).is_ok(), "{valid}");
+        }
+        // Champ inconnu dans une sonde = fichier refusé, pas ignoré.
+        assert!(serde_json::from_value::<DesiredConfiguration>(json!({
+            "ue_count":1,"gnb_count":1,"updated_at_epoch_s":0,"updated_by":"x",
+            "probes":[{"probe_id":"a","local_dumpcap_count":1,"capture_containers":["c"],"host":"h"}]
+        }))
+        .is_err());
+        // Déclarer explicitement la sonde implicite = fichier de 0.37.5.
+        let explicit: DesiredConfiguration = serde_json::from_value(json!({
+            "ue_count":1,"gnb_count":1,"updated_at_epoch_s":0,"updated_by":"SYSTEM_DEFAULT",
+            "probes":[{"probe_id":"probe-01","local_dumpcap_count":13,"capture_containers":["oiran-lab-capture-1"]}]
+        }))
+        .unwrap();
+        assert_eq!(explicit, DesiredConfiguration::default());
+        assert!(!serde_json::to_string(&explicit).unwrap().contains("probes"));
+    }
+
+    /// M1 — invariance mono-sonde : sans déclaration, `configuration.json`
+    /// s'écrit à l'octet comme 0.37.5. VERT attendu sur 18667e6 et sur le
+    /// candidat.
+    #[test]
+    fn m1_single_probe_configuration_bytes_identical_to_0_37_5() {
+        const GOLDEN_0_37_5: &str = "{\n  \"ue_count\": 3,\n  \"gnb_count\": 2,\n  \"updated_at_epoch_s\": 1764000000,\n  \"updated_by\": \"operator-test\"\n}";
+        let configuration: DesiredConfiguration = serde_json::from_str(GOLDEN_0_37_5).unwrap();
+        let path = m1_scratch_configuration_path("golden");
+        persist_configuration(&path, &configuration).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(String::from_utf8(bytes).unwrap(), GOLDEN_0_37_5);
+        assert_eq!(
+            serde_json::to_string_pretty(&DesiredConfiguration::default()).unwrap(),
+            "{\n  \"ue_count\": 1,\n  \"gnb_count\": 1,\n  \"updated_at_epoch_s\": 0,\n  \"updated_by\": \"SYSTEM_DEFAULT\"\n}"
+        );
     }
 
     #[test]
@@ -18502,7 +18784,8 @@ mod p0_tests {
             dl_sender: DlSenderConfig::unavailable(),
             dl_sender_health_override: Some(Err("DL_SENDER_NOT_AVAILABLE".into())),
             resource_override: Some(Ok(())),
-            dumpcap_count_override: Some(EXPECTED_EXTERNAL_DUMPCAP_COUNT),
+            dumpcap_count_override: Some(DEFAULT_PROBE_DUMPCAP_COUNT),
+            probes: default_probe_declarations(),
             cpu_safety: Arc::new(Mutex::new(CpuSafetyMonitor::default())),
             runtime: Arc::new(Mutex::new(ControlRuntime {
                 active: None,
@@ -23721,6 +24004,49 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         assert_eq!(persisted.gnb_count, 1);
     }
 
+    /// M1 — `POST /configuration` (route réelle) recopie la liste de sondes
+    /// déclarée au lieu de l'effacer, et sa réponse ne gagne aucun champ.
+    #[tokio::test]
+    async fn m1_configuration_apply_keeps_declared_probes_and_response_shape() {
+        let test_state = state();
+        let two = vec![
+            m1_probe("lab-a", 13, &["oiran-lab-capture-1"]),
+            m1_probe("lab-b", 2, &["oiran-lab-capture-2"]),
+        ];
+        test_state.configuration.lock().unwrap().probes = two.clone();
+        let application = app(test_state.clone());
+        let (cookie, csrf) = login_session(&application, "operator-test", OPERATOR_PASSWORD).await;
+        let response = application
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/configuration")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(r#"{"ue_count":1,"gnb_count":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert!(value.get("probes").is_none(), "response shape must stay 0.37.5");
+        for _ in 0..100 {
+            if !test_state.ue_reconciliation_running.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let persisted: DesiredConfiguration =
+            serde_json::from_slice(&fs::read(&test_state.configuration_path).unwrap()).unwrap();
+        assert_eq!(persisted.probes, two);
+        assert_eq!(test_state.configuration.lock().unwrap().probes, two);
+    }
+
     #[tokio::test]
     async fn configuration_rejects_out_of_range_counts() {
         assert!(validate_configuration(0, 1).is_ok());
@@ -26538,7 +26864,8 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
 
     #[test]
     fn controller_scenario_health_gate_does_not_require_legacy_ue() {
-        let controller = required_runtime_containers(false, false);
+        let probes = default_probe_declarations();
+        let controller = required_runtime_containers(false, false, &probes);
         assert!(!controller.contains(&"oiran-lab-ueransim-ue-1"));
         for required in [
             "oiran-lab-amf-1",
@@ -26548,7 +26875,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         ] {
             assert!(controller.contains(&required));
         }
-        let legacy = required_runtime_containers(true, false);
+        let legacy = required_runtime_containers(true, false, &probes);
         assert!(legacy.contains(&"oiran-lab-ueransim-ue-1"));
     }
 
