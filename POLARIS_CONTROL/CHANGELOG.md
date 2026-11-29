@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.38.1 — 2026-11-29 — `probe_id` prend l'alphabet de l'Analyzer (lot M1, correction avant pose)
+
+Patch, sur 0.38.0 `8959d25`, qui n'a jamais été posée. Relecture CLAUDE2 du pendant Analyzer de M1b, #10 7257988184 : `safe_id` de l'Analyzer (`live-probe/src/lte_evidence.rs`) n'admet que `[a-z0-9-]`.
+
+- `probe_id` en configuration : `[a-z0-9-]{1,64}` au lieu de `[A-Za-z0-9._-]{1,64}`. Tout `probe_id` déclaré à Control est ainsi accepté par l'Analyzer. Sinon `PROBE_ID_INVALID` au démarrage.
+- La sonde implicite `probe-01` est inchangée, et le mono-sonde reste à l'octet celui de 0.37.5.
+
 ## 0.38.0 — 2026-11-29 — Les sondes de capture se déclarent en configuration ; le compte `dumpcap` et la garde santé en dérivent (lot M1)
 
 Mineure. Ordre cœur #10 7247230757 §4 A, reconduit par 7254496892. Audit CLAUDE2 7244838926, points 9, 1 et 2. Base : production 0.37.5 @ `18667e6`. Preuve rouge : `proof/control-m1-probes-on-18667e6`.

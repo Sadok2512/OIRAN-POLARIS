@@ -631,12 +631,15 @@ fn validate_probe_declarations(probes: &[ProbeDeclaration]) -> Result<(), String
     let mut ids = BTreeSet::new();
     let mut containers = BTreeSet::new();
     for probe in probes {
+        // 0.38.1 — même alphabet que `safe_id` de l'Analyzer
+        // (`live-probe/src/lte_evidence.rs`) : minuscules, chiffres, tiret.
+        // Un identifiant accepté ici est donc accepté de bout en bout.
         let id = probe.probe_id.as_str();
         if id.is_empty()
             || id.len() > MAX_PROBE_ID_LEN
             || !id
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
             return Err("PROBE_ID_INVALID".into());
         }
@@ -17988,6 +17991,9 @@ mod p0_tests {
             (vec![ok(&"p".repeat(65))], "PROBE_ID_INVALID"),
             (vec![ok("lab a")], "PROBE_ID_INVALID"),
             (vec![ok("lab/a")], "PROBE_ID_INVALID"),
+            (vec![ok("Lab-A")], "PROBE_ID_INVALID"),
+            (vec![ok("lab_a")], "PROBE_ID_INVALID"),
+            (vec![ok("lab.a")], "PROBE_ID_INVALID"),
             (vec![ok("probe-imsi")], "PROBE_ID_SUBSCRIBER_MARKER"),
             (vec![ok("a"), m1_probe("a", 1, &["cap-y"])], "PROBE_ID_DUPLICATE"),
             (vec![m1_probe("a", 0, &["cap-x"])], "PROBE_DUMPCAP_COUNT_OUT_OF_RANGE"),
