@@ -114,6 +114,7 @@ impl PolarisLteImportEnvelope {
                 "outer provenance does not match nested evidence",
             ));
         }
+        capture_bundle_probe(&evidence.capture_refs)?;
         let expected = evidence
             .capture_refs
             .iter()
@@ -337,7 +338,11 @@ impl LteEvidenceStore {
         let request_bytes = serde_json::to_vec(request)
             .map_err(|error| LteEvidenceError::new("LTE_REQUEST_INVALID", error.to_string()))?;
         let request_sha256 = sha256_hex(&request_bytes);
-        let dataset_id = format!("dataset-{}", request.evidence.run_id);
+        let run_id = &request.evidence.run_id;
+        let dataset_id = match capture_bundle_probe(&request.evidence.capture_refs)? {
+            Some(probe) => format!("dataset-{run_id}.probe-{probe}"),
+            None => format!("dataset-{run_id}"),
+        };
         let final_root = self.root.join("datasets").join(&dataset_id);
         let result_path = final_root.join("ingestion_result.json");
         if result_path.is_file() {
@@ -345,7 +350,7 @@ impl LteEvidenceStore {
             if result.request_sha256 != request_sha256 {
                 return Err(LteEvidenceError::new(
                     "LTE_INGESTION_CONFLICT",
-                    "run_id already exists with different evidence",
+                    "run and probe already exist with different evidence",
                 ));
             }
             result.idempotent = true;
@@ -576,15 +581,31 @@ impl LteEvidenceStore {
         Ok(())
     }
 
-    pub fn import_result(&self, run_id: &str) -> Result<LteEvidenceImportResult, LteEvidenceError> {
+    fn dataset_root_for_run(&self, run_id: &str) -> Result<PathBuf, LteEvidenceError> {
         validate_run_id(run_id)?;
-        read_json(
-            &self
-                .root
-                .join("datasets")
-                .join(format!("dataset-{run_id}"))
-                .join("ingestion_result.json"),
-        )
+        let datasets = self.root.join("datasets");
+        let legacy = datasets.join(format!("dataset-{run_id}"));
+        if legacy.exists() || !datasets.is_dir() {
+            return Ok(legacy);
+        }
+        let mut matching = self
+            .catalog()?
+            .into_iter()
+            .filter(|manifest| manifest.run_id == run_id);
+        let Some(manifest) = matching.next() else {
+            return Ok(legacy);
+        };
+        if matching.next().is_some() {
+            return Err(LteEvidenceError::new(
+                "LTE_RUN_PROBE_CONFLICT",
+                "run has evidence from multiple probes",
+            ));
+        }
+        Ok(datasets.join(manifest.dataset_id))
+    }
+
+    pub fn import_result(&self, run_id: &str) -> Result<LteEvidenceImportResult, LteEvidenceError> {
+        read_json(&self.dataset_root_for_run(run_id)?.join("ingestion_result.json"))
     }
 
     /// Enumerates only atomically finalized LTE datasets. Temporary or partial
@@ -670,8 +691,8 @@ impl LteEvidenceStore {
         let Some((manifest, _)) = self.find_session(session_id)? else {
             return Ok(None);
         };
-        self.callflow_page(&manifest.run_id, session_id, cursor, limit)
-            .map(Some)
+        let root = self.root.join("datasets").join(&manifest.dataset_id);
+        Self::callflow_page_in_dataset(&root, session_id, cursor, limit).map(Some)
     }
 
     /// Loads a finalized LTE Call Flow for the existing API export route.
@@ -685,7 +706,8 @@ impl LteEvidenceStore {
         let Some((manifest, _)) = self.find_session(session_id)? else {
             return Ok(None);
         };
-        self.callflow_for_export_in_run(&manifest.run_id, session_id).map(Some)
+        let root = self.root.join("datasets").join(&manifest.dataset_id);
+        Self::callflow_for_export_in_dataset(&root, session_id).map(Some)
     }
 
     pub fn callflow_for_export_in_run(
@@ -693,16 +715,18 @@ impl LteEvidenceStore {
         run_id: &str,
         session_id: &str,
     ) -> Result<CallFlow, LteEvidenceError> {
-        validate_run_id(run_id)?;
+        let root = self.dataset_root_for_run(run_id)?;
+        Self::callflow_for_export_in_dataset(&root, session_id)
+    }
+
+    fn callflow_for_export_in_dataset(
+        root: &Path,
+        session_id: &str,
+    ) -> Result<CallFlow, LteEvidenceError> {
         if !safe_id(session_id) {
             return Err(LteEvidenceError::new("LTE_SESSION_ID_INVALID", session_id));
         }
-        let path = self
-            .root
-            .join("datasets")
-            .join(format!("dataset-{run_id}"))
-            .join("callflows")
-            .join(format!("{session_id}.json"));
+        let path = root.join("callflows").join(format!("{session_id}.json"));
         let length = fs::metadata(&path)
             .map_err(io_error("LTE_ARTIFACT_UNAVAILABLE"))?
             .len();
@@ -728,11 +752,7 @@ impl LteEvidenceStore {
                 "page must be >= 1 and page_size must be 1..100",
             ));
         }
-        let path = self
-            .root
-            .join("datasets")
-            .join(format!("dataset-{run_id}"))
-            .join("sessions.jsonl");
+        let path = self.dataset_root_for_run(run_id)?.join("sessions.jsonl");
         let reader =
             BufReader::new(File::open(&path).map_err(io_error("LTE_ARTIFACT_UNAVAILABLE"))?);
         let start = (page - 1).saturating_mul(page_size);
@@ -757,16 +777,20 @@ impl LteEvidenceStore {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<Value, LteEvidenceError> {
-        validate_run_id(run_id)?;
+        let root = self.dataset_root_for_run(run_id)?;
+        Self::callflow_page_in_dataset(&root, session_id, cursor, limit)
+    }
+
+    fn callflow_page_in_dataset(
+        root: &Path,
+        session_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, LteEvidenceError> {
         if !safe_id(session_id) {
             return Err(LteEvidenceError::new("LTE_SESSION_ID_INVALID", session_id));
         }
-        let path = self
-            .root
-            .join("datasets")
-            .join(format!("dataset-{run_id}"))
-            .join("callflows")
-            .join(format!("{session_id}.json"));
+        let path = root.join("callflows").join(format!("{session_id}.json"));
         super::read_callflow_page(&path, cursor, limit)
             .map_err(|error| LteEvidenceError::new("LTE_CALLFLOW_PAGE_INVALID", error))
     }
@@ -787,18 +811,18 @@ impl LteEvidenceStore {
         if !safe_id(export_id) {
             return Err(LteEvidenceError::new("LTE_EXPORT_ID_INVALID", export_id));
         }
-        let dataset_root = self.root.join("datasets").join(format!("dataset-{run_id}"));
+        let dataset_root = self.dataset_root_for_run(run_id)?;
         let source: LteDatasetManifest = read_json(&dataset_root.join("dataset_manifest.json"))?;
         let final_root = self.root.join("exports").join(export_id);
         let manifest_path = final_root.join("export_manifest.json");
         if manifest_path.is_file() {
             let existing: LteEvidenceExportManifest = read_json(&manifest_path)?;
-            if existing.run_id == run_id {
+            if existing.dataset_id == source.dataset_id {
                 return Ok(existing);
             }
             return Err(LteEvidenceError::new(
                 "LTE_EXPORT_CONFLICT",
-                "export_id belongs to another run",
+                "export_id belongs to another dataset",
             ));
         }
         if final_root.exists() {
@@ -1014,6 +1038,23 @@ fn validate_request(request: &LteEvidenceImportRequest) -> Result<(), LteEvidenc
     Ok(())
 }
 
+fn capture_bundle_probe(captures: &[LteCaptureRef]) -> Result<Option<&str>, LteEvidenceError> {
+    let probe = captures.first().and_then(|capture| capture.probe_id.as_deref());
+    if captures.iter().any(|capture| capture.probe_id.as_deref() != probe) {
+        return Err(LteEvidenceError::new(
+            "LTE_CAPTURE_BUNDLE_SPANS_PROBES",
+            "all capture references must use the same probe or omit it",
+        ));
+    }
+    if probe.is_some_and(|id| !super::valid_probe_id(id)) {
+        return Err(LteEvidenceError::new(
+            "LTE_CAPTURE_PROBE_ID_INVALID",
+            "probe_id must contain 1 to 64 lowercase letters, digits or hyphens",
+        ));
+    }
+    Ok(probe)
+}
+
 fn verify_bindings<'a>(
     bundle_root: &Path,
     request: &'a LteEvidenceImportRequest,
@@ -1022,7 +1063,7 @@ fn verify_bindings<'a>(
         .canonicalize()
         .map_err(io_error("LTE_BUNDLE_UNAVAILABLE"))?;
     let mut planes = BTreeSet::new();
-    let mut probe_planes = BTreeSet::new();
+    capture_bundle_probe(&request.evidence.capture_refs)?;
     for capture in &request.evidence.capture_refs {
         if !REQUIRED_PLANES.contains(&capture.plane.as_str()) {
             return Err(LteEvidenceError::new(
@@ -1030,11 +1071,7 @@ fn verify_bindings<'a>(
                 &capture.plane,
             ));
         }
-        if capture.probe_id.as_deref().is_some_and(|id| !safe_id(id)) {
-            return Err(LteEvidenceError::new("LTE_CAPTURE_PROBE_ID_INVALID", &capture.plane));
-        }
-        planes.insert(capture.plane.as_str());
-        if !probe_planes.insert((capture.probe_id.as_deref(), capture.plane.as_str())) {
+        if !planes.insert(capture.plane.as_str()) {
             return Err(LteEvidenceError::new(
                 "LTE_CAPTURE_PLANE_DUPLICATE",
                 &capture.plane,
@@ -2127,45 +2164,51 @@ mod tests {
     }
 
     #[test]
-    fn persists_same_plane_from_two_distinct_probes() {
+    fn rejects_capture_bundles_spanning_probes() {
         let (bundle, mut request) = build_bundle();
-        let mut second_capture = request.evidence.capture_refs[0].clone();
-        let mut second_binding = request.capture_bindings[0].clone();
-        let second_source = b"synthetic sanitized S1_MME from second probe";
-        let second_sha = sha256_hex(second_source);
-        fs::write(bundle.join("second.pcapng"), second_source).unwrap();
-        let second_event = event("S1_MME", &second_sha, "second.pcapng", 1, "evt-second");
-        let second_events = jsonl_bytes(&[second_event]).unwrap();
-        fs::write(bundle.join("second.jsonl"), &second_events).unwrap();
-
+        let store_root = temp_root("mixed-probes-store");
+        let store = LteEvidenceStore::new(store_root.clone()).unwrap();
         request.evidence.capture_refs[0].probe_id = Some("probe-01".into());
-        request.capture_bindings[0].evidence_ref = "capture:probe-01:S1_MME".into();
-        request.evidence.steps[0].evidence_refs[0] = "capture:probe-01:S1_MME".into();
-        second_capture.probe_id = Some("probe-02".into());
-        second_capture.source_file_sha256 = second_sha.clone();
-        second_binding.evidence_ref = "capture:probe-02:S1_MME".into();
-        second_binding.capture_ref_index = request.evidence.capture_refs.len();
-        second_binding.source_file = "second.pcapng".into();
-        second_binding.normalized_events_file = "second.jsonl".into();
-        second_binding.normalized_events_sha256 = sha256_hex(&second_events);
-        request.evidence.capture_refs.push(second_capture);
-        request.capture_bindings.push(second_binding);
+        for other_probe in [None, Some("probe-02".to_owned())] {
+            request.evidence.capture_refs[1].probe_id = other_probe;
+            assert_eq!(
+                store.ingest(&bundle, &request).unwrap_err().code,
+                "LTE_CAPTURE_BUNDLE_SPANS_PROBES"
+            );
+        }
+        fs::remove_dir_all(bundle).unwrap();
+        fs::remove_dir_all(store_root).unwrap();
+    }
 
+    #[test]
+    fn imports_same_run_and_planes_from_two_distinct_probes() {
+        let (bundle, mut request) = build_bundle();
         let store_root = temp_root("distinct-probes-store");
         let store = LteEvidenceStore::new(store_root.clone()).unwrap();
-        store.ingest(&bundle, &request).unwrap();
-        let manifest = store.catalog().unwrap().pop().unwrap();
-        assert_eq!(manifest.source_capture_sha256["probe-02:S1_MME"], second_sha);
-        assert_ne!(
-            manifest.source_capture_sha256["probe-01:S1_MME"],
-            manifest.source_capture_sha256["probe-02:S1_MME"]
-        );
-        assert!(manifest.artifacts.contains_key("captures/probe-01:s1_mme.pcapng"));
-        assert!(manifest.artifacts.contains_key("captures/probe-02:s1_mme.pcapng"));
-
-        request.evidence.capture_refs.last_mut().unwrap().probe_id = Some("probe-01".into());
-        let duplicate = verify_bindings(&bundle, &request).err().unwrap();
-        assert_eq!(duplicate.code, "LTE_CAPTURE_PLANE_DUPLICATE");
+        let run_id = request.evidence.run_id.clone();
+        let mut dataset_ids = BTreeSet::new();
+        for probe in ["probe-01", "probe-02"] {
+            let mut evidence_refs = Vec::new();
+            for (capture, binding) in request.evidence.capture_refs.iter_mut()
+                .zip(&mut request.capture_bindings)
+            {
+                capture.probe_id = Some(probe.into());
+                binding.evidence_ref = format!("capture:{probe}:{}", capture.plane);
+                evidence_refs.push(binding.evidence_ref.clone());
+            }
+            request.evidence.steps[0].evidence_refs = evidence_refs;
+            let result = store.ingest(&bundle, &request).unwrap();
+            assert!(dataset_ids.insert(result.dataset_id.clone()));
+            assert!(store.ingest(&bundle, &request).unwrap().idempotent);
+            let artifact = store_root.join("datasets").join(&result.dataset_id)
+                .join(format!("captures/{probe}:s1_mme.pcapng"));
+            assert_eq!(fs::read(artifact).unwrap(), b"synthetic sanitized S1_MME");
+            if probe == "probe-01" {
+                assert_eq!(store.import_result(&run_id).unwrap().dataset_id, result.dataset_id);
+            }
+        }
+        assert_eq!(store.catalog().unwrap().len(), 2);
+        assert_eq!(store.import_result(&run_id).unwrap_err().code, "LTE_RUN_PROBE_CONFLICT");
         fs::remove_dir_all(bundle).unwrap();
         fs::remove_dir_all(store_root).unwrap();
     }

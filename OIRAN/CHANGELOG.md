@@ -2,7 +2,7 @@
 
 ## oiran-api 2.21.214 / live-probe 0.7.15 — LTE evidence capture probes
 
-Accept optional capture probe IDs in LTE evidence, qualify references and persisted capture artifacts by probe and plane, and preserve the wire and artifact layouts for captures without a probe.
+Accept optional capture probe IDs in LTE evidence, qualify references and persisted capture artifacts by probe and plane, and preserve the wire and artifact layouts for captures without a probe. Each proof belongs to one probe or uses legacy unqualified captures. Distinct probes can import the same run into separate datasets. Align Analyzer probe identifiers with Control.
 
 ## oiran-api 2.21.210 / live-probe 0.7.13 — configured probe identities
 
