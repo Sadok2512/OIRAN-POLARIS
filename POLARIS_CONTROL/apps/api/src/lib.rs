@@ -17772,6 +17772,56 @@ mod p0_tests {
         assert!(!external_dumpcap_set_is_expected(14));
     }
 
+    fn m1_scratch_configuration_path(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "polaris-m1-{tag}-{}-{}",
+            std::process::id(),
+            TEST_ID.fetch_add(1, AtomicOrdering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        root.join("configuration.json")
+    }
+
+    /// M1 (point 9 de l'audit #10 7244838926) — une liste de sondes déclarée
+    /// dans `configuration.json` est lue, gardée et réécrite telle quelle.
+    /// À 0.37.5 le champ est ignoré à la lecture puis effacé à la première
+    /// écriture : la déclaration disparaît sans erreur.
+    #[test]
+    fn m1_declared_probe_list_survives_load_and_persist() {
+        let probes = json!([
+            {"probe_id":"lab-a","local_dumpcap_count":13,"capture_containers":["oiran-lab-capture-1"]},
+            {"probe_id":"lab-b","local_dumpcap_count":2,"capture_containers":["oiran-lab-capture-2"]}
+        ]);
+        let declared = json!({
+            "ue_count":1,"gnb_count":1,"updated_at_epoch_s":0,"updated_by":"SYSTEM_DEFAULT",
+            "probes":probes.clone()
+        });
+        let configuration: DesiredConfiguration = serde_json::from_value(declared).unwrap();
+        let path = m1_scratch_configuration_path("declared");
+        persist_configuration(&path, &configuration).unwrap();
+        let persisted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(persisted["probes"], probes, "declared probe list was dropped");
+    }
+
+    /// M1 — invariance mono-sonde : sans déclaration, `configuration.json`
+    /// s'écrit à l'octet comme 0.37.5. VERT attendu sur 18667e6 et sur le
+    /// candidat.
+    #[test]
+    fn m1_single_probe_configuration_bytes_identical_to_0_37_5() {
+        const GOLDEN_0_37_5: &str = "{\n  \"ue_count\": 3,\n  \"gnb_count\": 2,\n  \"updated_at_epoch_s\": 1764000000,\n  \"updated_by\": \"operator-test\"\n}";
+        let configuration: DesiredConfiguration = serde_json::from_str(GOLDEN_0_37_5).unwrap();
+        let path = m1_scratch_configuration_path("golden");
+        persist_configuration(&path, &configuration).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(String::from_utf8(bytes).unwrap(), GOLDEN_0_37_5);
+        assert_eq!(
+            serde_json::to_string_pretty(&DesiredConfiguration::default()).unwrap(),
+            "{\n  \"ue_count\": 1,\n  \"gnb_count\": 1,\n  \"updated_at_epoch_s\": 0,\n  \"updated_by\": \"SYSTEM_DEFAULT\"\n}"
+        );
+    }
+
     #[test]
     fn staging_read_only_allows_reads_and_local_auth_but_blocks_mutations() {
         assert!(staging_request_allowed(&Method::GET, "/api/v1/ues"));
