@@ -305,6 +305,34 @@ mod tests {
     }
 
     #[test]
+    fn migration_keeps_legacy_vault_bytes_for_rollback() {
+        let root = root();
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let legacy_path = root.join("vault.json");
+        let legacy = br#"{"schema_version":"oiran.identity-vault.v1","observations":[]}"#;
+        fs::write(&legacy_path, legacy).unwrap();
+        fs::set_permissions(&legacy_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        drop(IdentityVault::load(legacy_path.clone()).unwrap());
+
+        let legacy_after = fs::read(&legacy_path).unwrap();
+        assert_eq!(crate::sha256_hex(&legacy_after), crate::sha256_hex(legacy));
+        let legacy_document: VaultDocument = serde_json::from_slice(&legacy_after).unwrap();
+        assert_eq!(legacy_document.schema_version, "oiran.identity-vault.v1");
+
+        let migrated_path = root.join("vault.v2.json");
+        let migrated_bytes = fs::read(&migrated_path).expect("migration must create vault.v2.json");
+        let migrated: VaultDocument = serde_json::from_slice(&migrated_bytes).unwrap();
+        assert_eq!(migrated.schema_version, "oiran.identity-vault.v2");
+        assert!(migrated.observations.is_empty());
+        assert_eq!(
+            fs::metadata(migrated_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
     fn vault_is_0600_deduplicated_and_searchable() {
         let root = root();
         let path = root.join("identity-vault.json");
