@@ -180,12 +180,23 @@ pub struct LteEvidenceStep {
 #[serde(deny_unknown_fields)]
 pub struct LteCaptureRef {
     pub plane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_id: Option<String>,
     pub source_file_sha256: String,
     pub decoder_version: String,
     pub event_schema_version: String,
     pub first_frame: u64,
     pub last_frame: u64,
     pub sanitization_state: String,
+}
+
+impl LteCaptureRef {
+    fn capture_key(&self) -> String {
+        match &self.probe_id {
+            Some(probe_id) => format!("{probe_id}:{}", self.plane),
+            None => self.plane.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -456,7 +467,7 @@ impl LteEvidenceStore {
             )?;
         }
         for item in verified {
-            let name = format!("{}.pcapng", item.plane.to_ascii_lowercase());
+            let name = format!("{}.pcapng", item.capture.capture_key().to_ascii_lowercase());
             let copied_hash =
                 copy_file_streaming(&item.source_path, &staging.join("captures").join(&name))?;
             if copied_hash != item.capture.source_file_sha256 {
@@ -468,13 +479,13 @@ impl LteEvidenceStore {
         }
         let source_capture_sha256 = verified
             .iter()
-            .map(|item| (item.plane.clone(), item.capture.source_file_sha256.clone()))
+            .map(|item| (item.capture.capture_key(), item.capture.source_file_sha256.clone()))
             .collect();
         let normalized_event_sha256 = verified
             .iter()
             .map(|item| {
                 (
-                    item.plane.clone(),
+                    item.capture.capture_key(),
                     item.binding.normalized_events_sha256.clone(),
                 )
             })
@@ -492,7 +503,7 @@ impl LteEvidenceStore {
             .iter()
             .map(|item| {
                 (
-                    item.plane.clone(),
+                    item.capture.capture_key(),
                     item.binding.event_schema_version.clone(),
                 )
             })
@@ -510,7 +521,7 @@ impl LteEvidenceStore {
         }
         for item in verified {
             artifacts.insert(
-                format!("captures/{}.pcapng", item.plane.to_ascii_lowercase()),
+                format!("captures/{}.pcapng", item.capture.capture_key().to_ascii_lowercase()),
                 item.capture.source_file_sha256.clone(),
             );
         }
@@ -521,7 +532,7 @@ impl LteEvidenceStore {
             profile_id: request.evidence.profile_id.clone(),
             scenario_id: request.evidence.scenario_id.clone(),
             final_state: request.evidence.final_state.clone(),
-            capture_planes: verified.iter().map(|item| item.plane.clone()).collect(),
+            capture_planes: verified.iter().map(|item| item.capture.capture_key()).collect(),
             evidence_schema: request.evidence.schema_version.clone(),
             evidence_sha256: sha256_hex(&evidence_bytes),
             request_sha256: request_sha256.into(),
@@ -849,7 +860,7 @@ impl LteEvidenceStore {
                 evidence
                     .capture_refs
                     .iter()
-                    .find(|capture| &capture.plane == plane)
+                    .find(|capture| capture.capture_key() == *plane)
                     .map(|capture| capture.last_frame - capture.first_frame + 1)
             })
             .sum();
@@ -1011,6 +1022,7 @@ fn verify_bindings<'a>(
         .canonicalize()
         .map_err(io_error("LTE_BUNDLE_UNAVAILABLE"))?;
     let mut planes = BTreeSet::new();
+    let mut probe_planes = BTreeSet::new();
     for capture in &request.evidence.capture_refs {
         if !REQUIRED_PLANES.contains(&capture.plane.as_str()) {
             return Err(LteEvidenceError::new(
@@ -1018,7 +1030,11 @@ fn verify_bindings<'a>(
                 &capture.plane,
             ));
         }
-        if !planes.insert(capture.plane.as_str()) {
+        if capture.probe_id.as_deref().is_some_and(|id| !safe_id(id)) {
+            return Err(LteEvidenceError::new("LTE_CAPTURE_PROBE_ID_INVALID", &capture.plane));
+        }
+        planes.insert(capture.plane.as_str());
+        if !probe_planes.insert((capture.probe_id.as_deref(), capture.plane.as_str())) {
             return Err(LteEvidenceError::new(
                 "LTE_CAPTURE_PLANE_DUPLICATE",
                 &capture.plane,
@@ -1086,7 +1102,7 @@ fn verify_bindings<'a>(
                     binding.capture_ref_index.to_string(),
                 )
             })?;
-        let expected_ref = format!("capture:{}", capture.plane);
+        let expected_ref = format!("capture:{}", capture.capture_key());
         if binding.evidence_ref != expected_ref {
             return Err(LteEvidenceError::new(
                 "LTE_EVIDENCE_REF_INVALID",
@@ -2014,6 +2030,7 @@ mod tests {
             let events_bytes = jsonl_bytes(&[record]).unwrap();
             fs::write(root.join(&events_file), &events_bytes).unwrap();
             captures.push(LteCaptureRef {
+                probe_id: None,
                 plane: (*plane).into(),
                 source_file_sha256: source_sha,
                 decoder_version: "test-1".into(),
@@ -2107,6 +2124,50 @@ mod tests {
         fs::remove_dir_all(bundle).unwrap();
         fs::remove_dir_all(store_root).unwrap();
         assert_eq!(result.unwrap().session_count, 1);
+    }
+
+    #[test]
+    fn persists_same_plane_from_two_distinct_probes() {
+        let (bundle, mut request) = build_bundle();
+        let mut second_capture = request.evidence.capture_refs[0].clone();
+        let mut second_binding = request.capture_bindings[0].clone();
+        let second_source = b"synthetic sanitized S1_MME from second probe";
+        let second_sha = sha256_hex(second_source);
+        fs::write(bundle.join("second.pcapng"), second_source).unwrap();
+        let second_event = event("S1_MME", &second_sha, "second.pcapng", 1, "evt-second");
+        let second_events = jsonl_bytes(&[second_event]).unwrap();
+        fs::write(bundle.join("second.jsonl"), &second_events).unwrap();
+
+        request.evidence.capture_refs[0].probe_id = Some("probe-01".into());
+        request.capture_bindings[0].evidence_ref = "capture:probe-01:S1_MME".into();
+        request.evidence.steps[0].evidence_refs[0] = "capture:probe-01:S1_MME".into();
+        second_capture.probe_id = Some("probe-02".into());
+        second_capture.source_file_sha256 = second_sha.clone();
+        second_binding.evidence_ref = "capture:probe-02:S1_MME".into();
+        second_binding.capture_ref_index = request.evidence.capture_refs.len();
+        second_binding.source_file = "second.pcapng".into();
+        second_binding.normalized_events_file = "second.jsonl".into();
+        second_binding.normalized_events_sha256 = sha256_hex(&second_events);
+        request.evidence.capture_refs.push(second_capture);
+        request.capture_bindings.push(second_binding);
+
+        let store_root = temp_root("distinct-probes-store");
+        let store = LteEvidenceStore::new(store_root.clone()).unwrap();
+        store.ingest(&bundle, &request).unwrap();
+        let manifest = store.catalog().unwrap().pop().unwrap();
+        assert_eq!(manifest.source_capture_sha256["probe-02:S1_MME"], second_sha);
+        assert_ne!(
+            manifest.source_capture_sha256["probe-01:S1_MME"],
+            manifest.source_capture_sha256["probe-02:S1_MME"]
+        );
+        assert!(manifest.artifacts.contains_key("captures/probe-01:s1_mme.pcapng"));
+        assert!(manifest.artifacts.contains_key("captures/probe-02:s1_mme.pcapng"));
+
+        request.evidence.capture_refs.last_mut().unwrap().probe_id = Some("probe-01".into());
+        let duplicate = verify_bindings(&bundle, &request).err().unwrap();
+        assert_eq!(duplicate.code, "LTE_CAPTURE_PLANE_DUPLICATE");
+        fs::remove_dir_all(bundle).unwrap();
+        fs::remove_dir_all(store_root).unwrap();
     }
 
     #[test]

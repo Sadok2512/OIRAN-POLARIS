@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.214 / live-probe 0.7.15 — LTE evidence capture probes
+
+Accept optional capture probe IDs in LTE evidence, qualify references and persisted capture artifacts by probe and plane, and preserve the wire and artifact layouts for captures without a probe.
+
 ## oiran-api 2.21.210 / live-probe 0.7.13 — configured probe identities
 
 Configured startup requires one local probe. vTAP directories are compared by their canonical paths. The mono-probe guard asserts fingerprints against the production fixture.
