@@ -12194,7 +12194,8 @@ mod tests {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let mut config = test_config(workspace, "pfcp-seid-allocation");
         config.reference_dataset_enabled = false;
-        config.capture_root = temporary_directory("pfcp-seid-allocation");
+        let fixture = AutoRemoveDir::new(temporary_directory("pfcp-seid-allocation"));
+        config.capture_root = fixture.as_pathbuf();
         let session_id = "5g-session-seid-allocation";
         let capture_id = "capture-seid-allocation";
         let dataset_id = "dataset-seid-allocation";
@@ -12224,13 +12225,12 @@ mod tests {
             "metrics": live_probe::CaptureMetrics::default(), "output_directory": base,
             "dataset_id": dataset_id, "session_ids": [session_id], "process_ids": []
         });
-        let manifest = json!({
+        let mut manifest = json!({
             "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
             "event_count": 9, "session_ids": [session_id], "decode_reports": {},
             "checksums": {}, "state": "PUBLISHED"
         });
         fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
-        fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         let event = |id, name, seq, seid, reverse| {
             let endpoints = ["192.0.2.1", "192.0.2.2"];
             let source = usize::from(reverse);
@@ -12257,7 +12257,13 @@ mod tests {
             event("d-sibling", "PFCP Session Modification Request", "402", "0xdd", false),
         ];
         let jsonl = raw.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
-        fs::write(dataset.join("oiran_events.jsonl"), jsonl).unwrap();
+        let shard = dataset.join("pfcp-fixture.jsonl");
+        manifest["event_shards"] = json!([{
+            "path": "pfcp-fixture.jsonl", "sha256": "", "bytes": jsonl.len(),
+            "event_count": raw.len()
+        }]);
+        fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::write(&shard, jsonl).unwrap();
 
         let state = AppState::load(config).unwrap();
         let app = router(state, None);
@@ -12279,6 +12285,23 @@ mod tests {
             ]), "{route}: only uniquely allocated SEID members");
             assert_eq!(*rejected, 6);
         }
+        fs::rename(&shard, dataset.join("pfcp-fixture.offline")).unwrap();
+        let mut failures = Vec::new();
+        for route in ["events?protocol=PFCP", "callflow?limit=100"] {
+            let response = app.clone().oneshot(req(
+                &format!("/api/v1/sessions/{session_id}/{route}"), false,
+            )).await.unwrap();
+            let status = response.status();
+            let body = json_body(response).await;
+            if status != StatusCode::SERVICE_UNAVAILABLE
+                || body["error"]["code"] != "PFCP_INDEX_UNAVAILABLE"
+                || body["error"]["message"].as_str().is_none_or(str::is_empty)
+                || body.get("data").is_some()
+            {
+                failures.push((route, status, body["error"]["code"].clone()));
+            }
+        }
+        assert!(failures.is_empty(), "missing PFCP shard: {failures:?}");
     }
 
     /// 2.15.2 (ANR1 #10 6885876387) — test de régression du FAIL
