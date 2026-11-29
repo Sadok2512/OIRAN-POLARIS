@@ -228,7 +228,7 @@ struct Inner {
     /// `session_id`, invalidé via `IdentityCacheEntry.signature` (hash
     /// des packet_references du callflow). Évite de relancer tshark
     /// 210 s sur le chemin de requête.
-    identity_cache: std::sync::Mutex<BTreeMap<String, IdentityCacheEntry>>,
+    identity_cache: std::sync::Mutex<BTreeMap<session_filters::SessionKey, IdentityCacheEntry>>,
     /// 2.21.168 — reprise d'hydratation d'identités (file bornée, un seul
     /// fil, statuts par session). Par état, jamais process-wide.
     identity_hydration: IdentityHydration,
@@ -571,7 +571,6 @@ impl AppState {
             return Self::load_operational(config, capture_manager);
         }
         validate_identity_vault_path(&config)?;
-        let identity_vault = IdentityVault::load(config.identity_vault_path.clone())?;
         let workspace = config.workspace.canonicalize().map_err(io_error)?;
         let dataset_dir = config.dataset_dir.canonicalize().map_err(io_error)?;
         let callflow_json = config.callflow_json.canonicalize().map_err(io_error)?;
@@ -813,6 +812,14 @@ impl AppState {
         let session_filter_index = session_filters::SessionFilterIndex::from_flows(
             manifest.get("scenario_id").and_then(Value::as_str).unwrap_or_default(), flows.values(),
         );
+        let identity_vault = IdentityVault::load(config.identity_vault_path, || {
+            identity_migration_owners(
+                flows.keys().map(String::as_str),
+                manifest.get("scenario_id").and_then(Value::as_str).unwrap_or_default(),
+                &capture_manager,
+                &lte_evidence_store,
+            )
+        })?;
         Ok(Self {
             inner: Arc::new(Inner {
                 flows,
@@ -885,7 +892,6 @@ impl AppState {
         capture_manager: CaptureManager,
     ) -> Result<Self, String> {
         validate_identity_vault_path(&config)?;
-        let identity_vault = IdentityVault::load(config.identity_vault_path.clone())?;
         let workspace = config.workspace.canonicalize().map_err(io_error)?;
         let capture_root = config.capture_root;
         if !capture_root.starts_with(&workspace)
@@ -931,6 +937,9 @@ impl AppState {
         let compact_index_registry = Arc::new(read_time_patch::CompactJsonlIndexRegistry::new(
             read_time_patch_counters.clone(),
         ));
+        let identity_vault = IdentityVault::load(config.identity_vault_path, || {
+            identity_migration_owners(std::iter::empty(), "", &capture_manager, &lte_evidence_store)
+        })?;
         Ok(Self {
             inner: Arc::new(Inner {
                 flows: BTreeMap::new(),
@@ -4285,8 +4294,8 @@ fn cached_journey_index_with(
     // 2.21.156 (ordre cœur #9 7105668821) — paires d'alias typées relevées
     // avant compaction ; additives : sans elles, le parcours reste en sûreté.
     builder.add_alias_pairs(state.inner.capture_manager.subscriber_alias_pairs());
-    stream_queryable_flows(state, |flow| {
-        builder.observe(flow);
+    stream_queryable_flows(state, |dataset_id, flow| {
+        builder.observe_in_dataset(dataset_id, flow);
     });
     let index = std::sync::Arc::new(builder.finish());
     if let Ok(mut cache) = state.inner.journey_index_cache.lock() {
@@ -5137,9 +5146,15 @@ pub fn install_session_filter_cache_prewarm(state: &AppState) {
 /// reste disponible comme référence pour les tests d'équivalence mais
 /// ne doit plus être appelé depuis les handlers (interdit sur routes
 /// qui peuvent scaler).
-fn stream_queryable_flows(state: &AppState, mut visit: impl FnMut(&CallFlow)) {
+fn stream_queryable_flows(state: &AppState, mut visit: impl FnMut(&str, &CallFlow)) {
+    let reference_dataset_id = state
+        .inner
+        .manifest
+        .get("scenario_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     for flow in state.inner.flows.values() {
-        visit(flow);
+        visit(reference_dataset_id, flow);
     }
     for dataset in state.inner.capture_manager.datasets() {
         for session_id in &dataset.session_ids {
@@ -5148,7 +5163,7 @@ fn stream_queryable_flows(state: &AppState, mut visit: impl FnMut(&CallFlow)) {
                 .capture_manager
                 .callflow(&dataset.dataset_id, session_id)
             {
-                visit(&flow);
+                visit(&dataset.dataset_id, &flow);
                 // `flow` est drop ici → la RAM allouée est libérée avant
                 // le prochain callflow.
             }
@@ -5161,13 +5176,9 @@ fn stream_queryable_flows(state: &AppState, mut visit: impl FnMut(&CallFlow)) {
                     match state
                         .inner
                         .lte_evidence_store
-                        .callflow_for_export_by_session(&session_id)
+                        .callflow_for_export_in_dataset(&manifest.dataset_id, &session_id)
                     {
-                        Ok(Some(flow)) => visit(&flow),
-                        Ok(None) => eprintln!(
-                            "STREAM_QUERYABLE_FLOWS_LTE_CALLFLOW_SKIPPED session_id={} reason=manifest_session_not_resolvable",
-                            session_id
-                        ),
+                        Ok(flow) => visit(&manifest.dataset_id, &flow),
                         Err(error) => eprintln!(
                             "STREAM_QUERYABLE_FLOWS_LTE_CALLFLOW_SKIPPED session_id={} reason={}",
                             session_id, error
@@ -5264,28 +5275,7 @@ fn decorate_subscriber_summary(
     flow: &CallFlow,
     index: &subscriber_journey::JourneyIndex,
 ) {
-    let Some(pseudo) = index.subscriber_for_session(&flow.session_id) else {
-        return;
-    };
-    let sessions = index.sessions(pseudo);
-    let Some(position) = sessions
-        .iter()
-        .position(|session| session.session_id == flow.session_id)
-    else {
-        return;
-    };
-    summary["subscriber_pseudonym"] = Value::String(pseudo.to_owned());
-    summary["ue_pseudonym"] = Value::String(pseudo.to_owned());
-    summary["subscriber_session_count"] = Value::from(sessions.len());
-    summary["previous_session_id"] = position
-        .checked_sub(1)
-        .and_then(|index| sessions.get(index))
-        .map(|session| Value::String(session.session_id.clone()))
-        .unwrap_or(Value::Null);
-    summary["next_session_id"] = sessions
-        .get(position + 1)
-        .map(|session| Value::String(session.session_id.clone()))
-        .unwrap_or(Value::Null);
+    decorate_subscriber_summary_by_id(summary, &flow.session_id, index);
 }
 
 async fn subscribers(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Json<Value> {
@@ -5307,6 +5297,11 @@ async fn subscribers(State(state): State<AppState>, Query(query): Query<ListQuer
         // identités de plusieurs abonnés distincts : rangées sous aucune
         // entrée, et comptées ici au lieu d'être silencieuses.
         page.0["meta"]["ambiguous_sessions"] = json!(index.ambiguous_sessions());
+        let unattributed = state.inner.identity_vault.unattributed_observations();
+        if unattributed > 0 {
+            page.0["meta"]["unattributed_observations"] = json!(unattributed);
+        }
+        page.0["meta"]["shared_session_pairs"] = json!(index.shared_session_pairs());
         page.0["meta"]["alias_groups_with_several_tokens"] = json!(index.alias_groups_with_several_tokens());
         page.0["meta"]["alias_pairs_conflicting"] = json!(index.alias_pairs_conflicting());
         page
@@ -5344,47 +5339,48 @@ fn subscriber_journey_blocking(state: &AppState, pseudo: &str) -> Response {
         );
     }
     let sources = queryable_flow_sources(state);
-    let mut flows = BTreeMap::<String, CallFlow>::new();
+    let mut contexts = BTreeMap::<String, Vec<(String, Option<String>)>>::new();
     for session in &sessions {
-        if let Some(entries) = sources.get(&session.session_id) {
-            if let Some(flow) = find_queryable_callflow(state, &session.session_id, entries) {
-                flows.insert(session.session_id.clone(), flow);
-            }
+        let context_id = if let Some(dataset_id) = session.dataset_id.as_deref() {
+            resolve_session_owner(state, &session.session_id, Some(dataset_id))
+                .ok()
+                .and_then(|owner| match owner.source {
+                    SessionSource::Reference => state.inner.discovery.pdu_sessions.iter()
+                        .find(|entry| entry.session_id == session.session_id)
+                        .map(|entry| entry.ue_context_id.clone()),
+                    SessionSource::Live(dataset) => dataset.discovery.as_ref()?
+                        .pdu_sessions.iter()
+                        .find(|entry| entry.session_id == session.session_id)
+                        .map(|entry| entry.ue_context_id.clone()),
+                    SessionSource::Lte(..) => None,
+                })
+                .unwrap_or_else(|| format!("ue-context-for-{dataset_id}-{}", session.session_id))
+        } else {
+            sources.get(&session.session_id)
+                .and_then(|entries| find_queryable_callflow(state, &session.session_id, entries))
+                .and_then(|flow| discovered_session_for_flow(state, &flow))
+                .map(|entry| entry.ue_context_id.clone())
+                .unwrap_or_else(|| format!("ue-context-for-{}", session.session_id))
+        };
+        contexts.entry(context_id).or_default()
+            .push((session.session_id.clone(), session.dataset_id.clone()));
+    }
+    let contexts = contexts.into_iter().map(|(ue_context_id, sessions)| {
+        let session_ids: Vec<_> = sessions.iter().map(|(id, _)| id).collect();
+        let mut context = json!({"ue_context_id":ue_context_id,"session_ids":session_ids});
+        if sessions.iter().any(|(_, dataset_id)| dataset_id.is_some()) {
+            context["session_refs"] = json!(sessions.iter().map(|(id, dataset_id)| {
+                match dataset_id {
+                    Some(dataset_id) => json!({"session_id":id,"dataset_id":dataset_id}),
+                    None => json!({"session_id":id}),
+                }
+            }).collect::<Vec<_>>());
         }
-    }
-    subscriber_journey_render(state, &flows, &index, pseudo, sessions)
-}
-
-fn subscriber_journey_render(
-    state: &AppState,
-    flows: &BTreeMap<String, CallFlow>,
-    index: &subscriber_journey::JourneyIndex,
-    pseudo: &str,
-    sessions: Vec<subscriber_journey::JourneySession>,
-) -> Response {
-    let sessions = sessions;
-    if sessions.is_empty() {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "SUBSCRIBER_NOT_FOUND",
-            "subscriber journey not found",
-        );
-    }
-    let mut contexts: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for session in &sessions {
-        let context_id = flows
-            .get(&session.session_id)
-            .and_then(|flow| discovered_session_for_flow(state, flow))
-            .map(|session| session.ue_context_id.clone())
-            .unwrap_or_else(|| format!("ue-context-for-{}", session.session_id));
-        contexts
-            .entry(context_id)
-            .or_default()
-            .push(session.session_id.clone());
-    }
+        context
+    }).collect::<Vec<_>>();
     ok(json!({
         "subscriber_pseudonym":pseudo,
-        "contexts":contexts.into_iter().map(|(ue_context_id, session_ids)| json!({"ue_context_id":ue_context_id,"session_ids":session_ids})).collect::<Vec<_>>(),
+        "contexts":contexts,
         "sessions":sessions,
         "links":index.links(pseudo),
         "ordering":"capture_id,packet_number,event_id"
@@ -5508,11 +5504,15 @@ fn decorate_subscriber_summary_by_id(
     session_id: &str,
     index: &subscriber_journey::JourneyIndex,
 ) {
-    let Some(pseudo) = index.subscriber_for_session(session_id) else {
+    let Some(dataset_id) = summary["dataset_id"].as_str() else {
         return;
     };
-    let sessions = index.sessions(pseudo);
-    let Some(position) = sessions.iter().position(|session| session.session_id == session_id) else {
+    let key = (dataset_id.to_owned(), session_id.to_owned());
+    let Some(pseudo) = index.subscriber_for_key(&key) else {
+        return;
+    };
+    let sessions = index.ordered_session_keys(pseudo);
+    let Some(position) = sessions.iter().position(|session| **session == key) else {
         return;
     };
     summary["subscriber_pseudonym"] = Value::String(pseudo.to_owned());
@@ -5521,11 +5521,11 @@ fn decorate_subscriber_summary_by_id(
     summary["previous_session_id"] = position
         .checked_sub(1)
         .and_then(|index| sessions.get(index))
-        .map(|session| Value::String(session.session_id.clone()))
+        .map(|session| Value::String(session.1.clone()))
         .unwrap_or(Value::Null);
     summary["next_session_id"] = sessions
         .get(position + 1)
-        .map(|session| Value::String(session.session_id.clone()))
+        .map(|session| Value::String(session.1.clone()))
         .unwrap_or(Value::Null);
 }
 
@@ -5556,18 +5556,19 @@ fn cached_live_list_row_with(
     // recalculés à chaque requête.
     let (mut summary, events_identities) =
         cached_live_list_row_base_with(state, reads, dataset, session_id)?;
+    let key = (dataset.dataset_id.clone(), session_id.clone());
     decorate_subscriber_summary_by_id(&mut summary, session_id, &journey_index);
     if let Some(object) = summary.as_object_mut() {
-        let mut identities = identity_summary_for_session(&state, session_id);
+        let mut identities = identity_summary_for_session(&state, &key.0, session_id);
         if identities.is_null() {
-            schedule_identity_hydration(&state, session_id);
+            schedule_identity_hydration(state, &key);
             identities = events_identities;
         } else {
             fill_missing_identities(&mut identities, &events_identities);
         }
         object.insert("identities".into(), identities);
         // 2.21.168 — l'état de lecture des identités, pour ne jamais lire un vide comme « non observé ».
-        object.insert("identities_status".into(), identities_status(state, session_id));
+        object.insert("identities_status".into(), identities_status_for_key(state, &key));
     }
     Some(summary)
 }
@@ -5688,21 +5689,16 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
     };
     let reference_dataset = state.inner.manifest.get("scenario_id").and_then(Value::as_str);
     let (live_datasets, lte_sessions) = session_population_sources(state)?;
-    let owners = session_population_owners(state, reference_dataset, &live_datasets, &lte_sessions);
-    let shared = |session_id: &str| owners.get(session_id).is_some_and(|datasets| datasets.len() > 1);
     let mut unique = BTreeMap::<session_filters::SessionKey, Value>::new();
     if dataset_matches(reference_dataset) {
         for flow in state.inner.flows.values() {
             let mut summary = session_summary(state, flow);
-            if shared(&flow.session_id) {
-                summary["identities_status"] = json!("unavailable_ambiguous_session_id");
-            } else {
-                decorate_subscriber_summary(&mut summary, flow, &journey_index);
-                let mut identities = identity_summary_for_session(state, &flow.session_id);
-                merge_sbi_identities(&mut identities, &flow.events);
-                summary["identities"] = identities;
-                summary["identities_status"] = identities_status(state, &flow.session_id);
-            }
+            decorate_subscriber_summary(&mut summary, flow, &journey_index);
+            let key = (state.reference_filter_dataset_id().to_owned(), flow.session_id.clone());
+            let mut identities = identity_summary_for_session(state, &key.0, &key.1);
+            merge_sbi_identities(&mut identities, &flow.events);
+            summary["identities"] = identities;
+            summary["identities_status"] = identities_status_for_key(state, &key);
             unique.insert((reference_dataset.unwrap_or_default().to_owned(), flow.session_id.clone()), summary);
         }
     }
@@ -5711,16 +5707,7 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
             continue;
         }
         for session_id in &dataset.session_ids {
-            let summary = if shared(session_id) {
-                cached_live_list_row_base_with(state, &reads, dataset, session_id)
-                    .map(|(mut summary, identities)| {
-                        summary["identities"] = identities;
-                        summary["identities_status"] = json!("dataset_scoped_events_only");
-                        summary
-                    })
-            } else {
-                cached_live_list_row_with(state, &reads, dataset, session_id, &journey_index)
-            };
+            let summary = cached_live_list_row_with(state, &reads, dataset, session_id, &journey_index);
             if let Some(summary) = summary {
                 unique.insert((dataset.dataset_id.clone(), session_id.clone()), summary);
             }
@@ -5732,11 +5719,8 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
         }
         for session in sessions {
             let mut summary = lte_session_summary(manifest, session);
-            if shared(&session.session_id) {
-                summary["identities_status"] = json!("unavailable_ambiguous_session_id");
-            } else {
-                summary["identities"] = identity_summary_for_session(state, &session.session_id);
-            }
+            summary["identities"] =
+                identity_summary_for_session(state, &manifest.dataset_id, &session.session_id);
             unique.insert((manifest.dataset_id.clone(), session.session_id.clone()), summary);
         }
     }
@@ -5907,12 +5891,12 @@ struct SessionsFilterIdentity {
 fn insert_list_identities(
     state: &AppState,
     summary: &mut Value,
-    session_id: &str,
+    key: &session_filters::SessionKey,
     events: Option<&[callflow_schema::CallFlowEvent]>,
 ) {
-    let mut identities = identity_summary_for_session(state, session_id);
+    let mut identities = identity_summary_for_session(state, &key.0, &key.1);
     if identities.is_null() {
-        schedule_identity_hydration(state, session_id);
+        schedule_identity_hydration(state, key);
         if let Some(events) = events {
             if let Ok(Value::Array(items)) = serde_json::to_value(events) {
                 if let Some(fallback) = read_time_patch::extract_identity_summary_from_items(&items)
@@ -5928,7 +5912,7 @@ fn insert_list_identities(
     if let Some(object) = summary.as_object_mut() {
         object.insert("identities".into(), identities);
         // 2.21.168 — l'état de lecture des identités, pour ne jamais lire un vide comme « non observé ».
-        object.insert("identities_status".into(), identities_status(state, session_id));
+        object.insert("identities_status".into(), identities_status_for_key(state, key));
     }
 }
 
@@ -6098,7 +6082,7 @@ fn sessions_filter_blocking(
     // packet_number min sur ce capture_id).
     use session_filters::SessionKey;
 
-    let (matching_keys, sorted_keys, shared_session_ids) = {
+    let (matching_keys, sorted_keys) = {
         let fallback_guard;
         let index = match generation.as_ref() {
             Some(gen) => gen.filter_index.as_ref(),
@@ -6118,9 +6102,7 @@ fn sessions_filter_blocking(
         }).collect();
         let mut sorted: Vec<_> = keys.keys().cloned().collect();
         sorted.sort_by(|left, right| keys[left].cmp(&keys[right]));
-        let shared = sorted.iter().filter(|key| index.contains_shared_session_id(&key.1))
-            .map(|key| key.1.clone()).collect::<BTreeSet<_>>();
-        (keys, sorted, shared)
+        (keys, sorted)
     };
 
     // Curseur : index à démarrer DANS `sorted_keys`. Si fourni,
@@ -6250,46 +6232,38 @@ fn sessions_filter_blocking(
         || !correlation_statuses.is_empty()
         || has_2191_filter;
 
-    let decorate_live = |mut summary: Value, events_identities: Value, session_id: &str| {
-        if shared_session_ids.contains(session_id) {
-            summary["identities"] = events_identities;
-            summary["identities_status"] = json!("dataset_scoped_events_only");
-            return summary;
-        }
+    let decorate_live = |mut summary: Value, events_identities: Value, key: &SessionKey| {
+        let session_id = &key.1;
         decorate_subscriber_summary_by_id(&mut summary, session_id, &journey_index);
-        let mut identities = identity_summary_for_session(&state, session_id);
+        let mut identities = identity_summary_for_session(&state, &key.0, session_id);
         if identities.is_null() {
-            schedule_identity_hydration(&state, session_id);
+            schedule_identity_hydration(&state, key);
             identities = events_identities;
         } else {
             fill_missing_identities(&mut identities, &events_identities);
         }
         summary["identities"] = identities;
-        summary["identities_status"] = identities_status(&state, session_id);
+        summary["identities_status"] = identities_status_for_key(&state, key);
         summary
     };
     let lte_summaries = std::cell::OnceCell::new();
     let resolve_summary = |key: &SessionKey| -> Option<Value> {
         let (dataset_id, session_id) = key;
         if let Some((summary, identities)) = generation.as_ref().and_then(|gen| gen.list_rows.get(key)) {
-            return Some(decorate_live(summary.clone(), identities.clone(), session_id));
+            return Some(decorate_live(summary.clone(), identities.clone(), key));
         }
         if dataset_id == state.reference_filter_dataset_id() {
             if let Some(flow) = state.inner.flows.get(session_id) {
                 let mut summary = session_summary(&state, flow);
-                if shared_session_ids.contains(session_id) {
-                    summary["identities_status"] = json!("unavailable_ambiguous_session_id");
-                } else {
-                    decorate_subscriber_summary(&mut summary, flow, &journey_index);
-                    insert_list_identities(&state, &mut summary, session_id, Some(&flow.events));
-                }
+                decorate_subscriber_summary(&mut summary, flow, &journey_index);
+                insert_list_identities(&state, &mut summary, key, Some(&flow.events));
                 return Some(summary);
             }
         }
         if generation.is_none() {
             if let Some(dataset) = state.inner.capture_manager.dataset(dataset_id) {
                 if let Some((summary, identities)) = cached_live_list_row_base(&state, &dataset, session_id) {
-                    return Some(decorate_live(summary, identities, session_id));
+                    return Some(decorate_live(summary, identities, key));
                 }
             }
         }
@@ -6311,11 +6285,7 @@ fn sessions_filter_blocking(
             }
             summaries
         }).get(key).cloned().map(|mut summary| {
-            if shared_session_ids.contains(session_id) {
-                summary["identities_status"] = json!("unavailable_ambiguous_session_id");
-            } else {
-                insert_list_identities(&state, &mut summary, session_id, None);
-            }
+            insert_list_identities(&state, &mut summary, key, None);
             summary
         })
     };
@@ -7169,18 +7139,7 @@ fn sessions_columns_blocking(
             }
             Err(error) => return error,
         };
-        let summary_opt = if owner.shared {
-            match &owner.source {
-                SessionSource::Reference => flow_for(&state, session_id).map(|flow| session_summary(&state, flow)),
-                SessionSource::Live(dataset) => owner.flow(&state,session_id).map(|flow| live_session_summary(dataset, &flow)),
-                SessionSource::Lte(manifest, lte) => Some(lte_session_summary(manifest,lte)),
-            }.map(|mut row| {
-                row["identities_status"] = json!("dataset_scoped_events_only");
-                row
-            })
-        } else {
-            resolve_summary_for_columns(&state, session_id, &journey_index)
-        };
+        let summary_opt = resolve_summary_for_columns(&state, &owner, session_id, &journey_index);
         match summary_opt {
             Some(mut summary) => {
                 session_catalog::project_columns(&mut summary, &requested_columns);
@@ -7226,53 +7185,26 @@ fn sessions_columns_blocking(
 /// `sessions_columns`.
 fn resolve_summary_for_columns(
     state: &AppState,
+    owner: &SessionOwner,
     session_id: &str,
     journey_index: &subscriber_journey::JourneyIndex,
 ) -> Option<Value> {
-    if let Some(flow) = state.inner.flows.get(session_id) {
-        let mut summary = session_summary(state, flow);
-        decorate_subscriber_summary(&mut summary, flow, journey_index);
-        insert_list_identities(state, &mut summary, &flow.session_id, Some(&flow.events));
-        return Some(summary);
-    }
-    for dataset in state.inner.capture_manager.datasets() {
-        let matching_id = dataset
-            .session_ids
-            .iter()
-            .find(|id| id.as_str() == session_id);
-        if let Some(owned_id) = matching_id {
-            if let Some(summary) = cached_live_list_row(state, &dataset, owned_id, journey_index) {
-                return Some(summary);
-            }
+    let key = (owner.dataset_id.clone(), session_id.to_owned());
+    match &owner.source {
+        SessionSource::Reference => {
+            let flow = flow_for(state, session_id)?;
+            let mut summary = session_summary(state, flow);
+            decorate_subscriber_summary(&mut summary, flow, journey_index);
+            insert_list_identities(state, &mut summary, &key, Some(&flow.events));
+            Some(summary)
+        }
+        SessionSource::Live(dataset) => cached_live_list_row(state, dataset, &key.1, journey_index),
+        SessionSource::Lte(manifest, session) => {
+            let mut summary = lte_session_summary(manifest, session);
+            insert_list_identities(state, &mut summary, &key, None);
+            Some(summary)
         }
     }
-    if let Ok(catalog) = state.inner.lte_evidence_store.catalog() {
-        for manifest in catalog {
-            if let Ok(page) = state
-                .inner
-                .lte_evidence_store
-                .session_page_in_dataset(&manifest.dataset_id, 1, 100)
-            {
-                if let Some(records) = page["data"].as_array() {
-                    for record in records {
-                        if let Ok(session) = serde_json::from_value::<LteSession>(record.clone()) {
-                            if session.session_id == session_id {
-                                let mut summary = lte_session_summary(&manifest, &session);
-                                insert_list_identities(
-                                    state,
-                                    &mut summary,
-                                    &session.session_id,
-                                    None,
-                                );
-                                return Some(summary);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 #[derive(Deserialize, Default)]
@@ -7311,24 +7243,31 @@ fn session_owners_unavailable() -> Response {
 type SessionPopulationSources = (Vec<live_probe::LiveDataset>, Vec<(LteDatasetManifest, Vec<LteSession>)>);
 
 fn session_population_sources(state: &AppState) -> Result<SessionPopulationSources, Response> {
-    let live_datasets = state.inner.capture_manager.datasets();
-    let store = &state.inner.lte_evidence_store;
+    read_session_population_sources(&state.inner.capture_manager, &state.inner.lte_evidence_store)
+        .map_err(|_| session_owners_unavailable())
+}
+
+fn read_session_population_sources(
+    capture_manager: &CaptureManager,
+    store: &LteEvidenceStore,
+) -> Result<SessionPopulationSources, String> {
+    let live_datasets = capture_manager.datasets();
     let catalog = store
         .catalog_for_session_ownership()
-        .map_err(|_| session_owners_unavailable())?;
+        .map_err(|_| "session ownership sources are unavailable".to_owned())?;
     let mut lte_sessions = Vec::with_capacity(catalog.len());
     for manifest in catalog {
         let mut page_number = 1;
         let mut records = Vec::new();
         loop {
             let page = store.session_page_in_dataset(&manifest.dataset_id, page_number, 100)
-                .map_err(|_| session_owners_unavailable())?;
+                .map_err(|_| "session ownership sources are unavailable".to_owned())?;
             let total = page["pagination"]["total"].as_u64()
-                .ok_or_else(session_owners_unavailable)?;
+                .ok_or("session ownership sources are unavailable")?;
             let mut items: Vec<LteSession> = serde_json::from_value(page["data"].clone())
-                .map_err(|_| session_owners_unavailable())?;
+                .map_err(|_| "session ownership sources are unavailable".to_owned())?;
             if items.is_empty() && (records.len() as u64) < total {
-                return Err(session_owners_unavailable());
+                return Err("session ownership sources are unavailable".to_owned());
             }
             records.append(&mut items);
             if records.len() as u64 >= total {
@@ -7341,15 +7280,48 @@ fn session_population_sources(state: &AppState) -> Result<SessionPopulationSourc
     Ok((live_datasets, lte_sessions))
 }
 
+fn identity_migration_owners<'a>(
+    reference_sessions: impl Iterator<Item = &'a str>,
+    reference_dataset: &str,
+    capture_manager: &CaptureManager,
+    store: &LteEvidenceStore,
+) -> Result<BTreeMap<String, String>, String> {
+    let (live, lte) = read_session_population_sources(capture_manager, store)?;
+    let reference_sessions: Vec<String> = reference_sessions.map(str::to_owned).collect();
+    let owners = collect_session_population_owners(
+        reference_sessions.iter().map(String::as_str), reference_dataset, &live, &lte,
+    );
+    Ok(owners.into_iter().filter_map(|(id, datasets)| {
+        if datasets.len() == 1 {
+            return datasets.first().map(|dataset| (id.to_owned(), (*dataset).to_owned()));
+        }
+        None
+    }).collect())
+}
+
 fn session_population_owners<'a>(
     state: &'a AppState,
     reference_dataset: Option<&'a str>,
     live_datasets: &'a [live_probe::LiveDataset],
     lte_sessions: &'a [(LteDatasetManifest, Vec<LteSession>)],
 ) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    collect_session_population_owners(
+        state.inner.flows.keys().map(String::as_str),
+        reference_dataset.unwrap_or_default(),
+        live_datasets,
+        lte_sessions,
+    )
+}
+
+fn collect_session_population_owners<'a>(
+    reference_sessions: impl Iterator<Item = &'a str>,
+    reference_dataset: &'a str,
+    live_datasets: &'a [live_probe::LiveDataset],
+    lte_sessions: &'a [(LteDatasetManifest, Vec<LteSession>)],
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
     let mut owners = BTreeMap::<&str, BTreeSet<&str>>::new();
-    for session_id in state.inner.flows.keys() {
-        owners.entry(session_id).or_default().insert(reference_dataset.unwrap_or_default());
+    for session_id in reference_sessions {
+        owners.entry(session_id).or_default().insert(reference_dataset);
     }
     for dataset in live_datasets {
         for session_id in &dataset.session_ids {
@@ -7838,6 +7810,7 @@ fn push_identity_full(
         return;
     }
     output.push(IdentityObservation {
+        dataset_id: None,
         session_id: String::new(),
         subscriber_pseudonym,
         kind: kind.into(),
@@ -8148,14 +8121,14 @@ fn identity_tshark_timeout() -> std::time::Duration {
 
 #[derive(Default)]
 pub(crate) struct IdentityHydration {
-    queue: std::sync::Mutex<std::collections::VecDeque<String>>,
+    queue: std::sync::Mutex<std::collections::VecDeque<session_filters::SessionKey>>,
     /// 2.21.170 (refus ANR1 #10 7137693482) — le statut porte la signature de
     /// la SOURCE (fichier callflow `len:mtime`) au moment où il a été établi.
     /// Un `complete` dont la source a changé n'est plus publié comme tel.
-    status: std::sync::Mutex<HashMap<String, (Hydration, String)>>,
+    status: std::sync::Mutex<HashMap<session_filters::SessionKey, (Hydration, String)>>,
     /// Sessions `unavailable` : (signature du callflow, instant, raison).
-    unavailable: std::sync::Mutex<HashMap<String, (String, std::time::Instant, &'static str)>>,
-    timeouts: std::sync::Mutex<HashMap<String, u32>>,
+    unavailable: std::sync::Mutex<HashMap<session_filters::SessionKey, (String, std::time::Instant, &'static str)>>,
+    timeouts: std::sync::Mutex<HashMap<session_filters::SessionKey, u32>>,
     worker: std::sync::OnceLock<()>,
     /// Compteurs exposés aux tests et au diagnostic.
     queue_refused: std::sync::atomic::AtomicU64,
@@ -8170,42 +8143,57 @@ type IdentityRunner =
     fn(&AppState, &str, &CallFlow, &dyn Fn() -> bool) -> Result<Vec<IdentityObservation>, String>;
 
 impl IdentityHydration {
-    fn record(&self, session_id: &str, hydration: Hydration, source: &str) {
+    fn record(&self, key: &session_filters::SessionKey, hydration: Hydration, source: &str) {
         if let Ok(mut status) = self.status.lock() {
-            status.insert(session_id.to_string(), (hydration, source.to_string()));
+            status.insert(key.clone(), (hydration, source.to_string()));
         }
     }
 
-    fn status_of(&self, session_id: &str) -> Option<Hydration> {
-        self.status.lock().ok().and_then(|status| status.get(session_id).map(|(h, _)| *h))
+    fn status_of(&self, key: &session_filters::SessionKey) -> Option<Hydration> {
+        self.status.lock().ok().and_then(|status| status.get(key).map(|(h, _)| *h))
     }
 
-    fn status_with_source(&self, session_id: &str) -> Option<(Hydration, String)> {
-        self.status.lock().ok().and_then(|status| status.get(session_id).cloned())
+    fn status_with_source(&self, key: &session_filters::SessionKey) -> Option<(Hydration, String)> {
+        self.status.lock().ok().and_then(|status| status.get(key).cloned())
     }
 
     /// Met la session en file si elle n'y est pas déjà. `false` : file
     /// pleine, rien n'est empilé.
-    fn enqueue(&self, session_id: &str) -> bool {
+    fn enqueue(&self, key: &session_filters::SessionKey) -> bool {
         let Ok(mut queue) = self.queue.lock() else { return false };
-        if queue.iter().any(|queued| queued == session_id) {
+        if queue.iter().any(|queued| queued == key) {
             return true;
         }
         if queue.len() >= IDENTITY_RETRY_QUEUE_MAX {
             self.queue_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
-        queue.push_back(session_id.to_string());
+        queue.push_back(key.clone());
         true
     }
 
-    fn pop(&self) -> Option<String> {
+    fn pop(&self) -> Option<session_filters::SessionKey> {
         self.queue.lock().ok().and_then(|mut queue| queue.pop_front())
     }
 
     pub(crate) fn queued(&self) -> usize {
         self.queue.lock().map(|queue| queue.len()).unwrap_or(0)
     }
+}
+
+#[cfg(test)]
+fn identity_session_key(state: &AppState, session_id: &str) -> session_filters::SessionKey {
+    let dataset_id = if state.inner.flows.contains_key(session_id) {
+        state.reference_filter_dataset_id().to_owned()
+    } else {
+        state.inner.capture_manager.dataset_id_for_session(session_id)
+            .or_else(|| {
+                state.inner.lte_evidence_store.find_session(session_id).ok().flatten()
+                    .map(|(manifest, _)| manifest.dataset_id)
+            })
+            .unwrap_or_default()
+    };
+    (dataset_id, session_id.to_owned())
 }
 
 /// 2.21.168 — statut à publier à côté d'`identities` sur les listes.
@@ -8218,19 +8206,16 @@ impl IdentityHydration {
 /// Le `commit_seq` vient de la MÉMOIRE (`dataset_commit_seq_in_memory`,
 /// live-probe 0.6.45, lu une fois par publication) : aucune ouverture de
 /// `commit_seq.txt` par ligne de liste.
-fn identity_source_signature(state: &AppState, session_id: &str) -> String {
+fn identity_source_signature(state: &AppState, key: &session_filters::SessionKey) -> String {
+    let (dataset_id, session_id) = key;
     let manager = &state.inner.capture_manager;
-    let Some(dataset_id) = manager.dataset_id_for_session(session_id) else {
+    let commit = manager.dataset_commit_seq_in_memory(dataset_id);
+    let file = manager.callflow_file_signature(dataset_id, session_id);
+    if commit.is_none() && file.is_none() {
         return "static".to_string();
-    };
-    let commit = manager
-        .dataset_commit_seq_in_memory(&dataset_id)
-        .map(|seq| seq.to_string())
-        .unwrap_or_else(|| "unregistered".to_string());
-    let file = manager
-        .callflow_file_signature(&dataset_id, session_id)
-        .map(|(len, mtime)| format!("{len}:{mtime}"))
-        .unwrap_or_default();
+    }
+    let commit = commit.map_or_else(|| "unregistered".to_string(), |seq| seq.to_string());
+    let file = file.map(|(len, mtime)| format!("{len}:{mtime}")).unwrap_or_default();
     format!("{dataset_id}:commit={commit}:{file}")
 }
 
@@ -8238,28 +8223,33 @@ fn identity_source_signature(state: &AppState, session_id: &str) -> String {
 /// la source du callflow (`len:mtime`, un `statx`) ET la signature de
 /// l'entrée de cache d'identités (en mémoire). Si l'une des deux a changé
 /// depuis, `complete` ne vaut plus. Aucune lecture du callflow.
-fn identity_completion_fingerprint(state: &AppState, session_id: &str) -> String {
+fn identity_completion_fingerprint(state: &AppState, key: &session_filters::SessionKey) -> String {
     let cache = state
         .inner
         .identity_cache
         .lock()
         .ok()
-        .and_then(|cache| cache.get(session_id).map(|entry| entry.signature.clone()))
+        .and_then(|cache| cache.get(key).map(|entry| entry.signature.clone()))
         .unwrap_or_default();
-    format!("{}|{cache}", identity_source_signature(state, session_id))
+    format!("{}|{cache}", identity_source_signature(state, key))
 }
 
+#[cfg(test)]
 fn identities_status(state: &AppState, session_id: &str) -> Value {
+    identities_status_for_key(state, &identity_session_key(state, session_id))
+}
+
+fn identities_status_for_key(state: &AppState, key: &session_filters::SessionKey) -> Value {
     let hydration = &state.inner.identity_hydration;
-    match hydration.status_with_source(session_id) {
+    match hydration.status_with_source(key) {
         // 2.21.170 (refus ANR1) — `complete` ne vaut que pour l'état qui l'a
         // établi : source du callflow (nouvelle publication) ET signature du
         // cache d'identités (garde adverse ANR1 `06a58dc`). Écart : `deferred`,
         // et reprise demandée MÊME si la voûte n'est pas vide.
-        Some((Hydration::Complete, source)) if source != identity_completion_fingerprint(state, session_id) => {
+        Some((Hydration::Complete, source)) if source != identity_completion_fingerprint(state, key) => {
             let outcome = Hydration::Deferred("source_changed");
-            hydration.record(session_id, outcome, &source);
-            if hydration.enqueue(session_id) {
+            hydration.record(key, outcome, &source);
+            if hydration.enqueue(key) {
                 ensure_identity_worker(state);
             }
             outcome.as_json()
@@ -8275,19 +8265,19 @@ fn identities_status(state: &AppState, session_id: &str) -> Value {
 /// un premier essai refusé pendant une publication n'était jamais retenté.
 /// Désormais, seule une hydratation `complete` clôt la session ; sinon elle
 /// passe par la même file bornée que la route.
-fn schedule_identity_hydration(state: &AppState, session_id: &str) {
+fn schedule_identity_hydration(state: &AppState, key: &session_filters::SessionKey) {
     if matches!(
-        state.inner.identity_hydration.status_of(session_id),
+        state.inner.identity_hydration.status_of(key),
         Some(Hydration::Complete)
     ) {
         return;
     }
-    if state.inner.identity_hydration.enqueue(session_id) {
-        if state.inner.identity_hydration.status_of(session_id).is_none() {
+    if state.inner.identity_hydration.enqueue(key) {
+        if state.inner.identity_hydration.status_of(key).is_none() {
             state
                 .inner
                 .identity_hydration
-                .record(session_id, Hydration::Deferred("hydration_requested"), &identity_source_signature(state, session_id));
+                .record(key, Hydration::Deferred("hydration_requested"), &identity_source_signature(state, key));
         }
         ensure_identity_worker(state);
     }
@@ -8313,7 +8303,7 @@ fn ensure_identity_worker(state: &AppState) {
             std::thread::sleep(std::time::Duration::from_millis(250));
             let Some(inner) = weak.upgrade() else { return };
             let state = AppState { inner };
-            let Some(session_id) = state.inner.identity_hydration.pop() else {
+            let Some(key) = state.inner.identity_hydration.pop() else {
                 drop(state);
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 continue;
@@ -8325,7 +8315,7 @@ fn ensure_identity_worker(state: &AppState) {
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
             IDENTITY_HYDRATION_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let outcome = hydrate_identities(&state, &session_id);
+            let outcome = hydrate_identities_for_key(&state, &key);
             IDENTITY_HYDRATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             if matches!(outcome, Ok(Hydration::Deferred(_))) {
                 std::thread::sleep(std::time::Duration::from_millis(250));
@@ -8410,30 +8400,48 @@ thread_local! {
 /// `Complete`, `deferred` / `source_changed`, et reprise programmée.
 fn record_complete_if_source_unchanged(
     state: &AppState,
-    session_id: &str,
+    key: &session_filters::SessionKey,
     source_before: &str,
     cache_signature: &str,
 ) -> Hydration {
     let hydration = &state.inner.identity_hydration;
-    if identity_source_signature(state, session_id) != source_before {
+    if identity_source_signature(state, key) != source_before {
         let outcome = Hydration::Deferred("source_changed");
-        hydration.record(session_id, outcome, source_before);
-        if hydration.enqueue(session_id) {
+        hydration.record(key, outcome, source_before);
+        if hydration.enqueue(key) {
             ensure_identity_worker(state);
         }
         return outcome;
     }
-    hydration.record(session_id, Hydration::Complete, &format!("{source_before}|{cache_signature}"));
+    hydration.record(key, Hydration::Complete, &format!("{source_before}|{cache_signature}"));
     Hydration::Complete
 }
 
+#[cfg(test)]
 fn hydrate_identities(state: &AppState, session_id: &str) -> Result<Hydration, String> {
+    hydrate_identities_for_key(state, &identity_session_key(state, session_id))
+}
+
+fn hydrate_identities_for_key(
+    state: &AppState,
+    key: &session_filters::SessionKey,
+) -> Result<Hydration, String> {
+    let (dataset_id, session_id) = key;
     let hydration = &state.inner.identity_hydration;
     // 2.21.170 — la source à laquelle le statut sera attaché.
     // 2.21.173 — lue AVANT le clonage du flow (et revalidée avant
     // `Complete`), pour que flow, source et cache soient d'une même génération.
-    let source = identity_source_signature(state, session_id);
-    let Some(flow) = session_flow(state, session_id) else {
+    let source = identity_source_signature(state, key);
+    let flow = if dataset_id == state.reference_filter_dataset_id()
+        && state.inner.flows.contains_key(session_id)
+    {
+        flow_for(state, session_id).cloned()
+    } else {
+        state.inner.capture_manager.callflow(dataset_id, session_id).or_else(|| {
+            state.inner.lte_evidence_store.callflow_for_export_in_dataset(dataset_id, session_id).ok()
+        })
+    };
+    let Some(flow) = flow else {
         return Err("SESSION_NOT_FOUND".into());
     };
     #[cfg(test)]
@@ -8444,37 +8452,37 @@ fn hydrate_identities(state: &AppState, session_id: &str) -> Result<Hydration, S
     let signature = identity_cache_signature(&flow);
     {
         let guard = state.inner.identity_cache.lock().unwrap();
-        if let Some(entry) = guard.get(session_id) {
+        if let Some(entry) = guard.get(key) {
             if entry.signature == signature {
                 let observations = entry.observations.clone();
                 drop(guard);
                 state.inner.identity_vault.upsert(observations)?;
-                return Ok(record_complete_if_source_unchanged(state, session_id, &source, &signature));
+                return Ok(record_complete_if_source_unchanged(state, key, &source, &signature));
             }
         }
     }
     // Sortie d'`unavailable` : nouvelle signature, ou délai écoulé.
     if let Ok(mut unavailable) = hydration.unavailable.lock() {
-        if let Some((marked_signature, at, reason)) = unavailable.get(session_id) {
+        if let Some((marked_signature, at, reason)) = unavailable.get(key) {
             if *marked_signature == signature && at.elapsed() < IDENTITY_UNAVAILABLE_RETRY_AFTER {
                 let outcome = Hydration::Unavailable(reason);
-                hydration.record(session_id, outcome, &source);
+                hydration.record(key, outcome, &source);
                 return Ok(outcome);
             }
-            unavailable.remove(session_id);
+            unavailable.remove(key);
             if let Ok(mut timeouts) = hydration.timeouts.lock() {
-                timeouts.remove(session_id);
+                timeouts.remove(key);
             }
         }
     }
     let defer = |reason: &'static str| -> Hydration {
-        let outcome = if hydration.enqueue(session_id) {
+        let outcome = if hydration.enqueue(key) {
             ensure_identity_worker(state);
             Hydration::Deferred(reason)
         } else {
             Hydration::Deferred("retry_queue_full")
         };
-        hydration.record(session_id, outcome, &source);
+        hydration.record(key, outcome, &source);
         outcome
     };
     // 2.21.26 — jamais de `tshark` pendant une publication ; 2.21.168 — ni
@@ -8491,17 +8499,20 @@ fn hydrate_identities(state: &AppState, session_id: &str) -> Result<Hydration, S
     #[cfg(not(test))]
     let runner = tshark_identities;
     match runner(state, session_id, &flow, &cancel) {
-        Ok(observations) => {
+        Ok(mut observations) => {
+            for observation in &mut observations {
+                observation.dataset_id = Some(dataset_id.clone());
+            }
             let cache_signature = signature.clone();
             state.inner.identity_cache.lock().unwrap().insert(
-                session_id.to_string(),
+                key.clone(),
                 IdentityCacheEntry { signature, observations: observations.clone() },
             );
             state.inner.identity_vault.upsert(observations)?;
             if let Ok(mut timeouts) = hydration.timeouts.lock() {
-                timeouts.remove(session_id);
+                timeouts.remove(key);
             }
-            Ok(record_complete_if_source_unchanged(state, session_id, &source, &cache_signature))
+            Ok(record_complete_if_source_unchanged(state, key, &source, &cache_signature))
         }
         Err(error) => Ok(match error.as_str() {
             "TSHARK_CANCELLED_FOR_PUBLICATION" => {
@@ -8514,17 +8525,17 @@ fn hydrate_identities(state: &AppState, session_id: &str) -> Result<Hydration, S
                     .timeouts
                     .lock()
                     .map(|mut timeouts| {
-                        let entry = timeouts.entry(session_id.to_string()).or_insert(0);
+                        let entry = timeouts.entry(key.clone()).or_insert(0);
                         *entry += 1;
                         *entry
                     })
                     .unwrap_or(1);
                 if count >= IDENTITY_TSHARK_TIMEOUTS_BEFORE_UNAVAILABLE {
                     if let Ok(mut unavailable) = hydration.unavailable.lock() {
-                        unavailable.insert(session_id.to_string(), (signature.clone(), std::time::Instant::now(), "tshark_timeout"));
+                        unavailable.insert(key.clone(), (signature.clone(), std::time::Instant::now(), "tshark_timeout"));
                     }
                     let outcome = Hydration::Unavailable("tshark_timeout");
-                    hydration.record(session_id, outcome, &source);
+                    hydration.record(key, outcome, &source);
                     outcome
                 } else {
                     defer("tshark_timeout_retrying")
@@ -8536,10 +8547,10 @@ fn hydrate_identities(state: &AppState, session_id: &str) -> Result<Hydration, S
             other => {
                 let reason = if other == "TSHARK_UNAVAILABLE" { "tshark_unavailable" } else { "tshark_dissection_failed" };
                 if let Ok(mut unavailable) = hydration.unavailable.lock() {
-                    unavailable.insert(session_id.to_string(), (signature.clone(), std::time::Instant::now(), reason));
+                    unavailable.insert(key.clone(), (signature.clone(), std::time::Instant::now(), reason));
                 }
                 let outcome = Hydration::Unavailable(reason);
-                hydration.record(session_id, outcome, &source);
+                hydration.record(key, outcome, &source);
                 outcome
             }
         }),
@@ -8591,8 +8602,8 @@ pub(crate) struct IdentityCacheEntry {
 /// — toujours pseudonymisées côté stockage (règle privacy-first du
 /// repo). La politique D4 (clear-text SUPI null-scheme + IMSI EPS
 /// sous auth UI) est portée par un chemin séparé, pas par ce helper.
-fn identity_summary_for_session(state: &AppState, session_id: &str) -> Value {
-    let observations = match state.inner.identity_vault.for_session(session_id) {
+fn identity_summary_for_session(state: &AppState, dataset_id: &str, session_id: &str) -> Value {
+    let observations = match state.inner.identity_vault.for_session(dataset_id, session_id) {
         Ok(observations) => observations,
         Err(_) => return Value::Null,
     };
@@ -8858,28 +8869,15 @@ async fn session_identities(
         Ok(owner) => owner,
         Err(error) => return error,
     };
-    if owner.shared {
-        let mut identities = identity_bundle(Vec::new(), &[]);
-        if let Some(flow) = owner.flow(&state, &id) {
-            identities = identity_bundle(Vec::new(), &flow.events);
-            let scoped = subscriber_journey::JourneyIndex::from_flows(std::iter::once(&flow));
-            identities["subscriber_pseudonym"] = json!(scoped.subscriber_for_session(&id));
-        }
-        return Json(json!({
-            "data":identities,
-            "meta":{"api_version":API_VERSION,"identity_access":"operator",
-                    "identities_status":"dataset_scoped_events_only","dataset_id":owner.dataset_id}
-        })).into_response();
-    }
     // 2.21.10 (défaut 3 #9 6929162657) — `hydrate_identities` lance
     // tshark et peut prendre plus de 25 s au premier appel « froid ».
     // Avant 2.21.10 l'appel blocait le runtime async, d'où `/health`
     // qui timeoutait (5 timeouts × 5 s). Déport dans `spawn_blocking`
     // libère la thread du runtime et laisse `/health` répondre.
     let state_for_hydrate = state.clone();
-    let id_for_hydrate = id.clone();
+    let key_for_hydrate = (owner.dataset_id.clone(), id.clone());
     let hydrate_result = tokio::task::spawn_blocking(move || {
-        hydrate_identities(&state_for_hydrate, &id_for_hydrate)
+        hydrate_identities_for_key(&state_for_hydrate, &key_for_hydrate)
     })
     .await;
     // 2.21.168 (ordre cœur #9 7135991210) — plus de 503 : la route sert
@@ -8899,11 +8897,11 @@ async fn session_identities(
             )
         }
     };
-    match state.inner.identity_vault.for_session(&id) {
+    match state.inner.identity_vault.for_session(&owner.dataset_id, &id) {
         Ok(observations) => {
             // 2.18.4 (ANR1 #10) — events de la session pour les identités SBI.
             let events_owned: Vec<callflow_schema::CallFlowEvent> =
-                session_flow(&state, &id)
+                owner.flow(&state, &id)
                     .map(|flow| flow.events)
                     .unwrap_or_default();
             let mut response = Json(json!({
@@ -8913,8 +8911,11 @@ async fn session_identities(
                     "identity_access": "operator",
                     "hydration": hydration.as_json(),
                 }
-            }))
-            .into_response();
+            }));
+            if owner.shared {
+                response.0["meta"]["dataset_id"] = json!(owner.dataset_id);
+            }
+            let mut response = response.into_response();
             if matches!(hydration, Hydration::Deferred(_)) {
                 response
                     .headers_mut()
@@ -8986,13 +8987,16 @@ async fn identity_lookup(
             )
         }
     };
-    let total = matches.len();
+    let mut by_session = BTreeMap::<session_filters::SessionKey, Vec<IdentityObservation>>::new();
+    for item in matches {
+        if let Some(dataset_id) = &item.dataset_id {
+            by_session.entry((dataset_id.clone(), item.session_id.clone())).or_default().push(item);
+        }
+    }
+    let total = by_session.len();
     let start = input.page_size.saturating_mul(input.page.saturating_sub(1));
-    let matches = matches
-        .into_iter()
-        .skip(start)
-        .take(input.page_size)
-        .collect::<Vec<_>>();
+    let matches = by_session.into_values().skip(start).take(input.page_size)
+        .flatten().collect::<Vec<_>>();
     let sessions = matches
         .iter()
         .map(|item| item.session_id.clone())
@@ -9011,7 +9015,7 @@ async fn identity_lookup(
     );
     operator_envelope(
         json!({"sessions":sessions,"subscriber_pseudonym":subscriber_pseudonym,"matches":matches.into_iter().map(|item|json!({
-        "session_id":item.session_id,"subscriber_pseudonym":item.subscriber_pseudonym,"type":item.kind,
+        "dataset_id":item.dataset_id,"session_id":item.session_id,"subscriber_pseudonym":item.subscriber_pseudonym,"type":item.kind,
         "event_id":item.event_id,"capture_id":item.capture_id,"packet_number":item.packet_number
     })).collect::<Vec<_>>(),"pagination":{"page":input.page,"page_size":input.page_size,"total":total} }),
     )
@@ -10588,6 +10592,7 @@ mod sbi_identity_wiring_tests {
     #[test]
     fn identity_bundle_vault_msisdn_takes_priority_over_sbi_2184() {
         let vault = vec![IdentityObservation {
+            dataset_id: None,
             session_id: "s".into(),
             subscriber_pseudonym: Some("psn-vault".into()),
             kind: "msisdn".into(),
@@ -11054,6 +11059,7 @@ mod tests {
             .identity_vault
             .upsert(vec![
                 IdentityObservation {
+                    dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
                     session_id: session_id.clone(),
                     subscriber_pseudonym: Some("psn-test-c330d205adafa233".into()),
                     kind: "imsi".into(),
@@ -11066,6 +11072,7 @@ mod tests {
                     cleartext: None,
                 },
                 IdentityObservation {
+                    dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
                     session_id: session_id.clone(),
                     subscriber_pseudonym: Some("psn-test-c330d205adafa233".into()),
                     kind: "s_tmsi".into(),
@@ -11134,6 +11141,7 @@ mod tests {
             .inner
             .identity_vault
             .upsert(vec![IdentityObservation {
+                dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
                 session_id: session_id.clone(),
                 subscriber_pseudonym: Some("psn-null-scheme".into()),
                 kind: "imsi".into(),
@@ -11196,6 +11204,7 @@ mod tests {
             .inner
             .identity_vault
             .upsert(vec![IdentityObservation {
+                dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
                 session_id: session_id.clone(),
                 subscriber_pseudonym: Some("psn-default".into()),
                 kind: "imsi".into(),
@@ -11306,7 +11315,7 @@ mod tests {
         config.reference_dataset_enabled = false;
         config.operator_token_sha256 = Some(sha256_hex(b"fixture-operator"));
         config.capture_root = temporary_directory("session-detail-scope");
-        let vault = config.identity_vault_path.clone();
+        let vault = config.identity_vault_path.with_extension("v2.json");
         let pseudonym = "psn-fixture-shared-scope";
         let mut flow: Value = serde_json::from_slice(
             &fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap(),
@@ -11386,6 +11395,21 @@ mod tests {
         for dataset_id in ["dataset-a", "dataset-b"] {
             assert!(state.inner.capture_manager.callflow(dataset_id, session_id).is_some());
         }
+        state.inner.identity_vault.upsert(
+            ["dataset-a", "dataset-b"].into_iter().map(|dataset| IdentityObservation {
+                dataset_id: Some(dataset.into()),
+                session_id: session_id.into(),
+                subscriber_pseudonym: Some(pseudonym.into()),
+                kind: "s_tmsi".into(),
+                value: format!("synthetic-{dataset}"),
+                value_type: Some("S-TMSI".into()),
+                role: "presented".into(),
+                event_id: "synthetic-identity".into(),
+                capture_id: "synthetic-capture".into(),
+                packet_number: 1,
+                cleartext: None,
+            }).collect()
+        ).unwrap();
         let vault_size = fs::metadata(&vault).unwrap().len();
         let app = router(state.clone(), None);
         let detail_routes = [
@@ -11411,6 +11435,7 @@ mod tests {
             assert_eq!(wrong.status(), StatusCode::NOT_FOUND, "wrong dataset for {route}");
             assert_eq!(json_body(wrong).await["error"]["code"], "SESSION_NOT_FOUND");
         }
+        assert_eq!(fs::metadata(&vault).unwrap().len(), vault_size);
         for route in ["", "/procedures", "/events", "/callflow", "/correlations", "/identities"] {
             for dataset in ["dataset-a", "dataset-b"] {
                 let response = app.clone().oneshot(Request::builder()
@@ -11434,14 +11459,16 @@ mod tests {
                 match route {
                     "" => assert_eq!(body["data"]["summary"]["dataset_id"], dataset),
                     "/identities" => {
-                        assert_eq!(body["meta"]["identities_status"], "dataset_scoped_events_only");
-                        assert_eq!(body["data"]["subscriber_pseudonym"], pseudonym);
+                        assert_eq!(body["meta"]["dataset_id"], dataset);
+                        assert!(body["meta"]["hydration"]["status"].is_string());
+                        let evidence = body["data"]["s_tmsi"].as_array().unwrap();
+                        assert_eq!(evidence.len(), 1);
+                        assert_eq!(evidence[0]["value"], format!("synthetic-{dataset}"));
                     }
                     _ => {}
                 }
             }
         }
-        assert_eq!(fs::metadata(vault).unwrap().len(), vault_size);
         let create_trace = Request::builder().method("POST").uri("/api/v1/live/traces")
             .header(header::AUTHORIZATION, "Bearer fixture-operator")
             .header(header::CONTENT_TYPE, "application/json")
@@ -11652,7 +11679,7 @@ mod tests {
             assert_eq!(legacy["error"]["code"], "CURSOR_AMBIGUOUS");
             assert_eq!(health["data"]["queryable_session_pair_count"], 2);
             for route_page in [&first, second.as_ref().unwrap()] {
-                assert_eq!(route_page["data"][0]["identities_status"], "dataset_scoped_events_only");
+                assert!(route_page["data"][0]["identities_status"]["status"].is_string());
             }
             for dataset in ["dataset-a", "dataset-b"] {
                 let (status, matched) = post_sessions_filter(&state, json!({
@@ -13600,7 +13627,7 @@ mod tests {
 
         // Pré-condition : vault VIDE pour cette session (reproduction
         // fidèle du cas prod).
-        let vault_observations = state.inner.identity_vault.for_session(session_id).unwrap();
+        let vault_observations = state.inner.identity_vault.for_session(&identity_session_key(&state, session_id).0, session_id).unwrap();
         assert!(
             vault_observations.is_empty(),
             "vault doit être vide pour reproduire le FAIL prod 2.15.0/2.15.1"
@@ -17253,6 +17280,7 @@ mod tests {
             .inner
             .identity_vault
             .upsert(vec![IdentityObservation {
+                dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
                 session_id: session_id.clone(),
                 subscriber_pseudonym: Some("psn-known".into()),
                 kind: "imsi".into(),
@@ -17317,6 +17345,7 @@ mod tests {
     ) -> Result<Vec<IdentityObservation>, String> {
         FAKE_RUNNER_CALLS_2_21_168.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(vec![IdentityObservation {
+            dataset_id: None,
             session_id: session_id.to_string(),
             subscriber_pseudonym: Some("psn-fake".into()),
             kind: "imsi".into(),
@@ -17361,19 +17390,33 @@ mod tests {
             // Pendant la publication, le fil de reprise n'hydrate pas.
             std::thread::sleep(std::time::Duration::from_millis(600));
             assert_eq!(
-                state.inner.identity_hydration.status_of(&session_id),
+                state.inner.identity_hydration.status_of(&identity_session_key(&state, &session_id)),
                 Some(Hydration::Deferred("publication_in_progress"))
             );
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state.inner.identity_hydration.status_of(&session_id) != Some(Hydration::Complete) {
+        while state.inner.identity_hydration.status_of(&identity_session_key(&state, &session_id)) != Some(Hydration::Complete) {
             assert!(std::time::Instant::now() < deadline, "la reprise n'a pas abouti");
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(hydrate_identities(&state, &session_id).unwrap(), Hydration::Complete);
-        let observations = state.inner.identity_vault.for_session(&session_id).unwrap();
+        let observations = state.inner.identity_vault.for_session(&identity_session_key(&state, &session_id).0, &session_id).unwrap();
         assert!(observations.iter().any(|o| o.value == "001010000000777"));
         assert_eq!(identities_status(&state, &session_id)["status"], "complete");
+    }
+
+    #[test]
+    fn identity_retry_state_isolated_by_dataset() {
+        let hydration = IdentityHydration::default();
+        let first = ("dataset-a".into(), "shared-session".into());
+        let second = ("dataset-b".into(), "shared-session".into());
+        assert!(hydration.enqueue(&first));
+        assert!(hydration.enqueue(&second));
+        assert_eq!(hydration.pop(), Some(first.clone()));
+        hydration.record(&first, Hydration::Complete, "test-source");
+        assert_eq!(hydration.status_of(&first), Some(Hydration::Complete));
+        assert_eq!(hydration.status_of(&second), None);
+        assert_eq!(hydration.pop(), Some(second));
     }
 
     /// 2.21.168 — la file de reprise est bornée : pleine, on refuse
@@ -17382,7 +17425,7 @@ mod tests {
     fn the_retry_queue_is_bounded_and_refuses_when_full_2_21_168() {
         let state = operator_state();
         for index in 0..(IDENTITY_RETRY_QUEUE_MAX + 8) {
-            state.inner.identity_hydration.enqueue(&format!("session-{index}"));
+            state.inner.identity_hydration.enqueue(&("test-dataset".into(), format!("session-{index}")));
         }
         assert_eq!(state.inner.identity_hydration.queued(), IDENTITY_RETRY_QUEUE_MAX);
         assert_eq!(
@@ -17390,7 +17433,7 @@ mod tests {
             8
         );
         // Une session déjà en file n'est pas comptée deux fois.
-        assert!(state.inner.identity_hydration.enqueue("session-0"));
+        assert!(state.inner.identity_hydration.enqueue(&("test-dataset".into(), "session-0".into())));
         assert_eq!(state.inner.identity_hydration.queued(), IDENTITY_RETRY_QUEUE_MAX);
         let session_id = queryable_session_ids(&state).into_iter().next().expect("session");
         let _publication = state.inner.capture_manager.heavy_memory_enter();
@@ -17428,7 +17471,7 @@ mod tests {
         // Délai écoulé : la session redevient hydratable.
         {
             let mut unavailable = state.inner.identity_hydration.unavailable.lock().unwrap();
-            let entry = unavailable.get_mut(&session_id).unwrap();
+            let entry = unavailable.get_mut(&identity_session_key(&state, &session_id)).unwrap();
             entry.1 = std::time::Instant::now() - IDENTITY_UNAVAILABLE_RETRY_AFTER - std::time::Duration::from_secs(1);
         }
         let _ = hydrate_identities(&state, &session_id).unwrap();
@@ -17454,7 +17497,7 @@ mod tests {
             .identity_cache
             .lock()
             .unwrap()
-            .get_mut(&session_id)
+            .get_mut(&identity_session_key(&state, &session_id))
             .expect("entrée de cache complète")
             .signature = "signature-before-new-publication".into();
 
@@ -17509,7 +17552,7 @@ mod tests {
         let session_id = "5g-session-seq00000000000";
         assert_eq!(hydrate_identities(&state, session_id).unwrap(), Hydration::Complete);
         assert_eq!(identities_status(&state, session_id)["status"], "complete");
-        assert!(!state.inner.identity_vault.for_session(session_id).unwrap().is_empty(), "voûte non vide");
+        assert!(!state.inner.identity_vault.for_session(&identity_session_key(&state, session_id).0, session_id).unwrap().is_empty(), "voûte non vide");
         // Nouvelle publication : le fichier du callflow change.
         let callflow = capture_root
             .join(live_probe::CONTINUOUS_CAPTURE_ID)
@@ -17630,7 +17673,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "la reprise n'a pas abouti");
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let cached = state.inner.identity_cache.lock().unwrap().get(session_id).map(|entry| entry.signature.clone());
+        let cached = state.inner.identity_cache.lock().unwrap().get(&identity_session_key(&state, session_id)).map(|entry| entry.signature.clone());
         assert_eq!(cached.as_deref(), Some(signature_g1.as_str()), "complete porte le cache de G+1");
         fs::remove_dir_all(capture_root).ok();
     }
@@ -18448,6 +18491,7 @@ mod tests {
             .inner
             .identity_vault
             .upsert(vec![IdentityObservation {
+                dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
                 session_id: "session-2-21-160".into(),
                 subscriber_pseudonym: Some(derived.clone()),
                 kind: "imsi".into(),
@@ -18757,7 +18801,7 @@ mod tests {
         {
             let mut guard = st.inner.identity_cache.lock().unwrap();
             guard.insert(
-                flow.session_id.clone(),
+                identity_session_key(&st, &flow.session_id),
                 IdentityCacheEntry {
                     signature: signature.clone(),
                     observations: Vec::new(),
@@ -19592,6 +19636,7 @@ mod tests {
             .inner
             .identity_vault
             .upsert(vec![IdentityObservation {
+                dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
                 session_id: session_id.clone(),
                 subscriber_pseudonym: Some("psn-test-00101".into()),
                 kind: "imsi".into(),

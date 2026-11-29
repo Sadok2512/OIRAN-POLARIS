@@ -5463,8 +5463,8 @@ pub(crate) async fn sessions_for_trace(
 fn correlate_sessions_by_pseudonyms(state: &AppState, pseudos: &HashSet<String>) -> Result<Vec<Value>, Response> {
     let mut seen = HashSet::new();
     let mut matches: Vec<Value> = Vec::new();
-    let session_matches = |session_id: &str| -> bool {
-        match state.inner.identity_vault.for_session(session_id) {
+    let session_matches = |dataset_id: &str, session_id: &str| -> bool {
+        match state.inner.identity_vault.for_session(dataset_id, session_id) {
             Ok(observations) => observations.iter().any(|o| {
                 o.subscriber_pseudonym
                     .as_deref()
@@ -5482,7 +5482,7 @@ fn correlate_sessions_by_pseudonyms(state: &AppState, pseudos: &HashSet<String>)
         pseudos.iter().any(|pseudonym| !journey.sessions(pseudonym).is_empty())
     };
     for flow in state.inner.flows.values() {
-        if (if shared(&flow.session_id) { scoped_matches(flow) } else { session_matches(&flow.session_id) })
+        if (if shared(&flow.session_id) { scoped_matches(flow) } else { session_matches(reference, &flow.session_id) })
             && seen.insert((reference.to_owned(), flow.session_id.clone()))
         {
             matches.push(json!({
@@ -5499,7 +5499,7 @@ fn correlate_sessions_by_pseudonyms(state: &AppState, pseudos: &HashSet<String>)
                 state.inner.capture_manager.callflow(&dataset.dataset_id, session_id)
                     .is_some_and(|flow| scoped_matches(&flow))
             } else {
-                session_matches(session_id)
+                session_matches(&dataset.dataset_id, session_id)
             };
             if matches_scoped && seen.insert((dataset.dataset_id.clone(), session_id.clone())) {
                 matches.push(json!({

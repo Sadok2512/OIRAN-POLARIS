@@ -14,10 +14,13 @@ use std::{
     sync::RwLock,
 };
 
-const SCHEMA_VERSION: &str = "oiran.identity-vault.v1";
+const LEGACY_SCHEMA_VERSION: &str = "oiran.identity-vault.v1";
+const SCHEMA_VERSION: &str = "oiran.identity-vault.v2";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IdentityObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_id: Option<String>,
     pub session_id: String,
     pub subscriber_pseudonym: Option<String>,
     pub kind: String,
@@ -43,7 +46,7 @@ pub struct IdentityObservation {
     pub cleartext: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct VaultDocument {
     schema_version: String,
     observations: Vec<IdentityObservation>,
@@ -55,6 +58,9 @@ impl VaultDocument {
     fn rebuild_index(&mut self) {
         self.value_index.clear();
         for (index, observation) in self.observations.iter().enumerate() {
+            if observation.dataset_id.is_none() {
+                continue;
+            }
             for key in lookup_keys(&observation.value) {
                 self.value_index.entry(key).or_default().push(index);
             }
@@ -92,8 +98,14 @@ pub struct IdentityVault {
 }
 
 impl IdentityVault {
-    pub fn load(path: PathBuf) -> Result<Self, String> {
-        let parent = path.parent().ok_or("identity vault path has no parent")?;
+    pub fn load(
+        legacy_path: PathBuf,
+        migration_owners: impl FnOnce() -> Result<BTreeMap<String, String>, String>,
+    ) -> Result<Self, String> {
+        let path = legacy_path.with_extension("v2.json");
+        let parent = legacy_path
+            .parent()
+            .ok_or("identity vault path has no parent")?;
         if parent.exists() {
             ensure_private_directory(parent)?;
         } else {
@@ -102,25 +114,26 @@ impl IdentityVault {
                 .map_err(|error| access_error(parent, &error))?;
             ensure_private_directory(parent)?;
         }
-        let document = if path.exists() {
-            ensure_private_file(&path)?;
-            let bytes = fs::read(&path).map_err(|error| access_error(&path, &error))?;
-            let mut parsed: VaultDocument =
-                serde_json::from_slice(&bytes).map_err(|_| "identity vault is invalid")?;
-            if parsed.schema_version != SCHEMA_VERSION {
-                return Err("identity vault schema is unsupported".into());
-            }
-            parsed.rebuild_index();
-            parsed
+        let mut document = if path.exists() {
+            read_document(&path, SCHEMA_VERSION)?
         } else {
-            let document = VaultDocument {
-                schema_version: SCHEMA_VERSION.into(),
-                observations: Vec::new(),
-                value_index: BTreeMap::new(),
+            let mut document = if legacy_path.exists() {
+                let mut document = read_document(&legacy_path, LEGACY_SCHEMA_VERSION)?;
+                if !document.observations.is_empty() {
+                    let owners = migration_owners()?;
+                    for observation in &mut document.observations {
+                        observation.dataset_id = owners.get(&observation.session_id).cloned();
+                    }
+                }
+                document
+            } else {
+                VaultDocument::default()
             };
+            document.schema_version = SCHEMA_VERSION.into();
             persist(&path, &document)?;
             document
         };
+        document.rebuild_index();
         Ok(Self {
             path,
             document: RwLock::new(document),
@@ -131,15 +144,17 @@ impl IdentityVault {
         if observations.is_empty() {
             return Ok(());
         }
-        let mut document = self
+        let mut current = self
             .document
             .write()
             .map_err(|_| "identity vault lock poisoned")?;
+        let mut document = current.clone();
         let mut known = document
             .observations
             .iter()
             .map(|item| {
                 (
+                    item.dataset_id.clone(),
                     item.session_id.clone(),
                     item.kind.clone(),
                     item.value.clone(),
@@ -150,6 +165,7 @@ impl IdentityVault {
             .collect::<BTreeSet<_>>();
         for observation in observations {
             let key = (
+                observation.dataset_id.clone(),
                 observation.session_id.clone(),
                 observation.kind.clone(),
                 observation.value.clone(),
@@ -168,10 +184,16 @@ impl IdentityVault {
                 .then_with(|| left.kind.cmp(&right.kind))
         });
         document.rebuild_index();
-        persist(&self.path, &document)
+        persist(&self.path, &document)?;
+        *current = document;
+        Ok(())
     }
 
-    pub fn for_session(&self, session_id: &str) -> Result<Vec<IdentityObservation>, String> {
+    pub fn for_session(
+        &self,
+        dataset_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<IdentityObservation>, String> {
         let document = self
             .document
             .read()
@@ -179,9 +201,22 @@ impl IdentityVault {
         Ok(document
             .observations
             .iter()
-            .filter(|observation| observation.session_id == session_id)
+            .filter(|observation| {
+                observation.session_id == session_id
+                    && observation.dataset_id.as_deref() == Some(dataset_id)
+            })
             .cloned()
             .collect())
+    }
+
+    pub fn unattributed_observations(&self) -> usize {
+        self.document
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .observations
+            .iter()
+            .filter(|item| item.dataset_id.is_none())
+            .count()
     }
 
     pub fn lookup(&self, query: &str) -> Result<Vec<IdentityObservation>, String> {
@@ -211,6 +246,17 @@ impl IdentityVault {
         values.dedup();
         Ok(values)
     }
+}
+
+fn read_document(path: &Path, schema: &str) -> Result<VaultDocument, String> {
+    ensure_private_file(path)?;
+    let bytes = fs::read(path).map_err(|error| access_error(path, &error))?;
+    let document: VaultDocument =
+        serde_json::from_slice(&bytes).map_err(|_| "identity vault is invalid")?;
+    if document.schema_version != schema {
+        return Err("identity vault schema is unsupported".into());
+    }
+    Ok(document)
 }
 
 fn access_error(path: &Path, error: &std::io::Error) -> String {
@@ -291,6 +337,7 @@ mod tests {
 
     fn observation() -> IdentityObservation {
         IdentityObservation {
+            dataset_id: Some("test-dataset".into()),
             session_id: "test-session".into(),
             subscriber_pseudonym: Some("psn-test-only".into()),
             kind: "imsi".into(),
@@ -305,20 +352,105 @@ mod tests {
     }
 
     #[test]
+    fn migration_keeps_legacy_vault_bytes_for_rollback() {
+        let root = root();
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let legacy_path = root.join("vault.json");
+        let mut observations = Vec::new();
+        for id in ["unique", "shared", "absent"] {
+            let mut item = observation();
+            item.session_id = id.into();
+            item.dataset_id = None;
+            observations.push(item);
+        }
+        let legacy = VaultDocument {
+            schema_version: LEGACY_SCHEMA_VERSION.into(),
+            observations,
+            ..VaultDocument::default()
+        };
+        persist(&legacy_path, &legacy).unwrap();
+        let legacy_hash = crate::sha256_hex(&fs::read(&legacy_path).unwrap());
+
+        let vault = IdentityVault::load(legacy_path.clone(), || {
+            Ok(BTreeMap::from([("unique".into(), "test-dataset".into())]))
+        })
+        .unwrap();
+        assert_eq!(vault.unattributed_observations(), 2);
+        assert_eq!(
+            vault.for_session("test-dataset", "unique").unwrap().len(),
+            1
+        );
+        assert!(vault
+            .for_session("test-dataset", "shared")
+            .unwrap()
+            .is_empty());
+        assert_eq!(vault.lookup(&observation().value).unwrap().len(), 1);
+        assert!(root.join("vault.v2.json").is_file());
+
+        let mut item_a = observation();
+        item_a.session_id = "shared".into();
+        let mut item_b = item_a.clone();
+        item_b.dataset_id = Some("another-dataset".into());
+        vault
+            .upsert(vec![item_a.clone(), item_b.clone(), item_a])
+            .unwrap();
+        drop(vault);
+
+        let reopened =
+            IdentityVault::load(legacy_path.clone(), || panic!("v2 already exists")).unwrap();
+        assert_eq!(reopened.lookup(&observation().value).unwrap().len(), 3);
+        assert_eq!(
+            reopened
+                .for_session("test-dataset", "shared")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .for_session("another-dataset", "shared")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(reopened.unattributed_observations(), 2);
+        let legacy_after = fs::read(&legacy_path).unwrap();
+        assert_eq!(crate::sha256_hex(&legacy_after), legacy_hash);
+        assert_eq!(
+            read_document(&legacy_path, LEGACY_SCHEMA_VERSION)
+                .unwrap()
+                .observations
+                .len(),
+            3
+        );
+    }
+
+    #[test]
     fn vault_is_0600_deduplicated_and_searchable() {
         let root = root();
         let path = root.join("identity-vault.json");
-        let vault = IdentityVault::load(path.clone()).unwrap();
+        let vault = IdentityVault::load(path.clone(), || Ok(BTreeMap::new())).unwrap();
         vault.upsert(vec![observation(), observation()]).unwrap();
         assert_eq!(
-            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            fs::metadata(path.with_extension("v2.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         assert_eq!(
             fs::metadata(&root).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert_eq!(vault.for_session("test-session").unwrap().len(), 1);
+        assert_eq!(
+            vault
+                .for_session("test-dataset", "test-session")
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(vault.lookup(&observation().value).unwrap().len(), 1);
         let _ = fs::remove_dir_all(root);
     }
@@ -331,7 +463,7 @@ mod tests {
         let path = root.join("identity-vault.json");
         fs::write(&path, b"{}").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let error = match IdentityVault::load(path.clone()) {
+        let error = match IdentityVault::load(path.clone(), || Ok(BTreeMap::new())) {
             Ok(_) => panic!("insecure vault unexpectedly accepted"),
             Err(error) => error,
         };
@@ -346,7 +478,7 @@ mod tests {
         let root = root();
         fs::create_dir_all(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        let error = match IdentityVault::load(root.join("vault.json")) {
+        let error = match IdentityVault::load(root.join("vault.json"), || Ok(BTreeMap::new())) {
             Ok(_) => panic!("insecure directory unexpectedly accepted"),
             Err(error) => error,
         };
@@ -361,7 +493,8 @@ mod tests {
     #[test]
     fn indexed_lookup_is_bounded_with_ten_thousand_observations() {
         let root = root();
-        let vault = IdentityVault::load(root.join("identity-vault.json")).unwrap();
+        let vault =
+            IdentityVault::load(root.join("identity-vault.json"), || Ok(BTreeMap::new())).unwrap();
         let observations = (0..10_000_u64)
             .map(|index| {
                 let mut item = observation();

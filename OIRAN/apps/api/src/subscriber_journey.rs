@@ -4,6 +4,7 @@
 //! fields.  It never uses timestamps, cell identifiers, addresses or IMEI as
 //! evidence.  Canonical ordering is `(capture_id, packet_number, event_id)`.
 
+use crate::session_filters::SessionKey;
 use callflow_schema::{CallFlow, CallFlowEvent};
 use serde::Serialize;
 use serde_json::Value;
@@ -35,10 +36,14 @@ pub struct CanonicalRef {
     pub stable_event_key: String,
     pub session_id: String,
     pub message_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct JourneySession {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_id: Option<String>,
     pub session_id: String,
     pub anchor_capture_id: String,
     pub first_packet_number: u64,
@@ -50,6 +55,10 @@ pub struct JourneySession {
 pub struct JourneyLink {
     pub source_session_id: String,
     pub target_session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_dataset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_dataset_id: Option<String>,
     pub status: &'static str,
     pub rule: &'static str,
     pub proof: Option<&'static str>,
@@ -85,10 +94,11 @@ struct SessionNode {
 
 #[derive(Clone, Debug, Default)]
 pub struct JourneyIndex {
-    nodes: BTreeMap<String, SessionNode>,
-    sessions_by_subscriber: BTreeMap<String, BTreeSet<String>>,
+    nodes: BTreeMap<SessionKey, SessionNode>,
+    sessions_by_subscriber: BTreeMap<String, BTreeSet<SessionKey>>,
     /// 2.21.155 — jeton d'abonné → représentant de son groupe d'alias.
     alias_of: BTreeMap<String, String>,
+    shared_session_ids: BTreeSet<String>,
     /// 2.21.155 — sessions qui portent les identités de plusieurs abonnés
     /// distincts : rangées sous aucun, et comptées.
     ambiguous_sessions: usize,
@@ -122,6 +132,7 @@ fn values_named(value: &Value, names: &[&str], out: &mut BTreeSet<String>) {
 
 fn event_ref(flow: &CallFlow, event: &CallFlowEvent) -> CanonicalRef {
     CanonicalRef {
+        dataset_id: None,
         capture_id: event.capture_id.clone(),
         packet_number: event
             .packet_references
@@ -171,7 +182,7 @@ fn anchor(flow: &CallFlow) -> (String, u64) {
 
 #[derive(Debug, Default)]
 pub struct JourneyIndexBuilder {
-    nodes: BTreeMap<String, SessionNode>,
+    nodes: BTreeMap<SessionKey, SessionNode>,
     /// 2.21.156 — paires d'alias typées (AVP 1 + AVP 701 d'un même message
     /// Diameter) : lues dans les call flows non compactés et ajoutées depuis
     /// le manifeste. Sans elles, aucune réunion.
@@ -180,9 +191,14 @@ pub struct JourneyIndexBuilder {
 
 impl JourneyIndexBuilder {
     pub fn observe(&mut self, flow: &CallFlow) {
+        self.observe_in_dataset("", flow);
+    }
+
+    pub fn observe_in_dataset(&mut self, dataset_id: &str, flow: &CallFlow) {
         let (anchor_capture_id, first_packet_number) = anchor(flow);
         let mut node = SessionNode {
             session: JourneySession {
+                dataset_id: None,
                 session_id: flow.session_id.clone(),
                 anchor_capture_id,
                 first_packet_number,
@@ -239,7 +255,8 @@ impl JourneyIndexBuilder {
                 }
             }
         }
-        self.nodes.insert(flow.session_id.clone(), node);
+        self.nodes
+            .insert((dataset_id.to_owned(), flow.session_id.clone()), node);
     }
 
     /// 2.21.156 — ajoute les paires typées relevées avant compaction
@@ -249,12 +266,28 @@ impl JourneyIndexBuilder {
         self.alias_pairs.extend(pairs);
     }
 
-    pub fn finish(self) -> JourneyIndex {
+    pub fn finish(mut self) -> JourneyIndex {
+        let mut seen = BTreeSet::new();
+        let mut shared_session_ids = BTreeSet::new();
+        for (_, session_id) in self.nodes.keys() {
+            if !seen.insert(session_id) {
+                shared_session_ids.insert(session_id.clone());
+            }
+        }
+        for ((dataset_id, session_id), node) in &mut self.nodes {
+            if shared_session_ids.contains(session_id) {
+                node.session.dataset_id = Some(dataset_id.clone());
+                for reference in node.assignments.values_mut().chain(node.presentations.values_mut()).flatten() {
+                    reference.dataset_id = Some(dataset_id.clone());
+                }
+            }
+        }
         let alias_pairs = self.alias_pairs;
         let mut index = JourneyIndex {
             nodes: self.nodes,
             sessions_by_subscriber: BTreeMap::new(),
             alias_of: BTreeMap::new(),
+            shared_session_ids,
             ambiguous_sessions: 0,
             alias_groups_with_several_tokens: 0,
             alias_pairs_conflicting: 0,
@@ -349,6 +382,13 @@ impl JourneyIndex {
         }
     }
 
+    pub fn shared_session_pairs(&self) -> usize {
+        self.nodes
+            .keys()
+            .filter(|(_, id)| self.shared_session_ids.contains(id))
+            .count()
+    }
+
     pub fn subscribers(&self) -> Vec<SubscriberRecord> {
         self.sessions_by_subscriber
             .iter()
@@ -404,35 +444,49 @@ impl JourneyIndex {
     }
 
     pub fn subscriber_for_session(&self, session_id: &str) -> Option<&str> {
+        if self.shared_session_ids.contains(session_id) {
+            return None;
+        }
+        let key = self.nodes.keys().find(|(_, id)| id == session_id)?;
+        self.subscriber_for_key(key)
+    }
+
+    pub fn subscriber_for_key(&self, key: &SessionKey) -> Option<&str> {
         let mut matches = self
             .sessions_by_subscriber
             .iter()
-            .filter(|(_, sessions)| sessions.contains(session_id))
+            .filter(|(_, sessions)| sessions.contains(key))
             .map(|(subscriber, _)| subscriber.as_str());
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
     }
 
-    pub fn sessions(&self, subscriber: &str) -> Vec<JourneySession> {
-        let subscriber = self.canonical(subscriber);
-        let mut sessions = self
+    pub(crate) fn ordered_session_keys(&self, subscriber: &str) -> Vec<&SessionKey> {
+        let mut keys = self
             .sessions_by_subscriber
-            .get(subscriber)
+            .get(self.canonical(subscriber))
             .into_iter()
             .flatten()
-            .filter_map(|id| self.nodes.get(id).map(|node| node.session.clone()))
             .collect::<Vec<_>>();
-        sessions.sort_by_key(|session| {
+        keys.sort_by_key(|key| {
+            let session = &self.nodes[*key].session;
             (
-                session.anchor_capture_id.clone(),
+                &session.anchor_capture_id,
                 session.first_packet_number,
-                session.session_id.clone(),
+                &session.session_id,
             )
         });
-        sessions
+        keys
     }
 
-    fn shared_tmsi(&self, left: &str, right: &str) -> bool {
+    pub fn sessions(&self, subscriber: &str) -> Vec<JourneySession> {
+        self.ordered_session_keys(subscriber)
+            .into_iter()
+            .map(|key| self.nodes[key].session.clone())
+            .collect()
+    }
+
+    fn shared_tmsi(&self, left: &SessionKey, right: &SessionKey) -> bool {
         let Some(left) = self.nodes.get(left) else {
             return false;
         };
@@ -446,11 +500,10 @@ impl JourneyIndex {
 
     pub fn links(&self, subscriber: &str) -> Vec<JourneyLink> {
         let subscriber = self.canonical(subscriber);
-        self.sessions(subscriber)
+        self.ordered_session_keys(subscriber)
             .windows(2)
             .map(|pair| {
-                let left = &pair[0].session_id;
-                let right = &pair[1].session_id;
+                let [left, right] = [pair[0], pair[1]];
                 let direct = self
                     .nodes
                     .get(left)
@@ -461,8 +514,10 @@ impl JourneyIndex {
                         .is_some_and(|n| n.subscribers.contains(subscriber));
                 if direct {
                     JourneyLink {
-                        source_session_id: left.clone(),
-                        target_session_id: right.clone(),
+                        source_session_id: left.1.clone(),
+                        target_session_id: right.1.clone(),
+                        source_dataset_id: self.nodes[left].session.dataset_id.clone(),
+                        target_dataset_id: self.nodes[right].session.dataset_id.clone(),
                         status: "EXACT",
                         rule: "subscriber-pseudonym-equality",
                         proof: Some("subscriber_pseudonym"),
@@ -470,8 +525,10 @@ impl JourneyIndex {
                     }
                 } else if self.shared_tmsi(left, right) {
                     JourneyLink {
-                        source_session_id: left.clone(),
-                        target_session_id: right.clone(),
+                        source_session_id: left.1.clone(),
+                        target_session_id: right.1.clone(),
+                        source_dataset_id: self.nodes[left].session.dataset_id.clone(),
+                        target_dataset_id: self.nodes[right].session.dataset_id.clone(),
                         status: "EXACT",
                         rule: "assigned-then-presented-tmsi",
                         proof: Some("temporary_identity_pseudonym"),
@@ -479,8 +536,10 @@ impl JourneyIndex {
                     }
                 } else {
                     JourneyLink {
-                        source_session_id: left.clone(),
-                        target_session_id: right.clone(),
+                        source_session_id: left.1.clone(),
+                        target_session_id: right.1.clone(),
+                        source_dataset_id: self.nodes[left].session.dataset_id.clone(),
+                        target_dataset_id: self.nodes[right].session.dataset_id.clone(),
                         status: "OUVERT",
                         rule: "assigned-then-presented-tmsi",
                         proof: None,

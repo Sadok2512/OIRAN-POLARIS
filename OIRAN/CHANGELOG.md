@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.22.0 — scope identity evidence and subscriber journeys by dataset
+
+- Identity hydration, vault evidence and subscriber journeys use `(dataset_id, session_id)`. Shared session IDs require a dataset on the identity detail route.
+- The API migrates to a separate `vault.v2.json`. Legacy observations are assigned only when exactly one served dataset owns the session ID. Rollback reuses the unchanged v1 vault and observations added only to v2 must be hydrated again.
+
 ## oiran-api 2.21.214 / live-probe 0.7.16 — scope LTE evidence by probe
 
 Accept optional capture probe IDs in LTE evidence, qualify references and persisted capture artifacts by probe and plane, and preserve the wire and artifact layouts for captures without a probe. Each proof belongs to one probe or uses legacy unqualified captures. Distinct probes can import the same run into separate datasets. Use the production M2 probe identifier rule for configuration and LTE evidence. Reject mixed legacy and probe imports for the same run. Return HTTP 409 for a run with multiple evidence datasets or an unscoped session with multiple owners. Read explicitly selected LTE sessions and call flows from their resolved dataset.
