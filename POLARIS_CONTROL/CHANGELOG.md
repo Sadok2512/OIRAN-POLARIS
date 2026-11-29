@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.39.2 — 2026-11-29 — `probe_id` de `CaptureRef` suit la règle de M2 posée en 2.21.210 (lot M1b, correction avant pose)
+
+Patch, sur 0.39.1 `c6db06c`, jamais posée. Relecture CLAUDE2 #10 7258361312. Même règle qu'en configuration (M1 0.38.2) :
+- 3 à 63 octets ;
+- une première lettre minuscule ;
+- l'alphabet `[a-z0-9-]` ;
+- jamais 6 chiffres consécutifs.
+
+`LTE_EVIDENCE_PROBE_ID_INVALID` sinon. Le reste est inchangé.
+
 ## 0.39.1 — 2026-11-29 — `probe_id` de `CaptureRef` prend l'alphabet de l'Analyzer (lot M1b, correction avant pose)
 
 Patch, sur 0.39.0 `f5958a5`, qui n'a jamais été posée. Relecture CLAUDE2 du pendant Analyzer `a0d7a1f`, #10 7257988184.

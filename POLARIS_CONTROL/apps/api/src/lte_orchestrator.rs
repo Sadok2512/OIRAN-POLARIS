@@ -735,14 +735,19 @@ const CAPTURE_STEP_PLANES: [(usize, &str); 5] = [
     (10, "S11"),
 ];
 
-/// Même forme que `probe_id` de la configuration (lot M1, 0.38.1) et que
-/// `safe_id` de l'Analyzer (`live-probe/src/lte_evidence.rs`) : opaque,
-/// `[a-z0-9-]{1,64}`. Une référence acceptée ici l'est aussi à l'import.
+/// 0.39.2 — même règle que `probe_id` de la configuration (lot M1, 0.38.2)
+/// et que la configuration M2 de l'Analyzer posée en 2.21.210
+/// (`polaris_config.rs`, `8beb58a`) : 3 à 63 octets, première lettre
+/// minuscule, `[a-z0-9-]`, jamais 6 chiffres consécutifs. La plus stricte du
+/// projet : une référence acceptée ici l'est aussi à l'import.
 fn valid_probe_id(value: &str) -> bool {
-    (1..=64).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    let bytes = value.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        && !bytes.windows(6).any(|window| window.iter().all(u8::is_ascii_digit))
 }
 
 fn capture_refs_complete(refs: &[CaptureRef]) -> bool {
@@ -2266,8 +2271,11 @@ mod tests {
             validate_capture_refs(&[capture("S11"), m1b_probe_capture("lab-a", "S1_MME")]),
             Err("LTE_EVIDENCE_BUNDLE_SPANS_PROBES".into())
         );
-        let too_long = "p".repeat(65);
-        for invalid in ["", "lab a", "lab/a", "Lab-A", "lab_a", "lab.a", too_long.as_str()] {
+        let too_long = "p".repeat(64);
+        for invalid in [
+            "", "ab", "1ab", "-ab", "lab123456", "lab a", "lab/a", "Lab-A", "lab_a", "lab.a",
+            too_long.as_str(),
+        ] {
             assert_eq!(
                 validate_capture_refs(&[m1b_probe_capture(invalid, "S1_MME")]),
                 Err("LTE_EVIDENCE_PROBE_ID_INVALID".into()),
