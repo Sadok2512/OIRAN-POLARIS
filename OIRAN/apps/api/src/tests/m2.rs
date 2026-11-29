@@ -195,11 +195,19 @@ fn configured_startup_requires_a_local_probe() {
 #[test]
 fn config_rejects_bad_probe_ids() {
     let root = temporary_directory("m2-invalid-config");
-    for id in ["lab:a", "lab|a", "lab.a", "127.0.0.1", "lab123456"] {
+    for id in ["lab:a", "lab|a", "lab.a", "127.0.0.1", "Lab-A", "lab123456", "7", "-", "7ab", "ab"] {
         let mut config = config(&root);
         config.polaris_config_path = Some(declare(&root, &local(id, false)));
         assert!(AppState::load(config).is_err(), "invalid probe id accepted");
     }
+    for id in ["lab12345".to_owned(), "a".repeat(63)] {
+        let mut config = config(&root);
+        config.polaris_config_path = Some(declare(&root, &local(&id, false)));
+        assert!(AppState::load(config).is_ok(), "valid probe id rejected");
+    }
+    let mut overlong = config(&root);
+    overlong.polaris_config_path = Some(declare(&root, &local(&"a".repeat(64), false)));
+    assert!(AppState::load(overlong).is_err(), "overlong probe id accepted");
     for body in [
         format!("{}\n{}", local("lab-a", false), local("lab-a", false)),
         format!("{}\n{}", local("lab-a", false), local("lab-b", false)),

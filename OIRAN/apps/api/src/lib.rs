@@ -1049,7 +1049,7 @@ impl AppState {
                 let Ok(page) = self
                     .inner
                     .lte_evidence_store
-                    .session_page(&manifest.run_id, 1, 100)
+                    .session_page_in_dataset(&manifest.dataset_id, 1, 100)
                 else {
                     continue;
                 };
@@ -1060,7 +1060,7 @@ impl AppState {
                     if let Ok(flow) = self
                         .inner
                         .lte_evidence_store
-                        .callflow_for_export_in_run(&manifest.run_id, session_id)
+                        .callflow_for_export_in_dataset(&manifest.dataset_id, session_id)
                     {
                         index.upsert_flow(&manifest.dataset_id, &flow);
                     }
@@ -3404,7 +3404,7 @@ async fn export_lte_evidence(
 }
 
 fn lte_evidence_error(error: LteEvidenceError) -> Response {
-    let status = if error.code.contains("CONFLICT") {
+    let status = if error.code.contains("CONFLICT") || error.code == "SESSION_AMBIGUOUS" {
         StatusCode::CONFLICT
     } else if error.code.contains("LIMIT_EXCEEDED") || error.code.contains("TOO_LARGE") {
         StatusCode::PAYLOAD_TOO_LARGE
@@ -5238,7 +5238,7 @@ fn queryable_session_keys(state: &AppState) -> BTreeSet<session_filters::Session
             if let Ok(page) = state
                 .inner
                 .lte_evidence_store
-                .session_page(&manifest.run_id, 1, 100)
+                .session_page_in_dataset(&manifest.dataset_id, 1, 100)
             {
                 if let Some(records) = page["data"].as_array() {
                     ids.extend(records.iter().filter_map(|record| {
@@ -6297,7 +6297,7 @@ fn sessions_filter_blocking(
             let mut summaries = BTreeMap::new();
             if let Ok(catalog) = state.inner.lte_evidence_store.catalog() {
                 for manifest in catalog {
-                    let Ok(page) = state.inner.lte_evidence_store.session_page(&manifest.run_id, 1, 100) else {
+                    let Ok(page) = state.inner.lte_evidence_store.session_page_in_dataset(&manifest.dataset_id, 1, 100) else {
                         continue;
                     };
                     for record in page["data"].as_array().into_iter().flatten() {
@@ -6395,8 +6395,7 @@ fn sessions_filter_blocking(
                 let owned_live_flow: Option<CallFlow> =
                     if needs_flow_for_match && flow_for_match.is_none() {
                         state.inner.capture_manager.callflow(dataset_id, session_id).or_else(|| {
-                            let run_id = dataset_id.strip_prefix("dataset-")?;
-                            state.inner.lte_evidence_store.callflow_for_export_in_run(run_id, session_id).ok()
+                            state.inner.lte_evidence_store.callflow_for_export_in_dataset(dataset_id, session_id).ok()
                         })
                     } else {
                         None
@@ -7252,7 +7251,7 @@ fn resolve_summary_for_columns(
             if let Ok(page) = state
                 .inner
                 .lte_evidence_store
-                .session_page(&manifest.run_id, 1, 100)
+                .session_page_in_dataset(&manifest.dataset_id, 1, 100)
             {
                 if let Some(records) = page["data"].as_array() {
                     for record in records {
@@ -7322,7 +7321,7 @@ fn session_population_sources(state: &AppState) -> Result<SessionPopulationSourc
         let mut page_number = 1;
         let mut records = Vec::new();
         loop {
-            let page = store.session_page(&manifest.run_id, page_number, 100)
+            let page = store.session_page_in_dataset(&manifest.dataset_id, page_number, 100)
                 .map_err(|_| session_owners_unavailable())?;
             let total = page["pagination"]["total"].as_u64()
                 .ok_or_else(session_owners_unavailable)?;
@@ -7445,8 +7444,8 @@ impl SessionOwner {
             SessionSource::Reference => flow_for(state, session_id).cloned(),
             SessionSource::Live(dataset) => state.inner.capture_manager.callflow(&dataset.dataset_id, session_id),
             SessionSource::Lte(manifest, _) => {
-                state.inner.lte_evidence_store.callflow_for_export_in_run(
-                    &manifest.run_id, session_id,
+                state.inner.lte_evidence_store.callflow_for_export_in_dataset(
+                    &manifest.dataset_id, session_id,
                 ).ok()
             }
         }
@@ -9107,8 +9106,8 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
         SessionSource::Live(_) => owner.flow(state, id)
             .and_then(|flow| serde_json::to_value(flow.events).ok())
             .and_then(|events| events.as_array().cloned()),
-        SessionSource::Lte(manifest, _) => match state.inner.lte_evidence_store.callflow_page(
-            &manifest.run_id, id, None, MAX_CALLFLOW_PAGE_EVENTS,
+        SessionSource::Lte(manifest, _) => match state.inner.lte_evidence_store.callflow_page_in_dataset(
+            &manifest.dataset_id, id, None, MAX_CALLFLOW_PAGE_EVENTS,
         ) {
             Ok(page) => page["events"].as_array().cloned(),
             Err(error) => return lte_evidence_error(error),
@@ -9359,7 +9358,7 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
             }
         }
         SessionSource::Live(dataset) => state.inner.capture_manager.callflow_page(&dataset.dataset_id, id, cursor, limit),
-        SessionSource::Lte(manifest, _) => state.inner.lte_evidence_store.callflow_page(&manifest.run_id, id, cursor, limit)
+        SessionSource::Lte(manifest, _) => state.inner.lte_evidence_store.callflow_page_in_dataset(&manifest.dataset_id, id, cursor, limit)
             .map(Some).map_err(|error| error.to_string()),
     };
     match result {
@@ -9499,8 +9498,8 @@ fn session_correlations_blocking(state: &AppState, id: &str, dataset_id: Option<
     let flow = if let Some(flow) = owner.flow(state, id) {
         flow
     } else if let SessionSource::Lte(manifest, _) = &owner.source {
-        return match state.inner.lte_evidence_store.callflow_page(
-            &manifest.run_id, id, None, MAX_CALLFLOW_PAGE_EVENTS,
+        return match state.inner.lte_evidence_store.callflow_page_in_dataset(
+            &manifest.dataset_id, id, None, MAX_CALLFLOW_PAGE_EVENTS,
         ).map(Some) {
             Ok(Some(mut flow)) => {
                 let mut value = json!({
@@ -9671,7 +9670,7 @@ fn for_each_packet_reference(
         let flow = if Some(dataset_id) == reference_id {
             flow_for(state, session_id).cloned()
         } else if let Some((manifest, _)) = lte.iter().find(|(manifest, _)| manifest.dataset_id == dataset_id) {
-            state.inner.lte_evidence_store.callflow_for_export_in_run(&manifest.run_id, session_id).ok()
+            state.inner.lte_evidence_store.callflow_for_export_in_dataset(&manifest.dataset_id, session_id).ok()
         } else {
             state.inner.capture_manager.callflow(dataset_id, session_id)
         };
@@ -10143,7 +10142,7 @@ fn export_callflow_blocking(state: &AppState, id: &str, query: &ExportQuery) -> 
         Err(error) => return error,
     };
     let flow = match &owner.source {
-        SessionSource::Lte(manifest, _) => match state.inner.lte_evidence_store.callflow_for_export_in_run(&manifest.run_id, id) {
+        SessionSource::Lte(manifest, _) => match state.inner.lte_evidence_store.callflow_for_export_in_dataset(&manifest.dataset_id, id) {
             Ok(flow) => Some(flow),
             Err(error) => return lte_evidence_error(error),
         },
@@ -14148,19 +14147,19 @@ mod tests {
     }
 
     fn ingest_lte_evidence_fixture(state: &AppState, bundle: &FsPath) -> (String, String) {
+        ingest_lte_evidence_fixture_for_probe(state, bundle, None)
+    }
+
+    fn ingest_lte_evidence_fixture_for_probe(
+        state: &AppState,
+        bundle: &FsPath,
+        probe: Option<&str>,
+    ) -> (String, String) {
         let planes = [
             ("S1_MME", "S1-MME", "S1AP", "E-RABSetupResponse"),
             ("S11", "S11", "GTPv2-C", "CreateSessionResponse"),
             ("S1_U", "S1-U", "GTP-U", "G-PDU"),
         ];
-        ingest_lte_evidence_fixture_with_planes(state, bundle, &planes)
-    }
-
-    fn ingest_lte_evidence_fixture_with_planes(
-        state: &AppState,
-        bundle: &FsPath,
-        planes: &[(&str, &str, &str, &str)],
-    ) -> (String, String) {
         let mut capture_refs = Vec::new();
         let mut capture_bindings = Vec::new();
         let mut evidence_refs = Vec::new();
@@ -14215,9 +14214,12 @@ mod tests {
             let mut events_bytes = serde_json::to_vec(&event).unwrap();
             events_bytes.push(b'\n');
             fs::write(bundle.join(&events_file), &events_bytes).unwrap();
-            let evidence_ref = format!("capture:{plane}");
+            let evidence_ref = match probe {
+                Some(probe) => format!("capture:{probe}:{plane}"),
+                None => format!("capture:{plane}"),
+            };
             evidence_refs.push(evidence_ref.clone());
-            capture_refs.push(json!({
+            let mut capture_ref = json!({
                 "plane":plane,
                 "source_file_sha256":source_sha256,
                 "decoder_version":"synthetic-test",
@@ -14225,7 +14227,11 @@ mod tests {
                 "first_frame":frame,
                 "last_frame":frame,
                 "sanitization_state":"SANITIZED_APPROVED"
-            }));
+            });
+            if let Some(probe) = probe {
+                capture_ref["probe_id"] = json!(probe);
+            }
+            capture_refs.push(capture_ref);
             capture_bindings.push(json!({
                 "evidence_ref":evidence_ref,
                 "capture_ref_index":index,
@@ -14270,12 +14276,45 @@ mod tests {
         let page = state
             .inner
             .lte_evidence_store
-            .session_page(&request.evidence.run_id, 1, 10)
+            .session_page_in_dataset(&result.dataset_id, 1, 10)
             .unwrap();
         (
             result.dataset_id,
             page["data"][0]["session_id"].as_str().unwrap().to_owned(),
         )
+    }
+
+    #[tokio::test]
+    async fn lte_probe_evidence_requires_explicit_dataset_for_shared_session() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let state = AppState::load(test_config(workspace, "lte-probe-scope")).unwrap();
+        let bundle = temporary_directory("lte-probe-bundle");
+        let (first, session) = ingest_lte_evidence_fixture_for_probe(&state, &bundle, Some("probe-01"));
+        let (second, other_session) = ingest_lte_evidence_fixture_for_probe(&state, &bundle, Some("probe-02"));
+        assert_eq!(session, other_session);
+        let app = router(state, None);
+        let run = "/api/v1/lte/evidence/lte-run-api-export-0001";
+        for path in [run.to_owned(), format!("{run}/sessions"), format!("{run}/sessions/{session}/callflow")] {
+            let response = app.clone().oneshot(req(&path, false)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{path}");
+        }
+        for path in [
+            format!("/api/v1/sessions/{session}/callflow"),
+            format!("/api/v1/sessions/{session}/events"),
+            format!("/api/v1/exports/callflow/{session}"),
+        ] {
+            let response = app.clone().oneshot(req(&path, false)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{path}");
+            for dataset in [&first, &second] {
+                let scoped = format!("{path}?dataset_id={dataset}");
+                let response = app.clone().oneshot(req(&scoped, false)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{scoped}");
+            }
+        }
     }
 
     async fn assert_listed_events_resolve(app: &Router, session_id: &str, dataset: Option<&str>) -> usize {
