@@ -5438,7 +5438,10 @@ pub(crate) async fn sessions_for_trace(
             return heavy_work_in_progress();
         };
         let pseudos_set: HashSet<String> = pseudos.iter().cloned().collect();
-        let matches = correlate_sessions_by_pseudonyms(&state, &pseudos_set);
+        let matches = match correlate_sessions_by_pseudonyms(&state, &pseudos_set) {
+            Ok(matches) => matches,
+            Err(response) => return response,
+        };
         live_ok(json!({
             "trace_id": id,
             "armed": armed,
@@ -5457,7 +5460,7 @@ pub(crate) async fn sessions_for_trace(
     })
 }
 
-fn correlate_sessions_by_pseudonyms(state: &AppState, pseudos: &HashSet<String>) -> Vec<Value> {
+fn correlate_sessions_by_pseudonyms(state: &AppState, pseudos: &HashSet<String>) -> Result<Vec<Value>, Response> {
     let mut seen = HashSet::new();
     let mut matches: Vec<Value> = Vec::new();
     let session_matches = |session_id: &str| -> bool {
@@ -5471,7 +5474,7 @@ fn correlate_sessions_by_pseudonyms(state: &AppState, pseudos: &HashSet<String>)
         }
     };
     let reference = state.reference_filter_dataset_id();
-    let (live, lte) = crate::session_population_sources(state);
+    let (live, lte) = crate::session_population_sources(state)?;
     let owners = crate::session_population_owners(state, Some(reference), &live, &lte);
     let shared = |id: &str| owners.get(id).is_some_and(|owners| owners.len() > 1);
     let scoped_matches = |flow: &callflow_schema::CallFlow| {
@@ -5507,7 +5510,7 @@ fn correlate_sessions_by_pseudonyms(state: &AppState, pseudos: &HashSet<String>)
             }
         }
     }
-    matches
+    Ok(matches)
 }
 
 #[cfg(test)]

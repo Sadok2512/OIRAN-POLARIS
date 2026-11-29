@@ -112,7 +112,10 @@ export function SessionExplorer(){
 
   const selectedId=route.sessionId??activeData?.data[0]?.session_id;
   const selectedDatasetId=datasetId||(!route.sessionId?activeData?.data[0]?.dataset_id:undefined);
-  const selectedBelongs=!selectedId||activeData?.data.some(session=>session.session_id===selectedId&&(!selectedDatasetId||session.dataset_id===selectedDatasetId));
+  const selectedRows=activeData?.data.filter(session=>session.session_id===selectedId
+    &&(!selectedDatasetId||session.dataset_id===selectedDatasetId));
+  const selectedBelongs=!selectedId||!!selectedRows?.length;
+  const callFlowSession=selectedRows?.length===1?selectedRows[0]:undefined;
   const sessionPath=`/sessions/${encodeURIComponent(selectedId??'')}`;
   const detail=useQuery({queryKey:['session',selectedDatasetId,selectedId],queryFn:()=>api<Detail>(withDataset(sessionPath,selectedDatasetId)).then(x=>x.data),enabled:!!selectedId&&selectedBelongs});
   const events=useQuery({queryKey:['session-events',selectedDatasetId,selectedId,eventPage,tab],queryFn:()=>api<CallFlowEvent[]>(withDataset(`${sessionPath}/events?page=${eventPage}&page_size=12&association=${tab==='background'?'BACKGROUND':'SESSION'}`,selectedDatasetId)),enabled:!!selectedId&&selectedBelongs&&(tab==='messages'||tab==='background')});
@@ -175,7 +178,7 @@ export function SessionExplorer(){
   const zeroSession=!!datasetId&&activeData?.data.length===0;
   const totalCount = activeData?.meta.total ?? 0;
   return <div className="page-stack">
-    <section className="page-intro"><div><p className="eyebrow">INVESTIGATION · UTC</p><h1>Session Explorer</h1><p>Automatically discovered UE contexts and independently reconstructed PDU sessions.</p></div>{selectedId&&selectedBelongs&&<button className="btn primary" onClick={()=>{const session=activeData?.data.find(item=>item.session_id===selectedId);if(session)openCallFlow(session)}}>Open Call Flow <ArrowRight size={15}/></button>}</section>
+    <section className="page-intro"><div><p className="eyebrow">INVESTIGATION · UTC</p><h1>Session Explorer</h1><p>Automatically discovered UE contexts and independently reconstructed PDU sessions.</p></div>{callFlowSession&&<button className="btn primary" onClick={()=>openCallFlow(callFlowSession)}>Open Call Flow <ArrowRight size={15}/></button>}</section>
     {(captureId||datasetId||datasetScope)&&<section className="context-strip"><div><FileSearch/><span><small>Capture</small><b className="mono">{captureId||'NOT SPECIFIED'}</b></span></div><div><ListTree/><span><small>Dataset</small><b className="mono">{datasetId||`ALL ${datasetScope||'DATASETS'}`}</b></span></div>{probeId&&<div><span><small>Probe</small><b className="mono">{probeId}</b></span></div>}<div><span><small>Sessions</small><b>{totalCount}</b></span></div><StatusBadge value={(selectedDataset?.dataset_kind??datasetScope)||'DATASET_CONTEXT'}/></section>}
     <section className="filterbar">
       <label className="search-box wide"><Search/><input aria-label="Search sessions" value={search} onChange={e=>update('search',e.target.value)} placeholder="Session ID, UE or procedure"/></label>

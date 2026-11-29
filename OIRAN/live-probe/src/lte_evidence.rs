@@ -579,18 +579,32 @@ impl LteEvidenceStore {
     /// Enumerates only atomically finalized LTE datasets. Temporary or partial
     /// directories are ignored and the catalog has a fixed upper bound.
     pub fn catalog(&self) -> Result<Vec<LteDatasetManifest>, LteEvidenceError> {
-        let mut paths = fs::read_dir(self.root.join("datasets"))
-            .map_err(io_error("LTE_STORE_UNAVAILABLE"))?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("dataset-") && !name.starts_with('.'))
-                    && path.join("ingestion_result.json").is_file()
-                    && path.join("dataset_manifest.json").is_file()
-            })
-            .collect::<Vec<_>>();
+        let unavailable = io_error("LTE_STORE_UNAVAILABLE");
+        let entries = match fs::read_dir(self.root.join("datasets")) {
+            Ok(entries) => entries,
+            // A store with no imports does not have a datasets directory yet.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && self.root.is_dir() => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(unavailable(error)),
+        };
+        let finalized_file = |path: &Path| match fs::metadata(path) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io_error("LTE_STORE_UNAVAILABLE")(error)),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(io_error("LTE_STORE_UNAVAILABLE"))?.path();
+            let is_dataset = path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("dataset-"));
+            if is_dataset
+                && finalized_file(&path.join("ingestion_result.json"))?
+                && finalized_file(&path.join("dataset_manifest.json"))?
+            {
+                paths.push(path);
+            }
+        }
         paths.sort();
         if paths.len() > MAX_CATALOG_DATASETS {
             return Err(LteEvidenceError::new(

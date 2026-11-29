@@ -526,7 +526,12 @@ pub(crate) async fn stream_for_session(
         crate::resolve_session_owner(&state_for_owner, &session_for_owner, query.dataset_id.as_deref())
     }).await;
     let dataset_id = match owner {
-        Ok(Ok(owner)) => owner.dataset_id,
+        Ok(Ok(owner)) => {
+            if matches!(owner.source, crate::SessionSource::Lte(..)) {
+                return api_error(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND", "unknown session id");
+            }
+            owner.dataset_id
+        }
         Ok(Err(error)) => return error,
         Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "SESSION_FAILED", "session resolver failed"),
     };

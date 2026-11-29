@@ -4,6 +4,8 @@
 
 Resolve shared session, event and packet identifiers within their dataset. Reject ambiguous lookups and bind pagination, exports, trace links and web caches to the dataset.
 
+Return HTTP 503 with `SESSION_OWNERS_UNAVAILABLE` when LTE ownership sources or a callflow needed for event lookup cannot be read. Keep LTE throughput streams unavailable and open call flows from the selected dataset.
+
 ## oiran-api 2.21.211 — require a unique observed PFCP SEID allocation
 
 Session events and callflow return HTTP 503 with `PFCP_INDEX_UNAVAILABLE` if PFCP sibling reconciliation cannot read the index or the reference manifest is unreadable or invalid. Failures log their operation and cause without session identifiers.

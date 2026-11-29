@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionExplorer } from '../pages/SessionExplorer';
 import { api } from '../services/api';
@@ -9,7 +9,8 @@ import { api } from '../services/api';
 vi.mock('../services/api', () => ({ api: vi.fn() }));
 
 const dataset = { dataset_id:'dataset-zero', display_name:'dataset-zero', dataset_kind:'RECOVERED', source:'OFFLINE_RECOVERY', technology:'5G SA', ingestion_status:'COMPLETED', ingestion_generation:1, session_count:0, ue_context_count:0, event_count:20, background_event_count:20, unmatched_event_count:0, duplicate_observation_count:0, error_count:0, read_only:true, capture_id:'cap-zero', captures:[], decoder_versions:{} };
-const renderExplorer=(url:string)=>{const client=new QueryClient({defaultOptions:{queries:{retry:false}}});return render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[url]}><Routes><Route path="/investigation/sessions" element={<SessionExplorer/>}/><Route path="/investigation/sessions/:sessionId" element={<SessionExplorer/>}/></Routes></MemoryRouter></QueryClientProvider>)};
+const CallFlowLocation=()=> <output>{useLocation().search}</output>;
+const renderExplorer=(url:string)=>{const client=new QueryClient({defaultOptions:{queries:{retry:false}}});return render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[url]}><Routes><Route path="/investigation/sessions" element={<SessionExplorer/>}/><Route path="/investigation/sessions/:sessionId" element={<SessionExplorer/>}/><Route path="/investigation/callflow/:sessionId" element={<CallFlowLocation/>}/></Routes></MemoryRouter></QueryClientProvider>)};
 
 describe('capture dataset session context',()=>{
   beforeEach(()=>vi.mocked(api).mockImplementation(async(path?:string)=>{
@@ -58,6 +59,24 @@ describe('capture dataset session context',()=>{
     await userEvent.click(await screen.findByRole('button',{name:'provenance'}));
     expect(await screen.findByRole('link',{name:/SCTP continuation.*session-b/}))
       .toHaveAttribute('href','/investigation/callflow/session-b?dataset_id=dataset-zero');
+  });
+
+  it('opens the call flow for the selected dataset when session IDs repeat',async()=>{
+    const session={session_id:'session-shared',interfaces:['N2'],technology:'5G SA',
+      state:'ACTIVE',correlation_status:'UNKNOWN',start_timestamp:'1.0Z',end_timestamp:'1.0Z',
+      duration_ns:'0',decode_completeness:{decoded:1},message_count:1};
+    vi.mocked(api).mockImplementation(async(path?:string)=>{
+      if(path?.startsWith('/sessions?'))return {data:[
+        {...session,dataset_id:'dataset-a'}, {...session,dataset_id:'dataset-b'},
+      ],meta:{page:1,total_pages:1,total:2}} as never;
+      if(path?.startsWith('/sessions/session-shared'))return {
+        data:{summary:{...session,dataset_id:'dataset-b'},procedures:[],accounting:{},capture_references:[]},meta:{},
+      } as never;
+      return {data:[],meta:{}} as never;
+    });
+    renderExplorer('/investigation/sessions/session-shared?dataset_id=dataset-b');
+    await userEvent.click(await screen.findByRole('button',{name:'Open Call Flow'}));
+    expect(await screen.findByRole('status')).toHaveTextContent('dataset_id=dataset-b');
   });
 
   it('keeps dataset categories explicit and queries the selected scope',async()=>{
