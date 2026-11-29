@@ -22238,6 +22238,32 @@ Content-Length: 0\r\n\
     }
 
     #[test]
+    fn publication_without_prior_sessions_never_opens_retained_id_staging() {
+        let root = temporary_root("g1a-no-prior-sessions");
+        let dataset_dir = root.join("dataset");
+        prepare_dataset_directory(&dataset_dir).unwrap();
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join("fixture-key"),
+        ).unwrap();
+        let staging = dataset_dir.join(".publish-staging");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("ids"), b"unused staging").unwrap();
+
+        TEST_RETENTION_DAYS.with(|days| days.set(Some(60)));
+        let result = manager.publish_events_to_dataset_dir(
+            CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &dataset_dir,
+            "dataset".into(), None, BTreeMap::new(), BTreeMap::new(), Vec::new(),
+            Some(&[]), Vec::new(), 0, None, Vec::new(),
+        );
+        TEST_RETENTION_DAYS.with(|days| days.set(None));
+        let dataset = result.expect("publication without prior sessions needs no retained-ID staging");
+        assert_eq!(dataset.event_count, 0);
+        assert!(dataset.session_ids.is_empty());
+    }
+
+    #[test]
     fn published_n3_callflow_counts_both_directions_when_downlink_teid_is_reused() {
         use event_schema::Direction;
         let root = temporary_root("n3-duplex-published-counts");
