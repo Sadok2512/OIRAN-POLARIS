@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.213 / live-probe 0.7.15 — lazy publication membership index
+
+Build the retained-event membership index only when a prior call flow needs it. Membership inserts skip lookups in spilled chunks. `PUBLICATION_RETAINED_IDS` reports `membership_inserts`, counting repeated IDs across chunks separately. The line follows phase 10a and the numeric fields are zero when no prior call flow needs a membership check. Compare publication timings and memory peaks across both revisions because the membership index now coexists with the phase 10 structures. Log LTE, runtime, and copied prior session counts once per publication.
+
 ## oiran-api 2.21.212 / live-probe 0.7.14 / web 2.14.7 — dataset-scoped investigation
 
 Resolve shared session, event and packet identifiers within their dataset. Reject ambiguous lookups and bind pagination, exports, trace links and web caches to the dataset.

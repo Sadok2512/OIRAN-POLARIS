@@ -7935,20 +7935,6 @@ impl CaptureManager {
             "00-after-streaming-merge",
             None,
         );
-        // 2.7.24 + 2.9.18-fu3 + 2.10.3 : stream the JSONL into
-        // compact semantic representatives. Pré-2.10.3 on faisait
-        // AUSSI une 2ᵉ passe streaming pour alimenter un
-        // `SpillingEventIdSet retained_event_ids` servant à
-        // filtrer les call-flows prior à recopier. Cette 2ᵉ
-        // passe était redondante quand aucune politique de
-        // rétention n'est active (`OIRAN_DATASET_RETENTION_DAYS`
-        // absent) — la merge preserve par construction tous les
-        // event_ids prior dans le JSONL courant. 2.10.3 skippe
-        // cette passe hors rétention, économisant un full-scan
-        // de `oiran_events.jsonl` (environ 2,7 Go → ~30 s en prod).
-        // Quand la rétention est active, la passe est conservée
-        // (archive_stale_captures peut supprimer des captures
-        // entières du hot view).
         let representative_staging = dataset_dir
             .join(".publish-staging")
             .join("representatives");
@@ -7981,37 +7967,6 @@ impl CaptureManager {
         // pages before discovery/correlation consumes the compact projections.
         release_unused_heap_pages();
         let retention_active = retention_cutoff_epoch_s().is_some();
-        let retention_staging = dataset_dir.join(".publish-staging").join("ids");
-        let mut retained_event_ids = SpillingEventIdSet::new(
-            &retention_staging,
-            event_id_set_mem_cap(),
-        )
-        .map_err(display_error)?;
-        if retention_active {
-            for event_path in &event_paths {
-                let file = fs::File::open(event_path).map_err(display_error)?;
-                let reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, file);
-                for line in reader.lines() {
-                    let line = line.map_err(display_error)?;
-                    if line.trim().is_empty() { continue; }
-                    let value: serde_json::Value = match serde_json::from_str(&line) {
-                        Ok(value) => value,
-                        Err(_) => continue,
-                    };
-                    if let Some(event_id) = value.get("event_id").and_then(serde_json::Value::as_str) {
-                        retained_event_ids.insert(event_id).map_err(display_error)?;
-                    }
-                }
-            }
-        }
-        eprintln!(
-            "PUBLICATION_RETAINED_IDS retention_active={} total_unique={} chunks={} flushes={} mem_entries={}",
-            retention_active,
-            retained_event_ids.len_hint(),
-            retained_event_ids.chunk_count(),
-            retained_event_ids.flush_count(),
-            retained_event_ids.mem_len(),
-        );
         trace_publication_rss(
             publication_started_epoch_ms,
             "01-after-streaming-representatives",
@@ -8538,6 +8493,10 @@ impl CaptureManager {
             "10a-after-session-callflows",
             Some(indexed_events_count),
         );
+        let lte_count = lte_flows.len();
+        let runtime_count = runtime_flows.len();
+        let mut prior_copied = 0;
+        let mut retained_event_ids = None;
         for flow in lte_flows {
             let json_path = dataset_dir
                 .join("callflows")
@@ -8591,17 +8550,16 @@ impl CaptureManager {
                 let flow: CallFlow =
                     serde_json::from_slice(&fs::read(&prior_json).map_err(display_error)?)
                         .map_err(|error| error.to_string())?;
-                // 2.10.3 : hors rétention, l'invariant de merge
-                // garantit que tous les event_ids prior sont dans
-                // le JSONL courant → filter always-true, skip.
-                // Sous rétention, re-check via retained_event_ids.
                 let mut all_present = true;
-                if retention_active {
+                if retention_active && !flow.events.is_empty() {
+                    // Build the index only for a prior flow that needs membership
+                    // checks. Repair and restore use these same selected paths.
+                    if retained_event_ids.is_none() {
+                        retained_event_ids = Some(load_retained_event_ids(dataset_dir, &event_paths)?);
+                    }
+                    let ids = retained_event_ids.as_ref().expect("retained IDs initialized");
                     for event in &flow.events {
-                        if !retained_event_ids
-                            .contains(&event.event_id)
-                            .map_err(display_error)?
-                        {
+                        if !ids.contains(&event.event_id).map_err(display_error)? {
                             all_present = false;
                             break;
                         }
@@ -8623,8 +8581,20 @@ impl CaptureManager {
                     &fs::read(prior_html).map_err(display_error)?,
                 )?;
                 session_ids.push(session_id.clone());
+                prior_copied += 1;
             }
         }
+        eprintln!(
+            "PUBLICATION_SESSION_SOURCES lte={lte_count} runtime={runtime_count} prior_copied={prior_copied}"
+        );
+        eprintln!(
+            "PUBLICATION_RETAINED_IDS retention_active={} membership_inserts={} chunks={} flushes={} mem_entries={}",
+            retention_active,
+            retained_event_ids.as_ref().map_or(0, SpillingEventIdSet::len_hint),
+            retained_event_ids.as_ref().map_or(0, SpillingEventIdSet::chunk_count),
+            retained_event_ids.as_ref().map_or(0, SpillingEventIdSet::flush_count),
+            retained_event_ids.as_ref().map_or(0, SpillingEventIdSet::mem_len),
+        );
         session_ids.sort();
         session_ids.dedup();
         // 2.9.18-fu3 : relâche le set disk-backed dès que le filtre
@@ -12350,6 +12320,26 @@ fn delta_event_ids(
 
 /// 2.21.143 — recopie le call flow (`.json` et `.html`) d'une session
 /// depuis le cycle précédent. `false` si l'un des deux fichiers manque.
+fn load_retained_event_ids(
+    dataset_dir: &Path,
+    event_paths: &[PathBuf],
+) -> Result<SpillingEventIdSet, String> {
+    let staging = dataset_dir.join(".publish-staging").join("ids");
+    let mut ids = SpillingEventIdSet::new(&staging, event_id_set_mem_cap()).map_err(display_error)?;
+    for path in event_paths {
+        let file = fs::File::open(path).map_err(display_error)?;
+        for line in BufReader::with_capacity(STREAM_CHUNK_BYTES, file).lines() {
+            let line = line.map_err(display_error)?;
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                if let Some(id) = value.get("event_id").and_then(serde_json::Value::as_str) {
+                    ids.insert_for_membership(id).map_err(display_error)?;
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
 fn copy_prior_callflow(prior_callflows: &Path, dataset_dir: &Path, session_id: &str) -> Result<bool, String> {
     let prior_json = prior_callflows.join(format!("{session_id}.json"));
     let prior_html = prior_callflows.join(format!("{session_id}.html"));
@@ -22234,6 +22224,94 @@ Content-Length: 0\r\n\
             raw_payload_reference: format!("sha256:{id}"),
             evidence_references: vec![],
             sbi: None,
+        }
+    }
+
+    #[test]
+    fn publication_without_prior_sessions_never_opens_retained_id_staging() {
+        let root = temporary_root("g1a-no-prior-sessions");
+        let dataset_dir = root.join("dataset");
+        prepare_dataset_directory(&dataset_dir).unwrap();
+        fs::write(dataset_dir.join("oiran_events.jsonl"), b"").unwrap();
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join("fixture-key"),
+        ).unwrap();
+        let staging = dataset_dir.join(".publish-staging");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("ids"), b"unused staging").unwrap();
+
+        TEST_RETENTION_DAYS.with(|days| days.set(Some(60)));
+        let result = manager.publish_events_to_dataset_dir(
+            CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &dataset_dir,
+            "dataset".into(), None, BTreeMap::new(), BTreeMap::new(), Vec::new(),
+            Some(&[]), Vec::new(), 0, None, Vec::new(),
+        );
+        TEST_RETENTION_DAYS.with(|days| days.set(None));
+        let dataset = result.expect("publication without prior sessions needs no retained-ID staging");
+        assert_eq!(dataset.event_count, 0);
+        assert!(dataset.session_ids.is_empty());
+    }
+
+    #[test]
+    fn publication_checks_prior_callflow_membership_on_repair_inputs() {
+        let root = temporary_root("g1a-prior-session-membership");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(), false, root.join("fixture-key"),
+        ).unwrap();
+        let publish = |name: &str, prior, paths: Option<&[PathBuf]>| {
+            manager.publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &root.join(name),
+                name.into(), prior, BTreeMap::new(), BTreeMap::new(), Vec::new(),
+                paths, Vec::new(), 0, None, Vec::new(),
+            )
+        };
+        let prior_dir = root.join("prior");
+        prepare_dataset_directory(&prior_dir).unwrap();
+        fs::write(prior_dir.join("oiran_events.jsonl"), b"").unwrap();
+        let mut prior = publish("prior", None, Some(&[])).unwrap();
+        let line = restore_test_line("retained", "fixture", 1) + "\n";
+        let events = session_engine::load_jsonl(line.as_bytes()).unwrap();
+        let mut reconstruction = reconstruct(events, ReconstructionHints::default());
+        reconstruction.session_id = "prior-session".into();
+        let flow = build_callflow(&reconstruction, Vec::new());
+        assert_eq!(flow.events.len(), 1);
+        let json = serde_json::to_vec(&flow).unwrap();
+        let html = callflow_renderer::render(&flow).unwrap();
+        let callflows = dataset_callflows_dir(&prior_dir, &prior);
+        let json_name = "prior-session.json";
+        let html_name = "prior-session.html";
+        fs::write(callflows.join(json_name), &json).unwrap();
+        fs::write(callflows.join(html_name), &html).unwrap();
+        prior.session_ids = vec![flow.session_id];
+
+        for (name, paths, should_copy) in [
+            ("kept", None, true),
+            ("dropped", None, false),
+            ("empty-paths", Some(&[][..]), false),
+        ] {
+            let next = root.join(name);
+            prepare_dataset_directory(&next).unwrap();
+            fs::write(
+                next.join("oiran_events.jsonl"),
+                if should_copy { line.as_bytes() } else { b"" },
+            ).unwrap();
+            TEST_RETENTION_DAYS.with(|days| days.set(Some(60)));
+            let result = publish(name, Some((prior_dir.clone(), prior.clone())), paths);
+            TEST_RETENTION_DAYS.with(|days| days.set(None));
+
+            let published = result.unwrap();
+            let callflows = dataset_callflows_dir(&next, &published);
+            if should_copy {
+                assert_eq!(published.session_ids, prior.session_ids);
+                assert_eq!(fs::read(callflows.join(json_name)).unwrap(), json);
+                assert_eq!(fs::read(callflows.join(html_name)).unwrap(), html.as_bytes());
+            } else {
+                assert!(published.session_ids.is_empty(), "{name}");
+                assert!(!callflows.join(json_name).exists(), "{name}");
+                assert!(!callflows.join(html_name).exists(), "{name}");
+            }
         }
     }
 
