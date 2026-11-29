@@ -2080,6 +2080,36 @@ mod tests {
     }
 
     #[test]
+    fn imports_lte_evidence_with_probe_qualified_capture_refs() {
+        let (bundle, request) = build_bundle();
+        let mut envelope = serde_json::to_value(&request).unwrap();
+        for capture in envelope["evidence"]["capture_refs"].as_array_mut().unwrap() {
+            capture["probe_id"] = "probe-01".into();
+        }
+        for binding in envelope["capture_bindings"].as_array_mut().unwrap() {
+            let legacy = binding["evidence_ref"].as_str().unwrap();
+            let plane = legacy.strip_prefix("capture:").unwrap();
+            binding["evidence_ref"] = format!("capture:probe-01:{plane}").into();
+        }
+        for reference in envelope["evidence"]["steps"][0]["evidence_refs"]
+            .as_array_mut()
+            .unwrap()
+        {
+            let plane = reference.as_str().unwrap().strip_prefix("capture:").unwrap();
+            *reference = format!("capture:probe-01:{plane}").into();
+        }
+        let request = serde_json::from_value::<LteEvidenceImportRequest>(envelope);
+        let store_root = temp_root("probe-evidence-store");
+        let store = LteEvidenceStore::new(store_root.clone()).unwrap();
+        let result = request
+            .map_err(|error| error.to_string())
+            .and_then(|request| store.ingest(&bundle, &request).map_err(|error| error.code.to_string()));
+        fs::remove_dir_all(bundle).unwrap();
+        fs::remove_dir_all(store_root).unwrap();
+        assert_eq!(result.unwrap().session_count, 1);
+    }
+
+    #[test]
     fn imports_atomically_idempotently_and_materializes_lte_session_callflow() {
         let (bundle, request) = build_bundle();
         let store_root = temp_root("store");
