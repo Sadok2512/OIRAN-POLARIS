@@ -12208,6 +12208,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pfcp_routes_reject_corrupt_reference_manifest() {
+        let mut state = state();
+        let fixture = AutoRemoveDir::new(temporary_directory("pfcp-reference-manifest"));
+        let reference_root = fixture.as_pathbuf();
+        let inner = Arc::get_mut(&mut state.inner).unwrap();
+        assert!(inner.reference_dataset_root.is_some());
+        inner.reference_dataset_root = Some(reference_root.clone());
+        let session_id = inner.primary_session_id.clone();
+        let manifest = reference_root.join("dataset_manifest.json");
+        fs::write(&manifest, br#"{"event_shards":[]}"#).unwrap();
+
+        let app = router(state, None);
+        let routes = ["events", "callflow"];
+        for route in routes {
+            let path = format!("/api/v1/sessions/{session_id}/{route}");
+            let response = app.clone().oneshot(req(&path, false)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{route}");
+        }
+
+        fs::write(manifest, b"{").unwrap();
+        let mut failures = Vec::new();
+        for route in routes {
+            let path = format!("/api/v1/sessions/{session_id}/{route}");
+            let response = app.clone().oneshot(req(&path, false)).await.unwrap();
+            let status = response.status();
+            let body = json_body(response).await;
+            if status != StatusCode::SERVICE_UNAVAILABLE
+                || body["error"]["code"] != "PFCP_INDEX_UNAVAILABLE"
+                || body.get("data").is_some()
+            {
+                failures.push((route, status, body["error"]["code"].clone()));
+            }
+        }
+        assert!(failures.is_empty(), "corrupt reference manifest: {failures:?}");
+    }
+
+    #[tokio::test]
     async fn pfcp_routes_count_siblings_rejected_without_a_unique_seid_establishment() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let mut config = test_config(workspace, "pfcp-seid-allocation");
