@@ -1,10 +1,12 @@
 # Changelog
 
-## oiran-api 2.21.212 / web 2.14.7 — dataset-scoped investigation
+## oiran-api 2.21.212 / live-probe 0.7.14 / web 2.14.7 — dataset-scoped investigation
 
 Resolve shared session, event and packet identifiers within their dataset. Reject ambiguous lookups and bind pagination, exports, trace links and web caches to the dataset.
 
 Return HTTP 503 with `SESSION_OWNERS_UNAVAILABLE` when LTE ownership sources or a callflow needed for event lookup cannot be read. Keep LTE throughput streams unavailable and open call flows from the selected dataset.
+
+The session list reads all LTE session pages for each run. Previously it read only the first 100 sessions per run. Strict catalog enumeration is scoped to session ownership.
 
 ## oiran-api 2.21.211 — require a unique observed PFCP SEID allocation
 

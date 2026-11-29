@@ -7314,7 +7314,9 @@ type SessionPopulationSources = (Vec<live_probe::LiveDataset>, Vec<(LteDatasetMa
 fn session_population_sources(state: &AppState) -> Result<SessionPopulationSources, Response> {
     let live_datasets = state.inner.capture_manager.datasets();
     let store = &state.inner.lte_evidence_store;
-    let catalog = store.catalog().map_err(|_| session_owners_unavailable())?;
+    let catalog = store
+        .catalog_for_session_ownership()
+        .map_err(|_| session_owners_unavailable())?;
     let mut lte_sessions = Vec::with_capacity(catalog.len());
     for manifest in catalog {
         let mut page_number = 1;
@@ -7365,7 +7367,7 @@ fn session_population_owners<'a>(
 
 fn unknown_dataset(state: &AppState, requested: Option<&str>) -> Option<Response> {
     let requested = requested?;
-    let catalog = match state.inner.lte_evidence_store.catalog() {
+    let catalog = match state.inner.lte_evidence_store.catalog_for_session_ownership() {
         Ok(catalog) => catalog,
         Err(_) => return Some(session_owners_unavailable()),
     };
@@ -14615,6 +14617,7 @@ mod tests {
         let state = AppState::load(config).unwrap();
         let bundle = AutoRemoveDir::new(temporary_directory("unreadable-lte-owners-bundle"));
         let (dataset_id, session_id) = ingest_lte_evidence_fixture(&state, &bundle.as_pathbuf());
+        let store = state.inner.lte_evidence_store.clone();
         let app = router(state, None);
 
         let stream = app.clone().oneshot(req(
@@ -14639,6 +14642,18 @@ mod tests {
             }
             fs::write(path, contents).unwrap();
         }
+
+        let incomplete = store_root.join("datasets").join("dataset-unreadable");
+        fs::create_dir(&incomplete).unwrap();
+        let result = incomplete.join("ingestion_result.json");
+        std::os::unix::fs::symlink("ingestion_result.json", &result).unwrap();
+
+        let catalog = store.catalog().unwrap();
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].dataset_id, dataset_id);
+        let response = app.oneshot(req("/api/v1/sessions", false)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json_body(response).await["error"]["code"], "SESSION_OWNERS_UNAVAILABLE");
     }
 
     #[tokio::test]

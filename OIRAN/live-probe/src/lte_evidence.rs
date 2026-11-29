@@ -579,6 +579,24 @@ impl LteEvidenceStore {
     /// Enumerates only atomically finalized LTE datasets. Temporary or partial
     /// directories are ignored and the catalog has a fixed upper bound.
     pub fn catalog(&self) -> Result<Vec<LteDatasetManifest>, LteEvidenceError> {
+        let paths = fs::read_dir(self.root.join("datasets"))
+            .map_err(io_error("LTE_STORE_UNAVAILABLE"))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("dataset-") && !name.starts_with('.'))
+                    && path.join("ingestion_result.json").is_file()
+                    && path.join("dataset_manifest.json").is_file()
+            })
+            .collect::<Vec<_>>();
+        Self::read_catalog_paths(paths)
+    }
+
+    /// Enumerates finalized datasets for session ownership, propagating
+    /// directory and metadata errors that would otherwise hide a candidate.
+    pub fn catalog_for_session_ownership(&self) -> Result<Vec<LteDatasetManifest>, LteEvidenceError> {
         let unavailable = io_error("LTE_STORE_UNAVAILABLE");
         let entries = match fs::read_dir(self.root.join("datasets")) {
             Ok(entries) => entries,
@@ -596,7 +614,9 @@ impl LteEvidenceStore {
         let mut paths = Vec::new();
         for entry in entries {
             let path = entry.map_err(io_error("LTE_STORE_UNAVAILABLE"))?.path();
-            let is_dataset = path.file_name().and_then(|name| name.to_str())
+            let is_dataset = path
+                .file_name()
+                .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("dataset-"));
             if is_dataset
                 && finalized_file(&path.join("ingestion_result.json"))?
@@ -605,6 +625,12 @@ impl LteEvidenceStore {
                 paths.push(path);
             }
         }
+        Self::read_catalog_paths(paths)
+    }
+
+    fn read_catalog_paths(
+        mut paths: Vec<PathBuf>,
+    ) -> Result<Vec<LteDatasetManifest>, LteEvidenceError> {
         paths.sort();
         if paths.len() > MAX_CATALOG_DATASETS {
             return Err(LteEvidenceError::new(
