@@ -8588,7 +8588,7 @@ impl CaptureManager {
             "PUBLICATION_SESSION_SOURCES lte={lte_count} runtime={runtime_count} prior_copied={prior_copied}"
         );
         eprintln!(
-            "PUBLICATION_RETAINED_IDS retention_active={} total_unique={} chunks={} flushes={} mem_entries={}",
+            "PUBLICATION_RETAINED_IDS retention_active={} membership_inserts={} chunks={} flushes={} mem_entries={}",
             retention_active,
             retained_event_ids.as_ref().map_or(0, SpillingEventIdSet::len_hint),
             retained_event_ids.as_ref().map_or(0, SpillingEventIdSet::chunk_count),
