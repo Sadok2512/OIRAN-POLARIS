@@ -1846,6 +1846,190 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Interop M1b Control ↔ Analyzer (ordre cœur #10 7262919858 §3.1) —
+    /// release synthétique COMPLÈTE : pcap, événements au format
+    /// `session_engine::EventRecord` (même forme que `build_bundle()` de
+    /// `OIRAN/live-probe/src/lte_evidence.rs`), SHA-256 calculés sur les
+    /// fichiers écrits. `probes[i]` est la sonde du plan `i`.
+    fn write_interop_release(root: &Path, release_id: &str, run: &RunRecord, probes: [Option<&str>; 3]) {
+        let release_dir = root.join(release_id);
+        fs::create_dir_all(&release_dir).unwrap();
+        let mut captures = Vec::new();
+        for (index, plane) in ["S1_MME", "S11", "S1_U"].into_iter().enumerate() {
+            let frame = (index + 1) as u64;
+            let source_file = format!("{}.pcapng", plane.to_ascii_lowercase());
+            let events_file = format!("{}.jsonl", plane.to_ascii_lowercase());
+            let source = format!("synthetic sanitized {plane}").into_bytes();
+            let source_sha = format!("{:x}", Sha256::digest(&source));
+            let (interface, protocol, name, decoder) = match plane {
+                "S1_MME" => ("S1-MME", "S1AP", "InitialContextSetupResponse", "decoder-s1ap"),
+                "S11" => ("S11", "GTPv2-C", "CreateSessionResponse", "decoder-gtpv2c"),
+                _ => ("S1-U", "GTP-U", "G-PDU", "decoder-gtpu"),
+            };
+            let identifiers = match plane {
+                "S1_MME" => serde_json::json!([
+                    ["enb_ue_s1ap_id", "ctx-enb-a"], ["mme_ue_s1ap_id", "ctx-mme-a"],
+                    ["subscriber_pseudonym", "SUB-opaque-a"], ["erab_teid", "0x00001001"]
+                ]),
+                "S11" => serde_json::json!([
+                    ["subscriber_pseudonym", "SUB-opaque-a"], ["eps_bearer_identity", "5"],
+                    ["bearer_f_teid", "0x00001001"]
+                ]),
+                _ => serde_json::json!([["teid", "0x00001001"]]),
+            };
+            let event_id = format!("evt-{plane}");
+            let event = serde_json::json!({
+                "event_id": event_id,
+                "stable_event_key": "",
+                "parent_event_id": null,
+                "capture_id": format!("sha256:{source_sha}"),
+                "capture_point_id": plane,
+                "timestamp": format!("2026-10-31T12:00:0{frame}Z"),
+                "timestamp_ns": frame * 1_000_000_000,
+                "raw_ticks": frame,
+                "interface": interface,
+                "protocol": protocol,
+                "message_name": name,
+                "source_address": "192.0.2.1",
+                "destination_address": "192.0.2.2",
+                "source_participant": "RAN",
+                "destination_participant": "CORE",
+                "direction": if plane == "S1_U" { "UPLINK" } else { "RAN_TO_CORE" },
+                "identifiers": identifiers,
+                "information_elements": [],
+                "decoding_status": "DECODED",
+                "decoder_name": decoder,
+                "decoder_version": "test-1",
+                "raw_payload_reference": format!("sha256:event-{event_id}"),
+                "packet_references": [{
+                    "source_file": source_file, "packet_number": frame, "byte_offset": frame * 64,
+                    "interface_id": 0, "captured_length": 128, "original_length": 128
+                }],
+                "errors": [],
+                "source_json": {"schema_version": "1.5.0"}
+            });
+            let events = format!("{}\n", serde_json::to_string(&event).unwrap()).into_bytes();
+            fs::write(release_dir.join(&source_file), &source).unwrap();
+            fs::write(release_dir.join(&events_file), &events).unwrap();
+            let mut endpoint_roles = BTreeMap::new();
+            endpoint_roles.insert("192.0.2.1".into(), "RAN".into());
+            endpoint_roles.insert("192.0.2.2".into(), "CORE".into());
+            captures.push(AuthorizedCaptureRelease {
+                interface: plane.into(),
+                proof: ObservedCaptureProof {
+                    capture_ref: CaptureRef {
+                        plane: plane.into(),
+                        source_file_sha256: source_sha,
+                        first_frame: frame,
+                        last_frame: frame,
+                        decoder_version: "test-1".into(),
+                        event_schema_version: "1.5.0".into(),
+                        sanitization_state: "SANITIZED_APPROVED".into(),
+                        probe_id: probes[index].map(str::to_string),
+                    },
+                    observed_at: "2026-10-31T12:00:10Z".into(),
+                    provenance: "OIRAN_SANITIZED_CAPTURE_MANIFEST".into(),
+                    rat: "LTE".into(),
+                    session_refs: vec![],
+                    source_file,
+                    normalized_events_file: events_file,
+                    normalized_events_sha256: format!("{:x}", Sha256::digest(&events)),
+                    decoder_name: decoder.into(),
+                    endpoint_roles,
+                },
+            });
+        }
+        let release = AuthorizedEvidenceRelease {
+            schema_version: CAPTURE_RELEASE_SCHEMA.into(),
+            release_id: release_id.into(),
+            run_id: run.run_id.clone(),
+            profile_id: run.profile_id.clone(),
+            scenario_id: run.scenario_id.clone(),
+            rat: "LTE".into(),
+            run_started_at: run.started_at.clone(),
+            run_ended_at: run.ended_at.clone().unwrap(),
+            final_state: run_outcome_name(run.outcome).unwrap().into(),
+            authorization_state: "SANITIZED_APPROVED".into(),
+            captures,
+        };
+        fs::write(
+            release_dir.join("oiran-lte-capture-release.json"),
+            serde_json::to_vec_pretty(&release).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Interop M1b (7262919858 §3.1) — GÉNÉRATEUR. Passe par le VRAI chemin
+    /// Control (`finalize_authorized_evidence_release` puis
+    /// `build_oiran_evidence_envelope`). Sans variable, il vérifie seulement
+    /// les trois cas dans un répertoire temporaire supprimé à la fin. Avec
+    /// `POLARIS_INTEROP_OUT=<répertoire neuf>`, il y laisse, par cas,
+    /// `envelope.json` et le bundle (`bundles/<bundle_id>/`), à importer par
+    /// l'Analyzer. Aucune donnée réelle, aucun run.
+    #[test]
+    fn m1b_interop_fixture_generator() {
+        let requested = std::env::var_os("POLARIS_INTEROP_OUT").map(PathBuf::from);
+        let root = requested.clone().unwrap_or_else(|| path("m1b-interop"));
+        if requested.is_some() {
+            // Jamais d'effacement d'un répertoire fourni : il doit être neuf.
+            assert!(
+                fs::read_dir(&root).map_or(true, |mut entries| entries.next().is_none()),
+                "POLARIS_INTEROP_OUT must be absent or empty"
+            );
+        } else {
+            let _ = fs::remove_dir_all(&root);
+        }
+        fs::create_dir_all(&root).unwrap();
+        let mut run = completed_run("m1b-interop");
+        run.run_id = "lte-run-synthetic-0001".into();
+        run.profile_id = "LTE-SRSUE-TEST-01".into();
+        run.scenario_id = "lte-e2e-certification-v1".into();
+        run.started_at = "2026-10-31T12:00:00Z".into();
+        run.ended_at = Some("2026-10-31T12:00:10Z".into());
+        for (label, probe) in [("none", None), ("probe-01", Some("probe-01"))] {
+            let case = root.join(label);
+            let (releases, bundles) = (case.join("releases"), case.join("bundles"));
+            write_interop_release(&releases, "release-interop-01", &run, [probe; 3]);
+            let input = finalize_authorized_evidence_release(
+                &releases,
+                &bundles,
+                EvidenceFinalizeRequest { release_id: "release-interop-01".into() },
+                &run,
+            )
+            .unwrap();
+            let envelope = build_oiran_evidence_envelope(&run, input).unwrap();
+            for (reference, binding) in envelope.evidence.capture_refs.iter().zip(&envelope.capture_bindings) {
+                assert_eq!(reference.probe_id.as_deref(), probe, "{label}");
+                assert_eq!(binding.evidence_ref, capture_evidence_ref(reference), "{label}");
+                let bundle = bundles.join(&envelope.bundle_id);
+                assert!(bundle.join(&binding.source_file).is_file(), "{label}");
+                assert!(bundle.join(&binding.normalized_events_file).is_file(), "{label}");
+            }
+            let json = serde_json::to_vec_pretty(&envelope).unwrap();
+            assert_eq!(probe.is_some(), String::from_utf8_lossy(&json).contains("probe_id"), "{label}");
+            fs::write(case.join("envelope.json"), json).unwrap();
+        }
+        // Deux sondes dans une même preuve : Control refuse lui-même de
+        // l'émettre. L'enveloppe mêlée pour l'Analyzer se fabrique à la main
+        // à partir de `probe-01/envelope.json` (voir #10).
+        let mixed = root.join("mixed");
+        write_interop_release(&mixed.join("releases"), "release-interop-mixed", &run,
+            [Some("probe-01"), Some("probe-02"), Some("probe-01")]);
+        assert_eq!(
+            finalize_authorized_evidence_release(
+                &mixed.join("releases"),
+                &mixed.join("bundles"),
+                EvidenceFinalizeRequest { release_id: "release-interop-mixed".into() },
+                &run,
+            )
+            .unwrap_err(),
+            "LTE_EVIDENCE_BUNDLE_SPANS_PROBES"
+        );
+        if requested.is_none() {
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
     fn write_authorized_release(root: &Path, release_id: &str, run: &RunRecord, planes: &[&str]) {
         let release_dir = root.join(release_id);
         fs::create_dir_all(&release_dir).unwrap();

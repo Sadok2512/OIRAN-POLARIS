@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.39.4 — 2026-11-29 — Générateur de fixture d'interopérabilité M1b Control ↔ Analyzer (tests seulement)
+
+Test seul, sans aucun changement du binaire. Ordre cœur #10 7262919858 §3.1. Sur 0.39.3 `69e9e54`.
+
+- `write_interop_release` écrit une release synthétique complète. Elle comprend un pcap, des événements au format `session_engine::EventRecord` (même forme que `build_bundle()` de `OIRAN/live-probe/src/lte_evidence.rs`) et des SHA-256 calculés sur les fichiers écrits.
+- `m1b_interop_fixture_generator` passe par le vrai chemin Control (`finalize_authorized_evidence_release` puis `build_oiran_evidence_envelope`). Il traite deux cas d'émission, sans sonde et avec `probe-01`, et vérifie que Control refuse lui-même une preuve qui mêle deux sondes (`LTE_EVIDENCE_BUNDLE_SPANS_PROBES`).
+- **Sans variable**, le test vérifie dans un répertoire temporaire, puis le supprime. **Avec `POLARIS_INTEROP_OUT=<répertoire absent ou vide>`**, il y laisse, pour chaque cas, `envelope.json` et le bundle, à importer par l'Analyzer. Le répertoire fourni n'est jamais effacé.
+
 ## 0.39.3 — 2026-11-29 — Lot M1b refait par FUSION sur la production 0.38.2 `f39f09e` (lot M1 posé)
 
 Fusion, sans rebase. Ordre cœur #10 7262814756 §3.1. Parents : M1b 0.39.2 `6989a37`, et la production Control 0.38.2 `f39f09e`, posée à 21:14:21Z (7262716231).
