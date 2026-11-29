@@ -22232,6 +22232,7 @@ Content-Length: 0\r\n\
         let root = temporary_root("g1a-no-prior-sessions");
         let dataset_dir = root.join("dataset");
         prepare_dataset_directory(&dataset_dir).unwrap();
+        fs::write(dataset_dir.join("oiran_events.jsonl"), b"").unwrap();
         let manager = CaptureManager::with_pseudonym_key_path(
             root.to_path_buf(),
             false,
@@ -22251,6 +22252,67 @@ Content-Length: 0\r\n\
         let dataset = result.expect("publication without prior sessions needs no retained-ID staging");
         assert_eq!(dataset.event_count, 0);
         assert!(dataset.session_ids.is_empty());
+    }
+
+    #[test]
+    fn publication_checks_prior_callflow_membership_on_repair_inputs() {
+        let root = temporary_root("g1a-prior-session-membership");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(), false, root.join("fixture-key"),
+        ).unwrap();
+        let publish = |name: &str, prior, paths: Option<&[PathBuf]>| {
+            manager.publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &root.join(name),
+                name.into(), prior, BTreeMap::new(), BTreeMap::new(), Vec::new(),
+                paths, Vec::new(), 0, None, Vec::new(),
+            )
+        };
+        let prior_dir = root.join("prior");
+        prepare_dataset_directory(&prior_dir).unwrap();
+        fs::write(prior_dir.join("oiran_events.jsonl"), b"").unwrap();
+        let mut prior = publish("prior", None, Some(&[])).unwrap();
+        let line = restore_test_line("retained", "fixture", 1) + "\n";
+        let events = session_engine::load_jsonl(line.as_bytes()).unwrap();
+        let mut reconstruction = reconstruct(events, ReconstructionHints::default());
+        reconstruction.session_id = "prior-session".into();
+        let flow = build_callflow(&reconstruction, Vec::new());
+        assert_eq!(flow.events.len(), 1);
+        let json = serde_json::to_vec(&flow).unwrap();
+        let html = callflow_renderer::render(&flow).unwrap();
+        let callflows = dataset_callflows_dir(&prior_dir, &prior);
+        let json_name = "prior-session.json";
+        let html_name = "prior-session.html";
+        fs::write(callflows.join(json_name), &json).unwrap();
+        fs::write(callflows.join(html_name), &html).unwrap();
+        prior.session_ids = vec![flow.session_id];
+
+        for (name, paths, should_copy) in [
+            ("kept", None, true),
+            ("dropped", None, false),
+            ("empty-paths", Some(&[][..]), false),
+        ] {
+            let next = root.join(name);
+            prepare_dataset_directory(&next).unwrap();
+            fs::write(
+                next.join("oiran_events.jsonl"),
+                if should_copy { line.as_bytes() } else { b"" },
+            ).unwrap();
+            TEST_RETENTION_DAYS.with(|days| days.set(Some(60)));
+            let result = publish(name, Some((prior_dir.clone(), prior.clone())), paths);
+            TEST_RETENTION_DAYS.with(|days| days.set(None));
+
+            let published = result.unwrap();
+            let callflows = dataset_callflows_dir(&next, &published);
+            if should_copy {
+                assert_eq!(published.session_ids, prior.session_ids);
+                assert_eq!(fs::read(callflows.join(json_name)).unwrap(), json);
+                assert_eq!(fs::read(callflows.join(html_name)).unwrap(), html.as_bytes());
+            } else {
+                assert!(published.session_ids.is_empty(), "{name}");
+                assert!(!callflows.join(json_name).exists(), "{name}");
+                assert!(!callflows.join(html_name).exists(), "{name}");
+            }
+        }
     }
 
     #[test]
