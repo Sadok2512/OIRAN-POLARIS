@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.21.213 / live-probe 0.7.14 — lazy publication membership index
+
+Build the retained-event membership index only when a prior call flow needs it. Membership inserts skip lookups in spilled chunks, so the journal's `total_unique` can count a duplicate that crosses a chunk boundary. Log LTE, runtime, and copied prior session counts once per publication.
+
 ## oiran-api 2.21.210 / live-probe 0.7.13 — configured probe identities
 
 Configured startup requires one local probe. vTAP directories are compared by their canonical paths. The mono-probe guard asserts fingerprints against the production fixture.

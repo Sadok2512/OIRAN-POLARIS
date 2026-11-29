@@ -77,12 +77,24 @@ impl SpillingEventIdSet {
         if self.contains_key(key)? {
             return Ok(false);
         }
-        self.mem.insert(key);
-        self.total_unique = self.total_unique.saturating_add(1);
-        if self.mem.len() >= self.mem_cap {
-            self.flush()?;
-        }
+        self.insert_key(key)?;
         Ok(true)
+    }
+
+    /// Populate a membership index without probing flushed chunks. Duplicates
+    /// across chunks can contribute more than once to `len_hint`.
+    pub(crate) fn insert_for_membership(&mut self, event_id: &str) -> std::io::Result<()> {
+        self.insert_key(fingerprint(event_id))
+    }
+
+    fn insert_key(&mut self, key: u64) -> std::io::Result<()> {
+        if self.mem.insert(key) {
+            self.total_unique = self.total_unique.saturating_add(1);
+            if self.mem.len() >= self.mem_cap {
+                self.flush()?;
+            }
+        }
+        Ok(())
     }
 
     /// Lookup pur sans insertion — utilisé pour filtrer les
@@ -243,6 +255,26 @@ mod tests {
         assert!(set.contains("evt-0000000000000005").unwrap());
         assert!(set.contains(&format!("evt-{:016x}", 2_499)).unwrap());
         assert!(!set.contains("evt-ffffffffffffffff").unwrap());
+    }
+
+    #[test]
+    fn membership_insert_accepts_duplicates_across_spilled_chunks() {
+        let tmp = tempdir();
+        let mut set = SpillingEventIdSet::new(&tmp, 1_024).unwrap();
+        for i in 0..1_024u64 {
+            set.insert_for_membership(&format!("evt-{i:016x}")).unwrap();
+        }
+        assert_eq!(set.chunk_count(), 1);
+        set.insert_for_membership("evt-0000000000000005").unwrap();
+        set.insert_for_membership("evt-0000000000000005").unwrap();
+        set.insert_for_membership("new-in-memory").unwrap();
+
+        assert_eq!(set.mem_len(), 2);
+        assert_eq!(set.len_hint(), 1_026);
+        assert!(set.contains("evt-0000000000000005").unwrap());
+        assert!(set.contains("evt-0000000000000006").unwrap());
+        assert!(set.contains("new-in-memory").unwrap());
+        assert!(!set.contains("absent").unwrap());
     }
 
     #[test]
