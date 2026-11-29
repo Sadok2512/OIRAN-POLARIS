@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.39.1 — 2026-11-29 — `probe_id` de `CaptureRef` prend l'alphabet de l'Analyzer (lot M1b, correction avant pose)
+
+Patch, sur 0.39.0 `f5958a5`, qui n'a jamais été posée. Relecture CLAUDE2 du pendant Analyzer `a0d7a1f`, #10 7257988184.
+
+- `probe_id` d'une référence de capture : `[a-z0-9-]{1,64}`, comme `safe_id` de l'Analyzer et `probe_id` de la configuration (M1 0.38.1). Sinon `LTE_EVIDENCE_PROBE_ID_INVALID`. Une enveloppe avec sonde produite par Control n'est donc jamais refusée par l'Analyzer pour la forme de son identifiant.
+- Le reste est inchangé : une preuve = une sonde, et sans sonde, octet de 0.37.5.
+
 ## 0.39.0 — 2026-11-29 — Une preuve LTE par sonde et par run ; `probe_id` dans `CaptureRef` (lot M1b, contrat partagé, NON POSABLE sans GO du cœur)
 
 Mineure. Ordre cœur #10 7247230757 §4 B, reconduit par 7254496892. Audit CLAUDE2 7244838926, points 3, 4 et 5. Base : production 0.37.5 @ `18667e6`. Le lot est **indépendant de M1 (0.38.0)**, non empilé dessus. Preuve rouge : `proof/control-m1b-probe-evidence-on-18667e6`.

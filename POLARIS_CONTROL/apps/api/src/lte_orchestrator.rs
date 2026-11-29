@@ -735,13 +735,14 @@ const CAPTURE_STEP_PLANES: [(usize, &str); 5] = [
     (10, "S11"),
 ];
 
-/// Même forme que `probe_id` de la configuration (lot M1) : opaque,
-/// `[A-Za-z0-9._-]{1,64}`.
+/// Même forme que `probe_id` de la configuration (lot M1, 0.38.1) et que
+/// `safe_id` de l'Analyzer (`live-probe/src/lte_evidence.rs`) : opaque,
+/// `[a-z0-9-]{1,64}`. Une référence acceptée ici l'est aussi à l'import.
 fn valid_probe_id(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 fn capture_refs_complete(refs: &[CaptureRef]) -> bool {
@@ -2266,7 +2267,7 @@ mod tests {
             Err("LTE_EVIDENCE_BUNDLE_SPANS_PROBES".into())
         );
         let too_long = "p".repeat(65);
-        for invalid in ["", "lab a", "lab/a", too_long.as_str()] {
+        for invalid in ["", "lab a", "lab/a", "Lab-A", "lab_a", "lab.a", too_long.as_str()] {
             assert_eq!(
                 validate_capture_refs(&[m1b_probe_capture(invalid, "S1_MME")]),
                 Err("LTE_EVIDENCE_PROBE_ID_INVALID".into()),
