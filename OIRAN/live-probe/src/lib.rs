@@ -22422,8 +22422,12 @@ Content-Length: 0\r\n\
             let events = session_engine::load_jsonl(format!("{line}\n").as_bytes()).unwrap();
             let mut reconstruction = reconstruct(events, ReconstructionHints::default());
             reconstruction.session_id = session.into();
+            // Sans association `Session`, aucune borne n'est calculée (ni par
+            // `build_callflow` ni par la recopie) : le garde serait vide.
+            reconstruction.association.insert(event_id.into(), Association::Session);
             let flow = build_callflow(&reconstruction, Vec::new());
             assert_eq!(flow.events.len(), 1);
+            assert!(!flow.start_timestamp.is_empty() && !flow.end_timestamp.is_empty(), "bornes construites");
             let mut value = serde_json::to_value(&flow).unwrap();
             if session == "stale-bounds" {
                 value["start_timestamp"] = serde_json::json!("stale-start");
@@ -22445,7 +22449,12 @@ Content-Length: 0\r\n\
         let result = publish("next", Some((prior_dir.clone(), prior.clone())), None);
         TEST_RETENTION_DAYS.with(|days| days.set(None));
         let published = result.unwrap();
-        assert_eq!(published.session_ids, prior.session_ids, "les deux call flows sont recopiés");
+        // La publication trie `session_ids` : comparaison des ensembles (FAIL ANR2 7288319997).
+        let mut published_ids = published.session_ids.clone();
+        published_ids.sort();
+        let mut prior_ids = prior.session_ids.clone();
+        prior_ids.sort();
+        assert_eq!(published_ids, prior_ids, "les deux call flows sont recopiés");
         let callflows = dataset_callflows_dir(&next, &published);
 
         let (_, stale_before, _, built) = &written[0];
