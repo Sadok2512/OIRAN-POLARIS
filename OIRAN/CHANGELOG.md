@@ -1,5 +1,9 @@
 # Changelog
 
+## callflow-schema 1.5.4 — restore missing persisted callflow timestamps
+
+- Rebuild an empty event display timestamp from its Unix nanoseconds when constructing a callflow. Preserve existing display strings, nanoseconds, event order, and in-memory compaction. The schema version refreshes cached callflows at the next publication.
+
 ## oiran-api 2.22.1 — restore timestamps on inserted callflow siblings
 
 - Derive the display timestamp and Unix nanoseconds from the raw event’s seconds and nanoseconds. Leave the time unavailable when these fields are invalid. Preserve sibling placement and persisted event order.

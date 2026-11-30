@@ -434,7 +434,13 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
             event_id: event.event_id.clone(),
             // 2.21.95 — propagation du champ depuis EventRecord.
             stable_event_key: event.stable_event_key.clone(),
-            timestamp: event.timestamp.clone(),
+            timestamp: if event.timestamp.is_empty() {
+                let seconds = event.timestamp_ns.div_euclid(1_000_000_000);
+                let nanos = event.timestamp_ns.rem_euclid(1_000_000_000);
+                format!("{seconds}.{nanos:09}Z")
+            } else {
+                event.timestamp.clone()
+            },
             timestamp_ns: event.timestamp_ns.to_string(),
             interface: event.interface.clone(),
             protocol: event.protocol.clone(),

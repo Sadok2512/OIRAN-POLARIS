@@ -14669,6 +14669,9 @@ mod tests {
             lte_event("phase10-b", "N4", "PFCP", "PFCP Session Establishment Request", &[], "DOWNLINK", 2),
         ];
         let mut indexed = selected.clone();
+        for event in &mut indexed {
+            event.timestamp.clear();
+        }
         indexed.push(lte_event("phase10-extra", "N3", "GTP-U", "G-PDU", &[], "UPLINK", 3));
         let mut ids = SpillingEventIdSet::new(&root.join("ids"), 16).unwrap();
         for event in &selected {
@@ -14684,7 +14687,7 @@ mod tests {
                 "event_id": event.event_id,
                 "capture_id": event.capture_id,
                 "capture_point_id": event.capture_point_id,
-                "timestamp": {"seconds": 1, "nanoseconds": packet, "raw_ticks": packet, "display": "constructed"},
+                "timestamp": {"seconds": 1, "nanoseconds": packet, "raw_ticks": packet, "display": format!("1.{packet:09}Z")},
                 "interface": event.interface,
                 "protocol": event.protocol,
                 "message_name": event.message_name,
@@ -14730,10 +14733,22 @@ mod tests {
         };
         let memory_flow = build(from_memory);
         let disk_flow = build(from_disk);
-        assert_eq!(
-            memory_flow.events.iter().map(|event| &event.event_id).collect::<Vec<_>>(),
-            disk_flow.events.iter().map(|event| &event.event_id).collect::<Vec<_>>()
-        );
+        let project = |flow: &CallFlow| {
+            let json = serde_json::to_value(flow).unwrap();
+            json["events"].as_array().unwrap().iter().map(|event| {
+                (
+                    event["event_id"].as_str().unwrap().to_owned(),
+                    event["timestamp"].as_str().unwrap().to_owned(),
+                    event["timestamp_ns"].as_str().unwrap().to_owned(),
+                )
+            }).collect::<Vec<_>>()
+        };
+        let expected = vec![
+            ("phase10-a".to_owned(), "1.000000001Z".to_owned(), "1000000001".to_owned()),
+            ("phase10-b".to_owned(), "1.000000002Z".to_owned(), "1000000002".to_owned()),
+        ];
+        assert_eq!(project(&disk_flow), expected);
+        assert_eq!(project(&memory_flow), expected);
         assert_eq!(memory_flow.interfaces, disk_flow.interfaces);
         assert_eq!(
             serde_json::to_value(memory_flow.correlation_edges).unwrap(),
