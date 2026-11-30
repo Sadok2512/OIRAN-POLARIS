@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.22.1 — restore timestamps on inserted callflow siblings
+
+- Derive the display timestamp and Unix nanoseconds from the raw event’s seconds and nanoseconds. Leave the time unavailable when these fields are invalid. Preserve sibling placement and persisted event order.
+
 ## oiran-api 2.22.0 — scope identity evidence and subscriber journeys by dataset
 
 - Identity hydration, vault evidence and subscriber journeys use `(dataset_id, session_id)`. Shared session IDs require a dataset on the identity detail route.
