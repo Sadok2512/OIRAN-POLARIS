@@ -933,12 +933,25 @@ pub struct CaptureInterface {
     pub reason: Option<String>,
 }
 
+/// 0.7.18 (lot 30a) — ligne JSONL d'un événement ingéré, avec le tampon de
+/// sonde. Un `probe_id` final vide (ni tampon, ni valeur portée) est refusé :
+/// `EVENT_PROBE_ID_MISSING`, jamais écrit.
+fn stamped_event_line(
+    event: &event_schema::NormalizedEvent,
+    stamp: &event_schema::ProbeStamp,
+) -> Result<String, String> {
+    let probe = stamp.probe_id.as_deref().unwrap_or(&event.probe_id);
+    if probe.trim().is_empty() {
+        return Err(format!("EVENT_PROBE_ID_MISSING: {}", event.event_id));
+    }
+    Ok(event.to_json_with_probe(stamp))
+}
+
 /// Probe identifiers declared by the Analyzer configuration.
 #[derive(Clone)]
 pub struct ProbeIdentity {
     local_id: String,
     declared: BTreeSet<String>,
-    stamp_local: bool,
     vtap: Option<BTreeMap<String, PathBuf>>,
 }
 
@@ -947,20 +960,22 @@ impl Default for ProbeIdentity {
         Self {
             local_id: LEGACY_LOCAL_PROBE_ID.into(),
             declared: BTreeSet::from([LEGACY_LOCAL_PROBE_ID.into()]),
-            stamp_local: false,
             vtap: None,
         }
     }
 }
 
 impl ProbeIdentity {
+    /// 0.7.18 (lot 30a) — le booléen `stamp_events` de `polaris.toml` est lu
+    /// pour compatibilité mais ne choisit plus rien : la sonde locale est
+    /// TOUJOURS apposée (`ingestion_probe_id`).
     pub fn configured(
         local: Option<(String, bool)>,
         declared: BTreeSet<String>,
         vtap: BTreeMap<String, PathBuf>,
     ) -> Self {
-        let (local_id, stamp_local) = local.unwrap_or_else(|| (LEGACY_LOCAL_PROBE_ID.into(), false));
-        Self { local_id, declared, stamp_local, vtap: Some(vtap) }
+        let local_id = local.map_or_else(|| LEGACY_LOCAL_PROBE_ID.into(), |(id, _stamp_events)| id);
+        Self { local_id, declared, vtap: Some(vtap) }
     }
 
     pub fn local_id(&self) -> &str {
@@ -971,8 +986,18 @@ impl ProbeIdentity {
         self.vtap.is_some()
     }
 
-    fn local_stamp(&self) -> Option<&str> {
-        self.stamp_local.then_some(self.local_id())
+    /// 0.7.18 (lot 30a, ordre #10 7281501951 §3, option arbitrée en 7282379838
+    /// §3) — la sonde apposée à CHAQUE événement ingéré : la sonde locale du
+    /// registre, c'est-à-dire celle de `polaris.toml` quand il existe (M2 vérifie
+    /// leur accord au démarrage), sinon `LEGACY_LOCAL_PROBE_ID`. Aucun décodeur
+    /// ne nomme plus de sonde. Refus seulement si l'identifiant ne passe pas la
+    /// règle M2.
+    fn ingestion_probe_id(&self) -> Result<&str, String> {
+        if valid_probe_id(&self.local_id) {
+            Ok(&self.local_id)
+        } else {
+            Err("PROBE_ID_INVALID: local probe id fails the probe id rule".into())
+        }
     }
 
     fn allows_vtap(&self, directory: &Path, probe_id: Option<&str>) -> bool {
@@ -6719,7 +6744,7 @@ impl CaptureManager {
                     // sinon vprobe). Évite tout état global pendant le
                     // fresh-import.
                     let probe_stamp =
-                        crate::capture_source::vprobe_stamp_for(self.probe_identity.local_stamp());
+                        crate::capture_source::vprobe_stamp_for(Some(self.probe_identity.ingestion_probe_id()?));
                     let config = DecodeConfig {
                         input: on_disk_path.clone(),
                         capture_id: full_capture_id.clone(),
@@ -6788,7 +6813,7 @@ impl CaptureManager {
                             }
                             // 2.21.5 — stamp Live/Vtap (iso-comportement si
                             // None dans ProbeStamp ; ici toujours Some).
-                            let line = event.to_json_with_probe(&probe_stamp);
+                            let line = stamped_event_line(&event, &probe_stamp)?;
                             let payload = line.as_bytes();
                             scratch_writer_ref.write_all(payload).map_err(display_error)?;
                             scratch_writer_ref.write_all(b"\n").map_err(display_error)?;
@@ -7195,7 +7220,7 @@ impl CaptureManager {
                 // 2.21.6 — vprobe stamp SANS override probe_id : préserve
                 // le `probe_id` posé par le décodeur (ex. `oiran-vprobe-local-01`).
                 // Les pcaps vTAP suivent un chemin séparé en fin de fonction.
-                let probe_stamp = crate::capture_source::vprobe_stamp_for(self.probe_identity.local_stamp());
+                let probe_stamp = crate::capture_source::vprobe_stamp_for(Some(self.probe_identity.ingestion_probe_id()?));
                 // 2.11.5: all GTP-U user planes use the same bounded flow
                 // aggregation. Restricting this to N3 left S1-U/S5-U as
                 // packet events and made their tunnel evidence disappear
@@ -7297,10 +7322,12 @@ impl CaptureManager {
                             return n3_aggregator.observe(event);
                         }
                         individual_events = individual_events.saturating_add(1);
-                        decoded_spool
-                            .write_all(event.to_json_with_probe(&probe_stamp).as_bytes())
-                            .and_then(|_| decoded_spool.write_all(b"\n"))
-                            .map_err(display_error)
+                        stamped_event_line(&event, &probe_stamp).and_then(|line| {
+                            decoded_spool
+                                .write_all(line.as_bytes())
+                                .and_then(|_| decoded_spool.write_all(b"\n"))
+                                .map_err(display_error)
+                        })
                     };
                     if is_sbi && is_ring {
                         // Ring : carry partagé, continuité déjà
@@ -7427,8 +7454,9 @@ impl CaptureManager {
                     .saturating_add(n3_aggregates.len())
                     .saturating_add(keepalive_aggregates.len());
                 for event in n3_aggregates.into_iter().chain(keepalive_aggregates) {
+                    let line = stamped_event_line(&event, &probe_stamp)?;
                     decoded_spool
-                        .write_all(event.to_json_with_probe(&probe_stamp).as_bytes())
+                        .write_all(line.as_bytes())
                         .and_then(|_| decoded_spool.write_all(b"\n"))
                         .map_err(display_error)?;
                 }
@@ -7693,10 +7721,12 @@ impl CaptureManager {
                             Some(event) => event,
                         };
                         individual_events = individual_events.saturating_add(1);
-                        decoded_spool
-                            .write_all(event.to_json_with_probe(&probe_stamp).as_bytes())
-                            .and_then(|_| decoded_spool.write_all(b"\n"))
-                            .map_err(display_error)
+                        stamped_event_line(&event, &probe_stamp).and_then(|line| {
+                            decoded_spool
+                                .write_all(line.as_bytes())
+                                .and_then(|_| decoded_spool.write_all(b"\n"))
+                                .map_err(display_error)
+                        })
                     },
                 );
                 let mut report = match decode_outcome {
@@ -7723,8 +7753,9 @@ impl CaptureManager {
                 let _ = n3_aggregator.finish(); // pas de GTP-U sur SBI
                 report.events = individual_events.saturating_add(keepalive_aggregates.len());
                 for event in keepalive_aggregates {
+                    let line = stamped_event_line(&event, &probe_stamp)?;
                     decoded_spool
-                        .write_all(event.to_json_with_probe(&probe_stamp).as_bytes())
+                        .write_all(line.as_bytes())
                         .and_then(|_| decoded_spool.write_all(b"\n"))
                         .map_err(display_error)?;
                 }
@@ -24844,6 +24875,55 @@ Content-Length: 0\r\n\
         fn shard_file(&self, shard: &EventShard) -> PathBuf {
             self.base.join("dataset").join(&shard.path)
         }
+    }
+
+    /// Lot 30a (ordre #10 7281501951 §3, option arbitrée en 7282379838 §3) —
+    /// chaque événement publié porte la sonde locale du registre, jamais une
+    /// valeur par défaut d'un décodeur. Sans `polaris.toml`, la sonde locale est
+    /// celle du registre (`LEGACY_LOCAL_PROBE_ID`).
+    fn published_probe_ids(bench: &RetentionBench0_7_0, dataset: &LiveDataset) -> BTreeSet<String> {
+        let mut probes = BTreeSet::new();
+        for shard in &dataset.event_shards {
+            for line in fs::read_to_string(bench.shard_file(shard)).unwrap().lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                probes.insert(event["probe_id"].as_str().unwrap_or("<absent>").to_owned());
+            }
+        }
+        probes
+    }
+
+    #[test]
+    fn published_events_carry_the_registered_local_probe_without_polaris_toml_30a() {
+        let bench = RetentionBench0_7_0::new("probe-id-registry-30a");
+        let (source, _, _) = corpus_0_7_0();
+        let dataset = bench.cycle(None, &[("N2.pcap-source.pcapng", source)]);
+        assert!(dataset.event_count > 0);
+        assert_eq!(
+            published_probe_ids(&bench, &dataset),
+            BTreeSet::from([LEGACY_LOCAL_PROBE_ID.to_owned()]),
+        );
+    }
+
+    #[test]
+    fn published_events_carry_the_configured_local_probe_even_without_stamp_events_30a() {
+        let mut bench = RetentionBench0_7_0::new("probe-id-configured-30a");
+        let identity = ProbeIdentity::configured(
+            Some(("probe-x".to_owned(), false)),
+            BTreeSet::from(["probe-x".to_owned()]),
+            BTreeMap::new(),
+        );
+        let root = bench._root.to_path_buf();
+        bench.manager = CaptureManager::with_pseudonym_key_path(root.clone(), false, root.join(".oiran-pseudonym.key"))
+            .unwrap()
+            .with_probe_identity(identity);
+        bench.manager.in_memory_session_events_limit.store(0, Ordering::SeqCst);
+        let (source, _, _) = corpus_0_7_0();
+        let dataset = bench.cycle(None, &[("N2.pcap-source.pcapng", source)]);
+        assert!(dataset.event_count > 0);
+        assert_eq!(published_probe_ids(&bench, &dataset), BTreeSet::from(["probe-x".to_owned()]));
     }
 
     #[test]

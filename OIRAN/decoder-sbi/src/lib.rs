@@ -1235,7 +1235,7 @@ fn build_event(
         event_id: String::new(),
         stable_event_key: String::new(),
         parent_event_id: None,
-        probe_id: "local-vprobe".into(),
+        probe_id: String::new(),
         capture_point_id: interface.into(),
         capture_id: capture_id.into(),
         packet_references: provenance,

@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.22.8 / live-probe 0.7.18 / oiran-decode 0.12.4 / decoders — the probe of an event comes from configuration (lot 30a)
+
+- Decoders no longer name a probe: the twelve hard-coded defaults (`oiran-vprobe-01` in diameter, gtpu, gtpv2c, ngap, pfcp, rtp, s1ap, sip; `local-vprobe` in sbi) become empty. Patch bumps: decoder-diameter 0.2.9, decoder-gtpu 0.2.4, decoder-gtpv2c 0.1.4, decoder-ngap 0.6.5, decoder-pfcp 0.3.1, decoder-rtp 0.3.2, decoder-s1ap 0.3.2, decoder-sbi 0.4.12, decoder-sip 0.3.1.
+- `live-probe`: the local probe of the registry is ALWAYS stamped on ingested events. That is the probe of `polaris.toml` when it exists (M2 checks their agreement at startup), otherwise `oiran-vprobe-local-01`. `stamp_events` is still read but no longer decides anything. Ingestion refuses only if that id fails the probe id rule (`PROBE_ID_INVALID`). An event whose final `probe_id` is empty is refused at write time (`EVENT_PROBE_ID_MISSING`). vTAP keeps its manifest stamp, which already requires `probe_id`.
+- `oiran-decode`: `--probe-id` is required. The corpus scripts under `benchmarks/*/tools/run_corpus.py` must pass it.
+- Without `polaris.toml`, as on the lab, new events carry `oiran-vprobe-local-01`: the same value 30b serves for the history. Capture never stops.
+
 ## oiran-api 2.22.3 / callflow-schema 1.5.5 — correct 5G session time bounds
 
 - Use the earliest and latest numeric timestamps among persisted session-associated callflow events for the start and end. Break ties with the first event in canonical order and preserve the event order.
