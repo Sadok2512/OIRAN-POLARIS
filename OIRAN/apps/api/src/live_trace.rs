@@ -5367,6 +5367,8 @@ pub(crate) async fn callflow(
     };
     let cursor = query.cursor.clone();
     let trace_id = id.clone();
+    // 2.23.0 (lot 30b) — sondes du registre, lues avant le travail bloquant.
+    let registered = crate::registered_probe_ids(&state);
     tokio::task::spawn_blocking(move || {
         let page = build_trace_callflow(&trace_id, pseudonym, events, &foreign).and_then(|(flow, masked)| {
             crate::callflow_page_from_value(&flow, cursor.as_deref(), limit).map(|page| (page, masked))
@@ -5376,6 +5378,7 @@ pub(crate) async fn callflow(
                 value["masked_pseudonyms"] = json!(masked);
                 if let Some(events) = value.get_mut("events").and_then(Value::as_array_mut) {
                     crate::read_time_patch::fill_unknown_participants_by_interface(events);
+                    crate::read_time_patch::normalize_legacy_probe_ids(events, &registered);
                 }
                 value["provisional"] = json!(true);
                 value["source"] = json!("live-trace");

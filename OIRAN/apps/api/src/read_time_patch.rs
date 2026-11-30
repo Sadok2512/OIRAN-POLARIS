@@ -2334,6 +2334,45 @@ pub fn served_session_bounds(persisted: &[Value], served: &[Value]) -> Option<(S
     Some((display(start?), display(end?)))
 }
 
+/// 2.23.0 (lot 30b, ordre #10 7281501951 §3) — valeurs par défaut codées en
+/// dur par les décodeurs jusqu'au lot 30a (`oiran-vprobe-01` pour NGAP, PFCP,
+/// GTP-U et les autres ; `local-vprobe` pour SBI). Elles ne désignent aucune
+/// sonde configurée.
+pub const LEGACY_DEFAULT_PROBE_IDS: [&str; 2] = ["oiran-vprobe-01", "local-vprobe"];
+
+/// 2.23.0 (lot 30b) — à la LECTURE seulement : une valeur par défaut historique
+/// est ramenée à la sonde du registre si et seulement si le registre en déclare
+/// exactement une (`probe_id_provenance = "legacy_default_mapped"`). Avec
+/// plusieurs sondes, la valeur est gardée et signalée (`legacy_default`). Un
+/// `probe_id` absent, vide ou autre n'est jamais touché : rien n'est deviné.
+/// Idempotent ; rien n'est réécrit sur disque.
+pub fn normalize_legacy_probe_id(event: &mut Value, registered: &[String]) {
+    let Some(object) = event.as_object_mut() else {
+        return;
+    };
+    let legacy = object
+        .get("probe_id")
+        .and_then(Value::as_str)
+        .is_some_and(|probe| LEGACY_DEFAULT_PROBE_IDS.contains(&probe));
+    if !legacy {
+        return;
+    }
+    let provenance = match registered {
+        [only] => {
+            object.insert("probe_id".into(), Value::String(only.clone()));
+            "legacy_default_mapped"
+        }
+        _ => "legacy_default",
+    };
+    object.insert("probe_id_provenance".into(), Value::String(provenance.into()));
+}
+
+pub fn normalize_legacy_probe_ids(events: &mut [Value], registered: &[String]) {
+    for event in events {
+        normalize_legacy_probe_id(event, registered);
+    }
+}
+
 pub fn insert_pfcp_siblings_into_callflow_for_shards(
     events: &mut Vec<Value>,
     dataset_root: &Path,
@@ -3384,6 +3423,56 @@ mod tests {
         // Sans nom connu nulle part, « Unknown endpoint » reste, comptable.
         assert_eq!(events[1]["source_participant"], "Unknown endpoint");
         assert_eq!(events[1]["destination_participant"], "Unknown endpoint");
+    }
+}
+
+#[cfg(test)]
+mod legacy_probe_id_tests_30b {
+    use super::*;
+
+    // 2.23.0 (lot 30b, ordre #10 7281501951 §3) — les deux valeurs par défaut
+    // historiques des décodeurs, et elles seules, sont ramenées à la sonde du
+    // registre quand il en déclare exactement une ; rien n'est deviné.
+    fn event(probe: Option<&str>) -> Value {
+        let mut event = json!({"event_id": "evt-1"});
+        if let Some(probe) = probe {
+            event["probe_id"] = json!(probe);
+        }
+        event
+    }
+
+    #[test]
+    fn legacy_default_probe_ids_map_to_the_single_registered_probe_30b() {
+        let registry = vec!["oiran-vprobe-local-01".to_owned()];
+        for legacy in ["oiran-vprobe-01", "local-vprobe"] {
+            let mut value = event(Some(legacy));
+            normalize_legacy_probe_id(&mut value, &registry);
+            assert_eq!(value["probe_id"], "oiran-vprobe-local-01", "{legacy}");
+            assert_eq!(value["probe_id_provenance"], "legacy_default_mapped", "{legacy}");
+            let once = value.clone();
+            normalize_legacy_probe_id(&mut value, &registry);
+            assert_eq!(value, once, "idempotent : {legacy}");
+        }
+    }
+
+    #[test]
+    fn legacy_default_probe_ids_are_kept_and_flagged_with_several_probes_30b() {
+        let registry = vec!["probe-a".to_owned(), "probe-b".to_owned()];
+        let mut value = event(Some("local-vprobe"));
+        normalize_legacy_probe_id(&mut value, &registry);
+        assert_eq!(value["probe_id"], "local-vprobe");
+        assert_eq!(value["probe_id_provenance"], "legacy_default");
+    }
+
+    #[test]
+    fn other_or_missing_probe_ids_are_never_touched_30b() {
+        let registry = vec!["oiran-vprobe-local-01".to_owned()];
+        for probe in [None, Some(""), Some("probe-a"), Some("oiran-vprobe-local-01")] {
+            let mut value = event(probe);
+            let before = value.clone();
+            normalize_legacy_probe_id(&mut value, &registry);
+            assert_eq!(value, before, "{probe:?}");
+        }
     }
 }
 
