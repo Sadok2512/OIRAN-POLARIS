@@ -839,13 +839,19 @@ fn patch_one(
     }
 
     if !patched_fields.is_empty() {
-        event_object.insert(
-            "read_time_patch".into(),
-            json!({
-                "version": PATCH_VERSION,
-                "fields": patched_fields,
-            }),
-        );
+        // 2.22.5 (lot 28-6) — la marque d'un frère inséré survit au patch.
+        let inserted_sibling = event_object
+            .get("read_time_patch")
+            .and_then(|patch| patch.get("inserted_pfcp_sibling"))
+            .cloned();
+        let mut patch = json!({
+            "version": PATCH_VERSION,
+            "fields": patched_fields,
+        });
+        if let Some(flag) = inserted_sibling {
+            patch["inserted_pfcp_sibling"] = flag;
+        }
+        event_object.insert("read_time_patch".into(), patch);
         true
     } else {
         false
@@ -1644,6 +1650,7 @@ pub(crate) fn reconcile_pfcp_siblings_for_shards(
         }
         let mut sibling = value.clone();
         stamp_stable_event_key_if_missing(items, &mut sibling);
+        mark_inserted_pfcp_sibling(&mut sibling);
         items.push(sibling);
         counts.added += 1;
     }
@@ -2282,6 +2289,24 @@ pub fn insert_pfcp_siblings_into_callflow_using_session_keys(
     insert_pfcp_siblings_into_callflow_for_shards(events, dataset_root, &shards, session_keys)
 }
 
+/// 2.22.5 (lot 28-6, ordre #10 7281501951 §4) — un frère PFCP ajouté à la
+/// lecture le dit : `read_time_patch.inserted_pfcp_sibling = true`. La marque
+/// s'ajoute à l'objet `read_time_patch` existant sans le remplacer.
+pub fn mark_inserted_pfcp_sibling(event: &mut Value) {
+    let Some(object) = event.as_object_mut() else {
+        return;
+    };
+    let patch = object
+        .entry("read_time_patch")
+        .or_insert_with(|| json!({ "version": PATCH_VERSION }));
+    if !patch.is_object() {
+        *patch = json!({ "version": PATCH_VERSION });
+    }
+    if let Some(patch) = patch.as_object_mut() {
+        patch.insert("inserted_pfcp_sibling".into(), Value::Bool(true));
+    }
+}
+
 pub fn insert_pfcp_siblings_into_callflow_for_shards(
     events: &mut Vec<Value>,
     dataset_root: &Path,
@@ -2301,6 +2326,7 @@ pub fn insert_pfcp_siblings_into_callflow_for_shards(
             .is_some_and(|id| !known.contains(id))
     }) {
         let mut converted = raw_event_to_callflow_event(&raw);
+        mark_inserted_pfcp_sibling(&mut converted);
         // 2.21.112 (recette 2.21.104, ANR1 #10 7050183853 : 5 PFCP sans
         // clé sur 72) — un frère PFCP vient du JSONL brut et est inséré
         // APRÈS la dérivation de clé du callflow persisté : il doit

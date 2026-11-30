@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.22.5 — make read-time PFCP siblings readable and marked (lot 28-6)
+
+- `GET /events/:id` and `/events/:id/provenance` also resolve a PFCP sibling inserted at read time: when the id is not in any persisted callflow, the raw events of each served dataset (or of the requested one) are looked up through the compact index bound to the served manifest. Only PFCP events are returned, converted as on insertion. A building index answers 503 `EVENT_INDEX_BUILDING`, never 404. The sibling has no known session here, so `session_id` is omitted.
+- Inserted siblings carry `read_time_patch.inserted_pfcp_sibling = true` on `/callflow` and `/events`; the read-time patch keeps the mark.
+- Version 2.22.4 is taken by the pending lot 28-3 candidate; this lot is parallel to it on 2.22.3.
+
 ## oiran-api 2.22.3 / callflow-schema 1.5.5 — correct 5G session time bounds
 
 - Use the earliest and latest numeric timestamps among persisted session-associated callflow events for the start and end. Break ties with the first event in canonical order and preserve the event order.

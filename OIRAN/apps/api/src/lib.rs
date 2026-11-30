@@ -9563,7 +9563,10 @@ async fn scoped_event(state: AppState, id: String, query: SessionDatasetQuery, p
         };
         if dataset.is_some() {
             data["dataset_id"] = json!(dataset_id);
-            data["session_id"] = json!(session_id);
+            // 2.22.5 (lot 28-6) — un frère inséré n'a pas de session connue ici.
+            if !session_id.is_empty() {
+                data["session_id"] = json!(session_id);
+            }
         }
         sanitize_value(&mut data);
         ok(data).into_response()
@@ -10078,12 +10081,75 @@ fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(St
             owners.insert(dataset, (session, value));
         }
     }
+    if owners.is_empty() {
+        // 2.22.5 (lot 28-6) — pas dans un call flow persisté : peut-être un
+        // frère PFCP ajouté à la lecture, que `/callflow` sert sans qu'il soit
+        // persisté. Sa session n'est pas connue ici : `session_id` reste vide.
+        for (dataset, event) in find_inserted_pfcp_sibling(state, id, requested)? {
+            owners.insert(dataset, (String::new(), event));
+        }
+    }
     if owners.len() > 1 {
         return Err(scoped_failure(StatusCode::CONFLICT, "SESSION_AMBIGUOUS",
             "event exists in multiple datasets", &owners.into_keys().collect::<Vec<_>>()));
     }
     owners.pop_first().map(|(dataset, (session, event))| (dataset, session, event))
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "EVENT_NOT_FOUND", "unknown event id"))
+}
+
+/// 2.22.5 (lot 28-6, ordre #10 7281501951 §4) — un frère PFCP servi par
+/// `/callflow` est lisible par `/events/:id` et `/provenance`. On le cherche
+/// dans les événements bruts de chaque jeu servi (ou du seul jeu demandé),
+/// par l'index compact lié à la liste du manifeste servi (`ensure_tracking_for`,
+/// jamais un `read_dir`). Seuls les événements PFCP sont rendus, convertis comme
+/// à l'insertion et marqués `read_time_patch.inserted_pfcp_sibling`. Un index
+/// encore en construction rend 503 `EVENT_INDEX_BUILDING`, jamais un 404.
+fn find_inserted_pfcp_sibling(
+    state: &AppState,
+    id: &str,
+    requested: Option<&str>,
+) -> Result<Vec<(String, Value)>, Response> {
+    let mut sources: Vec<(String, PathBuf, Vec<live_probe::EventShard>)> = Vec::new();
+    let reference_id = state.reference_filter_dataset_id().to_owned();
+    if requested.is_none_or(|requested| requested == reference_id) {
+        if let Ok(Some((root, shards))) = reference_pfcp_sources(state) {
+            sources.push((reference_id, root, shards));
+        }
+    }
+    for dataset in state.inner.capture_manager.datasets() {
+        if requested.is_some_and(|requested| requested != dataset.dataset_id) {
+            continue;
+        }
+        if let Some((root, shards)) = state.inner.capture_manager.dataset_events_source(&dataset.dataset_id) {
+            sources.push((dataset.dataset_id.clone(), root, shards));
+        }
+    }
+    let registry = &state.inner.compact_index_registry;
+    let mut found = Vec::new();
+    for (dataset, root, shards) in sources {
+        let expected: Vec<PathBuf> = if shards.is_empty() {
+            vec![root.join("oiran_events.jsonl")]
+        } else {
+            shards.iter().map(|shard| root.join(&shard.path)).collect()
+        };
+        let bundle = registry.ensure_tracking_for(&root, &expected);
+        spawn_compact_index_workers(registry, &bundle, None);
+        if !bundle.all_ready() {
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "EVENT_INDEX_BUILDING",
+                "event index is building",
+            ));
+        }
+        let Some(raw) = bundle.lookup(id) else { continue };
+        if raw.get("protocol").and_then(Value::as_str) != Some("PFCP") {
+            continue;
+        }
+        let mut event = read_time_patch::raw_event_to_callflow_event(&raw);
+        read_time_patch::mark_inserted_pfcp_sibling(&mut event);
+        found.push((dataset, event));
+    }
+    Ok(found)
 }
 
 async fn correlation_edges(
@@ -20644,6 +20710,13 @@ mod tests {
                 expected_sibling_key.as_str(),
                 "{route} : clé du frère"
             );
+            // 2.22.5 (lot 28-6, ordre #10 7281501951 §4) — le frère ajouté à
+            // la lecture le dit : `read_time_patch.inserted_pfcp_sibling`.
+            assert_eq!(
+                found["read_time_patch"]["inserted_pfcp_sibling"],
+                json!(true),
+                "{route} : marque du frère inséré : {found}"
+            );
             // 2.21.118 — les events PERSISTÉS aussi portent leur clé, sur
             // les deux routes, et les deux routes rendent les mêmes clés.
             let mut keys: Vec<(String, String)> = events
@@ -20668,6 +20741,33 @@ mod tests {
             "evt-pfcp-resp".to_owned(),
             "n4_00007.pcapng|0|8|800|PFCP|0".to_owned()
         )));
+        // 2.22.5 (lot 28-6, ordre #10 7281501951 §4) — un événement servi par
+        // `/callflow` est lisible par `/events/:id` et `/events/:id/provenance`.
+        // Jusqu'à 2.22.3, `find_event` ne cherchait que dans le call flow
+        // persisté : le frère rendait 404 EVENT_NOT_FOUND (3 sur 3 au lab,
+        // ANR2 7280886191). L'index brut peut être en construction : 503 est
+        // réessayé, jamais accepté comme résultat.
+        for route in [
+            format!("/api/v1/events/{sibling_id}"),
+            format!("/api/v1/events/{sibling_id}/provenance"),
+        ] {
+            let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+            for _ in 0..200 {
+                let response = router(state.clone(), None)
+                    .oneshot(req(&route, true))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                outcome = (status, json_body(response).await);
+                if status != StatusCode::SERVICE_UNAVAILABLE {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let (status, body) = outcome;
+            assert_eq!(status, StatusCode::OK, "{route} : body={body}");
+            assert_eq!(body["data"]["event_id"], sibling_id.as_str(), "{route}");
+        }
     }
 
     /// 2.21.102 (défaut ANR1 #9 7044712668, ordre #9 7045732954 point 2) —
