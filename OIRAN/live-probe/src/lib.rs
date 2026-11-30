@@ -8605,9 +8605,18 @@ impl CaptureManager {
                     .join("callflows")
                     .join(format!("{session_id}.html"));
                 if refreshed {
+                    // Réécriture SUR LE JSON D'ORIGINE : seules les deux bornes
+                    // changent ; aucune clé inconnue de `CallFlow` n'est perdue
+                    // (gate 7282379838 §5, relevé ANR2 7285535329).
+                    let mut raw: serde_json::Value = serde_json::from_slice(
+                        &fs::read(&prior_json).map_err(display_error)?,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    raw["start_timestamp"] = serde_json::Value::String(flow.start_timestamp.clone());
+                    raw["end_timestamp"] = serde_json::Value::String(flow.end_timestamp.clone());
                     atomic_write(
                         &copied_json,
-                        &serde_json::to_vec_pretty(&flow).map_err(|error| error.to_string())?,
+                        &serde_json::to_vec_pretty(&raw).map_err(|error| error.to_string())?,
                     )?;
                     let html = callflow_renderer::render(&flow).map_err(|error| error.to_string())?;
                     atomic_write(&copied_html, html.as_bytes())?;
