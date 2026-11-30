@@ -4020,10 +4020,18 @@ fn live_session_summary(dataset: &live_probe::LiveDataset, flow: &CallFlow) -> V
             .to_owned()
         })
         .unwrap_or_else(|| "UNKNOWN".into());
-    json!({
+    let ue_pseudonym = runtime
+        .map(|context| context.internal_ue_id.as_str())
+        .filter(|value| !value.is_empty() && *value != "UNKNOWN")
+        .or_else(|| {
+            context
+                .map(|context| context.pseudonym.as_str())
+                .filter(|value| !value.is_empty() && *value != "UNKNOWN")
+        });
+    let mut summary = json!({
         "session_id":flow.session_id,"dataset_id":dataset.dataset_id,"ue_context_id":discovered.map(|session|session.ue_context_id.clone()),
         "dataset_kind":if dataset.dataset_id.starts_with("derived-") {"DERIVED"} else if dataset.dataset_id.starts_with("recovered-dataset-") {"RECOVERED"} else if dataset.capture_id == live_probe::CONTINUOUS_CAPTURE_ID && !fresh_flow {"HISTORICAL"} else {"CAPTURED_LIVE"},
-        "technology":flow.technology,"ue_pseudonym":runtime.map(|context|context.internal_ue_id.as_str()).or_else(||context.map(|context|context.pseudonym.as_str())).unwrap_or("UNKNOWN"),"pdu_session_id":runtime.map(|context|context.pdu_session_id.as_str()).or_else(||discovered.map(|session|session.pdu_session_id.as_str())),"serving_node":serving_node,"serving_ran_node":serving_ran_node,"core_node":core_node,
+        "technology":flow.technology,"pdu_session_id":runtime.map(|context|context.pdu_session_id.as_str()).or_else(||discovered.map(|session|session.pdu_session_id.as_str())),"serving_node":serving_node,"serving_ran_node":serving_ran_node,"core_node":core_node,
         "procedure":flow.procedures.iter().map(|procedure|procedure.name.as_str()).collect::<Vec<_>>().join(" + "),
         "start_timestamp":flow.start_timestamp,"end_timestamp":flow.end_timestamp,"interfaces":flow.interfaces,
         "message_count":flow.accounting.session_events,"source_event_count":flow.accounting.source_events,
@@ -4031,7 +4039,11 @@ fn live_session_summary(dataset: &live_probe::LiveDataset, flow: &CallFlow) -> V
         "decode_completeness":{"decoded":decoded,"partial":partial,"unresolved_fields":flow.unresolved_fields},
         "runtime_evidence":runtime.map(|context|json!({"observed_epoch_ms":context.observed_epoch_ms,"provenance":context.provenance,"correlation_status":context.correlation_status,"ue_ip":context.ue_ip,"teids":context.teids,"directions":context.directions})),
         "state":if dataset.capture_id == live_probe::CONTINUOUS_CAPTURE_ID && !fresh_flow {"HISTORICAL_CONTEXT"} else if fresh_flow {"ACTIVE_WITH_USER_PLANE"} else {"UNKNOWN"}
-    })
+    });
+    if let Some(ue_pseudonym) = ue_pseudonym {
+        summary["ue_pseudonym"] = json!(ue_pseudonym);
+    }
+    summary
 }
 
 fn lte_session_summary(manifest: &LteDatasetManifest, session: &LteSession) -> Value {
@@ -5508,7 +5520,6 @@ fn decorate_subscriber_summary_by_id(
         return;
     };
     summary["subscriber_pseudonym"] = Value::String(pseudo.to_owned());
-    summary["ue_pseudonym"] = Value::String(pseudo.to_owned());
     summary["subscriber_session_count"] = Value::from(sessions.len());
     summary["previous_session_id"] = position
         .checked_sub(1)

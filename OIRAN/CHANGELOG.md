@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.23.4 — preserve the UE context in session rows (lot 27)
+
+- Keep the UE context pseudonym separate from the subscriber pseudonym. Omit the UE pseudonym when the context is unknown.
+
 ## oiran-api 2.23.3 — preserve named SBI sources at read time (lot 28-3)
 
 - Resolve the SBI source by address, then by `consumer_nf`, then by its persisted name. The event and callflow projections label the last fallback `persisted`.
