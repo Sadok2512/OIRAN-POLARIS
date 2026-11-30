@@ -22387,6 +22387,85 @@ Content-Length: 0\r\n\
         }
     }
 
+    /// Lot 28-4b (ordre #10 7286734603 §2, réserve 2 de CLAUDE1 7285640521) —
+    /// publication continue (`refresh_prior_bounds = true`) d'un jeu antérieur :
+    /// le call flow recopié aux bornes fausses en sort avec les bornes de la
+    /// règle 28-4, ses clés JSON inconnues (racine et événement) intactes et
+    /// ses événements identiques ; le call flow aux bornes déjà justes est
+    /// recopié à l'octet.
+    #[test]
+    fn continuous_publication_refreshes_prior_callflow_bounds_and_keeps_unknown_keys_28_4b() {
+        let root = temporary_root("prior-bounds-28-4b");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(), false, root.join("fixture-key"),
+        ).unwrap();
+        let publish = |name: &str, prior, paths: Option<&[PathBuf]>| {
+            manager.publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &root.join(name),
+                name.into(), prior, BTreeMap::new(), BTreeMap::new(), Vec::new(),
+                paths, Vec::new(), 0, None, Vec::new(),
+                // Cycle continu : le seul appel qui recalcule les bornes.
+                true,
+            )
+        };
+        let prior_dir = root.join("prior");
+        prepare_dataset_directory(&prior_dir).unwrap();
+        fs::write(prior_dir.join("oiran_events.jsonl"), b"").unwrap();
+        let mut prior = publish("prior", None, Some(&[])).unwrap();
+        let prior_callflows = dataset_callflows_dir(&prior_dir, &prior);
+        let mut lines = String::new();
+        let mut written = Vec::new();
+        for (session, event_id, packet) in [("stale-bounds", "evt-stale-28-4b", 1u64), ("exact-bounds", "evt-exact-28-4b", 2)] {
+            let line = restore_test_line(event_id, "fixture", packet);
+            lines.push_str(&line);
+            lines.push('\n');
+            let events = session_engine::load_jsonl(format!("{line}\n").as_bytes()).unwrap();
+            let mut reconstruction = reconstruct(events, ReconstructionHints::default());
+            reconstruction.session_id = session.into();
+            let flow = build_callflow(&reconstruction, Vec::new());
+            assert_eq!(flow.events.len(), 1);
+            let mut value = serde_json::to_value(&flow).unwrap();
+            if session == "stale-bounds" {
+                value["start_timestamp"] = serde_json::json!("stale-start");
+                value["end_timestamp"] = serde_json::json!("stale-end");
+                value["unknown_root_key_28_4b"] = serde_json::json!("kept");
+                value["events"][0]["unknown_event_key_28_4b"] = serde_json::json!(7);
+            }
+            let json = serde_json::to_vec(&value).unwrap();
+            fs::write(prior_callflows.join(format!("{session}.json")), &json).unwrap();
+            fs::write(prior_callflows.join(format!("{session}.html")), callflow_renderer::render(&flow).unwrap()).unwrap();
+            written.push((session, value, json, flow));
+        }
+        prior.session_ids = written.iter().map(|(session, ..)| session.to_string()).collect();
+
+        let next = root.join("next");
+        prepare_dataset_directory(&next).unwrap();
+        fs::write(next.join("oiran_events.jsonl"), lines.as_bytes()).unwrap();
+        TEST_RETENTION_DAYS.with(|days| days.set(Some(60)));
+        let result = publish("next", Some((prior_dir.clone(), prior.clone())), None);
+        TEST_RETENTION_DAYS.with(|days| days.set(None));
+        let published = result.unwrap();
+        assert_eq!(published.session_ids, prior.session_ids, "les deux call flows sont recopiés");
+        let callflows = dataset_callflows_dir(&next, &published);
+
+        let (_, stale_before, _, built) = &written[0];
+        let stale_after: serde_json::Value = serde_json::from_slice(
+            &fs::read(callflows.join("stale-bounds.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(stale_after["start_timestamp"], built.start_timestamp.as_str(), "début recalculé");
+        assert_eq!(stale_after["end_timestamp"], built.end_timestamp.as_str(), "fin recalculée");
+        assert_eq!(stale_after["unknown_root_key_28_4b"], "kept", "clé inconnue racine");
+        assert_eq!(stale_after["events"][0]["unknown_event_key_28_4b"], 7, "clé inconnue d'événement");
+        assert_eq!(stale_after["events"], stale_before["events"], "événements identiques");
+        let mut same_but_bounds = stale_after.clone();
+        same_but_bounds["start_timestamp"] = stale_before["start_timestamp"].clone();
+        same_but_bounds["end_timestamp"] = stale_before["end_timestamp"].clone();
+        assert_eq!(&same_but_bounds, stale_before, "seules les deux bornes changent");
+
+        let (_, _, exact_json, _) = &written[1];
+        assert_eq!(&fs::read(callflows.join("exact-bounds.json")).unwrap(), exact_json, "recopie à l'octet");
+    }
+
     #[test]
     fn published_n3_callflow_counts_both_directions_when_downlink_teid_is_reused() {
         use event_schema::Direction;
