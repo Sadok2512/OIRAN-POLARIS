@@ -1,5 +1,15 @@
 # Changelog
 
+## oiran-api 2.23.1 — read-time PFCP siblings readable by /events/:id with the insertion predicate, and marked (lot 28-6, with its correction)
+
+- `/events/:id` and `/provenance` resolve a read-time PFCP sibling with the insertion predicate itself: for each session of a served dataset (or of the requested one), `insert_pfcp_siblings_into_callflow_for_shards` is replayed on its persisted callflow with its PFCP keys, and the id is returned only among the siblings so inserted. A raw PFCP event that no callflow serves stays 404. The owning session is now known and returned with the dataset.
+- The compact-index lookup of 2.22.5 is removed. An unknown id now scans the sessions of the candidate datasets, through the cached PFCP index.
+
+### (history of lot 28-6, first candidate 2.22.5)
+
+- `GET /events/:id` and `/events/:id/provenance` also resolve a PFCP sibling inserted at read time: when the id is not in any persisted callflow, the raw events of each served dataset (or of the requested one) are looked up through the compact index bound to the served manifest. Only PFCP events are returned, converted as on insertion. A building index answers 503 `EVENT_INDEX_BUILDING`, never 404. The sibling has no known session here, so `session_id` is omitted.
+- Inserted siblings carry `read_time_patch.inserted_pfcp_sibling = true` on `/callflow` and `/events`; the read-time patch keeps the mark.
+- Merged on 30b (`ea71080`, API 2.23.0), version fixed at merge as ordered in #10 7284939519 §2.
 ## oiran-api 2.23.0 — serve historical decoder probe defaults as the registered probe (lot 30b)
 
 - Read time only, nothing rewritten on disk. An event whose `probe_id` is one of the two historical decoder defaults (`oiran-vprobe-01`, `local-vprobe`) is served with the registry's probe when the registry declares exactly one probe, and `probe_id_provenance = "legacy_default_mapped"`. With several registered probes the value is kept and flagged `legacy_default`. A missing, empty or other `probe_id` is never touched.
