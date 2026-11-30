@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.24.1 — track only served event shards in compact indexes
+
+- Bind read-time enrichment and session list prewarming to the served manifest. Retain support for legacy flat datasets and stop polling compact indexes after their generation is released.
+
 ## oiran-api 2.22.3 / callflow-schema 1.5.5 — correct 5G session time bounds
 
 - Use the earliest and latest numeric timestamps among persisted session-associated callflow events for the start and end. Break ties with the first event in canonical order and preserve the event order.
