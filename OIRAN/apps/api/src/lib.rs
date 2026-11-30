@@ -11691,6 +11691,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lot_27_list_rows_keep_ue_context_separate_from_subscriber() {
+        let mut dataset: live_probe::LiveDataset = serde_json::from_value(json!({
+            "dataset_id": "fixture", "capture_id": "fixture", "path": "",
+            "event_count": 0, "session_ids": [], "decode_reports": {},
+            "checksums": {}, "state": "PUBLISHED",
+            "active_pdu_contexts": [
+                {"session_id":"session-a","internal_ue_id":"ue-a","pdu_session_id":"1",
+                 "ue_ip":"","observed_epoch_ms":0,"provenance":"fixture","correlation_status":"UNKNOWN",
+                 "gtpu_event_ids":[],"teids":[],"directions":[]},
+                {"session_id":"session-b","internal_ue_id":"ue-b","pdu_session_id":"1",
+                 "ue_ip":"","observed_epoch_ms":0,"provenance":"fixture","correlation_status":"UNKNOWN",
+                 "gtpu_event_ids":[],"teids":[],"directions":[]}
+            ]
+        })).unwrap();
+        let fixture: Value = serde_json::from_str(include_str!("../../../OIRAN_5G_E2E_CALLFLOW.json")).unwrap();
+        let mut flows = Vec::new();
+        for (session, subscriber) in [("session-a", "psn-fixture-a"), ("session-b", "psn-fixture-b")] {
+            let mut flow = fixture.clone();
+            flow["session_id"] = json!(session);
+            flow["events"] = json!([fixture["events"][0]]);
+            flow["events"][0]["decoded_ie_tree"] =
+                json!([{"name":"subscriber_pseudonym","value":subscriber}]);
+            flows.push(serde_json::from_value::<CallFlow>(flow).unwrap());
+        }
+        let mut builder = subscriber_journey::JourneyIndex::builder();
+        for flow in &flows {
+            builder.observe_in_dataset(&dataset.dataset_id, flow);
+        }
+        let index = builder.finish();
+        let project = |dataset: &live_probe::LiveDataset, flow: &CallFlow| {
+            let mut row = live_session_summary(dataset, flow);
+            decorate_subscriber_summary(&mut row, flow, &index);
+            row
+        };
+        let rows: Vec<_> = flows.iter().map(|flow| project(&dataset, flow)).collect();
+        assert_eq!(rows[0]["subscriber_pseudonym"], "psn-fixture-a");
+        assert_eq!(rows[1]["subscriber_pseudonym"], "psn-fixture-b");
+        assert_eq!(rows[0]["ue_pseudonym"], "ue-a");
+        assert_eq!(rows[1]["ue_pseudonym"], "ue-b");
+
+        dataset.active_pdu_contexts.clear();
+        assert!(project(&dataset, &flows[0]).get("ue_pseudonym").is_none());
+    }
+
     #[tokio::test]
     async fn sessions_list_keeps_the_shared_session_in_each_requested_live_dataset() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
