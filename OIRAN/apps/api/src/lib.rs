@@ -10084,9 +10084,10 @@ fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(St
     if owners.is_empty() {
         // 2.22.5 (lot 28-6) — pas dans un call flow persisté : peut-être un
         // frère PFCP ajouté à la lecture, que `/callflow` sert sans qu'il soit
-        // persisté. Sa session n'est pas connue ici : `session_id` reste vide.
-        for (dataset, event) in find_inserted_pfcp_sibling(state, id, requested)? {
-            owners.insert(dataset, (String::new(), event));
+        // persisté. 2.22.7 : retrouvé par le prédicat de l'insertion, avec sa
+        // session.
+        for (dataset, session, event) in find_inserted_pfcp_sibling(state, id, requested)? {
+            owners.insert(dataset, (session, event));
         }
     }
     if owners.len() > 1 {
@@ -10098,56 +10099,73 @@ fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(St
 }
 
 /// 2.22.5 (lot 28-6, ordre #10 7281501951 §4) — un frère PFCP servi par
-/// `/callflow` est lisible par `/events/:id` et `/provenance`. On le cherche
-/// dans les événements bruts de chaque jeu servi (ou du seul jeu demandé),
-/// par l'index compact lié à la liste du manifeste servi (`ensure_tracking_for`,
-/// jamais un `read_dir`). Seuls les événements PFCP sont rendus, convertis comme
-/// à l'insertion et marqués `read_time_patch.inserted_pfcp_sibling`. Un index
-/// encore en construction rend 503 `EVENT_INDEX_BUILDING`, jamais un 404.
+/// `/callflow` est lisible par `/events/:id` et `/provenance`.
+/// 2.22.7 (objection ANR2 retenue, ordre #10 7282379838 §2) — avec le MÊME
+/// prédicat que l'insertion, et lui seul : pour chaque session d'un jeu servi
+/// (ou du seul jeu demandé), on rejoue `insert_pfcp_siblings_into_callflow_for_shards`
+/// sur son call flow persisté, avec ses clés PFCP, et l'identifiant n'est rendu
+/// que s'il figure parmi les frères ainsi insérés. Un PFCP brut qu'aucun
+/// parcours ne sert reste introuvable (404). La session est alors connue.
 fn find_inserted_pfcp_sibling(
     state: &AppState,
     id: &str,
     requested: Option<&str>,
-) -> Result<Vec<(String, Value)>, Response> {
-    let mut sources: Vec<(String, PathBuf, Vec<live_probe::EventShard>)> = Vec::new();
+) -> Result<Vec<(String, String, Value)>, Response> {
+    let mut populations: Vec<(String, Vec<String>)> = Vec::new();
     let reference_id = state.reference_filter_dataset_id().to_owned();
-    if requested.is_none_or(|requested| requested == reference_id) {
-        if let Ok(Some((root, shards))) = reference_pfcp_sources(state) {
-            sources.push((reference_id, root, shards));
-        }
+    if state.inner.reference_dataset_root.is_some()
+        && requested.is_none_or(|requested| requested == reference_id)
+    {
+        populations.push((reference_id, state.inner.flows.keys().cloned().collect()));
     }
     for dataset in state.inner.capture_manager.datasets() {
         if requested.is_some_and(|requested| requested != dataset.dataset_id) {
             continue;
         }
-        if let Some((root, shards)) = state.inner.capture_manager.dataset_events_source(&dataset.dataset_id) {
-            sources.push((dataset.dataset_id.clone(), root, shards));
-        }
+        populations.push((dataset.dataset_id.clone(), dataset.session_ids.clone()));
     }
-    let registry = &state.inner.compact_index_registry;
     let mut found = Vec::new();
-    for (dataset, root, shards) in sources {
-        let expected: Vec<PathBuf> = if shards.is_empty() {
-            vec![root.join("oiran_events.jsonl")]
-        } else {
-            shards.iter().map(|shard| root.join(&shard.path)).collect()
-        };
-        let bundle = registry.ensure_tracking_for(&root, &expected);
-        spawn_compact_index_workers(registry, &bundle, None);
-        if !bundle.all_ready() {
-            return Err(api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "EVENT_INDEX_BUILDING",
-                "event index is building",
-            ));
+    for (dataset, mut sessions) in populations {
+        sessions.sort();
+        sessions.dedup();
+        for session in sessions {
+            let Ok(owner) = resolve_session_owner(state, &session, Some(&dataset)) else {
+                continue;
+            };
+            let Ok(Some((root, shards))) = owner.pfcp_source(state) else {
+                continue;
+            };
+            let persisted = match &owner.source {
+                SessionSource::Reference => load_persisted_callflow_events(state, &session),
+                _ => owner
+                    .flow(state, &session)
+                    .and_then(|flow| serde_json::to_value(flow.events).ok())
+                    .and_then(|events| events.as_array().cloned())
+                    .unwrap_or_default(),
+            };
+            if persisted.is_empty()
+                || persisted.iter().any(|event| event["event_id"].as_str() == Some(id))
+            {
+                continue;
+            }
+            let keys = read_time_patch::collect_pfcp_session_keys(&persisted);
+            let mut served = persisted;
+            if let Err(error) = read_time_patch::insert_pfcp_siblings_into_callflow_for_shards(
+                &mut served,
+                &root,
+                &shards,
+                &keys,
+            ) {
+                return Err(pfcp_index_unavailable("event", "insert_siblings", &error));
+            }
+            if let Some(event) = served.into_iter().find(|event| {
+                event["event_id"].as_str() == Some(id)
+                    && event["read_time_patch"]["inserted_pfcp_sibling"] == json!(true)
+            }) {
+                found.push((dataset.clone(), session, event));
+                break;
+            }
         }
-        let Some(raw) = bundle.lookup(id) else { continue };
-        if raw.get("protocol").and_then(Value::as_str) != Some("PFCP") {
-            continue;
-        }
-        let mut event = read_time_patch::raw_event_to_callflow_event(&raw);
-        read_time_patch::mark_inserted_pfcp_sibling(&mut event);
-        found.push((dataset, event));
     }
     Ok(found)
 }
@@ -20628,6 +20646,17 @@ mod tests {
             .and_then(|id| id["value"].as_str())
             .unwrap()
             .to_owned();
+        // 2.22.7 (lot 28-6, objection ANR2 retenue en #10 7282379838 §2) — un
+        // PFCP brut du même jeu, dont la séquence ne correspond à AUCUN call flow
+        // persisté : il n'est jamais inséré, donc jamais lisible par
+        // `/events/:id`.
+        let mut unrelated = sibling.clone();
+        unrelated["event_id"] = json!("evt-pfcp-unrelated-28-6b");
+        for identifier in unrelated["session_identifiers"].as_array_mut().unwrap() {
+            if identifier["name"] == "pfcp_sequence" {
+                identifier["value"] = json!("999999");
+            }
+        }
         let reference = &sibling["packet_references"][0];
         let expected_sibling_key = event_schema::derive_stable_event_key(
             reference["source_file"].as_str().unwrap(),
@@ -20663,7 +20692,7 @@ mod tests {
         fs::write(&callflow_json_path, serde_json::to_vec_pretty(&callflow).unwrap()).unwrap();
         fs::write(dataset_dir.join("callflow.html"), b"<html>stub</html>").unwrap();
         fs::write(dataset_dir.join("synthetic.pcap"), b"\0").unwrap();
-        fs::write(dataset_dir.join("oiran_events.jsonl"), format!("{sibling}\n")).unwrap();
+        fs::write(dataset_dir.join("oiran_events.jsonl"), format!("{sibling}\n{unrelated}\n")).unwrap();
         fs::write(
             dataset_dir.join("scenario_manifest.json"),
             json!({
@@ -20767,6 +20796,28 @@ mod tests {
             let (status, body) = outcome;
             assert_eq!(status, StatusCode::OK, "{route} : body={body}");
             assert_eq!(body["data"]["event_id"], sibling_id.as_str(), "{route}");
+        }
+        // 2.22.7 — même prédicat que l'insertion : le PFCP sans call flow
+        // correspondant reste introuvable sur les deux routes.
+        for route in [
+            "/api/v1/events/evt-pfcp-unrelated-28-6b".to_owned(),
+            "/api/v1/events/evt-pfcp-unrelated-28-6b/provenance".to_owned(),
+        ] {
+            let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+            for _ in 0..200 {
+                let response = router(state.clone(), None)
+                    .oneshot(req(&route, true))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                outcome = (status, json_body(response).await);
+                if status != StatusCode::SERVICE_UNAVAILABLE {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let (status, body) = outcome;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route} : body={body}");
         }
     }
 
