@@ -3554,6 +3554,18 @@ mod callflow_pfcp_insert_tests {
     }
 
     #[test]
+    fn raw_timestamp_without_valid_components_has_no_epoch_time() {
+        for timestamp in [
+            json!({"raw_ticks": 42}),
+            json!({"seconds": 1, "nanoseconds": 1_000_000_000, "raw_ticks": 42}),
+        ] {
+            let event = raw_event_to_callflow_event(&json!({"timestamp": timestamp}));
+            assert_eq!(event["timestamp"], "");
+            assert!(event.get("timestamp_ns").is_none());
+        }
+    }
+
+    #[test]
     fn raw_request_is_converted_and_placed_before_its_response() {
         let dir = std::env::temp_dir().join(format!("rtp-cf-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3561,7 +3573,7 @@ mod callflow_pfcp_insert_tests {
         let request = json!({
             "event_id":"evt-349c72dc0f5510c3","capture_id":"sha256:continuous","interface":"N4","protocol":"PFCP",
             "message_name":"PFCP Session Establishment Request","message_type":50,
-            "timestamp":{"seconds":1,"nanoseconds":0,"raw_ticks":1794673477113697742u64,"display":"x"},
+            "timestamp":{"seconds":1,"nanoseconds":123456789,"raw_ticks":1794673477113697742u64,"display":"x"},
             "source_endpoint":{"address":"10.77.23.12","port":8805,"network_function":"SMF"},
             "destination_endpoint":{"address":"10.77.23.13","port":8805,"network_function":"UPF"},
             "session_identifiers":[{"name":"pfcp_sequence","value":"2209","pseudonymized":false}],
@@ -3593,7 +3605,8 @@ mod callflow_pfcp_insert_tests {
         let req = &events[1];
         assert_eq!(req["source_participant"], "SMF");
         assert_eq!(req["destination_participant"], "UPF");
-        assert_eq!(req["timestamp_ns"], "1794673477113697742");
+        assert_eq!(req["timestamp_ns"], "1123456789");
+        assert_eq!(req["timestamp"], "1.123456789Z");
         // idempotent
         assert_eq!(
             insert_pfcp_siblings_into_callflow(&mut events, &dir).unwrap(),
