@@ -3297,6 +3297,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn sbi_source_28_3_uses_address_then_header_with_provenance() {
+        let cases = [
+            ("mapped", "192.0.2.10", json!("AMF"), "SMF", "address"),
+            ("header", "192.0.2.11", json!("AMF"), "AMF", "sbi_consumer_nf"),
+            ("empty", "192.0.2.11", json!(" "), "Unknown endpoint", "unknown"),
+            ("absent", "192.0.2.11", Value::Null, "Unknown endpoint", "unknown"),
+        ];
+        let raw = cases.iter().map(|(id, address, consumer, _, _)| {
+            (id.to_string(), json!({
+                "event_id": id,
+                "interface": "SBI",
+                "protocol": "SBI-HTTP2",
+                "source_endpoint": {"address": address},
+                "destination_endpoint": {"address": "192.0.2.12"},
+                "sbi": {"consumer_nf": consumer}
+            }))
+        }).collect();
+        let index = RawEventIndex::from_map(raw);
+        let mut events: Vec<_> = cases.iter().map(|(id, ..)| {
+            json!({"event_id": id, "source_participant": "Unknown endpoint"})
+        }).collect();
+        let map = HashMap::from([("192.0.2.10".to_string(), "SMF".to_string())]);
+        let counters = Arc::new(PatchCounters::new());
+        patch_flow_events(&mut events, &index, &map, &counters);
+        assert_eq!(events[1]["source_participant"], "AMF");
+        for (event, (id, _, _, name, provenance)) in events.iter().zip(cases) {
+            assert_eq!(event["event_id"], id);
+            assert_eq!(event["source_participant"], name, "{id}");
+            assert_eq!(event["source_participant_provenance"], provenance, "{id}");
+        }
+        let first_projection = events.clone();
+        patch_flow_events(&mut events, &index, &map, &counters);
+        assert_eq!(events, first_projection);
+    }
+
     /// 2.21.166 (ordre cœur #9 7135745591) — un participant nommé à la
     /// publication SURVIT au patch à la lecture quand l'event brut ne sait
     /// pas mieux (adresses absentes de la table, pas de fonction réseau).
