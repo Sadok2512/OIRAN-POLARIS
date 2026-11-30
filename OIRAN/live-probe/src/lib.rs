@@ -5850,6 +5850,8 @@ impl CaptureManager {
             0,
             None,
             Vec::new(),
+            // 0.7.17 (lot 28-4b) — restauration / réparation : recopie à l'octet, inchangée.
+            false,
         )?;
         // Atomic swap next ↔ current via previous.
         // 2.21.146 — un jeu précédent déjà présent n'est plus supprimé :
@@ -5987,6 +5989,8 @@ impl CaptureManager {
             restored.bytes,
             None,
             Vec::new(),
+            // 0.7.17 (lot 28-4b) — restauration / réparation : recopie à l'octet, inchangée.
+            false,
         );
         let dataset = match published {
             Ok(dataset) => dataset,
@@ -6917,6 +6921,8 @@ impl CaptureManager {
             0,
             None,
             Vec::new(),
+            // 0.7.17 (lot 28-4b) — restauration / réparation : recopie à l'octet, inchangée.
+            false,
         )?;
         // 2.21.146 — un jeu précédent déjà présent n'est plus supprimé :
         // il est gardé sous un nom daté.
@@ -7883,6 +7889,8 @@ impl CaptureManager {
             publication_bytes_written,
             publication_started_epoch_ms,
             replacements,
+            // 0.7.17 (lot 28-4b) — bornes des call flows recopiés : cycle continu seulement.
+            true,
         )
     }
 
@@ -7910,6 +7918,7 @@ impl CaptureManager {
         publication_bytes_written: u64,
         publication_started_epoch_ms: Option<u64>,
         replacements: Vec<RetentionReplacement>,
+        refresh_prior_bounds: bool,
     ) -> Result<LiveDataset, String> {
         // 0.6.7 — un seul travail lourd en mémoire à la fois (voir HEAVY_MEMORY_GATE).
         let _heavy_memory_gate = self.heavy_memory_enter();
@@ -8576,9 +8585,12 @@ impl CaptureManager {
                 // de `build_callflow` (minimum et maximum numériques des
                 // événements `Session`), sans relire les shards et sans toucher
                 // aux événements. Bornes inchangées : copie à l'octet, comme avant.
+                // Restauration et réparation passent `refresh_prior_bounds = false`
+                // en dur : leur recopie reste à l'octet (ordre #10 7284939519 §1).
                 let refreshed = match callflow_schema::session_time_bounds(&flow.events) {
                     Some((start, end))
-                        if start != flow.start_timestamp || end != flow.end_timestamp =>
+                        if refresh_prior_bounds
+                            && (start != flow.start_timestamp || end != flow.end_timestamp) =>
                     {
                         flow.start_timestamp = start;
                         flow.end_timestamp = end;
