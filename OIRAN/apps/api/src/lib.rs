@@ -20652,6 +20652,25 @@ mod tests {
             .and_then(|id| id["value"].as_str())
             .unwrap()
             .to_owned();
+        // 2.22.7 (lot 28-6, objection ANR2 retenue en #10 7282379838 §2) — un
+        // PFCP brut du même jeu, dont la séquence ne correspond à AUCUN call flow
+        // persisté : il n'est jamais inséré, donc jamais lisible par
+        // `/events/:id`.
+        // 2.23.1 v3 — un événement brut NGAP du même jeu, absent du call flow
+        // persisté : connu de l'index compact, mais pas PFCP.
+        let non_pfcp: Value = raw_events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["protocol"] == "NGAP" && event["event_id"] != "evt-ngap-01")
+            .expect("le jeu porte un événement NGAP");
+        let non_pfcp_id = non_pfcp["event_id"].as_str().unwrap().to_owned();
+        let mut unrelated = sibling.clone();
+        unrelated["event_id"] = json!("evt-pfcp-unrelated-28-6b");
+        for identifier in unrelated["session_identifiers"].as_array_mut().unwrap() {
+            if identifier["name"] == "pfcp_sequence" {
+                identifier["value"] = json!("999999");
+            }
+        }
         let reference = &sibling["packet_references"][0];
         let expected_sibling_key = event_schema::derive_stable_event_key(
             reference["source_file"].as_str().unwrap(),
@@ -20687,7 +20706,7 @@ mod tests {
         fs::write(&callflow_json_path, serde_json::to_vec_pretty(&callflow).unwrap()).unwrap();
         fs::write(dataset_dir.join("callflow.html"), b"<html>stub</html>").unwrap();
         fs::write(dataset_dir.join("synthetic.pcap"), b"\0").unwrap();
-        fs::write(dataset_dir.join("oiran_events.jsonl"), format!("{sibling}\n")).unwrap();
+        fs::write(dataset_dir.join("oiran_events.jsonl"), format!("{sibling}\n{unrelated}\n{non_pfcp}\n")).unwrap();
         fs::write(
             dataset_dir.join("scenario_manifest.json"),
             json!({
@@ -20734,6 +20753,13 @@ mod tests {
                 expected_sibling_key.as_str(),
                 "{route} : clé du frère"
             );
+            // 2.22.5 (lot 28-6, ordre #10 7281501951 §4) — le frère ajouté à
+            // la lecture le dit : `read_time_patch.inserted_pfcp_sibling`.
+            assert_eq!(
+                found["read_time_patch"]["inserted_pfcp_sibling"],
+                json!(true),
+                "{route} : marque du frère inséré : {found}"
+            );
             // 2.21.118 — les events PERSISTÉS aussi portent leur clé, sur
             // les deux routes, et les deux routes rendent les mêmes clés.
             let mut keys: Vec<(String, String)> = events
@@ -20758,6 +20784,328 @@ mod tests {
             "evt-pfcp-resp".to_owned(),
             "n4_00007.pcapng|0|8|800|PFCP|0".to_owned()
         )));
+        // 2.22.5 (lot 28-6, ordre #10 7281501951 §4) — un événement servi par
+        // `/callflow` est lisible par `/events/:id` et `/events/:id/provenance`.
+        // Jusqu'à 2.22.3, `find_event` ne cherchait que dans le call flow
+        // persisté : le frère rendait 404 EVENT_NOT_FOUND (3 sur 3 au lab,
+        // ANR2 7280886191). L'index brut peut être en construction : 503 est
+        // réessayé, jamais accepté comme résultat.
+        for route in [
+            format!("/api/v1/events/{sibling_id}"),
+            format!("/api/v1/events/{sibling_id}/provenance"),
+        ] {
+            let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+            for _ in 0..200 {
+                let response = router(state.clone(), None)
+                    .oneshot(req(&route, true))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                outcome = (status, json_body(response).await);
+                if status != StatusCode::SERVICE_UNAVAILABLE {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let (status, body) = outcome;
+            assert_eq!(status, StatusCode::OK, "{route} : body={body}");
+            assert_eq!(body["data"]["event_id"], sibling_id.as_str(), "{route}");
+        }
+        // 2.22.7 — même prédicat que l'insertion : le PFCP sans call flow
+        // correspondant reste introuvable sur les deux routes.
+        for route in [
+            "/api/v1/events/evt-pfcp-unrelated-28-6b".to_owned(),
+            "/api/v1/events/evt-pfcp-unrelated-28-6b/provenance".to_owned(),
+        ] {
+            let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+            for _ in 0..200 {
+                let response = router(state.clone(), None)
+                    .oneshot(req(&route, true))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                outcome = (status, json_body(response).await);
+                if status != StatusCode::SERVICE_UNAVAILABLE {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let (status, body) = outcome;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route} : body={body}");
+        }
+        // 2.23.1 v3 (lot 28-6, ordre #10 7293629638 §1) — un identifiant
+        // inconnu, ou un événement brut qui n'est pas PFCP, rend 404 SANS
+        // charger un seul call flow persisté (gate ANR2 7293515399 : 2 054 ms
+        // par identifiant inconnu sur 84 sessions). Le call flow persisté de
+        // la session est remplacé par un tube nommé : l'ouvrir en lecture
+        // réveille l'écrivain ci-dessous, ce qui se voit.
+        let fifo = callflow_json_path.clone();
+        fs::remove_file(&fifo).unwrap();
+        let c_fifo = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str())).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+        let releasing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = {
+            let (fifo, releasing, loads) = (fifo.clone(), releasing.clone(), loads.clone());
+            std::thread::spawn(move || {
+                while !releasing.load(std::sync::atomic::Ordering::SeqCst) {
+                    let file = fs::OpenOptions::new().write(true).open(&fifo);
+                    if !releasing.load(std::sync::atomic::Ordering::SeqCst) {
+                        loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    drop(file);
+                }
+            })
+        };
+        for id in ["evt-unknown-28-6c", non_pfcp_id.as_str()] {
+            let route = format!("/api/v1/events/{id}");
+            let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+            for _ in 0..200 {
+                let response = router(state.clone(), None)
+                    .oneshot(req(&route, true))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                outcome = (status, json_body(response).await);
+                if status != StatusCode::SERVICE_UNAVAILABLE {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let (status, body) = outcome;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route} : body={body}");
+        }
+        let persisted_loads = loads.load(std::sync::atomic::Ordering::SeqCst);
+        releasing.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Libère l'écrivain s'il attend encore un lecteur.
+        let release = std::os::unix::fs::OpenOptionsExt::custom_flags(
+            fs::OpenOptions::new().read(true),
+            libc::O_NONBLOCK,
+        )
+        .open(&fifo);
+        writer.join().unwrap();
+        drop(release);
+        assert_eq!(
+            persisted_loads, 0,
+            "un identifiant inconnu ou non PFCP a fait charger un call flow persisté"
+        );
+    }
+
+    /// 2.23.2 (lot 28-6 v4, ordre #10 7293892427 §2 ; FAIL CLAUDE1 7293822062) —
+    /// de bout en bout, sur le jeu continu : après un premier `/events/<inconnu>`
+    /// (qui fait suivre l'index du jeu), une publication ajoute au manifeste un
+    /// shard qui porte un frère PFCP. `/callflow` sert ce frère ; `/events/<frère>`
+    /// et `/provenance` le rendent (200), avec la même session et le même jeu.
+    /// Un index figé au premier appel rendrait 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sibling_from_a_shard_published_after_a_first_lookup_is_readable_28_6() {
+        use live_probe::{CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = temporary_directory("lot-28-6-v4-new-shard");
+        let _cleanup = AutoRemoveDir::new(fixture.clone());
+        let capture_root = fixture.join("captures");
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let root = base.join("dataset");
+        fs::create_dir_all(root.join("callflows")).unwrap();
+        fs::create_dir_all(root.join("event-shards")).unwrap();
+        let session_id = "sess-sibling-new-shard-28-6";
+
+        // Le frère : un vrai PFCP Session Establishment Request du jeu du dépôt.
+        let raw_events = fs::read_to_string(
+            workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl"),
+        )
+        .unwrap();
+        let parsed: Vec<Value> = raw_events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        let sibling = parsed
+            .iter()
+            .find(|event| event["message_name"] == "PFCP Session Establishment Request")
+            .expect("le jeu porte un PFCP Session Establishment Request")
+            .clone();
+        let first_shard_event = parsed
+            .iter()
+            .find(|event| event["protocol"] == "NGAP")
+            .expect("le jeu porte un événement NGAP")
+            .clone();
+        let sibling_id = sibling["event_id"].as_str().unwrap().to_owned();
+        let sibling_sequence = sibling["session_identifiers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|id| id["name"] == "pfcp_sequence")
+            .and_then(|id| id["value"].as_str())
+            .unwrap()
+            .to_owned();
+        let sibling_interface = sibling["interface"].as_str().unwrap_or("N4").to_owned();
+
+        // Le call flow persisté de la session : la réponse PFCP de même séquence.
+        let persisted = |event_id: &str, interface: &str, protocol: &str, message: &str, packet: u64, ie: Value| {
+            json!({
+                "event_id": event_id,
+                "timestamp": "2026-11-20T18:00:00.000000000Z",
+                "timestamp_ns": "0",
+                "interface": interface,
+                "protocol": protocol,
+                "message_name": message,
+                "source_participant": "UPF",
+                "destination_participant": "SMF",
+                "direction": "CORE_TO_CORE",
+                "decoded_ie_tree": ie,
+                "decoding_status": "DECODED",
+                "semantic_status": "EXACT",
+                "association": "SESSION",
+                "procedure_group": "PDU Session",
+                "packet_references": [{
+                    "source_file": "/var/lib/oiran/ring/n4/n4_00007.pcapng",
+                    "packet_number": packet,
+                    "byte_offset": packet * 100,
+                    "interface_id": 0u32,
+                    "captured_length": 64u32,
+                    "original_length": 64u32,
+                }],
+                "capture_id": CONTINUOUS_CAPTURE_ID,
+                "decoder_name": "decoder",
+                "decoder_version": "0",
+                "raw_payload_reference": "sha256:payload",
+                "errors": [],
+            })
+        };
+        let callflow = json!({
+            "callflow_id": format!("cf-{session_id}"),
+            "session_id": session_id,
+            "technology": "5G SA",
+            "start_timestamp": "2026-11-20T18:00:00Z",
+            "end_timestamp": "2026-11-20T18:00:01Z",
+            "participants": [],
+            "interfaces": ["N2", sibling_interface.clone()],
+            "procedures": [],
+            "events": [
+                persisted("evt-ngap-28-6-v4", "N2", "NGAP", "InitialUEMessage", 3, json!([])),
+                persisted("evt-pfcp-resp-28-6-v4", sibling_interface.as_str(), "PFCP",
+                    "PFCP Session Establishment Response", 8,
+                    json!([{"name":"pfcp_sequence","value":sibling_sequence.clone()}])),
+            ],
+            "correlation_edges": [],
+            "correlation_status": {},
+            "decoder_versions": {},
+            "schema_version": "1.5.0",
+            "capture_references": [CONTINUOUS_CAPTURE_ID],
+            "accounting": {"source_events":2,"session_events":2,"background_events":0,"unmatched_events":0,"duplicate_events":0,"extra_events":0},
+            "unresolved_fields": 0,
+        });
+        fs::write(
+            root.join(format!("callflows/{session_id}.json")),
+            serde_json::to_vec_pretty(&callflow).unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join(format!("callflows/{session_id}.html")), b"<html>stub</html>").unwrap();
+
+        let first = "event-shards/first.jsonl";
+        let later = "event-shards/later.jsonl";
+        let first_record = format!("{first_shard_event}\n").into_bytes();
+        let later_record = format!("{sibling}\n").into_bytes();
+        fs::write(root.join(first), &first_record).unwrap();
+        let write_manifest = |shards: &[(&str, &[u8])]| {
+            let manifest = json!({
+                "dataset_id": CONTINUOUS_DATASET_ID,
+                "capture_id": CONTINUOUS_CAPTURE_ID,
+                "path": "",
+                "event_count": shards.len(),
+                "event_shards": shards.iter().map(|(path, record)| json!({
+                    "path": path, "event_count": 1, "bytes": record.len(),
+                    "sha256": sha256_hex(record),
+                })).collect::<Vec<_>>(),
+                "session_ids": [session_id],
+                "decode_reports": {},
+                "checksums": {},
+                "state": "PARTIAL",
+            });
+            fs::write(root.join("dataset_manifest.json"), manifest.to_string()).unwrap();
+        };
+        write_manifest(&[(first, first_record.as_slice())]);
+        let manager = CaptureManager::with_pseudonym_key_path(
+            capture_root.clone(), false, fixture.join("pseudonym.key"),
+        ).unwrap();
+        manager.recover_continuous_dataset_from_disk(&base).unwrap();
+        let mut config = test_config(&workspace, "lot-28-6-v4");
+        config.reference_dataset_enabled = false;
+        config.derived_import_root = fixture.clone();
+        config.capture_root = capture_root;
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        assert_eq!(
+            state.inner.capture_manager.dataset_events_source(CONTINUOUS_DATASET_ID).map(|(_, shards)| shards.len()),
+            Some(1),
+            "le jeu continu est servi avec son premier shard"
+        );
+
+        // 503 = index ou cache en construction : on réessaie (10 s au plus).
+        async fn settled(state: &AppState, route: &str) -> (StatusCode, Value) {
+            let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+            for _ in 0..200 {
+                let response = router(state.clone(), None)
+                    .oneshot(req(route, true))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                outcome = (status, json_body(response).await);
+                if status != StatusCode::SERVICE_UNAVAILABLE {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            outcome
+        }
+
+        // 1. Premier appel : un identifiant inconnu fait suivre l'index du jeu.
+        let (status, body) = settled(
+            &state,
+            &format!("/api/v1/events/evt-unknown-28-6-v4?dataset_id={CONTINUOUS_DATASET_ID}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "identifiant inconnu : body={body}");
+
+        // 2. Une publication ajoute au manifeste le shard qui porte le frère.
+        fs::write(root.join(later), &later_record).unwrap();
+        write_manifest(&[(first, first_record.as_slice()), (later, later_record.as_slice())]);
+        state
+            .inner
+            .capture_manager
+            .recover_continuous_dataset_from_disk(&base)
+            .unwrap();
+        assert_eq!(
+            state.inner.capture_manager.dataset_events_source(CONTINUOUS_DATASET_ID).map(|(_, shards)| shards.len()),
+            Some(2),
+            "la publication est servie avec ses deux shards"
+        );
+
+        // 3. `/callflow` sert le frère.
+        let callflow_route = format!(
+            "/api/v1/sessions/{session_id}/callflow?limit=100&dataset_id={CONTINUOUS_DATASET_ID}"
+        );
+        let (status, body) = settled(&state, &callflow_route).await;
+        assert_eq!(status, StatusCode::OK, "callflow : body={body}");
+        let served = body["data"]["events"]
+            .as_array()
+            .unwrap_or_else(|| panic!("callflow : liste d'events introuvable : {body}"));
+        assert!(
+            served.iter().any(|event| event["event_id"] == sibling_id.as_str()),
+            "callflow : le frère du shard neuf est servi : {body}"
+        );
+
+        // 4. `/events/<frère>` et `/provenance` le rendent, avec la même session.
+        for suffix in ["", "/provenance"] {
+            let route = format!("/api/v1/events/{sibling_id}{suffix}?dataset_id={CONTINUOUS_DATASET_ID}");
+            let (status, body) = settled(&state, &route).await;
+            assert_eq!(status, StatusCode::OK, "{route} : frère d'un shard publié après le premier appel : body={body}");
+            assert_eq!(body["data"]["event_id"], sibling_id.as_str(), "{route}");
+            if suffix.is_empty() {
+                assert_eq!(body["data"]["session_id"], session_id, "{route} : même session que /callflow");
+                assert_eq!(body["data"]["dataset_id"], CONTINUOUS_DATASET_ID, "{route} : même jeu");
+            }
+        }
     }
 
     /// 2.22.6 (lot 28-4b, ordre #10 7282157641 §2b) — le début et la fin SERVIS
