@@ -10177,7 +10177,21 @@ fn find_inserted_pfcp_sibling(
         let Some((dataset_root, dataset_shards)) = source else {
             continue;
         };
-        let bundle = state.inner.compact_index_registry.ensure_tracking(&dataset_root);
+        // v3b (FAIL CLAUDE1 #10 7293822062) — index LIÉ à la génération servie :
+        // la liste des fichiers d'events vient du même instantané que la racine
+        // (`dataset_events_source`), avec la définition de la graine live —
+        // shards du manifeste, sinon `oiran_events.jsonl`. `ensure_tracking`
+        // figerait le premier `read_dir` : un shard publié ensuite échapperait à
+        // l'index et un frère servi par `/callflow` rendrait 404.
+        let expected: Vec<PathBuf> = if dataset_shards.is_empty() {
+            vec![dataset_root.join("oiran_events.jsonl")]
+        } else {
+            dataset_shards.iter().map(|shard| dataset_root.join(&shard.path)).collect()
+        };
+        let bundle = state
+            .inner
+            .compact_index_registry
+            .ensure_tracking_for(&dataset_root, &expected);
         spawn_compact_index_workers(
             &state.inner.compact_index_registry,
             &bundle,
