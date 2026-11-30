@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.23.0 — serve historical decoder probe defaults as the registered probe (lot 30b)
+
+- Read time only, nothing rewritten on disk. An event whose `probe_id` is one of the two historical decoder defaults (`oiran-vprobe-01`, `local-vprobe`) is served with the registry's probe when the registry declares exactly one probe, and `probe_id_provenance = "legacy_default_mapped"`. With several registered probes the value is kept and flagged `legacy_default`. A missing, empty or other `probe_id` is never touched.
+- Applied identically on `/sessions/:id/callflow`, `/sessions/:id/events` (before filters), `/events/:id`, `/events/:id/provenance` (through the same lookup), `/exports/callflow/:id` and `/live/traces/:id/callflow`.
+- A single probe makes the Ladder leave its multi-probe grouping, so SBI is interleaved by time again.
+- Parallel to the pending candidates 2.22.4 (lot 28-3) and 2.22.5 (lot 28-6), all on 2.22.3.
+
 ## oiran-api 2.22.3 / callflow-schema 1.5.5 — correct 5G session time bounds
 
 - Use the earliest and latest numeric timestamps among persisted session-associated callflow events for the start and end. Break ties with the first event in canonical order and preserve the event order.

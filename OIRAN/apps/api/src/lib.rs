@@ -9072,6 +9072,11 @@ async fn session_events(
         })
 }
 
+/// 2.23.0 (lot 30b) — identifiants des sondes déclarées au registre.
+pub(crate) fn registered_probe_ids(state: &AppState) -> Vec<String> {
+    state.inner.probe_registry.list().into_iter().map(|probe| probe.probe_id).collect()
+}
+
 fn reference_pfcp_sources(
     state: &AppState,
 ) -> Result<Option<(PathBuf, Vec<live_probe::EventShard>)>, String> {
@@ -9147,6 +9152,9 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
         read_time_patch::PfcpSiblingCounts::default()
     };
     read_time_patch::fill_unknown_participants_by_interface(&mut items);
+    // 2.23.0 (lot 30b) — avant les filtres : un filtre par `probe_id` voit la
+    // même sonde que la réponse.
+    read_time_patch::normalize_legacy_probe_ids(&mut items, &registered_probe_ids(state));
     filter_events(&mut items, query);
     sanitize_all(&mut items);
     let Json(mut response) = paginated_with_patch_status(items, query, patch_status);
@@ -9460,6 +9468,7 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
             }
             if let Some(events) = value.get_mut("events").and_then(Value::as_array_mut) {
                 read_time_patch::fill_unknown_participants_by_interface(events);
+                read_time_patch::normalize_legacy_probe_ids(events, &registered_probe_ids(state));
             }
             if query.dataset_id.is_some() {
                 if let Some(cursor) = value["pagination"]["next_cursor"].as_str() {
@@ -9550,10 +9559,11 @@ async fn scoped_event(state: AppState, id: String, query: SessionDatasetQuery, p
         if let Some(error) = unknown_dataset(&state, dataset) {
             return error;
         }
-        let (dataset_id, session_id, event) = match find_event(&state, &id, dataset) {
+        let (dataset_id, session_id, mut event) = match find_event(&state, &id, dataset) {
             Ok(event) => event,
             Err(error) => return error,
         };
+        read_time_patch::normalize_legacy_probe_id(&mut event, &registered_probe_ids(&state));
         let mut data = if provenance {
             json!({"event_id":id,"capture_id":event["capture_id"],
                 "packet_references":event["packet_references"],
@@ -10162,6 +10172,9 @@ fn export_callflow_blocking(state: &AppState, id: &str, query: &ExportQuery) -> 
     };
     if query.dataset_id.is_some() {
         value["dataset_id"] = json!(owner.dataset_id);
+    }
+    if let Some(events) = value.get_mut("events").and_then(Value::as_array_mut) {
+        read_time_patch::normalize_legacy_probe_ids(events, &registered_probe_ids(state));
     }
     let format = query.format.as_deref().unwrap_or("json");
     eprintln!(
@@ -20668,6 +20681,150 @@ mod tests {
             "evt-pfcp-resp".to_owned(),
             "n4_00007.pcapng|0|8|800|PFCP|0".to_owned()
         )));
+    }
+
+    /// 2.23.0 (lot 30b, ordre #10 7281501951 §3) — un événement persisté avec
+    /// une valeur par défaut historique de décodeur (`oiran-vprobe-01`,
+    /// `local-vprobe`) est servi avec la sonde du registre — qui n'en déclare
+    /// qu'une ici, `oiran-vprobe-local-01` — et la provenance
+    /// `legacy_default_mapped`, IDENTIQUEMENT sur `/callflow`, `/events`,
+    /// `/events/:id` et l'export. Un événement sans `probe_id` reste sans sonde.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_default_probe_ids_are_normalized_on_every_event_route_30b() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let dataset_name = format!("legacy-probe-ids-30b-{suffix}");
+        let dataset_dir_guard = AutoRemoveDir::new(workspace.join("datasets").join(&dataset_name));
+        let dataset_dir = dataset_dir_guard.as_pathbuf();
+        let session_id = "sess-legacy-probe-30b";
+        let persisted = |event_id: &str, interface: &str, protocol: &str, packet: u64, probe: Option<&str>| {
+            let mut event = json!({
+                "event_id": event_id,
+                "timestamp": "2026-11-30T14:00:00.000000000Z",
+                "timestamp_ns": "0",
+                "interface": interface,
+                "protocol": protocol,
+                "message_name": format!("{protocol} message"),
+                "source_participant": "AMF",
+                "destination_participant": "SMF",
+                "direction": "CORE_TO_CORE",
+                "decoded_ie_tree": [],
+                "decoding_status": "DECODED",
+                "semantic_status": "EXACT",
+                "association": "SESSION",
+                "procedure_group": "PDU Session",
+                "packet_references": [{
+                    "source_file": "/var/lib/oiran/ring/n2/n2_00001.pcapng",
+                    "packet_number": packet,
+                    "byte_offset": packet * 100,
+                    "interface_id": 0u32,
+                    "captured_length": 64u32,
+                    "original_length": 64u32,
+                }],
+                "capture_id": "sha256:legacy-probe-30b",
+                "decoder_name": "decoder",
+                "decoder_version": "0",
+                "raw_payload_reference": "sha256:payload",
+                "errors": [],
+            });
+            if let Some(probe) = probe {
+                event["probe_id"] = json!(probe);
+            }
+            event
+        };
+        let callflow = json!({
+            "callflow_id": format!("cf-{session_id}"),
+            "session_id": session_id,
+            "technology": "5G SA",
+            "start_timestamp": "2026-11-30T14:00:00Z",
+            "end_timestamp": "2026-11-30T14:00:01Z",
+            "participants": [],
+            "interfaces": ["N2", "SBI"],
+            "procedures": [],
+            "events": [
+                persisted("evt-ngap-30b", "N2", "NGAP", 1, Some("oiran-vprobe-01")),
+                persisted("evt-sbi-30b", "SBI", "SBI-HTTP2", 2, Some("local-vprobe")),
+                persisted("evt-none-30b", "N2", "NGAP", 3, None),
+            ],
+            "correlation_edges": [],
+            "correlation_status": {},
+            "decoder_versions": {},
+            "schema_version": "1.5.0",
+            "capture_references": ["sha256:legacy-probe-30b"],
+            "accounting": {"source_events":3,"session_events":3,"background_events":0,"unmatched_events":0,"duplicate_events":0,"extra_events":0},
+            "unresolved_fields": 0,
+        });
+        let callflow_json_path = dataset_dir.join("callflow.json");
+        fs::write(&callflow_json_path, serde_json::to_vec_pretty(&callflow).unwrap()).unwrap();
+        fs::write(dataset_dir.join("callflow.html"), b"<html>stub</html>").unwrap();
+        fs::write(dataset_dir.join("synthetic.pcap"), b"\0").unwrap();
+        fs::write(dataset_dir.join("oiran_events.jsonl"), b"").unwrap();
+        fs::write(
+            dataset_dir.join("scenario_manifest.json"),
+            json!({
+                "scenario_id": "legacy-probe-ids-30b",
+                "captures": [{
+                    "file": "synthetic.pcap",
+                    "capture_id": "sha256:legacy-probe-30b",
+                    "name": "synthetic.pcap",
+                    "interface": "N2",
+                    "sha256": "0".repeat(64),
+                    "packet_count": 1,
+                    "size_bytes": 1,
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = test_config(workspace, &format!("registry-{dataset_name}"));
+        config.dataset_dir = dataset_dir.clone();
+        config.callflow_json = callflow_json_path.clone();
+        config.callflow_html = dataset_dir.join("callflow.html");
+        config.reference_dataset_enabled = true;
+        let state = AppState::load(config).expect("AppState::load");
+        let get = |path: String| {
+            let state = state.clone();
+            async move {
+                let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+                for _ in 0..200 {
+                    let response = router(state.clone(), None).oneshot(req(&path, true)).await.unwrap();
+                    let status = response.status();
+                    outcome = (status, json_body(response).await);
+                    if status != StatusCode::SERVICE_UNAVAILABLE {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                assert_eq!(outcome.0, StatusCode::OK, "{path} : body={}", outcome.1);
+                outcome.1
+            }
+        };
+        let expected = |events: &[Value], route: &str| {
+            let by_id = |id: &str| events.iter().find(|event| event["event_id"] == id)
+                .unwrap_or_else(|| panic!("{route} : {id} absent"));
+            for id in ["evt-ngap-30b", "evt-sbi-30b"] {
+                assert_eq!(by_id(id)["probe_id"], "oiran-vprobe-local-01", "{route} : {id}");
+                assert_eq!(by_id(id)["probe_id_provenance"], "legacy_default_mapped", "{route} : {id}");
+            }
+            assert!(by_id("evt-none-30b").get("probe_id").is_none_or(Value::is_null), "{route} : jamais deviné");
+            assert!(by_id("evt-none-30b").get("probe_id_provenance").is_none(), "{route}");
+        };
+        let callflow = get(format!("/api/v1/sessions/{session_id}/callflow?limit=100")).await;
+        expected(callflow["data"]["events"].as_array().unwrap(), "callflow");
+        let events = get(format!("/api/v1/sessions/{session_id}/events?page_size=100")).await;
+        let items = events["data"]["items"].as_array().or_else(|| events["data"].as_array()).unwrap();
+        expected(items, "events");
+        let export = get(format!("/api/v1/exports/callflow/{session_id}")).await;
+        expected(export["events"].as_array().unwrap(), "export");
+        for id in ["evt-ngap-30b", "evt-sbi-30b"] {
+            let event = get(format!("/api/v1/events/{id}")).await;
+            assert_eq!(event["data"]["probe_id"], "oiran-vprobe-local-01", "/events/{id}");
+            assert_eq!(event["data"]["probe_id_provenance"], "legacy_default_mapped", "/events/{id}");
+        }
     }
 
     /// 2.21.102 (défaut ANR1 #9 7044712668, ordre #9 7045732954 point 2) —
