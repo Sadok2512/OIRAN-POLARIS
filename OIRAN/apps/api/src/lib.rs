@@ -20644,6 +20644,13 @@ mod tests {
                 expected_sibling_key.as_str(),
                 "{route} : clé du frère"
             );
+            // 2.22.5 (lot 28-6, ordre #10 7281501951 §4) — le frère ajouté à
+            // la lecture le dit : `read_time_patch.inserted_pfcp_sibling`.
+            assert_eq!(
+                found["read_time_patch"]["inserted_pfcp_sibling"],
+                json!(true),
+                "{route} : marque du frère inséré : {found}"
+            );
             // 2.21.118 — les events PERSISTÉS aussi portent leur clé, sur
             // les deux routes, et les deux routes rendent les mêmes clés.
             let mut keys: Vec<(String, String)> = events
@@ -20668,6 +20675,33 @@ mod tests {
             "evt-pfcp-resp".to_owned(),
             "n4_00007.pcapng|0|8|800|PFCP|0".to_owned()
         )));
+        // 2.22.5 (lot 28-6, ordre #10 7281501951 §4) — un événement servi par
+        // `/callflow` est lisible par `/events/:id` et `/events/:id/provenance`.
+        // Jusqu'à 2.22.3, `find_event` ne cherchait que dans le call flow
+        // persisté : le frère rendait 404 EVENT_NOT_FOUND (3 sur 3 au lab,
+        // ANR2 7280886191). L'index brut peut être en construction : 503 est
+        // réessayé, jamais accepté comme résultat.
+        for route in [
+            format!("/api/v1/events/{sibling_id}"),
+            format!("/api/v1/events/{sibling_id}/provenance"),
+        ] {
+            let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+            for _ in 0..200 {
+                let response = router(state.clone(), None)
+                    .oneshot(req(&route, true))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                outcome = (status, json_body(response).await);
+                if status != StatusCode::SERVICE_UNAVAILABLE {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let (status, body) = outcome;
+            assert_eq!(status, StatusCode::OK, "{route} : body={body}");
+            assert_eq!(body["data"]["event_id"], sibling_id.as_str(), "{route}");
+        }
     }
 
     /// 2.21.102 (défaut ANR1 #9 7044712668, ordre #9 7045732954 point 2) —
