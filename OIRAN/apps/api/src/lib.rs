@@ -10833,6 +10833,54 @@ mod tests {
             .unwrap();
         AppState::load(test_config(root, "registry-viewer")).unwrap()
     }
+    #[test]
+    fn sbi_source_28_3_preserves_persisted_name_on_both_paths() {
+        let state = state();
+        let root = temporary_directory("sbi-source-28-3");
+        let path = root.join("oiran_events.jsonl");
+        let raw = json!({
+            "event_id": "sbi-fixture",
+            "interface": "SBI",
+            "protocol": "SBI-HTTP2",
+            "source_endpoint": {"address": "192.0.2.1"},
+            "destination_endpoint": {"address": "192.0.2.2"}
+        });
+        fs::write(&path, format!("{raw}\n")).unwrap();
+
+        let registry = &state.inner.compact_index_registry;
+        let bundle = registry.ensure_tracking_for(&root, &[path.clone()]);
+        let flat = bundle.flat.as_ref().unwrap();
+        assert!(flat.claim_build());
+        flat.build_initial().unwrap();
+        assert!(bundle.all_ready());
+        assert!(bundle.lookup("sbi-fixture").is_some());
+
+        let event = json!({
+            "event_id": "sbi-fixture",
+            "protocol": "SBI-HTTP2",
+            "source_participant": "SMF"
+        });
+        let mut callflow = [event.clone()];
+        project_callflow_sbi_sources(&state, &mut callflow, &root, &[]);
+
+        let mut events = vec![event];
+        let raw_index = read_time_patch::RawEventIndex::from_jsonl_path(&path).unwrap();
+        read_time_patch::patch_flow_events(
+            &mut events,
+            &raw_index,
+            &oiran_endpoint_map(),
+            &Arc::new(read_time_patch::PatchCounters::new()),
+        );
+
+        assert_eq!(
+            [
+                (&events[0]["source_participant"], &events[0]["source_participant_provenance"]),
+                (&callflow[0]["source_participant"], &callflow[0]["source_participant_provenance"]),
+            ],
+            [(&json!("SMF"), &json!("persisted")); 2],
+        );
+    }
+
     fn operator_state() -> AppState {
         let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
