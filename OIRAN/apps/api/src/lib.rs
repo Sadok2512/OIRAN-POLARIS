@@ -10792,6 +10792,71 @@ mod tests {
             .unwrap();
         AppState::load(test_config(root, "registry-viewer")).unwrap()
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lot_29a_compact_index_follows_the_served_manifest() {
+        use live_probe::{CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = temporary_directory("lot-29a-compact-index");
+        let capture_root = fixture.join("captures");
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let root = base.join("dataset");
+        fs::create_dir_all(root.join("callflows")).unwrap();
+        fs::create_dir_all(root.join("event-shards")).unwrap();
+
+        let served = "event-shards/served.jsonl";
+        let record = b"{\"event_id\":\"served\"}\n";
+        fs::write(root.join(served), record).unwrap();
+        fs::write(root.join("event-shards/orphan.jsonl"), b"{\"event_id\":\"orphan\"}\n").unwrap();
+        fs::write(root.join("oiran_events.jsonl"), b"{\"event_id\":\"legacy\"}\n").unwrap();
+        let manifest = json!({
+            "dataset_id": CONTINUOUS_DATASET_ID,
+            "capture_id": CONTINUOUS_CAPTURE_ID,
+            "path": "",
+            "event_count": 1,
+            "event_shards": [{
+                "path": served, "event_count": 1, "bytes": record.len(),
+                "sha256": sha256_hex(record),
+            }],
+            "session_ids": [],
+            "decode_reports": {},
+            "checksums": {},
+            "state": "PARTIAL",
+        });
+        fs::write(root.join("dataset_manifest.json"), manifest.to_string()).unwrap();
+
+        let manager = CaptureManager::with_pseudonym_key_path(
+            capture_root.clone(), false, fixture.join("pseudonym.key"),
+        ).unwrap();
+        manager.recover_continuous_dataset_from_disk(&base).unwrap();
+        let mut config = test_config(&workspace, "lot-29a");
+        config.reference_dataset_enabled = false;
+        config.derived_import_root = fixture.clone();
+        config.capture_root = capture_root;
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        let (_, shards) = state.inner.capture_manager
+            .dataset_events_source(CONTINUOUS_DATASET_ID).unwrap();
+        let assert_only_served = |root: &FsPath, stage: &str| {
+            let bundle = state.inner.compact_index_registry.get(root).unwrap();
+            assert!(bundle.flat.is_none(), "{stage}: indexed an unlisted flat file");
+            let paths: Vec<_> = bundle.shards.iter().map(|index| index.path()).collect();
+            assert_eq!(paths, [root.join(served)], "{stage}: indexed unlisted shards");
+        };
+
+        prewarm_live_list_row_cache_locked(&state);
+        assert_only_served(&root, "prewarm");
+
+        let classic_root = fixture.join("classic");
+        fs::create_dir_all(classic_root.join("event-shards")).unwrap();
+        fs::write(classic_root.join(served), record).unwrap();
+        fs::write(classic_root.join("event-shards/orphan.jsonl"), record).unwrap();
+        let mut items = vec![json!({"event_id": "served"})];
+        apply_read_time_patch(
+            &state, &mut items, &classic_root, Some((classic_root.clone(), shards)),
+        );
+        assert_only_served(&classic_root, "classic enrichment");
+    }
+
     fn operator_state() -> AppState {
         let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
