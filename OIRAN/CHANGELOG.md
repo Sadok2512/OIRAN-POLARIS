@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.23.2 — preserve named SBI sources at read time (lot 28-3)
+
+- Resolve the SBI source by address, then by `consumer_nf`, then by its persisted name. The event and callflow projections label the last fallback `persisted`.
+
 ## oiran-api 2.23.1 — read-time PFCP siblings readable by /events/:id with the insertion predicate, and marked (lot 28-6, with its correction)
 
 - `/events/:id` and `/provenance` resolve a read-time PFCP sibling with the insertion predicate itself: for each session of a served dataset (or of the requested one), `insert_pfcp_siblings_into_callflow_for_shards` is replayed on its persisted callflow with its PFCP keys, and the id is returned only among the siblings so inserted. A raw PFCP event that no callflow serves stays 404. The owning session is now known and returned with the dataset.
