@@ -24846,6 +24846,55 @@ Content-Length: 0\r\n\
         }
     }
 
+    /// Lot 30a (ordre #10 7281501951 §3, option arbitrée en 7282379838 §3) —
+    /// chaque événement publié porte la sonde locale du registre, jamais une
+    /// valeur par défaut d'un décodeur. Sans `polaris.toml`, la sonde locale est
+    /// celle du registre (`LEGACY_LOCAL_PROBE_ID`).
+    fn published_probe_ids(bench: &RetentionBench0_7_0, dataset: &LiveDataset) -> BTreeSet<String> {
+        let mut probes = BTreeSet::new();
+        for shard in &dataset.event_shards {
+            for line in fs::read_to_string(bench.shard_file(shard)).unwrap().lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                probes.insert(event["probe_id"].as_str().unwrap_or("<absent>").to_owned());
+            }
+        }
+        probes
+    }
+
+    #[test]
+    fn published_events_carry_the_registered_local_probe_without_polaris_toml_30a() {
+        let bench = RetentionBench0_7_0::new("probe-id-registry-30a");
+        let (source, _, _) = corpus_0_7_0();
+        let dataset = bench.cycle(None, &[("N2.pcap-source.pcapng", source)]);
+        assert!(dataset.event_count > 0);
+        assert_eq!(
+            published_probe_ids(&bench, &dataset),
+            BTreeSet::from([LEGACY_LOCAL_PROBE_ID.to_owned()]),
+        );
+    }
+
+    #[test]
+    fn published_events_carry_the_configured_local_probe_even_without_stamp_events_30a() {
+        let mut bench = RetentionBench0_7_0::new("probe-id-configured-30a");
+        let identity = ProbeIdentity::configured(
+            Some(("probe-x".to_owned(), false)),
+            BTreeSet::from(["probe-x".to_owned()]),
+            BTreeMap::new(),
+        );
+        let root = bench._root.to_path_buf();
+        bench.manager = CaptureManager::with_pseudonym_key_path(root.clone(), false, root.join(".oiran-pseudonym.key"))
+            .unwrap()
+            .with_probe_identity(identity);
+        bench.manager.in_memory_session_events_limit.store(0, Ordering::SeqCst);
+        let (source, _, _) = corpus_0_7_0();
+        let dataset = bench.cycle(None, &[("N2.pcap-source.pcapng", source)]);
+        assert!(dataset.event_count > 0);
+        assert_eq!(published_probe_ids(&bench, &dataset), BTreeSet::from(["probe-x".to_owned()]));
+    }
+
     #[test]
     fn publication_records_retention_replacement_and_never_installs_an_unselected_shard() {
         let bench = RetentionBench0_7_0::new("retention-replacement-manifest");
