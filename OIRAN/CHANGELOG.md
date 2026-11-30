@@ -8,6 +8,7 @@
 - `oiran-decode/examples/decode_dataset.rs` (manual tool that regenerates `datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl`) writes `event.to_json()` without a stamp: rerun after 30a, it would write events with an empty `probe_id`. It is not run by any test or service; it must stamp a probe before its next use.
 - `stamp_events` in `polaris.toml`: field kept for compatibility, with no effect.
 - Without `polaris.toml`, as on the lab, new events carry `oiran-vprobe-local-01`: the same value 30b serves for the history. Capture never stops.
+- `vtap/Cargo.lock` refreshed (`cargo metadata --offline`, no build): only the workspace path crates move (the nine decoders, event-schema 1.13.2 with its `serde` dependency, oiran-decode 0.12.4); no registry crate changes. It was already behind production (decoder-ngap 0.6.3 vs 0.6.4), so `cargo test --locked` in `vtap` refused to run.
 - Version: proposed as 2.22.8, then 2.24.0 (#10 7284939519 §2); fixed at 2.25.0 at merge on 29a (2.24.1, `520d0f8`), the head that precedes it in the queue.
 
 ## oiran-api 2.24.1 — track only served event shards in compact indexes
