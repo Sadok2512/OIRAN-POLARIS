@@ -402,6 +402,7 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
     let mut procedures: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unresolved_fields = 0usize;
     let mut events = Vec::new();
+    let mut session_start = None;
     for event in &reconstruction.events {
         participants
             .entry(event.source_participant.clone())
@@ -430,6 +431,11 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
             .get(&event.event_id)
             .copied()
             .unwrap_or(Association::Unmatched);
+        if association == Association::Session
+            && session_start.map_or(true, |(timestamp_ns, _)| event.timestamp_ns < timestamp_ns)
+        {
+            session_start = Some((event.timestamp_ns, events.len()));
+        }
         events.push(CallFlowEvent {
             event_id: event.event_id.clone(),
             // 2.21.95 — propagation du champ depuis EventRecord.
@@ -530,11 +536,14 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
         "UNKNOWN"
     };
     correlation_status.insert("E2E".into(), e2e.into());
-    let session_timestamps: Vec<_> = events
+    let start_timestamp = session_start
+        .map(|(_, index)| events[index].timestamp.clone())
+        .unwrap_or_default();
+    let end_timestamp = events
         .iter()
-        .filter(|e| e.association == Association::Session)
-        .map(|e| e.timestamp.clone())
-        .collect();
+        .rfind(|event| event.association == Association::Session)
+        .map(|event| event.timestamp.clone())
+        .unwrap_or_default();
     let participant_list = participants
         .into_iter()
         .map(|(role, addresses)| Participant {
@@ -556,8 +565,8 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
         callflow_id: format!("cf-{}", reconstruction.session_id),
         session_id: reconstruction.session_id.clone(),
         technology: "5G SA".into(),
-        start_timestamp: session_timestamps.first().cloned().unwrap_or_default(),
-        end_timestamp: session_timestamps.last().cloned().unwrap_or_default(),
+        start_timestamp,
+        end_timestamp,
         participants: participant_list,
         interfaces: interfaces.into_iter().collect(),
         procedures: procedure_list,
@@ -945,6 +954,35 @@ mod tests {
             ),
             "FAILURE"
         );
+    }
+
+    #[test]
+    fn session_start_uses_the_earliest_timestamp_in_canonical_order_28_4() {
+        let mut first = lte_event("canonical-first", "N2", "NGAP", "InitialUEMessage", 30);
+        first.capture_id = "capture-a".into();
+        let mut earlier = lte_event("earliest", "N2", "NGAP", "UplinkNASTransport", 10);
+        earlier.capture_id = "capture-b".into();
+        earlier.timestamp.clear();
+        let mut reconstruction = session_engine::reconstruct(
+            vec![earlier, first],
+            session_engine::ReconstructionHints::default(),
+        );
+        for event in &reconstruction.events {
+            reconstruction
+                .association
+                .insert(event.event_id.clone(), Association::Session);
+        }
+
+        let flow = build_callflow(&reconstruction, Vec::new());
+
+        assert_eq!(
+            flow.events
+                .iter()
+                .map(|event| event.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["canonical-first", "earliest"],
+        );
+        assert_eq!(flow.start_timestamp, flow.events[1].timestamp);
     }
 
     #[test]

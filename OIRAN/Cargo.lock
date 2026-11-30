@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "callflow-schema"
-version = "1.5.4"
+version = "1.5.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.22.2"
+version = "2.22.3"
 dependencies = [
  "axum",
  "callflow-renderer",
