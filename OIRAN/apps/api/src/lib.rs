@@ -20976,6 +20976,95 @@ mod tests {
         );
     }
 
+    /// 2.23.1 v3b (lot 28-6, FAIL CLAUDE1 #10 7293822062) — le repli de
+    /// `/events/:id` interroge l'index compact LIÉ au manifeste servi : il ne
+    /// suit que les fichiers d'events listés, et un shard publié après le
+    /// premier appel est suivi au suivant. Sinon un frère PFCP servi par
+    /// `/callflow` depuis un shard neuf rendrait un 404 muet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sibling_lookup_index_follows_the_served_manifest_28_6() {
+        use live_probe::{CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = temporary_directory("lot-28-6-v3b-index");
+        let _cleanup = AutoRemoveDir::new(fixture.clone());
+        let capture_root = fixture.join("captures");
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let root = base.join("dataset");
+        fs::create_dir_all(root.join("callflows")).unwrap();
+        fs::create_dir_all(root.join("event-shards")).unwrap();
+        let served = "event-shards/served.jsonl";
+        let later = "event-shards/later.jsonl";
+        let served_record = b"{\"event_id\":\"served\"}\n";
+        let later_record = b"{\"event_id\":\"later\"}\n";
+        fs::write(root.join(served), served_record).unwrap();
+        fs::write(root.join("event-shards/orphan.jsonl"), b"{\"event_id\":\"orphan\"}\n").unwrap();
+        fs::write(root.join("oiran_events.jsonl"), b"{\"event_id\":\"legacy\"}\n").unwrap();
+        let write_manifest = |shards: &[(&str, &[u8])]| {
+            let manifest = json!({
+                "dataset_id": CONTINUOUS_DATASET_ID,
+                "capture_id": CONTINUOUS_CAPTURE_ID,
+                "path": "",
+                "event_count": shards.len(),
+                "event_shards": shards.iter().map(|(path, record)| json!({
+                    "path": path, "event_count": 1, "bytes": record.len(),
+                    "sha256": sha256_hex(record),
+                })).collect::<Vec<_>>(),
+                "session_ids": [],
+                "decode_reports": {},
+                "checksums": {},
+                "state": "PARTIAL",
+            });
+            fs::write(root.join("dataset_manifest.json"), manifest.to_string()).unwrap();
+        };
+        write_manifest(&[(served, served_record)]);
+        let manager = CaptureManager::with_pseudonym_key_path(
+            capture_root.clone(), false, fixture.join("pseudonym.key"),
+        ).unwrap();
+        manager.recover_continuous_dataset_from_disk(&base).unwrap();
+        let mut config = test_config(&workspace, "lot-28-6-v3b");
+        config.reference_dataset_enabled = false;
+        config.derived_import_root = fixture.clone();
+        config.capture_root = capture_root;
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        let tracked = |stage: &str| -> (bool, Vec<PathBuf>) {
+            let bundle = state
+                .inner
+                .compact_index_registry
+                .get(&root)
+                .unwrap_or_else(|| panic!("{stage} : l'index compact du jeu servi n'est pas suivi"));
+            // `ensure_tracking_for` range les chemins triés : on compare triés.
+            let mut paths: Vec<PathBuf> =
+                bundle.shards.iter().map(|index| index.path().to_path_buf()).collect();
+            paths.sort();
+            (bundle.flat.is_some(), paths)
+        };
+
+        // Un identifiant inconnu : le repli fait suivre l'index du jeu servi
+        // (404 ou 503 selon sa construction, sans importance ici).
+        let _ = find_inserted_pfcp_sibling(&state, "evt-unknown-28-6d", None);
+        assert_eq!(
+            tracked("premier appel"),
+            (false, vec![root.join(served)]),
+            "premier appel : seuls les fichiers du manifeste servi sont suivis"
+        );
+
+        // Une publication ajoute un shard : l'appel suivant le suit.
+        fs::write(root.join(later), later_record).unwrap();
+        write_manifest(&[(served, served_record), (later, later_record)]);
+        state
+            .inner
+            .capture_manager
+            .recover_continuous_dataset_from_disk(&base)
+            .unwrap();
+        let _ = find_inserted_pfcp_sibling(&state, "evt-unknown-28-6d", None);
+        assert_eq!(
+            tracked("après publication"),
+            (false, vec![root.join(later), root.join(served)]),
+            "après publication : le shard neuf doit être suivi"
+        );
+    }
+
     /// 2.22.6 (lot 28-4b, ordre #10 7282157641 §2b) — le début et la fin SERVIS
     /// par `/callflow` couvrent les événements servis : un frère PFCP ajouté à
     /// la lecture, postérieur au dernier événement persisté, élargit la fin, sur
