@@ -2,7 +2,7 @@
 
 ## oiran-api 2.23.3 — preserve the UE context in session rows
 
-- Keep the UE context pseudonym separate from the subscriber pseudonym. Omit the UE pseudonym when the context is unknown.
+- Keep the UE context pseudonym separate from the subscriber pseudonym. Return `UNKNOWN` as the UE pseudonym when the context is unknown.
 
 ## oiran-api 2.23.2 — preserve named SBI sources at read time (lot 28-3)
 
