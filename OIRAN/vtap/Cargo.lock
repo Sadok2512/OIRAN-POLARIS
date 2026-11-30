@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-diameter"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "event-schema",
  "plugin-runtime",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-gtpu"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "event-schema",
  "plugin-runtime",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-gtpv2c"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "event-schema",
  "plugin-runtime",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-ngap"
-version = "0.6.3"
+version = "0.6.5"
 dependencies = [
  "decoder-nas",
  "decoder-s1ap",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-pfcp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "event-schema",
  "plugin-runtime",
@@ -145,14 +145,14 @@ dependencies = [
 
 [[package]]
 name = "decoder-rtp"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "event-schema",
 ]
 
 [[package]]
 name = "decoder-s1ap"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "decoder-nas",
  "event-schema",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-sbi"
-version = "0.4.10"
+version = "0.4.12"
 dependencies = [
  "decoder-ngap",
  "event-schema",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-sip"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "event-schema",
  "plugin-runtime",
@@ -186,8 +186,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "event-schema"
-version = "1.12.0"
+version = "1.13.2"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 
@@ -280,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.12.0"
+version = "0.12.4"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",
