@@ -3,7 +3,7 @@
 ## oiran-api 2.23.1 — read-time PFCP siblings readable by /events/:id with the insertion predicate, and marked (lot 28-6, with its correction)
 
 - `/events/:id` and `/provenance` resolve a read-time PFCP sibling with the insertion predicate itself: for each session of a served dataset (or of the requested one), `insert_pfcp_siblings_into_callflow_for_shards` is replayed on its persisted callflow with its PFCP keys, and the id is returned only among the siblings so inserted. A raw PFCP event that no callflow serves stays 404. The owning session is now known and returned with the dataset.
-- The compact-index lookup of 2.22.5 is removed. An unknown id now scans the sessions of the candidate datasets, through the cached PFCP index.
+- v3 (#10 7293629638 §1, gate ANR2 7293515399: 2 054 ms per unknown id over 84 sessions): the compact index is asked first. An id absent from the dataset, or a raw event that is not a PFCP sibling candidate (not PFCP, or a node message), answers 404 without loading any persisted callflow. A building index answers 503 `EVENT_INDEX_BUILDING`. For a real raw PFCP event, the insertion is replayed only in the sessions whose PFCP keys contain it (same interface, a shared `pfcp_sequence` or `seid`); the final predicate is still the replayed insertion.
 
 ### (history of lot 28-6, first candidate 2.22.5)
 

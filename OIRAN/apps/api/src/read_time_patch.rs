@@ -2398,6 +2398,42 @@ pub fn mark_inserted_pfcp_sibling(event: &mut Value) {
     }
 }
 
+/// 2.23.1 v3 (lot 28-6, ordre #10 7293629638 §1) — un événement brut ne peut
+/// être un frère inséré que s'il est PFCP et n'est pas un message de nœud
+/// (`reconcile_pfcp_siblings_for_shards` les écarte). Sans I/O.
+pub fn is_pfcp_sibling_candidate(raw: &Value) -> bool {
+    raw.get("protocol").and_then(Value::as_str) == Some("PFCP") && !is_pfcp_node_message(raw)
+}
+
+/// 2.23.1 v3 (lot 28-6) — conditions NÉCESSAIRES, sans I/O, pour que le PFCP
+/// brut `raw` soit inséré dans la session de clés `keys` : les préfiltres de
+/// `reconcile_pfcp_siblings_for_shards` (pas déjà connu, même interface, au
+/// moins une clé `pfcp_sequence` ou `seid` commune). L'allocation des SEID
+/// reste jugée par l'insertion rejouée, seule à décider.
+pub fn pfcp_raw_may_join_session(raw: &Value, keys: &PfcpSessionKeys) -> bool {
+    if !is_pfcp_sibling_candidate(raw) {
+        return false;
+    }
+    let Some(event_id) = raw.get("event_id").and_then(Value::as_str) else {
+        return false;
+    };
+    if event_id.is_empty() || keys.known_event_ids.contains(event_id) {
+        return false;
+    }
+    if keys.known_sequences.is_empty() && keys.known_seids.is_empty() {
+        return false;
+    }
+    let same_interface = match pfcp_interface_of(raw) {
+        Some(interface) => keys.known_interfaces.contains(&interface),
+        None => keys.known_interfaces.is_empty(),
+    };
+    if !same_interface {
+        return false;
+    }
+    let (sequences, seids) = matching_pfcp_keys(raw, &keys.known_sequences, &keys.known_seids);
+    !(sequences.is_empty() && seids.is_empty())
+}
+
 pub fn insert_pfcp_siblings_into_callflow_for_shards(
     events: &mut Vec<Value>,
     dataset_root: &Path,

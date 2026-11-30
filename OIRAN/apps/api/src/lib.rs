@@ -10143,21 +10143,60 @@ fn find_inserted_pfcp_sibling(
     id: &str,
     requested: Option<&str>,
 ) -> Result<Vec<(String, String, Value)>, Response> {
-    let mut populations: Vec<(String, Vec<String>)> = Vec::new();
+    // 2.23.1 v3 (lot 28-6, ordre #10 7293629638 §1) — l'index compact d'abord.
+    // Un identifiant absent du jeu, ou un événement brut qui n'est pas un PFCP
+    // candidat, n'est jamais un frère : 404 sans charger un seul call flow
+    // persisté (gate ANR2 7293515399 : 2 054 ms par identifiant inconnu sur 84
+    // sessions). Index en construction : 503 `EVENT_INDEX_BUILDING`. Pour un
+    // vrai PFCP brut, l'insertion n'est rejouée que dans les sessions dont les
+    // clés PFCP le contiennent ; le prédicat final reste celui de l'insertion.
+    let mut populations: Vec<(String, Vec<String>, Option<(PathBuf, Vec<live_probe::EventShard>)>)> =
+        Vec::new();
     let reference_id = state.reference_filter_dataset_id().to_owned();
     if state.inner.reference_dataset_root.is_some()
         && requested.is_none_or(|requested| requested == reference_id)
     {
-        populations.push((reference_id, state.inner.flows.keys().cloned().collect()));
+        populations.push((
+            reference_id,
+            state.inner.flows.keys().cloned().collect(),
+            reference_pfcp_sources(state).ok().flatten(),
+        ));
     }
     for dataset in state.inner.capture_manager.datasets() {
         if requested.is_some_and(|requested| requested != dataset.dataset_id) {
             continue;
         }
-        populations.push((dataset.dataset_id.clone(), dataset.session_ids.clone()));
+        populations.push((
+            dataset.dataset_id.clone(),
+            dataset.session_ids.clone(),
+            state.inner.capture_manager.dataset_events_source(&dataset.dataset_id),
+        ));
     }
     let mut found = Vec::new();
-    for (dataset, mut sessions) in populations {
+    for (dataset, mut sessions, source) in populations {
+        let Some((dataset_root, dataset_shards)) = source else {
+            continue;
+        };
+        let bundle = state.inner.compact_index_registry.ensure_tracking(&dataset_root);
+        spawn_compact_index_workers(
+            &state.inner.compact_index_registry,
+            &bundle,
+            Some((dataset_root, dataset_shards)),
+        );
+        if !bundle.all_ready() {
+            state
+                .inner
+                .read_time_patch_counters
+                .index_building_responses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(event_index_building());
+        }
+        let Some(raw) = bundle.lookup(id) else {
+            continue;
+        };
+        if !read_time_patch::is_pfcp_sibling_candidate(&raw) {
+            continue;
+        }
         sessions.sort();
         sessions.dedup();
         for session in sessions {
@@ -10181,6 +10220,9 @@ fn find_inserted_pfcp_sibling(
                 continue;
             }
             let keys = read_time_patch::collect_pfcp_session_keys(&persisted);
+            if !read_time_patch::pfcp_raw_may_join_session(&raw, &keys) {
+                continue;
+            }
             let mut served = persisted;
             if let Err(error) = read_time_patch::insert_pfcp_siblings_into_callflow_for_shards(
                 &mut served,
@@ -10200,6 +10242,20 @@ fn find_inserted_pfcp_sibling(
         }
     }
     Ok(found)
+}
+
+/// 2.23.1 v3 (lot 28-6) — l'index compact du jeu n'est pas encore prêt : un
+/// frère PFCP ne peut pas encore être cherché sans relire les call flows.
+fn event_index_building() -> Response {
+    let mut response = api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "EVENT_INDEX_BUILDING",
+        "the event index of this dataset is still being built, retry later",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    response
 }
 
 async fn correlation_edges(
