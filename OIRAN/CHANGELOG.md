@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.23.1 — track only served event shards in compact indexes
+
+- Bind read-time enrichment and session list prewarming to the served manifest. Retain support for legacy flat datasets and stop polling compact indexes after their generation is released.
+- Use the same served event paths for live seeding, read-time enrichment, and prewarming, including when a legacy dataset has no event file.
+
 ## oiran-api 2.23.0 — serve historical decoder probe defaults as the registered probe (lot 30b)
 
 - Read time only, nothing rewritten on disk. An event whose `probe_id` is one of the two historical decoder defaults (`oiran-vprobe-01`, `local-vprobe`) is served with the registry's probe when the registry declares exactly one probe, and `probe_id_provenance = "legacy_default_mapped"`. With several registered probes the value is kept and flagged `legacy_default`. A missing, empty or other `probe_id` is never touched.

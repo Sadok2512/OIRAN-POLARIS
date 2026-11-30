@@ -1321,7 +1321,7 @@ fn oiran_endpoint_map() -> HashMap<String, String> {
 /// La 2.14.11 construit UNE fois, au démarrage et en arrière-plan,
 /// un index compact `hash(event_id) → byte offset` par fichier
 /// JSONL de ce `dataset_root`. Les workers sont spawnés ici, au
-/// premier appel sur un root : `ensure_tracking` est idempotent, et
+/// premier appel pour les fichiers du manifeste servi : `ensure_tracking_for` est idempotent, et
 /// `claim_build` garantit qu'un seul worker tokio démarre par
 /// `CompactJsonlIndex`. Les mises à jour incrémentales
 /// (`extend_from_tail`) ont lieu toutes les
@@ -1438,32 +1438,16 @@ fn resolve_published_seed(state: &AppState, pseudonyms: &[String]) -> live_trace
         let Some(flow) = state.inner.capture_manager.callflow(dataset_id, &session.session_id) else {
             continue;
         };
-        let Some(root) = state.inner.capture_manager.dataset_root(dataset_id) else {
+        let Some((root, shards)) = state.inner.capture_manager.dataset_events_source(dataset_id) else {
             continue;
         };
-        // 2.21.177 (refus ANR1 #10 7146440592) — l'index est lié à la
-        // génération PUBLIÉE : les fichiers d'events du manifeste en vigueur
-        // (registre en mémoire). Un shard plus récent que l'index le fait
-        // reconstruire, au lieu d'être silencieusement absent.
-        let expected: Vec<PathBuf> = state
-            .inner
-            .capture_manager
-            .datasets()
-            .into_iter()
-            .find(|dataset| dataset.dataset_id == *dataset_id)
-            .map(|dataset| {
-                if dataset.event_shards.is_empty() {
-                    vec![root.join("oiran_events.jsonl")]
-                } else {
-                    dataset.event_shards.iter().map(|shard| root.join(&shard.path)).collect()
-                }
-            })
-            .unwrap_or_else(|| vec![root.join("oiran_events.jsonl")]);
+        // L'index et ses workers utilisent le même manifeste publié.
+        let expected = compact_event_paths(&root, &shards);
         let bundle = state.inner.compact_index_registry.ensure_tracking_for(&root, &expected);
         spawn_compact_index_workers(
             &state.inner.compact_index_registry,
             &bundle,
-            state.inner.capture_manager.dataset_events_source(dataset_id),
+            Some((root, shards)),
         );
         if !bundle.all_ready() {
             reason = "compact_index_building";
@@ -1506,11 +1490,18 @@ fn resolve_published_seed(state: &AppState, pseudonyms: &[String]) -> live_trace
     live_trace::PublishedSeed { events, stats }
 }
 
+fn compact_event_paths(root: &FsPath, shards: &[live_probe::EventShard]) -> Vec<PathBuf> {
+    if shards.is_empty() {
+        let flat = root.join("oiran_events.jsonl");
+        return flat.is_file().then_some(flat).into_iter().collect();
+    }
+    shards.iter().map(|shard| root.join(&shard.path)).collect()
+}
+
 fn apply_read_time_patch(
     state: &AppState,
     items: &mut Vec<Value>,
-    dataset_root: &std::path::Path,
-    pfcp_source: Option<(PathBuf, Vec<live_probe::EventShard>)>,
+    source: (PathBuf, Vec<live_probe::EventShard>),
 ) -> read_time_patch::PatchStatus {
     if items.is_empty() {
         return read_time_patch::PatchStatus::NotApplicable;
@@ -1523,11 +1514,11 @@ fn apply_read_time_patch(
     if wanted.is_empty() {
         return read_time_patch::PatchStatus::NotApplicable;
     }
-    let bundle = state
-        .inner
-        .compact_index_registry
-        .ensure_tracking(dataset_root);
-    spawn_compact_index_workers(&state.inner.compact_index_registry, &bundle, pfcp_source);
+    let (root, shards) = &source;
+    let expected = compact_event_paths(root, shards);
+    let registry = &state.inner.compact_index_registry;
+    let bundle = registry.ensure_tracking_for(root, &expected);
+    spawn_compact_index_workers(registry, &bundle, Some(source));
     if !bundle.all_ready() {
         state
             .inner
@@ -1641,10 +1632,14 @@ fn spawn_compact_index_workers(
                     return;
                 }
             }
-            // Boucle d'extension append-only.
+            // L'ancien index peut disparaître après un changement de manifeste.
+            let tracked_index = Arc::downgrade(&index);
+            drop(index);
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
-                let index_for_tail = index.clone();
+                let Some(index_for_tail) = tracked_index.upgrade() else {
+                    break;
+                };
                 let registry_for_tail = registry_clone.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Err(error) = index_for_tail.extend_from_tail() {
@@ -5029,7 +5024,8 @@ fn prewarm_live_list_row_cache_locked(state: &AppState) -> ListRowPrewarmStats {
             .capture_manager
             .dataset_root(&dataset.dataset_id)
         {
-            let bundle = state.inner.compact_index_registry.ensure_tracking(&root);
+            let expected = compact_event_paths(&root, &dataset.event_shards);
+            let bundle = state.inner.compact_index_registry.ensure_tracking_for(&root, &expected);
             spawn_compact_index_workers(
                 &state.inner.compact_index_registry,
                 &bundle,
@@ -5429,19 +5425,15 @@ fn live_list_row(
     // events, on patch via le raw JSONL du dataset_root,
     // puis on recalcule serving_node/serving_ran_node/
     // core_node depuis les participants patchés.
-    let patched_items: Option<Vec<Value>> = if let Some(dataset_root) = state
+    let patched_items: Option<Vec<Value>> = if let Some(source) = state
         .inner
         .capture_manager
-        .dataset_root(&dataset.dataset_id)
+        .dataset_events_source(&dataset.dataset_id)
     {
         if let Ok(serde_json::Value::Array(mut items)) =
             serde_json::to_value(&flow.events)
         {
-            let status =
-                apply_read_time_patch(
-                    &state, &mut items, &dataset_root,
-                    state.inner.capture_manager.dataset_events_source(&dataset.dataset_id),
-                );
+            let status = apply_read_time_patch(&state, &mut items, source);
             if matches!(status, read_time_patch::PatchStatus::Applied) {
                 let (serving_node, serving_ran_node, core_node) =
                     read_time_patch::recompute_session_participants(&items);
@@ -9135,8 +9127,8 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
     // lecture, par la même fonction que `/callflow`, sur la liste
     // persistée dans son ordre de stockage et AVANT tout ajout.
     read_time_patch::backfill_stable_event_keys_in_items(&mut items);
-    let patch_status = if let Some((root, _)) = sources.as_ref() {
-        apply_read_time_patch(state, &mut items, root, sources.clone())
+    let patch_status = if let Some(source) = sources.clone() {
+        apply_read_time_patch(state, &mut items, source)
     } else {
         read_time_patch::PatchStatus::NotApplicable
     };
@@ -10886,9 +10878,7 @@ mod tests {
         fs::write(classic_root.join(served), record).unwrap();
         fs::write(classic_root.join("event-shards/orphan.jsonl"), record).unwrap();
         let mut items = vec![json!({"event_id": "served"})];
-        apply_read_time_patch(
-            &state, &mut items, &classic_root, Some((classic_root.clone(), shards)),
-        );
+        apply_read_time_patch(&state, &mut items, (classic_root.clone(), shards));
         assert_only_served(&classic_root, "classic enrichment");
     }
 

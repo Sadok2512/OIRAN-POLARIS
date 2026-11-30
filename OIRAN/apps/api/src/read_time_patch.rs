@@ -1267,56 +1267,8 @@ impl CompactJsonlIndexRegistry {
         }
     }
 
-    /// Enregistre un `dataset_root` et retourne son set d'indexes. Si
-    /// c'est le premier appel pour ce root, crée les objets
-    /// `CompactJsonlIndex` pour `oiran_events.jsonl` + chaque shard
-    /// *existant au moment de l'appel* et renvoie le set. Les
-    /// workers de construction sont spawnés par
-    /// `spawn_background_build` séparément (pour que le constructeur
-    /// reste synchrone et sans dépendance tokio ; le callsite side
-    /// api::lib.rs choisit quand spawner).
-    pub fn ensure_tracking(&self, dataset_root: &Path) -> Arc<DatasetIndexes> {
-        let key = dataset_root
-            .canonicalize()
-            .unwrap_or_else(|_| dataset_root.to_path_buf());
-        {
-            let guard = self.tracked.lock().unwrap();
-            if let Some(existing) = guard.get(&key) {
-                return existing.clone();
-            }
-        }
-        let flat_path = dataset_root.join("oiran_events.jsonl");
-        let flat = if flat_path.is_file() {
-            Some(Arc::new(CompactJsonlIndex::new(flat_path)))
-        } else {
-            None
-        };
-        let mut shards: Vec<Arc<CompactJsonlIndex>> = Vec::new();
-        let shards_dir = dataset_root.join("event-shards");
-        if shards_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&shards_dir) {
-                let mut paths: Vec<PathBuf> = entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|path| {
-                        path.extension()
-                            .and_then(|value| value.to_str())
-                            .is_some_and(|value| value == "jsonl")
-                    })
-                    .collect();
-                paths.sort();
-                for shard_path in paths {
-                    shards.push(Arc::new(CompactJsonlIndex::new(shard_path)));
-                }
-            }
-        }
-        let bundle = Arc::new(DatasetIndexes { flat, shards });
-        let mut guard = self.tracked.lock().unwrap();
-        guard.entry(key).or_insert_with(|| bundle.clone()).clone()
-    }
-
-    /// 2.21.177 (refus ANR1 #10 7146440592) — comme `ensure_tracking`, mais
-    /// LIÉ à la génération publiée : `expected` est la liste exacte des
+    /// Enregistre un index compact par fichier de la génération publiée.
+    /// `expected` est la liste exacte des
     /// fichiers d'events du manifeste en vigueur (en mémoire, aucun
     /// `read_dir`). Si le jeu d'index suivi ne couvre pas exactement ces
     /// fichiers — un shard écrit par une publication ultérieure, ou un
