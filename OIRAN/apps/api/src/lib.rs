@@ -20628,6 +20628,17 @@ mod tests {
             .and_then(|id| id["value"].as_str())
             .unwrap()
             .to_owned();
+        // 2.22.7 (lot 28-6, objection ANR2 retenue en #10 7282379838 §2) — un
+        // PFCP brut du même jeu, dont la séquence ne correspond à AUCUN call flow
+        // persisté : il n'est jamais inséré, donc jamais lisible par
+        // `/events/:id`.
+        let mut unrelated = sibling.clone();
+        unrelated["event_id"] = json!("evt-pfcp-unrelated-28-6b");
+        for identifier in unrelated["session_identifiers"].as_array_mut().unwrap() {
+            if identifier["name"] == "pfcp_sequence" {
+                identifier["value"] = json!("999999");
+            }
+        }
         let reference = &sibling["packet_references"][0];
         let expected_sibling_key = event_schema::derive_stable_event_key(
             reference["source_file"].as_str().unwrap(),
@@ -20663,7 +20674,7 @@ mod tests {
         fs::write(&callflow_json_path, serde_json::to_vec_pretty(&callflow).unwrap()).unwrap();
         fs::write(dataset_dir.join("callflow.html"), b"<html>stub</html>").unwrap();
         fs::write(dataset_dir.join("synthetic.pcap"), b"\0").unwrap();
-        fs::write(dataset_dir.join("oiran_events.jsonl"), format!("{sibling}\n")).unwrap();
+        fs::write(dataset_dir.join("oiran_events.jsonl"), format!("{sibling}\n{unrelated}\n")).unwrap();
         fs::write(
             dataset_dir.join("scenario_manifest.json"),
             json!({
@@ -20767,6 +20778,28 @@ mod tests {
             let (status, body) = outcome;
             assert_eq!(status, StatusCode::OK, "{route} : body={body}");
             assert_eq!(body["data"]["event_id"], sibling_id.as_str(), "{route}");
+        }
+        // 2.22.7 — même prédicat que l'insertion : le PFCP sans call flow
+        // correspondant reste introuvable sur les deux routes.
+        for route in [
+            "/api/v1/events/evt-pfcp-unrelated-28-6b".to_owned(),
+            "/api/v1/events/evt-pfcp-unrelated-28-6b/provenance".to_owned(),
+        ] {
+            let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+            for _ in 0..200 {
+                let response = router(state.clone(), None)
+                    .oneshot(req(&route, true))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                outcome = (status, json_body(response).await);
+                if status != StatusCode::SERVICE_UNAVAILABLE {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let (status, body) = outcome;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route} : body={body}");
         }
     }
 
