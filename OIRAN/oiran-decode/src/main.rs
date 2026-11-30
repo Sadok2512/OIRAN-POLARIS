@@ -2,7 +2,7 @@ use oiran_decode::{decode_capture, write_jsonl_stamped, DecodeConfig};
 use std::{collections::HashMap, env, process};
 
 fn usage() {
-    eprintln!("usage: oiran-decode --input FILE --capture-id sha256:HEX --interface N2|N3|N4|SBI|S1-MME|S1-U|S11 --output FILE [--append] [--endpoint IP=FUNCTION]... [--probe-id ID] [--probe-type vprobe|phy|vtap] [--timestamp-source SRC]");
+    eprintln!("usage: oiran-decode --input FILE --capture-id sha256:HEX --interface N2|N3|N4|SBI|S1-MME|S1-U|S11 --output FILE [--append] [--endpoint IP=FUNCTION]... --probe-id ID [--probe-type vprobe|phy|vtap] [--timestamp-source SRC]");
 }
 fn main() {
     if let Err(e) = execute() {
@@ -64,6 +64,12 @@ fn execute() -> Result<(), String> {
     }
     let interface = interface.ok_or("--interface is required")?;
     let output = output.ok_or("--output is required")?;
+    // 0.12.4 (lot 30a, ordre #10 7281501951 §3) — aucun décodeur ne nomme plus
+    // de sonde : la sonde de chaque événement vient de `--probe-id`, obligatoire.
+    match stamp.probe_id.as_deref() {
+        Some(probe_id) if !probe_id.trim().is_empty() => {}
+        _ => return Err("--probe-id is required".into()),
+    }
     let input_path = std::path::PathBuf::from(&input);
     let stable_source_file = input_path
         .file_name()

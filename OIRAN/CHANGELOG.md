@@ -1,5 +1,15 @@
 # Changelog
 
+## oiran-api 2.25.0 / live-probe 0.7.18 / oiran-decode 0.12.4 / decoders — the probe of an event comes from configuration (lot 30a)
+
+- Decoders no longer name a probe: the twelve hard-coded defaults (`oiran-vprobe-01` in diameter, gtpu, gtpv2c, ngap, pfcp, rtp, s1ap, sip; `local-vprobe` in sbi) become empty. Patch bumps: decoder-diameter 0.2.9, decoder-gtpu 0.2.4, decoder-gtpv2c 0.1.4, decoder-ngap 0.6.5, decoder-pfcp 0.3.1, decoder-rtp 0.3.2, decoder-s1ap 0.3.2, decoder-sbi 0.4.12, decoder-sip 0.3.1.
+- `live-probe`: the local probe of the registry is ALWAYS stamped on ingested events. That is the probe of `polaris.toml` when it exists (M2 checks their agreement at startup), otherwise `oiran-vprobe-local-01`. `stamp_events` is still read but no longer decides anything. Ingestion refuses only if that id fails the probe id rule (`PROBE_ID_INVALID`). An event whose final `probe_id` is empty is refused at write time (`EVENT_PROBE_ID_MISSING`). vTAP keeps its manifest stamp, which already requires `probe_id`.
+- `oiran-decode`: `--probe-id` is required. Seven bench tools invoke the binary without it and must pass it before their next run: `S5_1_NATIVE_SLL2/tools/run_performance.py`, `S5_2_NATIVE_NAS/tools/{run_corpus,run_performance}.py`, `S5_3_NATIVE_SBI/tools/{run_corpus,run_performance}.py`, `TELCOLADDER_OIRAN_NATIVE_V2/tools/{extract_common_corpus,run_performance}.py` (all under `benchmarks/`, out of service). `S5_1_NATIVE_SLL2/tools/build_deliverables.py` and `TELCOLADDER_OIRAN_NATIVE_V2/tools/build_reports.py` only name it in report text.
+- `oiran-decode/examples/decode_dataset.rs` (manual tool that regenerates `datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl`) writes `event.to_json()` without a stamp: rerun after 30a, it would write events with an empty `probe_id`. It is not run by any test or service; it must stamp a probe before its next use.
+- `stamp_events` in `polaris.toml`: field kept for compatibility, with no effect.
+- Without `polaris.toml`, as on the lab, new events carry `oiran-vprobe-local-01`: the same value 30b serves for the history. Capture never stops.
+- Version: proposed as 2.22.8, then 2.24.0 (#10 7284939519 §2); fixed at 2.25.0 at merge on 29a (2.24.1, `520d0f8`), the head that precedes it in the queue.
+
 ## oiran-api 2.24.1 — track only served event shards in compact indexes
 
 - Bind read-time enrichment and session list prewarming to the served manifest. Retain support for legacy flat datasets and stop polling compact indexes after their generation is released.
