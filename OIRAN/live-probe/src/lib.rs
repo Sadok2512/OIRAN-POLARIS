@@ -22306,6 +22306,8 @@ Content-Length: 0\r\n\
             CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &dataset_dir,
             "dataset".into(), None, BTreeMap::new(), BTreeMap::new(), Vec::new(),
             Some(&[]), Vec::new(), 0, None, Vec::new(),
+            // 0.7.17 (lot 28-4b) — pas de jeu antérieur : la valeur est sans effet.
+            false,
         );
         TEST_RETENTION_DAYS.with(|days| days.set(None));
         let dataset = result.expect("publication without prior sessions needs no retained-ID staging");
@@ -22324,6 +22326,8 @@ Content-Length: 0\r\n\
                 CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &root.join(name),
                 name.into(), prior, BTreeMap::new(), BTreeMap::new(), Vec::new(),
                 paths, Vec::new(), 0, None, Vec::new(),
+                // 0.7.17 (lot 28-4b) — entrées de réparation : recopie à l'octet.
+                false,
             )
         };
         let prior_dir = root.join("prior");
@@ -22446,6 +22450,8 @@ Content-Length: 0\r\n\
             CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &dataset_dir,
             "dataset".into(), None, BTreeMap::new(), BTreeMap::new(), Vec::new(),
             None, Vec::new(), 0, None, Vec::new(),
+            // 0.7.17 (lot 28-4b) — pas de jeu antérieur : la valeur est sans effet.
+            false,
         ).unwrap();
         let discovery = dataset.discovery.as_ref().unwrap();
         let downlink = discovery.gtpu_tunnels.iter().find(|t| t.teid == dl_teid).unwrap();
