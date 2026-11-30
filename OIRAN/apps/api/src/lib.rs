@@ -1438,32 +1438,16 @@ fn resolve_published_seed(state: &AppState, pseudonyms: &[String]) -> live_trace
         let Some(flow) = state.inner.capture_manager.callflow(dataset_id, &session.session_id) else {
             continue;
         };
-        let Some(root) = state.inner.capture_manager.dataset_root(dataset_id) else {
+        let Some((root, shards)) = state.inner.capture_manager.dataset_events_source(dataset_id) else {
             continue;
         };
-        // 2.21.177 (refus ANR1 #10 7146440592) — l'index est lié à la
-        // génération PUBLIÉE : les fichiers d'events du manifeste en vigueur
-        // (registre en mémoire). Un shard plus récent que l'index le fait
-        // reconstruire, au lieu d'être silencieusement absent.
-        let expected: Vec<PathBuf> = state
-            .inner
-            .capture_manager
-            .datasets()
-            .into_iter()
-            .find(|dataset| dataset.dataset_id == *dataset_id)
-            .map(|dataset| {
-                if dataset.event_shards.is_empty() {
-                    vec![root.join("oiran_events.jsonl")]
-                } else {
-                    dataset.event_shards.iter().map(|shard| root.join(&shard.path)).collect()
-                }
-            })
-            .unwrap_or_else(|| vec![root.join("oiran_events.jsonl")]);
+        // L'index et ses workers utilisent le même manifeste publié.
+        let expected = compact_event_paths(&root, &shards);
         let bundle = state.inner.compact_index_registry.ensure_tracking_for(&root, &expected);
         spawn_compact_index_workers(
             &state.inner.compact_index_registry,
             &bundle,
-            state.inner.capture_manager.dataset_events_source(dataset_id),
+            Some((root, shards)),
         );
         if !bundle.all_ready() {
             reason = "compact_index_building";

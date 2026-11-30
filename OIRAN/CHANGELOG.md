@@ -3,6 +3,7 @@
 ## oiran-api 2.24.1 — track only served event shards in compact indexes
 
 - Bind read-time enrichment and session list prewarming to the served manifest. Retain support for legacy flat datasets and stop polling compact indexes after their generation is released.
+- Use the same served event paths for live seeding, read-time enrichment, and prewarming, including when a legacy dataset has no event file.
 
 ## oiran-api 2.22.3 / callflow-schema 1.5.5 — correct 5G session time bounds
 
