@@ -9433,6 +9433,28 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
             if let Some(pagination) = value.get_mut("pagination").and_then(Value::as_object_mut) {
                 pagination.insert("pfcp_siblings_rejected_seid".into(), json!(counts.rejected_seid));
             }
+            // 2.22.6 (lot 28-4b, ordre #10 7282157641 §2b) — le début et la fin
+            // SERVIS couvrent les événements servis de la session entière, frères
+            // PFCP compris, sur CHAQUE page (les frères ne sont insérés qu'en
+            // page 1, mais pour toute la session). Recalculés aussi pour un call
+            // flow recopié par une version antérieure.
+            if !persisted.is_empty() {
+                let mut served = persisted.clone();
+                if let Some((root, shards)) = sources.as_ref() {
+                    if let Err(error) = read_time_patch::insert_pfcp_siblings_into_callflow_for_shards(
+                        &mut served,
+                        root,
+                        shards,
+                        &session_keys,
+                    ) {
+                        return pfcp_index_unavailable("callflow", "served_bounds", &error);
+                    }
+                }
+                if let Some((start, end)) = read_time_patch::served_session_bounds(&persisted, &served) {
+                    value["start_timestamp"] = json!(start);
+                    value["end_timestamp"] = json!(end);
+                }
+            }
             let session_sibling_count = counts.added;
             if session_sibling_count > 0 {
                 let returned_events = value
@@ -20668,6 +20690,149 @@ mod tests {
             "evt-pfcp-resp".to_owned(),
             "n4_00007.pcapng|0|8|800|PFCP|0".to_owned()
         )));
+    }
+
+    /// 2.22.6 (lot 28-4b, ordre #10 7282157641 §2b) — le début et la fin SERVIS
+    /// par `/callflow` couvrent les événements servis : un frère PFCP ajouté à
+    /// la lecture, postérieur au dernier événement persisté, élargit la fin, sur
+    /// chaque page. Jusqu'à 2.22.3, l'en-tête restait celui du call flow
+    /// persisté (3 sessions au lab, ANR2 7281864774).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn served_callflow_bounds_cover_read_time_siblings_28_4b() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let dataset_name = format!("served-bounds-28-4b-{suffix}");
+        let dataset_dir_guard = AutoRemoveDir::new(workspace.join("datasets").join(&dataset_name));
+        let dataset_dir = dataset_dir_guard.as_pathbuf();
+        let session_id = "sess-served-bounds-28-4b";
+        let raw_events = fs::read_to_string(
+            workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl"),
+        )
+        .unwrap();
+        let sibling: Value = raw_events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["message_name"] == "PFCP Session Establishment Request")
+            .expect("le jeu porte un PFCP Session Establishment Request");
+        let sibling_seconds = sibling["timestamp"]["seconds"].as_i64().unwrap();
+        let sibling_nanos = sibling["timestamp"]["nanoseconds"].as_u64().unwrap();
+        let sibling_display = format!("{sibling_seconds}.{sibling_nanos:09}Z");
+        let sibling_sequence = sibling["session_identifiers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|id| id["name"] == "pfcp_sequence")
+            .and_then(|id| id["value"].as_str())
+            .unwrap()
+            .to_owned();
+        // Deux événements persistés AVANT le frère (1 s et 2 s après l'époque).
+        let persisted = |event_id: &str, interface: &str, protocol: &str, message: &str, seconds: i64, ie: Value| {
+            json!({
+                "event_id": event_id,
+                "timestamp": format!("{seconds}.000000000Z"),
+                "timestamp_ns": format!("{}", i128::from(seconds) * 1_000_000_000),
+                "interface": interface,
+                "protocol": protocol,
+                "message_name": message,
+                "source_participant": "UPF",
+                "destination_participant": "SMF",
+                "direction": "CORE_TO_CORE",
+                "decoded_ie_tree": ie,
+                "decoding_status": "DECODED",
+                "semantic_status": "EXACT",
+                "association": "SESSION",
+                "procedure_group": "PDU Session",
+                "packet_references": [{
+                    "source_file": format!("/var/lib/oiran/ring/{0}/{0}_00007.pcapng", interface.to_ascii_lowercase()),
+                    "packet_number": seconds as u64,
+                    "byte_offset": seconds as u64 * 100,
+                    "interface_id": 0u32,
+                    "captured_length": 64u32,
+                    "original_length": 64u32,
+                }],
+                "capture_id": "sha256:served-bounds-28-4b",
+                "decoder_name": "decoder",
+                "decoder_version": "0",
+                "raw_payload_reference": "sha256:payload",
+                "errors": [],
+            })
+        };
+        let callflow = json!({
+            "callflow_id": format!("cf-{session_id}"),
+            "session_id": session_id,
+            "technology": "5G SA",
+            "start_timestamp": "1.000000000Z",
+            "end_timestamp": "2.000000000Z",
+            "participants": [],
+            "interfaces": ["N2", "N4"],
+            "procedures": [],
+            "events": [
+                persisted("evt-ngap-284b", "N2", "NGAP", "InitialUEMessage", 1, json!([])),
+                persisted("evt-pfcp-resp-284b", "N4", "PFCP", "PFCP Session Establishment Response", 2,
+                    json!([{"name":"pfcp_sequence","value":sibling_sequence.clone()}])),
+            ],
+            "correlation_edges": [],
+            "correlation_status": {},
+            "decoder_versions": {},
+            "schema_version": "1.5.0",
+            "capture_references": ["sha256:served-bounds-28-4b"],
+            "accounting": {"source_events":2,"session_events":2,"background_events":0,"unmatched_events":0,"duplicate_events":0,"extra_events":0},
+            "unresolved_fields": 0,
+        });
+        let callflow_json_path = dataset_dir.join("callflow.json");
+        fs::write(&callflow_json_path, serde_json::to_vec_pretty(&callflow).unwrap()).unwrap();
+        fs::write(dataset_dir.join("callflow.html"), b"<html>stub</html>").unwrap();
+        fs::write(dataset_dir.join("synthetic.pcap"), b"\0").unwrap();
+        fs::write(dataset_dir.join("oiran_events.jsonl"), format!("{sibling}\n")).unwrap();
+        fs::write(
+            dataset_dir.join("scenario_manifest.json"),
+            json!({
+                "scenario_id": "served-bounds-28-4b",
+                "captures": [{
+                    "file": "synthetic.pcap",
+                    "capture_id": "sha256:served-bounds-28-4b",
+                    "name": "synthetic.pcap",
+                    "interface": "N2",
+                    "sha256": "0".repeat(64),
+                    "packet_count": 1,
+                    "size_bytes": 1,
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = test_config(workspace, &format!("registry-{dataset_name}"));
+        config.dataset_dir = dataset_dir.clone();
+        config.callflow_json = callflow_json_path.clone();
+        config.callflow_html = dataset_dir.join("callflow.html");
+        config.reference_dataset_enabled = true;
+        let state = AppState::load(config).expect("AppState::load");
+        // Page 1 (frère inséré) puis page 2 (curseur) : mêmes bornes servies.
+        let first = router(state.clone(), None)
+            .oneshot(req(&format!("/api/v1/sessions/{session_id}/callflow?limit=1"), true))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first = json_body(first).await;
+        assert!(
+            first["data"]["events"].as_array().unwrap().iter().any(|event| event["message_name"] == "PFCP Session Establishment Request"),
+            "le frère est servi en page 1 : {first}"
+        );
+        assert_eq!(first["data"]["start_timestamp"], "1.000000000Z", "page 1 : début");
+        assert_eq!(first["data"]["end_timestamp"], sibling_display.as_str(), "page 1 : fin = frère");
+        let cursor = first["data"]["pagination"]["next_cursor"].as_str().expect("page 2").to_owned();
+        let second = router(state.clone(), None)
+            .oneshot(req(&format!("/api/v1/sessions/{session_id}/callflow?limit=1&cursor={cursor}"), true))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let second = json_body(second).await;
+        assert_eq!(second["data"]["start_timestamp"], "1.000000000Z", "page 2 : début");
+        assert_eq!(second["data"]["end_timestamp"], sibling_display.as_str(), "page 2 : fin = frère");
     }
 
     /// 2.21.102 (défaut ANR1 #9 7044712668, ordre #9 7045732954 point 2) —

@@ -2282,6 +2282,58 @@ pub fn insert_pfcp_siblings_into_callflow_using_session_keys(
     insert_pfcp_siblings_into_callflow_for_shards(events, dataset_root, &shards, session_keys)
 }
 
+/// 2.22.6 (lot 28-4b, ordre #10 7282157641 §2b) — bornes SERVIES d'une
+/// session : minimum et maximum numériques de `timestamp_ns` sur les événements
+/// servis qui appartiennent à la session — les persistés `association = SESSION`
+/// et les frères PFCP ajoutés à la lecture (absents de `persisted`). Même règle
+/// d'égalité que `build_callflow` (premier dans l'ordre servi). Une heure
+/// affichée vide est reconstruite depuis `timestamp_ns`. `None` sans événement
+/// horodaté.
+pub fn served_session_bounds(persisted: &[Value], served: &[Value]) -> Option<(String, String)> {
+    let persisted_ids: BTreeSet<&str> = persisted
+        .iter()
+        .filter_map(|event| event.get("event_id").and_then(Value::as_str))
+        .collect();
+    let mut start: Option<(i128, usize)> = None;
+    let mut end: Option<(i128, usize)> = None;
+    for (index, event) in served.iter().enumerate() {
+        let id = event.get("event_id").and_then(Value::as_str).unwrap_or("");
+        let in_session = if persisted_ids.contains(id) {
+            event.get("association").and_then(Value::as_str) == Some("SESSION")
+        } else {
+            true
+        };
+        if !in_session {
+            continue;
+        }
+        let timestamp_ns = match event.get("timestamp_ns") {
+            Some(Value::String(text)) => text.trim().parse::<i128>().ok(),
+            Some(Value::Number(number)) => number.as_i64().map(i128::from),
+            _ => None,
+        };
+        let Some(timestamp_ns) = timestamp_ns else {
+            continue;
+        };
+        if start.map_or(true, |(earliest, _)| timestamp_ns < earliest) {
+            start = Some((timestamp_ns, index));
+        }
+        if end.map_or(true, |(latest, _)| timestamp_ns > latest) {
+            end = Some((timestamp_ns, index));
+        }
+    }
+    let display = |(timestamp_ns, index): (i128, usize)| {
+        match served[index].get("timestamp").and_then(Value::as_str) {
+            Some(text) if !text.is_empty() => text.to_owned(),
+            _ => format!(
+                "{}.{:09}Z",
+                timestamp_ns.div_euclid(1_000_000_000),
+                timestamp_ns.rem_euclid(1_000_000_000)
+            ),
+        }
+    };
+    Some((display(start?), display(end?)))
+}
+
 pub fn insert_pfcp_siblings_into_callflow_for_shards(
     events: &mut Vec<Value>,
     dataset_root: &Path,

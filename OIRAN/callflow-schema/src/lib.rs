@@ -394,6 +394,45 @@ pub struct CallFlow {
     pub unresolved_fields: usize,
 }
 
+/// callflow-schema 1.5.6 (lot 28-4b, ordre #10 7282157641 §2a) — même règle
+/// que `build_callflow` (28-4) pour un call flow DÉJÀ construit : début et fin
+/// = minimum et maximum numériques de `timestamp_ns` sur les événements
+/// `Association::Session`, le premier dans l'ordre des événements départageant
+/// les égalités. Une heure affichée vide est reconstruite depuis `timestamp_ns`
+/// (règle 1.5.4). `None` si aucun événement `Session` n'a de `timestamp_ns`
+/// lisible. Les événements ne sont pas modifiés.
+pub fn session_time_bounds(events: &[CallFlowEvent]) -> Option<(String, String)> {
+    let mut start: Option<(i128, usize)> = None;
+    let mut end: Option<(i128, usize)> = None;
+    for (index, event) in events.iter().enumerate() {
+        if event.association != Association::Session {
+            continue;
+        }
+        let Ok(timestamp_ns) = event.timestamp_ns.trim().parse::<i128>() else {
+            continue;
+        };
+        if start.map_or(true, |(earliest, _)| timestamp_ns < earliest) {
+            start = Some((timestamp_ns, index));
+        }
+        if end.map_or(true, |(latest, _)| timestamp_ns > latest) {
+            end = Some((timestamp_ns, index));
+        }
+    }
+    let display = |(timestamp_ns, index): (i128, usize)| {
+        let event = &events[index];
+        if event.timestamp.is_empty() {
+            format!(
+                "{}.{:09}Z",
+                timestamp_ns.div_euclid(1_000_000_000),
+                timestamp_ns.rem_euclid(1_000_000_000)
+            )
+        } else {
+            event.timestamp.clone()
+        }
+    };
+    Some((display(start?), display(end?)))
+}
+
 pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdge>) -> CallFlow {
     let mut participants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut interfaces = BTreeSet::new();
@@ -986,6 +1025,44 @@ mod tests {
             ["canonical-first", "earliest"],
         );
         assert_eq!(flow.start_timestamp, flow.events[1].timestamp);
+    }
+
+    #[test]
+    fn session_time_bounds_match_build_callflow_for_a_built_flow_28_4b() {
+        let records = [
+            ("latest", "capture-a", 30),
+            ("tied", "capture-b", 30),
+            ("earlier", "capture-c", 10),
+            ("unmatched", "capture-d", 40),
+        ];
+        let events = records.into_iter().map(|(id, capture, nanos)| {
+            let mut event = lte_event(id, "N2", "NGAP", "UplinkNASTransport", nanos);
+            event.capture_id = capture.into();
+            event
+        });
+        let mut reconstruction = session_engine::reconstruct(
+            events.collect(),
+            session_engine::ReconstructionHints::default(),
+        );
+        for (id, _, _) in records {
+            let association = if id == "unmatched" { Association::Unmatched } else { Association::Session };
+            reconstruction.association.insert(id.into(), association);
+        }
+        let mut flow = build_callflow(&reconstruction, Vec::new());
+        let built = (flow.start_timestamp.clone(), flow.end_timestamp.clone());
+        assert_eq!(session_time_bounds(&flow.events), Some(built.clone()));
+        // Un call flow recopié avec des bornes anciennes (ordre canonique) :
+        // le recalcul rend les bornes numériques, sans toucher aux événements.
+        flow.start_timestamp = "stale-start".into();
+        flow.end_timestamp = "stale-end".into();
+        let events_before = serde_json::to_value(&flow.events).unwrap();
+        assert_eq!(session_time_bounds(&flow.events), Some(built));
+        assert_eq!(serde_json::to_value(&flow.events).unwrap(), events_before);
+        // Aucun événement `Session` : rien à recalculer.
+        for event in &mut flow.events {
+            event.association = Association::Unmatched;
+        }
+        assert_eq!(session_time_bounds(&flow.events), None);
     }
 
     #[test]

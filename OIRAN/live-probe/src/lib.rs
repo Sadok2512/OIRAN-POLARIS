@@ -8496,6 +8496,8 @@ impl CaptureManager {
         let lte_count = lte_flows.len();
         let runtime_count = runtime_flows.len();
         let mut prior_copied = 0;
+        // 0.7.17 (lot 28-4b) — call flows recopiés dont les bornes ont été recalculées.
+        let mut prior_bounds_refreshed = 0usize;
         let mut retained_event_ids = None;
         for flow in lte_flows {
             let json_path = dataset_dir
@@ -8547,7 +8549,7 @@ impl CaptureManager {
                     .join(format!("{session_id}.json"));
                 let prior_html = prior_callflows
                     .join(format!("{session_id}.html"));
-                let flow: CallFlow =
+                let mut flow: CallFlow =
                     serde_json::from_slice(&fs::read(&prior_json).map_err(display_error)?)
                         .map_err(|error| error.to_string())?;
                 let mut all_present = true;
@@ -8568,24 +8570,46 @@ impl CaptureManager {
                 if !all_present {
                     continue;
                 }
-                atomic_write(
-                    &dataset_dir
-                        .join("callflows")
-                        .join(format!("{session_id}.json")),
-                    &fs::read(prior_json).map_err(display_error)?,
-                )?;
-                atomic_write(
-                    &dataset_dir
-                        .join("callflows")
-                        .join(format!("{session_id}.html")),
-                    &fs::read(prior_html).map_err(display_error)?,
-                )?;
+                // 0.7.17 (lot 28-4b, ordre #10 7282157641 §2a) — un call flow
+                // recopié tel quel garde les bornes de la version qui l'a écrit.
+                // Elles sont recalculées sur ses propres événements, avec la règle
+                // de `build_callflow` (minimum et maximum numériques des
+                // événements `Session`), sans relire les shards et sans toucher
+                // aux événements. Bornes inchangées : copie à l'octet, comme avant.
+                let refreshed = match callflow_schema::session_time_bounds(&flow.events) {
+                    Some((start, end))
+                        if start != flow.start_timestamp || end != flow.end_timestamp =>
+                    {
+                        flow.start_timestamp = start;
+                        flow.end_timestamp = end;
+                        true
+                    }
+                    _ => false,
+                };
+                let copied_json = dataset_dir
+                    .join("callflows")
+                    .join(format!("{session_id}.json"));
+                let copied_html = dataset_dir
+                    .join("callflows")
+                    .join(format!("{session_id}.html"));
+                if refreshed {
+                    atomic_write(
+                        &copied_json,
+                        &serde_json::to_vec_pretty(&flow).map_err(|error| error.to_string())?,
+                    )?;
+                    let html = callflow_renderer::render(&flow).map_err(|error| error.to_string())?;
+                    atomic_write(&copied_html, html.as_bytes())?;
+                    prior_bounds_refreshed += 1;
+                } else {
+                    atomic_write(&copied_json, &fs::read(prior_json).map_err(display_error)?)?;
+                    atomic_write(&copied_html, &fs::read(prior_html).map_err(display_error)?)?;
+                }
                 session_ids.push(session_id.clone());
                 prior_copied += 1;
             }
         }
         eprintln!(
-            "PUBLICATION_SESSION_SOURCES lte={lte_count} runtime={runtime_count} prior_copied={prior_copied}"
+            "PUBLICATION_SESSION_SOURCES lte={lte_count} runtime={runtime_count} prior_copied={prior_copied} prior_bounds_refreshed={prior_bounds_refreshed}"
         );
         eprintln!(
             "PUBLICATION_RETAINED_IDS retention_active={} membership_inserts={} chunks={} flushes={} mem_entries={}",

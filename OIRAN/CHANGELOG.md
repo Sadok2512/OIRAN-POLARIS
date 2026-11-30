@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.22.6 / callflow-schema 1.5.6 / live-probe 0.7.17 — session bounds for recopied callflows and read-time siblings (lot 28-4b)
+
+- `callflow-schema::session_time_bounds`: the 28-4 rule (numeric minimum and maximum of `timestamp_ns` over `Session` events, first in event order on ties, empty display rebuilt from `timestamp_ns`) for an already built callflow.
+- `live-probe`: a prior callflow recopied as is gets its start and end recomputed from its own events, without reading shards and without changing events. When the bounds change, the JSON is rewritten and the HTML re-rendered; otherwise the copy stays byte-identical. `PUBLICATION_SESSION_SOURCES` gains `prior_bounds_refreshed`.
+- `/sessions/:id/callflow`: start and end served cover the served events of the whole session, read-time PFCP siblings included, on every page. This costs one extra sibling lookup per request.
+- Parallel to the pending candidates 2.22.5 (28-6) and 2.23.0 (30b); renumbered when merged with the posed head.
+
 ## oiran-api 2.22.3 / callflow-schema 1.5.5 — correct 5G session time bounds
 
 - Use the earliest and latest numeric timestamps among persisted session-associated callflow events for the start and end. Break ties with the first event in canonical order and preserve the event order.
