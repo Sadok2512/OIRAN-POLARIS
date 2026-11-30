@@ -20670,6 +20670,150 @@ mod tests {
         )));
     }
 
+    /// 2.23.0 (lot 30b, ordre #10 7281501951 §3) — un événement persisté avec
+    /// une valeur par défaut historique de décodeur (`oiran-vprobe-01`,
+    /// `local-vprobe`) est servi avec la sonde du registre — qui n'en déclare
+    /// qu'une ici, `oiran-vprobe-local-01` — et la provenance
+    /// `legacy_default_mapped`, IDENTIQUEMENT sur `/callflow`, `/events`,
+    /// `/events/:id` et l'export. Un événement sans `probe_id` reste sans sonde.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_default_probe_ids_are_normalized_on_every_event_route_30b() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let dataset_name = format!("legacy-probe-ids-30b-{suffix}");
+        let dataset_dir_guard = AutoRemoveDir::new(workspace.join("datasets").join(&dataset_name));
+        let dataset_dir = dataset_dir_guard.as_pathbuf();
+        let session_id = "sess-legacy-probe-30b";
+        let persisted = |event_id: &str, interface: &str, protocol: &str, packet: u64, probe: Option<&str>| {
+            let mut event = json!({
+                "event_id": event_id,
+                "timestamp": "2026-11-30T14:00:00.000000000Z",
+                "timestamp_ns": "0",
+                "interface": interface,
+                "protocol": protocol,
+                "message_name": format!("{protocol} message"),
+                "source_participant": "AMF",
+                "destination_participant": "SMF",
+                "direction": "CORE_TO_CORE",
+                "decoded_ie_tree": [],
+                "decoding_status": "DECODED",
+                "semantic_status": "EXACT",
+                "association": "SESSION",
+                "procedure_group": "PDU Session",
+                "packet_references": [{
+                    "source_file": "/var/lib/oiran/ring/n2/n2_00001.pcapng",
+                    "packet_number": packet,
+                    "byte_offset": packet * 100,
+                    "interface_id": 0u32,
+                    "captured_length": 64u32,
+                    "original_length": 64u32,
+                }],
+                "capture_id": "sha256:legacy-probe-30b",
+                "decoder_name": "decoder",
+                "decoder_version": "0",
+                "raw_payload_reference": "sha256:payload",
+                "errors": [],
+            });
+            if let Some(probe) = probe {
+                event["probe_id"] = json!(probe);
+            }
+            event
+        };
+        let callflow = json!({
+            "callflow_id": format!("cf-{session_id}"),
+            "session_id": session_id,
+            "technology": "5G SA",
+            "start_timestamp": "2026-11-30T14:00:00Z",
+            "end_timestamp": "2026-11-30T14:00:01Z",
+            "participants": [],
+            "interfaces": ["N2", "SBI"],
+            "procedures": [],
+            "events": [
+                persisted("evt-ngap-30b", "N2", "NGAP", 1, Some("oiran-vprobe-01")),
+                persisted("evt-sbi-30b", "SBI", "SBI-HTTP2", 2, Some("local-vprobe")),
+                persisted("evt-none-30b", "N2", "NGAP", 3, None),
+            ],
+            "correlation_edges": [],
+            "correlation_status": {},
+            "decoder_versions": {},
+            "schema_version": "1.5.0",
+            "capture_references": ["sha256:legacy-probe-30b"],
+            "accounting": {"source_events":3,"session_events":3,"background_events":0,"unmatched_events":0,"duplicate_events":0,"extra_events":0},
+            "unresolved_fields": 0,
+        });
+        let callflow_json_path = dataset_dir.join("callflow.json");
+        fs::write(&callflow_json_path, serde_json::to_vec_pretty(&callflow).unwrap()).unwrap();
+        fs::write(dataset_dir.join("callflow.html"), b"<html>stub</html>").unwrap();
+        fs::write(dataset_dir.join("synthetic.pcap"), b"\0").unwrap();
+        fs::write(dataset_dir.join("oiran_events.jsonl"), b"").unwrap();
+        fs::write(
+            dataset_dir.join("scenario_manifest.json"),
+            json!({
+                "scenario_id": "legacy-probe-ids-30b",
+                "captures": [{
+                    "file": "synthetic.pcap",
+                    "capture_id": "sha256:legacy-probe-30b",
+                    "name": "synthetic.pcap",
+                    "interface": "N2",
+                    "sha256": "0".repeat(64),
+                    "packet_count": 1,
+                    "size_bytes": 1,
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = test_config(workspace, &format!("registry-{dataset_name}"));
+        config.dataset_dir = dataset_dir.clone();
+        config.callflow_json = callflow_json_path.clone();
+        config.callflow_html = dataset_dir.join("callflow.html");
+        config.reference_dataset_enabled = true;
+        let state = AppState::load(config).expect("AppState::load");
+        let get = |path: String| {
+            let state = state.clone();
+            async move {
+                let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+                for _ in 0..200 {
+                    let response = router(state.clone(), None).oneshot(req(&path, true)).await.unwrap();
+                    let status = response.status();
+                    outcome = (status, json_body(response).await);
+                    if status != StatusCode::SERVICE_UNAVAILABLE {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                assert_eq!(outcome.0, StatusCode::OK, "{path} : body={}", outcome.1);
+                outcome.1
+            }
+        };
+        let expected = |events: &[Value], route: &str| {
+            let by_id = |id: &str| events.iter().find(|event| event["event_id"] == id)
+                .unwrap_or_else(|| panic!("{route} : {id} absent"));
+            for id in ["evt-ngap-30b", "evt-sbi-30b"] {
+                assert_eq!(by_id(id)["probe_id"], "oiran-vprobe-local-01", "{route} : {id}");
+                assert_eq!(by_id(id)["probe_id_provenance"], "legacy_default_mapped", "{route} : {id}");
+            }
+            assert!(by_id("evt-none-30b").get("probe_id").is_none_or(Value::is_null), "{route} : jamais deviné");
+            assert!(by_id("evt-none-30b").get("probe_id_provenance").is_none(), "{route}");
+        };
+        let callflow = get(format!("/api/v1/sessions/{session_id}/callflow?limit=100")).await;
+        expected(callflow["data"]["events"].as_array().unwrap(), "callflow");
+        let events = get(format!("/api/v1/sessions/{session_id}/events?page_size=100")).await;
+        let items = events["data"]["items"].as_array().or_else(|| events["data"].as_array()).unwrap();
+        expected(items, "events");
+        let export = get(format!("/api/v1/exports/callflow/{session_id}")).await;
+        expected(export["events"].as_array().unwrap(), "export");
+        for id in ["evt-ngap-30b", "evt-sbi-30b"] {
+            let event = get(format!("/api/v1/events/{id}")).await;
+            assert_eq!(event["data"]["probe_id"], "oiran-vprobe-local-01", "/events/{id}");
+            assert_eq!(event["data"]["probe_id_provenance"], "legacy_default_mapped", "/events/{id}");
+        }
+    }
+
     /// 2.21.102 (défaut ANR1 #9 7044712668, ordre #9 7045732954 point 2) —
     /// clé sur **données stockées**. Un callflow persisté AVANT
     /// 2.21.91 (le champ `stable_event_key` est ABSENT du JSON disque)
