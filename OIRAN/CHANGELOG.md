@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.24.1 — track only served event shards in compact indexes
+
+- Bind read-time enrichment and session list prewarming to the served manifest. Retain support for legacy flat datasets and stop polling compact indexes after their generation is released.
+
 ## oiran-api 2.23.3 — preserve the UE context in session rows
 
 - Keep the UE context pseudonym separate from the subscriber pseudonym. Return `UNKNOWN` as the UE pseudonym when the context is unknown.
