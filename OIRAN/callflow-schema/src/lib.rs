@@ -948,6 +948,35 @@ mod tests {
     }
 
     #[test]
+    fn session_start_uses_the_earliest_timestamp_in_canonical_order_28_4() {
+        let mut first = lte_event("canonical-first", "N2", "NGAP", "InitialUEMessage", 30);
+        first.capture_id = "capture-a".into();
+        let mut earlier = lte_event("earliest", "N2", "NGAP", "UplinkNASTransport", 10);
+        earlier.capture_id = "capture-b".into();
+        earlier.timestamp.clear();
+        let mut reconstruction = session_engine::reconstruct(
+            vec![earlier, first],
+            session_engine::ReconstructionHints::default(),
+        );
+        for event in &reconstruction.events {
+            reconstruction
+                .association
+                .insert(event.event_id.clone(), Association::Session);
+        }
+
+        let flow = build_callflow(&reconstruction, Vec::new());
+
+        assert_eq!(
+            flow.events
+                .iter()
+                .map(|event| event.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["canonical-first", "earliest"],
+        );
+        assert_eq!(flow.start_timestamp, flow.events[1].timestamp);
+    }
+
+    #[test]
     fn lte_callflow_preserves_timestamp_order_and_session_scope() {
         let events = vec![
             lte_event("later", "S1-U", "GTP-U", "G-PDU", 30),
