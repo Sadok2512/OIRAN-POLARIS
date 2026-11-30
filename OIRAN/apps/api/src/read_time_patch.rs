@@ -641,6 +641,7 @@ pub fn patch_flow_events(
 
 pub fn sbi_source_participant<'a>(
     raw: &'a Value,
+    persisted_source: Option<&'a str>,
     endpoint_map: &'a HashMap<String, String>,
 ) -> Option<(&'a str, &'static str)> {
     if raw["protocol"].as_str() != Some("SBI-HTTP2") {
@@ -659,6 +660,8 @@ pub fn sbi_source_participant<'a>(
         (role, "address")
     } else if let Some(role) = raw["sbi"]["consumer_nf"].as_str().map(str::trim).filter(known) {
         (role, "sbi_consumer_nf")
+    } else if let Some(role) = persisted_source.filter(|name| known(&name.trim())) {
+        (role, "persisted")
     } else {
         ("Unknown endpoint", "unknown")
     })
@@ -751,7 +754,12 @@ fn patch_one(
             .filter(|name| !name.is_empty() && *name != "Unknown endpoint")
             .map(str::to_string)
     };
-    let sbi_source = sbi_source_participant(raw, endpoint_map);
+    let sbi_source = sbi_source_participant(
+        raw,
+        event["source_participant"].as_str(),
+        endpoint_map,
+    );
+    let sbi_source_provenance = sbi_source.map(|(_, provenance)| provenance);
     let new_source = sbi_source
         .map(|(name, _)| name.to_owned())
         .or_else(|| source.network_function.clone())
@@ -788,7 +796,7 @@ fn patch_one(
         );
     }
 
-    if let Some((_, provenance)) = sbi_source {
+    if let Some(provenance) = sbi_source_provenance {
         let field = "source_participant_provenance";
         if event_object.get(field).and_then(Value::as_str) != Some(provenance) {
             event_object.insert(field.into(), Value::String(provenance.into()));

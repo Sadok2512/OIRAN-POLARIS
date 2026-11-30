@@ -9366,7 +9366,7 @@ fn project_callflow_sbi_sources(
     for event in sbi {
         let raw = event["event_id"].as_str().and_then(|id| bundle.lookup(id));
         if let Some((name, provenance)) = raw.as_ref().and_then(|raw| {
-            read_time_patch::sbi_source_participant(raw, &map)
+            read_time_patch::sbi_source_participant(raw, event["source_participant"].as_str(), &map)
         }) {
             event["source_participant"] = Value::String(name.into());
             event["source_participant_provenance"] = Value::String(provenance.into());

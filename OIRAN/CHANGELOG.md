@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.22.8 — preserve named SBI sources at read time
+
+- Keep a persisted SBI source name when neither the address nor `consumer_nf` identifies it. Both event and callflow projections label this fallback `persisted`.
+
 ## oiran-api 2.22.4 — identify the SBI source in served callflows
 
 - Resolve the source participant by address first, then by the recorded SBI consumer NF. Expose `source_participant_provenance` on matched SBI observations.
