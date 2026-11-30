@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.22.2 — ship the persisted callflow timestamp fix
+
+- Include callflow-schema 1.5.4 so rebuilt callflows recover missing display timestamps from their stored nanoseconds.
+
 ## callflow-schema 1.5.4 — restore missing persisted callflow timestamps
 
 - Rebuild an empty event display timestamp from its Unix nanoseconds when constructing a callflow. Preserve existing display strings, nanoseconds, event order, and in-memory compaction. The schema version refreshes cached callflows at the next publication.
