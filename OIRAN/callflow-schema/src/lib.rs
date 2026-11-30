@@ -986,6 +986,46 @@ mod tests {
     }
 
     #[test]
+    fn session_end_uses_latest_session_timestamp_in_canonical_order_28_4() {
+        let records = [
+            ("latest", "capture-a", 30),
+            ("tied", "capture-b", 30),
+            ("earlier", "capture-c", 10),
+            ("unmatched", "capture-d", 40),
+        ];
+        let events = records.into_iter().map(|(id, capture, nanos)| {
+            let mut event = lte_event(id, "N2", "NGAP", "UplinkNASTransport", nanos);
+            event.capture_id = capture.into();
+            event.timestamp = format!("{id}-timestamp");
+            event
+        });
+        let mut reconstruction = session_engine::reconstruct(
+            events.collect(),
+            session_engine::ReconstructionHints::default(),
+        );
+        for (id, _, _) in records {
+            let association = if id == "unmatched" {
+                Association::Unmatched
+            } else {
+                Association::Session
+            };
+            reconstruction.association.insert(id.into(), association);
+        }
+
+        let flow = build_callflow(&reconstruction, Vec::new());
+
+        assert_eq!(
+            flow.events
+                .iter()
+                .map(|event| event.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["latest", "tied", "earlier", "unmatched"],
+        );
+        assert_eq!(flow.start_timestamp, "earlier-timestamp");
+        assert_eq!(flow.end_timestamp, "latest-timestamp");
+    }
+
+    #[test]
     fn lte_callflow_preserves_timestamp_order_and_session_scope() {
         let events = vec![
             lte_event("later", "S1-U", "GTP-U", "G-PDU", 30),
