@@ -9587,7 +9587,10 @@ async fn scoped_event(state: AppState, id: String, query: SessionDatasetQuery, p
         };
         if dataset.is_some() {
             data["dataset_id"] = json!(dataset_id);
-            data["session_id"] = json!(session_id);
+            // 2.22.5 (lot 28-6) — un frère inséré n'a pas de session connue ici.
+            if !session_id.is_empty() {
+                data["session_id"] = json!(session_id);
+            }
         }
         sanitize_value(&mut data);
         ok(data).into_response()
@@ -10102,12 +10105,158 @@ fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(St
             owners.insert(dataset, (session, value));
         }
     }
+    if owners.is_empty() {
+        // 2.22.5 (lot 28-6) — pas dans un call flow persisté : peut-être un
+        // frère PFCP ajouté à la lecture, que `/callflow` sert sans qu'il soit
+        // persisté. 2.22.7 : retrouvé par le prédicat de l'insertion, avec sa
+        // session.
+        for (dataset, session, event) in find_inserted_pfcp_sibling(state, id, requested)? {
+            owners.insert(dataset, (session, event));
+        }
+    }
     if owners.len() > 1 {
         return Err(scoped_failure(StatusCode::CONFLICT, "SESSION_AMBIGUOUS",
             "event exists in multiple datasets", &owners.into_keys().collect::<Vec<_>>()));
     }
     owners.pop_first().map(|(dataset, (session, event))| (dataset, session, event))
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "EVENT_NOT_FOUND", "unknown event id"))
+}
+
+/// 2.22.5 (lot 28-6, ordre #10 7281501951 §4) — un frère PFCP servi par
+/// `/callflow` est lisible par `/events/:id` et `/provenance`.
+/// 2.22.7 (objection ANR2 retenue, ordre #10 7282379838 §2) — avec le MÊME
+/// prédicat que l'insertion, et lui seul : pour chaque session d'un jeu servi
+/// (ou du seul jeu demandé), on rejoue `insert_pfcp_siblings_into_callflow_for_shards`
+/// sur son call flow persisté, avec ses clés PFCP, et l'identifiant n'est rendu
+/// que s'il figure parmi les frères ainsi insérés. Un PFCP brut qu'aucun
+/// parcours ne sert reste introuvable (404). La session est alors connue.
+fn find_inserted_pfcp_sibling(
+    state: &AppState,
+    id: &str,
+    requested: Option<&str>,
+) -> Result<Vec<(String, String, Value)>, Response> {
+    // 2.23.1 v3 (lot 28-6, ordre #10 7293629638 §1) — l'index compact d'abord.
+    // Un identifiant absent du jeu, ou un événement brut qui n'est pas un PFCP
+    // candidat, n'est jamais un frère : 404 sans charger un seul call flow
+    // persisté (gate ANR2 7293515399 : 2 054 ms par identifiant inconnu sur 84
+    // sessions). Index en construction : 503 `EVENT_INDEX_BUILDING`. Pour un
+    // vrai PFCP brut, l'insertion n'est rejouée que dans les sessions dont les
+    // clés PFCP le contiennent ; le prédicat final reste celui de l'insertion.
+    let mut populations: Vec<(String, Vec<String>, Option<(PathBuf, Vec<live_probe::EventShard>)>)> =
+        Vec::new();
+    let reference_id = state.reference_filter_dataset_id().to_owned();
+    if state.inner.reference_dataset_root.is_some()
+        && requested.is_none_or(|requested| requested == reference_id)
+    {
+        populations.push((
+            reference_id,
+            state.inner.flows.keys().cloned().collect(),
+            reference_pfcp_sources(state).ok().flatten(),
+        ));
+    }
+    for dataset in state.inner.capture_manager.datasets() {
+        if requested.is_some_and(|requested| requested != dataset.dataset_id) {
+            continue;
+        }
+        populations.push((
+            dataset.dataset_id.clone(),
+            dataset.session_ids.clone(),
+            state.inner.capture_manager.dataset_events_source(&dataset.dataset_id),
+        ));
+    }
+    let mut found = Vec::new();
+    for (dataset, mut sessions, source) in populations {
+        let Some((dataset_root, dataset_shards)) = source else {
+            continue;
+        };
+        // v4 (ordre #10 7293892427 §2, FAIL CLAUDE1 7293822062) — index LIÉ à la
+        // génération servie, par la même fonction que les trois autres
+        // appelants : `compact_event_paths` sur la racine et les shards du même
+        // instantané `dataset_events_source`. Un shard publié après un premier
+        // appel est donc suivi, et son frère PFCP n'est jamais un faux 404.
+        let expected = compact_event_paths(&dataset_root, &dataset_shards);
+        let bundle = state
+            .inner
+            .compact_index_registry
+            .ensure_tracking_for(&dataset_root, &expected);
+        spawn_compact_index_workers(
+            &state.inner.compact_index_registry,
+            &bundle,
+            Some((dataset_root, dataset_shards)),
+        );
+        if !bundle.all_ready() {
+            state
+                .inner
+                .read_time_patch_counters
+                .index_building_responses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(event_index_building());
+        }
+        let Some(raw) = bundle.lookup(id) else {
+            continue;
+        };
+        if !read_time_patch::is_pfcp_sibling_candidate(&raw) {
+            continue;
+        }
+        sessions.sort();
+        sessions.dedup();
+        for session in sessions {
+            let Ok(owner) = resolve_session_owner(state, &session, Some(&dataset)) else {
+                continue;
+            };
+            let Ok(Some((root, shards))) = owner.pfcp_source(state) else {
+                continue;
+            };
+            let persisted = match &owner.source {
+                SessionSource::Reference => load_persisted_callflow_events(state, &session),
+                _ => owner
+                    .flow(state, &session)
+                    .and_then(|flow| serde_json::to_value(flow.events).ok())
+                    .and_then(|events| events.as_array().cloned())
+                    .unwrap_or_default(),
+            };
+            if persisted.is_empty()
+                || persisted.iter().any(|event| event["event_id"].as_str() == Some(id))
+            {
+                continue;
+            }
+            let keys = read_time_patch::collect_pfcp_session_keys(&persisted);
+            if !read_time_patch::pfcp_raw_may_join_session(&raw, &keys) {
+                continue;
+            }
+            let mut served = persisted;
+            if let Err(error) = read_time_patch::insert_pfcp_siblings_into_callflow_for_shards(
+                &mut served,
+                &root,
+                &shards,
+                &keys,
+            ) {
+                return Err(pfcp_index_unavailable("event", "insert_siblings", &error));
+            }
+            if let Some(event) = served.into_iter().find(|event| {
+                event["event_id"].as_str() == Some(id)
+                    && event["read_time_patch"]["inserted_pfcp_sibling"] == json!(true)
+            }) {
+                found.push((dataset.clone(), session, event));
+                break;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// 2.23.1 v3 (lot 28-6) — l'index compact du jeu n'est pas encore prêt : un
+/// frère PFCP ne peut pas encore être cherché sans relire les call flows.
+fn event_index_building() -> Response {
+    let mut response = api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "EVENT_INDEX_BUILDING",
+        "the event index of this dataset is still being built, retry later",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    response
 }
 
 async fn correlation_edges(

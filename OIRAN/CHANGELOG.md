@@ -1,5 +1,17 @@
 # Changelog
 
+## oiran-api 2.23.2 — read-time PFCP siblings readable by /events/:id with the insertion predicate, and marked (lot 28-6, with its correction)
+
+- `/events/:id` and `/provenance` resolve a read-time PFCP sibling with the insertion predicate itself: for each session of a served dataset (or of the requested one), `insert_pfcp_siblings_into_callflow_for_shards` is replayed on its persisted callflow with its PFCP keys, and the id is returned only among the siblings so inserted. A raw PFCP event that no callflow serves stays 404. The owning session is now known and returned with the dataset.
+- v3 (#10 7293629638 §1, gate ANR2 7293515399: 2 054 ms per unknown id over 84 sessions): the compact index is asked first. An id absent from the dataset, or a raw event that is not a PFCP sibling candidate (not PFCP, or a node message), answers 404 without loading any persisted callflow. A building index answers 503 `EVENT_INDEX_BUILDING`. For a real raw PFCP event, the insertion is replayed only in the sessions whose PFCP keys contain it (same interface, a shared `pfcp_sequence` or `seid`); the final predicate is still the replayed insertion.
+- v4 (#10 7293892427 §2, after 29a): the compact index asked by this fallback is the one bound to the served manifest, through `compact_event_paths` on the root and shards of the same `dataset_events_source` snapshot, like the three other callers. A shard published after a first lookup is followed, so its PFCP sibling is never a false 404 (FAIL CLAUDE1 7293822062).
+- Merged linearly on 29a (`b2f11e8`, API 2.23.1); version 2.23.2.
+
+### (history of lot 28-6, first candidate 2.22.5)
+
+- `GET /events/:id` and `/events/:id/provenance` also resolve a PFCP sibling inserted at read time: when the id is not in any persisted callflow, the raw events of each served dataset (or of the requested one) are looked up through the compact index bound to the served manifest. Only PFCP events are returned, converted as on insertion. A building index answers 503 `EVENT_INDEX_BUILDING`, never 404. The sibling has no known session here, so `session_id` is omitted.
+- Inserted siblings carry `read_time_patch.inserted_pfcp_sibling = true` on `/callflow` and `/events`; the read-time patch keeps the mark.
+- Merged on 30b (`ea71080`, API 2.23.0), version fixed at merge as ordered in #10 7284939519 §2.
 ## oiran-api 2.23.1 — track only served event shards in compact indexes
 
 - Bind read-time enrichment and session list prewarming to the served manifest. Retain support for legacy flat datasets and stop polling compact indexes after their generation is released.
