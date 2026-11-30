@@ -1,8 +1,8 @@
 # Changelog
 
-## oiran-api 2.22.3 / callflow-schema 1.5.5 — correct 5G session start
+## oiran-api 2.22.3 / callflow-schema 1.5.5 — correct 5G session time bounds
 
-- Use the earliest timestamp among persisted session-associated callflow events for the start. Preserve the canonical event order and existing end timestamp selection.
+- Use the earliest and latest numeric timestamps among persisted session-associated callflow events for the start and end. Break ties with the first event in canonical order and preserve the event order.
 
 ## oiran-api 2.22.2 — ship the persisted callflow timestamp fix
 

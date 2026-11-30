@@ -403,6 +403,7 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
     let mut unresolved_fields = 0usize;
     let mut events = Vec::new();
     let mut session_start = None;
+    let mut session_end = None;
     for event in &reconstruction.events {
         participants
             .entry(event.source_participant.clone())
@@ -431,10 +432,14 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
             .get(&event.event_id)
             .copied()
             .unwrap_or(Association::Unmatched);
-        if association == Association::Session
-            && session_start.map_or(true, |(timestamp_ns, _)| event.timestamp_ns < timestamp_ns)
-        {
-            session_start = Some((event.timestamp_ns, events.len()));
+        if association == Association::Session {
+            let bound = (event.timestamp_ns, events.len());
+            if session_start.map_or(true, |(timestamp_ns, _)| event.timestamp_ns < timestamp_ns) {
+                session_start = Some(bound);
+            }
+            if session_end.map_or(true, |(timestamp_ns, _)| event.timestamp_ns > timestamp_ns) {
+                session_end = Some(bound);
+            }
         }
         events.push(CallFlowEvent {
             event_id: event.event_id.clone(),
@@ -539,10 +544,8 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
     let start_timestamp = session_start
         .map(|(_, index)| events[index].timestamp.clone())
         .unwrap_or_default();
-    let end_timestamp = events
-        .iter()
-        .rfind(|event| event.association == Association::Session)
-        .map(|event| event.timestamp.clone())
+    let end_timestamp = session_end
+        .map(|(_, index)| events[index].timestamp.clone())
         .unwrap_or_default();
     let participant_list = participants
         .into_iter()
@@ -983,6 +986,46 @@ mod tests {
             ["canonical-first", "earliest"],
         );
         assert_eq!(flow.start_timestamp, flow.events[1].timestamp);
+    }
+
+    #[test]
+    fn session_end_uses_latest_session_timestamp_in_canonical_order_28_4() {
+        let records = [
+            ("latest", "capture-a", 30),
+            ("tied", "capture-b", 30),
+            ("earlier", "capture-c", 10),
+            ("unmatched", "capture-d", 40),
+        ];
+        let events = records.into_iter().map(|(id, capture, nanos)| {
+            let mut event = lte_event(id, "N2", "NGAP", "UplinkNASTransport", nanos);
+            event.capture_id = capture.into();
+            event.timestamp = format!("{id}-timestamp");
+            event
+        });
+        let mut reconstruction = session_engine::reconstruct(
+            events.collect(),
+            session_engine::ReconstructionHints::default(),
+        );
+        for (id, _, _) in records {
+            let association = if id == "unmatched" {
+                Association::Unmatched
+            } else {
+                Association::Session
+            };
+            reconstruction.association.insert(id.into(), association);
+        }
+
+        let flow = build_callflow(&reconstruction, Vec::new());
+
+        assert_eq!(
+            flow.events
+                .iter()
+                .map(|event| event.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["latest", "tied", "earlier", "unmatched"],
+        );
+        assert_eq!(flow.start_timestamp, "earlier-timestamp");
+        assert_eq!(flow.end_timestamp, "latest-timestamp");
     }
 
     #[test]
