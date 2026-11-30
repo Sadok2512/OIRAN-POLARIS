@@ -11031,6 +11031,91 @@ mod tests {
         assert_only_served(&classic_root, "classic enrichment");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sbi_source_28_3_preserves_persisted_name_on_both_paths() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap();
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dataset_dir = AutoRemoveDir::new(workspace.join("datasets").join(format!(
+            "sbi-source-28-3-{}-{suffix}", std::process::id()
+        )));
+        let root = dataset_dir.as_pathbuf();
+        let session_id = "sess-sbi-source-28-3";
+        let event_id = "evt-sbi-fixture";
+        let mut flow: Value =
+            serde_json::from_str(include_str!("../../../OIRAN_5G_E2E_CALLFLOW.json")).unwrap();
+        let mut event = flow["events"][0].clone();
+        event["event_id"] = json!(event_id);
+        event["interface"] = json!("SBI");
+        event["protocol"] = json!("SBI-HTTP2");
+        event["source_participant"] = json!("SMF");
+        flow["session_id"] = json!(session_id);
+        flow["events"] = json!([event]);
+        flow["accounting"]["source_events"] = json!(1);
+        flow["accounting"]["session_events"] = json!(1);
+        let path = root.join("oiran_events.jsonl");
+        let raw = json!({
+            "event_id": event_id,
+            "capture_id": "sha256:sbi-fixture",
+            "capture_point_id": "SBI",
+            "interface": "SBI",
+            "protocol": "SBI-HTTP2",
+            "timestamp": {"seconds": 1, "nanoseconds": 0, "raw_ticks": 1},
+            "message_name": "HTTP2 HEADERS",
+            "direction": "CORE_TO_CORE",
+            "decoding_status": "DECODED",
+            "decoder_name": "fixture",
+            "decoder_version": "0",
+            "raw_payload_reference": "sha256:sbi-fixture",
+            "packet_references": [],
+            "source_endpoint": {"address": "192.0.2.1"},
+            "destination_endpoint": {"address": "192.0.2.2"}
+        });
+        fs::write(&path, format!("{raw}\n")).unwrap();
+        fs::write(root.join("callflow.json"), flow.to_string()).unwrap();
+        fs::write(root.join("callflow.html"), "<html></html>").unwrap();
+        fs::write(root.join("synthetic.pcap"), b"\0").unwrap();
+        fs::write(root.join("scenario_manifest.json"), json!({
+            "scenario_id": "sbi-source-28-3",
+            "captures": [{
+                "file": "synthetic.pcap", "capture_id": "sha256:sbi-fixture",
+                "name": "synthetic.pcap", "interface": "SBI",
+                "sha256": "0".repeat(64), "packet_count": 1, "size_bytes": 1
+            }]
+        }).to_string()).unwrap();
+
+        let mut config = test_config(workspace, "registry-sbi-source-28-3");
+        config.dataset_dir = root.clone();
+        config.callflow_json = root.join("callflow.json");
+        config.callflow_html = root.join("callflow.html");
+        config.reference_dataset_enabled = true;
+        let state = AppState::load(config).unwrap();
+        let registry = &state.inner.compact_index_registry;
+        let bundle = registry.ensure_tracking_for(&root, &[path]);
+        let flat = bundle.flat.as_ref().unwrap();
+        assert!(flat.claim_build());
+        flat.build_initial().unwrap();
+        assert!(bundle.all_ready());
+        assert!(bundle.lookup(event_id).is_some());
+
+        let mut observed = Vec::new();
+        for (route, pointer) in [("events", "/data"), ("callflow", "/data/events")] {
+            let response = router(state.clone(), None)
+                .oneshot(req(&format!("/api/v1/sessions/{session_id}/{route}"), true))
+                .await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{route}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let events = body.pointer(pointer).and_then(Value::as_array).unwrap();
+            let event = events.iter().find(|event| event["event_id"] == event_id).unwrap();
+            observed.push((
+                event["source_participant"].clone(),
+                event["source_participant_provenance"].clone(),
+            ));
+        }
+        assert_eq!(observed, vec![(json!("SMF"), json!("persisted")); 2]);
+    }
+
     fn operator_state() -> AppState {
         let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
