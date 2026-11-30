@@ -20685,6 +20685,14 @@ mod tests {
         // PFCP brut du même jeu, dont la séquence ne correspond à AUCUN call flow
         // persisté : il n'est jamais inséré, donc jamais lisible par
         // `/events/:id`.
+        // 2.23.1 v3 — un événement brut NGAP du même jeu, absent du call flow
+        // persisté : connu de l'index compact, mais pas PFCP.
+        let non_pfcp: Value = raw_events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["protocol"] == "NGAP" && event["event_id"] != "evt-ngap-01")
+            .expect("le jeu porte un événement NGAP");
+        let non_pfcp_id = non_pfcp["event_id"].as_str().unwrap().to_owned();
         let mut unrelated = sibling.clone();
         unrelated["event_id"] = json!("evt-pfcp-unrelated-28-6b");
         for identifier in unrelated["session_identifiers"].as_array_mut().unwrap() {
@@ -20727,7 +20735,7 @@ mod tests {
         fs::write(&callflow_json_path, serde_json::to_vec_pretty(&callflow).unwrap()).unwrap();
         fs::write(dataset_dir.join("callflow.html"), b"<html>stub</html>").unwrap();
         fs::write(dataset_dir.join("synthetic.pcap"), b"\0").unwrap();
-        fs::write(dataset_dir.join("oiran_events.jsonl"), format!("{sibling}\n{unrelated}\n")).unwrap();
+        fs::write(dataset_dir.join("oiran_events.jsonl"), format!("{sibling}\n{unrelated}\n{non_pfcp}\n")).unwrap();
         fs::write(
             dataset_dir.join("scenario_manifest.json"),
             json!({
@@ -20854,6 +20862,62 @@ mod tests {
             let (status, body) = outcome;
             assert_eq!(status, StatusCode::NOT_FOUND, "{route} : body={body}");
         }
+        // 2.23.1 v3 (lot 28-6, ordre #10 7293629638 §1) — un identifiant
+        // inconnu, ou un événement brut qui n'est pas PFCP, rend 404 SANS
+        // charger un seul call flow persisté (gate ANR2 7293515399 : 2 054 ms
+        // par identifiant inconnu sur 84 sessions). Le call flow persisté de
+        // la session est remplacé par un tube nommé : l'ouvrir en lecture
+        // réveille l'écrivain ci-dessous, ce qui se voit.
+        let fifo = callflow_json_path.clone();
+        fs::remove_file(&fifo).unwrap();
+        let c_fifo = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str())).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+        let releasing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = {
+            let (fifo, releasing, loads) = (fifo.clone(), releasing.clone(), loads.clone());
+            std::thread::spawn(move || {
+                while !releasing.load(std::sync::atomic::Ordering::SeqCst) {
+                    let file = fs::OpenOptions::new().write(true).open(&fifo);
+                    if !releasing.load(std::sync::atomic::Ordering::SeqCst) {
+                        loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    drop(file);
+                }
+            })
+        };
+        for id in ["evt-unknown-28-6c", non_pfcp_id.as_str()] {
+            let route = format!("/api/v1/events/{id}");
+            let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+            for _ in 0..200 {
+                let response = router(state.clone(), None)
+                    .oneshot(req(&route, true))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                outcome = (status, json_body(response).await);
+                if status != StatusCode::SERVICE_UNAVAILABLE {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let (status, body) = outcome;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route} : body={body}");
+        }
+        let persisted_loads = loads.load(std::sync::atomic::Ordering::SeqCst);
+        releasing.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Libère l'écrivain s'il attend encore un lecteur.
+        let release = std::os::unix::fs::OpenOptionsExt::custom_flags(
+            fs::OpenOptions::new().read(true),
+            libc::O_NONBLOCK,
+        )
+        .open(&fifo);
+        writer.join().unwrap();
+        drop(release);
+        assert_eq!(
+            persisted_loads, 0,
+            "un identifiant inconnu ou non PFCP a fait charger un call flow persisté"
+        );
     }
 
     /// 2.22.6 (lot 28-4b, ordre #10 7282157641 §2b) — le début et la fin SERVIS
