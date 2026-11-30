@@ -9336,6 +9336,44 @@ async fn session_callflow(
         })
 }
 
+fn project_callflow_sbi_sources(
+    state: &AppState,
+    events: &mut [Value],
+    root: &std::path::Path,
+    shards: &[live_probe::EventShard],
+) {
+    let mut sbi = events
+        .iter_mut()
+        .filter(|event| event["protocol"].as_str() == Some("SBI-HTTP2"))
+        .peekable();
+    if sbi.peek().is_none() {
+        return;
+    }
+
+    let expected = if shards.is_empty() {
+        vec![root.join("oiran_events.jsonl")]
+    } else {
+        shards.iter().map(|shard| root.join(&shard.path)).collect()
+    };
+    let registry = &state.inner.compact_index_registry;
+    let bundle = registry.ensure_tracking_for(root, &expected);
+    spawn_compact_index_workers(registry, &bundle, None);
+    if !bundle.all_ready() {
+        return;
+    }
+
+    let map = oiran_endpoint_map();
+    for event in sbi {
+        let raw = event["event_id"].as_str().and_then(|id| bundle.lookup(id));
+        if let Some((name, provenance)) = raw.as_ref().and_then(|raw| {
+            read_time_patch::sbi_source_participant(raw, &map)
+        }) {
+            event["source_participant"] = Value::String(name.into());
+            event["source_participant_provenance"] = Value::String(provenance.into());
+        }
+    }
+}
+
 fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_CALLFLOW_PAGE_EVENTS);
     if !(1..=MAX_CALLFLOW_PAGE_EVENTS).contains(&limit) {
@@ -9459,6 +9497,9 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
                 }
             }
             if let Some(events) = value.get_mut("events").and_then(Value::as_array_mut) {
+                if let Some((root, shards)) = sources.as_ref() {
+                    project_callflow_sbi_sources(state, events, root, shards);
+                }
                 read_time_patch::fill_unknown_participants_by_interface(events);
             }
             if query.dataset_id.is_some() {

@@ -639,6 +639,31 @@ pub fn patch_flow_events(
     rewritten
 }
 
+pub fn sbi_source_participant<'a>(
+    raw: &'a Value,
+    endpoint_map: &'a HashMap<String, String>,
+) -> Option<(&'a str, &'static str)> {
+    if raw["protocol"].as_str() != Some("SBI-HTTP2") {
+        return None;
+    }
+
+    let source = &raw["source_endpoint"];
+    let known = |name: &&str| !name.trim().is_empty() && *name != "Unknown endpoint";
+    let address_role = source["address"]
+        .as_str()
+        .and_then(|address| endpoint_map.get(address))
+        .map(String::as_str)
+        .filter(known)
+        .or_else(|| source["network_function"].as_str().filter(known));
+    Some(if let Some(role) = address_role {
+        (role, "address")
+    } else if let Some(role) = raw["sbi"]["consumer_nf"].as_str().map(str::trim).filter(known) {
+        (role, "sbi_consumer_nf")
+    } else {
+        ("Unknown endpoint", "unknown")
+    })
+}
+
 fn patch_one(
     event: &mut Value,
     raw: &Value,
@@ -726,9 +751,10 @@ fn patch_one(
             .filter(|name| !name.is_empty() && *name != "Unknown endpoint")
             .map(str::to_string)
     };
-    let new_source = source
-        .network_function
-        .clone()
+    let sbi_source = sbi_source_participant(raw, endpoint_map);
+    let new_source = sbi_source
+        .map(|(name, _)| name.to_owned())
+        .or_else(|| source.network_function.clone())
         .or_else(|| known_participant("source_participant"))
         .unwrap_or_else(|| "Unknown endpoint".to_string());
     let new_destination = destination
@@ -760,6 +786,14 @@ fn patch_one(
             "destination_address".into(),
             Value::String(destination.address.clone()),
         );
+    }
+
+    if let Some((_, provenance)) = sbi_source {
+        let field = "source_participant_provenance";
+        if event_object.get(field).and_then(Value::as_str) != Some(provenance) {
+            event_object.insert(field.into(), Value::String(provenance.into()));
+            patched_fields.push(field);
+        }
     }
 
     let old_source = event_object
@@ -3295,6 +3329,42 @@ mod tests {
         }
         assert!(events[1]["message_name"].as_str().unwrap().starts_with("UnsupportedSbiOperation"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sbi_source_28_3_uses_address_then_header_with_provenance() {
+        let cases = [
+            ("mapped", "192.0.2.10", json!("AMF"), "SMF", "address"),
+            ("header", "192.0.2.11", json!("AMF"), "AMF", "sbi_consumer_nf"),
+            ("empty", "192.0.2.11", json!(" "), "Unknown endpoint", "unknown"),
+            ("absent", "192.0.2.11", Value::Null, "Unknown endpoint", "unknown"),
+        ];
+        let raw = cases.iter().map(|(id, address, consumer, _, _)| {
+            (id.to_string(), json!({
+                "event_id": id,
+                "interface": "SBI",
+                "protocol": "SBI-HTTP2",
+                "source_endpoint": {"address": address},
+                "destination_endpoint": {"address": "192.0.2.12"},
+                "sbi": {"consumer_nf": consumer}
+            }))
+        }).collect();
+        let index = RawEventIndex::from_map(raw);
+        let mut events: Vec<_> = cases.iter().map(|(id, ..)| {
+            json!({"event_id": id, "source_participant": "Unknown endpoint"})
+        }).collect();
+        let map = HashMap::from([("192.0.2.10".to_string(), "SMF".to_string())]);
+        let counters = Arc::new(PatchCounters::new());
+        patch_flow_events(&mut events, &index, &map, &counters);
+        assert_eq!(events[1]["source_participant"], "AMF");
+        for (event, (id, _, _, name, provenance)) in events.iter().zip(cases) {
+            assert_eq!(event["event_id"], id);
+            assert_eq!(event["source_participant"], name, "{id}");
+            assert_eq!(event["source_participant_provenance"], provenance, "{id}");
+        }
+        let first_projection = events.clone();
+        patch_flow_events(&mut events, &index, &map, &counters);
+        assert_eq!(events, first_projection);
     }
 
     /// 2.21.166 (ordre cœur #9 7135745591) — un participant nommé à la

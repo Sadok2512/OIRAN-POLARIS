@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.22.4 — identify the SBI source in served callflows
+
+- Resolve the source participant by address first, then by the recorded SBI consumer NF. Expose `source_participant_provenance` on matched SBI observations.
+
 ## oiran-api 2.22.3 / callflow-schema 1.5.5 — correct 5G session time bounds
 
 - Use the earliest and latest numeric timestamps among persisted session-associated callflow events for the start and end. Break ties with the first event in canonical order and preserve the event order.
