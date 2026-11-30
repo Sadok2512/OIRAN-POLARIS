@@ -2,7 +2,7 @@
 
 ## oiran-api 2.23.3 — preserve the UE context in session rows
 
-- Keep the UE context pseudonym separate from the subscriber pseudonym. Omit the UE pseudonym when the context is unknown.
+- Keep the UE context pseudonym separate from the subscriber pseudonym. Return `UNKNOWN` as the UE pseudonym when the context is unknown.
 
 ## oiran-api 2.22.3 / callflow-schema 1.5.5 — correct 5G session time bounds
 
