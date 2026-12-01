@@ -4343,7 +4343,12 @@ impl CaptureManager {
                 // dir-mtime gate is a CPU optimization for the
                 // read-only source case; native mode keeps its
                 // existing 5 s poll.
-                || config.native_segment_seconds.is_some();
+                || config.native_segment_seconds.is_some()
+                // M3d-2h-i (défaut 7311330570 §3) — un pcap vTAP fermé non
+                // publié ouvre aussi la porte : sans cela, une source dumpcap
+                // inactive bloquait le déclencheur vTAP plus bas. Évalué en
+                // dernier, sans effet sur les déclencheurs.
+                || self.has_unpublished_vtap_pcap(&base);
             if !scan_needed {
                 // Nothing changed on disk — behave as a quiet idle
                 // tick: backoff, sleep, continue.
@@ -7397,6 +7402,17 @@ impl CaptureManager {
     /// publication. Les rejets (manifeste, décodage) restent journalisés par
     /// la phase vTAP elle-même.
     fn unpublished_vtap_pcap(&self, base: &Path) -> Option<PathBuf> {
+        self.scan_unpublished_vtap_pcap(base, true)
+    }
+
+    /// M3d-2h-i (défaut 7311330570 §3) — même recherche, SANS effet de bord
+    /// sur les déclencheurs : la porte d'inactivité s'en sert pour s'ouvrir
+    /// quand un pcap vTAP fermé attend, sans consommer son déclenchement.
+    fn has_unpublished_vtap_pcap(&self, base: &Path) -> bool {
+        self.scan_unpublished_vtap_pcap(base, false).is_some()
+    }
+
+    fn scan_unpublished_vtap_pcap(&self, base: &Path, record_trigger: bool) -> Option<PathBuf> {
         // M3d-2c-ii (R4, V3 arbitré en 7311081387 §3) — l'état du worker dont
         // c'est la base (le local pour une autre base, comme avant). En V3,
         // seul le local a des répertoires vTAP.
@@ -7417,6 +7433,12 @@ impl CaptureManager {
             .vtap_publication_triggers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // M3d-2h-i — `(chemin, taille)` déjà vus publiés : la porte, appelée à
+        // chaque tick inactif, ne recalcule pas leur SHA-256.
+        let mut known_published = worker_state
+            .vtap_known_published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for vtap_dir in vtap_dirs {
             let Ok(entries) = crate::capture_source::VtapSource::ingestible_entries(&vtap_dir) else {
                 continue;
@@ -7427,16 +7449,19 @@ impl CaptureManager {
                     continue;
                 }
                 let key = (pcap.display().to_string(), size);
-                if triggers.contains(&key) {
+                if triggers.contains(&key) || known_published.contains(&key) {
                     continue;
                 }
                 let Ok(checksum) = sha256_hex_file(&pcap) else {
                     continue;
                 };
                 if published.contains(&checksum) {
+                    known_published.insert(key);
                     continue;
                 }
-                triggers.insert(key);
+                if record_trigger {
+                    triggers.insert(key);
+                }
                 return Some(pcap);
             }
         }
@@ -13426,6 +13451,8 @@ struct WorkerState {
     /// publication : un pcap que la phase vTAP rejette (manifeste absent,
     /// décodage en échec) ne relance pas une publication à chaque scan.
     vtap_publication_triggers: Mutex<BTreeSet<(String, u64)>>,
+    /// M3d-2h-i — pcaps vTAP `(chemin, taille)` déjà vus dans le jeu publié.
+    vtap_known_published: Mutex<BTreeSet<(String, u64)>>,
     /// 0.6.9 — segments dont l'échec de décodage a déjà été compté
     /// (`(chemin, taille)`), pour ne pas gonfler `ingestion_failures` à
     /// chaque cycle. Le log structuré, lui, sort à chaque cycle.
@@ -13497,6 +13524,7 @@ impl Default for WorkerState {
             runtime_evidence: Mutex::new(None),
             vtap_dirs: Mutex::new(Vec::new()),
             vtap_publication_triggers: Mutex::new(BTreeSet::new()),
+            vtap_known_published: Mutex::new(BTreeSet::new()),
             reported_segment_failures: Mutex::new(BTreeSet::new()),
             quarantined_segments: Mutex::new(BTreeMap::new()),
             sbi_hpack_carry_by_interface: Mutex::new(BTreeMap::new()),
