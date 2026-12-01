@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — a refused vTAP worker leaves no state (P21, order #10 7326951282)
+
+- The mode of a vTAP-only worker is set, or cleared for an ordinary worker, only once the worker lock is held. Until now a refused vTAP start left it set, and the next ordinary start of the same probe did not scan its source. No effect without a declared vTAP probe.
+
 ## oiran-api 2.26.3 / decoder-rtp 0.3.3 — RTP loss and jitter (RTP-1, order #10 7325441600)
 
 - RTP loss followed the last sequence number received: a wrap through zero counted 65,536 packets too many, and so did one reordered packet. It now follows RFC 3550 appendix A.1: advance, reordering and restart are separate, and an isolated stray packet hides no loss.

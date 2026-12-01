@@ -2671,17 +2671,25 @@ impl CaptureManager {
             .cloned()
             .ok_or("VTAP_PROBE_NOT_DECLARED")?;
         let worker = self.register_continuous_worker(probe_id)?;
-        self.worker_state(&worker)?
-            .vtap_only
-            .store(true, Ordering::Release);
         config.source_root = out_dir;
-        self.start_continuous_import_for(worker, config)
+        self.start_worker(worker, config, true)
     }
 
     fn start_continuous_import_for(
         &self,
         worker: ContinuousWorkerId,
+        config: ContinuousImportConfig,
+    ) -> Result<CaptureJob, String> {
+        self.start_worker(worker, config, false)
+    }
+
+    /// `vtap_only` : worker vTAP seul (P21 : son état n'est posé, ou effacé pour
+    /// un worker ordinaire, qu'une fois le verrou de worker tenu).
+    fn start_worker(
+        &self,
+        worker: ContinuousWorkerId,
         mut config: ContinuousImportConfig,
+        vtap_only: bool,
     ) -> Result<CaptureJob, String> {
         let is_local = worker.capture_id == self.local_continuous_worker().capture_id;
         // M3d-2c-i — le helper dumpcap est local : seul le worker local
@@ -2703,11 +2711,7 @@ impl CaptureManager {
         // M3d-2h-ii (réserve R5) — un worker vTAP seul ne balaie pas sa
         // source : seules ses bornes sont validées, un `out_dir` absent est
         // traité comme vide et journalisé une fois.
-        if self
-            .worker_state(&worker)?
-            .vtap_only
-            .load(Ordering::Acquire)
-        {
+        if vtap_only {
             config.validate_bounds(self.policy)?;
             if !config.source_root.is_dir() {
                 eprintln!(
@@ -2736,6 +2740,7 @@ impl CaptureManager {
         // worker toute sa vie. Refus = erreur explicite, aucun nettoyage.
         let worker_lock = WorkerLock::try_acquire(&base)?;
         let worker_state = self.worker_state(&worker)?;
+        worker_state.vtap_only.store(vtap_only, Ordering::Release);
         worker_state.stop.store(false, Ordering::Release);
         *worker_state.runtime_evidence.lock().unwrap() = config.runtime_pdu_evidence.clone();
         *worker_state.vtap_dirs.lock().unwrap() = config.vtap_out_dirs.clone();
