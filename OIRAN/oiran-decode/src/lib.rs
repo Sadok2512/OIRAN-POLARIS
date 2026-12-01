@@ -1078,7 +1078,10 @@ where
 }
 
 fn validate_config(config: &DecodeConfig) -> Result<(), String> {
-    if !config.capture_id.starts_with("sha256:") || config.capture_id.len() != 71 {
+    // X2a — une époque N3 en ligne n'est admise que sur les plans GTP-U.
+    let inline_n3 = matches!(config.interface.as_str(), "N3" | "S1-U" | "S5-U")
+        && event_schema::valid_inline_n3_capture_id(&config.capture_id);
+    if !inline_n3 && (!config.capture_id.starts_with("sha256:") || config.capture_id.len() != 71) {
         return Err("capture ID must be sha256: followed by 64 hex digits".into());
     }
     if !matches!(
@@ -1664,6 +1667,44 @@ fn packet_reference(packet: &CapturePacket) -> PacketReference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// X2a (ordre #10 7317860467) — une époque N3 en ligne est un `capture_id`
+    /// admis sur les plans GTP-U, et là seulement ; les autres formes restent
+    /// refusées.
+    #[test]
+    fn inline_n3_capture_ids_are_accepted_on_gtpu_planes_only_x2a() {
+        let check = |capture_id: &str, interface: &str| {
+            validate_config(&DecodeConfig {
+                input: "unused.pcap".into(),
+                capture_id: capture_id.into(),
+                interface: interface.into(),
+                endpoints: HashMap::new(),
+                stable_source_file: String::new(),
+            })
+            .is_ok()
+        };
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        for interface in ["N3", "S1-U", "S5-U"] {
+            assert!(check(epoch, interface), "{interface}");
+        }
+        for interface in ["N2", "N4", "SBI", "IMS"] {
+            assert!(!check(epoch, interface), "{interface}");
+        }
+        for refused in [
+            "n3:",
+            "n3:oiran-vprobe-n3-01:",
+            "n3:oiran-vprobe-n3-01:1764606900000",
+            "n3:oiran-vprobe-n3-01:20261201T163500",
+            "n3:Probe:20261201T163500Z",
+            "n3:a:20261201T163500Z",
+            "n3:probe-208930000000001:20261201T163500Z",
+            "n3:a:b:20261201T163500Z",
+            "sha256:ab",
+        ] {
+            assert!(!check(refused, "N3"), "{refused}");
+        }
+        assert!(check(&format!("sha256:{}", "ab".repeat(32)), "N3"));
+    }
 
     /// 2.21.107 — pcap classique (Ethernet) d'un seul datagramme UDP.
     fn single_udp_pcap(path: &std::path::Path, src_port: u16, dst_port: u16, payload: &[u8]) {
