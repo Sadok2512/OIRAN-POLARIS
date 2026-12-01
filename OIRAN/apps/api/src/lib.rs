@@ -15410,6 +15410,40 @@ mod tests {
         assert_eq!(run("n3:oiran-vprobe-n3-01:20261201T163500Z"), Ok(0));
     }
 
+    /// X2b-2b (CLAUDE1 7324330756, R1 et R2) — des événements `n3:` ne prennent
+    /// pas la place des autres dans le budget de lecture des identités, et ne
+    /// changent pas la signature de leur cache.
+    #[test]
+    fn inline_n3_events_take_no_identity_budget_x2b2b() {
+        let state = state();
+        let mut flow = state
+            .inner
+            .flows
+            .values()
+            .find(|flow| {
+                let mut events = flow.events.iter();
+                events.any(|event| !event.packet_references.is_empty())
+            })
+            .unwrap()
+            .clone();
+        flow.events
+            .retain(|event| !event.packet_references.is_empty());
+        flow.events.truncate(1);
+        flow.events[0].packet_references.truncate(1);
+        flow.events[0].packet_references[0].source_file =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into();
+        flow.events[0].capture_id = "sha256:file-capture".into();
+        let alone = identity_cache_signature(&flow);
+        let mut inline = flow.events[0].clone();
+        inline.capture_id = "n3:oiran-vprobe-n3-01:20261201T163500Z".into();
+        let file_event = flow.events.remove(0);
+        flow.events = vec![inline; 4096];
+        flow.events.push(file_event);
+        let read = tshark_identities(&state, "inline-n3-session", &flow, &|| false);
+        assert!(read.is_err(), "la capture de fichier doit être lue");
+        assert_eq!(identity_cache_signature(&flow), alone);
+    }
+
     #[tokio::test]
     async fn subscribers_include_lte_evidence_alongside_5g_flows() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
