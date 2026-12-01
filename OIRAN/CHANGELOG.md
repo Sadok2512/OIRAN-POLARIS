@@ -1,12 +1,12 @@
 # Changelog
 
-## Unreleased — RTP loss and jitter, decoder-rtp 0.3.3 (RTP-1, order #10 7325441600)
+## oiran-api 2.26.3 / decoder-rtp 0.3.3 — RTP loss and jitter (RTP-1, order #10 7325441600)
 
 - RTP loss followed the last sequence number received: a wrap through zero counted 65,536 packets too many, and so did one reordered packet. It now follows RFC 3550 appendix A.1: advance, reordering and restart are separate, and an isolated stray packet hides no loss.
 - RTP jitter treated the RTP timestamp difference as unsigned: one reordered packet raised it by hours. Differences are now signed; a restart or a stray packet is not measured.
 - `loss_count`, `loss_apparent` and `jitter_ns` of new events change on such flows only. Events already stored keep their values; their `decoder_version` is 0.3.2 or earlier. Event identities do not change.
 
-## Unreleased — a probe that would prevent the next start is refused (P15, order #10 7325548285)
+## oiran-api 2.26.3 — a probe that would prevent the next start is refused (P15, order #10 7325548285)
 
 - `POST /probes` refuses, with 409 `PROBE_REGISTRY_LOCAL_ID_MISMATCH`, a probe that claims the local probe under another identifier (`host` localhost and `mgmt_ip` 127.0.0.1, or the historical local identifier). Until now it was accepted, and the next start with a configured local probe failed.
 
