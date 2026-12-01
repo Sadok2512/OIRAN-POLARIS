@@ -15524,7 +15524,9 @@ mod tests {
         );
         let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join(".oiran-pseudonym.key"))
             .unwrap()
-            .clone();
+            .with_probe_identity(identity);
+        let started = manager.start_continuous_import(ContinuousImportConfig::bounded(source.to_path_buf()));
+        let local_vtap_dirs = manager.local_worker_state().vtap_dirs.lock().unwrap().clone();
         if started.is_ok() {
             let _ = manager.stop(CONTINUOUS_CAPTURE_ID, "operator");
             wait_for(|| manager.get(CONTINUOUS_CAPTURE_ID).is_some_and(|job| !job.state.active()));
