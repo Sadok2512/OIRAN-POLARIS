@@ -828,10 +828,7 @@ interfaces = [{{ label = "{label}", device = "mirror0" }}]
                 "cible elle-même",
                 n3("n3-a", "af_xdp", &target("n3-a"), "N3"),
             ),
-            (
-                "cible vTAP",
-                n3("n3-a", "af_xdp", &target("vtap-a"), "N3"),
-            ),
+            ("cible vTAP", n3("n3-a", "af_xdp", &target("vtap-a"), "N3")),
             (
                 "cible N3",
                 n3("n3-a", "af_xdp", control, "N3") + &n3("n3-b", "af_xdp", &target("n3-a"), "N3"),
