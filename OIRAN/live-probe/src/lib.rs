@@ -7452,15 +7452,10 @@ impl CaptureManager {
             Some(worker) => (worker.capture_id.clone(), self.worker_state(worker)?),
             None => (capture_id.to_owned(), Arc::new(WorkerState::default())),
         };
-        // Le snapshot des métriques HPACK exposé à l'API reste celui du worker
-        // local pour une capture ponctuelle (comportement d'avant, garde
-        // `process_capture_into_selected_without_import_state_decodes_all_sbi_files`) ;
-        // il est calculé sur SON état neuf. Résolu ici, hors de tout verrou de champ.
-        let snapshot_state = if is_continuous {
-            Arc::clone(&owner_state)
-        } else {
-            self.local_worker_state()
-        };
+        // M3d-2e (FAIL CLAUDE1 7311050782) — le snapshot des métriques HPACK
+        // est celui de l'état du worker : une capture ponctuelle l'écrit dans
+        // son état neuf, jeté avec elle, jamais dans celui du worker local.
+        let snapshot_state = Arc::clone(&owner_state);
         let prior_continuous = if is_continuous {
             if let Some(parent) = dataset_dir.parent() {
                 let current = parent.join("dataset");
