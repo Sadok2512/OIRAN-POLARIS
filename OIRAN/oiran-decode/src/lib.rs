@@ -2016,7 +2016,10 @@ Content-Length: 0\r\n\
         assert_eq!((table.len(), table.evicted()), (1, 0));
         let mut blind = epoch("3");
         feed(&mut blind, &mut SdpTable::bounded(8), second);
-        assert!(rtp(blind).is_empty(), "sans la table, l'appel est invisible");
+        assert!(
+            rtp(blind).is_empty(),
+            "sans la table, l'appel est invisible"
+        );
         let mut capped = epoch("4").with_max_rtp_flows(1);
         feed(&mut capped, &mut table, second);
         assert_eq!(capped.refused_rtp_flow_packets(), 40);
