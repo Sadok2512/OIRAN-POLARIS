@@ -17714,6 +17714,64 @@ mod tests {
         assert_eq!(failures, 1);
     }
 
+    /// M3d-2e (option A, arbitrage 7310486995 §1) — une capture ponctuelle
+    /// n'emprunte plus l'état du worker local : traitée pendant un import
+    /// continu, elle ne parcourt pas SES répertoires vTAP.
+    #[test]
+    fn a_one_shot_capture_reads_no_vtap_directory_of_the_local_worker_m3d2e() {
+        if skip_if_disk_too_full(
+            "a_one_shot_capture_reads_no_vtap_directory_of_the_local_worker_m3d2e",
+        ) {
+            return;
+        }
+        let root = temporary_root("m3d2e-one-shot-vtap");
+        let pcap_dir = root.join("pcaps");
+        let vtap_dir = root.join("vtap");
+        fs::create_dir_all(&pcap_dir).unwrap();
+        fs::create_dir_all(&vtap_dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        fs::copy(fixture.join("N2.pcapng"), pcap_dir.join("N2.pcapng")).unwrap();
+        let vtap_pcap = vtap_dir.join("vtap_SBI_20261117T150000Z.pcap");
+        fs::copy(fixture.join("N4.pcapng"), &vtap_pcap).unwrap();
+        fs::write(
+            crate::capture_source::append_vtap_manifest_suffix(&vtap_pcap),
+            br#"{"schema":"polaris.vtap.manifest.v1","probe_id":"oiran-vtap-lab-01","probe_type":"vtap","interface":"SBI","timestamp_source":"ebpf_monotonic","pcap":"vtap_SBI_20261117T150000Z.pcap","counters":{},"connections":[],"open_items":[]}"#,
+        )
+        .unwrap();
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.join("mgr"),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        *manager.local_worker_state().vtap_dirs.lock().unwrap() = vec![vtap_dir.clone()];
+        let dataset_dir = root.join("out/dataset-oneshot");
+        let dataset = manager
+            .process_capture_into_selected(
+                "live-1764590000000-0001",
+                "dataset-oneshot".into(),
+                &pcap_dir,
+                &dataset_dir,
+                dataset_dir.display().to_string(),
+                &[spec("N2", "br-n2", "NGAP", "gNB-AMF", "sctp")],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(dataset.checksums.contains_key("N2.pcapng"));
+        assert!(
+            !dataset
+                .checksums
+                .keys()
+                .any(|key| key.starts_with("vtap_SBI_")),
+            "une capture ponctuelle a lu le vTAP du worker local : {:?}",
+            dataset.checksums.keys().collect::<Vec<_>>()
+        );
+    }
+
     /// 0.6.11 (essai 7 FAIL lab, ANR2 #10 6953258407) — reproduit le lab :
     /// le seul segment dumpcap candidat est tronqué (rejeté à la
     /// pré-validation `CONTINUOUS_SEGMENT_NOT_FINALIZED`), donc aucun nouveau
