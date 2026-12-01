@@ -3644,6 +3644,35 @@ impl CaptureManager {
         Ok(report)
     }
 
+    /// M3d-2i (ordre #10 7315879446 §3, C9 du banc 7316162546) — empreintes
+    /// déjà publiées dans le jeu du worker LOCAL, pour un worker vTAP seul : un
+    /// pcap resté dans l'`out_dir` depuis la V3 (où le local lisait le vTAP)
+    /// n'est pas réingéré, l'historique n'est pas dupliqué. Vide pour tout
+    /// autre worker et sans jeu local publié. Un manifeste local illisible
+    /// fait échouer le cycle : pas de doublon par défaut.
+    fn local_published_checksums_for_vtap_only(
+        &self,
+        state: &WorkerState,
+    ) -> Result<BTreeSet<String>, String> {
+        if !state.vtap_only.load(Ordering::Acquire) {
+            return Ok(BTreeSet::new());
+        }
+        let manifest = self
+            .local_continuous_worker()
+            .base
+            .join("dataset/dataset_manifest.json");
+        let bytes = match fs::read(&manifest) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new());
+            }
+            Err(error) => return Err(format!("VTAP_LOCAL_MANIFEST_UNREADABLE: {error}")),
+        };
+        let dataset: LiveDataset = serde_json::from_slice(&bytes)
+            .map_err(|_| "VTAP_LOCAL_MANIFEST_INVALID".to_string())?;
+        Ok(dataset.checksums.into_values().collect())
+    }
+
     /// M3d-1a-i — identité du worker continu de ce gestionnaire (le local).
     pub fn local_continuous_worker(&self) -> ContinuousWorkerId {
         ContinuousWorkerId::local(&self.root, &self.probe_identity)
@@ -7542,11 +7571,18 @@ impl CaptureManager {
                     continue;
                 };
                 let published = published.get_or_insert_with(|| {
-                    fs::read(base.join("dataset/dataset_manifest.json"))
+                    let mut published = fs::read(base.join("dataset/dataset_manifest.json"))
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok())
                         .map(|dataset| dataset.checksums.into_values().collect::<BTreeSet<_>>())
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    // M3d-2i — un pcap déjà publié par le worker local n'ouvre
+                    // pas la porte d'un worker vTAP seul.
+                    published.extend(
+                        self.local_published_checksums_for_vtap_only(&worker_state)
+                            .unwrap_or_default(),
+                    );
+                    published
                 });
                 if published.contains(&checksum) {
                     known_published.insert(key);
@@ -7652,6 +7688,10 @@ impl CaptureManager {
             .as_ref()
             .map(|(_, dataset)| dataset.checksums.values().cloned().collect::<BTreeSet<_>>())
             .unwrap_or_default();
+        // M3d-2i — un worker vTAP seul ignore les pcaps déjà publiés au jeu local.
+        let local_published_checksums =
+            self.local_published_checksums_for_vtap_only(&owner_state)?;
+        let mut vtap_skipped_as_local = 0usize;
         prepare_dataset_directory(dataset_dir)?;
         let events_path = dataset_dir.join("oiran_events.jsonl");
         let decoded_spool_path = dataset_dir.join(".decoded-events.spool");
@@ -8263,6 +8303,10 @@ impl CaptureManager {
                 if is_continuous && prior_capture_checksums.contains(&checksum) {
                     continue;
                 }
+                if local_published_checksums.contains(&checksum) {
+                    vtap_skipped_as_local += 1;
+                    continue;
+                }
                 let capture_hash = format!("sha256:{checksum}");
                 let mut n3_aggregator = N3FlowAggregator::default();
                 let mut keepalive_aggregator = KeepaliveAggregator::default();
@@ -8354,6 +8398,16 @@ impl CaptureManager {
                 checksums.insert(key.clone(), checksum);
                 reports.insert(key, report);
             }
+        }
+        if vtap_skipped_as_local > 0 {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "VTAP_PCAPS_SKIPPED_ALREADY_IN_LOCAL_DATASET",
+                    "capture_id": capture_id,
+                    "count": vtap_skipped_as_local,
+                })
+            );
         }
         // 2.21.7 — persistance du journal mis à jour. On ne réécrit
         // le fichier QUE si une nouvelle entrée a été ajoutée dans
