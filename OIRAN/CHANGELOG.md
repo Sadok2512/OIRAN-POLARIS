@@ -2,7 +2,7 @@
 
 ## Unreleased — in-line N3 epochs, step X2b-1 (programme X, order #10 7317860467)
 
-- New pure module `live_probe::n3_epoch` (no I/O, no clock read): UTC-aligned epochs (60 s, grace 5 s, configurable), packet placement, closing on packet timestamps or on the clock once traffic has stopped for the grace, `n3:<probe>:<YYYYMMDDTHHMMSSZ>` identity computed from the epoch start. A closed epoch is never reopened: late packets are counted and not aggregated. Packets stamped beyond the clock plus the grace are counted and refused, since they would close every open epoch. Nothing uses it yet.
+- New pure module `live_probe::n3_epoch` (no I/O, no clock read): UTC-aligned epochs (60 s, grace 5 s, configurable), packet placement, closing on packet timestamps, or on the clock once the source itself has been idle without interruption for the grace (a blocked worker closes nothing); a packet's placement depends on the packets placed before it, not on when epochs are closed, `n3:<probe>:<YYYYMMDDTHHMMSSZ>` identity computed from the epoch start. A closed epoch is never reopened: late packets are counted and not aggregated. Packets stamped beyond the clock plus the grace are counted and refused, since they would close every open epoch. Nothing uses it yet.
 
 ## Unreleased — in-line N3 aggregation, step X1b (programme X, order #10 7317540592)
 

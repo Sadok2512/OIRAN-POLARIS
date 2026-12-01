@@ -5,9 +5,13 @@
 //! * Une époque est `[début, début + durée)`, alignée sur l'horloge UTC et
 //!   indépendante de la publication.
 //! * Elle se clôt sur l'horodatage des paquets (un paquet à `fin + grâce` ou
-//!   après), ou à l'horloge si le trafic s'est arrêté depuis la grâce.
+//!   après), ou à l'horloge si la SOURCE s'est dite inactive sans
+//!   interruption pendant la grâce (`source_idle`) : un worker bloqué, qui ne
+//!   lit pas sa source, ne clôt rien.
 //! * Une époque close n'est jamais rouverte : un paquet qui y tombe est
-//!   compté en retard et n'est pas agrégé.
+//!   compté en retard et n'est pas agrégé. Ce sort ne dépend que des paquets
+//!   déjà placés, pas du moment où `close_due` est appelé ; seule une clôture
+//!   à l'horloge dépend de l'horloge.
 //! * Un paquet horodaté plus loin que la grâce devant l'horloge est compté à
 //!   part et refusé : il clorait à tort toutes les époques ouvertes.
 
@@ -72,7 +76,9 @@ pub struct EpochWindows<T> {
     /// Toute époque qui commence avant est close.
     closed_before: u64,
     newest_packet_ns: Option<i128>,
-    last_arrival_ns: Option<i128>,
+    /// Première et dernière observation d'une source inactive, sans paquet
+    /// placé entre les deux.
+    idle: Option<(i128, i128)>,
     counters: EpochCounters,
 }
 
@@ -83,7 +89,7 @@ impl<T> EpochWindows<T> {
             open: BTreeMap::new(),
             closed_before: 0,
             newest_packet_ns: None,
-            last_arrival_ns: None,
+            idle: None,
             counters: EpochCounters::default(),
         }
     }
@@ -110,16 +116,22 @@ impl<T> EpochWindows<T> {
             return Placement::Future;
         };
         let start = seconds - seconds % self.config.length_seconds;
-        if start < self.closed_before {
+        let overdue_ns = i128::from(start + self.config.length_seconds) * NANOS + grace_ns;
+        if start < self.closed_before
+            || self
+                .newest_packet_ns
+                .is_some_and(|newest| overdue_ns <= newest)
+        {
             self.counters.late += 1;
             return Placement::Late;
         }
-        // Un paquet en retard ne repousse pas la clôture par inactivité.
-        self.last_arrival_ns = Some(self.last_arrival_ns.map_or(now_ns, |last| last.max(now_ns)));
         self.newest_packet_ns = Some(
             self.newest_packet_ns
                 .map_or(timestamp_ns, |newest| newest.max(timestamp_ns)),
         );
+        // Seul un paquet placé interrompt l'inactivité : un flot de paquets
+        // refusés ne retient pas les époques ouvertes.
+        self.idle = None;
         self.open.entry(start).or_insert_with(|| create(start));
         self.counters.placed += 1;
         Placement::Open(start)
@@ -129,15 +141,25 @@ impl<T> EpochWindows<T> {
         self.open.get_mut(&start)
     }
 
+    /// La source vient de se dire inactive (`PollOutcome::Idle`) : tout ce
+    /// qu'elle tenait a été lu.
+    pub fn source_idle(&mut self, now_ns: i128) {
+        self.idle = Some(match self.idle {
+            Some((since, last)) => (since, last.max(now_ns)),
+            None => (now_ns, now_ns),
+        });
+    }
+
     /// Clôt et rend, dans l'ordre, les époques échues.
-    pub fn close_due(&mut self, now_ns: i128) -> Vec<(u64, T)> {
+    pub fn close_due(&mut self) -> Vec<(u64, T)> {
         let grace_ns = i128::from(self.config.grace_seconds) * NANOS;
-        let idle = self
-            .last_arrival_ns
-            .is_some_and(|last| now_ns.saturating_sub(last) >= grace_ns);
         let mut watermark = self.newest_packet_ns.unwrap_or(0);
-        if idle {
-            watermark = watermark.max(now_ns);
+        // La dernière observation, pas l'horloge du moment : ce qui est arrivé
+        // depuis n'a pas été lu.
+        if let Some((since, last)) = self.idle {
+            if last.saturating_sub(since) >= grace_ns {
+                watermark = watermark.max(last);
+            }
         }
         let mut closed = Vec::new();
         while let Some((&start, _)) = self.open.first_key_value() {
@@ -233,16 +255,13 @@ mod tests {
             feed(&mut windows, ns(START + 64)),
             Placement::Open(START + 60)
         );
-        assert!(windows.close_due(ns(START + 64)).is_empty());
+        assert!(windows.close_due().is_empty());
         let reordered = windows.place(ns(START + 58), ns(START + 64), |_| Vec::new());
         assert_eq!(reordered, Placement::Open(START));
         feed(&mut windows, ns(START + 65));
-        let closed = windows.close_due(ns(START + 65));
+        let closed = windows.close_due();
         assert_eq!(closed, vec![(START, vec![ns(START + 59) + 999])]);
-        assert!(
-            windows.close_due(ns(START + 65)).is_empty(),
-            "une seule fois"
-        );
+        assert!(windows.close_due().is_empty(), "une seule fois");
     }
 
     #[test]
@@ -250,7 +269,7 @@ mod tests {
         let mut windows = windows();
         feed(&mut windows, ns(START));
         feed(&mut windows, ns(START + 65));
-        assert_eq!(windows.close_due(ns(START + 65)).len(), 1);
+        assert_eq!(windows.close_due().len(), 1);
         // Époque close, et époque antérieure jamais ouverte.
         for late in [START + 10, START - 60] {
             let placement = windows.place(ns(late), ns(START + 66), |_| Vec::new());
@@ -265,16 +284,30 @@ mod tests {
     fn idle_traffic_closes_on_the_clock_and_a_backlog_does_not_x2b1() {
         let mut idle = windows();
         feed(&mut idle, ns(START + 50));
-        assert!(idle.close_due(ns(START + 64)).is_empty(), "grâce en cours");
-        assert_eq!(idle.close_due(ns(START + 65)).len(), 1);
+        idle.source_idle(ns(START + 59));
+        idle.source_idle(ns(START + 64));
+        assert!(idle.close_due().is_empty(), "inactive, mais grâce en cours");
+        idle.source_idle(ns(START + 65));
+        assert_eq!(idle.close_due().len(), 1);
+        // Close à l'horloge : fermée aussi pour un paquet qui tarde.
+        let placement = idle.place(ns(START + 51), ns(START + 65), |_| Vec::new());
+        assert_eq!(placement, Placement::Late);
         // Retard de lecture : l'horloge est loin, mais des paquets arrivent.
         let mut backlog = windows();
         let now = ns(START + 600);
         backlog.place(ns(START + 10), now, |_| Vec::new());
-        assert!(backlog.close_due(now + 4 * NANOS).is_empty());
+        backlog.source_idle(now);
+        backlog.source_idle(now + 4 * NANOS);
+        assert!(backlog.close_due().is_empty());
+        // Un paquet placé interrompt l'inactivité, un paquet refusé non.
         let placement = backlog.place(ns(START + 11), now + 4 * NANOS, |_| Vec::new());
         assert_eq!(placement, Placement::Open(START));
-        assert_eq!(backlog.close_due(now + 9 * NANOS).len(), 1);
+        backlog.source_idle(now + 5 * NANOS);
+        backlog.source_idle(now + 9 * NANOS);
+        assert!(backlog.close_due().is_empty());
+        backlog.place(-1, now + 9 * NANOS, |_| Vec::new());
+        backlog.source_idle(now + 10 * NANOS);
+        assert_eq!(backlog.close_due().len(), 1);
     }
 
     /// CLAUDE1 7318224438, D1 — le sort d'un paquet ne dépend que des paquets,
@@ -289,7 +322,7 @@ mod tests {
                 now = at.max(now);
                 let placement = windows.place(at, now, |_| Vec::new());
                 if close_each {
-                    windows.close_due(now);
+                    windows.close_due();
                 }
                 placement
             })
@@ -315,7 +348,9 @@ mod tests {
     fn a_blocked_worker_is_not_idle_traffic_x2b1() {
         let mut windows = windows();
         feed(&mut windows, ns(START + 50));
-        assert!(windows.close_due(ns(START + 110)).is_empty());
+        // Une observation avant le blocage, aucune depuis.
+        windows.source_idle(ns(START + 51));
+        assert!(windows.close_due().is_empty());
         let placement = windows.place(ns(START + 51), ns(START + 110), |_| Vec::new());
         assert_eq!(placement, Placement::Open(START));
     }
@@ -328,7 +363,7 @@ mod tests {
             let placement = windows.place(wrong, ns(START), |_| Vec::new());
             assert_eq!(placement, Placement::Future);
         }
-        assert!(windows.close_due(ns(START)).is_empty());
+        assert!(windows.close_due().is_empty());
         assert_eq!(windows.counters().future, 3);
         // Dans la grâce : admis.
         let ahead = windows.place(ns(START + 5), ns(START), |_| Vec::new());
