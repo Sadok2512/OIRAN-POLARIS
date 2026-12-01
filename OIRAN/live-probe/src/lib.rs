@@ -26065,6 +26065,33 @@ Content-Length: 0\r\n\
         assert!(!is_continuous_capture_id("live-1764590000000-0001"));
     }
 
+    /// M3d-2c-i (remarque 1 de 7310723241) — une publication directe (points
+    /// d'entrée `pub` des tests et outils RSS) dans la base d'un autre worker
+    /// porte le jeu de CE worker, et ne remplace pas le jeu local.
+    #[test]
+    fn a_direct_publication_in_another_worker_base_carries_its_dataset_m3d2c() {
+        let (_root, manager) = m3d2b_manager("m3d2c-direct-b");
+        let worker = manager.register_continuous_worker("probe-b").unwrap();
+        fs::create_dir_all(worker.base.join("pcap")).unwrap();
+        let (source, _, _) = corpus_0_7_0();
+        let path = worker.base.join("pcap").join("N2.pcap-source.pcapng");
+        fs::copy(source, &path).unwrap();
+        let dataset = manager
+            .process_continuous_capture_selected(
+                &worker.base,
+                &interface_specs(),
+                1024 * 1024 * 1024,
+                &BTreeSet::from([path]),
+            )
+            .unwrap();
+        assert_eq!(dataset.dataset_id, worker.dataset_id);
+        assert_eq!(dataset.capture_id, worker.capture_id);
+        assert!(manager.dataset(&worker.dataset_id).is_some());
+        assert!(manager
+            .dataset(&manager.local_continuous_worker().dataset_id)
+            .is_none());
+    }
+
     /// M3d-2c-i (R2, 7310247541) — au redémarrage, le jeu publié d'un autre
     /// worker, dont le job était encore actif, est rechargé comme celui du
     /// worker local (`recover_registry`).

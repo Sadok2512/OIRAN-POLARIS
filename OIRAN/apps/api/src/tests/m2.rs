@@ -46,6 +46,67 @@ fn capture_start_accepts_declared_local_id_and_refuses_undeclared() {
     });
 }
 
+/// M3d-2c-i (compléments CLAUDE1 7310621449, cœur 7310796073 §4) — au
+/// chargement, la `source_root` d'une autre sonde ne recoupe pas la source du
+/// collecteur local (`OIRAN_CONTINUOUS_IMPORT_SOURCE`) : deux workers liraient
+/// les mêmes segments. La sonde locale qui déclare aussi une `source_root`
+/// doit désigner ce même répertoire.
+#[test]
+fn probe_source_roots_are_checked_against_the_continuous_import_source_m3d2c() {
+    let root = temporary_directory("m3d2c-import-source");
+    let source = root.join("collector");
+    let other = root.join("collector-b");
+    fs::create_dir_all(source.join("sub")).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fn probe_b(dir: &FsPath) -> String {
+        format!(
+            "[[probes]]\nid = \"probe-b\"\nengine = \"pcap_rotating\"\nsource_root = {:?}\n",
+            dir.display().to_string()
+        )
+    }
+    fn local_with_root(dir: &FsPath) -> String {
+        format!(
+            "[[probes]]\nid = \"lab-a\"\nengine = \"pcap_rotating\"\nlocal = true\nsource_root = {:?}\n",
+            dir.display().to_string()
+        )
+    }
+    let load = |body: String| {
+        let mut config = config(&root);
+        config.continuous_import_source = Some(source.clone());
+        config.polaris_config_path = Some(declare(&root, &body));
+        AppState::load(config).err()
+    };
+    for body in [
+        format!("{}{}", local("lab-a", false), probe_b(&source)),
+        format!("{}{}", local("lab-a", false), probe_b(&source.join("sub"))),
+    ] {
+        let refused = load(body);
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|error| error.contains("overlaps the continuous import source")),
+            "{refused:?}"
+        );
+    }
+    let refused = load(format!(
+        "{}{}",
+        local_with_root(&other),
+        probe_b(&source.join("sub"))
+    ));
+    assert!(refused.is_some(), "deux règles violées : refus attendu");
+    let refused = load(local_with_root(&other));
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|error| error.contains("differs from the continuous import source")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        load(format!("{}{}", local_with_root(&source), probe_b(&other))),
+        None
+    );
+}
+
 fn fixture() -> PathBuf {
     workspace().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1")
 }
