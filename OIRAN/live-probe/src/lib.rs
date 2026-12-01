@@ -27,7 +27,8 @@ use capture_helper::{
     CaptureHelperClient, CaptureSpec, HelperState, InterfaceId, IpcRequest, MAX_CAPTURE_PLANES,
 };
 use correlation_engine::{
-    correlate_cross_interface_evidence, correlate_discovered_tunnels, correlate_lte_evidence,
+    correlate_cross_interface_evidence, correlate_cross_interface_evidence_scoped,
+    correlate_discovered_tunnels, correlate_lte_evidence, CaptureScopes,
 };
 use disk_safety::{assess, capture_budget, measure_path, CaptureBudget, Decision, Policy};
 // 2.14.6 (ANR1 #10) : re-export du module `disk_safety` pour que les
@@ -90,9 +91,6 @@ pub const LEGACY_LOCAL_PROBE_ID: &str = "oiran-vprobe-local-01";
 // The serialized aggregate decoder version tracks the event format, not the
 // live-probe release. M2 does not change either aggregate decoder.
 const AGGREGATE_EVENT_DECODER_VERSION: &str = "0.7.12";
-/// X4c-2 — préfixe d'une époque N3 en ligne ; à remplacer par
-/// `event_schema::INLINE_N3_CAPTURE_PREFIX` à la fusion de X2a.
-const INLINE_N3_CAPTURE_PREFIX: &str = "n3:";
 const VTAP_PROBE_NOT_DECLARED: &str = "VTAP_PROBE_NOT_DECLARED";
 const MIN_CAPTURE_BYTES: u64 = 1024 * 1024;
 /// Reserve kept free during the per-candidate eviction / budget guards so
@@ -738,6 +736,8 @@ pub struct ProbeIdentity {
     /// P20 — le worker local garde la lecture vTAP d'une installation sans
     /// configuration. Seulement si aucune sonde vTAP n'est déclarée.
     inherit_vtap: bool,
+    /// X4c-3a — sonde N3 en ligne → sonde de contrôle.
+    control: BTreeMap<String, String>,
 }
 
 impl Default for ProbeIdentity {
@@ -748,6 +748,7 @@ impl Default for ProbeIdentity {
             vtap: None,
             sources: BTreeMap::new(),
             inherit_vtap: false,
+            control: BTreeMap::new(),
         }
     }
 }
@@ -768,6 +769,7 @@ impl ProbeIdentity {
             vtap: Some(vtap),
             sources: BTreeMap::new(),
             inherit_vtap: false,
+            control: BTreeMap::new(),
         }
     }
 
@@ -780,6 +782,13 @@ impl ProbeIdentity {
 
     pub fn inherits_vtap(&self) -> bool {
         self.inherit_vtap
+    }
+
+    /// X4c-3a — sonde N3 en ligne → sonde de contrôle, appariement déclaré
+    /// (`control_probe`), validé par le chargeur de `polaris.toml`.
+    pub fn with_control_probes(mut self, control: BTreeMap<String, String>) -> Self {
+        self.control = control;
+        self
     }
 
     /// M3d-2a — racines source par sonde, validées par le chargeur de
@@ -3597,6 +3606,12 @@ impl CaptureManager {
     /// M3d-1a-i — identité du worker continu de ce gestionnaire (le local).
     pub fn local_continuous_worker(&self) -> ContinuousWorkerId {
         ContinuousWorkerId::local(&self.root, &self.probe_identity)
+    }
+
+    /// X4c-3a — portées déclarées du jeu de `capture_id` : celles des sondes N3
+    /// appariées à la sonde de son worker. Vide pour tout autre jeu.
+    fn capture_scopes(&self, _capture_id: &str) -> CaptureScopes {
+        CaptureScopes::default()
     }
 
     /// X2b-4 — comptes d'un worker d'époques ; `None` pour tout autre worker.
@@ -8796,7 +8811,8 @@ impl CaptureManager {
             "04-after-correlate-discovered-tunnels",
             Some(events.len()),
         );
-        global_edges.extend(correlate_cross_interface_evidence(&events));
+        let scopes = self.capture_scopes(capture_id);
+        global_edges.extend(correlate_cross_interface_evidence_scoped(&events, &scopes));
         trace_publication_rss(
             publication_started_epoch_ms,
             "05-after-correlate-cross-interface",
@@ -14560,9 +14576,10 @@ fn continuous_activity(
     // X4c-2 (ordre #10 7319794147) — un jeu N3 en ligne seul n'a pas de
     // session : ses contextes d'exécution sont ceux du jeu de contrôle, auquel
     // ses époques sont jointes.
+    let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
     let inline_n3_only = events
         .iter()
-        .all(|event| event.capture_id.starts_with(INLINE_N3_CAPTURE_PREFIX));
+        .all(|event| event.capture_id.starts_with(prefix));
     let bindings = runtime_evidence
         .filter(|_| !inline_n3_only)
         .and_then(|path| load_runtime_pdu_bindings(path, started, observed_epoch_ms).ok())
@@ -25884,6 +25901,50 @@ Content-Length: 0\r\n\
             assert_eq!(bench.count(), Ok(good + count));
             assert_eq!((reads(), bench.refusals().len()), (3, 0));
         }
+    }
+
+    /// X4c-3a — la table d'un jeu est celle des sondes N3 appariées à la sonde
+    /// de son worker, et de lui seul.
+    #[test]
+    fn capture_scopes_follow_the_declared_pairing_x4c3a() {
+        let root = temporary_root("x4c3a-scopes");
+        let key = root.join(".oiran-pseudonym.key");
+        let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
+        let ids = ["control-a", "control-b", "n3-a", "n3-b"];
+        let pairs = [("n3-a", "control-a"), ("n3-b", "control-b")];
+        let pairs = pairs.map(|(n3, control)| (n3.to_owned(), control.to_owned()));
+        let identity = ProbeIdentity::configured(
+            Some(("control-a".to_owned(), true)),
+            BTreeSet::from(ids.map(str::to_owned)),
+            BTreeMap::new(),
+        )
+        .with_control_probes(BTreeMap::from(pairs));
+        let manager = manager.unwrap().with_probe_identity(identity);
+        let other = manager.register_continuous_worker("control-b").unwrap();
+        let epochs = manager.register_continuous_worker("n3-a").unwrap();
+        let table = |probe: &str, scope: &str| {
+            let table = BTreeMap::from([(probe.to_owned(), scope.to_owned())]);
+            CaptureScopes::new(table)
+        };
+        let local = manager.capture_scopes(CONTINUOUS_CAPTURE_ID);
+        assert_eq!(local, table("n3-a", CONTINUOUS_CAPTURE_ID));
+        let second = manager.capture_scopes(&other.capture_id);
+        assert_eq!(second, table("n3-b", "continuous-control-b"));
+        assert!(manager.capture_scopes(&epochs.capture_id).is_empty());
+        assert!(manager.capture_scopes("capture-oneshot-01").is_empty());
+    }
+
+    /// X4c-3a (N3-IMS) — un jeu d'époques seul, SIP du tunnel compris, ne crée
+    /// aucune session : ses événements sont là, pas un call flow.
+    #[test]
+    fn an_epoch_dataset_alone_creates_no_session_x4c3a() {
+        let bench = N3EpochBench::new("x4c3a-ims");
+        let (_, events, count) = bench.write(0);
+        let text = fs::read_to_string(events).unwrap();
+        assert!(text.contains("\"INVITE\""), "SIP du tunnel présent");
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(dataset.event_count, count);
+        assert_eq!(dataset.session_ids, Vec::<String>::new());
     }
 
     /// X2b-4 (ordre #10 7326951282) — comptes du worker d'époques.

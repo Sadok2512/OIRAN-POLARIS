@@ -56,11 +56,38 @@ fn capture_scope(event: &EventRecord) -> String {
         .unwrap_or_else(|| event.capture_id.clone())
 }
 
+/// X4c-3a (ordre #10 7327213866, T1) — portées déclarées : sonde N3 en ligne →
+/// portée du jeu de contrôle apparié. Vide : chaque portée vient de
+/// l'événement, comme avant. Jamais déduite, rien n'est écrit au disque.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CaptureScopes {
+    by_probe: BTreeMap<String, String>,
+}
+
+impl CaptureScopes {
+    pub fn new(by_probe: BTreeMap<String, String>) -> Self {
+        Self { by_probe }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_probe.is_empty()
+    }
+}
+
 /// Correlates independently decoded N2, SBI and N4 observations without
 /// turning a tunnel match into an identity assertion. The capture scope and
 /// uniqueness checks are mandatory; timestamps are retained as provenance but
 /// are never the matching key.
 pub fn correlate_cross_interface_evidence(events: &[EventRecord]) -> Vec<CorrelationEdge> {
+    correlate_cross_interface_evidence_scoped(events, &CaptureScopes::default())
+}
+
+/// X4c-3a — même corrélation, une époque N3 dont la sonde est dans `scopes`
+/// prenant la portée déclarée. Preuve : la table n'est pas encore lue.
+pub fn correlate_cross_interface_evidence_scoped(
+    events: &[EventRecord],
+    _scopes: &CaptureScopes,
+) -> Vec<CorrelationEdge> {
     let mut edges = Vec::new();
     let ngap = events
         .iter()
@@ -2652,6 +2679,66 @@ mod tests {
         event.packet_references[0].source_file = format!("datasets/{scope}/{iface}.pcapng");
         event.capture_id = format!("sha256:{iface}-per-plane-{scope}");
         event
+    }
+
+    /// X4c-3a (T1) — une époque N3 en ligne rejoint le contrôle apparié, et lui
+    /// seul ; sans table, ou hors époque, rien ne change.
+    #[test]
+    fn a_declared_scope_joins_an_inline_n3_epoch_x4c3a() {
+        let endpoint = "ipv4=10.77.22.13";
+        let n4 = scoped(
+            "n4-up",
+            "N4",
+            "PFCP",
+            "PFCP Session Establishment Response",
+            10,
+            &[("pfcp_sequence", "93"), ("f_seid", "0x1a8")],
+            json!([
+                {"value":"f_seid=0x35e,v4=true,v6=false,ipv4=10.77.23.13"},
+                {"value":format!("teid=0x000096a8,v4=true,v6=false,{endpoint}")}
+            ]),
+            "10.77.23.12",
+            "continuous-lab-import",
+        );
+        let n3 = |capture: &str| {
+            let teid = [("teid", "0x000096a8")];
+            let mut event = e("n3-1", "N3", "GTP-U", "G-PDU", 1, &teid, json!([]));
+            event.destination_address = "10.77.22.13".into();
+            event.packet_references[0].source_file =
+                "/x/captures/continuous-n3-a/epochs/e.pcapng".into();
+            event.capture_id = capture.into();
+            event
+        };
+        let rules = |capture: &str, table: &[(&str, &str)]| {
+            let table = table
+                .iter()
+                .map(|(probe, scope)| (probe.to_string(), scope.to_string()));
+            let scopes = CaptureScopes::new(table.collect());
+            let events = [n4.clone(), n3(capture)];
+            let edges = correlate_cross_interface_evidence_scoped(&events, &scopes);
+            edges
+                .into_iter()
+                .filter(|edge| edge.rule_id == "pfcp-outer-header-matches-gtpu-tunnel")
+                .map(|edge| edge.matching_identifiers.join(" "))
+                .collect::<Vec<_>>()
+        };
+        let epoch = "n3:n3-a:20261201T163500Z";
+        let paired = [("n3-a", "continuous-lab-import")];
+        let joined = rules(epoch, &paired);
+        assert_eq!(joined.len(), 1);
+        assert!(joined[0].contains("capture_scope=continuous-lab-import"));
+        // Aucune table, autre sonde, autre portée, capture de fichier, identité
+        // d'époque mal formée : aucune arête.
+        for (capture, table) in [
+            (epoch, vec![]),
+            (epoch, vec![("n3-b", "continuous-lab-import")]),
+            (epoch, vec![("n3-a", "continuous-probe-b")]),
+            ("sha256:n3-a", paired.to_vec()),
+            ("n3:n3-a:x:20261201T163500Z", paired.to_vec()),
+            ("n3:n3-a", paired.to_vec()),
+        ] {
+            assert_eq!(rules(capture, &table), Vec::<String>::new(), "{capture}");
+        }
     }
 
     #[test]

@@ -854,6 +854,31 @@ interfaces = [{{ label = "N3", device = "mirror0" }}]
         }
     }
 
+    /// X4c-3a (C5) — une sonde de contrôle qui capture aussi N3 verrait le même
+    /// trafic deux fois : refusée comme cible, même parmi d'autres plans.
+    #[test]
+    fn a_control_probe_captures_no_n3_x4c3a() {
+        for (interfaces, accepted) in [
+            (vec!["N2", "N4"], true),
+            (vec!["N2", "N3", "N4"], false),
+            (vec![], true),
+        ] {
+            let interfaces = interfaces
+                .iter()
+                .map(|label| format!("{{ label = \"{label}\", device = \"br0\" }}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let text = format!(
+                "[[probes]]\nid = \"control-a\"\nlocal = true\nengine = \"pcap_rotating\"\n\
+                 interfaces = [{interfaces}]\n\n[[probes]]\nid = \"n3-a\"\nengine = \"af_xdp\"\n\
+                 control_probe = \"control-a\"\n\
+                 interfaces = [{{ label = \"N3\", device = \"mirror0\" }}]\n"
+            );
+            let loaded = PolarisConfig::load_from_str(&text, &tmp_path("x4c3a"));
+            assert_eq!(loaded.is_ok(), accepted, "{interfaces}");
+        }
+    }
+
     /// X4c-1 — l'appariement déclaré se relit par sonde.
     #[test]
     fn the_declared_pairing_is_read_per_probe_x4c1() {
