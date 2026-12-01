@@ -1332,6 +1332,15 @@ pub struct LiveDataset {
         deserialize_with = "lenient_subscriber_alias_pairs"
     )]
     pub subscriber_alias_pairs: BTreeSet<(String, String)>,
+    /// 0.7.19 (lot G1b, ordre #10 7303528608 §3, condition C6) — base
+    /// d'induction de la voie rapide d'appartenance : `true` si chaque call flow
+    /// antérieur recopié par cette publication a été vérifié contre les shards
+    /// réels (voie rapide ou repli, quel que soit le chemin), ou s'il n'y en a
+    /// eu aucun. Calculé à chaque publication, jamais hérité. Champ ADDITIF :
+    /// absent = `false` ; ignoré par un binaire antérieur (aucun
+    /// `deny_unknown_fields`), le retour arrière reste possible.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prior_membership_verified: bool,
 }
 
 /// 2.21.156 — une liste d'alias illisible ne fait pas échouer le manifeste
@@ -3431,6 +3440,7 @@ impl CaptureManager {
             masked_imeisv_tokens: BTreeSet::new(),
             s_tmsi_tokens: BTreeSet::new(),
             subscriber_alias_pairs: BTreeSet::new(),
+            prior_membership_verified: false,
         };
         atomic_write(
             &dataset_dir.join("dataset_manifest.json"),
@@ -5877,6 +5887,8 @@ impl CaptureManager {
             Vec::new(),
             // 0.7.17 (lot 28-4b) — restauration / réparation : recopie à l'octet, inchangée.
             false,
+            // 0.7.19 (lot G1b, C1) — restauration / réparation : vérification complète.
+            None,
         )?;
         // Atomic swap next ↔ current via previous.
         // 2.21.146 — un jeu précédent déjà présent n'est plus supprimé :
@@ -6016,6 +6028,8 @@ impl CaptureManager {
             Vec::new(),
             // 0.7.17 (lot 28-4b) — restauration / réparation : recopie à l'octet, inchangée.
             false,
+            // 0.7.19 (lot G1b, C1) — restauration / réparation : vérification complète.
+            None,
         );
         let dataset = match published {
             Ok(dataset) => dataset,
@@ -6948,6 +6962,8 @@ impl CaptureManager {
             Vec::new(),
             // 0.7.17 (lot 28-4b) — restauration / réparation : recopie à l'octet, inchangée.
             false,
+            // 0.7.19 (lot G1b, C1) — restauration / réparation : vérification complète.
+            None,
         )?;
         // 2.21.146 — un jeu précédent déjà présent n'est plus supprimé :
         // il est gardé sous un nom daté.
@@ -7882,6 +7898,9 @@ impl CaptureManager {
             event_shards.iter().map(|shard| dataset_dir.join(&shard.path)).collect::<Vec<_>>()
         });
         let mut replacements = Vec::new();
+        // 0.7.19 (lot G1b, C1) — jeton de la voie rapide : seulement si la
+        // rétention de ce cycle a réellement tourné.
+        let mut membership_shortcut = None;
         // Explicit retention is the sole exception to append-only growth. It
         // still never mutates an existing shard: a compacted replacement is
         // built in staging, archived capture-wise, and selected by the next
@@ -7895,6 +7914,7 @@ impl CaptureManager {
             if let (Some(cutoff), Some(_)) = (retention_cutoff_epoch_s(), event_paths.as_ref()) {
                 let archive_root = dataset_dir.join(STAGED_RETENTION_ARCHIVE);
                 let outcome = apply_incremental_retention(dataset_dir, &mut event_shards, &archive_root, cutoff)?;
+                membership_shortcut = Some(RetentionStale::from_outcome(&outcome));
                 publication_bytes_written = publication_bytes_written.saturating_add(outcome.bytes_rewritten);
                 if let Some((_, prior)) = &prior_continuous {
                     let published_paths: BTreeSet<_> = prior.event_shards.iter()
@@ -7922,6 +7942,8 @@ impl CaptureManager {
             replacements,
             // 0.7.17 (lot 28-4b) — bornes des call flows recopiés : cycle continu seulement.
             true,
+            // 0.7.19 (lot G1b, C1) — voie rapide d'appartenance : cycle continu seulement.
+            membership_shortcut,
         )
     }
 
@@ -7950,9 +7972,12 @@ impl CaptureManager {
         publication_started_epoch_ms: Option<u64>,
         replacements: Vec<RetentionReplacement>,
         refresh_prior_bounds: bool,
+        membership_shortcut: Option<RetentionStale>,
     ) -> Result<LiveDataset, String> {
         // 0.6.7 — un seul travail lourd en mémoire à la fois (voir HEAVY_MEMORY_GATE).
         let _heavy_memory_gate = self.heavy_memory_enter();
+        // 0.7.19 (lot G1b, C4) — le jeu est lu depuis des shards listés.
+        let shard_paths_listed = event_paths.is_some_and(|paths| !paths.is_empty());
         let events_path = dataset_dir.join("oiran_events.jsonl");
         let event_paths = event_paths
             .map(ToOwned::to_owned)
@@ -8538,6 +8563,14 @@ impl CaptureManager {
         let mut prior_copied = 0;
         // 0.7.17 (lot 28-4b) — call flows recopiés dont les bornes ont été recalculées.
         let mut prior_bounds_refreshed = 0usize;
+        // 0.7.19 (lot G1b) — décision d'appartenance des call flows antérieurs.
+        let mut membership_fast_count = 0usize;
+        let mut membership_fallback_count = 0usize;
+        let mut membership_fallback_reason: Option<&'static str> = None;
+        let mut membership_shadow_agree = 0usize;
+        let mut membership_shadow_disagree = 0usize;
+        let mut unverified_prior_copies = 0usize;
+        let membership_shadow = std::env::var("OIRAN_G1B_MEMBERSHIP_SHADOW").as_deref() == Ok("1");
         let mut retained_event_ids = None;
         for flow in lte_flows {
             let json_path = dataset_dir
@@ -8580,6 +8613,28 @@ impl CaptureManager {
                     .entry(name.clone())
                     .or_insert_with(|| checksum.clone());
             }
+            // 0.7.19 (lot G1b, ordre #10 7303528608 §3) — voie rapide : C1 jeton du
+            // cycle continu, C4 rétention passée sur des shards listés, C6 base
+            // d'induction, C3 couverture du manifeste précédent. C5 (`capture_id`
+            // non vide) se juge par call flow. Une condition manque : repli,
+            // vérification complète de G1a v2, inchangée.
+            let membership_fast: Result<&RetentionStale, &'static str> = match membership_shortcut.as_ref() {
+                None => Err("no_shortcut_token"),
+                Some(_) if !retention_active || !shard_paths_listed => Err("retention_inactive"),
+                Some(_) if !prior.prior_membership_verified => Err("prior_unverified"),
+                Some(stale) => {
+                    let kept: BTreeSet<&str> = event_shards
+                        .iter()
+                        .map(|shard| shard.path.as_str())
+                        .chain(replacements.iter().map(|replacement| replacement.predecessor.path.as_str()))
+                        .collect();
+                    if prior.event_shards.iter().all(|shard| kept.contains(shard.path.as_str())) {
+                        Ok(stale)
+                    } else {
+                        Err("prior_not_covered")
+                    }
+                }
+            };
             for session_id in &prior.session_ids {
                 if session_ids.contains(session_id) || !safe_identifier(session_id) {
                     continue;
@@ -8594,21 +8649,52 @@ impl CaptureManager {
                         .map_err(|error| error.to_string())?;
                 let mut all_present = true;
                 if retention_active && !flow.events.is_empty() {
-                    // Build the index only for a prior flow that needs membership
-                    // checks. Repair and restore use these same selected paths.
-                    if retained_event_ids.is_none() {
-                        retained_event_ids = Some(load_retained_event_ids(dataset_dir, &event_paths)?);
+                    // 0.7.19 (lot G1b) — voie rapide : l'événement est présent ⇔ la
+                    // rétention de ce cycle n'a pas retiré sa capture (C5 : aucun
+                    // `capture_id` vide dans ce call flow).
+                    let fast_stale = membership_fast
+                        .ok()
+                        .filter(|_| flow.events.iter().all(|event| !event.capture_id.is_empty()));
+                    if let Some(stale) = fast_stale {
+                        all_present = flow.events.iter().all(|event| !stale.removes(&event.capture_id));
+                        membership_fast_count += 1;
                     }
-                    let ids = retained_event_ids.as_ref().expect("retained IDs initialized");
-                    for event in &flow.events {
-                        if !ids.contains(&event.event_id).map_err(display_error)? {
-                            all_present = false;
-                            break;
+                    if fast_stale.is_none() || membership_shadow {
+                        // Build the index only for a prior flow that needs membership
+                        // checks. Repair and restore use these same selected paths.
+                        if retained_event_ids.is_none() {
+                            retained_event_ids = Some(load_retained_event_ids(dataset_dir, &event_paths)?);
+                        }
+                        let ids = retained_event_ids.as_ref().expect("retained IDs initialized");
+                        let mut present = true;
+                        for event in &flow.events {
+                            if !ids.contains(&event.event_id).map_err(display_error)? {
+                                present = false;
+                                break;
+                            }
+                        }
+                        if fast_stale.is_some() {
+                            if present == all_present {
+                                membership_shadow_agree += 1;
+                            } else {
+                                membership_shadow_disagree += 1;
+                            }
+                        } else {
+                            all_present = present;
+                            membership_fallback_count += 1;
+                            if membership_fallback_reason.is_none() {
+                                membership_fallback_reason = Some(membership_fast.err().unwrap_or("empty_capture_id"));
+                            }
                         }
                     }
                 }
                 if !all_present {
                     continue;
+                }
+                // 0.7.19 (lot G1b, C6) — une copie faite sans aucune vérification
+                // (rétention inactive) ne peut pas servir de base d'induction.
+                if !retention_active && !flow.events.is_empty() {
+                    unverified_prior_copies += 1;
                 }
                 // 0.7.17 (lot 28-4b, ordre #10 7282157641 §2a) — un call flow
                 // recopié tel quel garde les bornes de la version qui l'a écrit.
@@ -8663,6 +8749,23 @@ impl CaptureManager {
         eprintln!(
             "PUBLICATION_SESSION_SOURCES lte={lte_count} runtime={runtime_count} prior_copied={prior_copied} prior_bounds_refreshed={prior_bounds_refreshed}"
         );
+        eprintln!(
+            "PUBLICATION_MEMBERSHIP_MODE fast={membership_fast_count} fallback={membership_fallback_count} fallback_reason={}",
+            membership_fallback_reason.unwrap_or("none"),
+        );
+        if membership_shadow {
+            eprintln!(
+                "PUBLICATION_MEMBERSHIP_SHADOW agree={membership_shadow_agree} disagree={membership_shadow_disagree}"
+            );
+        }
+        #[cfg(test)]
+        TEST_MEMBERSHIP_MODE.with(|mode| {
+            mode.set(Some((
+                membership_fast_count,
+                membership_fallback_count,
+                membership_fallback_reason.unwrap_or("none"),
+            )))
+        });
         eprintln!(
             "PUBLICATION_RETAINED_IDS retention_active={} membership_inserts={} chunks={} flushes={} mem_entries={}",
             retention_active,
@@ -8745,6 +8848,8 @@ impl CaptureManager {
             masked_imeisv_tokens,
             s_tmsi_tokens,
             subscriber_alias_pairs,
+            // 0.7.19 (lot G1b, C6) — calculé ici, jamais hérité.
+            prior_membership_verified: unverified_prior_copies == 0,
         };
         trace_publication_rss(
             publication_started_epoch_ms,
@@ -11906,10 +12011,42 @@ fn archive_stale_captures(
 
 const STAGED_RETENTION_ARCHIVE: &str = ".retention-archive";
 
+/// 0.7.19 (lot G1b, ordre #10 7303528608 §3, condition C1) — jeton de la voie
+/// rapide d'appartenance. Construit seulement à partir du bilan d'une rétention
+/// réellement passée, et transmis par le seul cycle continu
+/// (`process_capture_into_selected`) ; restauration et réparation passent `None`.
+#[derive(Debug, Clone, Default)]
+struct RetentionStale {
+    captures: BTreeSet<String>,
+}
+
+impl RetentionStale {
+    fn from_outcome(outcome: &IncrementalRetentionOutcome) -> Self {
+        Self { captures: outcome.stale.clone() }
+    }
+
+    /// La rétention de ce cycle a retiré les lignes de cette capture.
+    fn removes(&self, capture_id: &str) -> bool {
+        self.captures.contains(capture_id)
+    }
+}
+
+/// 0.7.19 (lot G1b) — dernier bilan de la décision d'appartenance du fil de
+/// test : (voie rapide, repli, motif du premier repli).
+#[cfg(test)]
+thread_local! {
+    static TEST_MEMBERSHIP_MODE: std::cell::Cell<Option<(usize, usize, &'static str)>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
 /// 0.7.0 — bilan d'une rétention incrémentale.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct IncrementalRetentionOutcome {
     stale_captures: usize,
+    /// 0.7.19 (lot G1b, condition C2) — les captures périmées elles-mêmes : une
+    /// ligne sort du jeu ⇔ son `capture_id` est ici (filtre de la rétention).
+    stale: BTreeSet<String>,
     shards_dropped: usize,
     shards_rewritten: usize,
     bytes_rewritten: u64,
@@ -11961,6 +12098,7 @@ fn apply_incremental_retention(
         .map(|(capture_id, _)| capture_id.to_owned())
         .collect();
     outcome.stale_captures = stale.len();
+    outcome.stale = stale.clone();
     if stale.is_empty() {
         eprintln!(
             "{}",
@@ -17786,6 +17924,7 @@ mod tests {
             masked_imeisv_tokens: BTreeSet::new(),
             s_tmsi_tokens: BTreeSet::new(),
             subscriber_alias_pairs: BTreeSet::new(),
+            prior_membership_verified: false,
             },
         );
         manager.jobs.lock().unwrap().insert(
@@ -20081,6 +20220,7 @@ Content-Length: 0\r\n\
             masked_imeisv_tokens: BTreeSet::new(),
             s_tmsi_tokens: BTreeSet::new(),
             subscriber_alias_pairs: BTreeSet::new(),
+            prior_membership_verified: false,
         };
         fs::write(source.join("dataset/oiran_events.jsonl"), b"").unwrap();
         fs::write(
@@ -22348,6 +22488,8 @@ Content-Length: 0\r\n\
             Some(&[]), Vec::new(), 0, None, Vec::new(),
             // 0.7.17 (lot 28-4b) — pas de jeu antérieur : la valeur est sans effet.
             false,
+            // 0.7.19 (lot G1b) — pas de jeu antérieur : sans effet.
+            None,
         );
         TEST_RETENTION_DAYS.with(|days| days.set(None));
         let dataset = result.expect("publication without prior sessions needs no retained-ID staging");
@@ -22372,6 +22514,7 @@ Content-Length: 0\r\n\
                 name.into(), prior, BTreeMap::new(), BTreeMap::new(), Vec::new(),
                 paths, Vec::new(), 0, None, Vec::new(),
                 false,
+                None,
             )
         };
         let prior_dir = root.join("prior");
@@ -22405,6 +22548,11 @@ Content-Length: 0\r\n\
                 serde_json::json!(true),
                 "{name} : copies vérifiées, le manifeste le dit",
             );
+            assert_eq!(
+                TEST_MEMBERSHIP_MODE.with(|mode| mode.get()).map(|(fast, _, reason)| (fast, reason)),
+                Some((0, "no_shortcut_token")),
+                "{name} : aucun jeton, vérification complète",
+            );
         }
     }
 
@@ -22421,6 +22569,8 @@ Content-Length: 0\r\n\
                 paths, Vec::new(), 0, None, Vec::new(),
                 // 0.7.17 (lot 28-4b) — entrées de réparation : recopie à l'octet.
                 false,
+                // 0.7.19 (lot G1b) — entrées de réparation : vérification complète.
+                None,
             )
         };
         let prior_dir = root.join("prior");
@@ -22490,6 +22640,8 @@ Content-Length: 0\r\n\
                 paths, Vec::new(), 0, None, Vec::new(),
                 // Cycle continu : le seul appel qui recalcule les bornes.
                 true,
+                // 0.7.19 (lot G1b) — sans jeton : vérification complète, comme avant.
+                None,
             )
         };
         let prior_dir = root.join("prior");
@@ -22633,6 +22785,8 @@ Content-Length: 0\r\n\
             None, Vec::new(), 0, None, Vec::new(),
             // 0.7.17 (lot 28-4b) — pas de jeu antérieur : la valeur est sans effet.
             false,
+            // 0.7.19 (lot G1b) — pas de jeu antérieur : sans effet.
+            None,
         ).unwrap();
         let discovery = dataset.discovery.as_ref().unwrap();
         let downlink = discovery.gtpu_tunnels.iter().find(|t| t.teid == dl_teid).unwrap();
@@ -25250,6 +25404,23 @@ Content-Length: 0\r\n\
             published.session_ids.iter().filter(|id| id.starts_with("g1b-")).cloned().collect::<BTreeSet<_>>()
         };
         assert_eq!(ids(&fast_published), ids(&slow_published), "mêmes sessions recopiées");
+    }
+
+    /// 0.7.19 (lot G1b, garde 3, candidat) — la voie rapide n'est prise que si
+    /// toutes les conditions sont réunies, et le premier motif de repli est
+    /// journalisé : C5 (`capture_id` vide, par call flow), C6 (manifeste
+    /// précédent non vérifié), C1 (aucun jeton : restauration, réparation).
+    #[test]
+    fn the_fast_path_needs_every_condition_g1b() {
+        let (_fast, _, _, _) = g1b_membership_bench("g1b-hook-fast", true);
+        let (fast, fallback, reason) = TEST_MEMBERSHIP_MODE.with(|mode| mode.get()).expect("bilan d'appartenance");
+        assert!(fast >= 3, "chaud, ancien et mixte par la voie rapide : fast={fast}");
+        assert_eq!((fallback, reason), (1, "empty_capture_id"), "seul le call flow à capture_id vide passe par le repli");
+
+        let (_slow, _, _, _) = g1b_membership_bench("g1b-hook-unverified", false);
+        let (fast, fallback, reason) = TEST_MEMBERSHIP_MODE.with(|mode| mode.get()).expect("bilan d'appartenance");
+        assert_eq!((fast, reason), (0, "prior_unverified"), "manifeste précédent non vérifié : repli");
+        assert!(fallback >= 4, "toutes les copies par le repli : fallback={fallback}");
     }
 
     #[test]
