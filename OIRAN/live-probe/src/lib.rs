@@ -6133,10 +6133,16 @@ impl CaptureManager {
         archive_segment_dir: &Path,
     ) -> Result<DatasetRestoreReport, String> {
         let base = worker.base.clone();
-        let _publication_lock = PublicationLock::try_acquire(&base)?;
         // M3d-2g (OUVERT de M3a, 7309882455 §1) — aucun worker actif sur cette
-        // base : refus `CONTINUOUS_WORKER_LOCK_HELD`, sans rien toucher.
+        // base : refus `CONTINUOUS_WORKER_LOCK_HELD`, sans rien toucher. Le
+        // verrou de worker est pris AVANT celui de publication, dans l'ordre
+        // du worker (remarque CLAUDE1 7311347348) : un refus ne retient jamais
+        // la publication. La base est créée comme le faisait le verrou de
+        // publication, avec la même erreur.
+        fs::create_dir_all(&base)
+            .map_err(|error| format!("PUBLICATION_LOCK_BASE_INIT {}: {error}", base.display()))?;
         let _worker_lock = WorkerLock::try_acquire(&base)?;
+        let _publication_lock = PublicationLock::try_acquire(&base)?;
         let current = base.join("dataset");
         let next = base.join(".dataset-next");
         let previous = base.join(".dataset-previous");
@@ -6469,10 +6475,16 @@ impl CaptureManager {
         source_root: Option<&Path>,
     ) -> Result<DatasetRepairReport, String> {
         let base = worker.base.clone();
-        let _publication_lock = PublicationLock::try_acquire(&base)?;
         // M3d-2g (OUVERT de M3a, 7309882455 §1) — aucun worker actif sur cette
-        // base : refus `CONTINUOUS_WORKER_LOCK_HELD`, sans rien toucher.
+        // base : refus `CONTINUOUS_WORKER_LOCK_HELD`, sans rien toucher. Le
+        // verrou de worker est pris AVANT celui de publication, dans l'ordre
+        // du worker (remarque CLAUDE1 7311347348) : un refus ne retient jamais
+        // la publication. La base est créée comme le faisait le verrou de
+        // publication, avec la même erreur.
+        fs::create_dir_all(&base)
+            .map_err(|error| format!("PUBLICATION_LOCK_BASE_INIT {}: {error}", base.display()))?;
         let _worker_lock = WorkerLock::try_acquire(&base)?;
+        let _publication_lock = PublicationLock::try_acquire(&base)?;
         let current = base.join("dataset");
         let next = base.join(".dataset-next");
         let previous = base.join(".dataset-previous");
@@ -18050,6 +18062,50 @@ mod tests {
                 .any(|key| key.starts_with("vtap_SBI_")),
             "une capture ponctuelle a lu le vTAP du worker local : {:?}",
             dataset.checksums.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// M3d-2h-i (précision CLAUDE1 7311360175) — un pcap vTAP qui a déjà
+    /// déclenché une publication (par exemple rejeté faute de manifeste, donc
+    /// jamais publié) n'ouvre plus la porte d'inactivité : pas de balayage
+    /// complet à chaque tour.
+    #[test]
+    fn a_triggered_vtap_pcap_no_longer_opens_the_idle_gate_m3d2h() {
+        let root = temporary_root("m3d2h-trigger-once");
+        let vtap_dir = temporary_root("m3d2h-trigger-once-vtap");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        // Pas de manifeste vTAP : la phase vTAP le rejetterait.
+        fs::copy(
+            fixture.join("N4.pcapng"),
+            vtap_dir.join("vtap_SBI_20261201T121000Z.pcap"),
+        )
+        .unwrap();
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        *manager.local_worker_state().vtap_dirs.lock().unwrap() = vec![vtap_dir.to_path_buf()];
+        let base = root.join(CONTINUOUS_CAPTURE_ID);
+        assert!(
+            manager.has_unpublished_vtap_pcap(&base),
+            "la porte s'ouvre une première fois"
+        );
+        assert!(
+            manager.has_unpublished_vtap_pcap(&base),
+            "la lecture n'a pas d'effet de bord"
+        );
+        assert!(
+            manager.unpublished_vtap_pcap(&base).is_some(),
+            "le déclencheur part"
+        );
+        assert!(
+            !manager.has_unpublished_vtap_pcap(&base),
+            "déjà déclenché : la porte reste fermée"
         );
     }
 
