@@ -1052,20 +1052,6 @@ impl ProbeIdentity {
         self.vtap.is_some()
     }
 
-    /// 0.7.18 (lot 30a, ordre #10 7281501951 §3, option arbitrée en 7282379838
-    /// §3) — la sonde apposée à CHAQUE événement ingéré : la sonde locale du
-    /// registre, c'est-à-dire celle de `polaris.toml` quand il existe (M2 vérifie
-    /// leur accord au démarrage), sinon `LEGACY_LOCAL_PROBE_ID`. Aucun décodeur
-    /// ne nomme plus de sonde. Refus seulement si l'identifiant ne passe pas la
-    /// règle M2.
-    fn ingestion_probe_id(&self) -> Result<&str, String> {
-        if valid_probe_id(&self.local_id) {
-            Ok(&self.local_id)
-        } else {
-            Err("PROBE_ID_INVALID: local probe id fails the probe id rule".into())
-        }
-    }
-
     fn allows_vtap(&self, directory: &Path, probe_id: Option<&str>) -> bool {
         self.vtap.as_ref().is_none_or(|sources| {
             probe_id.and_then(|id| sources.get(id)).is_some_and(|path| {
@@ -6119,8 +6105,33 @@ impl CaptureManager {
         &self,
         archive_segment_dir: &Path,
     ) -> Result<DatasetRestoreReport, String> {
-        let base = self.root.join(CONTINUOUS_CAPTURE_ID);
+        self.restore_worker_from_archive_segment(
+            &self.local_continuous_worker(),
+            archive_segment_dir,
+        )
+    }
+
+    /// M3d-2g (ordre #10 7310486995) — même restauration, sur le jeu du worker
+    /// de la sonde `probe_id` (la sonde locale désigne le worker local).
+    pub fn restore_from_archive_segment_for_probe(
+        &self,
+        probe_id: &str,
+        archive_segment_dir: &Path,
+    ) -> Result<DatasetRestoreReport, String> {
+        let worker = self.register_continuous_worker(probe_id)?;
+        self.restore_worker_from_archive_segment(&worker, archive_segment_dir)
+    }
+
+    fn restore_worker_from_archive_segment(
+        &self,
+        worker: &ContinuousWorkerId,
+        archive_segment_dir: &Path,
+    ) -> Result<DatasetRestoreReport, String> {
+        let base = worker.base.clone();
         let _publication_lock = PublicationLock::try_acquire(&base)?;
+        // M3d-2g (OUVERT de M3a, 7309882455 §1) — aucun worker actif sur cette
+        // base : refus `CONTINUOUS_WORKER_LOCK_HELD`, sans rien toucher.
+        let _worker_lock = WorkerLock::try_acquire(&base)?;
         let current = base.join("dataset");
         let next = base.join(".dataset-next");
         let previous = base.join(".dataset-previous");
@@ -6147,7 +6158,13 @@ impl CaptureManager {
             if next.exists() {
                 fs::remove_dir_all(&next).map_err(display_error)?;
             }
-            return self.restore_archive_as_fragment(&current, &next, archive_segment_dir, preflight);
+            return self.restore_archive_as_fragment(
+                worker,
+                &current,
+                &next,
+                archive_segment_dir,
+                preflight,
+            );
         }
         if !effective.join("oiran_events.jsonl").is_file() {
             return Err(format!(
@@ -6198,10 +6215,10 @@ impl CaptureManager {
             canonical_dedup_merge(&current_events, &archive_events, &next_events)?;
         let event_count_after = count_valid_event_records(&next_events)?;
         let dataset = self.publish_events_to_dataset_dir(
-            CONTINUOUS_CAPTURE_ID,
-            CONTINUOUS_DATASET_ID.into(),
+            &worker.capture_id,
+            worker.dataset_id.clone(),
             &next,
-            format!("runtime/live-captures/{CONTINUOUS_CAPTURE_ID}/dataset"),
+            format!("runtime/live-captures/{}/dataset", worker.capture_id),
             prior_continuous,
             BTreeMap::new(),
             BTreeMap::new(),
@@ -6269,6 +6286,7 @@ impl CaptureManager {
     /// déjà l'empreinte de l'archive, elle ne fait rien.
     fn restore_archive_as_fragment(
         &self,
+        worker: &ContinuousWorkerId,
         current: &Path,
         next: &Path,
         archive_segment_dir: &Path,
@@ -6339,10 +6357,10 @@ impl CaptureManager {
         event_shards.extend(prior.event_shards.iter().cloned());
         let event_paths: Vec<PathBuf> = event_shards.iter().map(|shard| next.join(&shard.path)).collect();
         let published = self.publish_events_to_dataset_dir(
-            CONTINUOUS_CAPTURE_ID,
-            CONTINUOUS_DATASET_ID.into(),
+            &worker.capture_id,
+            worker.dataset_id.clone(),
             next,
-            format!("runtime/live-captures/{CONTINUOUS_CAPTURE_ID}/dataset"),
+            format!("runtime/live-captures/{}/dataset", worker.capture_id),
             Some((current.to_path_buf(), prior.clone())),
             BTreeMap::new(),
             BTreeMap::new(),
@@ -6424,8 +6442,32 @@ impl CaptureManager {
         dry_run: bool,
         source_root: Option<&Path>,
     ) -> Result<DatasetRepairReport, String> {
-        let base = self.root.join(CONTINUOUS_CAPTURE_ID);
+        self.repair_worker_partial_imports(&self.local_continuous_worker(), dry_run, source_root)
+    }
+
+    /// M3d-2g (ordre #10 7310486995) — même réparation, sur le jeu du worker
+    /// de la sonde `probe_id` (la sonde locale désigne le worker local).
+    pub fn repair_partial_imports_for_probe(
+        &self,
+        probe_id: &str,
+        dry_run: bool,
+        source_root: Option<&Path>,
+    ) -> Result<DatasetRepairReport, String> {
+        let worker = self.register_continuous_worker(probe_id)?;
+        self.repair_worker_partial_imports(&worker, dry_run, source_root)
+    }
+
+    fn repair_worker_partial_imports(
+        &self,
+        worker: &ContinuousWorkerId,
+        dry_run: bool,
+        source_root: Option<&Path>,
+    ) -> Result<DatasetRepairReport, String> {
+        let base = worker.base.clone();
         let _publication_lock = PublicationLock::try_acquire(&base)?;
+        // M3d-2g (OUVERT de M3a, 7309882455 §1) — aucun worker actif sur cette
+        // base : refus `CONTINUOUS_WORKER_LOCK_HELD`, sans rien toucher.
+        let _worker_lock = WorkerLock::try_acquire(&base)?;
         let current = base.join("dataset");
         let next = base.join(".dataset-next");
         let previous = base.join(".dataset-previous");
@@ -7088,7 +7130,7 @@ impl CaptureManager {
                     // sinon vprobe). Évite tout état global pendant le
                     // fresh-import.
                     let probe_stamp =
-                        crate::capture_source::vprobe_stamp_for(Some(self.probe_identity.ingestion_probe_id()?));
+                        crate::capture_source::vprobe_stamp_for(Some(worker.ingestion_probe_id()?));
                     let config = DecodeConfig {
                         input: on_disk_path.clone(),
                         capture_id: full_capture_id.clone(),
@@ -7273,10 +7315,10 @@ impl CaptureManager {
         // dataset_dir pour le manifest).
         let _ = fs::remove_dir_all(&repair_staging_dir);
         let dataset = self.publish_events_to_dataset_dir(
-            CONTINUOUS_CAPTURE_ID,
-            CONTINUOUS_DATASET_ID.into(),
+            &worker.capture_id,
+            worker.dataset_id.clone(),
             &next,
-            format!("runtime/live-captures/{CONTINUOUS_CAPTURE_ID}/dataset"),
+            format!("runtime/live-captures/{}/dataset", worker.capture_id),
             prior_continuous,
             BTreeMap::new(),
             BTreeMap::new(),
@@ -13321,7 +13363,9 @@ pub struct ContinuousWorkerId {
 
 impl ContinuousWorkerId {
     /// M3d-1e — sonde apposée à chaque événement que ce worker ingère. Même
-    /// règle et même refus que `ProbeIdentity::ingestion_probe_id`.
+    /// règle et même refus que l'ancien `ProbeIdentity::ingestion_probe_id`
+    /// (0.7.18, lot 30a : la sonde locale du registre, refus hors règle M2),
+    /// retiré en M3d-2g, son dernier appelant (la réparation) passant ici.
     fn ingestion_probe_id(&self) -> Result<&str, String> {
         if valid_probe_id(&self.probe_id) {
             Ok(&self.probe_id)
