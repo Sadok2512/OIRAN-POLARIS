@@ -7816,6 +7816,13 @@ fn resolve_source_path(state: &AppState, source: &str) -> PathBuf {
     }
 }
 
+/// X2b-2b (ordre #10 7324210516, C1) — le numéro d'un paquet est son rang dans
+/// le fichier de capture, sauf pour une époque N3 en ligne, où c'est son ordre
+/// d'arrivée : sans index, aucun lecteur ne le cherche dans un fichier.
+fn packet_number_is_file_rank(capture_id: &str) -> bool {
+    !capture_id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX)
+}
+
 fn decoded_pseudonym(value: &Value) -> Option<String> {
     match value {
         Value::Array(items) => items.iter().find_map(decoded_pseudonym),
@@ -7947,6 +7954,11 @@ fn tshark_identities(
 ) -> Result<Vec<IdentityObservation>, String> {
     let mut by_file = BTreeMap::<PathBuf, BTreeMap<u64, PacketIdentityEvidence>>::new();
     for event in flow.events.iter().take(4096) {
+        // X2b-2b — lire `frame.number` donnerait un autre paquet, donc
+        // l'identité d'un autre abonné : aucun fichier n'est ouvert.
+        if !packet_number_is_file_rank(&event.capture_id) {
+            continue;
+        }
         let pseudonym = decoded_pseudonym(&event.decoded_ie_tree);
         for reference in &event.packet_references {
             let source = resolve_source_path(state, &reference.source_file);
@@ -10159,6 +10171,13 @@ fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u6
         Ok(owners) => owners,
         Err(response) => return response,
     };
+    if !owners.is_empty() && !packet_number_is_file_rank(capture_id) {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "PACKET_NOT_KEPT",
+            "in-line N3 packet is not kept in a readable capture file",
+        );
+    }
     if owners.len() > 1 {
         let mut digest = None;
         for (_, packet) in owners.values() {

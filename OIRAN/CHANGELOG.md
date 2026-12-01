@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — in-line N3 packets refused by the file readers, step X2b-2b (programme X, order #10 7324210516)
+
+- The number of an in-line N3 packet (`n3:` capture) is its arrival order in the epoch, not its rank in a file. The two readers that look a packet up by `frame.number` refuse it until an index exists: `/packets/:capture/:number/dissect` answers `PACKET_NOT_KEPT` (404), and the identity extraction opens no file for such an event. File captures are unchanged. Nothing produces `n3:` captures yet.
+
 ## Unreleased — in-line N3 epochs, step X2b-1 (programme X, order #10 7317860467)
 
 - New pure module `live_probe::n3_epoch` (no I/O, no clock read): UTC-aligned epochs (60 s, grace 5 s, configurable), packet placement, closing on packet timestamps, or on the clock once the source itself has been idle without interruption for the grace (a blocked worker closes nothing); a packet's placement depends on the packets placed before it, not on when epochs are closed, `n3:<probe>:<YYYYMMDDTHHMMSSZ>` identity computed from the epoch start. A closed epoch is never reopened: late packets are counted and not aggregated. Packets stamped beyond the clock plus the grace are counted and refused, since they would close every open epoch. Nothing uses it yet.
