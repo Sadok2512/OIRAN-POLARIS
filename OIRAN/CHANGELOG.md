@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.25.3 / live-probe 0.7.21 — validate LTE evidence probe admission (lot 31)
+
+- Check that the capture probe is registered before returning an idempotent result. Read the bound events and reject mismatched event probes only for new imports.
+- Identical reimports without a probe continue to return `idempotent: true`.
+
 ## oiran-api 2.25.2 / live-probe 0.7.20 — one continuous worker per base (lot M3a)
 
 - `start_continuous_import` takes a non-blocking `flock` on `<base>/.worker.lock` before any read or write of state (`recover_continuous_dataset_from_disk`). The worker thread holds it for its whole life; it is released when the worker exits or the process dies, so no stale lock can remain. A second worker on the same base, from another process or another manager, is refused with `CONTINUOUS_WORKER_LOCK_HELD` and nothing is cleaned. The acquisition is retried for 2 s (`WORKER_LOCK_GRACE`) so a worker that has just reached a terminal state has time to exit. Order #10 7304988076 §4; plan 7256724219 §3 and note 7303575443.
