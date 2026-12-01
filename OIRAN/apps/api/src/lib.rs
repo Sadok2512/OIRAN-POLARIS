@@ -2750,6 +2750,11 @@ async fn create_probe(
             "INVALID_PROBE_SCHEMA",
             "probe payload failed validation",
         ),
+        Err(ProbeCreateError::LocalIdMismatch) => api_error(
+            StatusCode::CONFLICT,
+            "PROBE_REGISTRY_LOCAL_ID_MISMATCH",
+            "this probe would claim the local probe and prevent the next start",
+        ),
         Err(ProbeCreateError::Storage) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "PROBE_REGISTRY_WRITE_FAILED",
@@ -15653,6 +15658,23 @@ mod tests {
                 .unwrap()
                 .status(),
             StatusCode::CONFLICT
+        );
+    }
+
+    /// P15 (ordre #10 7325548285) — même code que le contrôle du démarrage.
+    #[tokio::test]
+    async fn a_second_local_probe_is_refused_by_the_route_p15() {
+        let mut payload = probe_payload("second-local-probe");
+        payload["host"] = json!("localhost");
+        payload["mgmt_ip"] = json!("127.0.0.1");
+        let response = router(operator_state(), None)
+            .oneshot(create_probe_request(payload))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(response).await["error"]["code"],
+            "PROBE_REGISTRY_LOCAL_ID_MISMATCH"
         );
     }
 
