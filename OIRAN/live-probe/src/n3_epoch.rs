@@ -277,6 +277,49 @@ mod tests {
         assert_eq!(backlog.close_due(now + 9 * NANOS).len(), 1);
     }
 
+    /// CLAUDE1 7318224438, D1 — le sort d'un paquet ne dépend que des paquets,
+    /// pas de la cadence de clôture.
+    #[test]
+    fn a_placement_does_not_depend_on_the_closing_cadence_x2b1() {
+        let arrivals = [0, 65, 58, 600, 120, 541, 605].map(|offset| ns(START + offset));
+        let run = |close_each: bool| {
+            let mut windows = windows();
+            let mut now = 0;
+            arrivals.map(|at| {
+                now = at.max(now);
+                let placement = windows.place(at, now, |_| Vec::new());
+                if close_each {
+                    windows.close_due(now);
+                }
+                placement
+            })
+        };
+        let wanted = [
+            Placement::Open(START),
+            Placement::Open(START + 60),
+            Placement::Late,
+            Placement::Open(START + 600),
+            // Époque jamais ouverte, échue depuis longtemps.
+            Placement::Late,
+            // L'époque 540 finit à 600 : encore dans la grâce à 600.
+            Placement::Open(START + 540),
+            Placement::Open(START + 600),
+        ];
+        assert_eq!(run(false), wanted);
+        assert_eq!(run(true), wanted);
+    }
+
+    /// CLAUDE1 7318224438, D2 — un worker resté 60 s sans lire la source ne
+    /// clôt rien à l'horloge.
+    #[test]
+    fn a_blocked_worker_is_not_idle_traffic_x2b1() {
+        let mut windows = windows();
+        feed(&mut windows, ns(START + 50));
+        assert!(windows.close_due(ns(START + 110)).is_empty());
+        let placement = windows.place(ns(START + 51), ns(START + 110), |_| Vec::new());
+        assert_eq!(placement, Placement::Open(START));
+    }
+
     #[test]
     fn a_future_packet_is_refused_and_closes_nothing_x2b1() {
         let mut windows = windows();
