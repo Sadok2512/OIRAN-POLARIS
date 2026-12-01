@@ -2,7 +2,7 @@
 
 ## Unreleased — in-line N3 pairing, step X4c-1 (programme X, order #10 7319794147)
 
-- `polaris.toml`: `control_probe` names the control probe (N2, N4) an in-line N3 probe is paired with; declared, never inferred. Required on a non-local `af_xdp` probe (**behaviour change**: such a probe loaded before; no source ever used it), optional on `live_interface`. Refused on a local probe, on another engine, without N3-only interfaces, or when it names an unknown probe, itself, a vTAP probe or another N3 probe. Nothing reads the pairing yet (X4c-3).
+- `polaris.toml`: `control_probe` names the control probe (N2, N4) an in-line N3 probe is paired with; declared, never inferred. Required on a non-local `af_xdp` probe (**behaviour change**: such a probe loaded before; no source ever used it), optional on `live_interface`. Refused on a local probe, on another engine, without N3-only interfaces, or when it names an unknown probe, itself, a probe that is not `pcap_rotating` or `live_interface` (vTAP, AF_XDP, DPDK), a paired probe, or one whose declared interfaces are all N3. Nothing reads the pairing yet (X4c-3).
 
 ## Unreleased — multi-probe supervision in `/health` (lot M3d-3b, order #10 7314905888 §2)
 

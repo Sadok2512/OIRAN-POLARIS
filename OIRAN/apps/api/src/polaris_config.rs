@@ -353,8 +353,8 @@ impl PolarisConfig {
 
 /// X4c-1 (ordre #10 7319794147) — une sonde N3 en ligne est une sonde non
 /// locale AF_XDP, ou AF_PACKET qui déclare `control_probe`. Elle nomme une
-/// sonde de contrôle déclarée, ni elle-même, ni vTAP, ni N3, et n'a que des
-/// interfaces N3. `control_probe` est refusé ailleurs.
+/// sonde de contrôle déclarée (pcap ou AF_PACKET), ni elle-même, ni appariée,
+/// ni vouée au N3, et n'a que des interfaces N3. `control_probe` est refusé ailleurs.
 fn validate_control_probes(probes: &[ProbeConfig]) -> Result<(), PolarisConfigError> {
     use live_probe::capture_source::CaptureSourceKind;
     let kind = |probe: &ProbeConfig| CaptureSourceKind::parse(&probe.engine);
@@ -380,10 +380,18 @@ fn validate_control_probes(probes: &[ProbeConfig]) -> Result<(), PolarisConfigEr
         if probe.interfaces.is_empty() || probe.interfaces.iter().any(|item| item.label != "N3") {
             return refused("control_probe requires N3 interfaces only");
         }
-        // Une sonde N3 porte elle-même `control_probe` : elle n'est pas cible.
+        // Une sonde N3 n'est pas cible : appariée elle-même, ou vouée au N3
+        // par ses interfaces déclarées. Moteurs du plan de contrôle seulement.
         let control = probes.iter().find(|other| other.id == target);
         if !control.is_some_and(|other| {
-            other.control_probe.is_none() && kind(other) != Some(CaptureSourceKind::Vtap)
+            let n3_only = !other.interfaces.is_empty()
+                && other.interfaces.iter().all(|item| item.label == "N3");
+            other.control_probe.is_none()
+                && !n3_only
+                && matches!(
+                    kind(other),
+                    Some(CaptureSourceKind::PcapRotating | CaptureSourceKind::LiveInterface)
+                )
         }) {
             return refused("control_probe does not name a control probe");
         }
