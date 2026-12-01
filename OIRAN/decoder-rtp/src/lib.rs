@@ -58,7 +58,10 @@ const MAX_DROPOUT: u16 = 3_000;
 const MAX_MISORDER: u16 = 100;
 
 /// RTP-1 (ordre #10 7325441600) — suite des numéros d'un flux, selon la RFC
-/// 3550, annexe A.1 : avance, désordre et reprise séparés.
+/// 3550, annexe A.1 : avance, désordre et reprise séparés. Comme elle, un trou
+/// d'au moins `MAX_DROPOUT` paquets suivi d'une reprise n'est pas une perte
+/// (environ 60 s à 50 paquets/s), et deux sauts qui se suivent en numéro sans
+/// se suivre en arrivée ouvrent une reprise.
 #[derive(Clone, Copy, Debug, Default)]
 struct SequenceTracker {
     /// Premier et plus grand numéro de la suite en cours, étendus au-delà de
@@ -862,6 +865,9 @@ mod tests {
             (&[200, 101][..], 0),
             (&[200, 201, 102][..], 0),
             (&[200, 100, 201][..], 0),
+            // Recul de 100 DANS la suite : un saut, pas un désordre (G1).
+            (&[1, 201, 101][..], 199),
+            (&[1, 201, 102][..], 198),
             // Reprise confirmée par deux paquets qui se suivent.
             (&[100, 101, 40_000, 40_001, 40_002][..], 0),
             (&[100, 101, 40_000, 40_001, 40_003][..], 1),
