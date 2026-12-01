@@ -14888,6 +14888,35 @@ mod tests {
         assert_eq!(worker.dataset_id, CONTINUOUS_DATASET_ID);
         assert_eq!(worker.base, root.join(CONTINUOUS_CAPTURE_ID));
         assert_eq!(worker.probe_id, manager.probe_identity().local_id());
+        // Relecture CLAUDE1 7309746200 — les identifiants PERSISTÉS sont
+        // épinglés en littéraux : une constante modifiée rougit ce garde.
+        assert_eq!(worker.capture_id, "continuous-lab-import");
+        assert_eq!(worker.dataset_id, "dataset-continuous-lab-import");
+        assert_eq!(worker.base, root.join("continuous-lab-import"));
+    }
+
+    /// M3d-1b — le résolveur rend le worker local pour sa capture et sa base,
+    /// et rien pour une capture ponctuelle ou une autre base.
+    #[test]
+    fn continuous_worker_resolvers_only_know_the_local_worker_m3d1b() {
+        let root = temporary_root("m3d1b-resolvers");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        let local = manager.local_continuous_worker();
+        assert_eq!(
+            manager.continuous_worker_for_capture("continuous-lab-import"),
+            Some(local.clone())
+        );
+        assert_eq!(manager.continuous_worker_for_capture("capture-oneshot-01"), None);
+        assert_eq!(
+            manager.continuous_worker_for_base(&root.join("continuous-lab-import")),
+            Some(local)
+        );
+        assert_eq!(manager.continuous_worker_for_base(&root.join("other")), None);
     }
 
     #[test]
