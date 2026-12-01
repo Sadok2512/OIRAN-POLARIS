@@ -3502,6 +3502,9 @@ impl CaptureManager {
         ContinuousWorkerId::local(&self.root, &self.probe_identity)
     }
 
+    /// M3d-1a-ii — plus aucun appel hors tests : le cycle de vie passe par
+    /// `clear_continuous_worker_credit(&worker)`.
+    #[cfg(test)]
     fn clear_continuous_active_credit(&self) -> Result<(), String> {
         self.clear_continuous_worker_credit(&self.local_continuous_worker())
     }
@@ -3584,12 +3587,14 @@ impl CaptureManager {
     where
         F: FnMut() -> Result<(), String>,
     {
+        // M3d-1a-ii — identité du worker supervisé (aujourd'hui : le local).
+        let worker = self.local_continuous_worker();
         loop {
             match inner() {
                 Ok(()) => return,
                 Err(error) => {
                     let disk_class = error_indicates_disk_space(&error);
-                    let _ = self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                    let _ = self.update(&worker.capture_id, |job| {
                         job.state = CaptureState::Failed;
                         job.error = Some(error.clone());
                         if disk_class {
@@ -3603,7 +3608,7 @@ impl CaptureManager {
                     let _ = self.audit(
                         "system",
                         "CONTINUOUS_IMPORT_FAILED",
-                        CONTINUOUS_CAPTURE_ID,
+                        &worker.capture_id,
                         &error,
                     );
                     if !disk_class {
@@ -3627,7 +3632,7 @@ impl CaptureManager {
                         if decision.state == disk_safety::SafetyState::Normal
                             && decision.new_capture_allowed
                         {
-                            let _ = self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                            let _ = self.update(&worker.capture_id, |job| {
                                 job.state = CaptureState::Capturing;
                                 job.error = None;
                                 job.stop_reason = None;
@@ -3636,7 +3641,7 @@ impl CaptureManager {
                             let _ = self.audit(
                                 "system",
                                 "CAPTURE_RESUMED_AFTER_DISK_RECOVERY",
-                                CONTINUOUS_CAPTURE_ID,
+                                &worker.capture_id,
                                 &decision.reason,
                             );
                             eprintln!(
@@ -3669,12 +3674,14 @@ impl CaptureManager {
     }
 
     fn run_continuous_import_inner(&self, config: &ContinuousImportConfig) -> Result<(), String> {
+        // M3d-1a-ii — identité du worker (aujourd'hui : le worker local).
+        let worker = self.local_continuous_worker();
         // 2.7.6 (adjusted): the HMAC-SHA256 key is owned by this manager and
         // stays stable across probe restarts against the same key path, so
         // overlapping-append snapshots and restart-recovery datasets dedupe
         // by identical event_id.
         let pseudonym_key = self.pseudonym_key.as_ref();
-        let base = self.root.join(CONTINUOUS_CAPTURE_ID);
+        let base = worker.base.clone();
         let state_path = base.join("import_state.json");
         let mut state = if state_path.is_file() {
             serde_json::from_slice(&fs::read(&state_path).map_err(display_error)?)
@@ -3722,7 +3729,7 @@ impl CaptureManager {
             })).collect::<Vec<_>>(),
         });
         eprintln!("{log}");
-        let recovered_dataset = self.dataset(CONTINUOUS_DATASET_ID);
+        let recovered_dataset = self.dataset(&worker.dataset_id);
         let mut observed = BTreeMap::<PathBuf, (u64, SystemTime)>::new();
         // 2.8.1 (#9, ANR2 perf 77.31% in Sha256Hasher::compress):
         // per-worker `(dev, inode, size, mtime_ns) → (sha, packets)`
@@ -3759,7 +3766,7 @@ impl CaptureManager {
                 );
             }
             let recovered = orphans_at_startup.len() as u64;
-            self.update(CONTINUOUS_CAPTURE_ID, |job| {
+            self.update(&worker.capture_id, |job| {
                 job.metrics.orphan_fingerprints_recovered = job
                     .metrics
                     .orphan_fingerprints_recovered
@@ -3891,7 +3898,7 @@ impl CaptureManager {
                 }
             }
         }
-        self.update(CONTINUOUS_CAPTURE_ID, |job| {
+        self.update(&worker.capture_id, |job| {
             job.state = CaptureState::Capturing;
             job.metrics.segments_ingested = state.seen_checksums.len() as u64;
             job.metrics.storage_bytes = directory_size(&base);
@@ -3904,16 +3911,16 @@ impl CaptureManager {
         })?;
         loop {
             continuous_cycle_id = continuous_cycle_id.saturating_add(1);
-            let cycle_metrics = self.get(CONTINUOUS_CAPTURE_ID).map(|job| job.metrics);
+            let cycle_metrics = self.get(&worker.capture_id).map(|job| job.metrics);
             let mut cycle_trace =
                 ContinuousCycleTrace::new(continuous_cycle_id, cycle_metrics.as_ref());
             if self.continuous_stop.load(Ordering::Acquire) {
-                self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                self.update(&worker.capture_id, |job| {
                     job.state = CaptureState::Completed;
                     job.ended_epoch_ms = Some(epoch_ms());
                     job.stop_reason = Some("OPERATOR_REQUEST".into());
                 })?;
-                self.clear_continuous_active_credit()?;
+                self.clear_continuous_worker_credit(&worker)?;
                 return Ok(());
             }
             let mut terminal_native_captures = Vec::new();
@@ -3963,7 +3970,7 @@ impl CaptureManager {
                 let over_alert = native_owned_bytes >= alert_threshold_bytes
                     && !over_block;
                 if over_block {
-                    self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                    self.update(&worker.capture_id, |job| {
                         job.state = CaptureState::Blocked;
                         job.error = Some("CONTINUOUS_NATIVE_AGGREGATE_BUDGET".into());
                         job.stop_reason = Some("BOUNDED_STORAGE_FULL".into());
@@ -3986,7 +3993,7 @@ impl CaptureManager {
                     thread::sleep(config.scan_interval.min(Duration::from_secs(5)));
                     continue;
                 } else if over_alert {
-                    self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                    self.update(&worker.capture_id, |job| {
                         job.error = Some(format!(
                             "CONTINUOUS_NATIVE_BUDGET_WARN: {:.1}% owned bytes",
                             (native_owned_bytes as f64 / config.max_owned_bytes as f64) * 100.0
@@ -4006,7 +4013,7 @@ impl CaptureManager {
                     // 2.11.2 : condition disparue → reprise auto.
                     // Si l'état précédent était Blocked, re-transition
                     // Capturing (sans redémarrage).
-                    self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                    self.update(&worker.capture_id, |job| {
                         if job.state == CaptureState::Blocked {
                             eprintln!(
                                 "{}",
@@ -4035,7 +4042,7 @@ impl CaptureManager {
                                 // Pas de return Ok(()) : la boucle reste vivante
                                 // et re-tentera à chaque scan dès que
                                 // run_native_segment n'échoue plus sur DISK_SAFETY.
-                                self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                                self.update(&worker.capture_id, |job| {
                                     job.state = CaptureState::Blocked;
                                     job.error = Some(error.clone());
                                     job.stop_reason = Some("DISK_SAFETY_POLICY".into());
@@ -4054,7 +4061,7 @@ impl CaptureManager {
                                 thread::sleep(config.scan_interval.min(Duration::from_secs(5)));
                                 continue;
                             }
-                            self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                            self.update(&worker.capture_id, |job| {
                                 bump_failure(&mut job.metrics, "CONTINUOUS_NATIVE_RETRYABLE");
                                 job.error = Some(format!("CONTINUOUS_NATIVE_RETRYABLE: {error}"));
                             })?;
@@ -4123,7 +4130,7 @@ impl CaptureManager {
             ) {
                 Ok(candidates) => candidates,
                 Err(error) if !terminal_native_captures.is_empty() => {
-                    self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                    self.update(&worker.capture_id, |job| {
                         bump_failure(&mut job.metrics, "CONTINUOUS_NATIVE_SEGMENT_REJECTED");
                         job.error = Some(format!("CONTINUOUS_NATIVE_SEGMENT_REJECTED: {error}"));
                     })?;
@@ -4173,7 +4180,7 @@ impl CaptureManager {
                     .filter(|key| key.as_str() != "UNKNOWN")
                     .cloned()
                     .collect();
-                self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                self.update(&worker.capture_id, |job| {
                     job.metrics.plane_counts = plane_counts.clone();
                     if !observed_interfaces.is_empty() {
                         job.interfaces = observed_interfaces.clone();
@@ -4188,7 +4195,7 @@ impl CaptureManager {
                                     CapturePlaneStatus {
                                         plane: plane_name(iface).into(),
                                         interface: iface.clone(),
-                                        capture_job_id: CONTINUOUS_CAPTURE_ID.into(),
+                                        capture_job_id: worker.capture_id.clone(),
                                         start_timestamp: None,
                                         end_timestamp: None,
                                         packet_count: 0,
@@ -4243,7 +4250,7 @@ impl CaptureManager {
                     &state_path,
                     &serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?,
                 )?;
-                self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                self.update(&worker.capture_id, |job| {
                     job.metrics.ingestion_failures = job
                         .metrics
                         .ingestion_failures
@@ -4458,7 +4465,7 @@ impl CaptureManager {
                     None
                 }
             };
-            self.update(CONTINUOUS_CAPTURE_ID, |job| {
+            self.update(&worker.capture_id, |job| {
                 job.metrics.pending_segments = pending;
                 job.metrics.closed_not_ingested_segments = closed_not_ingested;
                 job.metrics.pending_fingerprints = pending;
@@ -4607,7 +4614,7 @@ impl CaptureManager {
                     &pseudonym_key,
                     |_| Ok(()),
                 ) {
-                    self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                    self.update(&worker.capture_id, |job| {
                         bump_failure(&mut job.metrics, "CONTINUOUS_SEGMENT_NOT_FINALIZED");
                         job.error = Some(format!("CONTINUOUS_SEGMENT_NOT_FINALIZED: {error}"));
                     })?;
@@ -4739,7 +4746,7 @@ impl CaptureManager {
                 );
                 let destination = base.join("pcap").join(&owned_file);
                 if let Err(error) = copy_verified(&candidate, &destination) {
-                    self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                    self.update(&worker.capture_id, |job| {
                         bump_failure(&mut job.metrics, "CONTINUOUS_COPY_RETRYABLE");
                         job.error = Some(format!("CONTINUOUS_COPY_RETRYABLE: {error}"));
                     })?;
@@ -4777,7 +4784,7 @@ impl CaptureManager {
                     |_| Ok(()),
                 ) {
                     let _ = fs::remove_file(&destination);
-                    self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                    self.update(&worker.capture_id, |job| {
                         bump_failure(&mut job.metrics, "CONTINUOUS_SEGMENT_NOT_FINALIZED");
                         job.error = Some(format!("CONTINUOUS_SEGMENT_NOT_FINALIZED: {error}"));
                     })?;
@@ -4882,7 +4889,7 @@ impl CaptureManager {
                     break;
                 }
             }
-            self.update(CONTINUOUS_CAPTURE_ID, |job| {
+            self.update(&worker.capture_id, |job| {
                 job.metrics.pending_stability_segments =
                     pending_stability_this_scan as u64;
                 job.metrics.pending_batch_segments =
@@ -5042,7 +5049,7 @@ impl CaptureManager {
                         } else {
                             None
                         };
-                        self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                        self.update(&worker.capture_id, |job| {
                             job.dataset_id = Some(dataset_id.clone());
                             job.session_ids = session_ids.clone();
                             job.metrics.packets_received = packets;
@@ -5112,7 +5119,7 @@ impl CaptureManager {
                         // other error class (decode, I/O) stays
                         // retryable.
                         if error.starts_with("CONTINUOUS_DERIVED_OUTPUT_LIMIT") {
-                            self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                            self.update(&worker.capture_id, |job| {
                                 job.state = CaptureState::Blocked;
                                 job.error = Some(error.clone());
                                 job.stop_reason =
@@ -5121,7 +5128,7 @@ impl CaptureManager {
                             })?;
                             return Ok(());
                         }
-                        self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                        self.update(&worker.capture_id, |job| {
                             bump_failure(&mut job.metrics, "CONTINUOUS_DECODE_RETRYABLE");
                             job.error = Some(format!("CONTINUOUS_DECODE_RETRYABLE: {error}"));
                         })?;
@@ -5147,7 +5154,7 @@ impl CaptureManager {
                 false
             };
             if native_budget_exceeded {
-                self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                self.update(&worker.capture_id, |job| {
                     job.state = CaptureState::Blocked;
                     job.error = Some("CONTINUOUS_NATIVE_AGGREGATE_BUDGET".into());
                     job.stop_reason = Some("BOUNDED_STORAGE_FULL".into());
@@ -5171,7 +5178,7 @@ impl CaptureManager {
                     error,
                     "CONTINUOUS_IMPORT_BACKPRESSURE_LIMIT" | "CONTINUOUS_IMPORT_DISK_POLICY_STOP"
                 );
-                self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                self.update(&worker.capture_id, |job| {
                     job.state = CaptureState::Blocked;
                     job.error = Some(error.into());
                     job.stop_reason = Some(reason.into());
@@ -5185,7 +5192,7 @@ impl CaptureManager {
             } else {
                 // 0.6.18 — scan sans arrêt : un blocage récupérable levé
                 // repasse en CAPTURING, de façon visible.
-                self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                self.update(&worker.capture_id, |job| {
                     // Le chemin de publication peut avoir déjà vidé `error` :
                     // on reconnaît le blocage récupérable aussi par sa raison.
                     let recoverable_block = matches!(
