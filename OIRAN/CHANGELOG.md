@@ -1,5 +1,20 @@
 # Changelog
 
+## oiran-api 2.25.1 / live-probe 0.7.19 — prior callflow membership without rereading every shard (lot G1b)
+
+- The continuous cycle no longer rebuilds the full set of retained `event_id` (every shard reread) to decide which prior callflows it may copy. Fast path: an event is present ⇔ its `capture_id` is not among the captures the retention of this cycle removed (the same rule as the retention line filter). Plan #10 7271138969, 7303206045, 7303264274; order 7303528608 §3.
+- The fast path needs every condition, otherwise the full check of G1a v2 runs unchanged:
+  - C1 — token passed by the continuous cycle only, after a retention that really ran (`RetentionStale`); the two restorations and `repair_partial_imports` pass `None`;
+  - C2 — `IncrementalRetentionOutcome` exposes the stale captures (`stale`);
+  - C3 — every shard of the prior manifest is still listed, or is the predecessor of a retention replacement;
+  - C4 — retention active and the dataset read from listed shards;
+  - C5 — no empty `capture_id` in the callflow (checked per callflow);
+  - C6 — the prior manifest carries `prior_membership_verified: true`.
+- `prior_membership_verified` (additive manifest field, omitted when false, ignored by an older binary): computed at every publication, never inherited; `true` when every copied prior callflow was checked (fast path or full check, whatever the path) or when none was copied; `false` when a copy was made with retention inactive. The first publication after this version goes through the full check, then writes the field.
+- Journal: `PUBLICATION_MEMBERSHIP_MODE fast=<n> fallback=<n> fallback_reason=<none|no_shortcut_token|retention_inactive|prior_unverified|prior_not_covered|empty_capture_id>`. Shadow mode, off by default: `OIRAN_G1B_MEMBERSHIP_SHADOW=1` also runs the full check on fast-path callflows and logs `PUBLICATION_MEMBERSHIP_SHADOW agree=<n> disagree=<n>`.
+- Deviation from the plan, declared: no separate "flat file" condition (C4 of 7271138969). In shard mode `oiran_events.jsonl` is never in `event_paths`, the full check never reads it either, and C6 with C3 already bind every prior callflow to listed shards.
+- Prerequisite still OPEN: measure M0 (7271138969 §0). If M0 > 0, condition C7 (7303264274).
+
 ## oiran-api 2.25.0 / live-probe 0.7.18 / oiran-decode 0.12.4 / decoders — the probe of an event comes from configuration (lot 30a)
 
 - Decoders no longer name a probe: the twelve hard-coded defaults (`oiran-vprobe-01` in diameter, gtpu, gtpv2c, ngap, pfcp, rtp, s1ap, sip; `local-vprobe` in sbi) become empty. Patch bumps: decoder-diameter 0.2.9, decoder-gtpu 0.2.4, decoder-gtpv2c 0.1.4, decoder-ngap 0.6.5, decoder-pfcp 0.3.1, decoder-rtp 0.3.2, decoder-s1ap 0.3.2, decoder-sbi 0.4.12, decoder-sip 0.3.1.
