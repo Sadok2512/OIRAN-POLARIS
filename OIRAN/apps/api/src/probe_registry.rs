@@ -70,6 +70,7 @@ struct RegistryDocument {
 
 pub struct ProbeRegistry {
     path: PathBuf,
+    local_id: String,
     document: RwLock<RegistryDocument>,
 }
 
@@ -77,6 +78,8 @@ pub struct ProbeRegistry {
 pub enum CreateError {
     Duplicate,
     Invalid,
+    /// P15 — la sonde empêcherait le prochain démarrage (`check_local_id`).
+    LocalIdMismatch,
     Storage,
 }
 
@@ -112,6 +115,7 @@ impl ProbeRegistry {
         };
         Ok(Self {
             path,
+            local_id: identity.local_id().into(),
             document: RwLock::new(document),
         })
     }
@@ -144,6 +148,11 @@ impl ProbeRegistry {
             return Err(CreateError::Duplicate);
         }
         let record = ProbeRecord::from(input);
+        // P15 — sans configuration aussi : elle empêcherait la première
+        // déclaration. Seule la nouvelle sonde est jugée ici.
+        if claims_local_id(&record, &self.local_id) {
+            return Err(CreateError::LocalIdMismatch);
+        }
         let mut next = document.clone();
         next.probes.push(record.clone());
         next.probes
@@ -237,14 +246,18 @@ fn validate_document(document: &RegistryDocument) -> Result<(), String> {
 }
 
 fn check_local_id(document: &RegistryDocument, expected: &str) -> Result<(), String> {
-    if document.probes.iter().any(|probe| {
-        (probe.host == "localhost" && probe.mgmt_ip == "127.0.0.1"
-            || probe.probe_id == live_probe::LEGACY_LOCAL_PROBE_ID)
-            && probe.probe_id != expected
-    }) {
+    let mut probes = document.probes.iter();
+    if probes.any(|probe| claims_local_id(probe, expected)) {
         return Err("PROBE_REGISTRY_LOCAL_ID_MISMATCH".into());
     }
     Ok(())
+}
+
+/// La sonde se dit locale sans porter l'identifiant local attendu.
+fn claims_local_id(probe: &ProbeRecord, expected: &str) -> bool {
+    (probe.host == "localhost" && probe.mgmt_ip == "127.0.0.1"
+        || probe.probe_id == live_probe::LEGACY_LOCAL_PROBE_ID)
+        && probe.probe_id != expected
 }
 
 fn initial_local_probe(local_id: &str) -> ProbeRecord {

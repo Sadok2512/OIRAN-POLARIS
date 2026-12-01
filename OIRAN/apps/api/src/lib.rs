@@ -2750,6 +2750,11 @@ async fn create_probe(
             "INVALID_PROBE_SCHEMA",
             "probe payload failed validation",
         ),
+        Err(ProbeCreateError::LocalIdMismatch) => api_error(
+            StatusCode::CONFLICT,
+            "PROBE_REGISTRY_LOCAL_ID_MISMATCH",
+            "this probe would claim the local probe and prevent the next start",
+        ),
         Err(ProbeCreateError::Storage) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "PROBE_REGISTRY_WRITE_FAILED",
