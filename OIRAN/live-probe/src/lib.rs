@@ -14911,12 +14911,18 @@ mod tests {
             manager.continuous_worker_for_capture("continuous-lab-import"),
             Some(local.clone())
         );
-        assert_eq!(manager.continuous_worker_for_capture("capture-oneshot-01"), None);
+        assert_eq!(
+            manager.continuous_worker_for_capture("capture-oneshot-01"),
+            None
+        );
         assert_eq!(
             manager.continuous_worker_for_base(&root.join("continuous-lab-import")),
             Some(local)
         );
-        assert_eq!(manager.continuous_worker_for_base(&root.join("other")), None);
+        assert_eq!(
+            manager.continuous_worker_for_base(&root.join("other")),
+            None
+        );
     }
 
     #[test]
