@@ -15419,10 +15419,12 @@ mod tests {
         wait_for(|| second.get(CONTINUOUS_CAPTURE_ID).is_some_and(|job| !job.state.active()));
     }
 
-    /// M3a (ordre #10 7304988076 §4) — plus d'une source vTAP : le worker
-    /// continu unique refuse de démarrer (`CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES`).
+    /// M3a (ordre #10 7304988076 §4), repris en M3d-2h-ii (point 3 accordé en
+    /// 7311330570 §3, changement déclaré) — deux sondes vTAP déclarées ne sont
+    /// plus refusées : chacune a son worker, et le worker LOCAL ne lit plus
+    /// aucun `out_dir` déclaré. (Avant 2h-ii : `CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES`.)
     #[test]
-    fn continuous_import_refuses_more_than_one_vtap_source_m3a() {
+    fn the_local_worker_reads_no_declared_vtap_directory_m3d2h() {
         let root = temporary_root("m3a-two-vtap");
         let source = temporary_root("m3a-two-vtap-source");
         for interface in ["N2", "N3", "N4"] {
@@ -15438,14 +15440,20 @@ mod tests {
         );
         let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join(".oiran-pseudonym.key"))
             .unwrap()
-            .with_probe_identity(identity);
-        let started = manager.start_continuous_import(ContinuousImportConfig::bounded(source.to_path_buf()));
-        let refusal = started.as_ref().err().cloned();
+            .clone();
         if started.is_ok() {
             let _ = manager.stop(CONTINUOUS_CAPTURE_ID, "operator");
             wait_for(|| manager.get(CONTINUOUS_CAPTURE_ID).is_some_and(|job| !job.state.active()));
         }
-        assert_eq!(refusal.as_deref(), Some("CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES"));
+        assert!(
+            started.is_ok(),
+            "deux sondes vTAP déclarées : {:?}",
+            started.err()
+        );
+        assert!(
+            local_vtap_dirs.is_empty(),
+            "le local lit {local_vtap_dirs:?}"
+        );
     }
 
     /// M3d-1a-i — le worker local est exactement l'identité historique :

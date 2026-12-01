@@ -652,7 +652,7 @@ engine = "magic_pipe"
     /// M3a (ordre #10 7304988076 §4) — un worker continu unique par base : une
     /// configuration à deux sondes vTAP est refusée au chargement.
     #[test]
-    fn more_than_one_vtap_probe_is_refused_m3a() {
+    fn two_vtap_probes_load_one_worker_each_m3d2h() {
         let text = r#"
 [[probes]]
 id = "oiran-vprobe-local-01"
@@ -669,9 +669,11 @@ id = "lab-vtap-b"
 engine = "vtap"
 out_dir = "/tmp/vtap-b"
 "#;
+        // M3d-2h-ii (7311330570 §3, changement déclaré) — chaque sonde vTAP a
+        // son worker : la configuration à deux sondes vTAP charge.
         assert!(
-            PolarisConfig::load_from_str(text, &tmp_path("m3a-two-vtap")).is_err(),
-            "deux sondes vTAP : refus au chargement",
+            PolarisConfig::load_from_str(text, &tmp_path("m3a-two-vtap")).is_ok(),
+            "deux sondes vTAP : chargement accepté",
         );
     }
 

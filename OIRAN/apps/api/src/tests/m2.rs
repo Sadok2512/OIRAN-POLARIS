@@ -211,6 +211,70 @@ fn a_probe_worker_that_cannot_start_fails_the_load_m3d2f() {
     assert_eq!(refused.as_deref(), Some("CONTINUOUS_WORKER_LOCK_HELD"));
 }
 
+/// M3d-2h-ii (7311330570 §3) — deux sondes vTAP déclarées : le chargement
+/// démarre un worker par sonde vTAP (`continuous-<sonde>`), à côté du local.
+#[test]
+fn declared_vtap_probes_start_one_worker_each_m3d2h() {
+    let root = temporary_directory("m3d2h-two-vtap");
+    let source_a = root.join("collector-a");
+    for interface in ["N2", "N3", "N4"] {
+        fs::create_dir_all(source_a.join(interface)).unwrap();
+    }
+    let (vtap_b, vtap_c) = (root.join("vtap-b"), root.join("vtap-c"));
+    fs::create_dir_all(&vtap_b).unwrap();
+    fs::create_dir_all(&vtap_c).unwrap();
+    let body = format!(
+        "[[probes]]\nid = \"lab-a\"\nengine = \"pcap_rotating\"\nlocal = true\nsource_root = {:?}\n\n[[probes]]\nid = \"vtap-b\"\nengine = \"vtap\"\nout_dir = {:?}\n\n[[probes]]\nid = \"vtap-c\"\nengine = \"vtap\"\nout_dir = {:?}\n",
+        source_a.display().to_string(),
+        vtap_b.display().to_string(),
+        vtap_c.display().to_string()
+    );
+    let mut config = config(&root);
+    config.polaris_config_path = Some(declare(&root, &body));
+    config.continuous_import_enabled = true;
+    config.continuous_native_capture = false;
+    config.continuous_import_source = Some(source_a.clone());
+    let state = AppState::load(config);
+    assert!(
+        state.is_ok(),
+        "chargement refusé : {:?}",
+        state.as_ref().err()
+    );
+    let state = state.unwrap();
+    let manager = &state.inner.capture_manager;
+    let jobs: Vec<Option<String>> = ["continuous-vtap-b", "continuous-vtap-c"]
+        .iter()
+        .map(|capture_id| manager.get(capture_id).map(|job| job.probe_id))
+        .collect();
+    for capture_id in [
+        live_probe::CONTINUOUS_CAPTURE_ID,
+        "continuous-vtap-b",
+        "continuous-vtap-c",
+    ] {
+        let _ = manager.stop(capture_id, "operator");
+    }
+    for capture_id in [
+        live_probe::CONTINUOUS_CAPTURE_ID,
+        "continuous-vtap-b",
+        "continuous-vtap-c",
+    ] {
+        for _ in 0..200 {
+            if !manager
+                .get(capture_id)
+                .is_some_and(|job| job.state.active())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    assert_eq!(
+        jobs,
+        vec![Some("vtap-b".to_owned()), Some("vtap-c".to_owned())],
+        "un worker par sonde vTAP"
+    );
+}
+
 fn fixture() -> PathBuf {
     workspace().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1")
 }
