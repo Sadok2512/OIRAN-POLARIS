@@ -7480,11 +7480,10 @@ impl CaptureManager {
         if vtap_dirs.is_empty() {
             return None;
         }
-        let published = fs::read(base.join("dataset/dataset_manifest.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok())
-            .map(|dataset| dataset.checksums.into_values().collect::<BTreeSet<_>>())
-            .unwrap_or_default();
+        // M3d-2h-ii (remarque de coût CLAUDE1 7311440132) — le manifeste publié
+        // n'est lu qu'à la première clé encore inconnue, une fois par appel :
+        // un tour inactif sans pcap nouveau ne le lit plus.
+        let mut published: Option<BTreeSet<String>> = None;
         let mut triggers = worker_state
             .vtap_publication_triggers
             .lock()
@@ -7511,6 +7510,13 @@ impl CaptureManager {
                 let Ok(checksum) = sha256_hex_file(&pcap) else {
                     continue;
                 };
+                let published = published.get_or_insert_with(|| {
+                    fs::read(base.join("dataset/dataset_manifest.json"))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok())
+                        .map(|dataset| dataset.checksums.into_values().collect::<BTreeSet<_>>())
+                        .unwrap_or_default()
+                });
                 if published.contains(&checksum) {
                     known_published.insert(key);
                     continue;
