@@ -95,3 +95,48 @@ describe('Probe Manager failed capture evidence', () => {
     expect(await screen.findByText('READY — all current safety checks pass')).toBeVisible();
   });
 });
+
+describe('Probe Manager continuous workers (M3d-3c)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (path === '/probes') return { data: [], meta: {} } as never;
+      if (path === '/interfaces') return { data: [], meta: {} } as never;
+      if (path.startsWith('/captures?')) return { data: [], meta: {} } as never;
+      if (path === '/datasets?page_size=100') return { data: [], meta: {} } as never;
+      if (path === '/storage/safety') {
+        return { data: { filesystem: { usage_percent: 45, available_bytes: 200_000_000_000 }, decision: { state: 'NORMAL', new_capture_allowed: true }, budget: { reserved_bytes: 33_554_432 }, rotation: { maximum_job_bytes: 2_147_483_648, max_files: 8, max_file_bytes: 268_435_456 }, capture_job: { state: 'IDLE' } }, meta: {} } as never;
+      }
+      if (path === '/auth/me') return { data: { role: 'viewer', capture_control: false, capture_execution_enabled: false }, meta: {} } as never;
+      if (path === '/health') {
+        return {
+          data: {
+            continuous_workers: [
+              { capture_id: 'continuous-lab-import', probe_id: 'oiran-vprobe-local-01', dataset_id: 'dataset-continuous-lab-import', state: 'CAPTURING', vtap_only: false },
+              { capture_id: 'continuous-probe-b', probe_id: 'probe-b', dataset_id: 'dataset-continuous-probe-b', state: 'BLOCKED', vtap_only: true },
+            ],
+          },
+          meta: {},
+        } as never;
+      }
+      throw new Error(`unexpected path ${path}`);
+    });
+  });
+
+  it('lists every continuous worker from /health with its probe, dataset and state', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <ProbeManager />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const list = await screen.findByLabelText('Continuous workers');
+    expect(list).toHaveTextContent('probe-b');
+    expect(list).toHaveTextContent('continuous-probe-b');
+    expect(list).toHaveTextContent('BLOCKED');
+    expect(list).toHaveTextContent('vTAP');
+    expect(screen.getByRole('button', { name: 'dataset-continuous-probe-b' })).toBeVisible();
+  });
+});
