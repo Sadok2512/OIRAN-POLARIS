@@ -375,6 +375,102 @@ engine = "magic_pipe"
         assert!(matches!(err, PolarisConfigError::Io(..)), "{err}");
     }
 
+    /// M3d-2a — répertoire de test neuf, propre au processus.
+    fn m3d2a_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("polaris-m3d2a-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn m3d2a_two_probes(local_extra: &str, other: &str) -> String {
+        format!(
+            "[[probes]]\nid = \"oiran-vprobe-local-01\"\nlocal = true\nengine = \"pcap_rotating\"\n{local_extra}\n\n[[probes]]\nid = \"probe-b\"\n{other}\n"
+        )
+    }
+
+    /// M3d-2a (ordre #10 7310486995, R5 et réserve 7310334973) — les racines
+    /// source par sonde sont absolues, présentes sur disque, hors sonde vTAP,
+    /// et ne se recoupent ni entre elles ni avec un `out_dir` ou une
+    /// `rotation_dir` existants. Un `out_dir` absent ne bloque pas le
+    /// chargement (comparaison différée, comme aujourd'hui).
+    #[test]
+    fn probe_source_roots_are_validated_at_load_m3d2a() {
+        let base = m3d2a_dir("roots");
+        let a = base.join("a");
+        let nested = a.join("b");
+        let c = base.join("c");
+        let vtap = base.join("vtap");
+        for dir in [&nested, &c, &vtap] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let load = |text: String| PolarisConfig::load_from_str(&text, &tmp_path("m3d2a"));
+        let refused = |text: String, reason: &str| {
+            let result = load(text.clone());
+            assert!(
+                matches!(&result, Err(PolarisConfigError::InvalidProbeIdentity(got)) if *got == reason),
+                "attendu {reason:?} pour\n{text}\nobtenu {result:?}"
+            );
+        };
+        let root = |path: &Path| format!("source_root = \"{}\"", path.display());
+        // Racines imbriquées, puis identiques.
+        refused(
+            m3d2a_two_probes(
+                &root(&a),
+                &format!("engine = \"pcap_rotating\"\n{}", root(&nested)),
+            ),
+            "overlapping probe roots",
+        );
+        refused(
+            m3d2a_two_probes(
+                &root(&c),
+                &format!("engine = \"pcap_rotating\"\n{}", root(&c)),
+            ),
+            "overlapping probe roots",
+        );
+        // Recoupement avec l'`out_dir` existant d'une sonde vTAP.
+        refused(
+            m3d2a_two_probes(
+                &root(&base),
+                &format!("engine = \"vtap\"\nout_dir = \"{}\"", vtap.display()),
+            ),
+            "overlapping probe roots",
+        );
+        // Racine absente, relative, ou posée sur une sonde vTAP.
+        refused(
+            m3d2a_two_probes(&root(&base.join("absent")), "engine = \"pcap_rotating\""),
+            "source_root does not exist",
+        );
+        refused(
+            m3d2a_two_probes(
+                "source_root = \"relative/dir\"",
+                "engine = \"pcap_rotating\"",
+            ),
+            "source_root must be absolute",
+        );
+        refused(
+            m3d2a_two_probes(
+                "",
+                &format!(
+                    "engine = \"vtap\"\nout_dir = \"{}\"\n{}",
+                    vtap.display(),
+                    root(&c)
+                ),
+            ),
+            "source_root on a vtap probe",
+        );
+        // Accepté : racines disjointes, et `out_dir` vTAP absent du disque.
+        assert!(load(m3d2a_two_probes(
+            &root(&a),
+            &format!(
+                "engine = \"vtap\"\nout_dir = \"{}\"",
+                base.join("absent-vtap").display()
+            )
+        ))
+        .is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// M3a (ordre #10 7304988076 §4) — un worker continu unique par base : une
     /// configuration à deux sondes vTAP est refusée au chargement.
     #[test]
