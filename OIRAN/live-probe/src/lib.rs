@@ -25183,7 +25183,9 @@ Content-Length: 0\r\n\
             ("g1b-mixed", vec![event(hot_event, hot_capture), event(old_event.as_str(), old_capture.as_str())]),
             ("g1b-empty-capture", vec![event(old_event.as_str(), "")]),
         ];
-        let callflows = bench.base.join("dataset/callflows");
+        // Publication par génération : le répertoire des call flows est celui du
+        // manifeste (FAIL ANR1 7304880689), jamais `dataset/callflows` en dur.
+        let callflows = dataset_callflows_dir(&bench.base.join("dataset"), &first);
         for (session, events) in &flows {
             let count = events.len();
             let flow = serde_json::json!({
@@ -25242,10 +25244,10 @@ Content-Length: 0\r\n\
                 assert!(!published.session_ids.iter().any(|id| id == gone), "{name} : {gone} tombe avec la capture périmée");
             }
         }
-        let copied = |bench: &RetentionBench0_7_0| {
-            fs::read(bench.base.join("dataset/callflows/g1b-hot.json")).unwrap()
+        let copied = |bench: &RetentionBench0_7_0, published: &LiveDataset| {
+            fs::read(dataset_callflows_dir(&bench.base.join("dataset"), published).join("g1b-hot.json")).unwrap()
         };
-        assert_eq!(copied(&fast), copied(&slow), "même copie, à l'octet");
+        assert_eq!(copied(&fast, &fast_published), copied(&slow, &slow_published), "même copie, à l'octet");
         let ids = |published: &LiveDataset| {
             published.session_ids.iter().filter(|id| id.starts_with("g1b-")).cloned().collect::<BTreeSet<_>>()
         };
