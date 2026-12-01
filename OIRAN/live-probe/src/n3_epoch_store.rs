@@ -94,6 +94,15 @@ pub(crate) fn file_stamp(source: &EpochSource, name: &str) -> Option<(u64, i64, 
     Some((metadata.len(), metadata.ctime(), metadata.ctime_nsec()))
 }
 
+/// Date du répertoire d'événements, si elle est assez ancienne pour qu'un
+/// fichier créé depuis en ait forcément une autre (R4).
+pub(crate) fn settled_directory(source: &EpochSource) -> Option<(i64, i64)> {
+    let metadata = std::fs::metadata(&source.events_dir).ok()?;
+    let age = metadata.modified().ok()?.elapsed().ok()?;
+    let settled = age >= std::time::Duration::from_secs(1);
+    settled.then(|| (metadata.mtime(), metadata.mtime_nsec()))
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum CopyError {
     /// Époque refusée entière ; le puits a pu recevoir des lignes.

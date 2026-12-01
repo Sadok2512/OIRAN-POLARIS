@@ -2466,37 +2466,57 @@ impl CaptureManager {
         if last.is_some_and(|last| last.elapsed() < source.publication_period) {
             return false;
         }
+        let refused = state.n3_epochs_refused.lock().unwrap();
+        let mut known = state.n3_known_published.lock().unwrap();
+        // K1 — plafond atteint : une publication n'y changerait rien.
+        let full = |known: &BTreeSet<String>| known.len() >= source.max_epochs;
+        if full(&known) {
+            return false;
+        }
+        // R4 — rien depuis le dernier listage vide : ni fichier nouveau (date du
+        // répertoire), ni fichier refusé changé (droits compris).
+        let mut quiet = state.n3_gate_quiet.lock().unwrap();
+        let directory = n3_epoch_store::settled_directory(&source);
+        let unchanged = |name: &String, seen: &Option<(u64, i64, i64)>| {
+            n3_epoch_store::file_stamp(&source, name) == *seen
+        };
+        if directory.is_some()
+            && *quiet == directory
+            && refused
+                .iter()
+                .all(|(name, (seen, _))| unchanged(name, seen))
+        {
+            return false;
+        }
+        *quiet = None;
         state.n3_gate_scans.fetch_add(1, Ordering::Relaxed);
         let Ok(files) = n3_epoch_store::epoch_files(&source) else {
             return false;
         };
-        let refused = state.n3_epochs_refused.lock().unwrap();
-        let mut known = state.n3_known_published.lock().unwrap();
-        let unchanged = |name: &String| {
-            let stamp = n3_epoch_store::file_stamp(&source, name);
-            refused.get(name).is_some_and(|(seen, _)| *seen == stamp)
-        };
         let mut unknown = files
             .into_iter()
             .map(|(name, _)| name)
-            .filter(|name| !known.contains(name) && !unchanged(name))
+            .filter(|name| {
+                let refusal = refused.get(name);
+                !known.contains(name) && !refusal.is_some_and(|(seen, _)| unchanged(name, seen))
+            })
             .collect::<Vec<_>>();
-        // K1 — plafond atteint : une publication n'y changerait rien.
-        let full = |known: &BTreeSet<String>| known.len() >= source.max_epochs;
-        if unknown.is_empty() || full(&known) {
-            return false;
+        if !unknown.is_empty() {
+            let published = fs::read(base.join("dataset/dataset_manifest.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok())
+                .map(|dataset| dataset.checksums)
+                .unwrap_or_default();
+            unknown.retain(|name| !published.contains_key(name));
+            let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
+            let inline = published
+                .into_iter()
+                .filter(|(_, value)| value.starts_with(prefix));
+            known.extend(inline.map(|(name, _)| name));
         }
-        let published = fs::read(base.join("dataset/dataset_manifest.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok())
-            .map(|dataset| dataset.checksums)
-            .unwrap_or_default();
-        unknown.retain(|name| !published.contains_key(name));
-        let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
-        let inline = published
-            .into_iter()
-            .filter(|(_, value)| value.starts_with(prefix));
-        known.extend(inline.map(|(name, _)| name));
+        if unknown.is_empty() {
+            *quiet = directory;
+        }
         !unknown.is_empty() && !full(&known)
     }
 

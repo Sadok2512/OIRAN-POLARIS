@@ -322,9 +322,17 @@ impl Epoch {
             self.packets.keep(number, source, interface_id);
         }
         for event in decoded {
-            let Some(event) = self.keepalives.observe(event)? else {
-                self.packets.keep(number, source, interface_id);
-                continue;
+            let event = match self.keepalives.observe(event) {
+                Ok(Some(event)) => event,
+                Ok(None) => {
+                    self.packets.keep(number, source, interface_id);
+                    continue;
+                }
+                // Seule erreur : le plafond de paires de l'agrégateur.
+                Err(_) => {
+                    self.refused_keepalives += 1;
+                    continue;
+                }
             };
             if event.protocol != Protocol::Gtpu {
                 if self.events.len() < max_events {

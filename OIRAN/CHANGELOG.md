@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — quiet epoch gate and bounded keepalives, step X2b-4 (programme X, R4, order #10 7326951282)
+
+- The gate of the epoch worker lists the epoch directory only when it changed, or when a refused file changed; never when the manifest limit is reached. A keepalive node pair beyond the limit of the aggregator is counted (`refused_keepalives`) and no longer stops the packet of an epoch.
+
 ## Unreleased — worker of the in-line N3 epochs, step X2b-4d-3c (programme X, order #10 7326304023)
 
 - `start_inline_n3_import_for_probe`, called by nothing yet: a worker whose only source is `<base>/epochs`, never the local probe nor a declared vTAP probe. Holding the worker lock, it removes the temporary leftovers and counts the epoch pcapng files without events. It publishes at most once per period (300 s by default, provisional), grouping the closed epochs.
