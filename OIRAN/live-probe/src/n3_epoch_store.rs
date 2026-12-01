@@ -51,6 +51,8 @@ pub(crate) struct EpochSource {
     pub max_event_bytes: u64,
     /// K1 — époques au manifeste : au-delà, refusées et comptées.
     pub max_epochs: usize,
+    /// K5 — au plus une publication par période.
+    pub publication_period: std::time::Duration,
 }
 
 /// Fichiers d'événements, dans l'ordre des noms, et l'époque que chaque nom
@@ -87,6 +89,16 @@ pub(crate) enum CopyError {
     /// Époque refusée entière ; le puits a pu recevoir des lignes.
     Refused(&'static str),
     Sink(String),
+}
+
+/// E3 — octets que les pcapng de `directory` laissent sous `limit`.
+pub fn remaining_pcap_bytes(_directory: &Path, limit: u64) -> Result<u64, String> {
+    Ok(limit)
+}
+
+/// K4 — pcapng d'époque sans fichier d'événements.
+pub(crate) fn orphan_pcaps(_source: &EpochSource) -> Result<usize, String> {
+    Ok(0)
 }
 
 /// Contrôle l'époque `capture_id` du fichier `name` et remet ses lignes au

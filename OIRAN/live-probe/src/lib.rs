@@ -2416,6 +2416,24 @@ impl CaptureManager {
         self.start_continuous_import_for(worker, config)
     }
 
+    /// X2b-4d-3c — démarre le worker d'époques de la sonde N3 `probe_id`.
+    pub fn start_inline_n3_import_for_probe(
+        &self,
+        _probe_id: &str,
+        _config: ContinuousImportConfig,
+        _limits: InlineN3ImportLimits,
+    ) -> Result<CaptureJob, String> {
+        Err("N3_INLINE_UNAVAILABLE".into())
+    }
+
+    fn has_unpublished_n3_epoch(&self, _base: &Path) -> bool {
+        false
+    }
+
+    fn trigger_n3_publication(&self, _base: &Path) -> bool {
+        false
+    }
+
     fn start_continuous_import_for(
         &self,
         worker: ContinuousWorkerId,
@@ -12573,6 +12591,27 @@ thread_local! {
     };
 }
 
+/// X2b-4d-3c — bornes du worker d'époques (provisoires, M3).
+#[derive(Clone, Copy, Debug)]
+pub struct InlineN3ImportLimits {
+    /// Au plus une publication par période (K5).
+    pub publication_period: Duration,
+    /// Taille d'un fichier d'événements.
+    pub max_event_bytes: u64,
+    /// Époques au manifeste (K1) : 30 jours d'une minute par défaut.
+    pub max_epochs: usize,
+}
+
+impl Default for InlineN3ImportLimits {
+    fn default() -> Self {
+        Self {
+            publication_period: Duration::from_secs(300),
+            max_event_bytes: 64 * 1024 * 1024,
+            max_epochs: 43_200,
+        }
+    }
+}
+
 /// 0.7.0 — bilan d'une rétention incrémentale.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct IncrementalRetentionOutcome {
@@ -13504,6 +13543,12 @@ struct WorkerState {
     n3_epochs: Mutex<Option<n3_epoch_store::EpochSource>>,
     /// X2b-4d-3b — époques refusées `(fichier, code)`, comptées une fois.
     n3_epochs_refused: Mutex<BTreeSet<(String, String)>>,
+    /// X2b-4d-3c — worker d'époques : aucune source à balayer.
+    inline_n3: AtomicBool,
+    /// X2b-4d-3c — dernière publication déclenchée par une époque.
+    n3_last_trigger: Mutex<Option<Instant>>,
+    /// X2b-4d-3c — fichiers déjà vus au manifeste publié.
+    n3_known_published: Mutex<BTreeSet<String>>,
     /// 0.6.9 — segments dont l'échec de décodage a déjà été compté
     /// (`(chemin, taille)`), pour ne pas gonfler `ingestion_failures` à
     /// chaque cycle. Le log structuré, lui, sort à chaque cycle.
@@ -13579,6 +13624,9 @@ impl Default for WorkerState {
             vtap_only: AtomicBool::new(false),
             n3_epochs: Mutex::new(None),
             n3_epochs_refused: Mutex::new(BTreeSet::new()),
+            inline_n3: AtomicBool::new(false),
+            n3_last_trigger: Mutex::new(None),
+            n3_known_published: Mutex::new(BTreeSet::new()),
             reported_segment_failures: Mutex::new(BTreeSet::new()),
             quarantined_segments: Mutex::new(BTreeMap::new()),
             sbi_hpack_carry_by_interface: Mutex::new(BTreeMap::new()),
@@ -24808,6 +24856,7 @@ Content-Length: 0\r\n\
                 probe_id: probe.into(),
                 max_event_bytes: 1024 * 1024,
                 max_epochs: 100,
+                publication_period: Duration::from_secs(3_600),
             };
             let state = manager.worker_state(&worker).unwrap();
             *state.n3_epochs.lock().unwrap() = Some(source.clone());
@@ -24994,6 +25043,124 @@ Content-Length: 0\r\n\
             assert_eq!(limited.refusals(), vec!["N3_EPOCH_LIMIT".to_string()]);
         }
         assert!(limited.root.exists() && bench.root.exists());
+    }
+
+    /// X2b-4d-3c (K7, E3) — le worker d'époques : refusé pour la sonde locale
+    /// ou une sonde vTAP ; verrou tenu avant tout nettoyage ; publie, et
+    /// regroupe les époques closes d'une même période.
+    #[test]
+    fn the_epoch_worker_publishes_once_per_period_x2b4d3() {
+        if skip_if_disk_too_full("the_epoch_worker_publishes_once_per_period_x2b4d3") {
+            return;
+        }
+        let bench = N3EpochBench::new("x2b4d3c-worker");
+        let epochs = bench.source.events_dir.clone();
+        let mut limits = InlineN3ImportLimits::default();
+        limits.publication_period = Duration::from_secs(8);
+        let start = |manager: &CaptureManager, probe: &str| {
+            let mut config = ContinuousImportConfig::bounded(epochs.clone());
+            config.scan_interval = Duration::from_millis(200);
+            config.stable_age = Duration::from_millis(200);
+            manager
+                .start_inline_n3_import_for_probe(probe, config, limits)
+                .map(|job| job.capture_id)
+        };
+        let local = bench.manager.probe_identity().local_id().to_owned();
+        let refused = start(&bench.manager, &local);
+        assert_eq!(refused, Err("N3_INLINE_PROBE_LOCAL".to_owned()));
+        let (first, _, first_count) = bench.write(0);
+        let stale = epochs.join(format!(".{}.pcapng.tmp", first.replace(':', "_")));
+        fs::write(&stale, b"x").unwrap();
+        // Verrou tenu par un autre : rien n'est nettoyé.
+        let lock = WorkerLock::try_acquire(&bench.base).unwrap();
+        let held = start(&bench.manager, &bench.source.probe_id);
+        let held = held.err().unwrap_or_default();
+        assert!(held.starts_with("CONTINUOUS_WORKER_LOCK_HELD"), "{held}");
+        assert!(stale.exists());
+        drop(lock);
+        let capture = start(&bench.manager, &bench.source.probe_id);
+        assert_eq!(capture.as_deref(), Ok("continuous-oiran-vprobe-n3-01"));
+        assert!(!stale.exists());
+        let capture = capture.unwrap();
+        let manifest = bench.base.join("dataset/dataset_manifest.json");
+        let published = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            loop {
+                let dataset = fs::read(&manifest)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok());
+                let found = dataset.filter(|dataset| dataset.event_count == count);
+                if found.is_some() {
+                    return found;
+                }
+                if Instant::now() > deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let one = published(first_count);
+        // Deux époques closes pendant la période : une seule publication.
+        let (_, _, second_count) = bench.write(1);
+        let (_, _, third_count) = bench.write(2);
+        let all = published(first_count + second_count + third_count);
+        bench.manager.stop(&capture, "operator").unwrap();
+        wait_for(|| {
+            let job = bench.manager.get(&capture);
+            job.is_some_and(|job| !job.state.active())
+        });
+        assert_eq!(one.map(|dataset| dataset.event_shards.len()), Some(1));
+        assert_eq!(all.map(|dataset| dataset.event_shards.len()), Some(2));
+    }
+
+    /// X2b-4d-3c — porte et période : une époque non publiée ouvre, le
+    /// déclencheur la referme pour une période, une époque publiée ou refusée
+    /// n'ouvre pas, et un worker sans époques n'est jamais concerné.
+    #[test]
+    fn an_unpublished_epoch_opens_the_gate_x2b4d3() {
+        let bench = N3EpochBench::new("x2b4d3c-gate");
+        let open = || bench.manager.has_unpublished_n3_epoch(&bench.base);
+        assert!(!open(), "aucune époque");
+        bench.write(0);
+        assert!(open() && open(), "lecture sans effet");
+        assert!(bench.manager.trigger_n3_publication(&bench.base));
+        assert!(!open() && !bench.manager.trigger_n3_publication(&bench.base));
+        // Période écoulée, époque toujours absente du jeu : à nouveau.
+        let elapse = || *bench.state.n3_last_trigger.lock().unwrap() = None;
+        elapse();
+        assert!(open());
+        bench.cycle().unwrap();
+        assert!(!open(), "publiée");
+        let odd = bench.source.events_dir.join("other.events.jsonl");
+        fs::write(odd, "x").unwrap();
+        bench.cycle().unwrap();
+        assert!(!open(), "refusée");
+        bench.write(1);
+        assert!(open());
+        let local = bench.manager.local_continuous_worker().base;
+        assert!(!bench.manager.has_unpublished_n3_epoch(&local));
+    }
+
+    /// X2b-4d-3c (E3, K4) — octets restants, pcapng sans événements, et budget
+    /// « en vol » de la base, que les époques écrites ne consomment pas.
+    #[test]
+    fn written_epochs_are_accounted_apart_x2b4d3() {
+        use crate::n3_epoch_store::{orphan_pcaps, remaining_pcap_bytes};
+        let bench = N3EpochBench::new("x2b4d3c-bytes");
+        let epochs = bench.source.pcap_dir.clone();
+        let remaining = |limit| remaining_pcap_bytes(&epochs, limit).unwrap();
+        assert_eq!(remaining(1_000), 1_000);
+        let before = work_bytes(&bench.base);
+        let (epoch, events, _) = bench.write(0);
+        let pcap = epochs.join(format!("{}.pcapng", epoch.replace(':', "_")));
+        let size = fs::metadata(&pcap).unwrap().len();
+        assert!(size > 0);
+        assert_eq!((remaining(size + 10), remaining(size - 1)), (10, 0));
+        assert_eq!(orphan_pcaps(&bench.source), Ok(0));
+        fs::remove_file(&events).unwrap();
+        fs::write(epochs.join("other.pcapng"), b"x").unwrap();
+        assert_eq!(orphan_pcaps(&bench.source), Ok(1));
+        assert_eq!(work_bytes(&bench.base), before);
     }
 
     /// X1b (chantier X, ordre #10 7317540592) — alimenté par paquets classés
