@@ -22458,6 +22458,52 @@ Content-Length: 0\r\n\
         }
     }
 
+    /// P6 (ordre #10 7325548285) — la restauration refuse une archive qui porte
+    /// une époque N3 en ligne, quel que soit le jeu, et un jeu à plat qui en
+    /// porte une. Rien n'est modifié.
+    #[test]
+    fn restore_refuses_inline_n3_events_p6() {
+        let inline =
+            "{\"event_id\":\"evt-n3\",\"capture_id\":\"n3:oiran-vprobe-n3-01:20261201T163500Z\"}\n";
+        let file = "{\"event_id\":\"evt-n2\",\"capture_id\":\"sha256:a\",\"x\":\"n3:\"}\n";
+        let (flat, shard) = ("oiran_events.jsonl", "event-shards/shard-0.jsonl");
+        let archive_code = "RESTORE_REFUSED_INLINE_N3_ARCHIVE";
+        let dataset_code = "RESTORE_REFUSED_INLINE_N3_DATASET";
+        for (events, hot, archived, code) in [
+            (flat, file, inline, archive_code),
+            (shard, file, inline, archive_code),
+            (flat, inline, file, dataset_code),
+            // Témoins : un autre refus (archive ou jeu incomplets), pas celui-ci.
+            (flat, file, file, ""),
+            (shard, inline, file, ""),
+        ] {
+            let root = temporary_root("p6-inline-n3-restore");
+            let (dataset, segment, base) = make_restore_fixture(&root);
+            fs::create_dir_all(dataset.join("event-shards")).unwrap();
+            fs::write(dataset.join(flat), "").unwrap();
+            fs::write(dataset.join(events), hot).unwrap();
+            fs::write(segment.join("events.jsonl"), archived).unwrap();
+            // Un échange interrompu : la reprise serait une modification.
+            let previous = base.join(".dataset-previous");
+            fs::rename(&dataset, &previous).unwrap();
+            let staging = base.join(".dataset-next");
+            fs::create_dir_all(&staging).unwrap();
+            let outcome = fresh_manager_for_restore(&root)
+                .restore_from_archive_segment(&segment)
+                .map(|_| ())
+                .err()
+                .unwrap_or_default();
+            let found = [archive_code, dataset_code]
+                .into_iter()
+                .find(|code| outcome.starts_with(code))
+                .unwrap_or_default();
+            assert_eq!(found, code, "{events}: {outcome}");
+            let untouched = previous.is_dir() && staging.is_dir() && !dataset.exists();
+            assert!(code.is_empty() || untouched, "{events}: {outcome}");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     /// 2.9.17 (#9 comment 6739207609) + 2.9.17-fu (#9 comment
     /// 6740035832) — Preuve de reprise sûre après l'OOM d'une
     /// passe réelle ET reconstruction de l'import_state à partir
