@@ -18,6 +18,9 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+/// P16 (ordre #10 7325316740) — commentaire du SHB : ce préfixe, puis le
+/// `capture_id` de l'époque. Il lie le fichier à son époque.
+pub const EPOCH_COMMENT_PREFIX: &str = "oiran-n3-epoch=";
 /// Octets gardés par paquet (arbitrage des époques, chantier X).
 pub const KEPT_PACKET_BYTES: usize = 128;
 const NANOS: i128 = 1_000_000_000;
@@ -33,6 +36,7 @@ struct KeptPacket {
 
 /// Paquets gardés d'une époque.
 pub struct EpochPackets {
+    capture_id: String,
     /// Type de lien de chaque interface, dans l'ordre de leurs numéros.
     link_types: Vec<u16>,
     max_packets: usize,
@@ -44,8 +48,9 @@ pub struct EpochPackets {
 }
 
 impl EpochPackets {
-    pub fn new(link_types: Vec<u16>, max_packets: usize) -> Self {
+    pub fn new(capture_id: &str, link_types: Vec<u16>, max_packets: usize) -> Self {
         Self {
+            capture_id: capture_id.into(),
             link_types,
             max_packets,
             arrivals: 0,
@@ -151,6 +156,10 @@ impl EpochPackets {
             self.release(previous);
         }
         self.keep(number, packet, interface_id)
+    }
+
+    pub fn capture_id(&self) -> &str {
+        &self.capture_id
     }
 
     /// Le fichier pcapng : une section, une interface par type de lien
@@ -315,7 +324,7 @@ mod tests {
 
     #[test]
     fn the_file_carries_the_arrival_numbers_x2b2c() {
-        let mut epoch = EpochPackets::new(vec![1, 276], 8);
+        let mut epoch = EpochPackets::new(EPOCH_ID, vec![1, 276], 8);
         let long = [7_u8; 300];
         // Cinq arrivées, trois gardées ; la deuxième gardée remonte le temps.
         epoch.arrive();
@@ -353,9 +362,29 @@ mod tests {
         assert_eq!(seen, wanted);
     }
 
+    /// X2b-4b (P16) — une option `opt_comment`, puis `opt_endofopt`, rien
+    /// d'autre ; le reste du fichier se relit comme avant.
+    #[test]
+    fn the_file_names_its_epoch_x2b4b() {
+        let mut epoch = EpochPackets::new(EPOCH_ID, vec![1], 8);
+        epoch.arrive();
+        epoch.keep(1, &source(b"abc", STAMP_NS), 0);
+        let file = epoch.encode();
+        let text = format!("{EPOCH_COMMENT_PREFIX}{EPOCH_ID}");
+        let mut wanted = vec![1, 0, text.len() as u8, 0];
+        wanted.extend_from_slice(text.as_bytes());
+        wanted.resize(wanted.len().next_multiple_of(4), 0);
+        wanted.extend_from_slice(&[0; 4]);
+        let total = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+        assert_eq!(file[24..total - 4], wanted);
+        let read = read_capture_bytes(&file, "epoch.pcapng", EPOCH_ID).unwrap();
+        assert_eq!((read.packets.len(), read.warnings.len()), (1, 0));
+        assert_eq!(packet_ids(&file), vec![1]);
+    }
+
     #[test]
     fn kept_packets_are_capped_and_refusals_counted_once_x2b2c() {
-        let mut epoch = EpochPackets::new(vec![1], 2);
+        let mut epoch = EpochPackets::new(EPOCH_ID, vec![1], 2);
         let packet = source(b"abc", STAMP_NS);
         for number in 1..=2 {
             epoch.arrive();
@@ -382,7 +411,7 @@ mod tests {
     /// sous le numéro d'un autre.
     #[test]
     fn a_packet_is_kept_only_at_its_arrival_x2b2c() {
-        let mut epoch = EpochPackets::new(vec![1], 8);
+        let mut epoch = EpochPackets::new(EPOCH_ID, vec![1], 8);
         let packet = source(b"abc", STAMP_NS);
         epoch.arrive();
         epoch.arrive();
@@ -401,7 +430,7 @@ mod tests {
 
     #[test]
     fn the_last_packet_of_a_flow_replaces_the_previous_one_x2b2c() {
-        let mut epoch = EpochPackets::new(vec![1], 2);
+        let mut epoch = EpochPackets::new(EPOCH_ID, vec![1], 2);
         let packet = source(b"abc", STAMP_NS);
         epoch.arrive();
         // Premier paquet du flux, et dernier vu : gardé deux fois.
@@ -425,7 +454,7 @@ mod tests {
         let temporary = directory.join(".epoch.pcapng.tmp");
         // Reste d'un arrêt brutal, plus long que le fichier et lisible.
         std::fs::write(&temporary, [0_u8; 4_096]).unwrap();
-        let mut epoch = EpochPackets::new(vec![1], 2);
+        let mut epoch = EpochPackets::new(EPOCH_ID, vec![1], 2);
         epoch.arrive();
         epoch.keep(1, &source(b"abc", STAMP_NS), 0);
         let first = epoch.write(&path).map_err(|error| error.kind());

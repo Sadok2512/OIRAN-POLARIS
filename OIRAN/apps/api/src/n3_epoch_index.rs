@@ -28,11 +28,11 @@ const OPTION_PACKET_ID: u16 = 5;
 
 /// Rang, à partir de 1, du bloc du paquet `number`. `None` : fichier sans
 /// index, numéro absent ou porté par plusieurs blocs.
-pub(crate) fn epoch_packet_rank(path: &Path, number: u64) -> Option<u64> {
-    epoch_packet_ranks(path)?.get(&number).copied()
+pub(crate) fn epoch_packet_rank(path: &Path, capture_id: &str, number: u64) -> Option<u64> {
+    epoch_packet_ranks(path, capture_id)?.get(&number).copied()
 }
 
-fn epoch_packet_ranks(path: &Path) -> Option<BTreeMap<u64, u64>> {
+fn epoch_packet_ranks(path: &Path, _capture_id: &str) -> Option<BTreeMap<u64, u64>> {
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
@@ -152,12 +152,16 @@ mod tests {
     use live_probe::n3_epoch_file::EpochPackets;
     use live_probe::packet_source::SourcePacket;
 
-    const SECTION_BYTES: usize = 28;
+    const EPOCH_ID: &str = "n3:oiran-vprobe-n3-01:20261201T163500Z";
     const INTERFACE_BYTES: usize = 32;
+
+    fn section_bytes(file: &[u8]) -> usize {
+        u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize
+    }
 
     /// Arrivées 1 à 5, paquets 2, 3 et 5 gardés, sur deux interfaces.
     fn epoch_file() -> Vec<u8> {
-        let mut epoch = EpochPackets::new(vec![1, 147], 8);
+        let mut epoch = EpochPackets::new(EPOCH_ID, vec![1, 147], 8);
         let bytes = [7_u8; 300];
         for number in 1..=5 {
             epoch.arrive();
@@ -181,11 +185,15 @@ mod tests {
     }
 
     fn ranks(file: &[u8]) -> Option<Vec<(u64, u64)>> {
+        ranks_of(file, EPOCH_ID)
+    }
+
+    fn ranks_of(file: &[u8], capture_id: &str) -> Option<Vec<(u64, u64)>> {
         let thread = std::thread::current().id();
         let name = format!("oiran-x2b2d-{}-{thread:?}.pcapng", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, file).unwrap();
-        let ranks = epoch_packet_ranks(&path);
+        let ranks = epoch_packet_ranks(&path, capture_id);
         std::fs::remove_file(&path).unwrap();
         ranks.map(|ranks| ranks.into_iter().collect())
     }
@@ -193,7 +201,7 @@ mod tests {
     /// Le fichier avec `extra` entre son premier et son deuxième paquet.
     fn with_block(extra: &[u8]) -> Vec<u8> {
         let mut file = epoch_file();
-        let first = SECTION_BYTES + 2 * INTERFACE_BYTES;
+        let first = section_bytes(&file) + 2 * INTERFACE_BYTES;
         let length = u32::from_le_bytes(file[first + 4..first + 8].try_into().unwrap());
         let at = first + length as usize;
         file.splice(at..at, extra.iter().copied());
@@ -222,7 +230,7 @@ mod tests {
     #[test]
     fn a_duplicate_number_is_not_kept_x2b2d() {
         let file = epoch_file();
-        let first = SECTION_BYTES + 2 * INTERFACE_BYTES;
+        let first = section_bytes(&file) + 2 * INTERFACE_BYTES;
         let length = u32::from_le_bytes(file[first + 4..first + 8].try_into().unwrap());
         let copy = file[first..first + length as usize].to_vec();
         // Le paquet 2 deux fois : lui seul est perdu, les rangs suivent.
@@ -232,6 +240,7 @@ mod tests {
     #[test]
     fn any_other_file_has_no_index_x2b2d() {
         let file = epoch_file();
+        let section = section_bytes(&file);
         // Témoin : le refus vient bien de ce qui suit.
         assert_eq!(ranks(&file), whole());
         let mut other_interface = [0_u8; 20];
@@ -246,8 +255,8 @@ mod tests {
             ("bloc personnalisé", with_block(&block(0x0bad, &[0; 12]))),
             ("bloc local", with_block(&block(0x8000_0001, &[]))),
             ("paquet simple", with_block(&block(3, &[0; 4]))),
-            ("deuxième section", with_block(&file[..SECTION_BYTES])),
-            ("sans section", file[SECTION_BYTES..].to_vec()),
+            ("deuxième section", with_block(&file[..section])),
+            ("sans section", file[section..].to_vec()),
             ("interface", with_block(&block(6, &other_interface))),
             ("longueur de paquet", with_block(&block(6, &wrong_length))),
             ("deux numéros", with_block(&block(6, &repeated))),
@@ -261,6 +270,52 @@ mod tests {
         for (name, file) in refused {
             assert_eq!(ranks(&file), None, "{name}");
         }
+    }
+
+    /// Le fichier, les options de son SHB remplacées par `options`.
+    fn with_section_options(options: &[u8]) -> Vec<u8> {
+        let file = epoch_file();
+        let section = block(0x0a0d_0d0a, &[&file[8..24], options].concat());
+        [&section[..], &file[section_bytes(&file)..]].concat()
+    }
+
+    fn comment(text: &str) -> Vec<u8> {
+        let mut option = vec![1, 0, text.len() as u8, 0];
+        option.extend_from_slice(text.as_bytes());
+        option.resize(option.len().next_multiple_of(4), 0);
+        option
+    }
+
+    /// X2b-4b (P16) — un fichier n'est lu que pour l'époque qu'il nomme, à
+    /// l'octet près.
+    #[test]
+    fn a_file_is_read_only_for_the_epoch_it_names_x2b4b() {
+        let named = format!("oiran-n3-epoch={EPOCH_ID}");
+        let end = [0_u8; 4];
+        // Témoin, et une autre option de section.
+        assert_eq!(ranks(&epoch_file()), whole());
+        let hardware = [&[2, 0, 2, 0, b'x', b'x', 0, 0][..], &comment(&named), &end].concat();
+        assert_eq!(ranks(&with_section_options(&hardware)), whole());
+        let other = "n3:oiran-vprobe-n3-01:20261201T163600Z";
+        assert_eq!(ranks_of(&epoch_file(), other), None, "autre époque");
+        let twice = [comment(&named), comment(&named)].concat();
+        for (name, options) in [
+            ("sans option", Vec::new()),
+            ("sans commentaire", end.to_vec()),
+            ("deux fois", twice),
+            ("sans préfixe", comment(EPOCH_ID)),
+            ("autre préfixe", comment(&named.replace("epoch", "Epoch"))),
+            ("espace", comment(&format!("{named} "))),
+            ("zéro final", comment(&format!("{named}\0"))),
+            ("époque vide", comment("oiran-n3-epoch=")),
+        ] {
+            let options = [&options[..], &end].concat();
+            assert_eq!(ranks(&with_section_options(&options)), None, "{name}");
+        }
+        let after_end = [&end[..], &comment(&named)].concat();
+        assert_eq!(ranks(&with_section_options(&after_end)), None, "fin");
+        let long = [1, 0, 255, 0, 0, 0, 0, 0];
+        assert_eq!(ranks(&with_section_options(&long)), None, "longueur");
     }
 
     #[test]

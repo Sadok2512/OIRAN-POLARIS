@@ -10184,7 +10184,7 @@ fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u6
         if packet_number_is_file_rank(capture_id) {
             Some(packet_number)
         } else {
-            n3_epoch_index::epoch_packet_rank(path, packet_number)
+            n3_epoch_index::epoch_packet_rank(path, capture_id, packet_number)
         }
     };
     let not_kept = || {
@@ -15471,15 +15471,11 @@ mod tests {
         assert_eq!(identity_cache_signature(&flow), alone);
     }
 
-    /// X2b-2d (ordre #10 7325136321) — un paquet d'époque gardé se lit par le
-    /// rang de son bloc, les autres restent « non conservés ».
-    #[tokio::test]
-    async fn an_inline_n3_packet_is_dissected_through_its_index_x2b2d() {
+    /// Fichier d'époque : arrivées 1 à 5, paquets 4 et 5 gardés.
+    fn inline_n3_epoch_file(path: &FsPath, capture_id: &str) {
         use live_probe::n3_epoch_file::EpochPackets;
         use live_probe::packet_source::SourcePacket;
-        let directory = temporary_directory("x2b2d");
-        let path = directory.join("epoch.pcapng");
-        let mut kept = EpochPackets::new(vec![147], 8);
+        let mut kept = EpochPackets::new(capture_id, vec![147], 8);
         for number in 1..=5 {
             kept.arrive();
             let bytes = [number as u8; 32];
@@ -15493,9 +15489,17 @@ mod tests {
                 assert_eq!(kept.keep(number, &packet, 0), Some(number));
             }
         }
-        kept.write(&path).unwrap();
+        kept.write(path).unwrap();
+    }
+
+    /// Codes de dissection des paquets `numbers` d'un événement de l'époque
+    /// `capture_id`, qui cite le fichier `path`.
+    async fn inline_n3_dissections(
+        capture_id: &str,
+        path: &FsPath,
+        numbers: &[u64],
+    ) -> Vec<(StatusCode, Value)> {
         let mut state = operator_state();
-        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
         let mut flow = state
             .inner
             .flows
@@ -15511,13 +15515,12 @@ mod tests {
             .retain(|event| !event.packet_references.is_empty());
         flow.events.truncate(1);
         flow.events[0].event_id = "inline-n3-event".into();
-        flow.events[0].capture_id = epoch.into();
+        flow.events[0].capture_id = capture_id.into();
         flow.events[0].packet_references.truncate(1);
         let mut reference = flow.events[0].packet_references.remove(0);
         reference.source_file = path.to_str().unwrap().into();
-        // Arrivées 1 (non gardée), 4 (gardée, premier bloc) et 9 (inconnue).
-        for number in [1, 4, 9] {
-            reference.packet_number = number;
+        for number in numbers {
+            reference.packet_number = *number;
             flow.events[0].packet_references.push(reference.clone());
         }
         let id = flow.session_id.clone();
@@ -15526,12 +15529,13 @@ mod tests {
         inner.flow_values.insert(id.clone(), value);
         inner.flows.insert(id, flow);
         let app = router(state, None);
-        for (number, kept) in [(1, false), (4, true), (9, false)] {
+        let mut answers = Vec::new();
+        for number in numbers {
             let response = app
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .uri(format!("/api/v1/packets/{epoch}/{number}/dissect"))
+                        .uri(format!("/api/v1/packets/{capture_id}/{number}/dissect"))
                         .header(header::AUTHORIZATION, "Bearer test-operator-token")
                         .body(Body::empty())
                         .unwrap(),
@@ -15539,12 +15543,51 @@ mod tests {
                 .await
                 .unwrap();
             let status = response.status();
-            let body = json_body(response).await;
+            answers.push((status, json_body(response).await));
+        }
+        answers
+    }
+
+    /// X2b-2d (ordre #10 7325136321) — un paquet d'époque gardé se lit par le
+    /// rang de son bloc, les autres restent « non conservés ».
+    #[tokio::test]
+    async fn an_inline_n3_packet_is_dissected_through_its_index_x2b2d() {
+        let directory = temporary_directory("x2b2d");
+        let path = directory.join("epoch.pcapng");
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        inline_n3_epoch_file(&path, epoch);
+        // Arrivées 1 (non gardée), 4 (gardée, premier bloc) et 9 (inconnue).
+        let answers = inline_n3_dissections(epoch, &path, &[1, 4, 9]).await;
+        for ((status, body), kept) in answers.into_iter().zip([false, true, false]) {
             let refused = body["error"]["code"] == "PACKET_NOT_KEPT";
-            assert_eq!(refused, !kept, "{number}");
+            assert_eq!(refused, !kept, "{body}");
             // Sans tshark, la dissection répond 501 ; avec lui, elle réussit.
             let done = [StatusCode::OK, StatusCode::NOT_IMPLEMENTED];
-            assert!(!kept || done.contains(&status), "{number} {status}");
+            assert!(!kept || done.contains(&status), "{status}");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// X2b-4b (P16, ordre #10 7325316740) — deux époques lisibles, référence
+    /// croisée : jamais le paquet de l'autre.
+    #[tokio::test]
+    async fn a_packet_of_another_epoch_is_never_dissected_x2b4b() {
+        let directory = temporary_directory("x2b4b");
+        let epochs = ["20261201T163500Z", "20261201T163600Z"]
+            .map(|start| format!("n3:oiran-vprobe-n3-01:{start}"));
+        let paths = [directory.join("a.pcapng"), directory.join("b.pcapng")];
+        for (path, epoch) in paths.iter().zip(&epochs) {
+            inline_n3_epoch_file(path, epoch);
+        }
+        for (epoch, path, refused) in [
+            (&epochs[0], &paths[0], false),
+            (&epochs[0], &paths[1], true),
+            (&epochs[1], &paths[0], true),
+            (&epochs[1], &paths[1], false),
+        ] {
+            let answers = inline_n3_dissections(epoch, path, &[4]).await;
+            let code = &answers[0].1["error"]["code"];
+            assert_eq!(code == "PACKET_NOT_KEPT", refused, "{epoch}");
         }
         fs::remove_dir_all(directory).unwrap();
     }
