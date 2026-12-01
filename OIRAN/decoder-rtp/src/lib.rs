@@ -791,8 +791,9 @@ mod tests {
 
     /// RTP-1 — flux PCMU : (numéro de séquence, horodatage RTP, arrivée en
     /// microsecondes) de chaque paquet, dans l'ordre d'arrivée. Rend les
-    /// paquets, `loss_count`, `loss_apparent` et `jitter_ns`.
-    fn rtp1_flow(packets: &[(u16, u32, u64)]) -> (u64, u64, i64, u64) {
+    /// paquets, `loss_count`, `loss_apparent` et `jitter_ns`, absente si aucun
+    /// écart n'a été mesuré.
+    fn rtp1_flow(packets: &[(u16, u32, u64)]) -> (u64, u64, i64, Option<u64>) {
         let mut aggregator = RtpFlowAggregator::new();
         aggregator.register_sdp_flow(SdpFlowRegistration {
             ip: "ue".into(),
@@ -810,13 +811,14 @@ mod tests {
         let value = |name: &str| {
             let mut elements = event.information_elements.iter();
             let found = elements.find(|element| element.name == name);
-            found.and_then(|element| element.value.clone()).unwrap()
+            found.and_then(|element| element.value.clone())
         };
+        let required = |name: &str| value(name).expect("valeur absente");
         (
-            value("aggregate_packet_count").parse().unwrap(),
-            value("loss_count").parse().unwrap(),
-            value("loss_apparent").parse().unwrap(),
-            value("jitter_ns").parse().unwrap(),
+            required("aggregate_packet_count").parse().unwrap(),
+            required("loss_count").parse().unwrap(),
+            required("loss_apparent").parse().unwrap(),
+            value("jitter_ns").map(|jitter| jitter.parse().unwrap()),
         )
     }
 
@@ -896,11 +898,11 @@ mod tests {
             (4, 640, 60_000),
         ];
         // D : 0, 168, 168 ticks ; J : 0, 10, 19 ticks, soit 2,375 ms.
-        assert_eq!(jitter(&reordered), 2_375_000);
+        assert_eq!(jitter(&reordered), Some(2_375_000));
         // Deux horloges de capture : 5 ms en arrière, puis à l'heure.
         let backwards = [(1, 160, 20_000), (2, 320, 15_000), (3, 480, 60_000)];
         // D : 200 ticks, puis 200 ; J : 12, puis 23.
-        assert_eq!(jitter(&backwards), 2_875_000);
+        assert_eq!(jitter(&backwards), Some(2_875_000));
         // Reprise : autre horodatage RTP, aucun écart à mesurer.
         let restart = [
             (1, 160, 0),
@@ -909,13 +911,15 @@ mod tests {
             (40_001, 3_000_000_160, 60_000),
             (40_002, 3_000_000_320, 80_000),
         ];
-        assert_eq!(jitter(&restart), 0);
+        assert_eq!(jitter(&restart), Some(0));
         // Passage de l'horodatage par zéro.
         let wrap = [(1, u32::MAX - 79, 0), (2, 80, 20_000), (3, 240, 40_000)];
-        assert_eq!(jitter(&wrap), 0);
+        assert_eq!(jitter(&wrap), Some(0));
         // Paquet isolé hors de la suite : ignoré.
         let stray = [(1, 160, 0), (40_000, 9, 20_000), (2, 480, 40_000)];
-        assert_eq!(jitter(&stray), 0);
+        assert_eq!(jitter(&stray), Some(0));
+        // Un saut seul après le premier paquet : rien n'est mesuré.
+        assert_eq!(jitter(&[(1, 160, 0), (3_001, 480_160, 20_000)]), None);
     }
 
     fn rtcp_packet(packet_type: u8, ssrc: u32) -> Vec<u8> {
