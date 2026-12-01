@@ -86,7 +86,10 @@ impl EpochBoundaries {
             self.counters.crossed += 1;
             match edges.first_sequence.wrapping_sub(last_sequence) {
                 advance if (1..MAX_DROPOUT).contains(&advance) => {
-                    self.counters.lost += u64::from(advance) - 1;
+                    let missing = u32::from(advance) - 1;
+                    let mask = 1_u128.checked_shl(missing).map_or(u128::MAX, |bit| bit - 1);
+                    let late = (edges.before_first & mask).count_ones();
+                    self.counters.lost += u64::from(missing - late);
                 }
                 _ => self.counters.discontinuities += 1,
             }

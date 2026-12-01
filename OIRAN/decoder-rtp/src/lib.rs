@@ -71,6 +71,9 @@ struct SequenceTracker {
     extent: Option<(i64, i64)>,
     /// Numéro du premier paquet reçu, toutes suites confondues.
     first_received: Option<u16>,
+    /// X2b-4c — reçus après lui, mais émis avant : bit `n` pour le numéro
+    /// `first_received - 1 - n` (moins de `MAX_MISORDER`).
+    before_first: u128,
     /// Paquets attendus des suites finies par une reprise.
     closed_expected: u64,
     /// Numéro qui, après un saut, confirmerait une reprise.
@@ -105,8 +108,14 @@ impl SequenceTracker {
         let behind = (*last as u16).wrapping_sub(sequence);
         if behind < MAX_MISORDER {
             // Arrivé après le premier paquet, mais émis avant.
-            if *last - i64::from(behind) < *first {
+            let earlier = *first - (*last - i64::from(behind));
+            if earlier > 0 {
                 self.unplaced += 1;
+                // Première suite seulement : après une reprise, ce n'est plus
+                // le début.
+                if self.closed_expected == 0 {
+                    self.before_first |= 1 << (earlier - 1);
+                }
             }
             return SequenceStep::Placed;
         }
@@ -407,7 +416,7 @@ impl RtpFlowAggregator {
         self.flows.iter().filter_map(|(key, state)| {
             let edges = epoch_boundary::SequenceEdges {
                 first_sequence: state.sequence.first_received?,
-                before_first: 0,
+                before_first: state.sequence.before_first,
                 last_sequence: state.sequence.extent?.1 as u16,
                 first_ns: state.first_seen.as_ref()?.unix_nanoseconds()?,
                 last_ns: state.last_seen.as_ref()?.unix_nanoseconds()?,
