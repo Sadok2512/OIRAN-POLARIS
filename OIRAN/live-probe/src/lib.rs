@@ -26714,6 +26714,28 @@ Content-Length: 0\r\n\
         }
     }
 
+    /// M3-A (ordre #13 7328131233) — le jeu N3 garde une seconde copie exacte
+    /// des événements de ses époques ; sa taille de manifeste est imprimée.
+    #[test]
+    fn an_epoch_dataset_holds_a_second_copy_of_its_events_m3a() {
+        for epochs in [1, 10, 50] {
+            let bench = N3EpochBench::new("m3a-manifest");
+            let mut written = 0;
+            for minute in 0..epochs {
+                let (_, events, _) = bench.write(minute);
+                written += fs::metadata(events).unwrap().len();
+            }
+            let dataset = bench.cycle().unwrap();
+            let shards = dataset.event_shards.iter();
+            let published = shards.map(|shard| shard.bytes).sum::<u64>();
+            assert_eq!(published, written);
+            assert_eq!(dataset.checksums.len() as u64, epochs);
+            let manifest = bench.base.join("dataset/dataset_manifest.json");
+            let manifest = fs::metadata(manifest).unwrap().len();
+            eprintln!("m3a époques {epochs} : événements {written}, manifeste {manifest}");
+        }
+    }
+
     /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
     /// tant qu'il ne change pas ; corrigé, il rouvre la porte et est publié.
     #[test]

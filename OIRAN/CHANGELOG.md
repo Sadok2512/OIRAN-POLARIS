@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — in-line N3 volume bench, step M3-A (order #13 7328131233)
+
+- `examples/n3_epoch_volume`: bytes of one epoch (pcapng, events) by the real path, one factor at a time, made-up traffic, no socket. Not part of any release. Guard on the second copy of the events held by the N3 dataset.
+
 ## Unreleased — keys of the removed joined copies, step X4c-3e (programme X, Sadok 7328013381)
 
 - A `joined:` key leaves the control manifest together with the joined copy that the retention removes, in the same publication. No effect while nothing is joined.
