@@ -13440,6 +13440,10 @@ struct WorkerState {
     vtap_known_published: Mutex<BTreeSet<(String, u64)>>,
     /// M3d-2h-ii — worker vTAP seul : la phase dumpcap est sautée.
     vtap_only: AtomicBool,
+    /// X2b-4d-3b — époques N3 en ligne à publier (worker N3 seul).
+    n3_epochs: Mutex<Option<n3_epoch_store::EpochSource>>,
+    /// X2b-4d-3b — époques refusées `(fichier, code)`, comptées une fois.
+    n3_epochs_refused: Mutex<BTreeSet<(String, String)>>,
     /// 0.6.9 — segments dont l'échec de décodage a déjà été compté
     /// (`(chemin, taille)`), pour ne pas gonfler `ingestion_failures` à
     /// chaque cycle. Le log structuré, lui, sort à chaque cycle.
@@ -13513,6 +13517,8 @@ impl Default for WorkerState {
             vtap_publication_triggers: Mutex::new(BTreeSet::new()),
             vtap_known_published: Mutex::new(BTreeSet::new()),
             vtap_only: AtomicBool::new(false),
+            n3_epochs: Mutex::new(None),
+            n3_epochs_refused: Mutex::new(BTreeSet::new()),
             reported_segment_failures: Mutex::new(BTreeSet::new()),
             quarantined_segments: Mutex::new(BTreeMap::new()),
             sbi_hpack_carry_by_interface: Mutex::new(BTreeMap::new()),
@@ -24625,11 +24631,11 @@ Content-Length: 0\r\n\
     }
 
     /// X2b-4d-3a — une époque close d'un flux GTP-U, sous `directory`.
-    fn x2b4d3_epoch(directory: &Path) -> crate::n3_inline::ClosedEpoch {
+    fn x2b4d3_epoch(directory: &Path, minute: u64) -> crate::n3_inline::ClosedEpoch {
         let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
         config.pcap_dir = directory.to_path_buf();
         let mut inline = crate::n3_inline::InlineN3::new(config).unwrap();
-        let start = 1_795_200_000 * 1_000_000_000_i128;
+        let start = i128::from(1_795_200_000 + 60 * minute) * 1_000_000_000;
         let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
         let (ue, server) = ([10, 45, 0, 2], [10, 77, 24, 40]);
         for at in 0..4 {
@@ -24650,14 +24656,14 @@ Content-Length: 0\r\n\
         let run = |name: &str, budget: u64, leftover: Option<&str>| {
             let directory = root.join(name);
             fs::create_dir(&directory).unwrap();
-            let epoch = x2b4d3_epoch(&directory);
+            let epoch = x2b4d3_epoch(&directory, 0);
             let events = events_path(&directory, &epoch.capture_id);
             match leftover {
                 Some("pcapng") => fs::write(&epoch.path, b"before").unwrap(),
                 Some("events") => fs::write(&events, b"before").unwrap(),
                 _ => {}
             }
-            let outcome = write_epoch(&epoch, &directory, &stamp, budget).unwrap();
+            let outcome = write_epoch(&epoch, &directory, &stamp, budget);
             (epoch, events, outcome)
         };
         let (epoch, events, outcome) = run("whole", u64::MAX, None);
@@ -24667,7 +24673,7 @@ Content-Length: 0\r\n\
             pcap_bytes: Some(pcap.len() as u64),
             event_bytes: lines.len() as u64,
         };
-        assert_eq!(outcome, written);
+        assert_eq!(outcome, Ok(written));
         assert_eq!(pcap, epoch.packets.encode());
         for path in [&epoch.path, &events] {
             let mode = fs::metadata(path).unwrap().permissions().mode();
@@ -24694,7 +24700,7 @@ Content-Length: 0\r\n\
         // Arrêt entre les deux fichiers, ou événements sans pcapng.
         for leftover in ["pcapng", "events"] {
             let (epoch, events, outcome) = run(leftover, u64::MAX, Some(leftover));
-            assert_eq!(outcome, EpochOutcome::LostToRestart, "{leftover}");
+            assert_eq!(outcome, Ok(EpochOutcome::LostToRestart), "{leftover}");
             let present = (epoch.path.exists(), events.exists());
             assert_eq!(present, (leftover == "pcapng", leftover == "events"));
         }
@@ -24704,15 +24710,228 @@ Content-Length: 0\r\n\
             pcap_bytes: None,
             event_bytes: fs::metadata(&events).unwrap().len(),
         };
-        assert_eq!((outcome, epoch.path.exists()), (written, false));
+        assert_eq!((outcome, epoch.path.exists()), (Ok(written), false));
         // Sans événement : rien.
         let directory = root.join("empty");
         fs::create_dir(&directory).unwrap();
-        let mut epoch = x2b4d3_epoch(&directory);
+        let mut epoch = x2b4d3_epoch(&directory, 0);
         epoch.events.clear();
         let outcome = write_epoch(&epoch, &directory, &stamp, u64::MAX);
         assert_eq!(outcome, Ok(EpochOutcome::Empty));
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    }
+
+    /// X2b-4d-3b — banc : worker de la sonde N3, sa base, ses époques.
+    struct N3EpochBench {
+        root: TempRoot,
+        manager: CaptureManager,
+        base: PathBuf,
+        source: crate::n3_epoch_store::EpochSource,
+        state: Arc<WorkerState>,
+    }
+
+    impl N3EpochBench {
+        fn new(label: &str) -> Self {
+            let root = temporary_root(label);
+            let key = root.join(".oiran-pseudonym.key");
+            let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
+            let manager = manager.unwrap();
+            let probe = "oiran-vprobe-n3-01";
+            let worker = manager.register_continuous_worker(probe).unwrap();
+            let epochs = worker.base.join("epochs");
+            fs::create_dir_all(worker.base.join("pcap")).unwrap();
+            fs::create_dir_all(&epochs).unwrap();
+            let source = crate::n3_epoch_store::EpochSource {
+                events_dir: epochs.clone(),
+                pcap_dir: epochs,
+                probe_id: probe.into(),
+                max_event_bytes: 1024 * 1024,
+                max_epochs: 100,
+            };
+            let state = manager.worker_state(&worker).unwrap();
+            *state.n3_epochs.lock().unwrap() = Some(source.clone());
+            Self {
+                root,
+                manager,
+                base: worker.base,
+                source,
+                state,
+            }
+        }
+
+        /// Écrit l'époque `minute` ; rend son identité et son fichier.
+        fn write(&self, minute: u64) -> (String, PathBuf, usize) {
+            use crate::n3_epoch_store::{events_path, write_epoch, EpochOutcome};
+            let epoch = x2b4d3_epoch(&self.source.pcap_dir, minute);
+            let probe = Some(self.source.probe_id.as_str());
+            let stamp = crate::capture_source::vprobe_stamp_for(probe);
+            let outcome = write_epoch(&epoch, &self.source.events_dir, &stamp, u64::MAX);
+            assert!(matches!(outcome, Ok(EpochOutcome::Written { .. })));
+            let events = events_path(&self.source.events_dir, &epoch.capture_id);
+            (epoch.capture_id, events, epoch.events.len())
+        }
+
+        fn cycle(&self) -> Result<LiveDataset, String> {
+            self.cycle_of(&self.base, &BTreeSet::new())
+        }
+
+        fn cycle_of(&self, base: &Path, files: &BTreeSet<PathBuf>) -> Result<LiveDataset, String> {
+            let limit = 1024 * 1024 * 1024;
+            let specs = interface_specs();
+            self.manager
+                .process_continuous_capture_selected(base, &specs, limit, files)
+        }
+
+        /// Nombre d'événements du jeu après un cycle.
+        fn count(&self) -> Result<usize, String> {
+            self.cycle().map(|dataset| dataset.event_count)
+        }
+
+        fn refusals(&self) -> Vec<String> {
+            let refused = self.state.n3_epochs_refused.lock().unwrap();
+            refused.iter().map(|(_, code)| code.clone()).collect()
+        }
+    }
+
+    fn x2b4d3_key(events: &Path) -> String {
+        events.file_name().unwrap().to_str().unwrap().to_owned()
+    }
+
+    /// X2b-4d-3b (K3, K6, M1) — une époque entre une fois dans le jeu, avec sa
+    /// fin de capture : cycle suivant, état d'import perdu, fragment orphelin
+    /// d'un arrêt avant le manifeste, reste de préparation.
+    #[test]
+    fn an_epoch_is_published_exactly_once_x2b4d3() {
+        let bench = N3EpochBench::new("x2b4d3b-once");
+        let (first, first_file, first_count) = bench.write(0);
+        assert_eq!(bench.count(), Ok(first_count));
+        let dataset = bench.cycle().unwrap();
+        let key = x2b4d3_key(&first_file);
+        assert_eq!(dataset.checksums.get(&key), Some(&first));
+        assert_eq!(dataset.event_shards.len(), 1);
+        let ends = &dataset.event_shards[0].capture_ends;
+        assert_eq!(ends.keys().collect::<Vec<_>>(), vec![&first]);
+        assert!(ends[&first] >= 1_795_200_000);
+        // Rien de neuf, puis état d'import perdu : le manifeste suffit.
+        for _ in 0..2 {
+            let again = bench.cycle().unwrap();
+            assert_eq!(again.event_count, first_count);
+            assert_eq!(again.event_shards, dataset.event_shards);
+            let _ = fs::remove_file(bench.base.join("import_state.json"));
+        }
+        // Arrêt après le renommage du fragment, avant le manifeste.
+        let (second, second_file, second_count) = bench.write(1);
+        let lines = fs::read(&second_file).unwrap();
+        let sha = sha256_hex(&lines);
+        let orphan = format!("event-shards/shard-{:020}-{}.jsonl", 1, &sha[..16]);
+        fs::write(bench.base.join("dataset").join(&orphan), &lines).unwrap();
+        // Et avant l'échange : un reste de préparation.
+        let staging = bench.base.join(".dataset-next/event-shards");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("shard-leftover.jsonl"), &lines).unwrap();
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(dataset.event_count, first_count + second_count);
+        assert_eq!(dataset.event_shards.len(), 2);
+        assert_eq!(dataset.event_shards[1].path, orphan);
+        assert!(dataset.event_shards[1].capture_ends.contains_key(&second));
+        // Le fichier d'événements reste (E2).
+        assert!(first_file.exists() && second_file.exists());
+        assert!(bench.refusals().is_empty());
+    }
+
+    /// X2b-4d-3b (K1 à K3) — une époque en défaut est refusée entière, comptée
+    /// une fois, et n'empêche pas les autres ; le jeu local n'en lit aucune.
+    #[test]
+    fn a_faulty_epoch_is_refused_whole_x2b4d3() {
+        let bench = N3EpochBench::new("x2b4d3b-refused");
+        let (_, good, good_count) = bench.write(0);
+        let read = fs::read_to_string(&good).unwrap();
+        let mut faults = Vec::new();
+        let mut minute = 1;
+        let mut fault = |code: &str, change: &dyn Fn(&Path, &str)| {
+            let (_, events, _) = bench.write(minute);
+            let text = fs::read_to_string(&events).unwrap();
+            change(&events, &text);
+            faults.push(code.to_owned());
+            minute += 1;
+        };
+        // Un fichier renommé : les lignes sont d'une autre époque.
+        fault("N3_EPOCH_CAPTURE", &|events, _| {
+            fs::write(events, &read).unwrap()
+        });
+        fault("N3_EPOCH_PROBE", &|events, text| {
+            let ours = "\"probe_id\":\"oiran-vprobe-n3-01\"";
+            assert!(text.contains(ours));
+            let text = text.replace(ours, "\"probe_id\":\"other\"");
+            fs::write(events, text).unwrap();
+        });
+        fault("N3_EPOCH_SOURCE", &|events, text| {
+            fs::write(events, text.replace(".pcapng\"", ".pcapng.old\"")).unwrap();
+        });
+        fault("N3_EPOCH_SOURCE", &|events, text| {
+            fs::write(events, text.replace("/epochs/", "/pcap/")).unwrap();
+        });
+        // La dernière ligne en défaut : les premières sortent aussi.
+        fault("N3_EPOCH_DUPLICATE", &|events, text| {
+            let last = text.lines().last().unwrap();
+            fs::write(events, format!("{text}{last}\n")).unwrap();
+        });
+        fault("N3_EPOCH_LINE", &|events, text| {
+            fs::write(events, text.trim_end()).unwrap();
+        });
+        fault("N3_EPOCH_LINE", &|events, text| {
+            fs::write(events, format!("{text}not json\n")).unwrap();
+        });
+        fault("N3_EPOCH_SIZE", &|events, text| {
+            fs::write(events, text.repeat(1 + 1024 * 1024 / text.len())).unwrap();
+        });
+        fault("N3_EPOCH_FILE", &|events, _| {
+            fs::set_permissions(events, fs::Permissions::from_mode(0o640)).unwrap();
+        });
+        fault("N3_EPOCH_FILE", &|events, text| {
+            let target = events.with_extension("target");
+            fs::write(&target, text).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::remove_file(events).unwrap();
+            std::os::unix::fs::symlink(target, events).unwrap();
+        });
+        // Autre nom pour l'époque publiée : jamais une seconde fois.
+        let twin = x2b4d3_key(&good).replacen('_', ":", 1);
+        for name in ["other.events.jsonl", twin.as_str()] {
+            fs::write(bench.source.events_dir.join(name), &read).unwrap();
+            faults.push("N3_EPOCH_NAME".to_owned());
+        }
+        for _ in 0..2 {
+            assert_eq!(bench.count(), Ok(good_count));
+            let mut refusals = bench.refusals();
+            refusals.sort();
+            faults.sort();
+            assert_eq!(refusals, faults);
+        }
+        let local = bench.manager.local_continuous_worker().base;
+        fs::create_dir_all(local.join("pcap")).unwrap();
+        let epochs = local.join("epochs");
+        fs::create_dir_all(&epochs).unwrap();
+        fs::copy(&good, epochs.join(x2b4d3_key(&good))).unwrap();
+        let (_, _, reference) = corpus_0_7_0();
+        let segment = local.join("pcap/N2.pcap-source.pcapng");
+        fs::copy(reference.join("N2.pcapng"), &segment).unwrap();
+        let dataset = bench.cycle_of(&local, &BTreeSet::from([segment])).unwrap();
+        assert!(dataset.event_count > 0);
+        let mut published = dataset.checksums.values();
+        assert!(published.all(|value| !value.starts_with("n3:")));
+        // Plafond d'époques au manifeste : déjà atteint par la première.
+        let limited = N3EpochBench::new("x2b4d3b-limit");
+        let mut source = limited.source.clone();
+        source.max_epochs = 1;
+        *limited.state.n3_epochs.lock().unwrap() = Some(source);
+        let (_, _, count) = limited.write(0);
+        limited.write(1);
+        for _ in 0..2 {
+            assert_eq!(limited.count(), Ok(count));
+            assert_eq!(limited.refusals(), vec!["N3_EPOCH_LIMIT".to_string()]);
+        }
+        assert!(limited.root.exists() && bench.root.exists());
     }
 
     /// X1b (chantier X, ordre #10 7317540592) — alimenté par paquets classés

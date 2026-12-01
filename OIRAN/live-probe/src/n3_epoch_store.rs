@@ -36,6 +36,70 @@ pub fn events_path(directory: &Path, capture_id: &str) -> PathBuf {
     directory.join(format!("{}{EVENTS_SUFFIX}", capture_id.replace(':', "_")))
 }
 
+// Preuve : interface seule.
+#[allow(dead_code)]
+/// X2b-4d-3b — époques écrites d'un worker, à publier.
+#[derive(Clone, Debug)]
+pub(crate) struct EpochSource {
+    pub events_dir: PathBuf,
+    /// Répertoire des pcapng : le seul que les événements peuvent citer.
+    pub pcap_dir: PathBuf,
+    pub probe_id: String,
+    /// Taille d'un fichier d'événements : au-delà, refusé.
+    pub max_event_bytes: u64,
+    /// K1 — époques au manifeste : au-delà, refusées et comptées.
+    pub max_epochs: usize,
+}
+
+#[allow(dead_code)]
+/// Fichiers d'événements, dans l'ordre des noms, et l'époque que chaque nom
+/// désigne. `None` : le nom n'en désigne aucune.
+pub(crate) fn epoch_files(source: &EpochSource) -> Result<Vec<(String, Option<String>)>, String> {
+    let entries = match std::fs::read_dir(&source.events_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other.map_err(|error| format!("N3_EPOCH_SCAN: {error}"))?,
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(|error| format!("N3_EPOCH_SCAN: {error}"))?;
+        // Un nom non UTF-8 ou provisoire n'est pas un fichier d'époque.
+        let Some(name) = name.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let stem = name.strip_suffix(EVENTS_SUFFIX);
+        let Some(stem) = stem.filter(|stem| !stem.starts_with('.')) else {
+            continue;
+        };
+        // Un seul nom par époque : celui que `events_path` lui donne.
+        let epoch = Some(stem.replace('_', ":")).filter(|epoch| {
+            event_schema::valid_inline_n3_capture_id(epoch)
+                && events_path(Path::new(""), epoch) == Path::new(&name)
+        });
+        files.push((name, epoch));
+    }
+    files.sort();
+    Ok(files)
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum CopyError {
+    /// Époque refusée entière ; le puits a pu recevoir des lignes.
+    Refused(&'static str),
+    Sink(String),
+}
+
+/// Preuve : aucune époque n'est lue par le cycle.
+#[allow(dead_code)]
+pub(crate) fn copy_epoch(
+    _source: &EpochSource,
+    _name: &str,
+    _capture_id: &str,
+    _sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<usize, CopyError> {
+    Ok(0)
+}
+
 /// Écrit l'époque : pcapng à `epoch.path` s'il tient dans `pcap_budget`
 /// octets, puis événements marqués `stamp` sous `events_directory`.
 pub fn write_epoch(
