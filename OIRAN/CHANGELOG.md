@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — continuous worker identity, step 1a-i (lot M3d-1, order #10 7309609075 §5)
+
+- New `ContinuousWorkerId { capture_id, dataset_id, base, probe_id }`. `ContinuousWorkerId::local(root, identity)` is built from `CONTINUOUS_CAPTURE_ID`, `CONTINUOUS_DATASET_ID`, `root/continuous-lab-import` and the registry's local probe, so every persisted identifier is unchanged.
+- `start_continuous_import`, `stop` and the active-credit clearing (`clear_continuous_worker_credit`) go through the worker identity. Refactoring only: no behaviour change in single-probe mode, no API change, no test assertion changed.
+- Out of this step (declared): `supervise_continuous_import` and `run_continuous_import_inner` (1a-ii), publication (1b), worker state (1c, 1d), stamping probe (1e); restorations, repair and inventories keep the local identity. Version numbers are set when M3d-1 is posed as a whole.
+
 ## oiran-api 2.25.3 / live-probe 0.7.21 — validate LTE evidence probe admission (lot 31)
 
 - Check that the capture probe is registered before returning an idempotent result. Read the bound events and reject mismatched event probes only for new imports.

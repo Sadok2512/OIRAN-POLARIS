@@ -2577,13 +2577,15 @@ impl CaptureManager {
             config.vtap_out_dirs = sources.values().cloned().collect::<BTreeSet<_>>().into_iter().collect();
         }
         config.validate(self.policy)?;
+        // M3d-1a-i — identité du worker (aujourd'hui : le worker local).
+        let worker = self.local_continuous_worker();
         if self
-            .get(CONTINUOUS_CAPTURE_ID)
+            .get(&worker.capture_id)
             .is_some_and(|job| job.state.active())
         {
             return Err("CONTINUOUS_IMPORT_ALREADY_ACTIVE".into());
         }
-        let base = self.root.join(CONTINUOUS_CAPTURE_ID);
+        let base = worker.base.clone();
         fs::create_dir_all(base.join("pcap")).map_err(display_error)?;
         // M3a (ordre #10 7304988076 §4) — un seul worker par base, entre
         // processus : verrou pris AVANT toute relecture ou écriture d'état
@@ -2603,8 +2605,8 @@ impl CaptureManager {
         // API projection sees the right numbers immediately.
         self.recover_continuous_dataset_from_disk(&base)?;
         let job = CaptureJob {
-            capture_id: CONTINUOUS_CAPTURE_ID.into(),
-            probe_id: self.probe_identity.local_id().into(),
+            capture_id: worker.capture_id.clone(),
+            probe_id: worker.probe_id.clone(),
             name: "POLARIS continuous lab collector".into(),
             profile: "POLARIS_5G_SA_CONTINUOUS_IMPORT".into(),
             interfaces: vec!["N2".into(), "N3".into(), "N4".into()],
@@ -2617,7 +2619,7 @@ impl CaptureManager {
                 queue_capacity_bytes: config.max_owned_bytes,
                 ..Default::default()
             },
-            output_directory: format!("runtime/live-captures/{CONTINUOUS_CAPTURE_ID}"),
+            output_directory: format!("runtime/live-captures/{}", worker.capture_id),
             dataset_id: None,
             session_ids: Vec::new(),
             error: None,
@@ -2631,7 +2633,7 @@ impl CaptureManager {
                 .map(|interface| CapturePlaneStatus {
                     plane: plane_name(interface).into(),
                     interface: interface.into(),
-                    capture_job_id: CONTINUOUS_CAPTURE_ID.into(),
+                    capture_job_id: worker.capture_id.clone(),
                     start_timestamp: None,
                     end_timestamp: None,
                     packet_count: 0,
@@ -2648,13 +2650,13 @@ impl CaptureManager {
         self.jobs
             .lock()
             .unwrap()
-            .insert(CONTINUOUS_CAPTURE_ID.into(), job.clone());
+            .insert(worker.capture_id.clone(), job.clone());
         self.persist_job(&job)?;
-        self.clear_continuous_active_credit()?;
+        self.clear_continuous_worker_credit(&worker)?;
         self.audit(
             "system",
             "CONTINUOUS_IMPORT_START",
-            CONTINUOUS_CAPTURE_ID,
+            &worker.capture_id,
             "accepted",
         )?;
         let manager = self.clone();
@@ -2862,7 +2864,8 @@ impl CaptureManager {
         if !job.state.active() {
             return Ok(job);
         }
-        if capture_id == CONTINUOUS_CAPTURE_ID {
+        let worker = self.local_continuous_worker();
+        if capture_id == worker.capture_id {
             self.continuous_stop.store(true, Ordering::Release);
             self.update(capture_id, |job| {
                 job.state = CaptureState::Stopping;
@@ -2871,7 +2874,7 @@ impl CaptureManager {
                 job.metrics.fresh_packet_count = 0;
                 job.metrics.active_ue_ips.clear();
             })?;
-            self.clear_continuous_active_credit()?;
+            self.clear_continuous_worker_credit(&worker)?;
             self.audit(
                 actor,
                 "CONTINUOUS_IMPORT_STOP_REQUESTED",
@@ -3494,10 +3497,19 @@ impl CaptureManager {
         Ok(report)
     }
 
+    /// M3d-1a-i — identité du worker continu de ce gestionnaire (le local).
+    fn local_continuous_worker(&self) -> ContinuousWorkerId {
+        ContinuousWorkerId::local(&self.root, &self.probe_identity)
+    }
+
     fn clear_continuous_active_credit(&self) -> Result<(), String> {
+        self.clear_continuous_worker_credit(&self.local_continuous_worker())
+    }
+
+    fn clear_continuous_worker_credit(&self, worker: &ContinuousWorkerId) -> Result<(), String> {
         let dataset = {
             let mut datasets = self.datasets.lock().unwrap();
-            let Some(dataset) = datasets.get_mut(CONTINUOUS_DATASET_ID) else {
+            let Some(dataset) = datasets.get_mut(&worker.dataset_id) else {
                 return Ok(());
             };
             // Runtime evidence may expire, but the evidence-backed session and
@@ -3510,10 +3522,7 @@ impl CaptureManager {
             dataset.active_pdu_contexts.clear();
             dataset.clone()
         };
-        let manifest = self
-            .root
-            .join(CONTINUOUS_CAPTURE_ID)
-            .join("dataset/dataset_manifest.json");
+        let manifest = worker.base.join("dataset/dataset_manifest.json");
         if manifest.is_file() {
             atomic_write(
                 &manifest,
@@ -12897,6 +12906,31 @@ fn advise_open_file_range_no_longer_needed(file: &fs::File, offset: u64, len: u6
     }
 }
 
+/// M3d-1a-i (ordre #10 7309609075 §5) — identité d'un worker continu. Un seul
+/// worker existe aujourd'hui, le worker LOCAL : `local()` rend exactement les
+/// constantes historiques, la base `root/continuous-lab-import` et la sonde
+/// locale du registre. Les identifiants persistés (job, jeu, chemins) restent
+/// donc identiques à l'octet. Les lots suivants de M3d-1 font passer la
+/// publication et l'état du worker par ce type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContinuousWorkerId {
+    pub capture_id: String,
+    pub dataset_id: String,
+    pub base: PathBuf,
+    pub probe_id: String,
+}
+
+impl ContinuousWorkerId {
+    pub fn local(root: &Path, identity: &ProbeIdentity) -> Self {
+        Self {
+            capture_id: CONTINUOUS_CAPTURE_ID.to_owned(),
+            dataset_id: CONTINUOUS_DATASET_ID.to_owned(),
+            base: root.join(CONTINUOUS_CAPTURE_ID),
+            probe_id: identity.local_id().to_owned(),
+        }
+    }
+}
+
 /// M3a (live-probe 0.7.20, ordre #10 7304988076 §4) — un seul worker continu
 /// par base, entre processus : `flock(LOCK_EX | LOCK_NB)` sur
 /// `<base>/.worker.lock`, tenu par le thread du worker toute sa vie et libéré
@@ -14788,6 +14822,24 @@ mod tests {
             wait_for(|| manager.get(CONTINUOUS_CAPTURE_ID).is_some_and(|job| !job.state.active()));
         }
         assert_eq!(refusal.as_deref(), Some("CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES"));
+    }
+
+    /// M3d-1a-i — le worker local est exactement l'identité historique :
+    /// constantes, base `root/continuous-lab-import`, sonde locale du registre.
+    #[test]
+    fn local_continuous_worker_is_the_historical_identity_m3d1a() {
+        let root = temporary_root("m3d1a-local-worker");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        let worker = manager.local_continuous_worker();
+        assert_eq!(worker.capture_id, CONTINUOUS_CAPTURE_ID);
+        assert_eq!(worker.dataset_id, CONTINUOUS_DATASET_ID);
+        assert_eq!(worker.base, root.join(CONTINUOUS_CAPTURE_ID));
+        assert_eq!(worker.probe_id, manager.probe_identity().local_id());
     }
 
     #[test]
