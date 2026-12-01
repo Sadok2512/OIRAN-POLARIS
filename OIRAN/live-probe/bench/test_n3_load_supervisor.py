@@ -46,6 +46,12 @@ class Decisions(unittest.TestCase):
         with self.assertRaises(sup.Refused):
             sup.losses({**GEN, "sent_packets": 0}, BENCH)
 
+    def test_cpus_are_numbers(self):
+        self.assertEqual(sup.cpu_list("8,9"), "8,9")
+        for text in ("", "8,", "8-9", "all", "1,2,3,4,5", "8;9"):
+            with self.assertRaises(sup.argparse.ArgumentTypeError):
+                sup.cpu_list(text)
+
     def test_numbers_are_numbers(self):
         for text in ("", "-1", "x", "1 2"):
             with self.assertRaises(sup.Refused):
@@ -93,7 +99,8 @@ class Run(unittest.TestCase):
                stop=None, first_read=1):
         options = types.SimpleNamespace(
             gen="gen", bench="bench", gen_sha="h", bench_sha="h", mbps=1, seconds=1,
-            payload=1, psi_io=1.0, psi_memory=0.5, cycle_ms=50_000, epochs=False)
+            payload=1, psi_io=1.0, psi_memory=0.5, cycle_ms=50_000, epochs=False,
+            cpus="8,9")
         real = subprocess.Popen
         self.process = None
 
@@ -143,6 +150,9 @@ class Run(unittest.TestCase):
         for word in ("--kill-child", "--net", "--pid", "--mount", "MemoryMax=2G", "TasksMax=64",
                      "RuntimeMaxSec=121"):
             self.assertIn(word, self.words)
+        at = self.words.index("taskset")
+        self.assertEqual(self.words[at:at + 3], ["taskset", "--cpu-list", "8,9"])
+        self.assertLess(at, self.words.index("unshare"))
 
     def test_a_loss(self):
         self.assertEqual(self.launch(self.lines(packets=900))[0], 3)

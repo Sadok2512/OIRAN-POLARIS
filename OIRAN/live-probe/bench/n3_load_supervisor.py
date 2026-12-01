@@ -9,7 +9,7 @@ imprimé. Les époques, si demandées, vont dans un tmpfs privé qui disparaît.
   n3_load_supervisor.py baseline <secondes>
   n3_load_supervisor.py run --gen F --gen-sha H --bench F --bench-sha H
       --mbps N --seconds N --payload N --psi-io X --psi-memory X
-      --cycle-ms N [--epochs]
+      --cycle-ms N --cpus 8,9 [--epochs]
 
 `--cycle-ms` et les pressions viennent de `baseline`, jamais du gate de pose,
 qui mesure la publication seule. Les binaires ne doivent pas être sous /mnt,
@@ -272,6 +272,7 @@ def run(options):
             "-p", "CPUQuota=200%", "-p", "TasksMax=64",
             # Borne un superviseur tué sans avoir pu arrêter.
             "-p", f"RuntimeMaxSec={options.seconds + 120}",
+            "taskset", "--cpu-list", options.cpus,
             "nice", "-n", "19",
             "unshare", "--net", "--mount", "--pid", "--fork", "--kill-child",
             "--mount-proc", "--propagation", "private",
@@ -327,6 +328,14 @@ def inside(options):
     return 0 if codes == [0, 0] else 1
 
 
+def cpu_list(text):
+    """Liste de cœurs, chiffres et virgules seulement (ordre 7329992018 : 8,9)."""
+    cpus = text.split(",")
+    if not all(cpu.isascii() and cpu.isdigit() for cpu in cpus) or len(cpus) > 4:
+        raise argparse.ArgumentTypeError("cœurs : liste courte de numéros")
+    return text
+
+
 def parser():
     root = argparse.ArgumentParser(allow_abbrev=False)
     modes = root.add_subparsers(dest="mode", required=True)
@@ -347,6 +356,7 @@ def parser():
         one.add_argument("--psi-io", type=float, required=True)
         one.add_argument("--psi-memory", type=float, required=True)
         one.add_argument("--cycle-ms", type=int, required=True)
+        one.add_argument("--cpus", type=cpu_list, required=True)
     return root
 
 
