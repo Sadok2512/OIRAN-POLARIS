@@ -2163,6 +2163,17 @@ fn quarantine_path(root: &Path) -> PathBuf {
     root.join("quarantine.json")
 }
 
+/// M3d-2f-i — vrai si `(chemin, taille, sha256)` est dans la quarantaine de
+/// cet état de worker.
+fn quarantine_contains(worker_state: &WorkerState, path: &str, size: u64, sha256: &str) -> bool {
+    let key = (path.to_string(), size, sha256.to_string());
+    worker_state
+        .quarantined_segments
+        .lock()
+        .map(|guard| guard.contains_key(&key))
+        .unwrap_or(false)
+}
+
 fn load_quarantined_segments(
     root: &Path,
 ) -> BTreeMap<SegmentQuarantineKey, SegmentQuarantineEntry> {
@@ -2307,12 +2318,7 @@ impl CaptureManager {
     /// 0.6.10 (ordre #9 6952054201) — vrai si ce segment a déjà été
     /// quarantiné sous la même identité `(chemin, taille, sha256)`.
     pub fn is_segment_quarantined(&self, path: &str, size: u64, sha256: &str) -> bool {
-        let key = (path.to_string(), size, sha256.to_string());
-        self.local_worker_state()
-            .quarantined_segments
-            .lock()
-            .map(|guard| guard.contains_key(&key))
-            .unwrap_or(false)
+        quarantine_contains(&self.local_worker_state(), path, size, sha256)
     }
 
     /// 0.6.10 (ordre #9 6952054201) — enregistre un segment en quarantaine
@@ -2328,8 +2334,33 @@ impl CaptureManager {
         error_code: &str,
         epoch_ms: u64,
     ) -> bool {
+        let root = self.root.clone();
+        self.quarantine_into(
+            &self.local_worker_state(),
+            &root,
+            path,
+            size,
+            sha256,
+            error_code,
+            epoch_ms,
+        )
+    }
+
+    /// M3d-2f-i (arbitrage 7310486995 §1) — quarantaine dans l'état d'UN
+    /// worker, persistée à `<persist_root>/quarantine.json` : `root` pour le
+    /// local (chemin historique), `base` pour un autre worker.
+    #[allow(clippy::too_many_arguments)]
+    fn quarantine_into(
+        &self,
+        worker_state: &WorkerState,
+        persist_root: &Path,
+        path: &str,
+        size: u64,
+        sha256: &str,
+        error_code: &str,
+        epoch_ms: u64,
+    ) -> bool {
         let key = (path.to_string(), size, sha256.to_string());
-        let worker_state = self.local_worker_state();
         let mut guard = match worker_state.quarantined_segments.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -2344,7 +2375,7 @@ impl CaptureManager {
                 quarantined_epoch_ms: epoch_ms,
             },
         );
-        persist_quarantined_segments(&self.root, &guard);
+        persist_quarantined_segments(persist_root, &guard);
         #[cfg(test)]
         if let Some(pause) = &self.after_quarantine_insert {
             // The fixture must be able to observe the table while the
@@ -2372,6 +2403,32 @@ impl CaptureManager {
 
     /// 0.6.10 (ordre #9 6952054201) — snapshot immuable de la quarantaine
     /// pour `/health` ou la vue capture côté API.
+    /// M3d-2f-i — quarantaine de TOUS les workers, avec le `capture_id` du
+    /// worker de chaque entrée (union, pour `/health`). Les `Arc` d'état sont
+    /// copiés d'abord : la table n'est pas tenue pendant les verrous de champ.
+    pub fn quarantined_segments_by_capture_snapshot(
+        &self,
+    ) -> Vec<(String, SegmentQuarantineKey, SegmentQuarantineEntry)> {
+        let states: Vec<(String, Arc<WorkerState>)> = self
+            .worker_table()
+            .iter()
+            .map(|(capture_id, entry)| (capture_id.clone(), Arc::clone(&entry.state)))
+            .collect();
+        states
+            .into_iter()
+            .flat_map(|(capture_id, state)| {
+                let entries: Vec<_> = state
+                    .quarantined_segments
+                    .lock()
+                    .map(|guard| guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                    .unwrap_or_default();
+                entries
+                    .into_iter()
+                    .map(move |(key, entry)| (capture_id.clone(), key, entry))
+            })
+            .collect()
+    }
+
     pub fn quarantined_segments_snapshot(&self) -> Vec<(SegmentQuarantineKey, SegmentQuarantineEntry)> {
         self.local_worker_state()
             .quarantined_segments
@@ -3012,12 +3069,13 @@ impl CaptureManager {
             job.metrics.fresh_packet_count = 0;
             job.metrics.active_ue_ips.clear();
         }
-        if job.capture_id == CONTINUOUS_CAPTURE_ID {
+        // M3d-2f-i (R2) — tout worker continu : les adresses actives de SON jeu.
+        if let Some(worker) = self.continuous_worker_for_capture(&job.capture_id) {
             job.metrics.active_ue_ips = self
                 .datasets
                 .lock()
                 .unwrap()
-                .get(CONTINUOUS_DATASET_ID)
+                .get(&worker.dataset_id)
                 .cloned()
                 .map(|dataset| live_dataset_view(dataset, observed_epoch_ms).active_ue_ips)
                 .unwrap_or_default();
@@ -3530,7 +3588,7 @@ impl CaptureManager {
     }
 
     /// M3d-1a-i — identité du worker continu de ce gestionnaire (le local).
-    fn local_continuous_worker(&self) -> ContinuousWorkerId {
+    pub fn local_continuous_worker(&self) -> ContinuousWorkerId {
         ContinuousWorkerId::local(&self.root, &self.probe_identity)
     }
 
@@ -3603,7 +3661,11 @@ impl CaptureManager {
                 dataset_id: worker.dataset_id.clone(),
                 base: worker.base.clone(),
                 probe: Some(worker.probe_id.clone()),
-                state: Arc::new(WorkerState::default()),
+                // M3d-2f-i — la quarantaine persistée de CE worker.
+                state: Arc::new(WorkerState {
+                    quarantined_segments: Mutex::new(load_quarantined_segments(&worker.base)),
+                    ..WorkerState::default()
+                }),
             });
         Ok(worker)
     }
@@ -3614,6 +3676,16 @@ impl CaptureManager {
     fn direct_publication_worker(&self, base: &Path) -> ContinuousWorkerId {
         self.continuous_worker_for_base(base)
             .unwrap_or_else(|| self.local_continuous_worker())
+    }
+
+    /// M3d-2f-i — racine de persistance de la quarantaine d'un worker :
+    /// `root` pour le local (chemin historique), sa `base` pour un autre.
+    fn quarantine_root(&self, worker: &ContinuousWorkerId) -> PathBuf {
+        if worker.capture_id == self.local_continuous_worker().capture_id {
+            self.root.clone()
+        } else {
+            worker.base.clone()
+        }
     }
 
     /// M3d-2c-i (R2, 7310247541) — octets des bases des AUTRES workers
@@ -3836,6 +3908,10 @@ impl CaptureManager {
         worker: &ContinuousWorkerId,
         config: &ContinuousImportConfig,
     ) -> Result<(), String> {
+        // M3d-2f-i — quarantaine de CE worker, résolue une fois (les sites
+        // de la boucle sont aussi dans des fermetures de filtre).
+        let quarantine_state = self.worker_state(worker)?;
+        let quarantine_root = self.quarantine_root(worker);
         // 2.7.6 (adjusted): the HMAC-SHA256 key is owned by this manager and
         // stays stable across probe restarts against the same key path, so
         // overlapping-append snapshots and restart-recovery datasets dedupe
@@ -4504,7 +4580,8 @@ impl CaptureManager {
                         return false;
                     }
                     let path_str = candidate.path.display().to_string();
-                    if self.is_segment_quarantined(
+                    if quarantine_contains(
+                        &quarantine_state,
                         &path_str,
                         candidate.size_bytes,
                         &candidate.checksum,
@@ -4535,7 +4612,8 @@ impl CaptureManager {
                         return false;
                     }
                     let path_str = candidate.path.display().to_string();
-                    !self.is_segment_quarantined(
+                    !quarantine_contains(
+                        &quarantine_state,
                         &path_str,
                         candidate.size_bytes,
                         &candidate.checksum,
@@ -4565,10 +4643,15 @@ impl CaptureManager {
             // d'ingestion, donc on l'exclut aussi de
             // `closed_not_ingested_segments` (pour que la vraie file
             // ne compte pas la dette de quarantaine).
-            let closed_not_ingested = candidates.iter().filter(|candidate| {
-                if state.seen_checksums.contains(&candidate.checksum) { return false; }
-                let path_str = candidate.path.display().to_string();
-                if self.is_segment_quarantined(
+            let closed_not_ingested = candidates
+                .iter()
+                .filter(|candidate| {
+                    if state.seen_checksums.contains(&candidate.checksum) {
+                        return false;
+                    }
+                    let path_str = candidate.path.display().to_string();
+                    if quarantine_contains(
+                        &quarantine_state,
                     &path_str,
                     candidate.size_bytes,
                     &candidate.checksum,
@@ -4707,7 +4790,8 @@ impl CaptureManager {
                 // la quarantaine. Même log d'exclusion que pour la
                 // quarantaine « décodage échoué » de 0.6.10.
                 let candidate_path_str = candidate.path.display().to_string();
-                if self.is_segment_quarantined(
+                if quarantine_contains(
+                    &quarantine_state,
                     &candidate_path_str,
                     candidate.size_bytes,
                     &candidate.checksum,
@@ -4803,7 +4887,9 @@ impl CaptureManager {
                     // ne match plus et la quarantaine est automatiquement
                     // levée (le segment est retenté une fois).
                     let path_str = candidate.path.display().to_string();
-                    let quarantined_fresh = self.quarantine_segment(
+                    let quarantined_fresh = self.quarantine_into(
+                        &quarantine_state,
+                        &quarantine_root,
                         &path_str,
                         candidate.size_bytes,
                         &candidate.checksum,
@@ -4965,7 +5051,9 @@ impl CaptureManager {
                     // `(chemin, taille, sha256)`, log explicite, levée
                     // automatique si le fichier change.
                     let path_str = candidate.path.display().to_string();
-                    let quarantined_fresh = self.quarantine_segment(
+                    let quarantined_fresh = self.quarantine_into(
+                        &quarantine_state,
+                        &quarantine_root,
                         &path_str,
                         candidate.size_bytes,
                         &candidate.checksum,
@@ -7504,7 +7592,7 @@ impl CaptureManager {
                 // Non retentée. Log d'exclusion pour audit opérateur.
                 let path_str = path.display().to_string();
                 let path_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                if self.is_segment_quarantined(&path_str, path_size, &checksum) {
+                if quarantine_contains(&owner_state, &path_str, path_size, &checksum) {
                     eprintln!(
                         "{}",
                         serde_json::json!({
@@ -7730,7 +7818,9 @@ impl CaptureManager {
                         // retentent plus ce segment tant que son identité
                         // ne change pas.
                         let error_code = format!("CONTINUOUS_SEGMENT_DECODE_FAILED: {error}");
-                        let newly_quarantined = self.quarantine_segment(
+                        let newly_quarantined = self.quarantine_into(
+                            &owner_state,
+                            &self.quarantine_root(&owner_worker),
                             &path_display,
                             size_bytes,
                             &checksum,
