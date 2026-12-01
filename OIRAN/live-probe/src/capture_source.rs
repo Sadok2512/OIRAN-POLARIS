@@ -685,6 +685,30 @@ impl crate::packet_source::PacketSource for LiveInterfaceSource {
         let drained = walker.drain(&mut self.counters, sink);
         ring.next = walker.next_block();
         let packets = drained?;
+        // X3c (CLAUDE1 7317365659, D1) — les blocs prêts d'abord, puis
+        // l'erreur de la socket (interface abaissée…) : jamais `Idle`, qui
+        // tournerait sans attente. Lire `SO_ERROR` l'acquitte.
+        if let Some(event) = crate::packet_source::poll_failure(descriptor.revents) {
+            let mut code: libc::c_int = 0;
+            let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    &mut code as *mut _ as *mut libc::c_void,
+                    &mut length,
+                )
+            };
+            let cause = if rc != 0 {
+                std::io::Error::last_os_error().to_string()
+            } else if code != 0 {
+                std::io::Error::from_raw_os_error(code).to_string()
+            } else {
+                "no SO_ERROR".to_owned()
+            };
+            return Err(format!("LIVE_SOURCE_SOCKET: {event}: {cause}"));
+        }
         Ok(if packets == 0 {
             crate::packet_source::PollOutcome::Idle
         } else {

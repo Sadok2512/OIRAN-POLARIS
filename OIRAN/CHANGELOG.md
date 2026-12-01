@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — in-line N3 capture, step X3c (programme X, CLAUDE1 review 7317365659)
+
+- D1: `LiveInterfaceSource::poll` reads `revents`. After draining the ready blocks, `POLLERR`, `POLLHUP` or `POLLNVAL` returns `LIVE_SOURCE_SOCKET: <event>: <SO_ERROR>` instead of `Idle` (silent failure and busy loop before).
+- D2: `PcapReplaySource` follows the ring contract: a started batch is never delivered again, a refusal loses the rest of the batch (`sink_aborted_packets`, refused packet included), `packets` and `bytes` count accepted packets only.
+- Documentation: a block found malformed part-way has already delivered its first packets; the rest is lost and only `malformed_blocks` counts it. `benchmarks/live-rx-drops/measure.sh` names `PacketSource::counters()`.
+
 ## Unreleased — in-line N3 capture, step X3b (programme X, CLAUDE1 review 7317230899)
 
 - `TpacketRing` holds the ring by raw pointer (`TpacketRing::from_raw`, `unsafe`; `new` keeps a safe constructor over owned memory for tests and benches): no Rust reference covers memory the kernel writes. Block status is read and written volatile; only a block handed to user space is viewed as a slice while it is read. `LiveInterfaceSource::poll` uses `from_raw` on its mapping.

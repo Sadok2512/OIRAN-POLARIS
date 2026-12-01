@@ -69,7 +69,7 @@ echo "[oiran-bench] out=$out_file"
 # Placeholder : l'appel réel au binaire bench (ou test rust)
 # doit être branché ici. Le binaire fait :
 #  - LiveInterfaceSource::new(...).try_open()
-#  - boucle 1 Hz : packet_statistics_v3() → write snapshot
+#  - boucle 1 Hz : PacketSource::counters() → write snapshot
 #  - fin à `duration_s` : écrit `out_file`
 #
 # Exemple d'appel (futur) :
@@ -86,7 +86,7 @@ cat > "$out_file" <<EOF
   "duration_s": $duration_s,
   "pps": $pps,
   "status": "SCAFFOLD_ONLY_2_20_1",
-  "note": "binaire bench à câbler dans un lot suivant — le trait LiveInterfaceSource expose déjà packet_statistics_v3()"
+  "note": "binaire bench à câbler dans un lot suivant — le trait LiveInterfaceSource expose PacketSource::counters()"
 }
 EOF
 

@@ -242,7 +242,8 @@ impl<'a> TpacketRing<'a> {
     }
 
     /// Lit puis rend au noyau chaque bloc prêt ; un bloc malformé est compté
-    /// et rendu sans être lu. Une erreur du puits rend d'abord le bloc en
+    /// et rendu ; les paquets lus avant le défaut ont été remis, le reste du
+    /// bloc est perdu sans être compté en paquets. Une erreur du puits rend d'abord le bloc en
     /// cours (jamais relu), compte ses paquets non remis
     /// (`sink_aborted_packets`), puis remonte.
     pub fn drain(
@@ -296,6 +297,21 @@ impl<'a> TpacketRing<'a> {
     }
 }
 
+/// X3c (CLAUDE1 7317365659, D1) — erreur signalée par `poll(2)` dans
+/// `revents`, ou `None`. Une source en erreur n'est pas inactive.
+#[cfg(target_os = "linux")]
+pub fn poll_failure(revents: libc::c_short) -> Option<&'static str> {
+    if revents & libc::POLLNVAL != 0 {
+        Some("POLLNVAL")
+    } else if revents & libc::POLLERR != 0 {
+        Some("POLLERR")
+    } else if revents & libc::POLLHUP != 0 {
+        Some("POLLHUP")
+    } else {
+        None
+    }
+}
+
 /// Nombre de paquets remis par appel de `PcapReplaySource::poll`.
 pub const REPLAY_BATCH_PACKETS: usize = 1024;
 
@@ -337,10 +353,12 @@ impl PacketSource for PcapReplaySource {
             return Ok(PollOutcome::Ended);
         }
         let end = self.packets.len().min(self.next + self.batch);
-        for packet in &self.packets[self.next..end] {
-            self.counters.packets += 1;
-            self.counters.bytes += u64::from(packet.metadata.original_length);
-            sink(SourcePacket {
+        let start = self.next;
+        // Contrat de l'anneau (X3c, D2) : un lot entamé n'est jamais remis de
+        // nouveau, et un refus perd le reste du lot, refusé compris.
+        self.next = end;
+        for (index, packet) in self.packets[start..end].iter().enumerate() {
+            let accepted = sink(SourcePacket {
                 timestamp_ns: packet
                     .metadata
                     .timestamp
@@ -349,11 +367,15 @@ impl PacketSource for PcapReplaySource {
                 captured_length: packet.metadata.captured_length,
                 original_length: packet.metadata.original_length,
                 bytes: &packet.data,
-            })?;
+            });
+            if let Err(error) = accepted {
+                self.counters.sink_aborted_packets += (end - start - index) as u64;
+                return Err(error);
+            }
+            self.counters.packets += 1;
+            self.counters.bytes += u64::from(packet.metadata.original_length);
         }
-        let delivered = end - self.next;
-        self.next = end;
-        Ok(PollOutcome::Packets(delivered))
+        Ok(PollOutcome::Packets(end - start))
     }
 
     fn counters(&mut self) -> SourceCounters {
