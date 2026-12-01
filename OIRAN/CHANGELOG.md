@@ -2,7 +2,7 @@
 
 ## Unreleased — an in-line N3 packet says what its number is (P14, order #10 7325548285)
 
-- For an in-line N3 packet only: `/packets` and `/packets/:id` give `packet_number_kind` (`EPOCH_ARRIVAL_ORDER`) and a null `byte_offset`; `/packets/:id` adds `source_state` (`KEPT` or `NOT_KEPT`); a dissection adds `frame_number`, the number TShark shows. File packets are unchanged.
+- For an in-line N3 packet only: `/packets` and `/packets/:id` give `packet_number_kind` (`EPOCH_ARRIVAL_ORDER`) and a null `byte_offset`; `/packets/:id` adds `source_state` (`KEPT` or `NOT_KEPT`) for the operator; a dissection adds `frame_number`, the number TShark shows. File packets are unchanged.
 
 ## Unreleased — an in-line N3 epoch file names its epoch, step X2b-4b (programme X, P16, order #10 7325316740)
 

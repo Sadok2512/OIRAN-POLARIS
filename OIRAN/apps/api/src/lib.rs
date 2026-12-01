@@ -10106,6 +10106,7 @@ async fn packets(State(state): State<AppState>, Query(query): Query<ListQuery>) 
 
 async fn packet(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<SessionDatasetQuery>,
 ) -> Response {
@@ -10124,9 +10125,12 @@ async fn packet(
         let Some((dataset, (session, mut packet))) = owners.pop_first() else {
             return api_error(StatusCode::NOT_FOUND, "PACKET_NOT_FOUND", "unknown packet id");
         };
-        // P14 — un fichier lu par requête : jamais pour une liste.
-        if let Some(kept) = epoch_packet_is_kept(&state, &packet) {
-            packet["source_state"] = json!(if kept { "KEPT" } else { "NOT_KEPT" });
+        // P14 — un fichier lu par requête : jamais pour une liste, et sous le
+        // même contrôle que la dissection.
+        if require_operator(&state, &headers).is_ok() {
+            if let Some(kept) = epoch_packet_is_kept(&state, &packet) {
+                packet["source_state"] = json!(if kept { "KEPT" } else { "NOT_KEPT" });
+            }
         }
         if query.dataset_id.is_some() {
             packet["dataset_id"] = json!(dataset);
