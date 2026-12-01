@@ -5,7 +5,9 @@
 - New `ContinuousWorkerId { capture_id, dataset_id, base, probe_id }`. `ContinuousWorkerId::local(root, identity)` is built from `CONTINUOUS_CAPTURE_ID`, `CONTINUOUS_DATASET_ID`, `root/continuous-lab-import` and the registry's local probe, so every persisted identifier is unchanged.
 - `start_continuous_import`, `stop` and the active-credit clearing (`clear_continuous_worker_credit`) go through the worker identity. Refactoring only: no behaviour change in single-probe mode, no API change, no test assertion changed.
 - Step 1a-ii: `supervise_continuous_import` and `run_continuous_import_inner` use the same worker identity for job updates, audits, the base, the recovered dataset and the credit clearing. `clear_continuous_active_credit()` is now test-only (`#[cfg(test)]`).
-- Out of steps 1a-i and 1a-ii (declared): publication (1b), worker state (1c, 1d), stamping probe (1e); restorations, repair and inventories keep the local identity. Version numbers are set when M3d-1 is posed as a whole.
+- Step 1b (publication): `continuous_worker_for_capture` / `continuous_worker_for_base` resolve the owning worker (today: the local one). `process_capture_into_selected` and `publish_events_to_dataset_dir` use it for every continuous-only branch; failure counters keep going to the continuous job, also for one-shot captures, as before. `process_continuous_capture_inner`, `process_continuous_capture_selected_at` and `finalize_native_capture` take `&ContinuousWorkerId` (the worker loop passes its own; the `pub` entry points used by tests and RSS tools pass the local worker). The scheduled shard inventory measures the worker's dataset; `measure_continuous_event_shards` is now test-only. `recover_continuous_dataset_from_disk` checks the local worker's dataset id.
+- `finalize_native_capture` belonged to the worker lifecycle (1a-ii) but was missed there; it is moved in 1b.
+- Out of steps 1a and 1b (declared), worker state (1c, 1d), stamping probe (1e); restorations, repair and inventories keep the local identity. Version numbers are set when M3d-1 is posed as a whole.
 
 ## oiran-api 2.25.3 / live-probe 0.7.21 — validate LTE evidence probe admission (lot 31)
 

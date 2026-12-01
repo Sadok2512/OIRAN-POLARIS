@@ -3502,6 +3502,19 @@ impl CaptureManager {
         ContinuousWorkerId::local(&self.root, &self.probe_identity)
     }
 
+    /// M3d-1b — worker continu propriétaire de `capture_id`, s'il y en a un.
+    /// Aujourd'hui : le worker local, et lui seul.
+    fn continuous_worker_for_capture(&self, capture_id: &str) -> Option<ContinuousWorkerId> {
+        let worker = self.local_continuous_worker();
+        (worker.capture_id == capture_id).then_some(worker)
+    }
+
+    /// M3d-1b — worker continu dont `base` est la base, s'il y en a un.
+    fn continuous_worker_for_base(&self, base: &Path) -> Option<ContinuousWorkerId> {
+        let worker = self.local_continuous_worker();
+        (worker.base == base).then_some(worker)
+    }
+
     /// M3d-1a-ii — plus aucun appel hors tests : le cycle de vie passe par
     /// `clear_continuous_worker_credit(&worker)`.
     #[cfg(test)]
@@ -4968,6 +4981,7 @@ impl CaptureManager {
                     &serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?,
                 )?;
                 let publication_result = self.process_continuous_capture_selected_at(
+                    &worker,
                     &base,
                     &import_interface_specs(),
                     config.max_owned_bytes,
@@ -5143,7 +5157,7 @@ impl CaptureManager {
                         &state.seen_checksums,
                         config.max_segment_bytes,
                     )? {
-                        self.finalize_native_capture(&config.source_root, &capture_id)?;
+                        self.finalize_native_capture(&worker, &config.source_root, &capture_id)?;
                     }
                 }
             }
@@ -5358,7 +5372,12 @@ impl CaptureManager {
         }
     }
 
-    fn finalize_native_capture(&self, root: &Path, capture_id: &str) -> Result<(), String> {
+    fn finalize_native_capture(
+        &self,
+        worker: &ContinuousWorkerId,
+        root: &Path,
+        capture_id: &str,
+    ) -> Result<(), String> {
         cleanup_native_capture(root, capture_id)?;
         let forgotten = self
             .helper
@@ -5367,7 +5386,7 @@ impl CaptureManager {
             })
             .is_ok_and(|response| response.ok);
         if !forgotten {
-            self.update(CONTINUOUS_CAPTURE_ID, |job| {
+            self.update(&worker.capture_id, |job| {
                 bump_failure(&mut job.metrics, "CONTINUOUS_NATIVE_FORGET_RETRYABLE");
                 job.error = Some("CONTINUOUS_NATIVE_FORGET_RETRYABLE".into());
             })?;
@@ -5567,8 +5586,14 @@ impl CaptureManager {
         interfaces: &[CaptureInterface],
         max_owned_bytes: u64,
     ) -> Result<LiveDataset, String> {
-        let dataset =
-            self.process_continuous_capture_inner(base, interfaces, max_owned_bytes, None, None)?;
+        let dataset = self.process_continuous_capture_inner(
+            &self.local_continuous_worker(),
+            base,
+            interfaces,
+            max_owned_bytes,
+            None,
+            None,
+        )?;
         self.register_non_worker_publication(base, &dataset, 0)?;
         Ok(dataset)
     }
@@ -5581,6 +5606,7 @@ impl CaptureManager {
         selected_files: &BTreeSet<PathBuf>,
     ) -> Result<LiveDataset, String> {
         let dataset = self.process_continuous_capture_inner(
+            &self.local_continuous_worker(),
             base,
             interfaces,
             max_owned_bytes,
@@ -5620,6 +5646,7 @@ impl CaptureManager {
     /// publish concurrently in tests or during an operator recovery.
     fn process_continuous_capture_selected_at(
         &self,
+        worker: &ContinuousWorkerId,
         base: &Path,
         interfaces: &[CaptureInterface],
         max_owned_bytes: u64,
@@ -5627,6 +5654,7 @@ impl CaptureManager {
         publication: PublicationContext<'_>,
     ) -> Result<LiveDataset, String> {
         self.process_continuous_capture_inner(
+            worker,
             base,
             interfaces,
             max_owned_bytes,
@@ -5636,9 +5664,9 @@ impl CaptureManager {
     }
 
     fn schedule_shard_inventory(&self, base: &Path) {
-        if base != self.root.join(CONTINUOUS_CAPTURE_ID) {
+        let Some(worker) = self.continuous_worker_for_base(base) else {
             return;
-        }
+        };
         let mut last = self.last_event_shard_inventory.lock().unwrap();
         if last.is_some_and(|started| started.elapsed() < event_shard_inventory::INTERVAL) {
             return;
@@ -5647,7 +5675,7 @@ impl CaptureManager {
         drop(last);
         let current = base.join("dataset");
         #[cfg(test)]
-        self.measure_continuous_event_shards(&current);
+        self.measure_worker_event_shards(&worker, &current);
         #[cfg(not(test))]
         {
             if self.shard_inventory_running.swap(true, Ordering::AcqRel) {
@@ -5656,7 +5684,7 @@ impl CaptureManager {
             let manager = self.clone();
             if let Err(error) = thread::Builder::new().name("oiran-shard-inventory".into())
                 .spawn(move || {
-                    manager.measure_continuous_event_shards(&current);
+                    manager.measure_worker_event_shards(&worker, &current);
                     manager.shard_inventory_running.store(false, Ordering::Release);
                 })
             {
@@ -5667,9 +5695,16 @@ impl CaptureManager {
         }
     }
 
+    /// M3d-1b — plus aucun appel hors tests : l'inventaire planifié passe par
+    /// `measure_worker_event_shards(&worker, ..)`.
+    #[cfg(test)]
     fn measure_continuous_event_shards(&self, current: &Path) {
+        self.measure_worker_event_shards(&self.local_continuous_worker(), current);
+    }
+
+    fn measure_worker_event_shards(&self, worker: &ContinuousWorkerId, current: &Path) {
         let result = event_shard_inventory::measure(current, || {
-            self.datasets.lock().unwrap().get(CONTINUOUS_DATASET_ID).cloned()
+            self.datasets.lock().unwrap().get(&worker.dataset_id).cloned()
         });
         self.assign_shard_inventory(result);
     }
@@ -5697,6 +5732,7 @@ impl CaptureManager {
 
     fn process_continuous_capture_inner(
         &self,
+        worker: &ContinuousWorkerId,
         base: &Path,
         interfaces: &[CaptureInterface],
         max_owned_bytes: u64,
@@ -5736,11 +5772,11 @@ impl CaptureManager {
             }
         }
         let result = self.process_capture_into_selected(
-            CONTINUOUS_CAPTURE_ID,
-            CONTINUOUS_DATASET_ID.into(),
+            &worker.capture_id,
+            worker.dataset_id.clone(),
             &base.join("pcap"),
             &next,
-            format!("runtime/live-captures/{CONTINUOUS_CAPTURE_ID}/dataset"),
+            format!("runtime/live-captures/{}/dataset", worker.capture_id),
             interfaces,
             selected_files,
             publication,
@@ -7115,7 +7151,16 @@ impl CaptureManager {
         // probe restart that rebuilds the same dataset reuses the same key
         // and its event_ids remain stable.
         let pseudonym_key = self.pseudonym_key.as_ref();
-        let prior_continuous = if capture_id == CONTINUOUS_CAPTURE_ID {
+        // M3d-1b — worker continu propriétaire de cette capture, s'il y en a un.
+        let continuous_worker = self.continuous_worker_for_capture(capture_id);
+        let is_continuous = continuous_worker.is_some();
+        // Les compteurs d'échec vont au job du worker continu, y compris pour
+        // une capture ponctuelle (comportement historique, inchangé).
+        let failure_job_id = continuous_worker
+            .clone()
+            .unwrap_or_else(|| self.local_continuous_worker())
+            .capture_id;
+        let prior_continuous = if is_continuous {
             if let Some(parent) = dataset_dir.parent() {
                 let current = parent.join("dataset");
                 if current == dataset_dir || !current.join("dataset_manifest.json").is_file() {
@@ -7196,7 +7241,7 @@ impl CaptureManager {
                     "action": "sbi_segments_decoded_without_carry",
                 })
             );
-            let _ = self.update(CONTINUOUS_CAPTURE_ID, |job| {
+            let _ = self.update(&failure_job_id, |job| {
                 bump_failure(&mut job.metrics, "HPACK_CARRY_RING_STATE_UNAVAILABLE");
             });
         }
@@ -7238,9 +7283,7 @@ impl CaptureManager {
                 // Streaming SHA-256; the decoder re-reads from the file path
                 // on its own, so we do not need to keep the bytes in memory.
                 let checksum = sha256_hex_file(&path)?;
-                if capture_id == CONTINUOUS_CAPTURE_ID
-                    && prior_capture_checksums.contains(&checksum)
-                {
+                if is_continuous && prior_capture_checksums.contains(&checksum) {
                     continue;
                 }
                 // 0.6.10 (ordre #9 6952054201) — segment quarantiné
@@ -7277,8 +7320,8 @@ impl CaptureManager {
                 // aggregation. Restricting this to N3 left S1-U/S5-U as
                 // packet events and made their tunnel evidence disappear
                 // from the compact continuous publication.
-                let aggregate_gtpu = capture_id == CONTINUOUS_CAPTURE_ID
-                    && matches!(interface.interface.as_str(), "N3" | "S1-U" | "S5-U");
+                let aggregate_gtpu =
+                    is_continuous && matches!(interface.interface.as_str(), "N3" | "S1-U" | "S5-U");
                 let mut n3_aggregator = N3FlowAggregator::default();
                 let mut keepalive_aggregator = KeepaliveAggregator::default();
                 let mut individual_events = 0usize;
@@ -7429,7 +7472,7 @@ impl CaptureManager {
                     }
                     // Capture ponctuelle : contrat inchangé, une erreur de
                     // décodage n'enregistre ni ne finalise le dataset.
-                    Err(error) if capture_id != CONTINUOUS_CAPTURE_ID => return Err(error),
+                    Err(error) if !is_continuous => return Err(error),
                     Err(error) => {
                         decoded_spool_rewind(&mut decoded_spool, spool_mark)?;
                         // 2.21.58 — fail-closed sur erreur :
@@ -7462,7 +7505,7 @@ impl CaptureManager {
                             .insert((path_display.clone(), size_bytes));
                         if first_report {
                             let code = format!("CONTINUOUS_SEGMENT_DECODE_FAILED: {error}");
-                            let _ = self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                            let _ = self.update(&failure_job_id, |job| {
                                 bump_failure(&mut job.metrics, &code);
                             });
                         }
@@ -7716,7 +7759,7 @@ impl CaptureManager {
                                 && f.error_code.starts_with(code)
                         });
                         if !already_recorded {
-                            let _ = self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                            let _ = self.update(&failure_job_id, |job| {
                                 bump_failure(&mut job.metrics, &msg);
                             });
                             record_ingestion_failure_with_size(
@@ -7743,9 +7786,7 @@ impl CaptureManager {
                     }
                 };
                 let checksum = sha256_hex_file(&vtap_pcap)?;
-                if capture_id == CONTINUOUS_CAPTURE_ID
-                    && prior_capture_checksums.contains(&checksum)
-                {
+                if is_continuous && prior_capture_checksums.contains(&checksum) {
                     continue;
                 }
                 let capture_hash = format!("sha256:{checksum}");
@@ -7786,7 +7827,7 @@ impl CaptureManager {
                     Err(e) => {
                         decoded_spool_rewind(&mut decoded_spool, spool_mark)?;
                         let msg = format!("VTAP_DECODE_FAILED: {e}");
-                        let _ = self.update(CONTINUOUS_CAPTURE_ID, |job| {
+                        let _ = self.update(&failure_job_id, |job| {
                             bump_failure(&mut job.metrics, &msg);
                         });
                         eprintln!(
@@ -7856,7 +7897,7 @@ impl CaptureManager {
         drop(decoded_spool);
         let mut event_shards = Vec::new();
         let mut publication_bytes_written = 0u64;
-        if capture_id == CONTINUOUS_CAPTURE_ID {
+        if is_continuous {
             // Immutable append-only shards. Historical shards stay exactly
             // where they are: no hard-link, rename, write-open, fsync or
             // metadata operation is allowed on them. Staging uses read-only
@@ -7935,7 +7976,7 @@ impl CaptureManager {
         // still never mutates an existing shard: a compacted replacement is
         // built in staging, archived capture-wise, and selected by the next
         // manifest. Historical files remain untouched and unreferenced.
-        if capture_id == CONTINUOUS_CAPTURE_ID {
+        if is_continuous {
             // 0.7.0 (ordre cœur #9 7161327955, défaut 2) — rétention PAR
             // SHARD. Avant : tous les shards étaient concaténés en un
             // `shard-retained-*` à CHAQUE publication, même sans capture
@@ -8089,13 +8130,13 @@ impl CaptureManager {
                     .as_ref()
                     .and_then(|(_, dataset)| dataset.capture_started_epoch_ms)
             });
+        // M3d-1b — capture d'un worker continu (aujourd'hui : le local).
+        let is_continuous = self.continuous_worker_for_capture(capture_id).is_some();
         let activity_started_epoch_ms = capture_job
             .as_ref()
-            .filter(|job| {
-                capture_id != CONTINUOUS_CAPTURE_ID || job.state == CaptureState::Capturing
-            })
+            .filter(|job| !is_continuous || job.state == CaptureState::Capturing)
             .and_then(|job| job.started_epoch_ms);
-        let runtime_evidence = (capture_id == CONTINUOUS_CAPTURE_ID)
+        let runtime_evidence = is_continuous
             .then(|| self.continuous_runtime_evidence.lock().unwrap().clone())
             .flatten();
         let (last_packet_epoch_ms, fresh_packet_count, active_pdu_contexts) = continuous_activity(
@@ -8999,7 +9040,7 @@ impl CaptureManager {
         Ok(())
     }
 
-    /// 2.7.16 (issue #9 part 1): rehydrate `datasets[CONTINUOUS_DATASET_ID]`
+    /// 2.7.16 (issue #9 part 1): rehydrate the local worker's dataset (`datasets[worker.dataset_id]`)
     /// from the persisted `dataset_manifest.json` written by a prior worker.
     /// Reads only the manifest file (a few KiB of JSON) — events.jsonl and
     /// callflows stay on disk and are never materialised into memory, so the
@@ -9038,7 +9079,7 @@ impl CaptureManager {
             );
             return Ok(());
         };
-        if dataset.dataset_id != CONTINUOUS_DATASET_ID {
+        if dataset.dataset_id != self.local_continuous_worker().dataset_id {
             return Err("CONTINUOUS_DATASET_IDENTIFIER_MISMATCH".into());
         }
         if let Err(error) = self.upsert_dataset(dataset, &dataset_dir) {
