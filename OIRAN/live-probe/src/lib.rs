@@ -7355,8 +7355,13 @@ impl CaptureManager {
     /// publication. Les rejets (manifeste, décodage) restent journalisés par
     /// la phase vTAP elle-même.
     fn unpublished_vtap_pcap(&self, base: &Path) -> Option<PathBuf> {
-        // M3d-1c — état du worker local, comme avant (M3d-2 : résoudre par base).
-        let worker_state = self.local_worker_state();
+        // M3d-2c-ii (R4, V3 arbitré en 7311081387 §3) — l'état du worker dont
+        // c'est la base (le local pour une autre base, comme avant). En V3,
+        // seul le local a des répertoires vTAP.
+        let worker_state = match self.continuous_worker_for_base(base) {
+            Some(worker) => self.worker_state(&worker).ok()?,
+            None => self.local_worker_state(),
+        };
         let vtap_dirs = worker_state.vtap_dirs.lock().unwrap().clone();
         if vtap_dirs.is_empty() {
             return None;
@@ -7822,7 +7827,9 @@ impl CaptureManager {
                         let error_code = format!("CONTINUOUS_SEGMENT_DECODE_FAILED: {error}");
                         let newly_quarantined = self.quarantine_into(
                             &owner_state,
-                            &self.quarantine_root(&owner_worker),
+                            // M3d-2f-ii (7311094583) — racine du worker
+                            // CONTINU : bras jamais atteint en ponctuel.
+                            &self.quarantine_root(continuous_worker.as_ref().expect("continuous")),
                             &path_display,
                             size_bytes,
                             &checksum,
