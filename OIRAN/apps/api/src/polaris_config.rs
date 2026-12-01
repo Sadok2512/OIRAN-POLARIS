@@ -84,6 +84,11 @@ pub struct ProbeConfig {
     /// et disjointe des autres racines (`validate_source_roots`).
     #[serde(default)]
     pub source_root: Option<PathBuf>,
+    /// X4c-1 (ordre #10 7319794147) — sonde de contrôle (N2, N4) à laquelle
+    /// cette sonde N3 en ligne est appariée. Déclaré, jamais déduit : deux
+    /// réseaux réemploient les mêmes TEID (`validate_control_probes`).
+    #[serde(default)]
+    pub control_probe: Option<String>,
     #[serde(default)]
     pub interfaces: Vec<ProbeInterfaceConfig>,
 }
@@ -321,7 +326,17 @@ impl PolarisConfig {
         }
         // M3d-2h-ii (7311330570 §3) — plusieurs sondes vTAP : chacune a son
         // worker (refus M3a « more than one vtap probe » levé).
+        validate_control_probes(&self.probes)?;
         validate_source_roots(&self.probes)
+    }
+
+    /// X4c-1 — sonde de contrôle appariée à la sonde N3 `probe_id`.
+    pub fn control_probe(&self, probe_id: &str) -> Option<&str> {
+        self.probes
+            .iter()
+            .find(|probe| probe.id == probe_id)?
+            .control_probe
+            .as_deref()
     }
 
     /// Nombre de sondes configurées. 0 → iso-comportement.
@@ -334,6 +349,46 @@ impl PolarisConfig {
     pub fn nf_for_endpoint(&self, address: &str) -> Option<&EndpointConfig> {
         self.endpoints.get(address)
     }
+}
+
+/// X4c-1 (ordre #10 7319794147) — une sonde N3 en ligne est une sonde non
+/// locale AF_XDP, ou AF_PACKET qui déclare `control_probe`. Elle nomme une
+/// sonde de contrôle déclarée, ni elle-même, ni vTAP, ni N3, et n'a que des
+/// interfaces N3. `control_probe` est refusé ailleurs.
+fn validate_control_probes(probes: &[ProbeConfig]) -> Result<(), PolarisConfigError> {
+    use live_probe::capture_source::CaptureSourceKind;
+    let kind = |probe: &ProbeConfig| CaptureSourceKind::parse(&probe.engine);
+    let refused = |reason| Err(PolarisConfigError::InvalidProbeIdentity(reason));
+    for probe in probes {
+        let Some(target) = probe.control_probe.as_deref() else {
+            if !probe.local && kind(probe) == Some(CaptureSourceKind::AfXdp) {
+                return Err(PolarisConfigError::MissingField {
+                    probe_id: probe.id.clone(),
+                    field: "control_probe",
+                });
+            }
+            continue;
+        };
+        if probe.local
+            || !matches!(
+                kind(probe),
+                Some(CaptureSourceKind::AfXdp | CaptureSourceKind::LiveInterface)
+            )
+        {
+            return refused("control_probe outside an in-line N3 probe");
+        }
+        if probe.interfaces.is_empty() || probe.interfaces.iter().any(|item| item.label != "N3") {
+            return refused("control_probe requires N3 interfaces only");
+        }
+        // Une sonde N3 porte elle-même `control_probe` : elle n'est pas cible.
+        let control = probes.iter().find(|other| other.id == target);
+        if !control.is_some_and(|other| {
+            other.control_probe.is_none() && kind(other) != Some(CaptureSourceKind::Vtap)
+        }) {
+            return refused("control_probe does not name a control probe");
+        }
+    }
+    Ok(())
 }
 
 /// M3d-2a — chemin comparable : canonisé s'il existe, tel quel sinon.
@@ -698,6 +753,27 @@ interfaces = [ { label = "SBI", device = "vtap", decoder = "sbi" } ]
             PolarisConfig::load_from_str(pcap_phy, &tmp_path("pcap-phy")),
             Err(PolarisConfigError::ProbeTypeMismatch { .. })
         ));
+    }
+
+    /// X4c-1 — l'appariement déclaré se relit par sonde.
+    #[test]
+    fn the_declared_pairing_is_read_per_probe_x4c1() {
+        let text = r#"
+[[probes]]
+id = "control-a"
+local = true
+engine = "pcap_rotating"
+
+[[probes]]
+id = "n3-a"
+engine = "af_xdp"
+control_probe = "control-a"
+interfaces = [{ label = "N3", device = "mirror0" }]
+"#;
+        let config = PolarisConfig::load_from_str(text, &tmp_path("x4c1-read")).unwrap();
+        assert_eq!(config.control_probe("n3-a"), Some("control-a"));
+        assert_eq!(config.control_probe("control-a"), None);
+        assert_eq!(config.control_probe("absent-a"), None);
     }
 
     /// X4c-1 (ordre #10 7319794147) — l'appariement d'une sonde N3 en ligne à
