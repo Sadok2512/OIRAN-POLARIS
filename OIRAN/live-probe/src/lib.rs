@@ -3571,6 +3571,14 @@ impl CaptureManager {
         Ok(worker)
     }
 
+    /// M3d-2c-i (remarque 1 de 7310723241) — worker d'une publication directe
+    /// (`process_continuous_capture*`, tests et outils RSS) : celui dont c'est
+    /// la base, sinon le local (base arbitraire des tests, comme avant).
+    fn direct_publication_worker(&self, base: &Path) -> ContinuousWorkerId {
+        self.continuous_worker_for_base(base)
+            .unwrap_or_else(|| self.local_continuous_worker())
+    }
+
     /// M3d-2c-i (R2, 7310247541) — octets des bases des AUTRES workers
     /// inscrits : le budget natif porte sur tout ce qu'OIRAN possède.
     fn other_worker_bases_bytes(&self, worker: &ContinuousWorkerId) -> u64 {
@@ -5697,7 +5705,7 @@ impl CaptureManager {
         max_owned_bytes: u64,
     ) -> Result<LiveDataset, String> {
         let dataset = self.process_continuous_capture_inner(
-            &self.local_continuous_worker(),
+            &self.direct_publication_worker(base),
             base,
             interfaces,
             max_owned_bytes,
@@ -5716,7 +5724,7 @@ impl CaptureManager {
         selected_files: &BTreeSet<PathBuf>,
     ) -> Result<LiveDataset, String> {
         let dataset = self.process_continuous_capture_inner(
-            &self.local_continuous_worker(),
+            &self.direct_publication_worker(base),
             base,
             interfaces,
             max_owned_bytes,

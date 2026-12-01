@@ -518,6 +518,12 @@ impl AppState {
             polaris
                 .check_source_roots_outside(&config.capture_root)
                 .map_err(|error| error.to_string())?;
+            // M3d-2c-i (7310621449) — face à la source du collecteur local.
+            if let Some(source) = config.continuous_import_source.as_deref() {
+                polaris
+                    .check_continuous_import_source(source)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         let probe_identity = polaris
             .map(|polaris| polaris.probe_identity())

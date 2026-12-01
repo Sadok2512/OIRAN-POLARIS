@@ -220,6 +220,36 @@ impl PolarisConfig {
         live_probe::ProbeIdentity::configured(local, declared, vtap).with_source_roots(sources)
     }
 
+    /// M3d-2c-i (compléments CLAUDE1 7310621449, cœur 7310796073 §4) — règles
+    /// face à la source du collecteur local (`OIRAN_CONTINUOUS_IMPORT_SOURCE`) :
+    /// la `source_root` d'une autre sonde ne la recoupe pas (deux workers
+    /// liraient les mêmes segments) ; la sonde locale qui déclare aussi une
+    /// `source_root` désigne ce MÊME répertoire, sinon refus au démarrage.
+    pub(crate) fn check_continuous_import_source(
+        &self,
+        source: &Path,
+    ) -> Result<(), PolarisConfigError> {
+        let source = comparable_root(source);
+        for probe in &self.probes {
+            let Some(root) = probe.source_root.as_deref() else {
+                continue;
+            };
+            let root = comparable_root(root);
+            if probe.local {
+                if root != source {
+                    return Err(PolarisConfigError::InvalidProbeIdentity(
+                        "local source_root differs from the continuous import source",
+                    ));
+                }
+            } else if roots_overlap(&root, &source) {
+                return Err(PolarisConfigError::InvalidProbeIdentity(
+                    "source_root overlaps the continuous import source",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// M3d-2a (R5, 7310247541) — aucune racine source dans la racine de capture
     /// de l'Analyzer, ni autour d'elle : les bases `root/continuous-*` y vivent,
     /// un worker lirait la base d'un autre.
