@@ -12273,6 +12273,24 @@ fn retention_cutoff_epoch_s() -> Option<u64> {
     Some(now.saturating_sub(days.saturating_mul(86_400)))
 }
 
+/// Captures hors fenêtre (fin non nulle et antérieure à `cutoff`) : celles que
+/// la rétention retire, et le nombre d'époques N3 en ligne (`n3:`) qu'elle
+/// garde. P6-bis (ordre #10 7325873514) : leur archive ne se restaurerait pas
+/// (P6), et leur suppression n'est pas décidée.
+fn stale_captures<'a>(
+    ends: impl IntoIterator<Item = (&'a str, u64)>,
+    cutoff: u64,
+) -> (BTreeSet<String>, usize) {
+    let (inline, stale) = ends
+        .into_iter()
+        .filter(|(_, end)| *end != 0 && *end < cutoff)
+        .map(|(capture_id, _)| capture_id.to_owned())
+        .partition::<BTreeSet<String>, _>(|capture_id| {
+            capture_id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX)
+        });
+    (stale, inline.len())
+}
+
 /// 2.7.27: scan `events_path` and compute, for every `capture_id`,
 /// the maximum `timestamp.seconds` across all events of that
 /// capture. "Capture end" = max over its events. Never compared
@@ -12326,21 +12344,21 @@ fn scan_capture_ends(events_path: &Path) -> Result<BTreeMap<String, u64>, String
 /// Memory is bounded by `BTreeMap<String, u64>` of capture_id →
 /// end-timestamp (≈ 100 B per capture; a 10 000-capture dataset
 /// fits in ≤ 1 MiB) plus the streaming reader/writer buffers.
+///
+/// P6-bis — rend le nombre d'époques N3 en ligne hors fenêtre, gardées.
 fn archive_stale_captures(
     events_path: &Path,
     archive_root: &Path,
     cutoff: u64,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     if !events_path.is_file() {
-        return Ok(());
+        return Ok(0);
     }
     let capture_end = scan_capture_ends(events_path)?;
-    let stale: BTreeSet<String> = capture_end
-        .iter()
-        .filter_map(|(cid, end)| (*end != 0 && *end < cutoff).then(|| cid.clone()))
-        .collect();
+    let ends = capture_end.iter().map(|(cid, end)| (cid.as_str(), *end));
+    let (stale, inline_n3_kept) = stale_captures(ends, cutoff);
     if stale.is_empty() {
-        return Ok(());
+        return Ok(inline_n3_kept);
     }
     // Build archive id = yyyymmddTHHMMSSZ + short sha of the sorted
     // capture_id list. Deterministic for the same stale set.
@@ -12373,11 +12391,12 @@ fn archive_stale_captures(
                 "cutoff_epoch_s": cutoff,
                 "retention_days": retention_days(),
                 "capture_count": stale.len(),
+                "inline_n3_captures_kept": inline_n3_kept,
                 "event_count_discarded": discarded,
                 "event_count_retained": retained,
             })
         );
-        return Ok(());
+        return Ok(inline_n3_kept);
     }
     // Create archive dir. Any IO failure here means "fail-closed":
     // the hot view is untouched by construction (we haven't written
@@ -12452,13 +12471,14 @@ fn archive_stale_captures(
             "cutoff_epoch_s": cutoff,
             "retention_days": retention_days(),
             "capture_count": stale.len(),
+            "inline_n3_captures_kept": inline_n3_kept,
             "event_count_archived": archived_count,
             "event_count_retained": retained_count,
             "archive_path": segment_dir.display().to_string(),
             "archive_sha256": archive_sha256,
         })
     );
-    Ok(())
+    Ok(inline_n3_kept)
 }
 
 const STAGED_RETENTION_ARCHIVE: &str = ".retention-archive";
@@ -12499,6 +12519,8 @@ struct IncrementalRetentionOutcome {
     /// 0.7.19 (lot G1b, condition C2) — les captures périmées elles-mêmes : une
     /// ligne sort du jeu ⇔ son `capture_id` est ici (filtre de la rétention).
     stale: BTreeSet<String>,
+    /// P6-bis — captures `n3:` hors fenêtre, gardées : ni archive ni retrait.
+    inline_n3_kept: usize,
     shards_dropped: usize,
     shards_rewritten: usize,
     bytes_rewritten: u64,
@@ -12544,11 +12566,8 @@ fn apply_incremental_retention(
         let end = capture_ends.entry(capture_id.as_str()).or_default();
         *end = (*end).max(shard_end);
     }
-    let stale: BTreeSet<String> = capture_ends
-        .into_iter()
-        .filter(|(_, end)| *end != 0 && *end < cutoff)
-        .map(|(capture_id, _)| capture_id.to_owned())
-        .collect();
+    let (stale, inline_n3_kept) = stale_captures(capture_ends, cutoff);
+    outcome.inline_n3_kept = inline_n3_kept;
     outcome.stale_captures = stale.len();
     outcome.stale = stale.clone();
     if stale.is_empty() {
@@ -12558,6 +12577,7 @@ fn apply_incremental_retention(
                 "event": "CONTINUOUS_RETENTION_INCREMENTAL",
                 "cutoff_epoch_s": cutoff,
                 "stale_captures": 0,
+                "inline_n3_captures_kept": inline_n3_kept,
                 "shards": shards.len(),
                 "bytes_rewritten": 0,
                 "capture_end_scans": outcome.capture_end_scans,
@@ -12727,6 +12747,7 @@ fn apply_incremental_retention(
             "cutoff_epoch_s": cutoff,
             "retention_days": retention_days(),
             "capture_count": stale.len(),
+            "inline_n3_captures_kept": inline_n3_kept,
             "event_count_archived": outcome.events_archived,
             "shards_dropped": outcome.shards_dropped,
             "shards_rewritten": outcome.shards_rewritten,
@@ -27215,6 +27236,70 @@ Content-Length: 0\r\n\
         assert!(!archive_root.exists());
         for shard in &shards {
             assert_eq!(sha256_hex_file(&root.join(&shard.path)).unwrap(), shard.sha256);
+        }
+    }
+
+    /// X2b-4d (P6-bis, ordre #10 7325873514) — la rétention n'archive ni ne
+    /// retire une époque N3 en ligne, elle la compte ; les autres captures hors
+    /// fenêtre sortent comme avant, avec ou sans archive.
+    #[test]
+    fn retention_keeps_and_counts_inline_n3_captures_x2b4d() {
+        let (epoch, file) = (
+            "n3:oiran-vprobe-n3-01:20261201T163500Z",
+            "sha256:old-capture",
+        );
+        for archived in [true, false] {
+            let root = temporary_root("x2b4d-retention");
+            let archive_root = root.join("archive");
+            fs::create_dir_all(root.join("event-shards")).unwrap();
+            let mut shards = Vec::new();
+            for (path, captures) in [
+                ("event-shards/epoch.jsonl", vec![epoch]),
+                ("event-shards/mixed.jsonl", vec![epoch, file]),
+            ] {
+                let event_path = root.join(path);
+                let lines = captures
+                    .iter()
+                    .map(|capture| archive_test_line(&format!("{path}-{capture}"), capture, 100, 1))
+                    .collect::<Vec<_>>();
+                write_jsonl(&event_path, &lines);
+                let bytes = fs::read(event_path).unwrap();
+                shards.push(EventShard {
+                    path: path.to_owned(),
+                    sha256: sha256_hex(&bytes),
+                    bytes: bytes.len() as u64,
+                    event_count: lines.len(),
+                    // Absentes : la rétention les lit, une fois par fragment.
+                    capture_ends: BTreeMap::new(),
+                });
+            }
+            let untouched = shards[0].path.clone();
+            TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(Some(archived)));
+            let outcome = apply_incremental_retention(&root, &mut shards, &archive_root, 200);
+            let flat = root.join("oiran_events.jsonl");
+            let lines = [epoch, file].map(|id| archive_test_line(id, id, 100, 1));
+            write_jsonl(&flat, &lines);
+            let flat_outcome = archive_stale_captures(&flat, &root.join("flat-archive"), 200);
+            TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(None));
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.inline_n3_kept, 1, "{archived}");
+            assert_eq!(outcome.stale, BTreeSet::from([file.to_string()]));
+            assert_eq!((outcome.events_archived, shards.len()), (1, 2));
+            assert_eq!(shards[0].path, untouched);
+            let kept = shards
+                .iter()
+                .map(|shard| (shard.event_count, shard.capture_ends.get(epoch).copied()))
+                .collect::<Vec<_>>();
+            assert_eq!(kept, vec![(1, Some(100)); 2]);
+            assert_eq!(flat_outcome, Ok(1), "{archived}");
+            let remaining = fs::read_to_string(&flat).unwrap();
+            assert!(remaining.contains(epoch) && !remaining.contains(file));
+            // Une époque seule hors fenêtre : rien n'est écrit, elle est comptée.
+            let mut alone = vec![shards[0].clone()];
+            let before = alone.clone();
+            let outcome = apply_incremental_retention(&root, &mut alone, &archive_root, 200);
+            let counts = outcome.map(|outcome| (outcome.inline_n3_kept, outcome.stale_captures));
+            assert_eq!((counts, alone), (Ok((1, 0)), before));
         }
     }
 
