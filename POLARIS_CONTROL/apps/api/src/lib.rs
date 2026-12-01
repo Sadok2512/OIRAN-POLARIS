@@ -18077,6 +18077,32 @@ mod p0_tests {
         assert!(!serde_json::to_string(&explicit).unwrap().contains("probes"));
     }
 
+    /// M3d-3e (ordre #10 7315229642 §2, option a) — la sonde implicite porte
+    /// l'identifiant local de l'Analyzer, `oiran-vprobe-local-01`. Un fichier
+    /// qui déclare explicitement l'ANCIENNE sonde implicite (`probe-01`, 13
+    /// dumpcap, `oiran-lab-capture-1`) est relu sans refus comme la sonde
+    /// implicite (provenance `legacy_default_mapped`, comme le lot 30b de
+    /// l'Analyzer). Toute autre déclaration de `probe-01` reste telle quelle.
+    #[test]
+    fn m3d3e_default_probe_is_the_analyzer_local_probe() {
+        assert_eq!(
+            default_probe_declarations()[0].probe_id,
+            "oiran-vprobe-local-01"
+        );
+        let legacy: DesiredConfiguration = serde_json::from_value(json!({
+            "ue_count":1,"gnb_count":1,"updated_at_epoch_s":0,"updated_by":"x",
+            "probes":[{"probe_id":"probe-01","local_dumpcap_count":13,"capture_containers":["oiran-lab-capture-1"]}]
+        }))
+        .unwrap();
+        assert_eq!(legacy.probes, default_probe_declarations());
+        let declared: DesiredConfiguration = serde_json::from_value(json!({
+            "ue_count":1,"gnb_count":1,"updated_at_epoch_s":0,"updated_by":"x",
+            "probes":[{"probe_id":"probe-01","local_dumpcap_count":2,"capture_containers":["oiran-lab-capture-2"]}]
+        }))
+        .unwrap();
+        assert_eq!(declared.probes[0].probe_id, "probe-01");
+    }
+
     /// M1 — invariance mono-sonde : sans déclaration, `configuration.json`
     /// s'écrit à l'octet comme 0.37.5. VERT attendu sur 18667e6 et sur le
     /// candidat.
