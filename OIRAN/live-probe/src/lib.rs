@@ -7351,15 +7351,28 @@ impl CaptureManager {
         // M3d-1b — worker continu propriétaire de cette capture, s'il y en a un
         // (M3d-1e : donné par l'appelant).
         let is_continuous = continuous_worker.is_some();
-        // Les compteurs d'échec vont au job du worker continu, y compris pour
-        // une capture ponctuelle (comportement historique, inchangé).
+        // Sonde de tamponnage : celle du worker, la sonde locale du registre
+        // pour une capture ponctuelle (inchangé).
         let owner_worker = continuous_worker
             .clone()
             .unwrap_or_else(|| self.local_continuous_worker());
-        let failure_job_id = owner_worker.capture_id.clone();
-        // M3d-1c — état de cycle de vie du même worker (comportement
-        // historique : l'état du gestionnaire, partagé, y compris ici).
-        let owner_state = self.worker_state(&owner_worker)?;
+        // M3d-2e (option A, arbitrage 7310486995 §1) — une capture ponctuelle
+        // n'emprunte plus l'état du worker local : ses compteurs d'échec vont à
+        // SON job, et elle décode avec un état neuf (aucun répertoire vTAP,
+        // carry HPACK vierge, échecs signalés propres à elle).
+        let (failure_job_id, owner_state) = match &continuous_worker {
+            Some(worker) => (worker.capture_id.clone(), self.worker_state(worker)?),
+            None => (capture_id.to_owned(), Arc::new(WorkerState::default())),
+        };
+        // Le snapshot des métriques HPACK exposé à l'API reste celui du worker
+        // local pour une capture ponctuelle (comportement d'avant, garde
+        // `process_capture_into_selected_without_import_state_decodes_all_sbi_files`) ;
+        // il est calculé sur SON état neuf. Résolu ici, hors de tout verrou de champ.
+        let snapshot_state = if is_continuous {
+            Arc::clone(&owner_state)
+        } else {
+            self.local_worker_state()
+        };
         let prior_continuous = if is_continuous {
             if let Some(parent) = dataset_dir.parent() {
                 let current = parent.join("dataset");
@@ -7825,7 +7838,7 @@ impl CaptureManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
-            let mut snapshot = owner_state
+            let mut snapshot = snapshot_state
                 .sbi_hpack_carry_metrics_snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
