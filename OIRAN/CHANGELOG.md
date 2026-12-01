@@ -75,6 +75,12 @@
 - `recover_repair_staging` and the partial-import repair refuse a dataset holding an `n3:` event, flat or in shards, before touching anything (`RECOVERY_REFUSED_INLINE_N3_DATASET`, `REPAIR_REFUSED_INLINE_N3_DATASET`). A fragmented dataset keeps its own repair refusal, which reads no fragment; `.dataset-next` is never read (an interrupted draft may be damaged and is discarded). Cost: recovery reads the event files of `dataset` and `.dataset-previous` once first, repair those of a flat dataset.
 - `lte_evidence` needs no change: an `n3:` identifier has no run of 14 digits (guard added).
 
+## Unreleased — RTP loss and jitter, decoder-rtp 0.3.3 (RTP-1, order #10 7325441600)
+
+- RTP loss followed the last sequence number received: a wrap through zero counted 65,536 packets too many, and so did one reordered packet. It now follows RFC 3550 appendix A.1: advance, reordering and restart are separate, and an isolated stray packet hides no loss.
+- RTP jitter treated the RTP timestamp difference as unsigned: one reordered packet raised it by hours. Differences are now signed; a restart or a stray packet is not measured.
+- `loss_count`, `loss_apparent` and `jitter_ns` of new events change on such flows only. Events already stored keep their values; their `decoder_version` is 0.3.2 or earlier. Event identities do not change.
+
 ## Unreleased — multi-probe supervision in `/health` (lot M3d-3b, order #10 7314905888 §2)
 
 - With **more than one** continuous worker, `/health` gains `data.continuous_workers[]`: `capture_id`, `probe_id`, `dataset_id`, `state` (the worker job state, `null` if never started) and `vtap_only`, sorted by `capture_id`. A non-local worker that is blocked or failed is now visible here, not only on its own job (M3d-2 open item, CLAUDE1 7311239705 remark 1). With a single worker the field is absent: the single-probe shape of `/health` is unchanged. `CaptureManager::continuous_workers()`.

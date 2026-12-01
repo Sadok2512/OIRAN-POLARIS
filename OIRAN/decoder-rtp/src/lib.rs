@@ -23,8 +23,8 @@
 //! # Métriques par flux (RFC 3550 §A.3, §A.8)
 //!
 //! * `packets` — nombre de paquets RTP observés.
-//! * `loss` — `(seq_max - seq_min + 1) - packets` (bornée ≥ 0 pour
-//!   gérer les wraparounds u16).
+//! * `loss` — paquets attendus moins paquets de la suite (bornée ≥ 0) ; avance,
+//!   désordre et reprise séparés (RFC 3550, annexe A.1 ; RTP-1).
 //! * `jitter_ns` — estimé via `J(i) = J(i-1) + (|D(i-1, i)| -
 //!   J(i-1)) / 16` avec `D(i-1, i) = (R(i) - R(i-1)) - (S(i) -
 //!   S(i-1))` (RFC 3550 §6.4.1) ; `R` horloge d'arrivée en
@@ -54,16 +54,90 @@ pub struct FlowKey {
     pub ssrc: u32,
 }
 
+/// RFC 3550, annexe A.1 — avance à partir de laquelle ce n'est plus une perte.
+const MAX_DROPOUT: u16 = 3_000;
+/// RFC 3550, annexe A.1 — recul à partir duquel ce n'est plus un désordre.
+const MAX_MISORDER: u16 = 100;
+
+/// RTP-1 (ordre #10 7325441600) — suite des numéros d'un flux, selon la RFC
+/// 3550, annexe A.1 : avance, désordre et reprise séparés. Comme elle, un trou
+/// d'au moins `MAX_DROPOUT` paquets suivi d'une reprise n'est pas une perte
+/// (environ 60 s à 50 paquets/s), et deux sauts qui se suivent en numéro sans
+/// se suivre en arrivée ouvrent une reprise.
+#[derive(Clone, Copy, Debug, Default)]
+struct SequenceTracker {
+    /// Premier et plus grand numéro de la suite en cours, étendus au-delà de
+    /// 16 bits.
+    extent: Option<(i64, i64)>,
+    /// Numéro du premier paquet reçu, toutes suites confondues.
+    first_received: Option<u16>,
+    /// Paquets attendus des suites finies par une reprise.
+    closed_expected: u64,
+    /// Numéro qui, après un saut, confirmerait une reprise.
+    resume_at: Option<u16>,
+    /// Paquets hors de toute suite : saut isolé, ou antérieurs au début.
+    unplaced: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SequenceStep {
+    /// Dans la suite, désordre et doublon compris.
+    Placed,
+    /// Saut non confirmé : hors de la suite.
+    Jump,
+    /// Début d'une suite : premier paquet, ou reprise confirmée.
+    Start,
+}
+
+impl SequenceTracker {
+    fn observe(&mut self, sequence: u16) -> SequenceStep {
+        let Some((first, last)) = self.extent.as_mut() else {
+            let start = i64::from(sequence);
+            self.extent = Some((start, start));
+            self.first_received = Some(sequence);
+            return SequenceStep::Start;
+        };
+        let advance = sequence.wrapping_sub(*last as u16);
+        if advance < MAX_DROPOUT {
+            *last += i64::from(advance);
+            return SequenceStep::Placed;
+        }
+        let behind = (*last as u16).wrapping_sub(sequence);
+        if behind < MAX_MISORDER {
+            // Arrivé après le premier paquet, mais émis avant.
+            if *last - i64::from(behind) < *first {
+                self.unplaced += 1;
+            }
+            return SequenceStep::Placed;
+        }
+        if self.resume_at != Some(sequence) {
+            self.resume_at = Some(sequence.wrapping_add(1));
+            self.unplaced += 1;
+            return SequenceStep::Jump;
+        }
+        // Le saut et ce paquet se suivent : les deux ouvrent une suite.
+        self.closed_expected += (*last - *first + 1) as u64;
+        self.unplaced -= 1;
+        self.resume_at = None;
+        let start = i64::from(sequence);
+        self.extent = Some((start - 1, start));
+        SequenceStep::Start
+    }
+
+    /// Paquets attendus, suites finies comprises. `None` : aucun paquet RTP.
+    fn expected(&self) -> Option<u64> {
+        let (first, last) = self.extent?;
+        Some(self.closed_expected + (last - first + 1) as u64)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct FlowState {
     packets: u64,
     rtcp_packets: u64,
     rtcp_sr_count: u64,
     rtcp_rr_count: u64,
-    first_seq: Option<u16>,
-    last_seq: Option<u16>,
-    seq_wraps: u32,
-    first_timestamp: Option<u32>,
+    sequence: SequenceTracker,
     last_timestamp: Option<u32>,
     last_arrival_ns: Option<u64>,
     /// 2.21.79 — accumulateur de jitter EN TICKS RTP (unité
@@ -324,8 +398,8 @@ impl RtpFlowAggregator {
     ) -> impl Iterator<Item = (&FlowKey, epoch_boundary::SequenceEdges)> {
         self.flows.iter().filter_map(|(key, state)| {
             let edges = epoch_boundary::SequenceEdges {
-                first_sequence: state.first_seq?,
-                last_sequence: state.last_seq?,
+                first_sequence: state.sequence.first_received?,
+                last_sequence: state.sequence.extent?.1 as u16,
                 first_ns: state.first_seen.as_ref()?.unix_nanoseconds()?,
                 last_ns: state.last_seen.as_ref()?.unix_nanoseconds()?,
             };
@@ -487,20 +561,14 @@ impl RtpFlowAggregator {
                 ));
             }
         }
-        if state.first_seq.is_none() {
-            state.first_seq = Some(header.sequence_number);
-            state.first_timestamp = Some(header.timestamp);
+        if state.first_packet_reference.is_none() {
             state.first_packet_reference = Some(packet_reference.clone());
             state.first_seen = Some(timestamp.clone());
-        } else if let (Some(prev_seq), Some(prev_ts), Some(prev_arr)) = (
-            state.last_seq,
-            state.last_timestamp,
-            state.last_arrival_ns,
-        ) {
-            // Wraparound bookkeeping.
-            if header.sequence_number < prev_seq {
-                state.seq_wraps = state.seq_wraps.saturating_add(1);
-            }
+        }
+        let step = state.sequence.observe(header.sequence_number);
+        if let (SequenceStep::Placed, Some(prev_ts), Some(prev_arr)) =
+            (step, state.last_timestamp, state.last_arrival_ns)
+        {
             // 2.21.79 (CLAUDE1, ordre #9 7012275179 §1) — Jitter RFC 3550
             // §6.4.1 CALCULÉ EN TICKS RTP. `R_i - R_{i-1}` (arrivée locale,
             // en ns) est converti en ticks d'horloge RTP via
@@ -510,25 +578,26 @@ impl RtpFlowAggregator {
             // via `J_ticks * 1e9 / clock_rate_hz`. Si `clock_rate_hz` est
             // None : on NE CALCULE PAS, et `jitter_rtp_ticks` reste None.
             if let Some(clock_rate_hz) = state.clock_rate_hz {
-                let r_delta_ns = arrival_ns.saturating_sub(prev_arr);
-                // ticks = ns × clock / 1e9. Multiplication en u128 pour
-                // éviter l'overflow sur r_delta_ns × clock_rate_hz quand
-                // les deux sont grands (ex. gap réseau 1 s × 90 kHz).
-                let r_ticks =
-                    (r_delta_ns as u128).saturating_mul(clock_rate_hz as u128) / 1_000_000_000u128;
-                let s_delta_ticks = header.timestamp.wrapping_sub(prev_ts) as i64;
-                let r_ticks_i64 = r_ticks.min(i64::MAX as u128) as i64;
-                let d_ticks = (r_ticks_i64 - s_delta_ticks).unsigned_abs();
+                // RTP-1 — écarts SIGNÉS : un paquet en désordre a un
+                // horodatage RTP plus ancien, et deux files de capture
+                // peuvent reculer. L'écart se mesure dans l'ordre d'arrivée
+                // (RFC 3550 §6.4.1), désordre compris.
+                let r_delta_ns = i128::from(arrival_ns) - i128::from(prev_arr);
+                let r_ticks = r_delta_ns * i128::from(clock_rate_hz) / 1_000_000_000;
+                let s_delta_ticks = header.timestamp.wrapping_sub(prev_ts) as i32;
+                let d_ticks = (r_ticks - i128::from(s_delta_ticks)).abs();
                 // Moyenne glissante en ticks : J <- J + (D - J) / 16.
-                let prev_j = state.jitter_rtp_ticks.unwrap_or(0) as i64;
-                let step = (d_ticks as i64 - prev_j) / 16;
-                let new_j = (prev_j + step).max(0) as u64;
+                let prev_j = i128::from(state.jitter_rtp_ticks.unwrap_or(0));
+                let new_j =
+                    (prev_j + (d_ticks - prev_j) / 16).clamp(0, i128::from(u64::MAX)) as u64;
                 state.jitter_rtp_ticks = Some(new_j);
             }
         }
-        state.last_seq = Some(header.sequence_number);
-        state.last_timestamp = Some(header.timestamp);
-        state.last_arrival_ns = Some(arrival_ns);
+        // Un saut isolé n'est pas de la suite : il ne sert pas de repère.
+        if step != SequenceStep::Jump {
+            state.last_timestamp = Some(header.timestamp);
+            state.last_arrival_ns = Some(arrival_ns);
+        }
         state.last_seen = Some(timestamp.clone());
         true
     }
@@ -586,25 +655,17 @@ impl RtpFlowAggregator {
                 destination_port,
                 ssrc,
             } = key;
-            let expected_packets = match (state.first_seq, state.last_seq) {
-                (Some(f), Some(l)) => {
-                    let base = if l >= f {
-                        (l - f) as u64 + 1
-                    } else {
-                        (u16::MAX as u64 - f as u64) + l as u64 + 2
-                    };
-                    base + (state.seq_wraps as u64) * (u16::MAX as u64 + 1)
-                }
-                _ => state.packets,
-            };
-            let loss = expected_packets.saturating_sub(state.packets);
+            // RTP-1 — les paquets hors de toute suite ne comblent aucun manque.
+            let expected_packets = state.sequence.expected().unwrap_or(state.packets);
+            let placed_packets = state.packets.saturating_sub(state.sequence.unplaced);
+            let loss = expected_packets.saturating_sub(placed_packets);
             // 2.21.100 (ordre #9 7046402022 décision b) — `loss_apparent`
             // conserve le signe. `loss` (ex-`loss_count`) reste borné ≥ 0
             // pour l'opérateur ; `loss_apparent` = `expected - observed`
             // signé rend visible une collision de SSRC ou un double
             // comptage (strictement < 0). Jamais masqué, toujours signalé.
             let expected_i128 = expected_packets as i128;
-            let observed_i128 = state.packets as i128;
+            let observed_i128 = placed_packets as i128;
             let loss_apparent_i64: i64 = (expected_i128 - observed_i128)
                 .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
             if loss_apparent_i64 < 0 {
@@ -621,7 +682,7 @@ impl RtpFlowAggregator {
                 // de 2.21.131 aurait répété la ligne toutes les 5 s.
                 journal(&format!(
                     "{{\"event\":\"RTP_LOSS_NEGATIVE_APPARENT\",\"capture_id\":\"{}\",\"interface\":\"{}\",\"ssrc\":\"0x{:08x}\",\"expected_packets\":{},\"observed_packets\":{},\"loss_apparent\":{},\"reason\":\"candidate_collision_or_double_count\"}}",
-                    capture_id, interface, ssrc, expected_packets, state.packets, loss_apparent_i64
+                    capture_id, interface, ssrc, expected_packets, placed_packets, loss_apparent_i64
                 ));
             }
             // 2.21.79 — conversion ticks RTP → ns pour l'émission. Si
@@ -929,6 +990,135 @@ mod tests {
         v.extend_from_slice(&ssrc.to_be_bytes());
         v.extend_from_slice(body);
         v
+    }
+
+    /// RTP-1 — flux PCMU : (numéro de séquence, horodatage RTP, arrivée en
+    /// microsecondes) de chaque paquet, dans l'ordre d'arrivée. Rend les
+    /// paquets, `loss_count`, `loss_apparent` et `jitter_ns`.
+    fn rtp1_flow(packets: &[(u16, u32, u64)]) -> (u64, u64, i64, u64) {
+        let mut aggregator = RtpFlowAggregator::new();
+        aggregator.register_sdp_flow(SdpFlowRegistration {
+            ip: "ue".into(),
+            port: 1,
+            call_id: "call".into(),
+            payload_type: Some(0),
+            clock_rate_hz: None,
+        });
+        for (sequence, timestamp, at_us) in packets {
+            let packet = rtp_packet(0, *sequence, *timestamp, 7, &[0; 20]);
+            let at = at_us * 1_000;
+            assert!(aggregator.observe_rtp("ue", 1, "far", 9, &packet, at, &pr(1), &ts(0)));
+        }
+        let event = aggregator.finish("sha256:cap", "IMS").remove(0);
+        let value = |name: &str| {
+            let mut elements = event.information_elements.iter();
+            let found = elements.find(|element| element.name == name);
+            found.and_then(|element| element.value.clone()).unwrap()
+        };
+        (
+            value("aggregate_packet_count").parse().unwrap(),
+            value("loss_count").parse().unwrap(),
+            value("loss_apparent").parse().unwrap(),
+            value("jitter_ns").parse().unwrap(),
+        )
+    }
+
+    /// RTP-1 — paquets à l'heure : 20 ms et 160 ticks par arrivée.
+    fn rtp1_loss(sequences: &[u16]) -> (u64, i64) {
+        let packets = sequences
+            .iter()
+            .enumerate()
+            .map(|(index, sequence)| (*sequence, index as u32 * 160, index as u64 * 20_000))
+            .collect::<Vec<_>>();
+        let (count, loss, apparent, _) = rtp1_flow(&packets);
+        assert_eq!(count, sequences.len() as u64, "{sequences:?}");
+        (loss, apparent)
+    }
+
+    /// RTP-1 (ordre #10 7325441600) — passage par zéro et désordre ne sont pas
+    /// des pertes ; un manque l'est, une fois.
+    #[test]
+    fn a_sequence_wrap_or_reordering_is_not_a_loss_rtp1() {
+        for (sequences, lost) in [
+            (&[65_535, 0][..], 0),
+            (&[65_533, 65_535, 1][..], 2),
+            (&[1, 3, 2, 4][..], 0),
+            (&[1, 3, 2, 5][..], 1),
+            // Désordre autour du passage, en tête et en fin de flux.
+            (&[65_534, 0, 65_535, 1][..], 0),
+            (&[2, 1, 3][..], 0),
+            (&[1, 2, 4, 3][..], 0),
+        ] {
+            assert_eq!(rtp1_loss(sequences), (lost, lost as i64), "{sequences:?}");
+        }
+        // Deux tours et demi, sans un manque.
+        let long = (0..160_000_u32).map(|index| index as u16);
+        assert_eq!(rtp1_loss(&long.collect::<Vec<_>>()), (0, 0));
+        // Doublon : perte apparente négative, comme avant.
+        assert_eq!(rtp1_loss(&[1, 2, 2, 3]), (0, -1));
+    }
+
+    /// RTP-1 — bornes de la RFC 3550, annexe A.1 ; une reprise n'est pas une
+    /// perte, et un paquet isolé hors de la suite n'en cache aucune.
+    #[test]
+    fn a_restart_or_a_stray_packet_is_not_a_loss_rtp1() {
+        for (sequences, lost) in [
+            (&[1, 3_000][..], 2_998),
+            (&[1, 3_001][..], 0),
+            (&[200, 101][..], 0),
+            (&[200, 201, 102][..], 0),
+            (&[200, 100, 201][..], 0),
+            // Recul de 100 DANS la suite : un saut, pas un désordre (G1).
+            (&[1, 201, 101][..], 199),
+            (&[1, 201, 102][..], 198),
+            // Reprise confirmée par deux paquets qui se suivent.
+            (&[100, 101, 40_000, 40_001, 40_002][..], 0),
+            (&[100, 101, 40_000, 40_001, 40_003][..], 1),
+            (&[100, 101, 50, 102, 104][..], 1),
+            (&[500, 501, 5, 6, 8][..], 1),
+            // Isolé : 102 manque toujours.
+            (&[100, 101, 40_000, 103][..], 1),
+            (&[100, 40_000, 101, 50_000, 103][..], 1),
+            // Reprise en 0 puis suite.
+            (&[40_000, 0, 1, 2][..], 0),
+        ] {
+            assert_eq!(rtp1_loss(sequences), (lost, lost as i64), "{sequences:?}");
+        }
+    }
+
+    /// RTP-1 — écarts signés : un désordre, une reprise ou une horloge qui
+    /// recule ne font pas exploser la gigue.
+    #[test]
+    fn the_jitter_survives_reordering_and_restart_rtp1() {
+        let jitter = |packets: &[(u16, u32, u64)]| rtp1_flow(packets).3;
+        // 2 arrive après 3, avec 21 ms de retard.
+        let reordered = [
+            (1, 160, 0),
+            (3, 480, 40_000),
+            (2, 320, 41_000),
+            (4, 640, 60_000),
+        ];
+        // D : 0, 168, 168 ticks ; J : 0, 10, 19 ticks, soit 2,375 ms.
+        assert_eq!(jitter(&reordered), 2_375_000);
+        // Deux horloges de capture : 5 ms en arrière, puis à l'heure.
+        let backwards = [(1, 160, 20_000), (2, 320, 15_000), (3, 480, 60_000)];
+        // D : 200 ticks, puis 200 ; J : 12, puis 23.
+        assert_eq!(jitter(&backwards), 2_875_000);
+        // Reprise : autre horodatage RTP, aucun écart à mesurer.
+        let restart = [
+            (1, 160, 0),
+            (2, 320, 20_000),
+            (40_000, 3_000_000_000, 40_000),
+            (40_001, 3_000_000_160, 60_000),
+            (40_002, 3_000_000_320, 80_000),
+        ];
+        assert_eq!(jitter(&restart), 0);
+        // Passage de l'horodatage par zéro.
+        let wrap = [(1, u32::MAX - 79, 0), (2, 80, 20_000), (3, 240, 40_000)];
+        assert_eq!(jitter(&wrap), 0);
+        // Paquet isolé hors de la suite : ignoré.
+        let stray = [(1, 160, 0), (40_000, 9, 20_000), (2, 480, 40_000)];
+        assert_eq!(jitter(&stray), 0);
     }
 
     fn rtcp_packet(packet_type: u8, ssrc: u32) -> Vec<u8> {
