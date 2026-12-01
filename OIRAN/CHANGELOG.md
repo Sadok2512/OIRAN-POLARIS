@@ -4,7 +4,7 @@
 
 - `event_schema::valid_inline_n3_capture_id`: `n3:<probe>:<YYYYMMDDTHHMMSSZ>`, the identity of an in-line N3 epoch (X2b). The decoder accepts it on N3, S1-U and S5-U only. Nothing produces it yet.
 - API `packet_id`: for an `n3:` capture the tag is 12 hex digits of the SHA-256 of the whole identifier (its first 12 characters are the same for every epoch of a probe, so `/packets` dropped the packets of later epochs). Every other `packet_id` is unchanged.
-- `recover_repair_staging` and the partial-import repair refuse a dataset holding an `n3:` event, flat or in shards, before touching anything (`RECOVERY_REFUSED_INLINE_N3_DATASET`, `REPAIR_REFUSED_INLINE_N3_DATASET`). Cost: they now read every event file once first.
+- `recover_repair_staging` and the partial-import repair refuse a dataset holding an `n3:` event, flat or in shards, before touching anything (`RECOVERY_REFUSED_INLINE_N3_DATASET`, `REPAIR_REFUSED_INLINE_N3_DATASET`). A fragmented dataset keeps its own repair refusal, which reads no fragment; `.dataset-next` is never read (an interrupted draft may be damaged and is discarded). Cost: recovery reads the event files of `dataset` and `.dataset-previous` once first, repair those of a flat dataset.
 - `lte_evidence` needs no change: an `n3:` identifier has no run of 14 digits (guard added).
 
 ## Unreleased — multi-probe supervision in `/health` (lot M3d-3b, order #10 7314905888 §2)

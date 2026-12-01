@@ -6615,9 +6615,10 @@ impl CaptureManager {
         } else {
             &current
         };
-        // X2a — refus avant toute modification.
-        refuse_inline_n3_dataset(effective, "REPAIR_REFUSED_INLINE_N3_DATASET")?;
         refuse_fragmented_dataset(effective, "REPAIR_REFUSED_FRAGMENTED_DATASET")?;
+        // X2a — refus avant toute modification ; après la garde des fragments,
+        // qui n'en lit aucun : seul un jeu à plat est parcouru ici.
+        refuse_inline_n3_dataset(effective, "REPAIR_REFUSED_INLINE_N3_DATASET")?;
         if !effective.join("oiran_events.jsonl").is_file() {
             return Err(format!(
                 "REPAIR_MISSING_HOT_VIEW: {}",
@@ -10551,8 +10552,8 @@ fn dataset_callflows_dir(dataset_dir: &Path, dataset: &LiveDataset) -> PathBuf {
 /// X2a (ordre #10 7317860467) — refuse un jeu qui porte au moins un événement
 /// d'une époque N3 en ligne (`n3:`) : la reprise et la réparation ne
 /// reconnaissent que les captures `sha256:` et perdraient ces événements.
-/// Lit `oiran_events.jsonl` et tous les fragments, en flux ; un fichier
-/// absent n'en porte pas.
+/// Lit `oiran_events.jsonl` et tous les fragments, en flux et en octets ; un
+/// fichier absent ou un sous-répertoire n'en porte pas.
 fn refuse_inline_n3_dataset(dataset_dir: &Path, code: &str) -> Result<(), String> {
     let mut files = vec![dataset_dir.join("oiran_events.jsonl")];
     match fs::read_dir(dataset_dir.join("event-shards")) {
@@ -10571,13 +10572,24 @@ fn refuse_inline_n3_dataset(dataset_dir: &Path, code: &str) -> Result<(), String
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(display_error(error)),
         };
-        for line in BufReader::with_capacity(STREAM_CHUNK_BYTES, file).lines() {
-            let line = line.map_err(display_error)?;
-            if !line.contains(&marker) {
+        if !file.metadata().map_err(display_error)?.is_file() {
+            continue;
+        }
+        let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).map_err(display_error)? == 0 {
+                break;
+            }
+            if !line
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+            {
                 continue;
             }
             // Une ligne illisible qui porte le préfixe est refusée aussi.
-            let inline = serde_json::from_str::<Value>(&line).map_or(true, |value| {
+            let inline = serde_json::from_slice::<Value>(&line).map_or(true, |value| {
                 value["capture_id"]
                     .as_str()
                     .is_some_and(|id| id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX))
@@ -12148,8 +12160,9 @@ pub fn recover_repair_staging(capture_root: &Path) -> Result<RepairRecoveryRepor
             base.display()
         ));
     }
-    // X2a — refus avant toute modification.
-    for name in ["dataset", ".dataset-next", ".dataset-previous"] {
+    // X2a — refus avant toute modification. `.dataset-next` n'est pas lu :
+    // brouillon d'une passe interrompue, il est jeté et peut être abîmé.
+    for name in ["dataset", ".dataset-previous"] {
         refuse_inline_n3_dataset(&base.join(name), "RECOVERY_REFUSED_INLINE_N3_DATASET")?;
     }
     let mut report = RepairRecoveryReport::default();
