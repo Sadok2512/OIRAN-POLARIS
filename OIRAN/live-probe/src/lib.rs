@@ -1032,6 +1032,15 @@ impl ProbeIdentity {
         self
     }
 
+    /// M3d-2h-ii — `out_dir` de chaque sonde vTAP déclarée (vide sans
+    /// `polaris.toml`).
+    pub fn vtap_out_dirs(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.vtap
+            .iter()
+            .flatten()
+            .map(|(probe, dir)| (probe.as_str(), dir.as_path()))
+    }
+
     /// M3d-2f-ii — toutes les racines source déclarées, par sonde.
     pub fn source_roots(&self) -> impl Iterator<Item = (&str, &Path)> {
         self.sources
@@ -2634,28 +2643,52 @@ impl CaptureManager {
         self.start_continuous_import_for(worker, config)
     }
 
+    /// M3d-2h-ii (V1, 7311330570 §3) — démarre le worker vTAP SEUL de la
+    /// sonde vTAP déclarée `probe_id` : sa seule source est son `out_dir`, la
+    /// phase dumpcap est sautée (mode `vtap_only` de son état, pas de source
+    /// factice). `config` porte les bornes ; sa `source_root` est remplacée
+    /// par l'`out_dir`, qui satisfait `validate` sans être balayé.
+    pub fn start_vtap_import_for_probe(
+        &self,
+        probe_id: &str,
+        mut config: ContinuousImportConfig,
+    ) -> Result<CaptureJob, String> {
+        let out_dir = self
+            .probe_identity
+            .vtap
+            .as_ref()
+            .and_then(|sources| sources.get(probe_id))
+            .cloned()
+            .ok_or("VTAP_PROBE_NOT_DECLARED")?;
+        let worker = self.register_continuous_worker(probe_id)?;
+        self.worker_state(&worker)?
+            .vtap_only
+            .store(true, Ordering::Release);
+        config.source_root = out_dir;
+        self.start_continuous_import_for(worker, config)
+    }
+
     fn start_continuous_import_for(
         &self,
         worker: ContinuousWorkerId,
         mut config: ContinuousImportConfig,
     ) -> Result<CaptureJob, String> {
         let is_local = worker.capture_id == self.local_continuous_worker().capture_id;
-        if !is_local {
-            // M3d-2c-i — le helper dumpcap est local : seul le worker local
-            // capture en natif (arbitrage 7310486995 §1, ouvert 1).
-            if config.native_segment_seconds.is_some() {
-                return Err("CONTINUOUS_NATIVE_CAPTURE_LOCAL_ONLY".into());
-            }
-            // Les répertoires vTAP sont rattachés à leur worker en 2c-ii ;
-            // d'ici là, un autre worker n'en lit aucun.
+        // M3d-2c-i — le helper dumpcap est local : seul le worker local
+        // capture en natif (arbitrage 7310486995 §1, ouvert 1).
+        if !is_local && config.native_segment_seconds.is_some() {
+            return Err("CONTINUOUS_NATIVE_CAPTURE_LOCAL_ONLY".into());
+        }
+        // M3d-2h-ii (point 3 accordé en 7311330570 §3) — avec `polaris.toml`,
+        // chaque worker ne lit QUE l'`out_dir` déclaré de SA sonde : une sonde
+        // vTAP déclarée a son worker, le local n'en lit plus aucune (remplace
+        // le refus M3a `CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES`). Sans
+        // `polaris.toml`, le local garde `OIRAN_VTAP_OUT_DIRS` et un autre
+        // worker n'en lit aucun.
+        if let Some(sources) = &self.probe_identity.vtap {
+            config.vtap_out_dirs = sources.get(&worker.probe_id).cloned().into_iter().collect();
+        } else if !is_local {
             config.vtap_out_dirs.clear();
-        } else if let Some(sources) = &self.probe_identity.vtap {
-            // M3a (ordre #10 7304988076 §4) — un worker continu unique ne sait
-            // pas garder plusieurs sources vTAP séparées : refus explicite.
-            if sources.len() > 1 {
-                return Err("CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES".into());
-            }
-            config.vtap_out_dirs = sources.values().cloned().collect::<BTreeSet<_>>().into_iter().collect();
         }
         config.validate(self.policy)?;
         if self
@@ -3905,6 +3938,8 @@ impl CaptureManager {
         // de la boucle sont aussi dans des fermetures de filtre).
         let quarantine_state = self.worker_state(worker)?;
         let quarantine_root = self.quarantine_root(worker);
+        // M3d-2h-ii — worker vTAP seul : aucun balayage de la source dumpcap.
+        let vtap_only = quarantine_state.vtap_only.load(Ordering::Acquire);
         // 2.7.6 (adjusted): the HMAC-SHA256 key is owned by this manager and
         // stays stable across probe restarts against the same key path, so
         // overlapping-append snapshots and restart-recovery datasets dedupe
@@ -4315,8 +4350,11 @@ impl CaptureManager {
             // safety-window expiry MUST keep the gate open —
             // `finalized_candidates_only` reclaims them by aging,
             // not by any directory mutation.
-            let dirs_mutated =
-                source_tree_mutated(&config.source_root, &mut dir_mtimes)?;
+            let dirs_mutated = if vtap_only {
+                false
+            } else {
+                source_tree_mutated(&config.source_root, &mut dir_mtimes)?
+            };
             // 2.8.2: when the directory hasn't moved we still owe a
             // periodic file-mtime drift check — an in-place append
             // (dumpcap overlapping-append) leaves the dir mtime
@@ -4361,13 +4399,19 @@ impl CaptureManager {
                 thread::sleep(gate_sleep);
                 continue;
             }
-            let discovery = match source_segments(
-                &config.source_root,
-                config.stable_age,
-                config.native_segment_seconds.is_some(),
-                config.max_segment_bytes,
-                &mut source_cache,
-            ) {
+            let discovered = if vtap_only {
+                // M3d-2h-ii — aucun segment dumpcap pour un worker vTAP seul.
+                Ok(SourceDiscovery::default())
+            } else {
+                source_segments(
+                    &config.source_root,
+                    config.stable_age,
+                    config.native_segment_seconds.is_some(),
+                    config.max_segment_bytes,
+                    &mut source_cache,
+                )
+            };
+            let discovery = match discovered {
                 Ok(candidates) => candidates,
                 Err(error) if !terminal_native_captures.is_empty() => {
                     self.update(&worker.capture_id, |job| {
@@ -13465,6 +13509,8 @@ struct WorkerState {
     vtap_publication_triggers: Mutex<BTreeSet<(String, u64)>>,
     /// M3d-2h-i — pcaps vTAP `(chemin, taille)` déjà vus dans le jeu publié.
     vtap_known_published: Mutex<BTreeSet<(String, u64)>>,
+    /// M3d-2h-ii — worker vTAP seul : la phase dumpcap est sautée.
+    vtap_only: AtomicBool,
     /// 0.6.9 — segments dont l'échec de décodage a déjà été compté
     /// (`(chemin, taille)`), pour ne pas gonfler `ingestion_failures` à
     /// chaque cycle. Le log structuré, lui, sort à chaque cycle.
@@ -13537,6 +13583,7 @@ impl Default for WorkerState {
             vtap_dirs: Mutex::new(Vec::new()),
             vtap_publication_triggers: Mutex::new(BTreeSet::new()),
             vtap_known_published: Mutex::new(BTreeSet::new()),
+            vtap_only: AtomicBool::new(false),
             reported_segment_failures: Mutex::new(BTreeSet::new()),
             quarantined_segments: Mutex::new(BTreeMap::new()),
             sbi_hpack_carry_by_interface: Mutex::new(BTreeMap::new()),

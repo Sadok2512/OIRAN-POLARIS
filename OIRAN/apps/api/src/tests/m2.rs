@@ -349,14 +349,17 @@ fn vtap_manifest_with_undeclared_probe_is_refused() {
         local("oiran-vprobe-local-01", false), vtap.to_str().unwrap()));
     let mut config = config(&root);
     config.polaris_config_path = Some(path);
-    let base = config.capture_root.join(live_probe::CONTINUOUS_CAPTURE_ID);
+    // M3d-2h-ii (7311330570 §3, déclaré) — l'`out_dir` de la sonde vTAP
+    // déclarée est lu par SON worker (`continuous-lab-vtap`), plus par le
+    // local : le test démarre ce worker, l'assertion est inchangée.
+    let base = config.capture_root.join("continuous-lab-vtap");
     let state = AppState::load(config).unwrap();
     let manager = &state.inner.capture_manager;
     let mut continuous = ContinuousImportConfig::bounded(source);
     continuous.vtap_out_dirs = vec![vtap];
     continuous.scan_interval = std::time::Duration::from_millis(200);
     continuous.stable_age = continuous.scan_interval;
-    manager.start_continuous_import(continuous).unwrap();
+    manager.start_vtap_import_for_probe("lab-vtap", continuous).unwrap();
     let started = std::time::Instant::now();
     let mut rejected = false;
     while started.elapsed() < std::time::Duration::from_secs(12) {
@@ -364,14 +367,14 @@ fn vtap_manifest_with_undeclared_probe_is_refused() {
             rejected = true;
             break;
         }
-        if manager.dataset(live_probe::CONTINUOUS_DATASET_ID).is_some_and(|ds| {
+        if manager.dataset("dataset-continuous-lab-vtap").is_some_and(|ds| {
             ds.checksums.keys().any(|name| name.starts_with("vtap_SBI_"))
         }) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    manager.stop(live_probe::CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+    manager.stop("continuous-lab-vtap", "operator").unwrap();
     assert!(rejected, "undeclared vTAP must be rejected in the importer");
 }
 

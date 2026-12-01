@@ -319,15 +319,8 @@ impl PolarisConfig {
         if !self.probes.iter().any(|probe| probe.local) {
             return Err(PolarisConfigError::InvalidProbeIdentity("missing local = true probe"));
         }
-        // M3a (ordre #10 7304988076 §4) — un worker continu unique par base :
-        // il ne sait pas garder plusieurs sources vTAP séparées.
-        let vtap_probes = self.probes.iter().filter(|probe| {
-            live_probe::capture_source::CaptureSourceKind::parse(&probe.engine)
-                == Some(live_probe::capture_source::CaptureSourceKind::Vtap)
-        }).count();
-        if vtap_probes > 1 {
-            return Err(PolarisConfigError::InvalidProbeIdentity("more than one vtap probe"));
-        }
+        // M3d-2h-ii (7311330570 §3) — plusieurs sondes vTAP : chacune a son
+        // worker (refus M3a « more than one vtap probe » levé).
         validate_source_roots(&self.probes)
     }
 

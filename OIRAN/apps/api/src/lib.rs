@@ -600,6 +600,24 @@ impl AppState {
                 );
                 capture_manager.start_continuous_import_for_probe(&probe, worker)?;
             }
+            // M3d-2h-ii (7311330570 §3) — un worker vTAP seul par sonde vTAP
+            // déclarée non locale, mêmes bornes ; échec fermé comme ci-dessus.
+            let identity = capture_manager.probe_identity();
+            let vtap_probes: Vec<(String, PathBuf)> = identity
+                .vtap_out_dirs()
+                .filter(|(probe, _)| *probe != identity.local_id())
+                .map(|(probe, dir)| (probe.to_owned(), dir.to_path_buf()))
+                .collect();
+            for (probe, out_dir) in vtap_probes {
+                let mut worker = ContinuousImportConfig::bounded(out_dir);
+                worker.max_segment_bytes = config.continuous_max_segment_bytes;
+                worker.max_owned_bytes = worker.max_owned_bytes.max(
+                    config
+                        .continuous_max_segment_bytes
+                        .saturating_add(64 * 1024 * 1024),
+                );
+                capture_manager.start_vtap_import_for_probe(&probe, worker)?;
+            }
         }
         Self::load_with_capture_manager(config, capture_manager)
     }
