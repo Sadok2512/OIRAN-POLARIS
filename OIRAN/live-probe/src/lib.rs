@@ -3480,6 +3480,31 @@ impl CaptureManager {
             .clone()
     }
 
+    /// M3d-2b — inscrit le worker continu de `probe_id` dans la table. La sonde
+    /// locale rend le worker local, sans nouvelle entrée. Refus d'un identifiant
+    /// hors règle M2, et d'une sonde dont l'identité tomberait sur celle du
+    /// worker local (`lab-import` → `continuous-lab-import`). Idempotent.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn register_continuous_worker(&self, probe_id: &str) -> Result<ContinuousWorkerId, String> {
+        let local = self.local_continuous_worker();
+        if probe_id == local.probe_id {
+            return Ok(local);
+        }
+        if !valid_probe_id(probe_id) {
+            return Err("PROBE_ID_INVALID: worker probe id fails the probe id rule".into());
+        }
+        let worker = ContinuousWorkerId::for_probe(&self.root, probe_id);
+        if worker.capture_id == local.capture_id || worker.base == local.base {
+            return Err("CONTINUOUS_WORKER_ID_COLLISION".into());
+        }
+        self.workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(worker.capture_id.clone())
+            .or_default();
+        Ok(worker)
+    }
+
     /// M3d-1c — état du worker local (quarantaine exposée à l'API, tests).
     fn local_worker_state(&self) -> Arc<WorkerState> {
         self.worker_state(&self.local_continuous_worker())
@@ -13014,6 +13039,19 @@ impl ContinuousWorkerId {
             dataset_id: CONTINUOUS_DATASET_ID.to_owned(),
             base: root.join(CONTINUOUS_CAPTURE_ID),
             probe_id: identity.local_id().to_owned(),
+        }
+    }
+
+    /// M3d-2b (ordre #10 7310486995) — identité du worker d'une sonde non
+    /// locale : `continuous-<probe>`, `dataset-continuous-<probe>`,
+    /// `root/continuous-<probe>`. Le worker local garde `local()`.
+    pub fn for_probe(root: &Path, probe_id: &str) -> Self {
+        let capture_id = format!("continuous-{probe_id}");
+        Self {
+            dataset_id: format!("dataset-{capture_id}"),
+            base: root.join(&capture_id),
+            probe_id: probe_id.to_owned(),
+            capture_id,
         }
     }
 }
@@ -25706,6 +25744,100 @@ Content-Length: 0\r\n\
         let dataset = bench.cycle(None, &[("N2.pcap-source.pcapng", source)]);
         assert!(dataset.event_count > 0);
         assert_eq!(published_probe_ids(&bench, &dataset), BTreeSet::from(["probe-x".to_owned()]));
+    }
+
+    fn m3d2b_manager(label: &str) -> (TempRoot, CaptureManager) {
+        let root = temporary_root(label);
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        (root, manager)
+    }
+
+    /// M3d-2b (ordre #10 7310486995) — un worker inscrit est résolu par sa
+    /// capture et par sa base, avec ses identifiants et sa sonde. Le local reste
+    /// résolu à l'identique ; une sonde qui tomberait sur ses identifiants est
+    /// refusée.
+    #[test]
+    fn a_registered_worker_is_resolved_by_capture_and_base_m3d2b() {
+        let (root, manager) = m3d2b_manager("m3d2b-register");
+        let worker = manager.register_continuous_worker("probe-b").unwrap();
+        assert_eq!(worker.capture_id, "continuous-probe-b");
+        assert_eq!(worker.dataset_id, "dataset-continuous-probe-b");
+        assert_eq!(worker.base, root.join("continuous-probe-b"));
+        assert_eq!(worker.probe_id, "probe-b");
+        assert_eq!(
+            manager.continuous_worker_for_capture("continuous-probe-b"),
+            Some(worker.clone())
+        );
+        assert_eq!(
+            manager.continuous_worker_for_base(&root.join("continuous-probe-b")),
+            Some(worker)
+        );
+        let local = manager.local_continuous_worker();
+        assert_eq!(
+            manager.register_continuous_worker(&local.probe_id).unwrap(),
+            local
+        );
+        assert!(manager.register_continuous_worker("lab-import").is_err());
+        assert!(manager.register_continuous_worker("Probe_B").is_err());
+        assert_eq!(
+            manager.continuous_worker_for_capture(&local.capture_id),
+            Some(local)
+        );
+    }
+
+    /// M3d-2b, R1 (7310247541) — la table ne fige pas la sonde du worker local :
+    /// une identité posée APRÈS la construction (`with_probe_identity`, comme
+    /// l'API) est celle que rend la résolution.
+    #[test]
+    fn the_worker_table_reads_the_local_probe_after_with_probe_identity_m3d2b() {
+        let root = temporary_root("m3d2b-r1");
+        let identity = ProbeIdentity::configured(
+            Some(("probe-x".to_owned(), false)),
+            BTreeSet::from(["probe-x".to_owned()]),
+            BTreeMap::new(),
+        );
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap()
+        .with_probe_identity(identity);
+        let local = manager.local_continuous_worker();
+        assert_eq!(local.probe_id, "probe-x");
+        assert_eq!(
+            manager.continuous_worker_for_capture(&local.capture_id),
+            Some(local.clone())
+        );
+        assert_eq!(manager.continuous_worker_for_base(&local.base), Some(local));
+    }
+
+    /// M3d-2b, R3 (7310247541) — l'inventaire des shards reste celui du worker
+    /// local pendant M3d-2 : une publication dans la base d'un autre worker ne
+    /// touche ni le relevé ni son horodatage.
+    #[test]
+    fn another_worker_base_leaves_the_local_shard_inventory_m3d2b() {
+        let (_root, manager) = m3d2b_manager("m3d2b-r3");
+        let worker = manager.register_continuous_worker("probe-b").unwrap();
+        fs::create_dir_all(worker.base.join("pcap")).unwrap();
+        let (source, _, _) = corpus_0_7_0();
+        let path = worker.base.join("pcap").join("N2.pcap-source.pcapng");
+        fs::copy(source, &path).unwrap();
+        manager
+            .process_continuous_capture_selected(
+                &worker.base,
+                &interface_specs(),
+                1024 * 1024 * 1024,
+                &BTreeSet::from([path]),
+            )
+            .unwrap();
+        assert!(manager.last_event_shard_inventory.lock().unwrap().is_none());
+        assert!(manager.shard_inventory_snapshot.lock().unwrap().is_none());
     }
 
     /// M3d-1e (ordre #10 7309609075 §5) — la publication d'un worker tamponne
