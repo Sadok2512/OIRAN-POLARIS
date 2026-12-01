@@ -1974,7 +1974,7 @@ mod tests {
     ///
     /// 0.39.5 (interop M1b avec sonde, ordre #10 7304988076 §3, étape 2) — la
     /// sonde du cas avec sonde est lue dans `POLARIS_INTEROP_PROBE` (défaut
-    /// `probe-01`, comportement de 0.39.4). Cas produits : `none`, `<sonde>`,
+    /// `probe-01` : mêmes cas qu'en 0.39.4). Cas produits : `none`, `<sonde>`,
     /// et `probe-01` en témoin de sonde inconnue quand la sonde demandée est
     /// une autre. Les événements d'un cas avec sonde portent cette sonde
     /// (`probe_id`) ; ceux du cas `none` sont inchangés à l'octet. Le cas
@@ -1982,7 +1982,9 @@ mod tests {
     #[test]
     fn m1b_interop_fixture_generator() {
         let probe_id = std::env::var("POLARIS_INTEROP_PROBE").unwrap_or_else(|_| "probe-01".into());
-        assert!(!probe_id.is_empty(), "POLARIS_INTEROP_PROBE must not be empty");
+        // 0.39.6 (relecture CLAUDE1 7305061129) — la sonde nomme un répertoire :
+        // elle doit suivre la règle de M2, jamais un chemin.
+        assert!(valid_probe_id(&probe_id), "POLARIS_INTEROP_PROBE must follow the probe id rule (M2)");
         let mut cases: Vec<(&str, Option<&str>)> = vec![("none", None), (probe_id.as_str(), Some(probe_id.as_str()))];
         if probe_id != "probe-01" {
             cases.push(("probe-01", Some("probe-01")));
