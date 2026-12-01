@@ -91,14 +91,41 @@ pub(crate) enum CopyError {
     Sink(String),
 }
 
-/// E3 — octets que les pcapng de `directory` laissent sous `limit`.
-pub fn remaining_pcap_bytes(_directory: &Path, limit: u64) -> Result<u64, String> {
-    Ok(limit)
+/// Époques et octets des pcapng de `directory`.
+fn pcap_files(directory: &Path) -> Result<Vec<(String, u64)>, String> {
+    let failed = |error: std::io::Error| format!("N3_EPOCH_SCAN: {error}");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(directory).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name();
+        let stem = name.to_str().and_then(|name| name.strip_suffix(".pcapng"));
+        if let Some(stem) = stem {
+            let size = entry.metadata().map_err(failed)?.len();
+            files.push((stem.to_owned(), size));
+        }
+    }
+    Ok(files)
 }
 
-/// K4 — pcapng d'époque sans fichier d'événements.
-pub(crate) fn orphan_pcaps(_source: &EpochSource) -> Result<usize, String> {
-    Ok(0)
+/// E3 — octets que les pcapng de `directory` laissent sous `limit`.
+pub fn remaining_pcap_bytes(directory: &Path, limit: u64) -> Result<u64, String> {
+    let files = pcap_files(directory)?;
+    let used = files.iter().map(|(_, size)| *size);
+    Ok(used.fold(limit, u64::saturating_sub))
+}
+
+/// K4 — pcapng d'époque sans fichier d'événements : sans suite, un arrêt les a
+/// séparés. Comptés, jamais retirés.
+pub(crate) fn orphan_pcaps(source: &EpochSource) -> Result<usize, String> {
+    let files = pcap_files(&source.pcap_dir)?;
+    let orphans = files.iter().filter(|(stem, _)| {
+        event_schema::valid_inline_n3_capture_id(&stem.replace('_', ":"))
+            && !source
+                .events_dir
+                .join(format!("{stem}{EVENTS_SUFFIX}"))
+                .exists()
+    });
+    Ok(orphans.count())
 }
 
 /// Contrôle l'époque `capture_id` du fichier `name` et remet ses lignes au
@@ -196,13 +223,15 @@ pub fn write_epoch(
         lines.push_str(&crate::stamped_event_line(event, stamp)?);
         lines.push('\n');
     }
-    let failed = |error: std::io::Error| format!("N3_EPOCH_WRITE: {error}");
     let pcap = epoch.packets.encode();
     let pcap_bytes = (pcap.len() as u64 <= pcap_budget).then_some(pcap.len() as u64);
     if pcap_bytes.is_some() {
-        write_new(&epoch.path, &pcap).map_err(failed)?;
+        write_new(&epoch.path, &pcap).map_err(|error| format!("N3_EPOCH_WRITE_PCAP: {error}"))?;
     }
-    write_new(&events, lines.as_bytes()).map_err(failed)?;
+    // Un échec ici perd l'époque et laisse son pcapng : à compter par
+    // l'appelant, sans attendre une relance.
+    write_new(&events, lines.as_bytes())
+        .map_err(|error| format!("N3_EPOCH_WRITE_EVENTS: {error}"))?;
     Ok(EpochOutcome::Written {
         pcap_bytes,
         event_bytes: lines.len() as u64,

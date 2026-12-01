@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — worker of the in-line N3 epochs, step X2b-4d-3c (programme X, order #10 7326304023)
+
+- `start_inline_n3_import_for_probe`, called by nothing yet: a worker whose only source is `<base>/epochs`, never the local probe nor a declared vTAP probe. Holding the worker lock, it removes the temporary leftovers and counts the epoch pcapng files without events. It publishes at most once per period (300 s by default, provisional), grouping the closed epochs.
+- `epochs/` no longer counts in the in-flight byte budget of a base, which would have blocked publications as it grew.
+
 ## Unreleased — in-line N3 epochs enter the publication cycle once, step X2b-4d-3b (programme X, order #10 7326304023)
 
 - The cycle of a worker that has epochs (none yet) reads their event files in name order, checks every line (capture, probe, cited file, unique identifiers; owner, mode and size of the file), and publishes an epoch whole or not at all. The manifest keeps `<file name>` → `<capture_id>` in `checksums`, which arrives with the events: an epoch is published exactly once. Refusals are counted once and logged (`CONTINUOUS_N3_EPOCH_REFUSED`). Other workers are unchanged.

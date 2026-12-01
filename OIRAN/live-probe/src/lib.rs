@@ -2416,22 +2416,89 @@ impl CaptureManager {
         self.start_continuous_import_for(worker, config)
     }
 
-    /// X2b-4d-3c — démarre le worker d'époques de la sonde N3 `probe_id`.
+    /// X2b-4d-3c (K7) — démarre le worker d'époques de la sonde N3 `probe_id` :
+    /// sa seule source est `<base>/epochs`, qu'un seul écrivain remplit. Jamais
+    /// la sonde locale, ni une sonde vTAP déclarée. `config` porte les bornes.
     pub fn start_inline_n3_import_for_probe(
         &self,
-        _probe_id: &str,
-        _config: ContinuousImportConfig,
-        _limits: InlineN3ImportLimits,
+        probe_id: &str,
+        mut config: ContinuousImportConfig,
+        limits: InlineN3ImportLimits,
     ) -> Result<CaptureJob, String> {
-        Err("N3_INLINE_UNAVAILABLE".into())
+        if probe_id == self.probe_identity.local_id() {
+            return Err("N3_INLINE_PROBE_LOCAL".into());
+        }
+        let mut vtap = self.probe_identity.vtap_out_dirs();
+        if vtap.any(|(probe, _)| probe == probe_id) {
+            return Err("N3_INLINE_PROBE_VTAP".into());
+        }
+        let worker = self.register_continuous_worker(probe_id)?;
+        let epochs = worker.base.join("epochs");
+        let state = self.worker_state(&worker)?;
+        state.inline_n3.store(true, Ordering::Release);
+        *state.n3_epochs.lock().unwrap() = Some(n3_epoch_store::EpochSource {
+            events_dir: epochs.clone(),
+            pcap_dir: epochs.clone(),
+            probe_id: worker.probe_id.clone(),
+            max_event_bytes: limits.max_event_bytes,
+            max_epochs: limits.max_epochs,
+            publication_period: limits.publication_period,
+        });
+        config.source_root = epochs;
+        self.start_continuous_import_for(worker, config)
     }
 
-    fn has_unpublished_n3_epoch(&self, _base: &Path) -> bool {
-        false
+    /// X2b-4d-3c — une époque écrite n'est ni publiée ni refusée, et la période
+    /// depuis la dernière publication déclenchée est écoulée. Le manifeste n'est
+    /// lu que pour un nom encore inconnu, une fois par appel.
+    fn has_unpublished_n3_epoch(&self, base: &Path) -> bool {
+        let Some(state) = self
+            .continuous_worker_for_base(base)
+            .and_then(|worker| self.worker_state(&worker).ok())
+        else {
+            return false;
+        };
+        let Some(source) = state.n3_epochs.lock().unwrap().clone() else {
+            return false;
+        };
+        let last = *state.n3_last_trigger.lock().unwrap();
+        if last.is_some_and(|last| last.elapsed() < source.publication_period) {
+            return false;
+        }
+        let Ok(files) = n3_epoch_store::epoch_files(&source) else {
+            return false;
+        };
+        let refused = state.n3_epochs_refused.lock().unwrap();
+        let mut known = state.n3_known_published.lock().unwrap();
+        let mut unknown = files
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| !known.contains(name) && !refused.iter().any(|(file, _)| file == name))
+            .collect::<Vec<_>>();
+        if unknown.is_empty() {
+            return false;
+        }
+        let published = fs::read(base.join("dataset/dataset_manifest.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok())
+            .map(|dataset| dataset.checksums)
+            .unwrap_or_default();
+        unknown.retain(|name| !published.contains_key(name));
+        known.extend(published.into_keys());
+        !unknown.is_empty()
     }
 
-    fn trigger_n3_publication(&self, _base: &Path) -> bool {
-        false
+    /// X2b-4d-3c — déclenche la publication des époques en attente : au plus une
+    /// par période, qu'elle réussisse ou non.
+    fn trigger_n3_publication(&self, base: &Path) -> bool {
+        if !self.has_unpublished_n3_epoch(base) {
+            return false;
+        }
+        let worker = self.continuous_worker_for_base(base);
+        if let Some(state) = worker.and_then(|worker| self.worker_state(&worker).ok()) {
+            *state.n3_last_trigger.lock().unwrap() = Some(Instant::now());
+        }
+        true
     }
 
     fn start_continuous_import_for(
@@ -2459,13 +2526,18 @@ impl CaptureManager {
         // M3d-2h-ii (réserve R5) — un worker vTAP seul ne balaie pas sa
         // source : seules ses bornes sont validées, un `out_dir` absent est
         // traité comme vide et journalisé une fois.
-        if self
+        let inline_n3 = self
             .worker_state(&worker)?
-            .vtap_only
-            .load(Ordering::Acquire)
+            .inline_n3
+            .load(Ordering::Acquire);
+        if inline_n3
+            || self
+                .worker_state(&worker)?
+                .vtap_only
+                .load(Ordering::Acquire)
         {
             config.validate_bounds(self.policy)?;
-            if !config.source_root.is_dir() {
+            if !inline_n3 && !config.source_root.is_dir() {
                 eprintln!(
                     "{}",
                     serde_json::json!({
@@ -2492,6 +2564,25 @@ impl CaptureManager {
         // worker toute sa vie. Refus = erreur explicite, aucun nettoyage.
         let worker_lock = WorkerLock::try_acquire(&base)?;
         let worker_state = self.worker_state(&worker)?;
+        // X2b-4d-3c (K7) — verrou tenu : seul écrivain du répertoire d'époques.
+        let n3_epochs = worker_state.n3_epochs.lock().unwrap().clone();
+        if let Some(source) = n3_epochs {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir_all(&source.events_dir).map_err(display_error)?;
+            fs::set_permissions(&source.events_dir, fs::Permissions::from_mode(0o700))
+                .map_err(display_error)?;
+            let removed = n3_epoch_file::remove_stale_temporaries(&source.events_dir)
+                .map_err(display_error)?;
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "CONTINUOUS_N3_EPOCHS_READY",
+                    "capture_id": worker.capture_id,
+                    "temporaries_removed": removed,
+                    "pcaps_without_events": n3_epoch_store::orphan_pcaps(&source)?,
+                })
+            );
+        }
         worker_state.stop.store(false, Ordering::Release);
         *worker_state.runtime_evidence.lock().unwrap() = config.runtime_pdu_evidence.clone();
         *worker_state.vtap_dirs.lock().unwrap() = config.vtap_out_dirs.clone();
@@ -3770,7 +3861,9 @@ impl CaptureManager {
         let quarantine_state = self.worker_state(worker)?;
         let quarantine_root = self.quarantine_root(worker);
         // M3d-2h-ii — worker vTAP seul : aucun balayage de la source dumpcap.
-        let vtap_only = quarantine_state.vtap_only.load(Ordering::Acquire);
+        // X2b-4d-3c — un worker d'époques n'a pas de source à balayer non plus.
+        let sourceless = quarantine_state.vtap_only.load(Ordering::Acquire)
+            || quarantine_state.inline_n3.load(Ordering::Acquire);
         // 2.7.6 (adjusted): the HMAC-SHA256 key is owned by this manager and
         // stays stable across probe restarts against the same key path, so
         // overlapping-append snapshots and restart-recovery datasets dedupe
@@ -4181,7 +4274,7 @@ impl CaptureManager {
             // safety-window expiry MUST keep the gate open —
             // `finalized_candidates_only` reclaims them by aging,
             // not by any directory mutation.
-            let dirs_mutated = if vtap_only {
+            let dirs_mutated = if sourceless {
                 false
             } else {
                 source_tree_mutated(&config.source_root, &mut dir_mtimes)?
@@ -4217,7 +4310,8 @@ impl CaptureManager {
                 // publié ouvre aussi la porte : sans cela, une source dumpcap
                 // inactive bloquait le déclencheur vTAP plus bas. Évalué en
                 // dernier, sans effet sur les déclencheurs.
-                || self.has_unpublished_vtap_pcap(&base);
+                || self.has_unpublished_vtap_pcap(&base)
+                || self.has_unpublished_n3_epoch(&base);
             if !scan_needed {
                 // Nothing changed on disk — behave as a quiet idle
                 // tick: backoff, sleep, continue.
@@ -4230,7 +4324,7 @@ impl CaptureManager {
                 thread::sleep(gate_sleep);
                 continue;
             }
-            let discovered = if vtap_only {
+            let discovered = if sourceless {
                 // M3d-2h-ii — aucun segment dumpcap pour un worker vTAP seul.
                 Ok(SourceDiscovery::default())
             } else {
@@ -5044,6 +5138,19 @@ impl CaptureManager {
                     );
                     changed = true;
                 }
+            }
+            // X2b-4d-3c — de même pour une époque N3 en ligne, au plus une fois
+            // par période.
+            if !changed && self.trigger_n3_publication(&base) {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "CONTINUOUS_N3_EPOCHS_TRIGGER_PUBLICATION",
+                        "cycle_id": continuous_cycle_id,
+                        "capture_id": worker.capture_id,
+                    })
+                );
+                changed = true;
             }
             let mut published = !changed;
             if changed {
@@ -14605,8 +14712,11 @@ fn work_bytes(base: &Path) -> u64 {
         // publication dès qu'il dépassait `max_owned_bytes - 64 Mio` (lab,
         // 23/11 13:33 → 24/11 07:28). Même erreur de catégorie que
         // `.dataset.rollback.*` en 2.11.3.
+        // X2b-4d-3c — `epochs/` : écrites, citées par les événements publiés,
+        // gardées ; jamais « en vol ». Même erreur de catégorie que `archive/`.
         let excluded = name == "dataset"
             || name == "archive"
+            || name == "epochs"
             || name == ".dataset-next"
             || name == ".dataset-previous"
             || name.starts_with(".dataset-gc-")
