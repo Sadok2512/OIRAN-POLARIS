@@ -8,6 +8,10 @@
 
 - Versioned reference dataset: the 64 packet references of `oiran_events.jsonl` cite `datasets/…`, from the API storage directory as the call flow does, instead of `OIRAN/datasets/…`, which was never found. Event identities do not depend on this path. No code served in production changes.
 
+## oiran-api 2.26.4 — version of live-probe unchanged by derogation (order #10 7327406316)
+
+- `live-probe`: code changed (P20, P21), version kept at 0.7.21 by derogation of the cœur, because a new version changes the reuse key of the call flows and would rebuild them all at the first publication, while no decoded result changes and the code acts only with a `polaris.toml`. The first lot that changes a decoded result of `live-probe` changes its version.
+
 ## oiran-api 2.26.4 — a refused vTAP worker leaves no state (P21, order #10 7326951282)
 
 - The mode of a vTAP-only worker is set, or cleared for an ordinary worker, only once the worker lock is held. Until now a refused vTAP start left it set, and the next ordinary start of the same probe did not scan its source. No effect without a declared vTAP probe.
