@@ -2,7 +2,7 @@
 
 ## Unreleased — in-line N3 aggregation, step X1b (programme X, order #10 7317540592)
 
-- `oiran_decode::PacketDecoder`: GTP-U decoding packet by packet, without a file (N3, S1-U, S5-U), with the same events in the same order as `decode_capture_streaming`; its state is bounded by the incremental ordinal rule. The routed UDP branch of `decode_core` moves unchanged into `routed_udp_events`, shared by both.
+- `oiran_decode::PacketDecoder`: GTP-U decoding packet by packet, without a file (N3, S1-U, S5-U), with the same events in the same order as `decode_capture_streaming`. Its state is **not** bounded: tunnel RTP flows and their ordinals grow until `finish`, the only place that emits RTP events (to be bounded in X2). After a sink error the caller may go on with the next packet, unlike the file decoder, which stops. The routed UDP branch of `decode_core` moves unchanged into `routed_udp_events`, shared by both.
 - `PacketDecoder::classify` + `decoder_gtpu::classify` + `N3FlowAggregator::observe_classified`: a packet of an already open flow updates its counters without building its event. Everything that could emit another event is always decoded: unknown direction, other traffic, errors, and **any inner IPv4/UDP packet** (SIP and RTP inside the tunnel); echoes never have a flow.
 - Declared: classification uses the decoder's own parsing rules (`parse`, `transport_view`), not `packet-classifier`, whose rules differ (Ethernet only, no SLL2, other extension checks). It still allocates (addresses, TEID key, reference): no throughput claim, X8 measures. Event format and decoder versions unchanged.
 - `PacketSource::poll`: an error does not mean that nothing was delivered; only the counters say so.

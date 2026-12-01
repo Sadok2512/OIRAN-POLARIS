@@ -1183,7 +1183,15 @@ pub struct ClassifiedGtpu {
 /// paquet, sans fichier : mêmes événements, dans le même ordre, que
 /// [`decode_capture_streaming`] pour la même suite de paquets. Plans N3,
 /// S1-U et S5-U. Les ordinaux suivent la règle de la reprise (oubliés au
-/// paquet suivant, sauf ceux qui ouvrent un flux RTP) : l'état est borné.
+/// paquet suivant, sauf ceux qui ouvrent un flux RTP).
+///
+/// L'état N'EST PAS borné (CLAUDE1 7317777523, F1) : les flux RTP du tunnel
+/// et leurs ordinaux croissent jusqu'à `finish`, qui seul émet les événements
+/// RTP. Une source qui ne finit pas doit être bornée par l'appelant (X2).
+///
+/// Après une erreur du puits, les événements restants du paquet sont perdus ;
+/// contrairement au décodage de fichier, qui s'arrête là, l'appelant peut
+/// poursuivre avec le paquet suivant : c'est à lui de s'arrêter.
 pub struct PacketDecoder {
     config: DecodeConfig,
     state: DecodeState,

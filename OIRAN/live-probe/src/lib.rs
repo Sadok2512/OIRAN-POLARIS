@@ -23981,6 +23981,151 @@ Content-Length: 0\r\n\
         frame
     }
 
+    /// X1b — capture des trames : chemin, `capture_id`, paquets relus.
+    fn x1b_capture(
+        root: &Path,
+        frames: &[Vec<u8>],
+    ) -> (PathBuf, String, Vec<capture_pcap::CapturePacket>) {
+        let mut bytes = Vec::new();
+        for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65_535, 1] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for (index, frame) in frames.iter().enumerate() {
+            let length = frame.len() as u32;
+            for word in [1_795_200_000, index as u32 * 1_000, length, length] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes.extend_from_slice(frame);
+        }
+        let pcap = root.join("x1b.pcap");
+        fs::write(&pcap, &bytes).unwrap();
+        let capture_id = format!("sha256:{}", sha256_hex_file(&pcap).unwrap());
+        let packets = capture_pcap::read_capture(&pcap, &capture_id)
+            .unwrap()
+            .packets;
+        assert_eq!(packets.len(), frames.len());
+        (pcap, capture_id, packets)
+    }
+
+    /// X1b — agrégats, keepalives et autres événements d'une capture, et
+    /// nombre de paquets absorbés par la voie classée.
+    fn x1b_run(
+        (pcap, capture_id, packets): &(PathBuf, String, Vec<capture_pcap::CapturePacket>),
+        interface: &str,
+        endpoints: &HashMap<String, String>,
+        classified: bool,
+    ) -> (Vec<String>, Vec<String>, Vec<String>, usize) {
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let mut decoder = oiran_decode::PacketDecoder::new(DecodeConfig {
+            input: pcap.clone(),
+            capture_id: capture_id.clone(),
+            interface: interface.into(),
+            endpoints: endpoints.clone(),
+            stable_source_file: "x1b.pcap".into(),
+        })
+        .unwrap();
+        let mut keepalive = KeepaliveAggregator::default();
+        let mut aggregator = N3FlowAggregator::default();
+        let mut others = Vec::new();
+        let mut absorbed = 0;
+        for packet in packets {
+            if classified {
+                let class = decoder.classify(packet);
+                if class.is_some_and(|class| aggregator.observe_classified(&class)) {
+                    absorbed += 1;
+                    continue;
+                }
+            }
+            decoder
+                .decode(packet, &key, |event| match keepalive.observe(event)? {
+                    Some(event) if event.protocol == Protocol::Gtpu => aggregator.observe(event),
+                    Some(event) => {
+                        others.push(event.to_json());
+                        Ok(())
+                    }
+                    None => Ok(()),
+                })
+                .unwrap();
+        }
+        decoder
+            .finish(|event| {
+                others.push(event.to_json());
+                Ok(())
+            })
+            .unwrap();
+        let lines = |events: Vec<NormalizedEvent>| {
+            let mut lines = events
+                .iter()
+                .map(NormalizedEvent::to_json)
+                .collect::<Vec<_>>();
+            lines.sort();
+            lines
+        };
+        (
+            lines(aggregator.finish()),
+            lines(keepalive.finish()),
+            others,
+            absorbed,
+        )
+    }
+
+    /// X1b (CLAUDE1 7317777523, F2) — direction donnée par les rôles des
+    /// extrémités (adresses internes hors des plages UE), sur les trois plans
+    /// GTP-U ; UE puis destination divergentes ; End Marker, Error Indication.
+    #[test]
+    fn classified_packets_follow_the_tunnel_roles_on_every_plane_x1b() {
+        let root = temporary_root("x1b-roles");
+        let (near, far, far2) = ([10, 77, 11, 13], [10, 77, 22, 13], [10, 77, 22, 14]);
+        let (a, b, c) = ([192, 0, 2, 1], [192, 0, 2, 2], [192, 0, 2, 3]);
+        let frames = vec![
+            x1b_frame((near, far), 255, 1, None, (a, b, 1)),
+            x1b_frame((near, far), 255, 1, None, (a, b, 1)),
+            // Autre UE sur le même tunnel.
+            x1b_frame((near, far), 255, 1, None, (c, b, 1)),
+            x1b_frame((near, far), 255, 2, None, (a, b, 1)),
+            // Autre destination, même rôle.
+            x1b_frame((near, far2), 255, 2, None, (a, b, 1)),
+            x1b_frame((near, far), 254, 1, None, (a, b, 1)),
+            x1b_frame((near, far), 254, 1, None, (a, b, 1)),
+            x1b_frame((near, far), 26, 0, None, (a, b, 1)),
+            x1b_frame((near, far), 26, 0, None, (a, b, 1)),
+            x1b_frame((near, far), 255, 5, None, (a, b, 1)),
+            x1b_frame((near, far), 255, 5, None, (a, b, 1)),
+        ];
+        let capture = x1b_capture(&root, &frames);
+        for (interface, near_role, far_role, wanted_duplex) in [
+            ("N3", "gNB", "UPF", 1),
+            ("S1-U", "eNB", "SGW-U", 0),
+            ("S5-U", "SGW-U", "PGW-U", 0),
+        ] {
+            let endpoints = HashMap::from([
+                ("10.77.11.13".to_owned(), near_role.to_owned()),
+                ("10.77.22.13".to_owned(), far_role.to_owned()),
+                ("10.77.22.14".to_owned(), far_role.to_owned()),
+            ]);
+            let decoded = x1b_run(&capture, interface, &endpoints, false);
+            let classified = x1b_run(&capture, interface, &endpoints, true);
+            assert_eq!(classified.0, decoded.0, "{interface}");
+            assert_eq!(
+                (&classified.1, &classified.2),
+                (&decoded.1, &decoded.2),
+                "{interface}"
+            );
+            assert_eq!(decoded.0.len(), 5, "{interface}");
+            assert!(
+                decoded.0.iter().all(|line| line.contains("UPLINK")),
+                "{interface}"
+            );
+            let duplex = decoded
+                .0
+                .iter()
+                .filter(|line| line.contains("aggregate_duplex_consistent"))
+                .count();
+            assert_eq!(duplex, wanted_duplex, "{interface}");
+            assert_eq!((decoded.3, classified.3), (0, 6), "{interface}");
+        }
+    }
+
     /// X1b (chantier X, ordre #10 7317540592) — alimenté par paquets classés
     /// quand c'est possible, l'agrégateur rend exactement les événements de
     /// la voie entièrement décodée, et aucun autre événement n'est perdu :
@@ -23988,7 +24133,6 @@ Content-Length: 0\r\n\
     /// résolue ensuite, écho, SIP du tunnel.
     #[test]
     fn classified_packets_give_the_decoded_aggregates_x1b() {
-        let root = temporary_root("x1b-classified");
         let (gnb, upf, other) = ([10, 77, 11, 13], [10, 77, 22, 13], [10, 77, 22, 14]);
         let (ue, server, unknown) = ([10, 45, 0, 2], [10, 77, 24, 40], [192, 0, 2, 1]);
         let up = |qfi| x1b_frame((gnb, upf), 255, 1, qfi, (ue, server, 1));
@@ -24018,82 +24162,10 @@ Content-Length: 0\r\n\
             x1b_frame((gnb, upf), 255, 4, None, (ue, server, 1)),
             x1b_frame((upf, gnb), 255, 4, None, (server, ue, 1)),
         ];
-        let mut bytes = Vec::new();
-        for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65_535, 1] {
-            bytes.extend_from_slice(&word.to_le_bytes());
-        }
-        for (index, frame) in frames.iter().enumerate() {
-            let length = frame.len() as u32;
-            for word in [1_795_200_000, index as u32 * 1_000, length, length] {
-                bytes.extend_from_slice(&word.to_le_bytes());
-            }
-            bytes.extend_from_slice(frame);
-        }
-        let pcap = root.join("x1b.pcap");
-        fs::write(&pcap, &bytes).unwrap();
-        let capture_id = format!("sha256:{}", sha256_hex_file(&pcap).unwrap());
-        let packets = capture_pcap::read_capture(&pcap, &capture_id)
-            .unwrap()
-            .packets;
-        assert_eq!(packets.len(), frames.len());
-        let key = PseudonymKey::from_bytes([7; 32]);
-        let run = |classified: bool| {
-            let mut decoder = oiran_decode::PacketDecoder::new(DecodeConfig {
-                input: pcap.clone(),
-                capture_id: capture_id.clone(),
-                interface: "N3".into(),
-                endpoints: HashMap::new(),
-                stable_source_file: "x1b.pcap".into(),
-            })
-            .unwrap();
-            let mut keepalive = KeepaliveAggregator::default();
-            let mut aggregator = N3FlowAggregator::default();
-            let mut others = Vec::new();
-            let mut absorbed = 0;
-            for packet in &packets {
-                if classified {
-                    let class = decoder.classify(packet);
-                    if class.is_some_and(|class| aggregator.observe_classified(&class)) {
-                        absorbed += 1;
-                        continue;
-                    }
-                }
-                decoder
-                    .decode(packet, &key, |event| match keepalive.observe(event)? {
-                        Some(event) if event.protocol == Protocol::Gtpu => {
-                            aggregator.observe(event)
-                        }
-                        Some(event) => {
-                            others.push(event.to_json());
-                            Ok(())
-                        }
-                        None => Ok(()),
-                    })
-                    .unwrap();
-            }
-            decoder
-                .finish(|event| {
-                    others.push(event.to_json());
-                    Ok(())
-                })
-                .unwrap();
-            let lines = |events: Vec<NormalizedEvent>| {
-                let mut lines = events
-                    .iter()
-                    .map(NormalizedEvent::to_json)
-                    .collect::<Vec<_>>();
-                lines.sort();
-                lines
-            };
-            (
-                lines(aggregator.finish()),
-                lines(keepalive.finish()),
-                others,
-                absorbed,
-            )
-        };
-        let decoded = run(false);
-        let classified = run(true);
+        let root = temporary_root("x1b-classified");
+        let capture = x1b_capture(&root, &frames);
+        let decoded = x1b_run(&capture, "N3", &HashMap::new(), false);
+        let classified = x1b_run(&capture, "N3", &HashMap::new(), true);
         assert_eq!(classified.0, decoded.0, "agrégats N3");
         assert_eq!(classified.1, decoded.1, "keepalives");
         assert_eq!(classified.2, decoded.2, "autres événements");
