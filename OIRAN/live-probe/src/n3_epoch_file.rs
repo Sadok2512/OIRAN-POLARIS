@@ -85,18 +85,22 @@ impl EpochPackets {
         self.kept.is_empty()
     }
 
-    /// Garde le dernier paquet arrivé, une fois de plus s'il l'est déjà, et
-    /// rend son numéro. `None` si la garde est refusée.
+    /// Garde le paquet `number`, une fois de plus s'il l'est déjà, et rend ce
+    /// numéro. Un paquet n'est gardé qu'à son arrivée : après, ses octets sont
+    /// perdus et la demande est comptée. `None` si la garde est refusée.
     pub fn keep(
         &mut self,
-        _number: u64,
+        number: u64,
         packet: &SourcePacket<'_>,
         interface_id: u32,
     ) -> Option<u64> {
-        let number = self.arrivals;
         if let Some(kept) = self.kept.get_mut(&number) {
             kept.holders += 1;
             return Some(number);
+        }
+        if number != self.arrivals {
+            self.unavailable += 1;
+            return None;
         }
         let known = usize::try_from(interface_id).is_ok_and(|id| id < self.link_types.len());
         let timestamp_ns = u64::try_from(packet.timestamp_ns).ok();
@@ -133,7 +137,7 @@ impl EpochPackets {
         }
     }
 
-    /// Dernier paquet d'un flux : garde le dernier paquet arrivé à la place de
+    /// Dernier paquet d'un flux : garde le paquet `number` à la place de
     /// `previous`. Au plafond, la place de `previous` sert si rien d'autre ne
     /// le tient ; sinon le flux n'a plus de dernier paquet gardé.
     pub fn keep_instead(
