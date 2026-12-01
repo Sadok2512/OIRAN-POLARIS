@@ -93,9 +93,12 @@ capture, ni une autre racine. Pas d'`[endpoints]` : hors de cette procédure.
 Deux poses séparées, chacune avec son LAB_LOCK et son gate. **A avant B** : si A
 change quoi que ce soit, B n'a pas lieu.
 
-0. **Sur banc, hors service** : le fichier exact de B, avec une copie
-   synthétique, par `m3d2_two_probe_bench.sh`. Les phases C2 à C4 et C6 doivent
-   passer avec le binaire **servi**.
+0. **Sur banc, hors service** : `m3d2_two_probe_bench.sh` (branche de banc,
+   `9880a93`), phases C6 et C2C3C4C8, avec le binaire **servi**. Ce banc écrit
+   **son propre** `polaris.toml` : il prouve le mode à deux sondes, pas le
+   fichier de B. Le fichier de B se vérifie à part, en le faisant charger par le
+   binaire servi dans un espace de banc où ses chemins existent. Le binaire y
+   écrit une clé jetable : exécutant selon 7315879446 §2.
 1. **Relevé d'avant** (§6).
 2. **Étape A** : poser le fichier local seul, redémarrer, gate A.
 3. Attendre **deux publications** en A.
