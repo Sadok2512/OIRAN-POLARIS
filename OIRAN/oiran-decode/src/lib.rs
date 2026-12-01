@@ -1123,7 +1123,10 @@ where
 }
 
 fn validate_config(config: &DecodeConfig) -> Result<(), String> {
-    if !config.capture_id.starts_with("sha256:") || config.capture_id.len() != 71 {
+    // X2a — une époque N3 en ligne n'est admise que sur les plans GTP-U.
+    let inline_n3 = matches!(config.interface.as_str(), "N3" | "S1-U" | "S5-U")
+        && event_schema::valid_inline_n3_capture_id(&config.capture_id);
+    if !inline_n3 && (!config.capture_id.starts_with("sha256:") || config.capture_id.len() != 71) {
         return Err("capture ID must be sha256: followed by 64 hex digits".into());
     }
     if !matches!(

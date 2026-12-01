@@ -9885,12 +9885,17 @@ fn for_each_packet_reference(
 
 fn packet_id_for(event: &Value, reference: &Value) -> String {
     let capture_id = event["capture_id"].as_str().unwrap_or("unknown");
-    let capture_tag = capture_id
-        .strip_prefix("sha256:")
-        .unwrap_or(capture_id)
-        .chars()
-        .take(12)
-        .collect::<String>();
+    // X2a — les 12 premiers caractères d'une époque N3 en ligne sont les mêmes
+    // pour toutes les époques d'une sonde : l'étiquette vient du haché de
+    // l'identifiant entier. Les autres identifiants sont inchangés.
+    let hashed;
+    let tag_source = if capture_id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX) {
+        hashed = sha256_hex(capture_id.as_bytes());
+        hashed.as_str()
+    } else {
+        capture_id.strip_prefix("sha256:").unwrap_or(capture_id)
+    };
+    let capture_tag = tag_source.chars().take(12).collect::<String>();
     let number = reference["packet_number"].as_u64().unwrap_or(0);
     format!("pkt-{capture_tag}-{number}")
 }

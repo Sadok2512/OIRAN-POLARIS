@@ -6615,6 +6615,8 @@ impl CaptureManager {
         } else {
             &current
         };
+        // X2a — refus avant toute modification.
+        refuse_inline_n3_dataset(effective, "REPAIR_REFUSED_INLINE_N3_DATASET")?;
         refuse_fragmented_dataset(effective, "REPAIR_REFUSED_FRAGMENTED_DATASET")?;
         if !effective.join("oiran_events.jsonl").is_file() {
             return Err(format!(
@@ -10546,6 +10548,51 @@ fn dataset_callflows_dir(dataset_dir: &Path, dataset: &LiveDataset) -> PathBuf {
     dataset_dir.join(dataset.callflows_path.as_deref().unwrap_or("callflows"))
 }
 
+/// X2a (ordre #10 7317860467) — refuse un jeu qui porte au moins un événement
+/// d'une époque N3 en ligne (`n3:`) : la reprise et la réparation ne
+/// reconnaissent que les captures `sha256:` et perdraient ces événements.
+/// Lit `oiran_events.jsonl` et tous les fragments, en flux ; un fichier
+/// absent n'en porte pas.
+fn refuse_inline_n3_dataset(dataset_dir: &Path, code: &str) -> Result<(), String> {
+    let mut files = vec![dataset_dir.join("oiran_events.jsonl")];
+    match fs::read_dir(dataset_dir.join("event-shards")) {
+        Ok(entries) => {
+            for entry in entries {
+                files.push(entry.map_err(display_error)?.path());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(display_error(error)),
+    }
+    let marker = format!("\"{}", event_schema::INLINE_N3_CAPTURE_PREFIX);
+    for path in files {
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(display_error(error)),
+        };
+        for line in BufReader::with_capacity(STREAM_CHUNK_BYTES, file).lines() {
+            let line = line.map_err(display_error)?;
+            if !line.contains(&marker) {
+                continue;
+            }
+            // Une ligne illisible qui porte le préfixe est refusée aussi.
+            let inline = serde_json::from_str::<Value>(&line).map_or(true, |value| {
+                value["capture_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX))
+            });
+            if inline {
+                return Err(format!(
+                    "{code}: le jeu {} porte des événements N3 en ligne ; cet outil ne lit que les captures sha256. Rien n'a été modifié.",
+                    dataset_dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 2.21.146 (essai hors lab d'archivage, #9 7085580313 ; ordre cœur #9
 /// 7085626859) — la restauration et la réparation datent d'avant les
 /// fragments d'events : elles ne lisent que `dataset/oiran_events.jsonl`,
@@ -12100,6 +12147,10 @@ pub fn recover_repair_staging(capture_root: &Path) -> Result<RepairRecoveryRepor
             "RECOVERY_BASE_MISSING: {}",
             base.display()
         ));
+    }
+    // X2a — refus avant toute modification.
+    for name in ["dataset", ".dataset-next", ".dataset-previous"] {
+        refuse_inline_n3_dataset(&base.join(name), "RECOVERY_REFUSED_INLINE_N3_DATASET")?;
     }
     let mut report = RepairRecoveryReport::default();
 
