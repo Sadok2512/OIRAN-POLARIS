@@ -11,6 +11,7 @@ use decoder_gtpv2c::Gtpv2cDecoder;
 use decoder_ngap::NgapDecoder;
 use decoder_pfcp::PfcpDecoder;
 use decoder_rtp::RtpFlowAggregator;
+pub use decoder_rtp::SdpTable;
 use decoder_s1ap::S1apDecoder;
 use decoder_sbi::{decode_connections, decode_connections_with_carry, SbiDecodeReport};
 pub use decoder_sbi::{SbiCarryContext, SbiCarryMetrics, DEFAULT_HPACK_CARRY_MAX_CONNECTIONS};
@@ -1185,9 +1186,10 @@ pub struct ClassifiedGtpu {
 /// S1-U et S5-U. Les ordinaux suivent la règle de la reprise (oubliés au
 /// paquet suivant, sauf ceux qui ouvrent un flux RTP).
 ///
-/// L'état N'EST PAS borné (CLAUDE1 7317777523, F1) : les flux RTP du tunnel
-/// et leurs ordinaux croissent jusqu'à `finish`, qui seul émet les événements
-/// RTP. Une source qui ne finit pas doit être bornée par l'appelant (X2).
+/// Sans `with_max_rtp_flows`, l'état N'EST PAS borné (CLAUDE1 7317777523,
+/// F1) : les flux RTP du tunnel et leurs ordinaux croissent jusqu'à `finish`,
+/// qui seul émet les événements RTP. Une source qui ne finit pas emploie un
+/// décodeur par époque, plafonné, et `decode_sharing`.
 ///
 /// Après une erreur du puits, les événements restants du paquet sont perdus ;
 /// contrairement au décodage de fichier, qui s'arrête là, l'appelant peut
@@ -1311,6 +1313,37 @@ impl PacketDecoder {
             &mut sink_error,
         );
         sink_error.map_or(Ok(()), Err)
+    }
+
+    /// X2b-3 (chantier X, ordre #10 7317860467) — plafonne les flux RTP du
+    /// tunnel. Les ordinaux retenus le sont aussi : un par flux accepté.
+    pub fn with_max_rtp_flows(mut self, max_flows: usize) -> Self {
+        let aggregator = std::mem::take(&mut self.state.rtp_aggregator);
+        self.state.rtp_aggregator = aggregator.with_max_flows(max_flows);
+        self
+    }
+
+    /// X2b-3 — paquets RTP refusés par le plafond de flux.
+    pub fn refused_rtp_flow_packets(&self) -> u64 {
+        self.state.rtp_aggregator.refused_flow_packets()
+    }
+
+    /// X2b-3 — `decode` avec une table SDP partagée entre époques : un appel
+    /// annoncé dans une époque est suivi dans les suivantes.
+    pub fn decode_sharing<F>(
+        &mut self,
+        table: &mut SdpTable,
+        packet: &CapturePacket,
+        pseudonym_key: &PseudonymKey,
+        sink: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(NormalizedEvent) -> Result<(), String>,
+    {
+        self.state.rtp_aggregator.swap_sdp(table);
+        let outcome = self.decode(packet, pseudonym_key, sink);
+        self.state.rtp_aggregator.swap_sdp(table);
+        outcome
     }
 
     /// Clôt : émet un événement par flux RTP du tunnel. Rend le nombre total
@@ -1574,6 +1607,15 @@ fn register_sdp_flows_from_sip(
                 }
                 _ => {}
             }
+        }
+        // X2b-3 — sans effet sur une table sans expiration (fichier).
+        let now_ns = event.timestamp.unix_nanoseconds().unwrap_or_default();
+        aggregator.advance_sdp_clock(u64::try_from(now_ns).unwrap_or_default());
+        if let Some(cid) = call_id
+            .as_deref()
+            .filter(|_| event.message_name.eq_ignore_ascii_case("BYE"))
+        {
+            aggregator.end_sdp_call(cid);
         }
         if let (Some(ip), Some(port), Some(cid)) = (sdp_c, sdp_port, call_id) {
             aggregator.register_sdp_flow(decoder_rtp::SdpFlowRegistration {
@@ -1936,6 +1978,61 @@ Content-Length: 0\r\n\
         let _ = std::fs::remove_file(path);
         assert_eq!(classified, 3, "ICMP montant, descendant, montant");
         assert_eq!(unclassified, packets.len() - 3);
+    }
+
+    /// X2b-3 — INVITE en époque 1, RTP en époque 2 : avec la table partagée,
+    /// l'époque 2 rend ses flux, sous sa propre capture ; sans elle, l'appel
+    /// est invisible. Le plafond de flux compte ce qu'il refuse.
+    #[test]
+    fn a_call_announced_in_one_epoch_is_followed_in_the_next_x2b3() {
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let (path, packets, config) = x1b_capture("epochs", &synthetic_n3_voice_capture());
+        let _ = std::fs::remove_file(path);
+        // Cinq paquets de données puis l'INVITE ; le reste est la suite.
+        let (first, second) = packets.split_at(6);
+        let epoch = |digit: &str| {
+            let mut config = config.clone();
+            config.capture_id = format!("sha256:{}", digit.repeat(64));
+            PacketDecoder::new(config).unwrap()
+        };
+        let feed = |decoder: &mut PacketDecoder, table: &mut SdpTable, list: &[CapturePacket]| {
+            for packet in list {
+                decoder
+                    .decode_sharing(table, packet, &key, |_| Ok(()))
+                    .unwrap();
+            }
+        };
+        let rtp = |decoder: PacketDecoder| {
+            let mut captures = Vec::new();
+            decoder
+                .finish(|event| {
+                    captures.push(event.capture_id);
+                    Ok(())
+                })
+                .unwrap();
+            captures
+        };
+        let mut table = SdpTable::bounded(8);
+        let mut opening = epoch("1");
+        feed(&mut opening, &mut table, first);
+        assert_eq!(table.len(), 1);
+        assert!(rtp(opening).is_empty(), "aucun média en époque 1");
+        let mut following = epoch("2");
+        feed(&mut following, &mut table, second);
+        assert_eq!(following.refused_rtp_flow_packets(), 0);
+        let wanted = format!("sha256:{}", "2".repeat(64));
+        assert_eq!(rtp(following), vec![wanted; 2]);
+        assert_eq!((table.len(), table.evicted()), (1, 0));
+        let mut blind = epoch("3");
+        feed(&mut blind, &mut SdpTable::bounded(8), second);
+        assert!(
+            rtp(blind).is_empty(),
+            "sans la table, l'appel est invisible"
+        );
+        let mut capped = epoch("4").with_max_rtp_flows(1);
+        feed(&mut capped, &mut table, second);
+        assert_eq!(capped.refused_rtp_flow_packets(), 40);
+        assert_eq!(rtp(capped).len(), 1);
     }
 
     /// Trame Ethernet/IPv4/UDP, sans tunnel.
