@@ -24010,6 +24010,13 @@ Content-Length: 0\r\n\
             x1b_frame((gnb, upf), 1, 0, None, (ue, server, 1)),
             x1b_frame((gnb, upf), 255, 1, None, (ue, server, 17)),
             up(None),
+            // TEID des deux directions : l'inconnu reste à part jusqu'au
+            // paquet connu suivant, qui doit donc être décodé.
+            x1b_frame((gnb, upf), 255, 4, None, (ue, server, 1)),
+            x1b_frame((upf, gnb), 255, 4, None, (server, ue, 1)),
+            x1b_frame((gnb, upf), 255, 4, None, (unknown, server, 1)),
+            x1b_frame((gnb, upf), 255, 4, None, (ue, server, 1)),
+            x1b_frame((upf, gnb), 255, 4, None, (server, ue, 1)),
         ];
         let mut bytes = Vec::new();
         for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65_535, 1] {
@@ -24092,16 +24099,16 @@ Content-Length: 0\r\n\
         assert_eq!(classified.2, decoded.2, "autres événements");
         assert_eq!(
             (decoded.0.len(), decoded.1.len(), decoded.2.len()),
-            (3, 1, 1)
+            (5, 1, 1)
         );
         let duplex = decoded
             .0
             .iter()
             .filter(|line| line.contains("aggregate_duplex_consistent"))
             .count();
-        assert_eq!(duplex, 1, "seul le TEID 1 garde ses extrémités et son UE");
-        // Montants 3, 4 et 13 ; descendants 5 et 6 ; TEID 3 : 9.
-        assert_eq!((decoded.3, classified.3), (0, 6));
+        assert_eq!(duplex, 2, "TEID 1 montant et TEID 4 descendant seulement");
+        // Montants 3, 4 et 13 ; descendants 5 et 6 ; TEID 3 : 9 ; TEID 4 : 18.
+        assert_eq!((decoded.3, classified.3), (0, 7));
     }
 
     /// X1 (chantier X, ordre #10 7316872544 §3) — l'agrégateur GTP-U sorti
