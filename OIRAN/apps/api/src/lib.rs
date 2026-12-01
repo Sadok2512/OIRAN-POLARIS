@@ -15303,6 +15303,94 @@ mod tests {
         );
     }
 
+    /// X2b-2b (ordre #10 7324210516, C1) — le numéro d'un paquet d'époque N3 en
+    /// ligne n'est pas un rang dans un fichier : sans index, la dissection
+    /// refuse, source lisible comprise.
+    #[tokio::test]
+    async fn an_inline_n3_packet_is_not_dissected_without_an_index_x2b2b() {
+        let mut state = operator_state();
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        let mut flow = state
+            .inner
+            .flows
+            .values()
+            .find(|flow| {
+                flow.events.iter().any(|event| {
+                    event.packet_references.iter().any(|reference| {
+                        resolve_source_path(&state, &reference.source_file).is_file()
+                    })
+                })
+            })
+            .expect("reference dataset must expose a readable packet source")
+            .clone();
+        flow.session_id = "inline-n3-session".into();
+        flow.events.retain(|event| {
+            event
+                .packet_references
+                .iter()
+                .any(|reference| resolve_source_path(&state, &reference.source_file).is_file())
+        });
+        flow.events.truncate(1);
+        flow.events[0].event_id = "inline-n3-event".into();
+        flow.events[0].capture_id = epoch.into();
+        flow.events[0].packet_references.truncate(1);
+        flow.events[0].packet_references[0].packet_number = 1;
+        let id = flow.session_id.clone();
+        let value = serde_json::to_value(&flow).unwrap();
+        let inner = Arc::get_mut(&mut state.inner).unwrap();
+        inner.flow_values.insert(id.clone(), value);
+        inner.flows.insert(id, flow);
+        let app = router(state, None);
+        for (number, code) in [(1, "PACKET_NOT_KEPT"), (2, "PACKET_OUT_OF_RANGE")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/packets/{epoch}/{number}/dissect"))
+                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(json_body(response).await["error"]["code"], code);
+        }
+    }
+
+    /// X2b-2b (ordre #10 7324210516, C1) — l'extraction d'identités n'ouvre
+    /// aucun fichier pour un paquet d'époque N3 en ligne : elle lirait un autre
+    /// paquet et attribuerait son identité. La source est volontairement
+    /// illisible : tshark échoue s'il est lancé, présent ou non.
+    #[test]
+    fn identities_never_read_an_inline_n3_packet_x2b2b() {
+        let state = state();
+        let mut flow = state
+            .inner
+            .flows
+            .values()
+            .find(|flow| {
+                let mut events = flow.events.iter();
+                events.any(|event| !event.packet_references.is_empty())
+            })
+            .unwrap()
+            .clone();
+        flow.events
+            .retain(|event| !event.packet_references.is_empty());
+        flow.events.truncate(1);
+        flow.events[0].packet_references.truncate(1);
+        flow.events[0].packet_references[0].source_file =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into();
+        let mut run = |capture_id: &str| {
+            flow.events[0].capture_id = capture_id.into();
+            tshark_identities(&state, "inline-n3-session", &flow, &|| false)
+                .map(|observations| observations.len())
+                .map_err(|_| ())
+        };
+        // Une capture de fichier reste lue : le refus est ciblé.
+        assert_eq!(run("sha256:file-capture"), Err(()));
+        assert_eq!(run("n3:oiran-vprobe-n3-01:20261201T163500Z"), Ok(0));
+    }
+
     #[tokio::test]
     async fn subscribers_include_lte_evidence_alongside_5g_flows() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
