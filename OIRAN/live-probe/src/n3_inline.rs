@@ -7,9 +7,6 @@
 //! entrée-sortie ici : une époque close est rendue à l'appelant, fichier non
 //! écrit. Rien n'appelle encore ce module.
 
-// Preuve : assemblage vide, interface complète.
-#![allow(dead_code, unused_imports)]
-
 use crate::n3_aggregate::N3FlowAggregator;
 use crate::n3_epoch::{n3_epoch_capture_id, EpochConfig, EpochCounters, EpochWindows, Placement};
 use crate::n3_epoch_file::{epoch_capture_packet, EpochPackets, MAX_EPOCH_FILE_BLOCKS};
@@ -210,19 +207,188 @@ impl InlineN3 {
         self.finish(closed)
     }
 
-    // Preuve : les paquets sont placés, rien n'est décodé ni gardé.
+    /// Place, décode et agrège un paquet de la source.
     pub fn on_packet(
         &mut self,
         packet: &SourcePacket<'_>,
-        _interface_id: u32,
+        interface_id: u32,
         now_ns: i128,
-        _pseudonym_key: &PseudonymKey,
+        pseudonym_key: &PseudonymKey,
     ) -> Result<(), String> {
-        self.windows.place(packet.timestamp_ns, now_ns, |_| None);
+        let link = usize::try_from(interface_id).ok();
+        let Some(link_type) = link.and_then(|id| self.config.link_types.get(id).copied()) else {
+            self.rejected += 1;
+            return Ok(());
+        };
+        let config = &self.config;
+        let placement = self.windows.place(packet.timestamp_ns, now_ns, |start| {
+            Epoch::open(config, start)
+        });
+        // En retard ou en avance : compté par les fenêtres.
+        let Placement::Open(start) = placement else {
+            return Ok(());
+        };
+        let Some(Some(epoch)) = self.windows.get_mut(start) else {
+            self.rejected += 1;
+            return Ok(());
+        };
+        let max_events = self.config.limits.max_events;
+        let interface = (interface_id, u32::from(link_type));
+        epoch.observe(packet, interface, max_events, &mut self.sdp, pseudonym_key)
+    }
+
+    fn finish(&mut self, closed: Vec<(u64, Option<Epoch>)>) -> Result<Vec<ClosedEpoch>, String> {
+        let mut epochs = Vec::new();
+        for (start, epoch) in closed {
+            if let Some(epoch) = epoch {
+                epochs.push(epoch.close(start, &mut self.boundaries)?);
+            }
+        }
+        Ok(epochs)
+    }
+}
+
+impl Epoch {
+    fn open(config: &InlineN3Config, start: u64) -> Option<Self> {
+        let capture_id = n3_epoch_capture_id(&config.probe_id, start)?;
+        let decode = config.decode_config(&capture_id);
+        let path = decode.input.clone();
+        let limits = config.limits;
+        Some(Self {
+            source_file: path.display().to_string(),
+            path,
+            decoder: PacketDecoder::new(decode)
+                .ok()?
+                .with_max_rtp_flows(limits.max_rtp_flows),
+            flows: N3FlowAggregator::default(),
+            keepalives: KeepaliveAggregator::default(),
+            events: Vec::new(),
+            packets: EpochPackets::new(
+                &capture_id,
+                config.link_types.clone(),
+                limits.max_kept_packets,
+            ),
+            last_kept: BTreeMap::new(),
+            refused_flow_packets: 0,
+            dropped_events: 0,
+            capture_id,
+        })
+    }
+
+    fn observe(
+        &mut self,
+        source: &SourcePacket<'_>,
+        (interface_id, link_type): (u32, u32),
+        max_events: usize,
+        sdp: &mut SdpTable,
+        pseudonym_key: &PseudonymKey,
+    ) -> Result<(), String> {
+        // Un seul appel numérote le paquet et le construit (Q1) : `source` ne
+        // change pas jusqu'à la fin de cette fonction.
+        let number = self.packets.arrive();
+        let (capture_id, file) = (&self.capture_id, &self.source_file);
+        let Some(packet) =
+            epoch_capture_packet(capture_id, file, number, source, interface_id, link_type)
+        else {
+            return Ok(());
+        };
+        if let Some(classified) = self.decoder.classify(&packet) {
+            if self.flows.observe_classified(&classified) {
+                let class = &classified.class;
+                let key = (
+                    u32::from(class.message_type),
+                    format!("0x{:08x}", class.teid),
+                    class.direction.as_str().to_string(),
+                );
+                self.keep_flow_packet(key, number, source, interface_id);
+                return Ok(());
+            }
+        }
+        let references = self.decoder.rtp_flow_references();
+        let mut decoded = Vec::new();
+        self.decoder
+            .decode_sharing(sdp, &packet, pseudonym_key, |event| {
+                decoded.push(event);
+                Ok(())
+            })?;
+        // Premier paquet d'un flux RTP : son événement, à la clôture, le cite.
+        if self.decoder.rtp_flow_references() > references {
+            self.packets.keep(number, source, interface_id);
+        }
+        for event in decoded {
+            let Some(event) = self.keepalives.observe(event)? else {
+                self.packets.keep(number, source, interface_id);
+                continue;
+            };
+            if event.protocol != Protocol::Gtpu {
+                if self.events.len() < max_events {
+                    self.events.push(event);
+                    self.packets.keep(number, source, interface_id);
+                } else {
+                    self.dropped_events += 1;
+                }
+                continue;
+            }
+            let mut identifiers = event.session_identifiers.iter();
+            let teid = identifiers.find(|item| item.name == "teid");
+            let key = (
+                event.message_type,
+                teid.map(|item| item.value.clone()).unwrap_or_default(),
+                event.direction.as_str().to_string(),
+            );
+            if self.flows.observe(event).is_ok() {
+                self.keep_flow_packet(key, number, source, interface_id);
+            } else {
+                // Seule erreur : le plafond de flux de l'agrégateur.
+                self.refused_flow_packets += 1;
+            }
+        }
         Ok(())
     }
 
-    fn finish(&mut self, _closed: Vec<(u64, Option<Epoch>)>) -> Result<Vec<ClosedEpoch>, String> {
-        Ok(Vec::new())
+    /// Premier et dernier paquet d'un flux. La clé est celle du paquet : un
+    /// flux de direction inconnue, résolu ensuite, garde aussi les siens.
+    fn keep_flow_packet(
+        &mut self,
+        key: FlowKey,
+        number: u64,
+        source: &SourcePacket<'_>,
+        interface_id: u32,
+    ) {
+        let packets = &mut self.packets;
+        let last = self.last_kept.entry(key).or_insert_with(|| {
+            packets.keep(number, source, interface_id);
+            None
+        });
+        *last = packets.keep_instead(*last, number, source, interface_id);
+    }
+
+    fn close(self, start: u64, boundaries: &mut EpochBoundaries) -> Result<ClosedEpoch, String> {
+        // P18 : avant `finish`, qui consomme le décodeur.
+        self.decoder.close_epoch(boundaries);
+        let report = EpochReport {
+            arrivals: self.packets.arrivals(),
+            refused_kept: self.packets.refused(),
+            unavailable: self.packets.unavailable(),
+            refused_flow_packets: self.refused_flow_packets,
+            refused_rtp_packets: self.decoder.refused_rtp_flow_packets(),
+            dropped_events: self.dropped_events,
+            transport_errors: self.decoder.transport_errors() as u64,
+        };
+        let mut events = self.events;
+        self.decoder.finish(|event| {
+            events.push(event);
+            Ok(())
+        })?;
+        events.extend(self.flows.finish());
+        events.extend(self.keepalives.finish());
+        Ok(ClosedEpoch {
+            start,
+            capture_id: self.capture_id,
+            path: self.path,
+            events,
+            packets: self.packets,
+            report,
+        })
     }
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — assembly of the in-line N3 epochs, step X2b-4c (programme X, order #10 7325548285)
+
+- New module `live-probe/src/n3_inline.rs`, called by nothing yet: a packet placed in its epoch is decoded, aggregated as by the continuous import, and kept when an event cites it; the RTP loss between two epochs is counted when an epoch closes. Kept packets, SIP events, RTP flows, SDP endpoints and idle media are bounded by configuration (provisional defaults), every refusal counted. SLL2 links are refused.
+- The bound between a loss and a discontinuity at an epoch boundary is now the one of the RTP flow (advance below 3,000).
+
 ## Unreleased — an in-line N3 epoch file names its epoch, step X2b-4b (programme X, P16, order #10 7325316740)
 
 - The pcapng file of an epoch carries `oiran-n3-epoch=<capture_id>` in the comment of its section header. The API reads the file only for that exact capture; a missing, repeated or different comment answers `PACKET_NOT_KEPT`. Nothing writes such files yet, so there is no earlier file to read.
