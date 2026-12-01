@@ -700,6 +700,96 @@ interfaces = [ { label = "SBI", device = "vtap", decoder = "sbi" } ]
         ));
     }
 
+    /// X4c-1 (ordre #10 7319794147) — l'appariement d'une sonde N3 en ligne à
+    /// sa sonde de contrôle est déclaré, jamais déduit.
+    #[test]
+    fn an_inline_n3_probe_names_its_control_probe_x4c1() {
+        let load = |probes: &str| {
+            let text = format!(
+                r#"
+[[probes]]
+id = "control-a"
+local = true
+engine = "pcap_rotating"
+
+[[probes]]
+id = "vtap-a"
+engine = "vtap"
+out_dir = "/tmp/vtap"
+{probes}"#
+            );
+            PolarisConfig::load_from_str(&text, &tmp_path("x4c1"))
+                .map_err(|error| error.to_string())
+        };
+        let n3 = |id: &str, engine: &str, control: &str, label: &str| {
+            format!(
+                r#"
+[[probes]]
+id = "{id}"
+engine = "{engine}"
+{control}
+interfaces = [{{ label = "{label}", device = "mirror0" }}]
+"#
+            )
+        };
+        let control = r#"control_probe = "control-a""#;
+        for engine in ["af_xdp", "live_interface"] {
+            assert!(load(&n3("n3-a", engine, control, "N3")).is_ok());
+        }
+        // Deux sondes N3 (deux liens) pour une sonde de contrôle.
+        let both = n3("n3-a", "af_xdp", control, "N3") + &n3("n3-b", "af_xdp", control, "N3");
+        assert!(load(&both).is_ok());
+        // Sans appariement : une sonde AF_PACKET reste ce qu'elle était.
+        assert!(load(&n3("live-a", "live_interface", "", "N2")).is_ok());
+        let target = |id: &str| format!(r#"control_probe = "{id}""#);
+        for (case, probes) in [
+            ("af_xdp sans appariement", n3("n3-a", "af_xdp", "", "N3")),
+            (
+                "cible inconnue",
+                n3("n3-a", "af_xdp", &target("absent-a"), "N3"),
+            ),
+            (
+                "cible elle-même",
+                n3("n3-a", "af_xdp", &target("n3-a"), "N3"),
+            ),
+            (
+                "cible vTAP",
+                n3("n3-a", "af_xdp", &target("vtap-a"), "N3"),
+            ),
+            (
+                "cible N3",
+                n3("n3-a", "af_xdp", control, "N3") + &n3("n3-b", "af_xdp", &target("n3-a"), "N3"),
+            ),
+            ("interface de contrôle", n3("n3-a", "af_xdp", control, "N2")),
+            ("moteur pcap", n3("n3-a", "pcap_rotating", control, "N3")),
+            (
+                "sans interface",
+                n3("n3-a", "af_xdp", control, "N3").replace("interfaces = [", "# ["),
+            ),
+        ] {
+            let error = load(&probes).err().unwrap_or_default();
+            assert!(error.contains("control_probe"), "{case}: {error:?}");
+        }
+        // Une sonde locale ne peut pas être la sonde N3.
+        let local = r#"
+[[probes]]
+id = "n3-a"
+local = true
+engine = "af_xdp"
+control_probe = "control-a"
+interfaces = [{ label = "N3", device = "mirror0" }]
+
+[[probes]]
+id = "control-a"
+engine = "pcap_rotating"
+"#;
+        let error = PolarisConfig::load_from_str(local, &tmp_path("x4c1-local"))
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("control_probe"), "{error:?}");
+    }
+
     /// 2.20.0 — chaque engine valide listé par `CaptureSourceKind`
     /// est accepté par le validateur (contrat partagé). Un alias
     /// (`pcap`, `af_packet`, …) est aussi accepté.
