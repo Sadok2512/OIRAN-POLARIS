@@ -24211,6 +24211,103 @@ Content-Length: 0\r\n\
         assert_eq!(represented, segment_gpdu_count, "callflow must account for every segment G-PDU");
     }
 
+    /// X1 (chantier X, ordre #10 7316872544 §3) — l'agrégateur GTP-U sorti
+    /// dans `n3_aggregate`, utilisé seul hors de la boucle d'import, rend un à
+    /// un les événements N3 de la publication continue du même pcap, avec le
+    /// même `capture_id` : lignes publiées identiques (`event_id`, compteurs,
+    /// `qfi`, références, sonde).
+    #[test]
+    fn the_extracted_n3_aggregator_matches_the_continuous_publication_x1() {
+        if skip_if_disk_too_full(
+            "the_extracted_n3_aggregator_matches_the_continuous_publication_x1",
+        ) {
+            return;
+        }
+        let root = temporary_root("x1-n3-parity");
+        let pcap_dir = root.join("pcaps");
+        fs::create_dir_all(&pcap_dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let pcap = pcap_dir.join("N3.pcapng");
+        fs::copy(fixture.join("N3.pcapng"), &pcap).unwrap();
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.join("mgr"),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        // Voie d'import : publication continue du worker local.
+        let local = manager.local_continuous_worker();
+        fs::create_dir_all(&local.base).unwrap();
+        let staging = local.base.join("staging-x1");
+        manager
+            .process_capture_into_selected_with_worker(
+                Some(local.clone()),
+                &local.capture_id,
+                local.dataset_id.clone(),
+                &pcap_dir,
+                &staging,
+                staging.display().to_string(),
+                &[spec(
+                    "N3",
+                    "br-oiran-n3",
+                    "GTP-U / UDP",
+                    "POLARIS N3 Docker bridge",
+                    "udp port 2152",
+                )],
+                None,
+                None,
+            )
+            .unwrap();
+        let is_aggregate =
+            |line: &str| line.contains("\"decoder_name\":\"live-probe-n3-flow-aggregator\"");
+        let mut published = Vec::new();
+        for entry in fs::read_dir(staging.join("event-shards")).unwrap() {
+            let shard = fs::read_to_string(entry.unwrap().path()).unwrap();
+            published.extend(
+                shard
+                    .lines()
+                    .filter(|line| is_aggregate(line))
+                    .map(str::to_owned),
+            );
+        }
+        // Voie seule : même décodage, mêmes agrégateurs, même sonde.
+        let capture_id = format!("sha256:{}", sha256_hex_file(&pcap).unwrap());
+        let stamp =
+            crate::capture_source::vprobe_stamp_for(Some(local.ingestion_probe_id().unwrap()));
+        let mut keepalive = KeepaliveAggregator::default();
+        let mut aggregator = crate::n3_aggregate::N3FlowAggregator::default();
+        decode_capture_streaming(
+            &DecodeConfig {
+                input: pcap.clone(),
+                capture_id,
+                interface: "N3".into(),
+                endpoints: endpoint_map(),
+                stable_source_file: "N3.pcapng".into(),
+            },
+            manager.pseudonym_key.as_ref(),
+            |event| match keepalive.observe(event)? {
+                Some(event) if event.protocol == Protocol::Gtpu => aggregator.observe(event),
+                _ => Ok(()),
+            },
+        )
+        .unwrap();
+        let mut standalone = aggregator
+            .finish()
+            .iter()
+            .map(|event| stamped_event_line(event, &stamp).unwrap())
+            .collect::<Vec<_>>();
+        published.sort();
+        standalone.sort();
+        assert!(
+            !published.is_empty(),
+            "la fixture N3 doit publier des flux agrégés"
+        );
+        assert_eq!(standalone, published);
+    }
+
     #[test]
     fn gtpu_aggregator_rekeys_first_unknown_packet_by_teid_and_resolved_direction_2_11_6() {
         let event = |id: &str, packet: u64, direction: event_schema::Direction| {
