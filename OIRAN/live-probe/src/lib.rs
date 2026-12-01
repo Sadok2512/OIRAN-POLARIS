@@ -12347,15 +12347,15 @@ fn archive_stale_captures(
     events_path: &Path,
     archive_root: &Path,
     cutoff: u64,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     if !events_path.is_file() {
-        return Ok(());
+        return Ok(0);
     }
     let capture_end = scan_capture_ends(events_path)?;
     let ends = capture_end.iter().map(|(cid, end)| (cid.as_str(), *end));
     let (stale, _inline_n3_kept) = stale_captures(ends, cutoff);
     if stale.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     // Build archive id = yyyymmddTHHMMSSZ + short sha of the sorted
     // capture_id list. Deterministic for the same stale set.
@@ -12392,7 +12392,7 @@ fn archive_stale_captures(
                 "event_count_retained": retained,
             })
         );
-        return Ok(());
+        return Ok(0);
     }
     // Create archive dir. Any IO failure here means "fail-closed":
     // the hot view is untouched by construction (we haven't written
@@ -12473,7 +12473,7 @@ fn archive_stale_captures(
             "archive_sha256": archive_sha256,
         })
     );
-    Ok(())
+    Ok(0)
 }
 
 const STAGED_RETENTION_ARCHIVE: &str = ".retention-archive";
@@ -26941,7 +26941,7 @@ Content-Length: 0\r\n\
                 .map(|shard| (shard.event_count, shard.capture_ends.get(epoch).copied()))
                 .collect::<Vec<_>>();
             assert_eq!(kept, vec![(1, Some(100)); 2]);
-            assert_eq!(flat_outcome, Ok(()));
+            assert_eq!(flat_outcome, Ok(1), "{archived}");
             let remaining = fs::read_to_string(&flat).unwrap();
             assert!(remaining.contains(epoch) && !remaining.contains(file));
             // Une époque seule hors fenêtre : rien n'est écrit, elle est comptée.
