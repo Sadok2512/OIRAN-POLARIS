@@ -2432,20 +2432,21 @@ impl CaptureManager {
         if vtap.any(|(probe, _)| probe == probe_id) {
             return Err("N3_INLINE_PROBE_VTAP".into());
         }
+        if self.probe_identity.source_root(probe_id).is_some() {
+            return Err("N3_INLINE_PROBE_SOURCE".into());
+        }
         let worker = self.register_continuous_worker(probe_id)?;
         let epochs = worker.base.join("epochs");
-        let state = self.worker_state(&worker)?;
-        state.inline_n3.store(true, Ordering::Release);
-        *state.n3_epochs.lock().unwrap() = Some(n3_epoch_store::EpochSource {
+        config.source_root = epochs.clone();
+        let source = n3_epoch_store::EpochSource {
             events_dir: epochs.clone(),
-            pcap_dir: epochs.clone(),
+            pcap_dir: epochs,
             probe_id: worker.probe_id.clone(),
             max_event_bytes: limits.max_event_bytes,
             max_epochs: limits.max_epochs,
             publication_period: limits.publication_period,
-        });
-        config.source_root = epochs;
-        self.start_continuous_import_for(worker, config)
+        };
+        self.start_worker(worker, config, Some(source))
     }
 
     /// X2b-4d-3c — une époque écrite n'est ni publiée ni refusée, et la période
@@ -2514,7 +2515,18 @@ impl CaptureManager {
     fn start_continuous_import_for(
         &self,
         worker: ContinuousWorkerId,
+        config: ContinuousImportConfig,
+    ) -> Result<CaptureJob, String> {
+        self.start_worker(worker, config, None)
+    }
+
+    /// `epochs` : worker d'époques N3 (R3 : son état n'est posé, ou effacé pour
+    /// un worker ordinaire, qu'une fois le verrou de worker tenu).
+    fn start_worker(
+        &self,
+        worker: ContinuousWorkerId,
         mut config: ContinuousImportConfig,
+        epochs: Option<n3_epoch_store::EpochSource>,
     ) -> Result<CaptureJob, String> {
         let is_local = worker.capture_id == self.local_continuous_worker().capture_id;
         // M3d-2c-i — le helper dumpcap est local : seul le worker local
@@ -2536,10 +2548,7 @@ impl CaptureManager {
         // M3d-2h-ii (réserve R5) — un worker vTAP seul ne balaie pas sa
         // source : seules ses bornes sont validées, un `out_dir` absent est
         // traité comme vide et journalisé une fois.
-        let inline_n3 = self
-            .worker_state(&worker)?
-            .inline_n3
-            .load(Ordering::Acquire);
+        let inline_n3 = epochs.is_some();
         if inline_n3
             || self
                 .worker_state(&worker)?
@@ -2575,8 +2584,9 @@ impl CaptureManager {
         let worker_lock = WorkerLock::try_acquire(&base)?;
         let worker_state = self.worker_state(&worker)?;
         // X2b-4d-3c (K7) — verrou tenu : seul écrivain du répertoire d'époques.
-        let n3_epochs = worker_state.n3_epochs.lock().unwrap().clone();
-        if let Some(source) = n3_epochs {
+        worker_state.inline_n3.store(inline_n3, Ordering::Release);
+        *worker_state.n3_epochs.lock().unwrap() = epochs.clone();
+        if let Some(source) = epochs {
             use std::os::unix::fs::PermissionsExt;
             fs::create_dir_all(&source.events_dir).map_err(display_error)?;
             fs::set_permissions(&source.events_dir, fs::Permissions::from_mode(0o700))
