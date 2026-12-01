@@ -83,10 +83,11 @@ fn media(flow: u32) -> ([u8; 4], u16) {
     ([198, 19, 1, flow as u8], 40_000)
 }
 
-/// Un INVITE par dialogue ; chacun annonce un flux RTP.
-pub fn sip_frames() -> Vec<Vec<u8>> {
-    let one = |dialogue: u32| {
-        let ([a, b, c, d], port) = media(dialogue);
+/// Un INVITE par dialogue, propre au tour `round` ; chacun annonce un flux RTP.
+pub fn sip_frames(round: u32) -> Vec<Vec<u8>> {
+    let one = |flow: u32| {
+        let ([a, b, c, d], port) = media(flow);
+        let dialogue = round * DIALOGUES + flow;
         let sdp = format!(
             "v=0\r\no=- {dialogue} 1 IN IP4 {a}.{b}.{c}.{d}\r\ns=-\r\nc=IN IP4 {a}.{b}.{c}.{d}\r\nt=0 0\r\nm=audio {port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
         );

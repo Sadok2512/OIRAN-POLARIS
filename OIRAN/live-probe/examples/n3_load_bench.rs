@@ -126,7 +126,7 @@ fn require_empty_tmpfs(directory: &Path) -> Result<(), String> {
 }
 
 fn self_test() -> Result<(), String> {
-    let mut frames = common::sip_frames();
+    let mut frames = common::sip_frames(0);
     for (index, mut frame) in common::rtp_frames().into_iter().enumerate() {
         common::renumber_rtp(&mut frame, index as u32);
         frames.push(frame);

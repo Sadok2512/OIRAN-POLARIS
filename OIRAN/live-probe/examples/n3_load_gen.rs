@@ -2,7 +2,7 @@
 //!
 //! Envoie par `AF_PACKET` sur `g0`, **refuse** tout espace réseau qui contient
 //! autre chose que `lo`, `g0` et `r0`. Rien n'est lu ni écrit ailleurs.
-//! 1 000 tunnels, 10 INVITE toutes les 30 s, 10 flux RTP à 50 paquets/s.
+//! 1 000 tunnels, 10 appels neufs toutes les 30 s, 10 flux RTP à 50 paquets/s.
 //! Retard de cadence : compté, jamais rattrapé en rafale.
 //!
 //! Usage : `n3_load_gen <Mb/s> <secondes> <octets utiles>`. Une ligne JSON.
@@ -60,13 +60,17 @@ struct Sent {
     bytes: u64,
     /// Envois refusés, file pleine : rejoués.
     busy: u64,
+    /// Trames abandonnées, file pleine plus de `MAX_LAG`.
+    abandoned: u64,
     /// Fois où la cadence est repartie de l'instant présent.
     late: u64,
 }
 
-/// Envoie tout le lot, dans l'ordre.
+/// Envoie le lot, dans l'ordre ; file pleine plus de `MAX_LAG`, le reste est
+/// abandonné et compté.
 fn send(socket: &OwnedFd, frames: &[&[u8]], sent: &mut Sent) -> Result<(), String> {
     let mut first = 0;
+    let give_up = Instant::now() + MAX_LAG;
     while first < frames.len() {
         let mut vectors = frames[first..]
             .iter()
@@ -101,6 +105,10 @@ fn send(socket: &OwnedFd, frames: &[&[u8]], sent: &mut Sent) -> Result<(), Strin
             match error.raw_os_error() {
                 Some(libc::ENOBUFS | libc::EAGAIN | libc::EINTR) => {
                     sent.busy += 1;
+                    if Instant::now() >= give_up {
+                        sent.abandoned += (frames.len() - first) as u64;
+                        return Ok(());
+                    }
                     std::thread::sleep(Duration::from_micros(50));
                     continue;
                 }
@@ -132,12 +140,12 @@ fn main() -> Result<(), String> {
     common::require_private_namespace()?;
     let socket = open_link(common::GENERATOR_LINK)?;
     let tunnels = common::tunnel_frames(payload);
-    let calls = common::sip_frames();
     let mut media = common::rtp_frames();
     let bytes_per_second = mbps as f64 * 1e6 / 8.0;
     let mut sent = Sent::default();
     let mut next_tunnel = 0;
     let mut rtp_sequence = 0;
+    let mut round = 0;
     let start = Instant::now();
     let length = Duration::from_secs(seconds);
     // Origine de la cadence, avancée d'autant après un retard.
@@ -149,6 +157,9 @@ fn main() -> Result<(), String> {
             break;
         }
         if now >= next_call {
+            // Des appels neufs à chaque tour, pas des réémissions.
+            let calls = common::sip_frames(round);
+            round += 1;
             let batch = calls.iter().map(Vec::as_slice).collect::<Vec<_>>();
             send(&socket, &batch, &mut sent)?;
             next_call += Duration::from_secs(30);
@@ -191,6 +202,8 @@ fn main() -> Result<(), String> {
             "sent_bytes": sent.bytes,
             "reached_mbps": sent.bytes as f64 * 8.0 / 1e6 / elapsed,
             "busy": sent.busy,
+            "abandoned": sent.abandoned,
+            "calls": round * common::DIALOGUES,
             "late": sent.late,
             "cpu_user_s": user,
             "cpu_system_s": system,
