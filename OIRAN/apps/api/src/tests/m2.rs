@@ -447,6 +447,51 @@ fn health_lists_continuous_workers_only_with_more_than_one_m3d3b() {
     );
 }
 
+/// X2b-4 (ordre #10 7326951282) — un worker d'époques N3 donne ses comptes à
+/// `/health` ; un worker ordinaire n'a pas ce champ.
+#[test]
+fn health_gives_the_counts_of_an_epoch_worker_x2b4h() {
+    let root = temporary_directory("x2b4h-health");
+    let state = AppState::load(config(&root)).unwrap();
+    let manager = &state.inner.capture_manager;
+    let bounds = live_probe::ContinuousImportConfig::bounded(root.join("unused"));
+    let limits = live_probe::InlineN3ImportLimits::default();
+    let job = manager
+        .start_inline_n3_import_for_probe("probe-n3", bounds, limits)
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let health = runtime.block_on(async {
+        let request = Request::builder()
+            .uri("/api/v1/health")
+            .body(Body::empty())
+            .unwrap();
+        json_body(router(state.clone(), None).oneshot(request).await.unwrap()).await
+    });
+    let _ = manager.stop(&job.capture_id, "operator");
+    for _ in 0..200 {
+        let job = manager.get(&job.capture_id);
+        if !job.is_some_and(|job| job.state.active()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let workers = health["data"]["continuous_workers"].as_array().unwrap();
+    let counts = workers
+        .iter()
+        .map(|worker| {
+            let status = worker.get("inline_n3").cloned();
+            (worker["probe_id"].as_str(), status)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let empty = json!({ "published": 0, "pending": 0, "refused": {}, "beyond_limit": 0 });
+    assert_eq!(counts.get(&Some("probe-n3")), Some(&Some(empty)));
+    let local = manager.probe_identity().local_id();
+    assert_eq!(counts.get(&Some(local)), Some(&None));
+}
+
 fn fixture() -> PathBuf {
     workspace().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1")
 }

@@ -3566,6 +3566,11 @@ impl CaptureManager {
         ContinuousWorkerId::local(&self.root, &self.probe_identity)
     }
 
+    /// X2b-4 — comptes d'un worker d'époques ; `None` pour tout autre worker.
+    pub fn inline_n3_status(&self, _worker: &ContinuousWorkerId) -> Option<InlineN3Status> {
+        None
+    }
+
     /// M3d-3b (ordre #10 7314905888 §2) — tous les workers inscrits, avec leur
     /// mode vTAP seul, triés par `capture_id`. Copie sous le verrou de table
     /// (lecture d'atomique, aucun verrou de champ), pour `/health`.
@@ -12795,6 +12800,19 @@ impl Default for InlineN3ImportLimits {
     }
 }
 
+/// X2b-4 (ordre #10 7326951282) — comptes d'un worker d'époques, pour `/health`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct InlineN3Status {
+    /// Époques au jeu publié.
+    pub published: usize,
+    /// Époques écrites, à publier, au dernier relevé de la porte.
+    pub pending: usize,
+    /// Fichiers refusés, par code.
+    pub refused: BTreeMap<String, usize>,
+    /// Époques au-delà du plafond du manifeste, au dernier cycle.
+    pub beyond_limit: usize,
+}
+
 /// 0.7.0 — bilan d'une rétention incrémentale.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct IncrementalRetentionOutcome {
@@ -13736,6 +13754,8 @@ struct WorkerState {
     inline_n3: AtomicBool,
     /// X2b-4d-3c — dernière publication déclenchée par une époque.
     n3_last_trigger: Mutex<Option<Instant>>,
+    /// X2b-4 — époques à publier au dernier relevé de la porte.
+    n3_pending: std::sync::atomic::AtomicUsize,
     /// R4 — listages du répertoire d'époques par la porte.
     n3_gate_scans: AtomicU64,
     /// R4 — date du répertoire au dernier listage sans époque à publier.
@@ -13821,6 +13841,7 @@ impl Default for WorkerState {
             n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize::new(0),
             inline_n3: AtomicBool::new(false),
             n3_last_trigger: Mutex::new(None),
+            n3_pending: std::sync::atomic::AtomicUsize::new(0),
             n3_gate_scans: AtomicU64::new(0),
             n3_gate_quiet: Mutex::new(None),
             n3_known_published: Mutex::new(BTreeSet::new()),
@@ -25286,6 +25307,10 @@ Content-Length: 0\r\n\
         assert_eq!(capture.as_deref(), Ok("continuous-oiran-vprobe-n3-01"));
         assert!(!stale.exists());
         let capture = capture.unwrap();
+        let job = bench.manager.get(&capture).unwrap();
+        let planes = job.planes.iter().map(|plane| plane.interface.clone());
+        assert_eq!(planes.collect::<Vec<_>>(), vec!["N3".to_owned()]);
+        assert_eq!(job.interfaces, vec!["N3".to_owned()]);
         let manifest = bench.base.join("dataset/dataset_manifest.json");
         let published = |count: usize| {
             let deadline = Instant::now() + Duration::from_secs(40);
@@ -25579,6 +25604,41 @@ Content-Length: 0\r\n\
             assert_eq!(bench.count(), Ok(good + count));
             assert_eq!((reads(), bench.refusals().len()), (3, 0));
         }
+    }
+
+    /// X2b-4 (ordre #10 7326951282) — comptes du worker d'époques.
+    #[test]
+    fn an_epoch_worker_reports_its_counts_x2b4h() {
+        use std::os::unix::fs::PermissionsExt;
+        let bench = N3EpochBench::new("x2b4h-status");
+        bench.state.inline_n3.store(true, Ordering::SeqCst);
+        let worker = bench.manager.continuous_worker_for_base(&bench.base);
+        let worker = worker.unwrap();
+        let status = || bench.manager.inline_n3_status(&worker);
+        assert_eq!(status(), Some(InlineN3Status::default()));
+        bench.write(0);
+        let (_, faulty, _) = bench.write(1);
+        fs::set_permissions(&faulty, fs::Permissions::from_mode(0o640)).unwrap();
+        bench.cycle().unwrap();
+        let refused = BTreeMap::from([("N3_EPOCH_FILE".to_owned(), 1)]);
+        let mut wanted = InlineN3Status {
+            published: 1,
+            refused,
+            ..InlineN3Status::default()
+        };
+        assert_eq!(status(), Some(wanted.clone()));
+        bench.write(2);
+        assert!(bench.manager.has_unpublished_n3_epoch(&bench.base));
+        wanted.pending = 1;
+        assert_eq!(status(), Some(wanted.clone()));
+        let mut source = bench.source.clone();
+        source.max_epochs = 1;
+        *bench.state.n3_epochs.lock().unwrap() = Some(source);
+        bench.cycle().unwrap();
+        (wanted.pending, wanted.beyond_limit) = (0, 1);
+        assert_eq!(status(), Some(wanted));
+        let local = bench.manager.local_continuous_worker();
+        assert_eq!(bench.manager.inline_n3_status(&local), None);
     }
 
     /// X2b-4 (R4, ordre #10 7326951282) — rien de neuf : le répertoire n'est plus
