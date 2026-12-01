@@ -85,11 +85,11 @@ première déclaration.
 | B2-c | accord de Sadok (§8) | message de Sadok | OUVERT |
 | B3 | aucune sonde vTAP dans le fichier | relecture du fichier | tenu par cette procédure |
 | B4 | `polaris.toml` : propriétaire root, écriture root seul, répertoire compris | `stat` | à vérifier |
-| P1 | vTAP, la lecture ne doit pas changer (D3 refusée) : répertoires lus, pcap publiés / en échec / absents, sondes des manifestes, agent actif ou non | comptes et classes, par empreinte (7326042179 §3) | variable absente, 73 fichiers, dernier du 19/11 (7325690258) ; sondes et empreintes **à relever** |
+| P1 | vTAP, la lecture ne doit pas changer (D3 refusée) : répertoires lus, pcap publiés / en échec / absents, sondes des manifestes, agent actif ou non | comptes et classes, par empreinte (7326042179 §3) | variable absente, dernier fichier du 19/11 (7325690258) ; 36 manifestes, tous `lab-vtap`, agent inactif ; 36 pcap : 11 publiés, 1 en échec, **24 absents non expliqués, OUVERT** (7326080372, relevé demandé en 7326114907) |
 | P2 | identifiant local du registre | lecture du registre, identifiant seul | conforme (7325690258), à relire |
 | P3 | C8 : pic mémoire par publication, part récupérable | M3 d'ANR2 | OUVERT |
 | P4 | C11 : trois cycles à ±20 % de 56 s | relevé ANR2 | tenu : 49,3, 47,6 et 52,7 s (7325690258) |
-| P5 | place disque pour un second jeu | `df`, seuils de la politique de disque | 25,3 Go libres à 21:01Z, plancher 20 : à relire |
+| P5 | place disque pour un second jeu | `df`, seuils de la politique de disque | 24,88 Go libres à 21:09Z (7325837878), plancher 20 : à relire |
 | P6 | la source de la seconde sonde est choisie (§8, D1), **neuve ou bornée** : un historique ferait un premier cycle très long sous la garde mémoire unique, qui retarderait le local | chemin, nombre et octets de segments, clôtures `capture-rotation.jsonl` | OUVERT |
 | P7 | `/etc/polaris.toml` **et** `POLARIS_CONFIG` absents | `test`, environnement du service | conforme (7325690258), à relire |
 | P8 | unité **réelle** : compte, capacités, `PrivateTmp`, `ProtectHome`, `Restart` ; lecture du fichier et de la source par ce compte | `systemctl show`, en lecture | root sans capacités, pièges 10 et 11 confirmés (7325690258) ; accès au fichier **à relever** |
@@ -172,7 +172,7 @@ pas un écart de parité, qui se juge sur le jeu local.
 | `CONTINUOUS_WORKER_LOCK_HELD` | 0 | 0 |
 | `/health` `continuous_workers` | absent | les deux, et eux seuls |
 | dumpcap, état de capture | 13, CAPTURING | 13, CAPTURING |
-| vTAP : nouvelles lignes `CONTINUOUS_VTAP_INGESTION_FAILED` et `VTAP_PROBE_NOT_DECLARED`, entrées de `failed_ingestions` | 0 de plus qu'au relevé d'avant, même jeu de fichiers | idem |
+| vTAP : couples (fichier, code) en échec dans **une** publication (`CONTINUOUS_VTAP_INGESTION_FAILED`, `VTAP_PROBE_NOT_DECLARED`), et entrées de `failed_ingestions` | mêmes ensembles qu'avant, comparés par empreintes et comptes. Pas le nombre de lignes du journal : un échec connu s'y répète à chaque publication (`deduplicated`) | idem |
 | vTAP : un pcap fermé **après** la bascule est publié | si l'agent en produit un ; sinon **non observé**, à écrire tel quel | idem |
 | Sonde apposée aux nouveaux événements | locale | locale dans le jeu local, `<sonde-b>` dans le sien |
 | Captures étrangères entre les deux jeux | — | 0 |
