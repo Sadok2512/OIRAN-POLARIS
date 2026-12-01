@@ -877,6 +877,50 @@ mod tests {
         assert!(unbounded.by_age.is_empty());
     }
 
+    /// X2b-3 (CLAUDE1 7318348913, R1) — appel, expiration, trafic sur le même
+    /// point : aucun flux. Un média continu garde son point ; un paquet refusé
+    /// ou un RTCP ne le rajeunit pas ; un `BYE` le retire.
+    #[test]
+    fn an_idle_or_ended_call_no_longer_owns_its_endpoint_x2b3() {
+        let second = 1_000_000_000u64;
+        let mut table = SdpTable::bounded(8).with_idle_expiry(30 * second);
+        let mut aggregator = RtpFlowAggregator::new().with_max_flows(1);
+        aggregator.swap_sdp(&mut table);
+        aggregator.register_sdp_flow(x2b3_registration(1));
+        let observe = |aggregator: &mut RtpFlowAggregator, ssrc: u32, at: u64| {
+            let packet = rtp_packet(0, 1, 160, ssrc, &[0; 20]);
+            let (from, to) = ("10.47.0.2", "192.0.2.9");
+            aggregator.observe_rtp(from, 1, to, 9, &packet, at, &pr(1), &ts(at))
+        };
+        // Média continu, plus long que l'expiration.
+        for at in [0, 25, 50] {
+            assert!(observe(&mut aggregator, 1, at * second));
+        }
+        // Refusé par le plafond de flux, et RTCP : le point ne rajeunit pas.
+        assert!(!observe(&mut aggregator, 2, 75 * second));
+        let rtcp = rtcp_packet(200, 1);
+        assert!(aggregator.observe_rtcp("10.47.0.2", 1, "192.0.2.9", 9, &rtcp));
+        assert!(!observe(&mut aggregator, 1, 81 * second), "périmé");
+        assert!(!observe(&mut aggregator, 1, 82 * second));
+        aggregator.register_sdp_flow(x2b3_registration(1));
+        // Annoncé de nouveau.
+        assert!(observe(&mut aggregator, 1, 83 * second));
+        aggregator.end_sdp_call("another-call");
+        assert!(observe(&mut aggregator, 1, 84 * second));
+        aggregator.end_sdp_call("call-1");
+        assert!(!observe(&mut aggregator, 1, 85 * second), "appel fini");
+        aggregator.swap_sdp(&mut table);
+        assert_eq!(
+            (table.len(), table.evicted(), table.expired(), table.ended()),
+            (0, 0, 1, 1)
+        );
+        // Sans expiration : rien ne change, `BYE` compris.
+        let mut unbounded = RtpFlowAggregator::new();
+        unbounded.register_sdp_flow(x2b3_registration(1));
+        unbounded.end_sdp_call("call-1");
+        assert!(observe(&mut unbounded, 1, 1_000_000 * second));
+    }
+
     /// X2b-3 — plafond de flux : les flux ouverts continuent, un de plus est
     /// refusé et compté.
     #[test]
