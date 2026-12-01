@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.25.2 / live-probe 0.7.20 — one continuous worker per base (lot M3a)
+
+- `start_continuous_import` takes a non-blocking `flock` on `<base>/.worker.lock` before any read or write of state (`recover_continuous_dataset_from_disk`). The worker thread holds it for its whole life; it is released when the worker exits or the process dies, so no stale lock can remain. A second worker on the same base, from another process or another manager, is refused with `CONTINUOUS_WORKER_LOCK_HELD` and nothing is cleaned. The acquisition is retried for 2 s (`WORKER_LOCK_GRACE`) so a worker that has just reached a terminal state has time to exit. Order #10 7304988076 §4; plan 7256724219 §3 and note 7303575443.
+- More than one vTAP source is refused: `polaris.toml` with two `engine = "vtap"` probes fails to load (`InvalidProbeIdentity("more than one vtap probe")`), and `start_continuous_import` refuses a probe identity with several vTAP sources (`CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES`). No effect on the lab (no `polaris.toml`).
+- **Left open, on purpose (order 7304988076 §4):** `repair_partial_imports` and the two restorations do not take `.worker.lock` yet. These paths cannot be tested on the lab. They remain serialised against the worker's publication only by `.publication.lock`; nothing stops them from running while a worker is alive, or a worker from starting while one of them runs, between two publications.
+- Version proposed; fixed at merge on the posed head (#10 7284939519 §2). G1b reserves live-probe 0.7.19 / API 2.25.1.
+
 ## oiran-api 2.25.0 / live-probe 0.7.18 / oiran-decode 0.12.4 / decoders — the probe of an event comes from configuration (lot 30a)
 
 - Decoders no longer name a probe: the twelve hard-coded defaults (`oiran-vprobe-01` in diameter, gtpu, gtpv2c, ngap, pfcp, rtp, s1ap, sip; `local-vprobe` in sbi) become empty. Patch bumps: decoder-diameter 0.2.9, decoder-gtpu 0.2.4, decoder-gtpv2c 0.1.4, decoder-ngap 0.6.5, decoder-pfcp 0.3.1, decoder-rtp 0.3.2, decoder-s1ap 0.3.2, decoder-sbi 0.4.12, decoder-sip 0.3.1.
