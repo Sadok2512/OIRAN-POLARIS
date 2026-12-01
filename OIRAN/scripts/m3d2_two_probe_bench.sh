@@ -27,8 +27,10 @@
 # 127.0.0.1, dans un espace de travail privé. Lecture seule de `MemoryMax`.
 #
 # Usage :
-#   CAND_BIN=…/oiran-api   # af4a192 (M3d-2 + 3b) : C4 lit `continuous_workers`
-#                          # de `/health`, qui n'existe qu'à partir de 3b (F1, 7315791683)
+#   CAND_BIN=…/oiran-api   # tête 3b : C4 lit `continuous_workers` de `/health`, qui
+#                          # n'existe qu'à partir de 3b (F1, 7315791683). Avec 2i
+#                          # (2b1fd3c, 7316454552), C9 doit mesurer
+#                          # `first_replayed_into_vtap=False` ; sans 2i (af4a192), True.
 #   V3_BIN=…/oiran-api     # pour C9 seulement : tête de 2g (e978e7c), vTAP en V3
 #   REPO=…/OIRAN           # arbre du dépôt (jeu synthétique)
 #   bash m3d2_two_probe_bench.sh [C6] [C2C3C4C8] [C9]   # défaut : les trois
