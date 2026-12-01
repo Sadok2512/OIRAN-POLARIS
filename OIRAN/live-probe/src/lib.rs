@@ -24466,6 +24466,56 @@ Content-Length: 0\r\n\
         assert_eq!(inline.sdp().len(), 1);
     }
 
+    /// X2b-4e — message SIP sans corps, dans le tunnel.
+    fn x2b4e_sip(method: &str, call_id: &str) -> Vec<u8> {
+        let message = format!(
+            "{method} sip:callee@example.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 10.47.0.2:5060;branch=z9hG4bKy\r\nMax-Forwards: 70\r\nFrom: <sip:caller@example.invalid>;tag=a\r\nTo: <sip:callee@example.invalid>;tag=b\r\nCall-ID: {call_id}\r\nCSeq: 2 {method}\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (ue, proxy) = ([10, 47, 0, 2], [10, 77, 24, 20]);
+        x2b4c_udp((ue, 5060), (proxy, 5060), message.as_bytes())
+    }
+
+    /// X2b-4e (P3, ordre #10 7325548285) — de bout en bout : après le `BYE`,
+    /// dans la même époque ou la suivante, le média n'est plus un flux de
+    /// l'appel. Sans `BYE`, ou avec celui d'un autre appel, il l'est encore.
+    #[test]
+    fn a_bye_ends_the_media_across_epochs_x2b4e() {
+        let second = 1_000_000_000_i128;
+        let start = 1_795_200_000 * second;
+        let call_id = "synthetic-x2b4c@oiran";
+        for (label, method, ended, bye_at, flows, boundary) in [
+            ("même époque", "BYE", call_id, 52, [1, 0], 0),
+            ("époque suivante", "BYE", call_id, 61, [1, 0], 0),
+            ("autre appel", "BYE", "other@oiran", 52, [1, 1], 1),
+            ("autre message", "OPTIONS", call_id, 52, [1, 1], 1),
+        ] {
+            let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+            x2b4c_feed(&mut inline, &x2b4c_invite(), start + 50 * second);
+            x2b4c_feed(&mut inline, &x2b4c_rtp(1), start + 51 * second);
+            let message = x2b4e_sip(method, ended);
+            x2b4c_feed(&mut inline, &message, start + bye_at * second);
+            for (sequence, at) in [(2, 62), (3, 63)] {
+                x2b4c_feed(&mut inline, &x2b4c_rtp(sequence), start + at * second);
+            }
+            let epochs = inline.close_all().into_iter();
+            let epochs = epochs.map(Result::unwrap).collect::<Vec<_>>();
+            let rtp = |event: &&NormalizedEvent| event.protocol == Protocol::Rtp;
+            let counts = epochs
+                .iter()
+                .map(|epoch| epoch.events.iter().filter(rtp).count())
+                .collect::<Vec<_>>();
+            assert_eq!(counts, flows, "{label}");
+            assert_eq!(inline.boundaries().crossed, boundary, "{label}");
+            let table = (inline.sdp().len() as u64, inline.sdp().ended());
+            assert_eq!(table, (boundary, 1 - boundary), "{label}");
+            // Le paquet du `BYE` est cité, donc gardé ; les échanges aussi.
+            assert!(epochs.iter().all(x2b4c_cited_packets_are_kept), "{label}");
+            let sip = |event: &&NormalizedEvent| event.message_name.contains(method);
+            let cited = epochs.iter().flat_map(|epoch| epoch.events.iter());
+            assert_eq!(cited.filter(sip).count(), 1, "{label}");
+        }
+    }
+
     /// X2b-4c (CLAUDE1 7325787389, G1) — un flux GTP-U au-delà du plafond de
     /// l'agrégateur est compté et n'arrête pas l'époque.
     #[test]
