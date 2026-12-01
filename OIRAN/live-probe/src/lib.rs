@@ -83,6 +83,9 @@ pub const LEGACY_LOCAL_PROBE_ID: &str = "oiran-vprobe-local-01";
 // The serialized aggregate decoder version tracks the event format, not the
 // live-probe release. M2 does not change either aggregate decoder.
 const AGGREGATE_EVENT_DECODER_VERSION: &str = "0.7.12";
+/// X4c-2 — préfixe d'une époque N3 en ligne ; à remplacer par
+/// `event_schema::INLINE_N3_CAPTURE_PREFIX` à la fusion de X2a.
+const INLINE_N3_CAPTURE_PREFIX: &str = "n3:";
 const VTAP_PROBE_NOT_DECLARED: &str = "VTAP_PROBE_NOT_DECLARED";
 const MIN_CAPTURE_BYTES: u64 = 1024 * 1024;
 const MAX_N3_FLOW_AGGREGATES: usize = 4096;
@@ -14336,7 +14339,14 @@ fn continuous_activity(
             }
         }
     }
+    // X4c-2 (ordre #10 7319794147) — un jeu N3 en ligne seul n'a pas de
+    // session : ses contextes d'exécution sont ceux du jeu de contrôle, auquel
+    // ses époques sont jointes.
+    let inline_n3_only = events
+        .iter()
+        .all(|event| event.capture_id.starts_with(INLINE_N3_CAPTURE_PREFIX));
     let bindings = runtime_evidence
+        .filter(|_| !inline_n3_only)
         .and_then(|path| load_runtime_pdu_bindings(path, started, observed_epoch_ms).ok())
         .unwrap_or_default();
     let mut contexts = Vec::new();

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — in-line N3 dataset without sessions, step X4c-2 (programme X, order #10 7319794147)
+
+- A dataset whose events all come from in-line N3 epochs (`n3:`) builds no runtime PDU context, hence no `runtime-pdu-…` session, even with the lab runtime evidence. Its activity counters are unchanged, and a control dataset with joined epochs keeps its contexts. Guarded as well: such events alone discover no UE context and no PDU session.
+
 ## Unreleased — multi-probe supervision in `/health` (lot M3d-3b, order #10 7314905888 §2)
 
 - With **more than one** continuous worker, `/health` gains `data.continuous_workers[]`: `capture_id`, `probe_id`, `dataset_id`, `state` (the worker job state, `null` if never started) and `vtap_only`, sorted by `capture_id`. A non-local worker that is blocked or failed is now visible here, not only on its own job (M3d-2 open item, CLAUDE1 7311239705 remark 1). With a single worker the field is absent: the single-probe shape of `/health` is unchanged. `CaptureManager::continuous_workers()`.
