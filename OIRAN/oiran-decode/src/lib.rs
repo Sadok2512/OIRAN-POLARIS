@@ -532,11 +532,7 @@ where
     // leaves the owning stack frame; this borrow carries only a reference.
     let ngap = NgapDecoder;
     let s1ap = S1apDecoder;
-    let pfcp = PfcpDecoder;
-    let gtpu = GtpuDecoder;
-    let gtpv2c = Gtpv2cDecoder;
     let diameter = DiameterDecoder;
-    let sip = SipDecoder;
     let mut event_count = 0usize;
     let mut transport_errors = 0usize;
     let mut sink_error = None;
@@ -588,60 +584,18 @@ where
                     view.destination_port.unwrap_or(0),
                 );
                 if let Some(route) = udp_route(&config.interface, ports.0, ports.1) {
-                    let (decoder, interface): (&dyn ProtocolDecoder, &str) = match route {
-                        UdpRoute::N3Gtpu => (&gtpu, "N3"),
-                        UdpRoute::N4Pfcp => (&pfcp, "N4"),
-                        UdpRoute::S1uGtpu => (&gtpu, "S1-U"),
-                        UdpRoute::S11Gtpv2c => (&gtpv2c, "S11"),
-                        UdpRoute::S5uGtpu => (&gtpu, "S5-U"),
-                        UdpRoute::S5cGtpv2c => (&gtpv2c, "S5-C"),
-                        UdpRoute::SxabPfcp => (&pfcp, "Sxab"),
-                        UdpRoute::ImsSip => (&sip, "IMS"),
-                    };
-                    let mut decoded = Vec::new();
-                    decode_udp(
-                        decoder,
+                    let (decoded, rtp_flow) = routed_udp_events(
                         &packet,
                         &view,
                         config,
-                        interface,
-                        &pseudonym_key,
-                        &mut decoded,
-                    );
-                    // 2.11.0 (devmat) : chaque SIP décodé peut porter un SDP ;
-                    // extraire `(ip, port)` + Call-ID + payload type et nourrir
-                    // l'agrégateur RTP qui tourne pour la même capture.
-                    if matches!(route, UdpRoute::ImsSip) {
-                        register_sdp_flows_from_sip(&decoded, &mut state.rtp_aggregator);
-                    }
-                    // 2.21.100 (ordre #9 7046402022 décision a, design CLAUDE1
-                    // #9 7012805654) — pour chaque G-PDU GTP-U (N3/S1-U/S5-U),
-                    // extraire l'inner IPv4+UDP et router SIP (port 5060) ou
-                    // RTP (autres ports, agrégateur) avec `interface="N3-IMS"`.
-                    // Permet de voir la voix VoNR portée en tunnel quand la
-                    // capture N6 directe est absente (défaut ANR1 #10 7045290646).
-                    // Marqueur `N3-IMS` distinct de `IMS` (plan P-CSCF externe)
-                    // pour que la publication puisse dédupliquer si les deux
-                    // captures voient le même message (priorité à la source,
-                    // voir CHANGELOG).
-                    if matches!(
+                        pseudonym_key,
                         route,
-                        UdpRoute::N3Gtpu | UdpRoute::S1uGtpu | UdpRoute::S5uGtpu
-                    ) {
-                        let rtp_flow = route_inner_udp_after_gtpu(
-                            &packet,
-                            &view,
-                            config,
-                            &pseudonym_key,
-                            &sip,
-                            &mut state.rtp_aggregator,
-                            &mut decoded,
-                        );
-                        if incremental {
-                            if let Some(flow) = rtp_flow {
-                                if state.rtp_flows_seen.insert(flow) {
-                                    state.retain_current_packet = true;
-                                }
+                        &mut state.rtp_aggregator,
+                    );
+                    if incremental {
+                        if let Some(flow) = rtp_flow {
+                            if state.rtp_flows_seen.insert(flow) {
+                                state.retain_current_packet = true;
                             }
                         }
                     }
@@ -1145,6 +1099,226 @@ fn validate_config(config: &DecodeConfig) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Flux RTP du tunnel : `(ip, port, ip, port, ssrc)`.
+type TunnelRtpFlow = (String, u16, String, u16, u32);
+
+/// Événements d'un datagramme UDP routé, et flux RTP du tunnel auquel il a
+/// été agrégé. X1b : sorti tel quel de `decode_core`, partagé avec
+/// [`PacketDecoder`].
+fn routed_udp_events(
+    packet: &CapturePacket,
+    view: &TransportView,
+    config: &DecodeConfig,
+    pseudonym_key: &PseudonymKey,
+    route: UdpRoute,
+    rtp_aggregator: &mut RtpFlowAggregator,
+) -> (Vec<NormalizedEvent>, Option<TunnelRtpFlow>) {
+    let (decoder, interface): (&dyn ProtocolDecoder, &str) = match route {
+        UdpRoute::N3Gtpu => (&GtpuDecoder, "N3"),
+        UdpRoute::N4Pfcp => (&PfcpDecoder, "N4"),
+        UdpRoute::S1uGtpu => (&GtpuDecoder, "S1-U"),
+        UdpRoute::S11Gtpv2c => (&Gtpv2cDecoder, "S11"),
+        UdpRoute::S5uGtpu => (&GtpuDecoder, "S5-U"),
+        UdpRoute::S5cGtpv2c => (&Gtpv2cDecoder, "S5-C"),
+        UdpRoute::SxabPfcp => (&PfcpDecoder, "Sxab"),
+        UdpRoute::ImsSip => (&SipDecoder, "IMS"),
+    };
+    let mut decoded = Vec::new();
+    decode_udp(
+        decoder,
+        packet,
+        view,
+        config,
+        interface,
+        pseudonym_key,
+        &mut decoded,
+    );
+    // 2.11.0 (devmat) : chaque SIP décodé peut porter un SDP ;
+    // extraire `(ip, port)` + Call-ID + payload type et nourrir
+    // l'agrégateur RTP qui tourne pour la même capture.
+    if matches!(route, UdpRoute::ImsSip) {
+        register_sdp_flows_from_sip(&decoded, rtp_aggregator);
+    }
+    // 2.21.100 (ordre #9 7046402022 décision a, design CLAUDE1
+    // #9 7012805654) — pour chaque G-PDU GTP-U (N3/S1-U/S5-U),
+    // extraire l'inner IPv4+UDP et router SIP (port 5060) ou
+    // RTP (autres ports, agrégateur) avec `interface="N3-IMS"`.
+    // Permet de voir la voix VoNR portée en tunnel quand la
+    // capture N6 directe est absente (défaut ANR1 #10 7045290646).
+    // Marqueur `N3-IMS` distinct de `IMS` (plan P-CSCF externe)
+    // pour que la publication puisse dédupliquer si les deux
+    // captures voient le même message (priorité à la source,
+    // voir CHANGELOG).
+    let mut rtp_flow = None;
+    if matches!(
+        route,
+        UdpRoute::N3Gtpu | UdpRoute::S1uGtpu | UdpRoute::S5uGtpu
+    ) {
+        rtp_flow = route_inner_udp_after_gtpu(
+            packet,
+            view,
+            config,
+            pseudonym_key,
+            &SipDecoder,
+            rtp_aggregator,
+            &mut decoded,
+        );
+    }
+    (decoded, rtp_flow)
+}
+
+/// X1b (chantier X) — un message GTP-U classé sans décodage complet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClassifiedGtpu {
+    pub class: decoder_gtpu::GtpuClass,
+    pub source_address: String,
+    pub destination_address: String,
+    pub packet: PacketReference,
+    pub timestamp: event_schema::ExactTimestamp,
+}
+
+/// X1b (chantier X, ordre #10 7317540592) — décodage GTP-U paquet par
+/// paquet, sans fichier : mêmes événements, dans le même ordre, que
+/// [`decode_capture_streaming`] pour la même suite de paquets. Plans N3,
+/// S1-U et S5-U. Les ordinaux suivent la règle de la reprise (oubliés au
+/// paquet suivant, sauf ceux qui ouvrent un flux RTP) : l'état est borné.
+pub struct PacketDecoder {
+    config: DecodeConfig,
+    state: DecodeState,
+    events: usize,
+    transport_errors: usize,
+}
+
+impl PacketDecoder {
+    pub fn new(config: DecodeConfig) -> Result<Self, String> {
+        validate_config(&config)?;
+        if !matches!(config.interface.as_str(), "N3" | "S1-U" | "S5-U") {
+            return Err("PACKET_DECODER_PLANE: GTP-U planes only".into());
+        }
+        Ok(Self {
+            config,
+            state: DecodeState::new(),
+            events: 0,
+            transport_errors: 0,
+        })
+    }
+
+    /// Événements émis.
+    pub fn events(&self) -> usize {
+        self.events
+    }
+
+    /// Paquets tronqués ou sans transport lisible.
+    pub fn transport_errors(&self) -> usize {
+        self.transport_errors
+    }
+
+    /// Classe un paquet GTP-U dont le décodage complet n'émettrait QUE son
+    /// événement GTP-U. `None` : le paquet doit passer par `decode` (autre
+    /// trafic, erreur, direction inconnue, ou UDP interne pouvant porter SIP
+    /// ou RTP).
+    pub fn classify(&self, packet: &CapturePacket) -> Option<ClassifiedGtpu> {
+        if packet.metadata.truncated {
+            return None;
+        }
+        let view = transport_view(packet).ok()?;
+        if !matches!(view.protocol, TransportProtocol::Udp) {
+            return None;
+        }
+        udp_route(
+            &self.config.interface,
+            view.source_port.unwrap_or(0),
+            view.destination_port.unwrap_or(0),
+        )?;
+        let function = |ip: &str| self.config.endpoints.get(ip).map(String::as_str);
+        let class = decoder_gtpu::classify(
+            packet_payload_slice(packet, &view),
+            function(&view.source_ip),
+            function(&view.destination_ip),
+        )
+        .ok()?;
+        if class.inner_udp || class.direction == event_schema::Direction::Unknown {
+            return None;
+        }
+        Some(ClassifiedGtpu {
+            class,
+            packet: packet_reference(packet),
+            timestamp: packet.metadata.timestamp.clone(),
+            source_address: view.source_ip,
+            destination_address: view.destination_ip,
+        })
+    }
+
+    /// Décode un paquet et remet ses événements au puits.
+    pub fn decode<F>(
+        &mut self,
+        packet: &CapturePacket,
+        pseudonym_key: &PseudonymKey,
+        mut sink: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(NormalizedEvent) -> Result<(), String>,
+    {
+        self.state.close_packet();
+        if packet.metadata.truncated {
+            self.transport_errors += 1;
+            return Ok(());
+        }
+        let Ok(view) = transport_view(packet) else {
+            self.transport_errors += 1;
+            return Ok(());
+        };
+        if !matches!(view.protocol, TransportProtocol::Udp) {
+            return Ok(());
+        }
+        let Some(route) = udp_route(
+            &self.config.interface,
+            view.source_port.unwrap_or(0),
+            view.destination_port.unwrap_or(0),
+        ) else {
+            return Ok(());
+        };
+        let (decoded, rtp_flow) = routed_udp_events(
+            packet,
+            &view,
+            &self.config,
+            pseudonym_key,
+            route,
+            &mut self.state.rtp_aggregator,
+        );
+        if let Some(flow) = rtp_flow {
+            if self.state.rtp_flows_seen.insert(flow) {
+                self.state.retain_current_packet = true;
+            }
+        }
+        let mut sink_error = None;
+        emit_events(
+            decoded,
+            &self.config,
+            &mut self.state.key_ordinals,
+            &mut sink,
+            &mut self.events,
+            &mut sink_error,
+        );
+        sink_error.map_or(Ok(()), Err)
+    }
+
+    /// Clôt : émet un événement par flux RTP du tunnel. Rend le nombre total
+    /// d'événements émis.
+    pub fn finish<F>(mut self, mut sink: F) -> Result<usize, String>
+    where
+        F: FnMut(NormalizedEvent) -> Result<(), String>,
+    {
+        self.state.close_packet();
+        std::mem::swap(
+            &mut self.state.key_ordinals,
+            &mut self.state.retained_ordinals,
+        );
+        emit_rtp_flows(&self.config, &mut self.state, &mut sink, &mut self.events)?;
+        Ok(self.events)
+    }
 }
 
 /// 2.21.100 (ordre #9 7046402022 décision a, design CLAUDE1 #9 7012805654) —

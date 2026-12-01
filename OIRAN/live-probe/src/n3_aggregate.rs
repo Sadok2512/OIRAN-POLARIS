@@ -126,6 +126,66 @@ impl N3FlowAggregator {
         Ok(())
     }
 
+    /// X1b (chantier X) — ajoute un paquet classé à son flux sans construire
+    /// son événement. `false` : rien n'est fait, l'appelant doit décoder le
+    /// paquet et appeler `observe`. Absorbé seulement si le flux est déjà
+    /// ouvert dans la même capture, sans jumeau de direction inconnue, par un
+    /// paquet antérieur : l'effet est alors celui de `merge_gtpu_aggregate`.
+    /// Les messages que l'appelant n'a jamais passés à `observe` (échos) n'ont
+    /// pas de flux : ils ne sont jamais absorbés.
+    pub fn observe_classified(&mut self, packet: &oiran_decode::ClassifiedGtpu) -> bool {
+        let class = &packet.class;
+        let mut key = N3FlowKey {
+            message_type: u32::from(class.message_type),
+            teid: format!("0x{:08x}", class.teid),
+            direction: "UNKNOWN".into(),
+        };
+        if class.direction.as_str() == "UNKNOWN" || self.flows.contains_key(&key) {
+            return false;
+        }
+        key.direction = class.direction.as_str().into();
+        let Some(flow) = self.flows.get_mut(&key) else {
+            return false;
+        };
+        let Some(first) = flow.event.packet_references.first() else {
+            return false;
+        };
+        let reference = &packet.packet;
+        if first.source_file != reference.source_file
+            || first.source_sha256 != reference.source_sha256
+            || first.packet_number >= reference.packet_number
+        {
+            return false;
+        }
+        let ue_ip = flow
+            .event
+            .session_identifiers
+            .iter()
+            .find(|identifier| identifier.name == "ue_ip")
+            .map(|identifier| identifier.value.as_str());
+        flow.duplex_consistent = flow.duplex_consistent
+            && flow.event.interface == "N3"
+            && class.ue_ip.as_deref().is_some_and(|ue| !ue.is_empty())
+            && flow.event.source_endpoint.address == packet.source_address
+            && flow.event.destination_endpoint.address == packet.destination_address
+            && ue_ip == class.ue_ip.as_deref();
+        let timestamp_ns = packet.timestamp.unix_nanoseconds().unwrap_or_default();
+        flow.packet_count = flow.packet_count.saturating_add(1);
+        flow.wire_bytes = flow
+            .wire_bytes
+            .saturating_add(u64::from(reference.original_length));
+        flow.first_seen_ns = flow.first_seen_ns.min(timestamp_ns);
+        flow.last_seen_ns = flow.last_seen_ns.max(timestamp_ns);
+        if Some(reference.packet_number) > flow.last_packet.as_ref().map(|last| last.packet_number)
+        {
+            flow.last_packet = Some(reference.clone());
+        }
+        if flow.qfi.is_none() {
+            flow.qfi = class.qfi;
+        }
+        true
+    }
+
     /// Nombre de flux en cours.
     pub fn len(&self) -> usize {
         self.flows.len()

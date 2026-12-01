@@ -62,6 +62,8 @@ pub type PacketSink<'s> = dyn FnMut(SourcePacket<'_>) -> Result<(), String> + 's
 /// Source de paquets bruts.
 pub trait PacketSource {
     /// Remet au puits les paquets prêts, en attendant au plus `timeout`.
+    /// Une erreur ne veut pas dire que rien n'a été remis : des paquets ont
+    /// pu être acceptés dans le même appel, seuls les compteurs le disent.
     fn poll(&mut self, timeout: Duration, sink: &mut PacketSink<'_>)
         -> Result<PollOutcome, String>;
     /// Compteurs cumulés depuis l'ouverture.
