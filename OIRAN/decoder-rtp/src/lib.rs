@@ -737,6 +737,69 @@ mod tests {
         v
     }
 
+    fn x2b3_registration(port: u16) -> SdpFlowRegistration {
+        SdpFlowRegistration {
+            ip: "10.47.0.2".into(),
+            port,
+            call_id: format!("call-{port}"),
+            payload_type: Some(0),
+            clock_rate_hz: Some(8_000),
+        }
+    }
+
+    /// X2b-3 — table plafonnée : le point le moins récemment utilisé sort,
+    /// compté ; un point dont le média circule reste. Sans plafond, aucune
+    /// éviction.
+    #[test]
+    fn a_bounded_sdp_table_evicts_the_least_recently_used_x2b3() {
+        let mut bounded = SdpTable::bounded(2);
+        let mut unbounded = SdpTable::default();
+        let other = ("192.0.2.9", 9);
+        for port in [1, 2] {
+            bounded.register(x2b3_registration(port));
+        }
+        assert!(bounded.matched(("10.47.0.2", 1), other).is_some());
+        bounded.register(x2b3_registration(3));
+        // Annoncer de nouveau ne compte pas deux fois.
+        bounded.register(x2b3_registration(3));
+        assert_eq!((bounded.len(), bounded.evicted()), (2, 1));
+        assert!(bounded.matched(("10.47.0.2", 2), other).is_none());
+        assert!(bounded.matched(other, ("10.47.0.2", 1)).is_some());
+        assert_eq!((bounded.clock_rates.len(), bounded.by_age.len()), (2, 2));
+        assert_eq!((bounded.payload_types.len(), bounded.ages.len()), (2, 2));
+        for port in 0..50 {
+            unbounded.register(x2b3_registration(port));
+        }
+        assert_eq!((unbounded.len(), unbounded.evicted()), (50, 0));
+        assert!(unbounded.by_age.is_empty());
+    }
+
+    /// X2b-3 — plafond de flux : les flux ouverts continuent, un de plus est
+    /// refusé et compté.
+    #[test]
+    fn a_flow_beyond_the_limit_is_refused_and_counted_x2b3() {
+        let mut aggregator = RtpFlowAggregator::new().with_max_flows(1);
+        aggregator.register_sdp_flow(x2b3_registration(1));
+        let mut observe = |ssrc: u32, seq: u16| {
+            let packet = rtp_packet(0, seq, 160, ssrc, &[0; 20]);
+            aggregator.observe_rtp(
+                "10.47.0.2",
+                1,
+                "192.0.2.9",
+                9,
+                &packet,
+                1_000,
+                &pr(1),
+                &ts(1_000),
+            )
+        };
+        assert!(observe(1, 1));
+        assert!(!observe(2, 1));
+        assert!(observe(1, 2));
+        assert_eq!(aggregator.refused_flow_packets(), 1);
+        assert_eq!(aggregator.finish("sha256:x", "N3-IMS").len(), 1);
+    }
+
     #[test]
     fn parses_rtp_header_and_rejects_non_rtp() {
         let pkt = rtp_packet(0, 42, 100, 0xcafebabe, &[0xaa; 160]);

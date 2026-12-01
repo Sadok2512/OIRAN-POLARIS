@@ -1938,6 +1938,58 @@ Content-Length: 0\r\n\
         assert_eq!(unclassified, packets.len() - 3);
     }
 
+    /// X2b-3 — INVITE en époque 1, RTP en époque 2 : avec la table partagée,
+    /// l'époque 2 rend ses flux, sous sa propre capture ; sans elle, l'appel
+    /// est invisible. Le plafond de flux compte ce qu'il refuse.
+    #[test]
+    fn a_call_announced_in_one_epoch_is_followed_in_the_next_x2b3() {
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let (path, packets, config) = x1b_capture("epochs", &synthetic_n3_voice_capture());
+        let _ = std::fs::remove_file(path);
+        // Cinq paquets de données puis l'INVITE ; le reste est la suite.
+        let (first, second) = packets.split_at(6);
+        let epoch = |digit: &str| {
+            let mut config = config.clone();
+            config.capture_id = format!("sha256:{}", digit.repeat(64));
+            PacketDecoder::new(config).unwrap()
+        };
+        let feed = |decoder: &mut PacketDecoder, table: &mut SdpTable, list: &[CapturePacket]| {
+            for packet in list {
+                decoder
+                    .decode_sharing(table, packet, &key, |_| Ok(()))
+                    .unwrap();
+            }
+        };
+        let rtp = |decoder: PacketDecoder| {
+            let mut captures = Vec::new();
+            decoder
+                .finish(|event| {
+                    captures.push(event.capture_id);
+                    Ok(())
+                })
+                .unwrap();
+            captures
+        };
+        let mut table = SdpTable::bounded(8);
+        let mut opening = epoch("1");
+        feed(&mut opening, &mut table, first);
+        assert_eq!(table.len(), 1);
+        assert!(rtp(opening).is_empty(), "aucun média en époque 1");
+        let mut following = epoch("2");
+        feed(&mut following, &mut table, second);
+        assert_eq!(following.refused_rtp_flow_packets(), 0);
+        let wanted = format!("sha256:{}", "2".repeat(64));
+        assert_eq!(rtp(following), vec![wanted; 2]);
+        assert_eq!((table.len(), table.evicted()), (1, 0));
+        let mut blind = epoch("3");
+        feed(&mut blind, &mut SdpTable::bounded(8), second);
+        assert!(rtp(blind).is_empty(), "sans la table, l'appel est invisible");
+        let mut capped = epoch("4").with_max_rtp_flows(1);
+        feed(&mut capped, &mut table, second);
+        assert_eq!(capped.refused_rtp_flow_packets(), 40);
+        assert_eq!(rtp(capped).len(), 1);
+    }
+
     /// Trame Ethernet/IPv4/UDP, sans tunnel.
     fn udp_frame(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16, payload: &[u8]) -> Vec<u8> {
         let udp = (8 + payload.len()) as u16;
