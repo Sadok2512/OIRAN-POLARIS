@@ -512,6 +512,11 @@ mod tests {
         drop(ring);
         assert_eq!(refused, Err("SINK_FULL".to_string()));
         assert_eq!(counters.malformed_blocks, 1);
+        assert_eq!(
+            (counters.packets, counters.sink_aborted_packets),
+            (0, 1),
+            "le paquet refusé n'est pas compté reçu, il est compté perdu"
+        );
         assert_eq!(next, 0, "deux blocs lus, l'anneau a rebouclé");
         assert_eq!(
             [&memory[..BLOCK], &memory[BLOCK..]].map(status),
