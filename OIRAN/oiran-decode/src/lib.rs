@@ -11,6 +11,7 @@ use decoder_gtpv2c::Gtpv2cDecoder;
 use decoder_ngap::NgapDecoder;
 use decoder_pfcp::PfcpDecoder;
 use decoder_rtp::RtpFlowAggregator;
+pub use decoder_rtp::SdpTable;
 use decoder_s1ap::S1apDecoder;
 use decoder_sbi::{decode_connections, decode_connections_with_carry, SbiDecodeReport};
 pub use decoder_sbi::{SbiCarryContext, SbiCarryMetrics, DEFAULT_HPACK_CARRY_MAX_CONNECTIONS};
@@ -1185,9 +1186,10 @@ pub struct ClassifiedGtpu {
 /// S1-U et S5-U. Les ordinaux suivent la règle de la reprise (oubliés au
 /// paquet suivant, sauf ceux qui ouvrent un flux RTP).
 ///
-/// L'état N'EST PAS borné (CLAUDE1 7317777523, F1) : les flux RTP du tunnel
-/// et leurs ordinaux croissent jusqu'à `finish`, qui seul émet les événements
-/// RTP. Une source qui ne finit pas doit être bornée par l'appelant (X2).
+/// Sans `with_max_rtp_flows`, l'état N'EST PAS borné (CLAUDE1 7317777523,
+/// F1) : les flux RTP du tunnel et leurs ordinaux croissent jusqu'à `finish`,
+/// qui seul émet les événements RTP. Une source qui ne finit pas emploie un
+/// décodeur par époque, plafonné, et `decode_sharing`.
 ///
 /// Après une erreur du puits, les événements restants du paquet sont perdus ;
 /// contrairement au décodage de fichier, qui s'arrête là, l'appelant peut
@@ -1311,6 +1313,37 @@ impl PacketDecoder {
             &mut sink_error,
         );
         sink_error.map_or(Ok(()), Err)
+    }
+
+    /// X2b-3 (chantier X, ordre #10 7317860467) — plafonne les flux RTP du
+    /// tunnel. Les ordinaux retenus le sont aussi : un par flux accepté.
+    pub fn with_max_rtp_flows(mut self, max_flows: usize) -> Self {
+        let aggregator = std::mem::take(&mut self.state.rtp_aggregator);
+        self.state.rtp_aggregator = aggregator.with_max_flows(max_flows);
+        self
+    }
+
+    /// X2b-3 — paquets RTP refusés par le plafond de flux.
+    pub fn refused_rtp_flow_packets(&self) -> u64 {
+        self.state.rtp_aggregator.refused_flow_packets()
+    }
+
+    /// X2b-3 — `decode` avec une table SDP partagée entre époques : un appel
+    /// annoncé dans une époque est suivi dans les suivantes.
+    pub fn decode_sharing<F>(
+        &mut self,
+        table: &mut SdpTable,
+        packet: &CapturePacket,
+        pseudonym_key: &PseudonymKey,
+        sink: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(NormalizedEvent) -> Result<(), String>,
+    {
+        self.state.rtp_aggregator.swap_sdp(table);
+        let outcome = self.decode(packet, pseudonym_key, sink);
+        self.state.rtp_aggregator.swap_sdp(table);
+        outcome
     }
 
     /// Clôt : émet un événement par flux RTP du tunnel. Rend le nombre total

@@ -98,19 +98,112 @@ pub struct SdpFlowRegistration {
     pub clock_rate_hz: Option<u32>,
 }
 
+/// Points de média annoncés par SDP, par `(ip, port)`. X2b-3 (chantier X) :
+/// sorti de l'agrégateur pour survivre à une époque N3. Sans plafond par
+/// défaut (comportement d'un fichier) ; avec un plafond, le point le moins
+/// récemment annoncé ou utilisé est évincé, et compté.
+#[derive(Clone, Debug, Default)]
+pub struct SdpTable {
+    call_ids: BTreeMap<(String, u16), String>,
+    payload_types: BTreeMap<(String, u16), u8>,
+    clock_rates: BTreeMap<(String, u16), u32>,
+    max_endpoints: Option<usize>,
+    by_age: BTreeMap<u64, (String, u16)>,
+    ages: BTreeMap<(String, u16), u64>,
+    next_age: u64,
+    evicted: u64,
+}
+
+impl SdpTable {
+    /// Table plafonnée à `max_endpoints` points (au moins 1).
+    pub fn bounded(max_endpoints: usize) -> Self {
+        Self {
+            max_endpoints: Some(max_endpoints.max(1)),
+            ..Self::default()
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.call_ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.call_ids.is_empty()
+    }
+
+    /// Points évincés par le plafond.
+    pub fn evicted(&self) -> u64 {
+        self.evicted
+    }
+
+    fn register(&mut self, registration: SdpFlowRegistration) {
+        let SdpFlowRegistration {
+            ip,
+            port,
+            call_id,
+            payload_type,
+            clock_rate_hz,
+        } = registration;
+        let endpoint = (ip, port);
+        self.call_ids.insert(endpoint.clone(), call_id);
+        if let Some(pt) = payload_type {
+            self.payload_types.insert(endpoint.clone(), pt);
+        }
+        if let Some(rate) = clock_rate_hz {
+            self.clock_rates.insert(endpoint.clone(), rate);
+        }
+        self.touch(&endpoint);
+        while self
+            .max_endpoints
+            .is_some_and(|limit| self.call_ids.len() > limit)
+        {
+            let Some((_, oldest)) = self.by_age.pop_first() else {
+                break;
+            };
+            self.ages.remove(&oldest);
+            self.call_ids.remove(&oldest);
+            self.payload_types.remove(&oldest);
+            self.clock_rates.remove(&oldest);
+            self.evicted += 1;
+        }
+    }
+
+    /// Rajeunit un point ; sans plafond, aucun âge n'est tenu.
+    fn touch(&mut self, endpoint: &(String, u16)) {
+        if self.max_endpoints.is_none() {
+            return;
+        }
+        if let Some(age) = self.ages.insert(endpoint.clone(), self.next_age) {
+            self.by_age.remove(&age);
+        }
+        self.by_age.insert(self.next_age, endpoint.clone());
+        self.next_age += 1;
+    }
+
+    /// Call-ID du flux : source, sinon destination.
+    fn matched(&mut self, source: (&str, u16), destination: (&str, u16)) -> Option<String> {
+        [source, destination].into_iter().find_map(|(ip, port)| {
+            let endpoint = (ip.to_string(), port);
+            let call_id = self.call_ids.get(&endpoint).cloned()?;
+            self.touch(&endpoint);
+            Some(call_id)
+        })
+    }
+}
+
 /// 0.3.0 (oiran-api 2.21.131, lot B2) — `Clone` : un instantané des flux
 /// en cours se calcule sur une copie, l'agrégateur continue.
 #[derive(Clone)]
 pub struct RtpFlowAggregator {
     flows: BTreeMap<FlowKey, FlowState>,
-    /// `(ip, port) → Call-ID` — populé par `register_sdp_flow` dès qu'un
-    /// `INVITE`/`200 OK` apporte un SDP.
-    endpoint_to_call_id: BTreeMap<(String, u16), String>,
-    endpoint_pt: BTreeMap<(String, u16), u8>,
-    /// 2.21.79 — `(ip, port) → clock_rate_hz` apporté par SDP `a=rtpmap`.
-    /// Ne remplace pas la table statique PT ; les deux sources peuvent
-    /// coexister, et `clock_rate_for_pt` préfère le SDP quand présent.
-    endpoint_clock_rate: BTreeMap<(String, u16), u32>,
+    /// Points annoncés par SDP — populé par `register_sdp_flow` dès qu'un
+    /// `INVITE`/`200 OK` apporte un SDP. 2.21.79 — l'horloge d'un `a=rtpmap`
+    /// ne remplace pas la table statique PT ; les deux sources peuvent
+    /// coexister, et `clock_rate_for_flow` préfère le SDP quand présent.
+    sdp: SdpTable,
+    /// X2b-3 — plafond de flux ; `None` : sans plafond.
+    max_flows: Option<usize>,
+    refused_flow_packets: u64,
 }
 
 /// 0.3.1 — écrit une ligne dans le journal du service (sortie d'erreur).
@@ -137,36 +230,48 @@ impl RtpFlowAggregator {
     pub fn new() -> Self {
         Self {
             flows: BTreeMap::new(),
-            endpoint_to_call_id: BTreeMap::new(),
-            endpoint_pt: BTreeMap::new(),
-            endpoint_clock_rate: BTreeMap::new(),
+            sdp: SdpTable::default(),
+            max_flows: None,
+            refused_flow_packets: 0,
         }
+    }
+
+    /// X2b-3 — plafonne le nombre de flux : un paquet d'un flux de plus n'est
+    /// pas agrégé, il est compté.
+    pub fn with_max_flows(mut self, max_flows: usize) -> Self {
+        self.max_flows = Some(max_flows);
+        self
+    }
+
+    /// X2b-3 — paquets RTP et RTCP refusés par le plafond de flux.
+    pub fn refused_flow_packets(&self) -> u64 {
+        self.refused_flow_packets
+    }
+
+    /// X2b-3 — échange la table SDP avec celle de l'appelant.
+    pub fn swap_sdp(&mut self, table: &mut SdpTable) {
+        std::mem::swap(&mut self.sdp, table);
+    }
+
+    /// Un flux de plus dépasserait le plafond : compté.
+    fn refuses(&mut self, key: &FlowKey) -> bool {
+        let refused = self
+            .max_flows
+            .is_some_and(|limit| self.flows.len() >= limit && !self.flows.contains_key(key));
+        self.refused_flow_packets += u64::from(refused);
+        refused
     }
 
     /// Enregistre un (ip, port) comme flux RTP attendu pour un Call-ID.
     /// Idempotent ; si le flux change de Call-ID, le nouveau remplace.
     pub fn register_sdp_flow(&mut self, registration: SdpFlowRegistration) {
-        let SdpFlowRegistration {
-            ip,
-            port,
-            call_id,
-            payload_type,
-            clock_rate_hz,
-        } = registration;
-        self.endpoint_to_call_id
-            .insert((ip.clone(), port), call_id);
-        if let Some(pt) = payload_type {
-            self.endpoint_pt.insert((ip.clone(), port), pt);
-        }
-        if let Some(rate) = clock_rate_hz {
-            self.endpoint_clock_rate.insert((ip, port), rate);
-        }
+        self.sdp.register(registration);
     }
 
     /// 2.21.79 — Horloge d'échantillonnage statique RFC 3551 §6 pour les
     /// PT 0..=34. Retourne `None` pour tout PT dynamique (96..=127) et
     /// pour les PT réservés : l'appelant doit s'en remettre à
-    /// `endpoint_clock_rate` (apporté par SDP `a=rtpmap`). Les valeurs
+    /// la table SDP (apporté par SDP `a=rtpmap`). Les valeurs
     /// sont figées par l'IANA ; ne pas les patcher à la main sans mise
     /// à jour explicite du registre.
     fn static_rtp_clock_rate_hz(payload_type: u8) -> Option<u32> {
@@ -205,11 +310,13 @@ impl RtpFlowAggregator {
         destination_port: u16,
         payload_type: u8,
     ) -> Option<u32> {
-        self.endpoint_clock_rate
+        self.sdp
+            .clock_rates
             .get(&(source_ip.to_string(), source_port))
             .copied()
             .or_else(|| {
-                self.endpoint_clock_rate
+                self.sdp
+                    .clock_rates
                     .get(&(destination_ip.to_string(), destination_port))
                     .copied()
             })
@@ -217,7 +324,7 @@ impl RtpFlowAggregator {
     }
 
     pub fn registered_flows(&self) -> usize {
-        self.endpoint_to_call_id.len()
+        self.sdp.len()
     }
 
     /// Observe un paquet RTP. Retourne `true` si le paquet appartient à
@@ -243,13 +350,8 @@ impl RtpFlowAggregator {
         // Un paquet RTP compte comme appartenant à un flux dès qu'un de
         // ses deux endpoints est enregistré via SDP.
         let call_id = self
-            .endpoint_to_call_id
-            .get(&(source_ip.to_string(), source_port))
-            .or_else(|| {
-                self.endpoint_to_call_id
-                    .get(&(destination_ip.to_string(), destination_port))
-            })
-            .cloned();
+            .sdp
+            .matched((source_ip, source_port), (destination_ip, destination_port));
         if call_id.is_none() {
             return false;
         }
@@ -260,6 +362,9 @@ impl RtpFlowAggregator {
             destination_port,
             ssrc: header.ssrc,
         };
+        if self.refuses(&key) {
+            return false;
+        }
         // 2.21.79 — résolution d'horloge RTP AVANT d'insérer dans l'entrée
         // flux : si aucune horloge n'est connue (PT dynamique sans
         // `a=rtpmap`), on marque le flux comme « jitter non chiffré ».
@@ -345,13 +450,8 @@ impl RtpFlowAggregator {
             return false;
         };
         let call_id = self
-            .endpoint_to_call_id
-            .get(&(source_ip.to_string(), source_port))
-            .or_else(|| {
-                self.endpoint_to_call_id
-                    .get(&(destination_ip.to_string(), destination_port))
-            })
-            .cloned();
+            .sdp
+            .matched((source_ip, source_port), (destination_ip, destination_port));
         if call_id.is_none() {
             return false;
         }
@@ -362,6 +462,9 @@ impl RtpFlowAggregator {
             destination_port,
             ssrc: header.ssrc,
         };
+        if self.refuses(&key) {
+            return false;
+        }
         let state = self.flows.entry(key).or_default();
         state.rtcp_packets = state.rtcp_packets.saturating_add(1);
         state.call_id = call_id;

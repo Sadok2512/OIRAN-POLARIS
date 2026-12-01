@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — tunnel voice across in-line N3 epochs, step X2b-3 (programme X, order #10 7317860467)
+
+- `decoder_rtp::SdpTable`: the media endpoints announced by SDP leave `RtpFlowAggregator` so they can outlive one epoch. `SdpTable::bounded` evicts the least recently announced or used endpoint and counts it. `RtpFlowAggregator::with_max_flows` refuses and counts packets of a flow beyond the limit. File decoding uses neither limit: unchanged.
+- `PacketDecoder::decode_sharing` decodes with a table shared between the decoders of several epochs, `with_max_rtp_flows` bounds its state (closes F1 of 7317777523 for a bounded decoder). Each epoch emits its own RTP events, with its own counters; loss and jitter restart at each epoch.
+
 ## Unreleased — in-line N3 aggregation, step X1b (programme X, order #10 7317540592)
 
 - `oiran_decode::PacketDecoder`: GTP-U decoding packet by packet, without a file (N3, S1-U, S5-U), with the same events in the same order as `decode_capture_streaming`. Its state is **not** bounded: tunnel RTP flows and their ordinals grow until `finish`, the only place that emits RTP events (to be bounded in X2). After a sink error the caller may go on with the next packet, unlike the file decoder, which stops. The routed UDP branch of `decode_core` moves unchanged into `routed_udp_events`, shared by both.
