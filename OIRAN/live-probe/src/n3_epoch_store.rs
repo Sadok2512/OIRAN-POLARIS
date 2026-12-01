@@ -96,6 +96,32 @@ pub(crate) struct JoinSource {
     pub max_events: usize,
 }
 
+/// Dernières époques publiées du jeu N3, de la plus ancienne à la plus récente.
+/// Jeu absent : aucune. Le manifeste n'arrive qu'avec les événements.
+pub(crate) fn joinable(source: &JoinSource) -> Result<Vec<(String, String)>, &'static str> {
+    #[derive(serde::Deserialize)]
+    struct Published {
+        checksums: std::collections::BTreeMap<String, String>,
+    }
+    let bytes = match std::fs::read(source.dataset_dir.join("dataset_manifest.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other.map_err(|_| "N3_JOIN_MANIFEST")?,
+    };
+    let published: Published = serde_json::from_slice(&bytes).map_err(|_| "N3_JOIN_MANIFEST")?;
+    // Clé et valeur s'accordent (K3) : le nom que `events_path` donne à l'époque.
+    let mut epochs = published
+        .checksums
+        .into_iter()
+        .filter(|(name, epoch)| {
+            event_schema::valid_inline_n3_capture_id(epoch)
+                && events_path(Path::new(""), epoch) == Path::new(name)
+        })
+        .collect::<Vec<_>>();
+    epochs.sort();
+    let older = epochs.len().saturating_sub(source.max_epochs);
+    Ok(epochs.split_off(older))
+}
+
 /// Refus mémorisés d'un worker : au-delà, refusés de même mais relus.
 pub(crate) const MAX_REMEMBERED_REFUSALS: usize = 4_096;
 

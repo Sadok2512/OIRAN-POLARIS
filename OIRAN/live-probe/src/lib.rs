@@ -3309,6 +3309,11 @@ impl CaptureManager {
         {
             return Err("SOURCE_DATASET_IDENTITY_MISMATCH".into());
         }
+        // X4c-3b — ses arêtes se recalculeraient sans l'appariement déclaré.
+        let mut shards = source_dataset.event_shards.iter();
+        if shards.any(|shard| shard.path.starts_with(JOINED_SHARD_PREFIX)) {
+            return Err("DERIVED_SOURCE_JOINED".into());
+        }
         let source_manifest_bytes = fs::read(source_root.join("capture_manifest.json"))
             .map_err(|error| format!("SOURCE_CAPTURE_MANIFEST: {error}"))?;
         let source_manifest: ForensicCaptureManifest =
@@ -8509,6 +8514,26 @@ impl CaptureManager {
                 );
             }
         }
+        // X4c-3b — époques publiées des jeux N3 joints (aucun par défaut), dans
+        // un spool à part : elles formeront un fragment joint.
+        let joined_spool_path = dataset_dir.join(".joined-events.spool");
+        let join_sources = owner_state.n3_join.lock().unwrap().clone();
+        if is_continuous && !join_sources.is_empty() {
+            let prior = prior_continuous.as_ref().map(|(_, dataset)| dataset);
+            let refused =
+                join_published_epochs(&join_sources, prior, &joined_spool_path, &mut checksums)?;
+            if !refused.is_empty() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "CONTINUOUS_N3_EPOCHS_NOT_JOINED",
+                        "capture_id": capture_id,
+                        "refused": refused,
+                    })
+                );
+            }
+            *owner_state.n3_join_refused.lock().unwrap() = refused;
+        }
         // 2.21.7 — persistance du journal mis à jour. On ne réécrit
         // le fichier QUE si une nouvelle entrée a été ajoutée dans
         // cette passe (évite une rotation stat inutile par cycle)
@@ -8578,6 +8603,25 @@ impl CaptureManager {
                     capture_ends: shard_capture_ends,
                 });
                 publication_bytes_written = shard_bytes;
+            }
+            // X4c-3b — fragment joint, reconnu à son nom.
+            if joined_spool_path.is_file() {
+                let index = event_shards.len();
+                let sha256 = sha256_hex_file(&joined_spool_path)?;
+                let path = format!("{JOINED_SHARD_PREFIX}{index:020}-{}.jsonl", &sha256[..16]);
+                let file = dataset_dir.join(&path);
+                fs::rename(&joined_spool_path, &file).map_err(display_error)?;
+                let bytes = fs::metadata(&file).map_err(display_error)?.len();
+                let (event_count, capture_ends) =
+                    count_valid_event_records_and_capture_ends(&file)?;
+                publication_bytes_written = publication_bytes_written.saturating_add(bytes);
+                event_shards.push(EventShard {
+                    path,
+                    sha256,
+                    bytes,
+                    event_count,
+                    capture_ends,
+                });
             }
             eprintln!("{}", serde_json::json!({
                 "event": "CONTINUOUS_SHARD_COMMITTED",
@@ -12887,6 +12931,72 @@ impl Default for InlineN3ImportLimits {
             max_epochs: 43_200,
         }
     }
+}
+
+/// X4c-3b — copie dans `spool` les époques publiées à joindre, contrôlées comme
+/// par le jeu N3, et inscrit leurs clés `joined:<nom>`. Déjà jointe (clé au
+/// manifeste précédent) : ignorée. Rend les refus par code ; rien n'est purgé.
+/// Aucune époque : aucun fichier.
+fn join_published_epochs(
+    sources: &[n3_epoch_store::JoinSource],
+    prior: Option<&LiveDataset>,
+    spool: &Path,
+    checksums: &mut BTreeMap<String, String>,
+) -> Result<BTreeMap<String, usize>, String> {
+    let mut refused = BTreeMap::<String, usize>::new();
+    let mut joined_events = prior.map_or(0, LiveDataset::joined_event_count);
+    let mut writer: Option<BufWriter<fs::File>> = None;
+    let mut written = false;
+    for source in sources.iter().filter(|source| source.max_events > 0) {
+        let epochs = match n3_epoch_store::joinable(source) {
+            Ok(epochs) => epochs,
+            Err(code) => {
+                *refused.entry(code.to_owned()).or_insert(0) += 1;
+                continue;
+            }
+        };
+        for (name, epoch) in epochs {
+            let key = format!("joined:{name}");
+            if prior.is_some_and(|dataset| dataset.checksums.contains_key(&key)) {
+                continue;
+            }
+            if writer.is_none() {
+                let file = OpenOptions::new().create_new(true).write(true).open(spool);
+                let file = file.map_err(display_error)?;
+                writer = Some(BufWriter::with_capacity(STREAM_CHUNK_BYTES, file));
+            }
+            let writer = writer.as_mut().expect("spool ouvert");
+            let mark = decoded_spool_mark(writer)?;
+            let mut sink = |line: &[u8]| writer.write_all(line).map_err(display_error);
+            let copied = n3_epoch_store::copy_epoch(&source.epochs, &name, &epoch, &mut sink);
+            let code = match copied {
+                Err(n3_epoch_store::CopyError::Sink(error)) => return Err(error),
+                Err(n3_epoch_store::CopyError::Refused(code)) => code,
+                Ok(count) if joined_events + count <= source.max_events => {
+                    joined_events += count;
+                    written = true;
+                    checksums.insert(key, epoch);
+                    continue;
+                }
+                Ok(_) => "N3_JOIN_EVENTS",
+            };
+            decoded_spool_rewind(writer, mark)?;
+            *refused.entry(code.to_owned()).or_insert(0) += 1;
+            // Jeu plein : les suivantes ne sont pas jointes non plus.
+            if code == "N3_JOIN_EVENTS" {
+                break;
+            }
+        }
+    }
+    if let Some(mut writer) = writer {
+        writer.flush().map_err(display_error)?;
+        writer.get_ref().sync_all().map_err(display_error)?;
+        drop(writer);
+        if !written {
+            fs::remove_file(spool).map_err(display_error)?;
+        }
+    }
+    Ok(refused)
 }
 
 /// X4c-3b — fragments joints d'un jeu de contrôle, reconnus à leur nom.

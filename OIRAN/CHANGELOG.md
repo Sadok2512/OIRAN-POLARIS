@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — published N3 epochs joined to a control dataset, step X4c-3b (programme X, order #10 7327213866)
+
+- Inactive: nothing declares a join source yet, and its bounds are zero by default. The cycle of a control worker copies the last published epochs of its paired N3 dataset, checked as by that dataset, into a joined shard of its own (`shard-joined-…`), once (`joined:<name>` in `checksums`). Last epochs only, joined events bounded, every refusal counted, nothing purged. `LiveDataset::joined_event_count` gives what the dataset totals must not count twice.
+- `import_derived_dataset` refuses a source that carries joined shards (`DERIVED_SOURCE_JOINED`).
+
 ## Unreleased — declared scope of the in-line N3 epochs, step X4c-3a (programme X, order #10 7327213866)
 
 - The cross-interface correlation of a control dataset takes the declared scope for the epochs of the N3 probes paired with its probe (`control_probe`); without pairing, edges are unchanged. Nothing is written to disk, `source_file` is intact. Nothing joins epochs to a control dataset yet.
