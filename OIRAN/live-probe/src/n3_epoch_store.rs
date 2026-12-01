@@ -8,11 +8,15 @@
 //! * Au-delà du plafond d'octets, le pcapng n'est pas écrit : les événements le
 //!   sont, et leurs paquets sont « non conservés » (E3).
 //!
-//! Rien n'appelle encore ce module.
+//! Le cycle de publication lit ces époques (3b) ; rien ne les écrit encore.
 
 use crate::n3_epoch_file::write_new;
 use crate::n3_inline::ClosedEpoch;
 use event_schema::ProbeStamp;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// Suffixe du fichier d'événements d'une époque.
@@ -36,8 +40,6 @@ pub fn events_path(directory: &Path, capture_id: &str) -> PathBuf {
     directory.join(format!("{}{EVENTS_SUFFIX}", capture_id.replace(':', "_")))
 }
 
-// Preuve : interface seule.
-#[allow(dead_code)]
 /// X2b-4d-3b — époques écrites d'un worker, à publier.
 #[derive(Clone, Debug)]
 pub(crate) struct EpochSource {
@@ -51,7 +53,6 @@ pub(crate) struct EpochSource {
     pub max_epochs: usize,
 }
 
-#[allow(dead_code)]
 /// Fichiers d'événements, dans l'ordre des noms, et l'époque que chaque nom
 /// désigne. `None` : le nom n'en désigne aucune.
 pub(crate) fn epoch_files(source: &EpochSource) -> Result<Vec<(String, Option<String>)>, String> {
@@ -81,7 +82,6 @@ pub(crate) fn epoch_files(source: &EpochSource) -> Result<Vec<(String, Option<St
     Ok(files)
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum CopyError {
     /// Époque refusée entière ; le puits a pu recevoir des lignes.
@@ -89,15 +89,76 @@ pub(crate) enum CopyError {
     Sink(String),
 }
 
-/// Preuve : aucune époque n'est lue par le cycle.
-#[allow(dead_code)]
+/// Contrôle l'époque `capture_id` du fichier `name` et remet ses lignes au
+/// puits. Au premier défaut, l'époque entière est refusée : à l'appelant de
+/// retirer ce que le puits a reçu.
 pub(crate) fn copy_epoch(
-    _source: &EpochSource,
-    _name: &str,
-    _capture_id: &str,
-    _sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    source: &EpochSource,
+    name: &str,
+    capture_id: &str,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<usize, CopyError> {
-    Ok(0)
+    let refused = |code| CopyError::Refused(code);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source.events_dir.join(name))
+        .map_err(|_| refused("N3_EPOCH_FILE"))?;
+    let metadata = file.metadata().map_err(|_| refused("N3_EPOCH_FILE"))?;
+    // SAFETY : `geteuid` n'a ni argument ni échec.
+    let owner = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+        return Err(refused("N3_EPOCH_FILE"));
+    }
+    if metadata.len() > source.max_event_bytes {
+        return Err(refused("N3_EPOCH_SIZE"));
+    }
+    let pcap_dir = source.pcap_dir.canonicalize();
+    let pcap_dir = pcap_dir.map_err(|_| refused("N3_EPOCH_PCAP_DIR"))?;
+    let pcap_name = format!("{}.pcapng", capture_id.replace(':', "_"));
+    let cites_its_pcap = |packet: &Value| {
+        let path = packet["source_file"].as_str().map(Path::new);
+        path.is_some_and(|path| {
+            path.file_name()
+                .is_some_and(|name| name == pcap_name.as_str())
+                && path
+                    .parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .is_some_and(|parent| parent == pcap_dir)
+        })
+    };
+    // Borné même si le fichier grossit pendant la lecture.
+    let mut reader = BufReader::new(file.take(metadata.len()));
+    let mut identifiers = BTreeSet::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line);
+        if read.map_err(|_| refused("N3_EPOCH_FILE"))? == 0 {
+            return Ok(identifiers.len());
+        }
+        let event: Value = serde_json::from_slice(&line).map_err(|_| refused("N3_EPOCH_LINE"))?;
+        let records =
+            session_engine::load_jsonl(&line[..]).map_err(|_| refused("N3_EPOCH_LINE"))?;
+        if line.last() != Some(&b'\n') || records.len() != 1 {
+            return Err(refused("N3_EPOCH_LINE"));
+        }
+        if event["capture_id"] != capture_id {
+            return Err(refused("N3_EPOCH_CAPTURE"));
+        }
+        if event["probe_id"] != source.probe_id.as_str() {
+            return Err(refused("N3_EPOCH_PROBE"));
+        }
+        let packets = event["packet_references"].as_array();
+        if !packets.is_some_and(|packets| packets.iter().all(cites_its_pcap)) {
+            return Err(refused("N3_EPOCH_SOURCE"));
+        }
+        let identifier = event["event_id"].as_str().unwrap_or_default();
+        if identifier.is_empty() || !identifiers.insert(identifier.to_owned()) {
+            return Err(refused("N3_EPOCH_DUPLICATE"));
+        }
+        sink(&line).map_err(CopyError::Sink)?;
+    }
 }
 
 /// Écrit l'époque : pcapng à `epoch.path` s'il tient dans `pcap_budget`

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — in-line N3 epochs enter the publication cycle once, step X2b-4d-3b (programme X, order #10 7326304023)
+
+- The cycle of a worker that has epochs (none yet) reads their event files in name order, checks every line (capture, probe, cited file, unique identifiers; owner, mode and size of the file), and publishes an epoch whole or not at all. The manifest keeps `<file name>` → `<capture_id>` in `checksums`, which arrives with the events: an epoch is published exactly once. Refusals are counted once and logged (`CONTINUOUS_N3_EPOCH_REFUSED`). Other workers are unchanged.
+
 ## Unreleased — an in-line N3 epoch is written once, step X2b-4d-3a (programme X, order #10 7326304023)
 
 - New module `live-probe/src/n3_epoch_store.rs`, called by nothing yet: a closed epoch is written as its pcapng, then its stamped events (0600, complete before they take their names, never replaced). An epoch whose files exist is lost and counted; beyond the byte budget the pcapng is not written and the events are.

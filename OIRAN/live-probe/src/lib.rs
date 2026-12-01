@@ -8165,6 +8165,66 @@ impl CaptureManager {
                 })
             );
         }
+        // X2b-4d-3b — époques N3 en ligne du worker N3 (aucun autre n'en a).
+        // Publiée si sa clé est au manifeste précédent, qui n'arrive qu'avec
+        // ses événements : une fois, quel que soit le moment d'un arrêt.
+        let n3_epochs = owner_state.n3_epochs.lock().unwrap().clone();
+        if let Some(source) = n3_epochs.filter(|_| is_continuous) {
+            let published = prior_continuous
+                .as_ref()
+                .map(|(_, dataset)| dataset.checksums.clone())
+                .unwrap_or_default();
+            let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
+            let inline = published.values().filter(|value| value.starts_with(prefix));
+            let mut epochs = inline.count();
+            for (name, epoch) in n3_epoch_store::epoch_files(&source)? {
+                if epoch.is_some() && published.get(&name) == epoch.as_ref() {
+                    continue;
+                }
+                let mark = decoded_spool_mark(&mut decoded_spool)?;
+                let code = match epoch {
+                    None => "N3_EPOCH_NAME",
+                    // K3 — même nom, autre époque : jamais publié.
+                    Some(_) if published.contains_key(&name) => "N3_EPOCH_KEY",
+                    Some(_) if epochs >= source.max_epochs => "N3_EPOCH_LIMIT",
+                    Some(epoch) => {
+                        let mut sink =
+                            |line: &[u8]| decoded_spool.write_all(line).map_err(display_error);
+                        match n3_epoch_store::copy_epoch(&source, &name, &epoch, &mut sink) {
+                            Ok(_) => {
+                                checksums.insert(name, epoch);
+                                epochs += 1;
+                                continue;
+                            }
+                            Err(n3_epoch_store::CopyError::Sink(error)) => return Err(error),
+                            Err(n3_epoch_store::CopyError::Refused(code)) => code,
+                        }
+                    }
+                };
+                decoded_spool_rewind(&mut decoded_spool, mark)?;
+                let refused = (name, code.to_owned());
+                let first = owner_state
+                    .n3_epochs_refused
+                    .lock()
+                    .unwrap()
+                    .insert(refused.clone());
+                if first {
+                    let _ = self.update(&failure_job_id, |job| {
+                        bump_failure(&mut job.metrics, code);
+                    });
+                }
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "CONTINUOUS_N3_EPOCH_REFUSED",
+                        "capture_id": capture_id,
+                        "file": refused.0,
+                        "error_code": code,
+                        "deduplicated": !first,
+                    })
+                );
+            }
+        }
         // 2.21.7 — persistance du journal mis à jour. On ne réécrit
         // le fichier QUE si une nouvelle entrée a été ajoutée dans
         // cette passe (évite une rotation stat inutile par cycle)
