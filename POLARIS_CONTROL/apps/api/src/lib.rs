@@ -795,8 +795,9 @@ struct OwnedScenarioJob {
     target_ue_id: String,
     target_ue_pseudonym: String,
     tun_interface: Option<String>,
-    /// M3d-3a (#10 7314905888 §2) — sondes déclarées, figées au démarrage.
-    probe_ids: Vec<String>,
+    /// M3d-3a (#10 7314905888 §2) — sondes déclarées, figées au démarrage ;
+    /// `None` pour la déclaration par défaut (réserve CLAUDE1 7315045620).
+    probe_ids: Option<Vec<String>>,
 }
 
 const TRAFFIC_PACKET_COUNT: u64 = 5;
@@ -7892,20 +7893,37 @@ fn job_json(job: &OwnedScenarioJob) -> Value {
     } else {
         duration_ms.saturating_add(999) / 1_000
     };
-    json!({"scenario_id":job.job_id,"job_id":job.job_id,"technology":"5G SA","simulator":"UERANSIM","started_at":job.started_at.to_string(),"started_at_epoch_s":job.started_at,"started_at_epoch_ms":job.started_at_epoch_ms,"ended_at_epoch_s":job.ended_at,"ended_at_epoch_ms":job.ended_at_epoch_ms,"duration_seconds":duration_seconds,"duration_milliseconds":duration_ms,"configured_ues":1,"registered_ues":1,"active_pdu_sessions":1,"traffic_state":job.state,"packets_requested":job.packets_requested,"packets_sent":job.packets_sent,"packets_received":job.packets_received,"packet_size_bytes":TRAFFIC_PACKET_BYTES,"bytes_sent":job.bytes_sent,"bytes_received":job.bytes_received,"accounting_source":"OWNED_PROCESS_EXIT_AND_FIXED_PROFILE","receive_accounting":"NOT_OBSERVED_SEND_ONLY_PROFILE","terminal_result":job.terminal_result,"process_id":job.process_id,"cpu":"BOUNDED","memory":"BOUNDED","state":job.state,"controller_owned":true,"target_ue_id":job.target_ue_id,"target_ue_pseudonym":job.target_ue_pseudonym,"tun_interface":job.tun_interface,"probe_ids":job.probe_ids})
+    let mut value = json!({"scenario_id":job.job_id,"job_id":job.job_id,"technology":"5G SA","simulator":"UERANSIM","started_at":job.started_at.to_string(),"started_at_epoch_s":job.started_at,"started_at_epoch_ms":job.started_at_epoch_ms,"ended_at_epoch_s":job.ended_at,"ended_at_epoch_ms":job.ended_at_epoch_ms,"duration_seconds":duration_seconds,"duration_milliseconds":duration_ms,"configured_ues":1,"registered_ues":1,"active_pdu_sessions":1,"traffic_state":job.state,"packets_requested":job.packets_requested,"packets_sent":job.packets_sent,"packets_received":job.packets_received,"packet_size_bytes":TRAFFIC_PACKET_BYTES,"bytes_sent":job.bytes_sent,"bytes_received":job.bytes_received,"accounting_source":"OWNED_PROCESS_EXIT_AND_FIXED_PROFILE","receive_accounting":"NOT_OBSERVED_SEND_ONLY_PROFILE","terminal_result":job.terminal_result,"process_id":job.process_id,"cpu":"BOUNDED","memory":"BOUNDED","state":job.state,"controller_owned":true,"target_ue_id":job.target_ue_id,"target_ue_pseudonym":job.target_ue_pseudonym,"tun_interface":job.tun_interface});
+    insert_probe_ids(&mut value, job.probe_ids.as_deref());
+    value
 }
 
 /// M3d-3a (ordre #10 7314905888 §2, point 6 de l'audit 7244838926) — sondes
 /// DÉCLARÉES en configuration, triées, pour figer `probe_ids` dans
 /// l'enregistrement History d'une recette à son démarrage. Pas de lecture
 /// de l'Analyzer : Control ne l'appelle par aucune API.
-fn declared_probe_ids(state: &AppState) -> Vec<String> {
+///
+/// Réserve de CLAUDE1 7315045620 (option b) : avec la déclaration PAR DÉFAUT
+/// (sonde implicite `probe-01`, absente du registre de l'Analyzer), `None` :
+/// l'History mono-sonde reste identique et ne grave pas cet identifiant.
+fn declared_probe_ids(state: &AppState) -> Option<Vec<String>> {
+    if probe_declarations_are_default(&state.probes) {
+        return None;
+    }
     let ids: BTreeSet<String> = state
         .probes
         .iter()
         .map(|probe| probe.probe_id.clone())
         .collect();
-    ids.into_iter().collect()
+    Some(ids.into_iter().collect())
+}
+
+/// M3d-3a — pose `probe_ids` dans un enregistrement d'History, seulement
+/// s'il y en a (aucune clé `null` ajoutée sinon).
+fn insert_probe_ids(record: &mut Value, probe_ids: Option<&[String]>) {
+    if let Some(ids) = probe_ids {
+        record["probe_ids"] = json!(ids);
+    }
 }
 
 fn certified_target_pseudonym(
@@ -8124,9 +8142,8 @@ fn record_certified_failure(
     let scenario_definition_id =
         safe_telemetry_reference("scenario", scenario_definition_id);
     let error_code = safe_telemetry_code(error_code);
-    runtime.history.push(json!({
+    let mut failure = json!({
         "job_id":format!("{FAILURE_JOB_ID_PREFIX}{}", random_hex(FAILURE_JOB_SUFFIX_BYTES)),
-        "probe_ids":declared_probe_ids(state),
         "scenario_id":scenario_definition_id,
         "scenario_definition_id":scenario_definition_id,
         "technology":"5G SA",
@@ -8148,7 +8165,10 @@ fn record_certified_failure(
         "error_code":error_code,
         "cause":error_code,
         "action":"START_CERTIFIED_TRAFFIC"
-    }));
+    });
+    // M3d-3a — sondes déclarées au moment de l'échec, hors déclaration par défaut.
+    insert_probe_ids(&mut failure, declared_probe_ids(state).as_deref());
+    runtime.history.push(failure);
     persist_runtime(state, runtime);
 }
 
@@ -13762,13 +13782,12 @@ fn run_mock_definition_scenario(
             })
         })
         .collect::<Vec<_>>();
-    let record = json!({
+    let mut record = json!({
         "job_id":job_id,
         "scenario_id":definition.id,
         "scenario_definition_id":definition.id,
         "scenario_definition_version":definition.version,
         "ue_ids":ue_ids,
-        "probe_ids":declared_probe_ids(state),
         "state":"RUNNING",
         "traffic_state":"NOT_EXECUTED_OFFLINE",
         "started_at_epoch_s":started_at,
@@ -13776,6 +13795,7 @@ fn run_mock_definition_scenario(
         "terminal_result":Value::Null,
         "steps":steps
     });
+    insert_probe_ids(&mut record, declared_probe_ids(state).as_deref());
     let mut runtime = state.runtime.lock().unwrap();
     runtime.history.push(record);
     persist_runtime(state, &runtime);
@@ -15997,14 +16017,14 @@ fn start_live_definition_scenario(
             })
         })
         .collect::<Vec<_>>();
-    let record = json!({
+    let mut record = json!({
         "job_id":job_id,"scenario_id":definition.id,"scenario_definition_id":definition.id,
         "scenario_definition_version":definition.version,"ue_ids":ue_ids,"state":"RUNNING",
-        "probe_ids":declared_probe_ids(&state),
         "traffic_state":"PENDING","started_at_epoch_s":epoch_seconds(),
         "ended_at_epoch_s":Value::Null,"terminal_result":Value::Null,"steps":steps,
         "initial_ue_states":initial_ue_states,"started_ues":[]
     });
+    insert_probe_ids(&mut record, declared_probe_ids(&state).as_deref());
     let control = DefinitionJobControl {
         cancel: Arc::new(AtomicBool::new(false)),
         started_ues: Arc::new(Mutex::new(BTreeSet::new())),
@@ -18654,7 +18674,7 @@ mod p0_tests {
             target_ue_id: "UE-01".into(),
             target_ue_pseudonym: "UE-PSEUDONYM-01".into(),
             tun_interface: None,
-            probe_ids: vec!["probe-01".into()],
+            probe_ids: None,
         }
     }
 

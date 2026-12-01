@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.8 — no probe_ids for the default probe declaration (M3d-3a, CLAUDE1 reserve)
+
+- CLAUDE1 7315045620, option (b): with the **default** probe declaration (implicit probe `probe-01`, absent from the Analyzer registry), History records get **no** `probe_ids` key, so the single-probe History is unchanged and does not record that identifier. A non-default declaration writes the sorted declared ids as in 0.39.7. The key is inserted only when present (no `null` key).
+- Guard `m3d3a_default_probe_declaration_writes_no_probe_ids` (red on 0.39.7 `d960203`). Test helper `process_job` uses `probe_ids: None`.
+- Still open, to arbitrate: aligning `DEFAULT_PROBE_ID` with the Analyzer local probe `oiran-vprobe-local-01` (option a) before any probe is declared.
+
 ## 0.39.7 — recipe History records carry the declared probe ids (M3d-3a)
 
 - Order #10 7314905888 §2, audit 7244838926 point 6. Every History record created at a recipe start — certified scenario job (`job_json`), mock and live scenario definitions, certified start failure — carries `probe_ids`: the probes **declared** in the configuration, sorted, frozen at the start. No call to the Analyzer.
