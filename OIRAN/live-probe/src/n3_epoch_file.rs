@@ -171,6 +171,10 @@ impl EpochPackets {
         section.extend_from_slice(&1_u16.to_le_bytes());
         section.extend_from_slice(&0_u16.to_le_bytes());
         section.extend_from_slice(&(-1_i64).to_le_bytes());
+        // opt_comment, puis opt_endofopt.
+        let comment = format!("{EPOCH_COMMENT_PREFIX}{}", self.capture_id);
+        push_option(&mut section, 1, comment.as_bytes());
+        push_option(&mut section, 0, &[]);
         push_block(&mut out, 0x0a0d_0d0a, &section);
         for link_type in &self.link_types {
             let mut interface = Vec::new();

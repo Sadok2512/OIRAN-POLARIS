@@ -3,9 +3,12 @@
 //! dans le fichier, le seul numéro donné à tshark.
 //!
 //! En-têtes et options seulement, jamais les octets des paquets ; fichier et
-//! blocs plafonnés. Tout fichier qui n'a pas exactement la forme attendue n'a
-//! pas d'index : un bloc inconnu n'est pas sauté, tshark peut le compter.
+//! blocs plafonnés. Le fichier doit nommer l'époque demandée (P16, commentaire
+//! du SHB, à l'octet près). Tout fichier qui n'a pas exactement la forme
+//! attendue n'a pas d'index : un bloc inconnu n'est pas sauté, tshark peut le
+//! compter.
 
+use live_probe::n3_epoch_file::EPOCH_COMMENT_PREFIX;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -24,6 +27,7 @@ const NAME_RESOLUTION: u32 = 4;
 const INTERFACE_STATISTICS: u32 = 5;
 const ENHANCED_PACKET: u32 = 6;
 const OPTION_END: u16 = 0;
+const OPTION_COMMENT: u16 = 1;
 const OPTION_PACKET_ID: u16 = 5;
 
 /// Rang, à partir de 1, du bloc du paquet `number`. `None` : fichier sans
@@ -32,7 +36,7 @@ pub(crate) fn epoch_packet_rank(path: &Path, capture_id: &str, number: u64) -> O
     epoch_packet_ranks(path, capture_id)?.get(&number).copied()
 }
 
-fn epoch_packet_ranks(path: &Path, _capture_id: &str) -> Option<BTreeMap<u64, u64>> {
+fn epoch_packet_ranks(path: &Path, capture_id: &str) -> Option<BTreeMap<u64, u64>> {
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
@@ -63,11 +67,15 @@ fn epoch_packet_ranks(path: &Path, _capture_id: &str) -> Option<BTreeMap<u64, u6
         let body = size - 12;
         match kind {
             SECTION => {
-                let magic = read_bytes::<4>(&mut reader)?;
-                if word(&magic, 0)? != 0x1a2b_3c4d {
+                let fixed = read_bytes::<16>(&mut reader)?;
+                let left = body.checked_sub(16)?;
+                let comment = single_option(&mut reader, left, OPTION_COMMENT)?;
+                let named = comment
+                    .as_deref()
+                    .and_then(|text| text.strip_prefix(EPOCH_COMMENT_PREFIX.as_bytes()));
+                if word(&fixed, 0)? != 0x1a2b_3c4d || named != Some(capture_id.as_bytes()) {
                     return None;
                 }
-                skip(&mut reader, body.checked_sub(4)?)?;
             }
             INTERFACE => {
                 interfaces += 1;
@@ -84,7 +92,8 @@ fn epoch_packet_ranks(path: &Path, _capture_id: &str) -> Option<BTreeMap<u64, u6
                     return None;
                 }
                 skip(&mut reader, padded)?;
-                if let Some(number) = packet_id(&mut reader, options)? {
+                if let Some(number) = single_option(&mut reader, options, OPTION_PACKET_ID)? {
+                    let number = u64::from_le_bytes(number.try_into().ok()?);
                     seen.entry(number)
                         .and_modify(|rank| *rank = None)
                         .or_insert(Some(rank));
@@ -105,9 +114,10 @@ fn epoch_packet_ranks(path: &Path, _capture_id: &str) -> Option<BTreeMap<u64, u6
     })
 }
 
-/// Lit les options d'un bloc de paquet, sur `left` octets exactement. `None` :
-/// options malformées ; `Some(None)` : pas de numéro.
-fn packet_id(reader: &mut impl Read, mut left: usize) -> Option<Option<u64>> {
+/// Lit les options d'un bloc, sur `left` octets exactement, et rend la valeur
+/// de `wanted`. `None` : options malformées, ou `wanted` en double ;
+/// `Some(None)` : absente.
+fn single_option(reader: &mut impl Read, mut left: usize, wanted: u16) -> Option<Option<Vec<u8>>> {
     let mut found = None;
     while left > 0 {
         let header = read_bytes::<4>(reader)?;
@@ -119,10 +129,14 @@ fn packet_id(reader: &mut impl Read, mut left: usize) -> Option<Option<u64>> {
         match code {
             OPTION_END if length == 0 && left == 0 => {}
             OPTION_END => return None,
-            OPTION_PACKET_ID if length == 8 && found.is_none() => {
-                found = Some(u64::from_le_bytes(read_bytes::<8>(reader)?));
+            _ if code == wanted && found.is_none() => {
+                // Borné par la taille du bloc.
+                let mut value = vec![0_u8; length];
+                reader.read_exact(&mut value).ok()?;
+                skip(reader, padded - length)?;
+                found = Some(value);
             }
-            OPTION_PACKET_ID => return None,
+            _ if code == wanted => return None,
             _ => skip(reader, padded)?,
         }
     }
