@@ -59,7 +59,10 @@ csrf=$(printf 'oiran-csrf-v1:%s' "$TOKEN" | sha256sum | cut -d' ' -f1)
 # Espace de travail neuf : racine de capture, registre, coffre, clé, sources.
 new_workspace() {
     local name=$1 ws="$WORK/$1"
-    mkdir -p "$ws/runtime/live-captures" "$ws/runtime/vault" "$ws/src-a" "$ws/src-b" "$ws/vtap-v"
+    # `benchmarks/E2E_002` : racine d'import dérivé attendue au démarrage
+    # (ENOENT sinon, relevé par ANR1 en 7316162546).
+    mkdir -p "$ws/runtime/live-captures" "$ws/runtime/vault" "$ws/src-a" "$ws/src-b" "$ws/vtap-v" \
+        "$ws/benchmarks/E2E_002"
     chmod 700 "$ws/runtime/vault"
     for plane in N2 N3 N4; do mkdir -p "$ws/src-a/$plane" "$ws/src-b/$plane"; done
     echo "$ws"
@@ -284,9 +287,13 @@ phase_c2_c3_c4_c8() {
     drop_segment "$ws/src-b" "$ws/fixture-b1" b1
     wait_published dataset-continuous-lab-import dataset-continuous-probe-b ||
         { report C2 "FAIL datasets not published"; return 1; }
+    # `wait` sur ces deux dépôts SEULEMENT : un `wait` nu attendrait aussi
+    # l'API (relevé par ANR1 en 7316162546).
     drop_segment "$ws/src-a" "$ws/fixture-a2" a2 &
+    local deposit_a=$!
     drop_segment "$ws/src-b" "$ws/fixture-b2" b2 &
-    wait
+    local deposit_b=$!
+    wait "$deposit_a" "$deposit_b"
     # R1 (7315791683) : chaque dépôt (a1, a2, b1, b2) doit être ingéré par SA
     # sonde, vu par son empreinte dans le manifeste de son jeu.
     local cap="$ws/runtime/live-captures"
@@ -321,7 +328,9 @@ PY
     local sha_a sha_b
     sha_a=$(cd "$ws/src-a" && sha256sum */*.pcapng | awk '{print "sha256:" $1}' | sort | paste -sd,)
     sha_b=$(cd "$ws/src-b" && sha256sum */*.pcapng | awk '{print "sha256:" $1}' | sort | paste -sd,)
-    python3 -I - "$a" "$b" "$sha_a" "$sha_b" <<'PY' || return 1
+    # Un FAIL de C2, C3 ou C4 n'interrompt pas la phase : C8 est mesuré quand même.
+    local failed=0
+    python3 -I - "$a" "$b" "$sha_a" "$sha_b" <<'PY' || failed=1
 import json, sys
 a, b = json.loads(sys.argv[1]), json.loads(sys.argv[2])
 sha_a, sha_b = set(sys.argv[3].split(",")), set(sys.argv[4].split(","))
@@ -337,7 +346,7 @@ PY
     # C3 — garde sérielle : toutes les traces RSS d'une publication sont
     # émises sous la garde mémoire, de « 00a-before-heap-release » à
     # « 13-after-release-pages » ; aucune ligne d'un autre worker entre les deux.
-    python3 -I - "$ws/api.err" <<'PY' || return 1
+    python3 -I - "$ws/api.err" <<'PY' || failed=1
 import re, sys
 lines = re.findall(r"^PUBLICATION_RSS_TRACE phase=(\S+) .* capture_id=(\S+)$",
                    open(sys.argv[1]).read(), re.M)
@@ -363,7 +372,7 @@ PY
     api_get '/datasets/dataset-continuous-probe-b/sessions?page_size=500' >"$ws/r-ds-b.json"
     api_get /health >"$ws/r-health.json"
     api_get '/subscribers?page_size=500' >"$ws/r-subscribers.json"
-    python3 -I - "$ws" <<'PY' || return 1
+    python3 -I - "$ws" <<'PY' || failed=1
 import hashlib, json, sys
 from pathlib import Path
 ws = Path(sys.argv[1])
@@ -395,13 +404,34 @@ filter_pairs = pairs(load("r-filter.json"), set())
 per_dataset = pairs(load("r-ds-a.json"), set()) | pairs(load("r-ds-b.json"), set())
 workers = load("r-health.json").get("data", {}).get("continuous_workers") or []
 worker_ids = sorted(w.get("capture_id") for w in workers)
-subscriber_datasets = datasets(load("r-subscribers.json"), set())
+# Un abonné ne porte pas de `dataset_id` (`SubscriberRecord`, ANR1
+# 7316162546) mais `anchor_capture_id` : la capture d'ancrage, rattachée à son
+# jeu par les fichiers déposés dans la source de chaque sonde.
+def anchors(value, out):
+    if isinstance(value, dict):
+        if isinstance(value.get("anchor_capture_id"), str):
+            out.add(value["anchor_capture_id"])
+        for item in value.values():
+            anchors(item, out)
+    elif isinstance(value, list):
+        for item in value:
+            anchors(item, out)
+    return out
+def captures(src):
+    return {"sha256:" + hashlib.sha256(p.read_bytes()).hexdigest() for p in (ws / src).glob("N*/*.pcapng")}
+subscriber_anchors = anchors(load("r-subscribers.json"), set())
+subscriber_datasets = set()
+if subscriber_anchors & captures("src-a"):
+    subscriber_datasets.add("dataset-continuous-lab-import")
+if subscriber_anchors & captures("src-b"):
+    subscriber_datasets.add("dataset-continuous-probe-b")
 two = {"dataset-continuous-lab-import", "dataset-continuous-probe-b"}
 ok = (global_pairs == filter_pairs == per_dataset and {d for d, _ in global_pairs} == two
       and worker_ids == ["continuous-lab-import", "continuous-probe-b"] and two <= subscriber_datasets)
 print(f"C4 {'PASS' if ok else 'FAIL'} pairs_sessions={len(global_pairs)}:{digest(global_pairs)} "
       f"pairs_filter={len(filter_pairs)}:{digest(filter_pairs)} pairs_per_dataset={len(per_dataset)}:{digest(per_dataset)} "
-      f"health_workers={worker_ids} subscribers_cover_both={two <= subscriber_datasets}")
+      f"health_workers={worker_ids} subscribers_cover_both={two <= subscriber_datasets} "
+      f"subscriber_anchors={len(subscriber_anchors)}")
 sys.exit(0 if ok else 1)
 PY
     # C8 — pic mémoire et plafond du service (lecture seule).
@@ -421,6 +451,7 @@ else:
     print(f"C8 MEASURED rss_before_kb={before} vmhwm_kb={hwm} growth_kb={growth_kb} memorymax={cap} n_max=unbounded")
 PY
     stop_api
+    return "$failed"
 }
 
 phase_c9() {
