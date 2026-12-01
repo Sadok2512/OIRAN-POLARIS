@@ -17727,6 +17727,56 @@ mod tests {
         assert_eq!(failures, 1);
     }
 
+    /// M3d-2f-i (arbitrage 7310486995 §1, quarantaine) — un segment en échec
+    /// définitif du worker B entre dans la quarantaine de B, persistée sous
+    /// SA base (`<base>/quarantine.json`) ; celle du local reste intacte.
+    #[test]
+    fn another_worker_quarantines_its_own_segments_m3d2f() {
+        if skip_if_disk_too_full("another_worker_quarantines_its_own_segments_m3d2f") {
+            return;
+        }
+        let (root, manager) = m3d2b_manager("m3d2f-quarantine");
+        let worker = manager.register_continuous_worker("probe-b").unwrap();
+        fs::create_dir_all(&worker.base).unwrap();
+        let pcap_dir = root.join("pcaps");
+        fs::create_dir_all(&pcap_dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let n2 = fs::read(fixture.join("N2.pcapng")).unwrap();
+        // Coupé au milieu d'un bloc : décodage en erreur.
+        fs::write(pcap_dir.join("N2.pcapng"), &n2[..n2.len() * 3 / 5 + 7]).unwrap();
+        let dataset_dir = root.join("out/dataset-b");
+        let _ = manager.process_capture_into_selected_with_worker(
+            Some(worker.clone()),
+            &worker.capture_id,
+            worker.dataset_id.clone(),
+            &pcap_dir,
+            &dataset_dir,
+            dataset_dir.display().to_string(),
+            &[spec("N2", "br-n2", "NGAP", "gNB-AMF", "sctp")],
+            None,
+            None,
+        );
+        assert!(
+            manager.quarantined_segments_snapshot().is_empty(),
+            "la quarantaine du worker local doit rester intacte"
+        );
+        assert_eq!(
+            manager
+                .worker_state(&worker)
+                .unwrap()
+                .quarantined_segments
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(worker.base.join("quarantine.json").is_file());
+        assert!(!root.join("quarantine.json").exists());
+    }
+
     /// M3d-2e (option A, arbitrage 7310486995 §1) — une capture ponctuelle
     /// n'emprunte plus l'état du worker local : traitée pendant un import
     /// continu, elle ne parcourt pas SES répertoires vTAP.
