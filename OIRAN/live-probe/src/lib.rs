@@ -22355,6 +22355,59 @@ Content-Length: 0\r\n\
         assert!(dataset.session_ids.is_empty());
     }
 
+    /// 0.7.19 (lot G1b, garde 2) — entrées de restauration et de réparation :
+    /// même avec un manifeste précédent vérifié, la copie reste décidée par la
+    /// vérification complète (aucun jeton n'est transmis), et la publication
+    /// écrit `prior_membership_verified: true` puisque chaque copie a été
+    /// vérifiée.
+    #[test]
+    fn repair_inputs_verify_prior_copies_and_record_it_g1b() {
+        let root = temporary_root("g1b-repair-membership");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(), false, root.join("fixture-key"),
+        ).unwrap();
+        let publish = |name: &str, prior, paths: Option<&[PathBuf]>| {
+            manager.publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &root.join(name),
+                name.into(), prior, BTreeMap::new(), BTreeMap::new(), Vec::new(),
+                paths, Vec::new(), 0, None, Vec::new(),
+                false,
+            )
+        };
+        let prior_dir = root.join("prior");
+        prepare_dataset_directory(&prior_dir).unwrap();
+        fs::write(prior_dir.join("oiran_events.jsonl"), b"").unwrap();
+        let prior = publish("prior", None, Some(&[])).unwrap();
+        let line = restore_test_line("retained", "fixture", 1) + "\n";
+        let events = session_engine::load_jsonl(line.as_bytes()).unwrap();
+        let mut reconstruction = reconstruct(events, ReconstructionHints::default());
+        reconstruction.session_id = "prior-session".into();
+        let flow = build_callflow(&reconstruction, Vec::new());
+        let callflows = dataset_callflows_dir(&prior_dir, &prior);
+        fs::write(callflows.join("prior-session.json"), serde_json::to_vec(&flow).unwrap()).unwrap();
+        fs::write(callflows.join("prior-session.html"), callflow_renderer::render(&flow).unwrap()).unwrap();
+        let mut raw = serde_json::to_value(&prior).unwrap();
+        raw["session_ids"] = serde_json::json!([flow.session_id]);
+        raw["prior_membership_verified"] = serde_json::json!(true);
+        let prior: LiveDataset = serde_json::from_value(raw).unwrap();
+
+        for (name, should_copy) in [("kept", true), ("dropped", false)] {
+            let next = root.join(name);
+            prepare_dataset_directory(&next).unwrap();
+            fs::write(next.join("oiran_events.jsonl"), if should_copy { line.as_bytes() } else { b"" }).unwrap();
+            TEST_RETENTION_DAYS.with(|days| days.set(Some(60)));
+            let result = publish(name, Some((prior_dir.clone(), prior.clone())), None);
+            TEST_RETENTION_DAYS.with(|days| days.set(None));
+            let published = result.unwrap();
+            assert_eq!(!published.session_ids.is_empty(), should_copy, "{name} : décision de la vérification complète");
+            assert_eq!(
+                serde_json::to_value(&published).unwrap()["prior_membership_verified"],
+                serde_json::json!(true),
+                "{name} : copies vérifiées, le manifeste le dit",
+            );
+        }
+    }
+
     #[test]
     fn publication_checks_prior_callflow_membership_on_repair_inputs() {
         let root = temporary_root("g1a-prior-session-membership");
@@ -25063,6 +25116,140 @@ Content-Length: 0\r\n\
         let dataset = bench.cycle(None, &[("N2.pcap-source.pcapng", source)]);
         assert!(dataset.event_count > 0);
         assert_eq!(published_probe_ids(&bench, &dataset), BTreeSet::from(["probe-x".to_owned()]));
+    }
+
+    /// 0.7.19 (lot G1b, ordre #10 7303528608 §3) — banc commun. Un premier cycle
+    /// sur le corpus ancien ; une ligne « chaude » (capture horodatée maintenant)
+    /// ajoutée au shard ; quatre call flows antérieurs injectés : chaud, ancien,
+    /// mixte, et un dont l'événement a un `capture_id` vide ; puis un cycle sous
+    /// rétention d'un jour, qui périme la capture ancienne. `verified` écrit
+    /// `prior_membership_verified` dans le manifeste précédent. Rend les deux
+    /// manifestes bruts et le jeu publié par le second cycle.
+    fn g1b_membership_bench(label: &str, verified: bool) -> (RetentionBench0_7_0, Value, Value, LiveDataset) {
+        const TS: &str = "2026-11-20T18:00:00.000000000Z";
+        let bench = RetentionBench0_7_0::new(label);
+        let (old, _, _) = corpus_0_7_0();
+        let first = bench.cycle(None, &[("N2.pcap-old.pcapng", old)]);
+        let manifest_path = bench.base.join("dataset/dataset_manifest.json");
+        let first_raw: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        let mut original = first.event_shards[0].clone();
+        let path = bench.shard_file(&original);
+        let payload = fs::read_to_string(&path).unwrap();
+        let old_line: Value = serde_json::from_str(payload.lines().next().unwrap()).unwrap();
+        let old_capture = old_line["capture_id"].as_str().unwrap().to_owned();
+        let old_event = old_line["event_id"].as_str().unwrap().to_owned();
+        let hot_capture = "sha256:hot-g1b-fixture";
+        let hot_event = "evt-hot-g1b-fixture";
+        let fresh_epoch = epoch_ms() / 1000;
+        let mut hot = old_line.clone();
+        hot["capture_id"] = serde_json::json!(hot_capture);
+        hot["event_id"] = serde_json::json!(hot_event);
+        hot["stable_event_key"] = serde_json::json!("stable-hot-g1b-fixture");
+        hot["timestamp"]["seconds"] = serde_json::json!(fresh_epoch);
+        let mixed = format!("{payload}{hot}\n");
+        fs::write(&path, &mixed).unwrap();
+        original.sha256 = sha256_hex(mixed.as_bytes());
+        original.bytes = mixed.len() as u64;
+        original.event_count += 1;
+        original.capture_ends.insert(hot_capture.into(), fresh_epoch);
+
+        let event = |event_id: &str, capture_id: &str| {
+            serde_json::json!({
+                "event_id": event_id,
+                "timestamp": TS,
+                "timestamp_ns": "0",
+                "interface": "N2",
+                "protocol": "NGAP",
+                "message_name": "InitialUEMessage",
+                "source_participant": "gNB",
+                "destination_participant": "AMF",
+                "direction": "RAN_TO_CORE",
+                "decoded_ie_tree": [],
+                "decoding_status": "DECODED",
+                "semantic_status": "EXACT",
+                "association": "SESSION",
+                "procedure_group": "Registration",
+                "packet_references": [],
+                "capture_id": capture_id,
+                "decoder_name": "decoder",
+                "decoder_version": "0",
+                "raw_payload_reference": "sha256:payload",
+                "errors": [],
+            })
+        };
+        let flows = [
+            ("g1b-hot", vec![event(hot_event, hot_capture)]),
+            ("g1b-old", vec![event(old_event.as_str(), old_capture.as_str())]),
+            ("g1b-mixed", vec![event(hot_event, hot_capture), event(old_event.as_str(), old_capture.as_str())]),
+            ("g1b-empty-capture", vec![event(old_event.as_str(), "")]),
+        ];
+        let callflows = bench.base.join("dataset/callflows");
+        for (session, events) in &flows {
+            let count = events.len();
+            let flow = serde_json::json!({
+                "callflow_id": format!("cf-{session}"),
+                "session_id": session,
+                "technology": "5G SA",
+                "start_timestamp": TS,
+                "end_timestamp": TS,
+                "participants": [],
+                "interfaces": ["N2"],
+                "procedures": [],
+                "events": events,
+                "correlation_edges": [],
+                "correlation_status": {},
+                "decoder_versions": {},
+                "schema_version": "1.5.0",
+                "capture_references": [],
+                "accounting": {"source_events": count, "session_events": count, "background_events": 0,
+                    "unmatched_events": 0, "duplicate_events": 0, "extra_events": 0},
+                "unresolved_fields": 0,
+            });
+            fs::write(callflows.join(format!("{session}.json")), serde_json::to_vec_pretty(&flow).unwrap()).unwrap();
+            fs::write(callflows.join(format!("{session}.html")), b"<html>g1b</html>").unwrap();
+        }
+        let mut prior = bench.manifest();
+        prior.event_count = original.event_count;
+        prior.event_shards = vec![original];
+        prior.session_ids.extend(flows.iter().map(|(session, _)| session.to_string()));
+        let mut raw = serde_json::to_value(&prior).unwrap();
+        raw["prior_membership_verified"] = serde_json::json!(verified);
+        fs::write(&manifest_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(Some(true)));
+        let published = bench.cycle(Some(1), &[]);
+        TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(None));
+        let second_raw: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        (bench, first_raw, second_raw, published)
+    }
+
+    /// 0.7.19 (lot G1b, garde 1) — la voie rapide (manifeste précédent vérifié)
+    /// et le repli (non vérifié) recopient exactement les mêmes call flows : le
+    /// chaud seulement ; l'ancien, le mixte et celui à `capture_id` vide
+    /// tombent avec la capture périmée. Chaque publication écrit
+    /// `prior_membership_verified: true` : la première ne recopie rien, la
+    /// seconde vérifie chaque copie.
+    #[test]
+    fn continuous_publication_keeps_the_same_copies_and_records_prior_membership_g1b() {
+        let (fast, fast_first, fast_second, fast_published) = g1b_membership_bench("g1b-fast", true);
+        let (slow, _, slow_second, slow_published) = g1b_membership_bench("g1b-fallback", false);
+        assert_eq!(fast_first["prior_membership_verified"], serde_json::json!(true), "premier cycle : aucune copie, vérité vide");
+        assert_eq!(fast_second["prior_membership_verified"], serde_json::json!(true), "second cycle : copies vérifiées (voie rapide)");
+        assert_eq!(slow_second["prior_membership_verified"], serde_json::json!(true), "second cycle : copies vérifiées (repli)");
+        for (name, published) in [("voie rapide", &fast_published), ("repli", &slow_published)] {
+            assert!(published.session_ids.iter().any(|id| id == "g1b-hot"), "{name} : le call flow chaud est recopié");
+            for gone in ["g1b-old", "g1b-mixed", "g1b-empty-capture"] {
+                assert!(!published.session_ids.iter().any(|id| id == gone), "{name} : {gone} tombe avec la capture périmée");
+            }
+        }
+        let copied = |bench: &RetentionBench0_7_0| {
+            fs::read(bench.base.join("dataset/callflows/g1b-hot.json")).unwrap()
+        };
+        assert_eq!(copied(&fast), copied(&slow), "même copie, à l'octet");
+        let ids = |published: &LiveDataset| {
+            published.session_ids.iter().filter(|id| id.starts_with("g1b-")).cloned().collect::<BTreeSet<_>>()
+        };
+        assert_eq!(ids(&fast_published), ids(&slow_published), "mêmes sessions recopiées");
     }
 
     #[test]
