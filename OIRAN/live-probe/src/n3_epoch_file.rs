@@ -250,6 +250,11 @@ impl EpochPackets {
     }
 }
 
+/// P1 — retire les restes provisoires d'un arrêt brutal ; rend leur nombre.
+pub fn remove_stale_temporaries(_directory: &Path) -> std::io::Result<usize> {
+    Ok(0)
+}
+
 fn pad(out: &mut Vec<u8>) {
     out.resize(out.len().next_multiple_of(4), 0);
 }
@@ -489,6 +494,39 @@ mod tests {
         assert_eq!(again, Err(std::io::ErrorKind::AlreadyExists));
         assert_eq!(std::fs::read(&path).unwrap(), written);
         assert!(!temporary.exists());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// P1 — les restes d'époques partent, rien d'autre.
+    #[test]
+    fn only_epoch_temporaries_are_removed_x2b4d() {
+        let name = format!("oiran-x2b4d-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir(&directory).unwrap();
+        let epoch = EPOCH_ID.replace(':', "_");
+        let stale = format!(".{epoch}.pcapng.tmp");
+        let kept = [
+            format!("{epoch}.pcapng"),
+            format!("{epoch}.pcapng.tmp"),
+            ".other.pcapng.tmp".to_string(),
+            format!(".{epoch}.pcapng.tmp.old"),
+            format!(".{epoch}x.pcapng.tmp"),
+        ];
+        for name in kept.iter().chain([&stale]) {
+            std::fs::write(directory.join(name), b"x").unwrap();
+        }
+        // Un lien et un répertoire qui portent un tel nom restent aussi.
+        let link = format!(".{}.pcapng.tmp", epoch.replace("1635", "1636"));
+        let target = directory.join(&kept[0]);
+        std::os::unix::fs::symlink(target, directory.join(&link)).unwrap();
+        let folder = format!(".{}.pcapng.tmp", epoch.replace("1635", "1637"));
+        std::fs::create_dir(directory.join(&folder)).unwrap();
+        let removed = remove_stale_temporaries(&directory).map_err(|error| error.kind());
+        assert_eq!(removed, Ok(1));
+        assert!(!directory.join(&stale).exists());
+        for name in kept.iter().chain([&link, &folder]) {
+            assert!(directory.join(name).symlink_metadata().is_ok(), "{name}");
+        }
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
