@@ -77,6 +77,13 @@ pub struct ProbeConfig {
     /// `polaris-vtap` dépose `vtap_SBI_*.pcap` + `.vtap.json`.
     #[serde(default)]
     pub out_dir: Option<PathBuf>,
+    /// M3d-2a (ordre #10 7310486995) — racine source de l'import continu de
+    /// CETTE sonde (collecteur). Optionnelle : sans elle, la sonde locale garde
+    /// la source actuelle (`OIRAN_CONTINUOUS_IMPORT_SOURCE`). Interdite sur une
+    /// sonde vTAP, dont la source est `out_dir`. Absolue, présente sur disque,
+    /// et disjointe des autres racines (`validate_source_roots`).
+    #[serde(default)]
+    pub source_root: Option<PathBuf>,
     #[serde(default)]
     pub interfaces: Vec<ProbeInterfaceConfig>,
 }
@@ -199,7 +206,39 @@ impl PolarisConfig {
             live_probe::capture_source::CaptureSourceKind::parse(&probe.engine)
                 == Some(live_probe::capture_source::CaptureSourceKind::Vtap)
         }).filter_map(|probe| probe.out_dir.clone().map(|dir| (probe.id.clone(), dir))).collect();
-        live_probe::ProbeIdentity::configured(local, declared, vtap)
+        // M3d-2a — racines source par sonde, canonisées (validées au chargement).
+        let sources = self
+            .probes
+            .iter()
+            .filter_map(|probe| {
+                probe
+                    .source_root
+                    .as_deref()
+                    .map(|root| (probe.id.clone(), comparable_root(root)))
+            })
+            .collect();
+        live_probe::ProbeIdentity::configured(local, declared, vtap).with_source_roots(sources)
+    }
+
+    /// M3d-2a (R5, 7310247541) — aucune racine source dans la racine de capture
+    /// de l'Analyzer, ni autour d'elle : les bases `root/continuous-*` y vivent,
+    /// un worker lirait la base d'un autre.
+    pub(crate) fn check_source_roots_outside(
+        &self,
+        capture_root: &Path,
+    ) -> Result<(), PolarisConfigError> {
+        let capture_root = comparable_root(capture_root);
+        let overlaps = self
+            .probes
+            .iter()
+            .filter_map(|probe| probe.source_root.as_deref())
+            .any(|root| roots_overlap(&comparable_root(root), &capture_root));
+        if overlaps {
+            return Err(PolarisConfigError::InvalidProbeIdentity(
+                "source_root overlaps the capture root",
+            ));
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), PolarisConfigError> {
@@ -259,7 +298,7 @@ impl PolarisConfig {
         if vtap_probes > 1 {
             return Err(PolarisConfigError::InvalidProbeIdentity("more than one vtap probe"));
         }
-        Ok(())
+        validate_source_roots(&self.probes)
     }
 
     /// Nombre de sondes configurées. 0 → iso-comportement.
@@ -272,6 +311,74 @@ impl PolarisConfig {
     pub fn nf_for_endpoint(&self, address: &str) -> Option<&EndpointConfig> {
         self.endpoints.get(address)
     }
+}
+
+/// M3d-2a — chemin comparable : canonisé s'il existe, tel quel sinon.
+fn comparable_root(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// M3d-2a — deux racines se recoupent si l'une contient l'autre (ou si elles
+/// sont égales). Comparaison par composants, comme `Path::starts_with`.
+fn roots_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// M3d-2a (ordre #10 7310486995, R5 et réserve 7310334973) — règles des
+/// racines source par sonde. Sans aucune `source_root`, rien n'est vérifié :
+/// les configurations existantes chargent comme avant. Une `source_root` est
+/// absolue, présente sur disque, hors sonde vTAP, et ne recoupe ni une autre
+/// `source_root` ni un `out_dir` ou une `rotation_dir` EXISTANTS. Un `out_dir`
+/// ou une `rotation_dir` absents du disque ne sont pas comparés : leur contrôle
+/// reste différé à l'ingestion, comme aujourd'hui.
+fn validate_source_roots(probes: &[ProbeConfig]) -> Result<(), PolarisConfigError> {
+    let mut sources = Vec::new();
+    for probe in probes {
+        let Some(root) = probe.source_root.as_deref() else {
+            continue;
+        };
+        if live_probe::capture_source::CaptureSourceKind::parse(&probe.engine)
+            == Some(live_probe::capture_source::CaptureSourceKind::Vtap)
+        {
+            return Err(PolarisConfigError::InvalidProbeIdentity(
+                "source_root on a vtap probe",
+            ));
+        }
+        if !root.is_absolute() {
+            return Err(PolarisConfigError::InvalidProbeIdentity(
+                "source_root must be absolute",
+            ));
+        }
+        match root.canonicalize() {
+            Ok(canonical) if canonical.is_dir() => sources.push(canonical),
+            _ => {
+                return Err(PolarisConfigError::InvalidProbeIdentity(
+                    "source_root does not exist",
+                ))
+            }
+        }
+    }
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let existing: Vec<PathBuf> = probes
+        .iter()
+        .flat_map(|probe| [probe.out_dir.as_deref(), probe.rotation_dir.as_deref()])
+        .flatten()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    for (index, source) in sources.iter().enumerate() {
+        if sources[index + 1..]
+            .iter()
+            .chain(&existing)
+            .any(|other| roots_overlap(source, other))
+        {
+            return Err(PolarisConfigError::InvalidProbeIdentity(
+                "overlapping probe roots",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -468,6 +575,47 @@ engine = "magic_pipe"
             )
         ))
         .is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// M3d-2a — le registre porte la racine source canonisée de chaque sonde,
+    /// et une racine source dans la racine de capture est refusée.
+    #[test]
+    fn probe_identity_carries_source_roots_outside_the_capture_root_m3d2a() {
+        let base = m3d2a_dir("identity");
+        let source = base.join("collector-b");
+        let capture_root = base.join("captures");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(capture_root.join("inner")).unwrap();
+        let text = m3d2a_two_probes(
+            "",
+            &format!(
+                "engine = \"pcap_rotating\"\nsource_root = \"{}\"",
+                source.display()
+            ),
+        );
+        let config = PolarisConfig::load_from_str(&text, &tmp_path("m3d2a-identity")).unwrap();
+        let identity = config.probe_identity();
+        assert_eq!(
+            identity.source_root("probe-b"),
+            Some(source.canonicalize().unwrap().as_path())
+        );
+        assert_eq!(identity.source_root("oiran-vprobe-local-01"), None);
+        assert!(config.check_source_roots_outside(&capture_root).is_ok());
+        let inside = m3d2a_two_probes(
+            "",
+            &format!(
+                "engine = \"pcap_rotating\"\nsource_root = \"{}\"",
+                capture_root.join("inner").display()
+            ),
+        );
+        let config = PolarisConfig::load_from_str(&inside, &tmp_path("m3d2a-inside")).unwrap();
+        assert!(matches!(
+            config.check_source_roots_outside(&capture_root),
+            Err(PolarisConfigError::InvalidProbeIdentity(
+                "source_root overlaps the capture root"
+            ))
+        ));
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -953,6 +953,10 @@ pub struct ProbeIdentity {
     local_id: String,
     declared: BTreeSet<String>,
     vtap: Option<BTreeMap<String, PathBuf>>,
+    /// M3d-2a (ordre #10 7310486995) — racine source canonisée de l'import
+    /// continu, par sonde (`polaris.toml`, `source_root`). Vide sans
+    /// configuration. Aucun worker ne la lit encore (M3d-2c).
+    sources: BTreeMap<String, PathBuf>,
 }
 
 impl Default for ProbeIdentity {
@@ -961,6 +965,7 @@ impl Default for ProbeIdentity {
             local_id: LEGACY_LOCAL_PROBE_ID.into(),
             declared: BTreeSet::from([LEGACY_LOCAL_PROBE_ID.into()]),
             vtap: None,
+            sources: BTreeMap::new(),
         }
     }
 }
@@ -975,7 +980,24 @@ impl ProbeIdentity {
         vtap: BTreeMap<String, PathBuf>,
     ) -> Self {
         let local_id = local.map_or_else(|| LEGACY_LOCAL_PROBE_ID.into(), |(id, _stamp_events)| id);
-        Self { local_id, declared, vtap: Some(vtap) }
+        Self {
+            local_id,
+            declared,
+            vtap: Some(vtap),
+            sources: BTreeMap::new(),
+        }
+    }
+
+    /// M3d-2a — racines source par sonde, validées par le chargeur de
+    /// `polaris.toml` (disjointes, présentes, hors vTAP).
+    pub fn with_source_roots(mut self, sources: BTreeMap<String, PathBuf>) -> Self {
+        self.sources = sources;
+        self
+    }
+
+    /// M3d-2a — racine source déclarée de `probe_id`, s'il y en a une.
+    pub fn source_root(&self, probe_id: &str) -> Option<&Path> {
+        self.sources.get(probe_id).map(PathBuf::as_path)
     }
 
     pub fn local_id(&self) -> &str {

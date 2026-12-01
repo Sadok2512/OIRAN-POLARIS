@@ -507,13 +507,20 @@ impl AppState {
         {
             return Err("probe registry path escapes the allowlist".into());
         }
-        let probe_identity = config
+        let polaris = config
             .polaris_config_path
             .as_deref()
             .map(polaris_config::PolarisConfig::load_from_file)
             .transpose()
-            .map_err(|error| error.to_string())?
-            .map(|config| config.probe_identity())
+            .map_err(|error| error.to_string())?;
+        // M3d-2a (R5) — aucune racine source dans la racine de capture.
+        if let Some(polaris) = &polaris {
+            polaris
+                .check_source_roots_outside(&config.capture_root)
+                .map_err(|error| error.to_string())?;
+        }
+        let probe_identity = polaris
+            .map(|polaris| polaris.probe_identity())
             .unwrap_or_default();
         if probe_identity.is_configured() {
             ProbeRegistry::check_configured_local_id(&config.probe_registry_path, probe_identity.local_id())?;
