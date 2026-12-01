@@ -9,11 +9,8 @@
 //! plausible (paquet en double, en désordre, flux recommencé) n'est pas une
 //! perte : il est compté à part.
 
-use crate::{FlowKey, RtpFlowAggregator};
+use crate::{FlowKey, RtpFlowAggregator, MAX_DROPOUT};
 use std::collections::BTreeMap;
-
-/// Avance au-delà de laquelle ce n'est plus une perte (RFC 3550, annexe A.1).
-const MAX_DROPOUT: u16 = 3_000;
 
 /// Bords d'un flux dans une époque.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,7 +82,9 @@ impl EpochBoundaries {
             }
             self.counters.crossed += 1;
             match edges.first_sequence.wrapping_sub(last_sequence) {
-                advance @ 1..=MAX_DROPOUT => self.counters.lost += u64::from(advance) - 1,
+                advance if (1..MAX_DROPOUT).contains(&advance) => {
+                    self.counters.lost += u64::from(advance) - 1;
+                }
                 _ => self.counters.discontinuities += 1,
             }
         }
@@ -197,8 +196,8 @@ mod tests {
             (100, 0, 1),
             (99, 0, 1),
             (101, 0, 0),
-            (3_100, 2_999, 0),
-            (3_101, 0, 1),
+            (3_099, 2_998, 0),
+            (3_100, 0, 1),
             (40_000, 0, 1),
         ] {
             let epochs: [&[(u32, u16, u64)]; 2] = [&[(7, 100, 1)], &[(7, next, 2)]];

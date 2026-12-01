@@ -11,6 +11,7 @@ use decoder_gtpv2c::Gtpv2cDecoder;
 use decoder_ngap::NgapDecoder;
 use decoder_pfcp::PfcpDecoder;
 use decoder_rtp::RtpFlowAggregator;
+pub use decoder_rtp::epoch_boundary::{BoundaryCounters, EpochBoundaries};
 pub use decoder_rtp::SdpTable;
 use decoder_s1ap::S1apDecoder;
 use decoder_sbi::{decode_connections, decode_connections_with_carry, SbiDecodeReport};
@@ -1324,6 +1325,17 @@ impl PacketDecoder {
         let aggregator = std::mem::take(&mut self.state.rtp_aggregator);
         self.state.rtp_aggregator = aggregator.with_max_flows(max_flows);
         self
+    }
+
+    /// X2b-4c — flux RTP dont l'événement citera un paquet déjà décodé.
+    pub fn rtp_flow_references(&self) -> u64 {
+        self.state.rtp_aggregator.referenced_flows()
+    }
+
+    /// X2b-4c — compte la perte à la frontière de l'époque précédente. Avant
+    /// `finish`, qui consomme le décodeur.
+    pub fn close_epoch(&self, boundaries: &mut EpochBoundaries) {
+        boundaries.close_epoch(&self.state.rtp_aggregator);
     }
 
     /// X2b-3 — paquets RTP refusés par le plafond de flux.

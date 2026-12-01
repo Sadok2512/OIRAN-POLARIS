@@ -21,6 +21,17 @@ use std::path::Path;
 /// P16 (ordre #10 7325316740) — commentaire du SHB : ce préfixe, puis le
 /// `capture_id` de l'époque. Il lie le fichier à son époque.
 pub const EPOCH_COMMENT_PREFIX: &str = "oiran-n3-epoch=";
+/// Taille et blocs d'un fichier d'époque, que l'API refuse de dépasser.
+pub const MAX_EPOCH_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_EPOCH_FILE_BLOCKS: usize = 131_072;
+
+/// Taille du plus grand fichier de `packets` paquets : SHB (identité de 83
+/// octets au plus), IDB, EPB, à 8 octets près.
+pub fn max_epoch_file_bytes(interfaces: usize, packets: usize) -> u64 {
+    let (interfaces, packets) = (interfaces as u64, packets as u64);
+    144 + interfaces * 32 + packets * (48 + KEPT_PACKET_BYTES as u64)
+}
+
 /// Octets gardés par paquet (arbitrage des époques, chantier X).
 pub const KEPT_PACKET_BYTES: usize = 128;
 const NANOS: i128 = 1_000_000_000;
@@ -88,6 +99,11 @@ impl EpochPackets {
 
     pub fn is_empty(&self) -> bool {
         self.kept.is_empty()
+    }
+
+    /// Le paquet `number` est gardé.
+    pub fn contains(&self, number: u64) -> bool {
+        self.kept.contains_key(&number)
     }
 
     /// Garde le paquet `number`, une fois de plus s'il l'est déjà, et rend ce

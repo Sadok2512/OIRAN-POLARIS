@@ -8,16 +8,18 @@
 //! attendue n'a pas d'index : un bloc inconnu n'est pas sauté, tshark peut le
 //! compter.
 
-use live_probe::n3_epoch_file::EPOCH_COMMENT_PREFIX;
+use live_probe::n3_epoch_file::{
+    EPOCH_COMMENT_PREFIX, MAX_EPOCH_FILE_BLOCKS, MAX_EPOCH_FILE_BYTES,
+};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
 /// Taille d'un fichier d'époque : au-delà, pas d'index.
-const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = MAX_EPOCH_FILE_BYTES;
 /// Blocs de toute sorte : au-delà, pas d'index.
-const MAX_BLOCKS: usize = 131_072;
+const MAX_BLOCKS: usize = MAX_EPOCH_FILE_BLOCKS;
 /// Un bloc porte au plus 128 octets de paquet et quelques options.
 const MAX_BLOCK_BYTES: usize = 4 * 1024;
 
@@ -284,6 +286,33 @@ mod tests {
         for (name, file) in refused {
             assert_eq!(ranks(&file), None, "{name}");
         }
+    }
+
+    /// X2b-4c — le plus grand fichier permis par défaut se lit en entier, et
+    /// sa taille est celle que la configuration calcule.
+    #[test]
+    fn the_largest_default_epoch_file_is_readable_x2b4c() {
+        let kept = live_probe::n3_inline::InlineN3Limits::default().max_kept_packets;
+        let id = format!("n3:{}:20261201T163500Z", "probe-".repeat(10) + "abc");
+        assert!(event_schema::valid_inline_n3_capture_id(&id));
+        let mut epoch = EpochPackets::new(&id, vec![1; 16], kept);
+        let bytes = [7_u8; 300];
+        let packet = SourcePacket {
+            timestamp_ns: 1_796_142_900_000_000_000,
+            captured_length: 300,
+            original_length: 300,
+            bytes: &bytes,
+        };
+        for number in 1..=kept as u64 + 1 {
+            epoch.arrive();
+            epoch.keep(number, &packet, 15);
+        }
+        assert_eq!((epoch.len(), epoch.refused()), (kept, 1));
+        let file = epoch.encode();
+        let bound = live_probe::n3_epoch_file::max_epoch_file_bytes(16, kept);
+        assert!(file.len() as u64 <= bound && bound <= MAX_FILE_BYTES);
+        assert!(bound - (file.len() as u64) < 16, "{} {bound}", file.len());
+        assert_eq!(ranks_of(&file, &id).map(|ranks| ranks.len()), Some(kept));
     }
 
     /// Le fichier, les options de son SHB remplacées par `options`.

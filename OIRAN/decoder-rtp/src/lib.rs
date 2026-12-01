@@ -55,7 +55,7 @@ pub struct FlowKey {
 }
 
 /// RFC 3550, annexe A.1 — avance à partir de laquelle ce n'est plus une perte.
-const MAX_DROPOUT: u16 = 3_000;
+pub(crate) const MAX_DROPOUT: u16 = 3_000;
 /// RFC 3550, annexe A.1 — recul à partir duquel ce n'est plus un désordre.
 const MAX_MISORDER: u16 = 100;
 
@@ -348,6 +348,8 @@ pub struct RtpFlowAggregator {
     /// X2b-3 — plafond de flux ; `None` : sans plafond.
     max_flows: Option<usize>,
     refused_flow_packets: u64,
+    /// X2b-4c — flux qui ont une première référence de paquet.
+    referenced_flows: u64,
 }
 
 /// 0.3.1 — écrit une ligne dans le journal du service (sortie d'erreur).
@@ -377,7 +379,13 @@ impl RtpFlowAggregator {
             sdp: SdpTable::default(),
             max_flows: None,
             refused_flow_packets: 0,
+            referenced_flows: 0,
         }
+    }
+
+    /// X2b-4c — flux dont l'événement citera un paquet déjà observé.
+    pub fn referenced_flows(&self) -> u64 {
+        self.referenced_flows
     }
 
     /// X2b-3 — plafonne le nombre de flux : un paquet d'un flux de plus n'est
@@ -564,6 +572,7 @@ impl RtpFlowAggregator {
         if state.first_packet_reference.is_none() {
             state.first_packet_reference = Some(packet_reference.clone());
             state.first_seen = Some(timestamp.clone());
+            self.referenced_flows += 1;
         }
         let step = state.sequence.observe(header.sequence_number);
         if let (SequenceStep::Placed, Some(prev_ts), Some(prev_arr)) =

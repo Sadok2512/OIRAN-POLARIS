@@ -9,6 +9,7 @@ pub mod lte_evidence;
 pub mod n3_aggregate;
 pub mod n3_epoch;
 pub mod n3_epoch_file;
+pub mod n3_inline;
 pub mod packet_source;
 
 pub use event_id_set::{SpillingEventIdSet, DEFAULT_MEM_CAP as EVENT_ID_SET_DEFAULT_MEM_CAP};
@@ -24254,6 +24255,279 @@ Content-Length: 0\r\n\
             assert_eq!(duplex, wanted_duplex, "{interface}");
             assert_eq!((decoded.3, classified.3), (0, 6), "{interface}");
         }
+    }
+
+    /// X2b-4c — voie en ligne sur le plan N3, sans rôle déclaré.
+    fn x2b4c_inline(limits: crate::n3_inline::InlineN3Limits) -> crate::n3_inline::InlineN3 {
+        crate::n3_inline::InlineN3::new(x2b4c_config(limits)).unwrap()
+    }
+
+    fn x2b4c_config(limits: crate::n3_inline::InlineN3Limits) -> crate::n3_inline::InlineN3Config {
+        crate::n3_inline::InlineN3Config {
+            probe_id: "oiran-vprobe-n3-01".into(),
+            interface: "N3".into(),
+            link_types: vec![1],
+            endpoints: HashMap::new(),
+            pcap_dir: PathBuf::from("epochs"),
+            epoch: crate::n3_epoch::EpochConfig::default(),
+            limits,
+        }
+    }
+
+    /// X2b-4c — paquet reçu à l'heure où il est horodaté.
+    fn x2b4c_feed(inline: &mut crate::n3_inline::InlineN3, frame: &[u8], at_ns: i128) {
+        let packet = crate::packet_source::SourcePacket {
+            timestamp_ns: at_ns,
+            captured_length: frame.len() as u32,
+            original_length: frame.len() as u32,
+            bytes: frame,
+        };
+        let key = PseudonymKey::from_bytes([7; 32]);
+        inline.on_packet(&packet, 0, at_ns, &key).unwrap();
+    }
+
+    /// X2b-4c — G-PDU portant un datagramme UDP.
+    fn x2b4c_udp(from: ([u8; 4], u16), to: ([u8; 4], u16), payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x45, 0];
+        packet.extend_from_slice(&((28 + payload.len()) as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
+        packet.extend_from_slice(&from.0);
+        packet.extend_from_slice(&to.0);
+        packet.extend_from_slice(&from.1.to_be_bytes());
+        packet.extend_from_slice(&to.1.to_be_bytes());
+        packet.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 0]);
+        packet.extend_from_slice(payload);
+        let mut gtpu = vec![0x30, 255];
+        gtpu.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+        gtpu.extend_from_slice(&1_u32.to_be_bytes());
+        gtpu.extend_from_slice(&packet);
+        let mut frame = vec![0u8; 12];
+        frame.extend_from_slice(&[0x08, 0x00, 0x45, 0x00]);
+        frame.extend_from_slice(&((28 + gtpu.len()) as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
+        frame.extend_from_slice(&[10, 77, 11, 13, 10, 77, 22, 13]);
+        frame.extend_from_slice(&[0x08, 0x68, 0x08, 0x68]);
+        frame.extend_from_slice(&((8 + gtpu.len()) as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&gtpu);
+        frame
+    }
+
+    fn x2b4c_invite() -> Vec<u8> {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 10.47.0.2\r\ns=-\r\nc=IN IP4 10.47.0.2\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+        let invite = format!(
+            "INVITE sip:callee@example.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 10.47.0.2:5060;branch=z9hG4bKx\r\nMax-Forwards: 70\r\nFrom: <sip:caller@example.invalid>;tag=a\r\nTo: <sip:callee@example.invalid>\r\nCall-ID: synthetic-x2b4c@oiran\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}",
+            sdp.len(),
+            sdp
+        );
+        let (ue, proxy) = ([10, 47, 0, 2], [10, 77, 24, 20]);
+        x2b4c_udp((ue, 5060), (proxy, 5060), invite.as_bytes())
+    }
+
+    fn x2b4c_rtp(sequence: u16) -> Vec<u8> {
+        let mut payload = vec![0x80, 0x00];
+        payload.extend_from_slice(&sequence.to_be_bytes());
+        payload.extend_from_slice(&(u32::from(sequence) * 160).to_be_bytes());
+        payload.extend_from_slice(&0x1111_u32.to_be_bytes());
+        payload.extend_from_slice(&[0x55; 200]);
+        let (ue, peer) = ([10, 47, 0, 2], [10, 77, 24, 30]);
+        x2b4c_udp((ue, 40_000), (peer, 50_000), &payload)
+    }
+
+    /// X2b-4c — contenu des événements, sans ce qui nomme la capture ou son
+    /// fichier ; les paquets par leur numéro.
+    fn x2b4c_contents(lines: Vec<String>) -> Vec<String> {
+        let mut contents = lines
+            .iter()
+            .map(|line| {
+                let event: Value = serde_json::from_str(line).unwrap();
+                let references = event["packet_references"].as_array().unwrap();
+                let numbers = references.iter().map(|packet| &packet["packet_number"]);
+                let elements = event["information_elements"].as_array().unwrap();
+                let named_by_capture = |element: &&Value| {
+                    let name = element["name"].as_str().unwrap_or_default();
+                    name.ends_with("_capture_id") || name.ends_with("_event_id")
+                };
+                serde_json::json!([
+                    event["protocol"],
+                    event["message_name"],
+                    event["direction"],
+                    event["source_endpoint"],
+                    event["destination_endpoint"],
+                    event["session_identifiers"],
+                    elements
+                        .iter()
+                        .filter(|element| !named_by_capture(element))
+                        .collect::<Vec<_>>(),
+                    event["timestamp"]["seconds"],
+                    event["timestamp"]["nanoseconds"],
+                    numbers.collect::<Vec<_>>(),
+                ])
+                .to_string()
+            })
+            .collect::<Vec<_>>();
+        contents.sort();
+        contents
+    }
+
+    /// Tout paquet cité par un événement de l'époque y est gardé.
+    fn x2b4c_cited_packets_are_kept(epoch: &crate::n3_inline::ClosedEpoch) -> bool {
+        let mut references = epoch
+            .events
+            .iter()
+            .flat_map(|event| event.packet_references.iter());
+        references.all(|packet| epoch.packets.contains(packet.packet_number))
+    }
+
+    /// X2b-4c (ordre #10 7325548285) — une époque donne les événements que
+    /// l'import tire de la même capture, et garde tous les paquets cités.
+    #[test]
+    fn an_epoch_gives_the_imported_events_and_keeps_their_packets_x2b4c() {
+        let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
+        let (ue, server, unknown) = ([10, 45, 0, 2], [10, 77, 24, 40], [192, 0, 2, 1]);
+        let up = || x1b_frame((gnb, upf), 255, 1, None, (ue, server, 1));
+        let down = || x1b_frame((upf, gnb), 255, 2, None, (server, ue, 1));
+        let mut frames = vec![
+            up(),
+            down(),
+            up(),
+            down(),
+            // Direction inconnue, résolue ensuite.
+            x1b_frame((gnb, upf), 255, 3, None, (unknown, server, 1)),
+            x1b_frame((gnb, upf), 255, 3, None, (unknown, server, 1)),
+            x1b_frame((gnb, upf), 255, 3, None, (ue, server, 1)),
+            // Échos, SIP illisible, appel et média.
+            x1b_frame((gnb, upf), 1, 0, None, (ue, server, 1)),
+            x1b_frame((gnb, upf), 1, 0, None, (ue, server, 1)),
+            x1b_frame((gnb, upf), 255, 1, None, (ue, server, 17)),
+            x2b4c_invite(),
+        ];
+        frames.extend((1..20).map(x2b4c_rtp));
+        frames.extend((0..40).map(|_| up()));
+        let root = temporary_root("x2b4c-events");
+        let capture = x1b_capture(&root, &frames);
+        let (flows, keepalives, others, _) = x1b_run(&capture, "N3", &HashMap::new(), true);
+        let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+        for packet in &capture.2 {
+            let at = packet.metadata.timestamp.unix_nanoseconds().unwrap();
+            x2b4c_feed(&mut inline, &packet.data, at);
+        }
+        let epochs = inline.close_all().unwrap();
+        assert_eq!(epochs.len(), 1);
+        let epoch = &epochs[0];
+        let lines = epoch.events.iter().map(NormalizedEvent::to_json);
+        let imported = [flows, keepalives, others].concat();
+        assert_eq!(x2b4c_contents(lines.collect()), x2b4c_contents(imported));
+        let id = "n3:oiran-vprobe-n3-01:20261120T184000Z";
+        assert_eq!(epoch.capture_id, id);
+        assert!(epoch.events.iter().all(|event| event.capture_id == id));
+        assert!(x2b4c_cited_packets_are_kept(epoch));
+        // Le milieu des flux n'est pas gardé.
+        assert!(epoch.packets.len() < 24, "{}", epoch.packets.len());
+        let report = epoch.report;
+        assert_eq!(report.arrivals, frames.len() as u64);
+        assert_eq!((report.refused_kept, report.unavailable), (0, 0));
+        assert_eq!((report.refused_flow_packets, report.dropped_events), (0, 0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// X2b-4c (P3, P18) — un appel suivi sur deux époques : chaque époque
+    /// compte sa perte, la frontière la sienne.
+    #[test]
+    fn a_call_across_two_epochs_counts_its_boundary_loss_x2b4c() {
+        let second = 1_000_000_000_i128;
+        let start = 1_795_200_000 * second;
+        let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+        x2b4c_feed(&mut inline, &x2b4c_invite(), start + 50 * second);
+        // 3 manque dans l'époque 1 ; 5 et 6 à la frontière.
+        for (sequence, at) in [(1, 51), (2, 52), (4, 53), (7, 61), (8, 62)] {
+            x2b4c_feed(&mut inline, &x2b4c_rtp(sequence), start + at * second);
+        }
+        assert!(inline.close_due().unwrap().is_empty());
+        let epochs = inline.close_all().unwrap();
+        let losses = epochs
+            .iter()
+            .map(|epoch| {
+                let mut events = epoch.events.iter();
+                let rtp = events
+                    .find(|event| event.protocol == Protocol::Rtp)
+                    .unwrap();
+                let mut elements = rtp.information_elements.iter();
+                let loss = elements.find(|element| element.name == "loss_count");
+                loss.and_then(|element| element.value.clone())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(losses, vec![Some("1".to_string()), Some("0".to_string())]);
+        let boundaries = inline.boundaries();
+        assert_eq!((boundaries.crossed, boundaries.lost), (1, 2));
+        assert!(epochs.iter().all(x2b4c_cited_packets_are_kept));
+        assert_eq!(inline.sdp().len(), 1);
+    }
+
+    /// X2b-4c — plafonds tenus et comptés, configuration hors limites refusée.
+    #[test]
+    fn inline_limits_are_enforced_and_counted_x2b4c() {
+        let second = 1_000_000_000_i128;
+        let start = 1_795_200_000 * second;
+        let mut limits = crate::n3_inline::InlineN3Limits::default();
+        limits.max_kept_packets = 1;
+        limits.max_events = 1;
+        limits.max_rtp_flows = 0;
+        let mut inline = x2b4c_inline(limits);
+        for at in 0..3 {
+            x2b4c_feed(&mut inline, &x2b4c_invite(), start + at * second);
+        }
+        x2b4c_feed(&mut inline, &x2b4c_rtp(1), start + 4 * second);
+        // Interface inconnue, puis paquet trop en avance.
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let frame = x2b4c_rtp(2);
+        let mut packet = crate::packet_source::SourcePacket {
+            timestamp_ns: start,
+            captured_length: frame.len() as u32,
+            original_length: frame.len() as u32,
+            bytes: &frame,
+        };
+        inline.on_packet(&packet, 1, start, &key).unwrap();
+        packet.timestamp_ns = start + 3_600 * second;
+        inline.on_packet(&packet, 0, start, &key).unwrap();
+        // Tronqué par la source : compté, pas décodé.
+        packet.timestamp_ns = start + 5 * second;
+        packet.original_length += 1;
+        let at = start + 5 * second;
+        inline.on_packet(&packet, 0, at, &key).unwrap();
+        x2b4c_feed(&mut inline, &frame, start + 65 * second);
+        let epochs = inline.close_due().unwrap();
+        assert_eq!(epochs.len(), 1);
+        x2b4c_feed(&mut inline, &frame, start + 6 * second);
+        let report = epochs[0].report;
+        assert_eq!((report.arrivals, report.transport_errors), (5, 1));
+        let sip = |event: &&NormalizedEvent| event.protocol == Protocol::Sip;
+        assert_eq!(epochs[0].events.iter().filter(sip).count(), 1);
+        assert_eq!(epochs[0].packets.len(), 1);
+        assert!(report.dropped_events >= 2);
+        assert_eq!(report.refused_rtp_packets, 1);
+        assert!(report.refused_kept > 0);
+        assert_eq!(inline.rejected(), 1);
+        let counters = inline.epochs();
+        assert_eq!((counters.placed, counters.late, counters.future), (6, 1, 1));
+        let defaults = crate::n3_inline::InlineN3Limits::default();
+        let refusal = |change: &dyn Fn(&mut crate::n3_inline::InlineN3Config)| {
+            let mut config = x2b4c_config(defaults);
+            change(&mut config);
+            crate::n3_inline::InlineN3::new(config).err()
+        };
+        assert_eq!(refusal(&|_| {}), None);
+        let error = refusal(&|config| config.limits.max_kept_packets = 1_000_000);
+        assert_eq!(error.as_deref(), Some("N3_INLINE_MAX_KEPT_PACKETS"));
+        let error = refusal(&|config| config.limits.max_kept_packets = usize::MAX);
+        assert_eq!(error.as_deref(), Some("N3_INLINE_MAX_KEPT_PACKETS"));
+        let error = refusal(&|config| config.link_types = vec![1, 276]);
+        assert_eq!(error.as_deref(), Some("N3_INLINE_LINK_TYPE_SLL2"));
+        let error = refusal(&|config| config.link_types.clear());
+        assert_eq!(error.as_deref(), Some("N3_INLINE_INTERFACES"));
+        assert!(refusal(&|config| config.probe_id = "x:y".into()).is_some());
+        assert!(refusal(&|config| config.interface = "N2".into()).is_some());
     }
 
     /// X1b (chantier X, ordre #10 7317540592) — alimenté par paquets classés
