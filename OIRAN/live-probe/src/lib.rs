@@ -1244,6 +1244,14 @@ pub struct RetentionReplacement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_id: Option<String>,
     pub archived_event_count: usize,
+    /// X4c-3c — copies jointes retirées, sans archive : prédécesseur =
+    /// successeur + archivés + retirées.
+    #[serde(default, skip_serializing_if = "count_is_zero")]
+    pub joined_removed_count: usize,
+}
+
+fn count_is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -13232,6 +13240,7 @@ fn apply_incremental_retention(
                 successor: None,
                 archive_id: (archive_enabled && archived_count > 0).then(|| archive_id.clone()),
                 archived_event_count: if archive_enabled { archived_count } else { 0 },
+                joined_removed_count: 0,
             };
             if retained_count == 0 {
                 fs::remove_file(&tmp).map_err(display_error)?;
@@ -26386,6 +26395,66 @@ Content-Length: 0\r\n\
         assert_eq!(joined.event_count, alone.event_count + n3.event_count);
         assert_eq!(joined.joined_event_count(), n3.event_count);
         assert_eq!(total_event_count(&[n3, joined]), before);
+    }
+
+    /// X4c-3c (CLAUDE1 7327685947) — la lignée rend compte de chaque événement
+    /// d'un fragment réécrit ou retiré, copies jointes comprises. Une capture à
+    /// la fois jointe et ordinaire n'est pas une copie : elle reste.
+    #[test]
+    fn the_lineage_counts_removed_joined_copies_x4c3c2() {
+        let epoch = |minute: &str| format!("n3:oiran-vprobe-n3-01:20261201T16{minute}00Z");
+        let (old, fresh, both) = (epoch("35"), epoch("36"), epoch("37"));
+        let file = "sha256:old-capture".to_string();
+        let root = temporary_root("x4c3c2-lineage");
+        fs::create_dir_all(root.join("event-shards")).unwrap();
+        let layout = [
+            (
+                "event-shards/shard-own.jsonl",
+                vec![(&both, 100), (&file, 100)],
+            ),
+            (
+                "event-shards/shard-joined-0.jsonl",
+                vec![(&old, 100), (&both, 100), (&fresh, 300)],
+            ),
+            ("event-shards/shard-joined-1.jsonl", vec![(&old, 100)]),
+        ];
+        let mut shards = Vec::new();
+        for (path, captures) in layout {
+            let event_path = root.join(path);
+            let lines = captures.iter().map(|(capture, end)| {
+                archive_test_line(&format!("{path}-{capture}"), capture, *end, 1)
+            });
+            let lines = lines.collect::<Vec<_>>();
+            write_jsonl(&event_path, &lines);
+            let bytes = fs::read(event_path).unwrap();
+            shards.push(EventShard {
+                path: path.to_owned(),
+                sha256: sha256_hex(&bytes),
+                bytes: bytes.len() as u64,
+                event_count: lines.len(),
+                capture_ends: BTreeMap::new(),
+            });
+        }
+        TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(Some(true)));
+        let archive_root = root.join("archive");
+        let outcome = apply_incremental_retention(&root, &mut shards, &archive_root, 200);
+        TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(None));
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.stale, BTreeSet::from([old, file]));
+        let counts = outcome.replacements.iter().map(|lineage| {
+            let successor = lineage.successor.as_ref();
+            let kept = successor.map_or(0, |successor| successor.event_count);
+            let archived = lineage.archived_event_count;
+            let removed = lineage.joined_removed_count;
+            assert_eq!(lineage.predecessor.event_count, kept + archived + removed);
+            (kept, archived, removed)
+        });
+        let wanted = vec![(1, 1, 0), (2, 0, 1), (0, 0, 1)];
+        assert_eq!(counts.collect::<Vec<_>>(), wanted);
+        // Sans copie retirée, la forme écrite ne change pas.
+        let written = serde_json::to_value(&outcome.replacements).unwrap();
+        assert_eq!(written[0].get("joined_removed_count"), None);
+        assert_eq!(written[1]["joined_removed_count"], 1);
     }
 
     /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
