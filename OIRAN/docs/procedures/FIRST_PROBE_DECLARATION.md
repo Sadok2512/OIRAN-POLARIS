@@ -24,9 +24,11 @@ première déclaration.
 
 ## 2. Pièges établis au code
 
-1. **Le fichier suffit.** Sans variable `POLARIS_CONFIG`, la seule présence de
-   `/etc/polaris.toml` l'active au **prochain démarrage, même accidentel**. Le
-   poser, c'est déjà déclarer.
+1. **`/etc/polaris.toml` ne doit jamais être posé.** Sans variable
+   `POLARIS_CONFIG`, sa seule présence l'active au **prochain démarrage, même
+   accidentel**. Cette procédure pose le fichier **ailleurs**, où il est inerte,
+   et l'active par un drop-in systemd qui fixe `POLARIS_CONFIG`. Une variable
+   vers un fichier absent fait échouer le démarrage : c'est voulu.
 2. **Un fichier invalide, ou un worker qui ne démarre pas, empêche TOUTE l'API
    de démarrer** (échec fermé, 2f-ii) : la sonde locale s'arrête aussi.
 3. **La lecture vTAP actuelle s'arrête dès qu'un `polaris.toml` existe**, même
@@ -36,14 +38,28 @@ première déclaration.
 4. **L'identifiant de la sonde locale doit rester celui du registre**, sinon
    `PROBE_REGISTRY_LOCAL_ID_MISMATCH` et l'API ne démarre pas. Attendu :
    `oiran-vprobe-local-01`, à relire.
-5. **Le retour arrière du binaire ne retire pas le fichier.** `rollback.sh`
-   seul laisserait la déclaration en place.
+5. **Le retour arrière du binaire ne retire pas la déclaration.** `rollback.sh`
+   de release laisserait le drop-in en place.
 6. **Le jeu de la sonde survit au retrait** : `dataset-continuous-<sonde>` reste
    sur disque et reste visible (recharge des captures continues). Le supprimer
    est un geste séparé, sur GO nominatif.
 7. **Publications sérielles** : deux workers publient l'un après l'autre. Le
    délai de chacun s'allonge ; le plafond d'octets possédés est **par worker**,
    donc l'espace disque possible double.
+8. **Inscrire une seconde sonde au registre change l'historique servi.** Les
+   événements à valeur par défaut d'avant 30a (`oiran-vprobe-01`,
+   `local-vprobe`) sont ramenés à la sonde du registre **tant qu'il en compte
+   exactement une**. À la seconde, ils reprennent leur ancienne valeur, avec la
+   provenance `legacy_default`. Lecture seulement : rien n'est réécrit sur
+   disque, mais l'attribution affichée change sur toutes les routes.
+9. **Le registre n'a pas de suppression** (`list`, `get`, `create`). Y revenir,
+   c'est remettre le fichier d'avant, API arrêtée.
+10. **Droits.** L'unité du dépôt tourne en root **sans capacités** : un fichier
+    ou une `source_root` illisible par permissions arrête toute l'API.
+    `PrivateTmp` : une `source_root` sous `/tmp` serait un autre répertoire.
+    L'unité **réelle** peut différer (son `MemoryMax` diffère déjà) : à relever.
+11. **Relance en boucle.** `Restart=on-failure`, toutes les 5 s : un fichier
+    invalide relance l'API sans fin, sans jamais servir.
 
 ## 3. Préconditions (toutes requises)
 
@@ -59,11 +75,17 @@ première déclaration.
 | P3 | C8 : pic mémoire par publication, part récupérable | M3 d'ANR2 | OUVERT |
 | P4 | C11 : trois cycles à ±20 % de 56 s | relevé ANR2 | OUVERT |
 | P5 | place disque pour un second jeu | `df`, seuils de la politique de disque | à relever |
-| P6 | la source de la seconde sonde est choisie (§8, D1) | chemin, droits de lecture du service, clôtures `capture-rotation.jsonl` | OUVERT |
+| P6 | la source de la seconde sonde est choisie (§8, D1), **neuve ou bornée** : un historique ferait un premier cycle très long sous la garde mémoire unique, qui retarderait le local | chemin, nombre et octets de segments, clôtures `capture-rotation.jsonl` | OUVERT |
+| P7 | `/etc/polaris.toml` **et** `POLARIS_CONFIG` absents | `test`, environnement du service | **à relever** |
+| P8 | unité **réelle** : compte, capacités, `PrivateTmp`, `ProtectHome`, `Restart` ; lecture du fichier et de la source par ce compte | `systemctl show`, en lecture | **à relever** |
+| P9 | événements à valeur par défaut historique (piège 8) | compte par jeu, sans valeur | **à relever** |
 
 Une précondition OUVERTE suffit à ne pas commencer.
 
 ## 4. Contenu minimal
+
+Fichier à un chemin **inerte** (par exemple `/etc/oiran/probes/polaris.toml`,
+B4), activé par un drop-in `Environment=POLARIS_CONFIG=…`.
 
 Étape A, sonde locale seule :
 
@@ -78,14 +100,16 @@ engine = "pcap_rotating"
 
 ```toml
 [[probes]]
-id          = "<sonde-b>"          # 3 à 63 caractères, minuscules, chiffres,
-                                   # tirets ; pas de « segment-… », pas de 6
-                                   # chiffres de suite, aucune identité d'abonné
+id          = "<sonde-b>"          # 3 à 48 caractères (le registre refuse plus,
+                                   # polaris.toml accepte 63), première lettre
+                                   # minuscule, minuscules, chiffres, tirets ; pas
+                                   # de « segment-… », pas de 6 chiffres de suite,
+                                   # aucune identité d'abonné
 engine      = "pcap_rotating"
 source_root = "<répertoire absolu, existant>"
 ```
 
-`source_root` ne recoupe ni `OIRAN_CONTINUOUS_IMPORT_SOURCE`, ni la racine de
+`source_root` n'est pas sous `/tmp` et ne recoupe ni `OIRAN_CONTINUOUS_IMPORT_SOURCE`, ni la racine de
 capture, ni une autre racine. Pas d'`[endpoints]` : hors de cette procédure.
 
 ## 5. Étapes
@@ -100,16 +124,22 @@ change quoi que ce soit, B n'a pas lieu.
    binaire servi dans un espace de banc où ses chemins existent. Le binaire y
    écrit une clé jetable : exécutant selon 7315879446 §2.
 1. **Relevé d'avant** (§6).
-2. **Étape A** : poser le fichier local seul, redémarrer, gate A.
+2. **Étape A** : poser le fichier local seul, puis le drop-in, redémarrer, gate A.
 3. Attendre **deux publications** en A.
-4. **Étape B** : poser le fichier à deux sondes, redémarrer, gate B.
-5. **Registre de l'Analyzer**, puis **Control**, dans cet ordre : Control ne doit
-   jamais envoyer une sonde que l'Analyzer ne connaît pas. Chacun est un geste à
-   part, après une journée en B.
+4. **Étape B** : fichier à deux sondes à un **autre** chemin, drop-in changé,
+   redémarrer, gate B. Les deux fichiers restent lisibles côte à côte.
+5. **Étape C, registre de l'Analyzer** (D8) : pose à part, après D5, copie du
+   registre d'avant prise API arrêtée, gate C.
+6. **Étape D, Control** : pose à part, après C. Control ne doit jamais envoyer
+   une sonde que l'Analyzer ne connaît pas.
 
 ## 6. Vérifications
 
 Relevé d'avant, puis après A et après B, en comptes et empreintes seulement :
+
+Totaux globaux (`/events`, `/packets`, `/sessions`) et `/subscribers` : relevés
+à chaque étape. Leur **hausse en B est attendue** et annoncée avant ; elle n'est
+pas un écart de parité, qui se juge sur le jeu local.
 
 | Contrôle | Après A | Après B |
 |---|---|---|
@@ -125,20 +155,39 @@ Relevé d'avant, puis après A et après B, en comptes et empreintes seulement :
 | Pic mémoire, `oom`, `pending` | relevé | relevé, `pending` borné sur trois cycles |
 | `session_id` communs aux deux jeux (C7) | — | compte publié, sans verdict |
 
+**Gate C (registre)** : parité du jeu local **hors** `probe_id` et
+`probe_id_provenance` ; les seuls événements dont ces champs changent sont ceux
+comptés en P9, et leur nombre est **égal** ; registre : deux entrées ; API prête.
+Un redémarrage n'est pas nécessaire à `POST /probes` : le gate se fait avant et
+après un redémarrage, pour prouver la relecture.
+
+**Gate D (Control)** : « aucun changement observable en mono-sonde » pour les
+campagnes sans seconde sonde ; un import d'une campagne à la seconde sonde n'est
+pas refusé `LTE_CAPTURE_PROBE_UNKNOWN`.
+
 **C7 n'est pas une erreur** : une même session vue par deux sondes donne deux
 entrées `(jeu, session)`. Le compte dit seulement l'ampleur.
 
 ## 7. Retour arrière
 
-**Critères, sans attendre d'arbitrage :** l'API ne démarre pas ; un écart de
+**Critères, sans attendre d'arbitrage :** l'API n'est pas prête après un délai
+fixé **avant** (66 s mesurées à vide en mono-sonde ; proposition : 180 s en A,
+300 s en B), ou a redémarré seule une fois ; un écart de
 parité à événements inchangés ; un événement apposé à la mauvaise sonde ; une
 capture étrangère ; le job local non actif ou dumpcap ≠ 13 ; un arrêt par
-mémoire ; `pending` qui croît sur trois cycles.
+mémoire ; `pending` qui croît sur trois cycles ; en C, un champ qui change hors
+de ceux prévus.
 
-**Geste**, à écrire et éprouver **avant** l'étape A : remettre le fichier
-d'avant (ou son absence), redémarrer, attendre CAPTURING, vérifier l'empreinte
-du fichier et l'exécutable servi. Le binaire **ne change pas** dans cette
-procédure : `rollback.sh` de release n'est pas le geste.
+**Geste A et B**, à écrire et éprouver **avant** l'étape A : retirer ou remettre
+le drop-in, `daemon-reload`, redémarrer, attendre CAPTURING, vérifier
+l'environnement effectif, l'empreinte du fichier et l'exécutable servi. Le
+binaire **ne change pas** : `rollback.sh` de release n'est pas le geste.
+
+**Geste C** : arrêter l'API, remettre le fichier de registre d'avant (empreinte,
+mode 0600), démarrer. Toute sonde inscrite entre-temps est perdue : le dire.
+
+**Ordre de retour : D, puis C, puis B, puis A.** Un retour partiel est refusé :
+vérifier **ensemble** Control, registre et drop-in avant de rendre le lab.
 
 Après retour arrière : le jeu de la sonde B est **conservé** (piège 6), ses
 routes sont relevées en comptes, et rien n'est supprimé.
@@ -155,6 +204,7 @@ routes sont relevées en comptes, et rien n'est supprimé.
 | D4 | Allongement de cycle accepté à deux sondes | à fixer après P3 et P4 |
 | D5 | Durée d'observation en B avant Control | 24 h |
 | D6 | Sort du jeu de la sonde B après un retour arrière | conservé |
+| D8 | Inscrire la sonde au registre, donc changer l'attribution affichée des événements historiques (piège 8) | décider après P9 ; sans inscription, pas d'import LTE de cette sonde |
 | D7 | Bundle web 3c, qui montre les deux workers | avant B, sinon l'interface ne les montre pas |
 
 ## 9. Non couvert, non prouvé
