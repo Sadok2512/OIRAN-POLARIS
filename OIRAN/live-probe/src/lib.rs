@@ -25308,6 +25308,144 @@ Content-Length: 0\r\n\
         assert!(!bench.manager.has_unpublished_n3_epoch(&local));
     }
 
+    /// X2b-4d-3d — `event_id` → `capture_id` de tous les fragments d'un jeu.
+    fn x2b4d3_event_captures(base: &Path, dataset: &LiveDataset) -> Vec<(String, String)> {
+        let mut events = Vec::new();
+        for shard in &dataset.event_shards {
+            let text = fs::read_to_string(base.join("dataset").join(&shard.path)).unwrap();
+            for line in text.lines() {
+                let event: Value = serde_json::from_str(line).unwrap();
+                let field = |name: &str| event[name].as_str().unwrap().to_owned();
+                events.push((field("event_id"), field("capture_id")));
+            }
+        }
+        events
+    }
+
+    /// X2b-4d-3d (P3, M0, M1) — un jeu d'époques, trafic identique d'une époque
+    /// à l'autre, rétention d'un jour qui les a toutes hors fenêtre :
+    /// * M0 : un `event_id` n'a qu'une capture, et n'est là qu'une fois ;
+    /// * M1 : `capture_ends` couvre chaque époque, une par fragment ou plus ;
+    /// * la voie rapide d'appartenance (G1b) sert un call flow antérieur ;
+    /// * le jeu local n'a aucun événement commun et ne change pas.
+    #[test]
+    fn an_epoch_dataset_keeps_the_fast_path_x2b4d3() {
+        let bench = N3EpochBench::new("x2b4d3d");
+        let retained = |bench: &N3EpochBench, base: &Path, files: &BTreeSet<PathBuf>| {
+            TEST_RETENTION_DAYS.with(|value| value.set(Some(1)));
+            let dataset = bench.cycle_of(base, files);
+            TEST_RETENTION_DAYS.with(|value| value.set(None));
+            dataset.unwrap()
+        };
+        let local = bench.manager.local_continuous_worker().base;
+        fs::create_dir_all(local.join("pcap")).unwrap();
+        let (_, _, reference) = corpus_0_7_0();
+        let segment = local.join("pcap/N2.pcap-source.pcapng");
+        fs::copy(reference.join("N2.pcapng"), &segment).unwrap();
+        let local_dataset = bench.cycle_of(&local, &BTreeSet::from([segment])).unwrap();
+        let local_events = x2b4d3_event_captures(&local, &local_dataset);
+        assert!(!local_events.is_empty());
+
+        let none = BTreeSet::new();
+        let mut captures = BTreeSet::new();
+        let mut count = 0;
+        for minute in 0..2 {
+            let (capture, _, events) = bench.write(minute);
+            captures.insert(capture);
+            count += events;
+        }
+        let first = retained(&bench, &bench.base, &none);
+        assert!(first.prior_membership_verified);
+        let first_events = x2b4d3_event_captures(&bench.base, &first);
+        // Un call flow antérieur que ce cycle ne reconstruit pas.
+        let (event_id, capture_id) = first_events[0].clone();
+        let stamp = "2026-11-20T18:40:00.000000000Z";
+        let flow = serde_json::json!({
+            "callflow_id": "cf-x2b4d3",
+            "session_id": "x2b4d3-prior",
+            "technology": "5G SA",
+            "start_timestamp": stamp,
+            "end_timestamp": stamp,
+            "participants": [],
+            "interfaces": ["N3"],
+            "procedures": [],
+            "events": [{
+                "event_id": event_id,
+                "timestamp": stamp,
+                "timestamp_ns": "0",
+                "interface": "N3",
+                "protocol": "GTP-U",
+                "message_name": "G-PDU",
+                "source_participant": "gNB",
+                "destination_participant": "UPF",
+                "direction": "UPLINK",
+                "decoded_ie_tree": [],
+                "decoding_status": "DECODED",
+                "semantic_status": "EXACT",
+                "association": "SESSION",
+                "procedure_group": "User plane",
+                "packet_references": [],
+                "capture_id": capture_id,
+                "decoder_name": "decoder",
+                "decoder_version": "0",
+                "raw_payload_reference": "sha256:payload",
+                "errors": [],
+            }],
+            "correlation_edges": [],
+            "correlation_status": {},
+            "decoder_versions": {},
+            "schema_version": "1.5.0",
+            "capture_references": [],
+            "accounting": {"source_events": 1, "session_events": 1, "background_events": 0,
+                "unmatched_events": 0, "duplicate_events": 0, "extra_events": 0},
+            "unresolved_fields": 0,
+        });
+        let callflows = dataset_callflows_dir(&bench.base.join("dataset"), &first);
+        let json = serde_json::to_vec_pretty(&flow).unwrap();
+        fs::write(callflows.join("x2b4d3-prior.json"), json).unwrap();
+        fs::write(callflows.join("x2b4d3-prior.html"), b"<html/>").unwrap();
+        let manifest = bench.base.join("dataset/dataset_manifest.json");
+        let mut prior = first.clone();
+        prior.session_ids.push("x2b4d3-prior".into());
+        fs::write(&manifest, serde_json::to_vec(&prior).unwrap()).unwrap();
+
+        let (capture, _, events) = bench.write(2);
+        captures.insert(capture);
+        count += events;
+        let second = retained(&bench, &bench.base, &none);
+        let mode = TEST_MEMBERSHIP_MODE.with(|mode| mode.get());
+        let (fast, fallback, reason) = mode.expect("bilan d'appartenance");
+        assert!(fast >= 1, "voie rapide");
+        assert_eq!((fallback, reason), (0, "none"));
+        assert!(second.prior_membership_verified);
+        assert!(second.session_ids.iter().any(|id| id == "x2b4d3-prior"));
+
+        // M0, et rien de perdu hors fenêtre (P6-bis).
+        let pairs = x2b4d3_event_captures(&bench.base, &second);
+        assert_eq!((pairs.len(), second.event_count), (count, count));
+        let functional = pairs.iter().cloned().collect::<BTreeMap<_, _>>();
+        assert_eq!(functional.len(), count);
+        let seen = functional.values().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(seen, captures);
+        // M1.
+        let ends = second
+            .event_shards
+            .iter()
+            .flat_map(|shard| shard.capture_ends.iter());
+        let ends = ends.map(|(id, end)| (id.clone(), *end)).collect::<Vec<_>>();
+        assert!(ends.iter().all(|(_, end)| *end >= 1_795_200_000));
+        assert_eq!(ends.len(), captures.len());
+        let covered = ends.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>();
+        assert_eq!(covered, captures);
+        // Jeu local : aucun événement commun, fragments inchangés.
+        let mut local_ids = local_events.iter().map(|(id, _)| id);
+        assert!(local_ids.all(|id| !functional.contains_key(id)));
+        let manifest = fs::read(local.join("dataset/dataset_manifest.json")).unwrap();
+        let unchanged: LiveDataset = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(unchanged.event_shards, local_dataset.event_shards);
+        assert_eq!(unchanged.checksums, local_dataset.checksums);
+    }
+
     /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
     /// tant qu'il ne change pas ; corrigé, il rouvre la porte et est publié.
     #[test]
