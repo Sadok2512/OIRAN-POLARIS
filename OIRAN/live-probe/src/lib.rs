@@ -25572,10 +25572,14 @@ Content-Length: 0\r\n\
 
     impl N3EpochBench {
         fn new(label: &str) -> Self {
+            Self::with(label, ProbeIdentity::default())
+        }
+
+        fn with(label: &str, identity: ProbeIdentity) -> Self {
             let root = temporary_root(label);
             let key = root.join(".oiran-pseudonym.key");
             let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
-            let manager = manager.unwrap();
+            let manager = manager.unwrap().with_probe_identity(identity);
             let probe = "oiran-vprobe-n3-01";
             let worker = manager.register_continuous_worker(probe).unwrap();
             let epochs = worker.base.join("epochs");
@@ -25602,8 +25606,11 @@ Content-Length: 0\r\n\
 
         /// Écrit l'époque `minute` ; rend son identité et son fichier.
         fn write(&self, minute: u64) -> (String, PathBuf, usize) {
+            self.store(x2b4d3_epoch(&self.source.pcap_dir, minute))
+        }
+
+        fn store(&self, epoch: crate::n3_inline::ClosedEpoch) -> (String, PathBuf, usize) {
             use crate::n3_epoch_store::{events_path, write_epoch, EpochOutcome};
-            let epoch = x2b4d3_epoch(&self.source.pcap_dir, minute);
             let probe = Some(self.source.probe_id.as_str());
             let stamp = crate::capture_source::vprobe_stamp_for(probe);
             let outcome = write_epoch(&epoch, &self.source.events_dir, &stamp, u64::MAX);
@@ -26105,7 +26112,10 @@ Content-Length: 0\r\n\
 
     impl JoinBench {
         fn new(label: &str) -> Self {
-            let n3 = N3EpochBench::new(label);
+            Self::over(N3EpochBench::new(label))
+        }
+
+        fn over(n3: N3EpochBench) -> Self {
             let local = n3.manager.local_continuous_worker().base;
             fs::create_dir_all(local.join("pcap")).unwrap();
             let state = n3.manager.local_worker_state();
@@ -26455,6 +26465,131 @@ Content-Length: 0\r\n\
         let written = serde_json::to_value(&outcome.replacements).unwrap();
         assert_eq!(written[0].get("joined_removed_count"), None);
         assert_eq!(written[1]["joined_removed_count"], 1);
+    }
+
+    /// X4c-3d (F1, C4) — banc apparié : N2 et N4 du jeu de référence, époques
+    /// faites des paquets N3 de ce jeu et de destinations internes, SIP et RTP
+    /// différents à chaque époque.
+    fn x4c3d_bench(label: &str, paired: bool) -> JoinBench {
+        let n3 = "oiran-vprobe-n3-01".to_owned();
+        let declared = BTreeSet::from([LEGACY_LOCAL_PROBE_ID.to_owned(), n3.clone()]);
+        let mut pairs = BTreeMap::new();
+        if paired {
+            pairs.insert(n3, LEGACY_LOCAL_PROBE_ID.to_owned());
+        }
+        let local = Some((LEGACY_LOCAL_PROBE_ID.to_owned(), true));
+        let identity = ProbeIdentity::configured(local, declared, BTreeMap::new());
+        let mut n3 = N3EpochBench::with(label, identity.with_control_probes(pairs));
+        n3.source.max_epochs = 200;
+        *n3.state.n3_epochs.lock().unwrap() = Some(n3.source.clone());
+        JoinBench::over(n3)
+    }
+
+    fn x4c3d_write(bench: &N3EpochBench, minute: u64) {
+        let (_, _, reference) = corpus_0_7_0();
+        let capture = capture_pcap::read_capture(&reference.join("N3.pcapng"), "sha256:n3");
+        let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+        config.pcap_dir = bench.source.pcap_dir.clone();
+        let mut inline = crate::n3_inline::InlineN3::new(config).unwrap();
+        // Minute du premier paquet N3 du jeu de référence, puis les suivantes.
+        let mut at = i128::from(1_792_880_520 + 60 * minute) * 1_000_000_000;
+        let packets = capture.unwrap().packets.into_iter();
+        let mut frames = packets.map(|packet| packet.data).collect::<Vec<_>>();
+        let (gnb, upf) = ([10, 77, 22, 20], [10, 77, 22, 13]);
+        let inner = ([10, 45, 0, 2], [10, 77, 24, minute as u8], 1);
+        frames.push(x1b_frame((gnb, upf), 255, 0x96a8, Some(1), inner));
+        frames.push(x2b4c_invite());
+        frames.push(x2b4c_rtp(minute as u16 * 10));
+        for frame in &frames {
+            x2b4c_feed(&mut inline, frame, at);
+            at += 1_000_000;
+        }
+        bench.store(inline.close_all().remove(0).unwrap());
+    }
+
+    /// Premier cycle du contrôle : N2 et N4 du jeu de référence, N3 si `with_n3`.
+    fn x4c3d_first_cycle(bench: &JoinBench, with_n3: bool) -> LiveDataset {
+        let (_, _, reference) = corpus_0_7_0();
+        let mut files = BTreeSet::new();
+        for plane in ["N2", "N4", "N3"] {
+            if plane != "N3" || with_n3 {
+                let file = bench.local.join(format!("pcap/{plane}.pcap-one.pcapng"));
+                fs::copy(reference.join(format!("{plane}.pcapng")), &file).unwrap();
+                files.insert(file);
+            }
+        }
+        bench.n3.cycle_of(&bench.local, &files).unwrap()
+    }
+
+    /// Arêtes du contrôle vers N3, sans compte ni événement cible : session,
+    /// règles, clés.
+    fn x4c3d_edges(
+        bench: &JoinBench,
+        dataset: &LiveDataset,
+    ) -> BTreeSet<(String, Vec<String>, Vec<String>)> {
+        let mut found = BTreeSet::new();
+        for session in &dataset.session_ids {
+            let flow = bench.n3.manager.callflow(&dataset.dataset_id, session);
+            for edge in flow.expect("call flow publié").correlation_edges {
+                if edge.target_interface != "N3" && edge.source_interface != "N3" {
+                    continue;
+                }
+                let mut keys = edge.matching_identifiers;
+                keys.retain(|key| {
+                    let keyed = ["endpoint_ip=", "teid=", "capture_scope="];
+                    keyed.iter().any(|prefix| key.starts_with(prefix))
+                });
+                found.insert((session.clone(), edge.matched_rules, keys));
+            }
+        }
+        found
+    }
+
+    /// X4c-3d-2 (C4, CLAUDE1 7327738604) — 1 ou 100 époques jointes, un jeu
+    /// apparié : mêmes sessions, mêmes règles, mêmes clés que l'import du
+    /// fichier N3 ; sans appariement, aucune de ces arêtes. Un cycle sans
+    /// époque neuve ne reconstruit aucun call flow ; celui qui en joint une en
+    /// reconstruit autant pour 1 que pour 100.
+    #[test]
+    fn one_or_a_hundred_epochs_give_the_same_callflows_x4c3d2() {
+        let file = x4c3d_bench("x4c3d2-file", false);
+        let reference = x4c3d_first_cycle(&file, true);
+        let wanted = x4c3d_edges(&file, &reference);
+        assert!(!wanted.is_empty(), "arêtes N3 de l'import du fichier");
+        let run = |label: &str, epochs: u64, paired: bool| {
+            let bench = x4c3d_bench(label, paired);
+            for minute in 0..epochs {
+                x4c3d_write(&bench.n3, minute);
+            }
+            bench.n3.cycle().unwrap();
+            bench.join(200, 1_000_000);
+            let dataset = x4c3d_first_cycle(&bench, false);
+            let edges = x4c3d_edges(&bench, &dataset);
+            let cycle = || {
+                let published = bench.n3.cycle_of(&bench.local, &BTreeSet::new());
+                let reuse = *bench.state.last_callflow_reuse.lock().unwrap();
+                (published.unwrap(), (reuse.0, reuse.1))
+            };
+            let (_, quiet) = cycle();
+            x4c3d_write(&bench.n3, epochs);
+            bench.n3.cycle().unwrap();
+            let (grown, joining) = cycle();
+            eprintln!("{label}: repris, reconstruits : calme {quiet:?}, jointure {joining:?}");
+            assert_eq!(bench.refusals(), BTreeMap::new());
+            assert_eq!(x4c3_joined(&dataset).len() as u64, epochs);
+            assert_eq!(x4c3_joined(&grown).len() as u64, epochs + 1);
+            assert_eq!(x4c3d_edges(&bench, &grown), edges);
+            (dataset.session_ids, edges, quiet, joining)
+        };
+        let (sessions, edges, quiet, joining) = run("x4c3d2-one", 1, true);
+        assert_eq!(sessions, reference.session_ids);
+        let missing = wanted.difference(&edges).collect::<Vec<_>>();
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(quiet, (sessions.len(), 0));
+        let hundred = run("x4c3d2-hundred", 100, true);
+        assert_eq!(hundred, (sessions, edges, quiet, joining));
+        let (_, alone, _, _) = run("x4c3d2-unpaired", 1, false);
+        assert!(wanted.is_disjoint(&alone));
     }
 
     /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
