@@ -19181,6 +19181,98 @@ mod tests {
         assert!(contexts.is_empty(), "IP-only traffic is not a PDU context");
     }
 
+    /// X4c-2 (ordre #10 7319794147) — un jeu N3 en ligne seul ne crée ni
+    /// contexte, ni session, ni flux d'exécution, preuve du lab présente ; un
+    /// jeu de contrôle auquel des époques sont jointes garde ses contextes.
+    #[test]
+    fn an_inline_n3_dataset_alone_creates_no_session_x4c2() {
+        let started = 10_000;
+        let observed = 10_010;
+        let root = temporary_root("x4c2-n3-only");
+        let evidence = root.join("pdu-bindings.json");
+        let bindings = [
+            ("UE-01", "oiran-lab-ueransim-ue-1", "10.46.0.4"),
+            ("UE-02", "polaris-control-ue-02", "10.46.0.5"),
+            ("UE-03", "polaris-control-ue-03", "10.46.0.6"),
+        ]
+        .into_iter()
+        .map(|(ue, container, ip)| {
+            serde_json::json!({
+                "internal_ue_id":ue,"container":container,"interface":"uesimtun0","ue_ip":ip,
+                "process_state":"RUNNING","registration_state":"REGISTERED",
+                "pdu_session_state":"ACTIVE","pdu_session_id":"1",
+                "status_provenance":"nr-cli status","pdu_provenance":"nr-cli ps-list",
+                "tunnel_provenance":"ip -json address show dev uesimtun0"
+            })
+        })
+        .collect::<Vec<_>>();
+        fs::write(
+            &evidence,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version":"1.0","observed_epoch_ms":observed,
+                "source":"POLARIS_API+UERANSIM_NR_CLI","bindings":bindings
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        let gpdus = ["10.46.0.4", "10.46.0.5", "10.46.0.6"].map(|ip| {
+            let id = format!("gpdu-{ip}");
+            event_json(&id, epoch, observed, "GTP-U", "G-PDU", Some(ip))
+        });
+        let control = event_json("n2", "sha256:n2", observed, "NGAP", "Paging", None);
+        let load = |values: &[serde_json::Value]| {
+            let lines = values.iter().map(|value| value.to_string());
+            let jsonl = lines.collect::<Vec<_>>().join("\n");
+            session_engine::load_jsonl(std::io::Cursor::new(jsonl)).unwrap()
+        };
+        let contexts = |events: &[session_engine::EventRecord]| {
+            continuous_activity(events, Some(started), observed, Some(&evidence))
+                .2
+                .len()
+        };
+        let mut alone = load(&gpdus);
+        let mut joined = gpdus.to_vec();
+        joined.push(control);
+        assert_eq!((contexts(&alone), contexts(&load(&joined))), (0, 3));
+        // L'activité du jeu N3, elle, reste comptée.
+        let (last, fresh, _) =
+            continuous_activity(&alone, Some(started), observed, Some(&evidence));
+        assert_eq!((last, fresh), (Some(observed), 3));
+        let discovery = discover_sessions(&mut alone);
+        assert!(discovery.ue_contexts.is_empty() && discovery.pdu_sessions.is_empty());
+        assert_eq!(discovery.gtpu_tunnels.len(), 3);
+        // Publication : aucun couple de session, événements conservés.
+        let dataset_dir = root.join("dataset");
+        prepare_dataset_directory(&dataset_dir).unwrap();
+        let lines = gpdus.iter().map(|value| value.to_string());
+        write_jsonl(
+            &dataset_dir.join("oiran_events.jsonl"),
+            &lines.collect::<Vec<_>>(),
+        );
+        let dataset = fresh_manager_for_restore(&root)
+            .publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID,
+                CONTINUOUS_DATASET_ID.into(),
+                &dataset_dir,
+                "dataset".into(),
+                None,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                0,
+                None,
+                Vec::new(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(dataset.session_ids.is_empty(), "{:?}", dataset.session_ids);
+        assert_eq!(dataset.event_count, 3);
+    }
+
     #[test]
     fn runtime_evidence_binds_three_fresh_gpdus_to_three_real_pdu_callflows() {
         let started = 10_000;
