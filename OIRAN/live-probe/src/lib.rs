@@ -8,6 +8,7 @@ pub mod event_id_set;
 pub mod lte_evidence;
 pub mod n3_aggregate;
 pub mod n3_epoch;
+pub mod n3_epoch_file;
 pub mod packet_source;
 
 pub use event_id_set::{SpillingEventIdSet, DEFAULT_MEM_CAP as EVENT_ID_SET_DEFAULT_MEM_CAP};
