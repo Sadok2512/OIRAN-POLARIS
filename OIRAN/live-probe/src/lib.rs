@@ -12498,6 +12498,8 @@ struct IncrementalRetentionOutcome {
     /// 0.7.19 (lot G1b, condition C2) — les captures périmées elles-mêmes : une
     /// ligne sort du jeu ⇔ son `capture_id` est ici (filtre de la rétention).
     stale: BTreeSet<String>,
+    /// P6-bis — captures `n3:` hors fenêtre, gardées : ni archive ni retrait.
+    inline_n3_kept: usize,
     shards_dropped: usize,
     shards_rewritten: usize,
     bytes_rewritten: u64,
@@ -26869,6 +26871,70 @@ Content-Length: 0\r\n\
         assert!(!archive_root.exists());
         for shard in &shards {
             assert_eq!(sha256_hex_file(&root.join(&shard.path)).unwrap(), shard.sha256);
+        }
+    }
+
+    /// X2b-4d (P6-bis, ordre #10 7325873514) — la rétention n'archive ni ne
+    /// retire une époque N3 en ligne, elle la compte ; les autres captures hors
+    /// fenêtre sortent comme avant, avec ou sans archive.
+    #[test]
+    fn retention_keeps_and_counts_inline_n3_captures_x2b4d() {
+        let (epoch, file) = (
+            "n3:oiran-vprobe-n3-01:20261201T163500Z",
+            "sha256:old-capture",
+        );
+        for archived in [true, false] {
+            let root = temporary_root("x2b4d-retention");
+            let archive_root = root.join("archive");
+            fs::create_dir_all(root.join("event-shards")).unwrap();
+            let mut shards = Vec::new();
+            for (path, captures) in [
+                ("event-shards/epoch.jsonl", vec![epoch]),
+                ("event-shards/mixed.jsonl", vec![epoch, file]),
+            ] {
+                let event_path = root.join(path);
+                let lines = captures
+                    .iter()
+                    .map(|capture| archive_test_line(&format!("{path}-{capture}"), capture, 100, 1))
+                    .collect::<Vec<_>>();
+                write_jsonl(&event_path, &lines);
+                let bytes = fs::read(event_path).unwrap();
+                shards.push(EventShard {
+                    path: path.to_owned(),
+                    sha256: sha256_hex(&bytes),
+                    bytes: bytes.len() as u64,
+                    event_count: lines.len(),
+                    // Absentes : la rétention les lit, une fois par fragment.
+                    capture_ends: BTreeMap::new(),
+                });
+            }
+            let untouched = shards[0].path.clone();
+            TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(Some(archived)));
+            let outcome = apply_incremental_retention(&root, &mut shards, &archive_root, 200);
+            let flat = root.join("oiran_events.jsonl");
+            let lines = [epoch, file].map(|id| archive_test_line(id, id, 100, 1));
+            write_jsonl(&flat, &lines);
+            let flat_outcome = archive_stale_captures(&flat, &root.join("flat-archive"), 200);
+            TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(None));
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.inline_n3_kept, 1, "{archived}");
+            assert_eq!(outcome.stale, BTreeSet::from([file.to_string()]));
+            assert_eq!((outcome.events_archived, shards.len()), (1, 2));
+            assert_eq!(shards[0].path, untouched);
+            let kept = shards
+                .iter()
+                .map(|shard| (shard.event_count, shard.capture_ends.get(epoch).copied()))
+                .collect::<Vec<_>>();
+            assert_eq!(kept, vec![(1, Some(100)); 2]);
+            assert_eq!(flat_outcome, Ok(()));
+            let remaining = fs::read_to_string(&flat).unwrap();
+            assert!(remaining.contains(epoch) && !remaining.contains(file));
+            // Une époque seule hors fenêtre : rien n'est écrit, elle est comptée.
+            let mut alone = vec![shards[0].clone()];
+            let before = alone.clone();
+            let outcome = apply_incremental_retention(&root, &mut alone, &archive_root, 200);
+            let counts = outcome.map(|outcome| (outcome.inline_n3_kept, outcome.stale_captures));
+            assert_eq!((counts, alone), (Ok((1, 0)), before));
         }
     }
 
