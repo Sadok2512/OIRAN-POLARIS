@@ -25008,6 +25008,40 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         );
     }
 
+    /// M3d-3a, réserve de CLAUDE1 7315045620 (option b) — avec la déclaration
+    /// PAR DÉFAUT (sonde implicite `probe-01`, absente du registre de
+    /// l'Analyzer), l'enregistrement History n'écrit PAS `probe_ids` :
+    /// l'History mono-sonde reste identique et ne grave pas cet identifiant.
+    #[tokio::test]
+    async fn m3d3a_default_probe_declaration_writes_no_probe_ids() {
+        let test_state = state();
+        assert!(probe_declarations_are_default(&test_state.probes));
+        prepare_owned_traffic_target(&test_state, "UE-05", true);
+        let inspect = test_state.clone();
+        let application = app(test_state);
+        let (cookie, csrf) = login_session(&application, "operator-test", OPERATOR_PASSWORD).await;
+        let definition_id = "m3d3a-default-probe";
+        assert_eq!(
+            c5bis_create_definition(&application, &cookie, &csrf, definition_id).await,
+            StatusCode::CREATED
+        );
+        let job_id = c5bis_start_definition(&application, &cookie, &csrf, definition_id).await;
+        let stored = inspect
+            .runtime
+            .lock()
+            .unwrap()
+            .history
+            .iter()
+            .find(|record| record["job_id"] == json!(job_id))
+            .cloned()
+            .expect("enregistrement de la recette");
+        assert!(
+            stored.get("probe_ids").is_none(),
+            "déclaration par défaut : pas de probe_ids, obtenu {:?}",
+            stored.get("probe_ids")
+        );
+    }
+
     /// LOT C5bis — lance la définition par le VRAI chemin de génération de
     /// clé (`POST /scenarios/start`, mode simulé) et rend le `job_id` généré.
     async fn c5bis_start_definition(application: &Router, cookie: &str, csrf: &str, id: &str) -> String {
