@@ -7813,11 +7813,15 @@ fn session_flow(state: &AppState, id: &str) -> Option<CallFlow> {
 }
 
 fn resolve_source_path(state: &AppState, source: &str) -> PathBuf {
+    resolve_source_in(&state.inner.storage_path, source)
+}
+
+fn resolve_source_in(storage: &FsPath, source: &str) -> PathBuf {
     let source = PathBuf::from(source);
     if source.is_absolute() {
         source
     } else {
-        state.inner.storage_path.join(source)
+        storage.join(source)
     }
 }
 
@@ -15244,6 +15248,46 @@ mod tests {
             json_body(missing).await["error"]["code"],
             "CAPTURE_SOURCE_NOT_FOUND"
         );
+    }
+
+    /// P17 (ordre #10 7325752713) — les captures que citent le JSONL et le
+    /// call flow du jeu de référence se trouvent, et sont les bonnes : une
+    /// garde qui lit une source ne passe pas à vide.
+    #[test]
+    fn the_reference_dataset_captures_are_found_p17() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let game = workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let lines = fs::read_to_string(game.join("oiran_events.jsonl")).unwrap();
+        let callflow = fs::read_to_string(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap();
+        let callflow: Value = serde_json::from_str(&callflow).unwrap();
+        let mut events = callflow["events"].as_array().unwrap().clone();
+        for line in lines.lines() {
+            events.push(serde_json::from_str(line).unwrap());
+        }
+        let mut counts = (0, 0, 0);
+        for reference in events
+            .iter()
+            .flat_map(|event| event["packet_references"].as_array().unwrap())
+        {
+            let path = resolve_source_in(workspace, reference["source_file"].as_str().unwrap());
+            counts.0 += 1;
+            counts.1 += usize::from(path.is_file());
+            if let Some(declared) = reference["source_sha256"].as_str() {
+                let found = fs::read(&path).map(|bytes| sha256_hex(&bytes));
+                counts.2 += usize::from(found.is_ok_and(|found| found == declared));
+            }
+        }
+        // 54 références du call flow, sans empreinte, et 64 du JSONL.
+        assert_eq!(counts, (118, 118, 64));
+        // Rien hors du répertoire de stockage, et un chemin absent le reste.
+        for source in ["OIRAN/../README.md", "OIRAN/absent.pcapng", "absent.pcapng"] {
+            let path = resolve_source_in(workspace, source);
+            assert_eq!(path, workspace.join(source));
+        }
     }
 
     #[tokio::test]
