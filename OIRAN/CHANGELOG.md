@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — leftovers of an in-line N3 epoch file are removed, step X2b-4d-2 (programme X, P1)
+
+- `remove_stale_temporaries`, called by nothing yet: before the first write, removes the temporary epoch files a brutal stop left, and nothing else (regular files whose name is exactly the temporary name of a valid epoch).
+
 ## Unreleased — assembly of the in-line N3 epochs, step X2b-4c (programme X, order #10 7325548285)
 
 - New module `live-probe/src/n3_inline.rs`, called by nothing yet: a packet placed in its epoch is decoded, aggregated as by the continuous import, and kept when an event cites it; the RTP loss between two epochs is counted when an epoch closes. Kept packets, SIP events, RTP flows, SDP endpoints and idle media are bounded by configuration (provisional defaults), every refusal counted. SLL2 links are refused.

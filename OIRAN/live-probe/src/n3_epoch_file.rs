@@ -250,9 +250,27 @@ impl EpochPackets {
     }
 }
 
-/// P1 — retire les restes provisoires d'un arrêt brutal ; rend leur nombre.
-pub fn remove_stale_temporaries(_directory: &Path) -> std::io::Result<usize> {
-    Ok(0)
+/// P1 (ordre #10 7325316740) — retire de `directory` les restes provisoires
+/// qu'un arrêt brutal a laissés, et rend leur nombre. À appeler avant la
+/// première écriture : un seul écrivain. Seuls des fichiers ordinaires dont le
+/// nom est celui que `write` donne au provisoire d'une époque sont retirés.
+pub fn remove_stale_temporaries(directory: &Path) -> std::io::Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let epoch = name
+            .to_str()
+            .and_then(|name| name.strip_prefix('.'))
+            .and_then(|name| name.strip_suffix(".pcapng.tmp"))
+            .map(|name| name.replace('_', ":"));
+        let is_epoch = epoch.is_some_and(|id| event_schema::valid_inline_n3_capture_id(&id));
+        if is_epoch && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn pad(out: &mut Vec<u8>) {
