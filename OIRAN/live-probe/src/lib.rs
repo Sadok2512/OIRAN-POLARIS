@@ -3644,6 +3644,35 @@ impl CaptureManager {
         Ok(report)
     }
 
+    /// M3d-2i (ordre #10 7315879446 §3, C9 du banc 7316162546) — empreintes
+    /// déjà publiées dans le jeu du worker LOCAL, pour un worker vTAP seul : un
+    /// pcap resté dans l'`out_dir` depuis la V3 (où le local lisait le vTAP)
+    /// n'est pas réingéré, l'historique n'est pas dupliqué. Vide pour tout
+    /// autre worker et sans jeu local publié. Un manifeste local illisible
+    /// fait échouer le cycle : pas de doublon par défaut.
+    fn local_published_checksums_for_vtap_only(
+        &self,
+        state: &WorkerState,
+    ) -> Result<BTreeSet<String>, String> {
+        if !state.vtap_only.load(Ordering::Acquire) {
+            return Ok(BTreeSet::new());
+        }
+        let manifest = self
+            .local_continuous_worker()
+            .base
+            .join("dataset/dataset_manifest.json");
+        let bytes = match fs::read(&manifest) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new());
+            }
+            Err(error) => return Err(format!("VTAP_LOCAL_MANIFEST_UNREADABLE: {error}")),
+        };
+        let dataset: LiveDataset = serde_json::from_slice(&bytes)
+            .map_err(|_| "VTAP_LOCAL_MANIFEST_INVALID".to_string())?;
+        Ok(dataset.checksums.into_values().collect())
+    }
+
     /// M3d-1a-i — identité du worker continu de ce gestionnaire (le local).
     pub fn local_continuous_worker(&self) -> ContinuousWorkerId {
         ContinuousWorkerId::local(&self.root, &self.probe_identity)
@@ -7557,11 +7586,18 @@ impl CaptureManager {
                     continue;
                 };
                 let published = published.get_or_insert_with(|| {
-                    fs::read(base.join("dataset/dataset_manifest.json"))
+                    let mut published = fs::read(base.join("dataset/dataset_manifest.json"))
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok())
                         .map(|dataset| dataset.checksums.into_values().collect::<BTreeSet<_>>())
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    // M3d-2i — un pcap déjà publié par le worker local n'ouvre
+                    // pas la porte d'un worker vTAP seul.
+                    published.extend(
+                        self.local_published_checksums_for_vtap_only(&worker_state)
+                            .unwrap_or_default(),
+                    );
+                    published
                 });
                 if published.contains(&checksum) {
                     known_published.insert(key);
@@ -7667,6 +7703,10 @@ impl CaptureManager {
             .as_ref()
             .map(|(_, dataset)| dataset.checksums.values().cloned().collect::<BTreeSet<_>>())
             .unwrap_or_default();
+        // M3d-2i — un worker vTAP seul ignore les pcaps déjà publiés au jeu local.
+        let local_published_checksums =
+            self.local_published_checksums_for_vtap_only(&owner_state)?;
+        let mut vtap_skipped_as_local = 0usize;
         prepare_dataset_directory(dataset_dir)?;
         let events_path = dataset_dir.join("oiran_events.jsonl");
         let decoded_spool_path = dataset_dir.join(".decoded-events.spool");
@@ -8278,6 +8318,10 @@ impl CaptureManager {
                 if is_continuous && prior_capture_checksums.contains(&checksum) {
                     continue;
                 }
+                if local_published_checksums.contains(&checksum) {
+                    vtap_skipped_as_local += 1;
+                    continue;
+                }
                 let capture_hash = format!("sha256:{checksum}");
                 let mut n3_aggregator = N3FlowAggregator::default();
                 let mut keepalive_aggregator = KeepaliveAggregator::default();
@@ -8369,6 +8413,16 @@ impl CaptureManager {
                 checksums.insert(key.clone(), checksum);
                 reports.insert(key, report);
             }
+        }
+        if vtap_skipped_as_local > 0 {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "VTAP_PCAPS_SKIPPED_ALREADY_IN_LOCAL_DATASET",
+                    "capture_id": capture_id,
+                    "count": vtap_skipped_as_local,
+                })
+            );
         }
         // 2.21.7 — persistance du journal mis à jour. On ne réécrit
         // le fichier QUE si une nouvelle entrée a été ajoutée dans
@@ -18171,6 +18225,117 @@ mod tests {
                 .any(|key| key.starts_with("vtap_SBI_")),
             "une capture ponctuelle a lu le vTAP du worker local : {:?}",
             dataset.checksums.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// M3d-2i (ordre #10 7315879446 §3, C9 du banc 7316162546) — un pcap vTAP
+    /// publié par le worker local en V3 reste dans l'`out_dir` : le worker vTAP
+    /// seul de la sonde ne le réingère pas (pas d'historique en double) et sa
+    /// porte d'inactivité ne s'ouvre pas pour lui ; un pcap neuf est ingéré.
+    #[test]
+    fn a_vtap_only_worker_skips_pcaps_already_in_the_local_dataset_m3d2i() {
+        if skip_if_disk_too_full(
+            "a_vtap_only_worker_skips_pcaps_already_in_the_local_dataset_m3d2i",
+        ) {
+            return;
+        }
+        let root = temporary_root("m3d2i-local-history");
+        let pcap_dir = root.join("pcaps");
+        let vtap_dir = root.join("vtap");
+        fs::create_dir_all(&pcap_dir).unwrap();
+        fs::create_dir_all(&vtap_dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        fs::copy(fixture.join("N2.pcapng"), pcap_dir.join("N2.pcapng")).unwrap();
+        let stamp = |pcap: &Path| {
+            let name = pcap.file_name().unwrap().to_str().unwrap();
+            fs::write(
+                crate::capture_source::append_vtap_manifest_suffix(pcap),
+                format!(
+                    r#"{{"schema":"polaris.vtap.manifest.v1","probe_id":"vtap-v","probe_type":"vtap","interface":"SBI","timestamp_source":"ebpf_monotonic","pcap":"{name}","counters":{{}},"connections":[],"open_items":[]}}"#
+                ),
+            )
+            .unwrap();
+        };
+        let old = vtap_dir.join("vtap_SBI_20261201T150000Z.pcap");
+        fs::copy(fixture.join("N4.pcapng"), &old).unwrap();
+        stamp(&old);
+        let old_checksum = sha256_hex_file(&old).unwrap();
+        let identity = ProbeIdentity::configured(
+            None,
+            BTreeSet::from(["vtap-v".to_owned()]),
+            BTreeMap::from([("vtap-v".to_owned(), vtap_dir.clone())]),
+        );
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.join("mgr"),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap()
+        .with_probe_identity(identity);
+        // V3 : le worker local lisait l'`out_dir` et a publié le pcap ancien.
+        let local = manager.local_continuous_worker();
+        fs::create_dir_all(&local.base).unwrap();
+        *manager.local_worker_state().vtap_dirs.lock().unwrap() = vec![vtap_dir.clone()];
+        let local_staging = local.base.join("staging-v3");
+        let local_dataset = manager
+            .process_capture_into_selected_with_worker(
+                Some(local.clone()),
+                &local.capture_id,
+                local.dataset_id.clone(),
+                &pcap_dir,
+                &local_staging,
+                local_staging.display().to_string(),
+                &[spec("N2", "br-n2", "NGAP", "gNB-AMF", "sctp")],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(local_dataset.checksums.values().any(|c| c == &old_checksum));
+        fs::create_dir_all(local.base.join("dataset")).unwrap();
+        fs::write(
+            local.base.join("dataset/dataset_manifest.json"),
+            serde_json::to_vec(&local_dataset).unwrap(),
+        )
+        .unwrap();
+        *manager.local_worker_state().vtap_dirs.lock().unwrap() = Vec::new();
+        // 2h : le worker vTAP seul de la sonde prend l'`out_dir`.
+        let vtap = manager.register_continuous_worker("vtap-v").unwrap();
+        fs::create_dir_all(&vtap.base).unwrap();
+        let state = manager.worker_state(&vtap).unwrap();
+        state.vtap_only.store(true, Ordering::Release);
+        *state.vtap_dirs.lock().unwrap() = vec![vtap_dir.clone()];
+        let gate_opened_for_old = manager.has_unpublished_vtap_pcap(&vtap.base);
+        // Un pcap neuf arrive : copie décalée d'un jour, empreinte distincte.
+        let fresh = vtap_dir.join("vtap_SBI_20261201T151000Z.pcap");
+        shifted_pcapng_copy(&fixture.join("N4.pcapng"), &fresh, 86_400_000_000);
+        stamp(&fresh);
+        let fresh_checksum = sha256_hex_file(&fresh).unwrap();
+        let vtap_staging = vtap.base.join("staging-2h");
+        let vtap_dataset = manager
+            .process_capture_into_selected_with_worker(
+                Some(vtap.clone()),
+                &vtap.capture_id,
+                vtap.dataset_id.clone(),
+                &pcap_dir,
+                &vtap_staging,
+                vtap_staging.display().to_string(),
+                &[spec("N2", "br-n2", "NGAP", "gNB-AMF", "sctp")],
+                None,
+                None,
+            )
+            .unwrap();
+        let ingested = vtap_dataset.checksums.values().collect::<BTreeSet<_>>();
+        assert_eq!(
+            (ingested.contains(&old_checksum), gate_opened_for_old),
+            (false, false),
+            "(pcap ancien réingéré par le worker vTAP, porte ouverte pour lui)"
+        );
+        assert!(
+            ingested.contains(&fresh_checksum),
+            "le pcap neuf doit être ingéré"
         );
     }
 
