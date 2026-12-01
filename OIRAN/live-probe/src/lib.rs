@@ -26610,6 +26610,38 @@ Content-Length: 0\r\n\
         assert!(wanted.is_disjoint(&alone));
     }
 
+    /// X4c-3d-2 (F1) — un paquet joint n'a qu'un propriétaire, le jeu de
+    /// contrôle, et ses références désignent le fichier de son époque, présent :
+    /// ce que les routes de paquets lisent.
+    #[test]
+    fn a_joined_packet_has_one_owner_and_its_epoch_file_x4c3d3() {
+        let bench = x4c3d_bench("x4c3d3-packets", true);
+        for minute in 0..2 {
+            x4c3d_write(&bench.n3, minute);
+        }
+        let n3 = bench.n3.cycle().unwrap();
+        bench.join(200, 1_000_000);
+        let dataset = x4c3d_first_cycle(&bench, false);
+        assert_eq!(n3.session_ids, Vec::<String>::new());
+        let files = bench.n3.source.pcap_dir.clone();
+        let mut epochs = BTreeSet::new();
+        for session in &dataset.session_ids {
+            let flow = bench.n3.manager.callflow(&dataset.dataset_id, session);
+            for event in flow.expect("call flow publié").events {
+                if !event_schema::valid_inline_n3_capture_id(&event.capture_id) {
+                    continue;
+                }
+                assert!(!event.packet_references.is_empty());
+                for packet in &event.packet_references {
+                    let file = PathBuf::from(&packet.source_file);
+                    assert!(file.is_file() && file.starts_with(&files), "{file:?}");
+                }
+                epochs.insert(event.capture_id);
+            }
+        }
+        assert!(!epochs.is_empty(), "aucun paquet joint dans un call flow");
+    }
+
     /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
     /// tant qu'il ne change pas ; corrigé, il rouvre la porte et est publié.
     #[test]
