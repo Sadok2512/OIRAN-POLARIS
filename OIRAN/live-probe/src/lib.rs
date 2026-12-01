@@ -26545,6 +26545,20 @@ Content-Length: 0\r\n\
         found
     }
 
+    /// Nombres de trames N3 portés par les arêtes, dans l'ordre : mesurés.
+    fn x4c3d_frame_counts(bench: &JoinBench, dataset: &LiveDataset) -> Vec<String> {
+        let mut counts = Vec::new();
+        for session in &dataset.session_ids {
+            let flow = bench.n3.manager.callflow(&dataset.dataset_id, session);
+            for edge in flow.expect("call flow publié").correlation_edges {
+                let keys = edge.matching_identifiers.into_iter();
+                counts.extend(keys.filter(|key| key.starts_with("gtpu_frame_count=")));
+            }
+        }
+        counts.sort();
+        counts
+    }
+
     /// X4c-3d-2 (C4, CLAUDE1 7327738604) — 1 ou 100 époques jointes, un jeu
     /// apparié : mêmes sessions, mêmes règles, mêmes clés que l'import du
     /// fichier N3 ; sans appariement, aucune de ces arêtes. Un cycle sans
@@ -26565,6 +26579,8 @@ Content-Length: 0\r\n\
             bench.join(200, 1_000_000);
             let dataset = x4c3d_first_cycle(&bench, false);
             let edges = x4c3d_edges(&bench, &dataset);
+            // Lus avant le cycle suivant, qui remplace les call flows.
+            let before = x4c3d_frame_counts(&bench, &dataset);
             let cycle = || {
                 let published = bench.n3.cycle_of(&bench.local, &BTreeSet::new());
                 let reuse = *bench.state.last_callflow_reuse.lock().unwrap();
@@ -26574,6 +26590,8 @@ Content-Length: 0\r\n\
             x4c3d_write(&bench.n3, epochs);
             bench.n3.cycle().unwrap();
             let (grown, joining) = cycle();
+            let after = x4c3d_frame_counts(&bench, &grown);
+            eprintln!("{label}: trames : {before:?}, puis {after:?}");
             eprintln!("{label}: repris, reconstruits : calme {quiet:?}, jointure {joining:?}");
             assert_eq!(bench.refusals(), BTreeMap::new());
             assert_eq!(x4c3_joined(&dataset).len() as u64, epochs);
