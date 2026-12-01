@@ -18025,6 +18025,86 @@ mod tests {
         );
     }
 
+    /// M3d-2h-i (défaut inscrit en 7311330570 §3) — source dumpcap INACTIVE :
+    /// un pcap vTAP fermé déposé après les premiers balayages doit ouvrir la
+    /// porte d'inactivité et être publié. Avant 2h-i, la porte ne regardait
+    /// que la source dumpcap et le pcap n'était jamais publié.
+    #[test]
+    fn a_closed_vtap_pcap_opens_the_idle_gate_m3d2h() {
+        if skip_if_disk_too_full("a_closed_vtap_pcap_opens_the_idle_gate_m3d2h") {
+            return;
+        }
+        let source = temporary_root("m3d2h-idle-source");
+        let vtap_dir = temporary_root("m3d2h-idle-vtap");
+        let root = temporary_root("m3d2h-idle-root");
+        for interface in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(interface)).unwrap();
+        }
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        manager
+            .start_continuous_import(ContinuousImportConfig {
+                source_root: source.to_path_buf(),
+                scan_interval: Duration::from_millis(200),
+                stable_age: Duration::from_millis(200),
+                max_owned_bytes: 128 * 1024 * 1024,
+                max_segment_bytes: 64 * 1024 * 1024,
+                max_segments: 1,
+                native_segment_seconds: None,
+                historical_n2_bootstrap: None,
+                runtime_pdu_evidence: None,
+                vtap_out_dirs: vec![vtap_dir.to_path_buf()],
+            })
+            .unwrap();
+        wait_for(|| {
+            manager
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| job.state == CaptureState::Capturing)
+        });
+        // Plusieurs balayages à vide : la source dumpcap ne bouge plus.
+        thread::sleep(Duration::from_millis(1500));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let vtap_pcap = vtap_dir.join("vtap_SBI_20261201T120000Z.pcap");
+        fs::write(
+            crate::capture_source::append_vtap_manifest_suffix(&vtap_pcap),
+            br#"{"schema":"polaris.vtap.manifest.v1","probe_id":"oiran-vtap-lab-01","probe_type":"vtap","interface":"SBI","timestamp_source":"ebpf_monotonic","pcap":"vtap_SBI_20261201T120000Z.pcap","counters":{},"connections":[],"open_items":[]}"#,
+        )
+        .unwrap();
+        fs::copy(fixture.join("N4.pcapng"), &vtap_pcap).unwrap();
+        let vtap_checksum = sha256_hex_file(&vtap_pcap).unwrap();
+        let manifest = root
+            .join(CONTINUOUS_CAPTURE_ID)
+            .join("dataset/dataset_manifest.json");
+        let published = || {
+            fs::read(&manifest)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok())
+                .is_some_and(|dataset| dataset.checksums.values().any(|c| c == &vtap_checksum))
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !published() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let was_published = published();
+        manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        wait_for(|| {
+            manager
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| !job.state.active())
+        });
+        assert!(
+            was_published,
+            "un pcap vTAP fermé doit être publié même quand la source dumpcap est inactive"
+        );
+    }
+
     /// 0.6.11 (essai 7 FAIL lab, ANR2 #10 6953258407) — reproduit le lab :
     /// le seul segment dumpcap candidat est tronqué (rejeté à la
     /// pré-validation `CONTINUOUS_SEGMENT_NOT_FINALIZED`), donc aucun nouveau
