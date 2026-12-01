@@ -25645,6 +25645,42 @@ Content-Length: 0\r\n\
         assert_eq!(published_probe_ids(&bench, &dataset), BTreeSet::from(["probe-x".to_owned()]));
     }
 
+    /// M3d-1e (ordre #10 7309609075 §5) — la publication d'un worker tamponne
+    /// chaque événement avec la sonde DE CE WORKER, pas avec la sonde locale du
+    /// gestionnaire. Deux identités : le worker local (sonde du registre) et le
+    /// même worker portant une sonde de test.
+    #[test]
+    fn each_continuous_worker_stamps_its_own_probe_m3d1e() {
+        for probe in [None, Some("probe-test-02")] {
+            let bench = RetentionBench0_7_0::new("m3d1e-worker-probe");
+            let mut worker = bench.manager.local_continuous_worker();
+            if let Some(probe) = probe {
+                worker.probe_id = probe.to_owned();
+            }
+            let expected = worker.probe_id.clone();
+            let (source, _, _) = corpus_0_7_0();
+            let path = bench.base.join("pcap").join("N2.pcap-source.pcapng");
+            fs::copy(source, &path).unwrap();
+            let dataset = bench
+                .manager
+                .process_continuous_capture_inner(
+                    &worker,
+                    &bench.base,
+                    &interface_specs(),
+                    1024 * 1024 * 1024,
+                    Some(&BTreeSet::from([path])),
+                    None,
+                )
+                .unwrap();
+            assert!(dataset.event_count > 0);
+            assert_eq!(
+                published_probe_ids(&bench, &dataset),
+                BTreeSet::from([expected]),
+                "sonde du worker {probe:?}"
+            );
+        }
+    }
+
     /// 0.7.19 (lot G1b, ordre #10 7303528608 §3) — banc commun. Un premier cycle
     /// sur le corpus ancien ; une ligne « chaude » (capture horodatée maintenant)
     /// ajoutée au shard ; quatre call flows antérieurs injectés : chaud, ancien,
