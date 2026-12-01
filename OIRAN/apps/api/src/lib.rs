@@ -3318,7 +3318,11 @@ async fn import_lte_evidence(
         .join(&request.bundle_id);
     tokio::task::spawn_blocking(move || {
         let _gate = state.inner.capture_manager.heavy_memory_enter();
-        match state.inner.lte_evidence_store.ingest(&bundle, &request) {
+        match state.inner.lte_evidence_store.ingest_with_registered_probe(
+            &bundle,
+            &request,
+            |probe| state.inner.probe_registry.get(probe).is_some(),
+        ) {
             Ok(result) => {
                 let status = if result.idempotent {
                     StatusCode::OK

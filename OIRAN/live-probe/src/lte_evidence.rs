@@ -334,6 +334,24 @@ impl LteEvidenceStore {
         bundle_root: &Path,
         request: &LteEvidenceImportRequest,
     ) -> Result<LteEvidenceImportResult, LteEvidenceError> {
+        self.ingest_with_probe_policy(bundle_root, request, None)
+    }
+
+    pub fn ingest_with_registered_probe(
+        &self,
+        bundle_root: &Path,
+        request: &LteEvidenceImportRequest,
+        is_registered: impl Fn(&str) -> bool,
+    ) -> Result<LteEvidenceImportResult, LteEvidenceError> {
+        self.ingest_with_probe_policy(bundle_root, request, Some(&is_registered))
+    }
+
+    fn ingest_with_probe_policy(
+        &self,
+        bundle_root: &Path,
+        request: &LteEvidenceImportRequest,
+        is_registered: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<LteEvidenceImportResult, LteEvidenceError> {
         validate_request(request)?;
         let request_bytes = serde_json::to_vec(request)
             .map_err(|error| LteEvidenceError::new("LTE_REQUEST_INVALID", error.to_string()))?;
@@ -343,6 +361,20 @@ impl LteEvidenceStore {
         let dataset_id = match probe {
             Some(probe) => format!("dataset-{run_id}.probe-{probe}"),
             None => format!("dataset-{run_id}"),
+        };
+        // A probe admission failure must leave even a fresh store untouched.
+        let admitted = if let (Some(probe), Some(is_registered)) = (probe, is_registered) {
+            if !is_registered(probe) {
+                return Err(LteEvidenceError::new(
+                    "LTE_CAPTURE_PROBE_UNKNOWN",
+                    "capture probe is not declared in the Analyzer registry",
+                ));
+            }
+            let verified = verify_bindings(bundle_root, request)?;
+            let events = load_ingest_events(&verified, Some(probe))?;
+            Some((verified, events))
+        } else {
+            None
         };
         // Serialize the compatibility check and atomic publication across writers.
         let _lock = super::PublicationLock::acquire_blocking(&self.root)
@@ -377,18 +409,14 @@ impl LteEvidenceStore {
             ));
         }
 
-        let verified = verify_bindings(bundle_root, request)?;
-        let mut events = Vec::new();
-        let mut seen_event_ids = BTreeSet::new();
-        let mut retained_event_bytes = 0usize;
-        for item in &verified {
-            read_events_bounded(
-                item,
-                &mut events,
-                &mut seen_event_ids,
-                &mut retained_event_bytes,
-            )?;
-        }
+        let (verified, mut events) = match admitted {
+            Some(admitted) => admitted,
+            None => {
+                let verified = verify_bindings(bundle_root, request)?;
+                let events = load_ingest_events(&verified, None)?;
+                (verified, events)
+            }
+        };
         // 2.7.13: canonical (capture_id, seq, event_id). The timestamp
         // is NEVER used for a processing decision and no two events from
         // different captures are compared on `timestamp_ns`. Call flow
@@ -1404,11 +1432,31 @@ fn classify_event(
     ))
 }
 
+fn load_ingest_events(
+    verified: &[VerifiedBinding<'_>],
+    expected_probe: Option<&str>,
+) -> Result<Vec<EventRecord>, LteEvidenceError> {
+    let mut events = Vec::new();
+    let mut seen_event_ids = BTreeSet::new();
+    let mut retained_event_bytes = 0;
+    for item in verified {
+        read_events_bounded(
+            item,
+            &mut events,
+            &mut seen_event_ids,
+            &mut retained_event_bytes,
+            expected_probe,
+        )?;
+    }
+    Ok(events)
+}
+
 fn read_events_bounded(
     verified: &VerifiedBinding<'_>,
     events: &mut Vec<EventRecord>,
     seen_event_ids: &mut BTreeSet<String>,
     retained_event_bytes: &mut usize,
+    expected_probe: Option<&str>,
 ) -> Result<(), LteEvidenceError> {
     let file = File::open(&verified.events_path).map_err(io_error("LTE_EVENT_FILE_UNAVAILABLE"))?;
     let reader = BufReader::new(file);
@@ -1460,6 +1508,14 @@ fn read_events_bounded(
                 format!("line {}: {error}", line_index + 1),
             )
         })?;
+        if let (Some(expected), Some(actual)) = (expected_probe, event.probe_id.as_deref()) {
+            if actual != expected {
+                return Err(LteEvidenceError::new(
+                    "LTE_EVENT_PROBE_MISMATCH",
+                    format!("event probe differs from capture probe at line {}", line_index + 1),
+                ));
+            }
+        }
         if event.interface != alias || event.capture_id != expected_capture_id {
             return Err(LteEvidenceError::new(
                 "LTE_EVENT_PROVENANCE_MISMATCH",

@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.25.1 / live-probe 0.7.19 — validate LTE evidence probe admission (lot 31)
+
+- Require a registered probe for probe-scoped LTE imports and reject any event with a different probe before writing to the store. Legacy LTE imports keep their existing behavior.
+
 ## oiran-api 2.25.0 / live-probe 0.7.18 / oiran-decode 0.12.4 / decoders — the probe of an event comes from configuration (lot 30a)
 
 - Decoders no longer name a probe: the twelve hard-coded defaults (`oiran-vprobe-01` in diameter, gtpu, gtpv2c, ngap, pfcp, rtp, s1ap, sip; `local-vprobe` in sbi) become empty. Patch bumps: decoder-diameter 0.2.9, decoder-gtpu 0.2.4, decoder-gtpv2c 0.1.4, decoder-ngap 0.6.5, decoder-pfcp 0.3.1, decoder-rtp 0.3.2, decoder-s1ap 0.3.2, decoder-sbi 0.4.12, decoder-sip 0.3.1.
