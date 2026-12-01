@@ -1966,10 +1966,11 @@ pub struct CaptureManager {
     commit_seqs: Arc<Mutex<HashMap<String, u64>>>,
     sequence: Arc<AtomicU64>,
     /// M3d-1c (ordre #10 7309609075 §5) — état de cycle de vie PAR worker
-    /// continu, indexé par `capture_id`. Une seule entrée dans M3d-1 (le
-    /// worker local), insérée au constructeur et jamais retirée. Le verrou
-    /// de la table n'est tenu que le temps de cloner un `Arc`.
-    workers: Arc<Mutex<BTreeMap<String, Arc<WorkerState>>>>,
+    /// continu, indexé par `capture_id`. Le worker local y est inséré au
+    /// constructeur ; aucune entrée n'est jamais retirée. Le verrou de la
+    /// table n'est tenu que le temps de lire une entrée.
+    /// M3d-2b — la table fait foi : les résolveurs la lisent (`WorkerEntry`).
+    workers: Arc<Mutex<BTreeMap<String, WorkerEntry>>>,
     last_event_shard_inventory: Arc<Mutex<Option<Instant>>>,
     shard_inventory_snapshot: Arc<Mutex<Option<Result<event_shard_inventory::Totals, event_shard_inventory::InventoryError>>>>,
     #[cfg(not(test))]
@@ -2431,10 +2432,15 @@ impl CaptureManager {
         let local_worker = ContinuousWorkerId::local(&root, &probe_identity);
         let workers = BTreeMap::from([(
             local_worker.capture_id,
-            Arc::new(WorkerState {
-                quarantined_segments: Mutex::new(quarantined_segments),
-                ..WorkerState::default()
-            }),
+            WorkerEntry {
+                dataset_id: local_worker.dataset_id,
+                base: local_worker.base,
+                probe: None,
+                state: Arc::new(WorkerState {
+                    quarantined_segments: Mutex::new(quarantined_segments),
+                    ..WorkerState::default()
+                }),
+            },
         )]);
         let manager = Self {
             probe_identity,
@@ -2547,7 +2553,7 @@ impl CaptureManager {
         // (`recover_continuous_dataset_from_disk`), tenu par le thread du
         // worker toute sa vie. Refus = erreur explicite, aucun nettoyage.
         let worker_lock = WorkerLock::try_acquire(&base)?;
-        let worker_state = self.worker_state(&worker);
+        let worker_state = self.worker_state(&worker)?;
         worker_state.stop.store(false, Ordering::Release);
         *worker_state.runtime_evidence.lock().unwrap() = config.runtime_pdu_evidence.clone();
         *worker_state.vtap_dirs.lock().unwrap() = config.vtap_out_dirs.clone();
@@ -2822,7 +2828,7 @@ impl CaptureManager {
         }
         let worker = self.local_continuous_worker();
         if capture_id == worker.capture_id {
-            self.worker_state(&worker)
+            self.worker_state(&worker)?
                 .stop
                 .store(true, Ordering::Release);
             self.update(capture_id, |job| {
@@ -3460,24 +3466,46 @@ impl CaptureManager {
         ContinuousWorkerId::local(&self.root, &self.probe_identity)
     }
 
+    /// M3d-2b — table des workers, verrou relâché dès la lecture finie.
+    fn worker_table(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, WorkerEntry>> {
+        self.workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// M3d-2b — identité complète d'une entrée de la table. R1 (7310247541) :
+    /// la sonde du worker local n'est PAS stockée, elle est relue dans
+    /// `probe_identity` à chaque résolution (une identité posée après la
+    /// construction, `with_probe_identity`, est donc suivie).
+    fn worker_id(&self, capture_id: &str, entry: &WorkerEntry) -> ContinuousWorkerId {
+        ContinuousWorkerId {
+            capture_id: capture_id.to_owned(),
+            dataset_id: entry.dataset_id.clone(),
+            base: entry.base.clone(),
+            probe_id: entry
+                .probe
+                .clone()
+                .unwrap_or_else(|| self.probe_identity.local_id().to_owned()),
+        }
+    }
+
     /// M3d-1b — worker continu propriétaire de `capture_id`, s'il y en a un.
-    /// Aujourd'hui : le worker local, et lui seul.
+    /// M3d-2b : lu dans la table.
     fn continuous_worker_for_capture(&self, capture_id: &str) -> Option<ContinuousWorkerId> {
-        let worker = self.local_continuous_worker();
-        (worker.capture_id == capture_id).then_some(worker)
+        self.worker_table()
+            .get(capture_id)
+            .map(|entry| self.worker_id(capture_id, entry))
     }
 
     /// M3d-1c — état de cycle de vie de `worker`. La table n'est verrouillée
     /// que le temps de cloner l'`Arc` : jamais tenue pendant un verrou de
-    /// champ ni une garde lourde. Une entrée absente est créée vide (n'arrive
-    /// pas dans M3d-1 : seul le worker local existe, inséré au constructeur).
-    fn worker_state(&self, worker: &ContinuousWorkerId) -> Arc<WorkerState> {
-        self.workers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(worker.capture_id.clone())
-            .or_default()
-            .clone()
+    /// champ ni une garde lourde. M3d-2b (remarque 1 de 7309979847) : un
+    /// worker absent de la table est une erreur, plus une création implicite.
+    fn worker_state(&self, worker: &ContinuousWorkerId) -> Result<Arc<WorkerState>, String> {
+        self.worker_table()
+            .get(&worker.capture_id)
+            .map(|entry| Arc::clone(&entry.state))
+            .ok_or_else(|| format!("CONTINUOUS_WORKER_UNKNOWN: {}", worker.capture_id))
     }
 
     /// M3d-2b — inscrit le worker continu de `probe_id` dans la table. La sonde
@@ -3497,23 +3525,31 @@ impl CaptureManager {
         if worker.capture_id == local.capture_id || worker.base == local.base {
             return Err("CONTINUOUS_WORKER_ID_COLLISION".into());
         }
-        self.workers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.worker_table()
             .entry(worker.capture_id.clone())
-            .or_default();
+            .or_insert_with(|| WorkerEntry {
+                dataset_id: worker.dataset_id.clone(),
+                base: worker.base.clone(),
+                probe: Some(worker.probe_id.clone()),
+                state: Arc::new(WorkerState::default()),
+            });
         Ok(worker)
     }
 
     /// M3d-1c — état du worker local (quarantaine exposée à l'API, tests).
+    /// M3d-2b : l'entrée locale est insérée au constructeur et jamais retirée.
     fn local_worker_state(&self) -> Arc<WorkerState> {
         self.worker_state(&self.local_continuous_worker())
+            .expect("local continuous worker is inserted at construction and never removed")
     }
 
     /// M3d-1b — worker continu dont `base` est la base, s'il y en a un.
+    /// M3d-2b : lu dans la table.
     fn continuous_worker_for_base(&self, base: &Path) -> Option<ContinuousWorkerId> {
-        let worker = self.local_continuous_worker();
-        (worker.base == base).then_some(worker)
+        self.worker_table()
+            .iter()
+            .find(|(_, entry)| entry.base == base)
+            .map(|(capture_id, entry)| self.worker_id(capture_id, entry))
     }
 
     /// M3d-1a-ii — plus aucun appel hors tests : le cycle de vie passe par
@@ -3638,7 +3674,11 @@ impl CaptureManager {
                     );
                     let started = Instant::now();
                     loop {
-                        if self.worker_state(&worker).stop.load(Ordering::SeqCst) {
+                        // M3d-2b — un worker sorti de la table s'arrête.
+                        if self
+                            .worker_state(&worker)
+                            .map_or(true, |state| state.stop.load(Ordering::SeqCst))
+                        {
                             return;
                         }
                         thread::sleep(DISK_RECOVERY_POLL);
@@ -3928,7 +3968,7 @@ impl CaptureManager {
             let cycle_metrics = self.get(&worker.capture_id).map(|job| job.metrics);
             let mut cycle_trace =
                 ContinuousCycleTrace::new(continuous_cycle_id, cycle_metrics.as_ref());
-            if self.worker_state(&worker).stop.load(Ordering::Acquire) {
+            if self.worker_state(&worker)?.stop.load(Ordering::Acquire) {
                 self.update(&worker.capture_id, |job| {
                     job.state = CaptureState::Completed;
                     job.ended_epoch_ms = Some(epoch_ms());
@@ -5347,7 +5387,7 @@ impl CaptureManager {
             return Err(format_helper_error(response.error));
         }
         loop {
-            if self.worker_state(worker).stop.load(Ordering::Acquire) {
+            if self.worker_state(worker)?.stop.load(Ordering::Acquire) {
                 let _ = self.helper.request(&IpcRequest::StopCapture {
                     capture_id: capture_id.clone(),
                 });
@@ -5672,6 +5712,12 @@ impl CaptureManager {
         let Some(worker) = self.continuous_worker_for_base(base) else {
             return;
         };
+        // M3d-2b, R3 (7310247541) — l'inventaire reste celui du worker local
+        // pendant M3d-2 (arbitrage 7310486995 §1) : la garde disque d'ANR2 lit
+        // ce relevé unique ; la publication d'un autre worker n'y touche pas.
+        if worker.capture_id != self.local_continuous_worker().capture_id {
+            return;
+        }
         let mut last = self.last_event_shard_inventory.lock().unwrap();
         if last.is_some_and(|started| started.elapsed() < event_shard_inventory::INTERVAL) {
             return;
@@ -7198,7 +7244,7 @@ impl CaptureManager {
         let failure_job_id = owner_worker.capture_id.clone();
         // M3d-1c — état de cycle de vie du même worker (comportement
         // historique : l'état du gestionnaire, partagé, y compris ici).
-        let owner_state = self.worker_state(&owner_worker);
+        let owner_state = self.worker_state(&owner_worker)?;
         let prior_continuous = if is_continuous {
             if let Some(parent) = dataset_dir.parent() {
                 let current = parent.join("dataset");
@@ -8181,18 +8227,18 @@ impl CaptureManager {
             &continuous_worker
                 .clone()
                 .unwrap_or_else(|| self.local_continuous_worker()),
-        );
+        )?;
         let activity_started_epoch_ms = capture_job
             .as_ref()
             .filter(|job| !is_continuous || job.state == CaptureState::Capturing)
             .and_then(|job| job.started_epoch_ms);
-        let runtime_evidence = continuous_worker.as_ref().and_then(|worker| {
-            self.worker_state(worker)
-                .runtime_evidence
-                .lock()
-                .unwrap()
-                .clone()
-        });
+        // M3d-2b — `owner_state` est l'état du worker de la capture quand elle
+        // est continue : même preuve qu'avant, sans seconde lecture de table.
+        let runtime_evidence = if is_continuous {
+            owner_state.runtime_evidence.lock().unwrap().clone()
+        } else {
+            None
+        };
         let (last_packet_epoch_ms, fresh_packet_count, active_pdu_contexts) = continuous_activity(
             &events,
             activity_started_epoch_ms,
@@ -13054,6 +13100,16 @@ impl ContinuousWorkerId {
             capture_id,
         }
     }
+}
+
+/// M3d-2b (ordre #10 7310486995) — entrée de la table des workers : les
+/// identifiants persistés du worker et son état. `probe = None` désigne le
+/// worker local, dont la sonde est relue dans le registre (R1).
+struct WorkerEntry {
+    dataset_id: String,
+    base: PathBuf,
+    probe: Option<String>,
+    state: Arc<WorkerState>,
 }
 
 /// M3d-1c (ordre #10 7309609075 §5) — état de cycle de vie d'un worker

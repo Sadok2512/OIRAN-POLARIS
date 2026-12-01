@@ -5,6 +5,7 @@
 - `polaris.toml`: optional `source_root` per probe (the continuous import source of that probe). Refused on a vTAP probe (its source is `out_dir`), when relative, when absent from disk, or when it overlaps another `source_root`, an existing `out_dir` or an existing `rotation_dir` (canonical paths, component-wise). An absent `out_dir`/`rotation_dir` is not compared: it keeps today's deferred check at ingestion (CLAUDE1 reserve 7310334973). At API load, a `source_root` inside or around the Analyzer capture root is refused.
 - `ProbeIdentity` carries the canonical source roots (`with_source_roots`, `source_root(probe)`); no worker reads them yet (2c).
 - Without any `source_root`, nothing changes: existing configurations load and behave as before.
+- Step 2b (real worker table): `workers` holds `WorkerEntry { dataset_id, base, probe, state }`; `continuous_worker_for_capture` / `_for_base` read the table. The local worker's probe is not stored (`probe = None`) and is re-read from the registry on each resolution (CLAUDE1 R1). `worker_state` on a worker absent from the table is the error `CONTINUOUS_WORKER_UNKNOWN` instead of an implicit creation; a supervised worker missing from the table stops. `ContinuousWorkerId::for_probe` and `register_continuous_worker` (`continuous-<probe>`, collision with the local identifiers refused); nothing registers a second worker outside tests yet (2c). The shard inventory stays the local worker's (R3, arbitration 7310486995 §1).
 
 ## Unreleased — continuous worker identity, step 1a-i (lot M3d-1, order #10 7309609075 §5)
 
