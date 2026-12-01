@@ -2499,10 +2499,13 @@ impl CaptureManager {
     }
 
     pub fn execution_enabled(&self) -> bool {
+        // M3d-2c-i (R2) — n'importe quel worker continu actif. Les identifiants
+        // sont copiés d'abord : la table n'est pas tenue pendant `get`.
+        let workers: Vec<String> = self.worker_table().keys().cloned().collect();
         (self.execution_enabled && self.helper.available())
-            || self
-                .get(CONTINUOUS_CAPTURE_ID)
-                .is_some_and(|job| job.state.active())
+            || workers
+                .iter()
+                .any(|capture_id| self.get(capture_id).is_some_and(|job| job.state.active()))
     }
 
     /// 2.10.0 (devmat) : accessor sur la clé de pseudonymisation
@@ -2527,9 +2530,39 @@ impl CaptureManager {
 
     pub fn start_continuous_import(
         &self,
+        config: ContinuousImportConfig,
+    ) -> Result<CaptureJob, String> {
+        self.start_continuous_import_for(self.local_continuous_worker(), config)
+    }
+
+    /// M3d-2c-i (ordre #10 7310486995) — démarre le worker continu de la
+    /// sonde `probe_id` (`continuous-<probe>`) ; la sonde locale démarre le
+    /// worker local. Chaque worker a son fil, sa base et son verrou M3a.
+    pub fn start_continuous_import_for_probe(
+        &self,
+        probe_id: &str,
+        config: ContinuousImportConfig,
+    ) -> Result<CaptureJob, String> {
+        let worker = self.register_continuous_worker(probe_id)?;
+        self.start_continuous_import_for(worker, config)
+    }
+
+    fn start_continuous_import_for(
+        &self,
+        worker: ContinuousWorkerId,
         mut config: ContinuousImportConfig,
     ) -> Result<CaptureJob, String> {
-        if let Some(sources) = &self.probe_identity.vtap {
+        let is_local = worker.capture_id == self.local_continuous_worker().capture_id;
+        if !is_local {
+            // M3d-2c-i — le helper dumpcap est local : seul le worker local
+            // capture en natif (arbitrage 7310486995 §1, ouvert 1).
+            if config.native_segment_seconds.is_some() {
+                return Err("CONTINUOUS_NATIVE_CAPTURE_LOCAL_ONLY".into());
+            }
+            // Les répertoires vTAP sont rattachés à leur worker en 2c-ii ;
+            // d'ici là, un autre worker n'en lit aucun.
+            config.vtap_out_dirs.clear();
+        } else if let Some(sources) = &self.probe_identity.vtap {
             // M3a (ordre #10 7304988076 §4) — un worker continu unique ne sait
             // pas garder plusieurs sources vTAP séparées : refus explicite.
             if sources.len() > 1 {
@@ -2538,8 +2571,6 @@ impl CaptureManager {
             config.vtap_out_dirs = sources.values().cloned().collect::<BTreeSet<_>>().into_iter().collect();
         }
         config.validate(self.policy)?;
-        // M3d-1a-i — identité du worker (aujourd'hui : le worker local).
-        let worker = self.local_continuous_worker();
         if self
             .get(&worker.capture_id)
             .is_some_and(|job| job.state.active())
@@ -2565,7 +2596,7 @@ impl CaptureManager {
         // segment lands and the worker re-publishes — stale datasets on disk
         // are invisible to the API. Recover them synchronously here so the
         // API projection sees the right numbers immediately.
-        self.recover_continuous_dataset_from_disk(&base)?;
+        self.recover_worker_dataset_from_disk(&worker, &base)?;
         let job = CaptureJob {
             capture_id: worker.capture_id.clone(),
             probe_id: worker.probe_id.clone(),
@@ -2588,7 +2619,7 @@ impl CaptureManager {
             stop_reason: None,
             process_ids: Vec::new(),
             helper_results: Vec::new(),
-            capture_group_id: Some("continuous-lab-import".into()),
+            capture_group_id: Some(worker.capture_id.clone()),
             scenario_id: Some("POLARIS_5G_SA_CONTINUOUS_IMPORT".into()),
             planes: ["N2", "N3", "N4"]
                 .into_iter()
@@ -2623,11 +2654,11 @@ impl CaptureManager {
         )?;
         let manager = self.clone();
         thread::Builder::new()
-            .name("continuous-lab-import".into())
+            .name(worker.capture_id.clone())
             .spawn(move || {
                 // M3a — relâché à la sortie du worker (ou à la mort du processus).
                 let _worker_lock = worker_lock;
-                manager.run_continuous_import(config)
+                manager.run_continuous_import(worker, config)
             })
             .map_err(display_error)?;
         Ok(job)
@@ -2826,8 +2857,8 @@ impl CaptureManager {
         if !job.state.active() {
             return Ok(job);
         }
-        let worker = self.local_continuous_worker();
-        if capture_id == worker.capture_id {
+        // M3d-2c-i — tout worker continu inscrit s'arrête par ce chemin.
+        if let Some(worker) = self.continuous_worker_for_capture(capture_id) {
             self.worker_state(&worker)?
                 .stop
                 .store(true, Ordering::Release);
@@ -3512,7 +3543,6 @@ impl CaptureManager {
     /// locale rend le worker local, sans nouvelle entrée. Refus d'un identifiant
     /// hors règle M2, et d'une sonde dont l'identité tomberait sur celle du
     /// worker local (`lab-import` → `continuous-lab-import`). Idempotent.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn register_continuous_worker(&self, probe_id: &str) -> Result<ContinuousWorkerId, String> {
         let local = self.local_continuous_worker();
         if probe_id == local.probe_id {
@@ -3522,7 +3552,12 @@ impl CaptureManager {
             return Err("PROBE_ID_INVALID: worker probe id fails the probe id rule".into());
         }
         let worker = ContinuousWorkerId::for_probe(&self.root, probe_id);
-        if worker.capture_id == local.capture_id || worker.base == local.base {
+        // M3d-2c-i — `continuous-segment-*` est l'espace des segments natifs
+        // (`native_capture_ids`) : une sonde `segment-…` y tomberait.
+        if worker.capture_id == local.capture_id
+            || worker.base == local.base
+            || probe_id.starts_with("segment-")
+        {
             return Err("CONTINUOUS_WORKER_ID_COLLISION".into());
         }
         self.worker_table()
@@ -3534,6 +3569,21 @@ impl CaptureManager {
                 state: Arc::new(WorkerState::default()),
             });
         Ok(worker)
+    }
+
+    /// M3d-2c-i (R2, 7310247541) — octets des bases des AUTRES workers
+    /// inscrits : le budget natif porte sur tout ce qu'OIRAN possède.
+    fn other_worker_bases_bytes(&self, worker: &ContinuousWorkerId) -> u64 {
+        let bases: Vec<PathBuf> = self
+            .worker_table()
+            .values()
+            .map(|entry| entry.base.clone())
+            .filter(|base| *base != worker.base)
+            .collect();
+        bases
+            .iter()
+            .map(|base| directory_size(base))
+            .fold(0, u64::saturating_add)
     }
 
     /// M3d-1c — état du worker local (quarantaine exposée à l'API, tests).
@@ -3607,8 +3657,10 @@ impl CaptureManager {
         }
     }
 
-    fn run_continuous_import(&self, config: ContinuousImportConfig) {
-        self.supervise_continuous_import(|| self.run_continuous_import_inner(&config));
+    fn run_continuous_import(&self, worker: ContinuousWorkerId, config: ContinuousImportConfig) {
+        self.supervise_worker_import(&worker, || {
+            self.run_continuous_import_inner(&worker, &config)
+        });
     }
 
     /// 2.21.88 (ordre #9 7017408187) — superviseur de l'import continu.
@@ -3633,12 +3685,19 @@ impl CaptureManager {
     /// unitaire puisse exercer la transition `Failed → Capturing` et
     /// la préservation de `seen_checksums` entre deux appels de
     /// l'inner (via une closure d'inner mockée).
-    fn supervise_continuous_import<F>(&self, mut inner: F)
+    #[cfg(test)]
+    fn supervise_continuous_import<F>(&self, inner: F)
     where
         F: FnMut() -> Result<(), String>,
     {
-        // M3d-1a-ii — identité du worker supervisé (aujourd'hui : le local).
-        let worker = self.local_continuous_worker();
+        self.supervise_worker_import(&self.local_continuous_worker(), inner)
+    }
+
+    /// M3d-2c-i — superviseur d'UN worker continu (contrat ci-dessus).
+    fn supervise_worker_import<F>(&self, worker: &ContinuousWorkerId, mut inner: F)
+    where
+        F: FnMut() -> Result<(), String>,
+    {
         loop {
             match inner() {
                 Ok(()) => return,
@@ -3727,9 +3786,11 @@ impl CaptureManager {
         }
     }
 
-    fn run_continuous_import_inner(&self, config: &ContinuousImportConfig) -> Result<(), String> {
-        // M3d-1a-ii — identité du worker (aujourd'hui : le worker local).
-        let worker = self.local_continuous_worker();
+    fn run_continuous_import_inner(
+        &self,
+        worker: &ContinuousWorkerId,
+        config: &ContinuousImportConfig,
+    ) -> Result<(), String> {
         // 2.7.6 (adjusted): the HMAC-SHA256 key is owned by this manager and
         // stays stable across probe restarts against the same key path, so
         // overlapping-append snapshots and restart-recovery datasets dedupe
@@ -3997,6 +4058,9 @@ impl CaptureManager {
                 }
                 let (native_owned_bytes, native_job_count) =
                     native_owned_usage(&config.source_root)?;
+                // M3d-2c-i (R2) — les bases des autres workers comptent aussi.
+                let native_owned_bytes =
+                    native_owned_bytes.saturating_add(self.other_worker_bases_bytes(worker));
                 // 2.11.2 (devmat, revue ANR1 — plus d'arrêt silencieux
                 // sur BLOCKED). Règle projet :
                 //   * blocage à 99 % des `max_owned_bytes`
@@ -5204,6 +5268,7 @@ impl CaptureManager {
             }
             let native_budget_exceeded = if config.native_segment_seconds.is_some() {
                 let (bytes, jobs) = native_owned_usage(&config.source_root)?;
+                let bytes = bytes.saturating_add(self.other_worker_bases_bytes(worker));
                 bytes > config.max_owned_bytes || jobs > usize::from(config.max_segments)
             } else {
                 false
@@ -9160,6 +9225,15 @@ impl CaptureManager {
     /// worker then. A log line records the skip so the operator can trace
     /// it from the audit stream.
     pub fn recover_continuous_dataset_from_disk(&self, base: &Path) -> Result<(), String> {
+        self.recover_worker_dataset_from_disk(&self.local_continuous_worker(), base)
+    }
+
+    /// M3d-2c-i (R2) — même relecture, contre l'identifiant de jeu de `worker`.
+    fn recover_worker_dataset_from_disk(
+        &self,
+        worker: &ContinuousWorkerId,
+        base: &Path,
+    ) -> Result<(), String> {
         let dataset_dir = base.join("dataset");
         let manifest_path = dataset_dir.join("dataset_manifest.json");
         if !manifest_path.is_file() {
@@ -9179,7 +9253,7 @@ impl CaptureManager {
             );
             return Ok(());
         };
-        if dataset.dataset_id != self.local_continuous_worker().dataset_id {
+        if dataset.dataset_id != worker.dataset_id {
             return Err("CONTINUOUS_DATASET_IDENTIFIER_MISMATCH".into());
         }
         if let Err(error) = self.upsert_dataset(dataset, &dataset_dir) {
@@ -9541,7 +9615,7 @@ impl CaptureManager {
                 )?;
             }
             let manifest = path.join("dataset/dataset_manifest.json");
-            if (job.capture_id == CONTINUOUS_CAPTURE_ID
+            if (is_continuous_capture_id(&job.capture_id)
                 || matches!(
                     job.state,
                     CaptureState::Completed | CaptureState::CompletedEmpty
@@ -10024,7 +10098,7 @@ fn validate_dataset_artifacts(dataset: &LiveDataset, dataset_dir: &Path) -> Resu
         if !events_path.is_file() {
             return Err("DATASET_REGISTRATION_ARTIFACT_MISSING".into());
         }
-        if dataset.capture_id == CONTINUOUS_CAPTURE_ID {
+        if is_continuous_capture_id(&dataset.capture_id) {
             dataset.event_count
         } else {
             count_valid_event_records(&events_path)?
@@ -10402,6 +10476,16 @@ fn count_valid_event_records(path: &Path) -> Result<usize, String> {
     }
     release_unused_heap_pages();
     Ok(count)
+}
+
+/// M3d-2c-i (ordre #10 7310486995, R2) — `capture_id` d'un worker continu :
+/// `continuous-<probe>` avec une sonde valide (règle M2), le worker local
+/// (`continuous-lab-import`) compris. Jamais un segment natif
+/// (`continuous-segment-<horodatage>`, refusé comme sonde).
+pub fn is_continuous_capture_id(capture_id: &str) -> bool {
+    capture_id
+        .strip_prefix("continuous-")
+        .is_some_and(|probe| valid_probe_id(probe) && !probe.starts_with("segment-"))
 }
 
 pub fn valid_probe_id(id: &str) -> bool {
@@ -13074,8 +13158,11 @@ impl ContinuousWorkerId {
     fn ingestion_probe_id(&self) -> Result<&str, String> {
         if valid_probe_id(&self.probe_id) {
             Ok(&self.probe_id)
-        } else {
+        } else if self.capture_id == CONTINUOUS_CAPTURE_ID {
             Err("PROBE_ID_INVALID: local probe id fails the probe id rule".into())
+        } else {
+            // M3d-2c-i (7310089025) — un worker non local nomme sa sonde.
+            Err("PROBE_ID_INVALID: worker probe id fails the probe id rule".into())
         }
     }
 
@@ -25894,6 +25981,88 @@ Content-Length: 0\r\n\
             .unwrap();
         assert!(manager.last_event_shard_inventory.lock().unwrap().is_none());
         assert!(manager.shard_inventory_snapshot.lock().unwrap().is_none());
+    }
+
+    /// M3d-2c-i (gardes 4 et 5 de v2) — deux workers tournent ensemble sur un
+    /// même gestionnaire ; arrêter B laisse le local actif ; un second processus
+    /// sur la base de B est refusé par le verrou M3a de CETTE base. Refus du
+    /// mode natif hors local et d'une sonde `segment-…`.
+    #[test]
+    fn two_continuous_workers_run_and_stop_independently_m3d2c() {
+        let root = temporary_root("m3d2c-two-workers");
+        let source_a = temporary_root("m3d2c-two-workers-a");
+        let source_b = temporary_root("m3d2c-two-workers-b");
+        let config = |source: &Path| {
+            for interface in ["N2", "N3", "N4"] {
+                fs::create_dir_all(source.join(interface)).unwrap();
+            }
+            ContinuousImportConfig {
+                source_root: source.to_path_buf(),
+                scan_interval: Duration::from_millis(200),
+                stable_age: Duration::from_millis(200),
+                max_owned_bytes: 128 * 1024 * 1024,
+                max_segment_bytes: 64 * 1024 * 1024,
+                max_segments: 8,
+                native_segment_seconds: None,
+                historical_n2_bootstrap: None,
+                runtime_pdu_evidence: None,
+                vtap_out_dirs: Vec::new(),
+            }
+        };
+        let key = root.join(".oiran-pseudonym.key");
+        let first = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key.clone())
+            .unwrap();
+        let second =
+            CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key).unwrap();
+        first.start_continuous_import(config(&*source_a)).unwrap();
+        let job_b = first
+            .start_continuous_import_for_probe("probe-b", config(&*source_b))
+            .unwrap();
+        assert_eq!(job_b.capture_id, "continuous-probe-b");
+        assert_eq!(
+            second
+                .start_continuous_import_for_probe("probe-b", config(&*source_b))
+                .err()
+                .as_deref(),
+            Some("CONTINUOUS_WORKER_LOCK_HELD")
+        );
+        first.stop("continuous-probe-b", "operator").unwrap();
+        wait_for(|| {
+            first
+                .get("continuous-probe-b")
+                .is_some_and(|job| !job.state.active())
+        });
+        assert!(first
+            .get(CONTINUOUS_CAPTURE_ID)
+            .is_some_and(|job| job.state.active()));
+        first.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        wait_for(|| {
+            first
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| !job.state.active())
+        });
+        let mut native = config(&*source_b);
+        native.native_segment_seconds = Some(15);
+        assert_eq!(
+            first
+                .start_continuous_import_for_probe("probe-c", native)
+                .err()
+                .as_deref(),
+            Some("CONTINUOUS_NATIVE_CAPTURE_LOCAL_ONLY")
+        );
+        assert_eq!(
+            first
+                .register_continuous_worker("segment-a")
+                .err()
+                .as_deref(),
+            Some("CONTINUOUS_WORKER_ID_COLLISION")
+        );
+        assert!(is_continuous_capture_id("continuous-lab-import"));
+        assert!(is_continuous_capture_id("continuous-probe-b"));
+        assert!(!is_continuous_capture_id(
+            "continuous-segment-1764590000000"
+        ));
+        assert!(!is_continuous_capture_id("live-1764590000000-0001"));
     }
 
     /// M3d-2c-i (R2, 7310247541) — au redémarrage, le jeu publié d'un autre
