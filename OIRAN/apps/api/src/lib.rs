@@ -14603,6 +14603,28 @@ mod tests {
         bundle: &FsPath,
         probe: Option<&str>,
     ) -> (String, String) {
+        let request = write_lte_evidence_fixture(bundle, probe, None);
+        let result = state
+            .inner
+            .lte_evidence_store
+            .ingest(bundle, &request)
+            .unwrap();
+        let page = state
+            .inner
+            .lte_evidence_store
+            .session_page_in_dataset(&result.dataset_id, 1, 10)
+            .unwrap();
+        (
+            result.dataset_id,
+            page["data"][0]["session_id"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    fn write_lte_evidence_fixture(
+        bundle: &FsPath,
+        probe: Option<&str>,
+        event_probe: Option<&str>,
+    ) -> LteEvidenceImportRequest {
         let planes = [
             ("S1_MME", "S1-MME", "S1AP", "E-RABSetupResponse"),
             ("S11", "S11", "GTPv2-C", "CreateSessionResponse"),
@@ -14658,6 +14680,9 @@ mod tests {
             event["capture_id"] = Value::String(format!("sha256:{source_sha256}"));
             event["decoder_name"] = Value::String((*protocol).into());
             event["packet_references"][0]["source_file"] = Value::String(source_file.clone());
+            if let Some(probe) = event_probe.filter(|_| index == 0) {
+                event["probe_id"] = json!(probe);
+            }
             let events_file = format!("{}.events.jsonl", plane.to_ascii_lowercase());
             let mut events_bytes = serde_json::to_vec(&event).unwrap();
             events_bytes.push(b'\n');
@@ -14692,7 +14717,7 @@ mod tests {
                 "endpoint_roles":{"192.0.2.10":"RAN","192.0.2.20":"CORE"}
             }));
         }
-        let request: LteEvidenceImportRequest = serde_json::from_value(json!({
+        serde_json::from_value(json!({
             "schema_version":"oiran.lte-evidence-ingestion.v1",
             "bundle_id":"bundle-api-export-01",
             "evidence":{
@@ -14715,21 +14740,84 @@ mod tests {
             },
             "capture_bindings":capture_bindings
         }))
-        .unwrap();
-        let result = state
-            .inner
-            .lte_evidence_store
-            .ingest(bundle, &request)
-            .unwrap();
-        let page = state
-            .inner
-            .lte_evidence_store
-            .session_page_in_dataset(&result.dataset_id, 1, 10)
-            .unwrap();
-        (
-            result.dataset_id,
-            page["data"][0]["session_id"].as_str().unwrap().to_owned(),
-        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn lot31_lte_reimport_checks_registry_without_reading_events() {
+        let local = "oiran-vprobe-local-01";
+        for probe in [Some("probe-01"), Some(local), None] {
+            let state = operator_state();
+            let bundle = state.inner.lte_evidence_bundle_root.join("bundle-api-export-01");
+            fs::create_dir(&bundle).unwrap();
+            let request = write_lte_evidence_fixture(&bundle, probe, probe);
+            let first = state.inner.lte_evidence_store.ingest(&bundle, &request).unwrap();
+            fs::rename(&bundle, bundle.with_file_name("offline")).unwrap();
+            let response = router(state, None)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/lte/evidence/import")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                        .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"))
+                        .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if probe == Some("probe-01") {
+                assert_eq!(
+                    json_body(response).await["error"]["code"],
+                    "LTE_CAPTURE_PROBE_UNKNOWN"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = json_body(response).await;
+                assert_eq!(body["data"]["idempotent"], true);
+                assert_eq!(body["data"]["request_sha256"], first.request_sha256);
+                assert_eq!(body["data"]["manifest_sha256"], first.manifest_sha256);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lot31_lte_import_checks_registered_probe_before_writing() {
+        let local = "oiran-vprobe-local-01";
+        for (envelope_probe, event_probe, expected_error) in [
+            (Some("probe-01"), None, Some("LTE_CAPTURE_PROBE_UNKNOWN")),
+            (Some(local), Some("probe-02"), Some("LTE_EVENT_PROBE_MISMATCH")),
+            (Some(local), Some(local), None),
+            (None, Some("probe-02"), None),
+        ] {
+            let state = operator_state();
+            assert!(state.inner.probe_registry.get(local).is_some());
+            assert!(state.inner.probe_registry.get("probe-01").is_none());
+            let bundle = state.inner.lte_evidence_bundle_root.join("bundle-api-export-01");
+            fs::create_dir(&bundle).unwrap();
+            let request = write_lte_evidence_fixture(&bundle, envelope_probe, event_probe);
+            let datasets = bundle.parent().unwrap().parent().unwrap().join("store/datasets");
+            assert!(!datasets.exists());
+            let response = router(state, None)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/lte/evidence/import")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                        .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"))
+                        .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if let Some(code) = expected_error {
+                assert_eq!(json_body(response).await["error"]["code"], code);
+                assert!(!datasets.exists());
+            } else {
+                assert_eq!(response.status(), StatusCode::CREATED);
+            }
+        }
     }
 
     #[tokio::test]
