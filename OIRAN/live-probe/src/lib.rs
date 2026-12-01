@@ -26664,6 +26664,48 @@ Content-Length: 0\r\n\
         assert!(!epochs.is_empty(), "aucun paquet joint dans un call flow");
     }
 
+    /// X4c-3e (Sadok 7328013381) — la clé `joined:` d'une copie retirée part
+    /// dans le même manifeste ; celle d'un fichier ordinaire hors fenêtre reste.
+    /// À fenêtre égale l'époque n'est pas rejointe ; fenêtre ôtée, elle revient
+    /// une seule fois.
+    #[test]
+    fn the_key_of_a_removed_joined_copy_leaves_with_it_x4c3e() {
+        let bench = JoinBench::new("x4c3e-keys");
+        let retained = |days: Option<u64>| {
+            TEST_RETENTION_DAYS.with(|value| value.set(days));
+            TEST_RETENTION_ARCHIVE.with(|value| value.set(Some(true)));
+            let dataset = bench.cycle();
+            TEST_RETENTION_DAYS.with(|value| value.set(None));
+            TEST_RETENTION_ARCHIVE.with(|value| value.set(None));
+            dataset.unwrap()
+        };
+        let own_keys = |dataset: &LiveDataset| {
+            let names = dataset.checksums.keys();
+            let own = names.filter(|name| !name.starts_with("joined:"));
+            own.cloned().collect::<Vec<_>>()
+        };
+        let now = epoch_ms() / 1_000 / 60 - 1_795_200_000 / 60;
+        let (_, old_file, old_count) = bench.n3.write(0);
+        let (_, fresh_file, fresh_count) = bench.n3.write(now);
+        bench.n3.cycle().unwrap();
+        bench.join(10, 10_000);
+        let keys = [x2b4d3_key(&old_file), x2b4d3_key(&fresh_file)];
+        let first = retained(None);
+        assert_eq!(x4c3_joined(&first), keys);
+        assert!(!own_keys(&first).is_empty());
+        for _ in 0..2 {
+            let dataset = retained(Some(1));
+            assert_eq!(dataset.joined_event_count(), fresh_count);
+            assert_eq!(x4c3_joined(&dataset), keys[1..]);
+            assert_eq!(own_keys(&dataset), own_keys(&first));
+        }
+        for _ in 0..2 {
+            let dataset = retained(None);
+            assert_eq!(dataset.joined_event_count(), old_count + fresh_count);
+            assert_eq!(x4c3_joined(&dataset), keys);
+        }
+    }
+
     /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
     /// tant qu'il ne change pas ; corrigé, il rouvre la porte et est publié.
     #[test]
