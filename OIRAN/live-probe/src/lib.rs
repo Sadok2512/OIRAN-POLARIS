@@ -12,6 +12,7 @@ pub mod n3_epoch_file;
 pub mod n3_epoch_store;
 pub mod n3_inline;
 pub mod packet_source;
+pub mod xsk_ring;
 
 pub use event_id_set::{SpillingEventIdSet, DEFAULT_MEM_CAP as EVENT_ID_SET_DEFAULT_MEM_CAP};
 use n3_aggregate::N3FlowAggregator;
