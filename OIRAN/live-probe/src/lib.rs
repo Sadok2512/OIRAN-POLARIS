@@ -12343,6 +12343,8 @@ fn scan_capture_ends(events_path: &Path) -> Result<BTreeMap<String, u64>, String
 /// Memory is bounded by `BTreeMap<String, u64>` of capture_id →
 /// end-timestamp (≈ 100 B per capture; a 10 000-capture dataset
 /// fits in ≤ 1 MiB) plus the streaming reader/writer buffers.
+///
+/// P6-bis — rend le nombre d'époques N3 en ligne hors fenêtre, gardées.
 fn archive_stale_captures(
     events_path: &Path,
     archive_root: &Path,
@@ -12353,9 +12355,9 @@ fn archive_stale_captures(
     }
     let capture_end = scan_capture_ends(events_path)?;
     let ends = capture_end.iter().map(|(cid, end)| (cid.as_str(), *end));
-    let (stale, _inline_n3_kept) = stale_captures(ends, cutoff);
+    let (stale, inline_n3_kept) = stale_captures(ends, cutoff);
     if stale.is_empty() {
-        return Ok(0);
+        return Ok(inline_n3_kept);
     }
     // Build archive id = yyyymmddTHHMMSSZ + short sha of the sorted
     // capture_id list. Deterministic for the same stale set.
@@ -12388,11 +12390,12 @@ fn archive_stale_captures(
                 "cutoff_epoch_s": cutoff,
                 "retention_days": retention_days(),
                 "capture_count": stale.len(),
+                "inline_n3_captures_kept": inline_n3_kept,
                 "event_count_discarded": discarded,
                 "event_count_retained": retained,
             })
         );
-        return Ok(0);
+        return Ok(inline_n3_kept);
     }
     // Create archive dir. Any IO failure here means "fail-closed":
     // the hot view is untouched by construction (we haven't written
@@ -12467,13 +12470,14 @@ fn archive_stale_captures(
             "cutoff_epoch_s": cutoff,
             "retention_days": retention_days(),
             "capture_count": stale.len(),
+            "inline_n3_captures_kept": inline_n3_kept,
             "event_count_archived": archived_count,
             "event_count_retained": retained_count,
             "archive_path": segment_dir.display().to_string(),
             "archive_sha256": archive_sha256,
         })
     );
-    Ok(0)
+    Ok(inline_n3_kept)
 }
 
 const STAGED_RETENTION_ARCHIVE: &str = ".retention-archive";
