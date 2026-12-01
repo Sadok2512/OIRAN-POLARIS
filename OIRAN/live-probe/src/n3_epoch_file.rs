@@ -40,6 +40,7 @@ pub struct EpochPackets {
     kept: BTreeMap<u64, KeptPacket>,
     refused: u64,
     last_refused: u64,
+    unavailable: u64,
 }
 
 impl EpochPackets {
@@ -51,6 +52,7 @@ impl EpochPackets {
             kept: BTreeMap::new(),
             refused: 0,
             last_refused: 0,
+            unavailable: 0,
         }
     }
 
@@ -70,6 +72,11 @@ impl EpochPackets {
         self.refused
     }
 
+    /// Gardes demandées pour un paquet déjà passé et non gardé.
+    pub fn unavailable(&self) -> u64 {
+        self.unavailable
+    }
+
     pub fn len(&self) -> usize {
         self.kept.len()
     }
@@ -80,7 +87,12 @@ impl EpochPackets {
 
     /// Garde le dernier paquet arrivé, une fois de plus s'il l'est déjà, et
     /// rend son numéro. `None` si la garde est refusée.
-    pub fn keep(&mut self, packet: &SourcePacket<'_>, interface_id: u32) -> Option<u64> {
+    pub fn keep(
+        &mut self,
+        _number: u64,
+        packet: &SourcePacket<'_>,
+        interface_id: u32,
+    ) -> Option<u64> {
         let number = self.arrivals;
         if let Some(kept) = self.kept.get_mut(&number) {
             kept.holders += 1;
@@ -127,13 +139,14 @@ impl EpochPackets {
     pub fn keep_instead(
         &mut self,
         previous: Option<u64>,
+        number: u64,
         packet: &SourcePacket<'_>,
         interface_id: u32,
     ) -> Option<u64> {
         if let Some(previous) = previous {
             self.release(previous);
         }
-        self.keep(packet, interface_id)
+        self.keep(number, packet, interface_id)
     }
 
     /// Le fichier pcapng : une section, une interface par type de lien
@@ -303,12 +316,12 @@ mod tests {
         // Cinq arrivées, trois gardées ; la deuxième gardée remonte le temps.
         epoch.arrive();
         epoch.arrive();
-        assert_eq!(epoch.keep(&source(&long, STAMP_NS), 1), Some(2));
+        assert_eq!(epoch.keep(2, &source(&long, STAMP_NS), 1), Some(2));
         epoch.arrive();
-        assert_eq!(epoch.keep(&source(b"abc", STAMP_NS - 5), 0), Some(3));
+        assert_eq!(epoch.keep(3, &source(b"abc", STAMP_NS - 5), 0), Some(3));
         epoch.arrive();
         epoch.arrive();
-        assert_eq!(epoch.keep(&source(b"abcd", STAMP_NS + 5), 1), Some(5));
+        assert_eq!(epoch.keep(5, &source(b"abcd", STAMP_NS + 5), 1), Some(5));
         assert_eq!((epoch.arrivals(), epoch.len(), epoch.refused()), (5, 3, 0));
         let file = epoch.encode();
         assert_eq!(packet_ids(&file), vec![2, 3, 5]);
@@ -342,23 +355,44 @@ mod tests {
         let packet = source(b"abc", STAMP_NS);
         for number in 1..=2 {
             epoch.arrive();
-            assert_eq!(epoch.keep(&packet, 0), Some(number));
+            assert_eq!(epoch.keep(number, &packet, 0), Some(number));
         }
         epoch.arrive();
         // Deux événements citent le même paquet refusé.
-        assert_eq!(epoch.keep(&packet, 0), None);
-        assert_eq!(epoch.keep(&packet, 0), None);
+        assert_eq!(epoch.keep(3, &packet, 0), None);
+        assert_eq!(epoch.keep(3, &packet, 0), None);
         assert_eq!((epoch.len(), epoch.refused()), (2, 1));
         // Interface inconnue, horodatage hors du format : refusés aussi.
         epoch.release(1);
         epoch.arrive();
-        assert_eq!(epoch.keep(&packet, 1), None);
+        assert_eq!(epoch.keep(4, &packet, 1), None);
         epoch.arrive();
-        assert_eq!(epoch.keep(&source(b"abc", -1), 0), None);
+        assert_eq!(epoch.keep(5, &source(b"abc", -1), 0), None);
         assert_eq!((epoch.len(), epoch.refused()), (1, 3));
         // Les refus ne décalent aucun numéro.
         epoch.arrive();
-        assert_eq!(epoch.keep(&packet, 0), Some(6));
+        assert_eq!(epoch.keep(6, &packet, 0), Some(6));
+    }
+
+    /// CLAUDE1 7324989805, Q1 et Q2 — les octets d'un paquet ne partent jamais
+    /// sous le numéro d'un autre.
+    #[test]
+    fn a_packet_is_kept_only_at_its_arrival_x2b2c() {
+        let mut epoch = EpochPackets::new(vec![1], 8);
+        let packet = source(b"abc", STAMP_NS);
+        epoch.arrive();
+        epoch.arrive();
+        // Le premier est passé sans être gardé, le troisième n'est pas arrivé.
+        assert_eq!(epoch.keep(1, &packet, 0), None);
+        assert_eq!(epoch.keep(3, &packet, 0), None);
+        assert_eq!((epoch.len(), epoch.unavailable()), (0, 2));
+        assert_eq!(epoch.keep(2, &packet, 0), Some(2));
+        epoch.arrive();
+        // Déjà gardé : un événement peut encore le citer.
+        assert_eq!(epoch.keep(2, &packet, 0), Some(2));
+        epoch.release(2);
+        assert_eq!((epoch.len(), epoch.unavailable()), (1, 2));
+        assert_eq!(epoch.refused(), 0);
     }
 
     #[test]
@@ -367,12 +401,12 @@ mod tests {
         let packet = source(b"abc", STAMP_NS);
         epoch.arrive();
         // Premier paquet du flux, et dernier vu : gardé deux fois.
-        let first = epoch.keep(&packet, 0);
-        let mut last = epoch.keep_instead(None, &packet, 0);
+        let first = epoch.keep(1, &packet, 0);
+        let mut last = epoch.keep_instead(None, 1, &packet, 0);
         assert_eq!((first, last, epoch.len()), (Some(1), Some(1), 1));
         for number in 2..=9 {
             epoch.arrive();
-            last = epoch.keep_instead(last, &packet, 0);
+            last = epoch.keep_instead(last, number, &packet, 0);
             assert_eq!(last, Some(number));
         }
         assert_eq!(packet_ids(&epoch.encode()), vec![1, 9]);
@@ -389,14 +423,14 @@ mod tests {
         std::fs::write(&temporary, [0_u8; 4_096]).unwrap();
         let mut epoch = EpochPackets::new(vec![1], 2);
         epoch.arrive();
-        epoch.keep(&source(b"abc", STAMP_NS), 0);
+        epoch.keep(1, &source(b"abc", STAMP_NS), 0);
         epoch.write(&path).unwrap();
         let mode = std::fs::metadata(&path).map(|file| file.permissions().mode() & 0o777);
         assert_eq!(mode.ok(), Some(0o600));
         let written = std::fs::read(&path).unwrap();
         assert_eq!(packet_ids(&written), vec![1]);
         epoch.arrive();
-        epoch.keep(&source(b"abcd", STAMP_NS), 0);
+        epoch.keep(2, &source(b"abcd", STAMP_NS), 0);
         let again = epoch.write(&path).map_err(|error| error.kind());
         assert_eq!(again, Err(std::io::ErrorKind::AlreadyExists));
         assert_eq!(std::fs::read(&path).unwrap(), written);
