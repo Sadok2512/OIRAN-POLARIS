@@ -560,6 +560,7 @@ struct DesiredConfiguration {
     /// /configuration` la recopie telle quelle.
     #[serde(
         default = "default_probe_declarations",
+        deserialize_with = "deserialize_probe_declarations",
         skip_serializing_if = "probe_declarations_are_default"
     )]
     probes: Vec<ProbeDeclaration>,
@@ -593,7 +594,13 @@ struct ProbeDeclaration {
 
 /// Identifiant de la sonde unique implicite. Constante de configuration,
 /// pas une déduction.
-const DEFAULT_PROBE_ID: &str = "probe-01";
+/// M3d-3e (ordre #10 7315229642 §2, option a) — c'est l'identifiant LOCAL du
+/// registre de l'Analyzer (`oiran-vprobe-local-01`), l'identifiant commun
+/// décidé en 7304988076 §0 ; `probe-01` (0.38.0 à 0.39.8) est refusé par
+/// l'import LTE de l'Analyzer (lot 31).
+const DEFAULT_PROBE_ID: &str = "oiran-vprobe-local-01";
+/// M3d-3e — ancien identifiant de la sonde implicite (0.38.0 à 0.39.8).
+const LEGACY_DEFAULT_PROBE_ID: &str = "probe-01";
 /// Compte de 0.37.5 (`be66bf3` : les 12 interfaces de capture de la
 /// plateforme et la capture IMS).
 const DEFAULT_PROBE_DUMPCAP_COUNT: usize = 13;
@@ -609,6 +616,38 @@ fn default_probe_declarations() -> Vec<ProbeDeclaration> {
         local_dumpcap_count: DEFAULT_PROBE_DUMPCAP_COUNT,
         capture_containers: vec![DEFAULT_PROBE_CAPTURE_CONTAINER.into()],
     }]
+}
+
+/// M3d-3e — lecture de `probes` : un fichier qui déclare explicitement
+/// l'ANCIENNE sonde implicite (`probe-01`, compte et conteneur par défaut)
+/// est relu sans refus comme la sonde implicite actuelle, avec la provenance
+/// `legacy_default_mapped` (même mot que le lot 30b de l'Analyzer), journalisée.
+/// Toute autre déclaration est rendue telle quelle.
+fn deserialize_probe_declarations<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ProbeDeclaration>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let probes = Vec::<ProbeDeclaration>::deserialize(deserializer)?;
+    let legacy_default = vec![ProbeDeclaration {
+        probe_id: LEGACY_DEFAULT_PROBE_ID.into(),
+        local_dumpcap_count: DEFAULT_PROBE_DUMPCAP_COUNT,
+        capture_containers: vec![DEFAULT_PROBE_CAPTURE_CONTAINER.into()],
+    }];
+    if probes == legacy_default {
+        eprintln!(
+            "{}",
+            json!({
+                "event": "PROBE_DECLARATIONS_LEGACY_DEFAULT_MAPPED",
+                "from": LEGACY_DEFAULT_PROBE_ID,
+                "to": DEFAULT_PROBE_ID,
+                "probe_id_provenance": "legacy_default_mapped",
+            })
+        );
+        return Ok(default_probe_declarations());
+    }
+    Ok(probes)
 }
 
 fn probe_declarations_are_default(probes: &Vec<ProbeDeclaration>) -> bool {
@@ -7904,7 +7943,7 @@ fn job_json(job: &OwnedScenarioJob) -> Value {
 /// de l'Analyzer : Control ne l'appelle par aucune API.
 ///
 /// Réserve de CLAUDE1 7315045620 (option b) : avec la déclaration PAR DÉFAUT
-/// (sonde implicite `probe-01`, absente du registre de l'Analyzer), `None` :
+/// (sonde implicite ; `probe-01` jusqu'à 0.39.8), `None` :
 /// l'History mono-sonde reste identique et ne grave pas cet identifiant.
 fn declared_probe_ids(state: &AppState) -> Option<Vec<String>> {
     if probe_declarations_are_default(&state.probes) {

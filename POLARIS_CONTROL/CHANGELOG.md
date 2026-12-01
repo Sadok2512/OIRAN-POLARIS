@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.39.9 — the implicit probe is the Analyzer local probe (M3d-3e)
+
+- Order #10 7315229642 §2, option (a) of CLAUDE1 7315045620. `DEFAULT_PROBE_ID` becomes `oiran-vprobe-local-01`, the local probe of the Analyzer registry (common identifier decided in 7304988076 §0). `probe-01` was refused by the Analyzer LTE import (lot 31).
+- Persisted state with the old name is read without refusal: a `configuration.json` that explicitly declares the old implicit probe (`probe-01`, 13 dumpcap, `oiran-lab-capture-1`) is read as the current implicit probe, logged `PROBE_DECLARATIONS_LEGACY_DEFAULT_MAPPED` with `probe_id_provenance = "legacy_default_mapped"` (lot 30b word). Any other declaration of `probe-01` is kept. A default configuration is never written (`skip_serializing_if`), so `configuration.json` stays byte-identical to 0.37.5.
+- Inventory of what read `probe-01` (36bcc18): only `default_probe_declarations()`. History: no `probe_ids` for the default declaration since 0.39.8 (0.39.7 never posed, so no record holds `probe-01`). LTE evidence: a single-probe run writes no `probe_id`, so no `capture:probe-01:<plane>` key exists. Control `/health` shows no probe id. Tests: the M1 guard "explicit implicit probe = 0.37.5 file" still holds through the mapping; the interop generator keeps `probe-01` on purpose as the unknown-probe witness.
+- Guard `m3d3e_default_probe_is_the_analyzer_local_probe` (red on 0.39.8 `36bcc18`). Must be posed before any probe declaration (barrier B2).
+
 ## 0.39.8 — no probe_ids for the default probe declaration (M3d-3a, CLAUDE1 reserve)
 
 - CLAUDE1 7315045620, option (b): with the **default** probe declaration (implicit probe `probe-01`, absent from the Analyzer registry), History records get **no** `probe_ids` key, so the single-probe History is unchanged and does not record that identifier. A non-default declaration writes the sorted declared ids as in 0.39.7. The key is inserted only when present (no `null` key).
