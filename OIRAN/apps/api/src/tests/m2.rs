@@ -275,6 +275,89 @@ fn declared_vtap_probes_start_one_worker_each_m3d2h() {
     );
 }
 
+/// M3d-2h-ii (FAIL CLAUDE1 7311541787, réserve R5) — une sonde vTAP
+/// déclarée dont l'`out_dir` n'existe pas encore ne bloque pas le
+/// démarrage ; le répertoire créé ensuite, un pcap fermé y est publié dans
+/// le jeu de la sonde.
+#[test]
+fn an_absent_vtap_out_dir_does_not_block_the_load_m3d2h() {
+    let root = temporary_directory("m3d2h-absent-out-dir");
+    let source_a = root.join("collector-a");
+    for interface in ["N2", "N3", "N4"] {
+        fs::create_dir_all(source_a.join(interface)).unwrap();
+    }
+    let vtap_b = root.join("vtap-b");
+    let body = format!(
+        "[[probes]]\nid = \"lab-a\"\nengine = \"pcap_rotating\"\nlocal = true\nsource_root = {:?}\n\n[[probes]]\nid = \"vtap-b\"\nengine = \"vtap\"\nout_dir = {:?}\n",
+        source_a.display().to_string(),
+        vtap_b.display().to_string()
+    );
+    let mut config = config(&root);
+    config.polaris_config_path = Some(declare(&root, &body));
+    config.continuous_import_enabled = true;
+    config.continuous_native_capture = false;
+    config.continuous_import_source = Some(source_a.clone());
+    let state = AppState::load(config);
+    assert!(
+        state.is_ok(),
+        "chargement refusé : {:?}",
+        state.as_ref().err()
+    );
+    let state = state.unwrap();
+    let manager = &state.inner.capture_manager;
+    fs::create_dir_all(&vtap_b).unwrap();
+    let pcap = vtap_b.join("vtap_SBI_20261201T124500Z.pcap");
+    fs::write(
+        live_probe::capture_source::append_vtap_manifest_suffix(&pcap),
+        json!({
+            "schema":"polaris.vtap.manifest.v1","probe_id":"vtap-b","probe_type":"vtap","interface":"SBI",
+            "timestamp_source":"ebpf_monotonic","pcap":"vtap_SBI_20261201T124500Z.pcap",
+            "counters":{},"connections":[],"open_items":[]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_sbi_pcap(
+        &pcap,
+        51001,
+        7777,
+        &sbi_block1_preface_and_literal_headers(b"/nnrf-nfm/v1/nf-instances/m3d2h"),
+    );
+    let published = || {
+        manager
+            .dataset("dataset-continuous-vtap-b")
+            .is_some_and(|dataset| {
+                dataset
+                    .checksums
+                    .keys()
+                    .any(|name| name.starts_with("vtap_SBI_"))
+            })
+    };
+    let started = std::time::Instant::now();
+    while !published() && started.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let was_published = published();
+    for capture_id in [live_probe::CONTINUOUS_CAPTURE_ID, "continuous-vtap-b"] {
+        let _ = manager.stop(capture_id, "operator");
+    }
+    for capture_id in [live_probe::CONTINUOUS_CAPTURE_ID, "continuous-vtap-b"] {
+        for _ in 0..200 {
+            if !manager
+                .get(capture_id)
+                .is_some_and(|job| job.state.active())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    assert!(
+        was_published,
+        "le pcap vTAP de vtap-b doit être publié dans son jeu"
+    );
+}
+
 fn fixture() -> PathBuf {
     workspace().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1")
 }
