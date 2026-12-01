@@ -4,6 +4,11 @@ Ordre #10 7322050182 §3. Document seul : **rien n'a été exécuté**. Règles 
 au code servi, Analyzer `1c0acb1` (2.26.2), et à Control `ed40c58` (0.39.9, à
 poser). Registre des barrières : #10 7319528199.
 
+**Amendée le 01/12** (ordres #10 7325988707 et 7326042179). Décisions de Sadok :
+aucune seconde sonde pour l'instant (D1), on s'arrête à l'**étape A** ; D2, D5
+et D6 acceptées ; **D3 refusée** : la lecture vTAP actuelle ne s'arrête pas.
+L'étape A exige donc un binaire qui contient **P20** (`inherit_vtap`) et **P15**.
+
 ## 1. Ce qu'on déclare, et ce qu'on ne déclare pas
 
 « Déclarer une sonde » touche **trois endroits indépendants** :
@@ -34,12 +39,16 @@ première déclaration.
 3. **La lecture vTAP actuelle s'arrête dès qu'un `polaris.toml` existe**, même
    avec la seule sonde locale. Sans fichier, le worker local lit
    `OIRAN_VTAP_OUT_DIRS`, ou `/var/lib/oiran/vtap` par défaut ; avec fichier,
-   seulement l'`out_dir` déclaré de sa propre sonde.
+   seulement l'`out_dir` déclaré de sa propre sonde. **P20** : la clé
+   `inherit_vtap = true` de la sonde locale garde exactement la lecture d'avant
+   (mêmes répertoires, toute sonde de manifeste). Refusée avec une sonde vTAP.
 4. **L'identifiant de la sonde locale doit rester celui du registre**, sinon
    `PROBE_REGISTRY_LOCAL_ID_MISMATCH` et l'API ne démarre pas. Attendu :
    `oiran-vprobe-local-01`, à relire.
 5. **Le retour arrière du binaire ne retire pas la déclaration.** `rollback.sh`
-   de release laisserait le drop-in en place.
+   de release laisserait le drop-in en place. Et un binaire **sans P20 ignore
+   la clé sans erreur** : il accepterait le fichier et **arrêterait la lecture
+   vTAP**. Tout retour de binaire commence donc par retirer le drop-in (§7).
 6. **Le jeu de la sonde survit au retrait** : `dataset-continuous-<sonde>` reste
    sur disque et reste visible (recharge des captures continues). Le supprimer
    est un geste séparé, sur GO nominatif.
@@ -64,7 +73,8 @@ première déclaration.
     sonde `host = localhost` **et** `mgmt_ip = 127.0.0.1`, valeurs naturelles
     pour une source locale ; au démarrage suivant, `check_local_id` la refuse
     (`PROBE_REGISTRY_LOCAL_ID_MISMATCH`) et l'API ne démarre pas. Fixer ces deux
-    valeurs **avant**, différentes de ce couple.
+    valeurs **avant**, différentes de ce couple. **P15** le refuse (409, même
+    code) : fermé une fois P15 **servi**, pas avant.
 
 ## 3. Préconditions (toutes requises)
 
@@ -75,15 +85,16 @@ première déclaration.
 | B2-c | accord de Sadok (§8) | message de Sadok | OUVERT |
 | B3 | aucune sonde vTAP dans le fichier | relecture du fichier | tenu par cette procédure |
 | B4 | `polaris.toml` : propriétaire root, écriture root seul, répertoire compris | `stat` | à vérifier |
-| P1 | vTAP : aucun pcap vTAP ingéré aujourd'hui, ou arrêt accepté par Sadok (piège 3) | environnement du service, contenu des répertoires, en comptes | **à relever** |
-| P2 | identifiant local du registre | lecture du registre, identifiant seul | **à relever** |
+| P1 | vTAP, la lecture ne doit pas changer (D3 refusée) : répertoires lus, pcap publiés / en échec / absents, sondes des manifestes, agent actif ou non | comptes et classes, par empreinte (7326042179 §3) | variable absente, 73 fichiers, dernier du 19/11 (7325690258) ; sondes et empreintes **à relever** |
+| P2 | identifiant local du registre | lecture du registre, identifiant seul | conforme (7325690258), à relire |
 | P3 | C8 : pic mémoire par publication, part récupérable | M3 d'ANR2 | OUVERT |
-| P4 | C11 : trois cycles à ±20 % de 56 s | relevé ANR2 | OUVERT |
-| P5 | place disque pour un second jeu | `df`, seuils de la politique de disque | à relever |
+| P4 | C11 : trois cycles à ±20 % de 56 s | relevé ANR2 | tenu : 49,3, 47,6 et 52,7 s (7325690258) |
+| P5 | place disque pour un second jeu | `df`, seuils de la politique de disque | 25,3 Go libres à 21:01Z, plancher 20 : à relire |
 | P6 | la source de la seconde sonde est choisie (§8, D1), **neuve ou bornée** : un historique ferait un premier cycle très long sous la garde mémoire unique, qui retarderait le local | chemin, nombre et octets de segments, clôtures `capture-rotation.jsonl` | OUVERT |
-| P7 | `/etc/polaris.toml` **et** `POLARIS_CONFIG` absents | `test`, environnement du service | **à relever** |
-| P8 | unité **réelle** : compte, capacités, `PrivateTmp`, `ProtectHome`, `Restart` ; lecture du fichier et de la source par ce compte | `systemctl show`, en lecture | **à relever** |
-| P9 | événements à valeur par défaut historique (piège 8) | compte par jeu, sans valeur | **à relever** |
+| P7 | `/etc/polaris.toml` **et** `POLARIS_CONFIG` absents | `test`, environnement du service | conforme (7325690258), à relire |
+| P8 | unité **réelle** : compte, capacités, `PrivateTmp`, `ProtectHome`, `Restart` ; lecture du fichier et de la source par ce compte | `systemctl show`, en lecture | root sans capacités, pièges 10 et 11 confirmés (7325690258) ; accès au fichier **à relever** |
+| P9 | événements à valeur par défaut historique (piège 8) | compte par jeu, sans valeur | 354 556 sur 383 985 dans le jeu servi (7325690258) ; sans effet en A |
+| P10 | le binaire **servi** contient P15 et P20 | `git merge-base --is-ancestor` de leurs têtes sur le SHA servi, puis exécutable du processus | OUVERT |
 
 Une précondition OUVERTE suffit à ne pas commencer.
 
@@ -99,6 +110,7 @@ B4), activé par un drop-in `Environment=POLARIS_CONFIG=…`.
 id     = "oiran-vprobe-local-01"   # identifiant du registre (P2)
 local  = true
 engine = "pcap_rotating"
+inherit_vtap = true                # garde la lecture vTAP d'avant (P20, D3)
 ```
 
 Étape B, le même fichier plus :
@@ -114,13 +126,17 @@ engine      = "pcap_rotating"
 source_root = "<répertoire absolu, existant>"
 ```
 
+`inherit_vtap` reste en B. Une sonde vTAP dans le fichier le rend invalide, donc
+empêche l'API de démarrer (piège 2).
+
 `source_root` n'est pas sous `/tmp` et ne recoupe ni `OIRAN_CONTINUOUS_IMPORT_SOURCE`, ni la racine de
 capture, ni une autre racine. Pas d'`[endpoints]` : hors de cette procédure.
 
 ## 5. Étapes
 
 Quatre poses séparées, A, B, C et D, chacune avec son LAB_LOCK et son gate, dans
-cet ordre. Si A change autre chose que la lecture vTAP annoncée, B n'a pas lieu.
+cet ordre. **A ne doit rien changer d'observable**, lecture vTAP comprise ; sinon
+retour arrière, et B n'a pas lieu. Seule A est autorisée aujourd'hui (D1).
 
 0. **Sur banc, hors service** : `m3d2_two_probe_bench.sh` (branche de banc,
    `9880a93`), phases C6 et C2C3C4C8, avec le binaire **servi**. Ce banc écrit
@@ -129,7 +145,9 @@ cet ordre. Si A change autre chose que la lecture vTAP annoncée, B n'a pas lieu
    binaire servi dans un espace de banc où ses chemins existent. Le binaire y
    écrit une clé jetable : exécutant selon 7315879446 §2.
 1. **Relevé d'avant** (§6).
-2. **Étape A** : poser le fichier local seul, puis le drop-in, redémarrer, gate A.
+2. **Étape A** : d'abord, charger **ce fichier** hors service par le binaire
+   servi (exécutant selon 7315879446 §2). Puis poser le fichier local seul, le
+   drop-in, redémarrer, gate A.
 3. Attendre **deux publications** en A.
 4. **Étape B** : fichier à deux sondes à un **autre** chemin, drop-in changé,
    redémarrer, gate B. Les deux fichiers restent lisibles côte à côte.
@@ -154,6 +172,8 @@ pas un écart de parité, qui se juge sur le jeu local.
 | `CONTINUOUS_WORKER_LOCK_HELD` | 0 | 0 |
 | `/health` `continuous_workers` | absent | les deux, et eux seuls |
 | dumpcap, état de capture | 13, CAPTURING | 13, CAPTURING |
+| vTAP : nouvelles lignes `CONTINUOUS_VTAP_INGESTION_FAILED` et `VTAP_PROBE_NOT_DECLARED`, entrées de `failed_ingestions` | 0 de plus qu'au relevé d'avant, même jeu de fichiers | idem |
+| vTAP : un pcap fermé **après** la bascule est publié | si l'agent en produit un ; sinon **non observé**, à écrire tel quel | idem |
 | Sonde apposée aux nouveaux événements | locale | locale dans le jeu local, `<sonde-b>` dans le sien |
 | Captures étrangères entre les deux jeux | — | 0 |
 | Cycle de publication du local | ±20 % | relevé ; seuil : D4 |
@@ -182,13 +202,15 @@ fixé **avant** (66 s mesurées à vide en mono-sonde ; proposition : 180 s en A
 300 s en B), ou a redémarré seule une fois ; un écart de
 parité à événements inchangés ; un événement apposé à la mauvaise sonde ; une
 capture étrangère ; le job local non actif ou dumpcap ≠ 13 ; un arrêt par
-mémoire ; `pending` qui croît sur trois cycles ; en C, un champ qui change hors
+mémoire ; `pending` qui croît sur trois cycles ; un refus vTAP nouveau ; en C, un champ qui change hors
 de ceux prévus.
 
 **Geste A et B**, à écrire et éprouver **avant** l'étape A : retirer ou remettre
 le drop-in, `daemon-reload`, redémarrer, attendre CAPTURING, vérifier
 l'environnement effectif, l'empreinte du fichier et l'exécutable servi. Le
-binaire **ne change pas** : `rollback.sh` de release n'est pas le geste.
+binaire **ne change pas** : `rollback.sh` de release n'est pas le geste. S'il
+faut **aussi** revenir à un binaire plus ancien, le drop-in se retire **avant**
+(piège 5).
 
 **Geste C** : arrêter l'API, remettre le fichier de registre d'avant (empreinte,
 mode 0600), démarrer. Toute sonde inscrite entre-temps est perdue : le dire.
@@ -207,19 +229,21 @@ routes sont relevées en comptes, et rien n'est supprimé.
 
 | # | Décision | Proposition |
 |---|---|---|
-| D1 | **Quelle sonde, quelle source ?** Aucune seconde source n'existe au dossier | à nommer par Sadok ; sans elle, s'arrêter à l'étape A |
-| D2 | Accepter que l'API entière refuse de démarrer sur une sonde en échec | oui, avec le geste du §7 éprouvé |
-| D3 | vTAP : arrêt de la lecture actuelle si elle sert (P1) | décider après le relevé P1 |
+| D1 | **Quelle sonde, quelle source ?** | **décidé** : aucune pour l'instant, étape A seule |
+| D2 | Accepter que l'API entière refuse de démarrer sur une sonde en échec | **accepté**, avec le geste du §7 éprouvé avant A |
+| D3 | vTAP : arrêt de la lecture actuelle | **refusé** : `inherit_vtap` (P20) |
 | D4 | Allongement de cycle accepté à deux sondes | à fixer après P3 et P4 |
-| D5 | Durée d'observation en B avant Control | 24 h |
-| D6 | Sort du jeu de la sonde B après un retour arrière | conservé |
+| D5 | Durée d'observation en B avant Control | **accepté** : 24 h |
+| D6 | Sort du jeu de la sonde B après un retour arrière | **accepté** : conservé |
 | D7 | Bundle web 3c, qui montre les deux workers | avant B, sinon l'interface ne les montre pas |
-| D8 | Inscrire la sonde au registre, donc changer l'attribution affichée des événements historiques (piège 8) | décider après P9 ; sans inscription, pas d'import LTE de cette sonde |
+| D8 | Inscrire la sonde au registre, donc changer l'attribution affichée des événements historiques (piège 8) | à décider sur P9 (92 % des événements du jeu servi) ; sans effet en A ; sans inscription, pas d'import LTE de cette sonde |
 
 ## 9. Non couvert, non prouvé
 
 - Le mode à deux sondes n'est prouvé **que** par un banc synthétique d'une
   session ; jamais avec un trafic réel, ni pendant des heures.
+- `inherit_vtap` n'est gardé que par des tests : aucune publication vTAP de bout
+  en bout, et rien sur le service.
 - L'acheminement et l'horloge d'une sonde distante.
 - La sécurité du fichier au-delà de B4 : `source_root` autorise l'API à lire ce
   répertoire.
