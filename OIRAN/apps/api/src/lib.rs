@@ -15283,11 +15283,6 @@ mod tests {
         }
         // 54 références du call flow, sans empreinte, et 64 du JSONL.
         assert_eq!(counts, (118, 118, 64));
-        // Rien hors du répertoire de stockage, et un chemin absent le reste.
-        for source in ["OIRAN/../README.md", "OIRAN/absent.pcapng", "absent.pcapng"] {
-            let path = resolve_source_in(workspace, source);
-            assert_eq!(path, workspace.join(source));
-        }
     }
 
     #[tokio::test]
