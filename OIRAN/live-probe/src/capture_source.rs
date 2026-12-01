@@ -665,10 +665,12 @@ impl crate::packet_source::PacketSource for LiveInterfaceSource {
         let rc = unsafe { libc::poll(&mut descriptor, 1, millis) };
         if rc < 0 {
             let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                return Ok(crate::packet_source::PollOutcome::Idle);
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(format!("LIVE_SOURCE_POLL: {error}"));
             }
-            return Err(format!("LIVE_SOURCE_POLL: {error}"));
+            // X3d (CLAUDE1 7318348913, E1) — interrompu : l'anneau est parcouru
+            // quand même, `Idle` voulant dire « tout a été lu ».
+            descriptor.revents = 0;
         }
         // SAFETY: projection vivante tant que `self.ring` l'est ; seuls le
         // noyau et l'anneau y accèdent, selon le protocole des statuts.

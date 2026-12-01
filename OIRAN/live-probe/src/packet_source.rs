@@ -34,7 +34,10 @@ pub struct SourcePacket<'a> {
 pub enum PollOutcome {
     /// Des paquets ont été remis au puits.
     Packets(usize),
-    /// Rien de prêt avant l'échéance.
+    /// Rien de prêt : tout ce que la source tenait au moment du retour a été
+    /// lu (X3d), au bloc en cours de remplissage près, que le noyau rend après
+    /// `retire_blk_tov` (10 ms par défaut). Un appel interrompu qui n'a pas lu
+    /// la source ne rend pas `Idle`.
     Idle,
     /// La source est épuisée (rejeu seulement).
     Ended,
