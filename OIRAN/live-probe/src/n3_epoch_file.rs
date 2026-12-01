@@ -267,7 +267,10 @@ pub fn remove_stale_temporaries(directory: &Path) -> std::io::Result<usize> {
         let epoch = name
             .to_str()
             .and_then(|name| name.strip_prefix('.'))
-            .and_then(|name| name.strip_suffix(".pcapng.tmp"))
+            .and_then(|name| {
+                let pcap = name.strip_suffix(".pcapng.tmp");
+                pcap.or_else(|| name.strip_suffix(".events.jsonl.tmp"))
+            })
             .map(|name| name.replace('_', ":"));
         let is_epoch = epoch.is_some_and(|id| event_schema::valid_inline_n3_capture_id(&id));
         if is_epoch && entry.file_type()?.is_file() {

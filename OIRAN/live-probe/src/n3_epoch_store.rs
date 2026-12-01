@@ -36,13 +36,38 @@ pub fn events_path(directory: &Path, capture_id: &str) -> PathBuf {
     directory.join(format!("{}{EVENTS_SUFFIX}", capture_id.replace(':', "_")))
 }
 
-// Preuve : rien n'est écrit.
+/// Écrit l'époque : pcapng à `epoch.path` s'il tient dans `pcap_budget`
+/// octets, puis événements marqués `stamp` sous `events_directory`.
 pub fn write_epoch(
     epoch: &ClosedEpoch,
-    _events_directory: &Path,
-    _stamp: &ProbeStamp,
-    _pcap_budget: u64,
+    events_directory: &Path,
+    stamp: &ProbeStamp,
+    pcap_budget: u64,
 ) -> Result<EpochOutcome, String> {
-    let _ = (&epoch.path, write_new as fn(&Path, &[u8]) -> _);
-    Ok(EpochOutcome::Empty)
+    if epoch.events.is_empty() {
+        return Ok(EpochOutcome::Empty);
+    }
+    let events = events_path(events_directory, &epoch.capture_id);
+    for path in [&epoch.path, &events] {
+        // Un lien mort compte aussi : le nom est pris.
+        if path.symlink_metadata().is_ok() {
+            return Ok(EpochOutcome::LostToRestart);
+        }
+    }
+    let mut lines = String::new();
+    for event in &epoch.events {
+        lines.push_str(&crate::stamped_event_line(event, stamp)?);
+        lines.push('\n');
+    }
+    let failed = |error: std::io::Error| format!("N3_EPOCH_WRITE: {error}");
+    let pcap = epoch.packets.encode();
+    let pcap_bytes = (pcap.len() as u64 <= pcap_budget).then_some(pcap.len() as u64);
+    if pcap_bytes.is_some() {
+        write_new(&epoch.path, &pcap).map_err(failed)?;
+    }
+    write_new(&events, lines.as_bytes()).map_err(failed)?;
+    Ok(EpochOutcome::Written {
+        pcap_bytes,
+        event_bytes: lines.len() as u64,
+    })
 }

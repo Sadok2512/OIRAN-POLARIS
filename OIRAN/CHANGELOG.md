@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — an in-line N3 epoch is written once, step X2b-4d-3a (programme X, order #10 7326304023)
+
+- New module `live-probe/src/n3_epoch_store.rs`, called by nothing yet: a closed epoch is written as its pcapng, then its stamped events (0600, complete before they take their names, never replaced). An epoch whose files exist is lost and counted; beyond the byte budget the pcapng is not written and the events are.
+
 ## Unreleased — leftovers of an in-line N3 epoch file are removed, step X2b-4d-2 (programme X, P1)
 
 - `remove_stale_temporaries`, called by nothing yet: before the first write, removes the temporary epoch files a brutal stop left, and nothing else (regular files whose name is exactly the temporary name of a valid epoch).
