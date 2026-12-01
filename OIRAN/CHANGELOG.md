@@ -1,6 +1,6 @@
 # Changelog
 
-## oiran-api 2.25.1 / live-probe 0.7.19 — validate LTE evidence probe admission (lot 31)
+## oiran-api 2.25.3 / live-probe 0.7.21 — validate LTE evidence probe admission (lot 31)
 
 - Require a registered probe for probe-scoped LTE imports and reject any event with a different probe before writing to the store. Legacy LTE imports keep their existing behavior.
 
