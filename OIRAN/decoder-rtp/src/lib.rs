@@ -731,6 +731,132 @@ mod tests {
         v
     }
 
+    /// RTP-1 — flux PCMU : (numéro de séquence, horodatage RTP, arrivée en
+    /// microsecondes) de chaque paquet, dans l'ordre d'arrivée. Rend les
+    /// paquets, `loss_count`, `loss_apparent` et `jitter_ns`.
+    fn rtp1_flow(packets: &[(u16, u32, u64)]) -> (u64, u64, i64, u64) {
+        let mut aggregator = RtpFlowAggregator::new();
+        aggregator.register_sdp_flow(SdpFlowRegistration {
+            ip: "ue".into(),
+            port: 1,
+            call_id: "call".into(),
+            payload_type: Some(0),
+            clock_rate_hz: None,
+        });
+        for (sequence, timestamp, at_us) in packets {
+            let packet = rtp_packet(0, *sequence, *timestamp, 7, &[0; 20]);
+            let at = at_us * 1_000;
+            assert!(aggregator.observe_rtp("ue", 1, "far", 9, &packet, at, &pr(1), &ts(0)));
+        }
+        let event = aggregator.finish("sha256:cap", "IMS").remove(0);
+        let value = |name: &str| {
+            let mut elements = event.information_elements.iter();
+            let found = elements.find(|element| element.name == name);
+            found.and_then(|element| element.value.clone()).unwrap()
+        };
+        (
+            value("aggregate_packet_count").parse().unwrap(),
+            value("loss_count").parse().unwrap(),
+            value("loss_apparent").parse().unwrap(),
+            value("jitter_ns").parse().unwrap(),
+        )
+    }
+
+    /// RTP-1 — paquets à l'heure : 20 ms et 160 ticks par arrivée.
+    fn rtp1_loss(sequences: &[u16]) -> (u64, i64) {
+        let packets = sequences
+            .iter()
+            .enumerate()
+            .map(|(index, sequence)| (*sequence, index as u32 * 160, index as u64 * 20_000))
+            .collect::<Vec<_>>();
+        let (count, loss, apparent, _) = rtp1_flow(&packets);
+        assert_eq!(count, sequences.len() as u64, "{sequences:?}");
+        (loss, apparent)
+    }
+
+    /// RTP-1 (ordre #10 7325441600) — passage par zéro et désordre ne sont pas
+    /// des pertes ; un manque l'est, une fois.
+    #[test]
+    fn a_sequence_wrap_or_reordering_is_not_a_loss_rtp1() {
+        for (sequences, lost) in [
+            (&[65_535, 0][..], 0),
+            (&[65_533, 65_535, 1][..], 2),
+            (&[1, 3, 2, 4][..], 0),
+            (&[1, 3, 2, 5][..], 1),
+            // Désordre autour du passage, en tête et en fin de flux.
+            (&[65_534, 0, 65_535, 1][..], 0),
+            (&[2, 1, 3][..], 0),
+            (&[1, 2, 4, 3][..], 0),
+        ] {
+            assert_eq!(rtp1_loss(sequences), (lost, lost as i64), "{sequences:?}");
+        }
+        // Deux tours et demi, sans un manque.
+        let long = (0..160_000_u32).map(|index| index as u16);
+        assert_eq!(rtp1_loss(&long.collect::<Vec<_>>()), (0, 0));
+        // Doublon : perte apparente négative, comme avant.
+        assert_eq!(rtp1_loss(&[1, 2, 2, 3]), (0, -1));
+    }
+
+    /// RTP-1 — bornes de la RFC 3550, annexe A.1 ; une reprise n'est pas une
+    /// perte, et un paquet isolé hors de la suite n'en cache aucune.
+    #[test]
+    fn a_restart_or_a_stray_packet_is_not_a_loss_rtp1() {
+        for (sequences, lost) in [
+            (&[1, 3_000][..], 2_998),
+            (&[1, 3_001][..], 0),
+            (&[200, 101][..], 0),
+            (&[200, 201, 102][..], 0),
+            (&[200, 100, 201][..], 0),
+            // Reprise confirmée par deux paquets qui se suivent.
+            (&[100, 101, 40_000, 40_001, 40_002][..], 0),
+            (&[100, 101, 40_000, 40_001, 40_003][..], 1),
+            (&[100, 101, 50, 102, 104][..], 1),
+            (&[500, 501, 5, 6, 8][..], 1),
+            // Isolé : 102 manque toujours.
+            (&[100, 101, 40_000, 103][..], 1),
+            (&[100, 40_000, 101, 50_000, 103][..], 1),
+            // Reprise en 0 puis suite.
+            (&[40_000, 0, 1, 2][..], 0),
+        ] {
+            assert_eq!(rtp1_loss(sequences), (lost, lost as i64), "{sequences:?}");
+        }
+    }
+
+    /// RTP-1 — écarts signés : un désordre, une reprise ou une horloge qui
+    /// recule ne font pas exploser la gigue.
+    #[test]
+    fn the_jitter_survives_reordering_and_restart_rtp1() {
+        let jitter = |packets: &[(u16, u32, u64)]| rtp1_flow(packets).3;
+        // 2 arrive après 3, avec 21 ms de retard.
+        let reordered = [
+            (1, 160, 0),
+            (3, 480, 40_000),
+            (2, 320, 41_000),
+            (4, 640, 60_000),
+        ];
+        // D : 0, 168, 168 ticks ; J : 0, 10, 19 ticks, soit 2,375 ms.
+        assert_eq!(jitter(&reordered), 2_375_000);
+        // Deux horloges de capture : 5 ms en arrière, puis à l'heure.
+        let backwards = [(1, 160, 20_000), (2, 320, 15_000), (3, 480, 60_000)];
+        // D : 200 ticks, puis 200 ; J : 12, puis 23.
+        assert_eq!(jitter(&backwards), 2_875_000);
+        // Reprise : autre horodatage RTP, aucun écart à mesurer.
+        let restart = [
+            (1, 160, 0),
+            (2, 320, 20_000),
+            (40_000, 3_000_000_000, 40_000),
+            (40_001, 3_000_000_160, 60_000),
+            (40_002, 3_000_000_320, 80_000),
+        ];
+        assert_eq!(jitter(&restart), 0);
+        // Passage de l'horodatage par zéro.
+        let wrap = [(1, u32::MAX - 79, 0), (2, 80, 20_000), (3, 240, 40_000)];
+        assert_eq!(jitter(&wrap), 0);
+        // Paquet isolé hors de la suite : ignoré.
+        let stray = [(1, 160, 0), (40_000, 9, 20_000), (2, 480, 40_000)];
+        assert_eq!(jitter(&stray), 0);
+    }
+
     fn rtcp_packet(packet_type: u8, ssrc: u32) -> Vec<u8> {
         let mut v = vec![0x80, packet_type, 0, 1];
         v.extend_from_slice(&ssrc.to_be_bytes());
