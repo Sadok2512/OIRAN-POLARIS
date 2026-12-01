@@ -62,17 +62,35 @@ class Decisions(unittest.TestCase):
                 "capture_id": "continuous-lab-import", "publication_completed": True,
             }
             message = json.dumps({**cycle, **fields}, separators=(",", ":"))
-            return json.dumps({"MESSAGE": message, "__REALTIME_TIMESTAMP": "2000000"})
+            return entry(message, "c1")
+
+        def entry(message, cursor):
+            return json.dumps({
+                "MESSAGE": message, "__REALTIME_TIMESTAMP": "2000000", "__CURSOR": cursor})
         lines = [line(), line(phase="begin"), line(capture_id="x"),
-                 line(publication_completed=False), json.dumps({"MESSAGE": [1]})]
-        with mock.patch.object(sup, "command", return_value="\n".join(lines)):
-            self.assertEqual(sup.cycles(0), [(2.0, 5)])
+                 line(publication_completed=False), entry([1], "c2")]
+        asked = []
+
+        def command(*words, **_):
+            asked.append(words)
+            return "\n".join(lines) if len(asked) == 1 else ""
+        with mock.patch.object(sup, "command", command):
+            reader = sup.Cycles(0)
+            # Le curseur va au dernier message lu, retenu ou non ; une lecture
+            # vide ne le perd pas.
+            for _ in range(3):
+                self.assertEqual(reader.read(), [(2.0, 5)])
+        self.assertIn("@0", asked[0])
+        for words in asked[1:]:
+            self.assertIn("c2", words)
+            self.assertNotIn("--since", words)
 
 
 class Run(unittest.TestCase):
     """`run` en entier, avec un banc factice."""
 
-    def launch(self, script, seen=None, links=("a", "a"), absent=(True, True), sha="h", cycles=()):
+    def launch(self, script, seen=None, links=("a", "a"), absent=(True, True), sha="h", cycles=(),
+               stop=None, first_read=1):
         options = types.SimpleNamespace(
             gen="gen", bench="bench", gen_sha="h", bench_sha="h", mbps=1, seconds=1,
             payload=1, psi_io=1.0, psi_memory=0.5, cycle_ms=50_000, epochs=False)
@@ -92,22 +110,26 @@ class Run(unittest.TestCase):
             if isinstance(value, Exception):
                 raise value
             return value
-        real_run = subprocess.run
+        def command(*words, **_):
+            self.assertEqual(words[:2], ("systemctl", "stop"))
+            if stop:
+                raise stop
+            return ""
+        self.reads = 0
 
-        def fake_run(words, **kwargs):
-            if words[0] == "systemctl":
-                return types.SimpleNamespace(returncode=0)
-            return real_run(words, **kwargs)
+        def journal(*_):
+            self.reads += 1
+            return list(cycles) if self.reads >= first_read else [], None
         out = io.StringIO()
         with mock.patch.object(sup, "sha256", return_value=sha), \
                 mock.patch.object(sup, "unit_absent", side_effect=list(absent)), \
                 mock.patch.object(sup, "links", side_effect=list(links)), \
                 mock.patch.object(sup, "executable", return_value="/x"), \
                 mock.patch.object(sup, "observe", observe), \
-                mock.patch.object(sup, "cycles", return_value=list(cycles)), \
+                mock.patch.object(sup, "journal", journal), \
                 mock.patch.object(sup, "PERIOD", 0.1), \
                 mock.patch.object(sup.subprocess, "Popen", popen), \
-                mock.patch.object(sup.subprocess, "run", fake_run), \
+                mock.patch.object(sup, "command", command), \
                 redirect_stdout(out):
             code = sup.run(options)
         return code, json.loads(out.getvalue())
@@ -118,7 +140,8 @@ class Run(unittest.TestCase):
     def test_a_sound_step(self):
         code, result = self.launch(self.lines())
         self.assertEqual((code, result["reason"], result["cycle_judged"]), (0, None, False))
-        for word in ("--kill-child", "--net", "--pid", "--mount", "MemoryMax=2G", "TasksMax=64"):
+        for word in ("--kill-child", "--net", "--pid", "--mount", "MemoryMax=2G", "TasksMax=64",
+                     "RuntimeMaxSec=121"):
             self.assertIn(word, self.words)
 
     def test_a_loss(self):
@@ -131,7 +154,27 @@ class Run(unittest.TestCase):
             code, result = self.launch(hang, seen=[SOUND, SOUND, bad])
             self.assertEqual(code, 2)
             self.assertTrue(result["reason"])
-            self.assertIsNotNone(self.process.poll())
+            self.assertEqual(self.process.returncode, -9)
+
+    def test_a_stop_that_fails_still_kills_the_bench(self):
+        hang = "import time; time.sleep(60)"
+        for failure in (subprocess.TimeoutExpired("systemctl", 30), sup.Refused("code 1")):
+            code, _ = self.launch(
+                hang, seen=[SOUND, {**SOUND, "dumpcap": 12}], stop=failure)
+            self.assertEqual(code, 2)
+            self.assertEqual(self.process.returncode, -9)
+
+    def test_cycles_are_read_rarely(self):
+        # Une seconde de palier, un relevé toutes les 0,1 s : deux lectures.
+        self.launch("import time; time.sleep(1); " + self.lines())
+        self.assertEqual(self.reads, 2)
+
+    def test_a_cycle_ended_with_the_step_is_judged(self):
+        code, result = self.launch(
+            self.lines(), cycles=[(4e12, 90_000)], first_read=2)
+        self.assertEqual(code, 2)
+        self.assertIn("cycle local", result["reason"])
+        self.assertEqual(result["gen"], GEN)
 
     def test_a_slow_cycle_stops_the_bench(self):
         code, _ = self.launch("import time; time.sleep(60)", cycles=[(4e12, 90_000)])
@@ -144,7 +187,10 @@ class Run(unittest.TestCase):
             self.assertIsNone(self.process)
 
     def test_leftovers_are_reported(self):
-        self.assertEqual(self.launch(self.lines(), links=("a", "b"))[0], 2)
+        code, result = self.launch(self.lines(), links=("a", "b"))
+        self.assertEqual(code, 2)
+        self.assertEqual(result["gen"], GEN)
+        self.assertEqual(result["reason"], "reste après le palier")
         self.assertEqual(self.launch(self.lines(), absent=(True, False))[0], 2)
 
     def test_a_failed_bench_is_refused(self):

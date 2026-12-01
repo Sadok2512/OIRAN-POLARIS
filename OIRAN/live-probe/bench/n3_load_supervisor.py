@@ -11,6 +11,10 @@ imprimé. Les époques, si demandées, vont dans un tmpfs privé qui disparaît.
       --mbps N --seconds N --payload N --psi-io X --psi-memory X
       --cycle-ms N [--epochs]
 
+`--cycle-ms` et les pressions viennent de `baseline`, jamais du gate de pose,
+qui mesure la publication seule. Les binaires ne doivent pas être sous /mnt,
+masqué par le tmpfs dans l'espace privé.
+
 Codes : 0 palier mené, 1 refus ou erreur, 2 arrêt, 3 perte au-delà de 1 %.
 """
 import argparse
@@ -31,6 +35,7 @@ MIN_MEMORY_KIB = 4 * 1024 * 1024
 CYCLE_MARGIN = 0.20
 MAX_LOSS = 0.01
 PERIOD = 2.0
+CYCLE_PERIOD = 30.0
 TMPFS = "/mnt"
 
 
@@ -88,15 +93,16 @@ def links():
     return hashlib.sha256(command("ip", "-o", "link").encode()).hexdigest()
 
 
-def cycles(since):
-    """(fin, durée en ms) des publications du jeu local finies depuis `since`."""
+def journal(*position):
+    """(fin, durée en ms) des publications du jeu local, et curseur atteint."""
     lines = command(
-        "journalctl", "-u", SERVICE, "--since", f"@{int(since)}",
-        "-o", "json", "--no-pager", "-q", timeout=30,
+        "journalctl", "-u", SERVICE, *position,
+        "-o", "json", "--no-pager", "-q", timeout=10,
     )
-    found = []
+    found, cursor = [], None
     for line in lines.splitlines():
         entry = json.loads(line)
+        cursor = entry["__CURSOR"]
         message = entry.get("MESSAGE")
         if not isinstance(message, str) or '"CONTINUOUS_CYCLE"' not in message:
             continue
@@ -108,7 +114,23 @@ def cycles(since):
         ):
             ended = int(entry["__REALTIME_TIMESTAMP"]) / 1e6
             found.append((ended, cycle["duration_ms"]))
-    return found
+    return found, cursor
+
+
+class Cycles:
+    """Cycles finis depuis `since` ; chaque lecture reprend où la précédente
+    s'est arrêtée."""
+
+    def __init__(self, since):
+        self.position = ("--since", f"@{int(since)}")
+        self.found = []
+
+    def read(self):
+        new, cursor = journal(*self.position)
+        if cursor:
+            self.position = ("--after-cursor", cursor)
+        self.found += new
+        return self.found
 
 
 def observe():
@@ -173,20 +195,26 @@ def unit_absent():
 
 
 def stop(process):
-    """Portée d'abord, puis le processus : `--kill-child` emporte l'espace."""
-    subprocess.run(["systemctl", "stop", f"{UNIT}.scope"], timeout=30, check=False)
+    """Processus d'abord (`--kill-child` emporte l'espace), puis la portée ; une
+    portée qui tarde n'empêche rien, sa présence est contrôlée après."""
     if process.poll() is None:
         process.kill()
+    try:
+        command("systemctl", "stop", f"{UNIT}.scope", timeout=30)
+    except (Refused, OSError, subprocess.SubprocessError):
+        pass
     process.wait(timeout=10)
 
 
-def watch(process, limits, started, cycle_ms):
+def watch(process, limits, started, cycle_ms, reader):
     """Motif d'arrêt, ou None si le palier va à son terme."""
+    next_cycles = 0.0
     while process.poll() is None:
         try:
             reason = gap(observe(), limits)
-            if reason is None:
-                reason, _ = cycle_gap(cycles(started), started, cycle_ms)
+            if reason is None and time.monotonic() >= next_cycles:
+                reason, _ = cycle_gap(reader.read(), started, cycle_ms)
+                next_cycles = time.monotonic() + CYCLE_PERIOD
         except (Refused, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             reason = f"relevé impossible : {error}"
         if reason:
@@ -207,7 +235,7 @@ def baseline(seconds):
         for kind in peaks:
             peaks[kind] = max(peaks[kind], pressure(kind))
         time.sleep(PERIOD)
-    recent = [ms for _, ms in cycles(time.time() - 4 * 3600)][-3:]
+    recent = [ms for _, ms in Cycles(time.time() - 4 * 3600).read()][-3:]
     print(json.dumps({"psi": peaks, "last_cycles_ms": recent}))
     return 0
 
@@ -236,11 +264,14 @@ def run(options):
         "--payload", str(options.payload),
     ] + (["--epochs"] if options.epochs else [])
     started = time.time()
+    reader = Cycles(started)
     process = subprocess.Popen(
         [
             "systemd-run", "--scope", "--quiet", "--collect", f"--unit={UNIT}",
             "-p", "MemoryMax=2G", "-p", "MemorySwapMax=0",
             "-p", "CPUQuota=200%", "-p", "TasksMax=64",
+            # Borne un superviseur tué sans avoir pu arrêter.
+            "-p", f"RuntimeMaxSec={options.seconds + 120}",
             "nice", "-n", "19",
             "unshare", "--net", "--mount", "--pid", "--fork", "--kill-child",
             "--mount-proc", "--propagation", "private",
@@ -248,17 +279,17 @@ def run(options):
         stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
     )
     try:
-        reason = watch(process, limits, started, options.cycle_ms)
+        reason = watch(process, limits, started, options.cycle_ms, reader)
         output = "" if reason else process.communicate(timeout=10)[0]
     finally:
         # Quoi qu'il arrive, y compris une interruption.
         stop(process)
-    _, judged = cycle_gap(cycles(started), started, options.cycle_ms)
+    late, judged = cycle_gap(reader.read(), started, options.cycle_ms)
     after = {"links_same": links() == before, "unit_absent": unit_absent()}
-    result = {"reason": reason, "cycles_judged": judged, "after": after}
     if not all(after.values()):
-        result["reason"] = reason or "reste après le palier"
-    if result["reason"]:
+        reason = reason or "reste après le palier"
+    result = {"reason": reason or late, "cycles_judged": judged, "after": after}
+    if reason and not output:
         print(json.dumps(result))
         return 2
     if process.returncode != 0:
@@ -269,6 +300,9 @@ def run(options):
     result.update(gen=gen, bench=bench, loss_kernel=kernel, loss_missing=missing)
     result["cycle_judged"] = judged > 0
     print(json.dumps(result))
+    # La mesure est publiée avec son motif : un reste ne l'efface pas.
+    if result["reason"]:
+        return 2
     return 3 if max(kernel, missing) > MAX_LOSS else 0
 
 
