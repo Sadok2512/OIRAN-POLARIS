@@ -1951,13 +1951,18 @@ async fn health_response(state: &AppState, first_wait: std::time::Duration) -> J
                     .capture_manager
                     .get(&worker.capture_id)
                     .map(|job| job.state);
-                json!({
+                let mut item = json!({
                     "capture_id": worker.capture_id,
                     "probe_id": worker.probe_id,
                     "dataset_id": worker.dataset_id,
                     "state": job_state,
                     "vtap_only": vtap_only,
-                })
+                });
+                // X2b-4 — worker d'époques N3 seulement.
+                if let Some(status) = state.inner.capture_manager.inline_n3_status(worker) {
+                    item["inline_n3"] = json!(status);
+                }
+                item
             })
             .collect();
         data["continuous_workers"] = json!(items);

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — the epoch worker in `/health`, step X2b-4 (programme X, order #10 7326951282)
+
+- `data.continuous_workers[]` gains `inline_n3` (`published`, `pending`, `refused` by code, `beyond_limit`) for a worker of in-line N3 epochs only; the job of such a worker has the N3 plane alone. Other workers, and `/health` with a single worker, are unchanged.
+
 ## Unreleased — quiet epoch gate and bounded keepalives, step X2b-4 (programme X, R4, order #10 7326951282)
 
 - The gate of the epoch worker lists the epoch directory only when it changed, or when a refused file changed; never when the manifest limit is reached. A keepalive node pair beyond the limit of the aggregator is counted (`refused_keepalives`) and no longer stops the packet of an epoch.

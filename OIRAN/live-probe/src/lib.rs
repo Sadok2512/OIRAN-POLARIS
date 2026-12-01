@@ -2514,6 +2514,7 @@ impl CaptureManager {
                 .filter(|(_, value)| value.starts_with(prefix));
             known.extend(inline.map(|(name, _)| name));
         }
+        state.n3_pending.store(unknown.len(), Ordering::Relaxed);
         if unknown.is_empty() {
             *quiet = directory;
         }
@@ -2636,12 +2637,18 @@ impl CaptureManager {
         // are invisible to the API. Recover them synchronously here so the
         // API projection sees the right numbers immediately.
         self.recover_worker_dataset_from_disk(&worker, &base)?;
+        // X2b-4 — un worker d'époques n'a que le plan N3.
+        let planes: &[&str] = if inline_n3 {
+            &["N3"]
+        } else {
+            &["N2", "N3", "N4"]
+        };
         let job = CaptureJob {
             capture_id: worker.capture_id.clone(),
             probe_id: worker.probe_id.clone(),
             name: "POLARIS continuous lab collector".into(),
             profile: "POLARIS_5G_SA_CONTINUOUS_IMPORT".into(),
-            interfaces: vec!["N2".into(), "N3".into(), "N4".into()],
+            interfaces: planes.iter().map(|plane| (*plane).to_owned()).collect(),
             state: CaptureState::Starting,
             created_epoch_ms: epoch_ms(),
             started_epoch_ms: Some(epoch_ms()),
@@ -2660,8 +2667,9 @@ impl CaptureManager {
             helper_results: Vec::new(),
             capture_group_id: Some(worker.capture_id.clone()),
             scenario_id: Some("POLARIS_5G_SA_CONTINUOUS_IMPORT".into()),
-            planes: ["N2", "N3", "N4"]
-                .into_iter()
+            planes: planes
+                .iter()
+                .copied()
                 .map(|interface| CapturePlaneStatus {
                     plane: plane_name(interface).into(),
                     interface: interface.into(),
@@ -3567,8 +3575,30 @@ impl CaptureManager {
     }
 
     /// X2b-4 — comptes d'un worker d'époques ; `None` pour tout autre worker.
-    pub fn inline_n3_status(&self, _worker: &ContinuousWorkerId) -> Option<InlineN3Status> {
-        None
+    pub fn inline_n3_status(&self, worker: &ContinuousWorkerId) -> Option<InlineN3Status> {
+        let state = self.worker_state(worker).ok()?;
+        if !state.inline_n3.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut status = InlineN3Status {
+            pending: state.n3_pending.load(Ordering::Relaxed),
+            beyond_limit: state.n3_epochs_beyond_limit.load(Ordering::Relaxed),
+            ..InlineN3Status::default()
+        };
+        for (_, code) in state.n3_epochs_refused.lock().unwrap().values() {
+            *status.refused.entry((*code).to_owned()).or_insert(0) += 1;
+        }
+        let datasets = self
+            .datasets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
+        let mut published = datasets.values();
+        if let Some(dataset) = published.find(|dataset| dataset.dataset_id == worker.dataset_id) {
+            let inline = dataset.checksums.values();
+            status.published = inline.filter(|value| value.starts_with(prefix)).count();
+        }
+        Some(status)
     }
 
     /// M3d-3b (ordre #10 7314905888 §2) — tous les workers inscrits, avec leur
@@ -8417,6 +8447,7 @@ impl CaptureManager {
             owner_state
                 .n3_epochs_beyond_limit
                 .store(beyond_limit, Ordering::Relaxed);
+            owner_state.n3_pending.store(0, Ordering::Relaxed);
             // R1 — une ligne par cycle, comptes par code.
             if beyond_limit > 0 || !refusals.is_empty() {
                 eprintln!(
