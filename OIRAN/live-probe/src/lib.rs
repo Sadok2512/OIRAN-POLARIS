@@ -90,6 +90,9 @@ pub const LEGACY_LOCAL_PROBE_ID: &str = "oiran-vprobe-local-01";
 // The serialized aggregate decoder version tracks the event format, not the
 // live-probe release. M2 does not change either aggregate decoder.
 const AGGREGATE_EVENT_DECODER_VERSION: &str = "0.7.12";
+/// X4c-2 — préfixe d'une époque N3 en ligne ; à remplacer par
+/// `event_schema::INLINE_N3_CAPTURE_PREFIX` à la fusion de X2a.
+const INLINE_N3_CAPTURE_PREFIX: &str = "n3:";
 const VTAP_PROBE_NOT_DECLARED: &str = "VTAP_PROBE_NOT_DECLARED";
 const MIN_CAPTURE_BYTES: u64 = 1024 * 1024;
 /// Reserve kept free during the per-candidate eviction / budget guards so
@@ -14554,7 +14557,14 @@ fn continuous_activity(
             }
         }
     }
+    // X4c-2 (ordre #10 7319794147) — un jeu N3 en ligne seul n'a pas de
+    // session : ses contextes d'exécution sont ceux du jeu de contrôle, auquel
+    // ses époques sont jointes.
+    let inline_n3_only = events
+        .iter()
+        .all(|event| event.capture_id.starts_with(INLINE_N3_CAPTURE_PREFIX));
     let bindings = runtime_evidence
+        .filter(|_| !inline_n3_only)
         .and_then(|path| load_runtime_pdu_bindings(path, started, observed_epoch_ms).ok())
         .unwrap_or_default();
     let mut contexts = Vec::new();
@@ -19515,6 +19525,98 @@ mod tests {
         assert_eq!(last, Some(10_004));
         assert_eq!(fresh, 4);
         assert!(contexts.is_empty(), "IP-only traffic is not a PDU context");
+    }
+
+    /// X4c-2 (ordre #10 7319794147) — un jeu N3 en ligne seul ne crée ni
+    /// contexte, ni session, ni flux d'exécution, preuve du lab présente ; un
+    /// jeu de contrôle auquel des époques sont jointes garde ses contextes.
+    #[test]
+    fn an_inline_n3_dataset_alone_creates_no_session_x4c2() {
+        let started = 10_000;
+        let observed = 10_010;
+        let root = temporary_root("x4c2-n3-only");
+        let evidence = root.join("pdu-bindings.json");
+        let bindings = [
+            ("UE-01", "oiran-lab-ueransim-ue-1", "10.46.0.4"),
+            ("UE-02", "polaris-control-ue-02", "10.46.0.5"),
+            ("UE-03", "polaris-control-ue-03", "10.46.0.6"),
+        ]
+        .into_iter()
+        .map(|(ue, container, ip)| {
+            serde_json::json!({
+                "internal_ue_id":ue,"container":container,"interface":"uesimtun0","ue_ip":ip,
+                "process_state":"RUNNING","registration_state":"REGISTERED",
+                "pdu_session_state":"ACTIVE","pdu_session_id":"1",
+                "status_provenance":"nr-cli status","pdu_provenance":"nr-cli ps-list",
+                "tunnel_provenance":"ip -json address show dev uesimtun0"
+            })
+        })
+        .collect::<Vec<_>>();
+        fs::write(
+            &evidence,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version":"1.0","observed_epoch_ms":observed,
+                "source":"POLARIS_API+UERANSIM_NR_CLI","bindings":bindings
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        let gpdus = ["10.46.0.4", "10.46.0.5", "10.46.0.6"].map(|ip| {
+            let id = format!("gpdu-{ip}");
+            event_json(&id, epoch, observed, "GTP-U", "G-PDU", Some(ip))
+        });
+        let control = event_json("n2", "sha256:n2", observed, "NGAP", "Paging", None);
+        let load = |values: &[serde_json::Value]| {
+            let lines = values.iter().map(|value| value.to_string());
+            let jsonl = lines.collect::<Vec<_>>().join("\n");
+            session_engine::load_jsonl(std::io::Cursor::new(jsonl)).unwrap()
+        };
+        let contexts = |events: &[session_engine::EventRecord]| {
+            continuous_activity(events, Some(started), observed, Some(&evidence))
+                .2
+                .len()
+        };
+        let mut alone = load(&gpdus);
+        let mut joined = gpdus.to_vec();
+        joined.push(control);
+        assert_eq!((contexts(&alone), contexts(&load(&joined))), (0, 3));
+        // L'activité du jeu N3, elle, reste comptée.
+        let (last, fresh, _) =
+            continuous_activity(&alone, Some(started), observed, Some(&evidence));
+        assert_eq!((last, fresh), (Some(observed), 3));
+        let discovery = discover_sessions(&mut alone);
+        assert!(discovery.ue_contexts.is_empty() && discovery.pdu_sessions.is_empty());
+        assert_eq!(discovery.gtpu_tunnels.len(), 3);
+        // Publication : aucun couple de session, événements conservés.
+        let dataset_dir = root.join("dataset");
+        prepare_dataset_directory(&dataset_dir).unwrap();
+        let lines = gpdus.iter().map(|value| value.to_string());
+        write_jsonl(
+            &dataset_dir.join("oiran_events.jsonl"),
+            &lines.collect::<Vec<_>>(),
+        );
+        let dataset = fresh_manager_for_restore(&root)
+            .publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID,
+                CONTINUOUS_DATASET_ID.into(),
+                &dataset_dir,
+                "dataset".into(),
+                None,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                0,
+                None,
+                Vec::new(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(dataset.session_ids.is_empty(), "{:?}", dataset.session_ids);
+        assert_eq!(dataset.event_count, 3);
     }
 
     #[test]
