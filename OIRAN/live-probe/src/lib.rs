@@ -24972,10 +24972,87 @@ Content-Length: 0\r\n\
         );
     }
 
-    /// 2.21.54 test (f) — une capture non-continue (pas de
-    /// `CONTINUOUS_CAPTURE_ID`) **sans** `import_state.json` ne
+    /// M3d-2e (FAIL CLAUDE1 7311050782) — une capture ponctuelle SBI traitée
+    /// après un cycle continu laisse le snapshot HPACK exposé à `/health` tel
+    /// que le cycle continu l'a laissé : son carry vierge n'y fuit pas.
+    #[test]
+    fn a_one_shot_capture_leaves_the_continuous_hpack_snapshot_m3d2e() {
+        let root = temporary_root("m3d2e-hpack-snapshot");
+        let continuous_dir = root.join("pcap-continuous");
+        let one_shot_dir = root.join("pcap-one-shot");
+        fs::create_dir_all(&continuous_dir).unwrap();
+        fs::create_dir_all(&one_shot_dir).unwrap();
+        let (_, name_a) = write_sbi_pcap_sha_named(
+            &continuous_dir,
+            "SBI",
+            &sbi_block1_preface_and_literal_headers(b"/nnrf-nfm/v1/nf-instances/m3d2e-a"),
+        );
+        let (_, name_b) = write_sbi_pcap_sha_named(
+            &continuous_dir,
+            "SBI",
+            &sbi_block1_preface_and_literal_headers(b"/nnrf-nfm/v1/nf-instances/m3d2e-b"),
+        );
+        let (_, name_c) = write_sbi_pcap_sha_named(
+            &one_shot_dir,
+            "SBI",
+            &sbi_block1_preface_and_literal_headers(b"/nnrf-nfm/v1/nf-instances/m3d2e-c"),
+        );
+        let manager = CaptureManager::with_helper_and_interface_root(
+            root.to_path_buf(),
+            false,
+            CaptureHelperClient::new(root.join("helper.sock"), 0),
+            root.to_path_buf(),
+            root.join("pseudonym.key"),
+        )
+        .expect("manager");
+        let continuous_ds = root.join("continuous").join("dataset");
+        let continuous_files: BTreeSet<PathBuf> =
+            [continuous_dir.join(&name_a), continuous_dir.join(&name_b)]
+                .into_iter()
+                .collect();
+        let _ = manager.process_capture_into_selected(
+            CONTINUOUS_CAPTURE_ID,
+            CONTINUOUS_DATASET_ID.to_string(),
+            &continuous_dir,
+            &continuous_ds,
+            continuous_ds.display().to_string(),
+            &sbi_interfaces(),
+            Some(&continuous_files),
+            None,
+        );
+        let after_continuous = manager.hpack_carry_metrics_snapshot();
+        assert!(
+            after_continuous.contains_key("SBI"),
+            "le cycle continu publie son snapshot"
+        );
+        let one_shot_ds = root.join("one-shot").join("dataset");
+        let one_shot_files: BTreeSet<PathBuf> = [one_shot_dir.join(&name_c)].into_iter().collect();
+        let _ = manager.process_capture_into_selected(
+            "live-1764590000000-0002",
+            "ds-one-shot".to_string(),
+            &one_shot_dir,
+            &one_shot_ds,
+            one_shot_ds.display().to_string(),
+            &sbi_interfaces(),
+            Some(&one_shot_files),
+            None,
+        );
+        assert_eq!(
+            manager.hpack_carry_metrics_snapshot(),
+            after_continuous,
+            "une capture ponctuelle ne doit pas réécrire le snapshot HPACK du worker continu"
+        );
+    }
+
+    /// 2.21.54 test (f) — une capture **sans** `import_state.json` ne
     /// perd aucun SBI. Le nombre d'événements SBI émis est le
     /// même qu'avant 2.21.53.
+    ///
+    /// M3d-2e (FAIL CLAUDE1 7311050782, déclaré) — la capture du test
+    /// devient la capture CONTINUE : depuis l'option A, une capture
+    /// ponctuelle décode avec un état neuf qu'elle ne publie plus dans le
+    /// snapshot `/health`. La preuve « aucun SBI perdu hors ring » reste
+    /// lue dans le snapshot, sans `import_state.json` comme avant.
     #[test]
     fn process_capture_into_selected_without_import_state_decodes_all_sbi_files() {
         let root = temporary_root("sbi-no-import-state");
@@ -24997,8 +25074,8 @@ Content-Length: 0\r\n\
         let selected: BTreeSet<PathBuf> =
             [pcap_dir.join(&name_a), pcap_dir.join(&name_b)].into_iter().collect();
         let _ = manager.process_capture_into_selected(
-            "spot",
-            "ds-spot".to_string(),
+            CONTINUOUS_CAPTURE_ID,
+            CONTINUOUS_DATASET_ID.to_string(),
             &pcap_dir,
             &ds_dir,
             ds_dir.display().to_string(),
