@@ -84,6 +84,18 @@ pub(crate) fn epoch_files(source: &EpochSource) -> Result<Vec<(String, Option<St
     Ok(files)
 }
 
+/// X4c-3b — jeu N3 dont les époques publiées entrent dans un jeu de contrôle.
+#[derive(Clone, Debug)]
+pub(crate) struct JoinSource {
+    pub epochs: EpochSource,
+    /// Jeu publié de la sonde N3.
+    pub dataset_dir: PathBuf,
+    /// Les dernières époques publiées seulement. Zéro : inactif (F4).
+    pub max_epochs: usize,
+    /// Événements joints du jeu de contrôle. Zéro : inactif.
+    pub max_events: usize,
+}
+
 /// Refus mémorisés d'un worker : au-delà, refusés de même mais relus.
 pub(crate) const MAX_REMEMBERED_REFUSALS: usize = 4_096;
 

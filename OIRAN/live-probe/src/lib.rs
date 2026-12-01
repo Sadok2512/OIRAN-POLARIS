@@ -12889,6 +12889,19 @@ impl Default for InlineN3ImportLimits {
     }
 }
 
+/// X4c-3b — fragments joints d'un jeu de contrôle, reconnus à leur nom.
+const JOINED_SHARD_PREFIX: &str = "event-shards/shard-joined-";
+
+impl LiveDataset {
+    /// X4c-3b (F1) — événements joints, à retirer des totaux de jeux : ils sont
+    /// aussi dans leur jeu N3.
+    pub fn joined_event_count(&self) -> usize {
+        let joined = self.event_shards.iter();
+        let joined = joined.filter(|shard| shard.path.starts_with(JOINED_SHARD_PREFIX));
+        joined.map(|shard| shard.event_count).sum()
+    }
+}
+
 /// X2b-4 (ordre #10 7326951282) — comptes d'un worker d'époques, pour `/health`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct InlineN3Status {
@@ -13831,6 +13844,10 @@ struct WorkerState {
     vtap_only: AtomicBool,
     /// X2b-4d-3b — époques N3 en ligne à publier (worker N3 seul).
     n3_epochs: Mutex<Option<n3_epoch_store::EpochSource>>,
+    /// X4c-3b — jeux N3 joints à celui de ce worker ; vide : rien n'est joint.
+    n3_join: Mutex<Vec<n3_epoch_store::JoinSource>>,
+    /// X4c-3b — refus de jointure du dernier cycle, par code.
+    n3_join_refused: Mutex<BTreeMap<String, usize>>,
     /// X2b-4d-3b — époques refusées : état du fichier au refus, et code. Comptées
     /// une fois, rouvertes seulement si le fichier change (R2).
     n3_epochs_refused: Mutex<BTreeMap<String, (Option<(u64, i64, i64)>, &'static str)>>,
@@ -13926,6 +13943,8 @@ impl Default for WorkerState {
             vtap_only: AtomicBool::new(false),
             n3_epochs: Mutex::new(None),
             n3_epochs_refused: Mutex::new(BTreeMap::new()),
+            n3_join: Mutex::new(Vec::new()),
+            n3_join_refused: Mutex::new(BTreeMap::new()),
             n3_epochs_read: AtomicU64::new(0),
             n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize::new(0),
             inline_n3: AtomicBool::new(false),
@@ -22166,6 +22185,17 @@ Content-Length: 0\r\n\
                 .unwrap_err(),
             "DATASET_REGISTRATION_CONFLICT"
         );
+        // X4c-3b — source qui porte des époques jointes : refus explicite, ses
+        // arêtes se recalculeraient sans l'appariement.
+        let source_manifest = source.join("dataset/dataset_manifest.json");
+        let mut joined: Value =
+            serde_json::from_slice(&fs::read(&source_manifest).unwrap()).unwrap();
+        joined["event_shards"] = serde_json::json!([{
+            "path": "event-shards/shard-joined-0.jsonl", "sha256": "", "bytes": 0, "event_count": 0
+        }]);
+        fs::write(&source_manifest, serde_json::to_vec(&joined).unwrap()).unwrap();
+        let refused = manager.import_derived_dataset(&import_root, dataset_id, "operator");
+        assert_eq!(refused.unwrap_err(), "DERIVED_SOURCE_JOINED");
     }
 
     // ---------------------------------------------------------------
@@ -25882,6 +25912,162 @@ Content-Length: 0\r\n\
         let unchanged: LiveDataset = serde_json::from_slice(&manifest).unwrap();
         assert_eq!(unchanged.event_shards, local_dataset.event_shards);
         assert_eq!(unchanged.checksums, local_dataset.checksums);
+    }
+
+    /// X4c-3b — jeu de contrôle local, joint aux époques publiées du banc.
+    struct JoinBench {
+        n3: N3EpochBench,
+        local: PathBuf,
+        state: Arc<WorkerState>,
+    }
+
+    impl JoinBench {
+        fn new(label: &str) -> Self {
+            let n3 = N3EpochBench::new(label);
+            let local = n3.manager.local_continuous_worker().base;
+            fs::create_dir_all(local.join("pcap")).unwrap();
+            let state = n3.manager.local_worker_state();
+            Self { n3, local, state }
+        }
+
+        fn join(&self, max_epochs: usize, max_events: usize) {
+            let source = crate::n3_epoch_store::JoinSource {
+                epochs: self.n3.source.clone(),
+                dataset_dir: self.n3.base.join("dataset"),
+                max_epochs,
+                max_events,
+            };
+            *self.state.n3_join.lock().unwrap() = vec![source];
+        }
+
+        /// Un cycle du contrôle, sur la capture N2 du jeu de référence au
+        /// premier appel.
+        fn cycle(&self) -> Result<LiveDataset, String> {
+            let segment = self.local.join("pcap/N2.pcap-source.pcapng");
+            let mut files = BTreeSet::new();
+            if !segment.exists() {
+                let (_, _, reference) = corpus_0_7_0();
+                fs::copy(reference.join("N2.pcapng"), &segment).unwrap();
+                files.insert(segment);
+            }
+            self.n3.cycle_of(&self.local, &files)
+        }
+
+        fn refusals(&self) -> BTreeMap<String, usize> {
+            self.state.n3_join_refused.lock().unwrap().clone()
+        }
+    }
+
+    /// Noms des époques jointes d'un jeu.
+    fn x4c3_joined(dataset: &LiveDataset) -> Vec<String> {
+        let names = dataset.checksums.keys();
+        let joined = names.filter_map(|name| name.strip_prefix("joined:"));
+        joined.map(str::to_owned).collect()
+    }
+
+    /// X4c-3b (F1, F4) — une époque publiée du jeu N3 entre une fois dans le jeu
+    /// de contrôle, dans un fragment à part : cycle suivant, état d'import perdu,
+    /// fragment orphelin d'un arrêt avant le manifeste. Une époque écrite mais
+    /// non publiée n'entre pas, et le jeu N3 ne change pas.
+    #[test]
+    fn a_published_epoch_is_joined_exactly_once_x4c3b() {
+        let bench = JoinBench::new("x4c3b-once");
+        let (first, first_file, first_count) = bench.n3.write(0);
+        let (_, second_file, second_count) = bench.n3.write(1);
+        let published = bench.n3.cycle().unwrap();
+        let (_, third_file, third_count) = bench.n3.write(2);
+        bench.join(10, 10_000);
+        let dataset = bench.cycle().unwrap();
+        let key = x2b4d3_key(&first_file);
+        let keys = vec![key.clone(), x2b4d3_key(&second_file)];
+        assert_eq!(x4c3_joined(&dataset), keys);
+        let value = dataset.checksums.get(&format!("joined:{key}"));
+        assert_eq!(value, Some(&first));
+        let joined = first_count + second_count;
+        assert_eq!(dataset.joined_event_count(), joined);
+        assert!(dataset.event_count > joined);
+        assert_eq!(dataset.event_shards.len(), 2);
+        assert_eq!(dataset.event_shards[1].capture_ends.len(), 2);
+        for _ in 0..2 {
+            let again = bench.cycle().unwrap();
+            assert_eq!(again.event_shards, dataset.event_shards);
+            assert_eq!(again.event_count, dataset.event_count);
+            let _ = fs::remove_file(bench.local.join("import_state.json"));
+        }
+        // Les événements joints sont ceux du jeu N3, à l'octet.
+        let shards = bench.local.join("dataset");
+        let copied = fs::read_to_string(shards.join(&dataset.event_shards[1].path)).unwrap();
+        let original = [&first_file, &second_file].map(|file| fs::read_to_string(file).unwrap());
+        assert_eq!(copied, original.concat());
+        // Arrêt après le renommage du fragment, avant le manifeste.
+        bench.n3.cycle().unwrap();
+        let lines = fs::read(&third_file).unwrap();
+        let sha = sha256_hex(&lines);
+        let orphan = format!("event-shards/shard-joined-{:020}-{}.jsonl", 2, &sha[..16]);
+        fs::write(bench.local.join("dataset").join(&orphan), &lines).unwrap();
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(dataset.joined_event_count(), joined + third_count);
+        assert_eq!(dataset.event_shards.len(), 3);
+        assert_eq!(dataset.event_shards[2].path, orphan);
+        assert!(bench.refusals().is_empty());
+        let manifest = fs::read(bench.n3.base.join("dataset/dataset_manifest.json")).unwrap();
+        let n3: LiveDataset = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(n3.event_shards[0], published.event_shards[0]);
+        assert_eq!(n3.joined_event_count(), 0);
+    }
+
+    /// X4c-3b (F4) — sans source, ou à zéro, rien n'est joint ; bornes par époque
+    /// et par événements, fichier absent et manifeste illisible : refus compté,
+    /// jeu de contrôle publié, rien de purgé.
+    #[test]
+    fn a_join_is_bounded_and_refuses_without_purging_x4c3b() {
+        let prepared = |label: &str| {
+            let bench = JoinBench::new(label);
+            let epochs = [0, 1].map(|minute| bench.n3.write(minute));
+            bench.n3.cycle().unwrap();
+            (bench, epochs)
+        };
+        let (bench, _) = prepared("x4c3b-inactive");
+        let alone = bench.cycle().unwrap();
+        bench.join(0, 0);
+        let zero = bench.cycle().unwrap();
+        for dataset in [&alone, &zero] {
+            assert_eq!(dataset.joined_event_count(), 0);
+        }
+        assert_eq!(zero.event_shards, alone.event_shards);
+        assert!(bench.refusals().is_empty());
+        // Les dernières époques seulement : la plus ancienne n'entre jamais.
+        let (bench, epochs) = prepared("x4c3b-last");
+        bench.join(1, 10_000);
+        for _ in 0..2 {
+            let dataset = bench.cycle().unwrap();
+            assert_eq!(x4c3_joined(&dataset), vec![x2b4d3_key(&epochs[1].1)]);
+            assert_eq!(dataset.joined_event_count(), epochs[1].2);
+        }
+        // Événements joints du jeu : la seconde ne tient pas.
+        let (bench, epochs) = prepared("x4c3b-events");
+        bench.join(10, epochs[0].2 + epochs[1].2 - 1);
+        let full = BTreeMap::from([("N3_JOIN_EVENTS".to_owned(), 1)]);
+        for _ in 0..2 {
+            let dataset = bench.cycle().unwrap();
+            assert_eq!(dataset.joined_event_count(), epochs[0].2);
+            assert_eq!(bench.refusals(), full);
+        }
+        // Époque nommée au manifeste, fichier absent.
+        let (bench, epochs) = prepared("x4c3b-missing");
+        fs::remove_file(&epochs[0].1).unwrap();
+        bench.join(10, 10_000);
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(x4c3_joined(&dataset), vec![x2b4d3_key(&epochs[1].1)]);
+        let missing = BTreeMap::from([("N3_EPOCH_FILE".to_owned(), 1)]);
+        assert_eq!(bench.refusals(), missing);
+        // Manifeste N3 illisible : rien de plus, rien de moins.
+        let manifest = bench.n3.base.join("dataset/dataset_manifest.json");
+        fs::write(&manifest, b"{").unwrap();
+        let after = bench.cycle().unwrap();
+        assert_eq!(after.event_shards, dataset.event_shards);
+        let unreadable = BTreeMap::from([("N3_JOIN_MANIFEST".to_owned(), 1)]);
+        assert_eq!(bench.refusals(), unreadable);
     }
 
     /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
