@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — in-line N3 aggregation, step X1 (programme X, order #10 7316872544 §3)
+
+- The GTP-U flow aggregator (`N3FlowAggregator`: one event per `(message_type, teid, direction)` for N3, S1-U and S5-U, with its counters) moves out of `lib.rs` unchanged into the public module `live_probe::n3_aggregate`, so the in-line N3 path (X3 to X5) can use it outside the import loop. `observe`, `finish`, `len`, `is_empty` and `MAX_N3_FLOW_AGGREGATES` are public; the code is moved verbatim (visibility and doc comments only). No behaviour change: the continuous publication calls the same code. Guard: the extracted aggregator, used alone on the N3 fixture with the same `capture_id`, gives exactly the published N3 aggregate lines (`event_id`, counters, `qfi`, references, probe).
+- Declared: no new crate, so `Cargo.lock` is untouched; feeding the aggregator from a classified packet instead of a decoded event is left to the in-line lots (its direction and `ue_ip` rules come from the GTP-U decoder and need their own parity guard).
+
 ## Unreleased — multi-probe supervision in `/health` (lot M3d-3b, order #10 7314905888 §2)
 
 - With **more than one** continuous worker, `/health` gains `data.continuous_workers[]`: `capture_id`, `probe_id`, `dataset_id`, `state` (the worker job state, `null` if never started) and `vtap_only`, sorted by `capture_id`. A non-local worker that is blocked or failed is now visible here, not only on its own job (M3d-2 open item, CLAUDE1 7311239705 remark 1). With a single worker the field is absent: the single-probe shape of `/health` is unchanged. `CaptureManager::continuous_workers()`.
