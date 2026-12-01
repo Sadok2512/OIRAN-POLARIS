@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — AF_XDP receive rings, in memory, step X4b-1 (programme X, order #13)
+
+- `live_probe::xsk_ring`: RX and fill rings and UMEM of an XSK socket, without any system call. A descriptor is read only if it names a frame the kernel holds, whole in that frame, without options; otherwise it is counted. Nothing calls it.
+
 ## Unreleased — keys of the removed joined copies, step X4c-3e (programme X, Sadok 7328013381)
 
 - A `joined:` key leaves the control manifest together with the joined copy that the retention removes, in the same publication. No effect while nothing is joined.

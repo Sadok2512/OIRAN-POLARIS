@@ -77,37 +77,135 @@ pub struct XskReceiver {
 }
 
 impl XskReceiver {
+    /// Offre d'abord toutes les trames au noyau.
+    ///
     /// # Safety
-    /// Voir X4b-1.
+    ///
+    /// Tant que le récepteur vit : les pointeurs sont valides et alignés (les
+    /// deux compteurs sur 4 octets, les entrées sur 8) ; `rx` a `size` entrées
+    /// de 16 octets, `fill` `size` de 8, `umem.base` `frames * frame_bytes`
+    /// octets. Le noyau seul écrit à côté, selon le protocole XSK ; nul autre
+    /// code n'y accède.
     pub unsafe fn from_raw(
         rx: RingPointers,
         fill: RingPointers,
         umem: UmemPointers,
     ) -> Result<Self, &'static str> {
-        Ok(Self {
+        if !rx.size.is_power_of_two() || !fill.size.is_power_of_two() {
+            return Err("XSK_RING_SIZE");
+        }
+        // Toutes les trames tiennent dans `fill` : une trame rendue y a sa place.
+        if !umem.frame_bytes.is_power_of_two() || umem.frames == 0 || umem.frames > fill.size {
+            return Err("XSK_UMEM");
+        }
+        let mut receiver = Self {
             rx,
             fill,
             umem,
-            rx_consumed: 0,
-            fill_produced: 0,
-            kernel_owns: Vec::new(),
-            returned: Vec::new(),
+            rx_consumed: RingPointers::counter(rx.consumer).load(Ordering::Acquire),
+            fill_produced: RingPointers::counter(fill.producer).load(Ordering::Acquire),
+            kernel_owns: vec![false; umem.frames as usize],
+            returned: Vec::with_capacity(umem.frames as usize),
             counters: XskCounters::default(),
-        })
+        };
+        for frame in 0..umem.frames {
+            receiver.give_back(frame);
+        }
+        receiver.publish_fill();
+        Ok(receiver)
     }
 
     pub fn counters(&self) -> XskCounters {
         self.counters
     }
 
+    /// Remet au puits au plus `max` paquets, dans l'ordre. Une erreur du puits
+    /// arrête la remise : son paquet est perdu et compté, les suivants restent
+    /// dans l'anneau.
     pub fn drain(
         &mut self,
-        _max: usize,
-        _now_ns: i128,
-        _counters: &mut SourceCounters,
-        _sink: &mut PacketSink<'_>,
+        max: usize,
+        now_ns: i128,
+        counters: &mut SourceCounters,
+        sink: &mut PacketSink<'_>,
     ) -> Result<usize, String> {
-        Ok(0)
+        let produced = RingPointers::counter(self.rx.producer).load(Ordering::Acquire);
+        let ready = produced.wrapping_sub(self.rx_consumed);
+        if ready > self.rx.size {
+            return Err("XSK_RX_RING".into());
+        }
+        let mut packets = 0;
+        let mut result = Ok(());
+        for _ in 0..ready {
+            if packets == max || result.is_err() {
+                break;
+            }
+            let entry = self.rx.entry(self.rx_consumed, DESCRIPTOR_BYTES);
+            self.rx_consumed = self.rx_consumed.wrapping_add(1);
+            // SAFETY : entrée de l'anneau, publiée par le noyau (Acquire).
+            let (address, length, options) = unsafe {
+                (
+                    entry.cast::<u64>().read(),
+                    entry.add(8).cast::<u32>().read(),
+                    entry.add(12).cast::<u32>().read(),
+                )
+            };
+            let frame_bytes = u64::from(self.umem.frame_bytes);
+            let frame = u32::try_from(address / frame_bytes).ok();
+            let held = |frame: &u32| self.kernel_owns.get(*frame as usize) == Some(&true);
+            let Some(frame) = frame.filter(held) else {
+                self.counters.foreign_frames += 1;
+                continue;
+            };
+            self.kernel_owns[frame as usize] = false;
+            if options != 0 {
+                self.counters.unsupported_options += 1;
+            } else if address % frame_bytes + u64::from(length) > frame_bytes {
+                self.counters.oversized += 1;
+            } else {
+                // SAFETY : paquet entier dans une trame que le noyau vient de
+                // rendre, et qu'il ne reprend qu'après `publish_fill`.
+                let bytes = unsafe {
+                    let start = self.umem.base.add(address as usize);
+                    std::slice::from_raw_parts(start, length as usize)
+                };
+                result = sink(SourcePacket {
+                    timestamp_ns: now_ns,
+                    captured_length: length,
+                    original_length: length,
+                    bytes,
+                });
+                if result.is_ok() {
+                    packets += 1;
+                    counters.packets += 1;
+                    counters.bytes += u64::from(length);
+                } else {
+                    counters.sink_aborted_packets += 1;
+                }
+            }
+            self.give_back(frame);
+        }
+        RingPointers::counter(self.rx.consumer).store(self.rx_consumed, Ordering::Release);
+        self.publish_fill();
+        result.map(|()| packets)
+    }
+
+    /// Écrit la trame dans `fill` ; le noyau ne la voit qu'à `publish_fill`.
+    fn give_back(&mut self, frame: u32) {
+        let entry = self.fill.entry(self.fill_produced, FILL_BYTES);
+        let address = u64::from(frame) * u64::from(self.umem.frame_bytes);
+        // SAFETY : entrée libre de `fill` : chaque trame y est au plus une fois,
+        // et il a au moins autant d'entrées que de trames.
+        unsafe { entry.cast::<u64>().write(address) };
+        self.fill_produced = self.fill_produced.wrapping_add(1);
+        self.returned.push(frame);
+    }
+
+    fn publish_fill(&mut self) {
+        for frame in self.returned.drain(..) {
+            self.kernel_owns[frame as usize] = true;
+        }
+        RingPointers::counter(self.fill.producer).store(self.fill_produced, Ordering::Release);
     }
 }
 
