@@ -556,7 +556,17 @@ impl AppState {
                     .clone()
                     .ok_or("OIRAN_CONTINUOUS_IMPORT_SOURCE is required")?;
                 let allowed = FsPath::new("/var/lib/docker/volumes/oiran_lab_pcap/_data");
-                if source != allowed {
+                // M3d-2f-ii — ou la `source_root` déclarée de la sonde locale
+                // (égale à cette source, vérifié au chargement en 2c-i).
+                let identity = capture_manager.probe_identity();
+                let declared = identity
+                    .source_root(identity.local_id())
+                    .is_some_and(|root| {
+                        source
+                            .canonicalize()
+                            .is_ok_and(|canonical| canonical == root)
+                    });
+                if source != allowed && !declared {
                     return Err(
                         "continuous import source is not the allowlisted lab collector volume"
                             .into(),
@@ -572,6 +582,24 @@ impl AppState {
                     .saturating_add(64 * 1024 * 1024),
             );
             capture_manager.start_continuous_import(continuous)?;
+            // M3d-2f-ii (ordre #10 7310486995) — un worker par sonde NON locale
+            // qui déclare une `source_root`, avec les mêmes bornes.
+            let identity = capture_manager.probe_identity();
+            let declared: Vec<(String, PathBuf)> = identity
+                .source_roots()
+                .filter(|(probe, _)| *probe != identity.local_id())
+                .map(|(probe, root)| (probe.to_owned(), root.to_path_buf()))
+                .collect();
+            for (probe, root) in declared {
+                let mut worker = ContinuousImportConfig::bounded(root);
+                worker.max_segment_bytes = config.continuous_max_segment_bytes;
+                worker.max_owned_bytes = worker.max_owned_bytes.max(
+                    config
+                        .continuous_max_segment_bytes
+                        .saturating_add(64 * 1024 * 1024),
+                );
+                capture_manager.start_continuous_import_for_probe(&probe, worker)?;
+            }
         }
         Self::load_with_capture_manager(config, capture_manager)
     }
@@ -1726,11 +1754,13 @@ fn compute_health_counters(state: &AppState) -> Value {
     let mut ue_context_count = state.inner.discovery.ue_contexts.len();
     let mut dataset = state.inner.manifest.get("scenario_id").cloned();
     if published_session_count == 0 {
-        if let Some(live) = state
+        // M3d-2f-ii — le jeu du worker de la sonde locale.
+        let local_dataset_id = state
             .inner
             .capture_manager
-            .dataset(live_probe::CONTINUOUS_DATASET_ID)
-        {
+            .local_continuous_worker()
+            .dataset_id;
+        if let Some(live) = state.inner.capture_manager.dataset(&local_dataset_id) {
             source_events = source_events.saturating_add(live.event_count);
             published_session_count =
                 published_session_count.saturating_add(live.session_ids.len());
@@ -1847,19 +1877,36 @@ async fn health_response(state: &AppState, first_wait: std::time::Duration) -> J
     // définitivement exclus des cycles. `items` est capée à 32 (plus
     // récent en premier) pour ne pas gonfler la payload de health ;
     // le journal complet reste sur disque.
-    let quarantine_snapshot = state.inner.capture_manager.quarantined_segments_snapshot();
+    // M3d-2f-ii (arbitrage 7310486995 §1) — union des quarantaines de tous
+    // les workers. `capture_id` n'est ajouté qu'aux entrées d'un worker NON
+    // local : sans seconde sonde, la forme de `/health` est inchangée.
+    let local_capture_id = state
+        .inner
+        .capture_manager
+        .local_continuous_worker()
+        .capture_id;
+    let quarantine_snapshot = state
+        .inner
+        .capture_manager
+        .quarantined_segments_by_capture_snapshot();
     let count = quarantine_snapshot.len();
     let mut items: Vec<Value> = quarantine_snapshot
         .into_iter()
-        .map(|((source_path, source_size_bytes, source_sha256), entry)| {
-            json!({
-                "source_path": source_path,
-                "source_size_bytes": source_size_bytes,
-                "source_sha256": source_sha256,
-                "error_code": entry.error_code,
-                "quarantined_epoch_ms": entry.quarantined_epoch_ms,
-            })
-        })
+        .map(
+            |(capture_id, (source_path, source_size_bytes, source_sha256), entry)| {
+                let mut item = json!({
+                    "source_path": source_path,
+                    "source_size_bytes": source_size_bytes,
+                    "source_sha256": source_sha256,
+                    "error_code": entry.error_code,
+                    "quarantined_epoch_ms": entry.quarantined_epoch_ms,
+                });
+                if capture_id != local_capture_id {
+                    item["capture_id"] = json!(capture_id);
+                }
+                item
+            },
+        )
         .collect();
     items.sort_by(|a, b| {
         b["quarantined_epoch_ms"]
@@ -1995,11 +2042,13 @@ async fn health_response(state: &AppState, first_wait: std::time::Duration) -> J
 /// publication aboutie (`last_ingested_epoch_ms`, posé juste après
 /// `manifest-swap-complete` et persisté dans `job.json`).
 fn continuous_import_health(state: &AppState, now_ms: u64) -> Value {
-    let Some(job) = state
+    // M3d-2f-ii — le job du worker de la sonde locale.
+    let local_capture_id = state
         .inner
         .capture_manager
-        .get(live_probe::CONTINUOUS_CAPTURE_ID)
-    else {
+        .local_continuous_worker()
+        .capture_id;
+    let Some(job) = state.inner.capture_manager.get(&local_capture_id) else {
         return json!({"present": false});
     };
     let blocked = job.state == live_probe::CaptureState::Blocked;
@@ -2983,11 +3032,11 @@ fn dataset_values(state: &AppState) -> Vec<Value> {
                     "capture_end_timestamp":job.as_ref().and_then(|item|item.ended_epoch_ms),
                     "ingestion_status":dataset.state,
                     "ingestion_generation":1,
-                    "session_count":if dataset.capture_id == live_probe::CONTINUOUS_CAPTURE_ID {active_contexts} else {dataset.session_ids.len()},
-                    "session_ids":if dataset.capture_id == live_probe::CONTINUOUS_CAPTURE_ID {active_session_ids} else {dataset.session_ids.clone()},
-                    "historical_context_session_count":if dataset.capture_id == live_probe::CONTINUOUS_CAPTURE_ID {historical_contexts} else {0},
+                    "session_count":if live_probe::is_continuous_capture_id(&dataset.capture_id) {active_contexts} else {dataset.session_ids.len()},
+                    "session_ids":if live_probe::is_continuous_capture_id(&dataset.capture_id) {active_session_ids} else {dataset.session_ids.clone()},
+                    "historical_context_session_count":if live_probe::is_continuous_capture_id(&dataset.capture_id) {historical_contexts} else {0},
                     "ue_context_count":dataset.discovery.as_ref().map(|value|value.ue_contexts.len()),
-                    "pdu_session_count":if dataset.capture_id == live_probe::CONTINUOUS_CAPTURE_ID {active_contexts} else {dataset.session_ids.len()},
+                    "pdu_session_count":if live_probe::is_continuous_capture_id(&dataset.capture_id) {active_contexts} else {dataset.session_ids.len()},
                     "event_count":dataset.event_count,
                     "normalized_event_count":dataset.event_count,
                     "packet_count":packet_count,
@@ -4048,7 +4097,7 @@ fn live_session_summary(dataset: &live_probe::LiveDataset, flow: &CallFlow) -> V
         .unwrap_or("UNKNOWN");
     json!({
         "session_id":flow.session_id,"dataset_id":dataset.dataset_id,"ue_context_id":discovered.map(|session|session.ue_context_id.clone()),
-        "dataset_kind":if dataset.dataset_id.starts_with("derived-") {"DERIVED"} else if dataset.dataset_id.starts_with("recovered-dataset-") {"RECOVERED"} else if dataset.capture_id == live_probe::CONTINUOUS_CAPTURE_ID && !fresh_flow {"HISTORICAL"} else {"CAPTURED_LIVE"},
+        "dataset_kind":if dataset.dataset_id.starts_with("derived-") {"DERIVED"} else if dataset.dataset_id.starts_with("recovered-dataset-") {"RECOVERED"} else if live_probe::is_continuous_capture_id(&dataset.capture_id) && !fresh_flow {"HISTORICAL"} else {"CAPTURED_LIVE"},
         "technology":flow.technology,"ue_pseudonym":ue_pseudonym,"pdu_session_id":runtime.map(|context|context.pdu_session_id.as_str()).or_else(||discovered.map(|session|session.pdu_session_id.as_str())),"serving_node":serving_node,"serving_ran_node":serving_ran_node,"core_node":core_node,
         "procedure":flow.procedures.iter().map(|procedure|procedure.name.as_str()).collect::<Vec<_>>().join(" + "),
         "start_timestamp":flow.start_timestamp,"end_timestamp":flow.end_timestamp,"interfaces":flow.interfaces,
@@ -4056,7 +4105,7 @@ fn live_session_summary(dataset: &live_probe::LiveDataset, flow: &CallFlow) -> V
         "background_event_count":flow.accounting.background_events,"correlation_status":flow.correlation_status.get("E2E"),
         "decode_completeness":{"decoded":decoded,"partial":partial,"unresolved_fields":flow.unresolved_fields},
         "runtime_evidence":runtime.map(|context|json!({"observed_epoch_ms":context.observed_epoch_ms,"provenance":context.provenance,"correlation_status":context.correlation_status,"ue_ip":context.ue_ip,"teids":context.teids,"directions":context.directions})),
-        "state":if dataset.capture_id == live_probe::CONTINUOUS_CAPTURE_ID && !fresh_flow {"HISTORICAL_CONTEXT"} else if fresh_flow {"ACTIVE_WITH_USER_PLANE"} else {"UNKNOWN"}
+        "state":if live_probe::is_continuous_capture_id(&dataset.capture_id) && !fresh_flow {"HISTORICAL_CONTEXT"} else if fresh_flow {"ACTIVE_WITH_USER_PLANE"} else {"UNKNOWN"}
     })
 }
 
@@ -4489,10 +4538,16 @@ fn published_session_count_snapshot(state: &AppState) -> u64 {
     if flows > 0 {
         return flows;
     }
+    // M3d-2f-ii — le jeu du worker de la sonde locale.
+    let local_dataset_id = state
+        .inner
+        .capture_manager
+        .local_continuous_worker()
+        .dataset_id;
     state
         .inner
         .capture_manager
-        .dataset(live_probe::CONTINUOUS_DATASET_ID)
+        .dataset(&local_dataset_id)
         .map(|live| live.session_ids.len() as u64)
         .unwrap_or(0)
 }

@@ -1032,6 +1032,13 @@ impl ProbeIdentity {
         self
     }
 
+    /// M3d-2f-ii — toutes les racines source déclarées, par sonde.
+    pub fn source_roots(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.sources
+            .iter()
+            .map(|(probe, root)| (probe.as_str(), root.as_path()))
+    }
+
     /// M3d-2a — racine source déclarée de `probe_id`, s'il y en a une.
     pub fn source_root(&self, probe_id: &str) -> Option<&Path> {
         self.sources.get(probe_id).map(PathBuf::as_path)
