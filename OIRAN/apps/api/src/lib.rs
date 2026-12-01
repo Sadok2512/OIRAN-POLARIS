@@ -7819,7 +7819,8 @@ fn resolve_source_path(state: &AppState, source: &str) -> PathBuf {
 
 /// X2b-2b (ordre #10 7324210516, C1) — le numéro d'un paquet est son rang dans
 /// le fichier de capture, sauf pour une époque N3 en ligne, où c'est son ordre
-/// d'arrivée : sans index, aucun lecteur ne le cherche dans un fichier.
+/// d'arrivée. La dissection le cherche par l'index du fichier
+/// (`n3_epoch_index`) ; les identités ne lisent aucun paquet d'époque.
 fn packet_number_is_file_rank(capture_id: &str) -> bool {
     !capture_id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX)
 }
@@ -10178,12 +10179,28 @@ fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u6
         Ok(owners) => owners,
         Err(response) => return response,
     };
-    if !owners.is_empty() && !packet_number_is_file_rank(capture_id) {
-        return api_error(
+    // X2b-2d — le rang dans le fichier, seul numéro donné à tshark.
+    let rank_in = |path: &FsPath| {
+        if packet_number_is_file_rank(capture_id) {
+            Some(packet_number)
+        } else {
+            n3_epoch_index::epoch_packet_rank(path, packet_number)
+        }
+    };
+    let not_kept = || {
+        api_error(
             StatusCode::NOT_FOUND,
             "PACKET_NOT_KEPT",
             "in-line N3 packet is not kept in a readable capture file",
-        );
+        )
+    };
+    if !owners.is_empty()
+        && !packet_number_is_file_rank(capture_id)
+        && !owners.values().any(|(_, packet)| {
+            packet_source_path(state, packet).is_some_and(|path| rank_in(&path).is_some())
+        })
+    {
+        return not_kept();
     }
     if owners.len() > 1 {
         let mut digest = None;
@@ -10218,7 +10235,10 @@ fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u6
             "capture source is unavailable",
         );
     };
-    let filter = format!("frame.number == {packet_number}");
+    let Some(rank) = rank_in(&source) else {
+        return not_kept();
+    };
+    let filter = format!("frame.number == {rank}");
     let result = Command::new("tshark")
         .args(["-n", "-r"])
         .arg(source)

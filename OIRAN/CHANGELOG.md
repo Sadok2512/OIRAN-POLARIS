@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — in-line N3 packets read through the epoch index, step X2b-2d (programme X, order #10 7325136321)
+
+- `/packets/:capture/:number/dissect` reads an in-line N3 packet: the API finds the block that carries the arrival number (`epb_packetid`) and gives its rank, never the number, to TShark. Headers only, file and blocks capped. A number absent or carried twice, an unknown block type, or any malformed file answers `PACKET_NOT_KEPT`. The identity extraction still reads no in-line N3 packet. File captures are unchanged.
+
 ## Unreleased — kept packets of an in-line N3 epoch and their pcapng file, step X2b-2c (programme X, order #10 7324806286)
 
 - New module `live-probe/src/n3_epoch_file.rs`, called by nothing yet. A packet's number is its arrival order in the epoch, from one counter. Kept packets are cut at 128 bytes and capped per epoch, refusals counted. The pcapng file carries the number in the `epb_packetid` option of each block; it is written 0600, complete before it takes its name, and never replaces a file.

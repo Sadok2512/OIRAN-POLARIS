@@ -7,19 +7,143 @@
 //! pas d'index : un bloc inconnu n'est pas sauté, tshark peut le compter.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
+/// Taille d'un fichier d'époque : au-delà, pas d'index.
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Blocs de toute sorte : au-delà, pas d'index.
+const MAX_BLOCKS: usize = 131_072;
+/// Un bloc porte au plus 128 octets de paquet et quelques options.
+const MAX_BLOCK_BYTES: usize = 4 * 1024;
+
+const SECTION: u32 = 0x0a0d_0d0a;
+const INTERFACE: u32 = 1;
+const NAME_RESOLUTION: u32 = 4;
+const INTERFACE_STATISTICS: u32 = 5;
+const ENHANCED_PACKET: u32 = 6;
+const OPTION_END: u16 = 0;
+const OPTION_PACKET_ID: u16 = 5;
+
+/// Rang, à partir de 1, du bloc du paquet `number`. `None` : fichier sans
+/// index, numéro absent ou porté par plusieurs blocs.
 pub(crate) fn epoch_packet_rank(path: &Path, number: u64) -> Option<u64> {
     epoch_packet_ranks(path)?.get(&number).copied()
 }
 
-const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_BLOCKS: usize = 131_072;
-const MAX_BLOCK_BYTES: usize = 4 * 1024;
+fn epoch_packet_ranks(path: &Path) -> Option<BTreeMap<u64, u64>> {
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let length = metadata.len();
+    // Borné même si le fichier grossit pendant la lecture.
+    let mut reader = BufReader::new(file.take(length));
+    let mut position = 0;
+    let mut blocks = 0;
+    let mut interfaces = 0;
+    let mut rank = 0;
+    let mut seen = BTreeMap::<u64, Option<u64>>::new();
+    while position < length {
+        let header = read_bytes::<8>(&mut reader)?;
+        let (kind, total) = (word(&header, 0)?, word(&header, 4)?);
+        let size = usize::try_from(total).ok()?;
+        blocks += 1;
+        let first = blocks == 1;
+        if size < 12
+            || size % 4 != 0
+            || size > MAX_BLOCK_BYTES
+            || blocks > MAX_BLOCKS
+            || first != (kind == SECTION)
+        {
+            return None;
+        }
+        let body = size - 12;
+        match kind {
+            SECTION => {
+                let magic = read_bytes::<4>(&mut reader)?;
+                if word(&magic, 0)? != 0x1a2b_3c4d {
+                    return None;
+                }
+                skip(&mut reader, body.checked_sub(4)?)?;
+            }
+            INTERFACE => {
+                interfaces += 1;
+                skip(&mut reader, body)?;
+            }
+            NAME_RESOLUTION | INTERFACE_STATISTICS => skip(&mut reader, body)?,
+            ENHANCED_PACKET => {
+                rank += 1;
+                let fixed = read_bytes::<20>(&mut reader)?;
+                let captured = usize::try_from(word(&fixed, 12)?).ok()?;
+                let padded = captured.checked_next_multiple_of(4)?;
+                let options = body.checked_sub(20)?.checked_sub(padded)?;
+                if word(&fixed, 0)? >= interfaces {
+                    return None;
+                }
+                skip(&mut reader, padded)?;
+                if let Some(number) = packet_id(&mut reader, options)? {
+                    seen.entry(number)
+                        .and_modify(|rank| *rank = None)
+                        .or_insert(Some(rank));
+                }
+            }
+            _ => return None,
+        }
+        let trailer = read_bytes::<4>(&mut reader)?;
+        if word(&trailer, 0)? != total {
+            return None;
+        }
+        position += u64::from(total);
+    }
+    (blocks > 0 && position == length).then(|| {
+        seen.into_iter()
+            .filter_map(|(number, rank)| Some((number, rank?)))
+            .collect()
+    })
+}
 
-// Preuve : aucun index n'est lu.
-fn epoch_packet_ranks(_path: &Path) -> Option<BTreeMap<u64, u64>> {
-    None
+/// Lit les options d'un bloc de paquet, sur `left` octets exactement. `None` :
+/// options malformées ; `Some(None)` : pas de numéro.
+fn packet_id(reader: &mut impl Read, mut left: usize) -> Option<Option<u64>> {
+    let mut found = None;
+    while left > 0 {
+        let header = read_bytes::<4>(reader)?;
+        left = left.checked_sub(4)?;
+        let code = u16::from_le_bytes([header[0], header[1]]);
+        let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let padded = length.next_multiple_of(4);
+        left = left.checked_sub(padded)?;
+        match code {
+            OPTION_END if length == 0 && left == 0 => {}
+            OPTION_END => return None,
+            OPTION_PACKET_ID if length == 8 && found.is_none() => {
+                found = Some(u64::from_le_bytes(read_bytes::<8>(reader)?));
+            }
+            OPTION_PACKET_ID => return None,
+            _ => skip(reader, padded)?,
+        }
+    }
+    Some(found)
+}
+
+fn word(bytes: &[u8], at: usize) -> Option<u32> {
+    let raw = bytes.get(at..at + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(raw))
+}
+
+fn read_bytes<const N: usize>(reader: &mut impl Read) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    reader.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn skip(reader: &mut impl Read, bytes: usize) -> Option<()> {
+    let wanted = bytes as u64;
+    let copied = std::io::copy(&mut reader.take(wanted), &mut std::io::sink()).ok()?;
+    (copied == wanted).then_some(())
 }
 
 #[cfg(test)]
