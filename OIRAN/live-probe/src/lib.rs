@@ -8313,6 +8313,7 @@ impl CaptureManager {
                     Some(_) if published.contains_key(&name) => "N3_EPOCH_KEY",
                     Some(_) if epochs >= source.max_epochs => "N3_EPOCH_LIMIT",
                     Some(epoch) => {
+                        owner_state.n3_epochs_read.fetch_add(1, Ordering::Relaxed);
                         let mut sink =
                             |line: &[u8]| decoded_spool.write_all(line).map_err(display_error);
                         match n3_epoch_store::copy_epoch(&source, &name, &epoch, &mut sink) {
@@ -13650,6 +13651,11 @@ struct WorkerState {
     n3_epochs: Mutex<Option<n3_epoch_store::EpochSource>>,
     /// X2b-4d-3b — époques refusées `(fichier, code)`, comptées une fois.
     n3_epochs_refused: Mutex<BTreeSet<(String, String)>>,
+    /// X2b-4d-3 (R2) — fichiers d'époque ouverts par le cycle.
+    n3_epochs_read: AtomicU64,
+    /// X2b-4d-3 (K1) — époques au-delà du plafond du manifeste, au dernier
+    /// cycle : refusées tant qu'il est atteint (X7).
+    n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize,
     /// X2b-4d-3c — worker d'époques : aucune source à balayer.
     inline_n3: AtomicBool,
     /// X2b-4d-3c — dernière publication déclenchée par une époque.
@@ -13731,6 +13737,8 @@ impl Default for WorkerState {
             vtap_only: AtomicBool::new(false),
             n3_epochs: Mutex::new(None),
             n3_epochs_refused: Mutex::new(BTreeSet::new()),
+            n3_epochs_read: AtomicU64::new(0),
+            n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize::new(0),
             inline_n3: AtomicBool::new(false),
             n3_last_trigger: Mutex::new(None),
             n3_known_published: Mutex::new(BTreeSet::new()),
@@ -25150,8 +25158,11 @@ Content-Length: 0\r\n\
         limited.write(1);
         for _ in 0..2 {
             assert_eq!(limited.count(), Ok(count));
-            assert_eq!(limited.refusals(), vec!["N3_EPOCH_LIMIT".to_string()]);
+            let beyond = limited.state.n3_epochs_beyond_limit.load(Ordering::SeqCst);
+            assert_eq!((beyond, limited.refusals().len()), (1, 0));
         }
+        *limited.state.n3_last_trigger.lock().unwrap() = None;
+        assert!(!limited.manager.has_unpublished_n3_epoch(&limited.base));
         assert!(limited.root.exists() && bench.root.exists());
     }
 
@@ -25249,6 +25260,32 @@ Content-Length: 0\r\n\
         assert!(open());
         let local = bench.manager.local_continuous_worker().base;
         assert!(!bench.manager.has_unpublished_n3_epoch(&local));
+    }
+
+    /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
+    /// tant qu'il ne change pas ; corrigé, il rouvre la porte et est publié.
+    #[test]
+    fn a_refused_epoch_is_not_reopened_until_it_changes_x2b4d3() {
+        use std::os::unix::fs::PermissionsExt;
+        let bench = N3EpochBench::new("x2b4d3-reopened");
+        let (_, _, good) = bench.write(0);
+        let (_, events, count) = bench.write(1);
+        let allow = |mode| fs::set_permissions(&events, fs::Permissions::from_mode(mode)).unwrap();
+        let reads = || bench.state.n3_epochs_read.load(Ordering::SeqCst);
+        allow(0o640);
+        for _ in 0..3 {
+            assert_eq!(bench.count(), Ok(good));
+            assert_eq!((reads(), bench.refusals().len()), (2, 1));
+            assert!(!bench.manager.has_unpublished_n3_epoch(&bench.base));
+        }
+        // L'horloge des fichiers n'a pas la résolution d'un cycle de test.
+        thread::sleep(Duration::from_millis(50));
+        allow(0o600);
+        assert!(bench.manager.has_unpublished_n3_epoch(&bench.base));
+        for _ in 0..2 {
+            assert_eq!(bench.count(), Ok(good + count));
+            assert_eq!((reads(), bench.refusals().len()), (3, 0));
+        }
     }
 
     /// X2b-4d-3c (E3, K4) — octets restants, pcapng sans événements, et budget
