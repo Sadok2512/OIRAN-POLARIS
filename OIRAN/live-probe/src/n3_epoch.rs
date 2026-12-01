@@ -1,4 +1,197 @@
-//! X2b-1 — preuve : gardes des époques, avant le module.
+//! X2b-1 (chantier X, ordre #10 7317860467) — époques UTC de la voie N3 en
+//! ligne : placement des paquets, clôture, identité. Aucune entrée-sortie,
+//! aucune horloge lue ici : l'appelant donne `now_ns`.
+//!
+//! * Une époque est `[début, début + durée)`, alignée sur l'horloge UTC et
+//!   indépendante de la publication.
+//! * Elle se clôt sur l'horodatage des paquets (un paquet à `fin + grâce` ou
+//!   après), ou à l'horloge si le trafic s'est arrêté depuis la grâce.
+//! * Une époque close n'est jamais rouverte : un paquet qui y tombe est
+//!   compté en retard et n'est pas agrégé.
+//! * Un paquet horodaté plus loin que la grâce devant l'horloge est compté à
+//!   part et refusé : il clorait à tort toutes les époques ouvertes.
+
+use std::collections::BTreeMap;
+
+const NANOS: i128 = 1_000_000_000;
+const DAY_SECONDS: u64 = 86_400;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EpochConfig {
+    length_seconds: u64,
+    grace_seconds: u64,
+}
+
+impl Default for EpochConfig {
+    fn default() -> Self {
+        Self {
+            length_seconds: 60,
+            grace_seconds: 5,
+        }
+    }
+}
+
+impl EpochConfig {
+    /// La durée divise le jour (alignement UTC) ; la grâce est plus courte.
+    pub fn new(length_seconds: u64, grace_seconds: u64) -> Result<Self, &'static str> {
+        if length_seconds == 0
+            || DAY_SECONDS % length_seconds != 0
+            || grace_seconds >= length_seconds
+        {
+            return Err("N3_EPOCH_CONFIG");
+        }
+        Ok(Self {
+            length_seconds,
+            grace_seconds,
+        })
+    }
+}
+
+/// Sort d'un paquet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Placement {
+    /// Début de son époque ouverte, en secondes UTC.
+    Open(u64),
+    Late,
+    Future,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EpochCounters {
+    pub placed: u64,
+    /// Époque déjà close : compté, jamais agrégé (entre dans M2 et X7).
+    pub late: u64,
+    /// Au-delà de l'horloge plus la grâce, ou antérieur à 1970.
+    pub future: u64,
+}
+
+/// Époques ouvertes et leur contenu `T`.
+pub struct EpochWindows<T> {
+    config: EpochConfig,
+    open: BTreeMap<u64, T>,
+    /// Toute époque qui commence avant est close.
+    closed_before: u64,
+    newest_packet_ns: Option<i128>,
+    last_arrival_ns: Option<i128>,
+    counters: EpochCounters,
+}
+
+impl<T> EpochWindows<T> {
+    pub fn new(config: EpochConfig) -> Self {
+        Self {
+            config,
+            open: BTreeMap::new(),
+            closed_before: 0,
+            newest_packet_ns: None,
+            last_arrival_ns: None,
+            counters: EpochCounters::default(),
+        }
+    }
+
+    pub fn counters(&self) -> EpochCounters {
+        self.counters
+    }
+
+    /// Place un paquet ; `create` ouvre son époque au besoin. Le contenu se
+    /// lit ensuite par `get_mut`.
+    pub fn place(
+        &mut self,
+        timestamp_ns: i128,
+        now_ns: i128,
+        create: impl FnOnce(u64) -> T,
+    ) -> Placement {
+        let grace_ns = i128::from(self.config.grace_seconds) * NANOS;
+        if timestamp_ns < 0 || timestamp_ns > now_ns.saturating_add(grace_ns) {
+            self.counters.future += 1;
+            return Placement::Future;
+        }
+        let Ok(seconds) = u64::try_from(timestamp_ns / NANOS) else {
+            self.counters.future += 1;
+            return Placement::Future;
+        };
+        let start = seconds - seconds % self.config.length_seconds;
+        if start < self.closed_before {
+            self.counters.late += 1;
+            return Placement::Late;
+        }
+        // Un paquet en retard ne repousse pas la clôture par inactivité.
+        self.last_arrival_ns = Some(self.last_arrival_ns.map_or(now_ns, |last| last.max(now_ns)));
+        self.newest_packet_ns = Some(
+            self.newest_packet_ns
+                .map_or(timestamp_ns, |newest| newest.max(timestamp_ns)),
+        );
+        self.open.entry(start).or_insert_with(|| create(start));
+        self.counters.placed += 1;
+        Placement::Open(start)
+    }
+
+    pub fn get_mut(&mut self, start: u64) -> Option<&mut T> {
+        self.open.get_mut(&start)
+    }
+
+    /// Clôt et rend, dans l'ordre, les époques échues.
+    pub fn close_due(&mut self, now_ns: i128) -> Vec<(u64, T)> {
+        let grace_ns = i128::from(self.config.grace_seconds) * NANOS;
+        let idle = self
+            .last_arrival_ns
+            .is_some_and(|last| now_ns.saturating_sub(last) >= grace_ns);
+        let mut watermark = self.newest_packet_ns.unwrap_or(0);
+        if idle {
+            watermark = watermark.max(now_ns);
+        }
+        let mut closed = Vec::new();
+        while let Some((&start, _)) = self.open.first_key_value() {
+            let end = start + self.config.length_seconds;
+            if i128::from(end) * NANOS + grace_ns > watermark {
+                break;
+            }
+            closed.extend(self.open.remove_entry(&start));
+            self.closed_before = self.closed_before.max(end);
+        }
+        closed
+    }
+
+    /// Fin de la source : clôt tout, échu ou non.
+    pub fn close_all(&mut self) -> Vec<(u64, T)> {
+        let closed = std::mem::take(&mut self.open)
+            .into_iter()
+            .collect::<Vec<_>>();
+        if let Some((start, _)) = closed.last() {
+            self.closed_before = self.closed_before.max(start + self.config.length_seconds);
+        }
+        closed
+    }
+}
+
+/// `n3:<sonde>:<AAAAMMJJTHHMMSSZ>`, depuis le début d'époque en secondes UTC,
+/// jamais depuis du texte. `None` au-delà de l'an 9999.
+pub fn n3_epoch_capture_id(probe_id: &str, start_seconds: u64) -> Option<String> {
+    // Jours civils depuis 1970 (calendrier grégorien proleptique).
+    let days = i64::try_from(start_seconds / DAY_SECONDS).ok()? + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    if year > 9_999 {
+        return None;
+    }
+    let second = start_seconds % DAY_SECONDS;
+    Some(format!(
+        "n3:{probe_id}:{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        second / 3_600,
+        second / 60 % 60,
+        second % 60
+    ))
+}
 
 #[cfg(test)]
 mod tests {
