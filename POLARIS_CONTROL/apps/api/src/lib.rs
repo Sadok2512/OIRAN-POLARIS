@@ -795,6 +795,8 @@ struct OwnedScenarioJob {
     target_ue_id: String,
     target_ue_pseudonym: String,
     tun_interface: Option<String>,
+    /// M3d-3a (#10 7314905888 §2) — sondes déclarées, figées au démarrage.
+    probe_ids: Vec<String>,
 }
 
 const TRAFFIC_PACKET_COUNT: u64 = 5;
@@ -7890,7 +7892,20 @@ fn job_json(job: &OwnedScenarioJob) -> Value {
     } else {
         duration_ms.saturating_add(999) / 1_000
     };
-    json!({"scenario_id":job.job_id,"job_id":job.job_id,"technology":"5G SA","simulator":"UERANSIM","started_at":job.started_at.to_string(),"started_at_epoch_s":job.started_at,"started_at_epoch_ms":job.started_at_epoch_ms,"ended_at_epoch_s":job.ended_at,"ended_at_epoch_ms":job.ended_at_epoch_ms,"duration_seconds":duration_seconds,"duration_milliseconds":duration_ms,"configured_ues":1,"registered_ues":1,"active_pdu_sessions":1,"traffic_state":job.state,"packets_requested":job.packets_requested,"packets_sent":job.packets_sent,"packets_received":job.packets_received,"packet_size_bytes":TRAFFIC_PACKET_BYTES,"bytes_sent":job.bytes_sent,"bytes_received":job.bytes_received,"accounting_source":"OWNED_PROCESS_EXIT_AND_FIXED_PROFILE","receive_accounting":"NOT_OBSERVED_SEND_ONLY_PROFILE","terminal_result":job.terminal_result,"process_id":job.process_id,"cpu":"BOUNDED","memory":"BOUNDED","state":job.state,"controller_owned":true,"target_ue_id":job.target_ue_id,"target_ue_pseudonym":job.target_ue_pseudonym,"tun_interface":job.tun_interface})
+    json!({"scenario_id":job.job_id,"job_id":job.job_id,"technology":"5G SA","simulator":"UERANSIM","started_at":job.started_at.to_string(),"started_at_epoch_s":job.started_at,"started_at_epoch_ms":job.started_at_epoch_ms,"ended_at_epoch_s":job.ended_at,"ended_at_epoch_ms":job.ended_at_epoch_ms,"duration_seconds":duration_seconds,"duration_milliseconds":duration_ms,"configured_ues":1,"registered_ues":1,"active_pdu_sessions":1,"traffic_state":job.state,"packets_requested":job.packets_requested,"packets_sent":job.packets_sent,"packets_received":job.packets_received,"packet_size_bytes":TRAFFIC_PACKET_BYTES,"bytes_sent":job.bytes_sent,"bytes_received":job.bytes_received,"accounting_source":"OWNED_PROCESS_EXIT_AND_FIXED_PROFILE","receive_accounting":"NOT_OBSERVED_SEND_ONLY_PROFILE","terminal_result":job.terminal_result,"process_id":job.process_id,"cpu":"BOUNDED","memory":"BOUNDED","state":job.state,"controller_owned":true,"target_ue_id":job.target_ue_id,"target_ue_pseudonym":job.target_ue_pseudonym,"tun_interface":job.tun_interface,"probe_ids":job.probe_ids})
+}
+
+/// M3d-3a (ordre #10 7314905888 §2, point 6 de l'audit 7244838926) — sondes
+/// DÉCLARÉES en configuration, triées, pour figer `probe_ids` dans
+/// l'enregistrement History d'une recette à son démarrage. Pas de lecture
+/// de l'Analyzer : Control ne l'appelle par aucune API.
+fn declared_probe_ids(state: &AppState) -> Vec<String> {
+    let ids: BTreeSet<String> = state
+        .probes
+        .iter()
+        .map(|probe| probe.probe_id.clone())
+        .collect();
+    ids.into_iter().collect()
 }
 
 fn certified_target_pseudonym(
@@ -8111,6 +8126,7 @@ fn record_certified_failure(
     let error_code = safe_telemetry_code(error_code);
     runtime.history.push(json!({
         "job_id":format!("{FAILURE_JOB_ID_PREFIX}{}", random_hex(FAILURE_JOB_SUFFIX_BYTES)),
+        "probe_ids":declared_probe_ids(state),
         "scenario_id":scenario_definition_id,
         "scenario_definition_id":scenario_definition_id,
         "technology":"5G SA",
@@ -10735,7 +10751,9 @@ const HISTORY_KEY_MAX_LEN: usize = max_len(
 /// `POST /scenarios/start`, stop), `target_ue_id` (garde
 /// `OWNERSHIP_TARGET_MISMATCH`, dernier job d'un UE), `ue_ids` (annulation
 /// par UE, activité).
-const HISTORY_RECORD_KEYS: [&str; 3] = ["job_id", "target_ue_id", "ue_ids"];
+/// M3d-3a — `probe_ids` (sondes déclarées) est aussi une clé : sans cela, le
+/// filtre d'History le traiterait en texte libre (piège C5 de l'audit).
+const HISTORY_RECORD_KEYS: [&str; 4] = ["job_id", "target_ue_id", "ue_ids", "probe_ids"];
 
 /// 0.37.4 (lot C5) — une valeur n'est traitée en clé que si elle en a la
 /// FORME (caractères alphanumériques, `-`, `_`, donc ni adresse ni texte
@@ -13750,6 +13768,7 @@ fn run_mock_definition_scenario(
         "scenario_definition_id":definition.id,
         "scenario_definition_version":definition.version,
         "ue_ids":ue_ids,
+        "probe_ids":declared_probe_ids(state),
         "state":"RUNNING",
         "traffic_state":"NOT_EXECUTED_OFFLINE",
         "started_at_epoch_s":started_at,
@@ -15981,6 +16000,7 @@ fn start_live_definition_scenario(
     let record = json!({
         "job_id":job_id,"scenario_id":definition.id,"scenario_definition_id":definition.id,
         "scenario_definition_version":definition.version,"ue_ids":ue_ids,"state":"RUNNING",
+        "probe_ids":declared_probe_ids(&state),
         "traffic_state":"PENDING","started_at_epoch_s":epoch_seconds(),
         "ended_at_epoch_s":Value::Null,"terminal_result":Value::Null,"steps":steps,
         "initial_ue_states":initial_ue_states,"started_ues":[]
@@ -16791,6 +16811,7 @@ async fn start_scenario(
     }
     let process_id = child.as_ref().map(Child::id);
     runtime.active = Some(OwnedScenarioJob {
+        probe_ids: declared_probe_ids(&state),
         job_id: scenario_id.to_string(),
         started_at: epoch_seconds(),
         started_at_epoch_ms: epoch_millis(),
@@ -18633,6 +18654,7 @@ mod p0_tests {
             target_ue_id: "UE-01".into(),
             target_ue_pseudonym: "UE-PSEUDONYM-01".into(),
             tun_interface: None,
+            probe_ids: vec!["probe-01".into()],
         }
     }
 

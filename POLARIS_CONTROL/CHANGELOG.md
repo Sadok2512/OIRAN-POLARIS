@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.7 — recipe History records carry the declared probe ids (M3d-3a)
+
+- Order #10 7314905888 §2, audit 7244838926 point 6. Every History record created at a recipe start — certified scenario job (`job_json`), mock and live scenario definitions, certified start failure — carries `probe_ids`: the probes **declared** in the configuration, sorted, frozen at the start. No call to the Analyzer.
+- `probe_ids` is a History key (`HISTORY_RECORD_KEYS`), so the History filter returns it intact (audit trap C5). Older records have no `probe_ids`; nothing is rewritten.
+- Guard `m3d3a_recipe_history_records_carry_the_declared_probe_ids` (red on 0.39.6 `1d27a4d`). Test helper `process_job` gains the new field (mechanical).
+
 ## 0.39.6 — interop fixture generator: probe id checked, 0.39.5 note corrected (test only)
 
 - `POLARIS_INTEROP_PROBE` must follow the probe id rule of M2 (`valid_probe_id`): the value names a directory and can never be a path. Review CLAUDE1 #10 7305061129.
