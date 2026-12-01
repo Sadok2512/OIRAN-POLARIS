@@ -27,7 +27,8 @@
 # 127.0.0.1, dans un espace de travail privé. Lecture seule de `MemoryMax`.
 #
 # Usage :
-#   CAND_BIN=…/oiran-api   # tête M3d-2 (89a13be) ou au-delà
+#   CAND_BIN=…/oiran-api   # af4a192 (M3d-2 + 3b) : C4 lit `continuous_workers`
+#                          # de `/health`, qui n'existe qu'à partir de 3b (F1, 7315791683)
 #   V3_BIN=…/oiran-api     # pour C9 seulement : tête de 2g (e978e7c), vTAP en V3
 #   REPO=…/OIRAN           # arbre du dépôt (jeu synthétique)
 #   bash m3d2_two_probe_bench.sh [C6] [C2C3C4C8] [C9]   # défaut : les trois
@@ -223,9 +224,16 @@ phase_c6() {
     drop_segment "$ws/src-a" "$FIXTURE" a1
     local lock="$ws/runtime/live-captures/continuous-probe-b/.worker.lock"
     mkdir -p "$(dirname "$lock")"
-    ( exec 9>"$lock"; flock -n 9; sleep 600 ) &
+    # F2 (7315791683) : `sleep` EST le porteur du verrou ; le tuer le libère.
+    flock -n "$lock" sleep 600 &
     HOLDER_PID=$!
     sleep 0.5
+    if flock -n "$lock" true; then
+        report C6 "FAIL the bench could not hold the worker lock of B"
+        kill "$HOLDER_PID" 2>/dev/null || true
+        HOLDER_PID=""
+        return 1
+    fi
     start_api "$CAND_BIN" "$ws"
     local status=0
     for _ in $(seq 1 120); do
@@ -271,10 +279,34 @@ phase_c2_c3_c4_c8() {
     drop_segment "$ws/src-a" "$ws/fixture-a2" a2 &
     drop_segment "$ws/src-b" "$ws/fixture-b2" b2 &
     wait
-    sleep 30
+    # R1 (7315791683) : chaque dépôt (a1, a2, b1, b2) doit être ingéré par SA
+    # sonde, vu par son empreinte dans le manifeste de son jeu.
+    local cap="$ws/runtime/live-captures"
+    all_ingested() {
+        python3 -I - "$cap" "$ws" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+cap, ws = Path(sys.argv[1]), Path(sys.argv[2])
+def checksums(name):
+    path = cap / name / "dataset" / "dataset_manifest.json"
+    try:
+        return set(json.loads(path.read_text()).get("checksums", {}).values())
+    except Exception:
+        return set()
+def files(src):
+    return {hashlib.sha256(p.read_bytes()).hexdigest() for p in (ws / src).glob("N*/*.pcapng")}
+ok = files("src-a") <= checksums("continuous-lab-import") and files("src-b") <= checksums("continuous-probe-b")
+sys.exit(0 if ok else 1)
+PY
+    }
+    local ingested=1
+    for _ in $(seq 1 360); do
+        all_ingested && { ingested=0; break; }
+        sleep 0.5
+    done
+    [ "$ingested" -eq 0 ] || { report C2 "FAIL not every deposit was ingested by its own probe"; return 1; }
     local hwm
     hwm=$(awk '/^VmHWM:/ {print $2}' "/proc/$API_PID/status")
-    local cap="$ws/runtime/live-captures"
     local a b
     a=$(dataset_events "$cap/continuous-lab-import")
     b=$(dataset_events "$cap/continuous-probe-b")
@@ -373,8 +405,10 @@ before, hwm, cap = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 growth_kb = max(hwm - before, 1)
 if cap.isdigit():
     n_max = (int(cap) // 1024 - before) // growth_kb
+    # R2 (7315791683) : mesure seule, sans verdict ; C8 reste OUVERT au
+    # registre et se mesure en production (`cgroup_peak_kb` par cycle).
     print(f"C8 MEASURED rss_before_kb={before} vmhwm_kb={hwm} growth_kb={growth_kb} "
-          f"memorymax_kb={int(cap) // 1024} n_max={n_max} criterion=n_max>=2 {'PASS' if n_max >= 2 else 'FAIL'}")
+          f"memorymax_kb={int(cap) // 1024} n_max_estimate={n_max}")
 else:
     print(f"C8 MEASURED rss_before_kb={before} vmhwm_kb={hwm} growth_kb={growth_kb} memorymax={cap} n_max=unbounded")
 PY
@@ -392,6 +426,10 @@ phase_c9() {
     wait_ready || { report C9 "FAIL v3 api did not start"; return 1; }
     printf "$manifest" vtap_SBI_20261201T150000Z.pcap >"$ws/vtap-v/vtap_SBI_20261201T150000Z.pcap.vtap.json"
     # Copie décalée (5 jours) : distincte du segment N4 déposé dans la source A.
+    # R3 (7315791683) : N4 en pcapng sert déjà de pcap vTAP au test
+    # `closed_vtap_pcap_triggers_publication_without_new_dumpcap_segment`, qui
+    # exige son empreinte au manifeste. Un FAIL de C9 se lit d'abord dans le
+    # journal vTAP du banc (`api.err`).
     shift_fixture "$ws/fixture-v1" 5
     cp -- "$ws/fixture-v1/N4.pcapng" "$ws/vtap-v/vtap_SBI_20261201T150000Z.pcap"
     drop_segment "$ws/src-a" "$FIXTURE" c1
