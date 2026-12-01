@@ -9923,7 +9923,7 @@ fn packet_id_for(event: &Value, reference: &Value) -> String {
 fn packet_value_for(event: &Value, reference: &Value) -> Value {
     let capture_id = event["capture_id"].as_str().unwrap_or("unknown");
     let number = reference["packet_number"].as_u64().unwrap_or(0);
-    json!({
+    let mut packet = json!({
         "packet_id":packet_id_for(event, reference),"capture_id":capture_id,"event_id":event["event_id"],
         "timestamp":event["timestamp"],"timestamp_ns":event["timestamp_ns"],
         "interface":event["interface"],"protocol":event["protocol"],
@@ -9935,7 +9935,13 @@ fn packet_value_for(event: &Value, reference: &Value) -> Value {
         "decoder_name":event["decoder_name"],"decoder_version":event["decoder_version"],
         "raw_payload_reference":event["raw_payload_reference"],"information_elements":event["decoded_ie_tree"],
         "raw_bytes":"RESTRICTED_NOT_STORED_IN_EVENT_MODEL"
-    })
+    });
+    // P14 — époque N3 en ligne : un ordre d'arrivée, aucune position de fichier.
+    if !packet_number_is_file_rank(capture_id) {
+        packet["packet_number_kind"] = json!("EPOCH_ARRIVAL_ORDER");
+        packet["byte_offset"] = Value::Null;
+    }
+    packet
 }
 
 fn packet_owners(
@@ -10118,6 +10124,10 @@ async fn packet(
         let Some((dataset, (session, mut packet))) = owners.pop_first() else {
             return api_error(StatusCode::NOT_FOUND, "PACKET_NOT_FOUND", "unknown packet id");
         };
+        // P14 — un fichier lu par requête : jamais pour une liste.
+        if let Some(kept) = epoch_packet_is_kept(&state, &packet) {
+            packet["source_state"] = json!(if kept { "KEPT" } else { "NOT_KEPT" });
+        }
         if query.dataset_id.is_some() {
             packet["dataset_id"] = json!(dataset);
             packet["session_id"] = json!(session);
@@ -10129,6 +10139,19 @@ async fn packet(
     .unwrap_or_else(|_| {
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "PACKET_LOOKUP_FAILED", "packet handler panicked")
     })
+}
+
+/// P14 — le paquet d'une époque N3 en ligne est dans un fichier lisible.
+/// `None` : paquet de fichier.
+fn epoch_packet_is_kept(state: &AppState, packet: &Value) -> Option<bool> {
+    let capture_id = packet["capture_id"].as_str()?;
+    if packet_number_is_file_rank(capture_id) {
+        return None;
+    }
+    let number = packet["packet_number"].as_u64()?;
+    let rank = packet_source_path(state, packet)
+        .and_then(|path| n3_epoch_index::epoch_packet_rank(&path, capture_id, number));
+    Some(rank.is_some())
 }
 
 fn packet_source_digest(path: &FsPath) -> Option<String> {
@@ -10279,13 +10302,18 @@ fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u6
             "packet dissection is not UTF-8",
         );
     };
-    operator_envelope(json!({
+    let mut value = json!({
         "capture_id":capture_id,
         "packet_number":packet_number,
         "event_id":packet["event_id"],
         "format":"tshark -V",
         "dissection":dissection,
-    }))
+    });
+    // P14 — le texte de tshark montre le rang dans le fichier.
+    if !packet_number_is_file_rank(capture_id) {
+        value["frame_number"] = json!(rank);
+    }
+    operator_envelope(value)
 }
 
 fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(String, String, Value), Response> {
