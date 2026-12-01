@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.25.2 / live-probe 0.7.20 — one continuous worker per base (lot M3a)
+
+- `start_continuous_import` takes a non-blocking `flock` on `<base>/.worker.lock` before any read or write of state (`recover_continuous_dataset_from_disk`). The worker thread holds it for its whole life; it is released when the worker exits or the process dies, so no stale lock can remain. A second worker on the same base, from another process or another manager, is refused with `CONTINUOUS_WORKER_LOCK_HELD` and nothing is cleaned. The acquisition is retried for 2 s (`WORKER_LOCK_GRACE`) so a worker that has just reached a terminal state has time to exit. Order #10 7304988076 §4; plan 7256724219 §3 and note 7303575443.
+- More than one vTAP source is refused: `polaris.toml` with two `engine = "vtap"` probes fails to load (`InvalidProbeIdentity("more than one vtap probe")`), and `start_continuous_import` refuses a probe identity with several vTAP sources (`CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES`). No effect on the lab (no `polaris.toml`).
+- **Left open, on purpose (order 7304988076 §4):** `repair_partial_imports` and the two restorations do not take `.worker.lock` yet. These paths cannot be tested on the lab. They remain serialised against the worker's publication only by `.publication.lock`; nothing stops them from running while a worker is alive, or a worker from starting while one of them runs, between two publications.
+- Replayed on G1b `5e25807` (API 2.25.1, live-probe 0.7.19), order #10 7307290063 §3: versions 2.25.2 / 0.7.20, same code delta as `7abb2ba`.
 ## oiran-api 2.25.1 / live-probe 0.7.19 — prior callflow membership without rereading every shard (lot G1b)
 
 - The continuous cycle no longer rebuilds the full set of retained `event_id` (every shard reread) to decide which prior callflows it may copy. Fast path: an event is present ⇔ its `capture_id` is not among the captures the retention of this cycle removed (the same rule as the retention line filter). Plan #10 7271138969, 7303206045, 7303264274; order 7303528608 §3.

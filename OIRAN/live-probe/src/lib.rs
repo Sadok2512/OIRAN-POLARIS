@@ -2569,6 +2569,11 @@ impl CaptureManager {
         mut config: ContinuousImportConfig,
     ) -> Result<CaptureJob, String> {
         if let Some(sources) = &self.probe_identity.vtap {
+            // M3a (ordre #10 7304988076 §4) — un worker continu unique ne sait
+            // pas garder plusieurs sources vTAP séparées : refus explicite.
+            if sources.len() > 1 {
+                return Err("CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES".into());
+            }
             config.vtap_out_dirs = sources.values().cloned().collect::<BTreeSet<_>>().into_iter().collect();
         }
         config.validate(self.policy)?;
@@ -2580,6 +2585,11 @@ impl CaptureManager {
         }
         let base = self.root.join(CONTINUOUS_CAPTURE_ID);
         fs::create_dir_all(base.join("pcap")).map_err(display_error)?;
+        // M3a (ordre #10 7304988076 §4) — un seul worker par base, entre
+        // processus : verrou pris AVANT toute relecture ou écriture d'état
+        // (`recover_continuous_dataset_from_disk`), tenu par le thread du
+        // worker toute sa vie. Refus = erreur explicite, aucun nettoyage.
+        let worker_lock = WorkerLock::try_acquire(&base)?;
         self.continuous_stop.store(false, Ordering::Release);
         *self.continuous_runtime_evidence.lock().unwrap() = config.runtime_pdu_evidence.clone();
         *self.continuous_vtap_dirs.lock().unwrap() = config.vtap_out_dirs.clone();
@@ -2650,7 +2660,11 @@ impl CaptureManager {
         let manager = self.clone();
         thread::Builder::new()
             .name("continuous-lab-import".into())
-            .spawn(move || manager.run_continuous_import(config))
+            .spawn(move || {
+                // M3a — relâché à la sortie du worker (ou à la mort du processus).
+                let _worker_lock = worker_lock;
+                manager.run_continuous_import(config)
+            })
             .map_err(display_error)?;
         Ok(job)
     }
@@ -12880,6 +12894,48 @@ fn advise_open_file_range_no_longer_needed(file: &fs::File, offset: u64, len: u6
             len.min(i64::MAX as u64) as libc::off_t,
             libc::POSIX_FADV_DONTNEED,
         ) == 0
+    }
+}
+
+/// M3a (live-probe 0.7.20, ordre #10 7304988076 §4) — un seul worker continu
+/// par base, entre processus : `flock(LOCK_EX | LOCK_NB)` sur
+/// `<base>/.worker.lock`, tenu par le thread du worker toute sa vie et libéré
+/// à sa sortie ou à la mort du processus (aucun verrou périmé possible).
+/// Pendant `WORKER_LOCK_GRACE`, la prise est retentée (le worker précédent,
+/// déjà terminal, peut être en train de sortir) ; au-delà :
+/// `CONTINUOUS_WORKER_LOCK_HELD`, sans aucun nettoyage. `repair_partial_imports`
+/// et les deux restaurations ne le prennent PAS encore (point ouvert, porté à
+/// Sadok) : elles restent sérialisées par `.publication.lock` seulement.
+struct WorkerLock {
+    _file: fs::File,
+}
+
+const WORKER_LOCK_GRACE: Duration = Duration::from_secs(2);
+
+impl WorkerLock {
+    fn try_acquire(base: &Path) -> Result<Self, String> {
+        let lock_path = base.join(".worker.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|error| format!("CONTINUOUS_WORKER_LOCK_OPEN {}: {error}", lock_path.display()))?;
+        use std::os::unix::io::AsRawFd;
+        let deadline = std::time::Instant::now() + WORKER_LOCK_GRACE;
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Self { _file: file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(format!("CONTINUOUS_WORKER_LOCK_FLOCK: {error}"));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("CONTINUOUS_WORKER_LOCK_HELD".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
