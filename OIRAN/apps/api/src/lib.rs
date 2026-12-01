@@ -9,6 +9,7 @@
 
 mod identity_vault;
 mod live_trace;
+mod n3_epoch_index;
 mod polaris_config;
 mod probe_registry;
 mod read_time_patch;
@@ -15448,6 +15449,84 @@ mod tests {
         let read = tshark_identities(&state, "inline-n3-session", &flow, &|| false);
         assert!(read.is_err(), "la capture de fichier doit être lue");
         assert_eq!(identity_cache_signature(&flow), alone);
+    }
+
+    /// X2b-2d (ordre #10 7325136321) — un paquet d'époque gardé se lit par le
+    /// rang de son bloc, les autres restent « non conservés ».
+    #[tokio::test]
+    async fn an_inline_n3_packet_is_dissected_through_its_index_x2b2d() {
+        use live_probe::n3_epoch_file::EpochPackets;
+        use live_probe::packet_source::SourcePacket;
+        let directory = temporary_directory("x2b2d");
+        let path = directory.join("epoch.pcapng");
+        let mut kept = EpochPackets::new(vec![147], 8);
+        for number in 1..=5 {
+            kept.arrive();
+            let bytes = [number as u8; 32];
+            let packet = SourcePacket {
+                timestamp_ns: 1_796_142_900_000_000_000,
+                captured_length: 32,
+                original_length: 32,
+                bytes: &bytes,
+            };
+            if number > 3 {
+                assert_eq!(kept.keep(number, &packet, 0), Some(number));
+            }
+        }
+        kept.write(&path).unwrap();
+        let mut state = operator_state();
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        let mut flow = state
+            .inner
+            .flows
+            .values()
+            .find(|flow| {
+                let mut events = flow.events.iter();
+                events.any(|event| !event.packet_references.is_empty())
+            })
+            .unwrap()
+            .clone();
+        flow.session_id = "inline-n3-session".into();
+        flow.events
+            .retain(|event| !event.packet_references.is_empty());
+        flow.events.truncate(1);
+        flow.events[0].event_id = "inline-n3-event".into();
+        flow.events[0].capture_id = epoch.into();
+        flow.events[0].packet_references.truncate(1);
+        let mut reference = flow.events[0].packet_references.remove(0);
+        reference.source_file = path.to_str().unwrap().into();
+        // Arrivées 1 (non gardée), 4 (gardée, premier bloc) et 9 (inconnue).
+        for number in [1, 4, 9] {
+            reference.packet_number = number;
+            flow.events[0].packet_references.push(reference.clone());
+        }
+        let id = flow.session_id.clone();
+        let value = serde_json::to_value(&flow).unwrap();
+        let inner = Arc::get_mut(&mut state.inner).unwrap();
+        inner.flow_values.insert(id.clone(), value);
+        inner.flows.insert(id, flow);
+        let app = router(state, None);
+        for (number, kept) in [(1, false), (4, true), (9, false)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/packets/{epoch}/{number}/dissect"))
+                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = json_body(response).await;
+            let refused = body["error"]["code"] == "PACKET_NOT_KEPT";
+            assert_eq!(refused, !kept, "{number}");
+            // Sans tshark, la dissection répond 501 ; avec lui, elle réussit.
+            let done = [StatusCode::OK, StatusCode::NOT_IMPLEMENTED];
+            assert!(!kept || done.contains(&status), "{number} {status}");
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]

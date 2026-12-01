@@ -428,7 +428,8 @@ mod tests {
         let mut epoch = EpochPackets::new(vec![1], 2);
         epoch.arrive();
         epoch.keep(1, &source(b"abc", STAMP_NS), 0);
-        epoch.write(&path).unwrap();
+        let first = epoch.write(&path).map_err(|error| error.kind());
+        assert_eq!(first, Ok(()));
         let mode = std::fs::metadata(&path).map(|file| file.permissions().mode() & 0o777);
         assert_eq!(mode.ok(), Some(0o600));
         let written = std::fs::read(&path).unwrap();
