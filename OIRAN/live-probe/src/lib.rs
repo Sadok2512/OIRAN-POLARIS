@@ -24645,6 +24645,7 @@ Content-Length: 0\r\n\
     #[test]
     fn an_epoch_is_written_once_with_its_events_x2b4d3() {
         use crate::n3_epoch_store::{events_path, write_epoch, EpochOutcome};
+        use std::os::unix::fs::PermissionsExt;
         let root = temporary_root("x2b4d3a");
         let stamp = crate::capture_source::vprobe_stamp_for(Some("probe-n3"));
         let run = |name: &str, budget: u64, leftover: Option<&str>| {
