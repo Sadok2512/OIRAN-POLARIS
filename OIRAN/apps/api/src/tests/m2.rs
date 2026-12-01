@@ -162,6 +162,55 @@ fn declared_probe_sources_start_one_worker_each_m3d2f() {
     );
 }
 
+/// M3d-2f-ii (arbitrage de CLAUDE1 7311239705, échec fermé) — si le worker
+/// d'une sonde non locale ne peut pas démarrer (ici, sa base est tenue par un
+/// autre processus), le chargement de l'API échoue : pas d'ingestion à moitié.
+#[test]
+fn a_probe_worker_that_cannot_start_fails_the_load_m3d2f() {
+    let root = temporary_directory("m3d2f-fail-closed");
+    let source_a = root.join("collector-a");
+    let source_b = root.join("collector-b");
+    for source in [&source_a, &source_b] {
+        for interface in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(interface)).unwrap();
+        }
+    }
+    let body = format!(
+        "[[probes]]\nid = \"lab-a\"\nengine = \"pcap_rotating\"\nlocal = true\nsource_root = {:?}\n\n[[probes]]\nid = \"probe-b\"\nengine = \"pcap_rotating\"\nsource_root = {:?}\n",
+        source_a.display().to_string(),
+        source_b.display().to_string()
+    );
+    let mut config = config(&root);
+    let holder = live_probe::CaptureManager::with_pseudonym_key_path(
+        config.capture_root.clone(),
+        false,
+        root.join("holder.key"),
+    )
+    .unwrap();
+    holder
+        .start_continuous_import_for_probe(
+            "probe-b",
+            live_probe::ContinuousImportConfig::bounded(source_b.clone()),
+        )
+        .unwrap();
+    config.polaris_config_path = Some(declare(&root, &body));
+    config.continuous_import_enabled = true;
+    config.continuous_native_capture = false;
+    config.continuous_import_source = Some(source_a.clone());
+    let refused = AppState::load(config).err();
+    let _ = holder.stop("continuous-probe-b", "operator");
+    for _ in 0..200 {
+        if !holder
+            .get("continuous-probe-b")
+            .is_some_and(|job| job.state.active())
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(refused.as_deref(), Some("CONTINUOUS_WORKER_LOCK_HELD"));
+}
+
 fn fixture() -> PathBuf {
     workspace().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1")
 }
