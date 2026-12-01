@@ -4,6 +4,10 @@
 
 - `polaris.toml`: `inherit_vtap = true` on the local probe keeps the vTAP reading of an installation without the file (`OIRAN_VTAP_OUT_DIRS`, otherwise `/var/lib/oiran/vtap`, whatever the probe of the manifests). Refused on another probe, or when any vTAP probe is declared. Absent, a file without a vTAP probe stops that reading, as before. An older version ignores the key and stops it.
 
+## Unreleased — the captures of the reference dataset are found (P17/P19, order #10 7325752713)
+
+- Versioned reference dataset: the 64 packet references of `oiran_events.jsonl` cite `datasets/…`, from the API storage directory as the call flow does, instead of `OIRAN/datasets/…`, which was never found. Event identities do not depend on this path. No code served in production changes.
+
 ## oiran-api 2.26.3 / decoder-rtp 0.3.3 — RTP loss and jitter (RTP-1, order #10 7325441600)
 
 - RTP loss followed the last sequence number received: a wrap through zero counted 65,536 packets too many, and so did one reordered packet. It now follows RFC 3550 appendix A.1: advance, reordering and restart are separate, and an isolated stray packet hides no loss.
