@@ -25896,6 +25896,77 @@ Content-Length: 0\r\n\
         assert!(manager.shard_inventory_snapshot.lock().unwrap().is_none());
     }
 
+    /// M3d-2c-i (R2, 7310247541) — au redémarrage, le jeu publié d'un autre
+    /// worker, dont le job était encore actif, est rechargé comme celui du
+    /// worker local (`recover_registry`).
+    #[test]
+    fn a_restart_reloads_another_worker_dataset_m3d2c() {
+        let root = temporary_root("m3d2c-restart");
+        let key = root.join(".oiran-pseudonym.key");
+        {
+            let manager =
+                CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key.clone())
+                    .unwrap();
+            let worker = manager.register_continuous_worker("probe-b").unwrap();
+            fs::create_dir_all(worker.base.join("pcap")).unwrap();
+            let (source, _, _) = corpus_0_7_0();
+            let path = worker.base.join("pcap").join("N2.pcap-source.pcapng");
+            fs::copy(source, &path).unwrap();
+            manager
+                .process_continuous_capture_inner(
+                    &worker,
+                    &worker.base,
+                    &interface_specs(),
+                    1024 * 1024 * 1024,
+                    Some(&BTreeSet::from([path])),
+                    None,
+                )
+                .unwrap();
+            manager
+                .persist_job(&sample_capture_job(&worker.capture_id))
+                .unwrap();
+        }
+        let restarted =
+            CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key).unwrap();
+        assert!(
+            restarted.dataset("dataset-continuous-probe-b").is_some(),
+            "le jeu du worker probe-b doit être rechargé au redémarrage"
+        );
+    }
+
+    /// M3d-2c-i (R2) — l'exécution est active dès qu'UN worker continu l'est.
+    #[test]
+    fn execution_enabled_counts_every_active_worker_m3d2c() {
+        let (_root, manager) = m3d2b_manager("m3d2c-exec");
+        let worker = manager.register_continuous_worker("probe-b").unwrap();
+        assert!(!manager.execution_enabled());
+        manager.jobs.lock().unwrap().insert(
+            worker.capture_id.clone(),
+            sample_capture_job(&worker.capture_id),
+        );
+        assert!(manager.execution_enabled(), "le worker probe-b est actif");
+    }
+
+    /// M3d-2c-i (garde 4 de v2) — arrêter un worker n'arrête que lui.
+    #[test]
+    fn stopping_another_worker_leaves_the_local_worker_running_m3d2c() {
+        let (_root, manager) = m3d2b_manager("m3d2c-stop");
+        let worker = manager.register_continuous_worker("probe-b").unwrap();
+        manager.jobs.lock().unwrap().insert(
+            worker.capture_id.clone(),
+            sample_capture_job(&worker.capture_id),
+        );
+        let stopped = manager.stop(&worker.capture_id, "administrator");
+        assert!(stopped.is_ok(), "arrêt du worker probe-b : {stopped:?}");
+        assert_eq!(stopped.unwrap().state, CaptureState::Stopping);
+        assert!(manager
+            .worker_state(&worker)
+            .unwrap()
+            .stop
+            .load(Ordering::Acquire));
+        assert!(!manager.local_worker_state().stop.load(Ordering::Acquire));
+    }
+
     /// M3d-1e (ordre #10 7309609075 §5) — la publication d'un worker tamponne
     /// chaque événement avec la sonde DE CE WORKER, pas avec la sonde locale du
     /// gestionnaire. Deux identités : le worker local (sonde du registre) et le
