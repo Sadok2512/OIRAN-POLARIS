@@ -1566,6 +1566,16 @@ impl ContinuousImportConfig {
         if !self.source_root.is_absolute() || !self.source_root.is_dir() {
             return Err("CONTINUOUS_SOURCE_UNAVAILABLE".into());
         }
+        self.validate_bounds(policy)
+    }
+
+    /// M3d-2h-ii (FAIL CLAUDE1 7311541787, réserve R5) — les bornes seules,
+    /// sans exiger que la source existe : un worker vTAP seul démarre même si
+    /// son `out_dir` n'existe pas encore (la recherche vTAP le tolère déjà).
+    fn validate_bounds(&self, policy: Policy) -> Result<(), String> {
+        if !self.source_root.is_absolute() {
+            return Err("CONTINUOUS_SOURCE_UNAVAILABLE".into());
+        }
         if self.scan_interval < Duration::from_millis(200)
             || (self.native_segment_seconds.is_none() && self.stable_age < self.scan_interval)
             || self.max_segments == 0
@@ -2690,7 +2700,28 @@ impl CaptureManager {
         } else if !is_local {
             config.vtap_out_dirs.clear();
         }
-        config.validate(self.policy)?;
+        // M3d-2h-ii (réserve R5) — un worker vTAP seul ne balaie pas sa
+        // source : seules ses bornes sont validées, un `out_dir` absent est
+        // traité comme vide et journalisé une fois.
+        if self
+            .worker_state(&worker)?
+            .vtap_only
+            .load(Ordering::Acquire)
+        {
+            config.validate_bounds(self.policy)?;
+            if !config.source_root.is_dir() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "VTAP_OUT_DIR_ABSENT",
+                        "capture_id": worker.capture_id,
+                        "path": config.source_root.display().to_string(),
+                    })
+                );
+            }
+        } else {
+            config.validate(self.policy)?;
+        }
         if self
             .get(&worker.capture_id)
             .is_some_and(|job| job.state.active())
