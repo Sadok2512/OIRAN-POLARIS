@@ -19464,14 +19464,22 @@ mod tests {
     /// nouvelle `hydrate_identities()` avec signature inchangée court-
     /// circuite tshark (observations copiées depuis le cache).
     ///
-    /// Note : le test n'invoque PAS tshark sur l'hôte de dev (outil
-    /// absent dans l'environnement CI standard). Il exerce la logique
-    /// cache de `hydrate_identities` en pré-remplissant l'entrée avec
-    /// une signature calculée sur un vrai callflow du dataset, puis
-    /// vérifie que la 2e passe ne fait AUCUN appel tshark (indicateur :
-    /// ne retourne pas `TSHARK_UNAVAILABLE`).
+    /// P19 (ordre #10 7325873514) — l'exécuteur est remplacé et ses appels
+    /// comptés : aucun avec la signature du cache, un sans elle. L'ancienne
+    /// assertion (`is_ok`) restait vraie cache cassé, une lecture impossible
+    /// rendant aussi `Ok`.
     #[tokio::test]
     async fn identity_cache_short_circuits_tshark_on_matching_signature() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn counting_runner(
+            _state: &AppState,
+            _session_id: &str,
+            _flow: &CallFlow,
+            _cancel: &dyn Fn() -> bool,
+        ) -> Result<Vec<IdentityObservation>, String> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
         let st = state();
         // Prend le premier flow du dataset embarqué, construit sa signature.
         let flow = st
@@ -19493,16 +19501,18 @@ mod tests {
                 },
             );
         }
-        // Appelle hydrate_identities directement : doit frapper le cache.
-        // Si tshark était invoqué, on obtiendrait `TSHARK_UNAVAILABLE` sur
-        // l'hôte de relecture (binaire absent). Un `Ok(())` prouve le
-        // court-circuit.
-        let result = hydrate_identities(&st, &flow.session_id);
-        assert!(
-            result.is_ok(),
-            "cache hit must bypass tshark ; got {:?}",
-            result
-        );
+        *st.inner.identity_hydration.runner_override.lock().unwrap() = Some(counting_runner);
+        let calls = || CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let hydrated = hydrate_identities(&st, &flow.session_id);
+        assert_eq!((hydrated, calls()), (Ok(Hydration::Complete), 0));
+        // Témoin : une autre signature relance l'exécuteur, une fois.
+        for entry in st.inner.identity_cache.lock().unwrap().values_mut() {
+            entry.signature.push('x');
+        }
+        for _ in 0..2 {
+            let hydrated = hydrate_identities(&st, &flow.session_id);
+            assert_eq!((hydrated, calls()), (Ok(Hydration::Complete), 1));
+        }
     }
 
     /// 2.21.15 — signature stable : deux appels sur le même callflow
