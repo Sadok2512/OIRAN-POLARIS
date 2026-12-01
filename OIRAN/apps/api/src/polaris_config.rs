@@ -230,9 +230,15 @@ impl PolarisConfig {
             })
             .collect();
         let inherit_vtap = self.probes.iter().any(|probe| probe.inherit_vtap);
+        let control = self
+            .probes
+            .iter()
+            .filter_map(|probe| Some((probe.id.clone(), probe.control_probe.clone()?)))
+            .collect();
         live_probe::ProbeIdentity::configured(local, declared, vtap)
             .with_source_roots(sources)
             .with_inherited_vtap(inherit_vtap)
+            .with_control_probes(control)
     }
 
     /// M3d-2c-i (compléments CLAUDE1 7310621449, cœur 7310796073 §4) — règles
@@ -407,14 +413,14 @@ fn validate_control_probes(probes: &[ProbeConfig]) -> Result<(), PolarisConfigEr
         if probe.interfaces.is_empty() || probe.interfaces.iter().any(|item| item.label != "N3") {
             return refused("control_probe requires N3 interfaces only");
         }
-        // Une sonde N3 n'est pas cible : appariée elle-même, ou vouée au N3
-        // par ses interfaces déclarées. Moteurs du plan de contrôle seulement.
+        // Une sonde N3 n'est pas cible : appariée elle-même, ou qui déclare une
+        // interface N3. Moteurs du plan de contrôle seulement.
         let control = probes.iter().find(|other| other.id == target);
         if !control.is_some_and(|other| {
-            let n3_only = !other.interfaces.is_empty()
-                && other.interfaces.iter().all(|item| item.label == "N3");
+            // C5 — elle verrait le même trafic deux fois.
+            let captures_n3 = other.interfaces.iter().any(|item| item.label == "N3");
             other.control_probe.is_none()
-                && !n3_only
+                && !captures_n3
                 && matches!(
                     kind(other),
                     Some(CaptureSourceKind::PcapRotating | CaptureSourceKind::LiveInterface)

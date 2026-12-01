@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — declared scope of the in-line N3 epochs, step X4c-3a (programme X, order #10 7327213866)
+
+- The cross-interface correlation of a control dataset takes the declared scope for the epochs of the N3 probes paired with its probe (`control_probe`); without pairing, edges are unchanged. Nothing is written to disk, `source_file` is intact. Nothing joins epochs to a control dataset yet.
+- A probe that declares an N3 interface, alone or among others, is refused as a control probe: it would see the same traffic twice.
+
 ## Unreleased — the epoch worker in `/health`, step X2b-4 (programme X, order #10 7326951282)
 
 - `data.continuous_workers[]` gains `inline_n3` (`published`, `pending`, `refused` by code, `beyond_limit`) for a worker of in-line N3 epochs only; the job of such a worker has the N3 plane alone. Other workers, and `/health` with a single worker, are unchanged.

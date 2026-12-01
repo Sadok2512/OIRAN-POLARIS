@@ -3610,8 +3610,15 @@ impl CaptureManager {
 
     /// X4c-3a — portées déclarées du jeu de `capture_id` : celles des sondes N3
     /// appariées à la sonde de son worker. Vide pour tout autre jeu.
-    fn capture_scopes(&self, _capture_id: &str) -> CaptureScopes {
-        CaptureScopes::default()
+    fn capture_scopes(&self, capture_id: &str) -> CaptureScopes {
+        let Some(worker) = self.continuous_worker_for_capture(capture_id) else {
+            return CaptureScopes::default();
+        };
+        let control = self.probe_identity.control.iter();
+        let paired = control
+            .filter(|(_, control)| **control == worker.probe_id)
+            .map(|(n3, _)| (n3.clone(), worker.capture_id.clone()));
+        CaptureScopes::new(paired.collect())
     }
 
     /// X2b-4 — comptes d'un worker d'époques ; `None` pour tout autre worker.

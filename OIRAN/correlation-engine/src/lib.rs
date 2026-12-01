@@ -29,7 +29,16 @@ struct TunnelCorrelationKey {
     capture_id: String,
 }
 
-fn capture_scope(event: &EventRecord) -> String {
+/// X4c-3a — portée déclarée d'une époque N3 en ligne, sinon celle de
+/// l'événement.
+fn capture_scope(event: &EventRecord, scopes: &CaptureScopes) -> String {
+    scopes
+        .declared(&event.capture_id)
+        .map(str::to_owned)
+        .unwrap_or_else(|| event_scope(event))
+}
+
+fn event_scope(event: &EventRecord) -> String {
     // 2.7.16 (DSN-SCOPE-001): when `source_file` carries the live-probe
     // convention `/captures/<scope>/<pcapng>`, extract <scope>. Fall back
     // to the parent-directory segment of the source file (works for
@@ -72,6 +81,17 @@ impl CaptureScopes {
     pub fn is_empty(&self) -> bool {
         self.by_probe.is_empty()
     }
+
+    /// Portée déclarée de `capture_id`, si c'est une époque bien formée d'une
+    /// sonde de la table (un identifiant de sonde ne contient pas `:`).
+    fn declared(&self, capture_id: &str) -> Option<&str> {
+        if self.by_probe.is_empty() || !event_schema::valid_inline_n3_capture_id(capture_id) {
+            return None;
+        }
+        let epoch = capture_id.strip_prefix(event_schema::INLINE_N3_CAPTURE_PREFIX)?;
+        let (probe, _) = epoch.split_once(':')?;
+        self.by_probe.get(probe).map(String::as_str)
+    }
 }
 
 /// Correlates independently decoded N2, SBI and N4 observations without
@@ -83,10 +103,10 @@ pub fn correlate_cross_interface_evidence(events: &[EventRecord]) -> Vec<Correla
 }
 
 /// X4c-3a — même corrélation, une époque N3 dont la sonde est dans `scopes`
-/// prenant la portée déclarée. Preuve : la table n'est pas encore lue.
+/// prenant la portée déclarée.
 pub fn correlate_cross_interface_evidence_scoped(
     events: &[EventRecord],
-    _scopes: &CaptureScopes,
+    scopes: &CaptureScopes,
 ) -> Vec<CorrelationEdge> {
     let mut edges = Vec::new();
     let ngap = events
@@ -95,7 +115,7 @@ pub fn correlate_cross_interface_evidence_scoped(
             if event.interface != "N2" || !protocol_is(event, "NGAP") {
                 return None;
             }
-            tunnel_key(event).map(|key| (event, key))
+            tunnel_key(event, scopes).map(|key| (event, key))
         })
         .collect::<Vec<_>>();
     let pfcp = events
@@ -104,7 +124,7 @@ pub fn correlate_cross_interface_evidence_scoped(
             if event.interface != "N4" || !protocol_is(event, "PFCP") {
                 return Vec::new();
             }
-            tunnel_keys(event)
+            tunnel_keys(event, scopes)
                 .into_iter()
                 .map(|key| (event, key))
                 .collect()
@@ -162,7 +182,7 @@ pub fn correlate_cross_interface_evidence_scoped(
                 sbi.message_name == "CreateSMContext"
                     && pdu.is_some()
                     && sbi.first_identifier("pdu_session_id") == pdu
-                    && capture_scope(sbi) == capture_scope(n2)
+                    && capture_scope(sbi, scopes) == capture_scope(n2, scopes)
             })
             .collect::<Vec<_>>();
         if let [sbi] = candidates.as_slice() {
@@ -196,7 +216,7 @@ pub fn correlate_cross_interface_evidence_scoped(
             ie_component(pfcp, "network_instance").or_else(|| ie_component(pfcp, "apn_dnn"));
         if sbi_dnn.is_some()
             && sbi_dnn == pfcp_dnn.as_deref()
-            && capture_scope(sbi) == capture_scope(pfcp)
+            && capture_scope(sbi, scopes) == capture_scope(pfcp, scopes)
         {
             let sm_context = sbi_contexts
                 .iter()
@@ -238,7 +258,7 @@ pub fn correlate_cross_interface_evidence_scoped(
         .iter()
         .filter(|event| event.interface == "N4" && protocol_is(event, "PFCP"))
         .flat_map(|event| {
-            tunnel_keys(event)
+            tunnel_keys(event, scopes)
                 .into_iter()
                 .map(move |key| (event, key))
         })
@@ -253,7 +273,7 @@ pub fn correlate_cross_interface_evidence_scoped(
                 TunnelCorrelationKey {
                     endpoint_ip: event.destination_address.clone(),
                     teid,
-                    capture_id: capture_scope(event),
+                    capture_id: capture_scope(event, scopes),
                 },
             ))
         })
@@ -338,7 +358,7 @@ pub fn correlate_cross_interface_evidence_scoped(
         .iter()
         .filter(|event| event.interface == "SBI" && protocol_is(event, "SBI-HTTP2"))
         .flat_map(|event| {
-            tunnel_keys(event)
+            tunnel_keys(event, scopes)
                 .into_iter()
                 .map(move |key| (event, key))
         })
@@ -473,7 +493,8 @@ fn ims_edges_from_events(events: &[EventRecord]) -> Vec<CorrelationEdge> {
             let mut matches: Vec<&EventRecord> = pfcp_ue_ip
                 .iter()
                 .filter(|(pfcp, values)| {
-                    values.contains(sip_hash) && capture_scope(pfcp) == capture_scope(sip)
+                    values.contains(sip_hash)
+                        && capture_scope(pfcp, scopes) == capture_scope(sip, scopes)
                 })
                 .map(|(pfcp, _)| *pfcp)
                 .collect();
@@ -490,7 +511,7 @@ fn ims_edges_from_events(events: &[EventRecord]) -> Vec<CorrelationEdge> {
                 vec![
                     format!("ue_ip_pseudonym={}", sip_hash),
                     format!("sip_field={field}"),
-                    format!("capture_scope={}", capture_scope(sip)),
+                    format!("capture_scope={}", capture_scope(sip, scopes)),
                 ],
                 "sip-pfcp-ue-ipv4-pseudonym-match",
                 "EXACT",
@@ -534,7 +555,7 @@ fn ims_edges_from_events(events: &[EventRecord]) -> Vec<CorrelationEdge> {
             if rtp_call_id != call_id {
                 continue;
             }
-            if capture_scope(sip) != capture_scope(rtp) {
+            if capture_scope(sip, scopes) != capture_scope(rtp, scopes) {
                 continue;
             }
             let mut found = edge(
@@ -542,7 +563,7 @@ fn ims_edges_from_events(events: &[EventRecord]) -> Vec<CorrelationEdge> {
                 rtp,
                 vec![
                     format!("sip_call_id={}", call_id),
-                    format!("capture_scope={}", capture_scope(sip)),
+                    format!("capture_scope={}", capture_scope(sip, scopes)),
                 ],
                 "rtp-sip-call-id-match",
                 "EXACT",
@@ -596,20 +617,21 @@ fn ims_edges_from_events(events: &[EventRecord]) -> Vec<CorrelationEdge> {
             .iter()
             .filter(|e| e.interface == "IMS" && protocol_is(e, "SIP"))
         {
-            let scope = capture_scope(sip);
-            let has_ims_dnn = nas_ims_pdus.iter().any(|e| capture_scope(e) == scope);
-            let has_5qi1 = ngap_5qi1_flows.iter().any(|e| capture_scope(e) == scope);
+            let scope = capture_scope(sip, scopes);
+            let in_scope = |e: &&EventRecord| capture_scope(e, scopes) == scope;
+            let has_ims_dnn = nas_ims_pdus.iter().any(|e| in_scope(e));
+            let has_5qi1 = ngap_5qi1_flows.iter().any(|e| in_scope(e));
             if !(has_ims_dnn && has_5qi1) {
                 continue;
             }
             // Edge SIP ↔ (NAS DNN=ims) : on choisit le premier NAS
             // match dans le scope (déterministe, par ordre de events).
-            let Some(nas_match) = nas_ims_pdus.iter().find(|e| capture_scope(e) == scope) else {
+            let Some(nas_match) = nas_ims_pdus.iter().find(|e| in_scope(e)) else {
                 continue;
             };
             let ngap_match_id = ngap_5qi1_flows
                 .iter()
-                .find(|e| capture_scope(e) == scope)
+                .find(|e| in_scope(e))
                 .map(|e| e.event_id.clone())
                 .unwrap_or_default();
             let mut found = edge(
@@ -1019,8 +1041,8 @@ fn normalize_teid(value: &str) -> Option<String> {
     event_schema::normalize_teid_hex(value)
 }
 
-fn tunnel_key(event: &EventRecord) -> Option<TunnelCorrelationKey> {
-    tunnel_keys(event).into_iter().next()
+fn tunnel_key(event: &EventRecord, scopes: &CaptureScopes) -> Option<TunnelCorrelationKey> {
+    tunnel_keys(event, scopes).into_iter().next()
 }
 
 fn directional_tunnel_components(value: &str) -> Vec<(String, String)> {
@@ -1053,7 +1075,7 @@ fn directional_tunnel_components(value: &str) -> Vec<(String, String)> {
     pairs
 }
 
-fn tunnel_keys(event: &EventRecord) -> Vec<TunnelCorrelationKey> {
+fn tunnel_keys(event: &EventRecord, scopes: &CaptureScopes) -> Vec<TunnelCorrelationKey> {
     let mut keys: Vec<TunnelCorrelationKey> = event
         .information_elements
         .as_array()
@@ -1083,7 +1105,7 @@ fn tunnel_keys(event: &EventRecord) -> Vec<TunnelCorrelationKey> {
                 .map(|(endpoint_ip, teid)| TunnelCorrelationKey {
                     endpoint_ip,
                     teid,
-                    capture_id: capture_scope(event),
+                    capture_id: capture_scope(event, scopes),
                 })
                 .collect::<Vec<_>>()
         })
@@ -1108,7 +1130,7 @@ fn tunnel_keys(event: &EventRecord) -> Vec<TunnelCorrelationKey> {
         keys.push(TunnelCorrelationKey {
             endpoint_ip: ip,
             teid,
-            capture_id: capture_scope(event),
+            capture_id: capture_scope(event, scopes),
         });
     }
 
@@ -3558,12 +3580,13 @@ mod tests {
             "p", "N3", "GTP-U", "G-PDU", 1, &[("teid", "0x1")],
             json!([]), "10.0.0.1", "OIRAN_5G_PDU_SESSION_DATA_V1",
         );
-        assert_eq!(capture_scope(&event), "OIRAN_5G_PDU_SESSION_DATA_V1");
+        let none = CaptureScopes::default();
+        assert_eq!(capture_scope(&event, &none), "OIRAN_5G_PDU_SESSION_DATA_V1");
         // Backwards-compat: the `/captures/<scope>/` convention still wins.
         let mut live = event.clone();
         live.packet_references[0].source_file =
             "/var/lib/oiran/captures/continuous-lab-import/N3.pcapng".into();
-        assert_eq!(capture_scope(&live), "continuous-lab-import");
+        assert_eq!(capture_scope(&live, &none), "continuous-lab-import");
     }
 
     /// 2.9.7 (devmat #9 — régression 2.9.1 → 2.9.5) : round-trip de
