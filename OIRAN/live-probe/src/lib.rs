@@ -15611,6 +15611,57 @@ mod tests {
         );
     }
 
+    /// P21 (ordre #10 7326951282) — un démarrage vTAP refusé ne change rien à
+    /// l'état du worker, et un démarrage ordinaire en efface le mode vTAP, sans
+    /// quoi il ne balaierait pas sa source.
+    #[test]
+    fn a_refused_vtap_worker_leaves_no_state_p21() {
+        let root = temporary_root("p21-vtap-state");
+        let (source, vtap) = (root.join("source"), root.join("vtap"));
+        for name in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(name)).unwrap();
+        }
+        fs::create_dir_all(&vtap).unwrap();
+        let key = root.join(".oiran-pseudonym.key");
+        let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
+        let identity = ProbeIdentity::configured(
+            Some(("probe-a".to_owned(), true)),
+            BTreeSet::from(["probe-a", "probe-v"].map(str::to_owned)),
+            BTreeMap::from([("probe-v".to_owned(), vtap)]),
+        );
+        let manager = manager.unwrap().with_probe_identity(identity);
+        let config = || ContinuousImportConfig::bounded(source.clone());
+        let vtap_start = || manager.start_vtap_import_for_probe("probe-v", config());
+        let ordinary = || manager.start_continuous_import_for_probe("probe-v", config());
+        let worker = manager.register_continuous_worker("probe-v").unwrap();
+        let state = manager.worker_state(&worker).unwrap();
+        let vtap_only = || state.vtap_only.load(Ordering::SeqCst);
+        let stop = || {
+            manager.stop(&worker.capture_id, "operator").unwrap();
+            wait_for(|| {
+                let job = manager.get(&worker.capture_id);
+                job.is_some_and(|job| !job.state.active())
+            });
+        };
+        // Verrou tenu par un autre.
+        fs::create_dir_all(&worker.base).unwrap();
+        let lock = WorkerLock::try_acquire(&worker.base).unwrap();
+        assert!(vtap_start().is_err());
+        assert!(!vtap_only(), "refusé : état inchangé");
+        drop(lock);
+        // Worker ordinaire déjà actif : il garde sa source.
+        ordinary().unwrap();
+        assert!(vtap_start().is_err());
+        assert!(!vtap_only(), "déjà actif : état inchangé");
+        stop();
+        vtap_start().unwrap();
+        assert!(vtap_only());
+        stop();
+        ordinary().unwrap();
+        assert!(!vtap_only(), "démarrage ordinaire : mode vTAP effacé");
+        stop();
+    }
+
     /// M3d-1a-i — le worker local est exactement l'identité historique :
     /// constantes, base `root/continuous-lab-import`, sonde locale du registre.
     #[test]
