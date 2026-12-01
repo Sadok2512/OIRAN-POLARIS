@@ -224,8 +224,10 @@ phase_c6() {
     drop_segment "$ws/src-a" "$FIXTURE" a1
     local lock="$ws/runtime/live-captures/continuous-probe-b/.worker.lock"
     mkdir -p "$(dirname "$lock")"
-    # F2 (7315791683) : `sleep` EST le porteur du verrou ; le tuer le libère.
-    flock -n "$lock" sleep 600 &
+    # F2 (7315860835) : le sous-shell prend le verrou sur le descripteur 9 puis
+    # DEVIENT `sleep` par `exec` ; `$!` est donc le seul porteur, et le tuer
+    # ferme le descripteur et libère le verrou.
+    ( flock -n 9 || exit 1; exec sleep 600 ) 9>"$lock" &
     HOLDER_PID=$!
     sleep 0.5
     if flock -n "$lock" true; then
@@ -250,7 +252,13 @@ phase_c6() {
     wait "$API_PID" || status=$?
     API_PID=""
     kill "$HOLDER_PID" 2>/dev/null || true
+    wait "$HOLDER_PID" 2>/dev/null || true
     HOLDER_PID=""
+    # Preuve de libération : le verrou se prend de nouveau.
+    if ! flock -n "$lock" true; then
+        report C6 "FAIL the worker lock of B is still held after the holder was killed"
+        return 1
+    fi
     if [ "$status" -ne 0 ] && grep -q 'CONTINUOUS_WORKER_LOCK_HELD' "$ws/api.err"; then
         report C6 "PASS exit=$status refusal=CONTINUOUS_WORKER_LOCK_HELD"
     else
