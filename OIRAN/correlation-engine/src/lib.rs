@@ -437,7 +437,7 @@ pub fn correlate_cross_interface_evidence_scoped(
     //     `IMS`↔`IMS` (RTP↔SIP interne) confiance EXACT.
     // Les events IMS ne sont pas inclus dans les filtres N2/N4/SBI
     // précédents ; on les traite dans une sous-passe dédiée.
-    edges.extend(ims_edges_from_events(events));
+    edges.extend(ims_edges_from_events(events, scopes));
 
     edges.sort_by(|a, b| a.edge_id.cmp(&b.edge_id));
     edges
@@ -450,7 +450,7 @@ pub fn correlate_cross_interface_evidence_scoped(
 /// SUPI / IP UE en clair » : seul `ue_ip_pseudonym` et `sip_call_id`
 /// opaque transitent, et `evidence_description` ne cite jamais la
 /// valeur en clair.
-fn ims_edges_from_events(events: &[EventRecord]) -> Vec<CorrelationEdge> {
+fn ims_edges_from_events(events: &[EventRecord], scopes: &CaptureScopes) -> Vec<CorrelationEdge> {
     let mut edges: Vec<CorrelationEdge> = Vec::new();
 
     // --- Règle 1 : sip-pfcp-ue-ipv4-pseudonym-match --------------------

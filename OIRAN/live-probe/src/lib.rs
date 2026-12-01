@@ -2572,7 +2572,7 @@ impl CaptureManager {
     }
 
     /// R3, P21 — l'état propre à `mode` n'est posé, ou effacé pour
-    /// un worker ordinaire, qu'une fois le verrou de worker tenu).
+    /// un worker ordinaire, qu'une fois le verrou de worker tenu.
     fn start_worker(
         &self,
         worker: ContinuousWorkerId,
