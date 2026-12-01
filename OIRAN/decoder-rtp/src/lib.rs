@@ -37,6 +37,8 @@ use event_schema::{
 };
 use std::collections::BTreeMap;
 
+pub mod epoch_boundary;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SCHEMA_VERSION: &str = "IETF RFC 3550 + RFC 4566";
 
@@ -314,6 +316,21 @@ impl RtpFlowAggregator {
     /// X2b-3 — paquets RTP et RTCP refusés par le plafond de flux.
     pub fn refused_flow_packets(&self) -> u64 {
         self.refused_flow_packets
+    }
+
+    /// X2b-4a — premier et dernier paquet RTP de chaque flux qui en a un.
+    pub fn sequence_edges(
+        &self,
+    ) -> impl Iterator<Item = (&FlowKey, epoch_boundary::SequenceEdges)> {
+        self.flows.iter().filter_map(|(key, state)| {
+            let edges = epoch_boundary::SequenceEdges {
+                first_sequence: state.first_seq?,
+                last_sequence: state.last_seq?,
+                first_ns: state.first_seen.as_ref()?.unix_nanoseconds()?,
+                last_ns: state.last_seen.as_ref()?.unix_nanoseconds()?,
+            };
+            Some((key, edges))
+        })
     }
 
     /// X2b-3 — échange la table SDP avec celle de l'appelant.
