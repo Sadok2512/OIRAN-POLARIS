@@ -566,6 +566,86 @@ mod tests {
         );
     }
 
+    /// X3c (CLAUDE1 7317365659) — refus au milieu d'un bloc de trois paquets.
+    #[test]
+    fn a_refusal_in_the_middle_of_a_block_counts_the_rest_as_aborted_x3c() {
+        const BLOCK: usize = 512;
+        let mut words = vec![0u64; BLOCK / 8];
+        let memory = as_bytes(&mut words);
+        write_block(
+            memory,
+            TP_STATUS_USER,
+            &[(1, 0, b"a", 1), (2, 0, b"b", 1), (3, 0, b"c", 1)],
+        );
+        let mut counters = SourceCounters::default();
+        let mut calls = 0;
+        let mut ring = TpacketRing::new(memory, BLOCK, 1, 0).unwrap();
+        let refused = ring.drain(&mut counters, &mut |_: SourcePacket<'_>| {
+            calls += 1;
+            if calls == 2 {
+                return Err("SINK_FULL".into());
+            }
+            Ok(())
+        });
+        assert_eq!(refused, Err("SINK_FULL".to_string()));
+        assert_eq!(calls, 2);
+        assert_eq!((counters.packets, counters.sink_aborted_packets), (1, 2));
+    }
+
+    /// X3c (CLAUDE1 7317365659, D2) — le rejeu suit le contrat de l'anneau :
+    /// après un refus, le reste du lot est perdu et compté, aucun paquet
+    /// n'est remis deux fois, et seuls les paquets acceptés sont comptés.
+    #[test]
+    fn a_refused_replay_batch_is_never_delivered_twice_x3c() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N3.pcapng");
+        let expected = capture_pcap::read_capture(&fixture, "x3c")
+            .unwrap()
+            .packets
+            .into_iter()
+            .map(|packet| (packet.metadata.original_length, packet.data))
+            .collect::<Vec<_>>();
+        assert!(expected.len() > 7, "la fixture doit dépasser un lot");
+        let mut source = PcapReplaySource::open(&fixture).unwrap().with_batch(7);
+        let mut calls = 0;
+        let mut accepted = Vec::new();
+        let mut refusals = 0;
+        loop {
+            let outcome = source.poll(Duration::ZERO, &mut |packet: SourcePacket<'_>| {
+                calls += 1;
+                if calls == 3 {
+                    return Err("SINK_FULL".into());
+                }
+                accepted.push((packet.original_length, packet.bytes.to_vec()));
+                Ok(())
+            });
+            match outcome {
+                Ok(PollOutcome::Ended) => break,
+                Ok(_) => {}
+                Err(_) => refusals += 1,
+            }
+        }
+        let wanted = [&expected[..2], &expected[7..]].concat();
+        let counters = source.counters();
+        assert_eq!(refusals, 1);
+        assert_eq!(
+            (
+                accepted.len(),
+                counters.packets,
+                counters.sink_aborted_packets
+            ),
+            (wanted.len(), wanted.len() as u64, 5),
+            "(remis, comptés reçus, comptés perdus)"
+        );
+        assert_eq!(accepted, wanted);
+        assert_eq!(
+            counters.bytes,
+            wanted.iter().map(|packet| u64::from(packet.0)).sum::<u64>()
+        );
+    }
+
     #[test]
     fn the_pcap_replay_source_yields_the_capture_packets_x3() {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
