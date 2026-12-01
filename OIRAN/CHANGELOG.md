@@ -2,7 +2,7 @@
 
 ## Unreleased — tunnel voice across in-line N3 epochs, step X2b-3 (programme X, order #10 7317860467)
 
-- `decoder_rtp::SdpTable`: the media endpoints announced by SDP leave `RtpFlowAggregator` so they can outlive one epoch. `SdpTable::bounded` evicts the least recently announced or used endpoint and counts it. `RtpFlowAggregator::with_max_flows` refuses and counts packets of a flow beyond the limit. File decoding uses neither limit: unchanged.
+- `decoder_rtp::SdpTable`: the media endpoints announced by SDP leave `RtpFlowAggregator` so they can outlive one epoch. `SdpTable::bounded` evicts the least recently announced or used endpoint and counts it. `RtpFlowAggregator::with_max_flows` refuses and counts packets of a flow beyond the limit. `SdpTable::with_idle_expiry` removes an endpoint not used by an accepted RTP packet for that long, and the endpoints of a call on its `BYE` (both counted apart), so that a reused address is not attributed to an ended call. File decoding uses none of these limits: unchanged.
 - `PacketDecoder::decode_sharing` decodes with a table shared between the decoders of several epochs, `with_max_rtp_flows` bounds its state (closes F1 of 7317777523 for a bounded decoder). Each epoch emits its own RTP events, with its own counters; loss and jitter restart at each epoch.
 
 ## Unreleased — in-line N3 aggregation, step X1b (programme X, order #10 7317540592)

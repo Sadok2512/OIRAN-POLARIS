@@ -1608,6 +1608,15 @@ fn register_sdp_flows_from_sip(
                 _ => {}
             }
         }
+        // X2b-3 — sans effet sur une table sans expiration (fichier).
+        let now_ns = event.timestamp.unix_nanoseconds().unwrap_or_default();
+        aggregator.advance_sdp_clock(u64::try_from(now_ns).unwrap_or_default());
+        if let Some(cid) = call_id
+            .as_deref()
+            .filter(|_| event.message_name.eq_ignore_ascii_case("BYE"))
+        {
+            aggregator.end_sdp_call(cid);
+        }
         if let (Some(ip), Some(port), Some(cid)) = (sdp_c, sdp_port, call_id) {
             aggregator.register_sdp_flow(decoder_rtp::SdpFlowRegistration {
                 ip,
