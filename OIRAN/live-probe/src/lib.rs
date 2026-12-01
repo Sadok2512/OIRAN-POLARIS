@@ -25223,7 +25223,7 @@ Content-Length: 0\r\n\
         let bench = N3EpochBench::new("x2b4d3c-worker");
         let epochs = bench.source.events_dir.clone();
         let mut limits = InlineN3ImportLimits::default();
-        limits.publication_period = Duration::from_secs(8);
+        limits.publication_period = Duration::from_secs(3_600);
         let start = |manager: &CaptureManager, probe: &str| {
             let mut config = ContinuousImportConfig::bounded(epochs.clone());
             config.scan_interval = Duration::from_millis(200);
@@ -25270,6 +25270,8 @@ Content-Length: 0\r\n\
         // Deux époques closes pendant la période : une seule publication.
         let (_, _, second_count) = bench.write(1);
         let (_, _, third_count) = bench.write(2);
+        // La période s'écoule d'un coup, les deux écrites.
+        *bench.state.n3_last_trigger.lock().unwrap() = None;
         let all = published(first_count + second_count + third_count);
         bench.manager.stop(&capture, "operator").unwrap();
         wait_for(|| {
@@ -25278,6 +25280,76 @@ Content-Length: 0\r\n\
         });
         assert_eq!(one.map(|dataset| dataset.event_shards.len()), Some(1));
         assert_eq!(all.map(|dataset| dataset.event_shards.len()), Some(2));
+    }
+
+    /// X2b-4d-3c (CLAUDE1 7326628101, R3) — un démarrage refusé ne change rien à
+    /// l'état du worker, et un démarrage ordinaire en efface les époques.
+    #[test]
+    fn a_refused_epoch_worker_leaves_no_state_x2b4d3() {
+        let root = temporary_root("x2b4d3c-state");
+        let (source, vtap) = (root.join("source"), root.join("vtap"));
+        for name in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(name)).unwrap();
+        }
+        fs::create_dir_all(&vtap).unwrap();
+        let key = root.join(".oiran-pseudonym.key");
+        let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
+        let identity = ProbeIdentity::configured(
+            Some(("probe-a".to_owned(), true)),
+            BTreeSet::from(["probe-a", "probe-n3", "probe-v", "probe-s"].map(str::to_owned)),
+            BTreeMap::from([("probe-v".to_owned(), vtap)]),
+        )
+        .with_source_roots(BTreeMap::from([("probe-s".to_owned(), source.clone())]));
+        let manager = manager.unwrap().with_probe_identity(identity);
+        let start = |probe: &str| {
+            let config = ContinuousImportConfig::bounded(source.clone());
+            let limits = InlineN3ImportLimits::default();
+            manager
+                .start_inline_n3_import_for_probe(probe, config, limits)
+                .map(|job| job.capture_id)
+        };
+        for (probe, code) in [
+            ("probe-a", "N3_INLINE_PROBE_LOCAL"),
+            ("probe-v", "N3_INLINE_PROBE_VTAP"),
+            ("probe-s", "N3_INLINE_PROBE_SOURCE"),
+        ] {
+            assert_eq!(start(probe), Err(code.to_owned()));
+        }
+        let worker = manager.register_continuous_worker("probe-n3").unwrap();
+        let state = manager.worker_state(&worker).unwrap();
+        let mode = || {
+            let epochs = state.n3_epochs.lock().unwrap().is_some();
+            (state.inline_n3.load(Ordering::SeqCst), epochs)
+        };
+        let stop = || {
+            manager.stop(&worker.capture_id, "operator").unwrap();
+            wait_for(|| {
+                let job = manager.get(&worker.capture_id);
+                job.is_some_and(|job| !job.state.active())
+            });
+        };
+        // Verrou tenu par un autre.
+        fs::create_dir_all(&worker.base).unwrap();
+        let lock = WorkerLock::try_acquire(&worker.base).unwrap();
+        assert!(start("probe-n3").is_err());
+        assert_eq!(mode(), (false, false));
+        drop(lock);
+        // Worker ordinaire déjà actif : il ne reçoit pas d'époques.
+        let ordinary = || {
+            let config = ContinuousImportConfig::bounded(source.clone());
+            manager.start_continuous_import_for_probe("probe-n3", config)
+        };
+        ordinary().unwrap();
+        assert!(start("probe-n3").is_err());
+        assert_eq!(mode(), (false, false));
+        stop();
+        start("probe-n3").unwrap();
+        assert_eq!(mode(), (true, true));
+        stop();
+        // Le démarrage ordinaire qui suit balaie sa source.
+        ordinary().unwrap();
+        assert_eq!(mode(), (false, false));
+        stop();
     }
 
     /// X2b-4d-3c — porte et période : une époque non publiée ouvre, le
