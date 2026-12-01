@@ -371,9 +371,10 @@ PY
     api_get '/datasets/dataset-continuous-lab-import/sessions?page_size=500' >"$ws/r-ds-a.json"
     api_get '/datasets/dataset-continuous-probe-b/sessions?page_size=500' >"$ws/r-ds-b.json"
     api_get /health >"$ws/r-health.json"
-    api_get '/subscribers?page_size=500' >"$ws/r-subscribers.json"
-    python3 -I - "$ws" <<'PY' || failed=1
-import hashlib, json, sys
+    # `/subscribers` puis `/subscribers/<pseudo>/journey` (7316222413 §2) :
+    # lus par Python, pseudonymes en mémoire seulement, jamais écrits.
+    BENCH_TOKEN="$TOKEN" BENCH_PORT="$PORT" python3 -I - "$ws" <<'PY' || failed=1
+import hashlib, json, os, sys, urllib.parse, urllib.request
 from pathlib import Path
 ws = Path(sys.argv[1])
 def pairs(value, out):
@@ -404,34 +405,43 @@ filter_pairs = pairs(load("r-filter.json"), set())
 per_dataset = pairs(load("r-ds-a.json"), set()) | pairs(load("r-ds-b.json"), set())
 workers = load("r-health.json").get("data", {}).get("continuous_workers") or []
 worker_ids = sorted(w.get("capture_id") for w in workers)
-# Un abonné ne porte pas de `dataset_id` (`SubscriberRecord`, ANR1
-# 7316162546) mais `anchor_capture_id` : la capture d'ancrage, rattachée à son
-# jeu par les fichiers déposés dans la source de chaque sonde.
-def anchors(value, out):
-    if isinstance(value, dict):
-        if isinstance(value.get("anchor_capture_id"), str):
-            out.add(value["anchor_capture_id"])
-        for item in value.values():
-            anchors(item, out)
-    elif isinstance(value, list):
-        for item in value:
-            anchors(item, out)
-    return out
-def captures(src):
-    return {"sha256:" + hashlib.sha256(p.read_bytes()).hexdigest() for p in (ws / src).glob("N*/*.pcapng")}
-subscriber_anchors = anchors(load("r-subscribers.json"), set())
-subscriber_datasets = set()
-if subscriber_anchors & captures("src-a"):
-    subscriber_datasets.add("dataset-continuous-lab-import")
-if subscriber_anchors & captures("src-b"):
-    subscriber_datasets.add("dataset-continuous-probe-b")
+# C4, `/subscribers` (7316208306, 7316222413 §2) : un `SubscriberRecord` ne
+# porte pas de `dataset_id` ; les couples se lisent dans le parcours de
+# chaque abonné, dont chaque session porte `dataset_id`.
+def api(path):
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{os.environ['BENCH_PORT']}/api/v1{path}",
+        headers={"Authorization": f"Bearer {os.environ['BENCH_TOKEN']}"},
+    )
+    # Une erreur ne doit jamais imprimer l'URL : elle porte un pseudonyme.
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read())
+    except Exception as error:
+        status = getattr(error, "code", type(error).__name__)
+        raise SystemExit(f"C4 FAIL route={path.split('?')[0].split('/')[1]} error={status}") from None
+subscribers, page = [], 1
+while True:
+    body = api(f"/subscribers?page={page}&page_size=100")
+    subscribers += body.get("data") or []
+    if page >= (body.get("meta") or {}).get("total_pages", 1):
+        break
+    page += 1
+journey_pairs, session_count_sum = set(), 0
+for row in subscribers:
+    session_count_sum += row["session_count"]
+    pseudo = urllib.parse.quote(row["subscriber_pseudonym"], safe="")
+    for session in (api(f"/subscribers/{pseudo}/journey").get("data") or {}).get("sessions") or []:
+        if isinstance(session.get("dataset_id"), str):
+            journey_pairs.add((session["dataset_id"], session["session_id"]))
+subscribers_ok = journey_pairs == global_pairs and session_count_sum == len(journey_pairs)
 two = {"dataset-continuous-lab-import", "dataset-continuous-probe-b"}
 ok = (global_pairs == filter_pairs == per_dataset and {d for d, _ in global_pairs} == two
-      and worker_ids == ["continuous-lab-import", "continuous-probe-b"] and two <= subscriber_datasets)
+      and worker_ids == ["continuous-lab-import", "continuous-probe-b"] and subscribers_ok)
 print(f"C4 {'PASS' if ok else 'FAIL'} pairs_sessions={len(global_pairs)}:{digest(global_pairs)} "
       f"pairs_filter={len(filter_pairs)}:{digest(filter_pairs)} pairs_per_dataset={len(per_dataset)}:{digest(per_dataset)} "
-      f"health_workers={worker_ids} subscribers_cover_both={two <= subscriber_datasets} "
-      f"subscriber_anchors={len(subscriber_anchors)}")
+      f"health_workers={worker_ids} subscribers={len(subscribers)} "
+      f"journey_pairs={len(journey_pairs)}:{digest(journey_pairs)} session_count_sum={session_count_sum}")
 sys.exit(0 if ok else 1)
 PY
     # C8 — pic mémoire et plafond du service (lecture seule).
