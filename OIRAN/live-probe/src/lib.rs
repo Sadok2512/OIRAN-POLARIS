@@ -26468,8 +26468,8 @@ Content-Length: 0\r\n\
     }
 
     /// X4c-3d (F1, C4) — banc apparié : N2 et N4 du jeu de référence, époques
-    /// faites des paquets N3 de ce jeu et de destinations internes, SIP et RTP
-    /// différents à chaque époque.
+    /// faites des paquets N3 de ce jeu, d'une destination interne et d'un appel
+    /// (SIP et RTP) propres à chaque époque.
     fn x4c3d_bench(label: &str, paired: bool) -> JoinBench {
         let n3 = "oiran-vprobe-n3-01".to_owned();
         let declared = BTreeSet::from([LEGACY_LOCAL_PROBE_ID.to_owned(), n3.clone()]);
@@ -26485,6 +26485,29 @@ Content-Length: 0\r\n\
         JoinBench::over(n3)
     }
 
+    /// Un INVITE et un paquet RTP d'un appel propre à `call` : identité,
+    /// branche, port et émetteur RTP.
+    fn x4c3d_call(call: u16) -> [Vec<u8>; 2] {
+        let (ue, proxy, peer) = ([10, 47, 0, 2], [10, 77, 24, 20], [10, 77, 24, 30]);
+        let port = 40_000 + 2 * call;
+        let sdp = format!(
+            "v=0\r\no=- {call} 1 IN IP4 10.47.0.2\r\ns=-\r\nc=IN IP4 10.47.0.2\r\nt=0 0\r\nm=audio {port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+        );
+        let invite = format!(
+            "INVITE sip:callee@example.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 10.47.0.2:5060;branch=z9hG4bK{call}\r\nMax-Forwards: 70\r\nFrom: <sip:caller@example.invalid>;tag=a{call}\r\nTo: <sip:callee@example.invalid>\r\nCall-ID: synthetic-{call}@oiran\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+            sdp.len()
+        );
+        let mut rtp = vec![0x80, 0x00];
+        rtp.extend_from_slice(&call.to_be_bytes());
+        rtp.extend_from_slice(&(u32::from(call) * 160).to_be_bytes());
+        rtp.extend_from_slice(&(0x1111_0000 + u32::from(call)).to_be_bytes());
+        rtp.extend_from_slice(&[0x55; 200]);
+        [
+            x2b4c_udp((ue, 5060), (proxy, 5060), invite.as_bytes()),
+            x2b4c_udp((ue, port), (peer, 50_000 + 2 * call), &rtp),
+        ]
+    }
+
     fn x4c3d_write(bench: &N3EpochBench, minute: u64) {
         let (_, _, reference) = corpus_0_7_0();
         let capture = capture_pcap::read_capture(&reference.join("N3.pcapng"), "sha256:n3");
@@ -26498,8 +26521,7 @@ Content-Length: 0\r\n\
         let (gnb, upf) = ([10, 77, 22, 20], [10, 77, 22, 13]);
         let inner = ([10, 45, 0, 2], [10, 77, 24, minute as u8], 1);
         frames.push(x1b_frame((gnb, upf), 255, 0x96a8, Some(1), inner));
-        frames.push(x2b4c_invite());
-        frames.push(x2b4c_rtp(minute as u16 * 10));
+        frames.extend(x4c3d_call(minute as u16));
         for frame in &frames {
             x2b4c_feed(&mut inline, frame, at);
             at += 1_000_000;
