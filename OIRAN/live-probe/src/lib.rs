@@ -22645,6 +22645,26 @@ Content-Length: 0\r\n\
         assert_eq!(second.events_sha256, report.events_sha256);
     }
 
+    /// X2a (CLAUDE1 7318034422, D1) — le brouillon d'une passe interrompue
+    /// (ligne coupée au milieu d'un caractère, sous-répertoire) est nettoyé
+    /// sans être lu ; un jeu publié lisible à l'octet près l'est aussi.
+    #[test]
+    fn recovery_still_removes_a_damaged_staging_x2a() {
+        let root = temporary_root("x2a-damaged-staging");
+        let base = root.join(CONTINUOUS_CAPTURE_ID);
+        let staging = base.join(".dataset-next");
+        fs::create_dir_all(staging.join("event-shards/partial")).unwrap();
+        fs::create_dir_all(base.join("dataset/event-shards/partial")).unwrap();
+        fs::write(
+            staging.join("oiran_events.jsonl"),
+            b"{\"capture_id\":\"sha256:a\xc3",
+        )
+        .unwrap();
+        let recovered = recover_repair_staging(&root);
+        assert!(recovered.is_ok(), "{recovered:?}");
+        assert!(!staging.exists());
+    }
+
     /// X2a (ordre #10 7317860467) — la reprise et la réparation ne savent lire
     /// que des captures `sha256:` : un jeu qui porte une époque N3 en ligne est
     /// refusé, à plat ou en fragment, et rien n'est modifié.
@@ -22652,7 +22672,14 @@ Content-Length: 0\r\n\
     fn repair_and_recovery_refuse_an_inline_n3_dataset_x2a() {
         let line =
             "{\"event_id\":\"evt-n3\",\"capture_id\":\"n3:oiran-vprobe-n3-01:20261201T163500Z\"}\n";
-        for events in ["oiran_events.jsonl", "event-shards/shard-0.jsonl"] {
+        // Un jeu en fragments est refusé par la garde qui n'en lit aucun.
+        for (events, repair_code) in [
+            ("oiran_events.jsonl", "REPAIR_REFUSED_INLINE_N3_DATASET"),
+            (
+                "event-shards/shard-0.jsonl",
+                "REPAIR_REFUSED_FRAGMENTED_DATASET",
+            ),
+        ] {
             let root = temporary_root("x2a-inline-n3-refused");
             let base = root.join(CONTINUOUS_CAPTURE_ID);
             let dataset = base.join("dataset");
@@ -22674,7 +22701,7 @@ Content-Length: 0\r\n\
                 (
                     recovery.starts_with("RECOVERY_REFUSED_INLINE_N3_DATASET"),
                     untouched,
-                    repair.starts_with("REPAIR_REFUSED_INLINE_N3_DATASET"),
+                    repair.starts_with(repair_code),
                 ),
                 (true, true, true),
                 "{events}: reprise={recovery} réparation={repair}"
