@@ -7823,6 +7823,17 @@ fn packet_number_is_file_rank(capture_id: &str) -> bool {
     !capture_id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX)
 }
 
+/// X2b-2b — événements dont l'extraction d'identités lit les paquets, et que
+/// signe son cache. Un événement `n3:` n'en est pas : lire `frame.number`
+/// donnerait un autre paquet, donc l'identité d'un autre abonné. Filtré AVANT
+/// le plafond : il ne prend la place d'aucun autre.
+fn identity_events(flow: &CallFlow) -> impl Iterator<Item = &callflow_schema::CallFlowEvent> {
+    flow.events
+        .iter()
+        .filter(|event| packet_number_is_file_rank(&event.capture_id))
+        .take(4096)
+}
+
 fn decoded_pseudonym(value: &Value) -> Option<String> {
     match value {
         Value::Array(items) => items.iter().find_map(decoded_pseudonym),
@@ -7953,12 +7964,7 @@ fn tshark_identities(
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<IdentityObservation>, String> {
     let mut by_file = BTreeMap::<PathBuf, BTreeMap<u64, PacketIdentityEvidence>>::new();
-    for event in flow.events.iter().take(4096) {
-        // X2b-2b — lire `frame.number` donnerait un autre paquet, donc
-        // l'identité d'un autre abonné : aucun fichier n'est ouvert.
-        if !packet_number_is_file_rank(&event.capture_id) {
-            continue;
-        }
+    for event in identity_events(flow) {
         let pseudonym = decoded_pseudonym(&event.decoded_ie_tree);
         for reference in &event.packet_references {
             let source = resolve_source_path(state, &reference.source_file);
@@ -8693,7 +8699,7 @@ fn hydrate_identities_for_key(
 fn identity_cache_signature(flow: &CallFlow) -> String {
     use event_schema::sha256_hex;
     let mut items = Vec::new();
-    for event in flow.events.iter().take(4096) {
+    for event in identity_events(flow) {
         for reference in &event.packet_references {
             items.push(format!(
                 "{}|{}|{}|{}|{}",

@@ -2,7 +2,7 @@
 
 ## Unreleased — in-line N3 packets refused by the file readers, step X2b-2b (programme X, order #10 7324210516)
 
-- The number of an in-line N3 packet (`n3:` capture) is its arrival order in the epoch, not its rank in a file. The two readers that look a packet up by `frame.number` refuse it until an index exists: `/packets/:capture/:number/dissect` answers `PACKET_NOT_KEPT` (404), and the identity extraction opens no file for such an event. File captures are unchanged. Nothing produces `n3:` captures yet.
+- The number of an in-line N3 packet (`n3:` capture) is its arrival order in the epoch, not its rank in a file. The two readers that look a packet up by `frame.number` refuse it until an index exists: `/packets/:capture/:number/dissect` answers `PACKET_NOT_KEPT` (404), and the identity extraction opens no file for such an event, which takes no place in its 4,096-event budget and does not enter its cache signature. File captures are unchanged. Nothing produces `n3:` captures yet.
 
 ## Unreleased — in-line N3 epochs, step X2b-1 (programme X, order #10 7317860467)
 
