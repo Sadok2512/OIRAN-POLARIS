@@ -566,6 +566,19 @@ mod tests {
         );
     }
 
+    /// X3c (CLAUDE1 7317365659, D1) — une erreur de socket signalée par
+    /// `poll(2)` est classée, même avec des paquets prêts (`POLLIN`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poll_failures_are_classified_and_never_read_as_idle_x3c() {
+        assert_eq!(poll_failure(0), None);
+        assert_eq!(poll_failure(libc::POLLIN), None);
+        assert_eq!(poll_failure(libc::POLLERR), Some("POLLERR"));
+        assert_eq!(poll_failure(libc::POLLIN | libc::POLLERR), Some("POLLERR"));
+        assert_eq!(poll_failure(libc::POLLHUP), Some("POLLHUP"));
+        assert_eq!(poll_failure(libc::POLLNVAL), Some("POLLNVAL"));
+    }
+
     /// X3c (CLAUDE1 7317365659) — refus au milieu d'un bloc de trois paquets.
     #[test]
     fn a_refusal_in_the_middle_of_a_block_counts_the_rest_as_aborted_x3c() {
