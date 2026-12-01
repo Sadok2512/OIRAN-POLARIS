@@ -2470,12 +2470,18 @@ impl CaptureManager {
         };
         let refused = state.n3_epochs_refused.lock().unwrap();
         let mut known = state.n3_known_published.lock().unwrap();
+        let unchanged = |name: &String| {
+            let stamp = n3_epoch_store::file_stamp(&source, name);
+            refused.get(name).is_some_and(|(seen, _)| *seen == stamp)
+        };
         let mut unknown = files
             .into_iter()
             .map(|(name, _)| name)
-            .filter(|name| !known.contains(name) && !refused.iter().any(|(file, _)| file == name))
+            .filter(|name| !known.contains(name) && !unchanged(name))
             .collect::<Vec<_>>();
-        if unknown.is_empty() {
+        // K1 — plafond atteint : une publication n'y changerait rien.
+        let full = |known: &BTreeSet<String>| known.len() >= source.max_epochs;
+        if unknown.is_empty() || full(&known) {
             return false;
         }
         let published = fs::read(base.join("dataset/dataset_manifest.json"))
@@ -2484,8 +2490,12 @@ impl CaptureManager {
             .map(|dataset| dataset.checksums)
             .unwrap_or_default();
         unknown.retain(|name| !published.contains_key(name));
-        known.extend(published.into_keys());
-        !unknown.is_empty()
+        let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
+        let inline = published
+            .into_iter()
+            .filter(|(_, value)| value.starts_with(prefix));
+        known.extend(inline.map(|(name, _)| name));
+        !unknown.is_empty() && !full(&known)
     }
 
     /// X2b-4d-3c — déclenche la publication des époques en attente : au plus une
@@ -8302,8 +8312,23 @@ impl CaptureManager {
             let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
             let inline = published.values().filter(|value| value.starts_with(prefix));
             let mut epochs = inline.count();
+            let mut beyond_limit = 0;
+            let mut refusals = BTreeMap::<&str, usize>::new();
             for (name, epoch) in n3_epoch_store::epoch_files(&source)? {
                 if epoch.is_some() && published.get(&name) == epoch.as_ref() {
+                    continue;
+                }
+                let stamp = n3_epoch_store::file_stamp(&source, &name);
+                let remembered = owner_state
+                    .n3_epochs_refused
+                    .lock()
+                    .unwrap()
+                    .get(&name)
+                    .filter(|(seen, _)| *seen == stamp)
+                    .map(|(_, code)| *code);
+                // Inchangé depuis son refus : ni rouvert, ni journalisé à part.
+                if let Some(code) = remembered {
+                    *refusals.entry(code).or_insert(0usize) += 1;
                     continue;
                 }
                 let mark = decoded_spool_mark(&mut decoded_spool)?;
@@ -8311,13 +8336,18 @@ impl CaptureManager {
                     None => "N3_EPOCH_NAME",
                     // K3 — même nom, autre époque : jamais publié.
                     Some(_) if published.contains_key(&name) => "N3_EPOCH_KEY",
-                    Some(_) if epochs >= source.max_epochs => "N3_EPOCH_LIMIT",
+                    // K1 — compté, non mémorisé : le plafond n'est pas au fichier.
+                    Some(_) if epochs >= source.max_epochs => {
+                        beyond_limit += 1;
+                        continue;
+                    }
                     Some(epoch) => {
                         owner_state.n3_epochs_read.fetch_add(1, Ordering::Relaxed);
                         let mut sink =
                             |line: &[u8]| decoded_spool.write_all(line).map_err(display_error);
                         match n3_epoch_store::copy_epoch(&source, &name, &epoch, &mut sink) {
                             Ok(_) => {
+                                owner_state.n3_epochs_refused.lock().unwrap().remove(&name);
                                 checksums.insert(name, epoch);
                                 epochs += 1;
                                 continue;
@@ -8328,25 +8358,39 @@ impl CaptureManager {
                     }
                 };
                 decoded_spool_rewind(&mut decoded_spool, mark)?;
-                let refused = (name, code.to_owned());
-                let first = owner_state
-                    .n3_epochs_refused
-                    .lock()
-                    .unwrap()
-                    .insert(refused.clone());
-                if first {
-                    let _ = self.update(&failure_job_id, |job| {
-                        bump_failure(&mut job.metrics, code);
-                    });
-                }
+                *refusals.entry(code).or_insert(0usize) += 1;
+                let _ = self.update(&failure_job_id, |job| {
+                    bump_failure(&mut job.metrics, code);
+                });
                 eprintln!(
                     "{}",
                     serde_json::json!({
                         "event": "CONTINUOUS_N3_EPOCH_REFUSED",
                         "capture_id": capture_id,
-                        "file": refused.0,
+                        "file": name,
                         "error_code": code,
-                        "deduplicated": !first,
+                    })
+                );
+                let mut refused = owner_state.n3_epochs_refused.lock().unwrap();
+                if refused.len() < n3_epoch_store::MAX_REMEMBERED_REFUSALS
+                    || refused.contains_key(&name)
+                {
+                    refused.insert(name, (stamp, code));
+                }
+            }
+            owner_state
+                .n3_epochs_beyond_limit
+                .store(beyond_limit, Ordering::Relaxed);
+            // R1 — une ligne par cycle, comptes par code.
+            if beyond_limit > 0 || !refusals.is_empty() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "CONTINUOUS_N3_EPOCHS_NOT_PUBLISHED",
+                        "capture_id": capture_id,
+                        "refused": refusals,
+                        "beyond_limit": beyond_limit,
+                        "max_epochs": source.max_epochs,
                     })
                 );
             }
@@ -13649,8 +13693,9 @@ struct WorkerState {
     vtap_only: AtomicBool,
     /// X2b-4d-3b — époques N3 en ligne à publier (worker N3 seul).
     n3_epochs: Mutex<Option<n3_epoch_store::EpochSource>>,
-    /// X2b-4d-3b — époques refusées `(fichier, code)`, comptées une fois.
-    n3_epochs_refused: Mutex<BTreeSet<(String, String)>>,
+    /// X2b-4d-3b — époques refusées : état du fichier au refus, et code. Comptées
+    /// une fois, rouvertes seulement si le fichier change (R2).
+    n3_epochs_refused: Mutex<BTreeMap<String, (Option<(u64, i64, i64)>, &'static str)>>,
     /// X2b-4d-3 (R2) — fichiers d'époque ouverts par le cycle.
     n3_epochs_read: AtomicU64,
     /// X2b-4d-3 (K1) — époques au-delà du plafond du manifeste, au dernier
@@ -13736,7 +13781,7 @@ impl Default for WorkerState {
             vtap_known_published: Mutex::new(BTreeSet::new()),
             vtap_only: AtomicBool::new(false),
             n3_epochs: Mutex::new(None),
-            n3_epochs_refused: Mutex::new(BTreeSet::new()),
+            n3_epochs_refused: Mutex::new(BTreeMap::new()),
             n3_epochs_read: AtomicU64::new(0),
             n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize::new(0),
             inline_n3: AtomicBool::new(false),
@@ -25017,7 +25062,8 @@ Content-Length: 0\r\n\
 
         fn refusals(&self) -> Vec<String> {
             let refused = self.state.n3_epochs_refused.lock().unwrap();
-            refused.iter().map(|(_, code)| code.clone()).collect()
+            let codes = refused.values();
+            codes.map(|(_, code)| (*code).to_owned()).collect()
         }
     }
 

@@ -84,6 +84,16 @@ pub(crate) fn epoch_files(source: &EpochSource) -> Result<Vec<(String, Option<St
     Ok(files)
 }
 
+/// Refus mémorisés d'un worker : au-delà, refusés de même mais relus.
+pub(crate) const MAX_REMEMBERED_REFUSALS: usize = 4_096;
+
+/// Ce qui distingue un fichier d'époque de lui-même changé : taille et date de
+/// changement (droits compris).
+pub(crate) fn file_stamp(source: &EpochSource, name: &str) -> Option<(u64, i64, i64)> {
+    let metadata = source.events_dir.join(name).symlink_metadata().ok()?;
+    Some((metadata.len(), metadata.ctime(), metadata.ctime_nsec()))
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum CopyError {
     /// Époque refusée entière ; le puits a pu recevoir des lignes.

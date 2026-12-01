@@ -7,7 +7,7 @@
 
 ## Unreleased — in-line N3 epochs enter the publication cycle once, step X2b-4d-3b (programme X, order #10 7326304023)
 
-- The cycle of a worker that has epochs (none yet) reads their event files in name order, checks every line (capture, probe, cited file, unique identifiers; owner, mode and size of the file), and publishes an epoch whole or not at all. The manifest keeps `<file name>` → `<capture_id>` in `checksums`, which arrives with the events: an epoch is published exactly once. Refusals are counted once and logged (`CONTINUOUS_N3_EPOCH_REFUSED`). Other workers are unchanged.
+- The cycle of a worker that has epochs (none yet) reads their event files in name order, checks every line (capture, probe, cited file, unique identifiers; owner, mode and size of the file), and publishes an epoch whole or not at all. The manifest keeps `<file name>` → `<capture_id>` in `checksums`, which arrives with the events: an epoch is published exactly once. A refused file is counted and logged once (`CONTINUOUS_N3_EPOCH_REFUSED`) and not reopened until it changes; each cycle then logs one line with the counts (`CONTINUOUS_N3_EPOCHS_NOT_PUBLISHED`). Other workers are unchanged.
 
 ## Unreleased — an in-line N3 epoch is written once, step X2b-4d-3a (programme X, order #10 7326304023)
 
