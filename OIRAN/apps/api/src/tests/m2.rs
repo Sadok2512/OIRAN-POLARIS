@@ -358,6 +358,95 @@ fn an_absent_vtap_out_dir_does_not_block_the_load_m3d2h() {
     );
 }
 
+/// M3d-3b (ordre #10 7314905888 §2, OUVERT de M3d-2 7311239705 remarque 1)
+/// — avec plus d'un worker continu, `/health` liste chaque worker (capture,
+/// sonde, jeu, état, vTAP seul) ; un worker B en défaut n'est plus visible
+/// seulement à son job. Sans seconde sonde, le champ est absent : la forme
+/// mono-sonde de `/health` est inchangée.
+#[test]
+fn health_lists_continuous_workers_only_with_more_than_one_m3d3b() {
+    let root = temporary_directory("m3d3b-health-workers");
+    let source_a = root.join("collector-a");
+    let source_b = root.join("collector-b");
+    for source in [&source_a, &source_b] {
+        for interface in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(interface)).unwrap();
+        }
+    }
+    let body = format!(
+        "[[probes]]\nid = \"lab-a\"\nengine = \"pcap_rotating\"\nlocal = true\nsource_root = {:?}\n\n[[probes]]\nid = \"probe-b\"\nengine = \"pcap_rotating\"\nsource_root = {:?}\n",
+        source_a.display().to_string(),
+        source_b.display().to_string()
+    );
+    let mut two = config(&root);
+    two.polaris_config_path = Some(declare(&root, &body));
+    two.continuous_import_enabled = true;
+    two.continuous_native_capture = false;
+    two.continuous_import_source = Some(source_a.clone());
+    let two = AppState::load(two).expect("deux sondes");
+    let single =
+        AppState::load(config(&temporary_directory("m3d3b-health-single"))).expect("mono-sonde");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (with_two, with_one) = runtime.block_on(async {
+        let health = |state: AppState| async move {
+            let response = router(state, None)
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            json_body(response).await
+        };
+        (health(two.clone()).await, health(single).await)
+    });
+    let manager = &two.inner.capture_manager;
+    for capture_id in [live_probe::CONTINUOUS_CAPTURE_ID, "continuous-probe-b"] {
+        let _ = manager.stop(capture_id, "operator");
+    }
+    for capture_id in [live_probe::CONTINUOUS_CAPTURE_ID, "continuous-probe-b"] {
+        for _ in 0..200 {
+            if !manager
+                .get(capture_id)
+                .is_some_and(|job| job.state.active())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let workers = with_two["data"]["continuous_workers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut captures: Vec<&str> = workers
+        .iter()
+        .filter_map(|worker| worker["capture_id"].as_str())
+        .collect();
+    captures.sort_unstable();
+    assert_eq!(
+        captures,
+        vec!["continuous-lab-import", "continuous-probe-b"],
+        "{with_two:?}"
+    );
+    let probe_b = workers
+        .iter()
+        .find(|worker| worker["capture_id"] == "continuous-probe-b")
+        .unwrap();
+    assert_eq!(probe_b["probe_id"], "probe-b");
+    assert_eq!(probe_b["dataset_id"], "dataset-continuous-probe-b");
+    assert_eq!(probe_b["vtap_only"], false);
+    assert!(
+        with_one["data"].get("continuous_workers").is_none(),
+        "forme mono-sonde inchangée"
+    );
+}
+
 fn fixture() -> PathBuf {
     workspace().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1")
 }
