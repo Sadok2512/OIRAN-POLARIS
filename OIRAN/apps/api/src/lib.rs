@@ -2756,6 +2756,11 @@ async fn create_probe(
             "INVALID_PROBE_SCHEMA",
             "probe payload failed validation",
         ),
+        Err(ProbeCreateError::LocalIdMismatch) => api_error(
+            StatusCode::CONFLICT,
+            "PROBE_REGISTRY_LOCAL_ID_MISMATCH",
+            "this probe would claim the local probe and prevent the next start",
+        ),
         Err(ProbeCreateError::Storage) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "PROBE_REGISTRY_WRITE_FAILED",
@@ -7814,11 +7819,15 @@ fn session_flow(state: &AppState, id: &str) -> Option<CallFlow> {
 }
 
 fn resolve_source_path(state: &AppState, source: &str) -> PathBuf {
+    resolve_source_in(&state.inner.storage_path, source)
+}
+
+fn resolve_source_in(storage: &FsPath, source: &str) -> PathBuf {
     let source = PathBuf::from(source);
     if source.is_absolute() {
         source
     } else {
-        state.inner.storage_path.join(source)
+        storage.join(source)
     }
 }
 
@@ -15597,6 +15606,41 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// P17 (ordre #10 7325752713) — les captures que citent le JSONL et le
+    /// call flow du jeu de référence se trouvent, et sont les bonnes : une
+    /// garde qui lit une source ne passe pas à vide.
+    #[test]
+    fn the_reference_dataset_captures_are_found_p17() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let game = workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let lines = fs::read_to_string(game.join("oiran_events.jsonl")).unwrap();
+        let callflow = fs::read_to_string(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap();
+        let callflow: Value = serde_json::from_str(&callflow).unwrap();
+        let mut events = callflow["events"].as_array().unwrap().clone();
+        for line in lines.lines() {
+            events.push(serde_json::from_str(line).unwrap());
+        }
+        let mut counts = (0, 0, 0);
+        for reference in events
+            .iter()
+            .flat_map(|event| event["packet_references"].as_array().unwrap())
+        {
+            let path = resolve_source_in(workspace, reference["source_file"].as_str().unwrap());
+            counts.0 += 1;
+            counts.1 += usize::from(path.is_file());
+            if let Some(declared) = reference["source_sha256"].as_str() {
+                let found = fs::read(&path).map(|bytes| sha256_hex(&bytes));
+                counts.2 += usize::from(found.is_ok_and(|found| found == declared));
+            }
+        }
+        // 54 références du call flow, sans empreinte, et 64 du JSONL.
+        assert_eq!(counts, (118, 118, 64));
+    }
+
     #[tokio::test]
     async fn subscribers_include_lte_evidence_alongside_5g_flows() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
@@ -16009,6 +16053,23 @@ mod tests {
                 .unwrap()
                 .status(),
             StatusCode::CONFLICT
+        );
+    }
+
+    /// P15 (ordre #10 7325548285) — même code que le contrôle du démarrage.
+    #[tokio::test]
+    async fn a_second_local_probe_is_refused_by_the_route_p15() {
+        let mut payload = probe_payload("second-local-probe");
+        payload["host"] = json!("localhost");
+        payload["mgmt_ip"] = json!("127.0.0.1");
+        let response = router(operator_state(), None)
+            .oneshot(create_probe_request(payload))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(response).await["error"]["code"],
+            "PROBE_REGISTRY_LOCAL_ID_MISMATCH"
         );
     }
 
@@ -19759,14 +19820,22 @@ mod tests {
     /// nouvelle `hydrate_identities()` avec signature inchangée court-
     /// circuite tshark (observations copiées depuis le cache).
     ///
-    /// Note : le test n'invoque PAS tshark sur l'hôte de dev (outil
-    /// absent dans l'environnement CI standard). Il exerce la logique
-    /// cache de `hydrate_identities` en pré-remplissant l'entrée avec
-    /// une signature calculée sur un vrai callflow du dataset, puis
-    /// vérifie que la 2e passe ne fait AUCUN appel tshark (indicateur :
-    /// ne retourne pas `TSHARK_UNAVAILABLE`).
+    /// P19 (ordre #10 7325873514) — l'exécuteur est remplacé et ses appels
+    /// comptés : aucun avec la signature du cache, un sans elle. L'ancienne
+    /// assertion (`is_ok`) restait vraie cache cassé, une lecture impossible
+    /// rendant aussi `Ok`.
     #[tokio::test]
     async fn identity_cache_short_circuits_tshark_on_matching_signature() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn counting_runner(
+            _state: &AppState,
+            _session_id: &str,
+            _flow: &CallFlow,
+            _cancel: &dyn Fn() -> bool,
+        ) -> Result<Vec<IdentityObservation>, String> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
         let st = state();
         // Prend le premier flow du dataset embarqué, construit sa signature.
         let flow = st
@@ -19788,16 +19857,18 @@ mod tests {
                 },
             );
         }
-        // Appelle hydrate_identities directement : doit frapper le cache.
-        // Si tshark était invoqué, on obtiendrait `TSHARK_UNAVAILABLE` sur
-        // l'hôte de relecture (binaire absent). Un `Ok(())` prouve le
-        // court-circuit.
-        let result = hydrate_identities(&st, &flow.session_id);
-        assert!(
-            result.is_ok(),
-            "cache hit must bypass tshark ; got {:?}",
-            result
-        );
+        *st.inner.identity_hydration.runner_override.lock().unwrap() = Some(counting_runner);
+        let calls = || CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let hydrated = hydrate_identities(&st, &flow.session_id);
+        assert_eq!((hydrated, calls()), (Ok(Hydration::Complete), 0));
+        // Témoin : une autre signature relance l'exécuteur, une fois.
+        for entry in st.inner.identity_cache.lock().unwrap().values_mut() {
+            entry.signature.push('x');
+        }
+        for _ in 0..2 {
+            let hydrated = hydrate_identities(&st, &flow.session_id);
+            assert_eq!((hydrated, calls()), (Ok(Hydration::Complete), 1));
+        }
     }
 
     /// 2.21.15 — signature stable : deux appels sur le même callflow

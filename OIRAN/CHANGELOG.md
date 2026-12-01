@@ -112,9 +112,27 @@
 
 ## Unreleased — RTP loss and jitter, decoder-rtp 0.3.3 (RTP-1, order #10 7325441600)
 
+## oiran-api 2.26.4 — the local worker keeps its vTAP reading (P20, order #10 7326042179)
+
+- `polaris.toml`: `inherit_vtap = true` on the local probe keeps the vTAP reading of an installation without the file (`OIRAN_VTAP_OUT_DIRS`, otherwise `/var/lib/oiran/vtap`, whatever the probe of the manifests). Refused on another probe, or when any vTAP probe is declared. Absent, a file without a vTAP probe stops that reading, as before. An older version ignores the key and stops it.
+
+## oiran-api 2.26.4 — the captures of the reference dataset are found (P17/P19, order #10 7325752713)
+
+- Versioned reference dataset: the 64 packet references of `oiran_events.jsonl` cite `datasets/…`, from the API storage directory as the call flow does, instead of `OIRAN/datasets/…`, which was never found. Event identities do not depend on this path. No code served in production changes.
+
+## oiran-api 2.26.4 — a refused vTAP worker leaves no state (P21, order #10 7326951282)
+
+- The mode of a vTAP-only worker is set, or cleared for an ordinary worker, only once the worker lock is held. Until now a refused vTAP start left it set, and the next ordinary start of the same probe did not scan its source. No effect without a declared vTAP probe.
+
+## oiran-api 2.26.3 / decoder-rtp 0.3.3 — RTP loss and jitter (RTP-1, order #10 7325441600)
+
 - RTP loss followed the last sequence number received: a wrap through zero counted 65,536 packets too many, and so did one reordered packet. It now follows RFC 3550 appendix A.1: advance, reordering and restart are separate, and an isolated stray packet hides no loss.
 - RTP jitter treated the RTP timestamp difference as unsigned: one reordered packet raised it by hours. Differences are now signed; a restart or a stray packet is not measured.
 - `loss_count`, `loss_apparent` and `jitter_ns` of new events change on such flows only. Events already stored keep their values; their `decoder_version` is 0.3.2 or earlier. Event identities do not change.
+
+## oiran-api 2.26.3 — a probe that would prevent the next start is refused (P15, order #10 7325548285)
+
+- `POST /probes` refuses, with 409 `PROBE_REGISTRY_LOCAL_ID_MISMATCH`, a probe that claims the local probe under another identifier (`host` localhost and `mgmt_ip` 127.0.0.1, or the historical local identifier). Until now it was accepted, and the next start with a configured local probe failed.
 
 ## Unreleased — multi-probe supervision in `/health` (lot M3d-3b, order #10 7314905888 §2)
 

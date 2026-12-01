@@ -732,6 +732,9 @@ pub struct ProbeIdentity {
     /// continu, par sonde (`polaris.toml`, `source_root`). Vide sans
     /// configuration. Aucun worker ne la lit encore (M3d-2c).
     sources: BTreeMap<String, PathBuf>,
+    /// P20 — le worker local garde la lecture vTAP d'une installation sans
+    /// configuration. Seulement si aucune sonde vTAP n'est déclarée.
+    inherit_vtap: bool,
 }
 
 impl Default for ProbeIdentity {
@@ -741,6 +744,7 @@ impl Default for ProbeIdentity {
             declared: BTreeSet::from([LEGACY_LOCAL_PROBE_ID.into()]),
             vtap: None,
             sources: BTreeMap::new(),
+            inherit_vtap: false,
         }
     }
 }
@@ -760,7 +764,19 @@ impl ProbeIdentity {
             declared,
             vtap: Some(vtap),
             sources: BTreeMap::new(),
+            inherit_vtap: false,
         }
+    }
+
+    /// P20 — sans effet si une sonde vTAP est déclarée (que le chargeur de
+    /// `polaris.toml` refuse).
+    pub fn with_inherited_vtap(mut self, inherit: bool) -> Self {
+        self.inherit_vtap = inherit && self.vtap_out_dirs().next().is_none();
+        self
+    }
+
+    pub fn inherits_vtap(&self) -> bool {
+        self.inherit_vtap
     }
 
     /// M3d-2a — racines source par sonde, validées par le chargeur de
@@ -800,6 +816,10 @@ impl ProbeIdentity {
     }
 
     fn allows_vtap(&self, directory: &Path, probe_id: Option<&str>) -> bool {
+        // P20 — seul le worker local a alors des répertoires vTAP.
+        if self.inherit_vtap {
+            return true;
+        }
         self.vtap.as_ref().is_none_or(|sources| {
             probe_id.and_then(|id| sources.get(id)).is_some_and(|path| {
                 match (path.canonicalize(), directory.canonicalize()) {
@@ -2409,11 +2429,8 @@ impl CaptureManager {
             .cloned()
             .ok_or("VTAP_PROBE_NOT_DECLARED")?;
         let worker = self.register_continuous_worker(probe_id)?;
-        self.worker_state(&worker)?
-            .vtap_only
-            .store(true, Ordering::Release);
         config.source_root = out_dir;
-        self.start_continuous_import_for(worker, config)
+        self.start_worker(worker, config, WorkerMode::VtapOnly)
     }
 
     /// X2b-4d-3c (K7) — démarre le worker d'époques de la sonde N3 `probe_id` :
@@ -2446,7 +2463,7 @@ impl CaptureManager {
             max_epochs: limits.max_epochs,
             publication_period: limits.publication_period,
         };
-        self.start_worker(worker, config, Some(source))
+        self.start_worker(worker, config, WorkerMode::Epochs(source))
     }
 
     /// X2b-4d-3c — une époque écrite n'est ni publiée ni refusée, et la période
@@ -2539,16 +2556,16 @@ impl CaptureManager {
         worker: ContinuousWorkerId,
         config: ContinuousImportConfig,
     ) -> Result<CaptureJob, String> {
-        self.start_worker(worker, config, None)
+        self.start_worker(worker, config, WorkerMode::Ordinary)
     }
 
-    /// `epochs` : worker d'époques N3 (R3 : son état n'est posé, ou effacé pour
+    /// R3, P21 — l'état propre à `mode` n'est posé, ou effacé pour
     /// un worker ordinaire, qu'une fois le verrou de worker tenu).
     fn start_worker(
         &self,
         worker: ContinuousWorkerId,
         mut config: ContinuousImportConfig,
-        epochs: Option<n3_epoch_store::EpochSource>,
+        mode: WorkerMode,
     ) -> Result<CaptureJob, String> {
         let is_local = worker.capture_id == self.local_continuous_worker().capture_id;
         // M3d-2c-i — le helper dumpcap est local : seul le worker local
@@ -2562,23 +2579,27 @@ impl CaptureManager {
         // le refus M3a `CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES`). Sans
         // `polaris.toml`, le local garde `OIRAN_VTAP_OUT_DIRS` et un autre
         // worker n'en lit aucun.
-        if let Some(sources) = &self.probe_identity.vtap {
-            config.vtap_out_dirs = sources.get(&worker.probe_id).cloned().into_iter().collect();
-        } else if !is_local {
-            config.vtap_out_dirs.clear();
+        // P20 — `inherit_vtap` : le local garde sa lecture, comme sans fichier.
+        let inherits = is_local && self.probe_identity.inherits_vtap();
+        match &self.probe_identity.vtap {
+            Some(sources) if !inherits => {
+                config.vtap_out_dirs = sources.get(&worker.probe_id).cloned().into_iter().collect();
+            }
+            _ if !is_local => config.vtap_out_dirs.clear(),
+            _ => {}
         }
         // M3d-2h-ii (réserve R5) — un worker vTAP seul ne balaie pas sa
         // source : seules ses bornes sont validées, un `out_dir` absent est
         // traité comme vide et journalisé une fois.
+        let (vtap_only, epochs) = match mode {
+            WorkerMode::Ordinary => (false, None),
+            WorkerMode::VtapOnly => (true, None),
+            WorkerMode::Epochs(source) => (false, Some(source)),
+        };
         let inline_n3 = epochs.is_some();
-        if inline_n3
-            || self
-                .worker_state(&worker)?
-                .vtap_only
-                .load(Ordering::Acquire)
-        {
+        if vtap_only || inline_n3 {
             config.validate_bounds(self.policy)?;
-            if !inline_n3 && !config.source_root.is_dir() {
+            if vtap_only && !config.source_root.is_dir() {
                 eprintln!(
                     "{}",
                     serde_json::json!({
@@ -2605,6 +2626,7 @@ impl CaptureManager {
         // worker toute sa vie. Refus = erreur explicite, aucun nettoyage.
         let worker_lock = WorkerLock::try_acquire(&base)?;
         let worker_state = self.worker_state(&worker)?;
+        worker_state.vtap_only.store(vtap_only, Ordering::Release);
         // X2b-4d-3c (K7) — verrou tenu : seul écrivain du répertoire d'époques.
         worker_state.inline_n3.store(inline_n3, Ordering::Release);
         *worker_state.n3_epochs.lock().unwrap() = epochs.clone();
@@ -12810,6 +12832,16 @@ thread_local! {
     };
 }
 
+/// Ce qu'un worker continu lit.
+enum WorkerMode {
+    /// Une source de segments.
+    Ordinary,
+    /// M3d-2h-ii — les pcaps d'une sonde vTAP seulement.
+    VtapOnly,
+    /// X2b-4d-3c — les époques écrites d'une sonde N3.
+    Epochs(n3_epoch_store::EpochSource),
+}
+
 /// X2b-4d-3c — bornes du worker d'époques (provisoires, M3).
 #[derive(Clone, Copy, Debug)]
 pub struct InlineN3ImportLimits {
@@ -15798,6 +15830,121 @@ mod tests {
             local_vtap_dirs.is_empty(),
             "le local lit {local_vtap_dirs:?}"
         );
+    }
+
+    /// P20 (ordre #10 7326042179 §3) — avec la clé, le worker local lit les
+    /// répertoires vTAP comme sans configuration, quelle que soit la sonde du
+    /// manifeste ; sans elle, aucun. Une autre sonde n'en lit jamais.
+    #[test]
+    fn the_local_worker_keeps_its_vtap_reading_when_asked_p20() {
+        let local_dirs = |identity: Option<ProbeIdentity>| {
+            let root = temporary_root("p20-inherit-vtap");
+            let source = temporary_root("p20-inherit-vtap-source");
+            let (vtap, other) = (root.join("vtap"), root.join("other"));
+            for name in ["N2", "N3", "N4"] {
+                fs::create_dir_all(source.join(name)).unwrap();
+                fs::create_dir_all(other.join(name)).unwrap();
+            }
+            fs::create_dir_all(&vtap).unwrap();
+            let key = root.join(".oiran-pseudonym.key");
+            let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
+            let mut manager = manager.unwrap();
+            if let Some(identity) = identity {
+                manager = manager.with_probe_identity(identity);
+            }
+            let mut config = ContinuousImportConfig::bounded(source.to_path_buf());
+            config.vtap_out_dirs = vec![vtap.clone()];
+            let mut seen = Vec::new();
+            manager.start_continuous_import(config.clone()).unwrap();
+            let state = manager.local_worker_state();
+            seen.push(state.vtap_dirs.lock().unwrap().clone());
+            let mut captures = vec![CONTINUOUS_CAPTURE_ID.to_owned()];
+            if manager.probe_identity().is_configured() {
+                config.source_root = other;
+                let job = manager.start_continuous_import_for_probe("probe-b", config);
+                captures.push(job.unwrap().capture_id);
+                let worker = manager.continuous_worker_for_capture(&captures[1]).unwrap();
+                let state = manager.worker_state(&worker).unwrap();
+                seen.push(state.vtap_dirs.lock().unwrap().clone());
+            }
+            for capture in &captures {
+                let _ = manager.stop(capture, "operator");
+                wait_for(|| manager.get(capture).is_some_and(|job| !job.state.active()));
+            }
+            let counts = seen.iter().map(Vec::len).collect::<Vec<_>>();
+            let allowed = ["lab-vtap", "probe-a"]
+                .map(|probe| manager.probe_identity().allows_vtap(&vtap, Some(probe)));
+            (counts, allowed)
+        };
+        let configured = || {
+            ProbeIdentity::configured(
+                Some(("probe-a".to_owned(), true)),
+                BTreeSet::from(["probe-a".to_owned(), "probe-b".to_owned()]),
+                BTreeMap::new(),
+            )
+        };
+        assert_eq!(local_dirs(None), (vec![1], [true, true]));
+        let kept = configured().with_inherited_vtap(true);
+        assert_eq!(local_dirs(Some(kept)), (vec![1, 0], [true, true]));
+        assert_eq!(local_dirs(Some(configured())), (vec![0, 0], [false, false]));
+        // Une sonde vTAP déclarée l'emporte.
+        let declared = ProbeIdentity::configured(
+            Some(("probe-a".to_owned(), true)),
+            BTreeSet::from(["probe-a".to_owned(), "lab-vtap".to_owned()]),
+            BTreeMap::from([("lab-vtap".to_owned(), PathBuf::from("/absent"))]),
+        );
+        assert!(!declared.with_inherited_vtap(true).inherits_vtap());
+    }
+
+    /// P21 (ordre #10 7326951282) — un démarrage vTAP refusé ne change rien à
+    /// l'état du worker, et un démarrage ordinaire en efface le mode vTAP, sans
+    /// quoi il ne balaierait pas sa source.
+    #[test]
+    fn a_refused_vtap_worker_leaves_no_state_p21() {
+        let root = temporary_root("p21-vtap-state");
+        let (source, vtap) = (root.join("source"), root.join("vtap"));
+        for name in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(name)).unwrap();
+        }
+        fs::create_dir_all(&vtap).unwrap();
+        let key = root.join(".oiran-pseudonym.key");
+        let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
+        let identity = ProbeIdentity::configured(
+            Some(("probe-a".to_owned(), true)),
+            BTreeSet::from(["probe-a", "probe-v"].map(str::to_owned)),
+            BTreeMap::from([("probe-v".to_owned(), vtap)]),
+        );
+        let manager = manager.unwrap().with_probe_identity(identity);
+        let config = || ContinuousImportConfig::bounded(source.clone());
+        let vtap_start = || manager.start_vtap_import_for_probe("probe-v", config());
+        let ordinary = || manager.start_continuous_import_for_probe("probe-v", config());
+        let worker = manager.register_continuous_worker("probe-v").unwrap();
+        let state = manager.worker_state(&worker).unwrap();
+        let vtap_only = || state.vtap_only.load(Ordering::SeqCst);
+        let stop = || {
+            manager.stop(&worker.capture_id, "operator").unwrap();
+            wait_for(|| {
+                let job = manager.get(&worker.capture_id);
+                job.is_some_and(|job| !job.state.active())
+            });
+        };
+        // Verrou tenu par un autre.
+        fs::create_dir_all(&worker.base).unwrap();
+        let lock = WorkerLock::try_acquire(&worker.base).unwrap();
+        assert!(vtap_start().is_err());
+        assert!(!vtap_only(), "refusé : état inchangé");
+        drop(lock);
+        // Worker ordinaire déjà actif : il garde sa source.
+        ordinary().unwrap();
+        assert!(vtap_start().is_err());
+        assert!(!vtap_only(), "déjà actif : état inchangé");
+        stop();
+        vtap_start().unwrap();
+        assert!(vtap_only());
+        stop();
+        ordinary().unwrap();
+        assert!(!vtap_only(), "démarrage ordinaire : mode vTAP effacé");
+        stop();
     }
 
     /// M3d-1a-i — le worker local est exactement l'identité historique :
