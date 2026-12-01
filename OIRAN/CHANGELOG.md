@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — retention keeps and counts the in-line N3 epochs, step X2b-4d-1 (programme X, P6-bis, order #10 7325873514)
+
+- A capture of an in-line N3 epoch (`n3:`) outside the retention window is neither archived nor removed; `CONTINUOUS_RETENTION_INCREMENTAL` and `CONTINUOUS_CAPTURE_ARCHIVE` count it (`inline_n3_captures_kept`). File captures leave as before. Nothing produces `n3:` captures yet.
+
 ## Unreleased — an in-line N3 epoch file names its epoch, step X2b-4b (programme X, P16, order #10 7325316740)
 
 - The pcapng file of an epoch carries `oiran-n3-epoch=<capture_id>` in the comment of its section header. The API reads the file only for that exact capture; a missing, repeated or different comment answers `PACKET_NOT_KEPT`. Nothing writes such files yet, so there is no earlier file to read.

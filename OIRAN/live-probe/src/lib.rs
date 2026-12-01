@@ -12272,6 +12272,24 @@ fn retention_cutoff_epoch_s() -> Option<u64> {
     Some(now.saturating_sub(days.saturating_mul(86_400)))
 }
 
+/// Captures hors fenêtre (fin non nulle et antérieure à `cutoff`) : celles que
+/// la rétention retire, et le nombre d'époques N3 en ligne (`n3:`) qu'elle
+/// garde. P6-bis (ordre #10 7325873514) : leur archive ne se restaurerait pas
+/// (P6), et leur suppression n'est pas décidée.
+fn stale_captures<'a>(
+    ends: impl IntoIterator<Item = (&'a str, u64)>,
+    cutoff: u64,
+) -> (BTreeSet<String>, usize) {
+    let (inline, stale) = ends
+        .into_iter()
+        .filter(|(_, end)| *end != 0 && *end < cutoff)
+        .map(|(capture_id, _)| capture_id.to_owned())
+        .partition::<BTreeSet<String>, _>(|capture_id| {
+            capture_id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX)
+        });
+    (stale, inline.len())
+}
+
 /// 2.7.27: scan `events_path` and compute, for every `capture_id`,
 /// the maximum `timestamp.seconds` across all events of that
 /// capture. "Capture end" = max over its events. Never compared
@@ -12334,10 +12352,8 @@ fn archive_stale_captures(
         return Ok(());
     }
     let capture_end = scan_capture_ends(events_path)?;
-    let stale: BTreeSet<String> = capture_end
-        .iter()
-        .filter_map(|(cid, end)| (*end != 0 && *end < cutoff).then(|| cid.clone()))
-        .collect();
+    let ends = capture_end.iter().map(|(cid, end)| (cid.as_str(), *end));
+    let (stale, _inline_n3_kept) = stale_captures(ends, cutoff);
     if stale.is_empty() {
         return Ok(());
     }
@@ -12545,11 +12561,8 @@ fn apply_incremental_retention(
         let end = capture_ends.entry(capture_id.as_str()).or_default();
         *end = (*end).max(shard_end);
     }
-    let stale: BTreeSet<String> = capture_ends
-        .into_iter()
-        .filter(|(_, end)| *end != 0 && *end < cutoff)
-        .map(|(capture_id, _)| capture_id.to_owned())
-        .collect();
+    let (stale, inline_n3_kept) = stale_captures(capture_ends, cutoff);
+    outcome.inline_n3_kept = inline_n3_kept;
     outcome.stale_captures = stale.len();
     outcome.stale = stale.clone();
     if stale.is_empty() {
@@ -12559,6 +12572,7 @@ fn apply_incremental_retention(
                 "event": "CONTINUOUS_RETENTION_INCREMENTAL",
                 "cutoff_epoch_s": cutoff,
                 "stale_captures": 0,
+                "inline_n3_captures_kept": inline_n3_kept,
                 "shards": shards.len(),
                 "bytes_rewritten": 0,
                 "capture_end_scans": outcome.capture_end_scans,
@@ -12728,6 +12742,7 @@ fn apply_incremental_retention(
             "cutoff_epoch_s": cutoff,
             "retention_days": retention_days(),
             "capture_count": stale.len(),
+            "inline_n3_captures_kept": inline_n3_kept,
             "event_count_archived": outcome.events_archived,
             "shards_dropped": outcome.shards_dropped,
             "shards_rewritten": outcome.shards_rewritten,
