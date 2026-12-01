@@ -1,5 +1,323 @@
-//! X3 (chantier X, ordre #10 7316872544 §3) — preuve : les gardes de la
-//! lecture TPACKET_V3 et du rejeu, avant le module.
+//! X3 (chantier X, ordre #10 7316872544 §3) — sources de paquets bruts pour
+//! la voie N3 en ligne, sans pcap intermédiaire.
+//!
+//! * `PacketSource` : contrat commun, des lots de paquets horodatés remis à
+//!   un puits, avec des compteurs de réception et de perte.
+//! * `parse_tpacket_v3_block` et `TpacketRing` : lecture d'un anneau
+//!   AF_PACKET TPACKET_V3, testées en mémoire sur des blocs synthétiques ;
+//!   `LiveInterfaceSource` (capture_source.rs) les applique à l'anneau
+//!   projeté par `mmap`.
+//! * `PcapReplaySource` : rejeu d'un fichier de capture par le même
+//!   contrat, pour les tests et les bancs.
+//!
+//! Aucun branchement ici : X5 relie ces sources à l'agrégation N3.
+
+use std::{
+    path::Path,
+    sync::atomic::{fence, Ordering},
+    time::Duration,
+};
+
+/// Un paquet remis par une source : horodatage de capture, longueurs et
+/// octets capturés (empruntés le temps de l'appel du puits).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourcePacket<'a> {
+    pub timestamp_ns: i128,
+    pub captured_length: u32,
+    pub original_length: u32,
+    pub bytes: &'a [u8],
+}
+
+/// Résultat d'un appel à `PacketSource::poll`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PollOutcome {
+    /// Des paquets ont été remis au puits.
+    Packets(usize),
+    /// Rien de prêt avant l'échéance.
+    Idle,
+    /// La source est épuisée (rejeu seulement).
+    Ended,
+}
+
+/// Compteurs cumulés d'une source.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SourceCounters {
+    pub packets: u64,
+    pub bytes: u64,
+    /// Pertes signalées par le noyau (`tp_drops`).
+    pub kernel_drops: u64,
+    /// Gels de file signalés par le noyau (`tp_freeze_q_cnt`).
+    pub kernel_freezes: u64,
+    /// Blocs de l'anneau refusés comme malformés (rendus au noyau).
+    pub malformed_blocks: u64,
+}
+
+/// Puits de paquets : une erreur arrête la remise et remonte de `poll`.
+pub type PacketSink<'s> = dyn FnMut(SourcePacket<'_>) -> Result<(), String> + 's;
+
+/// Source de paquets bruts.
+pub trait PacketSource {
+    /// Remet au puits les paquets prêts, en attendant au plus `timeout`.
+    fn poll(&mut self, timeout: Duration, sink: &mut PacketSink<'_>)
+        -> Result<PollOutcome, String>;
+    /// Compteurs cumulés depuis l'ouverture.
+    fn counters(&mut self) -> SourceCounters;
+}
+
+/// `TP_STATUS_KERNEL` : le bloc appartient au noyau.
+pub const TP_STATUS_KERNEL: u32 = 0;
+/// `TP_STATUS_USER` : le bloc est rempli et rendu à l'espace utilisateur.
+pub const TP_STATUS_USER: u32 = 1;
+/// `struct tpacket_block_desc` (version, offset_to_priv, `tpacket_hdr_v1`).
+pub const TPACKET_V3_BLOCK_HEADER_BYTES: usize = 48;
+/// `struct tpacket3_hdr`.
+pub const TPACKET_V3_PACKET_HEADER_BYTES: usize = 48;
+const BLOCK_STATUS_OFFSET: usize = 8;
+
+/// Échec de lecture d'un bloc.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BlockError {
+    /// Le bloc ne respecte pas la disposition TPACKET_V3 ; aucun octet hors
+    /// du bloc n'a été lu.
+    Malformed(&'static str),
+    /// Le puits a refusé un paquet.
+    Sink(String),
+}
+
+fn word(bytes: &[u8], at: usize) -> Result<u32, BlockError> {
+    at.checked_add(4)
+        .and_then(|end| bytes.get(at..end))
+        .map(|raw| u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]))
+        .ok_or(BlockError::Malformed("TPACKET_V3_BLOCK_TRUNCATED"))
+}
+
+fn half_word(bytes: &[u8], at: usize) -> Result<u16, BlockError> {
+    at.checked_add(2)
+        .and_then(|end| bytes.get(at..end))
+        .map(|raw| u16::from_ne_bytes([raw[0], raw[1]]))
+        .ok_or(BlockError::Malformed("TPACKET_V3_BLOCK_TRUNCATED"))
+}
+
+/// Lit les paquets d'un bloc TPACKET_V3 dans l'ordre et les remet au puits.
+/// Toutes les positions sont bornées par `blk_len` : un bloc malformé est
+/// refusé sans lecture hors du bloc. Rend le nombre de paquets remis.
+pub fn parse_tpacket_v3_block(
+    block: &[u8],
+    sink: &mut PacketSink<'_>,
+) -> Result<usize, BlockError> {
+    let num_pkts = word(block, 12)? as usize;
+    let first = word(block, 16)? as usize;
+    let blk_len = word(block, 20)? as usize;
+    if blk_len < TPACKET_V3_BLOCK_HEADER_BYTES || blk_len > block.len() {
+        return Err(BlockError::Malformed("TPACKET_V3_BLOCK_LENGTH"));
+    }
+    let block = &block[..blk_len];
+    if num_pkts > blk_len / TPACKET_V3_PACKET_HEADER_BYTES {
+        return Err(BlockError::Malformed("TPACKET_V3_PACKET_COUNT"));
+    }
+    let mut offset = first;
+    for index in 0..num_pkts {
+        let header_end = offset
+            .checked_add(TPACKET_V3_PACKET_HEADER_BYTES)
+            .filter(|end| offset >= TPACKET_V3_BLOCK_HEADER_BYTES && *end <= block.len())
+            .ok_or(BlockError::Malformed("TPACKET_V3_PACKET_OFFSET"))?;
+        let next = word(block, offset)? as usize;
+        let seconds = word(block, offset + 4)?;
+        let nanoseconds = word(block, offset + 8)?;
+        let captured = word(block, offset + 12)?;
+        let original = word(block, offset + 16)?;
+        let mac = half_word(block, offset + 24)? as usize;
+        if captured > original {
+            return Err(BlockError::Malformed("TPACKET_V3_PACKET_LENGTH"));
+        }
+        let start = offset
+            .checked_add(mac)
+            .filter(|start| *start >= header_end)
+            .ok_or(BlockError::Malformed("TPACKET_V3_PACKET_DATA"))?;
+        let end = start
+            .checked_add(captured as usize)
+            .filter(|end| *end <= block.len())
+            .ok_or(BlockError::Malformed("TPACKET_V3_PACKET_DATA"))?;
+        sink(SourcePacket {
+            timestamp_ns: i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds),
+            captured_length: captured,
+            original_length: original,
+            bytes: &block[start..end],
+        })
+        .map_err(BlockError::Sink)?;
+        if index + 1 < num_pkts {
+            if next == 0 {
+                return Err(BlockError::Malformed("TPACKET_V3_PACKET_CHAIN"));
+            }
+            offset = offset
+                .checked_add(next)
+                .ok_or(BlockError::Malformed("TPACKET_V3_PACKET_OFFSET"))?;
+        }
+    }
+    Ok(num_pkts)
+}
+
+/// Parcours d'un anneau TPACKET_V3 : les blocs rendus à l'utilisateur sont
+/// lus dans l'ordre de l'anneau à partir de `next`, puis rendus au noyau ;
+/// le parcours s'arrête au premier bloc encore tenu par le noyau.
+pub struct TpacketRing<'a> {
+    memory: &'a mut [u8],
+    block_size: usize,
+    block_nr: usize,
+    next: usize,
+}
+
+impl<'a> TpacketRing<'a> {
+    /// `memory` doit être aligné sur 8 octets et couvrir `block_size *
+    /// block_nr` octets ; `block_size` est un multiple de 8.
+    pub fn new(
+        memory: &'a mut [u8],
+        block_size: usize,
+        block_nr: usize,
+        next: usize,
+    ) -> Result<Self, &'static str> {
+        let covered = block_size
+            .checked_mul(block_nr)
+            .is_some_and(|size| size <= memory.len());
+        if block_size < TPACKET_V3_BLOCK_HEADER_BYTES
+            || block_size % 8 != 0
+            || block_nr == 0
+            || next >= block_nr
+            || !covered
+            || memory.as_ptr() as usize % 8 != 0
+        {
+            return Err("TPACKET_V3_RING_LAYOUT");
+        }
+        Ok(Self {
+            memory,
+            block_size,
+            block_nr,
+            next,
+        })
+    }
+
+    /// Bloc à lire au prochain parcours.
+    pub fn next_block(&self) -> usize {
+        self.next
+    }
+
+    /// Lit puis rend au noyau chaque bloc prêt ; un bloc malformé est compté
+    /// et rendu sans être lu. Une erreur du puits rend d'abord le bloc en
+    /// cours (jamais relu), puis remonte.
+    pub fn drain(
+        &mut self,
+        counters: &mut SourceCounters,
+        sink: &mut PacketSink<'_>,
+    ) -> Result<usize, String> {
+        let mut packets = 0usize;
+        for _ in 0..self.block_nr {
+            let start = self.next * self.block_size;
+            let status_at = start + BLOCK_STATUS_OFFSET;
+            // SAFETY: `status_at` est dans le bloc (`block_size` ≥ 48) et
+            // aligné sur 4 (mémoire et `block_size` alignés sur 8).
+            let status = unsafe {
+                std::ptr::read_volatile(self.memory.as_ptr().add(status_at) as *const u32)
+            };
+            fence(Ordering::Acquire);
+            if status & TP_STATUS_USER == 0 {
+                break;
+            }
+            let (mut block_packets, mut block_bytes) = (0u64, 0u64);
+            let outcome = {
+                let block = &self.memory[start..start + self.block_size];
+                let mut counting = |packet: SourcePacket<'_>| {
+                    block_packets += 1;
+                    block_bytes += u64::from(packet.original_length);
+                    sink(packet)
+                };
+                parse_tpacket_v3_block(block, &mut counting)
+            };
+            counters.packets += block_packets;
+            counters.bytes += block_bytes;
+            packets += block_packets as usize;
+            fence(Ordering::Release);
+            // SAFETY: même adresse que la lecture ci-dessus.
+            unsafe {
+                std::ptr::write_volatile(
+                    self.memory.as_mut_ptr().add(status_at) as *mut u32,
+                    TP_STATUS_KERNEL,
+                );
+            }
+            self.next = (self.next + 1) % self.block_nr;
+            match outcome {
+                Ok(_) => {}
+                Err(BlockError::Malformed(_)) => counters.malformed_blocks += 1,
+                Err(BlockError::Sink(error)) => return Err(error),
+            }
+        }
+        Ok(packets)
+    }
+}
+
+/// Nombre de paquets remis par appel de `PcapReplaySource::poll`.
+pub const REPLAY_BATCH_PACKETS: usize = 1024;
+
+/// Rejeu d'un fichier pcap ou pcapng par le contrat `PacketSource`.
+pub struct PcapReplaySource {
+    packets: Vec<capture_pcap::CapturePacket>,
+    next: usize,
+    batch: usize,
+    counters: SourceCounters,
+}
+
+impl PcapReplaySource {
+    /// Charge la capture (bornée par la limite de `capture_pcap`).
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let capture = capture_pcap::read_capture(path, "packet-source-replay")
+            .map_err(|error| format!("PCAP_REPLAY_OPEN: {error:?}"))?;
+        Ok(Self {
+            packets: capture.packets,
+            next: 0,
+            batch: REPLAY_BATCH_PACKETS,
+            counters: SourceCounters::default(),
+        })
+    }
+
+    /// Taille des lots remis par `poll` (au moins 1).
+    pub fn with_batch(mut self, batch: usize) -> Self {
+        self.batch = batch.max(1);
+        self
+    }
+}
+
+impl PacketSource for PcapReplaySource {
+    fn poll(
+        &mut self,
+        _timeout: Duration,
+        sink: &mut PacketSink<'_>,
+    ) -> Result<PollOutcome, String> {
+        if self.next >= self.packets.len() {
+            return Ok(PollOutcome::Ended);
+        }
+        let end = self.packets.len().min(self.next + self.batch);
+        for packet in &self.packets[self.next..end] {
+            self.counters.packets += 1;
+            self.counters.bytes += u64::from(packet.metadata.original_length);
+            sink(SourcePacket {
+                timestamp_ns: packet
+                    .metadata
+                    .timestamp
+                    .unix_nanoseconds()
+                    .unwrap_or_default(),
+                captured_length: packet.metadata.captured_length,
+                original_length: packet.metadata.original_length,
+                bytes: &packet.data,
+            })?;
+        }
+        let delivered = end - self.next;
+        self.next = end;
+        Ok(PollOutcome::Packets(delivered))
+    }
+
+    fn counters(&mut self) -> SourceCounters {
+        self.counters
+    }
+}
 
 #[cfg(test)]
 mod tests {

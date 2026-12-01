@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — in-line N3 capture, step X3 (programme X, order #10 7316872544 §3)
+
+- New public module `live_probe::packet_source`: the `PacketSource` contract (`poll(timeout, sink)` hands timestamped raw packets to a sink, `counters()` gives packets, bytes, kernel drops and freezes, malformed blocks), `parse_tpacket_v3_block` (reads one TPACKET_V3 block in order, every position bounded by `blk_len`, a malformed block refused without reading outside it), `TpacketRing` (walks the ring from its next block, reads every block handed to user space, hands it back to the kernel, stops at the first block the kernel holds; a malformed block is counted and handed back; a sink error hands the current block back first and is never re-read) and `PcapReplaySource` (replays a pcap/pcapng file through the same contract, for tests and benches).
+- `LiveInterfaceSource` now maps its RX ring (`mmap`, `MAP_SHARED`, unmapped on drop; `MmapRing` error) and implements `PacketSource`: `poll(2)` then `TpacketRing`; `counters()` adds `PACKET_STATISTICS` drops and freezes. Nothing starts it yet (X5). The real socket needs `CAP_NET_RAW` and is covered by the bench, not by unit tests; the block parser and the ring walk are tested in memory on synthetic blocks.
+
 ## Unreleased — in-line N3 aggregation, step X1 (programme X, order #10 7316872544 §3)
 
 - The GTP-U flow aggregator (`N3FlowAggregator`: one event per `(message_type, teid, direction)` for N3, S1-U and S5-U, with its counters) moves out of `lib.rs` unchanged into the public module `live_probe::n3_aggregate`, so the in-line N3 path (X3 to X5) can use it outside the import loop. `observe`, `finish`, `len`, `is_empty` and `MAX_N3_FLOW_AGGREGATES` are public; the code is moved verbatim (visibility and doc comments only). No behaviour change: the continuous publication calls the same code. Guard: the extracted aggregator, used alone on the N3 fixture with the same `capture_id`, gives exactly the published N3 aggregate lines (`event_id`, counters, `qfi`, references, probe).
