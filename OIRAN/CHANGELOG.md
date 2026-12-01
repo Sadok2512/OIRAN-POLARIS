@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — keys of the removed joined copies, step X4c-3e (programme X, Sadok 7328013381)
+
+- A `joined:` key leaves the control manifest together with the joined copy that the retention removes, in the same publication. No effect while nothing is joined.
+
 ## Unreleased — joined copies in the retention lineage, step X4c-3c (programme X, CLAUDE1 7327685947)
 
 - `RetentionReplacement.joined_removed_count` (written only when not zero): predecessor = successor + archived + joined copies removed.

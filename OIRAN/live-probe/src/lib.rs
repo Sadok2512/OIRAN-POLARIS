@@ -9383,6 +9383,14 @@ impl CaptureManager {
                     .entry(name.clone())
                     .or_insert_with(|| checksum.clone());
             }
+            // X4c-3e (Sadok 7328013381) — la clé d'une copie jointe part avec
+            // elle, dans le même manifeste. À fenêtre égale, l'époque n'est pas
+            // rejointe ; rejointe plus tard, elle l'est une fois.
+            if let Some(stale) = &membership_shortcut {
+                checksums.retain(|name, capture| {
+                    !(name.starts_with("joined:") && stale.removes(capture))
+                });
+            }
             // 0.7.19 (lot G1b, ordre #10 7303528608 §3) — voie rapide : C1 jeton du
             // cycle continu, C4 rétention passée sur des shards listés, C6 base
             // d'induction, C3 couverture du manifeste précédent. C5 (`capture_id`
