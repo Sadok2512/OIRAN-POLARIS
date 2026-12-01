@@ -15531,6 +15531,15 @@ mod tests {
         inline_n3_answers(capture_id, path, numbers, route).await
     }
 
+    /// Requête de l'opérateur, sauf si l'adresse finit par `?anonymous`.
+    fn inline_n3_request(uri: String) -> Request<Body> {
+        let mut request = Request::builder().uri(&uri);
+        if !uri.ends_with("?anonymous") {
+            request = request.header(header::AUTHORIZATION, "Bearer test-operator-token");
+        }
+        request.body(Body::empty()).unwrap()
+    }
+
     /// Réponses de `route` pour chacun de ces paquets.
     async fn inline_n3_answers(
         capture_id: &str,
@@ -15570,17 +15579,8 @@ mod tests {
         let app = router(state, None);
         let mut answers = Vec::new();
         for number in numbers {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(route(*number))
-                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let request = inline_n3_request(route(*number));
+            let response = app.clone().oneshot(request).await.unwrap();
             let status = response.status();
             answers.push((status, json_body(response).await));
         }
@@ -15630,6 +15630,15 @@ mod tests {
             assert_eq!(packet["packet_number_kind"], "EPOCH_ARRIVAL_ORDER");
             assert!(packet["byte_offset"].is_null());
         }
+        // M1 (ordre #10 7325873514) — l'index n'est lu que pour l'opérateur.
+        let query = "?anonymous";
+        let anonymous = inline_n3_answers(epoch, &path, &[4], |number| route(number) + query)
+            .await
+            .remove(0);
+        assert_eq!(anonymous.0, StatusCode::OK);
+        assert!(anonymous.1["data"].get("source_state").is_none());
+        let kind = &anonymous.1["data"]["packet_number_kind"];
+        assert_eq!(kind, "EPOCH_ARRIVAL_ORDER");
         let dissected = inline_n3_dissections(epoch, &path, &[5]).await.remove(0);
         // Le texte de tshark montre le rang : la réponse le dit (avec tshark).
         if dissected.0 == StatusCode::OK {
