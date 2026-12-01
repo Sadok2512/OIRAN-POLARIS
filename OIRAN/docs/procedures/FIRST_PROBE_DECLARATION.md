@@ -60,6 +60,11 @@ première déclaration.
     L'unité **réelle** peut différer (son `MemoryMax` diffère déjà) : à relever.
 11. **Relance en boucle.** `Restart=on-failure`, toutes les 5 s : un fichier
     invalide relance l'API sans fin, sans jamais servir.
+12. **Une inscription peut empêcher le redémarrage.** `POST /probes` accepte une
+    sonde `host = localhost` **et** `mgmt_ip = 127.0.0.1`, valeurs naturelles
+    pour une source locale ; au démarrage suivant, `check_local_id` la refuse
+    (`PROBE_REGISTRY_LOCAL_ID_MISMATCH`) et l'API ne démarre pas. Fixer ces deux
+    valeurs **avant**, différentes de ce couple.
 
 ## 3. Préconditions (toutes requises)
 
@@ -114,8 +119,8 @@ capture, ni une autre racine. Pas d'`[endpoints]` : hors de cette procédure.
 
 ## 5. Étapes
 
-Deux poses séparées, chacune avec son LAB_LOCK et son gate. **A avant B** : si A
-change quoi que ce soit, B n'a pas lieu.
+Quatre poses séparées, A, B, C et D, chacune avec son LAB_LOCK et son gate, dans
+cet ordre. Si A change autre chose que la lecture vTAP annoncée, B n'a pas lieu.
 
 0. **Sur banc, hors service** : `m3d2_two_probe_bench.sh` (branche de banc,
    `9880a93`), phases C6 et C2C3C4C8, avec le binaire **servi**. Ce banc écrit
@@ -159,7 +164,9 @@ pas un écart de parité, qui se juge sur le jeu local.
 `probe_id_provenance` ; les seuls événements dont ces champs changent sont ceux
 comptés en P9, et leur nombre est **égal** ; registre : deux entrées ; API prête.
 Un redémarrage n'est pas nécessaire à `POST /probes` : le gate se fait avant et
-après un redémarrage, pour prouver la relecture.
+après un redémarrage, pour prouver la relecture. Avant l'inscription : la copie
+du registre portant la nouvelle entrée est d'abord chargée **sur banc** par le
+binaire servi (piège 12), puis seulement inscrite sur le service.
 
 **Gate D (Control)** : « aucun changement observable en mono-sonde » pour les
 campagnes sans seconde sonde ; un import d'une campagne à la seconde sonde n'est
@@ -186,8 +193,10 @@ binaire **ne change pas** : `rollback.sh` de release n'est pas le geste.
 **Geste C** : arrêter l'API, remettre le fichier de registre d'avant (empreinte,
 mode 0600), démarrer. Toute sonde inscrite entre-temps est perdue : le dire.
 
-**Ordre de retour : D, puis C, puis B, puis A.** Un retour partiel est refusé :
-vérifier **ensemble** Control, registre et drop-in avant de rendre le lab.
+**Ordre de retour : de D vers l'étape en défaut, incluse.** Un défaut en D retire
+D seul ; un défaut en B retire D, C, puis B. Jamais une étape plus basse en
+laissant une plus haute : vérifier **ensemble** Control, registre et drop-in
+avant de rendre le lab.
 
 Après retour arrière : le jeu de la sonde B est **conservé** (piège 6), ses
 routes sont relevées en comptes, et rien n'est supprimé.
@@ -204,8 +213,8 @@ routes sont relevées en comptes, et rien n'est supprimé.
 | D4 | Allongement de cycle accepté à deux sondes | à fixer après P3 et P4 |
 | D5 | Durée d'observation en B avant Control | 24 h |
 | D6 | Sort du jeu de la sonde B après un retour arrière | conservé |
-| D8 | Inscrire la sonde au registre, donc changer l'attribution affichée des événements historiques (piège 8) | décider après P9 ; sans inscription, pas d'import LTE de cette sonde |
 | D7 | Bundle web 3c, qui montre les deux workers | avant B, sinon l'interface ne les montre pas |
+| D8 | Inscrire la sonde au registre, donc changer l'attribution affichée des événements historiques (piège 8) | décider après P9 ; sans inscription, pas d'import LTE de cette sonde |
 
 ## 9. Non couvert, non prouvé
 
