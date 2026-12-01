@@ -3649,6 +3649,21 @@ impl CaptureManager {
         ContinuousWorkerId::local(&self.root, &self.probe_identity)
     }
 
+    /// M3d-3b (ordre #10 7314905888 §2) — tous les workers inscrits, avec leur
+    /// mode vTAP seul, triés par `capture_id`. Copie sous le verrou de table
+    /// (lecture d'atomique, aucun verrou de champ), pour `/health`.
+    pub fn continuous_workers(&self) -> Vec<(ContinuousWorkerId, bool)> {
+        self.worker_table()
+            .iter()
+            .map(|(capture_id, entry)| {
+                (
+                    self.worker_id(capture_id, entry),
+                    entry.state.vtap_only.load(Ordering::Acquire),
+                )
+            })
+            .collect()
+    }
+
     /// M3d-2b — table des workers, verrou relâché dès la lecture finie.
     fn worker_table(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, WorkerEntry>> {
         self.workers

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — multi-probe supervision in `/health` (lot M3d-3b, order #10 7314905888 §2)
+
+- With **more than one** continuous worker, `/health` gains `data.continuous_workers[]`: `capture_id`, `probe_id`, `dataset_id`, `state` (the worker job state, `null` if never started) and `vtap_only`, sorted by `capture_id`. A non-local worker that is blocked or failed is now visible here, not only on its own job (M3d-2 open item, CLAUDE1 7311239705 remark 1). With a single worker the field is absent: the single-probe shape of `/health` is unchanged. `CaptureManager::continuous_workers()`.
+
 ## Unreleased — multi-probe continuous import, step 2a (lot M3d-2, order #10 7310486995)
 
 - `polaris.toml`: optional `source_root` per probe (the continuous import source of that probe). Refused on a vTAP probe (its source is `out_dir`), when relative, when absent from disk, or when it overlaps another `source_root`, an existing `out_dir` or an existing `rotation_dir` (canonical paths, component-wise). An absent `out_dir`/`rotation_dir` is not compared: it keeps today's deferred check at ingestion (CLAUDE1 reserve 7310334973). At API load, a `source_root` inside or around the Analyzer capture root is refused.

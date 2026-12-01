@@ -1936,6 +1936,31 @@ async fn health_response(state: &AppState, first_wait: std::time::Duration) -> J
         "count": count,
         "items": items,
     });
+    // M3d-3b (ordre #10 7314905888 §2) — avec PLUS D'UN worker continu, la
+    // liste des workers (capture, sonde, jeu, état du job, vTAP seul) : un
+    // worker non local en défaut se voit ici, pas seulement à son job. Avec
+    // un seul worker, le champ est absent et la forme de `/health` inchangée.
+    let workers = state.inner.capture_manager.continuous_workers();
+    if workers.len() > 1 {
+        let items: Vec<Value> = workers
+            .iter()
+            .map(|(worker, vtap_only)| {
+                let job_state = state
+                    .inner
+                    .capture_manager
+                    .get(&worker.capture_id)
+                    .map(|job| job.state);
+                json!({
+                    "capture_id": worker.capture_id,
+                    "probe_id": worker.probe_id,
+                    "dataset_id": worker.dataset_id,
+                    "state": job_state,
+                    "vtap_only": vtap_only,
+                })
+            })
+            .collect();
+        data["continuous_workers"] = json!(items);
+    }
     // 2.21.54 (ordre #9 6987366620 — raccord HTTP du carry HPACK) :
     // expose `hpack_carry_metrics_snapshot()` sous `data.hpack_carry`
     // pour que l'opérateur voie, par interface SBI, le nombre de
