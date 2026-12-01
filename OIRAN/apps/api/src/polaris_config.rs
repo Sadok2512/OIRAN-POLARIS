@@ -224,7 +224,10 @@ impl PolarisConfig {
                     .map(|root| (probe.id.clone(), comparable_root(root)))
             })
             .collect();
-        live_probe::ProbeIdentity::configured(local, declared, vtap).with_source_roots(sources)
+        let inherit_vtap = self.probes.iter().any(|probe| probe.inherit_vtap);
+        live_probe::ProbeIdentity::configured(local, declared, vtap)
+            .with_source_roots(sources)
+            .with_inherited_vtap(inherit_vtap)
     }
 
     /// M3d-2c-i (compléments CLAUDE1 7310621449, cœur 7310796073 §4) — règles
@@ -325,6 +328,23 @@ impl PolarisConfig {
         }
         if !self.probes.iter().any(|probe| probe.local) {
             return Err(PolarisConfigError::InvalidProbeIdentity("missing local = true probe"));
+        }
+        // P20 — la clé n'a qu'un sens : garder la lecture vTAP du worker local.
+        if self.probes.iter().any(|probe| probe.inherit_vtap) {
+            let mut inheriting = self.probes.iter().filter(|probe| probe.inherit_vtap);
+            if inheriting.any(|probe| !probe.local) {
+                return Err(PolarisConfigError::InvalidProbeIdentity(
+                    "inherit_vtap on a nonlocal probe",
+                ));
+            }
+            let vtap = Some(live_probe::capture_source::CaptureSourceKind::Vtap);
+            if self.probes.iter().any(|probe| {
+                live_probe::capture_source::CaptureSourceKind::parse(&probe.engine) == vtap
+            }) {
+                return Err(PolarisConfigError::InvalidProbeIdentity(
+                    "inherit_vtap with a declared vtap probe",
+                ));
+            }
         }
         // M3d-2h-ii (7311330570 §3) — plusieurs sondes vTAP : chacune a son
         // worker (refus M3a « more than one vtap probe » levé).
