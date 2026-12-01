@@ -105,6 +105,8 @@ static ATOMIC_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct ContinuousCycleTrace {
     id: u64,
+    /// M3d-2d — worker du cycle, pour séparer les cycles au journal.
+    capture_id: String,
     started: Instant,
     segments_ingested: u64,
     pending: u64,
@@ -118,9 +120,10 @@ struct ContinuousCycleTrace {
 }
 
 impl ContinuousCycleTrace {
-    fn new(id: u64, metrics: Option<&CaptureMetrics>) -> Self {
+    fn new(id: u64, capture_id: &str, metrics: Option<&CaptureMetrics>) -> Self {
         let trace = Self {
             id,
+            capture_id: capture_id.to_owned(),
             started: Instant::now(),
             segments_ingested: metrics.map_or(0, |value| value.segments_ingested),
             pending: metrics.map_or(0, |value| value.pending_segments),
@@ -138,6 +141,7 @@ impl ContinuousCycleTrace {
                 "event": "CONTINUOUS_CYCLE",
                 "phase": "begin",
                 "cycle_id": trace.id,
+                "capture_id": trace.capture_id,
                 "segments_ingested": trace.segments_ingested,
                 "pending": trace.pending,
                 "pending_stability": trace.pending_stability,
@@ -161,6 +165,7 @@ impl Drop for ContinuousCycleTrace {
                 "event": "CONTINUOUS_CYCLE",
                 "phase": "end",
                 "cycle_id": self.id,
+                "capture_id": self.capture_id,
                 "segments_ingested": self.segments_ingested,
                 "ingested_this_cycle": self.ingested_this_cycle,
                 "pending": self.pending,
@@ -194,6 +199,38 @@ impl Drop for ContinuousCycleTrace {
 /// Values smaller than `MAX_CONTINUOUS_DERIVED_BYTES` are refused — the
 /// staging reserve must still fit under the hard cap.
 pub(crate) const DEFAULT_CONTINUOUS_DERIVED_OUTPUT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+thread_local! {
+    /// M3d-2d (ordre #10 7310486995) — `capture_id` de la publication en
+    /// cours sur ce fil, lu par `PUBLICATION_RSS_TRACE` sans toucher ses
+    /// 21 appelants. Posé par `PublicationCaptureScope`, rétabli à sa sortie.
+    static PUBLICATION_CAPTURE_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// M3d-2d — portée d'une publication : pose le `capture_id` du fil et rétablit
+/// la valeur précédente à la sortie (portées imbriquées comprises).
+struct PublicationCaptureScope(Option<String>);
+
+impl PublicationCaptureScope {
+    fn enter(capture_id: &str) -> Self {
+        Self(PUBLICATION_CAPTURE_ID.with(|cell| cell.replace(Some(capture_id.to_owned()))))
+    }
+}
+
+impl Drop for PublicationCaptureScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        PUBLICATION_CAPTURE_ID.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+/// M3d-2d — `capture_id` de la publication en cours, `-` hors publication.
+fn publication_capture_id() -> String {
+    PUBLICATION_CAPTURE_ID
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| "-".to_owned())
+}
 
 thread_local! {
     /// 2.7.23: test-only override for
@@ -4035,8 +4072,11 @@ impl CaptureManager {
         loop {
             continuous_cycle_id = continuous_cycle_id.saturating_add(1);
             let cycle_metrics = self.get(&worker.capture_id).map(|job| job.metrics);
-            let mut cycle_trace =
-                ContinuousCycleTrace::new(continuous_cycle_id, cycle_metrics.as_ref());
+            let mut cycle_trace = ContinuousCycleTrace::new(
+                continuous_cycle_id,
+                &worker.capture_id,
+                cycle_metrics.as_ref(),
+            );
             if self.worker_state(&worker)?.stop.load(Ordering::Acquire) {
                 self.update(&worker.capture_id, |job| {
                     job.state = CaptureState::Completed;
@@ -7300,6 +7340,8 @@ impl CaptureManager {
         selected_files: Option<&BTreeSet<PathBuf>>,
         publication: Option<PublicationContext<'_>>,
     ) -> Result<LiveDataset, String> {
+        // M3d-2d — les traces RSS de cette publication portent sa capture.
+        let _publication_scope = PublicationCaptureScope::enter(capture_id);
         let publication_started_epoch_ms = publication.as_ref().map(|context| context.started_epoch_ms);
         // 2.7.6 (adjusted): the per-deployment key is owned by the manager
         // and shared across every capture processed by this binary — so a
@@ -8206,7 +8248,12 @@ impl CaptureManager {
         membership_shortcut: Option<RetentionStale>,
     ) -> Result<LiveDataset, String> {
         // 0.6.7 — un seul travail lourd en mémoire à la fois (voir HEAVY_MEMORY_GATE).
+        // M3d-2d : cette garde est PAR gestionnaire, donc commune à tous ses
+        // workers — leurs publications passent en série (option S).
         let _heavy_memory_gate = self.heavy_memory_enter();
+        // M3d-2d — portée de capture des traces (restaurations et réparation
+        // appellent cette fonction directement).
+        let _publication_scope = PublicationCaptureScope::enter(capture_id);
         // 0.7.19 (lot G1b, C4) — le jeu est lu depuis des shards listés.
         let shard_paths_listed = event_paths.is_some_and(|paths| !paths.is_empty());
         let events_path = dataset_dir.join("oiran_events.jsonl");
@@ -8994,7 +9041,7 @@ impl CaptureManager {
             "PUBLICATION_SESSION_SOURCES lte={lte_count} runtime={runtime_count} prior_copied={prior_copied} prior_bounds_refreshed={prior_bounds_refreshed}"
         );
         eprintln!(
-            "PUBLICATION_MEMBERSHIP_MODE fast={membership_fast_count} fallback={membership_fallback_count} fallback_reason={}",
+            "PUBLICATION_MEMBERSHIP_MODE fast={membership_fast_count} fallback={membership_fallback_count} fallback_reason={} capture_id={capture_id}",
             membership_fallback_reason.unwrap_or("none"),
         );
         if membership_shadow {
@@ -13722,7 +13769,7 @@ fn trace_publication_rss_detail(
         .unwrap_or(0)
         / 1024;
     eprintln!(
-        "PUBLICATION_RSS_TRACE phase={phase} elapsed_ms={elapsed_ms} scanned_events={scanned_events} indexed_events={indexed_events} anon_kb={} file_kb={} vmrss_kb={} vmhwm_kb={} vmpeak_kb={} cgroup_source={SERVICE_CGROUP} cgroup_anon_kb={} cgroup_file_kb={} cgroup_shmem_kb={} cgroup_peak_kb={cgroup_peak_kb}",
+        "PUBLICATION_RSS_TRACE phase={phase} elapsed_ms={elapsed_ms} scanned_events={scanned_events} indexed_events={indexed_events} anon_kb={} file_kb={} vmrss_kb={} vmhwm_kb={} vmpeak_kb={} cgroup_source={SERVICE_CGROUP} cgroup_anon_kb={} cgroup_file_kb={} cgroup_shmem_kb={} cgroup_peak_kb={cgroup_peak_kb} capture_id={}",
         value("RssAnon"),
         value("RssFile"),
         value("VmRSS"),
@@ -13731,6 +13778,7 @@ fn trace_publication_rss_detail(
         cgroup_value("anon") / 1024,
         cgroup_value("file") / 1024,
         cgroup_value("shmem") / 1024,
+        publication_capture_id(),
     );
 }
 
@@ -25989,6 +26037,23 @@ Content-Length: 0\r\n\
             .unwrap();
         assert!(manager.last_event_shard_inventory.lock().unwrap().is_none());
         assert!(manager.shard_inventory_snapshot.lock().unwrap().is_none());
+    }
+
+    /// M3d-2d — la capture des traces de publication suit la portée, portées
+    /// imbriquées comprises, et revient à `-` hors publication.
+    #[test]
+    fn publication_traces_carry_the_capture_of_their_scope_m3d2d() {
+        assert_eq!(publication_capture_id(), "-");
+        {
+            let _outer = PublicationCaptureScope::enter("continuous-probe-b");
+            assert_eq!(publication_capture_id(), "continuous-probe-b");
+            {
+                let _inner = PublicationCaptureScope::enter("continuous-lab-import");
+                assert_eq!(publication_capture_id(), "continuous-lab-import");
+            }
+            assert_eq!(publication_capture_id(), "continuous-probe-b");
+        }
+        assert_eq!(publication_capture_id(), "-");
     }
 
     /// M3d-2c-i (gardes 4 et 5 de v2) — deux workers tournent ensemble sur un
