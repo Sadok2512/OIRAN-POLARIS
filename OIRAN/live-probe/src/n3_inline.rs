@@ -110,6 +110,8 @@ pub struct EpochReport {
     pub refused_kept: u64,
     /// Demandes de garde d'un paquet déjà passé (Q2).
     pub unavailable: u64,
+    /// Keepalives de paires de nœuds au-delà du plafond de l'agrégateur.
+    pub refused_keepalives: u64,
     /// Paquets GTP-U de flux au-delà du plafond de l'agrégateur.
     pub refused_flow_packets: u64,
     /// Paquets RTP et RTCP de flux au-delà du plafond.
@@ -146,6 +148,7 @@ struct Epoch {
     /// Dernier paquet gardé de chaque flux GTP-U.
     last_kept: BTreeMap<FlowKey, Option<u64>>,
     refused_flow_packets: u64,
+    refused_keepalives: u64,
     dropped_events: u64,
 }
 
@@ -272,6 +275,7 @@ impl Epoch {
             ),
             last_kept: BTreeMap::new(),
             refused_flow_packets: 0,
+            refused_keepalives: 0,
             dropped_events: 0,
             capture_id,
         })
@@ -372,6 +376,7 @@ impl Epoch {
             arrivals: self.packets.arrivals(),
             refused_kept: self.packets.refused(),
             unavailable: self.packets.unavailable(),
+            refused_keepalives: self.refused_keepalives,
             refused_flow_packets: self.refused_flow_packets,
             refused_rtp_packets: self.decoder.refused_rtp_flow_packets(),
             dropped_events: self.dropped_events,

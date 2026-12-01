@@ -2466,6 +2466,7 @@ impl CaptureManager {
         if last.is_some_and(|last| last.elapsed() < source.publication_period) {
             return false;
         }
+        state.n3_gate_scans.fetch_add(1, Ordering::Relaxed);
         let Ok(files) = n3_epoch_store::epoch_files(&source) else {
             return false;
         };
@@ -13715,6 +13716,10 @@ struct WorkerState {
     inline_n3: AtomicBool,
     /// X2b-4d-3c — dernière publication déclenchée par une époque.
     n3_last_trigger: Mutex<Option<Instant>>,
+    /// R4 — listages du répertoire d'époques par la porte.
+    n3_gate_scans: AtomicU64,
+    /// R4 — date du répertoire au dernier listage sans époque à publier.
+    n3_gate_quiet: Mutex<Option<(i64, i64)>>,
     /// X2b-4d-3c — fichiers déjà vus au manifeste publié.
     n3_known_published: Mutex<BTreeSet<String>>,
     /// 0.6.9 — segments dont l'échec de décodage a déjà été compté
@@ -13796,6 +13801,8 @@ impl Default for WorkerState {
             n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize::new(0),
             inline_n3: AtomicBool::new(false),
             n3_last_trigger: Mutex::new(None),
+            n3_gate_scans: AtomicU64::new(0),
+            n3_gate_quiet: Mutex::new(None),
             n3_known_published: Mutex::new(BTreeSet::new()),
             reported_segment_failures: Mutex::new(BTreeSet::new()),
             quarantined_segments: Mutex::new(BTreeMap::new()),
@@ -25552,6 +25559,75 @@ Content-Length: 0\r\n\
             assert_eq!(bench.count(), Ok(good + count));
             assert_eq!((reads(), bench.refusals().len()), (3, 0));
         }
+    }
+
+    /// X2b-4 (R4, ordre #10 7326951282) — rien de neuf : le répertoire n'est plus
+    /// listé ; une époque écrite, ou un fichier refusé qui change, rouvrent la
+    /// porte. Plafond atteint : jamais listé.
+    #[test]
+    fn a_quiet_gate_does_not_list_the_epochs_x2b4r4() {
+        use std::os::unix::fs::PermissionsExt;
+        let bench = N3EpochBench::new("x2b4r4-gate");
+        let open = || bench.manager.has_unpublished_n3_epoch(&bench.base);
+        let scans = || bench.state.n3_gate_scans.load(Ordering::SeqCst);
+        let settle = || thread::sleep(Duration::from_millis(1_100));
+        bench.write(0);
+        let (_, faulty, _) = bench.write(1);
+        let allow = |mode| fs::set_permissions(&faulty, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o640);
+        bench.cycle().unwrap();
+        settle();
+        for _ in 0..5 {
+            assert!(!open());
+        }
+        assert_eq!(scans(), 1, "une fois, puis la date du répertoire suffit");
+        // Un changement de droits ne change pas la date du répertoire.
+        allow(0o600);
+        assert!(open() && open());
+        bench.cycle().unwrap();
+        settle();
+        assert!(!open() && !open());
+        let quiet = scans();
+        assert!(!open());
+        assert_eq!(scans(), quiet);
+        bench.write(2);
+        assert!(open());
+        let mut source = bench.source.clone();
+        source.max_epochs = 1;
+        *bench.state.n3_epochs.lock().unwrap() = Some(source);
+        let full = scans();
+        assert!(!open());
+        assert_eq!(scans(), full, "plafond atteint");
+    }
+
+    /// X2b-4 (ordre #10 7326951282) — une paire de nœuds au-delà du plafond de
+    /// keepalives est comptée, et n'arrête ni son paquet ni l'époque.
+    #[test]
+    fn a_keepalive_pair_beyond_the_limit_is_counted_x2b4r4() {
+        let start = 1_795_200_000 * 1_000_000_000_i128;
+        let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+        let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
+        let inner = ([10, 45, 0, 2], [10, 77, 24, 40], 1);
+        let mut frames = (0..MAX_KEEPALIVE_AGGREGATES + 3)
+            .map(|index| [10, 78, (index >> 8) as u8, index as u8])
+            .map(|node| x1b_frame((node, upf), 1, 0, None, inner))
+            .collect::<Vec<_>>();
+        // Le trafic suivant est agrégé.
+        frames.push(x1b_frame((gnb, upf), 255, 1, None, inner));
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let failures = frames.iter().filter(|frame| {
+            let packet = crate::packet_source::SourcePacket {
+                timestamp_ns: start,
+                captured_length: frame.len() as u32,
+                original_length: frame.len() as u32,
+                bytes: frame,
+            };
+            inline.on_packet(&packet, 0, start, &key).is_err()
+        });
+        assert_eq!(failures.count(), 0);
+        let epoch = inline.close_all().remove(0).unwrap();
+        assert_eq!(epoch.report.refused_keepalives, 3);
+        assert_eq!(epoch.events.len(), MAX_KEEPALIVE_AGGREGATES + 1);
     }
 
     /// X2b-4d-3c (E3, K4) — octets restants, pcapng sans événements, et budget
