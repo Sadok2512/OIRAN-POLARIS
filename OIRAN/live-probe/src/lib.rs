@@ -14660,6 +14660,80 @@ pub fn vtap_out_dirs() -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// M3a (ordre #10 7304988076 §4) — deux workers continus sur la même base,
+    /// lancés par deux gestionnaires distincts (comme deux processus) : le
+    /// second est refusé (`CONTINUOUS_WORKER_LOCK_HELD`) tant que le premier
+    /// vit ; une fois le premier arrêté, le second démarre.
+    #[test]
+    fn a_second_continuous_worker_on_the_same_base_is_refused_m3a() {
+        let root = temporary_root("m3a-worker-lock");
+        let source = temporary_root("m3a-worker-lock-source");
+        for interface in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(interface)).unwrap();
+        }
+        let config = ContinuousImportConfig {
+            source_root: source.to_path_buf(),
+            scan_interval: Duration::from_millis(200),
+            stable_age: Duration::from_millis(200),
+            max_owned_bytes: 128 * 1024 * 1024,
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segments: 8,
+            native_segment_seconds: None,
+            historical_n2_bootstrap: None,
+            runtime_pdu_evidence: None,
+            vtap_out_dirs: Vec::new(),
+        };
+        let key = root.join(".oiran-pseudonym.key");
+        let first = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key.clone()).unwrap();
+        let second = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key).unwrap();
+        first.start_continuous_import(config.clone()).unwrap();
+        let refused = second.start_continuous_import(config.clone());
+        let refusal = refused.as_ref().err().cloned();
+        if refused.is_ok() {
+            let _ = second.stop(CONTINUOUS_CAPTURE_ID, "operator");
+        }
+        let _ = first.stop(CONTINUOUS_CAPTURE_ID, "operator");
+        wait_for(|| first.get(CONTINUOUS_CAPTURE_ID).is_some_and(|job| !job.state.active()));
+        assert_eq!(
+            refusal.as_deref(),
+            Some("CONTINUOUS_WORKER_LOCK_HELD"),
+            "un second worker sur la même base doit être refusé",
+        );
+        // Le premier arrêté, la base est libre : le second démarre.
+        second.start_continuous_import(config).unwrap();
+        let _ = second.stop(CONTINUOUS_CAPTURE_ID, "operator");
+        wait_for(|| second.get(CONTINUOUS_CAPTURE_ID).is_some_and(|job| !job.state.active()));
+    }
+
+    /// M3a (ordre #10 7304988076 §4) — plus d'une source vTAP : le worker
+    /// continu unique refuse de démarrer (`CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES`).
+    #[test]
+    fn continuous_import_refuses_more_than_one_vtap_source_m3a() {
+        let root = temporary_root("m3a-two-vtap");
+        let source = temporary_root("m3a-two-vtap-source");
+        for interface in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(interface)).unwrap();
+        }
+        let (first, second) = (root.join("vtap-a"), root.join("vtap-b"));
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let identity = ProbeIdentity::configured(
+            None,
+            BTreeSet::from(["vtap-a".to_owned(), "vtap-b".to_owned()]),
+            BTreeMap::from([("vtap-a".to_owned(), first), ("vtap-b".to_owned(), second)]),
+        );
+        let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join(".oiran-pseudonym.key"))
+            .unwrap()
+            .with_probe_identity(identity);
+        let started = manager.start_continuous_import(ContinuousImportConfig::bounded(source.to_path_buf()));
+        let refusal = started.as_ref().err().cloned();
+        if started.is_ok() {
+            let _ = manager.stop(CONTINUOUS_CAPTURE_ID, "operator");
+            wait_for(|| manager.get(CONTINUOUS_CAPTURE_ID).is_some_and(|job| !job.state.active()));
+        }
+        assert_eq!(refusal.as_deref(), Some("CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES"));
+    }
+
     #[test]
     fn vtap_probe_compares_canonical_directories() {
         let root = temporary_root("canonical-vtap");

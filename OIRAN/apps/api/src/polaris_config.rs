@@ -366,6 +366,32 @@ engine = "magic_pipe"
         assert!(matches!(err, PolarisConfigError::Io(..)), "{err}");
     }
 
+    /// M3a (ordre #10 7304988076 §4) — un worker continu unique par base : une
+    /// configuration à deux sondes vTAP est refusée au chargement.
+    #[test]
+    fn more_than_one_vtap_probe_is_refused_m3a() {
+        let text = r#"
+[[probes]]
+id = "oiran-vprobe-local-01"
+local = true
+engine = "pcap_rotating"
+
+[[probes]]
+id = "lab-vtap-a"
+engine = "vtap"
+out_dir = "/tmp/vtap-a"
+
+[[probes]]
+id = "lab-vtap-b"
+engine = "vtap"
+out_dir = "/tmp/vtap-b"
+"#;
+        assert!(
+            PolarisConfig::load_from_str(text, &tmp_path("m3a-two-vtap")).is_err(),
+            "deux sondes vTAP : refus au chargement",
+        );
+    }
+
     #[test]
     fn vtap_probe_requires_out_dir_and_coherent_probe_type() {
         let ok = r#"
