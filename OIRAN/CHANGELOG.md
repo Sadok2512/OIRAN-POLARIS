@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — in-line N3 capture, step X3d (programme X, CLAUDE1 review 7318348913)
+
+- E1: an interrupted `poll(2)` (`EINTR`) walks the ring before returning, instead of reporting `Idle` unread. `PollOutcome::Idle` now states that everything the source held has been read; the N3 epochs rely on it.
+
 ## Unreleased — in-line N3 aggregation, step X1b (programme X, order #10 7317540592)
 
 - `oiran_decode::PacketDecoder`: GTP-U decoding packet by packet, without a file (N3, S1-U, S5-U), with the same events in the same order as `decode_capture_streaming`. Its state is **not** bounded: tunnel RTP flows and their ordinals grow until `finish`, the only place that emits RTP events (to be bounded in X2). After a sink error the caller may go on with the next packet, unlike the file decoder, which stops. The routed UDP branch of `decode_core` moves unchanged into `routed_udp_events`, shared by both.
