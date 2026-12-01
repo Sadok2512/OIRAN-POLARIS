@@ -6013,6 +6013,13 @@ impl CaptureManager {
         } else {
             &current
         };
+        // P6 (ordre #10 7325548285) — archive d'une époque N3 en ligne :
+        // refusée avant toute modification, quel que soit le jeu.
+        refuse_inline_n3_files(
+            [archive_segment_dir.join("events.jsonl")],
+            archive_segment_dir,
+            "RESTORE_REFUSED_INLINE_N3_ARCHIVE",
+        )?;
         // 2.21.147 — jeu en fragments : l'archive est ajoutée comme un
         // fragment de plus, par le chemin de publication des cycles. Le
         // jeu n'est ni refondu en fichier plat ni remplacé.
@@ -6038,6 +6045,8 @@ impl CaptureManager {
                 current.join("oiran_events.jsonl").display()
             ));
         }
+        // P6 — ce chemin réécrit le jeu ; celui des fragments garde les siens.
+        refuse_inline_n3_dataset(effective, "RESTORE_REFUSED_INLINE_N3_DATASET")?;
         verified_archive_segment(archive_segment_dir)?;
         if previous.is_dir() && !current.is_dir() {
             fs::rename(&previous, &current).map_err(display_error)?;
@@ -10301,6 +10310,16 @@ fn refuse_inline_n3_dataset(dataset_dir: &Path, code: &str) -> Result<(), String
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(display_error(error)),
     }
+    refuse_inline_n3_files(files, dataset_dir, code)
+}
+
+/// Refuse si l'un des `files` de `directory` porte un événement d'une époque N3
+/// en ligne.
+fn refuse_inline_n3_files(
+    files: impl IntoIterator<Item = PathBuf>,
+    directory: &Path,
+    code: &str,
+) -> Result<(), String> {
     let marker = format!("\"{}", event_schema::INLINE_N3_CAPTURE_PREFIX);
     for path in files {
         let file = match fs::File::open(&path) {
@@ -10332,8 +10351,8 @@ fn refuse_inline_n3_dataset(dataset_dir: &Path, code: &str) -> Result<(), String
             });
             if inline {
                 return Err(format!(
-                    "{code}: le jeu {} porte des événements N3 en ligne ; cet outil ne lit que les captures sha256. Rien n'a été modifié.",
-                    dataset_dir.display()
+                    "{code}: {} porte des événements N3 en ligne ; cet outil ne lit que les captures sha256. Rien n'a été modifié.",
+                    directory.display()
                 ));
             }
         }

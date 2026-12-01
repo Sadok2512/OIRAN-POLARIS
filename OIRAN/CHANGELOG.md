@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — dataset-restore refuses in-line N3 events (P6, order #10 7325548285)
+
+- `dataset-restore` refuses an archive that carries an event of an in-line N3 epoch (`RESTORE_REFUSED_INLINE_N3_ARCHIVE`), and a flat dataset that carries one (`RESTORE_REFUSED_INLINE_N3_DATASET`), before any change on disk. A fragmented dataset keeps its own fragments, as before.
+
 ## Unreleased — an in-line N3 epoch file names its epoch, step X2b-4b (programme X, P16, order #10 7325316740)
 
 - The pcapng file of an epoch carries `oiran-n3-epoch=<capture_id>` in the comment of its section header. The API reads the file only for that exact capture; a missing, repeated or different comment answers `PACKET_NOT_KEPT`. Nothing writes such files yet, so there is no earlier file to read.
