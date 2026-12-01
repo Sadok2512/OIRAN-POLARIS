@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — joined copies out of the dataset totals, step X4c-3d-1 (programme X, F1, order #10 7327213866)
+
+- `live_events` of the metrics route no longer counts a joined epoch twice; each dataset keeps its own `event_count`.
+
 ## Unreleased — retention of the joined copies, step X4c-3c (programme X, F2, order #10 7327213866)
 
 - A joined copy outside the retention window of its control dataset leaves it without archive (the original stays in its N3 dataset), and counts among the removed captures, so that the membership fast path does not copy a call flow made of it. An epoch outside the window is never joined. Epochs of ordinary shards stay, as before. **Not to be put in service before Sadok decides on the removal of these copies**; nothing joins epochs by default.

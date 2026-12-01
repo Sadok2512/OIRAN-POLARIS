@@ -2456,10 +2456,7 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
         .flat_map(|dataset| dataset.active_ue_ips.iter().cloned())
         .collect::<std::collections::BTreeSet<_>>();
     let live_sessions = active_ue_ips.len();
-    let live_events = live_datasets
-        .iter()
-        .map(|dataset| dataset.event_count)
-        .sum::<usize>();
+    let live_events = live_probe::total_event_count(&live_datasets);
     ok(json!({
         "observed_at_epoch_s":epoch_seconds(),"mode":if active.is_empty(){"HISTORICAL_DATASET_ANALYSIS"}else{"LIVE_CAPTURE"},
         "packet_rate_pps":latest_metrics.map(|m|m.packets_per_second),"bitrate_bps":latest_metrics.map(|m|m.bits_per_second),"decode_rate_eps":latest_metrics.map(|m|m.decode_events_per_second),

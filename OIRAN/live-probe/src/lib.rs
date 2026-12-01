@@ -13033,7 +13033,11 @@ impl LiveDataset {
 /// X4c-3d (F1) — événements de plusieurs jeux, une copie jointe ne comptant pas :
 /// son original est dans son jeu N3.
 pub fn total_event_count(datasets: &[LiveDataset]) -> usize {
-    datasets.iter().map(|dataset| dataset.event_count).sum()
+    let own = datasets.iter().map(|dataset| {
+        let joined = dataset.joined_event_count();
+        dataset.event_count.saturating_sub(joined)
+    });
+    own.sum()
 }
 
 /// X2b-4 (ordre #10 7326951282) — comptes d'un worker d'époques, pour `/health`.
