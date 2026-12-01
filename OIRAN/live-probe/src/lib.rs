@@ -13034,6 +13034,8 @@ struct IncrementalRetentionOutcome {
     stale: BTreeSet<String>,
     /// P6-bis — captures `n3:` hors fenêtre, gardées : ni archive ni retrait.
     inline_n3_kept: usize,
+    /// X4c-3c — événements de copies jointes retirés, sans archive.
+    joined_removed: u64,
     shards_dropped: usize,
     shards_rewritten: usize,
     bytes_rewritten: u64,
@@ -25938,46 +25940,8 @@ Content-Length: 0\r\n\
         // Un call flow antérieur que ce cycle ne reconstruit pas.
         let (event_id, capture_id) = first_events[0].clone();
         let stamp = "2026-11-20T18:40:00.000000000Z";
-        let flow = serde_json::json!({
-            "callflow_id": "cf-x2b4d3",
-            "session_id": "x2b4d3-prior",
-            "technology": "5G SA",
-            "start_timestamp": stamp,
-            "end_timestamp": stamp,
-            "participants": [],
-            "interfaces": ["N3"],
-            "procedures": [],
-            "events": [{
-                "event_id": event_id,
-                "timestamp": stamp,
-                "timestamp_ns": "0",
-                "interface": "N3",
-                "protocol": "GTP-U",
-                "message_name": "G-PDU",
-                "source_participant": "gNB",
-                "destination_participant": "UPF",
-                "direction": "UPLINK",
-                "decoded_ie_tree": [],
-                "decoding_status": "DECODED",
-                "semantic_status": "EXACT",
-                "association": "SESSION",
-                "procedure_group": "User plane",
-                "packet_references": [],
-                "capture_id": capture_id,
-                "decoder_name": "decoder",
-                "decoder_version": "0",
-                "raw_payload_reference": "sha256:payload",
-                "errors": [],
-            }],
-            "correlation_edges": [],
-            "correlation_status": {},
-            "decoder_versions": {},
-            "schema_version": "1.5.0",
-            "capture_references": [],
-            "accounting": {"source_events": 1, "session_events": 1, "background_events": 0,
-                "unmatched_events": 0, "duplicate_events": 0, "extra_events": 0},
-            "unresolved_fields": 0,
-        });
+        let event = serde_json::json!({ "event_id": event_id, "capture_id": capture_id });
+        let flow = x4c3_prior_flow("x2b4d3-prior", &event, stamp);
         let callflows = dataset_callflows_dir(&bench.base.join("dataset"), &first);
         let json = serde_json::to_vec_pretty(&flow).unwrap();
         fs::write(callflows.join("x2b4d3-prior.json"), json).unwrap();
@@ -26022,6 +25986,50 @@ Content-Length: 0\r\n\
         let unchanged: LiveDataset = serde_json::from_slice(&manifest).unwrap();
         assert_eq!(unchanged.event_shards, local_dataset.event_shards);
         assert_eq!(unchanged.checksums, local_dataset.checksums);
+    }
+
+    /// Call flow antérieur d'un seul événement, que le cycle ne reconstruit pas.
+    fn x4c3_prior_flow(session: &str, event: &Value, stamp: &str) -> Value {
+        serde_json::json!({
+            "callflow_id": format!("cf-{session}"),
+            "session_id": session,
+            "technology": "5G SA",
+            "start_timestamp": stamp,
+            "end_timestamp": stamp,
+            "participants": [],
+            "interfaces": ["N3"],
+            "procedures": [],
+            "events": [{
+                "event_id": event["event_id"],
+                "timestamp": stamp,
+                "timestamp_ns": "0",
+                "interface": "N3",
+                "protocol": "GTP-U",
+                "message_name": "G-PDU",
+                "source_participant": "gNB",
+                "destination_participant": "UPF",
+                "direction": "UPLINK",
+                "decoded_ie_tree": [],
+                "decoding_status": "DECODED",
+                "semantic_status": "EXACT",
+                "association": "SESSION",
+                "procedure_group": "User plane",
+                "packet_references": [],
+                "capture_id": event["capture_id"],
+                "decoder_name": "decoder",
+                "decoder_version": "0",
+                "raw_payload_reference": "sha256:payload",
+                "errors": [],
+            }],
+            "correlation_edges": [],
+            "correlation_status": {},
+            "decoder_versions": {},
+            "schema_version": "1.5.0",
+            "capture_references": [],
+            "accounting": {"source_events": 1, "session_events": 1, "background_events": 0,
+                "unmatched_events": 0, "duplicate_events": 0, "extra_events": 0},
+            "unresolved_fields": 0,
+        })
     }
 
     /// X4c-3b — jeu de contrôle local, joint aux époques publiées du banc.
@@ -26178,6 +26186,134 @@ Content-Length: 0\r\n\
         assert_eq!(after.event_shards, dataset.event_shards);
         let unreadable = BTreeMap::from([("N3_JOIN_MANIFEST".to_owned(), 1)]);
         assert_eq!(bench.refusals(), unreadable);
+    }
+
+    /// X4c-3c (F2) — une copie jointe hors fenêtre sort du jeu de contrôle sans
+    /// archive, et compte parmi les captures retirées ; l'époque d'un fragment
+    /// ordinaire (jeu N3) reste. Les autres captures sont archivées comme avant.
+    #[test]
+    fn retention_drops_joined_copies_without_archive_x4c3c() {
+        let epoch = |minute: &str| format!("n3:oiran-vprobe-n3-01:20261201T16{minute}00Z");
+        let (old, fresh, own) = (epoch("35"), epoch("36"), epoch("37"));
+        let file = "sha256:old-capture".to_string();
+        for (name, with_file) in [("mixed", true), ("joined-only", false)] {
+            let root = temporary_root("x4c3c-retention");
+            let archive_root = root.join("archive");
+            fs::create_dir_all(root.join("event-shards")).unwrap();
+            let mut layout = vec![
+                ("event-shards/shard-own.jsonl", vec![(&own, 100)]),
+                (
+                    "event-shards/shard-joined-0.jsonl",
+                    vec![(&old, 100), (&fresh, 300)],
+                ),
+                ("event-shards/shard-joined-1.jsonl", vec![(&old, 100)]),
+            ];
+            if with_file {
+                layout.push(("event-shards/shard-file.jsonl", vec![(&file, 100)]));
+            }
+            let mut shards = Vec::new();
+            for (path, captures) in layout {
+                let event_path = root.join(path);
+                let lines = captures.iter().map(|(capture, end)| {
+                    archive_test_line(&format!("{path}-{capture}"), capture, *end, 1)
+                });
+                let lines = lines.collect::<Vec<_>>();
+                write_jsonl(&event_path, &lines);
+                let bytes = fs::read(event_path).unwrap();
+                shards.push(EventShard {
+                    path: path.to_owned(),
+                    sha256: sha256_hex(&bytes),
+                    bytes: bytes.len() as u64,
+                    event_count: lines.len(),
+                    capture_ends: BTreeMap::new(),
+                });
+            }
+            TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(Some(true)));
+            let outcome = apply_incremental_retention(&root, &mut shards, &archive_root, 200);
+            TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(None));
+            let outcome = outcome.unwrap();
+            let mut stale = BTreeSet::from([old.clone()]);
+            if with_file {
+                stale.insert(file.clone());
+            }
+            assert_eq!(outcome.stale, stale, "{name}");
+            assert_eq!((outcome.joined_removed, outcome.inline_n3_kept), (2, 1));
+            assert_eq!(outcome.events_archived, u64::from(with_file), "{name}");
+            let kept = shards
+                .iter()
+                .map(|shard| shard.capture_ends.keys().cloned().collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            assert_eq!(kept, vec![vec![own.clone()], vec![fresh.clone()]], "{name}");
+            assert!(shards.iter().all(|shard| shard.event_count == 1), "{name}");
+            assert!(shards[1].path.starts_with(JOINED_SHARD_PREFIX), "{name}");
+            // L'archive n'a que la capture de fichier, ou n'existe pas.
+            let segments = fs::read_dir(&archive_root).map_or(0, |entries| entries.count());
+            assert_eq!(segments, usize::from(with_file), "{name}");
+            if with_file {
+                let segment = fs::read_dir(&archive_root).unwrap().next().unwrap();
+                let segment = segment.unwrap().path();
+                let events = fs::read_to_string(segment.join("events.jsonl")).unwrap();
+                assert!(events.contains(&file) && !events.contains("n3:"));
+                let manifest = fs::read(segment.join("manifest.json")).unwrap();
+                let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+                assert_eq!(manifest["captures"], serde_json::json!([file]));
+                assert_eq!(manifest["event_count"], 1);
+            }
+            let archives = outcome.replacements.iter();
+            let archived = archives.filter(|lineage| lineage.archive_id.is_some());
+            assert_eq!(archived.count(), usize::from(with_file), "{name}");
+        }
+    }
+
+    /// X4c-3c (G1b) — un call flow antérieur fait d'une copie jointe retirée par
+    /// ce cycle n'est pas recopié, par la voie rapide. Une époque hors fenêtre
+    /// n'est jamais jointe.
+    #[test]
+    fn a_removed_joined_copy_leaves_no_callflow_x4c3c() {
+        let bench = JoinBench::new("x4c3c-callflow");
+        let retained = |days: Option<u64>| {
+            TEST_RETENTION_DAYS.with(|value| value.set(days));
+            TEST_RETENTION_ARCHIVE.with(|value| value.set(Some(true)));
+            let dataset = bench.cycle();
+            TEST_RETENTION_DAYS.with(|value| value.set(None));
+            TEST_RETENTION_ARCHIVE.with(|value| value.set(None));
+            dataset.unwrap()
+        };
+        let now = epoch_ms() / 1_000 / 60 - 1_795_200_000 / 60;
+        let (_, old_file, old_count) = bench.n3.write(0);
+        let (_, fresh_file, fresh_count) = bench.n3.write(now);
+        bench.n3.cycle().unwrap();
+        bench.join(10, 10_000);
+        let first = retained(None);
+        assert_eq!(first.joined_event_count(), old_count + fresh_count);
+        let text = fs::read_to_string(&old_file).unwrap();
+        let old: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let stamp = "2026-11-20T18:40:00.000000000Z";
+        let flow = x4c3_prior_flow("x4c3c-prior", &old, stamp);
+        let callflows = dataset_callflows_dir(&bench.local.join("dataset"), &first);
+        fs::write(callflows.join("x4c3c-prior.json"), flow.to_string()).unwrap();
+        fs::write(callflows.join("x4c3c-prior.html"), b"<html/>").unwrap();
+        let mut prior = first.clone();
+        prior.session_ids.push("x4c3c-prior".into());
+        let manifest = bench.local.join("dataset/dataset_manifest.json");
+        fs::write(&manifest, serde_json::to_vec(&prior).unwrap()).unwrap();
+        let second = retained(Some(1));
+        assert_eq!(second.joined_event_count(), fresh_count);
+        assert!(!second.session_ids.iter().any(|id| id == "x4c3c-prior"));
+        let mode = TEST_MEMBERSHIP_MODE.with(|mode| mode.get());
+        let (_, fallback, reason) = mode.expect("bilan d'appartenance");
+        assert_eq!((fallback, reason), (0, "none"));
+        // Hors fenêtre au moment de joindre : jamais copiée.
+        let bench_two = JoinBench::new("x4c3c-window");
+        bench_two.n3.write(0);
+        bench_two.n3.write(now);
+        bench_two.n3.cycle().unwrap();
+        bench_two.join(10, 10_000);
+        TEST_RETENTION_DAYS.with(|value| value.set(Some(1)));
+        let dataset = bench_two.cycle();
+        TEST_RETENTION_DAYS.with(|value| value.set(None));
+        let joined = x4c3_joined(&dataset.unwrap());
+        assert_eq!(joined, vec![x2b4d3_key(&fresh_file)]);
     }
 
     /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
