@@ -755,6 +755,38 @@ interfaces = [ { label = "SBI", device = "vtap", decoder = "sbi" } ]
         ));
     }
 
+    /// X4c-1 (CLAUDE1 7319952659, R1 et R2) — la cible est une sonde de
+    /// contrôle : ni AF_XDP, ni DPDK, ni vouée au N3, locale ou non.
+    #[test]
+    fn a_control_probe_is_not_an_n3_probe_x4c1() {
+        for (engine, label, accepted) in [
+            ("pcap_rotating", "N2", true),
+            ("live_interface", "N2", true),
+            ("af_xdp", "N2", false),
+            ("dpdk", "N2", false),
+            ("pcap_rotating", "N3", false),
+            ("live_interface", "N3", false),
+        ] {
+            let text = format!(
+                r#"
+[[probes]]
+id = "control-a"
+local = true
+engine = "{engine}"
+interfaces = [{{ label = "{label}", device = "br0" }}]
+
+[[probes]]
+id = "n3-a"
+engine = "af_xdp"
+control_probe = "control-a"
+interfaces = [{{ label = "N3", device = "mirror0" }}]
+"#
+            );
+            let loaded = PolarisConfig::load_from_str(&text, &tmp_path("x4c1-target"));
+            assert_eq!(loaded.is_ok(), accepted, "{engine} {label}");
+        }
+    }
+
     /// X4c-1 — l'appariement déclaré se relit par sonde.
     #[test]
     fn the_declared_pairing_is_read_per_probe_x4c1() {
