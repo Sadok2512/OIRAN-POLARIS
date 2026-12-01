@@ -1943,15 +1943,15 @@ pub struct CaptureManager {
     /// ligne de liste n'ouvrent jamais `commit_seq.txt`.
     commit_seqs: Arc<Mutex<HashMap<String, u64>>>,
     sequence: Arc<AtomicU64>,
-    continuous_stop: Arc<AtomicBool>,
+    /// M3d-1c (ordre #10 7309609075 §5) — état de cycle de vie PAR worker
+    /// continu, indexé par `capture_id`. Une seule entrée dans M3d-1 (le
+    /// worker local), insérée au constructeur et jamais retirée. Le verrou
+    /// de la table n'est tenu que le temps de cloner un `Arc`.
+    workers: Arc<Mutex<BTreeMap<String, Arc<WorkerState>>>>,
     last_event_shard_inventory: Arc<Mutex<Option<Instant>>>,
     shard_inventory_snapshot: Arc<Mutex<Option<Result<event_shard_inventory::Totals, event_shard_inventory::InventoryError>>>>,
     #[cfg(not(test))]
     shard_inventory_running: Arc<AtomicBool>,
-    continuous_runtime_evidence: Arc<Mutex<Option<PathBuf>>>,
-    /// 2.21.9 — répertoires vTAP de l'import continu en cours (vide par
-    /// défaut et en test ; posé par `start_continuous_import`).
-    continuous_vtap_dirs: Arc<Mutex<Vec<PathBuf>>>,
     /// 0.6.7 / 0.6.8 — verrou des travaux lourds en mémoire, PAR gestionnaire
     /// (0.6.7 était process-wide : deux AppState de test se bloquaient
     /// mutuellement → 503 parasite, FAIL gate ANR2 2.21.26). La publication
@@ -1967,22 +1967,6 @@ pub struct CaptureManager {
     /// publié. Il préchauffe les index dépendants avant l'annonce de fin de
     /// cycle et n'est jamais appelé sous le mutex `datasets`.
     dataset_publish_observer: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
-    /// 0.6.9 — segments dont l'échec de décodage a déjà été compté
-    /// (`(chemin, taille)`), pour ne pas gonfler `ingestion_failures` à
-    /// chaque cycle. Le log structuré, lui, sort à chaque cycle.
-    reported_segment_failures: Arc<Mutex<BTreeSet<(String, u64)>>>,
-    /// 0.6.11 — pcaps vTAP `(chemin, taille)` ayant déjà déclenché une
-    /// publication : un pcap que la phase vTAP rejette (manifeste absent,
-    /// décodage en échec) ne relance pas une publication à chaque scan.
-    vtap_publication_triggers: Arc<Mutex<BTreeSet<(String, u64)>>>,
-    /// 0.6.10 (ordre #9 6952054201) — quarantaine PERSISTANTE des
-    /// segments dont le décodage a définitivement échoué. Clé
-    /// `(chemin, taille, sha256)` ; valeur `{ error_code, epoch_ms }`.
-    /// Un segment en quarantaine est EXCLU des cycles d'import
-    /// suivants (pas retenté) tant que son identité ne change pas.
-    /// Persistance : `<root>/quarantine.json`. Chargé au `new()`,
-    /// réécrit atomiquement à chaque nouveau segment quarantiné.
-    quarantined_segments: Arc<Mutex<BTreeMap<SegmentQuarantineKey, SegmentQuarantineEntry>>>,
     #[cfg(test)]
     after_quarantine_insert: Option<Arc<dyn Fn() + Send + Sync>>,
     // 2.7.6: per-deployment HMAC-SHA256 secret. Loaded once from a root-only
@@ -2314,7 +2298,8 @@ impl CaptureManager {
     /// quarantiné sous la même identité `(chemin, taille, sha256)`.
     pub fn is_segment_quarantined(&self, path: &str, size: u64, sha256: &str) -> bool {
         let key = (path.to_string(), size, sha256.to_string());
-        self.quarantined_segments
+        self.local_worker_state()
+            .quarantined_segments
             .lock()
             .map(|guard| guard.contains_key(&key))
             .unwrap_or(false)
@@ -2334,7 +2319,8 @@ impl CaptureManager {
         epoch_ms: u64,
     ) -> bool {
         let key = (path.to_string(), size, sha256.to_string());
-        let mut guard = match self.quarantined_segments.lock() {
+        let worker_state = self.local_worker_state();
+        let mut guard = match worker_state.quarantined_segments.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -2376,7 +2362,8 @@ impl CaptureManager {
     /// 0.6.10 (ordre #9 6952054201) — snapshot immuable de la quarantaine
     /// pour `/health` ou la vue capture côté API.
     pub fn quarantined_segments_snapshot(&self) -> Vec<(SegmentQuarantineKey, SegmentQuarantineEntry)> {
-        self.quarantined_segments
+        self.local_worker_state()
+            .quarantined_segments
             .lock()
             .map(|guard| guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default()
@@ -2465,8 +2452,19 @@ impl CaptureManager {
         // 0.6.10 (ordre #9 6952054201) — charge la quarantaine persistée
         // AVANT de move `root` dans la struct (sinon emprunt après move).
         let quarantined_segments = load_quarantined_segments(&root);
+        // M3d-1c — la table des workers naît avec le worker local, qui
+        // reprend la quarantaine persistée.
+        let probe_identity = ProbeIdentity::default();
+        let local_worker = ContinuousWorkerId::local(&root, &probe_identity);
+        let workers = BTreeMap::from([(
+            local_worker.capture_id,
+            Arc::new(WorkerState {
+                quarantined_segments: Mutex::new(quarantined_segments),
+                ..WorkerState::default()
+            }),
+        )]);
         let manager = Self {
-            probe_identity: ProbeIdentity::default(),
+            probe_identity,
             root,
             interface_root,
             helper,
@@ -2476,19 +2474,14 @@ impl CaptureManager {
             datasets: Arc::new(Mutex::new(BTreeMap::new())),
             commit_seqs: Arc::new(Mutex::new(HashMap::new())),
             sequence: Arc::new(AtomicU64::new(1)),
-            continuous_stop: Arc::new(AtomicBool::new(false)),
+            workers: Arc::new(Mutex::new(workers)),
             last_event_shard_inventory: Arc::new(Mutex::new(None)),
             shard_inventory_snapshot: Arc::new(Mutex::new(None)),
             #[cfg(not(test))]
             shard_inventory_running: Arc::new(AtomicBool::new(false)),
-            continuous_runtime_evidence: Arc::new(Mutex::new(None)),
-            continuous_vtap_dirs: Arc::new(Mutex::new(Vec::new())),
             heavy_memory_gate: Arc::new(std::sync::RwLock::new(())),
             heavy_memory_write_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             dataset_publish_observer: Arc::new(Mutex::new(None)),
-            reported_segment_failures: Arc::new(Mutex::new(BTreeSet::new())),
-            vtap_publication_triggers: Arc::new(Mutex::new(BTreeSet::new())),
-            quarantined_segments: Arc::new(Mutex::new(quarantined_segments)),
             #[cfg(test)]
             after_quarantine_insert: None,
             pseudonym_key: Arc::new(pseudonym_key),
@@ -2592,9 +2585,10 @@ impl CaptureManager {
         // (`recover_continuous_dataset_from_disk`), tenu par le thread du
         // worker toute sa vie. Refus = erreur explicite, aucun nettoyage.
         let worker_lock = WorkerLock::try_acquire(&base)?;
-        self.continuous_stop.store(false, Ordering::Release);
-        *self.continuous_runtime_evidence.lock().unwrap() = config.runtime_pdu_evidence.clone();
-        *self.continuous_vtap_dirs.lock().unwrap() = config.vtap_out_dirs.clone();
+        let worker_state = self.worker_state(&worker);
+        worker_state.stop.store(false, Ordering::Release);
+        *worker_state.runtime_evidence.lock().unwrap() = config.runtime_pdu_evidence.clone();
+        *worker_state.vtap_dirs.lock().unwrap() = config.vtap_out_dirs.clone();
         // 2.7.16 (issue #9 part 1): a previous worker may have published a
         // dataset to disk at `base/dataset/dataset_manifest.json`. The import
         // state tracks seen_checksums (so no segment is re-ingested), but the
@@ -2866,7 +2860,9 @@ impl CaptureManager {
         }
         let worker = self.local_continuous_worker();
         if capture_id == worker.capture_id {
-            self.continuous_stop.store(true, Ordering::Release);
+            self.worker_state(&worker)
+                .stop
+                .store(true, Ordering::Release);
             self.update(capture_id, |job| {
                 job.state = CaptureState::Stopping;
                 job.stop_reason = Some("OPERATOR_REQUEST".into());
@@ -3509,6 +3505,24 @@ impl CaptureManager {
         (worker.capture_id == capture_id).then_some(worker)
     }
 
+    /// M3d-1c — état de cycle de vie de `worker`. La table n'est verrouillée
+    /// que le temps de cloner l'`Arc` : jamais tenue pendant un verrou de
+    /// champ ni une garde lourde. Une entrée absente est créée vide (n'arrive
+    /// pas dans M3d-1 : seul le worker local existe, inséré au constructeur).
+    fn worker_state(&self, worker: &ContinuousWorkerId) -> Arc<WorkerState> {
+        self.workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(worker.capture_id.clone())
+            .or_default()
+            .clone()
+    }
+
+    /// M3d-1c — état du worker local (quarantaine exposée à l'API, tests).
+    fn local_worker_state(&self) -> Arc<WorkerState> {
+        self.worker_state(&self.local_continuous_worker())
+    }
+
     /// M3d-1b — worker continu dont `base` est la base, s'il y en a un.
     fn continuous_worker_for_base(&self, base: &Path) -> Option<ContinuousWorkerId> {
         let worker = self.local_continuous_worker();
@@ -3637,7 +3651,7 @@ impl CaptureManager {
                     );
                     let started = Instant::now();
                     loop {
-                        if self.continuous_stop.load(Ordering::SeqCst) {
+                        if self.worker_state(&worker).stop.load(Ordering::SeqCst) {
                             return;
                         }
                         thread::sleep(DISK_RECOVERY_POLL);
@@ -3927,7 +3941,7 @@ impl CaptureManager {
             let cycle_metrics = self.get(&worker.capture_id).map(|job| job.metrics);
             let mut cycle_trace =
                 ContinuousCycleTrace::new(continuous_cycle_id, cycle_metrics.as_ref());
-            if self.continuous_stop.load(Ordering::Acquire) {
+            if self.worker_state(&worker).stop.load(Ordering::Acquire) {
                 self.update(&worker.capture_id, |job| {
                     job.state = CaptureState::Completed;
                     job.ended_epoch_ms = Some(epoch_ms());
@@ -4047,7 +4061,7 @@ impl CaptureManager {
                     })?;
                 }
                 if terminal_native_captures.is_empty() {
-                    match self.run_native_segment(config) {
+                    match self.run_native_segment(&worker, config) {
                         Ok(capture_id) => terminal_native_captures.push(capture_id),
                         Err(error) => {
                             if error.contains("DISK_SAFETY") {
@@ -5325,7 +5339,11 @@ impl CaptureManager {
         }
     }
 
-    fn run_native_segment(&self, config: &ContinuousImportConfig) -> Result<String, String> {
+    fn run_native_segment(
+        &self,
+        worker: &ContinuousWorkerId,
+        config: &ContinuousImportConfig,
+    ) -> Result<String, String> {
         let duration = config
             .native_segment_seconds
             .ok_or_else(|| "CONTINUOUS_NATIVE_DISABLED".to_string())?;
@@ -5342,7 +5360,7 @@ impl CaptureManager {
             return Err(format_helper_error(response.error));
         }
         loop {
-            if self.continuous_stop.load(Ordering::Acquire) {
+            if self.worker_state(worker).stop.load(Ordering::Acquire) {
                 let _ = self.helper.request(&IpcRequest::StopCapture {
                     capture_id: capture_id.clone(),
                 });
@@ -7095,7 +7113,9 @@ impl CaptureManager {
     /// publication. Les rejets (manifeste, décodage) restent journalisés par
     /// la phase vTAP elle-même.
     fn unpublished_vtap_pcap(&self, base: &Path) -> Option<PathBuf> {
-        let vtap_dirs = self.continuous_vtap_dirs.lock().unwrap().clone();
+        // M3d-1c — état du worker local, comme avant (M3d-2 : résoudre par base).
+        let worker_state = self.local_worker_state();
+        let vtap_dirs = worker_state.vtap_dirs.lock().unwrap().clone();
         if vtap_dirs.is_empty() {
             return None;
         }
@@ -7104,7 +7124,7 @@ impl CaptureManager {
             .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok())
             .map(|dataset| dataset.checksums.into_values().collect::<BTreeSet<_>>())
             .unwrap_or_default();
-        let mut triggers = self
+        let mut triggers = worker_state
             .vtap_publication_triggers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7156,10 +7176,13 @@ impl CaptureManager {
         let is_continuous = continuous_worker.is_some();
         // Les compteurs d'échec vont au job du worker continu, y compris pour
         // une capture ponctuelle (comportement historique, inchangé).
-        let failure_job_id = continuous_worker
+        let owner_worker = continuous_worker
             .clone()
-            .unwrap_or_else(|| self.local_continuous_worker())
-            .capture_id;
+            .unwrap_or_else(|| self.local_continuous_worker());
+        let failure_job_id = owner_worker.capture_id.clone();
+        // M3d-1c — état de cycle de vie du même worker (comportement
+        // historique : l'état du gestionnaire, partagé, y compris ici).
+        let owner_state = self.worker_state(&owner_worker);
         let prior_continuous = if is_continuous {
             if let Some(parent) = dataset_dir.parent() {
                 let current = parent.join("dataset");
@@ -7498,7 +7521,7 @@ impl CaptureManager {
                         }
                         let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                         let path_display = path.display().to_string();
-                        let first_report = self
+                        let first_report = owner_state
                             .reported_segment_failures
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -7699,7 +7722,7 @@ impl CaptureManager {
             _ => ContinuousImportState::default(),
         };
         let mut vtap_state_dirty = false;
-        let vtap_dirs = self.continuous_vtap_dirs.lock().unwrap().clone();
+        let vtap_dirs = owner_state.vtap_dirs.lock().unwrap().clone();
         for vtap_dir in vtap_dirs {
             let vtap_pcaps = match crate::capture_source::VtapSource::ingestible_entries(&vtap_dir) {
                 Ok(v) => v,
@@ -8131,14 +8154,19 @@ impl CaptureManager {
                     .and_then(|(_, dataset)| dataset.capture_started_epoch_ms)
             });
         // M3d-1b — capture d'un worker continu (aujourd'hui : le local).
-        let is_continuous = self.continuous_worker_for_capture(capture_id).is_some();
+        let continuous_worker = self.continuous_worker_for_capture(capture_id);
+        let is_continuous = continuous_worker.is_some();
         let activity_started_epoch_ms = capture_job
             .as_ref()
             .filter(|job| !is_continuous || job.state == CaptureState::Capturing)
             .and_then(|job| job.started_epoch_ms);
-        let runtime_evidence = is_continuous
-            .then(|| self.continuous_runtime_evidence.lock().unwrap().clone())
-            .flatten();
+        let runtime_evidence = continuous_worker.as_ref().and_then(|worker| {
+            self.worker_state(worker)
+                .runtime_evidence
+                .lock()
+                .unwrap()
+                .clone()
+        });
         let (last_packet_epoch_ms, fresh_packet_count, active_pdu_contexts) = continuous_activity(
             &events,
             activity_started_epoch_ms,
@@ -12979,6 +13007,35 @@ impl ContinuousWorkerId {
     }
 }
 
+/// M3d-1c (ordre #10 7309609075 §5) — état de cycle de vie d'un worker
+/// continu, déplacé tel quel depuis `CaptureManager`.
+#[derive(Default)]
+struct WorkerState {
+    /// Demande d'arrêt du worker (ex-`continuous_stop`).
+    stop: AtomicBool,
+    /// Preuve d'exécution PDU de l'import en cours (ex-`continuous_runtime_evidence`).
+    runtime_evidence: Mutex<Option<PathBuf>>,
+    /// 2.21.9 — répertoires vTAP de l'import continu en cours (vide par
+    /// défaut et en test ; posé par `start_continuous_import`).
+    vtap_dirs: Mutex<Vec<PathBuf>>,
+    /// 0.6.11 — pcaps vTAP `(chemin, taille)` ayant déjà déclenché une
+    /// publication : un pcap que la phase vTAP rejette (manifeste absent,
+    /// décodage en échec) ne relance pas une publication à chaque scan.
+    vtap_publication_triggers: Mutex<BTreeSet<(String, u64)>>,
+    /// 0.6.9 — segments dont l'échec de décodage a déjà été compté
+    /// (`(chemin, taille)`), pour ne pas gonfler `ingestion_failures` à
+    /// chaque cycle. Le log structuré, lui, sort à chaque cycle.
+    reported_segment_failures: Mutex<BTreeSet<(String, u64)>>,
+    /// 0.6.10 (ordre #9 6952054201) — quarantaine PERSISTANTE des
+    /// segments dont le décodage a définitivement échoué. Clé
+    /// `(chemin, taille, sha256)` ; valeur `{ error_code, epoch_ms }`.
+    /// Un segment en quarantaine est EXCLU des cycles d'import
+    /// suivants (pas retenté) tant que son identité ne change pas.
+    /// Persistance : `<root>/quarantine.json`. Chargé au `new()`,
+    /// réécrit atomiquement à chaque nouveau segment quarantiné.
+    quarantined_segments: Mutex<BTreeMap<SegmentQuarantineKey, SegmentQuarantineEntry>>,
+}
+
 /// M3a (live-probe 0.7.20, ordre #10 7304988076 §4) — un seul worker continu
 /// par base, entre processus : `flock(LOCK_EX | LOCK_NB)` sur
 /// `<base>/.worker.lock`, tenu par le thread du worker toute sa vie et libéré
@@ -17293,7 +17350,7 @@ mod tests {
             root.join(".oiran-pseudonym.key"),
         )
         .unwrap();
-        *manager.continuous_vtap_dirs.lock().unwrap() = vec![vtap_dir.clone()];
+        *manager.local_worker_state().vtap_dirs.lock().unwrap() = vec![vtap_dir.clone()];
         let truncated_alone = decode_capture_streaming(
             &DecodeConfig {
                 input: pcap_dir.join("N2.pcapng"),
@@ -17325,7 +17382,12 @@ mod tests {
             dataset.checksums.keys().collect::<Vec<_>>()
         );
         assert!(!dataset.checksums.contains_key("N2.pcapng"));
-        let failures = manager.reported_segment_failures.lock().unwrap().len();
+        let failures = manager
+            .local_worker_state()
+            .reported_segment_failures
+            .lock()
+            .unwrap()
+            .len();
         assert_eq!(failures, 1);
     }
 
@@ -19096,7 +19158,11 @@ Content-Length: 0\r\n\
             .unwrap(),
         )
         .unwrap();
-        *manager.continuous_runtime_evidence.lock().unwrap() = Some(evidence);
+        *manager
+            .local_worker_state()
+            .runtime_evidence
+            .lock()
+            .unwrap() = Some(evidence);
         let job = CaptureJob {
             capture_id: CONTINUOUS_CAPTURE_ID.into(),
             probe_id: LEGACY_LOCAL_PROBE_ID.into(),
@@ -19418,7 +19484,11 @@ Content-Length: 0\r\n\
                 vtap_out_dirs: Vec::new(),
             })
             .unwrap();
-        *manager.continuous_runtime_evidence.lock().unwrap() = Some(evidence.clone());
+        *manager
+            .local_worker_state()
+            .runtime_evidence
+            .lock()
+            .unwrap() = Some(evidence.clone());
         wait_for(|| {
             manager
                 .get(CONTINUOUS_CAPTURE_ID)
