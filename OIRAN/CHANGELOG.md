@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — the captures of the reference dataset are found (P17, order #10 7325752713)
+
+- A relative packet source that is not found under the storage directory is also looked up without the name of that directory: the versioned reference dataset cites its captures from the repository root (`OIRAN/datasets/…`), and none of its 64 JSONL references was found. Paths that leave the storage directory are never tried. Other sources resolve as before.
+
 ## oiran-api 2.26.3 / decoder-rtp 0.3.3 — RTP loss and jitter (RTP-1, order #10 7325441600)
 
 - RTP loss followed the last sequence number received: a wrap through zero counted 65,536 packets too many, and so did one reordered packet. It now follows RFC 3550 appendix A.1: advance, reordering and restart are separate, and an isolated stray packet hides no loss.

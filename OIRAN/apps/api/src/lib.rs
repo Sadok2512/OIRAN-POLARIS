@@ -7819,10 +7819,23 @@ fn resolve_source_path(state: &AppState, source: &str) -> PathBuf {
 fn resolve_source_in(storage: &FsPath, source: &str) -> PathBuf {
     let source = PathBuf::from(source);
     if source.is_absolute() {
-        source
-    } else {
-        storage.join(source)
+        return source;
     }
+    let direct = storage.join(&source);
+    if direct.is_file() {
+        return direct;
+    }
+    // P17 — le jeu de référence versionné cite ses captures depuis la racine du
+    // dépôt, donc avec le nom du répertoire de stockage.
+    let inside = storage
+        .file_name()
+        .and_then(|name| source.strip_prefix(name).ok())
+        .filter(|rest| {
+            let mut components = rest.components();
+            components.all(|part| matches!(part, std::path::Component::Normal(_)))
+        })
+        .map(|rest| storage.join(rest));
+    inside.filter(|path| path.is_file()).unwrap_or(direct)
 }
 
 fn decoded_pseudonym(value: &Value) -> Option<String> {
