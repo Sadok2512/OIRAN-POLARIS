@@ -1,14 +1,14 @@
 # Changelog
 
-## Unreleased — the local worker keeps its vTAP reading (P20, order #10 7326042179)
+## oiran-api 2.26.4 — the local worker keeps its vTAP reading (P20, order #10 7326042179)
 
 - `polaris.toml`: `inherit_vtap = true` on the local probe keeps the vTAP reading of an installation without the file (`OIRAN_VTAP_OUT_DIRS`, otherwise `/var/lib/oiran/vtap`, whatever the probe of the manifests). Refused on another probe, or when any vTAP probe is declared. Absent, a file without a vTAP probe stops that reading, as before. An older version ignores the key and stops it.
 
-## Unreleased — the captures of the reference dataset are found (P17/P19, order #10 7325752713)
+## oiran-api 2.26.4 — the captures of the reference dataset are found (P17/P19, order #10 7325752713)
 
 - Versioned reference dataset: the 64 packet references of `oiran_events.jsonl` cite `datasets/…`, from the API storage directory as the call flow does, instead of `OIRAN/datasets/…`, which was never found. Event identities do not depend on this path. No code served in production changes.
 
-## Unreleased — a refused vTAP worker leaves no state (P21, order #10 7326951282)
+## oiran-api 2.26.4 — a refused vTAP worker leaves no state (P21, order #10 7326951282)
 
 - The mode of a vTAP-only worker is set, or cleared for an ordinary worker, only once the worker lock is held. Until now a refused vTAP start left it set, and the next ordinary start of the same probe did not scan its source. No effect without a declared vTAP probe.
 
