@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — joined copies in the retention lineage, step X4c-3c (programme X, CLAUDE1 7327685947)
+
+- `RetentionReplacement.joined_removed_count` (written only when not zero): predecessor = successor + archived + joined copies removed.
+
 ## Unreleased — joined copies out of the dataset totals, step X4c-3d-1 (programme X, F1, order #10 7327213866)
 
 - `live_events` of the metrics route no longer counts a joined epoch twice; each dataset keeps its own `event_count`.

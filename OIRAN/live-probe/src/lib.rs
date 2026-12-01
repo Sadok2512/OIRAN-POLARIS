@@ -13240,7 +13240,7 @@ fn apply_incremental_retention(
                 successor: None,
                 archive_id: (archive_enabled && archived_count > 0).then(|| archive_id.clone()),
                 archived_event_count: if archive_enabled { archived_count } else { 0 },
-                joined_removed_count: 0,
+                joined_removed_count: joined_count,
             };
             if retained_count == 0 {
                 fs::remove_file(&tmp).map_err(display_error)?;
