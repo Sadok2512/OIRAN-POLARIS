@@ -5729,7 +5729,8 @@ impl CaptureManager {
                 }
             }
         }
-        let result = self.process_capture_into_selected(
+        let result = self.process_capture_into_selected_with_worker(
+            Some(worker.clone()),
             &worker.capture_id,
             worker.dataset_id.clone(),
             &base.join("pcap"),
@@ -7105,14 +7106,42 @@ impl CaptureManager {
         selected_files: Option<&BTreeSet<PathBuf>>,
         publication: Option<PublicationContext<'_>>,
     ) -> Result<LiveDataset, String> {
+        self.process_capture_into_selected_with_worker(
+            self.continuous_worker_for_capture(capture_id),
+            capture_id,
+            dataset_id,
+            pcap_dir,
+            dataset_dir,
+            dataset_path,
+            interfaces,
+            selected_files,
+            publication,
+        )
+    }
+
+    /// M3d-1e — même traitement, le worker continu propriétaire étant donné
+    /// par l'appelant : la publication d'un worker passe SON identité, sonde
+    /// comprise. `process_capture_into_selected` le résout par `capture_id`.
+    fn process_capture_into_selected_with_worker(
+        &self,
+        continuous_worker: Option<ContinuousWorkerId>,
+        capture_id: &str,
+        dataset_id: String,
+        pcap_dir: &Path,
+        dataset_dir: &Path,
+        dataset_path: String,
+        interfaces: &[CaptureInterface],
+        selected_files: Option<&BTreeSet<PathBuf>>,
+        publication: Option<PublicationContext<'_>>,
+    ) -> Result<LiveDataset, String> {
         let publication_started_epoch_ms = publication.as_ref().map(|context| context.started_epoch_ms);
         // 2.7.6 (adjusted): the per-deployment key is owned by the manager
         // and shared across every capture processed by this binary — so a
         // probe restart that rebuilds the same dataset reuses the same key
         // and its event_ids remain stable.
         let pseudonym_key = self.pseudonym_key.as_ref();
-        // M3d-1b — worker continu propriétaire de cette capture, s'il y en a un.
-        let continuous_worker = self.continuous_worker_for_capture(capture_id);
+        // M3d-1b — worker continu propriétaire de cette capture, s'il y en a un
+        // (M3d-1e : donné par l'appelant).
         let is_continuous = continuous_worker.is_some();
         // Les compteurs d'échec vont au job du worker continu, y compris pour
         // une capture ponctuelle (comportement historique, inchangé).
@@ -7278,7 +7307,9 @@ impl CaptureManager {
                 // 2.21.6 — vprobe stamp SANS override probe_id : préserve
                 // le `probe_id` posé par le décodeur (ex. `oiran-vprobe-local-01`).
                 // Les pcaps vTAP suivent un chemin séparé en fin de fonction.
-                let probe_stamp = crate::capture_source::vprobe_stamp_for(Some(self.probe_identity.ingestion_probe_id()?));
+                // M3d-1e — la sonde du worker propriétaire (le local pour une
+                // capture ponctuelle : la sonde locale du registre, comme avant).
+                let probe_stamp = crate::capture_source::vprobe_stamp_for(Some(owner_worker.ingestion_probe_id()?));
                 // 2.11.5: all GTP-U user planes use the same bounded flow
                 // aggregation. Restricting this to N3 left S1-U/S5-U as
                 // packet events and made their tunnel evidence disappear
@@ -12945,6 +12976,16 @@ pub struct ContinuousWorkerId {
 }
 
 impl ContinuousWorkerId {
+    /// M3d-1e — sonde apposée à chaque événement que ce worker ingère. Même
+    /// règle et même refus que `ProbeIdentity::ingestion_probe_id`.
+    fn ingestion_probe_id(&self) -> Result<&str, String> {
+        if valid_probe_id(&self.probe_id) {
+            Ok(&self.probe_id)
+        } else {
+            Err("PROBE_ID_INVALID: local probe id fails the probe id rule".into())
+        }
+    }
+
     pub fn local(root: &Path, identity: &ProbeIdentity) -> Self {
         Self {
             capture_id: CONTINUOUS_CAPTURE_ID.to_owned(),
