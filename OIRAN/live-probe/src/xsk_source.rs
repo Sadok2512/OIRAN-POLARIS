@@ -57,34 +57,83 @@ impl std::fmt::Display for XskError {
 
 impl XskConfig {
     pub fn validate(&self) -> Result<(), XskError> {
+        if !self.mirror {
+            return Err(XskError::Config("XSK_NOT_A_MIRROR"));
+        }
+        if !self.frames.is_power_of_two() || !(64..=65_536).contains(&self.frames) {
+            return Err(XskError::Config("XSK_FRAMES"));
+        }
+        if !matches!(self.frame_bytes, 2_048 | 4_096) {
+            return Err(XskError::Config("XSK_FRAME_BYTES"));
+        }
         Ok(())
     }
 }
 
-/// Repli sur AF_PACKET (X3), ou `None`.
-pub fn fallback_reason(_error: &XskError) -> Option<&'static str> {
-    None
+/// Repli sur AF_PACKET (X3) : seulement quand le noyau ou le pilote ne sait pas
+/// faire. Un refus de configuration, une interface absente ou un manque de
+/// droits ne se contournent pas.
+pub fn fallback_reason(error: &XskError) -> Option<&'static str> {
+    match error {
+        XskError::Kernel(code) => Some(code),
+        XskError::Call(code, error) => match error.raw_os_error()? {
+            libc::EAFNOSUPPORT | libc::EOPNOTSUPP | libc::ENOPROTOOPT => Some(code),
+            _ => None,
+        },
+        XskError::Config(_) | XskError::Interface => None,
+    }
 }
 
+/// Octets à projeter pour un anneau de `entries` entrées de `bytes` octets ;
+/// refuse un emplacement que l'anneau ne peut pas lire.
 fn ring_length(
-    _offset: &libc::xdp_ring_offset,
-    _entries: u32,
-    _bytes: usize,
+    offset: &libc::xdp_ring_offset,
+    entries: u32,
+    bytes: usize,
 ) -> Result<usize, XskError> {
-    Ok(0)
+    let end = |at: u64, length: u64| at.checked_add(length);
+    let entries_end = end(offset.desc, u64::from(entries) * bytes as u64);
+    let length = [
+        end(offset.producer, 4),
+        end(offset.consumer, 4),
+        entries_end,
+    ]
+    .into_iter()
+    .collect::<Option<Vec<_>>>()
+    .and_then(|ends| ends.into_iter().max())
+    .and_then(|length| usize::try_from(length).ok());
+    let aligned = offset.producer % 4 == 0 && offset.consumer % 4 == 0 && offset.desc % 8 == 0;
+    // Plus d'un gibioctet : le noyau ne répond pas cela.
+    match length {
+        Some(length) if aligned && length <= 1 << 30 => Ok(length),
+        _ => Err(XskError::Kernel("XSK_MMAP_OFFSETS")),
+    }
 }
 
-fn lost(_statistics: &libc::xdp_statistics) -> u64 {
-    0
+/// Paquets perdus. `rx_fill_ring_empty_descs` n'est pas ajouté : en mode copie,
+/// le même paquet est déjà dans `rx_dropped`.
+fn lost(statistics: &libc::xdp_statistics) -> u64 {
+    statistics
+        .rx_dropped
+        .saturating_add(statistics.rx_ring_full)
 }
 
-/// Lit par lots, chacun sous sa propre heure.
+/// Lit par lots, chacun sous sa propre heure ; un lot incomplet dit l'anneau
+/// vide. Au plus `batches` lots, pour rendre la main.
 fn drain_batches(
-    _batches: usize,
-    _read: &mut dyn FnMut(i128) -> Result<usize, String>,
-    _clock: &mut dyn FnMut() -> i128,
+    batches: usize,
+    read: &mut dyn FnMut(i128) -> Result<usize, String>,
+    clock: &mut dyn FnMut() -> i128,
 ) -> Result<usize, String> {
-    Ok(0)
+    let mut total = 0;
+    for _ in 0..batches {
+        let packets = read(clock())?;
+        total += packets;
+        if packets < XSK_BATCH {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 /// Projection mémoire, rendue à la destruction.

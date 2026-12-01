@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — AF_XDP socket source, copy mode, step X4b-2 (programme X, order #13 7329733226)
+
+- `live_probe::xsk_source::XskSource`: UMEM, fill and RX rings mapped, bound in copy mode with need-wakeup, read in batches each with its own time. Refused without a declared mirror. Falls back to AF_PACKET only when the kernel or driver lacks the feature. Nothing opens it, nothing attaches a program; its trial waits for Sadok's attach agreement.
+
 ## Unreleased — AF_XDP receive rings, in memory, step X4b-1 (programme X, order #13)
 
 - `live_probe::xsk_ring`: RX and fill rings and UMEM of an XSK socket, without any system call. A descriptor is read only if it names a frame the kernel holds, whole in that frame, without options; otherwise it is counted. Nothing calls it.
