@@ -313,3 +313,73 @@ fn write_atomic(path: &Path, document: &RegistryDocument) -> Result<(), String> 
 fn enforce_private_mode(path: &Path) -> Result<(), String> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn input(probe_id: &str, host: &str, mgmt_ip: &str) -> ProbeInput {
+        ProbeInput {
+            probe_id: probe_id.into(),
+            probe_type: "virtual".into(),
+            name: "Lab probe".into(),
+            host: host.into(),
+            mgmt_ip: mgmt_ip.into(),
+            site: "lab".into(),
+            interfaces: vec![RegisteredInterface {
+                interface: "eth0".into(),
+                role: "N2".into(),
+                bpf_filter: "sctp".into(),
+            }],
+        }
+    }
+
+    /// P15 (ordre #10 7325548285) — une sonde qui empêcherait le prochain
+    /// démarrage est refusée, avec ou sans configuration, et rien n'est écrit.
+    #[test]
+    fn a_probe_that_would_prevent_the_next_start_is_refused_p15() {
+        let declared = BTreeSet::from(["probe-a".to_string()]);
+        let configured = live_probe::ProbeIdentity::configured(
+            Some(("probe-a".into(), true)),
+            declared,
+            BTreeMap::new(),
+        );
+        for (label, identity) in [
+            ("configured", configured),
+            ("default", live_probe::ProbeIdentity::default()),
+        ] {
+            let name = format!("oiran-p15-{}-{label}", std::process::id());
+            let root = std::env::temp_dir().join(name);
+            let path = root.join("probes.json");
+            let local_id = identity.local_id().to_string();
+            let registry = ProbeRegistry::load_for_probe(path.clone(), &identity).unwrap();
+            let before = fs::read(&path).unwrap();
+            let legacy = live_probe::LEGACY_LOCAL_PROBE_ID;
+            let mut refused = vec![input("probe-b", "localhost", "127.0.0.1")];
+            // L'ancien identifiant local, porté par une autre sonde.
+            if local_id != legacy {
+                refused.push(input(legacy, "probe-host", "::2"));
+            }
+            for probe in refused {
+                let outcome = registry.create(probe).map_err(|error| format!("{error:?}"));
+                assert_eq!(outcome.err().as_deref(), Some("LocalIdMismatch"), "{label}");
+            }
+            assert_eq!(fs::read(&path).unwrap(), before, "{label}");
+            assert_eq!(registry.list().len(), 1, "{label}");
+            // Les deux conditions ensemble seulement ; le démarrage suivant passe.
+            for (id, host, ip) in [
+                ("probe-c", "localhost", "::2"),
+                ("probe-d", "probe-host", "127.0.0.1"),
+            ] {
+                assert!(registry.create(input(id, host, ip)).is_ok(), "{label} {id}");
+            }
+            // Déjà là : un double reste un double.
+            let duplicate = registry.create(input(&local_id, "localhost", "127.0.0.1"));
+            assert_eq!(duplicate, Err(CreateError::Duplicate), "{label}");
+            let next_start = ProbeRegistry::check_configured_local_id(&path, &local_id);
+            assert_eq!(next_start, Ok(()), "{label}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}

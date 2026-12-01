@@ -15656,6 +15656,23 @@ mod tests {
         );
     }
 
+    /// P15 (ordre #10 7325548285) — même code que le contrôle du démarrage.
+    #[tokio::test]
+    async fn a_second_local_probe_is_refused_by_the_route_p15() {
+        let mut payload = probe_payload("second-local-probe");
+        payload["host"] = json!("localhost");
+        payload["mgmt_ip"] = json!("127.0.0.1");
+        let response = router(operator_state(), None)
+            .oneshot(create_probe_request(payload))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(response).await["error"]["code"],
+            "PROBE_REGISTRY_LOCAL_ID_MISMATCH"
+        );
+    }
+
     #[tokio::test]
     async fn invalid_probe_schema_returns_unprocessable_entity() {
         let response = router(operator_state(), None)
