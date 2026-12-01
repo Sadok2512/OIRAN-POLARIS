@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — kept packets of an in-line N3 epoch and their pcapng file, step X2b-2c (programme X, order #10 7324806286)
+
+- New module `live-probe/src/n3_epoch_file.rs`, called by nothing yet. A packet's number is its arrival order in the epoch, from one counter. Kept packets are cut at 128 bytes and capped per epoch, refusals counted. The pcapng file carries the number in the `epb_packetid` option of each block; it is written 0600, complete before it takes its name, and never replaces a file.
+
 ## Unreleased — in-line N3 packets refused by the file readers, step X2b-2b (programme X, order #10 7324210516)
 
 - The number of an in-line N3 packet (`n3:` capture) is its arrival order in the epoch, not its rank in a file. The two readers that look a packet up by `frame.number` refuse it until an index exists: `/packets/:capture/:number/dissect` answers `PACKET_NOT_KEPT` (404), and the identity extraction opens no file for such an event, which takes no place in its 4,096-event budget and does not enter its cache signature. File captures are unchanged. Nothing produces `n3:` captures yet.

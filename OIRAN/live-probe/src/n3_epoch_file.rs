@@ -10,9 +10,6 @@
 //!
 //! Rien n'appelle encore ce module.
 
-// Preuve : corps vides, interface complète.
-#![allow(dead_code, unused_imports)]
-
 use crate::packet_source::SourcePacket;
 use capture_pcap::{CapturePacket, PacketMetadata};
 use event_schema::ExactTimestamp;
@@ -81,39 +78,185 @@ impl EpochPackets {
         self.kept.is_empty()
     }
 
-    pub fn keep(&mut self, _packet: &SourcePacket<'_>, _interface_id: u32) -> Option<u64> {
-        None
+    /// Garde le dernier paquet arrivé, une fois de plus s'il l'est déjà, et
+    /// rend son numéro. `None` si la garde est refusée.
+    pub fn keep(&mut self, packet: &SourcePacket<'_>, interface_id: u32) -> Option<u64> {
+        let number = self.arrivals;
+        if let Some(kept) = self.kept.get_mut(&number) {
+            kept.holders += 1;
+            return Some(number);
+        }
+        let known = usize::try_from(interface_id).is_ok_and(|id| id < self.link_types.len());
+        let timestamp_ns = u64::try_from(packet.timestamp_ns).ok();
+        match timestamp_ns {
+            Some(timestamp_ns) if known && number > 0 && self.kept.len() < self.max_packets => {
+                let length = packet.bytes.len().min(KEPT_PACKET_BYTES);
+                let kept = KeptPacket {
+                    interface_id,
+                    timestamp_ns,
+                    original_length: packet.original_length,
+                    bytes: packet.bytes[..length].to_vec(),
+                    holders: 1,
+                };
+                self.kept.insert(number, kept);
+                Some(number)
+            }
+            _ => {
+                if self.last_refused != number {
+                    self.last_refused = number;
+                    self.refused += 1;
+                }
+                None
+            }
+        }
     }
 
-    pub fn release(&mut self, _number: u64) {}
+    /// Rend une garde ; le paquet part avec la dernière.
+    pub fn release(&mut self, number: u64) {
+        if let Some(kept) = self.kept.get_mut(&number) {
+            kept.holders -= 1;
+            if kept.holders == 0 {
+                self.kept.remove(&number);
+            }
+        }
+    }
 
+    /// Dernier paquet d'un flux : garde le dernier paquet arrivé à la place de
+    /// `previous`. Au plafond, la place de `previous` sert si rien d'autre ne
+    /// le tient ; sinon le flux n'a plus de dernier paquet gardé.
     pub fn keep_instead(
         &mut self,
-        _previous: Option<u64>,
+        previous: Option<u64>,
         packet: &SourcePacket<'_>,
         interface_id: u32,
     ) -> Option<u64> {
+        if let Some(previous) = previous {
+            self.release(previous);
+        }
         self.keep(packet, interface_id)
     }
 
+    /// Le fichier pcapng : une section, une interface par type de lien
+    /// (horodatage en nanosecondes), puis les paquets dans l'ordre des numéros.
     pub fn encode(&self) -> Vec<u8> {
-        Vec::new()
+        let mut out = Vec::new();
+        let mut section = Vec::new();
+        section.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+        section.extend_from_slice(&1_u16.to_le_bytes());
+        section.extend_from_slice(&0_u16.to_le_bytes());
+        section.extend_from_slice(&(-1_i64).to_le_bytes());
+        push_block(&mut out, 0x0a0d_0d0a, &section);
+        for link_type in &self.link_types {
+            let mut interface = Vec::new();
+            interface.extend_from_slice(&link_type.to_le_bytes());
+            interface.extend_from_slice(&0_u16.to_le_bytes());
+            interface.extend_from_slice(&(KEPT_PACKET_BYTES as u32).to_le_bytes());
+            // if_tsresol = 9, puis opt_endofopt.
+            push_option(&mut interface, 9, &[9]);
+            push_option(&mut interface, 0, &[]);
+            push_block(&mut out, 1, &interface);
+        }
+        for (number, kept) in &self.kept {
+            let mut packet = Vec::new();
+            let stamp = kept.timestamp_ns;
+            packet.extend_from_slice(&kept.interface_id.to_le_bytes());
+            packet.extend_from_slice(&((stamp >> 32) as u32).to_le_bytes());
+            packet.extend_from_slice(&(stamp as u32).to_le_bytes());
+            packet.extend_from_slice(&(kept.bytes.len() as u32).to_le_bytes());
+            packet.extend_from_slice(&kept.original_length.to_le_bytes());
+            packet.extend_from_slice(&kept.bytes);
+            pad(&mut packet);
+            // epb_packetid = 5, puis opt_endofopt.
+            push_option(&mut packet, 5, &number.to_le_bytes());
+            push_option(&mut packet, 0, &[]);
+            push_block(&mut out, 6, &packet);
+        }
+        out
     }
 
-    pub fn write(&self, _path: &Path) -> std::io::Result<()> {
-        Ok(())
+    /// Écrit le fichier sous `path` : complet et synchronisé sous un nom
+    /// provisoire, puis lié à son nom. Échoue si `path` existe déjà. Un reste
+    /// provisoire d'un arrêt brutal est remplacé (un seul écrivain).
+    pub fn write(&self, path: &Path) -> std::io::Result<()> {
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        let directory = path.parent().ok_or_else(invalid)?;
+        let mut name = std::ffi::OsString::from(".");
+        name.push(path.file_name().ok_or_else(invalid)?);
+        name.push(".tmp");
+        let temporary = directory.join(name);
+        match std::fs::remove_file(&temporary) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        let written = file
+            .write_all(&self.encode())
+            .and_then(|()| file.sync_all())
+            // Un lien, pas un renommage : il n'écrase jamais.
+            .and_then(|()| std::fs::hard_link(&temporary, path));
+        let removed = std::fs::remove_file(&temporary);
+        written.and(removed)?;
+        std::fs::File::open(directory)?.sync_all()
     }
 }
 
+fn pad(out: &mut Vec<u8>) {
+    out.resize(out.len().next_multiple_of(4), 0);
+}
+
+fn push_option(out: &mut Vec<u8>, code: u16, value: &[u8]) {
+    out.extend_from_slice(&code.to_le_bytes());
+    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    out.extend_from_slice(value);
+    pad(out);
+}
+
+fn push_block(out: &mut Vec<u8>, kind: u32, body: &[u8]) {
+    let total = (body.len() + 12) as u32;
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(body);
+    out.extend_from_slice(&total.to_le_bytes());
+}
+
+/// Paquet à décoder : octets entiers de la source, numéro d'arrivée, et
+/// `byte_offset` fixé à 0 (aucune position dans un fichier). `None` si
+/// l'horodatage ne s'écrit pas.
 pub fn epoch_capture_packet(
-    _capture_id: &str,
-    _source_file: &str,
-    _number: u64,
-    _packet: &SourcePacket<'_>,
-    _interface_id: u32,
-    _link_type: u32,
+    capture_id: &str,
+    source_file: &str,
+    number: u64,
+    packet: &SourcePacket<'_>,
+    interface_id: u32,
+    link_type: u32,
 ) -> Option<CapturePacket> {
-    None
+    let raw_ticks = u64::try_from(packet.timestamp_ns).ok()?;
+    Some(CapturePacket {
+        metadata: PacketMetadata {
+            capture_id: capture_id.into(),
+            source_file: source_file.into(),
+            packet_number: number,
+            byte_offset: 0,
+            timestamp: ExactTimestamp {
+                seconds: i64::try_from(packet.timestamp_ns / NANOS).ok()?,
+                nanoseconds: u32::try_from(packet.timestamp_ns % NANOS).ok()?,
+                raw_ticks,
+                resolution_base: 10,
+                resolution_exponent: 9,
+            },
+            captured_length: packet.captured_length,
+            original_length: packet.original_length,
+            interface_id,
+            link_type,
+            sll2: None,
+            truncated: packet.captured_length < packet.original_length,
+        },
+        data: packet.bytes.to_vec(),
+    })
 }
 
 #[cfg(test)]
