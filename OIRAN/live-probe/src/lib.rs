@@ -24413,9 +24413,9 @@ Content-Length: 0\r\n\
             let at = packet.metadata.timestamp.unix_nanoseconds().unwrap();
             x2b4c_feed(&mut inline, &packet.data, at);
         }
-        let epochs = inline.close_all().unwrap();
+        let epochs = inline.close_all();
         assert_eq!(epochs.len(), 1);
-        let epoch = &epochs[0];
+        let epoch = epochs[0].as_ref().unwrap();
         let lines = epoch.events.iter().map(NormalizedEvent::to_json);
         let imported = [flows, keepalives, others].concat();
         assert_eq!(x2b4c_contents(lines.collect()), x2b4c_contents(imported));
@@ -24444,8 +24444,9 @@ Content-Length: 0\r\n\
         for (sequence, at) in [(1, 51), (2, 52), (4, 53), (7, 61), (8, 62)] {
             x2b4c_feed(&mut inline, &x2b4c_rtp(sequence), start + at * second);
         }
-        assert!(inline.close_due().unwrap().is_empty());
-        let epochs = inline.close_all().unwrap();
+        assert!(inline.close_due().is_empty());
+        let epochs = inline.close_all().into_iter();
+        let epochs = epochs.map(Result::unwrap).collect::<Vec<_>>();
         let losses = epochs
             .iter()
             .map(|epoch| {
@@ -24463,6 +24464,26 @@ Content-Length: 0\r\n\
         assert_eq!((boundaries.crossed, boundaries.lost), (1, 2));
         assert!(epochs.iter().all(x2b4c_cited_packets_are_kept));
         assert_eq!(inline.sdp().len(), 1);
+    }
+
+    /// X2b-4c (CLAUDE1 7325787389, G1) — un flux GTP-U au-delà du plafond de
+    /// l'agrégateur est compté et n'arrête pas l'époque.
+    #[test]
+    fn a_gtpu_flow_beyond_the_limit_is_counted_x2b4c() {
+        let start = 1_795_200_000 * 1_000_000_000_i128;
+        let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+        let limit = crate::n3_aggregate::MAX_N3_FLOW_AGGREGATES as u32;
+        let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
+        let (ue, server) = ([10, 45, 0, 2], [10, 77, 24, 40]);
+        for teid in 1..=limit + 4 {
+            let frame = x1b_frame((gnb, upf), 255, teid, None, (ue, server, 1));
+            x2b4c_feed(&mut inline, &frame, start);
+        }
+        let epoch = inline.close_all().remove(0).unwrap();
+        assert_eq!(epoch.report.arrivals, u64::from(limit) + 4);
+        assert_eq!(epoch.report.refused_flow_packets, 4);
+        assert_eq!(epoch.events.len(), limit as usize);
+        assert_eq!(epoch.packets.len(), limit as usize);
     }
 
     /// X2b-4c — plafonds tenus et comptés, configuration hors limites refusée.
@@ -24497,8 +24518,9 @@ Content-Length: 0\r\n\
         let at = start + 5 * second;
         inline.on_packet(&packet, 0, at, &key).unwrap();
         x2b4c_feed(&mut inline, &frame, start + 65 * second);
-        let epochs = inline.close_due().unwrap();
+        let epochs = inline.close_due();
         assert_eq!(epochs.len(), 1);
+        let epochs = [epochs.into_iter().next().unwrap().unwrap()];
         x2b4c_feed(&mut inline, &frame, start + 6 * second);
         let report = epochs[0].report;
         assert_eq!((report.arrivals, report.transport_errors), (5, 1));

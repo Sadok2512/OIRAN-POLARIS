@@ -407,6 +407,7 @@ impl RtpFlowAggregator {
         self.flows.iter().filter_map(|(key, state)| {
             let edges = epoch_boundary::SequenceEdges {
                 first_sequence: state.sequence.first_received?,
+                before_first: 0,
                 last_sequence: state.sequence.extent?.1 as u16,
                 first_ns: state.first_seen.as_ref()?.unix_nanoseconds()?,
                 last_ns: state.last_seen.as_ref()?.unix_nanoseconds()?,

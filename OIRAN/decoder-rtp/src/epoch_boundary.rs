@@ -16,6 +16,9 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SequenceEdges {
     pub first_sequence: u16,
+    /// Reçus après le premier, mais émis avant : bit `n` pour le numéro
+    /// `first_sequence - 1 - n`.
+    pub before_first: u128,
     pub last_sequence: u16,
     pub first_ns: i128,
     pub last_ns: i128,
@@ -185,6 +188,15 @@ mod tests {
         ];
         // La perte dans une époque (65 531 et 65 532) n'est pas à nous.
         assert_eq!(run(8, &epochs).0, counted(2, 3, 0, 0));
+        // Désordre au début d'une époque (CLAUDE1 7325787389, R1) : 5 est
+        // arrivé ; puis 6 manque vraiment, et 2 est un retardataire.
+        let reordered: [&[(u32, u16, u64)]; 2] = [&[(7, 4, 1)], &[(7, 6, 2), (7, 5, 2)]];
+        assert_eq!(run(8, &reordered).0, counted(1, 0, 0, 0));
+        let mixed: [&[(u32, u16, u64)]; 2] = [
+            &[(7, 4, 1)],
+            &[(7, 8, 2), (7, 7, 2), (7, 2, 2), (7, 5, 2), (7, 9, 2)],
+        ];
+        assert_eq!(run(8, &mixed).0, counted(1, 1, 0, 0));
         // Autre flux : sa propre suite.
         let other: [&[(u32, u16, u64)]; 2] = [&[(7, 10, 1)], &[(8, 50, 2), (7, 11, 3)]];
         assert_eq!(run(8, &other), (counted(1, 0, 0, 0), 2));

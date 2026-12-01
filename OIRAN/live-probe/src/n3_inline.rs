@@ -195,14 +195,16 @@ impl InlineN3 {
         self.windows.source_idle(now_ns);
     }
 
-    /// Époques échues, dans l'ordre.
-    pub fn close_due(&mut self) -> Result<Vec<ClosedEpoch>, String> {
+    /// Époques échues, dans l'ordre. L'échec de l'une ne perd pas les autres
+    /// (R2) ; il n'a pas de cause connue : seul un puits en erreur en donne un,
+    /// et ceux d'ici n'en rendent pas.
+    pub fn close_due(&mut self) -> Vec<Result<ClosedEpoch, String>> {
         let closed = self.windows.close_due();
         self.finish(closed)
     }
 
     /// Fin de la source : toutes les époques, dans l'ordre.
-    pub fn close_all(&mut self) -> Result<Vec<ClosedEpoch>, String> {
+    pub fn close_all(&mut self) -> Vec<Result<ClosedEpoch, String>> {
         let closed = self.windows.close_all();
         self.finish(closed)
     }
@@ -237,14 +239,14 @@ impl InlineN3 {
         epoch.observe(packet, interface, max_events, &mut self.sdp, pseudonym_key)
     }
 
-    fn finish(&mut self, closed: Vec<(u64, Option<Epoch>)>) -> Result<Vec<ClosedEpoch>, String> {
+    fn finish(&mut self, closed: Vec<(u64, Option<Epoch>)>) -> Vec<Result<ClosedEpoch, String>> {
         let mut epochs = Vec::new();
         for (start, epoch) in closed {
             if let Some(epoch) = epoch {
-                epochs.push(epoch.close(start, &mut self.boundaries)?);
+                epochs.push(epoch.close(start, &mut self.boundaries));
             }
         }
-        Ok(epochs)
+        epochs
     }
 }
 
