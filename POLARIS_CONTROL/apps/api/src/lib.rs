@@ -24945,6 +24945,47 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         status
     }
 
+    /// M3d-3a (ordre #10 7314905888 §2, point 6 de l'audit 7244838926) —
+    /// l'enregistrement History d'une recette porte `probe_ids` : les sondes
+    /// DÉCLARÉES, figées au démarrage, triées. La clé est une clé d'History
+    /// (`HISTORY_RECORD_KEYS`) : la lecture par l'API la rend intacte.
+    #[tokio::test]
+    async fn m3d3a_recipe_history_records_carry_the_declared_probe_ids() {
+        let mut test_state = state();
+        test_state.probes = vec![
+            m1_probe("lab-b", 2, &["oiran-lab-capture-2"]),
+            m1_probe("lab-a", 13, &["oiran-lab-capture-1"]),
+        ];
+        prepare_owned_traffic_target(&test_state, "UE-05", true);
+        let inspect = test_state.clone();
+        let application = app(test_state);
+        let (cookie, csrf) = login_session(&application, "operator-test", OPERATOR_PASSWORD).await;
+        let definition_id = "m3d3a-two-probes";
+        assert_eq!(
+            c5bis_create_definition(&application, &cookie, &csrf, definition_id).await,
+            StatusCode::CREATED
+        );
+        let job_id = c5bis_start_definition(&application, &cookie, &csrf, definition_id).await;
+        let stored = inspect
+            .runtime
+            .lock()
+            .unwrap()
+            .history
+            .iter()
+            .find(|record| record["job_id"] == json!(job_id))
+            .cloned()
+            .expect("enregistrement de la recette");
+        assert_eq!(
+            stored["probe_ids"],
+            json!(["lab-a", "lab-b"]),
+            "sondes déclarées, triées"
+        );
+        assert!(
+            HISTORY_RECORD_KEYS.contains(&"probe_ids"),
+            "clé d'History déclarée (piège C5)"
+        );
+    }
+
     /// LOT C5bis — lance la définition par le VRAI chemin de génération de
     /// clé (`POST /scenarios/start`, mode simulé) et rend le `job_id` généré.
     async fn c5bis_start_definition(application: &Router, cookie: &str, csrf: &str, id: &str) -> String {
