@@ -9,6 +9,7 @@ pub mod lte_evidence;
 pub mod n3_aggregate;
 pub mod n3_epoch;
 pub mod n3_epoch_file;
+pub mod n3_epoch_store;
 pub mod n3_inline;
 pub mod packet_source;
 
@@ -24621,6 +24622,97 @@ Content-Length: 0\r\n\
         assert_eq!(error.as_deref(), Some("N3_INLINE_INTERFACES"));
         assert!(refusal(&|config| config.probe_id = "x:y".into()).is_some());
         assert!(refusal(&|config| config.interface = "N2".into()).is_some());
+    }
+
+    /// X2b-4d-3a — une époque close d'un flux GTP-U, sous `directory`.
+    fn x2b4d3_epoch(directory: &Path) -> crate::n3_inline::ClosedEpoch {
+        let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+        config.pcap_dir = directory.to_path_buf();
+        let mut inline = crate::n3_inline::InlineN3::new(config).unwrap();
+        let start = 1_795_200_000 * 1_000_000_000_i128;
+        let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
+        let (ue, server) = ([10, 45, 0, 2], [10, 77, 24, 40]);
+        for at in 0..4 {
+            let frame = x1b_frame((gnb, upf), 255, 1, None, (ue, server, 1));
+            x2b4c_feed(&mut inline, &frame, start + at);
+        }
+        x2b4c_feed(&mut inline, &x2b4c_invite(), start + 5);
+        inline.close_all().remove(0).unwrap()
+    }
+
+    /// X2b-4d-3a (ordre #10 7326304023, E1 et E3) — pcapng puis événements
+    /// marqués, une fois ; jamais remplacés, même à moitié écrits.
+    #[test]
+    fn an_epoch_is_written_once_with_its_events_x2b4d3() {
+        use crate::n3_epoch_store::{events_path, write_epoch, EpochOutcome};
+        let root = temporary_root("x2b4d3a");
+        let stamp = crate::capture_source::vprobe_stamp_for(Some("probe-n3"));
+        let run = |name: &str, budget: u64, leftover: Option<&str>| {
+            let directory = root.join(name);
+            fs::create_dir(&directory).unwrap();
+            let epoch = x2b4d3_epoch(&directory);
+            let events = events_path(&directory, &epoch.capture_id);
+            match leftover {
+                Some("pcapng") => fs::write(&epoch.path, b"before").unwrap(),
+                Some("events") => fs::write(&events, b"before").unwrap(),
+                _ => {}
+            }
+            let outcome = write_epoch(&epoch, &directory, &stamp, budget).unwrap();
+            (epoch, events, outcome)
+        };
+        let (epoch, events, outcome) = run("whole", u64::MAX, None);
+        let pcap = fs::read(&epoch.path).unwrap();
+        let lines = fs::read(&events).unwrap();
+        let written = EpochOutcome::Written {
+            pcap_bytes: Some(pcap.len() as u64),
+            event_bytes: lines.len() as u64,
+        };
+        assert_eq!(outcome, written);
+        assert_eq!(pcap, epoch.packets.encode());
+        for path in [&epoch.path, &events] {
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Des lignes que la publication lit, marquées de la sonde.
+        let records = session_engine::load_jsonl(&lines[..]).unwrap();
+        assert_eq!(records.len(), epoch.events.len());
+        for line in std::str::from_utf8(&lines).unwrap().lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(event["capture_id"], epoch.capture_id.as_str());
+            assert_eq!(event["probe_id"], "probe-n3");
+            for packet in event["packet_references"].as_array().unwrap() {
+                let source = Path::new(packet["source_file"].as_str().unwrap());
+                assert_eq!(source, epoch.path);
+            }
+        }
+        // Relance dans la même époque.
+        let directory = epoch.path.parent().unwrap();
+        let again = write_epoch(&epoch, directory, &stamp, u64::MAX);
+        assert_eq!(again, Ok(EpochOutcome::LostToRestart));
+        assert_eq!(fs::read(&epoch.path).unwrap(), pcap);
+        assert_eq!(fs::read(&events).unwrap(), lines);
+        // Arrêt entre les deux fichiers, ou événements sans pcapng.
+        for leftover in ["pcapng", "events"] {
+            let (epoch, events, outcome) = run(leftover, u64::MAX, Some(leftover));
+            assert_eq!(outcome, EpochOutcome::LostToRestart, "{leftover}");
+            let present = (epoch.path.exists(), events.exists());
+            assert_eq!(present, (leftover == "pcapng", leftover == "events"));
+        }
+        // Plafond d'octets : les événements seuls.
+        let (epoch, events, outcome) = run("budget", 100, None);
+        let written = EpochOutcome::Written {
+            pcap_bytes: None,
+            event_bytes: fs::metadata(&events).unwrap().len(),
+        };
+        assert_eq!((outcome, epoch.path.exists()), (written, false));
+        // Sans événement : rien.
+        let directory = root.join("empty");
+        fs::create_dir(&directory).unwrap();
+        let mut epoch = x2b4d3_epoch(&directory);
+        epoch.events.clear();
+        let outcome = write_epoch(&epoch, &directory, &stamp, u64::MAX);
+        assert_eq!(outcome, Ok(EpochOutcome::Empty));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
     }
 
     /// X1b (chantier X, ordre #10 7317540592) — alimenté par paquets classés

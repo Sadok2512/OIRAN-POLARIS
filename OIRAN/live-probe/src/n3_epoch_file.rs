@@ -220,34 +220,39 @@ impl EpochPackets {
         out
     }
 
-    /// Écrit le fichier sous `path` : complet et synchronisé sous un nom
-    /// provisoire, puis lié à son nom. Échoue si `path` existe déjà. Un reste
-    /// provisoire d'un arrêt brutal est remplacé (un seul écrivain).
+    /// Écrit le fichier sous `path` (`write_new`).
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
-        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
-        let directory = path.parent().ok_or_else(invalid)?;
-        let mut name = std::ffi::OsString::from(".");
-        name.push(path.file_name().ok_or_else(invalid)?);
-        name.push(".tmp");
-        let temporary = directory.join(name);
-        match std::fs::remove_file(&temporary) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        let written = file
-            .write_all(&self.encode())
-            .and_then(|()| file.sync_all())
-            // Un lien, pas un renommage : il n'écrase jamais.
-            .and_then(|()| std::fs::hard_link(&temporary, path));
-        let removed = std::fs::remove_file(&temporary);
-        written.and(removed)?;
-        std::fs::File::open(directory)?.sync_all()
+        write_new(path, &self.encode())
     }
+}
+
+/// Écrit `bytes` sous `path`, en 0600 : complet et synchronisé sous un nom
+/// provisoire, puis lié à son nom. Échoue si `path` existe déjà. Un reste
+/// provisoire d'un arrêt brutal est remplacé (un seul écrivain).
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let directory = path.parent().ok_or_else(invalid)?;
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().ok_or_else(invalid)?);
+    name.push(".tmp");
+    let temporary = directory.join(name);
+    match std::fs::remove_file(&temporary) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        // Un lien, pas un renommage : il n'écrase jamais.
+        .and_then(|()| std::fs::hard_link(&temporary, path));
+    let removed = std::fs::remove_file(&temporary);
+    written.and(removed)?;
+    std::fs::File::open(directory)?.sync_all()
 }
 
 /// P1 (ordre #10 7325316740) — retire de `directory` les restes provisoires
@@ -523,6 +528,7 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let epoch = EPOCH_ID.replace(':', "_");
         let stale = format!(".{epoch}.pcapng.tmp");
+        let stale_events = format!(".{epoch}.events.jsonl.tmp");
         let kept = [
             format!("{epoch}.pcapng"),
             format!("{epoch}.pcapng.tmp"),
@@ -530,7 +536,7 @@ mod tests {
             format!(".{epoch}.pcapng.tmp.old"),
             format!(".{epoch}x.pcapng.tmp"),
         ];
-        for name in kept.iter().chain([&stale]) {
+        for name in kept.iter().chain([&stale, &stale_events]) {
             std::fs::write(directory.join(name), b"x").unwrap();
         }
         // Un lien et un répertoire qui portent un tel nom restent aussi.
@@ -540,8 +546,9 @@ mod tests {
         let folder = format!(".{}.pcapng.tmp", epoch.replace("1635", "1637"));
         std::fs::create_dir(directory.join(&folder)).unwrap();
         let removed = remove_stale_temporaries(&directory).map_err(|error| error.kind());
-        assert_eq!(removed, Ok(1));
+        assert_eq!(removed, Ok(2));
         assert!(!directory.join(&stale).exists());
+        assert!(!directory.join(&stale_events).exists());
         for name in kept.iter().chain([&link, &folder]) {
             assert!(directory.join(name).symlink_metadata().is_ok(), "{name}");
         }
