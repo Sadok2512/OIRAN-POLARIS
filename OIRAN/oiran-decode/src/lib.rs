@@ -1612,6 +1612,150 @@ Content-Length: 0\r\n\
         classic_pcap(&frames)
     }
 
+    /// X1b — capture écrite dans un fichier temporaire, lue paquet par paquet.
+    fn x1b_capture(
+        label: &str,
+        bytes: &[u8],
+    ) -> (std::path::PathBuf, Vec<CapturePacket>, DecodeConfig) {
+        let path = std::env::temp_dir().join(format!(
+            "oiran-x1b-{label}-{}-{:?}.pcap",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let capture_id = format!("sha256:{}", sha256_hex(bytes));
+        let packets = capture_pcap::read_capture(&path, &capture_id)
+            .unwrap()
+            .packets;
+        let config = DecodeConfig {
+            input: path.clone(),
+            capture_id,
+            interface: "N3".into(),
+            endpoints: HashMap::new(),
+            stable_source_file: "x1b.pcap".into(),
+        };
+        (path, packets, config)
+    }
+
+    /// G-PDU de données : même trame, protocole interne remplacé (ICMP).
+    fn icmp_gtpu_frame(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut frame = gtpu_frame(src, 0, dst, 0, payload);
+        frame[14 + 20 + 8 + 8 + 9] = 1;
+        frame
+    }
+
+    /// X1b — données ICMP dans les deux sens, direction inconnue, voix (SIP
+    /// et RTP dans le tunnel), écho GTP-U, trame hors GTP-U.
+    fn x1b_mixed_capture() -> Vec<u8> {
+        let ue = [10, 47, 0, 2];
+        let server = [10, 77, 24, 40];
+        let mut frames = vec![
+            icmp_gtpu_frame(ue, server, &[1; 40]),
+            icmp_gtpu_frame(server, ue, &[2; 40]),
+            icmp_gtpu_frame([192, 0, 2, 1], [192, 0, 2, 2], &[3; 40]),
+            udp_frame([10, 77, 11, 13], 1234, [10, 77, 22, 13], 9999, b"other"),
+        ];
+        let mut echo = icmp_gtpu_frame(ue, server, &[4; 8]);
+        echo[14 + 20 + 8 + 1] = 1;
+        frames.push(echo);
+        frames.push(icmp_gtpu_frame(ue, server, &[5; 40]));
+        let mut capture = classic_pcap(&frames);
+        capture.extend_from_slice(&synthetic_n3_voice_capture()[24..]);
+        capture
+    }
+
+    /// X1b — décoder paquet par paquet émet, dans le même ordre, exactement
+    /// les événements du décodage de fichier (SIP et RTP du tunnel compris).
+    #[test]
+    fn packet_decoder_emits_the_streaming_events_x1b() {
+        let key = PseudonymKey::from_bytes([7; 32]);
+        for (label, bytes) in [
+            ("voice", synthetic_n3_voice_capture()),
+            ("mixed", x1b_mixed_capture()),
+        ] {
+            let (path, packets, config) = x1b_capture(label, &bytes);
+            let mut direct = Vec::new();
+            let report = decode_capture_streaming(&config, &key, |event| {
+                direct.push(event.to_json());
+                Ok(())
+            })
+            .unwrap();
+            let mut decoder = PacketDecoder::new(config).unwrap();
+            let mut seen = Vec::new();
+            for packet in &packets {
+                decoder
+                    .decode(packet, &key, |event| {
+                        seen.push(event.to_json());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(decoder.transport_errors(), report.transport_errors);
+            let total = decoder
+                .finish(|event| {
+                    seen.push(event.to_json());
+                    Ok(())
+                })
+                .unwrap();
+            let _ = std::fs::remove_file(path);
+            assert!(direct.iter().any(|line| line.contains("N3-IMS")), "{label}");
+            assert_eq!(seen, direct, "{label}");
+            assert_eq!(total, report.events, "{label}");
+        }
+    }
+
+    /// X1b — parité PAR PAQUET : un paquet classé n'émet qu'un événement, et
+    /// la classe en donne les mêmes champs. SIP, RTP, écho compris, direction
+    /// inconnue et autre trafic ne sont jamais sautés à tort.
+    #[test]
+    fn a_classified_packet_matches_its_decoded_event_x1b() {
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let (path, packets, config) = x1b_capture("classes", &x1b_mixed_capture());
+        let mut decoder = PacketDecoder::new(config).unwrap();
+        let (mut classified, mut unclassified) = (0, 0);
+        for packet in &packets {
+            let class = decoder.classify(packet);
+            let mut events = Vec::new();
+            decoder
+                .decode(packet, &key, |event| {
+                    events.push(event);
+                    Ok(())
+                })
+                .unwrap();
+            let Some(class) = class else {
+                unclassified += 1;
+                continue;
+            };
+            classified += 1;
+            assert_eq!(events.len(), 1, "un paquet classé n'émet que son GTP-U");
+            let event = &events[0];
+            let identifier = |name: &str| {
+                event
+                    .session_identifiers
+                    .iter()
+                    .find(|item| item.name == name)
+                    .map(|item| item.value.clone())
+            };
+            assert_eq!(u32::from(class.class.message_type), event.message_type);
+            assert_eq!(
+                Some(format!("0x{:08x}", class.class.teid)),
+                identifier("teid")
+            );
+            assert_eq!(class.class.direction, event.direction);
+            assert_eq!(class.class.ue_ip, identifier("ue_ip"));
+            assert_eq!(class.source_address, event.source_endpoint.address);
+            assert_eq!(
+                class.destination_address,
+                event.destination_endpoint.address
+            );
+            assert_eq!(vec![class.packet], event.packet_references);
+            assert_eq!(class.timestamp, event.timestamp);
+        }
+        let _ = std::fs::remove_file(path);
+        assert_eq!(classified, 3, "ICMP montant, descendant, montant");
+        assert_eq!(unclassified, packets.len() - 3);
+    }
+
     /// Trame Ethernet/IPv4/UDP, sans tunnel.
     fn udp_frame(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16, payload: &[u8]) -> Vec<u8> {
         let udp = (8 + payload.len()) as u16;

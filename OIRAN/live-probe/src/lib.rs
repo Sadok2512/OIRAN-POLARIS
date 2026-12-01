@@ -23945,6 +23945,165 @@ Content-Length: 0\r\n\
         assert_eq!(represented, segment_gpdu_count, "callflow must account for every segment G-PDU");
     }
 
+    /// X1b — trame Ethernet/IPv4/UDP 2152 portant un message GTP-U :
+    /// extrémités du tunnel, TEID, QFI éventuel, IPv4 interne.
+    fn x1b_frame(
+        outer: ([u8; 4], [u8; 4]),
+        message_type: u8,
+        teid: u32,
+        qfi: Option<u8>,
+        inner: ([u8; 4], [u8; 4], u8),
+    ) -> Vec<u8> {
+        let mut packet = vec![0x45, 0, 0, 36, 0, 0, 0, 0, 64, inner.2, 0, 0];
+        packet.extend_from_slice(&inner.0);
+        packet.extend_from_slice(&inner.1);
+        // UDP interne 5060 → 5060 (16 octets), lu seulement si le protocole
+        // interne est UDP.
+        packet.extend_from_slice(&[0x13, 0xc4, 0x13, 0xc4, 0, 16, 0, 0]);
+        packet.extend_from_slice(b"not sip!");
+        let mut gtpu = vec![if qfi.is_some() { 0x34 } else { 0x30 }, message_type];
+        let extension = qfi.map(|qfi| [0, 0, 0, 0x85, 1, 0x10, qfi, 0]);
+        let length = packet.len() + extension.map_or(0, |bytes| bytes.len());
+        gtpu.extend_from_slice(&(length as u16).to_be_bytes());
+        gtpu.extend_from_slice(&teid.to_be_bytes());
+        gtpu.extend_from_slice(extension.as_ref().map_or(&[][..], |bytes| &bytes[..]));
+        gtpu.extend_from_slice(&packet);
+        let mut frame = vec![0u8; 12];
+        frame.extend_from_slice(&[0x08, 0x00, 0x45, 0x00]);
+        frame.extend_from_slice(&((28 + gtpu.len()) as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
+        frame.extend_from_slice(&outer.0);
+        frame.extend_from_slice(&outer.1);
+        frame.extend_from_slice(&[0x08, 0x68, 0x08, 0x68]);
+        frame.extend_from_slice(&((8 + gtpu.len()) as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&gtpu);
+        frame
+    }
+
+    /// X1b (chantier X, ordre #10 7317540592) — alimenté par paquets classés
+    /// quand c'est possible, l'agrégateur rend exactement les événements de
+    /// la voie entièrement décodée, et aucun autre événement n'est perdu :
+    /// QFI tardif, extrémités divergentes (duplex), direction inconnue
+    /// résolue ensuite, écho, SIP du tunnel.
+    #[test]
+    fn classified_packets_give_the_decoded_aggregates_x1b() {
+        let root = temporary_root("x1b-classified");
+        let (gnb, upf, other) = ([10, 77, 11, 13], [10, 77, 22, 13], [10, 77, 22, 14]);
+        let (ue, server, unknown) = ([10, 45, 0, 2], [10, 77, 24, 40], [192, 0, 2, 1]);
+        let up = |qfi| x1b_frame((gnb, upf), 255, 1, qfi, (ue, server, 1));
+        let down = || x1b_frame((upf, gnb), 255, 2, None, (server, ue, 1));
+        let frames = vec![
+            up(None),
+            down(),
+            up(Some(9)),
+            up(None),
+            down(),
+            // Autre extrémité sur le même tunnel : duplex rompu.
+            x1b_frame((other, gnb), 255, 2, None, (server, ue, 1)),
+            // Direction inconnue, résolue par le paquet suivant du TEID.
+            x1b_frame((gnb, upf), 255, 3, None, (unknown, server, 1)),
+            x1b_frame((gnb, upf), 255, 3, None, (ue, server, 1)),
+            x1b_frame((gnb, upf), 255, 3, None, (ue, server, 1)),
+            x1b_frame((gnb, upf), 255, 3, None, (unknown, server, 1)),
+            // Écho, puis SIP illisible dans le tunnel.
+            x1b_frame((gnb, upf), 1, 0, None, (ue, server, 1)),
+            x1b_frame((gnb, upf), 255, 1, None, (ue, server, 17)),
+            up(None),
+        ];
+        let mut bytes = Vec::new();
+        for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65_535, 1] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for (index, frame) in frames.iter().enumerate() {
+            let length = frame.len() as u32;
+            for word in [1_795_200_000, index as u32 * 1_000, length, length] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes.extend_from_slice(frame);
+        }
+        let pcap = root.join("x1b.pcap");
+        fs::write(&pcap, &bytes).unwrap();
+        let capture_id = format!("sha256:{}", sha256_hex_file(&pcap).unwrap());
+        let packets = capture_pcap::read_capture(&pcap, &capture_id)
+            .unwrap()
+            .packets;
+        assert_eq!(packets.len(), frames.len());
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let run = |classified: bool| {
+            let mut decoder = oiran_decode::PacketDecoder::new(DecodeConfig {
+                input: pcap.clone(),
+                capture_id: capture_id.clone(),
+                interface: "N3".into(),
+                endpoints: HashMap::new(),
+                stable_source_file: "x1b.pcap".into(),
+            })
+            .unwrap();
+            let mut keepalive = KeepaliveAggregator::default();
+            let mut aggregator = N3FlowAggregator::default();
+            let mut others = Vec::new();
+            let mut absorbed = 0;
+            for packet in &packets {
+                if classified {
+                    let class = decoder.classify(packet);
+                    if class.is_some_and(|class| aggregator.observe_classified(&class)) {
+                        absorbed += 1;
+                        continue;
+                    }
+                }
+                decoder
+                    .decode(packet, &key, |event| match keepalive.observe(event)? {
+                        Some(event) if event.protocol == Protocol::Gtpu => {
+                            aggregator.observe(event)
+                        }
+                        Some(event) => {
+                            others.push(event.to_json());
+                            Ok(())
+                        }
+                        None => Ok(()),
+                    })
+                    .unwrap();
+            }
+            decoder
+                .finish(|event| {
+                    others.push(event.to_json());
+                    Ok(())
+                })
+                .unwrap();
+            let lines = |events: Vec<NormalizedEvent>| {
+                let mut lines = events
+                    .iter()
+                    .map(NormalizedEvent::to_json)
+                    .collect::<Vec<_>>();
+                lines.sort();
+                lines
+            };
+            (
+                lines(aggregator.finish()),
+                lines(keepalive.finish()),
+                others,
+                absorbed,
+            )
+        };
+        let decoded = run(false);
+        let classified = run(true);
+        assert_eq!(classified.0, decoded.0, "agrégats N3");
+        assert_eq!(classified.1, decoded.1, "keepalives");
+        assert_eq!(classified.2, decoded.2, "autres événements");
+        assert_eq!(
+            (decoded.0.len(), decoded.1.len(), decoded.2.len()),
+            (3, 1, 1)
+        );
+        let duplex = decoded
+            .0
+            .iter()
+            .filter(|line| line.contains("aggregate_duplex_consistent"))
+            .count();
+        assert_eq!(duplex, 1, "seul le TEID 1 garde ses extrémités et son UE");
+        // Montants 3, 4 et 13 ; descendants 5 et 6 ; TEID 3 : 9.
+        assert_eq!((decoded.3, classified.3), (0, 6));
+    }
+
     /// X1 (chantier X, ordre #10 7316872544 §3) — l'agrégateur GTP-U sorti
     /// dans `n3_aggregate`, utilisé seul hors de la boucle d'import, rend un à
     /// un les événements N3 de la publication continue du même pcap, avec le
