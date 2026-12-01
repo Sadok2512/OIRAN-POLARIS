@@ -13030,6 +13030,12 @@ impl LiveDataset {
     }
 }
 
+/// X4c-3d (F1) — événements de plusieurs jeux, une copie jointe ne comptant pas :
+/// son original est dans son jeu N3.
+pub fn total_event_count(datasets: &[LiveDataset]) -> usize {
+    datasets.iter().map(|dataset| dataset.event_count).sum()
+}
+
 /// X2b-4 (ordre #10 7326951282) — comptes d'un worker d'époques, pour `/health`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct InlineN3Status {
@@ -26359,6 +26365,23 @@ Content-Length: 0\r\n\
         TEST_RETENTION_DAYS.with(|value| value.set(None));
         let joined = x4c3_joined(&dataset.unwrap());
         assert_eq!(joined, vec![x2b4d3_key(&fresh_file)]);
+    }
+
+    /// X4c-3d (F1) — une époque jointe compte une fois dans le total des jeux,
+    /// et le jeu de contrôle garde son propre compte.
+    #[test]
+    fn a_joined_epoch_counts_once_in_the_totals_x4c3d() {
+        let bench = JoinBench::new("x4c3d-totals");
+        bench.n3.write(0);
+        let n3 = bench.n3.cycle().unwrap();
+        let alone = bench.cycle().unwrap();
+        let before = total_event_count(&[n3.clone(), alone.clone()]);
+        assert_eq!(before, n3.event_count + alone.event_count);
+        bench.join(10, 10_000);
+        let joined = bench.cycle().unwrap();
+        assert_eq!(joined.event_count, alone.event_count + n3.event_count);
+        assert_eq!(joined.joined_event_count(), n3.event_count);
+        assert_eq!(total_event_count(&[n3, joined]), before);
     }
 
     /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
