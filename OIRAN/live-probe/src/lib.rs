@@ -17826,6 +17826,53 @@ mod tests {
         assert_eq!(failures, 1);
     }
 
+    /// M3d-2g (OUVERT de M3a, 7309882455 §1) — la réparation et la
+    /// restauration prennent le verrou de worker de la base : un worker actif
+    /// sur cette base les fait refuser, sans rien toucher.
+    #[test]
+    fn repair_and_restore_refuse_while_a_worker_holds_the_base_m3d2g() {
+        let root = temporary_root("m3d2g-worker-lock");
+        let source = temporary_root("m3d2g-worker-lock-source");
+        for interface in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(interface)).unwrap();
+        }
+        let config = ContinuousImportConfig {
+            source_root: source.to_path_buf(),
+            scan_interval: Duration::from_millis(200),
+            stable_age: Duration::from_millis(200),
+            max_owned_bytes: 128 * 1024 * 1024,
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segments: 8,
+            native_segment_seconds: None,
+            historical_n2_bootstrap: None,
+            runtime_pdu_evidence: None,
+            vtap_out_dirs: Vec::new(),
+        };
+        let key = root.join(".oiran-pseudonym.key");
+        let worker =
+            CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key.clone())
+                .unwrap();
+        let tool = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key).unwrap();
+        worker.start_continuous_import(config).unwrap();
+        wait_for(|| {
+            worker
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| job.state == CaptureState::Capturing)
+        });
+        let repair = tool.repair_partial_imports(true, None).err();
+        let restore = tool
+            .restore_from_archive_segment(&root.join("no-such-archive-segment"))
+            .err();
+        let _ = worker.stop(CONTINUOUS_CAPTURE_ID, "operator");
+        wait_for(|| {
+            worker
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| !job.state.active())
+        });
+        assert_eq!(repair.as_deref(), Some("CONTINUOUS_WORKER_LOCK_HELD"));
+        assert_eq!(restore.as_deref(), Some("CONTINUOUS_WORKER_LOCK_HELD"));
+    }
+
     /// M3d-2f-i (arbitrage 7310486995 §1, quarantaine) — un segment en échec
     /// définitif du worker B entre dans la quarantaine de B, persistée sous
     /// SA base (`<base>/quarantine.json`) ; celle du local reste intacte.
