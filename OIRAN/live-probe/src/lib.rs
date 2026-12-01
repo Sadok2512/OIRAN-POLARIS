@@ -1988,56 +1988,6 @@ pub struct CaptureManager {
     /// puisse faire varier le disque PENDANT que le worker continu tourne.
     disk_sample_override_for_tests:
         Arc<Mutex<Option<Result<disk_safety::FilesystemSample, String>>>>,
-    /// 2.21.53 (ordre #9 6985951083 — révision de 2.21.46/2.21.48
-    /// refusées). Carry HPACK par connexion TCP pour chaque
-    /// interface SBI. Partagé via `Arc` → survit à chaque appel de
-    /// `process_capture_into_selected` (= à chaque cycle de
-    /// publication). Les connexions NRF durent des heures et
-    /// s'étalent sur dizaines de cycles ; la table dynamique est
-    /// réutilisée tant que la continuité du ring est prouvée.
-    /// Borné à `DEFAULT_HPACK_CARRY_MAX_CONNECTIONS = 256`.
-    sbi_hpack_carry_by_interface:
-        Arc<Mutex<BTreeMap<String, oiran_decode::SbiCarryContext>>>,
-    /// 2.21.53 (ordre #9 6985951083) — dernière position traitée
-    /// **dans le ring dumpcap** par interface. Valeur =
-    /// `(run_id, seq)` extrait du nom du fichier source dumpcap
-    /// `{iface_lc}_{YYYYMMDDTHHMMSSZ}_{NNNNN}_{YYYYMMDDHHMMSS}.pcapng`
-    /// via `parse_ring_filename`. Continuité = **même `run_id`**
-    /// ET `current_seq == last_seq + 1`. Toute discontinuité
-    /// (trou, redémarrage dumpcap avec nouveau run_id, segment
-    /// sans seq lisible) ⇒ `carry.invalidate_all()`. **Jamais**
-    /// `seen_order` (mixe les interfaces et se réordonne lexico
-    /// au redémarrage via `seen_order.extend(seen_checksums)`),
-    /// **jamais** le checksum, **jamais** `ts`.
-    sbi_hpack_last_ring_pos_by_interface:
-        Arc<Mutex<BTreeMap<String, (String, u64)>>>,
-    /// 2.21.53 — snapshots des métriques `SbiCarryMetrics` par
-    /// interface, mis à jour en fin de chaque cycle. Exposés via
-    /// `hpack_carry_metrics_snapshot()` pour que l'oiran-api les
-    /// surface dans un endpoint existant (health/dataset
-    /// manifest). Partagé pour qu'un endpoint HTTP puisse lire
-    /// pendant qu'un cycle tourne.
-    sbi_hpack_carry_metrics_snapshot:
-        Arc<Mutex<BTreeMap<String, SbiCarryMetricsSnapshot>>>,
-    /// 2.21.143 — reprise des call flows inchangés d'un cycle à l'autre.
-    /// Lue une fois dans `OIRAN_CALLFLOW_REUSE` (`0` la désactive : A/B
-    /// au lab et retour arrière sans rebuild). Par instance, pas globale.
-    callflow_reuse_enabled: Arc<AtomicBool>,
-    /// 2.21.143 — seuil d'events au-delà duquel les call flows sont
-    /// construits par relecture des fragments, lot par lot
-    /// (`IN_MEMORY_SESSION_PUBLICATION_MAX_EVENTS`). Par instance, pour
-    /// que les tests couvrent ce chemin sans jeu de 262 144 events.
-    in_memory_session_events_limit: Arc<std::sync::atomic::AtomicUsize>,
-    /// 2.21.143 — (repris, reconstruits, relectures des fragments) du
-    /// dernier cycle de publication.
-    last_callflow_reuse: Arc<Mutex<(usize, usize, usize)>>,
-    /// 2.21.58 (ordre #9 6989701705) — compteur cumulatif par
-    /// interface des segments SBI **hors ring** décodés. Comme
-    /// le carry du ring n'est plus touché par les hors-ring, ce
-    /// compteur est la seule preuve que ces segments ont bien été
-    /// présentés au décodage. Agrégé dans le snapshot à la fin
-    /// de chaque cycle.
-    sbi_off_ring_segments_decoded_by_interface: Arc<Mutex<BTreeMap<String, usize>>>,
     /// 2.21.88 (ordre #9 7017408187) — alertes de récupération
     /// collectées au démarrage par `recover_registry` quand un
     /// `job.json` est illisible : `JOB_JSON_RECOVERED_FROM_PREV`
@@ -2353,7 +2303,8 @@ impl CaptureManager {
     /// snapshot est mis à jour en fin de chaque cycle par
     /// `process_capture_into_selected`.
     pub fn hpack_carry_metrics_snapshot(&self) -> BTreeMap<String, SbiCarryMetricsSnapshot> {
-        self.sbi_hpack_carry_metrics_snapshot
+        self.local_worker_state()
+            .sbi_hpack_carry_metrics_snapshot
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
@@ -2486,17 +2437,6 @@ impl CaptureManager {
             after_quarantine_insert: None,
             pseudonym_key: Arc::new(pseudonym_key),
             interface_probe,
-            sbi_hpack_carry_by_interface: Arc::new(Mutex::new(BTreeMap::new())),
-            sbi_hpack_last_ring_pos_by_interface: Arc::new(Mutex::new(BTreeMap::new())),
-            sbi_hpack_carry_metrics_snapshot: Arc::new(Mutex::new(BTreeMap::new())),
-            callflow_reuse_enabled: Arc::new(AtomicBool::new(
-                std::env::var("OIRAN_CALLFLOW_REUSE").map_or(true, |value| value.trim() != "0"),
-            )),
-            in_memory_session_events_limit: Arc::new(std::sync::atomic::AtomicUsize::new(
-                IN_MEMORY_SESSION_PUBLICATION_MAX_EVENTS,
-            )),
-            last_callflow_reuse: Arc::new(Mutex::new((0, 0, 0))),
-            sbi_off_ring_segments_decoded_by_interface: Arc::new(Mutex::new(BTreeMap::new())),
             recovery_warnings: Arc::new(Mutex::new(Vec::new())),
             // 2.14.11 (ANR1 #10 6860508699) — override test-only par
             // défaut à `None` (production). Les tests internes
@@ -7371,7 +7311,7 @@ impl CaptureManager {
                     // l'univers SBI n'a pas rétréci, puisque
                     // `invalidations` du carry ring ne doit plus
                     // bouger.
-                    self.sbi_off_ring_segments_decoded_by_interface
+                    owner_state.sbi_off_ring_segments_decoded_by_interface
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .entry(interface.interface.clone())
@@ -7380,14 +7320,14 @@ impl CaptureManager {
                 }
                 if is_sbi && is_ring {
                     if let Some(current_ring_pos) = ring_pos.as_ref() {
-                        let last_pos = self
+                        let last_pos = owner_state
                             .sbi_hpack_last_ring_pos_by_interface
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .get(&interface.interface)
                             .cloned();
                         if !hpack_carry_is_contiguous(last_pos.as_ref(), current_ring_pos) {
-                            let mut carries = self
+                            let mut carries = owner_state
                                 .sbi_hpack_carry_by_interface
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7450,7 +7390,7 @@ impl CaptureManager {
                     if is_sbi && is_ring {
                         // Ring : carry partagé, continuité déjà
                         // évaluée ci-dessus.
-                        let mut carries = self
+                        let mut carries = owner_state
                             .sbi_hpack_carry_by_interface
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7485,7 +7425,7 @@ impl CaptureManager {
                         // suivant soit évalué « contigu ».
                         if is_sbi {
                             if let Some(current_ring_pos) = ring_pos.clone() {
-                                self.sbi_hpack_last_ring_pos_by_interface
+                                owner_state.sbi_hpack_last_ring_pos_by_interface
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                                     .insert(interface.interface.clone(), current_ring_pos);
@@ -7506,7 +7446,7 @@ impl CaptureManager {
                         // ring suivant perdrait sa table pour une
                         // erreur qui ne lui appartient pas).
                         if is_sbi && is_ring {
-                            let mut carries = self
+                            let mut carries = owner_state
                                 .sbi_hpack_carry_by_interface
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7637,16 +7577,16 @@ impl CaptureManager {
         //     ont été présentés au décodage — puisque le carry du
         //     ring ne doit plus bouger pour eux).
         {
-            let carries = self
+            let carries = owner_state
                 .sbi_hpack_carry_by_interface
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let off_ring_counts = self
+            let off_ring_counts = owner_state
                 .sbi_off_ring_segments_decoded_by_interface
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
-            let mut snapshot = self
+            let mut snapshot = owner_state
                 .sbi_hpack_carry_metrics_snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8156,6 +8096,14 @@ impl CaptureManager {
         // M3d-1b — capture d'un worker continu (aujourd'hui : le local).
         let continuous_worker = self.continuous_worker_for_capture(capture_id);
         let is_continuous = continuous_worker.is_some();
+        // M3d-1d — état de publication du worker de la capture, ou du local
+        // pour une capture ponctuelle (comportement historique : l'état du
+        // gestionnaire, partagé).
+        let owner_state = self.worker_state(
+            &continuous_worker
+                .clone()
+                .unwrap_or_else(|| self.local_continuous_worker()),
+        );
         let activity_started_epoch_ms = capture_job
             .as_ref()
             .filter(|job| !is_continuous || job.state == CaptureState::Capturing)
@@ -8265,7 +8213,7 @@ impl CaptureManager {
         );
         let indexed_events_count = events.len();
         let retained_publication_events = if indexed_events_count
-            <= self.in_memory_session_events_limit.load(Ordering::SeqCst)
+            <= owner_state.in_memory_session_events_limit.load(Ordering::SeqCst)
         {
             trace_publication_rss(
                 publication_started_epoch_ms,
@@ -8327,7 +8275,7 @@ impl CaptureManager {
         let prior_callflows_dir: Option<PathBuf> = prior_continuous
             .as_ref()
             .map(|(prior_dir, prior)| dataset_callflows_dir(prior_dir, prior));
-        let reuse_delta: Option<HashSet<String>> = if self.callflow_reuse_enabled.load(Ordering::SeqCst)
+        let reuse_delta: Option<HashSet<String>> = if owner_state.callflow_reuse_enabled.load(Ordering::SeqCst)
             && !retention_active
         {
             delta_event_ids(
@@ -8641,7 +8589,7 @@ impl CaptureManager {
             "{}",
             serde_json::json!({
                 "event": "CALLFLOW_REUSE",
-                "enabled": self.callflow_reuse_enabled.load(Ordering::SeqCst),
+                "enabled": owner_state.callflow_reuse_enabled.load(Ordering::SeqCst),
                 "delta_known": reuse_delta.is_some(),
                 "delta_events": reuse_delta.as_ref().map(HashSet::len),
                 "reused": callflows_reused,
@@ -8650,7 +8598,7 @@ impl CaptureManager {
                 "fragment_scans": fragment_scans,
             })
         );
-        *self.last_callflow_reuse.lock().unwrap() = (callflows_reused, callflows_rebuilt, fragment_scans);
+        *owner_state.last_callflow_reuse.lock().unwrap() = (callflows_reused, callflows_rebuilt, fragment_scans);
         release_unused_heap_pages();
         trace_publication_rss(
             publication_started_epoch_ms,
@@ -13008,8 +12956,9 @@ impl ContinuousWorkerId {
 }
 
 /// M3d-1c (ordre #10 7309609075 §5) — état de cycle de vie d'un worker
-/// continu, déplacé tel quel depuis `CaptureManager`.
-#[derive(Default)]
+/// continu, déplacé tel quel depuis `CaptureManager`. M3d-1d y ajoute
+/// l'état de décodage et de publication (carry HPACK, réutilisation des
+/// call flows, seuil en mémoire), lui aussi déplacé tel quel.
 struct WorkerState {
     /// Demande d'arrêt du worker (ex-`continuous_stop`).
     stop: AtomicBool,
@@ -13034,6 +12983,80 @@ struct WorkerState {
     /// Persistance : `<root>/quarantine.json`. Chargé au `new()`,
     /// réécrit atomiquement à chaque nouveau segment quarantiné.
     quarantined_segments: Mutex<BTreeMap<SegmentQuarantineKey, SegmentQuarantineEntry>>,
+    /// 2.21.53 (ordre #9 6985951083 — révision de 2.21.46/2.21.48
+    /// refusées). Carry HPACK par connexion TCP pour chaque
+    /// interface SBI. Partagé via `Arc` → survit à chaque appel de
+    /// `process_capture_into_selected` (= à chaque cycle de
+    /// publication). Les connexions NRF durent des heures et
+    /// s'étalent sur dizaines de cycles ; la table dynamique est
+    /// réutilisée tant que la continuité du ring est prouvée.
+    /// Borné à `DEFAULT_HPACK_CARRY_MAX_CONNECTIONS = 256`.
+    sbi_hpack_carry_by_interface: Mutex<BTreeMap<String, oiran_decode::SbiCarryContext>>,
+    /// 2.21.53 (ordre #9 6985951083) — dernière position traitée
+    /// **dans le ring dumpcap** par interface. Valeur =
+    /// `(run_id, seq)` extrait du nom du fichier source dumpcap
+    /// `{iface_lc}_{YYYYMMDDTHHMMSSZ}_{NNNNN}_{YYYYMMDDHHMMSS}.pcapng`
+    /// via `parse_ring_filename`. Continuité = **même `run_id`**
+    /// ET `current_seq == last_seq + 1`. Toute discontinuité
+    /// (trou, redémarrage dumpcap avec nouveau run_id, segment
+    /// sans seq lisible) ⇒ `carry.invalidate_all()`. **Jamais**
+    /// `seen_order` (mixe les interfaces et se réordonne lexico
+    /// au redémarrage via `seen_order.extend(seen_checksums)`),
+    /// **jamais** le checksum, **jamais** `ts`.
+    sbi_hpack_last_ring_pos_by_interface: Mutex<BTreeMap<String, (String, u64)>>,
+    /// 2.21.53 — snapshots des métriques `SbiCarryMetrics` par
+    /// interface, mis à jour en fin de chaque cycle. Exposés via
+    /// `hpack_carry_metrics_snapshot()` pour que l'oiran-api les
+    /// surface dans un endpoint existant (health/dataset
+    /// manifest). Partagé pour qu'un endpoint HTTP puisse lire
+    /// pendant qu'un cycle tourne.
+    sbi_hpack_carry_metrics_snapshot: Mutex<BTreeMap<String, SbiCarryMetricsSnapshot>>,
+    /// 2.21.143 — reprise des call flows inchangés d'un cycle à l'autre.
+    /// Lue une fois dans `OIRAN_CALLFLOW_REUSE` (`0` la désactive : A/B
+    /// au lab et retour arrière sans rebuild). Par instance, pas globale.
+    callflow_reuse_enabled: AtomicBool,
+    /// 2.21.143 — seuil d'events au-delà duquel les call flows sont
+    /// construits par relecture des fragments, lot par lot
+    /// (`IN_MEMORY_SESSION_PUBLICATION_MAX_EVENTS`). Par instance, pour
+    /// que les tests couvrent ce chemin sans jeu de 262 144 events.
+    in_memory_session_events_limit: std::sync::atomic::AtomicUsize,
+    /// 2.21.143 — (repris, reconstruits, relectures des fragments) du
+    /// dernier cycle de publication.
+    last_callflow_reuse: Mutex<(usize, usize, usize)>,
+    /// 2.21.58 (ordre #9 6989701705) — compteur cumulatif par
+    /// interface des segments SBI **hors ring** décodés. Comme
+    /// le carry du ring n'est plus touché par les hors-ring, ce
+    /// compteur est la seule preuve que ces segments ont bien été
+    /// présentés au décodage. Agrégé dans le snapshot à la fin
+    /// de chaque cycle.
+    sbi_off_ring_segments_decoded_by_interface: Mutex<BTreeMap<String, usize>>,
+}
+
+impl Default for WorkerState {
+    /// Valeurs initiales identiques à celles de l'ancien constructeur du
+    /// gestionnaire : `OIRAN_CALLFLOW_REUSE` lu à la création, seuil en
+    /// mémoire `IN_MEMORY_SESSION_PUBLICATION_MAX_EVENTS`, le reste vide.
+    fn default() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            runtime_evidence: Mutex::new(None),
+            vtap_dirs: Mutex::new(Vec::new()),
+            vtap_publication_triggers: Mutex::new(BTreeSet::new()),
+            reported_segment_failures: Mutex::new(BTreeSet::new()),
+            quarantined_segments: Mutex::new(BTreeMap::new()),
+            sbi_hpack_carry_by_interface: Mutex::new(BTreeMap::new()),
+            sbi_hpack_last_ring_pos_by_interface: Mutex::new(BTreeMap::new()),
+            sbi_hpack_carry_metrics_snapshot: Mutex::new(BTreeMap::new()),
+            callflow_reuse_enabled: AtomicBool::new(
+                std::env::var("OIRAN_CALLFLOW_REUSE").map_or(true, |value| value.trim() != "0"),
+            ),
+            in_memory_session_events_limit: std::sync::atomic::AtomicUsize::new(
+                IN_MEMORY_SESSION_PUBLICATION_MAX_EVENTS,
+            ),
+            last_callflow_reuse: Mutex::new((0, 0, 0)),
+            sbi_off_ring_segments_decoded_by_interface: Mutex::new(BTreeMap::new()),
+        }
+    }
 }
 
 /// M3a (live-probe 0.7.20, ordre #10 7304988076 §4) — un seul worker continu
@@ -23056,7 +23079,7 @@ Content-Length: 0\r\n\
             root.to_path_buf(), false, root.join("key"),
         ).unwrap();
 
-        manager.in_memory_session_events_limit.store(0, Ordering::SeqCst);
+        manager.local_worker_state().in_memory_session_events_limit.store(0, Ordering::SeqCst);
         let identifier = |name: &str, value: &str| NamedValue {
             name: name.into(), value: value.into(), pseudonymized: false,
         };
@@ -24223,6 +24246,7 @@ Content-Length: 0\r\n\
         // Cycle 1 : seul le segment seq 1 est traité.
         let _ = call_cycle(&manager, "c1", &[&f_seq1]);
         let last1 = manager
+            .local_worker_state()
             .sbi_hpack_last_ring_pos_by_interface
             .lock()
             .unwrap()
@@ -24237,6 +24261,7 @@ Content-Length: 0\r\n\
         // Cycle 2 : seq 2, même RUN1 → contigu → carry réutilisé.
         let _ = call_cycle(&manager, "c2", &[&f_seq2]);
         let last2 = manager
+            .local_worker_state()
             .sbi_hpack_last_ring_pos_by_interface
             .lock()
             .unwrap()
@@ -24276,6 +24301,7 @@ Content-Length: 0\r\n\
             snap_after_b.invalidations
         );
         let last3 = manager
+            .local_worker_state()
             .sbi_hpack_last_ring_pos_by_interface
             .lock()
             .unwrap()
@@ -24297,6 +24323,7 @@ Content-Length: 0\r\n\
             snap_after_d.invalidations
         );
         let last4 = manager
+            .local_worker_state()
             .sbi_hpack_last_ring_pos_by_interface
             .lock()
             .unwrap()
@@ -24400,6 +24427,7 @@ Content-Length: 0\r\n\
             None,
         );
         let last = manager
+            .local_worker_state()
             .sbi_hpack_last_ring_pos_by_interface
             .lock()
             .unwrap()
@@ -24470,6 +24498,7 @@ Content-Length: 0\r\n\
         // Sans import_state, les 2 fichiers sont hors ring →
         // last_ring_pos reste None (aucun segment classé ring).
         let last = manager
+            .local_worker_state()
             .sbi_hpack_last_ring_pos_by_interface
             .lock()
             .unwrap()
@@ -24679,6 +24708,7 @@ Content-Length: 0\r\n\
         // Cycle 1 : ring seq 1 + hors-ring même 5-tuple.
         call_cycle("c1", &[&name_r1, &name_off]);
         let last1 = manager
+            .local_worker_state()
             .sbi_hpack_last_ring_pos_by_interface
             .lock()
             .unwrap()
@@ -24710,6 +24740,7 @@ Content-Length: 0\r\n\
         // hors-ring n'a rien effacé).
         call_cycle("c2", &[&name_r2]);
         let last2 = manager
+            .local_worker_state()
             .sbi_hpack_last_ring_pos_by_interface
             .lock()
             .unwrap()
@@ -25212,8 +25243,11 @@ Content-Length: 0\r\n\
         let manager = CaptureManager::with_pseudonym_key_path(
             root.to_path_buf(), false, pseudonym_key.to_path_buf(),
         ).unwrap();
-        manager.callflow_reuse_enabled.store(reuse, Ordering::SeqCst);
-        manager.in_memory_session_events_limit.store(events_in_memory_limit, Ordering::SeqCst);
+        manager.local_worker_state().callflow_reuse_enabled.store(reuse, Ordering::SeqCst);
+        manager
+            .local_worker_state()
+            .in_memory_session_events_limit
+            .store(events_in_memory_limit, Ordering::SeqCst);
         let base = root.join(CONTINUOUS_CAPTURE_ID);
         fs::create_dir_all(base.join("pcap")).unwrap();
         let mut counters = Vec::new();
@@ -25236,7 +25270,7 @@ Content-Length: 0\r\n\
             last = Some(manager.process_continuous_capture_selected(
                 &base, &interface_specs(), 512 * 1024 * 1024, &selected,
             ).unwrap());
-            counters.push(*manager.last_callflow_reuse.lock().unwrap());
+            counters.push(*manager.local_worker_state().last_callflow_reuse.lock().unwrap());
         }
         let dataset = last.unwrap();
         let manifest: LiveDataset = serde_json::from_slice(
@@ -25528,7 +25562,7 @@ Content-Length: 0\r\n\
 
         fn with_root(root: TempRoot) -> Self {
             let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join(".oiran-pseudonym.key")).unwrap();
-            manager.in_memory_session_events_limit.store(0, Ordering::SeqCst);
+            manager.local_worker_state().in_memory_session_events_limit.store(0, Ordering::SeqCst);
             let base = root.join(CONTINUOUS_CAPTURE_ID);
             fs::create_dir_all(base.join("pcap")).unwrap();
             Self { _root: root, manager, base }
@@ -25600,7 +25634,11 @@ Content-Length: 0\r\n\
         bench.manager = CaptureManager::with_pseudonym_key_path(root.clone(), false, root.join(".oiran-pseudonym.key"))
             .unwrap()
             .with_probe_identity(identity);
-        bench.manager.in_memory_session_events_limit.store(0, Ordering::SeqCst);
+        bench
+            .manager
+            .local_worker_state()
+            .in_memory_session_events_limit
+            .store(0, Ordering::SeqCst);
         let (source, _, _) = corpus_0_7_0();
         let dataset = bench.cycle(None, &[("N2.pcap-source.pcapng", source)]);
         assert!(dataset.event_count > 0);
@@ -26390,7 +26428,7 @@ Content-Length: 0\r\n\
         let root = temporary_root(label);
         let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join(".oiran-pseudonym.key")).unwrap();
         // Chemin de production : relecture des fragments.
-        manager.in_memory_session_events_limit.store(0, Ordering::SeqCst);
+        manager.local_worker_state().in_memory_session_events_limit.store(0, Ordering::SeqCst);
         let base = root.join(CONTINUOUS_CAPTURE_ID);
         fs::create_dir_all(base.join("pcap")).unwrap();
         let dataset_dir = base.join("dataset");
@@ -26460,7 +26498,11 @@ Content-Length: 0\r\n\
         assert_eq!(archived_sessions, remaining, "les sessions restantes gardent leur id, aucun id nouveau");
         // Variable retirée : cycle suivant sain, reprise 2.21.143 active.
         cycle(&[("N2.pcap-registration.pcapng", registration.clone())]);
-        let (reused, rebuilt, _) = *manager.last_callflow_reuse.lock().unwrap();
+        let (reused, rebuilt, _) = *manager
+            .local_worker_state()
+            .last_callflow_reuse
+            .lock()
+            .unwrap();
         assert_eq!((reused, rebuilt), (1, 1), "la session restante est reprise, la nouvelle construite");
         assert!(manifest().session_ids.iter().any(|id| remaining.contains(id)));
         ArchivedLabShapedDataset {
