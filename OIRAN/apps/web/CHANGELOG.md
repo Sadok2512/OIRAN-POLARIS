@@ -2,6 +2,10 @@
 
 Format: SemVer. Pre-release suffix `-dev` indicates this is cut from main.
 
+## 2.14.8 — 2026-12-01 — Carte des sondes (bundle 3c)
+
+- Le bundle Analyzer affiche la carte des sondes.
+
 ## 2.14.4 — 2026-11-19 — p900 2.8.7 : non-régression contrat `/identities` (ordre #9 7012275179)
 
 Bundle p900 2.8.7 déployé par ANR1 après `oiran-api 2.21.76`. Aucun déploiement UI séparé.
