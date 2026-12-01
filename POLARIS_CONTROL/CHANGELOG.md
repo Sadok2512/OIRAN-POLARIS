@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.39.5 — interop M1b fixture generator takes the probe as a parameter (test only)
+
+- `m1b_interop_fixture_generator` reads the probe of the with-probe case from `POLARIS_INTEROP_PROBE` (default `probe-01`, the 0.39.4 behaviour). Cases written under `POLARIS_INTEROP_OUT`: `none`, `<probe>`, and `probe-01` as the unknown-probe witness when another probe is requested. Events of a with-probe plane carry `probe_id`; the `none` case is byte-identical to 0.39.4. The mixed case uses the requested probe plus a second one and is still refused by Control (`LTE_EVIDENCE_BUNDLE_SPANS_PROBES`). Order #10 7304988076 §3, step 2 of note 7303556725. No production code changed, nothing to deploy.
+
 ## 0.39.4 — 2026-11-29 — Générateur de fixture d'interopérabilité M1b Control ↔ Analyzer (tests seulement)
 
 Test seul, sans aucun changement du binaire. Ordre cœur #10 7262919858 §3.1. Sur 0.39.3 `69e9e54`.

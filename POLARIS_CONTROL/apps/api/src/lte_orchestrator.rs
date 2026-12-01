@@ -1878,7 +1878,7 @@ mod tests {
                 _ => serde_json::json!([["teid", "0x00001001"]]),
             };
             let event_id = format!("evt-{plane}");
-            let event = serde_json::json!({
+            let mut event = serde_json::json!({
                 "event_id": event_id,
                 "stable_event_key": "",
                 "parent_event_id": null,
@@ -1908,6 +1908,11 @@ mod tests {
                 "errors": [],
                 "source_json": {"schema_version": "1.5.0"}
             });
+            // 0.39.5 — un événement d'un plan avec sonde porte cette sonde ;
+            // sans sonde, aucun champ ajouté (cas `none` inchangé à l'octet).
+            if let Some(probe) = probes[index] {
+                event["probe_id"] = serde_json::json!(probe);
+            }
             let events = format!("{}\n", serde_json::to_string(&event).unwrap()).into_bytes();
             fs::write(release_dir.join(&source_file), &source).unwrap();
             fs::write(release_dir.join(&events_file), &events).unwrap();
@@ -1966,8 +1971,23 @@ mod tests {
     /// `POLARIS_INTEROP_OUT=<répertoire neuf>`, il y laisse, par cas,
     /// `envelope.json` et le bundle (`bundles/<bundle_id>/`), à importer par
     /// l'Analyzer. Aucune donnée réelle, aucun run.
+    ///
+    /// 0.39.5 (interop M1b avec sonde, ordre #10 7304988076 §3, étape 2) — la
+    /// sonde du cas avec sonde est lue dans `POLARIS_INTEROP_PROBE` (défaut
+    /// `probe-01`, comportement de 0.39.4). Cas produits : `none`, `<sonde>`,
+    /// et `probe-01` en témoin de sonde inconnue quand la sonde demandée est
+    /// une autre. Les événements d'un cas avec sonde portent cette sonde
+    /// (`probe_id`) ; ceux du cas `none` sont inchangés à l'octet. Le cas
+    /// mêlé emploie la sonde demandée plus une seconde.
     #[test]
     fn m1b_interop_fixture_generator() {
+        let probe_id = std::env::var("POLARIS_INTEROP_PROBE").unwrap_or_else(|_| "probe-01".into());
+        assert!(!probe_id.is_empty(), "POLARIS_INTEROP_PROBE must not be empty");
+        let mut cases: Vec<(&str, Option<&str>)> = vec![("none", None), (probe_id.as_str(), Some(probe_id.as_str()))];
+        if probe_id != "probe-01" {
+            cases.push(("probe-01", Some("probe-01")));
+        }
+        let second_probe = if probe_id == "probe-02" { "probe-03" } else { "probe-02" };
         let requested = std::env::var_os("POLARIS_INTEROP_OUT").map(PathBuf::from);
         let root = requested.clone().unwrap_or_else(|| path("m1b-interop"));
         if requested.is_some() {
@@ -1986,7 +2006,7 @@ mod tests {
         run.scenario_id = "lte-e2e-certification-v1".into();
         run.started_at = "2026-10-31T12:00:00Z".into();
         run.ended_at = Some("2026-10-31T12:00:10Z".into());
-        for (label, probe) in [("none", None), ("probe-01", Some("probe-01"))] {
+        for (label, probe) in cases {
             let case = root.join(label);
             let (releases, bundles) = (case.join("releases"), case.join("bundles"));
             write_interop_release(&releases, "release-interop-01", &run, [probe; 3]);
@@ -2011,10 +2031,10 @@ mod tests {
         }
         // Deux sondes dans une même preuve : Control refuse lui-même de
         // l'émettre. L'enveloppe mêlée pour l'Analyzer se fabrique à la main
-        // à partir de `probe-01/envelope.json` (voir #10).
+        // à partir de `<sonde>/envelope.json` (voir #10).
         let mixed = root.join("mixed");
         write_interop_release(&mixed.join("releases"), "release-interop-mixed", &run,
-            [Some("probe-01"), Some("probe-02"), Some("probe-01")]);
+            [Some(probe_id.as_str()), Some(second_probe), Some(probe_id.as_str())]);
         assert_eq!(
             finalize_authorized_evidence_release(
                 &mixed.join("releases"),
