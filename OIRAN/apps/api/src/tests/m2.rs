@@ -107,6 +107,61 @@ fn probe_source_roots_are_checked_against_the_continuous_import_source_m3d2c() {
     );
 }
 
+/// M3d-2f-ii (ordre #10 7310486995) — avec `polaris.toml` déclarant la
+/// `source_root` de la sonde locale (égale à `OIRAN_CONTINUOUS_IMPORT_SOURCE`)
+/// et celle d'une sonde `probe-b`, le chargement accepte la source locale
+/// déclarée et démarre un worker par sonde : `continuous-lab-import` et
+/// `continuous-probe-b`.
+#[test]
+fn declared_probe_sources_start_one_worker_each_m3d2f() {
+    let root = temporary_directory("m3d2f-two-sources");
+    let source_a = root.join("collector-a");
+    let source_b = root.join("collector-b");
+    for source in [&source_a, &source_b] {
+        for interface in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(interface)).unwrap();
+        }
+    }
+    let body = format!(
+        "[[probes]]\nid = \"lab-a\"\nengine = \"pcap_rotating\"\nlocal = true\nsource_root = {:?}\n\n[[probes]]\nid = \"probe-b\"\nengine = \"pcap_rotating\"\nsource_root = {:?}\n",
+        source_a.display().to_string(),
+        source_b.display().to_string()
+    );
+    let mut config = config(&root);
+    config.polaris_config_path = Some(declare(&root, &body));
+    config.continuous_import_enabled = true;
+    config.continuous_native_capture = false;
+    config.continuous_import_source = Some(source_a.clone());
+    let state = AppState::load(config);
+    assert!(
+        state.is_ok(),
+        "chargement refusé : {:?}",
+        state.as_ref().err()
+    );
+    let state = state.unwrap();
+    let manager = &state.inner.capture_manager;
+    let local = manager.get(live_probe::CONTINUOUS_CAPTURE_ID);
+    let probe_b = manager.get("continuous-probe-b");
+    let _ = manager.stop("continuous-probe-b", "operator");
+    let _ = manager.stop(live_probe::CONTINUOUS_CAPTURE_ID, "operator");
+    for capture_id in [live_probe::CONTINUOUS_CAPTURE_ID, "continuous-probe-b"] {
+        for _ in 0..200 {
+            if !manager
+                .get(capture_id)
+                .is_some_and(|job| job.state.active())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    assert!(local.is_some_and(|job| job.probe_id == "lab-a"));
+    assert!(
+        probe_b.is_some_and(|job| job.probe_id == "probe-b"),
+        "le worker de probe-b doit être démarré"
+    );
+}
+
 fn fixture() -> PathBuf {
     workspace().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1")
 }
