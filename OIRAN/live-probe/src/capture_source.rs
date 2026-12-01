@@ -308,7 +308,10 @@ impl std::error::Error for LiveInterfaceError {}
 /// via `params()` et `fanout()` même quand la socket n'est pas
 /// ouverte (pour test unitaire + inspection /health).
 ///
-/// Snapshot `tp_drops` via `packet_statistics_v3()` (bench O1).
+/// Snapshot `tp_drops` via `PacketSource::counters()` (bench O1). X3b
+/// (CLAUDE1 7317230899) : `PACKET_STATISTICS` est remis à zéro à chaque
+/// lecture ; `counters()` en est le SEUL lecteur (`packet_statistics_v3`
+/// privé), sinon chaque lecteur ne verrait qu'une partie des pertes.
 pub struct LiveInterfaceSource {
     id: String,
     probe_id: String,
@@ -585,7 +588,7 @@ impl LiveInterfaceSource {
     /// réinitialisée côté noyau à chaque lecture — appeler
     /// périodiquement (p.ex. 1 Hz) pour un snapshot cumulé.
     #[cfg(target_os = "linux")]
-    pub fn packet_statistics_v3(&self) -> Result<(u32, u32, u32), LiveInterfaceError> {
+    fn packet_statistics_v3(&self) -> Result<(u32, u32, u32), LiveInterfaceError> {
         use std::os::fd::AsRawFd;
         let fd = self
             .socket_fd
@@ -624,7 +627,7 @@ impl LiveInterfaceSource {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn packet_statistics_v3(&self) -> Result<(u32, u32, u32), LiveInterfaceError> {
+    fn packet_statistics_v3(&self) -> Result<(u32, u32, u32), LiveInterfaceError> {
         Err(LiveInterfaceError::NonLinuxBuild)
     }
 
@@ -667,12 +670,18 @@ impl crate::packet_source::PacketSource for LiveInterfaceSource {
             }
             return Err(format!("LIVE_SOURCE_POLL: {error}"));
         }
-        // SAFETY: projection vivante tant que `self.ring` l'est ; le noyau
-        // n'écrit que les blocs qu'il tient (statut `TP_STATUS_KERNEL`).
-        let memory = unsafe { std::slice::from_raw_parts_mut(ring.address, ring.length) };
-        let mut walker =
-            crate::packet_source::TpacketRing::new(memory, block_size, block_nr, ring.next)
-                .map_err(str::to_owned)?;
+        // SAFETY: projection vivante tant que `self.ring` l'est ; seuls le
+        // noyau et l'anneau y accèdent, selon le protocole des statuts.
+        let mut walker = unsafe {
+            crate::packet_source::TpacketRing::from_raw(
+                ring.address,
+                ring.length,
+                block_size,
+                block_nr,
+                ring.next,
+            )
+        }
+        .map_err(str::to_owned)?;
         let drained = walker.drain(&mut self.counters, sink);
         ring.next = walker.next_block();
         let packets = drained?;

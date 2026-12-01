@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — in-line N3 capture, step X3b (programme X, CLAUDE1 review 7317230899)
+
+- `TpacketRing` holds the ring by raw pointer (`TpacketRing::from_raw`, `unsafe`; `new` keeps a safe constructor over owned memory for tests and benches): no Rust reference covers memory the kernel writes. Block status is read and written volatile; only a block handed to user space is viewed as a slice while it is read. `LiveInterfaceSource::poll` uses `from_raw` on its mapping.
+- New counter `SourceCounters::sink_aborted_packets`: packets of a block left undelivered after a sink error (the block is handed back and never re-read). `packets` and `bytes` now count packets the sink accepted.
+- `LiveInterfaceSource::packet_statistics_v3` is private: `PACKET_STATISTICS` resets on every read, so `PacketSource::counters()` must be its only reader (rule to be enforced again in X5 and X7).
+
 ## Unreleased — XDP program for the in-line N3 path, step X4a (programme X, order #10 7316872544 §3)
 
 - New directory `OIRAN/xdp-n3` (outside the Cargo workspace, `Cargo.lock` untouched): `bpf/xdp_n3.bpf.c` redirects GTP-U (UDP port 2152, source or destination) to the AF_XDP socket of its receive queue (`xsks` map, filled by the X4b loader; with no socket registered the redirect falls back to `XDP_PASS`) and passes everything else, control plane included. Counters `n3_stats` ([0] GTP-U, [1] passed) for X7. The classification is a pure function (`bpf/xdp_n3_classify.h`: Ethernet, one VLAN tag, IPv4 with options, IPv6 without extension headers; every read bounded) shared by the program and a host test.

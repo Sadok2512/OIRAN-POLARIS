@@ -13,6 +13,7 @@
 //! Aucun branchement ici : X5 relie ces sources à l'agrégation N3.
 
 use std::{
+    marker::PhantomData,
     path::Path,
     sync::atomic::{fence, Ordering},
     time::Duration,
@@ -50,6 +51,9 @@ pub struct SourceCounters {
     pub kernel_freezes: u64,
     /// Blocs de l'anneau refusés comme malformés (rendus au noyau).
     pub malformed_blocks: u64,
+    /// X3b — paquets d'un bloc non remis après une erreur du puits (le bloc
+    /// est rendu au noyau sans être relu).
+    pub sink_aborted_packets: u64,
 }
 
 /// Puits de paquets : une erreur arrête la remise et remonte de `poll`.
@@ -160,39 +164,75 @@ pub fn parse_tpacket_v3_block(
 /// Parcours d'un anneau TPACKET_V3 : les blocs rendus à l'utilisateur sont
 /// lus dans l'ordre de l'anneau à partir de `next`, puis rendus au noyau ;
 /// le parcours s'arrête au premier bloc encore tenu par le noyau.
+///
+/// X3b (CLAUDE1 7317230899, aliasing) — l'anneau est tenu par pointeur brut :
+/// aucune référence ne couvre la mémoire que le noyau écrit. Le statut d'un
+/// bloc est lu et écrit en volatile ; seul un bloc rendu à l'utilisateur est
+/// vu en tranche, le temps de sa lecture.
 pub struct TpacketRing<'a> {
-    memory: &'a mut [u8],
+    memory: *mut u8,
     block_size: usize,
     block_nr: usize,
     next: usize,
+    _memory: PhantomData<&'a mut [u8]>,
 }
 
 impl<'a> TpacketRing<'a> {
-    /// `memory` doit être aligné sur 8 octets et couvrir `block_size *
-    /// block_nr` octets ; `block_size` est un multiple de 8.
+    /// Anneau sur une mémoire possédée (tests, bancs). Mêmes conditions que
+    /// `from_raw`.
     pub fn new(
         memory: &'a mut [u8],
         block_size: usize,
         block_nr: usize,
         next: usize,
     ) -> Result<Self, &'static str> {
+        // SAFETY: la tranche couvre `memory.len()` octets valides, empruntés
+        // de façon exclusive pour `'a`.
+        unsafe {
+            Self::from_raw(
+                memory.as_mut_ptr(),
+                memory.len(),
+                block_size,
+                block_nr,
+                next,
+            )
+        }
+    }
+
+    /// Anneau sur une projection partagée avec le noyau. `address` doit être
+    /// aligné sur 8 octets et couvrir `block_size * block_nr` octets ;
+    /// `block_size` est un multiple de 8.
+    ///
+    /// # Safety
+    ///
+    /// `address..address + length` reste projeté pendant `'a`, et seuls le
+    /// noyau et cet anneau y accèdent, selon le protocole des statuts de bloc.
+    pub unsafe fn from_raw(
+        address: *mut u8,
+        length: usize,
+        block_size: usize,
+        block_nr: usize,
+        next: usize,
+    ) -> Result<Self, &'static str> {
         let covered = block_size
             .checked_mul(block_nr)
-            .is_some_and(|size| size <= memory.len());
-        if block_size < TPACKET_V3_BLOCK_HEADER_BYTES
+            .is_some_and(|size| size <= length);
+        if address.is_null()
+            || block_size < TPACKET_V3_BLOCK_HEADER_BYTES
             || block_size % 8 != 0
             || block_nr == 0
             || next >= block_nr
             || !covered
-            || memory.as_ptr() as usize % 8 != 0
+            || address as usize % 8 != 0
         {
             return Err("TPACKET_V3_RING_LAYOUT");
         }
         Ok(Self {
-            memory,
+            memory: address,
             block_size,
             block_nr,
             next,
+            _memory: PhantomData,
         })
     }
 
@@ -203,7 +243,8 @@ impl<'a> TpacketRing<'a> {
 
     /// Lit puis rend au noyau chaque bloc prêt ; un bloc malformé est compté
     /// et rendu sans être lu. Une erreur du puits rend d'abord le bloc en
-    /// cours (jamais relu), puis remonte.
+    /// cours (jamais relu), compte ses paquets non remis
+    /// (`sink_aborted_packets`), puis remonte.
     pub fn drain(
         &mut self,
         counters: &mut SourceCounters,
@@ -211,43 +252,44 @@ impl<'a> TpacketRing<'a> {
     ) -> Result<usize, String> {
         let mut packets = 0usize;
         for _ in 0..self.block_nr {
-            let start = self.next * self.block_size;
-            let status_at = start + BLOCK_STATUS_OFFSET;
-            // SAFETY: `status_at` est dans le bloc (`block_size` ≥ 48) et
-            // aligné sur 4 (mémoire et `block_size` alignés sur 8).
-            let status = unsafe {
-                std::ptr::read_volatile(self.memory.as_ptr().add(status_at) as *const u32)
-            };
+            // SAFETY: `start + block_size` ≤ longueur projetée (`from_raw`) ;
+            // le statut est dans le bloc (`block_size` ≥ 48) et aligné sur 4.
+            let block_start = unsafe { self.memory.add(self.next * self.block_size) };
+            let status_address = unsafe { block_start.add(BLOCK_STATUS_OFFSET) } as *mut u32;
+            let status = unsafe { std::ptr::read_volatile(status_address) };
             fence(Ordering::Acquire);
             if status & TP_STATUS_USER == 0 {
                 break;
             }
-            let (mut block_packets, mut block_bytes) = (0u64, 0u64);
-            let outcome = {
-                let block = &self.memory[start..start + self.block_size];
-                let mut counting = |packet: SourcePacket<'_>| {
-                    block_packets += 1;
-                    block_bytes += u64::from(packet.original_length);
-                    sink(packet)
+            let (mut accepted, mut accepted_bytes) = (0u64, 0u64);
+            let (outcome, announced) = {
+                // SAFETY: le bloc est rendu à l'utilisateur (statut lu
+                // ci-dessus) : le noyau ne l'écrit plus avant son retour.
+                let block = unsafe { std::slice::from_raw_parts(block_start, self.block_size) };
+                let announced = word(block, 12).map(u64::from).unwrap_or(0);
+                let mut counting = |packet: SourcePacket<'_>| -> Result<(), String> {
+                    let length = u64::from(packet.original_length);
+                    sink(packet)?;
+                    accepted += 1;
+                    accepted_bytes += length;
+                    Ok(())
                 };
-                parse_tpacket_v3_block(block, &mut counting)
+                (parse_tpacket_v3_block(block, &mut counting), announced)
             };
-            counters.packets += block_packets;
-            counters.bytes += block_bytes;
-            packets += block_packets as usize;
+            counters.packets += accepted;
+            counters.bytes += accepted_bytes;
+            packets += accepted as usize;
             fence(Ordering::Release);
-            // SAFETY: même adresse que la lecture ci-dessus.
-            unsafe {
-                std::ptr::write_volatile(
-                    self.memory.as_mut_ptr().add(status_at) as *mut u32,
-                    TP_STATUS_KERNEL,
-                );
-            }
+            // SAFETY: même adresse que la lecture du statut.
+            unsafe { std::ptr::write_volatile(status_address, TP_STATUS_KERNEL) };
             self.next = (self.next + 1) % self.block_nr;
             match outcome {
                 Ok(_) => {}
                 Err(BlockError::Malformed(_)) => counters.malformed_blocks += 1,
-                Err(BlockError::Sink(error)) => return Err(error),
+                Err(BlockError::Sink(error)) => {
+                    counters.sink_aborted_packets += announced.saturating_sub(accepted);
+                    return Err(error);
+                }
             }
         }
         Ok(packets)
