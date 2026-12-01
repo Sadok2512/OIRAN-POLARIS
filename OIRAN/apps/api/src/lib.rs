@@ -15161,6 +15161,63 @@ mod tests {
         assert_eq!(found["event_id"], first["event_id"]);
     }
 
+    /// X2a (ordre #10 7317860467) — deux époques N3 en ligne d'une même sonde,
+    /// même session, même numéro de paquet : deux `packet_id`, deux paquets
+    /// listés. Un `capture_id` en `sha256:` garde son `packet_id` historique.
+    #[test]
+    fn two_inline_n3_epochs_of_a_session_list_two_packets_x2a() {
+        let mut state = state();
+        let epochs = [
+            "n3:oiran-vprobe-n3-01:20261201T163500Z",
+            "n3:oiran-vprobe-n3-01:20261201T163600Z",
+        ];
+        let inner = Arc::get_mut(&mut state.inner).unwrap();
+        let session = inner
+            .flows
+            .iter()
+            .find(|(_, flow)| {
+                flow.events
+                    .iter()
+                    .filter(|event| !event.packet_references.is_empty())
+                    .count()
+                    >= 2
+            })
+            .map(|(session, _)| session.clone())
+            .expect("reference dataset must expose two referenced events");
+        let flow = inner.flows.get_mut(&session).unwrap();
+        let referenced = flow
+            .events
+            .iter_mut()
+            .filter(|event| !event.packet_references.is_empty());
+        for (event, epoch) in referenced.zip(epochs) {
+            event.capture_id = epoch.into();
+            event.packet_references.truncate(1);
+            event.packet_references[0].packet_number = 1;
+        }
+        let Json(page) = packets_page(
+            &state,
+            &ListQuery {
+                page_size: Some(100),
+                packet_number: Some(1),
+                ..ListQuery::default()
+            },
+        )
+        .unwrap();
+        let listed = page["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| epochs.contains(&row["capture_id"].as_str().unwrap_or("")))
+            .map(|row| row["packet_id"].as_str().unwrap().to_owned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(listed.len(), 2, "un paquet par époque : {listed:?}");
+        let reference = json!({"packet_number": 7});
+        let file = json!({"capture_id": format!("sha256:{}", "ab".repeat(32))});
+        assert_eq!(packet_id_for(&file, &reference), "pkt-abababababab-7");
+        let other = json!({"capture_id": "cap-certified"});
+        assert_eq!(packet_id_for(&other, &reference), "pkt-cap-certifie-7");
+    }
+
     #[tokio::test]
     async fn packet_dissect_resolves_a_listed_reference_and_classifies_failures() {
         let state = operator_state();

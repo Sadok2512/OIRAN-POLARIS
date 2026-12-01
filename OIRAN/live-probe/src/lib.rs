@@ -22594,6 +22594,43 @@ Content-Length: 0\r\n\
         assert_eq!(second.events_sha256, report.events_sha256);
     }
 
+    /// X2a (ordre #10 7317860467) — la reprise et la réparation ne savent lire
+    /// que des captures `sha256:` : un jeu qui porte une époque N3 en ligne est
+    /// refusé, à plat ou en fragment, et rien n'est modifié.
+    #[test]
+    fn repair_and_recovery_refuse_an_inline_n3_dataset_x2a() {
+        let line =
+            "{\"event_id\":\"evt-n3\",\"capture_id\":\"n3:oiran-vprobe-n3-01:20261201T163500Z\"}\n";
+        for events in ["oiran_events.jsonl", "event-shards/shard-0.jsonl"] {
+            let root = temporary_root("x2a-inline-n3-refused");
+            let base = root.join(CONTINUOUS_CAPTURE_ID);
+            let dataset = base.join("dataset");
+            let staging = base.join(".dataset-next");
+            fs::create_dir_all(dataset.join("event-shards")).unwrap();
+            fs::create_dir_all(&staging).unwrap();
+            fs::write(staging.join("scratch"), b"x").unwrap();
+            fs::write(dataset.join("oiran_events.jsonl"), "").unwrap();
+            fs::write(dataset.join(events), line).unwrap();
+            let recovery = recover_repair_staging(&root).err().unwrap_or_default();
+            let untouched = staging.join("scratch").is_file()
+                && !base.join("import_state.json").exists()
+                && fs::read_to_string(dataset.join(events)).unwrap() == line;
+            let repair = fresh_manager_for_restore(&root)
+                .repair_partial_imports(true, None)
+                .err()
+                .unwrap_or_default();
+            assert_eq!(
+                (
+                    recovery.starts_with("RECOVERY_REFUSED_INLINE_N3_DATASET"),
+                    untouched,
+                    repair.starts_with("REPAIR_REFUSED_INLINE_N3_DATASET"),
+                ),
+                (true, true, true),
+                "{events}: reprise={recovery} réparation={repair}"
+            );
+        }
+    }
+
     /// 2.9.17 (#9 comment 6739207609) + 2.9.17-fu (#9 comment
     /// 6740035832) — Preuve de reprise sûre après l'OOM d'une
     /// passe réelle ET reconstruction de l'import_state à partir
