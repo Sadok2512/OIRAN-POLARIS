@@ -68,10 +68,40 @@ impl EpochBoundaries {
         self.followed.is_empty()
     }
 
-    // Preuve : rien n'est suivi.
+    /// Une époque se clôt : à appeler avant `finish`, une fois par époque.
     pub fn close_epoch(&mut self, aggregator: &RtpFlowAggregator) {
-        let _ = (aggregator.sequence_edges().count(), MAX_DROPOUT);
-        let _ = (self.max_flows, self.idle_ns, self.newest_ns);
+        let mut opened = Vec::new();
+        for (key, edges) in aggregator.sequence_edges() {
+            self.newest_ns = self.newest_ns.max(Some(edges.last_ns));
+            let Some(last) = self.followed.get_mut(key) else {
+                opened.push((key, edges));
+                continue;
+            };
+            let (last_sequence, last_ns) = *last;
+            *last = (edges.last_sequence, edges.last_ns);
+            // Trop silencieux entre les deux : un autre usage des mêmes clés.
+            if edges.first_ns.saturating_sub(last_ns) > self.idle_ns {
+                continue;
+            }
+            self.counters.crossed += 1;
+            match edges.first_sequence.wrapping_sub(last_sequence) {
+                advance @ 1..=MAX_DROPOUT => self.counters.lost += u64::from(advance) - 1,
+                _ => self.counters.discontinuities += 1,
+            }
+        }
+        if let Some(newest_ns) = self.newest_ns {
+            let idle_ns = self.idle_ns;
+            self.followed
+                .retain(|_, (_, last_ns)| newest_ns.saturating_sub(*last_ns) <= idle_ns);
+        }
+        for (key, edges) in opened {
+            if self.followed.len() < self.max_flows {
+                let last = (edges.last_sequence, edges.last_ns);
+                self.followed.insert(key.clone(), last);
+            } else {
+                self.counters.unfollowed += 1;
+            }
+        }
     }
 }
 
