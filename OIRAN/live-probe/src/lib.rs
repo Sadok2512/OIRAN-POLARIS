@@ -994,6 +994,9 @@ pub struct ProbeIdentity {
     /// continu, par sonde (`polaris.toml`, `source_root`). Vide sans
     /// configuration. Aucun worker ne la lit encore (M3d-2c).
     sources: BTreeMap<String, PathBuf>,
+    /// P20 — le worker local garde la lecture vTAP d'une installation sans
+    /// configuration. Seulement si aucune sonde vTAP n'est déclarée.
+    inherit_vtap: bool,
 }
 
 impl Default for ProbeIdentity {
@@ -1003,6 +1006,7 @@ impl Default for ProbeIdentity {
             declared: BTreeSet::from([LEGACY_LOCAL_PROBE_ID.into()]),
             vtap: None,
             sources: BTreeMap::new(),
+            inherit_vtap: false,
         }
     }
 }
@@ -1022,7 +1026,19 @@ impl ProbeIdentity {
             declared,
             vtap: Some(vtap),
             sources: BTreeMap::new(),
+            inherit_vtap: false,
         }
+    }
+
+    /// P20 — sans effet si une sonde vTAP est déclarée (que le chargeur de
+    /// `polaris.toml` refuse).
+    pub fn with_inherited_vtap(mut self, inherit: bool) -> Self {
+        self.inherit_vtap = inherit && self.vtap_out_dirs().next().is_none();
+        self
+    }
+
+    pub fn inherits_vtap(&self) -> bool {
+        self.inherit_vtap
     }
 
     /// M3d-2a — racines source par sonde, validées par le chargeur de
@@ -1062,6 +1078,10 @@ impl ProbeIdentity {
     }
 
     fn allows_vtap(&self, directory: &Path, probe_id: Option<&str>) -> bool {
+        // P20 — seul le worker local a alors des répertoires vTAP.
+        if self.inherit_vtap {
+            return true;
+        }
         self.vtap.as_ref().is_none_or(|sources| {
             probe_id.and_then(|id| sources.get(id)).is_some_and(|path| {
                 match (path.canonicalize(), directory.canonicalize()) {
@@ -2695,10 +2715,14 @@ impl CaptureManager {
         // le refus M3a `CONTINUOUS_IMPORT_MULTIPLE_VTAP_SOURCES`). Sans
         // `polaris.toml`, le local garde `OIRAN_VTAP_OUT_DIRS` et un autre
         // worker n'en lit aucun.
-        if let Some(sources) = &self.probe_identity.vtap {
-            config.vtap_out_dirs = sources.get(&worker.probe_id).cloned().into_iter().collect();
-        } else if !is_local {
-            config.vtap_out_dirs.clear();
+        // P20 — `inherit_vtap` : le local garde sa lecture, comme sans fichier.
+        let inherits = is_local && self.probe_identity.inherits_vtap();
+        match &self.probe_identity.vtap {
+            Some(sources) if !inherits => {
+                config.vtap_out_dirs = sources.get(&worker.probe_id).cloned().into_iter().collect();
+            }
+            _ if !is_local => config.vtap_out_dirs.clear(),
+            _ => {}
         }
         // M3d-2h-ii (réserve R5) — un worker vTAP seul ne balaie pas sa
         // source : seules ses bornes sont validées, un `out_dir` absent est
@@ -15609,6 +15633,70 @@ mod tests {
             local_vtap_dirs.is_empty(),
             "le local lit {local_vtap_dirs:?}"
         );
+    }
+
+    /// P20 (ordre #10 7326042179 §3) — avec la clé, le worker local lit les
+    /// répertoires vTAP comme sans configuration, quelle que soit la sonde du
+    /// manifeste ; sans elle, aucun. Une autre sonde n'en lit jamais.
+    #[test]
+    fn the_local_worker_keeps_its_vtap_reading_when_asked_p20() {
+        let local_dirs = |identity: Option<ProbeIdentity>| {
+            let root = temporary_root("p20-inherit-vtap");
+            let source = temporary_root("p20-inherit-vtap-source");
+            let (vtap, other) = (root.join("vtap"), root.join("other"));
+            for name in ["N2", "N3", "N4"] {
+                fs::create_dir_all(source.join(name)).unwrap();
+                fs::create_dir_all(other.join(name)).unwrap();
+            }
+            fs::create_dir_all(&vtap).unwrap();
+            let key = root.join(".oiran-pseudonym.key");
+            let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
+            let mut manager = manager.unwrap();
+            if let Some(identity) = identity {
+                manager = manager.with_probe_identity(identity);
+            }
+            let mut config = ContinuousImportConfig::bounded(source.to_path_buf());
+            config.vtap_out_dirs = vec![vtap.clone()];
+            let mut seen = Vec::new();
+            manager.start_continuous_import(config.clone()).unwrap();
+            let state = manager.local_worker_state();
+            seen.push(state.vtap_dirs.lock().unwrap().clone());
+            let mut captures = vec![CONTINUOUS_CAPTURE_ID.to_owned()];
+            if manager.probe_identity().is_configured() {
+                config.source_root = other;
+                let job = manager.start_continuous_import_for_probe("probe-b", config);
+                captures.push(job.unwrap().capture_id);
+                let worker = manager.continuous_worker_for_capture(&captures[1]).unwrap();
+                let state = manager.worker_state(&worker).unwrap();
+                seen.push(state.vtap_dirs.lock().unwrap().clone());
+            }
+            for capture in &captures {
+                let _ = manager.stop(capture, "operator");
+                wait_for(|| manager.get(capture).is_some_and(|job| !job.state.active()));
+            }
+            let counts = seen.iter().map(Vec::len).collect::<Vec<_>>();
+            let allowed = ["lab-vtap", "probe-a"]
+                .map(|probe| manager.probe_identity().allows_vtap(&vtap, Some(probe)));
+            (counts, allowed)
+        };
+        let configured = || {
+            ProbeIdentity::configured(
+                Some(("probe-a".to_owned(), true)),
+                BTreeSet::from(["probe-a".to_owned(), "probe-b".to_owned()]),
+                BTreeMap::new(),
+            )
+        };
+        assert_eq!(local_dirs(None), (vec![1], [true, true]));
+        let kept = configured().with_inherited_vtap(true);
+        assert_eq!(local_dirs(Some(kept)), (vec![1, 0], [true, true]));
+        assert_eq!(local_dirs(Some(configured())), (vec![0, 0], [false, false]));
+        // Une sonde vTAP déclarée l'emporte.
+        let declared = ProbeIdentity::configured(
+            Some(("probe-a".to_owned(), true)),
+            BTreeSet::from(["probe-a".to_owned(), "lab-vtap".to_owned()]),
+            BTreeMap::from([("lab-vtap".to_owned(), PathBuf::from("/absent"))]),
+        );
+        assert!(!declared.with_inherited_vtap(true).inherits_vtap());
     }
 
     /// M3d-1a-i — le worker local est exactement l'identité historique :

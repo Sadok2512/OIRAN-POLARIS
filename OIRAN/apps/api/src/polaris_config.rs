@@ -67,6 +67,13 @@ pub struct ProbeConfig {
     pub local: bool,
     #[serde(default)]
     pub stamp_events: bool,
+    /// P20 (ordre #10 7326042179 §3) — sonde locale seulement, et seulement si
+    /// aucune sonde vTAP n'est déclarée : le worker local garde la lecture vTAP
+    /// d'une installation sans `polaris.toml` (`OIRAN_VTAP_OUT_DIRS`, sinon
+    /// `/var/lib/oiran/vtap`, toute sonde de manifeste). Absente : un fichier
+    /// sans sonde vTAP arrête cette lecture.
+    #[serde(default)]
+    pub inherit_vtap: bool,
     #[serde(default)]
     pub legacy_event_probe_ids: Vec<String>,
     #[serde(default)]
@@ -217,7 +224,10 @@ impl PolarisConfig {
                     .map(|root| (probe.id.clone(), comparable_root(root)))
             })
             .collect();
-        live_probe::ProbeIdentity::configured(local, declared, vtap).with_source_roots(sources)
+        let inherit_vtap = self.probes.iter().any(|probe| probe.inherit_vtap);
+        live_probe::ProbeIdentity::configured(local, declared, vtap)
+            .with_source_roots(sources)
+            .with_inherited_vtap(inherit_vtap)
     }
 
     /// M3d-2c-i (compléments CLAUDE1 7310621449, cœur 7310796073 §4) — règles
@@ -319,6 +329,23 @@ impl PolarisConfig {
         if !self.probes.iter().any(|probe| probe.local) {
             return Err(PolarisConfigError::InvalidProbeIdentity("missing local = true probe"));
         }
+        // P20 — la clé n'a qu'un sens : garder la lecture vTAP du worker local.
+        if self.probes.iter().any(|probe| probe.inherit_vtap) {
+            let mut inheriting = self.probes.iter().filter(|probe| probe.inherit_vtap);
+            if inheriting.any(|probe| !probe.local) {
+                return Err(PolarisConfigError::InvalidProbeIdentity(
+                    "inherit_vtap on a nonlocal probe",
+                ));
+            }
+            let vtap = Some(live_probe::capture_source::CaptureSourceKind::Vtap);
+            if self.probes.iter().any(|probe| {
+                live_probe::capture_source::CaptureSourceKind::parse(&probe.engine) == vtap
+            }) {
+                return Err(PolarisConfigError::InvalidProbeIdentity(
+                    "inherit_vtap with a declared vtap probe",
+                ));
+            }
+        }
         // M3d-2h-ii (7311330570 §3) — plusieurs sondes vTAP : chacune a son
         // worker (refus M3a « more than one vtap probe » levé).
         validate_source_roots(&self.probes)
@@ -419,6 +446,38 @@ mod tests {
             PolarisConfig::load_from_str(text, &tmp_path("empty")),
             Err(PolarisConfigError::InvalidProbeIdentity("missing local = true probe"))
         ));
+    }
+
+    /// P20 — clé lue, transmise, et refusée là où elle n'a pas de sens.
+    #[test]
+    fn inherit_vtap_is_for_the_local_probe_without_any_vtap_probe_p20() {
+        let load = |local: &str, other: &str| {
+            let text = format!(
+                "[[probes]]\nid = \"probe-a\"\nengine = \"pcap_rotating\"\nlocal = true\n{local}\n\
+                 [[probes]]\nid = \"probe-b\"\n{other}\n"
+            );
+            PolarisConfig::load_from_str(&text, &tmp_path("p20"))
+                .map(|config| config.probe_identity().inherits_vtap())
+                .map_err(|error| error.to_string())
+        };
+        let plain = "engine = \"pcap_rotating\"";
+        assert_eq!(load("", plain), Ok(false));
+        assert_eq!(load("inherit_vtap = false", plain), Ok(false));
+        assert_eq!(load("inherit_vtap = true", plain), Ok(true));
+        let nonlocal = load("", "engine = \"pcap_rotating\"\ninherit_vtap = true");
+        let refused = "polaris.toml: inherit_vtap on a nonlocal probe";
+        assert_eq!(nonlocal, Err(refused.to_owned()));
+        let vtap = "engine = \"vtap\"\nout_dir = \"/absent\"";
+        assert_eq!(load("", vtap), Ok(false));
+        let refused = "polaris.toml: inherit_vtap with a declared vtap probe";
+        assert_eq!(load("inherit_vtap = true", vtap), Err(refused.to_owned()));
+        // La sonde locale elle-même déclarée vTAP.
+        let text = "[[probes]]\nid = \"probe-a\"\nengine = \"vtap\"\nout_dir = \"/absent\"\n\
+                    local = true\ninherit_vtap = true\n";
+        let own = PolarisConfig::load_from_str(text, &tmp_path("p20-own"));
+        let own = own.map(|_| ()).map_err(|error| error.to_string());
+        assert_eq!(own, Err(refused.to_owned()));
+        assert!(load("inherit_vtap = \"yes\"", plain).is_err());
     }
 
     #[test]
