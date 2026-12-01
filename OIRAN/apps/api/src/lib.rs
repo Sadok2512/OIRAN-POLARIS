@@ -15499,6 +15499,17 @@ mod tests {
         path: &FsPath,
         numbers: &[u64],
     ) -> Vec<(StatusCode, Value)> {
+        let route = |number: u64| format!("/api/v1/packets/{capture_id}/{number}/dissect");
+        inline_n3_answers(capture_id, path, numbers, route).await
+    }
+
+    /// Réponses de `route` pour chacun de ces paquets.
+    async fn inline_n3_answers(
+        capture_id: &str,
+        path: &FsPath,
+        numbers: &[u64],
+        route: impl Fn(u64) -> String,
+    ) -> Vec<(StatusCode, Value)> {
         let mut state = operator_state();
         let mut flow = state
             .inner
@@ -15535,7 +15546,7 @@ mod tests {
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .uri(format!("/api/v1/packets/{capture_id}/{number}/dissect"))
+                        .uri(route(*number))
                         .header(header::AUTHORIZATION, "Bearer test-operator-token")
                         .body(Body::empty())
                         .unwrap(),
@@ -15565,6 +15576,46 @@ mod tests {
             let done = [StatusCode::OK, StatusCode::NOT_IMPLEMENTED];
             assert!(!kept || done.contains(&status), "{status}");
         }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// P14 (ordre #10 7325548285) — un paquet d'époque dit ce qu'est son
+    /// numéro et s'il est gardé ; un paquet de fichier ne change pas.
+    #[tokio::test]
+    async fn an_inline_n3_packet_says_what_it_is_p14() {
+        let directory = temporary_directory("p14");
+        let path = directory.join("epoch.pcapng");
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        inline_n3_epoch_file(&path, epoch);
+        let route = |number: u64| {
+            let (event, reference) = (
+                json!({ "capture_id": epoch }),
+                json!({ "packet_number": number }),
+            );
+            format!("/api/v1/packets/{}", packet_id_for(&event, &reference))
+        };
+        let answers = inline_n3_answers(epoch, &path, &[1, 4], route).await;
+        for ((status, body), wanted) in answers.into_iter().zip(["NOT_KEPT", "KEPT"]) {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let packet = &body["data"];
+            assert_eq!(packet["source_state"], wanted);
+            assert_eq!(packet["packet_number_kind"], "EPOCH_ARRIVAL_ORDER");
+            assert!(packet["byte_offset"].is_null());
+        }
+        let dissected = inline_n3_dissections(epoch, &path, &[5]).await.remove(0);
+        // Le texte de tshark montre le rang : la réponse le dit (avec tshark).
+        if dissected.0 == StatusCode::OK {
+            let data = &dissected.1["data"];
+            assert_eq!(data["packet_number"], 5);
+            assert_eq!(data["frame_number"], 2);
+        }
+        let file = packet_value_for(
+            &json!({ "capture_id": "sha256:file-capture" }),
+            &json!({ "packet_number": 7, "byte_offset": 420 }),
+        );
+        assert_eq!(file["byte_offset"], 420);
+        assert!(file.get("packet_number_kind").is_none());
+        assert!(file.get("source_state").is_none());
         fs::remove_dir_all(directory).unwrap();
     }
 
