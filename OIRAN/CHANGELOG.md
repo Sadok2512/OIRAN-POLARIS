@@ -3,6 +3,8 @@
 ## Unreleased — multi-probe supervision in `/health` (lot M3d-3b, order #10 7314905888 §2)
 
 - With **more than one** continuous worker, `/health` gains `data.continuous_workers[]`: `capture_id`, `probe_id`, `dataset_id`, `state` (the worker job state, `null` if never started) and `vtap_only`, sorted by `capture_id`. A non-local worker that is blocked or failed is now visible here, not only on its own job (M3d-2 open item, CLAUDE1 7311239705 remark 1). With a single worker the field is absent: the single-probe shape of `/health` is unchanged. `CaptureManager::continuous_workers()`.
+- Declared (CLAUDE1 7315079199): the threshold counts **registered** workers (table entries), not started ones; a registration without a job would show up with `state: null`. No effect in practice (fail-closed start; offline tools run in another process).
+- Step 3c (web): the Probe Manager "Multi-probe contract preserved" card lists the continuous workers from `/health` when there is more than one (probe, capture, state, vTAP, link to the dataset sessions). The `/health` query never gates the page; with a single worker the card is unchanged.
 
 ## Unreleased — multi-probe continuous import, step 2a (lot M3d-2, order #10 7310486995)
 

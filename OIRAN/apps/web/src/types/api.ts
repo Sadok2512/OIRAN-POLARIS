@@ -35,3 +35,13 @@ export interface AuthState { authenticated:boolean; role:string; permissions:str
 export interface CaptureRequest { probe_id:string;name:string;interfaces:string[];duration_seconds:number;max_bytes:number;rotation_files:number;profile:string;optional_filter:null;capture_group_id?:string|null;scenario_id?:string|null }
 export interface CaptureValidation { authorization:string;validation:{valid:boolean;capture_control_available:boolean;state:string;interfaces:CaptureInterface[];disk_decision:{state:string};budget:{allowed:boolean;reserved_bytes:number};blockers:string[]} }
 export interface CaptureContext { capture:Capture; dataset:Dataset|null; datasets?:Dataset[]; resolution:'SESSIONS_AVAILABLE'|'NO_RECONSTRUCTED_SESSIONS'|'DATASET_UNAVAILABLE'; session_ids:{dataset_id:string;session_id:string}[]; reason:string }
+
+/** M3d-3b — one continuous worker as listed by `/health` (`data.continuous_workers`),
+ *  present only when the Analyzer runs more than one worker. */
+export interface ContinuousWorker {
+  capture_id: string;
+  probe_id: string;
+  dataset_id: string;
+  state: string | null;
+  vtap_only: boolean;
+}
