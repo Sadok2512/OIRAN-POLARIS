@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — retention of the joined copies, step X4c-3c (programme X, F2, order #10 7327213866)
+
+- A joined copy outside the retention window of its control dataset leaves it without archive (the original stays in its N3 dataset), and counts among the removed captures, so that the membership fast path does not copy a call flow made of it. An epoch outside the window is never joined. Epochs of ordinary shards stay, as before. **Not to be put in service before Sadok decides on the removal of these copies**; nothing joins epochs by default.
+
 ## Unreleased — published N3 epochs joined to a control dataset, step X4c-3b (programme X, order #10 7327213866)
 
 - Inactive: nothing declares a join source yet, and its bounds are zero by default. The cycle of a control worker copies the last published epochs of its paired N3 dataset, checked as by that dataset, into a joined shard of its own (`shard-joined-…`), once (`joined:<name>` in `checksums`). Last epochs only, joined events bounded, every refusal counted, nothing purged. `LiveDataset::joined_event_count` gives what the dataset totals must not count twice.

@@ -3311,7 +3311,7 @@ impl CaptureManager {
         }
         // X4c-3b — ses arêtes se recalculeraient sans l'appariement déclaré.
         let mut shards = source_dataset.event_shards.iter();
-        if shards.any(|shard| shard.path.starts_with(JOINED_SHARD_PREFIX)) {
+        if shards.any(is_joined) {
             return Err("DERIVED_SOURCE_JOINED".into());
         }
         let source_manifest_bytes = fs::read(source_root.join("capture_manifest.json"))
@@ -12667,9 +12667,13 @@ fn retention_cutoff_epoch_s() -> Option<u64> {
 /// la rétention retire, et le nombre d'époques N3 en ligne (`n3:`) qu'elle
 /// garde. P6-bis (ordre #10 7325873514) : leur archive ne se restaurerait pas
 /// (P6), et leur suppression n'est pas décidée.
+///
+/// X4c-3c (F2) — `joined` : captures qui ne sont ici que des copies jointes ;
+/// elles sortent comme les autres, l'original restant au jeu N3.
 fn stale_captures<'a>(
     ends: impl IntoIterator<Item = (&'a str, u64)>,
     cutoff: u64,
+    joined: &BTreeSet<String>,
 ) -> (BTreeSet<String>, usize) {
     let (inline, stale) = ends
         .into_iter()
@@ -12677,6 +12681,7 @@ fn stale_captures<'a>(
         .map(|(capture_id, _)| capture_id.to_owned())
         .partition::<BTreeSet<String>, _>(|capture_id| {
             capture_id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX)
+                && !joined.contains(capture_id)
         });
     (stale, inline.len())
 }
@@ -12746,7 +12751,7 @@ fn archive_stale_captures(
     }
     let capture_end = scan_capture_ends(events_path)?;
     let ends = capture_end.iter().map(|(cid, end)| (cid.as_str(), *end));
-    let (stale, inline_n3_kept) = stale_captures(ends, cutoff);
+    let (stale, inline_n3_kept) = stale_captures(ends, cutoff, &BTreeSet::new());
     if stale.is_empty() {
         return Ok(inline_n3_kept);
     }
@@ -12955,7 +12960,15 @@ fn join_published_epochs(
                 continue;
             }
         };
+        // X4c-3c — une époque hors fenêtre n'est jamais jointe. Identités de même
+        // sonde et de largeur fixe : l'ordre du texte est celui du temps.
+        let window = retention_cutoff_epoch_s();
+        let probe = &source.epochs.probe_id;
+        let oldest = window.and_then(|start| n3_epoch::n3_epoch_capture_id(probe, start));
         for (name, epoch) in epochs {
+            if oldest.as_ref().is_some_and(|oldest| epoch < *oldest) {
+                continue;
+            }
             let key = format!("joined:{name}");
             if prior.is_some_and(|dataset| dataset.checksums.contains_key(&key)) {
                 continue;
@@ -13002,12 +13015,17 @@ fn join_published_epochs(
 /// X4c-3b — fragments joints d'un jeu de contrôle, reconnus à leur nom.
 const JOINED_SHARD_PREFIX: &str = "event-shards/shard-joined-";
 
+/// Le fragment ne porte que des copies d'époques d'un jeu N3.
+fn is_joined(shard: &EventShard) -> bool {
+    shard.path.starts_with(JOINED_SHARD_PREFIX)
+}
+
 impl LiveDataset {
     /// X4c-3b (F1) — événements joints, à retirer des totaux de jeux : ils sont
     /// aussi dans leur jeu N3.
     pub fn joined_event_count(&self) -> usize {
         let joined = self.event_shards.iter();
-        let joined = joined.filter(|shard| shard.path.starts_with(JOINED_SHARD_PREFIX));
+        let joined = joined.filter(|shard| is_joined(shard));
         joined.map(|shard| shard.event_count).sum()
     }
 }
@@ -13081,7 +13099,21 @@ fn apply_incremental_retention(
         let end = capture_ends.entry(capture_id.as_str()).or_default();
         *end = (*end).max(shard_end);
     }
-    let (stale, inline_n3_kept) = stale_captures(capture_ends, cutoff);
+    // X4c-3c — captures `n3:` portées par des fragments joints seulement.
+    let captures = |joined: bool| {
+        shards
+            .iter()
+            .filter(move |shard| is_joined(shard) == joined)
+            .flat_map(|shard| shard.capture_ends.keys())
+    };
+    let own = captures(false).collect::<BTreeSet<_>>();
+    let joined = captures(true)
+        .filter(|capture| {
+            capture.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX) && !own.contains(capture)
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let (stale, inline_n3_kept) = stale_captures(capture_ends, cutoff, &joined);
     outcome.inline_n3_kept = inline_n3_kept;
     outcome.stale_captures = stale.len();
     outcome.stale = stale.clone();
@@ -13100,7 +13132,10 @@ fn apply_incremental_retention(
         );
         return Ok(outcome);
     }
-    let archive_enabled = retention_archive_enabled();
+    // X4c-3c — une copie jointe n'est jamais archivée.
+    let archivable = stale.iter().filter(|capture| !joined.contains(*capture));
+    let archivable = archivable.cloned().collect::<Vec<_>>();
+    let archive_enabled = retention_archive_enabled() && !archivable.is_empty();
     let now_s = SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_secs()).unwrap_or(0);
     let capture_list_sha = sha256_hex(stale.iter().cloned().collect::<Vec<_>>().join("\n").as_bytes());
     let archive_id = format!("{now_s}-{}", &capture_list_sha[..16]);
@@ -13136,6 +13171,7 @@ fn apply_incremental_retention(
             let mut retained_bytes = 0u64;
             let mut retained_count = 0usize;
             let mut archived_count = 0usize;
+            let mut joined_count = 0usize;
             let mut retained_ends: BTreeMap<String, u64> = BTreeMap::new();
             let reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, fs::File::open(&source).map_err(display_error)?);
             for line in reader.lines() {
@@ -13146,7 +13182,9 @@ fn apply_incremental_retention(
                 let value: serde_json::Value = serde_json::from_str(&line)
                     .map_err(|error| format!("CONTINUOUS_ARCHIVE_PARSE_FAILED: {error}"))?;
                 let cid = value.get("capture_id").and_then(serde_json::Value::as_str).unwrap_or("");
-                if stale.contains(cid) {
+                if stale.contains(cid) && joined.contains(cid) {
+                    joined_count += 1;
+                } else if stale.contains(cid) {
                     if let Some(writer) = archive_writer.as_mut() {
                         writer.write_all(line.as_bytes()).and_then(|_| writer.write_all(b"\n"))
                             .map_err(|error| format!("CONTINUOUS_ARCHIVE_WRITE_FAILED: body: {error}"))?;
@@ -13167,7 +13205,7 @@ fn apply_incremental_retention(
                     }
                 }
             }
-            let processed = archived_count + retained_count;
+            let processed = archived_count + joined_count + retained_count;
             if processed != shard.event_count {
                 return Err(format!(
                     "CONTINUOUS_RETENTION_CONSERVATION_FAILED: shard={} expected={} processed={processed} archived={archived_count} retained={retained_count}",
@@ -13175,13 +13213,14 @@ fn apply_incremental_retention(
                 ));
             }
             outcome.events_archived += archived_count as u64;
+            outcome.joined_removed += joined_count as u64;
             retained_writer.flush().map_err(display_error)?;
             retained_writer.get_ref().sync_all().map_err(display_error)?;
             drop(retained_writer);
             let mut lineage = RetentionReplacement {
                 predecessor: shard.into(),
                 successor: None,
-                archive_id: archive_enabled.then(|| archive_id.clone()),
+                archive_id: (archive_enabled && archived_count > 0).then(|| archive_id.clone()),
                 archived_event_count: if archive_enabled { archived_count } else { 0 },
             };
             if retained_count == 0 {
@@ -13191,7 +13230,12 @@ fn apply_incremental_retention(
                 continue;
             }
             let sha = retained_hash.finish_hex();
-            let name = format!("event-shards/shard-retained-{}.jsonl", &sha[..16]);
+            // X4c-3c — un fragment joint le reste.
+            let name = if is_joined(shard) {
+                format!("{JOINED_SHARD_PREFIX}retained-{}.jsonl", &sha[..16])
+            } else {
+                format!("event-shards/shard-retained-{}.jsonl", &sha[..16])
+            };
             replacements.push((tmp, dataset_dir.join(&name)));
             outcome.shards_rewritten += 1;
             outcome.bytes_rewritten += retained_bytes;
@@ -13243,7 +13287,7 @@ fn apply_incremental_retention(
             "created_epoch_s": now_s,
             "cutoff_epoch_s": cutoff,
             "retention_days": retention_days(),
-            "captures": stale.iter().collect::<Vec<_>>(),
+            "captures": archivable,
             "event_count": outcome.events_archived,
             "events_sha256": archive_sha256,
             "schema_version": "2.7.27",
@@ -13264,6 +13308,7 @@ fn apply_incremental_retention(
             "capture_count": stale.len(),
             "inline_n3_captures_kept": inline_n3_kept,
             "event_count_archived": outcome.events_archived,
+            "joined_events_removed": outcome.joined_removed,
             "shards_dropped": outcome.shards_dropped,
             "shards_rewritten": outcome.shards_rewritten,
             "bytes_rewritten": outcome.bytes_rewritten,
