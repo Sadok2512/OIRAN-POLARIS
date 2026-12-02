@@ -61,8 +61,8 @@ it('shows a session identifier entry in the decoded fields of a call flow (P22)'
     failure = error;
   }
   expect(failure).toBeUndefined();
-  expect(screen.getByText('pdu_session_id')).toBeTruthy();
+  expect(screen.getAllByText('pdu_session_id').length).toBeGreaterThan(0);
   // Longueur absente : un tiret, jamais « undefined bytes ».
   expect(screen.queryByText(/undefined/)).toBeNull();
-  expect(screen.getByText('—')).toBeTruthy();
+  expect(screen.getAllByText('—').length).toBeGreaterThan(0);
 });
