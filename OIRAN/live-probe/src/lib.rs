@@ -25661,7 +25661,8 @@ Content-Length: 0\r\n\
         let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
         let key = PseudonymKey::from_bytes([7; 32]);
         let events_dir = directory.to_path_buf();
-        let mut writer = crate::n3_writer::EpochWriter::new(inline, events_dir, stamp, key, limits);
+        let writer = crate::n3_writer::EpochWriter::new(inline, events_dir, stamp, key, limits);
+        let mut writer = writer.unwrap();
         let batches = minutes.iter().map(|minute| x5a_minute(*minute)).collect();
         let mut source = X5aSource {
             batches,
@@ -25718,6 +25719,20 @@ Content-Length: 0\r\n\
         assert_eq!(writer.counters(), &expected);
     }
 
+    /// X5-a (CLAUDE1 7337733525 §2) — une source ne dit pas l'interface de ses
+    /// paquets : un écrivain n'en lit qu'une.
+    #[test]
+    fn a_writer_reads_one_interface_x5a() {
+        let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+        config.link_types = vec![1, 1];
+        let inline = crate::n3_inline::InlineN3::new(config).unwrap();
+        let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let events_dir = PathBuf::from("epochs");
+        let writer = crate::n3_writer::EpochWriter::new(inline, events_dir, stamp, key, X5A_ALL);
+        assert_eq!(writer.err().as_deref(), Some("N3_WRITER_INTERFACES"));
+    }
+
     /// X5-a (P7) — une erreur de la source termine l'écrivain, qui clôt ses
     /// époques et ne la relit plus.
     #[test]
@@ -25740,13 +25755,15 @@ Content-Length: 0\r\n\
     #[test]
     fn one_failed_epoch_does_not_stop_the_next_x5a() {
         let root = temporary_root("x5a-errors");
-        // Minute 0 : le provisoire du pcapng est un répertoire, l'écriture échoue.
-        let (_, pcap, _) = x5a_files(&root, 0);
+        // Minute 0 : ses événements existent déjà (E1). Elle seule se ferme au
+        // tour de la minute 2 ; la fin de la source rend ensuite [1, 2] ensemble.
+        let (_, _, events) = x5a_files(&root, 0);
+        fs::write(&events, b"before").unwrap();
+        // Minute 1 : le provisoire du pcapng est un répertoire, l'écriture échoue
+        // dans la même liste que la minute 2 (CLAUDE1 7337733525).
+        let (_, pcap, _) = x5a_files(&root, 1);
         let name = pcap.file_name().unwrap().to_str().unwrap();
         fs::create_dir(root.join(format!(".{name}.tmp"))).unwrap();
-        // Minute 1 : ses événements existent déjà (E1).
-        let (_, _, events) = x5a_files(&root, 1);
-        fs::write(&events, b"before").unwrap();
         let (writer, _) = x5a_run(&root, X5A_ALL, &[0, 1, 2], Ok(()));
         let counters = writer.counters();
         let errors = BTreeMap::from([("N3_EPOCH_WRITE_PCAP".to_owned(), 1)]);
