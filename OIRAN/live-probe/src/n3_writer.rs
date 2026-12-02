@@ -7,6 +7,7 @@
 //! jamais pour inactif. Aucun démarrage ici (X5-d) : rien n'appelle encore ce
 //! module hors des tests.
 
+use crate::n3_epoch_store::{write_epoch_within, EpochOutcome};
 use crate::n3_inline::{ClosedEpoch, InlineN3};
 use crate::packet_source::{PacketSource, PollOutcome, SourcePacket};
 use event_schema::{ProbeStamp, PseudonymKey};
@@ -136,15 +137,67 @@ impl EpochWriter {
                 self.state = WriterState::Ended;
                 self.inline.close_all()
             }
-            // Preuve X5-a : l'erreur de la source est ignorée.
-            Err(_) => self.inline.close_due(),
+            Err(error) => {
+                self.state = WriterState::Terminated(error);
+                self.inline.close_all()
+            }
         };
         self.write(closed);
         &self.state
     }
 
-    /// Preuve X5-a : aucune époque n'est écrite.
     fn write(&mut self, closed: Vec<Result<ClosedEpoch, String>>) {
-        drop(closed);
+        for epoch in closed {
+            let Ok(epoch) = epoch else {
+                self.counters.epoch_errors += 1;
+                continue;
+            };
+            let pcap_budget = self
+                .limits
+                .pcap_bytes
+                .saturating_sub(self.counters.pcap_bytes);
+            let outcome = write_epoch_within(
+                &epoch,
+                &self.events_dir,
+                &self.stamp,
+                pcap_budget,
+                self.limits.event_bytes,
+            );
+            let counters = &mut self.counters;
+            let pcap = match outcome {
+                Ok(EpochOutcome::Written { pcap_bytes, .. }) => {
+                    counters.epochs_written += 1;
+                    Some(pcap_bytes)
+                }
+                Ok(EpochOutcome::Capped {
+                    pcap_bytes,
+                    event_bytes,
+                    refused_events,
+                }) => {
+                    counters.epochs_capped += 1;
+                    counters.refused_events += refused_events as u64;
+                    // Aucun événement gardé : aucun fichier, rien à citer.
+                    (event_bytes > 0).then_some(pcap_bytes)
+                }
+                Ok(EpochOutcome::Empty) => {
+                    counters.epochs_empty += 1;
+                    None
+                }
+                Ok(EpochOutcome::LostToRestart) => {
+                    counters.lost_to_restart += 1;
+                    None
+                }
+                Err(error) => {
+                    let code = error.split(':').next().unwrap_or_default().to_owned();
+                    *counters.write_errors.entry(code).or_insert(0) += 1;
+                    None
+                }
+            };
+            match pcap {
+                Some(Some(bytes)) => counters.pcap_bytes += bytes,
+                Some(None) => counters.pcap_not_written += 1,
+                None => {}
+            }
+        }
     }
 }

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — in-line N3 epoch writer, step X5-a (order #13 7337502207)
+
+- `n3_writer::EpochWriter`: packets of a `PacketSource` go through `InlineN3`; each closed epoch is written by `write_epoch_within` under the probe caps (pcapng bytes for the probe, E3; event bytes per epoch, P24). Every outcome is counted apart (`WriterCounters`: written, empty, capped with `refused_events`, pcapng not written, lost to a restart, epoch errors, write errors by code, packet errors); one failed epoch never stops the next. A source error terminates the writer, which closes its epochs and never reads the source again (P7). Nothing starts a writer yet (X5-d).
+
 ## Unreleased — per-epoch event byte budget, step P24 (order #13 7333214794)
 
 - `n3_epoch_store::write_epoch_within`: events of an in-line N3 epoch are written up to a byte budget; the following ones are refused and counted (`EpochOutcome::Capped`), so the file stays readable whole. Nothing fits: nothing is written. `InlineN3ImportLimits::max_written_event_bytes` (56 MiB by default) must stay under `max_event_bytes` (64 MiB), checked when an epoch worker starts. Nothing writes epochs yet (X5).
