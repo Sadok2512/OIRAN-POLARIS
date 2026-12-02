@@ -138,6 +138,39 @@ pub struct Endpoint {
     pub network_function: Option<String>,
 }
 
+/// X2a (chantier X, ordre #10 7317860467) — préfixe du `capture_id` d'une
+/// époque N3 en ligne, qui n'est l'empreinte d'aucun fichier.
+pub const INLINE_N3_CAPTURE_PREFIX: &str = "n3:";
+
+/// X2a — `n3:<sonde>:<AAAAMMJJTHHMMSSZ>`. La sonde suit la règle des
+/// identifiants de sonde (3 à 63 caractères, minuscules, chiffres et tirets,
+/// moins de 6 chiffres de suite) : aucune longue suite de chiffres n'est
+/// possible, donc aucun identifiant d'abonné.
+pub fn valid_inline_n3_capture_id(capture_id: &str) -> bool {
+    let Some((probe, start)) = capture_id
+        .strip_prefix(INLINE_N3_CAPTURE_PREFIX)
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return false;
+    };
+    let probe = probe.as_bytes();
+    let start = start.as_bytes();
+    (3..=63).contains(&probe.len())
+        && probe[0].is_ascii_lowercase()
+        && probe
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        && !probe
+            .windows(6)
+            .any(|window| window.iter().all(u8::is_ascii_digit))
+        && start.len() == 16
+        && start.iter().enumerate().all(|(index, byte)| match index {
+            8 => *byte == b'T',
+            15 => *byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Direction {
     RanToCore,

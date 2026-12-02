@@ -6,8 +6,16 @@ pub mod capture_source;
 pub mod commit_seq;
 pub mod event_id_set;
 pub mod lte_evidence;
+pub mod n3_aggregate;
+pub mod n3_epoch;
+pub mod n3_epoch_file;
+pub mod n3_epoch_store;
+pub mod n3_inline;
+pub mod n3_writer;
+pub mod packet_source;
 
 pub use event_id_set::{SpillingEventIdSet, DEFAULT_MEM_CAP as EVENT_ID_SET_DEFAULT_MEM_CAP};
+use n3_aggregate::N3FlowAggregator;
 
 pub use callflow_page::{
     read_callflow_page, DEFAULT_CALLFLOW_PAGE_EVENTS, MAX_CALLFLOW_PAGE_EVENTS,
@@ -20,7 +28,8 @@ use capture_helper::{
     CaptureHelperClient, CaptureSpec, HelperState, InterfaceId, IpcRequest, MAX_CAPTURE_PLANES,
 };
 use correlation_engine::{
-    correlate_cross_interface_evidence, correlate_discovered_tunnels, correlate_lte_evidence,
+    correlate_cross_interface_evidence, correlate_cross_interface_evidence_scoped,
+    correlate_discovered_tunnels, correlate_lte_evidence, CaptureScopes,
 };
 use disk_safety::{assess, capture_budget, measure_path, CaptureBudget, Decision, Policy};
 // 2.14.6 (ANR1 #10) : re-export du module `disk_safety` pour que les
@@ -85,7 +94,6 @@ pub const LEGACY_LOCAL_PROBE_ID: &str = "oiran-vprobe-local-01";
 const AGGREGATE_EVENT_DECODER_VERSION: &str = "0.7.12";
 const VTAP_PROBE_NOT_DECLARED: &str = "VTAP_PROBE_NOT_DECLARED";
 const MIN_CAPTURE_BYTES: u64 = 1024 * 1024;
-const MAX_N3_FLOW_AGGREGATES: usize = 4096;
 /// Reserve kept free during the per-candidate eviction / budget guards so
 /// a staging publication can briefly double-write the derived artifact.
 /// This is a **working reserve**, not the hard cap on the published
@@ -341,274 +349,6 @@ pub fn offline_lte_callflows(events: &[EventRecord]) -> Result<Vec<CallFlow>, St
             build_lte_callflow(session, events, edges)
         })
         .collect())
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct N3FlowKey {
-    message_type: u32,
-    teid: String,
-    direction: String,
-}
-
-#[derive(Clone, Debug)]
-struct N3FlowAggregate {
-    event: NormalizedEvent,
-    packet_count: u64,
-    wire_bytes: u64,
-    first_seen_ns: i128,
-    last_seen_ns: i128,
-    last_packet: Option<event_schema::PacketReference>,
-    qfi: Option<u8>,
-    duplex_consistent: bool,
-}
-
-#[derive(Default)]
-struct N3FlowAggregator {
-    flows: BTreeMap<N3FlowKey, N3FlowAggregate>,
-}
-
-impl N3FlowAggregator {
-    fn observe(&mut self, mut event: NormalizedEvent) -> Result<(), String> {
-        let identifier = |name: &str| {
-            event
-                .session_identifiers
-                .iter()
-                .find(|item| item.name == name)
-                .map(|item| item.value.clone())
-                .unwrap_or_default()
-        };
-        let qfi = event
-            .information_elements
-            .iter()
-            .find(|item| item.name == "PDU Session Container")
-            .and_then(|item| item.value.as_deref())
-            .and_then(parse_qfi);
-        let teid = identifier("teid");
-        let duplex_consistent = event.interface == "N3" && !identifier("ue_ip").is_empty();
-        let mut direction = event.direction.as_str().to_string();
-        if direction == "UNKNOWN" {
-            let known = self
-                .flows
-                .iter()
-                .filter(|(key, _)| key.message_type == event.message_type && key.teid == teid)
-                .filter(|(key, _)| key.direction != "UNKNOWN")
-                .map(|(_, flow)| flow.event.direction.clone())
-                .collect::<Vec<_>>();
-            if let [resolved] = known.as_slice() {
-                event.direction = resolved.clone();
-                direction = resolved.as_str().to_string();
-                set_tunnel_direction(&mut event, resolved.as_str());
-            }
-        }
-        let key = N3FlowKey {
-            message_type: event.message_type,
-            teid,
-            direction,
-        };
-        let packet_count = event.packet_references.len() as u64;
-        let wire_bytes = event
-            .packet_references
-            .iter()
-            .map(|packet| u64::from(packet.original_length))
-            .sum::<u64>();
-        let timestamp_ns = event.timestamp.unix_nanoseconds().unwrap_or_default();
-        let last_packet = event.packet_references.last().cloned();
-        let mut incoming = N3FlowAggregate {
-            event,
-            packet_count,
-            wire_bytes,
-            first_seen_ns: timestamp_ns,
-            last_seen_ns: timestamp_ns,
-            last_packet,
-            qfi,
-            duplex_consistent,
-        };
-        if key.direction != "UNKNOWN" {
-            let unknown_key = N3FlowKey {
-                message_type: key.message_type,
-                teid: key.teid.clone(),
-                direction: "UNKNOWN".into(),
-            };
-            if let Some(mut unknown) = self.flows.remove(&unknown_key) {
-                unknown.event.direction = incoming.event.direction.clone();
-                set_tunnel_direction(&mut unknown.event, &key.direction);
-                merge_gtpu_aggregate(&mut incoming, unknown);
-            }
-        }
-        if let Some(flow) = self.flows.get_mut(&key) {
-            merge_gtpu_aggregate(flow, incoming);
-            return Ok(());
-        }
-        if self.flows.len() >= MAX_N3_FLOW_AGGREGATES {
-            return Err("N3_FLOW_AGGREGATE_CARDINALITY_LIMIT".to_string());
-        }
-        self.flows.insert(
-            key,
-            incoming,
-        );
-        Ok(())
-    }
-
-    fn finish(self) -> Vec<NormalizedEvent> {
-        self.flows
-            .into_values()
-            .map(|mut flow| {
-                let first_packet = flow.event.packet_references.first().cloned();
-                flow.event.packet_references.clear();
-                if let Some(packet) = first_packet {
-                    flow.event.packet_references.push(packet);
-                }
-                if let Some(packet) = flow.last_packet {
-                    if flow
-                        .event
-                        .packet_references
-                        .last()
-                        .map(|first| first.packet_number != packet.packet_number)
-                        .unwrap_or(true)
-                    {
-                        flow.event.packet_references.push(packet);
-                    }
-                }
-                flow.event
-                    .session_identifiers
-                    .retain(|item| item.name != "sequence_number");
-                if let Some(qfi) = flow.qfi {
-                    flow.event.session_identifiers.push(NamedValue {
-                        name: "qfi".into(),
-                        value: qfi.to_string(),
-                        pseudonymized: false,
-                    });
-                }
-                for (name, value) in [
-                    ("aggregate_packet_count", flow.packet_count.to_string()),
-                    ("aggregate_wire_bytes", flow.wire_bytes.to_string()),
-                    ("aggregate_first_seen_ns", flow.first_seen_ns.to_string()),
-                    ("aggregate_last_seen_ns", flow.last_seen_ns.to_string()),
-                ] {
-                    flow.event.information_elements.push(InformationElement {
-                        id: None,
-                        name: name.into(),
-                        length: 0,
-                        value: Some(value),
-                        raw_sha256: None,
-                        status: DecodeStatus::Decoded,
-                    });
-                }
-                if flow.duplex_consistent {
-                    flow.event.information_elements.push(InformationElement {
-                        id: None,
-                        name: "aggregate_duplex_consistent".into(),
-                        length: 0,
-                        value: Some("true".into()),
-                        raw_sha256: None,
-                        status: DecodeStatus::Decoded,
-                    });
-                }
-                let first_packet = flow
-                    .event
-                    .packet_references
-                    .first()
-                    .map(|packet| packet.packet_number)
-                    .unwrap_or_default();
-                let last_packet = flow
-                    .event
-                    .packet_references
-                    .last()
-                    .map(|packet| packet.packet_number)
-                    .unwrap_or(first_packet);
-                let teid = flow
-                    .event
-                    .session_identifiers
-                    .iter()
-                    .find(|item| item.name == "teid")
-                    .map(|item| item.value.as_str())
-                    .unwrap_or("unknown");
-                flow.event.raw_payload_reference = format!(
-                    "n3-flow-aggregate:{}:{}:{}-{}",
-                    flow.event.capture_id, teid, first_packet, last_packet
-                );
-                flow.event.evidence_references = flow
-                    .event
-                    .packet_references
-                    .iter()
-                    .map(|packet| EvidenceReference {
-                        state: EvidenceState::Exact,
-                        kind: "packet-provenance".into(),
-                        reference: format!(
-                            "{}#packet-{}",
-                            packet.source_file, packet.packet_number
-                        ),
-                    })
-                    .collect();
-                flow.event.decoder_name = "live-probe-n3-flow-aggregator".into();
-                flow.event.decoder_version = AGGREGATE_EVENT_DECODER_VERSION.into();
-                flow.event.assign_deterministic_id();
-                flow.event
-            })
-            .collect()
-    }
-}
-
-fn set_tunnel_direction(event: &mut NormalizedEvent, direction: &str) {
-    if let Some(identifier) = event
-        .session_identifiers
-        .iter_mut()
-        .find(|identifier| identifier.name == "tunnel_direction")
-    {
-        identifier.value = direction.into();
-    }
-}
-
-fn merge_gtpu_aggregate(target: &mut N3FlowAggregate, source: N3FlowAggregate) {
-    fn ue_ip(event: &NormalizedEvent) -> Option<&str> {
-        event.session_identifiers.iter().find(|identifier| identifier.name == "ue_ip")
-            .map(|identifier| identifier.value.as_str())
-    }
-    target.duplex_consistent = target.duplex_consistent
-        && source.duplex_consistent
-        && target.event.source_endpoint.address == source.event.source_endpoint.address
-        && target.event.destination_endpoint.address == source.event.destination_endpoint.address
-        && ue_ip(&target.event) == ue_ip(&source.event);
-    target.packet_count = target.packet_count.saturating_add(source.packet_count);
-    target.wire_bytes = target.wire_bytes.saturating_add(source.wire_bytes);
-    target.first_seen_ns = target.first_seen_ns.min(source.first_seen_ns);
-    target.last_seen_ns = target.last_seen_ns.max(source.last_seen_ns);
-    if source
-        .last_packet
-        .as_ref()
-        .map(|packet| packet.packet_number)
-        > target
-            .last_packet
-            .as_ref()
-            .map(|packet| packet.packet_number)
-    {
-        target.last_packet = source.last_packet.clone();
-    }
-    if gtpu_aggregate_order_key(&source.event) < gtpu_aggregate_order_key(&target.event) {
-        target.event = source.event;
-    }
-    if target.qfi.is_none() {
-        target.qfi = source.qfi;
-    }
-}
-
-fn gtpu_aggregate_order_key(event: &NormalizedEvent) -> (String, u64, String) {
-    (
-        event.capture_id.clone(),
-        event
-            .packet_references
-            .first()
-            .map(|packet| packet.packet_number)
-            .unwrap_or_default(),
-        event.event_id.clone(),
-    )
-}
-
-fn parse_qfi(value: &str) -> Option<u8> {
-    value
-        .split(',')
-        .find_map(|part| part.strip_prefix("qfi="))
-        .and_then(|value| value.parse().ok())
 }
 
 // 2.9.5 (devmat #9 T1) : agrégation des messages keepalive par
@@ -997,6 +737,10 @@ pub struct ProbeIdentity {
     /// P20 — le worker local garde la lecture vTAP d'une installation sans
     /// configuration. Seulement si aucune sonde vTAP n'est déclarée.
     inherit_vtap: bool,
+    /// X4c-3a — sonde N3 en ligne → sonde de contrôle.
+    control: BTreeMap<String, String>,
+    /// X5-d3b2b — sonde N3 en ligne → son écrivain déclaré.
+    inline_writers: BTreeMap<String, n3_writer::InlineWriterDecl>,
 }
 
 impl Default for ProbeIdentity {
@@ -1007,6 +751,8 @@ impl Default for ProbeIdentity {
             vtap: None,
             sources: BTreeMap::new(),
             inherit_vtap: false,
+            control: BTreeMap::new(),
+            inline_writers: BTreeMap::new(),
         }
     }
 }
@@ -1027,7 +773,24 @@ impl ProbeIdentity {
             vtap: Some(vtap),
             sources: BTreeMap::new(),
             inherit_vtap: false,
+            control: BTreeMap::new(),
+            inline_writers: BTreeMap::new(),
         }
+    }
+
+    /// X5-d3b2b — écrivains en ligne déclarés (`inline_writer = true`),
+    /// validés par le chargeur de `polaris.toml`. Vide : aucun ne démarre.
+    pub fn with_inline_writers(
+        mut self,
+        writers: BTreeMap<String, n3_writer::InlineWriterDecl>,
+    ) -> Self {
+        self.inline_writers = writers;
+        self
+    }
+
+    pub fn inline_writers(&self) -> impl Iterator<Item = (&str, &n3_writer::InlineWriterDecl)> {
+        let writers = self.inline_writers.iter();
+        writers.map(|(probe, decl)| (probe.as_str(), decl))
     }
 
     /// P20 — sans effet si une sonde vTAP est déclarée (que le chargeur de
@@ -1039,6 +802,13 @@ impl ProbeIdentity {
 
     pub fn inherits_vtap(&self) -> bool {
         self.inherit_vtap
+    }
+
+    /// X4c-3a — sonde N3 en ligne → sonde de contrôle, appariement déclaré
+    /// (`control_probe`), validé par le chargeur de `polaris.toml`.
+    pub fn with_control_probes(mut self, control: BTreeMap<String, String>) -> Self {
+        self.control = control;
+        self
     }
 
     /// M3d-2a — racines source par sonde, validées par le chargeur de
@@ -1494,6 +1264,14 @@ pub struct RetentionReplacement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_id: Option<String>,
     pub archived_event_count: usize,
+    /// X4c-3c — copies jointes retirées, sans archive : prédécesseur =
+    /// successeur + archivés + retirées.
+    #[serde(default, skip_serializing_if = "count_is_zero")]
+    pub joined_removed_count: usize,
+}
+
+fn count_is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2692,7 +2470,272 @@ impl CaptureManager {
             .ok_or("VTAP_PROBE_NOT_DECLARED")?;
         let worker = self.register_continuous_worker(probe_id)?;
         config.source_root = out_dir;
-        self.start_worker(worker, config, true)
+        self.start_worker(worker, config, WorkerMode::VtapOnly)
+    }
+
+    /// X2b-4d-3c (K7) — démarre le worker d'époques de la sonde N3 `probe_id` :
+    /// sa seule source est `<base>/epochs`, qu'un seul écrivain remplit. Jamais
+    /// la sonde locale, ni une sonde vTAP déclarée. `config` porte les bornes.
+    pub fn start_inline_n3_import_for_probe(
+        &self,
+        probe_id: &str,
+        mut config: ContinuousImportConfig,
+        limits: InlineN3ImportLimits,
+    ) -> Result<CaptureJob, String> {
+        if probe_id == self.probe_identity.local_id() {
+            return Err("N3_INLINE_PROBE_LOCAL".into());
+        }
+        let mut vtap = self.probe_identity.vtap_out_dirs();
+        if vtap.any(|(probe, _)| probe == probe_id) {
+            return Err("N3_INLINE_PROBE_VTAP".into());
+        }
+        if self.probe_identity.source_root(probe_id).is_some() {
+            return Err("N3_INLINE_PROBE_SOURCE".into());
+        }
+        limits.validate()?;
+        let worker = self.register_continuous_worker(probe_id)?;
+        let epochs = worker.base.join("epochs");
+        config.source_root = epochs.clone();
+        let source = n3_epoch_store::EpochSource {
+            events_dir: epochs.clone(),
+            pcap_dir: epochs,
+            probe_id: worker.probe_id.clone(),
+            max_event_bytes: limits.max_event_bytes,
+            max_epochs: limits.max_epochs,
+            publication_period: limits.publication_period,
+        };
+        self.start_worker(worker, config, WorkerMode::Epochs(source))
+    }
+
+    /// X5-d3a (ordre #13 7337502207) — démarre une sonde N3 en ligne : contrôle
+    /// de l'interface miroir (P7), configuration par `InlineN3Config::for_probe`
+    /// (X5-b) vérifiée, worker de lecture de ses époques, puis fil de son
+    /// écrivain sur la source que rend `open_source`. Échec fermé : rien ne
+    /// démarre, ou le lecteur démarré est arrêté. L'écrivain s'arrête avec le
+    /// worker et publie son état dans les comptes du worker.
+    pub fn start_inline_n3_probe(
+        &self,
+        plan: n3_writer::InlineN3ProbePlan,
+        import: ContinuousImportConfig,
+        import_limits: InlineN3ImportLimits,
+        open_source: n3_writer::SourceOpener,
+    ) -> Result<CaptureJob, String> {
+        plan.validate()?;
+        n3_writer::check_mirror(&plan.sys_class_net, &plan.device)?;
+        let probe = plan.probe_id.clone();
+        let base = ContinuousWorkerId::for_probe(&self.root, &probe).base;
+        // X5-d3b2 (CLAUDE1 7338319035 §2) — l'écrivain précédent finit d'abord,
+        // au plus `lock_wait` ; sinon rien ne démarre.
+        if let Some(worker) = self.continuous_worker_for_base(&base) {
+            let state = self.worker_state(&worker)?;
+            // Sorti du verrou avant l'attente : un `stop` n'attend pas 30 s
+            // (CLAUDE1 7338617113).
+            let previous = state.n3_writer_run.lock().unwrap().take();
+            if let Some(previous) = previous {
+                previous.stop.store(true, Ordering::Release);
+                let deadline = Instant::now() + plan.timing.lock_wait;
+                while !previous.handle.is_finished() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if !previous.handle.is_finished() {
+                    *state.n3_writer_run.lock().unwrap() = Some(previous);
+                    return Err("N3_WRITER_STILL_RUNNING".into());
+                }
+                // Une panique du fil a déjà publié `terminated`.
+                let _ = previous.handle.join();
+            }
+        }
+        let epochs = base.join("epochs");
+        // Une seule interface lue, Ethernet (AF_PACKET), comme le lien du pcap.
+        let config = n3_inline::InlineN3Config::for_probe(
+            &probe,
+            &plan.interface,
+            vec![1],
+            epochs.clone(),
+            plan.epoch,
+            plan.inline,
+        );
+        n3_inline::InlineN3::new(config.clone())?;
+        let job = self.start_inline_n3_import_for_probe(&probe, import, import_limits)?;
+        // Au nom du propriétaire du job : un autre acteur serait refusé, et le
+        // lecteur resterait actif. Un refus d'arrêt n'est jamais jeté.
+        let stop_reader = |error: String| match self.stop(&job.capture_id, &job.owner) {
+            Ok(_) => Err(error),
+            Err(refused) => Err(format!("{error}; N3_READER_NOT_STOPPED: {refused}")),
+        };
+        let worker = match self.continuous_worker_for_base(&base) {
+            Some(worker) => worker,
+            None => return stop_reader("CONTINUOUS_WORKER_UNKNOWN".into()),
+        };
+        let state = match self.worker_state(&worker) {
+            Ok(state) => state,
+            Err(error) => return stop_reader(error),
+        };
+        let mut source = match open_source() {
+            Ok(source) => source,
+            Err(error) => return stop_reader(error),
+        };
+        let key = Arc::clone(&self.pseudonym_key);
+        let stamp = capture_source::vprobe_stamp_for(Some(&probe));
+        let (limits, timing) = (plan.writer, plan.timing);
+        let name = format!("n3-writer-{probe}");
+        // X5-d3b2 — drapeau propre à l'écrivain, levé par `stop` ; le lecteur
+        // ne le remet jamais à zéro.
+        let writer_stop = Arc::new(AtomicBool::new(false));
+        let (runs, own_stop) = (Arc::clone(&state), Arc::clone(&writer_stop));
+        let spawned = thread::Builder::new().name(name).spawn(move || {
+            let mut open = || {
+                let inline = n3_inline::InlineN3::new(config.clone())?;
+                let key = Arc::clone(&key);
+                n3_writer::EpochWriter::start(inline, epochs.clone(), stamp.clone(), key, limits)
+            };
+            let mut publish = |status| *state.n3_writer.lock().unwrap() = Some(status);
+            let now = || {
+                let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
+                elapsed.map_or(0, |elapsed| elapsed.as_nanos() as i128)
+            };
+            let (stop, refusals) = (&*own_stop, &state.n3_writer_lock_refusals);
+            loop {
+                let source = source.as_mut();
+                let publish = &mut publish;
+                let run = n3_writer::run_writer(&mut open, source, publish, stop, &now, timing);
+                let Err(error) = run else {
+                    break;
+                };
+                // Le précédent tient encore le verrou : compté, et redemandé tant
+                // que le worker n'est pas arrêté (CLAUDE1 7338156561).
+                let held = error == "N3_WRITER_LOCK_HELD" && !stop.load(Ordering::Acquire);
+                if held {
+                    refusals.fetch_add(1, Ordering::Relaxed);
+                }
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "N3_WRITER_NOT_STARTED",
+                        "probe_id": probe,
+                        "error": error,
+                        "asked_again": held,
+                    })
+                );
+                if !held {
+                    break;
+                }
+            }
+        });
+        match spawned {
+            Ok(handle) => {
+                let stop = writer_stop;
+                *runs.n3_writer_run.lock().unwrap() = Some(WriterRun { stop, handle });
+                Ok(job)
+            }
+            Err(error) => stop_reader(display_error(error)),
+        }
+    }
+
+    /// X5-d3b2b (ordre #13 7337502207) — démarre l'écrivain de chaque sonde N3
+    /// en ligne déclarée (`inline_writer`), par `start_inline_n3_probe` ;
+    /// aucune déclarée : rien. Échec fermé à la première refusée.
+    pub fn start_declared_inline_n3_probes(
+        &self,
+        sys_class_net: &Path,
+        import: &ContinuousImportConfig,
+        open: &dyn Fn(&str, &n3_writer::InlineWriterDecl) -> n3_writer::SourceOpener,
+    ) -> Result<Vec<CaptureJob>, String> {
+        let declared = self.probe_identity.inline_writers();
+        let declared = declared.map(|(probe, decl)| (probe.to_owned(), decl.clone()));
+        let mut jobs = Vec::new();
+        for (probe, decl) in declared.collect::<Vec<_>>() {
+            let plan = n3_writer::declared_plan(&probe, &decl, sys_class_net);
+            let limits = InlineN3ImportLimits::default();
+            let source = open(&probe, &decl);
+            jobs.push(self.start_inline_n3_probe(plan, import.clone(), limits, source)?);
+        }
+        Ok(jobs)
+    }
+
+    /// X2b-4d-3c — une époque écrite n'est ni publiée ni refusée, et la période
+    /// depuis la dernière publication déclenchée est écoulée. Le manifeste n'est
+    /// lu que pour un nom encore inconnu, une fois par appel.
+    fn has_unpublished_n3_epoch(&self, base: &Path) -> bool {
+        let Some(state) = self
+            .continuous_worker_for_base(base)
+            .and_then(|worker| self.worker_state(&worker).ok())
+        else {
+            return false;
+        };
+        let Some(source) = state.n3_epochs.lock().unwrap().clone() else {
+            return false;
+        };
+        let last = *state.n3_last_trigger.lock().unwrap();
+        if last.is_some_and(|last| last.elapsed() < source.publication_period) {
+            return false;
+        }
+        let refused = state.n3_epochs_refused.lock().unwrap();
+        let mut known = state.n3_known_published.lock().unwrap();
+        // K1 — plafond atteint : une publication n'y changerait rien.
+        let full = |known: &BTreeSet<String>| known.len() >= source.max_epochs;
+        if full(&known) {
+            return false;
+        }
+        // R4 — rien depuis le dernier listage vide : ni fichier nouveau (date du
+        // répertoire), ni fichier refusé changé (droits compris).
+        let mut quiet = state.n3_gate_quiet.lock().unwrap();
+        let directory = n3_epoch_store::settled_directory(&source);
+        let unchanged = |name: &String, seen: &Option<(u64, i64, i64)>| {
+            n3_epoch_store::file_stamp(&source, name) == *seen
+        };
+        if directory.is_some()
+            && *quiet == directory
+            && refused
+                .iter()
+                .all(|(name, (seen, _))| unchanged(name, seen))
+        {
+            return false;
+        }
+        *quiet = None;
+        state.n3_gate_scans.fetch_add(1, Ordering::Relaxed);
+        let Ok(files) = n3_epoch_store::epoch_files(&source) else {
+            return false;
+        };
+        let mut unknown = files
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| {
+                let refusal = refused.get(name);
+                !known.contains(name) && !refusal.is_some_and(|(seen, _)| unchanged(name, seen))
+            })
+            .collect::<Vec<_>>();
+        if !unknown.is_empty() {
+            let published = fs::read(base.join("dataset/dataset_manifest.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok())
+                .map(|dataset| dataset.checksums)
+                .unwrap_or_default();
+            unknown.retain(|name| !published.contains_key(name));
+            let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
+            let inline = published
+                .into_iter()
+                .filter(|(_, value)| value.starts_with(prefix));
+            known.extend(inline.map(|(name, _)| name));
+        }
+        state.n3_pending.store(unknown.len(), Ordering::Relaxed);
+        if unknown.is_empty() {
+            *quiet = directory;
+        }
+        !unknown.is_empty() && !full(&known)
+    }
+
+    /// X2b-4d-3c — déclenche la publication des époques en attente : au plus une
+    /// par période, qu'elle réussisse ou non.
+    fn trigger_n3_publication(&self, base: &Path) -> bool {
+        if !self.has_unpublished_n3_epoch(base) {
+            return false;
+        }
+        let worker = self.continuous_worker_for_base(base);
+        if let Some(state) = worker.and_then(|worker| self.worker_state(&worker).ok()) {
+            *state.n3_last_trigger.lock().unwrap() = Some(Instant::now());
+        }
+        true
     }
 
     fn start_continuous_import_for(
@@ -2700,16 +2743,16 @@ impl CaptureManager {
         worker: ContinuousWorkerId,
         config: ContinuousImportConfig,
     ) -> Result<CaptureJob, String> {
-        self.start_worker(worker, config, false)
+        self.start_worker(worker, config, WorkerMode::Ordinary)
     }
 
-    /// `vtap_only` : worker vTAP seul (P21 : son état n'est posé, ou effacé pour
-    /// un worker ordinaire, qu'une fois le verrou de worker tenu).
+    /// R3, P21 — l'état propre à `mode` n'est posé, ou effacé pour
+    /// un worker ordinaire, qu'une fois le verrou de worker tenu.
     fn start_worker(
         &self,
         worker: ContinuousWorkerId,
         mut config: ContinuousImportConfig,
-        vtap_only: bool,
+        mode: WorkerMode,
     ) -> Result<CaptureJob, String> {
         let is_local = worker.capture_id == self.local_continuous_worker().capture_id;
         // M3d-2c-i — le helper dumpcap est local : seul le worker local
@@ -2735,9 +2778,15 @@ impl CaptureManager {
         // M3d-2h-ii (réserve R5) — un worker vTAP seul ne balaie pas sa
         // source : seules ses bornes sont validées, un `out_dir` absent est
         // traité comme vide et journalisé une fois.
-        if vtap_only {
+        let (vtap_only, epochs) = match mode {
+            WorkerMode::Ordinary => (false, None),
+            WorkerMode::VtapOnly => (true, None),
+            WorkerMode::Epochs(source) => (false, Some(source)),
+        };
+        let inline_n3 = epochs.is_some();
+        if vtap_only || inline_n3 {
             config.validate_bounds(self.policy)?;
-            if !config.source_root.is_dir() {
+            if vtap_only && !config.source_root.is_dir() {
                 eprintln!(
                     "{}",
                     serde_json::json!({
@@ -2765,6 +2814,26 @@ impl CaptureManager {
         let worker_lock = WorkerLock::try_acquire(&base)?;
         let worker_state = self.worker_state(&worker)?;
         worker_state.vtap_only.store(vtap_only, Ordering::Release);
+        // X2b-4d-3c (K7) — verrou tenu : seul écrivain du répertoire d'époques.
+        worker_state.inline_n3.store(inline_n3, Ordering::Release);
+        *worker_state.n3_epochs.lock().unwrap() = epochs.clone();
+        if let Some(source) = epochs {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir_all(&source.events_dir).map_err(display_error)?;
+            fs::set_permissions(&source.events_dir, fs::Permissions::from_mode(0o700))
+                .map_err(display_error)?;
+            // X5-d1 (A1) — les provisoires sont à l'écrivain, qui les retire
+            // sous son propre verrou (`EpochWriter::start`) : un lecteur qui
+            // redémarre pendant une écriture la perdrait.
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "CONTINUOUS_N3_EPOCHS_READY",
+                    "capture_id": worker.capture_id,
+                    "pcaps_without_events": n3_epoch_store::orphan_pcaps(&source)?,
+                })
+            );
+        }
         worker_state.stop.store(false, Ordering::Release);
         *worker_state.runtime_evidence.lock().unwrap() = config.runtime_pdu_evidence.clone();
         *worker_state.vtap_dirs.lock().unwrap() = config.vtap_out_dirs.clone();
@@ -2777,12 +2846,18 @@ impl CaptureManager {
         // are invisible to the API. Recover them synchronously here so the
         // API projection sees the right numbers immediately.
         self.recover_worker_dataset_from_disk(&worker, &base)?;
+        // X2b-4 — un worker d'époques n'a que le plan N3.
+        let planes: &[&str] = if inline_n3 {
+            &["N3"]
+        } else {
+            &["N2", "N3", "N4"]
+        };
         let job = CaptureJob {
             capture_id: worker.capture_id.clone(),
             probe_id: worker.probe_id.clone(),
             name: "POLARIS continuous lab collector".into(),
             profile: "POLARIS_5G_SA_CONTINUOUS_IMPORT".into(),
-            interfaces: vec!["N2".into(), "N3".into(), "N4".into()],
+            interfaces: planes.iter().map(|plane| (*plane).to_owned()).collect(),
             state: CaptureState::Starting,
             created_epoch_ms: epoch_ms(),
             started_epoch_ms: Some(epoch_ms()),
@@ -2801,8 +2876,9 @@ impl CaptureManager {
             helper_results: Vec::new(),
             capture_group_id: Some(worker.capture_id.clone()),
             scenario_id: Some("POLARIS_5G_SA_CONTINUOUS_IMPORT".into()),
-            planes: ["N2", "N3", "N4"]
-                .into_iter()
+            planes: planes
+                .iter()
+                .copied()
                 .map(|interface| CapturePlaneStatus {
                     plane: plane_name(interface).into(),
                     interface: interface.into(),
@@ -3039,9 +3115,12 @@ impl CaptureManager {
         }
         // M3d-2c-i — tout worker continu inscrit s'arrête par ce chemin.
         if let Some(worker) = self.continuous_worker_for_capture(capture_id) {
-            self.worker_state(&worker)?
-                .stop
-                .store(true, Ordering::Release);
+            let state = self.worker_state(&worker)?;
+            state.stop.store(true, Ordering::Release);
+            // X5-d3b2 — l'écrivain de la sonde N3 s'arrête avec son worker.
+            if let Some(run) = state.n3_writer_run.lock().unwrap().as_ref() {
+                run.stop.store(true, Ordering::Release);
+            }
             self.update(capture_id, |job| {
                 job.state = CaptureState::Stopping;
                 job.stop_reason = Some("OPERATOR_REQUEST".into());
@@ -3408,6 +3487,11 @@ impl CaptureManager {
         {
             return Err("SOURCE_DATASET_IDENTITY_MISMATCH".into());
         }
+        // X4c-3b — ses arêtes se recalculeraient sans l'appariement déclaré.
+        let mut shards = source_dataset.event_shards.iter();
+        if shards.any(is_joined) {
+            return Err("DERIVED_SOURCE_JOINED".into());
+        }
         let source_manifest_bytes = fs::read(source_root.join("capture_manifest.json"))
             .map_err(|error| format!("SOURCE_CAPTURE_MANIFEST: {error}"))?;
         let source_manifest: ForensicCaptureManifest =
@@ -3705,6 +3789,65 @@ impl CaptureManager {
     /// M3d-1a-i — identité du worker continu de ce gestionnaire (le local).
     pub fn local_continuous_worker(&self) -> ContinuousWorkerId {
         ContinuousWorkerId::local(&self.root, &self.probe_identity)
+    }
+
+    /// X4c-3a — portées déclarées du jeu de `capture_id` : celles des sondes N3
+    /// appariées à la sonde de son worker. Vide pour tout autre jeu.
+    fn capture_scopes(&self, capture_id: &str) -> CaptureScopes {
+        let Some(worker) = self.continuous_worker_for_capture(capture_id) else {
+            return CaptureScopes::default();
+        };
+        let control = self.probe_identity.control.iter();
+        let paired = control
+            .filter(|(_, control)| **control == worker.probe_id)
+            .map(|(n3, _)| (n3.clone(), worker.capture_id.clone()));
+        CaptureScopes::new(paired.collect())
+    }
+
+    /// X2b-4 — comptes d'un worker d'époques ; `None` pour tout autre worker.
+    pub fn inline_n3_status(&self, worker: &ContinuousWorkerId) -> Option<InlineN3Status> {
+        let state = self.worker_state(worker).ok()?;
+        if !state.inline_n3.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut status = InlineN3Status {
+            pending: state.n3_pending.load(Ordering::Relaxed),
+            beyond_limit: state.n3_epochs_beyond_limit.load(Ordering::Relaxed),
+            // X5-d2 — un écrivain muet se lit `stale`.
+            writer_lock_refusals: state.n3_writer_lock_refusals.load(Ordering::Relaxed),
+            writer: state
+                .n3_writer
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|status| status.as_seen_at(epoch_ms())),
+            ..InlineN3Status::default()
+        };
+        for (_, code) in state.n3_epochs_refused.lock().unwrap().values() {
+            *status.refused.entry((*code).to_owned()).or_insert(0) += 1;
+        }
+        let datasets = self
+            .datasets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
+        let mut published = datasets.values();
+        if let Some(dataset) = published.find(|dataset| dataset.dataset_id == worker.dataset_id) {
+            let inline = dataset.checksums.values();
+            status.published = inline.filter(|value| value.starts_with(prefix)).count();
+        }
+        Some(status)
+    }
+
+    /// X5-c — dernier état de l'écrivain de la sonde N3 du worker `worker`.
+    pub fn publish_n3_writer_status(
+        &self,
+        worker: &ContinuousWorkerId,
+        status: n3_writer::WriterStatus,
+    ) -> Result<(), String> {
+        let state = self.worker_state(worker)?;
+        *state.n3_writer.lock().unwrap() = Some(status);
+        Ok(())
     }
 
     /// M3d-3b (ordre #10 7314905888 §2) — tous les workers inscrits, avec leur
@@ -4043,7 +4186,9 @@ impl CaptureManager {
         let quarantine_state = self.worker_state(worker)?;
         let quarantine_root = self.quarantine_root(worker);
         // M3d-2h-ii — worker vTAP seul : aucun balayage de la source dumpcap.
-        let vtap_only = quarantine_state.vtap_only.load(Ordering::Acquire);
+        // X2b-4d-3c — un worker d'époques n'a pas de source à balayer non plus.
+        let sourceless = quarantine_state.vtap_only.load(Ordering::Acquire)
+            || quarantine_state.inline_n3.load(Ordering::Acquire);
         // 2.7.6 (adjusted): the HMAC-SHA256 key is owned by this manager and
         // stays stable across probe restarts against the same key path, so
         // overlapping-append snapshots and restart-recovery datasets dedupe
@@ -4454,7 +4599,7 @@ impl CaptureManager {
             // safety-window expiry MUST keep the gate open —
             // `finalized_candidates_only` reclaims them by aging,
             // not by any directory mutation.
-            let dirs_mutated = if vtap_only {
+            let dirs_mutated = if sourceless {
                 false
             } else {
                 source_tree_mutated(&config.source_root, &mut dir_mtimes)?
@@ -4490,7 +4635,8 @@ impl CaptureManager {
                 // publié ouvre aussi la porte : sans cela, une source dumpcap
                 // inactive bloquait le déclencheur vTAP plus bas. Évalué en
                 // dernier, sans effet sur les déclencheurs.
-                || self.has_unpublished_vtap_pcap(&base);
+                || self.has_unpublished_vtap_pcap(&base)
+                || self.has_unpublished_n3_epoch(&base);
             if !scan_needed {
                 // Nothing changed on disk — behave as a quiet idle
                 // tick: backoff, sleep, continue.
@@ -4503,7 +4649,7 @@ impl CaptureManager {
                 thread::sleep(gate_sleep);
                 continue;
             }
-            let discovered = if vtap_only {
+            let discovered = if sourceless {
                 // M3d-2h-ii — aucun segment dumpcap pour un worker vTAP seul.
                 Ok(SourceDiscovery::default())
             } else {
@@ -5317,6 +5463,19 @@ impl CaptureManager {
                     );
                     changed = true;
                 }
+            }
+            // X2b-4d-3c — de même pour une époque N3 en ligne, au plus une fois
+            // par période.
+            if !changed && self.trigger_n3_publication(&base) {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "CONTINUOUS_N3_EPOCHS_TRIGGER_PUBLICATION",
+                        "cycle_id": continuous_cycle_id,
+                        "capture_id": worker.capture_id,
+                    })
+                );
+                changed = true;
             }
             let mut published = !changed;
             if changed {
@@ -6645,6 +6804,9 @@ impl CaptureManager {
             &current
         };
         refuse_fragmented_dataset(effective, "REPAIR_REFUSED_FRAGMENTED_DATASET")?;
+        // X2a — refus avant toute modification ; après la garde des fragments,
+        // qui n'en lit aucun : seul un jeu à plat est parcouru ici.
+        refuse_inline_n3_dataset(effective, "REPAIR_REFUSED_INLINE_N3_DATASET")?;
         if !effective.join("oiran_events.jsonl").is_file() {
             return Err(format!(
                 "REPAIR_MISSING_HOT_VIEW: {}",
@@ -8453,6 +8615,130 @@ impl CaptureManager {
                 })
             );
         }
+        // X2b-4d-3b — époques N3 en ligne du worker N3 (aucun autre n'en a).
+        // Publiée si sa clé est au manifeste précédent, qui n'arrive qu'avec
+        // ses événements : une fois, quel que soit le moment d'un arrêt.
+        let n3_epochs = owner_state.n3_epochs.lock().unwrap().clone();
+        if let Some(source) = n3_epochs.filter(|_| is_continuous) {
+            let published = prior_continuous
+                .as_ref()
+                .map(|(_, dataset)| dataset.checksums.clone())
+                .unwrap_or_default();
+            let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
+            let inline = published.values().filter(|value| value.starts_with(prefix));
+            let mut epochs = inline.count();
+            let mut beyond_limit = 0;
+            let mut refusals = BTreeMap::<&str, usize>::new();
+            for (name, epoch) in n3_epoch_store::epoch_files(&source)? {
+                if epoch.is_some() && published.get(&name) == epoch.as_ref() {
+                    continue;
+                }
+                let stamp = n3_epoch_store::file_stamp(&source, &name);
+                let remembered = owner_state
+                    .n3_epochs_refused
+                    .lock()
+                    .unwrap()
+                    .get(&name)
+                    .filter(|(seen, _)| *seen == stamp)
+                    .map(|(_, code)| *code);
+                // Inchangé depuis son refus : ni rouvert, ni journalisé à part.
+                if let Some(code) = remembered {
+                    *refusals.entry(code).or_insert(0usize) += 1;
+                    continue;
+                }
+                let mark = decoded_spool_mark(&mut decoded_spool)?;
+                let code = match epoch {
+                    None => "N3_EPOCH_NAME",
+                    // K3 — même nom, autre époque : jamais publié.
+                    Some(_) if published.contains_key(&name) => "N3_EPOCH_KEY",
+                    // K1 — compté, non mémorisé : le plafond n'est pas au fichier.
+                    Some(_) if epochs >= source.max_epochs => {
+                        beyond_limit += 1;
+                        continue;
+                    }
+                    Some(epoch) => {
+                        owner_state.n3_epochs_read.fetch_add(1, Ordering::Relaxed);
+                        let mut sink =
+                            |line: &[u8]| decoded_spool.write_all(line).map_err(display_error);
+                        match n3_epoch_store::copy_epoch(&source, &name, &epoch, &mut sink) {
+                            Ok(_) => {
+                                owner_state.n3_epochs_refused.lock().unwrap().remove(&name);
+                                checksums.insert(name, epoch);
+                                epochs += 1;
+                                continue;
+                            }
+                            Err(n3_epoch_store::CopyError::Sink(error)) => return Err(error),
+                            Err(n3_epoch_store::CopyError::Refused(code)) => code,
+                        }
+                    }
+                };
+                decoded_spool_rewind(&mut decoded_spool, mark)?;
+                *refusals.entry(code).or_insert(0usize) += 1;
+                let _ = self.update(&failure_job_id, |job| {
+                    bump_failure(&mut job.metrics, code);
+                });
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "CONTINUOUS_N3_EPOCH_REFUSED",
+                        "capture_id": capture_id,
+                        "file": name,
+                        "error_code": code,
+                    })
+                );
+                let mut refused = owner_state.n3_epochs_refused.lock().unwrap();
+                if refused.len() < n3_epoch_store::MAX_REMEMBERED_REFUSALS
+                    || refused.contains_key(&name)
+                {
+                    refused.insert(name, (stamp, code));
+                }
+            }
+            owner_state
+                .n3_epochs_beyond_limit
+                .store(beyond_limit, Ordering::Relaxed);
+            owner_state.n3_pending.store(0, Ordering::Relaxed);
+            // R1 — une ligne par cycle, comptes par code.
+            if beyond_limit > 0 || !refusals.is_empty() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "CONTINUOUS_N3_EPOCHS_NOT_PUBLISHED",
+                        "capture_id": capture_id,
+                        "refused": refusals,
+                        "beyond_limit": beyond_limit,
+                        "max_epochs": source.max_epochs,
+                    })
+                );
+            }
+        }
+        // X4c-3b — époques publiées des jeux N3 joints (aucun par défaut), dans
+        // un spool à part : elles formeront un fragment joint.
+        let joined_spool_path = dataset_dir.join(".joined-events.spool");
+        let join_sources = owner_state.n3_join.lock().unwrap().clone();
+        if is_continuous && !join_sources.is_empty() {
+            let prior = prior_continuous.as_ref().map(|(_, dataset)| dataset);
+            let mut memory = owner_state.n3_join_memory.lock().unwrap();
+            let (refused, counts) = join_published_epochs(
+                &join_sources,
+                prior,
+                &joined_spool_path,
+                &mut checksums,
+                &mut memory,
+            )?;
+            drop(memory);
+            if !refused.is_empty() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "CONTINUOUS_N3_EPOCHS_NOT_JOINED",
+                        "capture_id": capture_id,
+                        "refused": refused,
+                    })
+                );
+            }
+            *owner_state.n3_join_refused.lock().unwrap() = refused;
+            *owner_state.n3_join_counts.lock().unwrap() = counts;
+        }
         // 2.21.7 — persistance du journal mis à jour. On ne réécrit
         // le fichier QUE si une nouvelle entrée a été ajoutée dans
         // cette passe (évite une rotation stat inutile par cycle)
@@ -8522,6 +8808,25 @@ impl CaptureManager {
                     capture_ends: shard_capture_ends,
                 });
                 publication_bytes_written = shard_bytes;
+            }
+            // X4c-3b — fragment joint, reconnu à son nom.
+            if joined_spool_path.is_file() {
+                let index = event_shards.len();
+                let sha256 = sha256_hex_file(&joined_spool_path)?;
+                let path = format!("{JOINED_SHARD_PREFIX}{index:020}-{}.jsonl", &sha256[..16]);
+                let file = dataset_dir.join(&path);
+                fs::rename(&joined_spool_path, &file).map_err(display_error)?;
+                let bytes = fs::metadata(&file).map_err(display_error)?.len();
+                let (event_count, capture_ends) =
+                    count_valid_event_records_and_capture_ends(&file)?;
+                publication_bytes_written = publication_bytes_written.saturating_add(bytes);
+                event_shards.push(EventShard {
+                    path,
+                    sha256,
+                    bytes,
+                    event_count,
+                    capture_ends,
+                });
             }
             eprintln!("{}", serde_json::json!({
                 "event": "CONTINUOUS_SHARD_COMMITTED",
@@ -8762,7 +9067,8 @@ impl CaptureManager {
             "04-after-correlate-discovered-tunnels",
             Some(events.len()),
         );
-        global_edges.extend(correlate_cross_interface_evidence(&events));
+        let scopes = self.capture_scopes(capture_id);
+        global_edges.extend(correlate_cross_interface_evidence_scoped(&events, &scopes));
         trace_publication_rss(
             publication_started_epoch_ms,
             "05-after-correlate-cross-interface",
@@ -9273,6 +9579,14 @@ impl CaptureManager {
                 checksums
                     .entry(name.clone())
                     .or_insert_with(|| checksum.clone());
+            }
+            // X4c-3e (Sadok 7328013381) — la clé d'une copie jointe part avec
+            // elle, dans le même manifeste. À fenêtre égale, l'époque n'est pas
+            // rejointe ; rejointe plus tard, elle l'est une fois.
+            if let Some(stale) = &membership_shortcut {
+                checksums.retain(|name, capture| {
+                    !(name.starts_with("joined:") && stale.removes(capture))
+                });
             }
             // 0.7.19 (lot G1b, ordre #10 7303528608 §3) — voie rapide : C1 jeton du
             // cycle continu, C4 rétention passée sur des shards listés, C6 base
@@ -10573,6 +10887,62 @@ fn validate_dataset_artifacts(dataset: &LiveDataset, dataset_dir: &Path) -> Resu
 
 fn dataset_callflows_dir(dataset_dir: &Path, dataset: &LiveDataset) -> PathBuf {
     dataset_dir.join(dataset.callflows_path.as_deref().unwrap_or("callflows"))
+}
+
+/// X2a (ordre #10 7317860467) — refuse un jeu qui porte au moins un événement
+/// d'une époque N3 en ligne (`n3:`) : la reprise et la réparation ne
+/// reconnaissent que les captures `sha256:` et perdraient ces événements.
+/// Lit `oiran_events.jsonl` et tous les fragments, en flux et en octets ; un
+/// fichier absent ou un sous-répertoire n'en porte pas.
+fn refuse_inline_n3_dataset(dataset_dir: &Path, code: &str) -> Result<(), String> {
+    let mut files = vec![dataset_dir.join("oiran_events.jsonl")];
+    match fs::read_dir(dataset_dir.join("event-shards")) {
+        Ok(entries) => {
+            for entry in entries {
+                files.push(entry.map_err(display_error)?.path());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(display_error(error)),
+    }
+    let marker = format!("\"{}", event_schema::INLINE_N3_CAPTURE_PREFIX);
+    for path in files {
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(display_error(error)),
+        };
+        if !file.metadata().map_err(display_error)?.is_file() {
+            continue;
+        }
+        let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).map_err(display_error)? == 0 {
+                break;
+            }
+            if !line
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+            {
+                continue;
+            }
+            // Une ligne illisible qui porte le préfixe est refusée aussi.
+            let inline = serde_json::from_slice::<Value>(&line).map_or(true, |value| {
+                value["capture_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX))
+            });
+            if inline {
+                return Err(format!(
+                    "{code}: le jeu {} porte des événements N3 en ligne ; cet outil ne lit que les captures sha256. Rien n'a été modifié.",
+                    dataset_dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 2.21.146 (essai hors lab d'archivage, #9 7085580313 ; ordre cœur #9
@@ -12130,6 +12500,11 @@ pub fn recover_repair_staging(capture_root: &Path) -> Result<RepairRecoveryRepor
             base.display()
         ));
     }
+    // X2a — refus avant toute modification. `.dataset-next` n'est pas lu :
+    // brouillon d'une passe interrompue, il est jeté et peut être abîmé.
+    for name in ["dataset", ".dataset-previous"] {
+        refuse_inline_n3_dataset(&base.join(name), "RECOVERY_REFUSED_INLINE_N3_DATASET")?;
+    }
     let mut report = RepairRecoveryReport::default();
 
     // 1. Nettoyage du staging orphelin (OOM précédent).
@@ -12501,6 +12876,29 @@ fn retention_cutoff_epoch_s() -> Option<u64> {
     Some(now.saturating_sub(days.saturating_mul(86_400)))
 }
 
+/// Captures hors fenêtre (fin non nulle et antérieure à `cutoff`) : celles que
+/// la rétention retire, et le nombre d'époques N3 en ligne (`n3:`) qu'elle
+/// garde. P6-bis (ordre #10 7325873514) : leur archive ne se restaurerait pas
+/// (P6), et leur suppression n'est pas décidée.
+///
+/// X4c-3c (F2) — `joined` : captures qui ne sont ici que des copies jointes ;
+/// elles sortent comme les autres, l'original restant au jeu N3.
+fn stale_captures<'a>(
+    ends: impl IntoIterator<Item = (&'a str, u64)>,
+    cutoff: u64,
+    joined: &BTreeSet<String>,
+) -> (BTreeSet<String>, usize) {
+    let (inline, stale) = ends
+        .into_iter()
+        .filter(|(_, end)| *end != 0 && *end < cutoff)
+        .map(|(capture_id, _)| capture_id.to_owned())
+        .partition::<BTreeSet<String>, _>(|capture_id| {
+            capture_id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX)
+                && !joined.contains(capture_id)
+        });
+    (stale, inline.len())
+}
+
 /// 2.7.27: scan `events_path` and compute, for every `capture_id`,
 /// the maximum `timestamp.seconds` across all events of that
 /// capture. "Capture end" = max over its events. Never compared
@@ -12554,21 +12952,21 @@ fn scan_capture_ends(events_path: &Path) -> Result<BTreeMap<String, u64>, String
 /// Memory is bounded by `BTreeMap<String, u64>` of capture_id →
 /// end-timestamp (≈ 100 B per capture; a 10 000-capture dataset
 /// fits in ≤ 1 MiB) plus the streaming reader/writer buffers.
+///
+/// P6-bis — rend le nombre d'époques N3 en ligne hors fenêtre, gardées.
 fn archive_stale_captures(
     events_path: &Path,
     archive_root: &Path,
     cutoff: u64,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     if !events_path.is_file() {
-        return Ok(());
+        return Ok(0);
     }
     let capture_end = scan_capture_ends(events_path)?;
-    let stale: BTreeSet<String> = capture_end
-        .iter()
-        .filter_map(|(cid, end)| (*end != 0 && *end < cutoff).then(|| cid.clone()))
-        .collect();
+    let ends = capture_end.iter().map(|(cid, end)| (cid.as_str(), *end));
+    let (stale, inline_n3_kept) = stale_captures(ends, cutoff, &BTreeSet::new());
     if stale.is_empty() {
-        return Ok(());
+        return Ok(inline_n3_kept);
     }
     // Build archive id = yyyymmddTHHMMSSZ + short sha of the sorted
     // capture_id list. Deterministic for the same stale set.
@@ -12601,11 +12999,12 @@ fn archive_stale_captures(
                 "cutoff_epoch_s": cutoff,
                 "retention_days": retention_days(),
                 "capture_count": stale.len(),
+                "inline_n3_captures_kept": inline_n3_kept,
                 "event_count_discarded": discarded,
                 "event_count_retained": retained,
             })
         );
-        return Ok(());
+        return Ok(inline_n3_kept);
     }
     // Create archive dir. Any IO failure here means "fail-closed":
     // the hot view is untouched by construction (we haven't written
@@ -12680,13 +13079,14 @@ fn archive_stale_captures(
             "cutoff_epoch_s": cutoff,
             "retention_days": retention_days(),
             "capture_count": stale.len(),
+            "inline_n3_captures_kept": inline_n3_kept,
             "event_count_archived": archived_count,
             "event_count_retained": retained_count,
             "archive_path": segment_dir.display().to_string(),
             "archive_sha256": archive_sha256,
         })
     );
-    Ok(())
+    Ok(inline_n3_kept)
 }
 
 const STAGED_RETENTION_ARCHIVE: &str = ".retention-archive";
@@ -12720,6 +13120,210 @@ thread_local! {
     };
 }
 
+/// Ce qu'un worker continu lit.
+enum WorkerMode {
+    /// Une source de segments.
+    Ordinary,
+    /// M3d-2h-ii — les pcaps d'une sonde vTAP seulement.
+    VtapOnly,
+    /// X2b-4d-3c — les époques écrites d'une sonde N3.
+    Epochs(n3_epoch_store::EpochSource),
+}
+
+/// X2b-4d-3c — bornes du worker d'époques (provisoires, M3).
+#[derive(Clone, Copy, Debug)]
+pub struct InlineN3ImportLimits {
+    /// Au plus une publication par période (K5).
+    pub publication_period: Duration,
+    /// Taille d'un fichier d'événements.
+    pub max_event_bytes: u64,
+    /// P24 — octets d'événements écrits par époque (X5), sous `max_event_bytes`.
+    pub max_written_event_bytes: u64,
+    /// Époques au manifeste (K1) : 30 jours d'une minute par défaut.
+    pub max_epochs: usize,
+}
+
+impl InlineN3ImportLimits {
+    /// P24 — une époque écrite doit pouvoir être relue entière.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_written_event_bytes >= self.max_event_bytes {
+            return Err("N3_EPOCH_EVENT_BUDGET");
+        }
+        Ok(())
+    }
+}
+
+impl Default for InlineN3ImportLimits {
+    fn default() -> Self {
+        Self {
+            publication_period: Duration::from_secs(300),
+            max_event_bytes: 64 * 1024 * 1024,
+            // Un huitième de marge sous la lecture (M3-A : 64 Mo au maximum).
+            max_written_event_bytes: 56 * 1024 * 1024,
+            max_epochs: 43_200,
+        }
+    }
+}
+
+/// X4c-3b — copie dans `spool` les époques publiées à joindre, contrôlées comme
+/// par le jeu N3, et inscrit leurs clés `joined:<nom>`. Déjà jointe (clé au
+/// manifeste précédent) : ignorée. Rend les refus par code, et ce que le cycle
+/// laisse (X5-c2) ; rien n'est purgé. Aucune époque : aucun fichier.
+fn join_published_epochs(
+    sources: &[n3_epoch_store::JoinSource],
+    prior: Option<&LiveDataset>,
+    spool: &Path,
+    checksums: &mut BTreeMap<String, String>,
+    memory: &mut n3_epoch_store::JoinMemory,
+) -> Result<(BTreeMap<String, usize>, n3_epoch_store::JoinCounts), String> {
+    let mut refused = BTreeMap::<String, usize>::new();
+    let mut counts = n3_epoch_store::JoinCounts::default();
+    let mut joined_events = prior.map_or(0, LiveDataset::joined_event_count);
+    let mut writer: Option<BufWriter<fs::File>> = None;
+    let mut written = false;
+    for source in sources.iter().filter(|source| source.max_events > 0) {
+        let valid = source.validate();
+        let epochs = match valid.and_then(|()| n3_epoch_store::joinable(source)) {
+            Ok(epochs) => epochs,
+            Err(code) => {
+                *refused.entry(code.to_owned()).or_insert(0) += 1;
+                continue;
+            }
+        };
+        // X4c-3c — une époque hors fenêtre n'est jamais jointe.
+        let window = retention_cutoff_epoch_s();
+        let probe = &source.epochs.probe_id;
+        let oldest = window.and_then(|start| n3_epoch::n3_epoch_capture_id(probe, start));
+        let joined = |name: &str| {
+            let key = format!("joined:{name}");
+            prior.is_some_and(|dataset| dataset.checksums.contains_key(&key))
+        };
+        let last = source.max_epochs;
+        let plan = n3_epoch_store::join_plan(&epochs, last, oldest.as_deref(), &joined);
+        counts.window_missed += plan.counts.window_missed;
+        counts.retention_skipped += plan.counts.retention_skipped;
+        // Le plafond compte les jointures réussies : une époque refusée à chaque
+        // cycle n'y prend pas de place (CLAUDE1 7337962353 §2).
+        let mut joined_now = 0;
+        for (name, epoch) in plan.candidates {
+            if joined_now >= source.max_per_cycle {
+                break;
+            }
+            // X4c-3f — refusée, et inchangée depuis : ni rouverte, recomptée.
+            let remembered_as = (source.epochs.events_dir.clone(), name.clone());
+            let stamp = n3_epoch_store::file_stamp(&source.epochs, &name);
+            let remembered = memory.refused.get(&remembered_as);
+            let remembered = remembered.filter(|(seen, _)| *seen == stamp);
+            if let Some((_, code)) = remembered {
+                *refused.entry((*code).to_owned()).or_insert(0) += 1;
+                continue;
+            }
+            let key = format!("joined:{name}");
+            if writer.is_none() {
+                let file = OpenOptions::new().create_new(true).write(true).open(spool);
+                let file = file.map_err(display_error)?;
+                writer = Some(BufWriter::with_capacity(STREAM_CHUNK_BYTES, file));
+            }
+            let writer = writer.as_mut().expect("spool ouvert");
+            let mark = decoded_spool_mark(writer)?;
+            let mut sink = |line: &[u8]| writer.write_all(line).map_err(display_error);
+            memory.reads += 1;
+            let copied = n3_epoch_store::copy_epoch(&source.epochs, &name, &epoch, &mut sink);
+            let code = match copied {
+                Err(n3_epoch_store::CopyError::Sink(error)) => return Err(error),
+                Err(n3_epoch_store::CopyError::Refused(code)) => code,
+                Ok(count) if joined_events + count <= source.max_events => {
+                    joined_events += count;
+                    joined_now += 1;
+                    written = true;
+                    checksums.insert(key, epoch);
+                    memory.refused.remove(&remembered_as);
+                    continue;
+                }
+                Ok(_) => "N3_JOIN_EVENTS",
+            };
+            decoded_spool_rewind(writer, mark)?;
+            *refused.entry(code.to_owned()).or_insert(0) += 1;
+            // Le jeu plein et le répertoire des pcapng ne tiennent pas au
+            // fichier : jamais mémorisés (CLAUDE1 7339063038). Un fichier changé
+            // depuis moins d'une seconde ne l'est pas encore (R4).
+            let bounded = memory.refused.len() < n3_epoch_store::MAX_REMEMBERED_REFUSALS
+                || memory.refused.contains_key(&remembered_as);
+            let settled = n3_epoch_store::file_settled(&source.epochs, &name);
+            let of_the_file = !matches!(code, "N3_JOIN_EVENTS" | "N3_EPOCH_PCAP_DIR");
+            if of_the_file && bounded && settled {
+                memory.refused.insert(remembered_as, (stamp, code));
+            }
+            // Jeu plein : les suivantes ne sont pas jointes non plus.
+            if code == "N3_JOIN_EVENTS" {
+                break;
+            }
+        }
+    }
+    if let Some(mut writer) = writer {
+        writer.flush().map_err(display_error)?;
+        writer.get_ref().sync_all().map_err(display_error)?;
+        drop(writer);
+        if !written {
+            fs::remove_file(spool).map_err(display_error)?;
+        }
+    }
+    Ok((refused, counts))
+}
+
+/// X4c-3b — fragments joints d'un jeu de contrôle, reconnus à leur nom.
+const JOINED_SHARD_PREFIX: &str = "event-shards/shard-joined-";
+
+/// Le fragment ne porte que des copies d'époques d'un jeu N3.
+fn is_joined(shard: &EventShard) -> bool {
+    shard.path.starts_with(JOINED_SHARD_PREFIX)
+}
+
+impl LiveDataset {
+    /// X4c-3b (F1) — événements joints, à retirer des totaux de jeux : ils sont
+    /// aussi dans leur jeu N3.
+    pub fn joined_event_count(&self) -> usize {
+        let joined = self.event_shards.iter();
+        let joined = joined.filter(|shard| is_joined(shard));
+        joined.map(|shard| shard.event_count).sum()
+    }
+}
+
+/// X4c-3d (F1) — événements de plusieurs jeux, une copie jointe ne comptant pas :
+/// son original est dans son jeu N3.
+pub fn total_event_count(datasets: &[LiveDataset]) -> usize {
+    let own = datasets.iter().map(|dataset| {
+        let joined = dataset.joined_event_count();
+        dataset.event_count.saturating_sub(joined)
+    });
+    own.sum()
+}
+
+/// X2b-4 (ordre #10 7326951282) — comptes d'un worker d'époques, pour `/health`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct InlineN3Status {
+    /// Époques au jeu publié.
+    pub published: usize,
+    /// Époques écrites, à publier, au dernier relevé de la porte.
+    pub pending: usize,
+    /// Fichiers refusés, par code.
+    pub refused: BTreeMap<String, usize>,
+    /// Époques au-delà du plafond du manifeste, au dernier cycle.
+    pub beyond_limit: usize,
+    /// X5-c — écrivain de la sonde, s'il a publié un état. Absent : forme
+    /// inchangée.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer: Option<n3_writer::WriterStatus>,
+    /// X5-d3b — démarrages de l'écrivain refusés parce que le précédent tenait
+    /// encore le verrou ; redemandés. Zéro : absent.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub writer_lock_refusals: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// 0.7.0 — bilan d'une rétention incrémentale.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct IncrementalRetentionOutcome {
@@ -12727,6 +13331,10 @@ struct IncrementalRetentionOutcome {
     /// 0.7.19 (lot G1b, condition C2) — les captures périmées elles-mêmes : une
     /// ligne sort du jeu ⇔ son `capture_id` est ici (filtre de la rétention).
     stale: BTreeSet<String>,
+    /// P6-bis — captures `n3:` hors fenêtre, gardées : ni archive ni retrait.
+    inline_n3_kept: usize,
+    /// X4c-3c — événements de copies jointes retirés, sans archive.
+    joined_removed: u64,
     shards_dropped: usize,
     shards_rewritten: usize,
     bytes_rewritten: u64,
@@ -12772,11 +13380,22 @@ fn apply_incremental_retention(
         let end = capture_ends.entry(capture_id.as_str()).or_default();
         *end = (*end).max(shard_end);
     }
-    let stale: BTreeSet<String> = capture_ends
-        .into_iter()
-        .filter(|(_, end)| *end != 0 && *end < cutoff)
-        .map(|(capture_id, _)| capture_id.to_owned())
-        .collect();
+    // X4c-3c — captures `n3:` portées par des fragments joints seulement.
+    let captures = |joined: bool| {
+        shards
+            .iter()
+            .filter(move |shard| is_joined(shard) == joined)
+            .flat_map(|shard| shard.capture_ends.keys())
+    };
+    let own = captures(false).collect::<BTreeSet<_>>();
+    let joined = captures(true)
+        .filter(|capture| {
+            capture.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX) && !own.contains(capture)
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let (stale, inline_n3_kept) = stale_captures(capture_ends, cutoff, &joined);
+    outcome.inline_n3_kept = inline_n3_kept;
     outcome.stale_captures = stale.len();
     outcome.stale = stale.clone();
     if stale.is_empty() {
@@ -12786,6 +13405,7 @@ fn apply_incremental_retention(
                 "event": "CONTINUOUS_RETENTION_INCREMENTAL",
                 "cutoff_epoch_s": cutoff,
                 "stale_captures": 0,
+                "inline_n3_captures_kept": inline_n3_kept,
                 "shards": shards.len(),
                 "bytes_rewritten": 0,
                 "capture_end_scans": outcome.capture_end_scans,
@@ -12793,7 +13413,10 @@ fn apply_incremental_retention(
         );
         return Ok(outcome);
     }
-    let archive_enabled = retention_archive_enabled();
+    // X4c-3c — une copie jointe n'est jamais archivée.
+    let archivable = stale.iter().filter(|capture| !joined.contains(*capture));
+    let archivable = archivable.cloned().collect::<Vec<_>>();
+    let archive_enabled = retention_archive_enabled() && !archivable.is_empty();
     let now_s = SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_secs()).unwrap_or(0);
     let capture_list_sha = sha256_hex(stale.iter().cloned().collect::<Vec<_>>().join("\n").as_bytes());
     let archive_id = format!("{now_s}-{}", &capture_list_sha[..16]);
@@ -12829,6 +13452,7 @@ fn apply_incremental_retention(
             let mut retained_bytes = 0u64;
             let mut retained_count = 0usize;
             let mut archived_count = 0usize;
+            let mut joined_count = 0usize;
             let mut retained_ends: BTreeMap<String, u64> = BTreeMap::new();
             let reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, fs::File::open(&source).map_err(display_error)?);
             for line in reader.lines() {
@@ -12839,7 +13463,9 @@ fn apply_incremental_retention(
                 let value: serde_json::Value = serde_json::from_str(&line)
                     .map_err(|error| format!("CONTINUOUS_ARCHIVE_PARSE_FAILED: {error}"))?;
                 let cid = value.get("capture_id").and_then(serde_json::Value::as_str).unwrap_or("");
-                if stale.contains(cid) {
+                if stale.contains(cid) && joined.contains(cid) {
+                    joined_count += 1;
+                } else if stale.contains(cid) {
                     if let Some(writer) = archive_writer.as_mut() {
                         writer.write_all(line.as_bytes()).and_then(|_| writer.write_all(b"\n"))
                             .map_err(|error| format!("CONTINUOUS_ARCHIVE_WRITE_FAILED: body: {error}"))?;
@@ -12860,7 +13486,7 @@ fn apply_incremental_retention(
                     }
                 }
             }
-            let processed = archived_count + retained_count;
+            let processed = archived_count + joined_count + retained_count;
             if processed != shard.event_count {
                 return Err(format!(
                     "CONTINUOUS_RETENTION_CONSERVATION_FAILED: shard={} expected={} processed={processed} archived={archived_count} retained={retained_count}",
@@ -12868,14 +13494,16 @@ fn apply_incremental_retention(
                 ));
             }
             outcome.events_archived += archived_count as u64;
+            outcome.joined_removed += joined_count as u64;
             retained_writer.flush().map_err(display_error)?;
             retained_writer.get_ref().sync_all().map_err(display_error)?;
             drop(retained_writer);
             let mut lineage = RetentionReplacement {
                 predecessor: shard.into(),
                 successor: None,
-                archive_id: archive_enabled.then(|| archive_id.clone()),
+                archive_id: (archive_enabled && archived_count > 0).then(|| archive_id.clone()),
                 archived_event_count: if archive_enabled { archived_count } else { 0 },
+                joined_removed_count: joined_count,
             };
             if retained_count == 0 {
                 fs::remove_file(&tmp).map_err(display_error)?;
@@ -12884,7 +13512,12 @@ fn apply_incremental_retention(
                 continue;
             }
             let sha = retained_hash.finish_hex();
-            let name = format!("event-shards/shard-retained-{}.jsonl", &sha[..16]);
+            // X4c-3c — un fragment joint le reste.
+            let name = if is_joined(shard) {
+                format!("{JOINED_SHARD_PREFIX}retained-{}.jsonl", &sha[..16])
+            } else {
+                format!("event-shards/shard-retained-{}.jsonl", &sha[..16])
+            };
             replacements.push((tmp, dataset_dir.join(&name)));
             outcome.shards_rewritten += 1;
             outcome.bytes_rewritten += retained_bytes;
@@ -12936,7 +13569,7 @@ fn apply_incremental_retention(
             "created_epoch_s": now_s,
             "cutoff_epoch_s": cutoff,
             "retention_days": retention_days(),
-            "captures": stale.iter().collect::<Vec<_>>(),
+            "captures": archivable,
             "event_count": outcome.events_archived,
             "events_sha256": archive_sha256,
             "schema_version": "2.7.27",
@@ -12955,7 +13588,9 @@ fn apply_incremental_retention(
             "cutoff_epoch_s": cutoff,
             "retention_days": retention_days(),
             "capture_count": stale.len(),
+            "inline_n3_captures_kept": inline_n3_kept,
             "event_count_archived": outcome.events_archived,
+            "joined_events_removed": outcome.joined_removed,
             "shards_dropped": outcome.shards_dropped,
             "shards_rewritten": outcome.shards_rewritten,
             "bytes_rewritten": outcome.bytes_rewritten,
@@ -13320,6 +13955,31 @@ fn expand_session_evidence_ids_disk(
     Ok(())
 }
 
+/// P23 — âge au-delà duquel le temporaire d'une écriture atomique est
+/// abandonné.
+const ATOMIC_WRITE_GRACE: Duration = Duration::from_secs(600);
+
+/// P23 — temporaire d'`atomic_write_inner` (`.<nom>.<pid>.<ms>.<n>.tmp`),
+/// récent ou de date illisible : une écriture peut être en cours.
+fn is_recent_atomic_write(path: &Path, name: &str) -> bool {
+    let inner = name.strip_prefix('.');
+    let inner = inner.and_then(|rest| rest.strip_suffix(".tmp"));
+    let Some(inner) = inner else {
+        return false;
+    };
+    let mut parts = inner.rsplitn(4, '.');
+    let numbers = parts.by_ref().take(3).all(|part| {
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    if !numbers || parts.next().is_none_or(str::is_empty) {
+        return false;
+    }
+    let modified = fs::metadata(path).and_then(|metadata| metadata.modified());
+    let now = SystemTime::now();
+    let age = modified.ok().and_then(|at| now.duration_since(at).ok());
+    age.is_none_or(|age| age < ATOMIC_WRITE_GRACE)
+}
+
 /// 2.7.21 (issue #10 comment 6653514332, ANR2 recette): remove every
 /// never-committed artifact under `<base>` at worker startup, but leave
 /// the committed `dataset/` subtree STRICTLY byte-identical.
@@ -13405,6 +14065,14 @@ fn clean_continuous_import_root(base: &Path) -> Result<CompactionReport, String>
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            // P23 (ordre #13 7332653104, CLAUDE1 7332739228) — le temporaire
+            // d'une écriture atomique en cours (`job.json` par le registre,
+            // `import_state.json` par l'ancien fil) reste : l'effacer ferait
+            // échouer son `rename` (ENOENT). Seul un temporaire abandonné,
+            // plus vieux que `ATOMIC_WRITE_GRACE`, part.
+            if is_recent_atomic_write(&path, name) {
+                continue;
+            }
             if name.ends_with(".tmp")
                 || name.ends_with(".compact-tmp")
                 || name.ends_with(".spool")
@@ -13646,6 +14314,42 @@ struct WorkerState {
     vtap_known_published: Mutex<BTreeSet<(String, u64)>>,
     /// M3d-2h-ii — worker vTAP seul : la phase dumpcap est sautée.
     vtap_only: AtomicBool,
+    /// X2b-4d-3b — époques N3 en ligne à publier (worker N3 seul).
+    n3_epochs: Mutex<Option<n3_epoch_store::EpochSource>>,
+    /// X4c-3b — jeux N3 joints à celui de ce worker ; vide : rien n'est joint.
+    n3_join: Mutex<Vec<n3_epoch_store::JoinSource>>,
+    /// X4c-3b — refus de jointure du dernier cycle, par code.
+    n3_join_refused: Mutex<BTreeMap<String, usize>>,
+    /// X5-c — dernier état publié par l'écrivain de la sonde N3.
+    n3_writer: Mutex<Option<n3_writer::WriterStatus>>,
+    /// X5-c2 — ce que le dernier cycle de jointure a laissé.
+    n3_join_counts: Mutex<n3_epoch_store::JoinCounts>,
+    /// X4c-3f — refus de jointure mémorisés, et fichiers ouverts.
+    n3_join_memory: Mutex<n3_epoch_store::JoinMemory>,
+    /// X5-d3b — refus de verrou de l'écrivain, redemandés.
+    n3_writer_lock_refusals: AtomicU64,
+    /// X5-d3b2 — fil de l'écrivain de la sonde N3, et son drapeau d'arrêt.
+    n3_writer_run: Mutex<Option<WriterRun>>,
+    /// X2b-4d-3b — époques refusées : état du fichier au refus, et code. Comptées
+    /// une fois, rouvertes seulement si le fichier change (R2).
+    n3_epochs_refused: Mutex<BTreeMap<String, (Option<(u64, i64, i64)>, &'static str)>>,
+    /// X2b-4d-3 (R2) — fichiers d'époque ouverts par le cycle.
+    n3_epochs_read: AtomicU64,
+    /// X2b-4d-3 (K1) — époques au-delà du plafond du manifeste, au dernier
+    /// cycle : refusées tant qu'il est atteint (X7).
+    n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize,
+    /// X2b-4d-3c — worker d'époques : aucune source à balayer.
+    inline_n3: AtomicBool,
+    /// X2b-4d-3c — dernière publication déclenchée par une époque.
+    n3_last_trigger: Mutex<Option<Instant>>,
+    /// X2b-4 — époques à publier au dernier relevé de la porte.
+    n3_pending: std::sync::atomic::AtomicUsize,
+    /// R4 — listages du répertoire d'époques par la porte.
+    n3_gate_scans: AtomicU64,
+    /// R4 — date du répertoire au dernier listage sans époque à publier.
+    n3_gate_quiet: Mutex<Option<(i64, i64)>>,
+    /// X2b-4d-3c — fichiers déjà vus au manifeste publié.
+    n3_known_published: Mutex<BTreeSet<String>>,
     /// 0.6.9 — segments dont l'échec de décodage a déjà été compté
     /// (`(chemin, taille)`), pour ne pas gonfler `ingestion_failures` à
     /// chaque cycle. Le log structuré, lui, sort à chaque cycle.
@@ -13719,6 +14423,23 @@ impl Default for WorkerState {
             vtap_publication_triggers: Mutex::new(BTreeSet::new()),
             vtap_known_published: Mutex::new(BTreeSet::new()),
             vtap_only: AtomicBool::new(false),
+            n3_epochs: Mutex::new(None),
+            n3_epochs_refused: Mutex::new(BTreeMap::new()),
+            n3_join: Mutex::new(Vec::new()),
+            n3_join_refused: Mutex::new(BTreeMap::new()),
+            n3_writer: Mutex::new(None),
+            n3_join_counts: Mutex::new(n3_epoch_store::JoinCounts::default()),
+            n3_join_memory: Mutex::new(n3_epoch_store::JoinMemory::default()),
+            n3_writer_lock_refusals: AtomicU64::new(0),
+            n3_writer_run: Mutex::new(None),
+            n3_epochs_read: AtomicU64::new(0),
+            n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize::new(0),
+            inline_n3: AtomicBool::new(false),
+            n3_last_trigger: Mutex::new(None),
+            n3_pending: std::sync::atomic::AtomicUsize::new(0),
+            n3_gate_scans: AtomicU64::new(0),
+            n3_gate_quiet: Mutex::new(None),
+            n3_known_published: Mutex::new(BTreeSet::new()),
             reported_segment_failures: Mutex::new(BTreeSet::new()),
             quarantined_segments: Mutex::new(BTreeMap::new()),
             sbi_hpack_carry_by_interface: Mutex::new(BTreeMap::new()),
@@ -13745,6 +14466,13 @@ impl Default for WorkerState {
 /// `CONTINUOUS_WORKER_LOCK_HELD`, sans aucun nettoyage. `repair_partial_imports`
 /// et les deux restaurations ne le prennent PAS encore (point ouvert, porté à
 /// Sadok) : elles restent sérialisées par `.publication.lock` seulement.
+/// X5-d3b2 (CLAUDE1 7338319035) — fil d'écrivain d'un worker, avec son propre
+/// drapeau d'arrêt : le lecteur remet le sien à zéro quand il redémarre.
+struct WriterRun {
+    stop: Arc<AtomicBool>,
+    handle: thread::JoinHandle<()>,
+}
+
 struct WorkerLock {
     _file: fs::File,
 }
@@ -14365,7 +15093,15 @@ fn continuous_activity(
             }
         }
     }
+    // X4c-2 (ordre #10 7319794147) — un jeu N3 en ligne seul n'a pas de
+    // session : ses contextes d'exécution sont ceux du jeu de contrôle, auquel
+    // ses époques sont jointes.
+    let prefix = event_schema::INLINE_N3_CAPTURE_PREFIX;
+    let inline_n3_only = events
+        .iter()
+        .all(|event| event.capture_id.starts_with(prefix));
     let bindings = runtime_evidence
+        .filter(|_| !inline_n3_only)
         .and_then(|path| load_runtime_pdu_bindings(path, started, observed_epoch_ms).ok())
         .unwrap_or_default();
     let mut contexts = Vec::new();
@@ -14697,8 +15433,11 @@ fn work_bytes(base: &Path) -> u64 {
         // publication dès qu'il dépassait `max_owned_bytes - 64 Mio` (lab,
         // 23/11 13:33 → 24/11 07:28). Même erreur de catégorie que
         // `.dataset.rollback.*` en 2.11.3.
+        // X2b-4d-3c — `epochs/` : écrites, citées par les événements publiés,
+        // gardées ; jamais « en vol ». Même erreur de catégorie que `archive/`.
         let excluded = name == "dataset"
             || name == "archive"
+            || name == "epochs"
             || name == ".dataset-next"
             || name == ".dataset-previous"
             || name.starts_with(".dataset-gc-")
@@ -17625,6 +18364,38 @@ mod tests {
         manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
     }
 
+    /// P23 (ordre #13 7332653104, CLAUDE1 7332739228) — le nettoyage de
+    /// démarrage d'un worker n'efface pas le temporaire d'une écriture
+    /// atomique en cours dans sa base (`job.json` par le registre,
+    /// `import_state.json` par l'ancien fil) : arrêté entre l'écriture et le
+    /// `rename`, l'écrivain reprend et réussit. Un tel temporaire vieux d'une
+    /// heure (arrêt brutal) et les autres temporaires partent comme avant.
+    #[test]
+    fn startup_cleanup_spares_a_write_in_progress_p23() {
+        let root = temporary_root("p23-write");
+        let base = root.join(CONTINUOUS_CAPTURE_ID);
+        fs::create_dir_all(&base).unwrap();
+        let pid = std::process::id();
+        let job = base.join(format!(".job.json.{pid}.1.1.tmp"));
+        let state = base.join(format!(".import_state.json.{pid}.1.2.tmp"));
+        let crashed = base.join(".job.json.1.1.3.tmp");
+        let other = base.join("import_state.json.tmp");
+        for path in [&job, &state, &crashed, &other] {
+            fs::write(path, b"{}").unwrap();
+        }
+        let hour_ago = SystemTime::now() - Duration::from_secs(3_600);
+        let file = fs::File::options().write(true).open(&crashed).unwrap();
+        file.set_modified(hour_ago).unwrap();
+        drop(file);
+        clean_continuous_import_root(&base).unwrap();
+        let kept = job.is_file() && state.is_file();
+        assert!(kept, "écriture en cours effacée");
+        assert!(!crashed.exists() && !other.exists());
+        // Les écrivains reprennent : leur `rename` réussit.
+        assert!(fs::rename(&job, base.join("job.json")).is_ok());
+        assert!(fs::rename(&state, base.join("import_state.json")).is_ok());
+    }
+
     /// 2.7.21 (issue #10 comment 6653514332): `clean_continuous_import_root`
     /// removes ONLY the never-committed artifacts and leaves `dataset/`
     /// strictly byte-identical. The 2.7.20 variant filtered
@@ -19323,6 +20094,98 @@ mod tests {
         assert_eq!(last, Some(10_004));
         assert_eq!(fresh, 4);
         assert!(contexts.is_empty(), "IP-only traffic is not a PDU context");
+    }
+
+    /// X4c-2 (ordre #10 7319794147) — un jeu N3 en ligne seul ne crée ni
+    /// contexte, ni session, ni flux d'exécution, preuve du lab présente ; un
+    /// jeu de contrôle auquel des époques sont jointes garde ses contextes.
+    #[test]
+    fn an_inline_n3_dataset_alone_creates_no_session_x4c2() {
+        let started = 10_000;
+        let observed = 10_010;
+        let root = temporary_root("x4c2-n3-only");
+        let evidence = root.join("pdu-bindings.json");
+        let bindings = [
+            ("UE-01", "oiran-lab-ueransim-ue-1", "10.46.0.4"),
+            ("UE-02", "polaris-control-ue-02", "10.46.0.5"),
+            ("UE-03", "polaris-control-ue-03", "10.46.0.6"),
+        ]
+        .into_iter()
+        .map(|(ue, container, ip)| {
+            serde_json::json!({
+                "internal_ue_id":ue,"container":container,"interface":"uesimtun0","ue_ip":ip,
+                "process_state":"RUNNING","registration_state":"REGISTERED",
+                "pdu_session_state":"ACTIVE","pdu_session_id":"1",
+                "status_provenance":"nr-cli status","pdu_provenance":"nr-cli ps-list",
+                "tunnel_provenance":"ip -json address show dev uesimtun0"
+            })
+        })
+        .collect::<Vec<_>>();
+        fs::write(
+            &evidence,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version":"1.0","observed_epoch_ms":observed,
+                "source":"POLARIS_API+UERANSIM_NR_CLI","bindings":bindings
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        let gpdus = ["10.46.0.4", "10.46.0.5", "10.46.0.6"].map(|ip| {
+            let id = format!("gpdu-{ip}");
+            event_json(&id, epoch, observed, "GTP-U", "G-PDU", Some(ip))
+        });
+        let control = event_json("n2", "sha256:n2", observed, "NGAP", "Paging", None);
+        let load = |values: &[serde_json::Value]| {
+            let lines = values.iter().map(|value| value.to_string());
+            let jsonl = lines.collect::<Vec<_>>().join("\n");
+            session_engine::load_jsonl(std::io::Cursor::new(jsonl)).unwrap()
+        };
+        let contexts = |events: &[session_engine::EventRecord]| {
+            continuous_activity(events, Some(started), observed, Some(&evidence))
+                .2
+                .len()
+        };
+        let mut alone = load(&gpdus);
+        let mut joined = gpdus.to_vec();
+        joined.push(control);
+        assert_eq!((contexts(&alone), contexts(&load(&joined))), (0, 3));
+        // L'activité du jeu N3, elle, reste comptée.
+        let (last, fresh, _) =
+            continuous_activity(&alone, Some(started), observed, Some(&evidence));
+        assert_eq!((last, fresh), (Some(observed), 3));
+        let discovery = discover_sessions(&mut alone);
+        assert!(discovery.ue_contexts.is_empty() && discovery.pdu_sessions.is_empty());
+        assert_eq!(discovery.gtpu_tunnels.len(), 3);
+        // Publication : aucun couple de session, événements conservés.
+        let dataset_dir = root.join("dataset");
+        prepare_dataset_directory(&dataset_dir).unwrap();
+        let lines = gpdus.iter().map(|value| value.to_string());
+        write_jsonl(
+            &dataset_dir.join("oiran_events.jsonl"),
+            &lines.collect::<Vec<_>>(),
+        );
+        let dataset = fresh_manager_for_restore(&root)
+            .publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID,
+                CONTINUOUS_DATASET_ID.into(),
+                &dataset_dir,
+                "dataset".into(),
+                None,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                0,
+                None,
+                Vec::new(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(dataset.session_ids.is_empty(), "{:?}", dataset.session_ids);
+        assert_eq!(dataset.event_count, 3);
     }
 
     #[test]
@@ -21848,6 +22711,17 @@ Content-Length: 0\r\n\
                 .unwrap_err(),
             "DATASET_REGISTRATION_CONFLICT"
         );
+        // X4c-3b — source qui porte des époques jointes : refus explicite, ses
+        // arêtes se recalculeraient sans l'appariement.
+        let source_manifest = source.join("dataset/dataset_manifest.json");
+        let mut joined: Value =
+            serde_json::from_slice(&fs::read(&source_manifest).unwrap()).unwrap();
+        joined["event_shards"] = serde_json::json!([{
+            "path": "event-shards/shard-joined-0.jsonl", "sha256": "", "bytes": 0, "event_count": 0
+        }]);
+        fs::write(&source_manifest, serde_json::to_vec(&joined).unwrap()).unwrap();
+        let refused = manager.import_derived_dataset(&import_root, dataset_id, "operator");
+        assert_eq!(refused.unwrap_err(), "DERIVED_SOURCE_JOINED");
     }
 
     // ---------------------------------------------------------------
@@ -22736,6 +23610,70 @@ Content-Length: 0\r\n\
         let second = manager.repair_partial_imports(false, None).unwrap();
         assert_eq!(second.event_count_after, 3);
         assert_eq!(second.events_sha256, report.events_sha256);
+    }
+
+    /// X2a (CLAUDE1 7318034422, D1) — le brouillon d'une passe interrompue
+    /// (ligne coupée au milieu d'un caractère, sous-répertoire) est nettoyé
+    /// sans être lu ; un jeu publié lisible à l'octet près l'est aussi.
+    #[test]
+    fn recovery_still_removes_a_damaged_staging_x2a() {
+        let root = temporary_root("x2a-damaged-staging");
+        let base = root.join(CONTINUOUS_CAPTURE_ID);
+        let staging = base.join(".dataset-next");
+        fs::create_dir_all(staging.join("event-shards/partial")).unwrap();
+        fs::create_dir_all(base.join("dataset/event-shards/partial")).unwrap();
+        fs::write(
+            staging.join("oiran_events.jsonl"),
+            b"{\"capture_id\":\"sha256:a\xc3",
+        )
+        .unwrap();
+        let recovered = recover_repair_staging(&root);
+        assert!(recovered.is_ok(), "{recovered:?}");
+        assert!(!staging.exists());
+    }
+
+    /// X2a (ordre #10 7317860467) — la reprise et la réparation ne savent lire
+    /// que des captures `sha256:` : un jeu qui porte une époque N3 en ligne est
+    /// refusé, à plat ou en fragment, et rien n'est modifié.
+    #[test]
+    fn repair_and_recovery_refuse_an_inline_n3_dataset_x2a() {
+        let line =
+            "{\"event_id\":\"evt-n3\",\"capture_id\":\"n3:oiran-vprobe-n3-01:20261201T163500Z\"}\n";
+        // Un jeu en fragments est refusé par la garde qui n'en lit aucun.
+        for (events, repair_code) in [
+            ("oiran_events.jsonl", "REPAIR_REFUSED_INLINE_N3_DATASET"),
+            (
+                "event-shards/shard-0.jsonl",
+                "REPAIR_REFUSED_FRAGMENTED_DATASET",
+            ),
+        ] {
+            let root = temporary_root("x2a-inline-n3-refused");
+            let base = root.join(CONTINUOUS_CAPTURE_ID);
+            let dataset = base.join("dataset");
+            let staging = base.join(".dataset-next");
+            fs::create_dir_all(dataset.join("event-shards")).unwrap();
+            fs::create_dir_all(&staging).unwrap();
+            fs::write(staging.join("scratch"), b"x").unwrap();
+            fs::write(dataset.join("oiran_events.jsonl"), "").unwrap();
+            fs::write(dataset.join(events), line).unwrap();
+            let recovery = recover_repair_staging(&root).err().unwrap_or_default();
+            let untouched = staging.join("scratch").is_file()
+                && !base.join("import_state.json").exists()
+                && fs::read_to_string(dataset.join(events)).unwrap() == line;
+            let repair = fresh_manager_for_restore(&root)
+                .repair_partial_imports(true, None)
+                .err()
+                .unwrap_or_default();
+            assert_eq!(
+                (
+                    recovery.starts_with("RECOVERY_REFUSED_INLINE_N3_DATASET"),
+                    untouched,
+                    repair.starts_with(repair_code),
+                ),
+                (true, true, true),
+                "{events}: reprise={recovery} réparation={repair}"
+            );
+        }
     }
 
     /// 2.9.17 (#9 comment 6739207609) + 2.9.17-fu (#9 comment
@@ -24353,6 +25291,3390 @@ Content-Length: 0\r\n\
             .map(|ie| ie["value"].as_str().unwrap().parse::<u64>().unwrap())
             .sum();
         assert_eq!(represented, segment_gpdu_count, "callflow must account for every segment G-PDU");
+    }
+
+    /// X1b — trame Ethernet/IPv4/UDP 2152 portant un message GTP-U :
+    /// extrémités du tunnel, TEID, QFI éventuel, IPv4 interne.
+    fn x1b_frame(
+        outer: ([u8; 4], [u8; 4]),
+        message_type: u8,
+        teid: u32,
+        qfi: Option<u8>,
+        inner: ([u8; 4], [u8; 4], u8),
+    ) -> Vec<u8> {
+        let mut packet = vec![0x45, 0, 0, 36, 0, 0, 0, 0, 64, inner.2, 0, 0];
+        packet.extend_from_slice(&inner.0);
+        packet.extend_from_slice(&inner.1);
+        // UDP interne 5060 → 5060 (16 octets), lu seulement si le protocole
+        // interne est UDP.
+        packet.extend_from_slice(&[0x13, 0xc4, 0x13, 0xc4, 0, 16, 0, 0]);
+        packet.extend_from_slice(b"not sip!");
+        let mut gtpu = vec![if qfi.is_some() { 0x34 } else { 0x30 }, message_type];
+        let extension = qfi.map(|qfi| [0, 0, 0, 0x85, 1, 0x10, qfi, 0]);
+        let length = packet.len() + extension.map_or(0, |bytes| bytes.len());
+        gtpu.extend_from_slice(&(length as u16).to_be_bytes());
+        gtpu.extend_from_slice(&teid.to_be_bytes());
+        gtpu.extend_from_slice(extension.as_ref().map_or(&[][..], |bytes| &bytes[..]));
+        gtpu.extend_from_slice(&packet);
+        let mut frame = vec![0u8; 12];
+        frame.extend_from_slice(&[0x08, 0x00, 0x45, 0x00]);
+        frame.extend_from_slice(&((28 + gtpu.len()) as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
+        frame.extend_from_slice(&outer.0);
+        frame.extend_from_slice(&outer.1);
+        frame.extend_from_slice(&[0x08, 0x68, 0x08, 0x68]);
+        frame.extend_from_slice(&((8 + gtpu.len()) as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&gtpu);
+        frame
+    }
+
+    /// X1b — capture des trames : chemin, `capture_id`, paquets relus.
+    fn x1b_capture(
+        root: &Path,
+        frames: &[Vec<u8>],
+    ) -> (PathBuf, String, Vec<capture_pcap::CapturePacket>) {
+        let mut bytes = Vec::new();
+        for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65_535, 1] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for (index, frame) in frames.iter().enumerate() {
+            let length = frame.len() as u32;
+            for word in [1_795_200_000, index as u32 * 1_000, length, length] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes.extend_from_slice(frame);
+        }
+        let pcap = root.join("x1b.pcap");
+        fs::write(&pcap, &bytes).unwrap();
+        let capture_id = format!("sha256:{}", sha256_hex_file(&pcap).unwrap());
+        let packets = capture_pcap::read_capture(&pcap, &capture_id)
+            .unwrap()
+            .packets;
+        assert_eq!(packets.len(), frames.len());
+        (pcap, capture_id, packets)
+    }
+
+    /// X1b — agrégats, keepalives et autres événements d'une capture, et
+    /// nombre de paquets absorbés par la voie classée.
+    fn x1b_run(
+        (pcap, capture_id, packets): &(PathBuf, String, Vec<capture_pcap::CapturePacket>),
+        interface: &str,
+        endpoints: &HashMap<String, String>,
+        classified: bool,
+    ) -> (Vec<String>, Vec<String>, Vec<String>, usize) {
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let mut decoder = oiran_decode::PacketDecoder::new(DecodeConfig {
+            input: pcap.clone(),
+            capture_id: capture_id.clone(),
+            interface: interface.into(),
+            endpoints: endpoints.clone(),
+            stable_source_file: "x1b.pcap".into(),
+        })
+        .unwrap();
+        let mut keepalive = KeepaliveAggregator::default();
+        let mut aggregator = N3FlowAggregator::default();
+        let mut others = Vec::new();
+        let mut absorbed = 0;
+        for packet in packets {
+            if classified {
+                let class = decoder.classify(packet);
+                if class.is_some_and(|class| aggregator.observe_classified(&class)) {
+                    absorbed += 1;
+                    continue;
+                }
+            }
+            decoder
+                .decode(packet, &key, |event| match keepalive.observe(event)? {
+                    Some(event) if event.protocol == Protocol::Gtpu => aggregator.observe(event),
+                    Some(event) => {
+                        others.push(event.to_json());
+                        Ok(())
+                    }
+                    None => Ok(()),
+                })
+                .unwrap();
+        }
+        decoder
+            .finish(|event| {
+                others.push(event.to_json());
+                Ok(())
+            })
+            .unwrap();
+        let lines = |events: Vec<NormalizedEvent>| {
+            let mut lines = events
+                .iter()
+                .map(NormalizedEvent::to_json)
+                .collect::<Vec<_>>();
+            lines.sort();
+            lines
+        };
+        (
+            lines(aggregator.finish()),
+            lines(keepalive.finish()),
+            others,
+            absorbed,
+        )
+    }
+
+    /// X1b (CLAUDE1 7317777523, F2) — direction donnée par les rôles des
+    /// extrémités (adresses internes hors des plages UE), sur les trois plans
+    /// GTP-U ; UE puis destination divergentes ; End Marker, Error Indication.
+    #[test]
+    fn classified_packets_follow_the_tunnel_roles_on_every_plane_x1b() {
+        let root = temporary_root("x1b-roles");
+        let (near, far, far2) = ([10, 77, 11, 13], [10, 77, 22, 13], [10, 77, 22, 14]);
+        let (a, b, c) = ([192, 0, 2, 1], [192, 0, 2, 2], [192, 0, 2, 3]);
+        let frames = vec![
+            x1b_frame((near, far), 255, 1, None, (a, b, 1)),
+            x1b_frame((near, far), 255, 1, None, (a, b, 1)),
+            // Autre UE sur le même tunnel.
+            x1b_frame((near, far), 255, 1, None, (c, b, 1)),
+            x1b_frame((near, far), 255, 2, None, (a, b, 1)),
+            // Autre destination, même rôle.
+            x1b_frame((near, far2), 255, 2, None, (a, b, 1)),
+            x1b_frame((near, far), 254, 1, None, (a, b, 1)),
+            x1b_frame((near, far), 254, 1, None, (a, b, 1)),
+            x1b_frame((near, far), 26, 0, None, (a, b, 1)),
+            x1b_frame((near, far), 26, 0, None, (a, b, 1)),
+            x1b_frame((near, far), 255, 5, None, (a, b, 1)),
+            x1b_frame((near, far), 255, 5, None, (a, b, 1)),
+        ];
+        let capture = x1b_capture(&root, &frames);
+        for (interface, near_role, far_role, wanted_duplex) in [
+            ("N3", "gNB", "UPF", 1),
+            ("S1-U", "eNB", "SGW-U", 0),
+            ("S5-U", "SGW-U", "PGW-U", 0),
+        ] {
+            let endpoints = HashMap::from([
+                ("10.77.11.13".to_owned(), near_role.to_owned()),
+                ("10.77.22.13".to_owned(), far_role.to_owned()),
+                ("10.77.22.14".to_owned(), far_role.to_owned()),
+            ]);
+            let decoded = x1b_run(&capture, interface, &endpoints, false);
+            let classified = x1b_run(&capture, interface, &endpoints, true);
+            assert_eq!(classified.0, decoded.0, "{interface}");
+            assert_eq!(
+                (&classified.1, &classified.2),
+                (&decoded.1, &decoded.2),
+                "{interface}"
+            );
+            assert_eq!(decoded.0.len(), 5, "{interface}");
+            assert!(
+                decoded.0.iter().all(|line| line.contains("UPLINK")),
+                "{interface}"
+            );
+            let duplex = decoded
+                .0
+                .iter()
+                .filter(|line| line.contains("aggregate_duplex_consistent"))
+                .count();
+            assert_eq!(duplex, wanted_duplex, "{interface}");
+            assert_eq!((decoded.3, classified.3), (0, 6), "{interface}");
+        }
+    }
+
+    /// X2b-4c — voie en ligne sur le plan N3, sans rôle déclaré.
+    fn x2b4c_inline(limits: crate::n3_inline::InlineN3Limits) -> crate::n3_inline::InlineN3 {
+        crate::n3_inline::InlineN3::new(x2b4c_config(limits)).unwrap()
+    }
+
+    fn x2b4c_config(limits: crate::n3_inline::InlineN3Limits) -> crate::n3_inline::InlineN3Config {
+        crate::n3_inline::InlineN3Config {
+            probe_id: "oiran-vprobe-n3-01".into(),
+            interface: "N3".into(),
+            link_types: vec![1],
+            endpoints: HashMap::new(),
+            pcap_dir: PathBuf::from("epochs"),
+            epoch: crate::n3_epoch::EpochConfig::default(),
+            limits,
+        }
+    }
+
+    /// X2b-4c — paquet reçu à l'heure où il est horodaté.
+    fn x2b4c_feed(inline: &mut crate::n3_inline::InlineN3, frame: &[u8], at_ns: i128) {
+        let packet = crate::packet_source::SourcePacket {
+            timestamp_ns: at_ns,
+            captured_length: frame.len() as u32,
+            original_length: frame.len() as u32,
+            bytes: frame,
+        };
+        let key = PseudonymKey::from_bytes([7; 32]);
+        inline.on_packet(&packet, 0, at_ns, &key).unwrap();
+    }
+
+    /// X2b-4c — G-PDU portant un datagramme UDP.
+    fn x2b4c_udp(from: ([u8; 4], u16), to: ([u8; 4], u16), payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x45, 0];
+        packet.extend_from_slice(&((28 + payload.len()) as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
+        packet.extend_from_slice(&from.0);
+        packet.extend_from_slice(&to.0);
+        packet.extend_from_slice(&from.1.to_be_bytes());
+        packet.extend_from_slice(&to.1.to_be_bytes());
+        packet.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 0]);
+        packet.extend_from_slice(payload);
+        let mut gtpu = vec![0x30, 255];
+        gtpu.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+        gtpu.extend_from_slice(&1_u32.to_be_bytes());
+        gtpu.extend_from_slice(&packet);
+        let mut frame = vec![0u8; 12];
+        frame.extend_from_slice(&[0x08, 0x00, 0x45, 0x00]);
+        frame.extend_from_slice(&((28 + gtpu.len()) as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
+        frame.extend_from_slice(&[10, 77, 11, 13, 10, 77, 22, 13]);
+        frame.extend_from_slice(&[0x08, 0x68, 0x08, 0x68]);
+        frame.extend_from_slice(&((8 + gtpu.len()) as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&gtpu);
+        frame
+    }
+
+    fn x2b4c_invite() -> Vec<u8> {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 10.47.0.2\r\ns=-\r\nc=IN IP4 10.47.0.2\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+        let invite = format!(
+            "INVITE sip:callee@example.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 10.47.0.2:5060;branch=z9hG4bKx\r\nMax-Forwards: 70\r\nFrom: <sip:caller@example.invalid>;tag=a\r\nTo: <sip:callee@example.invalid>\r\nCall-ID: synthetic-x2b4c@oiran\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}",
+            sdp.len(),
+            sdp
+        );
+        let (ue, proxy) = ([10, 47, 0, 2], [10, 77, 24, 20]);
+        x2b4c_udp((ue, 5060), (proxy, 5060), invite.as_bytes())
+    }
+
+    fn x2b4c_rtp(sequence: u16) -> Vec<u8> {
+        let mut payload = vec![0x80, 0x00];
+        payload.extend_from_slice(&sequence.to_be_bytes());
+        payload.extend_from_slice(&(u32::from(sequence) * 160).to_be_bytes());
+        payload.extend_from_slice(&0x1111_u32.to_be_bytes());
+        payload.extend_from_slice(&[0x55; 200]);
+        let (ue, peer) = ([10, 47, 0, 2], [10, 77, 24, 30]);
+        x2b4c_udp((ue, 40_000), (peer, 50_000), &payload)
+    }
+
+    /// X2b-4c — contenu des événements, sans ce qui nomme la capture ou son
+    /// fichier ; les paquets par leur numéro.
+    fn x2b4c_contents(lines: Vec<String>) -> Vec<String> {
+        let mut contents = lines
+            .iter()
+            .map(|line| {
+                let event: Value = serde_json::from_str(line).unwrap();
+                let references = event["packet_references"].as_array().unwrap();
+                let numbers = references.iter().map(|packet| &packet["packet_number"]);
+                let elements = event["information_elements"].as_array().unwrap();
+                let named_by_capture = |element: &&Value| {
+                    let name = element["name"].as_str().unwrap_or_default();
+                    name.ends_with("_capture_id") || name.ends_with("_event_id")
+                };
+                serde_json::json!([
+                    event["protocol"],
+                    event["message_name"],
+                    event["direction"],
+                    event["source_endpoint"],
+                    event["destination_endpoint"],
+                    event["session_identifiers"],
+                    elements
+                        .iter()
+                        .filter(|element| !named_by_capture(element))
+                        .collect::<Vec<_>>(),
+                    event["timestamp"]["seconds"],
+                    event["timestamp"]["nanoseconds"],
+                    numbers.collect::<Vec<_>>(),
+                ])
+                .to_string()
+            })
+            .collect::<Vec<_>>();
+        contents.sort();
+        contents
+    }
+
+    /// Tout paquet cité par un événement de l'époque y est gardé.
+    fn x2b4c_cited_packets_are_kept(epoch: &crate::n3_inline::ClosedEpoch) -> bool {
+        let mut references = epoch
+            .events
+            .iter()
+            .flat_map(|event| event.packet_references.iter());
+        references.all(|packet| epoch.packets.contains(packet.packet_number))
+    }
+
+    /// X2b-4c (ordre #10 7325548285) — une époque donne les événements que
+    /// l'import tire de la même capture, et garde tous les paquets cités.
+    #[test]
+    fn an_epoch_gives_the_imported_events_and_keeps_their_packets_x2b4c() {
+        let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
+        let (ue, server, unknown) = ([10, 45, 0, 2], [10, 77, 24, 40], [192, 0, 2, 1]);
+        let up = || x1b_frame((gnb, upf), 255, 1, None, (ue, server, 1));
+        let down = || x1b_frame((upf, gnb), 255, 2, None, (server, ue, 1));
+        let mut frames = vec![
+            up(),
+            down(),
+            up(),
+            down(),
+            // Direction inconnue, résolue ensuite.
+            x1b_frame((gnb, upf), 255, 3, None, (unknown, server, 1)),
+            x1b_frame((gnb, upf), 255, 3, None, (unknown, server, 1)),
+            x1b_frame((gnb, upf), 255, 3, None, (ue, server, 1)),
+            // Échos, SIP illisible, appel et média.
+            x1b_frame((gnb, upf), 1, 0, None, (ue, server, 1)),
+            x1b_frame((gnb, upf), 1, 0, None, (ue, server, 1)),
+            x1b_frame((gnb, upf), 255, 1, None, (ue, server, 17)),
+            x2b4c_invite(),
+        ];
+        frames.extend((1..20).map(x2b4c_rtp));
+        frames.extend((0..40).map(|_| up()));
+        let root = temporary_root("x2b4c-events");
+        let capture = x1b_capture(&root, &frames);
+        let (flows, keepalives, others, _) = x1b_run(&capture, "N3", &HashMap::new(), true);
+        let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+        for packet in &capture.2 {
+            let at = packet.metadata.timestamp.unix_nanoseconds().unwrap();
+            x2b4c_feed(&mut inline, &packet.data, at);
+        }
+        let epochs = inline.close_all();
+        assert_eq!(epochs.len(), 1);
+        let epoch = epochs[0].as_ref().unwrap();
+        let lines = epoch.events.iter().map(NormalizedEvent::to_json);
+        let imported = [flows, keepalives, others].concat();
+        assert_eq!(x2b4c_contents(lines.collect()), x2b4c_contents(imported));
+        let id = "n3:oiran-vprobe-n3-01:20261120T184000Z";
+        assert_eq!(epoch.capture_id, id);
+        assert!(epoch.events.iter().all(|event| event.capture_id == id));
+        assert!(x2b4c_cited_packets_are_kept(epoch));
+        // Le milieu des flux n'est pas gardé.
+        assert!(epoch.packets.len() < 24, "{}", epoch.packets.len());
+        let report = epoch.report;
+        assert_eq!(report.arrivals, frames.len() as u64);
+        assert_eq!((report.refused_kept, report.unavailable), (0, 0));
+        assert_eq!((report.refused_flow_packets, report.dropped_events), (0, 0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// X5-b (ordre #13 7337502207, 7332335580) — la configuration d'une sonde
+    /// N3 en ligne nomme les extrémités comme l'import continu : mêmes
+    /// participants et même sens, sur le plan N3 de la table du lab.
+    #[test]
+    fn the_inline_path_names_endpoints_as_the_import_x5b() {
+        // gNB et UPF du plan N3 dans la table par défaut (`default_endpoint_map`).
+        let (gnb, upf) = ([10, 77, 22, 20], [10, 77, 22, 13]);
+        let (ue, server) = ([10, 45, 0, 2], [10, 77, 24, 40]);
+        let up = || x1b_frame((gnb, upf), 255, 1, None, (ue, server, 1));
+        let down = || x1b_frame((upf, gnb), 255, 2, None, (server, ue, 1));
+        let frames = vec![up(), down(), up(), down(), x2b4c_invite()];
+        let root = temporary_root("x5b-endpoints");
+        let capture = x1b_capture(&root, &frames);
+        let import = |endpoints: &HashMap<String, String>| {
+            let (flows, keepalives, others, _) = x1b_run(&capture, "N3", endpoints, true);
+            x2b4c_contents([flows, keepalives, others].concat())
+        };
+        let with_table = import(&endpoint_map());
+        // La table change bien ce que l'import écrit de ces paquets.
+        assert_ne!(with_table, import(&HashMap::new()));
+        let config = crate::n3_inline::InlineN3Config::for_probe(
+            "oiran-vprobe-n3-01",
+            "N3",
+            vec![1],
+            PathBuf::from("epochs"),
+            crate::n3_epoch::EpochConfig::default(),
+            crate::n3_inline::InlineN3Limits::default(),
+        );
+        assert_eq!(config.endpoints, endpoint_map());
+        let mut inline = crate::n3_inline::InlineN3::new(config).unwrap();
+        for packet in &capture.2 {
+            let at = packet.metadata.timestamp.unix_nanoseconds().unwrap();
+            x2b4c_feed(&mut inline, &packet.data, at);
+        }
+        let epochs = inline.close_all();
+        let epoch = epochs[0].as_ref().unwrap();
+        let lines = epoch.events.iter().map(NormalizedEvent::to_json);
+        assert_eq!(x2b4c_contents(lines.collect()), with_table);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// X2b-4c (P3, P18) — un appel suivi sur deux époques : chaque époque
+    /// compte sa perte, la frontière la sienne.
+    #[test]
+    fn a_call_across_two_epochs_counts_its_boundary_loss_x2b4c() {
+        let second = 1_000_000_000_i128;
+        let start = 1_795_200_000 * second;
+        let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+        x2b4c_feed(&mut inline, &x2b4c_invite(), start + 50 * second);
+        // 3 manque dans l'époque 1 ; 5 et 6 à la frontière.
+        for (sequence, at) in [(1, 51), (2, 52), (4, 53), (7, 61), (8, 62)] {
+            x2b4c_feed(&mut inline, &x2b4c_rtp(sequence), start + at * second);
+        }
+        assert!(inline.close_due().is_empty());
+        let epochs = inline.close_all().into_iter();
+        let epochs = epochs.map(Result::unwrap).collect::<Vec<_>>();
+        let losses = epochs
+            .iter()
+            .map(|epoch| {
+                let mut events = epoch.events.iter();
+                let rtp = events
+                    .find(|event| event.protocol == Protocol::Rtp)
+                    .unwrap();
+                let mut elements = rtp.information_elements.iter();
+                let loss = elements.find(|element| element.name == "loss_count");
+                loss.and_then(|element| element.value.clone())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(losses, vec![Some("1".to_string()), Some("0".to_string())]);
+        let boundaries = inline.boundaries();
+        assert_eq!((boundaries.crossed, boundaries.lost), (1, 2));
+        assert!(epochs.iter().all(x2b4c_cited_packets_are_kept));
+        assert_eq!(inline.sdp().len(), 1);
+    }
+
+    /// X2b-4e — message SIP sans corps, dans le tunnel.
+    fn x2b4e_sip(method: &str, call_id: &str) -> Vec<u8> {
+        let message = format!(
+            "{method} sip:callee@example.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 10.47.0.2:5060;branch=z9hG4bKy\r\nMax-Forwards: 70\r\nFrom: <sip:caller@example.invalid>;tag=a\r\nTo: <sip:callee@example.invalid>;tag=b\r\nCall-ID: {call_id}\r\nCSeq: 2 {method}\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (ue, proxy) = ([10, 47, 0, 2], [10, 77, 24, 20]);
+        x2b4c_udp((ue, 5060), (proxy, 5060), message.as_bytes())
+    }
+
+    /// X2b-4e (P3, ordre #10 7325548285) — de bout en bout : après le `BYE`,
+    /// dans la même époque ou la suivante, le média n'est plus un flux de
+    /// l'appel. Sans `BYE`, ou avec celui d'un autre appel, il l'est encore.
+    #[test]
+    fn a_bye_ends_the_media_across_epochs_x2b4e() {
+        let second = 1_000_000_000_i128;
+        let start = 1_795_200_000 * second;
+        let call_id = "synthetic-x2b4c@oiran";
+        for (label, method, ended, bye_at, flows, boundary) in [
+            ("même époque", "BYE", call_id, 52, [1, 0], 0),
+            ("époque suivante", "BYE", call_id, 61, [1, 0], 0),
+            ("autre appel", "BYE", "other@oiran", 52, [1, 1], 1),
+            ("autre message", "OPTIONS", call_id, 52, [1, 1], 1),
+        ] {
+            let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+            x2b4c_feed(&mut inline, &x2b4c_invite(), start + 50 * second);
+            x2b4c_feed(&mut inline, &x2b4c_rtp(1), start + 51 * second);
+            let message = x2b4e_sip(method, ended);
+            x2b4c_feed(&mut inline, &message, start + bye_at * second);
+            for (sequence, at) in [(2, 62), (3, 63)] {
+                x2b4c_feed(&mut inline, &x2b4c_rtp(sequence), start + at * second);
+            }
+            let epochs = inline.close_all().into_iter();
+            let epochs = epochs.map(Result::unwrap).collect::<Vec<_>>();
+            let rtp = |event: &&NormalizedEvent| event.protocol == Protocol::Rtp;
+            let counts = epochs
+                .iter()
+                .map(|epoch| epoch.events.iter().filter(rtp).count())
+                .collect::<Vec<_>>();
+            assert_eq!(counts, flows, "{label}");
+            assert_eq!(inline.boundaries().crossed, boundary, "{label}");
+            let table = (inline.sdp().len() as u64, inline.sdp().ended());
+            assert_eq!(table, (boundary, 1 - boundary), "{label}");
+            // Le paquet du `BYE` est cité, donc gardé ; les échanges aussi.
+            assert!(epochs.iter().all(x2b4c_cited_packets_are_kept), "{label}");
+            let sip = |event: &&NormalizedEvent| event.message_name.contains(method);
+            let cited = epochs.iter().flat_map(|epoch| epoch.events.iter());
+            assert_eq!(cited.filter(sip).count(), 1, "{label}");
+        }
+    }
+
+    /// X2b-4c (CLAUDE1 7325787389, G1) — un flux GTP-U au-delà du plafond de
+    /// l'agrégateur est compté et n'arrête pas l'époque.
+    #[test]
+    fn a_gtpu_flow_beyond_the_limit_is_counted_x2b4c() {
+        let start = 1_795_200_000 * 1_000_000_000_i128;
+        let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+        let limit = crate::n3_aggregate::MAX_N3_FLOW_AGGREGATES as u32;
+        let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
+        let (ue, server) = ([10, 45, 0, 2], [10, 77, 24, 40]);
+        for teid in 1..=limit + 4 {
+            let frame = x1b_frame((gnb, upf), 255, teid, None, (ue, server, 1));
+            x2b4c_feed(&mut inline, &frame, start);
+        }
+        let epoch = inline.close_all().remove(0).unwrap();
+        assert_eq!(epoch.report.arrivals, u64::from(limit) + 4);
+        assert_eq!(epoch.report.refused_flow_packets, 4);
+        assert_eq!(epoch.events.len(), limit as usize);
+        assert_eq!(epoch.packets.len(), limit as usize);
+    }
+
+    /// X2b-4c — plafonds tenus et comptés, configuration hors limites refusée.
+    #[test]
+    fn inline_limits_are_enforced_and_counted_x2b4c() {
+        let second = 1_000_000_000_i128;
+        let start = 1_795_200_000 * second;
+        let mut limits = crate::n3_inline::InlineN3Limits::default();
+        limits.max_kept_packets = 1;
+        limits.max_events = 1;
+        limits.max_rtp_flows = 0;
+        let mut inline = x2b4c_inline(limits);
+        for at in 0..3 {
+            x2b4c_feed(&mut inline, &x2b4c_invite(), start + at * second);
+        }
+        x2b4c_feed(&mut inline, &x2b4c_rtp(1), start + 4 * second);
+        // Interface inconnue, puis paquet trop en avance.
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let frame = x2b4c_rtp(2);
+        let mut packet = crate::packet_source::SourcePacket {
+            timestamp_ns: start,
+            captured_length: frame.len() as u32,
+            original_length: frame.len() as u32,
+            bytes: &frame,
+        };
+        inline.on_packet(&packet, 1, start, &key).unwrap();
+        packet.timestamp_ns = start + 3_600 * second;
+        inline.on_packet(&packet, 0, start, &key).unwrap();
+        // Tronqué par la source : compté, pas décodé.
+        packet.timestamp_ns = start + 5 * second;
+        packet.original_length += 1;
+        let at = start + 5 * second;
+        inline.on_packet(&packet, 0, at, &key).unwrap();
+        x2b4c_feed(&mut inline, &frame, start + 65 * second);
+        let epochs = inline.close_due();
+        assert_eq!(epochs.len(), 1);
+        let epochs = [epochs.into_iter().next().unwrap().unwrap()];
+        x2b4c_feed(&mut inline, &frame, start + 6 * second);
+        let report = epochs[0].report;
+        assert_eq!((report.arrivals, report.transport_errors), (5, 1));
+        let sip = |event: &&NormalizedEvent| event.protocol == Protocol::Sip;
+        assert_eq!(epochs[0].events.iter().filter(sip).count(), 1);
+        assert_eq!(epochs[0].packets.len(), 1);
+        assert!(report.dropped_events >= 2);
+        assert_eq!(report.refused_rtp_packets, 1);
+        assert!(report.refused_kept > 0);
+        assert_eq!(inline.rejected(), 1);
+        let counters = inline.epochs();
+        assert_eq!((counters.placed, counters.late, counters.future), (6, 1, 1));
+        let defaults = crate::n3_inline::InlineN3Limits::default();
+        let refusal = |change: &dyn Fn(&mut crate::n3_inline::InlineN3Config)| {
+            let mut config = x2b4c_config(defaults);
+            change(&mut config);
+            crate::n3_inline::InlineN3::new(config).err()
+        };
+        assert_eq!(refusal(&|_| {}), None);
+        let error = refusal(&|config| config.limits.max_kept_packets = 1_000_000);
+        assert_eq!(error.as_deref(), Some("N3_INLINE_MAX_KEPT_PACKETS"));
+        let error = refusal(&|config| config.limits.max_kept_packets = usize::MAX);
+        assert_eq!(error.as_deref(), Some("N3_INLINE_MAX_KEPT_PACKETS"));
+        let error = refusal(&|config| config.link_types = vec![1, 276]);
+        assert_eq!(error.as_deref(), Some("N3_INLINE_LINK_TYPE_SLL2"));
+        let error = refusal(&|config| config.link_types.clear());
+        assert_eq!(error.as_deref(), Some("N3_INLINE_INTERFACES"));
+        assert!(refusal(&|config| config.probe_id = "x:y".into()).is_some());
+        assert!(refusal(&|config| config.interface = "N2".into()).is_some());
+    }
+
+    /// X2b-4d-3a — une époque close d'un flux GTP-U, sous `directory`.
+    fn x2b4d3_epoch(directory: &Path, minute: u64) -> crate::n3_inline::ClosedEpoch {
+        let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+        config.pcap_dir = directory.to_path_buf();
+        let mut inline = crate::n3_inline::InlineN3::new(config).unwrap();
+        let start = i128::from(1_795_200_000 + 60 * minute) * 1_000_000_000;
+        let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
+        let (ue, server) = ([10, 45, 0, 2], [10, 77, 24, 40]);
+        for at in 0..4 {
+            let frame = x1b_frame((gnb, upf), 255, 1, None, (ue, server, 1));
+            x2b4c_feed(&mut inline, &frame, start + at);
+        }
+        x2b4c_feed(&mut inline, &x2b4c_invite(), start + 5);
+        inline.close_all().remove(0).unwrap()
+    }
+
+    /// X2b-4d-3a (ordre #10 7326304023, E1 et E3) — pcapng puis événements
+    /// marqués, une fois ; jamais remplacés, même à moitié écrits.
+    #[test]
+    fn an_epoch_is_written_once_with_its_events_x2b4d3() {
+        use crate::n3_epoch_store::{events_path, write_epoch, EpochOutcome};
+        use std::os::unix::fs::PermissionsExt;
+        let root = temporary_root("x2b4d3a");
+        let stamp = crate::capture_source::vprobe_stamp_for(Some("probe-n3"));
+        let run = |name: &str, budget: u64, leftover: Option<&str>| {
+            let directory = root.join(name);
+            fs::create_dir(&directory).unwrap();
+            let epoch = x2b4d3_epoch(&directory, 0);
+            let events = events_path(&directory, &epoch.capture_id);
+            match leftover {
+                Some("pcapng") => fs::write(&epoch.path, b"before").unwrap(),
+                Some("events") => fs::write(&events, b"before").unwrap(),
+                _ => {}
+            }
+            let outcome = write_epoch(&epoch, &directory, &stamp, budget);
+            (epoch, events, outcome)
+        };
+        let (epoch, events, outcome) = run("whole", u64::MAX, None);
+        let pcap = fs::read(&epoch.path).unwrap();
+        let lines = fs::read(&events).unwrap();
+        let written = EpochOutcome::Written {
+            pcap_bytes: Some(pcap.len() as u64),
+            event_bytes: lines.len() as u64,
+        };
+        assert_eq!(outcome, Ok(written));
+        assert_eq!(pcap, epoch.packets.encode());
+        for path in [&epoch.path, &events] {
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Des lignes que la publication lit, marquées de la sonde.
+        let records = session_engine::load_jsonl(&lines[..]).unwrap();
+        assert_eq!(records.len(), epoch.events.len());
+        for line in std::str::from_utf8(&lines).unwrap().lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(event["capture_id"], epoch.capture_id.as_str());
+            assert_eq!(event["probe_id"], "probe-n3");
+            for packet in event["packet_references"].as_array().unwrap() {
+                let source = Path::new(packet["source_file"].as_str().unwrap());
+                assert_eq!(source, epoch.path);
+            }
+        }
+        // Relance dans la même époque.
+        let directory = epoch.path.parent().unwrap();
+        let again = write_epoch(&epoch, directory, &stamp, u64::MAX);
+        assert_eq!(again, Ok(EpochOutcome::LostToRestart));
+        assert_eq!(fs::read(&epoch.path).unwrap(), pcap);
+        assert_eq!(fs::read(&events).unwrap(), lines);
+        // Arrêt entre les deux fichiers, ou événements sans pcapng.
+        for leftover in ["pcapng", "events"] {
+            let (epoch, events, outcome) = run(leftover, u64::MAX, Some(leftover));
+            assert_eq!(outcome, Ok(EpochOutcome::LostToRestart), "{leftover}");
+            let present = (epoch.path.exists(), events.exists());
+            assert_eq!(present, (leftover == "pcapng", leftover == "events"));
+        }
+        // Plafond d'octets : les événements seuls.
+        let (epoch, events, outcome) = run("budget", 100, None);
+        let written = EpochOutcome::Written {
+            pcap_bytes: None,
+            event_bytes: fs::metadata(&events).unwrap().len(),
+        };
+        assert_eq!((outcome, epoch.path.exists()), (Ok(written), false));
+        // Sans événement : rien.
+        let directory = root.join("empty");
+        fs::create_dir(&directory).unwrap();
+        let mut epoch = x2b4d3_epoch(&directory, 0);
+        epoch.events.clear();
+        let outcome = write_epoch(&epoch, &directory, &stamp, u64::MAX);
+        assert_eq!(outcome, Ok(EpochOutcome::Empty));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    }
+
+    /// X5-a — source factice : ses lots dans l'ordre, puis la fin ou une erreur.
+    struct X5aSource {
+        batches: Vec<Vec<(i128, Vec<u8>)>>,
+        end: Result<(), String>,
+        polls: usize,
+    }
+
+    impl crate::packet_source::PacketSource for X5aSource {
+        fn poll(
+            &mut self,
+            _timeout: Duration,
+            sink: &mut crate::packet_source::PacketSink<'_>,
+        ) -> Result<crate::packet_source::PollOutcome, String> {
+            use crate::packet_source::{PollOutcome, SourcePacket};
+            self.polls += 1;
+            if self.batches.is_empty() {
+                return self.end.clone().map(|()| PollOutcome::Ended);
+            }
+            let batch = self.batches.remove(0);
+            for (at, frame) in &batch {
+                sink(SourcePacket {
+                    timestamp_ns: *at,
+                    captured_length: frame.len() as u32,
+                    original_length: frame.len() as u32,
+                    bytes: frame,
+                })?;
+            }
+            Ok(PollOutcome::Packets(batch.len()))
+        }
+
+        fn counters(&mut self) -> crate::packet_source::SourceCounters {
+            crate::packet_source::SourceCounters::default()
+        }
+    }
+
+    const X5A_PROBE: &str = "oiran-vprobe-n3-01";
+    const X5A_START_S: u64 = 1_795_200_000;
+
+    /// X5-a — les paquets de la minute `minute`, comme `x2b4d3_epoch`.
+    fn x5a_minute(minute: u64) -> Vec<(i128, Vec<u8>)> {
+        let start = i128::from(X5A_START_S + 60 * minute) * 1_000_000_000;
+        let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
+        let (ue, server) = ([10, 45, 0, 2], [10, 77, 24, 40]);
+        let mut batch = Vec::new();
+        for at in 0..4 {
+            let frame = x1b_frame((gnb, upf), 255, 1, None, (ue, server, 1));
+            batch.push((start + at, frame));
+        }
+        batch.push((start + 5, x2b4c_invite()));
+        batch
+    }
+
+    /// X5-a — identité et fichiers de l'époque `minute` sous `directory`.
+    fn x5a_files(directory: &Path, minute: u64) -> (String, PathBuf, PathBuf) {
+        let start = X5A_START_S + 60 * minute;
+        let capture_id = crate::n3_epoch::n3_epoch_capture_id(X5A_PROBE, start).unwrap();
+        let stem = capture_id.replace(':', "_");
+        let pcap = directory.join(format!("{stem}.pcapng"));
+        let events = crate::n3_epoch_store::events_path(directory, &capture_id);
+        (capture_id, pcap, events)
+    }
+
+    /// X5-a — fait tourner un écrivain sur les minutes `minutes` jusqu'à la fin
+    /// de la source ; rend ses comptes, son état et la source.
+    fn x5a_run(
+        directory: &Path,
+        limits: crate::n3_writer::WriterLimits,
+        minutes: &[u64],
+        end: Result<(), String>,
+    ) -> (crate::n3_writer::EpochWriter, X5aSource) {
+        let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+        config.pcap_dir = directory.to_path_buf();
+        let inline = crate::n3_inline::InlineN3::new(config).unwrap();
+        let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
+        let key = Arc::new(PseudonymKey::from_bytes([7; 32]));
+        let events_dir = directory.to_path_buf();
+        let writer = crate::n3_writer::EpochWriter::new(inline, events_dir, stamp, key, limits);
+        let mut writer = writer.unwrap();
+        let batches = minutes.iter().map(|minute| x5a_minute(*minute)).collect();
+        let mut source = X5aSource {
+            batches,
+            end,
+            polls: 0,
+        };
+        // L'heure de la sonde : après tous les paquets, rien n'est « futur ».
+        let now = i128::from(X5A_START_S + 3_600) * 1_000_000_000;
+        for _ in 0..=minutes.len() {
+            writer.step(&mut source, Duration::ZERO, &|| now);
+        }
+        (writer, source)
+    }
+
+    const X5A_ALL: crate::n3_writer::WriterLimits = crate::n3_writer::WriterLimits {
+        pcap_bytes: u64::MAX,
+        event_bytes: u64::MAX,
+    };
+
+    /// X5-a (ordre #13 7337502207) — l'écrivain écrit chaque époque close, et
+    /// le jeu N3 la relit sans refus ; la fin de la source clôt la dernière.
+    #[test]
+    fn the_writer_writes_epochs_the_n3_dataset_reads_x5a() {
+        use crate::n3_writer::{WriterCounters, WriterState};
+        let root = temporary_root("x5a-read");
+        let (writer, source) = x5a_run(&root, X5A_ALL, &[0, 1], Ok(()));
+        assert_eq!(writer.state(), &WriterState::Ended);
+        assert_eq!(source.polls, 3);
+        assert_eq!(writer.counters().epochs_written, 2);
+        let mut pcap_bytes = 0;
+        let epochs = crate::n3_epoch_store::EpochSource {
+            events_dir: root.to_path_buf(),
+            pcap_dir: root.to_path_buf(),
+            probe_id: X5A_PROBE.into(),
+            max_event_bytes: 64 * 1024 * 1024,
+            max_epochs: 100,
+            publication_period: Duration::from_secs(300),
+        };
+        for minute in [0, 1] {
+            let (capture_id, pcap, events) = x5a_files(&root, minute);
+            pcap_bytes += fs::metadata(&pcap).unwrap().len();
+            let lines = fs::read_to_string(&events).unwrap().lines().count();
+            let name = events.file_name().unwrap().to_str().unwrap();
+            let mut sink = |_: &[u8]| Ok::<(), String>(());
+            let copied = crate::n3_epoch_store::copy_epoch(&epochs, name, &capture_id, &mut sink);
+            assert_eq!(copied.ok(), Some(lines), "minute {minute}");
+        }
+        let expected = WriterCounters {
+            packets: 10,
+            epochs_written: 2,
+            pcap_bytes,
+            ..WriterCounters::default()
+        };
+        assert_eq!(writer.counters(), &expected);
+    }
+
+    /// X5-a (CLAUDE1 7337733525 §2) — une source ne dit pas l'interface de ses
+    /// paquets : un écrivain n'en lit qu'une.
+    #[test]
+    fn a_writer_reads_one_interface_x5a() {
+        let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+        config.link_types = vec![1, 1];
+        let inline = crate::n3_inline::InlineN3::new(config).unwrap();
+        let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
+        let key = Arc::new(PseudonymKey::from_bytes([7; 32]));
+        let events_dir = PathBuf::from("epochs");
+        let writer = crate::n3_writer::EpochWriter::new(inline, events_dir, stamp, key, X5A_ALL);
+        assert_eq!(writer.err().as_deref(), Some("N3_WRITER_INTERFACES"));
+    }
+
+    /// X5-a (P7) — une erreur de la source termine l'écrivain, qui clôt ses
+    /// époques et ne la relit plus.
+    #[test]
+    fn a_failing_source_terminates_the_writer_x5a() {
+        use crate::n3_writer::WriterState;
+        let root = temporary_root("x5a-source");
+        let error = Err("LIVE_SOURCE_SOCKET".to_owned());
+        let (mut writer, mut source) = x5a_run(&root, X5A_ALL, &[0], error);
+        let terminated = WriterState::Terminated("LIVE_SOURCE_SOCKET".into());
+        assert_eq!(writer.state(), &terminated);
+        assert_eq!((source.polls, writer.counters().epochs_written), (2, 1));
+        assert!(x5a_files(&root, 0).2.exists());
+        let now = i128::from(X5A_START_S + 3_600) * 1_000_000_000;
+        writer.step(&mut source, Duration::ZERO, &|| now);
+        assert_eq!((writer.state(), source.polls), (&terminated, 2));
+    }
+
+    /// X5-a (7325914696) — l'échec d'une époque n'arrête pas les suivantes :
+    /// chaque issue est comptée à part.
+    #[test]
+    fn one_failed_epoch_does_not_stop_the_next_x5a() {
+        let root = temporary_root("x5a-errors");
+        // Minute 0 : ses événements existent déjà (E1). Elle seule se ferme au
+        // tour de la minute 2 ; la fin de la source rend ensuite [1, 2] ensemble.
+        let (_, _, events) = x5a_files(&root, 0);
+        fs::write(&events, b"before").unwrap();
+        // Minute 1 : le provisoire du pcapng est un répertoire, l'écriture échoue
+        // dans la même liste que la minute 2 (CLAUDE1 7337733525).
+        let (_, pcap, _) = x5a_files(&root, 1);
+        let name = pcap.file_name().unwrap().to_str().unwrap();
+        fs::create_dir(root.join(format!(".{name}.tmp"))).unwrap();
+        let (writer, _) = x5a_run(&root, X5A_ALL, &[0, 1, 2], Ok(()));
+        let counters = writer.counters();
+        let errors = BTreeMap::from([("N3_EPOCH_WRITE_PCAP".to_owned(), 1)]);
+        assert_eq!(counters.write_errors, errors);
+        assert_eq!((counters.lost_to_restart, counters.epochs_written), (1, 1));
+        assert_eq!(fs::read(&events).unwrap(), b"before");
+        assert!(x5a_files(&root, 2).2.exists());
+    }
+
+    /// X5-a (E3, P24) — plafonds de la sonde : pcapng non écrit, ou événements
+    /// refusés, comptés ; rien d'écrit sans événement gardé.
+    #[test]
+    fn the_writer_counts_what_its_caps_refuse_x5a() {
+        use crate::n3_writer::WriterLimits;
+        let whole = temporary_root("x5a-whole");
+        let (writer, _) = x5a_run(&whole, X5A_ALL, &[0, 1], Ok(()));
+        assert_eq!(writer.counters().epochs_written, 2);
+        let events: u64 = [0, 1]
+            .map(|minute| fs::read_to_string(x5a_files(&whole, minute).2).unwrap())
+            .map(|lines| lines.lines().count() as u64)
+            .iter()
+            .sum();
+        assert!(events > 0);
+        // Le plafond de la sonde se cumule. Le pcapng ne cite aucun chemin (sa
+        // seule identité est celle de l'époque) : sa taille ne dépend pas du
+        // répertoire, celle de `whole` vaut ailleurs.
+        let size = |minute| fs::metadata(x5a_files(&whole, minute).1).unwrap().len();
+        let sizes = [size(0), size(1)];
+        let cumulative = temporary_root("x5a-cumulative");
+        let limits = WriterLimits {
+            pcap_bytes: sizes[0] + sizes[1] - 1,
+            ..X5A_ALL
+        };
+        let (writer, _) = x5a_run(&cumulative, limits, &[0, 1], Ok(()));
+        let counters = writer.counters();
+        assert_eq!(
+            (counters.pcap_bytes, counters.pcap_not_written),
+            (sizes[0], 1)
+        );
+        let pcaps = [0, 1].map(|minute| x5a_files(&cumulative, minute).1.exists());
+        assert_eq!(pcaps, [true, false]);
+        // Pcapng au-delà du plafond de la sonde : événements seuls.
+        let pcap = temporary_root("x5a-pcap");
+        let limits = WriterLimits {
+            pcap_bytes: 0,
+            ..X5A_ALL
+        };
+        let (writer, _) = x5a_run(&pcap, limits, &[0, 1], Ok(()));
+        let counters = writer.counters();
+        assert_eq!((counters.epochs_written, counters.pcap_not_written), (2, 2));
+        assert_eq!(counters.pcap_bytes, 0);
+        for minute in [0, 1] {
+            let (_, pcap, events) = x5a_files(&pcap, minute);
+            assert_eq!((pcap.exists(), events.exists()), (false, true));
+        }
+        // Aucun événement ne tient : refusés et comptés, aucun fichier.
+        let capped = temporary_root("x5a-capped");
+        let limits = WriterLimits {
+            event_bytes: 1,
+            ..X5A_ALL
+        };
+        let (writer, _) = x5a_run(&capped, limits, &[0, 1], Ok(()));
+        let counters = writer.counters();
+        assert_eq!(
+            (counters.epochs_capped, counters.refused_events),
+            (2, events)
+        );
+        assert_eq!((counters.epochs_written, counters.pcap_not_written), (0, 0));
+        assert_eq!(fs::read_dir(&*capped).unwrap().count(), 0);
+    }
+
+    /// X5-d1 (A1, E3) — l'écrivain de production prend son verrou, retire les
+    /// provisoires d'un arrêt brutal et reprend le budget pcapng de la sonde
+    /// là où les fichiers présents l'ont laissé ; un second est refusé.
+    #[test]
+    fn the_writer_takes_its_lock_and_cleans_x5d1() {
+        use crate::n3_writer::{EpochWriter, WriterLimits};
+        let root = temporary_root("x5d1-writer");
+        let (_, pcap, events) = x5a_files(&root, 0);
+        let stale = |path: &Path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            root.join(format!(".{name}.tmp"))
+        };
+        for path in [&pcap, &events] {
+            fs::write(stale(path), b"x").unwrap();
+        }
+        // Une époque d'avant l'arrêt : 100 octets de pcapng déjà pris.
+        let (_, earlier, _) = x5a_files(&root, 1);
+        fs::write(&earlier, [0; 100]).unwrap();
+        let start = || {
+            let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+            config.pcap_dir = root.to_path_buf();
+            let inline = crate::n3_inline::InlineN3::new(config).unwrap();
+            let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
+            let key = Arc::new(PseudonymKey::from_bytes([7; 32]));
+            let limits = WriterLimits {
+                pcap_bytes: 1_000,
+                event_bytes: u64::MAX,
+            };
+            EpochWriter::start(inline, root.to_path_buf(), stamp, key, limits)
+        };
+        let writer = start().unwrap();
+        assert_eq!(writer.counters().temporaries_removed, 2);
+        assert!(!stale(&pcap).exists());
+        assert!(!stale(&events).exists());
+        assert_eq!(writer.limits().pcap_bytes, 900);
+        assert!(writer.holds_lock());
+        assert_eq!(start().err().as_deref(), Some("N3_WRITER_LOCK_HELD"));
+        drop(writer);
+        assert!(start().is_ok());
+    }
+
+    /// X5-d1 (A1, CLAUDE1 7337331319) — le worker de lecture, à son démarrage,
+    /// laisse les provisoires de l'écrivain : un lien commencé avant aboutit.
+    #[test]
+    fn the_epoch_reader_leaves_the_writer_temporaries_x5d1() {
+        if skip_if_disk_too_full("the_epoch_reader_leaves_the_writer_temporaries_x5d1") {
+            return;
+        }
+        let bench = N3EpochBench::new("x5d1-reader");
+        let epochs = bench.source.events_dir.clone();
+        let (_, _, events) = x5a_files(&epochs, 0);
+        let name = events.file_name().unwrap().to_str().unwrap();
+        let temporary = epochs.join(format!(".{name}.tmp"));
+        fs::write(&temporary, b"{}\n").unwrap();
+        let mut config = ContinuousImportConfig::bounded(epochs.clone());
+        config.scan_interval = Duration::from_millis(200);
+        config.stable_age = Duration::from_millis(200);
+        let limits = InlineN3ImportLimits::default();
+        let probe = bench.source.probe_id.clone();
+        let manager = &bench.manager;
+        let started = manager.start_inline_n3_import_for_probe(&probe, config, limits);
+        let capture = started.unwrap().capture_id;
+        let present = temporary.exists();
+        let linked = fs::hard_link(&temporary, bench.root.join("linked"));
+        bench.manager.stop(&capture, "operator").unwrap();
+        wait_for(|| {
+            let job = bench.manager.get(&capture);
+            job.is_some_and(|job| !job.state.active())
+        });
+        assert!(present);
+        assert_eq!(linked.map_err(|error| error.kind()), Ok(()));
+    }
+
+    /// X5-d2 — ouverture d'un écrivain de production sous `directory`.
+    fn x5d2_open(
+        directory: &Path,
+    ) -> impl FnMut() -> Result<crate::n3_writer::EpochWriter, String> + '_ {
+        move || {
+            let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+            config.pcap_dir = directory.to_path_buf();
+            let inline = crate::n3_inline::InlineN3::new(config).unwrap();
+            let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
+            let key = Arc::new(PseudonymKey::from_bytes([7; 32]));
+            let events = directory.to_path_buf();
+            crate::n3_writer::EpochWriter::start(inline, events, stamp, key, X5A_ALL)
+        }
+    }
+
+    /// X5-d2 — une source qui rend les minutes `minutes`, puis sa fin.
+    fn x5d2_source(minutes: std::ops::Range<u64>) -> X5aSource {
+        X5aSource {
+            batches: minutes.map(x5a_minute).collect(),
+            end: Ok(()),
+            polls: 0,
+        }
+    }
+
+    const X5D2_TIMING: crate::n3_writer::WriterTiming = crate::n3_writer::WriterTiming {
+        poll: Duration::ZERO,
+        lock_wait: Duration::from_secs(10),
+        lock_retry: Duration::from_millis(20),
+    };
+
+    const X5D2_NOW: i128 = (X5A_START_S as i128 + 3_600) * 1_000_000_000;
+
+    /// X5-d2 (CLAUDE1 7337795570) — l'écrivain publie son état à chaque tour,
+    /// daté ; le dernier est celui qu'il rend.
+    #[test]
+    fn the_writer_run_publishes_every_turn_x5d2() {
+        use crate::n3_writer::run_writer;
+        let root = temporary_root("x5d2-turns");
+        let mut source = x5d2_source(0..2);
+        let mut published = Vec::new();
+        let stop = AtomicBool::new(false);
+        let outcome = run_writer(
+            &mut x5d2_open(&root),
+            &mut source,
+            &mut |status| published.push(status),
+            &stop,
+            &|| X5D2_NOW,
+            X5D2_TIMING,
+        );
+        assert_eq!((published.len(), source.polls), (3, 3));
+        let at = crate::n3_writer::millis(X5D2_NOW);
+        assert!(published.iter().all(|status| status.updated_at_ms == at));
+        let states = published.iter().map(|status| status.state);
+        assert_eq!(states.collect::<Vec<_>>(), ["running", "running", "ended"]);
+        let last = outcome.unwrap();
+        assert_eq!(last.counters.epochs_written, 2);
+        assert_eq!(published.last(), Some(&last));
+    }
+
+    /// X5-d2 — une source qui panique au premier tour.
+    struct X5d2Panic;
+
+    impl crate::packet_source::PacketSource for X5d2Panic {
+        fn poll(
+            &mut self,
+            _timeout: Duration,
+            _sink: &mut crate::packet_source::PacketSink<'_>,
+        ) -> Result<crate::packet_source::PollOutcome, String> {
+            panic!("X5-d2 : source en panique");
+        }
+
+        fn counters(&mut self) -> crate::packet_source::SourceCounters {
+            crate::packet_source::SourceCounters::default()
+        }
+    }
+
+    /// X5-d2 (P7) — un fil d'écrivain qui panique publie `terminated`, et rend
+    /// son verrou : la panique ne laisse pas `running` pour toujours.
+    #[test]
+    fn a_panicking_writer_publishes_terminated_x5d2() {
+        use crate::n3_writer::run_writer;
+        let root = temporary_root("x5d2-panic");
+        let mut published = Vec::new();
+        let stop = AtomicBool::new(false);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_writer(
+                &mut x5d2_open(&root),
+                &mut X5d2Panic,
+                &mut |status| published.push(status),
+                &stop,
+                &|| X5D2_NOW,
+                X5D2_TIMING,
+            )
+        }));
+        assert!(outcome.is_ok(), "la panique est restée dans l'écrivain");
+        let last = outcome.unwrap().unwrap();
+        let panic = Some("N3_WRITER_PANIC");
+        assert_eq!((last.state, last.error.as_deref()), ("terminated", panic));
+        assert_eq!(published, [last]);
+        assert!(x5d2_open(&root)().is_ok());
+    }
+
+    /// X5-d2 (CLAUDE1 7337998254) — un nouvel écrivain attend que l'ancien rende
+    /// le verrou, sans rien publier avant ; au-delà de l'attente, il est refusé
+    /// et ne publie rien.
+    #[test]
+    fn a_new_writer_waits_for_the_old_lock_x5d2() {
+        use crate::n3_writer::{run_writer, WriterLock, WriterTiming};
+        let root = temporary_root("x5d2-lock");
+        let held = WriterLock::acquire(&root).unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let at = Instant::now();
+            drop(held);
+            at
+        });
+        let mut first = None;
+        let stop = AtomicBool::new(false);
+        let outcome = run_writer(
+            &mut x5d2_open(&root),
+            &mut x5d2_source(0..1),
+            &mut |_| {
+                first.get_or_insert_with(Instant::now);
+            },
+            &stop,
+            &|| X5D2_NOW,
+            X5D2_TIMING,
+        );
+        let released = release.join().unwrap();
+        assert_eq!(outcome.map(|status| status.state), Ok("ended"));
+        assert!(first.unwrap() >= released);
+        // L'ancien tient le verrou au-delà de l'attente : refus, rien de publié.
+        let root = temporary_root("x5d2-held");
+        let held = WriterLock::acquire(&root).unwrap();
+        let mut published = 0;
+        let timing = WriterTiming {
+            lock_wait: Duration::from_millis(100),
+            ..X5D2_TIMING
+        };
+        let outcome = run_writer(
+            &mut x5d2_open(&root),
+            &mut x5d2_source(0..1),
+            &mut |_| published += 1,
+            &stop,
+            &|| X5D2_NOW,
+            timing,
+        );
+        assert_eq!(outcome.err().as_deref(), Some("N3_WRITER_LOCK_HELD"));
+        assert_eq!(published, 0);
+        drop(held);
+    }
+
+    /// X5-d2 — un arrêt demandé clôt et écrit les époques ouvertes, publie
+    /// `stopped` et ne relit plus la source.
+    #[test]
+    fn a_stopped_writer_writes_its_open_epochs_x5d2() {
+        use crate::n3_writer::run_writer;
+        let root = temporary_root("x5d2-stop");
+        let mut source = x5d2_source(0..5);
+        let stop = AtomicBool::new(false);
+        let mut published = Vec::new();
+        let outcome = run_writer(
+            &mut x5d2_open(&root),
+            &mut source,
+            &mut |status| {
+                stop.store(status.counters.packets >= 5, Ordering::Release);
+                published.push(status.state);
+            },
+            &stop,
+            &|| X5D2_NOW,
+            X5D2_TIMING,
+        );
+        assert_eq!(published, ["running", "stopped"]);
+        assert_eq!(source.polls, 1);
+        let last = outcome.unwrap();
+        assert_eq!(last.counters.epochs_written, 1);
+        assert!(x5a_files(&root, 0).2.exists());
+    }
+
+    /// X5-d3a — interfaces d'un banc : `mirror0` simple, `br0` pont, `eth1` port
+    /// de pont, `veth2` asservie à `br0`, `br-oiran-n3` du lab.
+    fn x5d3_sys(root: &Path) -> PathBuf {
+        let sys = root.join("sys-class-net");
+        for device in ["mirror0", "br0", "eth1", "veth2", "br-oiran-n3"] {
+            fs::create_dir_all(sys.join(device)).unwrap();
+            fs::write(sys.join(device).join("type"), "1\n").unwrap();
+        }
+        // X5-d3b2 : une interface IP brute (`ARPHRD_NONE`).
+        fs::create_dir(sys.join("tun0")).unwrap();
+        fs::write(sys.join("tun0/type"), "65534\n").unwrap();
+        fs::create_dir(sys.join("br0/bridge")).unwrap();
+        fs::create_dir(sys.join("eth1/brport")).unwrap();
+        std::os::unix::fs::symlink("../br0", sys.join("veth2/master")).unwrap();
+        sys
+    }
+
+    fn x5d3_plan(sys: &Path, device: &str) -> crate::n3_writer::InlineN3ProbePlan {
+        crate::n3_writer::InlineN3ProbePlan {
+            probe_id: X5A_PROBE.into(),
+            device: device.into(),
+            interface: "N3".into(),
+            sys_class_net: sys.to_path_buf(),
+            epoch: crate::n3_epoch::EpochConfig::default(),
+            inline: crate::n3_inline::InlineN3Limits::default(),
+            writer: X5A_ALL,
+            timing: X5D2_TIMING,
+        }
+    }
+
+    fn x5d3_import(bench: &N3EpochBench) -> ContinuousImportConfig {
+        let mut config = ContinuousImportConfig::bounded(bench.source.events_dir.clone());
+        config.scan_interval = Duration::from_millis(200);
+        config.stable_age = Duration::from_millis(200);
+        config
+    }
+
+    fn x5d3_source(minutes: std::ops::Range<u64>) -> crate::n3_writer::SourceOpener {
+        Box::new(move || {
+            let source: Box<dyn crate::packet_source::PacketSource + Send> =
+                Box::new(x5d2_source(minutes));
+            Ok(source)
+        })
+    }
+
+    /// X5-d3a (P7, R4) — seule une interface miroir est lue ; un nom qui n'en
+    /// est pas un est refusé à part.
+    #[test]
+    fn an_inline_source_must_be_a_mirror_x5d3() {
+        use crate::n3_writer::check_mirror;
+        let root = temporary_root("x5d3-mirror");
+        let sys = x5d3_sys(&root);
+        assert_eq!(check_mirror(&sys, "mirror0"), Ok(()));
+        let refusal = |device: &str| check_mirror(&sys, device).err().unwrap_or_default();
+        for device in ["br0", "eth1", "veth2", "br-oiran-n3"] {
+            let refused = refusal(device);
+            let mirror = refused.starts_with("N3_SOURCE_NOT_MIRROR");
+            assert!(mirror, "{device} : {refused}");
+        }
+        for device in ["absent0", "", "../etc", ".hidden"] {
+            let refused = refusal(device);
+            let device_refused = refused.starts_with("N3_SOURCE_DEVICE");
+            assert!(device_refused, "{device:?} : {refused}");
+        }
+    }
+
+    /// X5-d3a — une sonde N3 en ligne démarre son lecteur et son écrivain ;
+    /// l'écrivain écrit les époques de sa source et publie son état.
+    #[test]
+    fn an_inline_n3_probe_runs_its_writer_x5d3() {
+        if skip_if_disk_too_full("an_inline_n3_probe_runs_its_writer_x5d3") {
+            return;
+        }
+        let bench = N3EpochBench::new("x5d3-run");
+        let sys = x5d3_sys(&bench.root);
+        let manager = &bench.manager;
+        let plan = x5d3_plan(&sys, "mirror0");
+        let limits = InlineN3ImportLimits::default();
+        let (import, source) = (x5d3_import(&bench), x5d3_source(0..2));
+        let started = manager.start_inline_n3_probe(plan, import, limits, source);
+        let capture = started.unwrap().capture_id;
+        let worker = manager.continuous_worker_for_base(&bench.base).unwrap();
+        let writer = || {
+            let status = manager.inline_n3_status(&worker);
+            status.and_then(|status| status.writer)
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while writer().map(|status| status.state) != Some("ended") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let last = writer().map(|status| (status.state, status.counters.epochs_written));
+        manager.stop(&capture, "operator").unwrap();
+        wait_for(|| manager.get(&capture).is_some_and(|job| !job.state.active()));
+        assert_eq!(last, Some(("ended", 2)));
+        for minute in [0, 1] {
+            assert!(x5a_files(&bench.source.events_dir, minute).2.exists());
+        }
+    }
+
+    /// X5-d3a — échec fermé : une interface qui n'est pas un miroir ne démarre
+    /// rien ; une source qui ne s'ouvre pas arrête le lecteur démarré.
+    #[test]
+    fn a_refused_inline_n3_probe_starts_nothing_x5d3() {
+        if skip_if_disk_too_full("a_refused_inline_n3_probe_starts_nothing_x5d3") {
+            return;
+        }
+        let bench = N3EpochBench::new("x5d3-refused");
+        let sys = x5d3_sys(&bench.root);
+        let manager = &bench.manager;
+        let limits = InlineN3ImportLimits::default();
+        let capture = "continuous-oiran-vprobe-n3-01";
+        let plan = x5d3_plan(&sys, "br0");
+        let (import, source) = (x5d3_import(&bench), x5d3_source(0..1));
+        let refused = manager.start_inline_n3_probe(plan, import, limits, source);
+        let refused = refused.err().unwrap_or_default();
+        assert!(refused.starts_with("N3_SOURCE_NOT_MIRROR"), "{refused}");
+        assert!(manager.get(capture).is_none());
+        let failing: crate::n3_writer::SourceOpener = Box::new(|| Err("LIVE_SOURCE_OPEN".into()));
+        let plan = x5d3_plan(&sys, "mirror0");
+        let refused = manager.start_inline_n3_probe(plan, x5d3_import(&bench), limits, failing);
+        assert_eq!(refused.err().as_deref(), Some("LIVE_SOURCE_OPEN"));
+        wait_for(|| manager.get(capture).is_none_or(|job| !job.state.active()));
+    }
+
+    /// X5-d3b (CLAUDE1 7338156561) — un tour de lecture de 30 s ou plus est
+    /// refusé : un écrivain sain se lirait `stale`. Rien ne démarre.
+    #[test]
+    fn a_writer_poll_must_stay_under_stale_x5d3b() {
+        let bench = N3EpochBench::new("x5d3b-poll");
+        let sys = x5d3_sys(&bench.root);
+        let mut plan = x5d3_plan(&sys, "mirror0");
+        plan.timing.poll = Duration::from_secs(29);
+        assert_eq!(plan.validate(), Ok(()));
+        plan.timing.poll = crate::n3_writer::MAX_WRITER_POLL;
+        assert_eq!(plan.validate().err().as_deref(), Some("N3_WRITER_POLL"));
+        let manager = &bench.manager;
+        let (import, source) = (x5d3_import(&bench), x5d3_source(0..1));
+        let limits = InlineN3ImportLimits::default();
+        let started = manager.start_inline_n3_probe(plan, import, limits, source);
+        assert_eq!(started.err().as_deref(), Some("N3_WRITER_POLL"));
+        assert!(manager.get("continuous-oiran-vprobe-n3-01").is_none());
+    }
+
+    /// X5-d3b (CLAUDE1 7338156561) — un écrivain dont le verrou est encore tenu
+    /// au-delà de l'attente est compté et redemandé, puis démarre quand le
+    /// verrou est rendu ; il ne publie rien avant.
+    #[test]
+    fn a_held_writer_lock_is_counted_and_asked_again_x5d3b() {
+        if skip_if_disk_too_full("a_held_writer_lock_is_counted_and_asked_again_x5d3b") {
+            return;
+        }
+        let bench = N3EpochBench::new("x5d3b-lock");
+        let sys = x5d3_sys(&bench.root);
+        let held = crate::n3_writer::WriterLock::acquire(&bench.source.events_dir);
+        let held = held.unwrap();
+        let mut plan = x5d3_plan(&sys, "mirror0");
+        plan.timing.lock_wait = Duration::from_millis(100);
+        let manager = &bench.manager;
+        let (import, source) = (x5d3_import(&bench), x5d3_source(0..2));
+        let limits = InlineN3ImportLimits::default();
+        let started = manager.start_inline_n3_probe(plan, import, limits, source);
+        let capture = started.unwrap().capture_id;
+        let worker = manager.continuous_worker_for_base(&bench.base).unwrap();
+        let status = || manager.inline_n3_status(&worker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status().writer_lock_refusals < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let refusals = status().writer_lock_refusals;
+        let silent = status().writer.is_none();
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let state = || status().writer.map(|writer| writer.state);
+        while state() != Some("ended") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let last = status().writer;
+        let last = last.map(|writer| (writer.state, writer.counters.epochs_written));
+        manager.stop(&capture, "operator").unwrap();
+        wait_for(|| manager.get(&capture).is_some_and(|job| !job.state.active()));
+        assert!(refusals >= 2, "{refusals}");
+        assert!(silent);
+        assert_eq!(last, Some(("ended", 2)));
+    }
+
+    /// X5-d3b2 — une source qui rend ses lots, puis reste muette : chaque
+    /// lecture à vide dure `idle`.
+    struct X5d3Endless {
+        batches: Vec<Vec<(i128, Vec<u8>)>>,
+        idle: Duration,
+        /// Levé à la première lecture : un écrivain lit cette source.
+        polled: Arc<AtomicBool>,
+    }
+
+    impl crate::packet_source::PacketSource for X5d3Endless {
+        fn poll(
+            &mut self,
+            _timeout: Duration,
+            sink: &mut crate::packet_source::PacketSink<'_>,
+        ) -> Result<crate::packet_source::PollOutcome, String> {
+            use crate::packet_source::{PollOutcome, SourcePacket};
+            self.polled.store(true, Ordering::Release);
+            if self.batches.is_empty() {
+                thread::sleep(self.idle);
+                return Ok(PollOutcome::Idle);
+            }
+            let batch = self.batches.remove(0);
+            for (at, frame) in &batch {
+                sink(SourcePacket {
+                    timestamp_ns: *at,
+                    captured_length: frame.len() as u32,
+                    original_length: frame.len() as u32,
+                    bytes: frame,
+                })?;
+            }
+            Ok(PollOutcome::Packets(batch.len()))
+        }
+
+        fn counters(&mut self) -> crate::packet_source::SourceCounters {
+            crate::packet_source::SourceCounters::default()
+        }
+    }
+
+    /// X5-d3b2 (CLAUDE1 7338319035 §1) — une interface qui n'est pas Ethernet
+    /// (`type` ≠ 1) serait décodée avec un faux en-tête : refusée.
+    #[test]
+    fn a_non_ethernet_source_is_refused_x5d3b2() {
+        use crate::n3_writer::check_mirror;
+        let root = temporary_root("x5d3b2-link");
+        let sys = x5d3_sys(&root);
+        assert_eq!(check_mirror(&sys, "mirror0"), Ok(()));
+        let refused = check_mirror(&sys, "tun0").err().unwrap_or_default();
+        assert!(refused.starts_with("N3_SOURCE_LINK"), "{refused}");
+        // Sans `type` lisible : refus aussi.
+        fs::create_dir(sys.join("bare0")).unwrap();
+        let refused = check_mirror(&sys, "bare0").err().unwrap_or_default();
+        assert!(refused.starts_with("N3_SOURCE_LINK"), "{refused}");
+    }
+
+    /// X5-d3b2 (CLAUDE1 7338319035 §2) — l'arrêt de la sonde arrête son
+    /// écrivain par un drapeau propre, que le redémarrage du lecteur ne remet
+    /// pas à zéro ; le redémarrage attend l'ancien écrivain, et le nouveau
+    /// démarre sans refus de verrou.
+    #[test]
+    fn a_restarted_probe_stops_its_old_writer_x5d3b2() {
+        if skip_if_disk_too_full("a_restarted_probe_stops_its_old_writer_x5d3b2") {
+            return;
+        }
+        let bench = N3EpochBench::new("x5d3b2-restart");
+        let sys = x5d3_sys(&bench.root);
+        let manager = &bench.manager;
+        let start = |polled: Arc<AtomicBool>| {
+            let source: crate::n3_writer::SourceOpener = Box::new(move || {
+                // 15 s de lecture à vide : l'arrêt et le redémarrage du lecteur
+                // tiennent dedans (CLAUDE1 7339504795).
+                let source = X5d3Endless {
+                    batches: vec![x5a_minute(0)],
+                    idle: Duration::from_secs(15),
+                    polled,
+                };
+                let source: Box<dyn crate::packet_source::PacketSource + Send> = Box::new(source);
+                Ok(source)
+            });
+            let mut plan = x5d3_plan(&sys, "mirror0");
+            // L'ancien écrivain finit son sommeil avant ce délai.
+            plan.timing.lock_wait = Duration::from_secs(30);
+            let limits = InlineN3ImportLimits::default();
+            let started = manager.start_inline_n3_probe(plan, x5d3_import(&bench), limits, source);
+            started.map(|job| job.capture_id)
+        };
+        let worker = manager.continuous_worker_for_base(&bench.base).unwrap();
+        let status = || manager.inline_n3_status(&worker);
+        let reaches = |wanted: &str| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let writer = status().and_then(|status| status.writer);
+                let state = writer.map(|writer| writer.state);
+                if state == Some(wanted) || Instant::now() > deadline {
+                    return state == Some(wanted);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let capture = start(Arc::new(AtomicBool::new(false))).unwrap();
+        let first = reaches("running");
+        manager.stop(&capture, "operator").unwrap();
+        wait_for(|| manager.get(&capture).is_some_and(|job| !job.state.active()));
+        // Le lecteur redémarre aussitôt : l'ancien écrivain dort encore dans sa
+        // lecture à vide de 15 s. Le nouveau ne lit sa source qu'une fois le
+        // verrou pris, donc une fois l'ancien arrêté.
+        let second = Arc::new(AtomicBool::new(false));
+        let restarted = start(Arc::clone(&second));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !second.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let second_read = second.load(Ordering::Acquire);
+        let running_again = reaches("running");
+        let refusals = status().map_or(0, |status| status.writer_lock_refusals);
+        if restarted.is_ok() {
+            manager.stop(&capture, "operator").unwrap();
+            wait_for(|| manager.get(&capture).is_some_and(|job| !job.state.active()));
+        }
+        assert!(first);
+        assert_eq!(restarted.as_deref(), Ok("continuous-oiran-vprobe-n3-01"));
+        assert!(second_read, "le nouvel écrivain n'a jamais lu sa source");
+        assert!(running_again);
+        assert_eq!(refusals, 0);
+    }
+
+    /// X5-d3b2b (ordre #13 7337502207) — l'écrivain d'une sonde N3 en ligne
+    /// déclarée dans l'identité démarre, et écrit ; sans déclaration, rien.
+    #[test]
+    fn declared_inline_writers_start_x5d3b2b() {
+        use crate::n3_writer::InlineWriterDecl;
+        if skip_if_disk_too_full("declared_inline_writers_start_x5d3b2b") {
+            return;
+        }
+        let capture = "continuous-oiran-vprobe-n3-01";
+        let open = |_: &str, _: &InlineWriterDecl| x5d3_source(0..2);
+        let bench = N3EpochBench::new("x5d3b2b-none");
+        let sys = x5d3_sys(&bench.root);
+        let import = x5d3_import(&bench);
+        let alone = &bench.manager;
+        let none = alone.start_declared_inline_n3_probes(&sys, &import, &open);
+        assert_eq!(none.map(|jobs| jobs.len()), Ok(0));
+        assert!(alone.get(capture).is_none());
+        let decl = InlineWriterDecl {
+            device: "mirror0".into(),
+            interface: "N3".into(),
+            pcap_bytes: 1 << 30,
+        };
+        let writers = BTreeMap::from([(X5A_PROBE.to_owned(), decl)]);
+        let identity = ProbeIdentity::default().with_inline_writers(writers);
+        let bench = N3EpochBench::with("x5d3b2b-declared", identity);
+        let sys = x5d3_sys(&bench.root);
+        let manager = &bench.manager;
+        let import = x5d3_import(&bench);
+        let jobs = manager.start_declared_inline_n3_probes(&sys, &import, &open);
+        let captures = jobs.map(|jobs| jobs.into_iter().map(|job| job.capture_id));
+        let captures = captures.map(|captures| captures.collect::<Vec<_>>());
+        assert_eq!(captures, Ok(vec![capture.to_owned()]));
+        let worker = manager.continuous_worker_for_base(&bench.base).unwrap();
+        let writer = || {
+            let status = manager.inline_n3_status(&worker);
+            status.and_then(|status| status.writer)
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while writer().map(|status| status.state) != Some("ended") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let last = writer().map(|status| (status.state, status.counters.epochs_written));
+        manager.stop(capture, "operator").unwrap();
+        wait_for(|| manager.get(capture).is_some_and(|job| !job.state.active()));
+        assert_eq!(last, Some(("ended", 2)));
+    }
+
+    /// X5-d3b2c (CLAUDE1 7338617113) — chaque sonde a son groupe
+    /// `PACKET_FANOUT`, non nul, stable, et différent d'une sonde à l'autre.
+    #[test]
+    fn each_inline_probe_has_its_fanout_group_x5d3b2c() {
+        use crate::n3_writer::inline_fanout_id;
+        let ids = ["n3-a", "n3-b", X5A_PROBE].map(inline_fanout_id);
+        assert!(ids.iter().all(|id| *id != 0), "{ids:?}");
+        assert_eq!(ids, ["n3-a", "n3-b", X5A_PROBE].map(inline_fanout_id));
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+        // Paire en collision, trouvée hors du code (FNV-1a replié) : le
+        // chargeur de `polaris.toml` la refuse.
+        assert_eq!(inline_fanout_id("n3-7"), inline_fanout_id("n3-287"));
+    }
+
+    /// X2b-4d-3b — banc : worker de la sonde N3, sa base, ses époques.
+    struct N3EpochBench {
+        root: TempRoot,
+        manager: CaptureManager,
+        base: PathBuf,
+        source: crate::n3_epoch_store::EpochSource,
+        state: Arc<WorkerState>,
+    }
+
+    impl N3EpochBench {
+        fn new(label: &str) -> Self {
+            Self::with(label, ProbeIdentity::default())
+        }
+
+        fn with(label: &str, identity: ProbeIdentity) -> Self {
+            Self::under(label, identity, None)
+        }
+
+        /// `captures` : racine du gestionnaire sous ce sous-répertoire du banc.
+        fn under(label: &str, identity: ProbeIdentity, captures: Option<&str>) -> Self {
+            let root = temporary_root(label);
+            let base = captures.map_or_else(|| root.to_path_buf(), |dir| root.join(dir));
+            fs::create_dir_all(&base).unwrap();
+            let key = base.join(".oiran-pseudonym.key");
+            let manager = CaptureManager::with_pseudonym_key_path(base, false, key);
+            let manager = manager.unwrap().with_probe_identity(identity);
+            let probe = "oiran-vprobe-n3-01";
+            let worker = manager.register_continuous_worker(probe).unwrap();
+            let epochs = worker.base.join("epochs");
+            fs::create_dir_all(worker.base.join("pcap")).unwrap();
+            fs::create_dir_all(&epochs).unwrap();
+            let source = crate::n3_epoch_store::EpochSource {
+                events_dir: epochs.clone(),
+                pcap_dir: epochs,
+                probe_id: probe.into(),
+                max_event_bytes: 1024 * 1024,
+                max_epochs: 100,
+                publication_period: Duration::from_secs(3_600),
+            };
+            let state = manager.worker_state(&worker).unwrap();
+            *state.n3_epochs.lock().unwrap() = Some(source.clone());
+            Self {
+                root,
+                manager,
+                base: worker.base,
+                source,
+                state,
+            }
+        }
+
+        /// Écrit l'époque `minute` ; rend son identité et son fichier.
+        fn write(&self, minute: u64) -> (String, PathBuf, usize) {
+            self.store(x2b4d3_epoch(&self.source.pcap_dir, minute))
+        }
+
+        fn store(&self, epoch: crate::n3_inline::ClosedEpoch) -> (String, PathBuf, usize) {
+            use crate::n3_epoch_store::{events_path, write_epoch, EpochOutcome};
+            let probe = Some(self.source.probe_id.as_str());
+            let stamp = crate::capture_source::vprobe_stamp_for(probe);
+            let outcome = write_epoch(&epoch, &self.source.events_dir, &stamp, u64::MAX);
+            assert!(matches!(outcome, Ok(EpochOutcome::Written { .. })));
+            let events = events_path(&self.source.events_dir, &epoch.capture_id);
+            (epoch.capture_id, events, epoch.events.len())
+        }
+
+        fn cycle(&self) -> Result<LiveDataset, String> {
+            self.cycle_of(&self.base, &BTreeSet::new())
+        }
+
+        fn cycle_of(&self, base: &Path, files: &BTreeSet<PathBuf>) -> Result<LiveDataset, String> {
+            let limit = 1024 * 1024 * 1024;
+            let specs = interface_specs();
+            self.manager
+                .process_continuous_capture_selected(base, &specs, limit, files)
+        }
+
+        /// Nombre d'événements du jeu après un cycle.
+        fn count(&self) -> Result<usize, String> {
+            self.cycle().map(|dataset| dataset.event_count)
+        }
+
+        fn refusals(&self) -> Vec<String> {
+            let refused = self.state.n3_epochs_refused.lock().unwrap();
+            let codes = refused.values();
+            codes.map(|(_, code)| (*code).to_owned()).collect()
+        }
+    }
+
+    fn x2b4d3_key(events: &Path) -> String {
+        events.file_name().unwrap().to_str().unwrap().to_owned()
+    }
+
+    /// X2b-4d-3b (K3, K6, M1) — une époque entre une fois dans le jeu, avec sa
+    /// fin de capture : cycle suivant, état d'import perdu, fragment orphelin
+    /// d'un arrêt avant le manifeste, reste de préparation.
+    #[test]
+    fn an_epoch_is_published_exactly_once_x2b4d3() {
+        let bench = N3EpochBench::new("x2b4d3b-once");
+        let (first, first_file, first_count) = bench.write(0);
+        assert_eq!(bench.count(), Ok(first_count));
+        let dataset = bench.cycle().unwrap();
+        let key = x2b4d3_key(&first_file);
+        assert_eq!(dataset.checksums.get(&key), Some(&first));
+        assert_eq!(dataset.event_shards.len(), 1);
+        let ends = &dataset.event_shards[0].capture_ends;
+        assert_eq!(ends.keys().collect::<Vec<_>>(), vec![&first]);
+        assert!(ends[&first] >= 1_795_200_000);
+        // Rien de neuf, puis état d'import perdu : le manifeste suffit.
+        for _ in 0..2 {
+            let again = bench.cycle().unwrap();
+            assert_eq!(again.event_count, first_count);
+            assert_eq!(again.event_shards, dataset.event_shards);
+            let _ = fs::remove_file(bench.base.join("import_state.json"));
+        }
+        // Arrêt après le renommage du fragment, avant le manifeste.
+        let (second, second_file, second_count) = bench.write(1);
+        let lines = fs::read(&second_file).unwrap();
+        let sha = sha256_hex(&lines);
+        let orphan = format!("event-shards/shard-{:020}-{}.jsonl", 1, &sha[..16]);
+        fs::write(bench.base.join("dataset").join(&orphan), &lines).unwrap();
+        // Et avant l'échange : un reste de préparation.
+        let staging = bench.base.join(".dataset-next/event-shards");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("shard-leftover.jsonl"), &lines).unwrap();
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(dataset.event_count, first_count + second_count);
+        assert_eq!(dataset.event_shards.len(), 2);
+        assert_eq!(dataset.event_shards[1].path, orphan);
+        assert!(dataset.event_shards[1].capture_ends.contains_key(&second));
+        // Le fichier d'événements reste (E2).
+        assert!(first_file.exists() && second_file.exists());
+        assert!(bench.refusals().is_empty());
+    }
+
+    /// X2b-4d-3b (K1 à K3) — une époque en défaut est refusée entière, comptée
+    /// une fois, et n'empêche pas les autres ; le jeu local n'en lit aucune.
+    #[test]
+    fn a_faulty_epoch_is_refused_whole_x2b4d3() {
+        use std::os::unix::fs::PermissionsExt;
+        let bench = N3EpochBench::new("x2b4d3b-refused");
+        let (_, good, good_count) = bench.write(0);
+        let read = fs::read_to_string(&good).unwrap();
+        let mut faults = Vec::new();
+        let mut minute = 1;
+        let mut fault = |code: &str, change: &dyn Fn(&Path, &str)| {
+            let (_, events, _) = bench.write(minute);
+            let text = fs::read_to_string(&events).unwrap();
+            change(&events, &text);
+            faults.push(code.to_owned());
+            minute += 1;
+        };
+        // Un fichier renommé : les lignes sont d'une autre époque.
+        fault("N3_EPOCH_CAPTURE", &|events, _| {
+            fs::write(events, &read).unwrap()
+        });
+        fault("N3_EPOCH_PROBE", &|events, text| {
+            let ours = "\"probe_id\":\"oiran-vprobe-n3-01\"";
+            assert!(text.contains(ours));
+            let text = text.replace(ours, "\"probe_id\":\"other\"");
+            fs::write(events, text).unwrap();
+        });
+        fault("N3_EPOCH_SOURCE", &|events, text| {
+            fs::write(events, text.replace(".pcapng\"", ".pcapng.old\"")).unwrap();
+        });
+        fault("N3_EPOCH_SOURCE", &|events, text| {
+            fs::write(events, text.replace("/epochs/", "/pcap/")).unwrap();
+        });
+        // La dernière ligne en défaut : les premières sortent aussi.
+        fault("N3_EPOCH_DUPLICATE", &|events, text| {
+            let last = text.lines().last().unwrap();
+            fs::write(events, format!("{text}{last}\n")).unwrap();
+        });
+        fault("N3_EPOCH_LINE", &|events, text| {
+            fs::write(events, text.trim_end()).unwrap();
+        });
+        fault("N3_EPOCH_LINE", &|events, text| {
+            fs::write(events, format!("{text}not json\n")).unwrap();
+        });
+        fault("N3_EPOCH_SIZE", &|events, text| {
+            fs::write(events, text.repeat(1 + 1024 * 1024 / text.len())).unwrap();
+        });
+        fault("N3_EPOCH_FILE", &|events, _| {
+            fs::set_permissions(events, fs::Permissions::from_mode(0o640)).unwrap();
+        });
+        fault("N3_EPOCH_FILE", &|events, text| {
+            let target = events.with_extension("target");
+            fs::write(&target, text).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::remove_file(events).unwrap();
+            std::os::unix::fs::symlink(target, events).unwrap();
+        });
+        // Autre nom pour l'époque publiée : jamais une seconde fois.
+        let twin = x2b4d3_key(&good).replacen('_', ":", 1);
+        for name in ["other.events.jsonl", twin.as_str()] {
+            fs::write(bench.source.events_dir.join(name), &read).unwrap();
+            faults.push("N3_EPOCH_NAME".to_owned());
+        }
+        for _ in 0..2 {
+            assert_eq!(bench.count(), Ok(good_count));
+            let mut refusals = bench.refusals();
+            refusals.sort();
+            faults.sort();
+            assert_eq!(refusals, faults);
+        }
+        let local = bench.manager.local_continuous_worker().base;
+        fs::create_dir_all(local.join("pcap")).unwrap();
+        let epochs = local.join("epochs");
+        fs::create_dir_all(&epochs).unwrap();
+        fs::copy(&good, epochs.join(x2b4d3_key(&good))).unwrap();
+        let (_, _, reference) = corpus_0_7_0();
+        let segment = local.join("pcap/N2.pcap-source.pcapng");
+        fs::copy(reference.join("N2.pcapng"), &segment).unwrap();
+        let dataset = bench.cycle_of(&local, &BTreeSet::from([segment])).unwrap();
+        assert!(dataset.event_count > 0);
+        let mut published = dataset.checksums.values();
+        assert!(published.all(|value| !value.starts_with("n3:")));
+        // Plafond d'époques au manifeste : déjà atteint par la première.
+        let limited = N3EpochBench::new("x2b4d3b-limit");
+        let mut source = limited.source.clone();
+        source.max_epochs = 1;
+        *limited.state.n3_epochs.lock().unwrap() = Some(source);
+        let (_, _, count) = limited.write(0);
+        limited.write(1);
+        for _ in 0..2 {
+            assert_eq!(limited.count(), Ok(count));
+            let beyond = limited.state.n3_epochs_beyond_limit.load(Ordering::SeqCst);
+            assert_eq!((beyond, limited.refusals().len()), (1, 0));
+        }
+        *limited.state.n3_last_trigger.lock().unwrap() = None;
+        assert!(!limited.manager.has_unpublished_n3_epoch(&limited.base));
+        assert!(limited.root.exists() && bench.root.exists());
+    }
+
+    /// X2b-4d-3c (K7, E3) — le worker d'époques : refusé pour la sonde locale
+    /// ou une sonde vTAP ; verrou tenu avant tout nettoyage ; publie, et
+    /// regroupe les époques closes d'une même période.
+    #[test]
+    fn the_epoch_worker_publishes_once_per_period_x2b4d3() {
+        if skip_if_disk_too_full("the_epoch_worker_publishes_once_per_period_x2b4d3") {
+            return;
+        }
+        let bench = N3EpochBench::new("x2b4d3c-worker");
+        let epochs = bench.source.events_dir.clone();
+        let mut limits = InlineN3ImportLimits::default();
+        limits.publication_period = Duration::from_secs(3_600);
+        let start = |manager: &CaptureManager, probe: &str| {
+            let mut config = ContinuousImportConfig::bounded(epochs.clone());
+            config.scan_interval = Duration::from_millis(200);
+            config.stable_age = Duration::from_millis(200);
+            manager
+                .start_inline_n3_import_for_probe(probe, config, limits)
+                .map(|job| job.capture_id)
+        };
+        let local = bench.manager.probe_identity().local_id().to_owned();
+        let refused = start(&bench.manager, &local);
+        assert_eq!(refused, Err("N3_INLINE_PROBE_LOCAL".to_owned()));
+        let (first, _, first_count) = bench.write(0);
+        let stale = epochs.join(format!(".{}.pcapng.tmp", first.replace(':', "_")));
+        fs::write(&stale, b"x").unwrap();
+        // Verrou tenu par un autre : rien n'est nettoyé.
+        let lock = WorkerLock::try_acquire(&bench.base).unwrap();
+        let held = start(&bench.manager, &bench.source.probe_id);
+        let held = held.err().unwrap_or_default();
+        assert!(held.starts_with("CONTINUOUS_WORKER_LOCK_HELD"), "{held}");
+        assert!(stale.exists());
+        drop(lock);
+        let capture = start(&bench.manager, &bench.source.probe_id);
+        assert_eq!(capture.as_deref(), Ok("continuous-oiran-vprobe-n3-01"));
+        // X5-d1 (A1) : le lecteur ne nettoie plus ; ce provisoire est à
+        // l'écrivain, qui le retire sous son propre verrou.
+        assert!(stale.exists());
+        let capture = capture.unwrap();
+        let job = bench.manager.get(&capture).unwrap();
+        let planes = job.planes.iter().map(|plane| plane.interface.clone());
+        assert_eq!(planes.collect::<Vec<_>>(), vec!["N3".to_owned()]);
+        assert_eq!(job.interfaces, vec!["N3".to_owned()]);
+        let manifest = bench.base.join("dataset/dataset_manifest.json");
+        let published = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            loop {
+                let dataset = fs::read(&manifest)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<LiveDataset>(&bytes).ok());
+                let found = dataset.filter(|dataset| dataset.event_count == count);
+                if found.is_some() {
+                    return found;
+                }
+                if Instant::now() > deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let one = published(first_count);
+        // Deux époques closes pendant la période : une seule publication.
+        let (_, _, second_count) = bench.write(1);
+        let (_, _, third_count) = bench.write(2);
+        // La période s'écoule d'un coup, les deux écrites.
+        *bench.state.n3_last_trigger.lock().unwrap() = None;
+        let all = published(first_count + second_count + third_count);
+        bench.manager.stop(&capture, "operator").unwrap();
+        wait_for(|| {
+            let job = bench.manager.get(&capture);
+            job.is_some_and(|job| !job.state.active())
+        });
+        assert_eq!(one.map(|dataset| dataset.event_shards.len()), Some(1));
+        assert_eq!(all.map(|dataset| dataset.event_shards.len()), Some(2));
+    }
+
+    /// X2b-4d-3c (CLAUDE1 7326628101, R3) — un démarrage refusé ne change rien à
+    /// l'état du worker, et un démarrage ordinaire en efface les époques.
+    #[test]
+    fn a_refused_epoch_worker_leaves_no_state_x2b4d3() {
+        let root = temporary_root("x2b4d3c-state");
+        let (source, vtap) = (root.join("source"), root.join("vtap"));
+        for name in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(name)).unwrap();
+        }
+        fs::create_dir_all(&vtap).unwrap();
+        let key = root.join(".oiran-pseudonym.key");
+        let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
+        let identity = ProbeIdentity::configured(
+            Some(("probe-a".to_owned(), true)),
+            BTreeSet::from(["probe-a", "probe-n3", "probe-v", "probe-s"].map(str::to_owned)),
+            BTreeMap::from([("probe-v".to_owned(), vtap)]),
+        )
+        .with_source_roots(BTreeMap::from([("probe-s".to_owned(), source.clone())]));
+        let manager = manager.unwrap().with_probe_identity(identity);
+        let start = |probe: &str| {
+            let config = ContinuousImportConfig::bounded(source.clone());
+            let limits = InlineN3ImportLimits::default();
+            manager
+                .start_inline_n3_import_for_probe(probe, config, limits)
+                .map(|job| job.capture_id)
+        };
+        for (probe, code) in [
+            ("probe-a", "N3_INLINE_PROBE_LOCAL"),
+            ("probe-v", "N3_INLINE_PROBE_VTAP"),
+            ("probe-s", "N3_INLINE_PROBE_SOURCE"),
+        ] {
+            assert_eq!(start(probe), Err(code.to_owned()));
+        }
+        let worker = manager.register_continuous_worker("probe-n3").unwrap();
+        let state = manager.worker_state(&worker).unwrap();
+        let mode = || {
+            let epochs = state.n3_epochs.lock().unwrap().is_some();
+            (state.inline_n3.load(Ordering::SeqCst), epochs)
+        };
+        let stop = || {
+            manager.stop(&worker.capture_id, "operator").unwrap();
+            wait_for(|| {
+                let job = manager.get(&worker.capture_id);
+                job.is_some_and(|job| !job.state.active())
+            });
+        };
+        // Verrou tenu par un autre.
+        fs::create_dir_all(&worker.base).unwrap();
+        let lock = WorkerLock::try_acquire(&worker.base).unwrap();
+        assert!(start("probe-n3").is_err());
+        assert_eq!(mode(), (false, false));
+        drop(lock);
+        // Worker ordinaire déjà actif : il ne reçoit pas d'époques.
+        let ordinary = || {
+            let config = ContinuousImportConfig::bounded(source.clone());
+            manager.start_continuous_import_for_probe("probe-n3", config)
+        };
+        ordinary().unwrap();
+        assert!(start("probe-n3").is_err());
+        assert_eq!(mode(), (false, false));
+        stop();
+        start("probe-n3").unwrap();
+        assert_eq!(mode(), (true, true));
+        stop();
+        // Le démarrage ordinaire qui suit balaie sa source.
+        ordinary().unwrap();
+        assert_eq!(mode(), (false, false));
+        stop();
+    }
+
+    /// X2b-4d-3c — porte et période : une époque non publiée ouvre, le
+    /// déclencheur la referme pour une période, une époque publiée ou refusée
+    /// n'ouvre pas, et un worker sans époques n'est jamais concerné.
+    #[test]
+    fn an_unpublished_epoch_opens_the_gate_x2b4d3() {
+        let bench = N3EpochBench::new("x2b4d3c-gate");
+        let open = || bench.manager.has_unpublished_n3_epoch(&bench.base);
+        assert!(!open(), "aucune époque");
+        bench.write(0);
+        assert!(open() && open(), "lecture sans effet");
+        assert!(bench.manager.trigger_n3_publication(&bench.base));
+        assert!(!open() && !bench.manager.trigger_n3_publication(&bench.base));
+        // Période écoulée, époque toujours absente du jeu : à nouveau.
+        let elapse = || *bench.state.n3_last_trigger.lock().unwrap() = None;
+        elapse();
+        assert!(open());
+        bench.cycle().unwrap();
+        assert!(!open(), "publiée");
+        let odd = bench.source.events_dir.join("other.events.jsonl");
+        fs::write(odd, "x").unwrap();
+        bench.cycle().unwrap();
+        assert!(!open(), "refusée");
+        bench.write(1);
+        assert!(open());
+        let local = bench.manager.local_continuous_worker().base;
+        assert!(!bench.manager.has_unpublished_n3_epoch(&local));
+    }
+
+    /// X2b-4d-3d — `event_id` → `capture_id` de tous les fragments d'un jeu.
+    fn x2b4d3_event_captures(base: &Path, dataset: &LiveDataset) -> Vec<(String, String)> {
+        let mut events = Vec::new();
+        for shard in &dataset.event_shards {
+            let text = fs::read_to_string(base.join("dataset").join(&shard.path)).unwrap();
+            for line in text.lines() {
+                let event: Value = serde_json::from_str(line).unwrap();
+                let field = |name: &str| event[name].as_str().unwrap().to_owned();
+                events.push((field("event_id"), field("capture_id")));
+            }
+        }
+        events
+    }
+
+    /// X2b-4d-3d (P3, M0, M1) — un jeu d'époques, trafic identique d'une époque
+    /// à l'autre, rétention d'un jour qui les a toutes hors fenêtre :
+    /// * M0 : un `event_id` n'a qu'une capture, et n'est là qu'une fois ;
+    /// * M1 : `capture_ends` couvre chaque époque, une par fragment ou plus ;
+    /// * la voie rapide d'appartenance (G1b) sert un call flow antérieur ;
+    /// * le jeu local n'a aucun événement commun et ne change pas.
+    #[test]
+    fn an_epoch_dataset_keeps_the_fast_path_x2b4d3() {
+        let bench = N3EpochBench::new("x2b4d3d");
+        let retained = |bench: &N3EpochBench, base: &Path, files: &BTreeSet<PathBuf>| {
+            TEST_RETENTION_DAYS.with(|value| value.set(Some(1)));
+            let dataset = bench.cycle_of(base, files);
+            TEST_RETENTION_DAYS.with(|value| value.set(None));
+            dataset.unwrap()
+        };
+        let local = bench.manager.local_continuous_worker().base;
+        fs::create_dir_all(local.join("pcap")).unwrap();
+        let (_, _, reference) = corpus_0_7_0();
+        let segment = local.join("pcap/N2.pcap-source.pcapng");
+        fs::copy(reference.join("N2.pcapng"), &segment).unwrap();
+        let local_dataset = bench.cycle_of(&local, &BTreeSet::from([segment])).unwrap();
+        let local_events = x2b4d3_event_captures(&local, &local_dataset);
+        assert!(!local_events.is_empty());
+
+        let none = BTreeSet::new();
+        let mut captures = BTreeSet::new();
+        let mut count = 0;
+        for minute in 0..2 {
+            let (capture, _, events) = bench.write(minute);
+            captures.insert(capture);
+            count += events;
+        }
+        let first = retained(&bench, &bench.base, &none);
+        assert!(first.prior_membership_verified);
+        let first_events = x2b4d3_event_captures(&bench.base, &first);
+        // Un call flow antérieur que ce cycle ne reconstruit pas.
+        let (event_id, capture_id) = first_events[0].clone();
+        let stamp = "2026-11-20T18:40:00.000000000Z";
+        let event = serde_json::json!({ "event_id": event_id, "capture_id": capture_id });
+        let flow = x4c3_prior_flow("x2b4d3-prior", &event, stamp);
+        let callflows = dataset_callflows_dir(&bench.base.join("dataset"), &first);
+        let json = serde_json::to_vec_pretty(&flow).unwrap();
+        fs::write(callflows.join("x2b4d3-prior.json"), json).unwrap();
+        fs::write(callflows.join("x2b4d3-prior.html"), b"<html/>").unwrap();
+        let manifest = bench.base.join("dataset/dataset_manifest.json");
+        let mut prior = first.clone();
+        prior.session_ids.push("x2b4d3-prior".into());
+        fs::write(&manifest, serde_json::to_vec(&prior).unwrap()).unwrap();
+
+        let (capture, _, events) = bench.write(2);
+        captures.insert(capture);
+        count += events;
+        let second = retained(&bench, &bench.base, &none);
+        let mode = TEST_MEMBERSHIP_MODE.with(|mode| mode.get());
+        let (fast, fallback, reason) = mode.expect("bilan d'appartenance");
+        assert!(fast >= 1, "voie rapide");
+        assert_eq!((fallback, reason), (0, "none"));
+        assert!(second.prior_membership_verified);
+        assert!(second.session_ids.iter().any(|id| id == "x2b4d3-prior"));
+
+        // M0, et rien de perdu hors fenêtre (P6-bis).
+        let pairs = x2b4d3_event_captures(&bench.base, &second);
+        assert_eq!((pairs.len(), second.event_count), (count, count));
+        let functional = pairs.iter().cloned().collect::<BTreeMap<_, _>>();
+        assert_eq!(functional.len(), count);
+        let seen = functional.values().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(seen, captures);
+        // M1.
+        let ends = second
+            .event_shards
+            .iter()
+            .flat_map(|shard| shard.capture_ends.iter());
+        let ends = ends.map(|(id, end)| (id.clone(), *end)).collect::<Vec<_>>();
+        assert!(ends.iter().all(|(_, end)| *end >= 1_795_200_000));
+        assert_eq!(ends.len(), captures.len());
+        let covered = ends.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>();
+        assert_eq!(covered, captures);
+        // Jeu local : aucun événement commun, fragments inchangés.
+        let mut local_ids = local_events.iter().map(|(id, _)| id);
+        assert!(local_ids.all(|id| !functional.contains_key(id)));
+        let manifest = fs::read(local.join("dataset/dataset_manifest.json")).unwrap();
+        let unchanged: LiveDataset = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(unchanged.event_shards, local_dataset.event_shards);
+        assert_eq!(unchanged.checksums, local_dataset.checksums);
+    }
+
+    /// Call flow antérieur d'un seul événement, que le cycle ne reconstruit pas.
+    fn x4c3_prior_flow(session: &str, event: &Value, stamp: &str) -> Value {
+        serde_json::json!({
+            "callflow_id": format!("cf-{session}"),
+            "session_id": session,
+            "technology": "5G SA",
+            "start_timestamp": stamp,
+            "end_timestamp": stamp,
+            "participants": [],
+            "interfaces": ["N3"],
+            "procedures": [],
+            "events": [{
+                "event_id": event["event_id"],
+                "timestamp": stamp,
+                "timestamp_ns": "0",
+                "interface": "N3",
+                "protocol": "GTP-U",
+                "message_name": "G-PDU",
+                "source_participant": "gNB",
+                "destination_participant": "UPF",
+                "direction": "UPLINK",
+                "decoded_ie_tree": [],
+                "decoding_status": "DECODED",
+                "semantic_status": "EXACT",
+                "association": "SESSION",
+                "procedure_group": "User plane",
+                "packet_references": [],
+                "capture_id": event["capture_id"],
+                "decoder_name": "decoder",
+                "decoder_version": "0",
+                "raw_payload_reference": "sha256:payload",
+                "errors": [],
+            }],
+            "correlation_edges": [],
+            "correlation_status": {},
+            "decoder_versions": {},
+            "schema_version": "1.5.0",
+            "capture_references": [],
+            "accounting": {"source_events": 1, "session_events": 1, "background_events": 0,
+                "unmatched_events": 0, "duplicate_events": 0, "extra_events": 0},
+            "unresolved_fields": 0,
+        })
+    }
+
+    /// X4c-3b — jeu de contrôle local, joint aux époques publiées du banc.
+    struct JoinBench {
+        n3: N3EpochBench,
+        local: PathBuf,
+        state: Arc<WorkerState>,
+    }
+
+    impl JoinBench {
+        fn new(label: &str) -> Self {
+            Self::over(N3EpochBench::new(label))
+        }
+
+        fn over(n3: N3EpochBench) -> Self {
+            let local = n3.manager.local_continuous_worker().base;
+            fs::create_dir_all(local.join("pcap")).unwrap();
+            let state = n3.manager.local_worker_state();
+            Self { n3, local, state }
+        }
+
+        fn join(&self, max_epochs: usize, max_events: usize) {
+            self.join_within(max_epochs, max_events, usize::MAX);
+        }
+
+        /// X5-c2 — avec un plafond d'époques jointes par cycle.
+        fn join_within(&self, max_epochs: usize, max_events: usize, max_per_cycle: usize) {
+            let source = crate::n3_epoch_store::JoinSource {
+                epochs: self.n3.source.clone(),
+                dataset_dir: self.n3.base.join("dataset"),
+                max_epochs,
+                max_events,
+                max_per_cycle,
+            };
+            *self.state.n3_join.lock().unwrap() = vec![source];
+        }
+
+        /// Un cycle du contrôle, sur la capture N2 du jeu de référence au
+        /// premier appel.
+        fn cycle(&self) -> Result<LiveDataset, String> {
+            let segment = self.local.join("pcap/N2.pcap-source.pcapng");
+            let mut files = BTreeSet::new();
+            if !segment.exists() {
+                let (_, _, reference) = corpus_0_7_0();
+                fs::copy(reference.join("N2.pcapng"), &segment).unwrap();
+                files.insert(segment);
+            }
+            self.n3.cycle_of(&self.local, &files)
+        }
+
+        fn refusals(&self) -> BTreeMap<String, usize> {
+            self.state.n3_join_refused.lock().unwrap().clone()
+        }
+    }
+
+    /// Noms des époques jointes d'un jeu.
+    fn x4c3_joined(dataset: &LiveDataset) -> Vec<String> {
+        let names = dataset.checksums.keys();
+        let joined = names.filter_map(|name| name.strip_prefix("joined:"));
+        joined.map(str::to_owned).collect()
+    }
+
+    /// X5-c2 — époque publiée `minute` d'une sonde : `(nom, identité)`.
+    fn x5c2_epoch(minute: u64) -> (String, String) {
+        let start = 1_795_200_000 + 60 * minute;
+        let epoch = crate::n3_epoch::n3_epoch_capture_id("probe-n3", start).unwrap();
+        let name = crate::n3_epoch_store::events_path(Path::new(""), &epoch);
+        (name.to_str().unwrap().to_owned(), epoch)
+    }
+
+    /// X5-c2 (ordre #13 7337502207, A2, CLAUDE1 7337395482, 7337436254) — un
+    /// cycle de jointure prend pour candidates les plus anciennes de sa
+    /// fenêtre, et compte à part ce qu'il laisse : sorties de la fenêtre, ou
+    /// hors rétention. Le plafond par cycle est éprouvé sur un cycle réel.
+    #[test]
+    fn a_join_plan_counts_what_it_leaves_x5c2() {
+        use crate::n3_epoch_store::{join_plan, JoinCounts, JoinPlan};
+        let epochs = |minutes: std::ops::Range<u64>| minutes.map(x5c2_epoch).collect::<Vec<_>>();
+        let none = |_: &str| false;
+        // Fenêtre : 7 publiées, fenêtre de 5 ; les 2 premières sortent.
+        let published = epochs(0..7);
+        let wanted = JoinPlan {
+            candidates: published[2..].to_vec(),
+            counts: JoinCounts {
+                window_missed: 2,
+                retention_skipped: 0,
+            },
+        };
+        assert_eq!(join_plan(&published, 5, None, &none), wanted);
+        // Rétention : coupure à la seconde 0 de la minute 2, puis à la seconde 1.
+        let published = epochs(0..6);
+        let cut = |second: u64| {
+            let start = 1_795_200_000 + 120 + second;
+            crate::n3_epoch::n3_epoch_capture_id("probe-n3", start).unwrap()
+        };
+        let at_zero = join_plan(&published, 10, Some(cut(0).as_str()), &none);
+        assert_eq!(at_zero.candidates, published[2..].to_vec());
+        assert_eq!(at_zero.counts.retention_skipped, 2);
+        let at_one = join_plan(&published, 10, Some(cut(1).as_str()), &none);
+        assert_eq!(at_one.candidates, published[3..].to_vec());
+        assert_eq!(at_one.counts.retention_skipped, 3);
+        // Jointe puis retirée par la rétention (clé partie) : jamais rejointe,
+        // jamais « manquée ». Jointe et gardée : ni l'un ni l'autre.
+        let kept = published[4].0.clone();
+        let is_joined = |name: &str| name == kept;
+        let plan = join_plan(&published, 3, Some(cut(0).as_str()), &is_joined);
+        let wanted = JoinPlan {
+            candidates: vec![published[3].clone(), published[5].clone()],
+            counts: JoinCounts {
+                window_missed: 1,
+                retention_skipped: 0,
+            },
+        };
+        assert_eq!(plan, wanted);
+    }
+
+    /// X5-c2 (A2) — une fenêtre ou un plafond par cycle plus petits qu'une
+    /// période K5 sont refusés, et rien n'est joint ; une jointure inactive
+    /// reste valide.
+    #[test]
+    fn a_join_below_one_period_is_refused_x5c2() {
+        let bench = JoinBench::new("x5c2-refused");
+        for minute in 0..6 {
+            bench.n3.write(minute);
+        }
+        bench.n3.cycle().unwrap();
+        let source = |max_epochs, max_per_cycle| crate::n3_epoch_store::JoinSource {
+            epochs: bench.n3.source.clone(),
+            dataset_dir: bench.n3.base.join("dataset"),
+            max_epochs,
+            max_events: 10_000,
+            max_per_cycle,
+        };
+        assert_eq!(source(4, 5).validate(), Err("N3_JOIN_WINDOW"));
+        assert_eq!(source(5, 4).validate(), Err("N3_JOIN_PER_CYCLE"));
+        assert_eq!(source(5, 5).validate(), Ok(()));
+        assert_eq!(source(0, 0).validate(), Ok(()));
+        bench.join_within(5, 10_000, 4);
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(x4c3_joined(&dataset), Vec::<String>::new());
+        let refused = BTreeMap::from([("N3_JOIN_PER_CYCLE".to_owned(), 1)]);
+        assert_eq!(bench.refusals(), refused);
+    }
+
+    /// X5-c2 (A2, CLAUDE1 7337962353 §2) — le plafond par cycle compte les
+    /// jointures réussies : 8 publiées puis un cycle par période, fenêtre 10,
+    /// plafond 5, sur 3 périodes ; et 5 époques refusées en tête de fenêtre
+    /// ne bloquent pas la sixième.
+    #[test]
+    fn a_join_cap_counts_successful_joins_x5c2() {
+        let bench = JoinBench::new("x5c2-cap");
+        bench.join_within(10, 10_000, 5);
+        let mut missed = Vec::new();
+        let mut names = Vec::new();
+        let mut dataset = None;
+        for period in 0..3 {
+            for minute in 8 * period..8 * (period + 1) {
+                names.push(x2b4d3_key(&bench.n3.write(minute).1));
+            }
+            bench.n3.cycle().unwrap();
+            dataset = Some(bench.cycle().unwrap());
+            missed.push(bench.state.n3_join_counts.lock().unwrap().window_missed);
+        }
+        assert_eq!(missed, [0, 1, 4]);
+        let minutes = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18];
+        let wanted = minutes.map(|minute| names[minute].clone());
+        assert_eq!(x4c3_joined(&dataset.unwrap()), wanted.to_vec());
+        // Refusées en tête : publiées lisibles, puis rendues illisibles.
+        use std::os::unix::fs::PermissionsExt;
+        let bench = JoinBench::new("x5c2-refused-head");
+        let epochs = (0..6).map(|minute| bench.n3.write(minute));
+        let epochs = epochs.collect::<Vec<_>>();
+        bench.n3.cycle().unwrap();
+        for (_, events, _) in &epochs[..5] {
+            fs::set_permissions(events, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        bench.join_within(10, 10_000, 5);
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(x4c3_joined(&dataset), vec![x2b4d3_key(&epochs[5].1)]);
+        let refused = BTreeMap::from([("N3_EPOCH_FILE".to_owned(), 5)]);
+        assert_eq!(bench.refusals(), refused);
+    }
+
+    /// X5-c2 (A2) — un cycle réel compte les époques sorties de sa fenêtre.
+    #[test]
+    fn a_join_cycle_reports_what_it_leaves_x5c2() {
+        let bench = JoinBench::new("x5c2-cycle");
+        let epochs = (0..7).map(|minute| bench.n3.write(minute));
+        let epochs = epochs.collect::<Vec<_>>();
+        bench.n3.cycle().unwrap();
+        bench.join_within(5, 10_000, 5);
+        let dataset = bench.cycle().unwrap();
+        let counts = *bench.state.n3_join_counts.lock().unwrap();
+        assert_eq!(counts.window_missed, 2);
+        let wanted = epochs[2..].iter().map(|epoch| x2b4d3_key(&epoch.1));
+        assert_eq!(x4c3_joined(&dataset), wanted.collect::<Vec<_>>());
+    }
+
+    /// X4c-3f (ordre #13 7338875208, CLAUDE1 7338076067) — une époque refusée à
+    /// la jointure n'est pas rouverte tant que son fichier ne change pas ; son
+    /// refus est recompté à chaque cycle. Changée, elle est relue et jointe.
+    #[test]
+    fn a_refused_join_epoch_is_not_reread_until_it_changes_x4c3f() {
+        use std::os::unix::fs::PermissionsExt;
+        let bench = JoinBench::new("x4c3f-memory");
+        let epochs = (0..6).map(|minute| bench.n3.write(minute));
+        let epochs = epochs.collect::<Vec<_>>();
+        bench.n3.cycle().unwrap();
+        let first = &epochs[0].1;
+        fs::set_permissions(first, fs::Permissions::from_mode(0o640)).unwrap();
+        // Posé depuis plus d'une seconde : le refus sera mémorisé.
+        thread::sleep(Duration::from_millis(1_100));
+        bench.join_within(10, 10_000, 5);
+        let reads = || bench.state.n3_join_memory.lock().unwrap().reads;
+        let refused = BTreeMap::from([("N3_EPOCH_FILE".to_owned(), 1)]);
+        let dataset = bench.cycle().unwrap();
+        assert_eq!((reads(), bench.refusals()), (6, refused.clone()));
+        assert_eq!(x4c3_joined(&dataset).len(), 5);
+        // Inchangée : ni rouverte, toujours comptée.
+        bench.cycle().unwrap();
+        assert_eq!((reads(), bench.refusals()), (6, refused));
+        // Changée (droits rendus, donc `ctime`) : relue, puis jointe.
+        fs::set_permissions(first, fs::Permissions::from_mode(0o600)).unwrap();
+        let dataset = bench.cycle().unwrap();
+        assert_eq!((reads(), bench.refusals()), (7, BTreeMap::new()));
+        assert!(x4c3_joined(&dataset).contains(&x2b4d3_key(first)));
+    }
+
+    /// X4c-3f (CLAUDE1 7338979551 §2) — un fichier changé depuis moins d'une
+    /// seconde n'est pas encore posé ; à une seconde, il l'est.
+    #[test]
+    fn a_refusal_is_remembered_only_once_settled_x4c3f() {
+        use crate::n3_epoch_store::settled_since;
+        let now = 1_795_200_000_i128 * 1_000_000_000;
+        assert!(!settled_since(now - 999_999_999, now));
+        assert!(!settled_since(now, now));
+        assert!(settled_since(now - 1_000_000_000, now));
+    }
+
+    /// X4c-3f (CLAUDE1 7338979551 §1) — un refus « jeu plein » ne tient pas au
+    /// fichier : la place revenue, l'époque est jointe sans que son fichier ait
+    /// changé. Garde de non-régression : verte aussi sans mémoire.
+    #[test]
+    fn a_full_join_refusal_is_not_remembered_x4c3f() {
+        let bench = JoinBench::new("x4c3f-full");
+        let epochs = [0, 1].map(|minute| bench.n3.write(minute));
+        bench.n3.cycle().unwrap();
+        thread::sleep(Duration::from_millis(1_100));
+        bench.join_within(10, epochs[0].2 + epochs[1].2 - 1, 5);
+        let dataset = bench.cycle().unwrap();
+        let full = BTreeMap::from([("N3_JOIN_EVENTS".to_owned(), 1)]);
+        assert_eq!(bench.refusals(), full);
+        assert_eq!(x4c3_joined(&dataset), vec![x2b4d3_key(&epochs[0].1)]);
+        bench.join_within(10, 10_000, 5);
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(bench.refusals(), BTreeMap::new());
+        let both = epochs.iter().map(|epoch| x2b4d3_key(&epoch.1));
+        assert_eq!(x4c3_joined(&dataset), both.collect::<Vec<_>>());
+    }
+
+    /// X4c-3b (F1, F4) — une époque publiée du jeu N3 entre une fois dans le jeu
+    /// de contrôle, dans un fragment à part : cycle suivant, état d'import perdu,
+    /// fragment orphelin d'un arrêt avant le manifeste. Une époque écrite mais
+    /// non publiée n'entre pas, et le jeu N3 ne change pas.
+    #[test]
+    fn a_published_epoch_is_joined_exactly_once_x4c3b() {
+        let bench = JoinBench::new("x4c3b-once");
+        let (first, first_file, first_count) = bench.n3.write(0);
+        let (_, second_file, second_count) = bench.n3.write(1);
+        let published = bench.n3.cycle().unwrap();
+        let (_, third_file, third_count) = bench.n3.write(2);
+        bench.join(10, 10_000);
+        let dataset = bench.cycle().unwrap();
+        let key = x2b4d3_key(&first_file);
+        let keys = vec![key.clone(), x2b4d3_key(&second_file)];
+        assert_eq!(x4c3_joined(&dataset), keys);
+        let value = dataset.checksums.get(&format!("joined:{key}"));
+        assert_eq!(value, Some(&first));
+        let joined = first_count + second_count;
+        assert_eq!(dataset.joined_event_count(), joined);
+        assert!(dataset.event_count > joined);
+        assert_eq!(dataset.event_shards.len(), 2);
+        assert_eq!(dataset.event_shards[1].capture_ends.len(), 2);
+        for _ in 0..2 {
+            let again = bench.cycle().unwrap();
+            assert_eq!(again.event_shards, dataset.event_shards);
+            assert_eq!(again.event_count, dataset.event_count);
+            let _ = fs::remove_file(bench.local.join("import_state.json"));
+        }
+        // Les événements joints sont ceux du jeu N3, à l'octet.
+        let shards = bench.local.join("dataset");
+        let copied = fs::read_to_string(shards.join(&dataset.event_shards[1].path)).unwrap();
+        let original = [&first_file, &second_file].map(|file| fs::read_to_string(file).unwrap());
+        assert_eq!(copied, original.concat());
+        // Arrêt après le renommage du fragment, avant le manifeste.
+        bench.n3.cycle().unwrap();
+        let lines = fs::read(&third_file).unwrap();
+        let sha = sha256_hex(&lines);
+        let orphan = format!("event-shards/shard-joined-{:020}-{}.jsonl", 2, &sha[..16]);
+        fs::write(bench.local.join("dataset").join(&orphan), &lines).unwrap();
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(dataset.joined_event_count(), joined + third_count);
+        assert_eq!(dataset.event_shards.len(), 3);
+        assert_eq!(dataset.event_shards[2].path, orphan);
+        assert!(bench.refusals().is_empty());
+        let manifest = fs::read(bench.n3.base.join("dataset/dataset_manifest.json")).unwrap();
+        let n3: LiveDataset = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(n3.event_shards[0], published.event_shards[0]);
+        assert_eq!(n3.joined_event_count(), 0);
+    }
+
+    /// X4c-3b (F4) — sans source, ou à zéro, rien n'est joint ; bornes par époque
+    /// et par événements, fichier absent et manifeste illisible : refus compté,
+    /// jeu de contrôle publié, rien de purgé.
+    #[test]
+    fn a_join_is_bounded_and_refuses_without_purging_x4c3b() {
+        let prepared = |label: &str| {
+            let bench = JoinBench::new(label);
+            let epochs = [0, 1].map(|minute| bench.n3.write(minute));
+            bench.n3.cycle().unwrap();
+            (bench, epochs)
+        };
+        let (bench, _) = prepared("x4c3b-inactive");
+        let alone = bench.cycle().unwrap();
+        bench.join(0, 0);
+        let zero = bench.cycle().unwrap();
+        for dataset in [&alone, &zero] {
+            assert_eq!(dataset.joined_event_count(), 0);
+        }
+        assert_eq!(zero.event_shards, alone.event_shards);
+        assert!(bench.refusals().is_empty());
+        // Les dernières époques seulement : la plus ancienne n'entre jamais.
+        // X5-c2 : une fenêtre vaut au moins 5 époques, d'où six ici.
+        let bench = JoinBench::new("x4c3b-last");
+        let epochs = (0..6).map(|minute| bench.n3.write(minute));
+        let epochs = epochs.collect::<Vec<_>>();
+        bench.n3.cycle().unwrap();
+        bench.join(5, 10_000);
+        let last = &epochs[1..];
+        let wanted = last.iter().map(|epoch| x2b4d3_key(&epoch.1));
+        let wanted = wanted.collect::<Vec<_>>();
+        let events = last.iter().map(|epoch| epoch.2).sum::<usize>();
+        for _ in 0..2 {
+            let dataset = bench.cycle().unwrap();
+            assert_eq!(x4c3_joined(&dataset), wanted);
+            assert_eq!(dataset.joined_event_count(), events);
+        }
+        // Événements joints du jeu : la seconde ne tient pas.
+        let (bench, epochs) = prepared("x4c3b-events");
+        bench.join(10, epochs[0].2 + epochs[1].2 - 1);
+        let full = BTreeMap::from([("N3_JOIN_EVENTS".to_owned(), 1)]);
+        for _ in 0..2 {
+            let dataset = bench.cycle().unwrap();
+            assert_eq!(dataset.joined_event_count(), epochs[0].2);
+            assert_eq!(bench.refusals(), full);
+        }
+        // Époque nommée au manifeste, fichier absent.
+        let (bench, epochs) = prepared("x4c3b-missing");
+        fs::remove_file(&epochs[0].1).unwrap();
+        bench.join(10, 10_000);
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(x4c3_joined(&dataset), vec![x2b4d3_key(&epochs[1].1)]);
+        let missing = BTreeMap::from([("N3_EPOCH_FILE".to_owned(), 1)]);
+        assert_eq!(bench.refusals(), missing);
+        // Manifeste N3 illisible : rien de plus, rien de moins.
+        let manifest = bench.n3.base.join("dataset/dataset_manifest.json");
+        fs::write(&manifest, b"{").unwrap();
+        let after = bench.cycle().unwrap();
+        assert_eq!(after.event_shards, dataset.event_shards);
+        let unreadable = BTreeMap::from([("N3_JOIN_MANIFEST".to_owned(), 1)]);
+        assert_eq!(bench.refusals(), unreadable);
+    }
+
+    /// X4c-3c (F2) — une copie jointe hors fenêtre sort du jeu de contrôle sans
+    /// archive, et compte parmi les captures retirées ; l'époque d'un fragment
+    /// ordinaire (jeu N3) reste. Les autres captures sont archivées comme avant.
+    #[test]
+    fn retention_drops_joined_copies_without_archive_x4c3c() {
+        let epoch = |minute: &str| format!("n3:oiran-vprobe-n3-01:20261201T16{minute}00Z");
+        let (old, fresh, own) = (epoch("35"), epoch("36"), epoch("37"));
+        let file = "sha256:old-capture".to_string();
+        for (name, with_file) in [("mixed", true), ("joined-only", false)] {
+            let root = temporary_root("x4c3c-retention");
+            let archive_root = root.join("archive");
+            fs::create_dir_all(root.join("event-shards")).unwrap();
+            let mut layout = vec![
+                ("event-shards/shard-own.jsonl", vec![(&own, 100)]),
+                (
+                    "event-shards/shard-joined-0.jsonl",
+                    vec![(&old, 100), (&fresh, 300)],
+                ),
+                ("event-shards/shard-joined-1.jsonl", vec![(&old, 100)]),
+            ];
+            if with_file {
+                layout.push(("event-shards/shard-file.jsonl", vec![(&file, 100)]));
+            }
+            let mut shards = Vec::new();
+            for (path, captures) in layout {
+                let event_path = root.join(path);
+                let lines = captures.iter().map(|(capture, end)| {
+                    archive_test_line(&format!("{path}-{capture}"), capture, *end, 1)
+                });
+                let lines = lines.collect::<Vec<_>>();
+                write_jsonl(&event_path, &lines);
+                let bytes = fs::read(event_path).unwrap();
+                shards.push(EventShard {
+                    path: path.to_owned(),
+                    sha256: sha256_hex(&bytes),
+                    bytes: bytes.len() as u64,
+                    event_count: lines.len(),
+                    capture_ends: BTreeMap::new(),
+                });
+            }
+            TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(Some(true)));
+            let outcome = apply_incremental_retention(&root, &mut shards, &archive_root, 200);
+            TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(None));
+            let outcome = outcome.unwrap();
+            let mut stale = BTreeSet::from([old.clone()]);
+            if with_file {
+                stale.insert(file.clone());
+            }
+            assert_eq!(outcome.stale, stale, "{name}");
+            assert_eq!((outcome.joined_removed, outcome.inline_n3_kept), (2, 1));
+            assert_eq!(outcome.events_archived, u64::from(with_file), "{name}");
+            let kept = shards
+                .iter()
+                .map(|shard| shard.capture_ends.keys().cloned().collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            assert_eq!(kept, vec![vec![own.clone()], vec![fresh.clone()]], "{name}");
+            assert!(shards.iter().all(|shard| shard.event_count == 1), "{name}");
+            assert!(shards[1].path.starts_with(JOINED_SHARD_PREFIX), "{name}");
+            // L'archive n'a que la capture de fichier, ou n'existe pas.
+            let segments = fs::read_dir(&archive_root).map_or(0, |entries| entries.count());
+            assert_eq!(segments, usize::from(with_file), "{name}");
+            if with_file {
+                let segment = fs::read_dir(&archive_root).unwrap().next().unwrap();
+                let segment = segment.unwrap().path();
+                let events = fs::read_to_string(segment.join("events.jsonl")).unwrap();
+                assert!(events.contains(&file) && !events.contains("n3:"));
+                let manifest = fs::read(segment.join("manifest.json")).unwrap();
+                let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+                assert_eq!(manifest["captures"], serde_json::json!([file]));
+                assert_eq!(manifest["event_count"], 1);
+            }
+            let archives = outcome.replacements.iter();
+            let archived = archives.filter(|lineage| lineage.archive_id.is_some());
+            assert_eq!(archived.count(), usize::from(with_file), "{name}");
+        }
+    }
+
+    /// X4c-3c (G1b) — un call flow antérieur fait d'une copie jointe retirée par
+    /// ce cycle n'est pas recopié, par la voie rapide. Une époque hors fenêtre
+    /// n'est jamais jointe.
+    #[test]
+    fn a_removed_joined_copy_leaves_no_callflow_x4c3c() {
+        let bench = JoinBench::new("x4c3c-callflow");
+        let retained = |days: Option<u64>| {
+            TEST_RETENTION_DAYS.with(|value| value.set(days));
+            TEST_RETENTION_ARCHIVE.with(|value| value.set(Some(true)));
+            let dataset = bench.cycle();
+            TEST_RETENTION_DAYS.with(|value| value.set(None));
+            TEST_RETENTION_ARCHIVE.with(|value| value.set(None));
+            dataset.unwrap()
+        };
+        let now = epoch_ms() / 1_000 / 60 - 1_795_200_000 / 60;
+        let (_, old_file, old_count) = bench.n3.write(0);
+        let (_, fresh_file, fresh_count) = bench.n3.write(now);
+        bench.n3.cycle().unwrap();
+        bench.join(10, 10_000);
+        let first = retained(None);
+        assert_eq!(first.joined_event_count(), old_count + fresh_count);
+        let text = fs::read_to_string(&old_file).unwrap();
+        let old: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let stamp = "2026-11-20T18:40:00.000000000Z";
+        let flow = x4c3_prior_flow("x4c3c-prior", &old, stamp);
+        let callflows = dataset_callflows_dir(&bench.local.join("dataset"), &first);
+        fs::write(callflows.join("x4c3c-prior.json"), flow.to_string()).unwrap();
+        fs::write(callflows.join("x4c3c-prior.html"), b"<html/>").unwrap();
+        let mut prior = first.clone();
+        prior.session_ids.push("x4c3c-prior".into());
+        let manifest = bench.local.join("dataset/dataset_manifest.json");
+        fs::write(&manifest, serde_json::to_vec(&prior).unwrap()).unwrap();
+        let second = retained(Some(1));
+        assert_eq!(second.joined_event_count(), fresh_count);
+        assert!(!second.session_ids.iter().any(|id| id == "x4c3c-prior"));
+        let mode = TEST_MEMBERSHIP_MODE.with(|mode| mode.get());
+        let (_, fallback, reason) = mode.expect("bilan d'appartenance");
+        assert_eq!((fallback, reason), (0, "none"));
+        // Hors fenêtre au moment de joindre : jamais copiée.
+        let bench_two = JoinBench::new("x4c3c-window");
+        bench_two.n3.write(0);
+        bench_two.n3.write(now);
+        bench_two.n3.cycle().unwrap();
+        bench_two.join(10, 10_000);
+        TEST_RETENTION_DAYS.with(|value| value.set(Some(1)));
+        let dataset = bench_two.cycle();
+        TEST_RETENTION_DAYS.with(|value| value.set(None));
+        let joined = x4c3_joined(&dataset.unwrap());
+        assert_eq!(joined, vec![x2b4d3_key(&fresh_file)]);
+    }
+
+    /// X4c-3d (F1) — une époque jointe compte une fois dans le total des jeux,
+    /// et le jeu de contrôle garde son propre compte.
+    #[test]
+    fn a_joined_epoch_counts_once_in_the_totals_x4c3d() {
+        let bench = JoinBench::new("x4c3d-totals");
+        bench.n3.write(0);
+        let n3 = bench.n3.cycle().unwrap();
+        let alone = bench.cycle().unwrap();
+        let before = total_event_count(&[n3.clone(), alone.clone()]);
+        assert_eq!(before, n3.event_count + alone.event_count);
+        bench.join(10, 10_000);
+        let joined = bench.cycle().unwrap();
+        assert_eq!(joined.event_count, alone.event_count + n3.event_count);
+        assert_eq!(joined.joined_event_count(), n3.event_count);
+        assert_eq!(total_event_count(&[n3, joined]), before);
+    }
+
+    /// X4c-3c (CLAUDE1 7327685947) — la lignée rend compte de chaque événement
+    /// d'un fragment réécrit ou retiré, copies jointes comprises. Une capture à
+    /// la fois jointe et ordinaire n'est pas une copie : elle reste.
+    #[test]
+    fn the_lineage_counts_removed_joined_copies_x4c3c2() {
+        let epoch = |minute: &str| format!("n3:oiran-vprobe-n3-01:20261201T16{minute}00Z");
+        let (old, fresh, both) = (epoch("35"), epoch("36"), epoch("37"));
+        let file = "sha256:old-capture".to_string();
+        let root = temporary_root("x4c3c2-lineage");
+        fs::create_dir_all(root.join("event-shards")).unwrap();
+        let layout = [
+            (
+                "event-shards/shard-own.jsonl",
+                vec![(&both, 100), (&file, 100)],
+            ),
+            (
+                "event-shards/shard-joined-0.jsonl",
+                vec![(&old, 100), (&both, 100), (&fresh, 300)],
+            ),
+            ("event-shards/shard-joined-1.jsonl", vec![(&old, 100)]),
+        ];
+        let mut shards = Vec::new();
+        for (path, captures) in layout {
+            let event_path = root.join(path);
+            let lines = captures.iter().map(|(capture, end)| {
+                archive_test_line(&format!("{path}-{capture}"), capture, *end, 1)
+            });
+            let lines = lines.collect::<Vec<_>>();
+            write_jsonl(&event_path, &lines);
+            let bytes = fs::read(event_path).unwrap();
+            shards.push(EventShard {
+                path: path.to_owned(),
+                sha256: sha256_hex(&bytes),
+                bytes: bytes.len() as u64,
+                event_count: lines.len(),
+                capture_ends: BTreeMap::new(),
+            });
+        }
+        TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(Some(true)));
+        let archive_root = root.join("archive");
+        let outcome = apply_incremental_retention(&root, &mut shards, &archive_root, 200);
+        TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(None));
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.stale, BTreeSet::from([old, file]));
+        let counts = outcome.replacements.iter().map(|lineage| {
+            let successor = lineage.successor.as_ref();
+            let kept = successor.map_or(0, |successor| successor.event_count);
+            let archived = lineage.archived_event_count;
+            let removed = lineage.joined_removed_count;
+            assert_eq!(lineage.predecessor.event_count, kept + archived + removed);
+            (kept, archived, removed)
+        });
+        let wanted = vec![(1, 1, 0), (2, 0, 1), (0, 0, 1)];
+        assert_eq!(counts.collect::<Vec<_>>(), wanted);
+        // Sans copie retirée, la forme écrite ne change pas.
+        let written = serde_json::to_value(&outcome.replacements).unwrap();
+        assert_eq!(written[0].get("joined_removed_count"), None);
+        assert_eq!(written[1]["joined_removed_count"], 1);
+    }
+
+    /// X4c-3d (F1, C4) — banc apparié : N2 et N4 du jeu de référence, époques
+    /// faites des paquets N3 de ce jeu, d'une destination interne et d'un appel
+    /// (SIP et RTP) propres à chaque époque.
+    fn x4c3d_bench(label: &str, paired: bool) -> JoinBench {
+        let n3 = "oiran-vprobe-n3-01".to_owned();
+        let declared = BTreeSet::from([LEGACY_LOCAL_PROBE_ID.to_owned(), n3.clone()]);
+        let mut pairs = BTreeMap::new();
+        if paired {
+            pairs.insert(n3, LEGACY_LOCAL_PROBE_ID.to_owned());
+        }
+        let local = Some((LEGACY_LOCAL_PROBE_ID.to_owned(), true));
+        let identity = ProbeIdentity::configured(local, declared, BTreeMap::new());
+        // Comme au lab (`/var/lib/oiran/captures/<capture>/…`) : sans ce
+        // segment, la portée d'un fichier importé tombe sur son répertoire
+        // `pcap` et ne vaut plus celle du jeu (X4c-3d2, ANR1 7332268178).
+        let identity = identity.with_control_probes(pairs);
+        let mut n3 = N3EpochBench::under(label, identity, Some("captures"));
+        n3.source.max_epochs = 200;
+        *n3.state.n3_epochs.lock().unwrap() = Some(n3.source.clone());
+        JoinBench::over(n3)
+    }
+
+    /// Un INVITE et un paquet RTP d'un appel propre à `call` : identité,
+    /// branche, port et émetteur RTP.
+    fn x4c3d_call(call: u16) -> [Vec<u8>; 2] {
+        let (ue, proxy, peer) = ([10, 47, 0, 2], [10, 77, 24, 20], [10, 77, 24, 30]);
+        let port = 40_000 + 2 * call;
+        let sdp = format!(
+            "v=0\r\no=- {call} 1 IN IP4 10.47.0.2\r\ns=-\r\nc=IN IP4 10.47.0.2\r\nt=0 0\r\nm=audio {port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+        );
+        let invite = format!(
+            "INVITE sip:callee@example.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 10.47.0.2:5060;branch=z9hG4bK{call}\r\nMax-Forwards: 70\r\nFrom: <sip:caller@example.invalid>;tag=a{call}\r\nTo: <sip:callee@example.invalid>\r\nCall-ID: synthetic-{call}@oiran\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+            sdp.len()
+        );
+        let mut rtp = vec![0x80, 0x00];
+        rtp.extend_from_slice(&call.to_be_bytes());
+        rtp.extend_from_slice(&(u32::from(call) * 160).to_be_bytes());
+        rtp.extend_from_slice(&(0x1111_0000 + u32::from(call)).to_be_bytes());
+        rtp.extend_from_slice(&[0x55; 200]);
+        [
+            x2b4c_udp((ue, 5060), (proxy, 5060), invite.as_bytes()),
+            x2b4c_udp((ue, port), (peer, 50_000 + 2 * call), &rtp),
+        ]
+    }
+
+    fn x4c3d_write(bench: &N3EpochBench, minute: u64) {
+        let (_, _, reference) = corpus_0_7_0();
+        let capture = capture_pcap::read_capture(&reference.join("N3.pcapng"), "sha256:n3");
+        let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+        config.pcap_dir = bench.source.pcap_dir.clone();
+        let mut inline = crate::n3_inline::InlineN3::new(config).unwrap();
+        // Minute du premier paquet N3 du jeu de référence, puis les suivantes.
+        let mut at = i128::from(1_792_880_520 + 60 * minute) * 1_000_000_000;
+        let packets = capture.unwrap().packets.into_iter();
+        let mut frames = packets.map(|packet| packet.data).collect::<Vec<_>>();
+        let (gnb, upf) = ([10, 77, 22, 20], [10, 77, 22, 13]);
+        let inner = ([10, 45, 0, 2], [10, 77, 24, minute as u8], 1);
+        frames.push(x1b_frame((gnb, upf), 255, 0x96a8, Some(1), inner));
+        frames.extend(x4c3d_call(minute as u16));
+        for frame in &frames {
+            x2b4c_feed(&mut inline, frame, at);
+            at += 1_000_000;
+        }
+        bench.store(inline.close_all().remove(0).unwrap());
+    }
+
+    /// Premier cycle du contrôle : N2 et N4 du jeu de référence, N3 si `with_n3`.
+    fn x4c3d_first_cycle(bench: &JoinBench, with_n3: bool) -> LiveDataset {
+        let (_, _, reference) = corpus_0_7_0();
+        let mut files = BTreeSet::new();
+        for plane in ["N2", "N4", "N3"] {
+            if plane != "N3" || with_n3 {
+                let file = bench.local.join(format!("pcap/{plane}.pcap-one.pcapng"));
+                fs::copy(reference.join(format!("{plane}.pcapng")), &file).unwrap();
+                files.insert(file);
+            }
+        }
+        bench.n3.cycle_of(&bench.local, &files).unwrap()
+    }
+
+    /// Arêtes du contrôle vers N3, sans compte ni événement cible : session,
+    /// règles, clés.
+    fn x4c3d_edges(
+        bench: &JoinBench,
+        dataset: &LiveDataset,
+    ) -> BTreeSet<(String, Vec<String>, Vec<String>)> {
+        let mut found = BTreeSet::new();
+        for session in &dataset.session_ids {
+            let flow = bench.n3.manager.callflow(&dataset.dataset_id, session);
+            for edge in flow.expect("call flow publié").correlation_edges {
+                if edge.target_interface != "N3" && edge.source_interface != "N3" {
+                    continue;
+                }
+                let mut keys = edge.matching_identifiers;
+                keys.retain(|key| {
+                    let keyed = ["endpoint_ip=", "teid=", "capture_scope="];
+                    keyed.iter().any(|prefix| key.starts_with(prefix))
+                });
+                found.insert((session.clone(), edge.matched_rules, keys));
+            }
+        }
+        found
+    }
+
+    /// Nombres de trames N3 portés par les arêtes, dans l'ordre : mesurés.
+    fn x4c3d_frame_counts(bench: &JoinBench, dataset: &LiveDataset) -> Vec<String> {
+        let mut counts = Vec::new();
+        for session in &dataset.session_ids {
+            let flow = bench.n3.manager.callflow(&dataset.dataset_id, session);
+            for edge in flow.expect("call flow publié").correlation_edges {
+                let keys = edge.matching_identifiers.into_iter();
+                counts.extend(keys.filter(|key| key.starts_with("gtpu_frame_count=")));
+            }
+        }
+        counts.sort();
+        counts
+    }
+
+    /// X4c-3d-2 (C4, CLAUDE1 7327738604) — 1 ou 100 époques jointes, un jeu
+    /// apparié : mêmes sessions, mêmes règles, mêmes clés que l'import du
+    /// fichier N3 ; sans appariement, aucune de ces arêtes. Un cycle sans
+    /// époque neuve ne reconstruit aucun call flow ; celui qui en joint une en
+    /// reconstruit autant pour 1 que pour 100.
+    #[test]
+    fn one_or_a_hundred_epochs_give_the_same_callflows_x4c3d2() {
+        let file = x4c3d_bench("x4c3d2-file", false);
+        let reference = x4c3d_first_cycle(&file, true);
+        let wanted = x4c3d_edges(&file, &reference);
+        assert!(!wanted.is_empty(), "arêtes N3 de l'import du fichier");
+        let run = |label: &str, epochs: u64, paired: bool| {
+            let bench = x4c3d_bench(label, paired);
+            for minute in 0..epochs {
+                x4c3d_write(&bench.n3, minute);
+            }
+            bench.n3.cycle().unwrap();
+            bench.join(200, 1_000_000);
+            let dataset = x4c3d_first_cycle(&bench, false);
+            let edges = x4c3d_edges(&bench, &dataset);
+            // Lus avant le cycle suivant, qui remplace les call flows.
+            let before = x4c3d_frame_counts(&bench, &dataset);
+            let cycle = || {
+                let published = bench.n3.cycle_of(&bench.local, &BTreeSet::new());
+                let reuse = *bench.state.last_callflow_reuse.lock().unwrap();
+                (published.unwrap(), (reuse.0, reuse.1))
+            };
+            let (_, quiet) = cycle();
+            x4c3d_write(&bench.n3, epochs);
+            bench.n3.cycle().unwrap();
+            let (grown, joining) = cycle();
+            let after = x4c3d_frame_counts(&bench, &grown);
+            eprintln!("{label}: trames : {before:?}, puis {after:?}");
+            eprintln!("{label}: repris, reconstruits : calme {quiet:?}, jointure {joining:?}");
+            assert_eq!(bench.refusals(), BTreeMap::new());
+            assert_eq!(x4c3_joined(&dataset).len() as u64, epochs);
+            assert_eq!(x4c3_joined(&grown).len() as u64, epochs + 1);
+            assert_eq!(x4c3d_edges(&bench, &grown), edges);
+            (dataset.session_ids, edges, quiet, joining)
+        };
+        let (sessions, edges, quiet, joining) = run("x4c3d2-one", 1, true);
+        assert_eq!(sessions, reference.session_ids);
+        let missing = wanted.difference(&edges).collect::<Vec<_>>();
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(quiet, (sessions.len(), 0));
+        let hundred = run("x4c3d2-hundred", 100, true);
+        assert_eq!(hundred, (sessions, edges, quiet, joining));
+        let (_, alone, _, _) = run("x4c3d2-unpaired", 1, false);
+        assert!(wanted.is_disjoint(&alone));
+    }
+
+    /// X4c-3d-2 (F1) — un paquet joint n'a qu'un propriétaire, le jeu de
+    /// contrôle, et ses références désignent le fichier de son époque, présent :
+    /// ce que les routes de paquets lisent.
+    #[test]
+    fn a_joined_packet_has_one_owner_and_its_epoch_file_x4c3d3() {
+        let bench = x4c3d_bench("x4c3d3-packets", true);
+        for minute in 0..2 {
+            x4c3d_write(&bench.n3, minute);
+        }
+        let n3 = bench.n3.cycle().unwrap();
+        bench.join(200, 1_000_000);
+        let dataset = x4c3d_first_cycle(&bench, false);
+        assert_eq!(n3.session_ids, Vec::<String>::new());
+        let files = bench.n3.source.pcap_dir.clone();
+        let mut epochs = BTreeSet::new();
+        for session in &dataset.session_ids {
+            let flow = bench.n3.manager.callflow(&dataset.dataset_id, session);
+            for event in flow.expect("call flow publié").events {
+                if !event_schema::valid_inline_n3_capture_id(&event.capture_id) {
+                    continue;
+                }
+                assert!(!event.packet_references.is_empty());
+                for packet in &event.packet_references {
+                    let file = PathBuf::from(&packet.source_file);
+                    assert!(file.is_file() && file.starts_with(&files), "{file:?}");
+                }
+                epochs.insert(event.capture_id);
+            }
+        }
+        assert!(!epochs.is_empty(), "aucun paquet joint dans un call flow");
+    }
+
+    /// X4c-3e (Sadok 7328013381) — la clé `joined:` d'une copie retirée part
+    /// dans le même manifeste ; celle d'un fichier ordinaire hors fenêtre reste.
+    /// À fenêtre égale l'époque n'est pas rejointe ; fenêtre ôtée, elle revient
+    /// une seule fois.
+    #[test]
+    fn the_key_of_a_removed_joined_copy_leaves_with_it_x4c3e() {
+        let bench = JoinBench::new("x4c3e-keys");
+        let retained = |days: Option<u64>| {
+            TEST_RETENTION_DAYS.with(|value| value.set(days));
+            TEST_RETENTION_ARCHIVE.with(|value| value.set(Some(true)));
+            let dataset = bench.cycle();
+            TEST_RETENTION_DAYS.with(|value| value.set(None));
+            TEST_RETENTION_ARCHIVE.with(|value| value.set(None));
+            dataset.unwrap()
+        };
+        let own_keys = |dataset: &LiveDataset| {
+            let names = dataset.checksums.keys();
+            let own = names.filter(|name| !name.starts_with("joined:"));
+            own.cloned().collect::<Vec<_>>()
+        };
+        let now = epoch_ms() / 1_000 / 60 - 1_795_200_000 / 60;
+        let (_, old_file, old_count) = bench.n3.write(0);
+        let (_, fresh_file, fresh_count) = bench.n3.write(now);
+        bench.n3.cycle().unwrap();
+        bench.join(10, 10_000);
+        let keys = [x2b4d3_key(&old_file), x2b4d3_key(&fresh_file)];
+        let mut first = retained(None);
+        assert_eq!(x4c3_joined(&first), keys);
+        assert!(!own_keys(&first).is_empty());
+        // X4c-3e (ordre #13 7332341750) — une clé ORDINAIRE qui porte la
+        // capture retirée reste : seul le préfixe `joined:` désigne une copie.
+        let old = first.checksums[&format!("joined:{}", keys[0])].clone();
+        first.checksums.insert("x4c3e-ordinary".into(), old);
+        let manifest = bench.local.join("dataset/dataset_manifest.json");
+        fs::write(&manifest, serde_json::to_vec(&first).unwrap()).unwrap();
+        assert!(own_keys(&first).contains(&"x4c3e-ordinary".to_owned()));
+        for _ in 0..2 {
+            let dataset = retained(Some(1));
+            assert_eq!(dataset.joined_event_count(), fresh_count);
+            assert_eq!(x4c3_joined(&dataset), keys[1..]);
+            assert_eq!(own_keys(&dataset), own_keys(&first));
+        }
+        for _ in 0..2 {
+            let dataset = retained(None);
+            assert_eq!(dataset.joined_event_count(), old_count + fresh_count);
+            assert_eq!(x4c3_joined(&dataset), keys);
+        }
+    }
+
+    /// P24 (ordre #13 7333214794) — au-delà du plafond d'octets d'événements,
+    /// les événements suivants sont refusés et comptés ; le fichier écrit reste
+    /// sous le plafond, donc lisible entier. Rien ne tient : aucun fichier.
+    /// Un plafond d'écriture qui n'est pas sous celui de lecture est refusé.
+    #[test]
+    fn epoch_events_stop_at_their_byte_budget_p24() {
+        use crate::n3_epoch_store::{events_path, write_epoch_within, EpochOutcome};
+        let root = temporary_root("p24-budget");
+        let stamp = crate::capture_source::vprobe_stamp_for(Some("probe-n3"));
+        // La ligne cite le chemin du pcapng : elle se mesure dans le répertoire
+        // même du cas (ANR1 7333965680), époque écrite sans plafond puis
+        // effacée, sinon la seconde écriture serait `LostToRestart`.
+        let prepared = |name: &str| {
+            let directory = root.join(name);
+            fs::create_dir(&directory).unwrap();
+            let epoch = x2b4d3_epoch(&directory, 0);
+            write_epoch_within(&epoch, &directory, &stamp, u64::MAX, u64::MAX).unwrap();
+            let events = events_path(&directory, &epoch.capture_id);
+            let lines = fs::read_to_string(&events).unwrap();
+            let first = lines.lines().next().unwrap().len() as u64 + 1;
+            fs::remove_file(&events).unwrap();
+            fs::remove_file(&epoch.path).unwrap();
+            (directory, epoch, first)
+        };
+        // Place pour la première ligne seulement.
+        let (capped, epoch, first) = prepared("capped");
+        let total = epoch.events.len();
+        assert!(total >= 2);
+        let outcome = write_epoch_within(&epoch, &capped, &stamp, u64::MAX, first + 1);
+        let events = events_path(&capped, &epoch.capture_id);
+        let written = fs::read_to_string(&events).unwrap();
+        let wanted = EpochOutcome::Capped {
+            pcap_bytes: Some(fs::metadata(&epoch.path).unwrap().len()),
+            event_bytes: first,
+            refused_events: total - 1,
+        };
+        assert_eq!(outcome, Ok(wanted));
+        assert_eq!(written.lines().count(), 1);
+        // Budget égal à la première ligne : elle passe (CLAUDE1 7333294707).
+        let (exact, epoch, first) = prepared("exact-budget");
+        write_epoch_within(&epoch, &exact, &stamp, u64::MAX, first).unwrap();
+        let written = fs::read_to_string(events_path(&exact, &epoch.capture_id)).unwrap();
+        assert_eq!(written.len() as u64, first);
+        // Rien ne tient : ni événements, ni pcapng.
+        let none = root.join("none");
+        fs::create_dir(&none).unwrap();
+        let epoch = x2b4d3_epoch(&none, 0);
+        let outcome = write_epoch_within(&epoch, &none, &stamp, u64::MAX, 1);
+        let refused = EpochOutcome::Capped {
+            pcap_bytes: None,
+            event_bytes: 0,
+            refused_events: total,
+        };
+        assert_eq!(outcome, Ok(refused));
+        assert_eq!(fs::read_dir(&none).unwrap().count(), 0);
+        // Plafonds : écriture sous la lecture, avec marge.
+        let mut limits = InlineN3ImportLimits::default();
+        assert!(limits.max_written_event_bytes < limits.max_event_bytes);
+        assert_eq!(limits.validate(), Ok(()));
+        limits.max_written_event_bytes = limits.max_event_bytes;
+        assert_eq!(limits.validate(), Err("N3_EPOCH_EVENT_BUDGET"));
+    }
+
+    /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert
+    /// tant qu'il ne change pas ; corrigé, il rouvre la porte et est publié.
+    #[test]
+    fn a_refused_epoch_is_not_reopened_until_it_changes_x2b4d3() {
+        use std::os::unix::fs::PermissionsExt;
+        let bench = N3EpochBench::new("x2b4d3-reopened");
+        let (_, _, good) = bench.write(0);
+        let (_, events, count) = bench.write(1);
+        let allow = |mode| fs::set_permissions(&events, fs::Permissions::from_mode(mode)).unwrap();
+        let reads = || bench.state.n3_epochs_read.load(Ordering::SeqCst);
+        allow(0o640);
+        for _ in 0..3 {
+            assert_eq!(bench.count(), Ok(good));
+            assert_eq!((reads(), bench.refusals().len()), (2, 1));
+            assert!(!bench.manager.has_unpublished_n3_epoch(&bench.base));
+        }
+        // L'horloge des fichiers n'a pas la résolution d'un cycle de test.
+        thread::sleep(Duration::from_millis(50));
+        allow(0o600);
+        assert!(bench.manager.has_unpublished_n3_epoch(&bench.base));
+        for _ in 0..2 {
+            assert_eq!(bench.count(), Ok(good + count));
+            assert_eq!((reads(), bench.refusals().len()), (3, 0));
+        }
+    }
+
+    /// X4c-3a — la table d'un jeu est celle des sondes N3 appariées à la sonde
+    /// de son worker, et de lui seul.
+    #[test]
+    fn capture_scopes_follow_the_declared_pairing_x4c3a() {
+        let root = temporary_root("x4c3a-scopes");
+        let key = root.join(".oiran-pseudonym.key");
+        let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
+        let ids = ["control-a", "control-b", "n3-a", "n3-b"];
+        let pairs = [("n3-a", "control-a"), ("n3-b", "control-b")];
+        let pairs = pairs.map(|(n3, control)| (n3.to_owned(), control.to_owned()));
+        let identity = ProbeIdentity::configured(
+            Some(("control-a".to_owned(), true)),
+            BTreeSet::from(ids.map(str::to_owned)),
+            BTreeMap::new(),
+        )
+        .with_control_probes(BTreeMap::from(pairs));
+        let manager = manager.unwrap().with_probe_identity(identity);
+        let other = manager.register_continuous_worker("control-b").unwrap();
+        let epochs = manager.register_continuous_worker("n3-a").unwrap();
+        let table = |probe: &str, scope: &str| {
+            let table = BTreeMap::from([(probe.to_owned(), scope.to_owned())]);
+            CaptureScopes::new(table)
+        };
+        let local = manager.capture_scopes(CONTINUOUS_CAPTURE_ID);
+        assert_eq!(local, table("n3-a", CONTINUOUS_CAPTURE_ID));
+        let second = manager.capture_scopes(&other.capture_id);
+        assert_eq!(second, table("n3-b", "continuous-control-b"));
+        assert!(manager.capture_scopes(&epochs.capture_id).is_empty());
+        assert!(manager.capture_scopes("capture-oneshot-01").is_empty());
+    }
+
+    /// X4c-3a (N3-IMS) — un jeu d'époques seul, SIP du tunnel compris, ne crée
+    /// aucune session : ses événements sont là, pas un call flow.
+    #[test]
+    fn an_epoch_dataset_alone_creates_no_session_x4c3a() {
+        let bench = N3EpochBench::new("x4c3a-ims");
+        let (_, events, count) = bench.write(0);
+        let text = fs::read_to_string(events).unwrap();
+        assert!(text.contains("\"INVITE\""), "SIP du tunnel présent");
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(dataset.event_count, count);
+        assert_eq!(dataset.session_ids, Vec::<String>::new());
+    }
+
+    /// X2b-4 (ordre #10 7326951282) — comptes du worker d'époques.
+    #[test]
+    fn an_epoch_worker_reports_its_counts_x2b4h() {
+        use std::os::unix::fs::PermissionsExt;
+        let bench = N3EpochBench::new("x2b4h-status");
+        bench.state.inline_n3.store(true, Ordering::SeqCst);
+        let worker = bench.manager.continuous_worker_for_base(&bench.base);
+        let worker = worker.unwrap();
+        let status = || bench.manager.inline_n3_status(&worker);
+        assert_eq!(status(), Some(InlineN3Status::default()));
+        bench.write(0);
+        let (_, faulty, _) = bench.write(1);
+        fs::set_permissions(&faulty, fs::Permissions::from_mode(0o640)).unwrap();
+        bench.cycle().unwrap();
+        let refused = BTreeMap::from([("N3_EPOCH_FILE".to_owned(), 1)]);
+        let mut wanted = InlineN3Status {
+            published: 1,
+            refused,
+            ..InlineN3Status::default()
+        };
+        assert_eq!(status(), Some(wanted.clone()));
+        bench.write(2);
+        assert!(bench.manager.has_unpublished_n3_epoch(&bench.base));
+        wanted.pending = 1;
+        assert_eq!(status(), Some(wanted.clone()));
+        let mut source = bench.source.clone();
+        source.max_epochs = 1;
+        *bench.state.n3_epochs.lock().unwrap() = Some(source);
+        bench.cycle().unwrap();
+        (wanted.pending, wanted.beyond_limit) = (0, 1);
+        assert_eq!(status(), Some(wanted));
+        let local = bench.manager.local_continuous_worker();
+        assert_eq!(bench.manager.inline_n3_status(&local), None);
+    }
+
+    /// X5-c (ordre #13 7337502207) — l'état de l'écrivain arrive dans les comptes
+    /// du worker d'époques ; sans écrivain, leur forme ne change pas.
+    #[test]
+    fn the_writer_status_reaches_the_epoch_worker_counts_x5c() {
+        let bench = N3EpochBench::new("x5c-status");
+        bench.state.inline_n3.store(true, Ordering::SeqCst);
+        let worker = bench.manager.continuous_worker_for_base(&bench.base);
+        let worker = worker.unwrap();
+        let status = || bench.manager.inline_n3_status(&worker).unwrap();
+        let json = serde_json::to_value(status()).unwrap();
+        let keys = json.as_object().unwrap().keys();
+        let keys = keys.cloned().collect::<Vec<_>>();
+        assert_eq!(keys, ["beyond_limit", "pending", "published", "refused"]);
+        let root = temporary_root("x5c-writer");
+        let error = Err("LIVE_SOURCE_SOCKET".to_owned());
+        let (writer, _) = x5a_run(&root, X5A_ALL, &[0], error);
+        let manager = &bench.manager;
+        let published = manager.publish_n3_writer_status(&worker, writer.status());
+        assert_eq!(published, Ok(()));
+        let reported = status().writer;
+        assert_eq!(reported.as_ref(), Some(&writer.status()));
+        let reported = reported.unwrap();
+        assert_eq!(reported.state, "terminated");
+        assert_eq!(reported.error.as_deref(), Some("LIVE_SOURCE_SOCKET"));
+        assert_eq!(reported.counters.epochs_written, 1);
+        let json = serde_json::to_value(status()).unwrap();
+        assert_eq!(json["writer"]["state"], "terminated");
+        assert_eq!(json["writer"]["counters"]["epochs_written"], 1);
+        // Un worker inconnu est refusé.
+        let local = bench.manager.local_continuous_worker();
+        let unknown = ContinuousWorkerId {
+            capture_id: "continuous-absent".into(),
+            ..local
+        };
+        let refused = manager.publish_n3_writer_status(&unknown, writer.status());
+        assert!(refused.is_err());
+    }
+
+    /// X5-d2 (CLAUDE1 7337795570) — un écrivain `running` qui ne publie plus
+    /// depuis `WRITER_STALE_MS` se lit `stale` ; publié à l'instant, `running`.
+    #[test]
+    fn a_silent_writer_reads_stale_x5d2() {
+        use crate::n3_writer::{WriterStatus, WRITER_STALE_MS};
+        let bench = N3EpochBench::new("x5d2-stale");
+        bench.state.inline_n3.store(true, Ordering::SeqCst);
+        let worker = bench.manager.continuous_worker_for_base(&bench.base);
+        let worker = worker.unwrap();
+        let read = |updated_at_ms| {
+            let status = WriterStatus {
+                state: "running",
+                updated_at_ms,
+                ..WriterStatus::default()
+            };
+            let manager = &bench.manager;
+            manager.publish_n3_writer_status(&worker, status).unwrap();
+            let status = manager.inline_n3_status(&worker).unwrap();
+            status.writer.unwrap().state
+        };
+        assert_eq!(read(epoch_ms() - WRITER_STALE_MS - 1_000), "stale");
+        assert_eq!(read(epoch_ms()), "running");
+    }
+
+    /// X2b-4 (R4, ordre #10 7326951282) — rien de neuf : le répertoire n'est plus
+    /// listé ; une époque écrite, ou un fichier refusé qui change, rouvrent la
+    /// porte. Plafond atteint : jamais listé.
+    #[test]
+    fn a_quiet_gate_does_not_list_the_epochs_x2b4r4() {
+        use std::os::unix::fs::PermissionsExt;
+        let bench = N3EpochBench::new("x2b4r4-gate");
+        let open = || bench.manager.has_unpublished_n3_epoch(&bench.base);
+        let scans = || bench.state.n3_gate_scans.load(Ordering::SeqCst);
+        let settle = || thread::sleep(Duration::from_millis(1_100));
+        bench.write(0);
+        let (_, faulty, _) = bench.write(1);
+        let allow = |mode| fs::set_permissions(&faulty, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o640);
+        bench.cycle().unwrap();
+        settle();
+        for _ in 0..5 {
+            assert!(!open());
+        }
+        assert_eq!(scans(), 1, "une fois, puis la date du répertoire suffit");
+        // Un changement de droits ne change pas la date du répertoire.
+        allow(0o600);
+        assert!(open() && open());
+        bench.cycle().unwrap();
+        settle();
+        assert!(!open() && !open());
+        let quiet = scans();
+        assert!(!open());
+        assert_eq!(scans(), quiet);
+        bench.write(2);
+        assert!(open());
+        let mut source = bench.source.clone();
+        source.max_epochs = 1;
+        *bench.state.n3_epochs.lock().unwrap() = Some(source);
+        let full = scans();
+        assert!(!open());
+        assert_eq!(scans(), full, "plafond atteint");
+    }
+
+    /// X2b-4 (ordre #10 7326951282) — une paire de nœuds au-delà du plafond de
+    /// keepalives est comptée, et n'arrête ni son paquet ni l'époque.
+    #[test]
+    fn a_keepalive_pair_beyond_the_limit_is_counted_x2b4r4() {
+        let start = 1_795_200_000 * 1_000_000_000_i128;
+        let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+        let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
+        let inner = ([10, 45, 0, 2], [10, 77, 24, 40], 1);
+        let mut frames = (0..MAX_KEEPALIVE_AGGREGATES + 3)
+            .map(|index| [10, 78, (index >> 8) as u8, index as u8])
+            .map(|node| x1b_frame((node, upf), 1, 0, None, inner))
+            .collect::<Vec<_>>();
+        // Le trafic suivant est agrégé.
+        frames.push(x1b_frame((gnb, upf), 255, 1, None, inner));
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let failures = frames.iter().filter(|frame| {
+            let packet = crate::packet_source::SourcePacket {
+                timestamp_ns: start,
+                captured_length: frame.len() as u32,
+                original_length: frame.len() as u32,
+                bytes: frame,
+            };
+            inline.on_packet(&packet, 0, start, &key).is_err()
+        });
+        assert_eq!(failures.count(), 0);
+        let epoch = inline.close_all().remove(0).unwrap();
+        assert_eq!(epoch.report.refused_keepalives, 3);
+        assert_eq!(epoch.events.len(), MAX_KEEPALIVE_AGGREGATES + 1);
+    }
+
+    /// X2b-4d-3c (E3, K4) — octets restants, pcapng sans événements, et budget
+    /// « en vol » de la base, que les époques écrites ne consomment pas.
+    #[test]
+    fn written_epochs_are_accounted_apart_x2b4d3() {
+        use crate::n3_epoch_store::{orphan_pcaps, remaining_pcap_bytes};
+        let bench = N3EpochBench::new("x2b4d3c-bytes");
+        let epochs = bench.source.pcap_dir.clone();
+        let remaining = |limit| remaining_pcap_bytes(&epochs, limit).unwrap();
+        assert_eq!(remaining(1_000), 1_000);
+        let before = work_bytes(&bench.base);
+        let (epoch, events, _) = bench.write(0);
+        let pcap = epochs.join(format!("{}.pcapng", epoch.replace(':', "_")));
+        let size = fs::metadata(&pcap).unwrap().len();
+        assert!(size > 0);
+        assert_eq!((remaining(size + 10), remaining(size - 1)), (10, 0));
+        assert_eq!(orphan_pcaps(&bench.source), Ok(0));
+        fs::remove_file(&events).unwrap();
+        fs::write(epochs.join("other.pcapng"), b"x").unwrap();
+        assert_eq!(orphan_pcaps(&bench.source), Ok(1));
+        assert_eq!(work_bytes(&bench.base), before);
+    }
+
+    /// X1b (chantier X, ordre #10 7317540592) — alimenté par paquets classés
+    /// quand c'est possible, l'agrégateur rend exactement les événements de
+    /// la voie entièrement décodée, et aucun autre événement n'est perdu :
+    /// QFI tardif, extrémités divergentes (duplex), direction inconnue
+    /// résolue ensuite, écho, SIP du tunnel.
+    #[test]
+    fn classified_packets_give_the_decoded_aggregates_x1b() {
+        let (gnb, upf, other) = ([10, 77, 11, 13], [10, 77, 22, 13], [10, 77, 22, 14]);
+        let (ue, server, unknown) = ([10, 45, 0, 2], [10, 77, 24, 40], [192, 0, 2, 1]);
+        let up = |qfi| x1b_frame((gnb, upf), 255, 1, qfi, (ue, server, 1));
+        let down = || x1b_frame((upf, gnb), 255, 2, None, (server, ue, 1));
+        let frames = vec![
+            up(None),
+            down(),
+            up(Some(9)),
+            up(None),
+            down(),
+            // Autre extrémité sur le même tunnel : duplex rompu.
+            x1b_frame((other, gnb), 255, 2, None, (server, ue, 1)),
+            // Direction inconnue, résolue par le paquet suivant du TEID.
+            x1b_frame((gnb, upf), 255, 3, None, (unknown, server, 1)),
+            x1b_frame((gnb, upf), 255, 3, None, (ue, server, 1)),
+            x1b_frame((gnb, upf), 255, 3, None, (ue, server, 1)),
+            x1b_frame((gnb, upf), 255, 3, None, (unknown, server, 1)),
+            // Écho, puis SIP illisible dans le tunnel.
+            x1b_frame((gnb, upf), 1, 0, None, (ue, server, 1)),
+            x1b_frame((gnb, upf), 255, 1, None, (ue, server, 17)),
+            up(None),
+            // TEID des deux directions : l'inconnu reste à part jusqu'au
+            // paquet connu suivant, qui doit donc être décodé.
+            x1b_frame((gnb, upf), 255, 4, None, (ue, server, 1)),
+            x1b_frame((upf, gnb), 255, 4, None, (server, ue, 1)),
+            x1b_frame((gnb, upf), 255, 4, None, (unknown, server, 1)),
+            x1b_frame((gnb, upf), 255, 4, None, (ue, server, 1)),
+            x1b_frame((upf, gnb), 255, 4, None, (server, ue, 1)),
+        ];
+        let root = temporary_root("x1b-classified");
+        let capture = x1b_capture(&root, &frames);
+        let decoded = x1b_run(&capture, "N3", &HashMap::new(), false);
+        let classified = x1b_run(&capture, "N3", &HashMap::new(), true);
+        assert_eq!(classified.0, decoded.0, "agrégats N3");
+        assert_eq!(classified.1, decoded.1, "keepalives");
+        assert_eq!(classified.2, decoded.2, "autres événements");
+        assert_eq!(
+            (decoded.0.len(), decoded.1.len(), decoded.2.len()),
+            (5, 1, 1)
+        );
+        let duplex = decoded
+            .0
+            .iter()
+            .filter(|line| line.contains("aggregate_duplex_consistent"))
+            .count();
+        assert_eq!(duplex, 2, "TEID 1 montant et TEID 4 descendant seulement");
+        // Montants 3, 4 et 13 ; descendants 5 et 6 ; TEID 3 : 9 ; TEID 4 : 18.
+        assert_eq!((decoded.3, classified.3), (0, 7));
+    }
+
+    /// X1 (chantier X, ordre #10 7316872544 §3) — l'agrégateur GTP-U sorti
+    /// dans `n3_aggregate`, utilisé seul hors de la boucle d'import, rend un à
+    /// un les événements N3 de la publication continue du même pcap, avec le
+    /// même `capture_id` : lignes publiées identiques (`event_id`, compteurs,
+    /// `qfi`, références, sonde).
+    #[test]
+    fn the_extracted_n3_aggregator_matches_the_continuous_publication_x1() {
+        if skip_if_disk_too_full(
+            "the_extracted_n3_aggregator_matches_the_continuous_publication_x1",
+        ) {
+            return;
+        }
+        let root = temporary_root("x1-n3-parity");
+        let pcap_dir = root.join("pcaps");
+        fs::create_dir_all(&pcap_dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let pcap = pcap_dir.join("N3.pcapng");
+        fs::copy(fixture.join("N3.pcapng"), &pcap).unwrap();
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.join("mgr"),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        // Voie d'import : publication continue du worker local.
+        let local = manager.local_continuous_worker();
+        fs::create_dir_all(&local.base).unwrap();
+        let staging = local.base.join("staging-x1");
+        manager
+            .process_capture_into_selected_with_worker(
+                Some(local.clone()),
+                &local.capture_id,
+                local.dataset_id.clone(),
+                &pcap_dir,
+                &staging,
+                staging.display().to_string(),
+                &[spec(
+                    "N3",
+                    "br-oiran-n3",
+                    "GTP-U / UDP",
+                    "POLARIS N3 Docker bridge",
+                    "udp port 2152",
+                )],
+                None,
+                None,
+            )
+            .unwrap();
+        let is_aggregate =
+            |line: &str| line.contains("\"decoder_name\":\"live-probe-n3-flow-aggregator\"");
+        let mut published = Vec::new();
+        for entry in fs::read_dir(staging.join("event-shards")).unwrap() {
+            let shard = fs::read_to_string(entry.unwrap().path()).unwrap();
+            published.extend(
+                shard
+                    .lines()
+                    .filter(|line| is_aggregate(line))
+                    .map(str::to_owned),
+            );
+        }
+        // Voie seule : même décodage, mêmes agrégateurs, même sonde.
+        let capture_id = format!("sha256:{}", sha256_hex_file(&pcap).unwrap());
+        let stamp =
+            crate::capture_source::vprobe_stamp_for(Some(local.ingestion_probe_id().unwrap()));
+        let mut keepalive = KeepaliveAggregator::default();
+        let mut aggregator = crate::n3_aggregate::N3FlowAggregator::default();
+        decode_capture_streaming(
+            &DecodeConfig {
+                input: pcap.clone(),
+                capture_id,
+                interface: "N3".into(),
+                endpoints: endpoint_map(),
+                stable_source_file: "N3.pcapng".into(),
+            },
+            manager.pseudonym_key.as_ref(),
+            |event| match keepalive.observe(event)? {
+                Some(event) if event.protocol == Protocol::Gtpu => aggregator.observe(event),
+                _ => Ok(()),
+            },
+        )
+        .unwrap();
+        let mut standalone = aggregator
+            .finish()
+            .iter()
+            .map(|event| stamped_event_line(event, &stamp).unwrap())
+            .collect::<Vec<_>>();
+        published.sort();
+        standalone.sort();
+        assert!(
+            !published.is_empty(),
+            "la fixture N3 doit publier des flux agrégés"
+        );
+        assert_eq!(standalone, published);
     }
 
     #[test]
@@ -26814,6 +31136,70 @@ Content-Length: 0\r\n\
         assert!(!archive_root.exists());
         for shard in &shards {
             assert_eq!(sha256_hex_file(&root.join(&shard.path)).unwrap(), shard.sha256);
+        }
+    }
+
+    /// X2b-4d (P6-bis, ordre #10 7325873514) — la rétention n'archive ni ne
+    /// retire une époque N3 en ligne, elle la compte ; les autres captures hors
+    /// fenêtre sortent comme avant, avec ou sans archive.
+    #[test]
+    fn retention_keeps_and_counts_inline_n3_captures_x2b4d() {
+        let (epoch, file) = (
+            "n3:oiran-vprobe-n3-01:20261201T163500Z",
+            "sha256:old-capture",
+        );
+        for archived in [true, false] {
+            let root = temporary_root("x2b4d-retention");
+            let archive_root = root.join("archive");
+            fs::create_dir_all(root.join("event-shards")).unwrap();
+            let mut shards = Vec::new();
+            for (path, captures) in [
+                ("event-shards/epoch.jsonl", vec![epoch]),
+                ("event-shards/mixed.jsonl", vec![epoch, file]),
+            ] {
+                let event_path = root.join(path);
+                let lines = captures
+                    .iter()
+                    .map(|capture| archive_test_line(&format!("{path}-{capture}"), capture, 100, 1))
+                    .collect::<Vec<_>>();
+                write_jsonl(&event_path, &lines);
+                let bytes = fs::read(event_path).unwrap();
+                shards.push(EventShard {
+                    path: path.to_owned(),
+                    sha256: sha256_hex(&bytes),
+                    bytes: bytes.len() as u64,
+                    event_count: lines.len(),
+                    // Absentes : la rétention les lit, une fois par fragment.
+                    capture_ends: BTreeMap::new(),
+                });
+            }
+            let untouched = shards[0].path.clone();
+            TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(Some(archived)));
+            let outcome = apply_incremental_retention(&root, &mut shards, &archive_root, 200);
+            let flat = root.join("oiran_events.jsonl");
+            let lines = [epoch, file].map(|id| archive_test_line(id, id, 100, 1));
+            write_jsonl(&flat, &lines);
+            let flat_outcome = archive_stale_captures(&flat, &root.join("flat-archive"), 200);
+            TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(None));
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.inline_n3_kept, 1, "{archived}");
+            assert_eq!(outcome.stale, BTreeSet::from([file.to_string()]));
+            assert_eq!((outcome.events_archived, shards.len()), (1, 2));
+            assert_eq!(shards[0].path, untouched);
+            let kept = shards
+                .iter()
+                .map(|shard| (shard.event_count, shard.capture_ends.get(epoch).copied()))
+                .collect::<Vec<_>>();
+            assert_eq!(kept, vec![(1, Some(100)); 2]);
+            assert_eq!(flat_outcome, Ok(1), "{archived}");
+            let remaining = fs::read_to_string(&flat).unwrap();
+            assert!(remaining.contains(epoch) && !remaining.contains(file));
+            // Une époque seule hors fenêtre : rien n'est écrit, elle est comptée.
+            let mut alone = vec![shards[0].clone()];
+            let before = alone.clone();
+            let outcome = apply_incremental_retention(&root, &mut alone, &archive_root, 200);
+            let counts = outcome.map(|outcome| (outcome.inline_n3_kept, outcome.stale_captures));
+            assert_eq!((counts, alone), (Ok((1, 0)), before));
         }
     }
 

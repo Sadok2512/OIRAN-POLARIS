@@ -3275,6 +3275,10 @@ mod tests {
         // capture_id — `sha256:<64 hex>`
         let sha = "sha256:1234567890123456789012345678901234567890123456789012345678901234";
         assert!(!contains_forbidden_identity(&serde_json::json!({"capture_id": sha})));
+        // X2a — une époque N3 en ligne n'a pas de longue suite de chiffres.
+        assert!(!contains_forbidden_identity(&serde_json::json!({
+            "capture_id": "n3:oiran-vprobe-n3-01:20261201T163500Z"
+        })));
         // raw_payload_reference — sha256: prefix with optional #suffix.
         assert!(!contains_forbidden_identity(&serde_json::json!({
             "raw_payload_reference": format!("{sha}#nas-offset=5")

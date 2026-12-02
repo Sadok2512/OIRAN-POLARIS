@@ -91,6 +91,19 @@ pub struct ProbeConfig {
     /// et disjointe des autres racines (`validate_source_roots`).
     #[serde(default)]
     pub source_root: Option<PathBuf>,
+    /// X4c-1 (ordre #10 7319794147) — sonde de contrôle (N2, N4) à laquelle
+    /// cette sonde N3 en ligne est appariée. Déclaré, jamais déduit : deux
+    /// réseaux réemploient les mêmes TEID (`validate_control_probes`).
+    #[serde(default)]
+    pub control_probe: Option<String>,
+    /// X5-d3b2b (ordre #13 7337502207) — démarre l'écrivain en ligne de cette
+    /// sonde N3. Absent ou faux : rien ne démarre (inactif par défaut).
+    #[serde(default)]
+    pub inline_writer: bool,
+    /// X5-d3b2b (E3) — octets de pcapng de l'écrivain, à vie ; requis avec
+    /// `inline_writer`, sans valeur par défaut.
+    #[serde(default)]
+    pub inline_pcap_bytes: Option<u64>,
     #[serde(default)]
     pub interfaces: Vec<ProbeInterfaceConfig>,
 }
@@ -225,9 +238,31 @@ impl PolarisConfig {
             })
             .collect();
         let inherit_vtap = self.probes.iter().any(|probe| probe.inherit_vtap);
+        let control = self
+            .probes
+            .iter()
+            .filter_map(|probe| Some((probe.id.clone(), probe.control_probe.clone()?)))
+            .collect();
+        // X5-d3b2b — écrivains en ligne déclarés, validés au chargement.
+        let inline_writers = self
+            .probes
+            .iter()
+            .filter(|probe| probe.inline_writer)
+            .filter_map(|probe| {
+                let interface = probe.interfaces.first()?;
+                let decl = live_probe::n3_writer::InlineWriterDecl {
+                    device: interface.device.clone(),
+                    interface: interface.label.clone(),
+                    pcap_bytes: probe.inline_pcap_bytes?,
+                };
+                Some((probe.id.clone(), decl))
+            })
+            .collect();
         live_probe::ProbeIdentity::configured(local, declared, vtap)
             .with_source_roots(sources)
             .with_inherited_vtap(inherit_vtap)
+            .with_control_probes(control)
+            .with_inline_writers(inline_writers)
     }
 
     /// M3d-2c-i (compléments CLAUDE1 7310621449, cœur 7310796073 §4) — règles
@@ -348,7 +383,18 @@ impl PolarisConfig {
         }
         // M3d-2h-ii (7311330570 §3) — plusieurs sondes vTAP : chacune a son
         // worker (refus M3a « more than one vtap probe » levé).
+        validate_control_probes(&self.probes)?;
+        validate_inline_writers(&self.probes)?;
         validate_source_roots(&self.probes)
+    }
+
+    /// X4c-1 — sonde de contrôle appariée à la sonde N3 `probe_id`.
+    pub fn control_probe(&self, probe_id: &str) -> Option<&str> {
+        self.probes
+            .iter()
+            .find(|probe| probe.id == probe_id)?
+            .control_probe
+            .as_deref()
     }
 
     /// Nombre de sondes configurées. 0 → iso-comportement.
@@ -361,6 +407,92 @@ impl PolarisConfig {
     pub fn nf_for_endpoint(&self, address: &str) -> Option<&EndpointConfig> {
         self.endpoints.get(address)
     }
+}
+
+/// X4c-1 (ordre #10 7319794147) — une sonde N3 en ligne est une sonde non
+/// locale AF_XDP, ou AF_PACKET qui déclare `control_probe`. Elle nomme une
+/// sonde de contrôle déclarée (pcap ou AF_PACKET), ni elle-même, ni appariée,
+/// ni vouée au N3, et n'a que des interfaces N3. `control_probe` est refusé ailleurs.
+fn validate_control_probes(probes: &[ProbeConfig]) -> Result<(), PolarisConfigError> {
+    use live_probe::capture_source::CaptureSourceKind;
+    let kind = |probe: &ProbeConfig| CaptureSourceKind::parse(&probe.engine);
+    let refused = |reason| Err(PolarisConfigError::InvalidProbeIdentity(reason));
+    for probe in probes {
+        let Some(target) = probe.control_probe.as_deref() else {
+            if !probe.local && kind(probe) == Some(CaptureSourceKind::AfXdp) {
+                return Err(PolarisConfigError::MissingField {
+                    probe_id: probe.id.clone(),
+                    field: "control_probe",
+                });
+            }
+            continue;
+        };
+        if probe.local
+            || !matches!(
+                kind(probe),
+                Some(CaptureSourceKind::AfXdp | CaptureSourceKind::LiveInterface)
+            )
+        {
+            return refused("control_probe outside an in-line N3 probe");
+        }
+        if probe.interfaces.is_empty() || probe.interfaces.iter().any(|item| item.label != "N3") {
+            return refused("control_probe requires N3 interfaces only");
+        }
+        // Une sonde N3 n'est pas cible : appariée elle-même, ou qui déclare une
+        // interface N3. Moteurs du plan de contrôle seulement.
+        let control = probes.iter().find(|other| other.id == target);
+        if !control.is_some_and(|other| {
+            // C5 — elle verrait le même trafic deux fois.
+            let captures_n3 = other.interfaces.iter().any(|item| item.label == "N3");
+            other.control_probe.is_none()
+                && !captures_n3
+                && matches!(
+                    kind(other),
+                    Some(CaptureSourceKind::PcapRotating | CaptureSourceKind::LiveInterface)
+                )
+        }) {
+            return refused("control_probe does not name a control probe");
+        }
+    }
+    Ok(())
+}
+
+/// X5-d3b2b (ordre #13 7337502207) — `inline_writer` : une sonde N3 en ligne
+/// AF_PACKET appariée (`control_probe`), non locale, à une seule interface
+/// N3, horodatée par le noyau, avec son budget de pcapng. AF_XDP attend X4b.
+fn validate_inline_writers(probes: &[ProbeConfig]) -> Result<(), PolarisConfigError> {
+    use live_probe::capture_source::CaptureSourceKind;
+    let refused = |reason| Err(PolarisConfigError::InvalidProbeIdentity(reason));
+    for probe in probes.iter().filter(|probe| probe.inline_writer) {
+        let kind = CaptureSourceKind::parse(&probe.engine);
+        if kind != Some(CaptureSourceKind::LiveInterface) {
+            return refused("inline_writer requires engine live_interface");
+        }
+        if probe.local || probe.control_probe.is_none() {
+            return refused("inline_writer requires a paired, non-local N3 probe");
+        }
+        let [interface] = probe.interfaces.as_slice() else {
+            return refused("inline_writer requires exactly one N3 interface");
+        };
+        if interface.label != "N3" {
+            return refused("inline_writer requires exactly one N3 interface");
+        }
+        if interface.timestamp_source.as_deref() == Some("hw_ptp") {
+            return refused("inline_writer refuses hw_ptp timestamps");
+        }
+        if !probe.inline_pcap_bytes.is_some_and(|bytes| bytes > 0) {
+            return refused("inline_writer requires inline_pcap_bytes");
+        }
+    }
+    // X5-d3b2c (CLAUDE1 7338617113) — un groupe `PACKET_FANOUT` par écrivain.
+    let writers = probes.iter().filter(|probe| probe.inline_writer);
+    let mut groups = std::collections::BTreeSet::new();
+    for probe in writers {
+        if !groups.insert(live_probe::n3_writer::inline_fanout_id(&probe.id)) {
+            return refused("inline_writer fanout group collides with another probe");
+        }
+    }
+    Ok(())
 }
 
 /// M3d-2a — chemin comparable : canonisé s'il existe, tel quel sinon.
@@ -759,6 +891,171 @@ interfaces = [ { label = "SBI", device = "vtap", decoder = "sbi" } ]
         ));
     }
 
+    /// X4c-1 (CLAUDE1 7319952659, R1 et R2) — la cible est une sonde de
+    /// contrôle : ni AF_XDP, ni DPDK, ni vouée au N3, locale ou non.
+    #[test]
+    fn a_control_probe_is_not_an_n3_probe_x4c1() {
+        for (engine, label, accepted) in [
+            ("pcap_rotating", "N2", true),
+            ("live_interface", "N2", true),
+            ("af_xdp", "N2", false),
+            ("dpdk", "N2", false),
+            ("pcap_rotating", "N3", false),
+            ("live_interface", "N3", false),
+        ] {
+            let text = format!(
+                r#"
+[[probes]]
+id = "control-a"
+local = true
+engine = "{engine}"
+interfaces = [{{ label = "{label}", device = "br0" }}]
+
+[[probes]]
+id = "n3-a"
+engine = "af_xdp"
+control_probe = "control-a"
+interfaces = [{{ label = "N3", device = "mirror0" }}]
+"#
+            );
+            let loaded = PolarisConfig::load_from_str(&text, &tmp_path("x4c1-target"));
+            assert_eq!(loaded.is_ok(), accepted, "{engine} {label}");
+        }
+    }
+
+    /// X4c-3a (C5) — une sonde de contrôle qui capture aussi N3 verrait le même
+    /// trafic deux fois : refusée comme cible, même parmi d'autres plans.
+    #[test]
+    fn a_control_probe_captures_no_n3_x4c3a() {
+        for (interfaces, accepted) in [
+            (vec!["N2", "N4"], true),
+            (vec!["N2", "N3", "N4"], false),
+            (vec![], true),
+        ] {
+            let interfaces = interfaces
+                .iter()
+                .map(|label| format!("{{ label = \"{label}\", device = \"br0\" }}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let text = format!(
+                "[[probes]]\nid = \"control-a\"\nlocal = true\nengine = \"pcap_rotating\"\n\
+                 interfaces = [{interfaces}]\n\n[[probes]]\nid = \"n3-a\"\nengine = \"af_xdp\"\n\
+                 control_probe = \"control-a\"\n\
+                 interfaces = [{{ label = \"N3\", device = \"mirror0\" }}]\n"
+            );
+            let loaded = PolarisConfig::load_from_str(&text, &tmp_path("x4c3a"));
+            assert_eq!(loaded.is_ok(), accepted, "{interfaces}");
+        }
+    }
+
+    /// X4c-1 — l'appariement déclaré se relit par sonde.
+    #[test]
+    fn the_declared_pairing_is_read_per_probe_x4c1() {
+        let text = r#"
+[[probes]]
+id = "control-a"
+local = true
+engine = "pcap_rotating"
+
+[[probes]]
+id = "n3-a"
+engine = "af_xdp"
+control_probe = "control-a"
+interfaces = [{ label = "N3", device = "mirror0" }]
+"#;
+        let config = PolarisConfig::load_from_str(text, &tmp_path("x4c1-read")).unwrap();
+        assert_eq!(config.control_probe("n3-a"), Some("control-a"));
+        assert_eq!(config.control_probe("control-a"), None);
+        assert_eq!(config.control_probe("absent-a"), None);
+    }
+
+    /// X4c-1 (ordre #10 7319794147) — l'appariement d'une sonde N3 en ligne à
+    /// sa sonde de contrôle est déclaré, jamais déduit.
+    #[test]
+    fn an_inline_n3_probe_names_its_control_probe_x4c1() {
+        let load = |probes: &str| {
+            let text = format!(
+                r#"
+[[probes]]
+id = "control-a"
+local = true
+engine = "pcap_rotating"
+
+[[probes]]
+id = "vtap-a"
+engine = "vtap"
+out_dir = "/tmp/vtap"
+{probes}"#
+            );
+            PolarisConfig::load_from_str(&text, &tmp_path("x4c1"))
+                .map_err(|error| error.to_string())
+        };
+        let n3 = |id: &str, engine: &str, control: &str, label: &str| {
+            format!(
+                r#"
+[[probes]]
+id = "{id}"
+engine = "{engine}"
+{control}
+interfaces = [{{ label = "{label}", device = "mirror0" }}]
+"#
+            )
+        };
+        let control = r#"control_probe = "control-a""#;
+        for engine in ["af_xdp", "live_interface"] {
+            assert!(load(&n3("n3-a", engine, control, "N3")).is_ok());
+        }
+        // Deux sondes N3 (deux liens) pour une sonde de contrôle.
+        let both = n3("n3-a", "af_xdp", control, "N3") + &n3("n3-b", "af_xdp", control, "N3");
+        assert!(load(&both).is_ok());
+        // Sans appariement : une sonde AF_PACKET reste ce qu'elle était.
+        assert!(load(&n3("live-a", "live_interface", "", "N2")).is_ok());
+        let target = |id: &str| format!(r#"control_probe = "{id}""#);
+        for (case, probes) in [
+            ("af_xdp sans appariement", n3("n3-a", "af_xdp", "", "N3")),
+            (
+                "cible inconnue",
+                n3("n3-a", "af_xdp", &target("absent-a"), "N3"),
+            ),
+            (
+                "cible elle-même",
+                n3("n3-a", "af_xdp", &target("n3-a"), "N3"),
+            ),
+            ("cible vTAP", n3("n3-a", "af_xdp", &target("vtap-a"), "N3")),
+            (
+                "cible N3",
+                n3("n3-a", "af_xdp", control, "N3") + &n3("n3-b", "af_xdp", &target("n3-a"), "N3"),
+            ),
+            ("interface de contrôle", n3("n3-a", "af_xdp", control, "N2")),
+            ("moteur pcap", n3("n3-a", "pcap_rotating", control, "N3")),
+            (
+                "sans interface",
+                n3("n3-a", "af_xdp", control, "N3").replace("interfaces = [", "# ["),
+            ),
+        ] {
+            let error = load(&probes).err().unwrap_or_default();
+            assert!(error.contains("control_probe"), "{case}: {error:?}");
+        }
+        // Une sonde locale ne peut pas être la sonde N3.
+        let local = r#"
+[[probes]]
+id = "n3-a"
+local = true
+engine = "af_xdp"
+control_probe = "control-a"
+interfaces = [{ label = "N3", device = "mirror0" }]
+
+[[probes]]
+id = "control-a"
+engine = "pcap_rotating"
+"#;
+        let error = PolarisConfig::load_from_str(local, &tmp_path("x4c1-local"))
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("control_probe"), "{error:?}");
+    }
+
     /// 2.20.0 — chaque engine valide listé par `CaptureSourceKind`
     /// est accepté par le validateur (contrat partagé). Un alias
     /// (`pcap`, `af_packet`, …) est aussi accepté.
@@ -787,5 +1084,105 @@ out_dir = "/tmp/vtap"
             PolarisConfig::load_from_str(&text, &tmp_path(&format!("engine-{engine}")))
                 .expect("engine accepted");
         }
+    }
+
+    /// X5-d3b2b (ordre #13 7337502207) — l'écrivain en ligne d'une sonde N3 se
+    /// déclare explicitement (`inline_writer`), seulement pour une sonde
+    /// AF_PACKET appariée, à une interface N3, horodatée par le noyau, avec son
+    /// budget de pcapng ; sans déclaration, aucun écrivain n'est porté.
+    #[test]
+    fn an_inline_writer_is_declared_explicitly_x5d3b2b() {
+        let load = |probe: &str| {
+            let text = format!(
+                r#"
+[[probes]]
+id = "control-a"
+local = true
+engine = "pcap_rotating"
+{probe}"#
+            );
+            PolarisConfig::load_from_str(&text, &tmp_path("x5d3b2b"))
+                .map_err(|error| error.to_string())
+        };
+        let n3 = |extra: &str| {
+            format!(
+                r#"
+[[probes]]
+id = "n3-a"
+engine = "live_interface"
+control_probe = "control-a"
+{extra}
+interfaces = [{{ label = "N3", device = "mirror0" }}]
+"#
+            )
+        };
+        let writer = "inline_writer = true\ninline_pcap_bytes = 1073741824";
+        let zero = "inline_writer = true\ninline_pcap_bytes = 0";
+        let quiet = load(&n3("")).unwrap();
+        assert_eq!(quiet.probe_identity().inline_writers().count(), 0);
+        let declared = load(&n3(writer)).unwrap();
+        let identity = declared.probe_identity();
+        let writers = identity.inline_writers();
+        let writers = writers.map(|(probe, decl)| (probe.to_owned(), decl.clone()));
+        let wanted = live_probe::n3_writer::InlineWriterDecl {
+            device: "mirror0".into(),
+            interface: "N3".into(),
+            pcap_bytes: 1 << 30,
+        };
+        let wanted = vec![("n3-a".to_owned(), wanted)];
+        assert_eq!(writers.collect::<Vec<_>>(), wanted);
+        let one = r#"device = "mirror0" }"#;
+        let ptp = r#"device = "mirror0", timestamp_source = "hw_ptp" }"#;
+        let two = r#"device = "mirror0" }, { label = "N3", device = "mirror1" }"#;
+        let pairing = r#"control_probe = "control-a""#;
+        for (case, probe) in [
+            ("af_xdp", n3(writer).replace("live_interface", "af_xdp")),
+            ("sans appariement", n3(writer).replace(pairing, "")),
+            ("sans budget", n3("inline_writer = true")),
+            ("budget nul", n3(zero)),
+            ("hw_ptp", n3(writer).replace(one, ptp)),
+            ("deux interfaces", n3(writer).replace(one, two)),
+        ] {
+            let error = load(&probe).err().unwrap_or_default();
+            assert!(error.contains("inline_writer"), "{case}: {error:?}");
+        }
+    }
+
+    /// X5-d3b2c (CLAUDE1 7338617113) — deux écrivains déclarés ne partagent
+    /// jamais un groupe `PACKET_FANOUT` : la collision est refusée au
+    /// chargement, deux groupes distincts passent.
+    #[test]
+    fn inline_writers_never_share_a_fanout_group_x5d3b2c() {
+        let load = |names: [&str; 2]| {
+            let mut text = r#"
+[[probes]]
+id = "control-a"
+local = true
+engine = "pcap_rotating"
+"#
+            .to_owned();
+            for (name, device) in names.into_iter().zip(["mirror0", "mirror1"]) {
+                text += &format!(
+                    r#"
+[[probes]]
+id = "{name}"
+engine = "live_interface"
+control_probe = "control-a"
+inline_writer = true
+inline_pcap_bytes = 1073741824
+interfaces = [{{ label = "N3", device = "{device}" }}]
+"#
+                );
+            }
+            PolarisConfig::load_from_str(&text, &tmp_path("x5d3b2c"))
+                .map_err(|error| error.to_string())
+        };
+        let distinct = load(["n3-a", "n3-b"]).map(|config| {
+            let identity = config.probe_identity();
+            identity.inline_writers().count()
+        });
+        assert_eq!(distinct, Ok(2));
+        let error = load(["n3-7", "n3-287"]).err().unwrap_or_default();
+        assert!(error.contains("fanout"), "{error:?}");
     }
 }

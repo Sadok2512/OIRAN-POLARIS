@@ -9,6 +9,7 @@
 
 mod identity_vault;
 mod live_trace;
+mod n3_epoch_index;
 mod polaris_config;
 mod probe_registry;
 mod read_time_patch;
@@ -618,6 +619,16 @@ impl AppState {
                 );
                 capture_manager.start_vtap_import_for_probe(&probe, worker)?;
             }
+            // X5-d3b2b (ordre #13 7337502207) — écrivain de chaque sonde N3 en
+            // ligne déclarée (`inline_writer = true`) ; aucune : rien ne démarre.
+            // Échec fermé comme ci-dessus.
+            let mut inline = ContinuousImportConfig::bounded(config.capture_root.clone());
+            inline.max_segment_bytes = config.continuous_max_segment_bytes;
+            capture_manager.start_declared_inline_n3_probes(
+                FsPath::new("/sys/class/net"),
+                &inline,
+                &live_probe::n3_writer::live_interface_opener,
+            )?;
         }
         Self::load_with_capture_manager(config, capture_manager)
     }
@@ -1950,13 +1961,18 @@ async fn health_response(state: &AppState, first_wait: std::time::Duration) -> J
                     .capture_manager
                     .get(&worker.capture_id)
                     .map(|job| job.state);
-                json!({
+                let mut item = json!({
                     "capture_id": worker.capture_id,
                     "probe_id": worker.probe_id,
                     "dataset_id": worker.dataset_id,
                     "state": job_state,
                     "vtap_only": vtap_only,
-                })
+                });
+                // X2b-4 — worker d'époques N3 seulement.
+                if let Some(status) = state.inner.capture_manager.inline_n3_status(worker) {
+                    item["inline_n3"] = json!(status);
+                }
+                item
             })
             .collect();
         data["continuous_workers"] = json!(items);
@@ -2450,10 +2466,7 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
         .flat_map(|dataset| dataset.active_ue_ips.iter().cloned())
         .collect::<std::collections::BTreeSet<_>>();
     let live_sessions = active_ue_ips.len();
-    let live_events = live_datasets
-        .iter()
-        .map(|dataset| dataset.event_count)
-        .sum::<usize>();
+    let live_events = live_probe::total_event_count(&live_datasets);
     ok(json!({
         "observed_at_epoch_s":epoch_seconds(),"mode":if active.is_empty(){"HISTORICAL_DATASET_ANALYSIS"}else{"LIVE_CAPTURE"},
         "packet_rate_pps":latest_metrics.map(|m|m.packets_per_second),"bitrate_bps":latest_metrics.map(|m|m.bits_per_second),"decode_rate_eps":latest_metrics.map(|m|m.decode_events_per_second),
@@ -7825,6 +7838,25 @@ fn resolve_source_in(storage: &FsPath, source: &str) -> PathBuf {
     }
 }
 
+/// X2b-2b (ordre #10 7324210516, C1) — le numéro d'un paquet est son rang dans
+/// le fichier de capture, sauf pour une époque N3 en ligne, où c'est son ordre
+/// d'arrivée. La dissection le cherche par l'index du fichier
+/// (`n3_epoch_index`) ; les identités ne lisent aucun paquet d'époque.
+fn packet_number_is_file_rank(capture_id: &str) -> bool {
+    !capture_id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX)
+}
+
+/// X2b-2b — événements dont l'extraction d'identités lit les paquets, et que
+/// signe son cache. Un événement `n3:` n'en est pas : lire `frame.number`
+/// donnerait un autre paquet, donc l'identité d'un autre abonné. Filtré AVANT
+/// le plafond : il ne prend la place d'aucun autre.
+fn identity_events(flow: &CallFlow) -> impl Iterator<Item = &callflow_schema::CallFlowEvent> {
+    flow.events
+        .iter()
+        .filter(|event| packet_number_is_file_rank(&event.capture_id))
+        .take(4096)
+}
+
 fn decoded_pseudonym(value: &Value) -> Option<String> {
     match value {
         Value::Array(items) => items.iter().find_map(decoded_pseudonym),
@@ -7955,7 +7987,7 @@ fn tshark_identities(
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<IdentityObservation>, String> {
     let mut by_file = BTreeMap::<PathBuf, BTreeMap<u64, PacketIdentityEvidence>>::new();
-    for event in flow.events.iter().take(4096) {
+    for event in identity_events(flow) {
         let pseudonym = decoded_pseudonym(&event.decoded_ie_tree);
         for reference in &event.packet_references {
             let source = resolve_source_path(state, &reference.source_file);
@@ -8690,7 +8722,7 @@ fn hydrate_identities_for_key(
 fn identity_cache_signature(flow: &CallFlow) -> String {
     use event_schema::sha256_hex;
     let mut items = Vec::new();
-    for event in flow.events.iter().take(4096) {
+    for event in identity_events(flow) {
         for reference in &event.packet_references {
             items.push(format!(
                 "{}|{}|{}|{}|{}",
@@ -9894,12 +9926,17 @@ fn for_each_packet_reference(
 
 fn packet_id_for(event: &Value, reference: &Value) -> String {
     let capture_id = event["capture_id"].as_str().unwrap_or("unknown");
-    let capture_tag = capture_id
-        .strip_prefix("sha256:")
-        .unwrap_or(capture_id)
-        .chars()
-        .take(12)
-        .collect::<String>();
+    // X2a — les 12 premiers caractères d'une époque N3 en ligne sont les mêmes
+    // pour toutes les époques d'une sonde : l'étiquette vient du haché de
+    // l'identifiant entier. Les autres identifiants sont inchangés.
+    let hashed;
+    let tag_source = if capture_id.starts_with(event_schema::INLINE_N3_CAPTURE_PREFIX) {
+        hashed = sha256_hex(capture_id.as_bytes());
+        hashed.as_str()
+    } else {
+        capture_id.strip_prefix("sha256:").unwrap_or(capture_id)
+    };
+    let capture_tag = tag_source.chars().take(12).collect::<String>();
     let number = reference["packet_number"].as_u64().unwrap_or(0);
     format!("pkt-{capture_tag}-{number}")
 }
@@ -10163,6 +10200,29 @@ fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u6
         Ok(owners) => owners,
         Err(response) => return response,
     };
+    // X2b-2d — le rang dans le fichier, seul numéro donné à tshark.
+    let rank_in = |path: &FsPath| {
+        if packet_number_is_file_rank(capture_id) {
+            Some(packet_number)
+        } else {
+            n3_epoch_index::epoch_packet_rank(path, capture_id, packet_number)
+        }
+    };
+    let not_kept = || {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "PACKET_NOT_KEPT",
+            "in-line N3 packet is not kept in a readable capture file",
+        )
+    };
+    if !owners.is_empty()
+        && !packet_number_is_file_rank(capture_id)
+        && !owners.values().any(|(_, packet)| {
+            packet_source_path(state, packet).is_some_and(|path| rank_in(&path).is_some())
+        })
+    {
+        return not_kept();
+    }
     if owners.len() > 1 {
         let mut digest = None;
         for (_, packet) in owners.values() {
@@ -10196,7 +10256,10 @@ fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u6
             "capture source is unavailable",
         );
     };
-    let filter = format!("frame.number == {packet_number}");
+    let Some(rank) = rank_in(&source) else {
+        return not_kept();
+    };
+    let filter = format!("frame.number == {rank}");
     let result = Command::new("tshark")
         .args(["-n", "-r"])
         .arg(source)
@@ -15170,6 +15233,63 @@ mod tests {
         assert_eq!(found["event_id"], first["event_id"]);
     }
 
+    /// X2a (ordre #10 7317860467) — deux époques N3 en ligne d'une même sonde,
+    /// même session, même numéro de paquet : deux `packet_id`, deux paquets
+    /// listés. Un `capture_id` en `sha256:` garde son `packet_id` historique.
+    #[test]
+    fn two_inline_n3_epochs_of_a_session_list_two_packets_x2a() {
+        let mut state = state();
+        let epochs = [
+            "n3:oiran-vprobe-n3-01:20261201T163500Z",
+            "n3:oiran-vprobe-n3-01:20261201T163600Z",
+        ];
+        let inner = Arc::get_mut(&mut state.inner).unwrap();
+        let session = inner
+            .flows
+            .iter()
+            .find(|(_, flow)| {
+                flow.events
+                    .iter()
+                    .filter(|event| !event.packet_references.is_empty())
+                    .count()
+                    >= 2
+            })
+            .map(|(session, _)| session.clone())
+            .expect("reference dataset must expose two referenced events");
+        let flow = inner.flows.get_mut(&session).unwrap();
+        let referenced = flow
+            .events
+            .iter_mut()
+            .filter(|event| !event.packet_references.is_empty());
+        for (event, epoch) in referenced.zip(epochs) {
+            event.capture_id = epoch.into();
+            event.packet_references.truncate(1);
+            event.packet_references[0].packet_number = 1;
+        }
+        let Json(page) = packets_page(
+            &state,
+            &ListQuery {
+                page_size: Some(100),
+                packet_number: Some(1),
+                ..ListQuery::default()
+            },
+        )
+        .unwrap();
+        let listed = page["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| epochs.contains(&row["capture_id"].as_str().unwrap_or("")))
+            .map(|row| row["packet_id"].as_str().unwrap().to_owned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(listed.len(), 2, "un paquet par époque : {listed:?}");
+        let reference = json!({"packet_number": 7});
+        let file = json!({"capture_id": format!("sha256:{}", "ab".repeat(32))});
+        assert_eq!(packet_id_for(&file, &reference), "pkt-abababababab-7");
+        let other = json!({"capture_id": "cap-certified"});
+        assert_eq!(packet_id_for(&other, &reference), "pkt-cap-certifie-7");
+    }
+
     #[tokio::test]
     async fn packet_dissect_resolves_a_listed_reference_and_classifies_failures() {
         let state = operator_state();
@@ -15248,6 +15368,249 @@ mod tests {
             json_body(missing).await["error"]["code"],
             "CAPTURE_SOURCE_NOT_FOUND"
         );
+    }
+
+    /// X2b-2b (ordre #10 7324210516, C1) — le numéro d'un paquet d'époque N3 en
+    /// ligne n'est pas un rang dans un fichier : sans index, la dissection
+    /// refuse, source lisible comprise.
+    #[tokio::test]
+    async fn an_inline_n3_packet_is_not_dissected_without_an_index_x2b2b() {
+        let mut state = operator_state();
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        let mut flow = state
+            .inner
+            .flows
+            .values()
+            .find(|flow| {
+                flow.events.iter().any(|event| {
+                    event.packet_references.iter().any(|reference| {
+                        resolve_source_path(&state, &reference.source_file).is_file()
+                    })
+                })
+            })
+            .expect("reference dataset must expose a readable packet source")
+            .clone();
+        flow.session_id = "inline-n3-session".into();
+        flow.events.retain(|event| {
+            event
+                .packet_references
+                .iter()
+                .any(|reference| resolve_source_path(&state, &reference.source_file).is_file())
+        });
+        flow.events.truncate(1);
+        flow.events[0].event_id = "inline-n3-event".into();
+        flow.events[0].capture_id = epoch.into();
+        flow.events[0].packet_references.truncate(1);
+        flow.events[0].packet_references[0].packet_number = 1;
+        let id = flow.session_id.clone();
+        let value = serde_json::to_value(&flow).unwrap();
+        let inner = Arc::get_mut(&mut state.inner).unwrap();
+        inner.flow_values.insert(id.clone(), value);
+        inner.flows.insert(id, flow);
+        let app = router(state, None);
+        for (number, code) in [(1, "PACKET_NOT_KEPT"), (2, "PACKET_OUT_OF_RANGE")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/packets/{epoch}/{number}/dissect"))
+                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(json_body(response).await["error"]["code"], code);
+        }
+    }
+
+    /// X2b-2b (ordre #10 7324210516, C1) — l'extraction d'identités n'ouvre
+    /// aucun fichier pour un paquet d'époque N3 en ligne : elle lirait un autre
+    /// paquet et attribuerait son identité. La source est volontairement
+    /// illisible : tshark échoue s'il est lancé, présent ou non.
+    #[test]
+    fn identities_never_read_an_inline_n3_packet_x2b2b() {
+        let state = state();
+        let mut flow = state
+            .inner
+            .flows
+            .values()
+            .find(|flow| {
+                let mut events = flow.events.iter();
+                events.any(|event| !event.packet_references.is_empty())
+            })
+            .unwrap()
+            .clone();
+        flow.events
+            .retain(|event| !event.packet_references.is_empty());
+        flow.events.truncate(1);
+        flow.events[0].packet_references.truncate(1);
+        flow.events[0].packet_references[0].source_file =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into();
+        let mut run = |capture_id: &str| {
+            flow.events[0].capture_id = capture_id.into();
+            tshark_identities(&state, "inline-n3-session", &flow, &|| false)
+                .map(|observations| observations.len())
+                .map_err(|_| ())
+        };
+        // Une capture de fichier reste lue : le refus est ciblé.
+        assert_eq!(run("sha256:file-capture"), Err(()));
+        assert_eq!(run("n3:oiran-vprobe-n3-01:20261201T163500Z"), Ok(0));
+    }
+
+    /// X2b-2b (CLAUDE1 7324330756, R1 et R2) — des événements `n3:` ne prennent
+    /// pas la place des autres dans le budget de lecture des identités, et ne
+    /// changent pas la signature de leur cache.
+    #[test]
+    fn inline_n3_events_take_no_identity_budget_x2b2b() {
+        let state = state();
+        let mut flow = state
+            .inner
+            .flows
+            .values()
+            .find(|flow| {
+                let mut events = flow.events.iter();
+                events.any(|event| !event.packet_references.is_empty())
+            })
+            .unwrap()
+            .clone();
+        flow.events
+            .retain(|event| !event.packet_references.is_empty());
+        flow.events.truncate(1);
+        flow.events[0].packet_references.truncate(1);
+        flow.events[0].packet_references[0].source_file =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into();
+        flow.events[0].capture_id = "sha256:file-capture".into();
+        let alone = identity_cache_signature(&flow);
+        let mut inline = flow.events[0].clone();
+        inline.capture_id = "n3:oiran-vprobe-n3-01:20261201T163500Z".into();
+        let file_event = flow.events.remove(0);
+        flow.events = vec![inline; 4096];
+        flow.events.push(file_event);
+        let read = tshark_identities(&state, "inline-n3-session", &flow, &|| false);
+        assert!(read.is_err(), "la capture de fichier doit être lue");
+        assert_eq!(identity_cache_signature(&flow), alone);
+    }
+
+    /// Fichier d'époque : arrivées 1 à 5, paquets 4 et 5 gardés.
+    fn inline_n3_epoch_file(path: &FsPath, capture_id: &str) {
+        use live_probe::n3_epoch_file::EpochPackets;
+        use live_probe::packet_source::SourcePacket;
+        let mut kept = EpochPackets::new(capture_id, vec![147], 8);
+        for number in 1..=5 {
+            kept.arrive();
+            let bytes = [number as u8; 32];
+            let packet = SourcePacket {
+                timestamp_ns: 1_796_142_900_000_000_000,
+                captured_length: 32,
+                original_length: 32,
+                bytes: &bytes,
+            };
+            if number > 3 {
+                assert_eq!(kept.keep(number, &packet, 0), Some(number));
+            }
+        }
+        kept.write(path).unwrap();
+    }
+
+    /// Codes de dissection des paquets `numbers` d'un événement de l'époque
+    /// `capture_id`, qui cite le fichier `path`.
+    async fn inline_n3_dissections(
+        capture_id: &str,
+        path: &FsPath,
+        numbers: &[u64],
+    ) -> Vec<(StatusCode, Value)> {
+        let mut state = operator_state();
+        let mut flow = state
+            .inner
+            .flows
+            .values()
+            .find(|flow| {
+                let mut events = flow.events.iter();
+                events.any(|event| !event.packet_references.is_empty())
+            })
+            .unwrap()
+            .clone();
+        flow.session_id = "inline-n3-session".into();
+        flow.events
+            .retain(|event| !event.packet_references.is_empty());
+        flow.events.truncate(1);
+        flow.events[0].event_id = "inline-n3-event".into();
+        flow.events[0].capture_id = capture_id.into();
+        flow.events[0].packet_references.truncate(1);
+        let mut reference = flow.events[0].packet_references.remove(0);
+        reference.source_file = path.to_str().unwrap().into();
+        for number in numbers {
+            reference.packet_number = *number;
+            flow.events[0].packet_references.push(reference.clone());
+        }
+        let id = flow.session_id.clone();
+        let value = serde_json::to_value(&flow).unwrap();
+        let inner = Arc::get_mut(&mut state.inner).unwrap();
+        inner.flow_values.insert(id.clone(), value);
+        inner.flows.insert(id, flow);
+        let app = router(state, None);
+        let mut answers = Vec::new();
+        for number in numbers {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/packets/{capture_id}/{number}/dissect"))
+                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            answers.push((status, json_body(response).await));
+        }
+        answers
+    }
+
+    /// X2b-2d (ordre #10 7325136321) — un paquet d'époque gardé se lit par le
+    /// rang de son bloc, les autres restent « non conservés ».
+    #[tokio::test]
+    async fn an_inline_n3_packet_is_dissected_through_its_index_x2b2d() {
+        let directory = temporary_directory("x2b2d");
+        let path = directory.join("epoch.pcapng");
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        inline_n3_epoch_file(&path, epoch);
+        // Arrivées 1 (non gardée), 4 (gardée, premier bloc) et 9 (inconnue).
+        let answers = inline_n3_dissections(epoch, &path, &[1, 4, 9]).await;
+        for ((status, body), kept) in answers.into_iter().zip([false, true, false]) {
+            let refused = body["error"]["code"] == "PACKET_NOT_KEPT";
+            assert_eq!(refused, !kept, "{body}");
+            // Sans tshark, la dissection répond 501 ; avec lui, elle réussit.
+            let done = [StatusCode::OK, StatusCode::NOT_IMPLEMENTED];
+            assert!(!kept || done.contains(&status), "{status}");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// X2b-4b (P16, ordre #10 7325316740) — deux époques lisibles, référence
+    /// croisée : jamais le paquet de l'autre.
+    #[tokio::test]
+    async fn a_packet_of_another_epoch_is_never_dissected_x2b4b() {
+        let directory = temporary_directory("x2b4b");
+        let epochs = ["20261201T163500Z", "20261201T163600Z"]
+            .map(|start| format!("n3:oiran-vprobe-n3-01:{start}"));
+        let paths = [directory.join("a.pcapng"), directory.join("b.pcapng")];
+        for (path, epoch) in paths.iter().zip(&epochs) {
+            inline_n3_epoch_file(path, epoch);
+        }
+        for (epoch, path, refused) in [
+            (&epochs[0], &paths[0], false),
+            (&epochs[0], &paths[1], true),
+            (&epochs[1], &paths[0], true),
+            (&epochs[1], &paths[1], false),
+        ] {
+            let answers = inline_n3_dissections(epoch, path, &[4]).await;
+            let code = &answers[0].1["error"]["code"];
+            assert_eq!(code == "PACKET_NOT_KEPT", refused, "{epoch}");
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     /// P17 (ordre #10 7325752713) — les captures que citent le JSONL et le

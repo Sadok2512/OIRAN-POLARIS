@@ -430,18 +430,69 @@ fn infer_direction_from_inner_ipv4(source: &str, destination: &str) -> Direction
     }
 }
 fn infer_direction(i: &DecoderInput<'_>) -> Direction {
-    let src = i
-        .source_endpoint
-        .network_function
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let dst = i
-        .destination_endpoint
-        .network_function
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    direction_from_roles(
+        i.source_endpoint.network_function.as_deref(),
+        i.destination_endpoint.network_function.as_deref(),
+    )
+}
+
+/// X1b (chantier X) — ce qu'un G-PDU apporte à un flux déjà ouvert, sans
+/// construire l'événement : mêmes règles que `decode` (mêmes fonctions).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GtpuClass {
+    pub message_type: u8,
+    pub teid: u32,
+    pub direction: Direction,
+    pub ue_ip: Option<String>,
+    /// QFI du premier « PDU Session Container ».
+    pub qfi: Option<u8>,
+    /// Le paquet interne est un IPv4 de protocole UDP : il peut porter SIP
+    /// ou RTP, que seul le décodage complet voit.
+    pub inner_udp: bool,
+}
+
+/// X1b — classe un message GTP-U. Les fonctions réseau sont celles des
+/// extrémités du tunnel, comme `DecoderInput`.
+pub fn classify(
+    payload: &[u8],
+    source_function: Option<&str>,
+    destination_function: Option<&str>,
+) -> Result<GtpuClass, String> {
+    let header = parse(payload)?;
+    let mut direction = direction_from_roles(source_function, destination_function);
+    let mut ue_ip = None;
+    let mut inner_udp = false;
+    if header.message_type == 255 {
+        let inner = &payload[header.payload_offset..header.payload_offset + header.payload_length];
+        if let Some((source, destination)) = inner_ipv4_addresses(inner) {
+            inner_udp = inner[9] == 17;
+            if direction == Direction::Unknown {
+                direction = infer_direction_from_inner_ipv4(&source, &destination);
+            }
+            ue_ip = match direction {
+                Direction::Uplink => Some(source),
+                Direction::Downlink => Some(destination),
+                _ => None,
+            };
+        }
+    }
+    Ok(GtpuClass {
+        message_type: header.message_type,
+        teid: header.teid,
+        direction,
+        ue_ip,
+        qfi: header
+            .extensions
+            .iter()
+            .find(|extension| extension.extension_type == 0x85)
+            .and_then(|extension| extension.qfi),
+        inner_udp,
+    })
+}
+
+fn direction_from_roles(source: Option<&str>, destination: Option<&str>) -> Direction {
+    let src = source.unwrap_or("").to_ascii_lowercase();
+    let dst = destination.unwrap_or("").to_ascii_lowercase();
     if (src.contains("gnb") && dst.contains("upf"))
         || (src.contains("enb") && dst.contains("sgw"))
         || (src.contains("sgw") && dst.contains("pgw"))

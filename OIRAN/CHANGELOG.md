@@ -1,5 +1,215 @@
 # Changelog
 
+## Unreleased — join refusal memory, pcapng directory refusal not remembered, step X4c-3f (CLAUDE1 #13 7339063038)
+
+- `N3_EPOCH_PCAP_DIR` (the pcapng directory does not resolve) does not depend on the epoch file: like a full dataset, it is never remembered, so a passing failure does not last until a restart.
+
+## Unreleased — join refusal memory, settled files only, step X4c-3f (CLAUDE1 #13 7338979551)
+
+- A join refusal is remembered only for a file unchanged for at least one second (`settled_since`): its change time moves by clock steps, and a change in the same step would keep the same state and never be read again. A guard shows that a full-dataset refusal (`N3_JOIN_EVENTS`) is joined once room is back, without its file changing.
+
+## Unreleased — join refusal memory, step X4c-3f (order #13 7338875208)
+
+- A published epoch refused at the join (`copy_epoch`: rights, size, identity, cited pcapng…) is remembered with the state of its file (size and change time, as in X2b-4d-3); while the file does not change, it is not reopened, and its refusal is counted again at each cycle. A changed file is read again. A full control dataset (`N3_JOIN_EVENTS`) is never remembered. At most 4 096 remembered refusals per control worker. A prerequisite of X4c-3; nothing joins epochs by default.
+
+## Unreleased — one PACKET_FANOUT group per in-line N3 probe, step X5-d3b2c (CLAUDE1 #13 7338617113)
+
+- `n3_writer::inline_fanout_id`: `try_open` always joins a `PACKET_FANOUT` group, and group ids are shared across the network namespace; each in-line probe now takes its own non-zero group (FNV-1a of its name, folded to 16 bits) instead of group 0, and the `polaris.toml` loader refuses two declared writers whose groups collide. A new start waits for the previous writer without holding the run lock.
+
+## Unreleased — declared in-line N3 writers, step X5-d3b2b (order #13 7337502207)
+
+- `polaris.toml`: `inline_writer = true` starts the in-line writer of an N3 probe, only for a paired (`control_probe`), non-local `live_interface` probe with exactly one N3 interface, kernel timestamps (`hw_ptp` refused) and `inline_pcap_bytes` (no default). Absent: nothing starts. `AppState::load` calls `CaptureManager::start_declared_inline_n3_probes`, fail-closed like the other workers, with an AF_PACKET source (`n3_writer::live_interface_opener`, CAP_NET_RAW) and production delays (`declared_plan`: poll 1 s, lock wait 30 s). The lab declares none.
+
+## Unreleased — Ethernet sources, own writer stop, reader stopped as its owner, step X5-d3b2a (CLAUDE1 #13 7338319035)
+
+- `check_mirror` also requires an Ethernet link (`/sys/class/net/<dev>/type` = 1, else `N3_SOURCE_LINK`): the writer decodes an Ethernet header. The writer thread stops on its own flag, raised by `CaptureManager::stop`, which a reader restart never resets; a new start first raises it on the previous writer and waits for its thread, at most `lock_wait`, else nothing starts (`N3_WRITER_STILL_RUNNING`). X5-d3a defect fixed: a started reader is stopped under the job owner, as `stop` requires, instead of an actor it refused; a refused stop is no longer discarded (`N3_READER_NOT_STOPPED` joins the error).
+
+## Unreleased — writer poll and held lock, step X5-d3b1 (order #13 7337502207, CLAUDE1 7338156561)
+
+- `InlineN3ProbePlan::validate`: a writer poll of 30 s or more (`MAX_WRITER_POLL`) is refused (`N3_WRITER_POLL`), so a sound writer never reads `stale`; checked before anything starts. A writer whose lock is still held by the previous one beyond the wait is counted (`InlineN3Status::writer_lock_refusals`, absent at zero) and asked again until the worker stops, never given up in silence.
+
+## Unreleased — an in-line N3 probe starts with its writer, step X5-d3a (order #13 7337502207)
+
+- `CaptureManager::start_inline_n3_probe`: checks that the interface is a mirror (`n3_writer::check_mirror`: never a bridge, a bridge port, an enslaved link or a `br-oiran-*` lab bridge, `N3_SOURCE_NOT_MIRROR`; an unusable name, `N3_SOURCE_DEVICE`), checks the configuration built by `InlineN3Config::for_probe` (one Ethernet interface), starts the epoch reader worker, opens the source, then runs the writer in its own thread (`run_writer`), stopped with the worker and publishing its status in the worker counts. Fail-closed: nothing starts, or the started reader is stopped. The writer takes its pseudonym key as an `Arc`. Nothing calls it yet outside the tests (X5-d3b).
+
+## Unreleased — the epoch writer run, step X5-d2 (order #13 7337502207, CLAUDE1 7337795570, 7337998254)
+
+- `n3_writer::run_writer`: runs a writer until its source ends, a stop is asked (open epochs are closed and written, `stopped`) or it panics (`terminated` with `N3_WRITER_PANIC`, nothing more written), and publishes its status at every turn with `updated_at_ms`. While the previous writer still holds the lock, opening is retried up to `lock_wait` and nothing is published; the last status is published before the lock is released, so the published status never belongs to two writers. Beyond the wait, the refusal is returned to the caller. `/health` reads a `running` writer silent for more than `WRITER_STALE_MS` (60 s) as `stale`. Nothing starts a writer yet (X5-d3).
+
+## Unreleased — the epoch writer owns its lock and its cleanup, step X5-d1 (order #13 7337502207, A1)
+
+- `n3_writer::WriterLock` (`<epochs>/.writer.lock`, `flock`, refused at once with `N3_WRITER_LOCK_HELD`) and `EpochWriter::start`: the production writer takes this lock, removes the temporaries left by an abrupt stop (`temporaries_removed`), and resumes the probe pcapng budget from the files already there (E3). The epoch reader worker no longer removes temporaries when it starts: restarting it during a write no longer loses the epoch. Nothing starts a writer yet.
+
+## Unreleased — the per-cycle join cap counts successful joins, step X5-c2 (CLAUDE1 #13 7337962353)
+
+- `join_plan` gives the ordered candidates of the window with its counts; the join loop stops after `max_per_cycle` successful joins, so an epoch refused at every cycle no longer holds a place of the cap and blocks the following ones.
+
+## Unreleased — join cycles count what they leave, step X5-c2 (order #13 7337502207)
+
+- `JoinSource::max_per_cycle` and `n3_epoch_store::join_plan`: a join cycle takes the oldest epochs of its window first, at most `max_per_cycle`; the rest waits for the next cycle. It counts apart (`JoinCounts`, kept in the control worker state; not yet served by `/health`) the published epochs that left the window unjoined while still in the retention (`window_missed`) and the epochs of the window that the retention skips (`retention_skipped`). `JoinSource::validate` refuses a window or a per-cycle cap below five epochs (one K5 period), `N3_JOIN_WINDOW` / `N3_JOIN_PER_CYCLE`, counted among the join refusals. Nothing joins epochs by default.
+
+## Unreleased — one interface per epoch writer, step X5-a (CLAUDE1 #13 7337733525)
+
+- `EpochWriter::new` refuses an `InlineN3` with more than one capture interface (`N3_WRITER_INTERFACES`): a `PacketSource` does not tell the interface of its packets. The X5-a guard on a failing epoch now closes it in the same list as the next one, so stopping at the first error is seen.
+
+## Unreleased — epoch writer status in /health, step X5-c1 (order #13 7337502207)
+
+- `EpochWriter::status` (`running`, `ended` or `terminated` with the source error, and the writer counters) and `CaptureManager::publish_n3_writer_status`: the last status of the N3 probe writer is reported in `InlineN3Status::writer`, hence in the `inline_n3` block of `/health`. No writer, no key: the block keeps its form. Nothing publishes a status yet (X5-d).
+
+## Unreleased — in-line N3 endpoint table, step X5-b (order #13 7337502207)
+
+- `InlineN3Config::for_probe`: the configuration of an in-line N3 probe takes the endpoint table of the continuous import (`endpoint_map`: defaults plus `OIRAN_ENDPOINT_MAP_FILE`, read once per process), never `polaris.toml` `[endpoints]` nor an empty table, so participants and directions match the pcap path (#13 7332335580). X5-d builds every writer through it.
+
+## Unreleased — in-line N3 epoch writer, step X5-a (order #13 7337502207)
+
+- `n3_writer::EpochWriter`: packets of a `PacketSource` go through `InlineN3`; each closed epoch is written by `write_epoch_within` under the probe caps (pcapng bytes for the probe, E3; event bytes per epoch, P24). Every outcome is counted apart (`WriterCounters`: written, empty, capped with `refused_events`, pcapng not written, lost to a restart, epoch errors, write errors by code, packet errors); one failed epoch never stops the next. A source error terminates the writer, which closes its epochs and never reads the source again (P7). Nothing starts a writer yet (X5-d).
+
+## Unreleased — per-epoch event byte budget, step P24 (order #13 7333214794)
+
+- `n3_epoch_store::write_epoch_within`: events of an in-line N3 epoch are written up to a byte budget; the following ones are refused and counted (`EpochOutcome::Capped`), so the file stays readable whole. Nothing fits: nothing is written. `InlineN3ImportLimits::max_written_event_bytes` (56 MiB by default) must stay under `max_event_bytes` (64 MiB), checked when an epoch worker starts. Nothing writes epochs yet (X5).
+
+## Unreleased — keys of the removed joined copies, step X4c-3e (programme X, Sadok 7328013381)
+
+- A `joined:` key leaves the control manifest together with the joined copy that the retention removes, in the same publication. No effect while nothing is joined.
+
+## Unreleased — joined copies in the retention lineage, step X4c-3c (programme X, CLAUDE1 7327685947)
+
+- `RetentionReplacement.joined_removed_count` (written only when not zero): predecessor = successor + archived + joined copies removed.
+
+## Unreleased — joined copies out of the dataset totals, step X4c-3d-1 (programme X, F1, order #10 7327213866)
+
+- `live_events` of the metrics route no longer counts a joined epoch twice; each dataset keeps its own `event_count`.
+
+## Unreleased — retention of the joined copies, step X4c-3c (programme X, F2, order #10 7327213866)
+
+- A joined copy outside the retention window of its control dataset leaves it without archive (the original stays in its N3 dataset), and counts among the removed captures, so that the membership fast path does not copy a call flow made of it. An epoch outside the window is never joined. Epochs of ordinary shards stay, as before. **Not to be put in service before Sadok decides on the removal of these copies**; nothing joins epochs by default.
+
+## Unreleased — published N3 epochs joined to a control dataset, step X4c-3b (programme X, order #10 7327213866)
+
+- Inactive: nothing declares a join source yet, and its bounds are zero by default. The cycle of a control worker copies the last published epochs of its paired N3 dataset, checked as by that dataset, into a joined shard of its own (`shard-joined-…`), once (`joined:<name>` in `checksums`). Last epochs only, joined events bounded, every refusal counted, nothing purged. `LiveDataset::joined_event_count` gives what the dataset totals must not count twice.
+- `import_derived_dataset` refuses a source that carries joined shards (`DERIVED_SOURCE_JOINED`).
+
+## Unreleased — declared scope of the in-line N3 epochs, step X4c-3a (programme X, order #10 7327213866)
+
+- The cross-interface correlation of a control dataset takes the declared scope for the epochs of the N3 probes paired with its probe (`control_probe`); without pairing, edges are unchanged. Nothing is written to disk, `source_file` is intact. Nothing joins epochs to a control dataset yet.
+- A probe that declares an N3 interface, alone or among others, is refused as a control probe: it would see the same traffic twice.
+
+## Unreleased — the epoch worker in `/health`, step X2b-4 (programme X, order #10 7326951282)
+
+- `data.continuous_workers[]` gains `inline_n3` (`published`, `pending`, `refused` by code, `beyond_limit`) for a worker of in-line N3 epochs only; the job of such a worker has the N3 plane alone. Other workers, and `/health` with a single worker, are unchanged.
+
+## Unreleased — quiet epoch gate and bounded keepalives, step X2b-4 (programme X, R4, order #10 7326951282)
+
+- The gate of the epoch worker lists the epoch directory only when it changed, or when a refused file changed; never when the manifest limit is reached. A keepalive node pair beyond the limit of the aggregator is counted (`refused_keepalives`) and no longer stops the packet of an epoch.
+
+## Unreleased — worker of the in-line N3 epochs, step X2b-4d-3c (programme X, order #10 7326304023)
+
+- `start_inline_n3_import_for_probe`, called by nothing yet: a worker whose only source is `<base>/epochs`, never the local probe nor a declared vTAP probe. Holding the worker lock, it removes the temporary leftovers and counts the epoch pcapng files without events. It publishes at most once per period (300 s by default, provisional), grouping the closed epochs.
+- `epochs/` no longer counts in the in-flight byte budget of a base, which would have blocked publications as it grew.
+
+## Unreleased — in-line N3 epochs enter the publication cycle once, step X2b-4d-3b (programme X, order #10 7326304023)
+
+- The cycle of a worker that has epochs (none yet) reads their event files in name order, checks every line (capture, probe, cited file, unique identifiers; owner, mode and size of the file), and publishes an epoch whole or not at all. The manifest keeps `<file name>` → `<capture_id>` in `checksums`, which arrives with the events: an epoch is published exactly once. A refused file is counted and logged once (`CONTINUOUS_N3_EPOCH_REFUSED`) and not reopened until it changes; each cycle then logs one line with the counts (`CONTINUOUS_N3_EPOCHS_NOT_PUBLISHED`). Other workers are unchanged.
+
+## Unreleased — an in-line N3 epoch is written once, step X2b-4d-3a (programme X, order #10 7326304023)
+
+- New module `live-probe/src/n3_epoch_store.rs`, called by nothing yet: a closed epoch is written as its pcapng, then its stamped events (0600, complete before they take their names, never replaced). An epoch whose files exist is lost and counted; beyond the byte budget the pcapng is not written and the events are.
+
+## Unreleased — leftovers of an in-line N3 epoch file are removed, step X2b-4d-2 (programme X, P1)
+
+- `remove_stale_temporaries`, called by nothing yet: before the first write, removes the temporary epoch files a brutal stop left, and nothing else (regular files whose name is exactly the temporary name of a valid epoch).
+
+## Unreleased — assembly of the in-line N3 epochs, step X2b-4c (programme X, order #10 7325548285)
+
+- New module `live-probe/src/n3_inline.rs`, called by nothing yet: a packet placed in its epoch is decoded, aggregated as by the continuous import, and kept when an event cites it; the RTP loss between two epochs is counted when an epoch closes. Kept packets, SIP events, RTP flows, SDP endpoints and idle media are bounded by configuration (provisional defaults), every refusal counted. SLL2 links are refused.
+- A packet received after the first one of an epoch but sent before it is not lost at the boundary.
+- The bound between a loss and a discontinuity at an epoch boundary is now the one of the RTP flow (advance below 3,000).
+
+## Unreleased — retention keeps and counts the in-line N3 epochs, step X2b-4d-1 (programme X, P6-bis, order #10 7325873514)
+
+- A capture of an in-line N3 epoch (`n3:`) outside the retention window is neither archived nor removed; `CONTINUOUS_RETENTION_INCREMENTAL` and `CONTINUOUS_CAPTURE_ARCHIVE` count it (`inline_n3_captures_kept`). File captures leave as before. Nothing produces `n3:` captures yet.
+
+## Unreleased — an in-line N3 epoch file names its epoch, step X2b-4b (programme X, P16, order #10 7325316740)
+
+- The pcapng file of an epoch carries `oiran-n3-epoch=<capture_id>` in the comment of its section header. The API reads the file only for that exact capture; a missing, repeated or different comment answers `PACKET_NOT_KEPT`. Nothing writes such files yet, so there is no earlier file to read.
+
+## Unreleased — in-line N3 packets read through the epoch index, step X2b-2d (programme X, order #10 7325136321)
+
+- `/packets/:capture/:number/dissect` reads an in-line N3 packet: the API finds the block that carries the arrival number (`epb_packetid`) and gives its rank, never the number, to TShark. Headers only, file and blocks capped. A number absent or carried twice, an unknown block type, or any malformed file answers `PACKET_NOT_KEPT`. The identity extraction still reads no in-line N3 packet. File captures are unchanged.
+
+## Unreleased — kept packets of an in-line N3 epoch and their pcapng file, step X2b-2c (programme X, order #10 7324806286)
+
+- New module `live-probe/src/n3_epoch_file.rs`, called by nothing yet. A packet's number is its arrival order in the epoch, from one counter. Kept packets are cut at 128 bytes and capped per epoch, refusals counted. The pcapng file carries the number in the `epb_packetid` option of each block; it is written 0600, complete before it takes its name, and never replaces a file.
+
+## Unreleased — RTP packets lost between two in-line N3 epochs, step X2b-4a (programme X, order #10 7323197266)
+
+- New module `decoder-rtp/src/epoch_boundary.rs`, called by nothing yet: what is missing between the last packet of an epoch and the first of the next one is in no epoch's loss; a bounded per-flow table counts it. An implausible gap (duplicate, reordering, restart) is counted apart, a silent flow leaves the table, flows beyond the limit are counted. Events are unchanged.
+
+## Unreleased — in-line N3 packets refused by the file readers, step X2b-2b (programme X, order #10 7324210516)
+
+- The number of an in-line N3 packet (`n3:` capture) is its arrival order in the epoch, not its rank in a file. The two readers that look a packet up by `frame.number` refuse it until an index exists: `/packets/:capture/:number/dissect` answers `PACKET_NOT_KEPT` (404), and the identity extraction opens no file for such an event, which takes no place in its 4,096-event budget and does not enter its cache signature. File captures are unchanged. Nothing produces `n3:` captures yet.
+
+## Unreleased — in-line N3 epochs, step X2b-1 (programme X, order #10 7317860467)
+
+- New pure module `live_probe::n3_epoch` (no I/O, no clock read): UTC-aligned epochs (60 s, grace 5 s, configurable), packet placement, closing on packet timestamps, or on the clock once the source itself has been idle without interruption for the grace (a blocked worker closes nothing); a packet's placement depends on the packets placed before it, not on when epochs are closed, `n3:<probe>:<YYYYMMDDTHHMMSSZ>` identity computed from the epoch start. A closed epoch is never reopened: late packets are counted and not aggregated. Packets stamped beyond the clock plus the grace are counted and refused, since they would close every open epoch. Nothing uses it yet.
+
+## Unreleased — in-line N3 capture, step X3d (programme X, CLAUDE1 review 7318348913)
+
+- E1: an interrupted `poll(2)` (`EINTR`) walks the ring before returning, instead of reporting `Idle` unread. `PollOutcome::Idle` now states that everything the source held has been read; the N3 epochs rely on it.
+
+## Unreleased — tunnel voice across in-line N3 epochs, step X2b-3 (programme X, order #10 7317860467)
+
+- `decoder_rtp::SdpTable`: the media endpoints announced by SDP leave `RtpFlowAggregator` so they can outlive one epoch. `SdpTable::bounded` evicts the least recently announced or used endpoint and counts it. `RtpFlowAggregator::with_max_flows` refuses and counts packets of a flow beyond the limit. `SdpTable::with_idle_expiry` removes an endpoint not used by an accepted RTP packet for that long, and the endpoints of a call on its `BYE` (both counted apart), so that a reused address is not attributed to an ended call. File decoding uses none of these limits: unchanged.
+- `PacketDecoder::decode_sharing` decodes with a table shared between the decoders of several epochs, `with_max_rtp_flows` bounds its state (closes F1 of 7317777523 for a bounded decoder). Each epoch emits its own RTP events, with its own counters; loss and jitter restart at each epoch.
+
+## Unreleased — in-line N3 aggregation, step X1b (programme X, order #10 7317540592)
+
+- `oiran_decode::PacketDecoder`: GTP-U decoding packet by packet, without a file (N3, S1-U, S5-U), with the same events in the same order as `decode_capture_streaming`. Its state is **not** bounded: tunnel RTP flows and their ordinals grow until `finish`, the only place that emits RTP events (to be bounded in X2). After a sink error the caller may go on with the next packet, unlike the file decoder, which stops. The routed UDP branch of `decode_core` moves unchanged into `routed_udp_events`, shared by both.
+- `PacketDecoder::classify` + `decoder_gtpu::classify` + `N3FlowAggregator::observe_classified`: a packet of an already open flow updates its counters without building its event. Everything that could emit another event is always decoded: unknown direction, other traffic, errors, and **any inner IPv4/UDP packet** (SIP and RTP inside the tunnel); echoes never have a flow.
+- Declared: classification uses the decoder's own parsing rules (`parse`, `transport_view`), not `packet-classifier`, whose rules differ (Ethernet only, no SLL2, other extension checks). It still allocates (addresses, TEID key, reference): no throughput claim, X8 measures. Event format and decoder versions unchanged.
+- `PacketSource::poll`: an error does not mean that nothing was delivered; only the counters say so.
+
+## Unreleased — in-line N3 capture, step X3c (programme X, CLAUDE1 review 7317365659)
+
+- D1: `LiveInterfaceSource::poll` reads `revents`. After draining the ready blocks, `POLLERR`, `POLLHUP` or `POLLNVAL` returns `LIVE_SOURCE_SOCKET: <event>: <SO_ERROR>` instead of `Idle` (silent failure and busy loop before).
+- D2: `PcapReplaySource` follows the ring contract: a started batch is never delivered again, a refusal loses the rest of the batch (`sink_aborted_packets`, refused packet included), `packets` and `bytes` count accepted packets only.
+- Documentation: a block found malformed part-way has already delivered its first packets; the rest is lost and only `malformed_blocks` counts it. `benchmarks/live-rx-drops/measure.sh` names `PacketSource::counters()`.
+
+## Unreleased — in-line N3 capture, step X3b (programme X, CLAUDE1 review 7317230899)
+
+- `TpacketRing` holds the ring by raw pointer (`TpacketRing::from_raw`, `unsafe`; `new` keeps a safe constructor over owned memory for tests and benches): no Rust reference covers memory the kernel writes. Block status is read and written volatile; only a block handed to user space is viewed as a slice while it is read. `LiveInterfaceSource::poll` uses `from_raw` on its mapping.
+- New counter `SourceCounters::sink_aborted_packets`: packets of a block left undelivered after a sink error (the block is handed back and never re-read). `packets` and `bytes` now count packets the sink accepted.
+- `LiveInterfaceSource::packet_statistics_v3` is private: `PACKET_STATISTICS` resets on every read, so `PacketSource::counters()` must be its only reader (rule to be enforced again in X5 and X7).
+
+## Unreleased — XDP program for the in-line N3 path, step X4a (programme X, order #10 7316872544 §3)
+
+- New directory `OIRAN/xdp-n3` (outside the Cargo workspace, `Cargo.lock` untouched): `bpf/xdp_n3.bpf.c` redirects GTP-U (UDP port 2152, source or destination) to the AF_XDP socket of its receive queue (`xsks` map, filled by the X4b loader; with no socket registered the redirect falls back to `XDP_PASS`) and passes everything else, control plane included. Counters `n3_stats` ([0] GTP-U, [1] passed) for X7. The classification is a pure function (`bpf/xdp_n3_classify.h`: Ethernet, one VLAN tag, IPv4 with options, IPv6 without extension headers; every read bounded) shared by the program and a host test.
+- Guards: `bpf/test-classify.sh` (no privilege; exact-size buffers under ASan/UBSan; GTP-U IPv4 both directions, with options, behind VLAN, IPv6, every truncation; NGAP/SCTP, PFCP, SBI/TCP, TCP 2152, non-first IPv4 fragment, bad IHL, IPv6 extension header, ARP, empty frame pass) and the root bench `bpf/prog-test-run.sh` (`BPF_PROG_TEST_RUN` through `bpftool`, program loaded and pinned in a private bpffs directory, **never attached**, removed on exit).
+- **Attachment rule, declared:** mirror interfaces only (TAP port, packet broker, or a monitoring veth fed by `tc mirred`); a redirect to AF_XDP consumes the frame, which an in-line interface would no longer forward. Enforced by the loader (X4b) and the configuration (X5). Declared limits: non-first IPv4 fragments, IPv6 extension headers and double VLAN tags pass without being counted as N3.
+
+## Unreleased — in-line N3 capture, step X3 (programme X, order #10 7316872544 §3)
+
+- New public module `live_probe::packet_source`: the `PacketSource` contract (`poll(timeout, sink)` hands timestamped raw packets to a sink, `counters()` gives packets, bytes, kernel drops and freezes, malformed blocks), `parse_tpacket_v3_block` (reads one TPACKET_V3 block in order, every position bounded by `blk_len`, a malformed block refused without reading outside it), `TpacketRing` (walks the ring from its next block, reads every block handed to user space, hands it back to the kernel, stops at the first block the kernel holds; a malformed block is counted and handed back; a sink error hands the current block back first and is never re-read) and `PcapReplaySource` (replays a pcap/pcapng file through the same contract, for tests and benches).
+- `LiveInterfaceSource` now maps its RX ring (`mmap`, `MAP_SHARED`, unmapped on drop; `MmapRing` error) and implements `PacketSource`: `poll(2)` then `TpacketRing`; `counters()` adds `PACKET_STATISTICS` drops and freezes. Nothing starts it yet (X5). The real socket needs `CAP_NET_RAW` and is covered by the bench, not by unit tests; the block parser and the ring walk are tested in memory on synthetic blocks.
+
+## Unreleased — in-line N3 aggregation, step X1 (programme X, order #10 7316872544 §3)
+
+- The GTP-U flow aggregator (`N3FlowAggregator`: one event per `(message_type, teid, direction)` for N3, S1-U and S5-U, with its counters) moves out of `lib.rs` unchanged into the public module `live_probe::n3_aggregate`, so the in-line N3 path (X3 to X5) can use it outside the import loop. `observe`, `finish`, `len`, `is_empty` and `MAX_N3_FLOW_AGGREGATES` are public; the code is moved verbatim (visibility and doc comments only). No behaviour change: the continuous publication calls the same code. Guard: the extracted aggregator, used alone on the N3 fixture with the same `capture_id`, gives exactly the published N3 aggregate lines (`event_id`, counters, `qfi`, references, probe).
+- Declared: no new crate, so `Cargo.lock` is untouched; feeding the aggregator from a classified packet instead of a decoded event is left to the in-line lots (its direction and `ue_ip` rules come from the GTP-U decoder and need their own parity guard).
+
+## Unreleased — inline N3 capture ids, step X2a (programme X, order #10 7317860467)
+
+- `event_schema::valid_inline_n3_capture_id`: `n3:<probe>:<YYYYMMDDTHHMMSSZ>`, the identity of an in-line N3 epoch (X2b). The decoder accepts it on N3, S1-U and S5-U only. Nothing produces it yet.
+- API `packet_id`: for an `n3:` capture the tag is 12 hex digits of the SHA-256 of the whole identifier (its first 12 characters are the same for every epoch of a probe, so `/packets` dropped the packets of later epochs). Every other `packet_id` is unchanged.
+- `recover_repair_staging` and the partial-import repair refuse a dataset holding an `n3:` event, flat or in shards, before touching anything (`RECOVERY_REFUSED_INLINE_N3_DATASET`, `REPAIR_REFUSED_INLINE_N3_DATASET`). A fragmented dataset keeps its own repair refusal, which reads no fragment; `.dataset-next` is never read (an interrupted draft may be damaged and is discarded). Cost: recovery reads the event files of `dataset` and `.dataset-previous` once first, repair those of a flat dataset.
+- `lte_evidence` needs no change: an `n3:` identifier has no run of 14 digits (guard added).
+
+## Unreleased — RTP loss and jitter, decoder-rtp 0.3.3 (RTP-1, order #10 7325441600)
+
+## Unreleased — startup cleanup spares a job.json write in progress, P23 (order #13 7332653104)
+
+- A worker's startup cleanup no longer removes the temporary file of an atomic write in progress in its base (`job.json` by the registry, `import_state.json` by the previous worker thread after a quick stop and restart), whose `rename` then failed with ENOENT. Such a temporary older than ten minutes is still removed as abandoned; other files as before.
+
 ## oiran-api 2.26.4 — the local worker keeps its vTAP reading (P20, order #10 7326042179)
 
 - `polaris.toml`: `inherit_vtap = true` on the local probe keeps the vTAP reading of an installation without the file (`OIRAN_VTAP_OUT_DIRS`, otherwise `/var/lib/oiran/vtap`, whatever the probe of the manifests). Refused on another probe, or when any vTAP probe is declared. Absent, a file without a vTAP probe stops that reading, as before. An older version ignores the key and stops it.
@@ -25,6 +235,14 @@
 ## oiran-api 2.26.3 — a probe that would prevent the next start is refused (P15, order #10 7325548285)
 
 - `POST /probes` refuses, with 409 `PROBE_REGISTRY_LOCAL_ID_MISMATCH`, a probe that claims the local probe under another identifier (`host` localhost and `mgmt_ip` 127.0.0.1, or the historical local identifier). Until now it was accepted, and the next start with a configured local probe failed.
+
+## Unreleased — in-line N3 pairing, step X4c-1 (programme X, order #10 7319794147)
+
+- `polaris.toml`: `control_probe` names the control probe (N2, N4) an in-line N3 probe is paired with; declared, never inferred. Required on a non-local `af_xdp` probe (**behaviour change**: such a probe loaded before; no source ever used it), optional on `live_interface`. Refused on a local probe, on another engine, without N3-only interfaces, or when it names an unknown probe, itself, a probe that is not `pcap_rotating` or `live_interface` (vTAP, AF_XDP, DPDK), a paired probe, or one whose declared interfaces are all N3. Nothing reads the pairing yet (X4c-3).
+
+## Unreleased — in-line N3 dataset without sessions, step X4c-2 (programme X, order #10 7319794147)
+
+- A dataset whose events all come from in-line N3 epochs (`n3:`) builds no runtime PDU context, hence no `runtime-pdu-…` session, even with the lab runtime evidence. Its activity counters are unchanged, and a control dataset with joined epochs keeps its contexts. Guarded as well: such events alone discover no UE context and no PDU session.
 
 ## Unreleased — multi-probe supervision in `/health` (lot M3d-3b, order #10 7314905888 §2)
 

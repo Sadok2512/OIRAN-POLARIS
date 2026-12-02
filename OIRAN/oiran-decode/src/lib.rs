@@ -11,6 +11,8 @@ use decoder_gtpv2c::Gtpv2cDecoder;
 use decoder_ngap::NgapDecoder;
 use decoder_pfcp::PfcpDecoder;
 use decoder_rtp::RtpFlowAggregator;
+pub use decoder_rtp::epoch_boundary::{BoundaryCounters, EpochBoundaries};
+pub use decoder_rtp::SdpTable;
 use decoder_s1ap::S1apDecoder;
 use decoder_sbi::{decode_connections, decode_connections_with_carry, SbiDecodeReport};
 pub use decoder_sbi::{SbiCarryContext, SbiCarryMetrics, DEFAULT_HPACK_CARRY_MAX_CONNECTIONS};
@@ -532,11 +534,7 @@ where
     // leaves the owning stack frame; this borrow carries only a reference.
     let ngap = NgapDecoder;
     let s1ap = S1apDecoder;
-    let pfcp = PfcpDecoder;
-    let gtpu = GtpuDecoder;
-    let gtpv2c = Gtpv2cDecoder;
     let diameter = DiameterDecoder;
-    let sip = SipDecoder;
     let mut event_count = 0usize;
     let mut transport_errors = 0usize;
     let mut sink_error = None;
@@ -588,60 +586,18 @@ where
                     view.destination_port.unwrap_or(0),
                 );
                 if let Some(route) = udp_route(&config.interface, ports.0, ports.1) {
-                    let (decoder, interface): (&dyn ProtocolDecoder, &str) = match route {
-                        UdpRoute::N3Gtpu => (&gtpu, "N3"),
-                        UdpRoute::N4Pfcp => (&pfcp, "N4"),
-                        UdpRoute::S1uGtpu => (&gtpu, "S1-U"),
-                        UdpRoute::S11Gtpv2c => (&gtpv2c, "S11"),
-                        UdpRoute::S5uGtpu => (&gtpu, "S5-U"),
-                        UdpRoute::S5cGtpv2c => (&gtpv2c, "S5-C"),
-                        UdpRoute::SxabPfcp => (&pfcp, "Sxab"),
-                        UdpRoute::ImsSip => (&sip, "IMS"),
-                    };
-                    let mut decoded = Vec::new();
-                    decode_udp(
-                        decoder,
+                    let (decoded, rtp_flow) = routed_udp_events(
                         &packet,
                         &view,
                         config,
-                        interface,
-                        &pseudonym_key,
-                        &mut decoded,
-                    );
-                    // 2.11.0 (devmat) : chaque SIP décodé peut porter un SDP ;
-                    // extraire `(ip, port)` + Call-ID + payload type et nourrir
-                    // l'agrégateur RTP qui tourne pour la même capture.
-                    if matches!(route, UdpRoute::ImsSip) {
-                        register_sdp_flows_from_sip(&decoded, &mut state.rtp_aggregator);
-                    }
-                    // 2.21.100 (ordre #9 7046402022 décision a, design CLAUDE1
-                    // #9 7012805654) — pour chaque G-PDU GTP-U (N3/S1-U/S5-U),
-                    // extraire l'inner IPv4+UDP et router SIP (port 5060) ou
-                    // RTP (autres ports, agrégateur) avec `interface="N3-IMS"`.
-                    // Permet de voir la voix VoNR portée en tunnel quand la
-                    // capture N6 directe est absente (défaut ANR1 #10 7045290646).
-                    // Marqueur `N3-IMS` distinct de `IMS` (plan P-CSCF externe)
-                    // pour que la publication puisse dédupliquer si les deux
-                    // captures voient le même message (priorité à la source,
-                    // voir CHANGELOG).
-                    if matches!(
+                        pseudonym_key,
                         route,
-                        UdpRoute::N3Gtpu | UdpRoute::S1uGtpu | UdpRoute::S5uGtpu
-                    ) {
-                        let rtp_flow = route_inner_udp_after_gtpu(
-                            &packet,
-                            &view,
-                            config,
-                            &pseudonym_key,
-                            &sip,
-                            &mut state.rtp_aggregator,
-                            &mut decoded,
-                        );
-                        if incremental {
-                            if let Some(flow) = rtp_flow {
-                                if state.rtp_flows_seen.insert(flow) {
-                                    state.retain_current_packet = true;
-                                }
+                        &mut state.rtp_aggregator,
+                    );
+                    if incremental {
+                        if let Some(flow) = rtp_flow {
+                            if state.rtp_flows_seen.insert(flow) {
+                                state.retain_current_packet = true;
                             }
                         }
                     }
@@ -1123,7 +1079,10 @@ where
 }
 
 fn validate_config(config: &DecodeConfig) -> Result<(), String> {
-    if !config.capture_id.starts_with("sha256:") || config.capture_id.len() != 71 {
+    // X2a — une époque N3 en ligne n'est admise que sur les plans GTP-U.
+    let inline_n3 = matches!(config.interface.as_str(), "N3" | "S1-U" | "S5-U")
+        && event_schema::valid_inline_n3_capture_id(&config.capture_id);
+    if !inline_n3 && (!config.capture_id.starts_with("sha256:") || config.capture_id.len() != 71) {
         return Err("capture ID must be sha256: followed by 64 hex digits".into());
     }
     if !matches!(
@@ -1145,6 +1104,277 @@ fn validate_config(config: &DecodeConfig) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Flux RTP du tunnel : `(ip, port, ip, port, ssrc)`.
+type TunnelRtpFlow = (String, u16, String, u16, u32);
+
+/// Événements d'un datagramme UDP routé, et flux RTP du tunnel auquel il a
+/// été agrégé. X1b : sorti tel quel de `decode_core`, partagé avec
+/// [`PacketDecoder`].
+fn routed_udp_events(
+    packet: &CapturePacket,
+    view: &TransportView,
+    config: &DecodeConfig,
+    pseudonym_key: &PseudonymKey,
+    route: UdpRoute,
+    rtp_aggregator: &mut RtpFlowAggregator,
+) -> (Vec<NormalizedEvent>, Option<TunnelRtpFlow>) {
+    let (decoder, interface): (&dyn ProtocolDecoder, &str) = match route {
+        UdpRoute::N3Gtpu => (&GtpuDecoder, "N3"),
+        UdpRoute::N4Pfcp => (&PfcpDecoder, "N4"),
+        UdpRoute::S1uGtpu => (&GtpuDecoder, "S1-U"),
+        UdpRoute::S11Gtpv2c => (&Gtpv2cDecoder, "S11"),
+        UdpRoute::S5uGtpu => (&GtpuDecoder, "S5-U"),
+        UdpRoute::S5cGtpv2c => (&Gtpv2cDecoder, "S5-C"),
+        UdpRoute::SxabPfcp => (&PfcpDecoder, "Sxab"),
+        UdpRoute::ImsSip => (&SipDecoder, "IMS"),
+    };
+    let mut decoded = Vec::new();
+    decode_udp(
+        decoder,
+        packet,
+        view,
+        config,
+        interface,
+        pseudonym_key,
+        &mut decoded,
+    );
+    // 2.11.0 (devmat) : chaque SIP décodé peut porter un SDP ;
+    // extraire `(ip, port)` + Call-ID + payload type et nourrir
+    // l'agrégateur RTP qui tourne pour la même capture.
+    if matches!(route, UdpRoute::ImsSip) {
+        register_sdp_flows_from_sip(&decoded, rtp_aggregator);
+    }
+    // 2.21.100 (ordre #9 7046402022 décision a, design CLAUDE1
+    // #9 7012805654) — pour chaque G-PDU GTP-U (N3/S1-U/S5-U),
+    // extraire l'inner IPv4+UDP et router SIP (port 5060) ou
+    // RTP (autres ports, agrégateur) avec `interface="N3-IMS"`.
+    // Permet de voir la voix VoNR portée en tunnel quand la
+    // capture N6 directe est absente (défaut ANR1 #10 7045290646).
+    // Marqueur `N3-IMS` distinct de `IMS` (plan P-CSCF externe)
+    // pour que la publication puisse dédupliquer si les deux
+    // captures voient le même message (priorité à la source,
+    // voir CHANGELOG).
+    let mut rtp_flow = None;
+    if matches!(
+        route,
+        UdpRoute::N3Gtpu | UdpRoute::S1uGtpu | UdpRoute::S5uGtpu
+    ) {
+        rtp_flow = route_inner_udp_after_gtpu(
+            packet,
+            view,
+            config,
+            pseudonym_key,
+            &SipDecoder,
+            rtp_aggregator,
+            &mut decoded,
+        );
+    }
+    (decoded, rtp_flow)
+}
+
+/// X1b (chantier X) — un message GTP-U classé sans décodage complet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClassifiedGtpu {
+    pub class: decoder_gtpu::GtpuClass,
+    pub source_address: String,
+    pub destination_address: String,
+    pub packet: PacketReference,
+    pub timestamp: event_schema::ExactTimestamp,
+}
+
+/// X1b (chantier X, ordre #10 7317540592) — décodage GTP-U paquet par
+/// paquet, sans fichier : mêmes événements, dans le même ordre, que
+/// [`decode_capture_streaming`] pour la même suite de paquets. Plans N3,
+/// S1-U et S5-U. Les ordinaux suivent la règle de la reprise (oubliés au
+/// paquet suivant, sauf ceux qui ouvrent un flux RTP).
+///
+/// Sans `with_max_rtp_flows`, l'état N'EST PAS borné (CLAUDE1 7317777523,
+/// F1) : les flux RTP du tunnel et leurs ordinaux croissent jusqu'à `finish`,
+/// qui seul émet les événements RTP. Une source qui ne finit pas emploie un
+/// décodeur par époque, plafonné, et `decode_sharing`.
+///
+/// Après une erreur du puits, les événements restants du paquet sont perdus ;
+/// contrairement au décodage de fichier, qui s'arrête là, l'appelant peut
+/// poursuivre avec le paquet suivant : c'est à lui de s'arrêter.
+pub struct PacketDecoder {
+    config: DecodeConfig,
+    state: DecodeState,
+    events: usize,
+    transport_errors: usize,
+}
+
+impl PacketDecoder {
+    pub fn new(config: DecodeConfig) -> Result<Self, String> {
+        validate_config(&config)?;
+        if !matches!(config.interface.as_str(), "N3" | "S1-U" | "S5-U") {
+            return Err("PACKET_DECODER_PLANE: GTP-U planes only".into());
+        }
+        Ok(Self {
+            config,
+            state: DecodeState::new(),
+            events: 0,
+            transport_errors: 0,
+        })
+    }
+
+    /// Événements émis.
+    pub fn events(&self) -> usize {
+        self.events
+    }
+
+    /// Paquets tronqués ou sans transport lisible.
+    pub fn transport_errors(&self) -> usize {
+        self.transport_errors
+    }
+
+    /// Classe un paquet GTP-U dont le décodage complet n'émettrait QUE son
+    /// événement GTP-U. `None` : le paquet doit passer par `decode` (autre
+    /// trafic, erreur, direction inconnue, ou UDP interne pouvant porter SIP
+    /// ou RTP).
+    pub fn classify(&self, packet: &CapturePacket) -> Option<ClassifiedGtpu> {
+        if packet.metadata.truncated {
+            return None;
+        }
+        let view = transport_view(packet).ok()?;
+        if !matches!(view.protocol, TransportProtocol::Udp) {
+            return None;
+        }
+        udp_route(
+            &self.config.interface,
+            view.source_port.unwrap_or(0),
+            view.destination_port.unwrap_or(0),
+        )?;
+        let function = |ip: &str| self.config.endpoints.get(ip).map(String::as_str);
+        let class = decoder_gtpu::classify(
+            packet_payload_slice(packet, &view),
+            function(&view.source_ip),
+            function(&view.destination_ip),
+        )
+        .ok()?;
+        if class.inner_udp || class.direction == event_schema::Direction::Unknown {
+            return None;
+        }
+        Some(ClassifiedGtpu {
+            class,
+            packet: packet_reference(packet),
+            timestamp: packet.metadata.timestamp.clone(),
+            source_address: view.source_ip,
+            destination_address: view.destination_ip,
+        })
+    }
+
+    /// Décode un paquet et remet ses événements au puits.
+    pub fn decode<F>(
+        &mut self,
+        packet: &CapturePacket,
+        pseudonym_key: &PseudonymKey,
+        mut sink: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(NormalizedEvent) -> Result<(), String>,
+    {
+        self.state.close_packet();
+        if packet.metadata.truncated {
+            self.transport_errors += 1;
+            return Ok(());
+        }
+        let Ok(view) = transport_view(packet) else {
+            self.transport_errors += 1;
+            return Ok(());
+        };
+        if !matches!(view.protocol, TransportProtocol::Udp) {
+            return Ok(());
+        }
+        let Some(route) = udp_route(
+            &self.config.interface,
+            view.source_port.unwrap_or(0),
+            view.destination_port.unwrap_or(0),
+        ) else {
+            return Ok(());
+        };
+        let (decoded, rtp_flow) = routed_udp_events(
+            packet,
+            &view,
+            &self.config,
+            pseudonym_key,
+            route,
+            &mut self.state.rtp_aggregator,
+        );
+        if let Some(flow) = rtp_flow {
+            if self.state.rtp_flows_seen.insert(flow) {
+                self.state.retain_current_packet = true;
+            }
+        }
+        let mut sink_error = None;
+        emit_events(
+            decoded,
+            &self.config,
+            &mut self.state.key_ordinals,
+            &mut sink,
+            &mut self.events,
+            &mut sink_error,
+        );
+        sink_error.map_or(Ok(()), Err)
+    }
+
+    /// X2b-3 (chantier X, ordre #10 7317860467) — plafonne les flux RTP du
+    /// tunnel. Les ordinaux retenus le sont aussi : un par flux accepté.
+    pub fn with_max_rtp_flows(mut self, max_flows: usize) -> Self {
+        let aggregator = std::mem::take(&mut self.state.rtp_aggregator);
+        self.state.rtp_aggregator = aggregator.with_max_flows(max_flows);
+        self
+    }
+
+    /// X2b-4c — flux RTP dont l'événement citera un paquet déjà décodé.
+    pub fn rtp_flow_references(&self) -> u64 {
+        self.state.rtp_aggregator.referenced_flows()
+    }
+
+    /// X2b-4c — compte la perte à la frontière de l'époque précédente. Avant
+    /// `finish`, qui consomme le décodeur.
+    pub fn close_epoch(&self, boundaries: &mut EpochBoundaries) {
+        boundaries.close_epoch(&self.state.rtp_aggregator);
+    }
+
+    /// X2b-3 — paquets RTP refusés par le plafond de flux.
+    pub fn refused_rtp_flow_packets(&self) -> u64 {
+        self.state.rtp_aggregator.refused_flow_packets()
+    }
+
+    /// X2b-3 — `decode` avec une table SDP partagée entre époques : un appel
+    /// annoncé dans une époque est suivi dans les suivantes.
+    pub fn decode_sharing<F>(
+        &mut self,
+        table: &mut SdpTable,
+        packet: &CapturePacket,
+        pseudonym_key: &PseudonymKey,
+        sink: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(NormalizedEvent) -> Result<(), String>,
+    {
+        self.state.rtp_aggregator.swap_sdp(table);
+        let outcome = self.decode(packet, pseudonym_key, sink);
+        self.state.rtp_aggregator.swap_sdp(table);
+        outcome
+    }
+
+    /// Clôt : émet un événement par flux RTP du tunnel. Rend le nombre total
+    /// d'événements émis.
+    pub fn finish<F>(mut self, mut sink: F) -> Result<usize, String>
+    where
+        F: FnMut(NormalizedEvent) -> Result<(), String>,
+    {
+        self.state.close_packet();
+        std::mem::swap(
+            &mut self.state.key_ordinals,
+            &mut self.state.retained_ordinals,
+        );
+        emit_rtp_flows(&self.config, &mut self.state, &mut sink, &mut self.events)?;
+        Ok(self.events)
+    }
 }
 
 /// 2.21.100 (ordre #9 7046402022 décision a, design CLAUDE1 #9 7012805654) —
@@ -1393,6 +1623,15 @@ fn register_sdp_flows_from_sip(
                 _ => {}
             }
         }
+        // X2b-3 — sans effet sur une table sans expiration (fichier).
+        let now_ns = event.timestamp.unix_nanoseconds().unwrap_or_default();
+        aggregator.advance_sdp_clock(u64::try_from(now_ns).unwrap_or_default());
+        if let Some(cid) = call_id
+            .as_deref()
+            .filter(|_| event.message_name.eq_ignore_ascii_case("BYE"))
+        {
+            aggregator.end_sdp_call(cid);
+        }
         if let (Some(ip), Some(port), Some(cid)) = (sdp_c, sdp_port, call_id) {
             aggregator.register_sdp_flow(decoder_rtp::SdpFlowRegistration {
                 ip,
@@ -1440,6 +1679,44 @@ fn packet_reference(packet: &CapturePacket) -> PacketReference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// X2a (ordre #10 7317860467) — une époque N3 en ligne est un `capture_id`
+    /// admis sur les plans GTP-U, et là seulement ; les autres formes restent
+    /// refusées.
+    #[test]
+    fn inline_n3_capture_ids_are_accepted_on_gtpu_planes_only_x2a() {
+        let check = |capture_id: &str, interface: &str| {
+            validate_config(&DecodeConfig {
+                input: "unused.pcap".into(),
+                capture_id: capture_id.into(),
+                interface: interface.into(),
+                endpoints: HashMap::new(),
+                stable_source_file: String::new(),
+            })
+            .is_ok()
+        };
+        let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
+        for interface in ["N3", "S1-U", "S5-U"] {
+            assert!(check(epoch, interface), "{interface}");
+        }
+        for interface in ["N2", "N4", "SBI", "IMS"] {
+            assert!(!check(epoch, interface), "{interface}");
+        }
+        for refused in [
+            "n3:",
+            "n3:oiran-vprobe-n3-01:",
+            "n3:oiran-vprobe-n3-01:1764606900000",
+            "n3:oiran-vprobe-n3-01:20261201T163500",
+            "n3:Probe:20261201T163500Z",
+            "n3:a:20261201T163500Z",
+            "n3:probe-208930000000001:20261201T163500Z",
+            "n3:a:b:20261201T163500Z",
+            "sha256:ab",
+        ] {
+            assert!(!check(refused, "N3"), "{refused}");
+        }
+        assert!(check(&format!("sha256:{}", "ab".repeat(32)), "N3"));
+    }
 
     /// 2.21.107 — pcap classique (Ethernet) d'un seul datagramme UDP.
     fn single_udp_pcap(path: &std::path::Path, src_port: u16, dst_port: u16, payload: &[u8]) {
@@ -1610,6 +1887,205 @@ Content-Length: 0\r\n\
             frames.push(gtpu_frame(ue, 33_000, [10, 77, 24, 40], 443, &[seq as u8; 30]));
         }
         classic_pcap(&frames)
+    }
+
+    /// X1b — capture écrite dans un fichier temporaire, lue paquet par paquet.
+    fn x1b_capture(
+        label: &str,
+        bytes: &[u8],
+    ) -> (std::path::PathBuf, Vec<CapturePacket>, DecodeConfig) {
+        let path = std::env::temp_dir().join(format!(
+            "oiran-x1b-{label}-{}-{:?}.pcap",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let capture_id = format!("sha256:{}", sha256_hex(bytes));
+        let packets = capture_pcap::read_capture(&path, &capture_id)
+            .unwrap()
+            .packets;
+        let config = DecodeConfig {
+            input: path.clone(),
+            capture_id,
+            interface: "N3".into(),
+            endpoints: HashMap::new(),
+            stable_source_file: "x1b.pcap".into(),
+        };
+        (path, packets, config)
+    }
+
+    /// G-PDU de données : même trame, protocole interne remplacé (ICMP).
+    fn icmp_gtpu_frame(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut frame = gtpu_frame(src, 0, dst, 0, payload);
+        frame[14 + 20 + 8 + 8 + 9] = 1;
+        frame
+    }
+
+    /// X1b — données ICMP dans les deux sens, direction inconnue, voix (SIP
+    /// et RTP dans le tunnel), écho GTP-U, trame hors GTP-U.
+    fn x1b_mixed_capture() -> Vec<u8> {
+        let ue = [10, 47, 0, 2];
+        let server = [10, 77, 24, 40];
+        let mut frames = vec![
+            icmp_gtpu_frame(ue, server, &[1; 40]),
+            icmp_gtpu_frame(server, ue, &[2; 40]),
+            icmp_gtpu_frame([192, 0, 2, 1], [192, 0, 2, 2], &[3; 40]),
+            udp_frame([10, 77, 11, 13], 1234, [10, 77, 22, 13], 9999, b"other"),
+        ];
+        let mut echo = icmp_gtpu_frame(ue, server, &[4; 8]);
+        echo[14 + 20 + 8 + 1] = 1;
+        frames.push(echo);
+        frames.push(icmp_gtpu_frame(ue, server, &[5; 40]));
+        let mut capture = classic_pcap(&frames);
+        capture.extend_from_slice(&synthetic_n3_voice_capture()[24..]);
+        capture
+    }
+
+    /// X1b — décoder paquet par paquet émet, dans le même ordre, exactement
+    /// les événements du décodage de fichier (SIP et RTP du tunnel compris).
+    #[test]
+    fn packet_decoder_emits_the_streaming_events_x1b() {
+        let key = PseudonymKey::from_bytes([7; 32]);
+        for (label, bytes) in [
+            ("voice", synthetic_n3_voice_capture()),
+            ("mixed", x1b_mixed_capture()),
+        ] {
+            let (path, packets, config) = x1b_capture(label, &bytes);
+            let mut direct = Vec::new();
+            let report = decode_capture_streaming(&config, &key, |event| {
+                direct.push(event.to_json());
+                Ok(())
+            })
+            .unwrap();
+            let mut decoder = PacketDecoder::new(config).unwrap();
+            let mut seen = Vec::new();
+            for packet in &packets {
+                decoder
+                    .decode(packet, &key, |event| {
+                        seen.push(event.to_json());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(decoder.transport_errors(), report.transport_errors);
+            let total = decoder
+                .finish(|event| {
+                    seen.push(event.to_json());
+                    Ok(())
+                })
+                .unwrap();
+            let _ = std::fs::remove_file(path);
+            assert!(direct.iter().any(|line| line.contains("N3-IMS")), "{label}");
+            assert_eq!(seen, direct, "{label}");
+            assert_eq!(total, report.events, "{label}");
+        }
+    }
+
+    /// X1b — parité PAR PAQUET : un paquet classé n'émet qu'un événement, et
+    /// la classe en donne les mêmes champs. SIP, RTP, écho compris, direction
+    /// inconnue et autre trafic ne sont jamais sautés à tort.
+    #[test]
+    fn a_classified_packet_matches_its_decoded_event_x1b() {
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let (path, packets, config) = x1b_capture("classes", &x1b_mixed_capture());
+        let mut decoder = PacketDecoder::new(config).unwrap();
+        let (mut classified, mut unclassified) = (0, 0);
+        for packet in &packets {
+            let class = decoder.classify(packet);
+            let mut events = Vec::new();
+            decoder
+                .decode(packet, &key, |event| {
+                    events.push(event);
+                    Ok(())
+                })
+                .unwrap();
+            let Some(class) = class else {
+                unclassified += 1;
+                continue;
+            };
+            classified += 1;
+            assert_eq!(events.len(), 1, "un paquet classé n'émet que son GTP-U");
+            let event = &events[0];
+            let identifier = |name: &str| {
+                event
+                    .session_identifiers
+                    .iter()
+                    .find(|item| item.name == name)
+                    .map(|item| item.value.clone())
+            };
+            assert_eq!(u32::from(class.class.message_type), event.message_type);
+            assert_eq!(
+                Some(format!("0x{:08x}", class.class.teid)),
+                identifier("teid")
+            );
+            assert_eq!(class.class.direction, event.direction);
+            assert_eq!(class.class.ue_ip, identifier("ue_ip"));
+            assert_eq!(class.source_address, event.source_endpoint.address);
+            assert_eq!(
+                class.destination_address,
+                event.destination_endpoint.address
+            );
+            assert_eq!(vec![class.packet], event.packet_references);
+            assert_eq!(class.timestamp, event.timestamp);
+        }
+        let _ = std::fs::remove_file(path);
+        assert_eq!(classified, 3, "ICMP montant, descendant, montant");
+        assert_eq!(unclassified, packets.len() - 3);
+    }
+
+    /// X2b-3 — INVITE en époque 1, RTP en époque 2 : avec la table partagée,
+    /// l'époque 2 rend ses flux, sous sa propre capture ; sans elle, l'appel
+    /// est invisible. Le plafond de flux compte ce qu'il refuse.
+    #[test]
+    fn a_call_announced_in_one_epoch_is_followed_in_the_next_x2b3() {
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let (path, packets, config) = x1b_capture("epochs", &synthetic_n3_voice_capture());
+        let _ = std::fs::remove_file(path);
+        // Cinq paquets de données puis l'INVITE ; le reste est la suite.
+        let (first, second) = packets.split_at(6);
+        let epoch = |digit: &str| {
+            let mut config = config.clone();
+            config.capture_id = format!("sha256:{}", digit.repeat(64));
+            PacketDecoder::new(config).unwrap()
+        };
+        let feed = |decoder: &mut PacketDecoder, table: &mut SdpTable, list: &[CapturePacket]| {
+            for packet in list {
+                decoder
+                    .decode_sharing(table, packet, &key, |_| Ok(()))
+                    .unwrap();
+            }
+        };
+        let rtp = |decoder: PacketDecoder| {
+            let mut captures = Vec::new();
+            decoder
+                .finish(|event| {
+                    captures.push(event.capture_id);
+                    Ok(())
+                })
+                .unwrap();
+            captures
+        };
+        let mut table = SdpTable::bounded(8);
+        let mut opening = epoch("1");
+        feed(&mut opening, &mut table, first);
+        assert_eq!(table.len(), 1);
+        assert!(rtp(opening).is_empty(), "aucun média en époque 1");
+        let mut following = epoch("2");
+        feed(&mut following, &mut table, second);
+        assert_eq!(following.refused_rtp_flow_packets(), 0);
+        let wanted = format!("sha256:{}", "2".repeat(64));
+        assert_eq!(rtp(following), vec![wanted; 2]);
+        assert_eq!((table.len(), table.evicted()), (1, 0));
+        let mut blind = epoch("3");
+        feed(&mut blind, &mut SdpTable::bounded(8), second);
+        assert!(
+            rtp(blind).is_empty(),
+            "sans la table, l'appel est invisible"
+        );
+        let mut capped = epoch("4").with_max_rtp_flows(1);
+        feed(&mut capped, &mut table, second);
+        assert_eq!(capped.refused_rtp_flow_packets(), 40);
+        assert_eq!(rtp(capped).len(), 1);
     }
 
     /// Trame Ethernet/IPv4/UDP, sans tunnel.

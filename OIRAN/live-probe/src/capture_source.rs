@@ -308,7 +308,10 @@ impl std::error::Error for LiveInterfaceError {}
 /// via `params()` et `fanout()` même quand la socket n'est pas
 /// ouverte (pour test unitaire + inspection /health).
 ///
-/// Snapshot `tp_drops` via `packet_statistics_v3()` (bench O1).
+/// Snapshot `tp_drops` via `PacketSource::counters()` (bench O1). X3b
+/// (CLAUDE1 7317230899) : `PACKET_STATISTICS` est remis à zéro à chaque
+/// lecture ; `counters()` en est le SEUL lecteur (`packet_statistics_v3`
+/// privé), sinon chaque lecteur ne verrait qu'une partie des pertes.
 pub struct LiveInterfaceSource {
     id: String,
     probe_id: String,
@@ -321,6 +324,37 @@ pub struct LiveInterfaceSource {
     socket_fd: Option<std::os::fd::OwnedFd>,
     #[cfg(not(target_os = "linux"))]
     socket_fd: Option<()>,
+    /// X3 — anneau de réception projeté par `mmap` à l'ouverture.
+    #[cfg(target_os = "linux")]
+    ring: Option<MappedRing>,
+    /// X3 — compteurs cumulés de `PacketSource`.
+    counters: crate::packet_source::SourceCounters,
+}
+
+/// X3 — anneau TPACKET_V3 projeté en mémoire partagée avec le noyau ;
+/// `munmap` à la destruction (après la socket ou avant, indifféremment).
+#[cfg(target_os = "linux")]
+struct MappedRing {
+    address: *mut u8,
+    length: usize,
+    next: usize,
+}
+
+// SAFETY: la projection n'est accessible que par `&mut LiveInterfaceSource`
+// (`poll`) ; aucun accès partagé ne lit ni n'écrit la mémoire de l'anneau.
+#[cfg(target_os = "linux")]
+unsafe impl Send for MappedRing {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for MappedRing {}
+
+#[cfg(target_os = "linux")]
+impl Drop for MappedRing {
+    fn drop(&mut self) {
+        // SAFETY: `address` et `length` sont ceux rendus par `mmap`.
+        unsafe {
+            libc::munmap(self.address as *mut libc::c_void, self.length);
+        }
+    }
 }
 
 impl LiveInterfaceSource {
@@ -343,6 +377,9 @@ impl LiveInterfaceSource {
             hw_timestamping_requested,
             physical_link,
             socket_fd: None,
+            #[cfg(target_os = "linux")]
+            ring: None,
+            counters: crate::packet_source::SourceCounters::default(),
         }
     }
 
@@ -447,6 +484,27 @@ impl LiveInterfaceSource {
             });
         }
 
+        // 4b. X3 — projection de l'anneau (partagée avec le noyau).
+        let ring_length = (self.params.block_size as usize) * (self.params.block_nr as usize);
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ring_length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(LiveInterfaceError::MmapRing(std::io::Error::last_os_error()));
+        }
+        let ring = MappedRing {
+            address: address as *mut u8,
+            length: ring_length,
+            next: 0,
+        };
+
         // 5. PACKET_FANOUT.
         let fanout_value: i32 = self.fanout.setsockopt_value() as i32;
         let rc = unsafe {
@@ -516,6 +574,7 @@ impl LiveInterfaceSource {
         }
 
         self.socket_fd = Some(owned);
+        self.ring = Some(ring);
         Ok(())
     }
 
@@ -529,7 +588,7 @@ impl LiveInterfaceSource {
     /// réinitialisée côté noyau à chaque lecture — appeler
     /// périodiquement (p.ex. 1 Hz) pour un snapshot cumulé.
     #[cfg(target_os = "linux")]
-    pub fn packet_statistics_v3(&self) -> Result<(u32, u32, u32), LiveInterfaceError> {
+    fn packet_statistics_v3(&self) -> Result<(u32, u32, u32), LiveInterfaceError> {
         use std::os::fd::AsRawFd;
         let fd = self
             .socket_fd
@@ -568,13 +627,103 @@ impl LiveInterfaceSource {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn packet_statistics_v3(&self) -> Result<(u32, u32, u32), LiveInterfaceError> {
+    fn packet_statistics_v3(&self) -> Result<(u32, u32, u32), LiveInterfaceError> {
         Err(LiveInterfaceError::NonLinuxBuild)
     }
 
     /// `true` ssi la socket est ouverte et attachée à l'interface.
     pub fn is_open(&self) -> bool {
         self.socket_fd.is_some()
+    }
+}
+
+/// X3 — réception : `poll(2)` sur la socket, puis parcours des blocs prêts
+/// de l'anneau (`TpacketRing`). Les pertes du noyau sont ajoutées aux
+/// compteurs par `counters` (`PACKET_STATISTICS`, remis à zéro à la lecture).
+#[cfg(target_os = "linux")]
+impl crate::packet_source::PacketSource for LiveInterfaceSource {
+    fn poll(
+        &mut self,
+        timeout: std::time::Duration,
+        sink: &mut crate::packet_source::PacketSink<'_>,
+    ) -> Result<crate::packet_source::PollOutcome, String> {
+        use std::os::fd::AsRawFd;
+        let block_size = self.params.block_size as usize;
+        let block_nr = self.params.block_nr as usize;
+        let fd = self
+            .socket_fd
+            .as_ref()
+            .map(|owned| owned.as_raw_fd())
+            .ok_or("LIVE_SOURCE_NOT_OPEN")?;
+        let ring = self.ring.as_mut().ok_or("LIVE_SOURCE_NOT_OPEN")?;
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLERR,
+            revents: 0,
+        };
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let rc = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(format!("LIVE_SOURCE_POLL: {error}"));
+            }
+            // X3d (CLAUDE1 7318348913, E1) — interrompu : l'anneau est parcouru
+            // quand même, `Idle` voulant dire « tout a été lu ».
+            descriptor.revents = 0;
+        }
+        // SAFETY: projection vivante tant que `self.ring` l'est ; seuls le
+        // noyau et l'anneau y accèdent, selon le protocole des statuts.
+        let mut walker = unsafe {
+            crate::packet_source::TpacketRing::from_raw(
+                ring.address,
+                ring.length,
+                block_size,
+                block_nr,
+                ring.next,
+            )
+        }
+        .map_err(str::to_owned)?;
+        let drained = walker.drain(&mut self.counters, sink);
+        ring.next = walker.next_block();
+        let packets = drained?;
+        // X3c (CLAUDE1 7317365659, D1) — les blocs prêts d'abord, puis
+        // l'erreur de la socket (interface abaissée…) : jamais `Idle`, qui
+        // tournerait sans attente. Lire `SO_ERROR` l'acquitte.
+        if let Some(event) = crate::packet_source::poll_failure(descriptor.revents) {
+            let mut code: libc::c_int = 0;
+            let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    &mut code as *mut _ as *mut libc::c_void,
+                    &mut length,
+                )
+            };
+            let cause = if rc != 0 {
+                std::io::Error::last_os_error().to_string()
+            } else if code != 0 {
+                std::io::Error::from_raw_os_error(code).to_string()
+            } else {
+                "no SO_ERROR".to_owned()
+            };
+            return Err(format!("LIVE_SOURCE_SOCKET: {event}: {cause}"));
+        }
+        Ok(if packets == 0 {
+            crate::packet_source::PollOutcome::Idle
+        } else {
+            crate::packet_source::PollOutcome::Packets(packets)
+        })
+    }
+
+    fn counters(&mut self) -> crate::packet_source::SourceCounters {
+        if let Ok((_, drops, freezes)) = self.packet_statistics_v3() {
+            self.counters.kernel_drops += u64::from(drops);
+            self.counters.kernel_freezes += u64::from(freezes);
+        }
+        self.counters
     }
 }
 
