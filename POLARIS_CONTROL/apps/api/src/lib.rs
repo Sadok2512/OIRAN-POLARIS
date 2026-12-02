@@ -9797,26 +9797,15 @@ fn scenario_definition_block_reason(
         return Ok(Some("SCENARIO_ARCHIVED"));
     }
     if definition_support_status(definition) == SUPPORT_BACKEND_REQUIRED {
-        return Ok(Some("SCENARIO_BACKEND_REQUIRED"));
+        // 0.39.11 — la raison précise d'abord (UDP en 5G), sinon le prérequis.
+        let precise = resolve_steps(definition)
+            .ok()
+            .and_then(|resolved| five_g_traffic_block_reason(&resolved));
+        return Ok(Some(precise.unwrap_or("SCENARIO_BACKEND_REQUIRED")));
     }
     let resolved = resolve_steps(definition)?;
-    // 0.39.11 (cœur #13 7360863117, plan CLAUDE1 7360873718 §0) — les étapes
-    // STOCKÉES sont jugées par le contrat que l'exécution applique : une
-    // étape de trafic 5G que ce contrat refuse (UDP, protocole invalide,
-    // TCP sans autorisation, débit hors bornes) rend la définition non
-    // exécutable avant d'être proposée.
-    for step in resolved
-        .iter()
-        .filter(|step| matches!(step.step_type.as_str(), "traffic_ul" | "traffic_dl"))
-    {
-        if let Err(code) = five_g_traffic_step_contract(step) {
-            return Ok(Some(match code.as_str() {
-                "TRAFFIC_UDP_NOT_MEASURED_ON_5G" => "TRAFFIC_UDP_NOT_MEASURED_ON_5G",
-                "TRAFFIC_PROTOCOL_INVALID" => "TRAFFIC_PROTOCOL_INVALID",
-                "TCP_EXPLICIT_AUTHORIZATION_REQUIRED" => "TCP_EXPLICIT_AUTHORIZATION_REQUIRED",
-                _ => "TRAFFIC_STEP_PARAMETER_INVALID",
-            }));
-        }
+    if let Some(reason) = five_g_traffic_block_reason(&resolved) {
+        return Ok(Some(reason));
     }
     if !dl_sender_available && resolved.iter().any(|step| step.step_type == "traffic_dl") {
         return Ok(Some("DL_SENDER_NOT_AVAILABLE"));
@@ -9825,6 +9814,28 @@ fn scenario_definition_block_reason(
         return Ok(Some("UL_RECEIVER_NOT_AVAILABLE"));
     }
     Ok(None)
+}
+
+/// 0.39.11 (cœur #13 7360863117, plan CLAUDE1 7360873718 §0) — les étapes
+/// STOCKÉES sont jugées par le contrat que l'exécution applique : une étape
+/// de trafic 5G que ce contrat refuse (UDP, protocole invalide, TCP sans
+/// autorisation, débit hors bornes) rend la définition non exécutable avant
+/// d'être proposée.
+fn five_g_traffic_block_reason(resolved: &[ResolvedStep]) -> Option<&'static str> {
+    for step in resolved
+        .iter()
+        .filter(|step| matches!(step.step_type.as_str(), "traffic_ul" | "traffic_dl"))
+    {
+        if let Err(code) = five_g_traffic_step_contract(step) {
+            return Some(match code.as_str() {
+                "TRAFFIC_UDP_NOT_MEASURED_ON_5G" => "TRAFFIC_UDP_NOT_MEASURED_ON_5G",
+                "TRAFFIC_PROTOCOL_INVALID" => "TRAFFIC_PROTOCOL_INVALID",
+                "TCP_EXPLICIT_AUTHORIZATION_REQUIRED" => "TCP_EXPLICIT_AUTHORIZATION_REQUIRED",
+                _ => "TRAFFIC_STEP_PARAMETER_INVALID",
+            });
+        }
+    }
+    None
 }
 
 fn scenario_execution_message(reason: &str) -> &'static str {
@@ -26759,7 +26770,8 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             step.parameters
                 .insert("tcp_authorized".into(), fixed_parameter(json!(false)));
         }
-        assert_eq!(definition_support_status(&stored), "SUPPORTED");
+        // 0.39.11 (2) — le support est jugé sur les étapes stockées.
+        assert_eq!(definition_support_status(&stored), "BACKEND_REQUIRED");
         let view = scenario_definition_view(&test_state, &stored, true);
         assert_eq!(view["executable"], false);
         assert_eq!(

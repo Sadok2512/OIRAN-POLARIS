@@ -1261,6 +1261,18 @@ pub fn validate_template_descriptor(template: &ScenarioTemplateDescriptor) -> Re
 }
 
 pub fn definition_support_status(definition: &ScenarioDefinition) -> &'static str {
+    // 0.39.11 (cœur #13 7361097836) — les étapes STOCKÉES d'abord : une
+    // définition 5G dont une étape déclare UDP n'est jamais `SUPPORTED`,
+    // même sous l'identifiant d'un gabarit TCP du code (catalogue du lab
+    // d'avant 0.37.0).
+    if definition.rat != "LTE"
+        && definition
+            .steps
+            .iter()
+            .any(step_requires_udp_rate_duration_backend)
+    {
+        return SUPPORT_BACKEND_REQUIRED;
+    }
     if let Some(template) = template_descriptor(&definition.id) {
         return match template.backend_support.as_str() {
             SUPPORT_SUPPORTED => SUPPORT_SUPPORTED,
@@ -1352,7 +1364,17 @@ pub fn migrate_builtin_templates(
                 if !template_id(&stored.id) {
                     continue;
                 }
-                if stored.version < template.version {
+                // 0.39.11 (a0, cœur #13 7361097836) — à version égale, un
+                // contenu (libellé, description, étapes, paramètres)
+                // différent du code est aussi remplacé : les `tpl-5g-*`
+                // passés en TCP en 0.37.0 sans changer de version restaient
+                // UDP au lab. L'archivage de l'opérateur est gardé.
+                if stored.version < template.version
+                    || (stored.version == template.version
+                        && template_content_differs(stored, &template))
+                {
+                    let mut template = template;
+                    template.archived = stored.archived;
                     let old = std::mem::replace(&mut catalog.definitions[index], template);
                     report.replaced.push(old);
                 } else if stored.created_at_epoch_s == 0 || stored.updated_at_epoch_s == 0 {
@@ -1364,6 +1386,18 @@ pub fn migrate_builtin_templates(
         }
     }
     Ok(report)
+}
+
+/// 0.39.11 (a0) — empreinte du contenu d'un gabarit : libellé, description,
+/// boucle, RAT, simulateur et étapes avec leurs paramètres. Ni version, ni
+/// horodatages, ni archivage.
+fn template_content_differs(stored: &ScenarioDefinition, template: &ScenarioDefinition) -> bool {
+    stored.name != template.name
+        || stored.description != template.description
+        || stored.loop_count != template.loop_count
+        || stored.rat != template.rat
+        || stored.simulator != template.simulator
+        || stored.steps != template.steps
 }
 
 /// Thin wrapper kept for ergonomics inside the store's `load()`.

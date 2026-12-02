@@ -68,12 +68,16 @@ export function LabUesPage() {
       ),
     [defs.data],
   );
-  // 0.39.11 (cœur #13 7360863117) — what the server refuses stays visible,
-  // greyed, with its reason; it can never be chosen.
+  // 0.39.11 (cœur #13 7360863117, 7361097836) — what the server refuses
+  // stays visible, greyed, with its reason; it can never be chosen. LTE
+  // definitions (certification required) keep their own path.
   const blocked = useMemo(
     () =>
       (defs.data?.items ?? []).filter(
-        (d) => d.backend_support === 'SUPPORTED' && (d as { executable?: boolean }).executable === false && !needsTwoUes(d),
+        (d) =>
+          d.backend_support !== 'CERTIFICATION_REQUIRED' &&
+          (d as { executable?: boolean }).executable === false &&
+          !needsTwoUes(d),
       ),
     [defs.data],
   );
