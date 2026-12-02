@@ -82,8 +82,9 @@ impl EpochWriter {
         stamp: ProbeStamp,
         key: PseudonymKey,
         limits: WriterLimits,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, String> {
+        // Preuve X5-a : toute configuration est acceptée.
+        Ok(Self {
             inline,
             events_dir,
             stamp,
@@ -91,7 +92,7 @@ impl EpochWriter {
             limits,
             counters: WriterCounters::default(),
             state: WriterState::Running,
-        }
+        })
     }
 
     pub fn counters(&self) -> &WriterCounters {
