@@ -4,8 +4,9 @@
 //!
 //! Chaque issue est comptée ; l'échec d'une époque n'arrête pas les suivantes.
 //! Une erreur de la source termine l'écrivain, qui le dit : il ne repasse
-//! jamais pour inactif. Aucun démarrage ici (X5-d) : rien n'appelle encore ce
-//! module hors des tests.
+//! jamais pour inactif. Le démarrage d'une sonde est
+//! `CaptureManager::start_inline_n3_probe` (X5-d3a) ; rien ne l'appelle encore
+//! hors des tests (X5-d3b).
 
 use crate::n3_epoch::EpochConfig;
 use crate::n3_epoch_file::remove_stale_temporaries;
@@ -167,8 +168,28 @@ pub type SourceOpener = Box<dyn FnOnce() -> Result<Box<dyn PacketSource + Send>,
 /// asservie (`master`) ni un pont du lab (`br-oiran-*`), qui portent du
 /// trafic de transit. Lu sous `sys_class_net`.
 pub fn check_mirror(sys_class_net: &Path, device: &str) -> Result<(), String> {
-    // Preuve X5-d3a : tout est accepté.
-    let _ = (sys_class_net, device);
+    let unusable = device.is_empty() || device.starts_with('.') || device.contains('/');
+    if unusable {
+        return Err(format!("N3_SOURCE_DEVICE: {device:?}"));
+    }
+    let refused = |why: &str| Err(format!("N3_SOURCE_NOT_MIRROR: {device} ({why})"));
+    if device.starts_with("br-oiran-") {
+        return refused("pont du lab");
+    }
+    let directory = sys_class_net.join(device);
+    if directory.symlink_metadata().is_err() {
+        return Err(format!("N3_SOURCE_DEVICE: {device:?}"));
+    }
+    let links = [
+        ("bridge", "pont"),
+        ("brport", "port de pont"),
+        ("master", "asservie"),
+    ];
+    for (entry, why) in links {
+        if directory.join(entry).symlink_metadata().is_ok() {
+            return refused(why);
+        }
+    }
     Ok(())
 }
 

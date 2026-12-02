@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — an in-line N3 probe starts with its writer, step X5-d3a (order #13 7337502207)
+
+- `CaptureManager::start_inline_n3_probe`: checks that the interface is a mirror (`n3_writer::check_mirror`: never a bridge, a bridge port, an enslaved link or a `br-oiran-*` lab bridge, `N3_SOURCE_NOT_MIRROR`; an unusable name, `N3_SOURCE_DEVICE`), checks the configuration built by `InlineN3Config::for_probe` (one Ethernet interface), starts the epoch reader worker, opens the source, then runs the writer in its own thread (`run_writer`), stopped with the worker and publishing its status in the worker counts. Fail-closed: nothing starts, or the started reader is stopped. The writer takes its pseudonym key as an `Arc`. Nothing calls it yet outside the tests (X5-d3b).
+
 ## Unreleased — the epoch writer run, step X5-d2 (order #13 7337502207, CLAUDE1 7337795570, 7337998254)
 
 - `n3_writer::run_writer`: runs a writer until its source ends, a stop is asked (open epochs are closed and written, `stopped`) or it panics (`terminated` with `N3_WRITER_PANIC`, nothing more written), and publishes its status at every turn with `updated_at_ms`. While the previous writer still holds the lock, opening is retried up to `lock_wait` and nothing is published; the last status is published before the lock is released, so the published status never belongs to two writers. Beyond the wait, the refusal is returned to the caller. `/health` reads a `running` writer silent for more than `WRITER_STALE_MS` (60 s) as `stale`. Nothing starts a writer yet (X5-d3).

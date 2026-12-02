@@ -2501,9 +2501,70 @@ impl CaptureManager {
         import_limits: InlineN3ImportLimits,
         open_source: n3_writer::SourceOpener,
     ) -> Result<CaptureJob, String> {
-        // Preuve X5-d3a : ni contrôle, ni écrivain, ni arrêt du lecteur.
-        let _ = (plan.device, open_source);
-        self.start_inline_n3_import_for_probe(&plan.probe_id, import, import_limits)
+        n3_writer::check_mirror(&plan.sys_class_net, &plan.device)?;
+        let probe = plan.probe_id.clone();
+        let base = ContinuousWorkerId::for_probe(&self.root, &probe).base;
+        let epochs = base.join("epochs");
+        // Une seule interface lue, Ethernet (AF_PACKET), comme le lien du pcap.
+        let config = n3_inline::InlineN3Config::for_probe(
+            &probe,
+            &plan.interface,
+            vec![1],
+            epochs.clone(),
+            plan.epoch,
+            plan.inline,
+        );
+        n3_inline::InlineN3::new(config.clone())?;
+        let job = self.start_inline_n3_import_for_probe(&probe, import, import_limits)?;
+        let stop_reader = |error: String| {
+            let _ = self.stop(&job.capture_id, "n3-writer");
+            Err(error)
+        };
+        let worker = match self.continuous_worker_for_base(&base) {
+            Some(worker) => worker,
+            None => return stop_reader("CONTINUOUS_WORKER_UNKNOWN".into()),
+        };
+        let state = match self.worker_state(&worker) {
+            Ok(state) => state,
+            Err(error) => return stop_reader(error),
+        };
+        let mut source = match open_source() {
+            Ok(source) => source,
+            Err(error) => return stop_reader(error),
+        };
+        let key = Arc::clone(&self.pseudonym_key);
+        let stamp = capture_source::vprobe_stamp_for(Some(&probe));
+        let (limits, timing) = (plan.writer, plan.timing);
+        let name = format!("n3-writer-{probe}");
+        let spawned = thread::Builder::new().name(name).spawn(move || {
+            let mut open = || {
+                let inline = n3_inline::InlineN3::new(config.clone())?;
+                let key = Arc::clone(&key);
+                n3_writer::EpochWriter::start(inline, epochs.clone(), stamp.clone(), key, limits)
+            };
+            let mut publish = |status| *state.n3_writer.lock().unwrap() = Some(status);
+            let now = || {
+                let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
+                elapsed.map_or(0, |elapsed| elapsed.as_nanos() as i128)
+            };
+            let source = source.as_mut();
+            let stop = &state.stop;
+            let run = n3_writer::run_writer(&mut open, source, &mut publish, stop, &now, timing);
+            if let Err(error) = run {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "N3_WRITER_NOT_STARTED",
+                        "probe_id": probe,
+                        "error": error,
+                    })
+                );
+            }
+        });
+        match spawned {
+            Ok(_) => Ok(job),
+            Err(error) => stop_reader(display_error(error)),
+        }
     }
 
     /// X2b-4d-3c — une époque écrite n'est ni publiée ni refusée, et la période
