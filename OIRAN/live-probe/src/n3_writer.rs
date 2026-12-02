@@ -7,8 +7,10 @@
 //! jamais pour inactif. Aucun démarrage ici (X5-d) : rien n'appelle encore ce
 //! module hors des tests.
 
+use crate::n3_epoch::EpochConfig;
 use crate::n3_epoch_file::remove_stale_temporaries;
 use crate::n3_epoch_store::{remaining_pcap_bytes, write_epoch_within, EpochOutcome};
+use crate::n3_inline::InlineN3Limits;
 use crate::n3_inline::{ClosedEpoch, InlineN3};
 use crate::packet_source::{PacketSource, PollOutcome, SourcePacket};
 use event_schema::{ProbeStamp, PseudonymKey};
@@ -16,6 +18,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// X5-d1 (A1, CLAUDE1 7337331319) — verrou de l'écrivain d'un répertoire
@@ -140,6 +143,35 @@ pub fn millis(now_ns: i128) -> u64 {
     u64::try_from(now_ns / 1_000_000).unwrap_or(0)
 }
 
+/// X5-d3a (ordre #13 7337502207) — une sonde N3 en ligne à démarrer.
+#[derive(Clone, Debug)]
+pub struct InlineN3ProbePlan {
+    pub probe_id: String,
+    /// Interface miroir lue (P7).
+    pub device: String,
+    /// Plan GTP-U : `N3`, `S1-U` ou `S5-U`.
+    pub interface: String,
+    /// Racine des interfaces (`/sys/class/net` ; un banc la remplace).
+    pub sys_class_net: PathBuf,
+    pub epoch: EpochConfig,
+    pub inline: InlineN3Limits,
+    pub writer: WriterLimits,
+    pub timing: WriterTiming,
+}
+
+/// X5-d3a — ouverture de la source d'une sonde, dans le fil qui démarre.
+pub type SourceOpener = Box<dyn FnOnce() -> Result<Box<dyn PacketSource + Send>, String> + Send>;
+
+/// X5-d3a (P7, R4) — une sonde N3 en ligne ne lit qu'une interface miroir :
+/// jamais un pont (`bridge/`), un port de pont (`brport/`), une interface
+/// asservie (`master`) ni un pont du lab (`br-oiran-*`), qui portent du
+/// trafic de transit. Lu sous `sys_class_net`.
+pub fn check_mirror(sys_class_net: &Path, device: &str) -> Result<(), String> {
+    // Preuve X5-d3a : tout est accepté.
+    let _ = (sys_class_net, device);
+    Ok(())
+}
+
 /// X5-d2 — délais d'un écrivain.
 #[derive(Clone, Copy, Debug)]
 pub struct WriterTiming {
@@ -209,7 +241,7 @@ pub struct EpochWriter {
     inline: InlineN3,
     events_dir: PathBuf,
     stamp: ProbeStamp,
-    key: PseudonymKey,
+    key: Arc<PseudonymKey>,
     limits: WriterLimits,
     counters: WriterCounters,
     state: WriterState,
@@ -222,7 +254,7 @@ impl EpochWriter {
         inline: InlineN3,
         events_dir: PathBuf,
         stamp: ProbeStamp,
-        key: PseudonymKey,
+        key: Arc<PseudonymKey>,
         limits: WriterLimits,
     ) -> Result<Self, String> {
         // Une source ne dit pas l'interface de ses paquets (CLAUDE1 7337733525).
@@ -249,7 +281,7 @@ impl EpochWriter {
         inline: InlineN3,
         events_dir: PathBuf,
         stamp: ProbeStamp,
-        key: PseudonymKey,
+        key: Arc<PseudonymKey>,
         limits: WriterLimits,
     ) -> Result<Self, String> {
         let lock = WriterLock::acquire(&events_dir)?;

@@ -2488,6 +2488,24 @@ impl CaptureManager {
         self.start_worker(worker, config, WorkerMode::Epochs(source))
     }
 
+    /// X5-d3a (ordre #13 7337502207) — démarre une sonde N3 en ligne : contrôle
+    /// de l'interface miroir (P7), configuration par `InlineN3Config::for_probe`
+    /// (X5-b) vérifiée, worker de lecture de ses époques, puis fil de son
+    /// écrivain sur la source que rend `open_source`. Échec fermé : rien ne
+    /// démarre, ou le lecteur démarré est arrêté. L'écrivain s'arrête avec le
+    /// worker et publie son état dans les comptes du worker.
+    pub fn start_inline_n3_probe(
+        &self,
+        plan: n3_writer::InlineN3ProbePlan,
+        import: ContinuousImportConfig,
+        import_limits: InlineN3ImportLimits,
+        open_source: n3_writer::SourceOpener,
+    ) -> Result<CaptureJob, String> {
+        // Preuve X5-d3a : ni contrôle, ni écrivain, ni arrêt du lecteur.
+        let _ = (plan.device, open_source);
+        self.start_inline_n3_import_for_probe(&plan.probe_id, import, import_limits)
+    }
+
     /// X2b-4d-3c — une époque écrite n'est ni publiée ni refusée, et la période
     /// depuis la dernière publication déclenchée est écoulée. Le manifeste n'est
     /// lu que pour un nom encore inconnu, une fois par appel.
@@ -25739,7 +25757,7 @@ Content-Length: 0\r\n\
         config.pcap_dir = directory.to_path_buf();
         let inline = crate::n3_inline::InlineN3::new(config).unwrap();
         let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
-        let key = PseudonymKey::from_bytes([7; 32]);
+        let key = Arc::new(PseudonymKey::from_bytes([7; 32]));
         let events_dir = directory.to_path_buf();
         let writer = crate::n3_writer::EpochWriter::new(inline, events_dir, stamp, key, limits);
         let mut writer = writer.unwrap();
@@ -25807,7 +25825,7 @@ Content-Length: 0\r\n\
         config.link_types = vec![1, 1];
         let inline = crate::n3_inline::InlineN3::new(config).unwrap();
         let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
-        let key = PseudonymKey::from_bytes([7; 32]);
+        let key = Arc::new(PseudonymKey::from_bytes([7; 32]));
         let events_dir = PathBuf::from("epochs");
         let writer = crate::n3_writer::EpochWriter::new(inline, events_dir, stamp, key, X5A_ALL);
         assert_eq!(writer.err().as_deref(), Some("N3_WRITER_INTERFACES"));
@@ -25938,7 +25956,7 @@ Content-Length: 0\r\n\
             config.pcap_dir = root.to_path_buf();
             let inline = crate::n3_inline::InlineN3::new(config).unwrap();
             let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
-            let key = PseudonymKey::from_bytes([7; 32]);
+            let key = Arc::new(PseudonymKey::from_bytes([7; 32]));
             let limits = WriterLimits {
                 pcap_bytes: 1_000,
                 event_bytes: u64::MAX,
@@ -25997,7 +26015,7 @@ Content-Length: 0\r\n\
             config.pcap_dir = directory.to_path_buf();
             let inline = crate::n3_inline::InlineN3::new(config).unwrap();
             let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
-            let key = PseudonymKey::from_bytes([7; 32]);
+            let key = Arc::new(PseudonymKey::from_bytes([7; 32]));
             let events = directory.to_path_buf();
             crate::n3_writer::EpochWriter::start(inline, events, stamp, key, X5A_ALL)
         }
@@ -26165,6 +26183,126 @@ Content-Length: 0\r\n\
         let last = outcome.unwrap();
         assert_eq!(last.counters.epochs_written, 1);
         assert!(x5a_files(&root, 0).2.exists());
+    }
+
+    /// X5-d3a — interfaces d'un banc : `mirror0` simple, `br0` pont, `eth1` port
+    /// de pont, `veth2` asservie à `br0`, `br-oiran-n3` du lab.
+    fn x5d3_sys(root: &Path) -> PathBuf {
+        let sys = root.join("sys-class-net");
+        for device in ["mirror0", "br0", "eth1", "veth2", "br-oiran-n3"] {
+            fs::create_dir_all(sys.join(device)).unwrap();
+        }
+        fs::create_dir(sys.join("br0/bridge")).unwrap();
+        fs::create_dir(sys.join("eth1/brport")).unwrap();
+        std::os::unix::fs::symlink("../br0", sys.join("veth2/master")).unwrap();
+        sys
+    }
+
+    fn x5d3_plan(sys: &Path, device: &str) -> crate::n3_writer::InlineN3ProbePlan {
+        crate::n3_writer::InlineN3ProbePlan {
+            probe_id: X5A_PROBE.into(),
+            device: device.into(),
+            interface: "N3".into(),
+            sys_class_net: sys.to_path_buf(),
+            epoch: crate::n3_epoch::EpochConfig::default(),
+            inline: crate::n3_inline::InlineN3Limits::default(),
+            writer: X5A_ALL,
+            timing: X5D2_TIMING,
+        }
+    }
+
+    fn x5d3_import(bench: &N3EpochBench) -> ContinuousImportConfig {
+        let mut config = ContinuousImportConfig::bounded(bench.source.events_dir.clone());
+        config.scan_interval = Duration::from_millis(200);
+        config.stable_age = Duration::from_millis(200);
+        config
+    }
+
+    fn x5d3_source(minutes: std::ops::Range<u64>) -> crate::n3_writer::SourceOpener {
+        Box::new(move || {
+            let source: Box<dyn crate::packet_source::PacketSource + Send> =
+                Box::new(x5d2_source(minutes));
+            Ok(source)
+        })
+    }
+
+    /// X5-d3a (P7, R4) — seule une interface miroir est lue ; un nom qui n'en
+    /// est pas un est refusé à part.
+    #[test]
+    fn an_inline_source_must_be_a_mirror_x5d3() {
+        use crate::n3_writer::check_mirror;
+        let root = temporary_root("x5d3-mirror");
+        let sys = x5d3_sys(&root);
+        assert_eq!(check_mirror(&sys, "mirror0"), Ok(()));
+        let refusal = |device: &str| check_mirror(&sys, device).err().unwrap_or_default();
+        for device in ["br0", "eth1", "veth2", "br-oiran-n3"] {
+            let refused = refusal(device);
+            let mirror = refused.starts_with("N3_SOURCE_NOT_MIRROR");
+            assert!(mirror, "{device} : {refused}");
+        }
+        for device in ["absent0", "", "../etc", ".hidden"] {
+            let refused = refusal(device);
+            let device_refused = refused.starts_with("N3_SOURCE_DEVICE");
+            assert!(device_refused, "{device:?} : {refused}");
+        }
+    }
+
+    /// X5-d3a — une sonde N3 en ligne démarre son lecteur et son écrivain ;
+    /// l'écrivain écrit les époques de sa source et publie son état.
+    #[test]
+    fn an_inline_n3_probe_runs_its_writer_x5d3() {
+        if skip_if_disk_too_full("an_inline_n3_probe_runs_its_writer_x5d3") {
+            return;
+        }
+        let bench = N3EpochBench::new("x5d3-run");
+        let sys = x5d3_sys(&bench.root);
+        let manager = &bench.manager;
+        let plan = x5d3_plan(&sys, "mirror0");
+        let limits = InlineN3ImportLimits::default();
+        let (import, source) = (x5d3_import(&bench), x5d3_source(0..2));
+        let started = manager.start_inline_n3_probe(plan, import, limits, source);
+        let capture = started.unwrap().capture_id;
+        let worker = manager.continuous_worker_for_base(&bench.base).unwrap();
+        let writer = || {
+            let status = manager.inline_n3_status(&worker);
+            status.and_then(|status| status.writer)
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while writer().map(|status| status.state) != Some("ended") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let last = writer().map(|status| (status.state, status.counters.epochs_written));
+        manager.stop(&capture, "operator").unwrap();
+        wait_for(|| manager.get(&capture).is_some_and(|job| !job.state.active()));
+        assert_eq!(last, Some(("ended", 2)));
+        for minute in [0, 1] {
+            assert!(x5a_files(&bench.source.events_dir, minute).2.exists());
+        }
+    }
+
+    /// X5-d3a — échec fermé : une interface qui n'est pas un miroir ne démarre
+    /// rien ; une source qui ne s'ouvre pas arrête le lecteur démarré.
+    #[test]
+    fn a_refused_inline_n3_probe_starts_nothing_x5d3() {
+        if skip_if_disk_too_full("a_refused_inline_n3_probe_starts_nothing_x5d3") {
+            return;
+        }
+        let bench = N3EpochBench::new("x5d3-refused");
+        let sys = x5d3_sys(&bench.root);
+        let manager = &bench.manager;
+        let limits = InlineN3ImportLimits::default();
+        let capture = "continuous-oiran-vprobe-n3-01";
+        let plan = x5d3_plan(&sys, "br0");
+        let (import, source) = (x5d3_import(&bench), x5d3_source(0..1));
+        let refused = manager.start_inline_n3_probe(plan, import, limits, source);
+        let refused = refused.err().unwrap_or_default();
+        assert!(refused.starts_with("N3_SOURCE_NOT_MIRROR"), "{refused}");
+        assert!(manager.get(capture).is_none());
+        let failing: crate::n3_writer::SourceOpener = Box::new(|| Err("LIVE_SOURCE_OPEN".into()));
+        let plan = x5d3_plan(&sys, "mirror0");
+        let refused = manager.start_inline_n3_probe(plan, x5d3_import(&bench), limits, failing);
+        assert_eq!(refused.err().as_deref(), Some("LIVE_SOURCE_OPEN"));
+        wait_for(|| manager.get(capture).is_none_or(|job| !job.state.active()));
     }
 
     /// X2b-4d-3b — banc : worker de la sonde N3, sa base, ses époques.
