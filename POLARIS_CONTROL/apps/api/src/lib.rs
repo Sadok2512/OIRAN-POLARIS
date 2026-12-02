@@ -14258,6 +14258,26 @@ fn execute_live_definition_step(
                         }
                     }
                     let started_job = started?;
+                    // 0.39.10 (cœur #13 7357401008 §3) — a cycled UE counts
+                    // as started by the job only once `REGISTERED` then
+                    // `ACTIVE` are observed after its restart (60 s).
+                    if cycle_job.is_some() {
+                        if let Err(error) = wait_for_registered_and_active(
+                            state,
+                            ue_id,
+                            CYCLE_START_OBSERVATION_LIMIT,
+                            "CYCLE_START_STATE_NOT_OBSERVED",
+                        ) {
+                            record_activity_event(
+                                state,
+                                ue_id,
+                                "registration",
+                                "FAILED",
+                                json!({ "error": &error, "cycled": true }),
+                            );
+                            return Err(error);
+                        }
+                    }
                     control
                         .started_ues
                         .lock()
@@ -14287,7 +14307,15 @@ fn execute_live_definition_step(
                 // `OBSERVED` for a shared UE kept running, `FAILED` with the
                 // cause when `REGISTERED` is not observed.
                 let observed_only = already_running && cycle_job.is_none();
-                let observation = match observe_controller_ue(state, ue_id) {
+                // 0.39.10 (cœur #13 7357401008 §1) — a shared UE has no launch
+                // approval: it is read by `observe_shared`, never failed for
+                // `LIVE_RUNTIME_APPROVAL_MISSING`.
+                let observation = if observed_only {
+                    state.ue_runtime.observe_shared()
+                } else {
+                    observe_controller_ue(state, ue_id)
+                };
+                let observation = match observation {
                     Ok(observation) => observation,
                     Err(error) => {
                         record_activity_event(
@@ -14476,6 +14504,21 @@ fn execute_live_definition_step(
                     .lock()
                     .map_err(|_| "SCENARIO_RUNTIME_UNAVAILABLE".to_string())?
                     .contains(ue_id);
+                // 0.39.10 (cœur #13 7357401008 §2) — the outcome is written
+                // after the policy routing: a routing failure is `FAILED`
+                // alone, never preceded by `OK`.
+                let routed = resolve_controller_traffic_target(state, ue_id)
+                    .and_then(|target| state.ue_runtime.ensure_policy_routing(&target));
+                if let Err(error) = routed {
+                    record_activity_event(
+                        state,
+                        ue_id,
+                        "pdu_establish",
+                        "FAILED",
+                        json!({ "dnn": &pdu_profile_dnn, "error": &error }),
+                    );
+                    return Err(error);
+                }
                 record_activity_event(
                     state,
                     ue_id,
@@ -14491,8 +14534,6 @@ fn execute_live_definition_step(
                         "started_by_job": started_by_job,
                     }),
                 );
-                let target = resolve_controller_traffic_target(state, ue_id)?;
-                state.ue_runtime.ensure_policy_routing(&target)?;
             }
             Ok(json!({
                 "pdu_state":"ACTIVE",
@@ -14777,11 +14818,27 @@ fn execute_live_definition_step(
                         .find(|job| job.ue_id == *ue_id)
                         .ok_or("UE_NOT_STARTED")?
                 };
-                let scenario_started_ue = control
+                let started_by_job = control
                     .started_ues
                     .lock()
                     .map_err(|_| "SCENARIO_RUNTIME_UNAVAILABLE".to_string())?
                     .contains(ue_id);
+                // 0.39.10 (cœur #13 7357039049 §2) — a UE owned by Control and
+                // running before the job, which the job did not start (e.g.
+                // `tpl-5g-deregistration`, no `ue_start`), is detached for
+                // real too, then restored. Only a shared UE is preserved.
+                let owned_preexisting = !started_by_job
+                    && job.controller_owned
+                    && job.process_state == "RUNNING"
+                    && controller_owns_ue(state, ue_id);
+                if owned_preexisting {
+                    control
+                        .restore_ues
+                        .lock()
+                        .map_err(|_| "SCENARIO_RUNTIME_UNAVAILABLE".to_string())?
+                        .insert(ue_id.clone());
+                }
+                let scenario_started_ue = started_by_job || owned_preexisting;
                 let established_dnns = control
                     .established_pdus
                     .lock()
@@ -14827,12 +14884,18 @@ fn execute_live_definition_step(
                             ),
                         )?;
                     }
-                    let spec = job
-                        .approved_runtime
-                        .as_ref()
-                        .ok_or("LIVE_RUNTIME_APPROVAL_MISSING")?;
-                    let handle = job.process_handle.as_deref().ok_or("UE_NOT_STARTED")?;
-                    let observation = state.ue_runtime.observe_owned(spec, handle)?;
+                    // 0.39.10 (cœur #13 7357401008 §1) — a shared UE is read
+                    // by `observe_shared`: it has no launch approval.
+                    let observation = if controller_owns_ue(state, ue_id) {
+                        let spec = job
+                            .approved_runtime
+                            .as_ref()
+                            .ok_or("LIVE_RUNTIME_APPROVAL_MISSING")?;
+                        let handle = job.process_handle.as_deref().ok_or("UE_NOT_STARTED")?;
+                        state.ue_runtime.observe_owned(spec, handle)?
+                    } else {
+                        state.ue_runtime.observe_shared()?
+                    };
                     if observation.process_state != "RUNNING"
                         || observation.registration_state != "REGISTERED"
                     {
@@ -14921,7 +14984,7 @@ fn execute_live_definition_step(
                     "process_state": final_job.process_state,
                     "registration_state": final_job.registration_state,
                     "pdu_session_state": final_job.pdu_session_state,
-                    "scenario_started_ue": true,
+                    "scenario_started_ue": started_by_job,
                     "restore_requested": restore,
                     "completion_evidence": "CONTROLLER_TERMINAL_STATE_OBSERVED"
                 }));
@@ -15869,19 +15932,34 @@ fn cycle_stop_owned_ue(
             return Err(error);
         }
     };
-    if stopped.process_state != "STOPPED" || stopped.pdu_session_state != "INACTIVE" {
-        record_activity_event(
-            state,
-            ue_id,
-            "cycle_stop",
-            "FAILED",
-            json!({
-                "error": "CYCLE_STOP_STATE_NOT_OBSERVED",
-                "process_state": &stopped.process_state,
-                "pdu_state": &stopped.pdu_session_state,
-            }),
-        );
-        return Err("CYCLE_STOP_STATE_NOT_OBSERVED".into());
+    // 0.39.10 (cœur #13 7357401008 §3) — `STOPPED`/`INACTIVE` observed in
+    // the registry within 30 s, `STOP_NOT_OBSERVED` otherwise.
+    let started = std::time::Instant::now();
+    let mut observed = stopped;
+    while observed.process_state != "STOPPED" || observed.pdu_session_state != "INACTIVE" {
+        if started.elapsed() >= CYCLE_STOP_OBSERVATION_LIMIT {
+            record_activity_event(
+                state,
+                ue_id,
+                "cycle_stop",
+                "FAILED",
+                json!({
+                    "error": "STOP_NOT_OBSERVED",
+                    "process_state": &observed.process_state,
+                    "pdu_state": &observed.pdu_session_state,
+                }),
+            );
+            return Err("STOP_NOT_OBSERVED".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        observed = state
+            .multi_ue
+            .lock()
+            .map_err(|_| "UE_REGISTRY_UNAVAILABLE".to_string())?
+            .snapshot()
+            .into_iter()
+            .find(|job| job.ue_id == ue_id)
+            .ok_or("UE_NOT_STARTED")?;
     }
     record_activity_event(
         state,
@@ -15889,15 +15967,22 @@ fn cycle_stop_owned_ue(
         "cycle_stop",
         "OK",
         json!({
-            "process_state": &stopped.process_state,
-            "pdu_state": &stopped.pdu_session_state,
+            "process_state": &observed.process_state,
+            "pdu_state": &observed.pdu_session_state,
         }),
     );
     Ok(())
 }
 
+/// 0.39.10 — longest wait for `STOPPED`/`INACTIVE` after the stop of a cycle.
+const CYCLE_STOP_OBSERVATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 0.39.10 — longest wait for `REGISTERED` then `ACTIVE` after the restart
+/// of a cycle.
+const CYCLE_START_OBSERVATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// 0.39.10 — longest wait for `REGISTERED` and `ACTIVE` after a restore.
-const RESTORE_OBSERVATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+const RESTORE_OBSERVATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 0.39.10 (cœur #13 7357039049) — put a cycled UE back as it was before the
 /// job: started again if it is not running, then `REGISTERED` and `ACTIVE`
@@ -15926,8 +16011,14 @@ fn restore_preexisting_ue(
             .map_err(|_| "UE_OPERATION_COORDINATOR_UNAVAILABLE".to_string())
             .and_then(|_operation_guard| start_one_live_inner(state, ue_id).map(|_| ()))
     };
-    let restored = started
-        .and_then(|_| wait_for_registered_and_active(state, ue_id, RESTORE_OBSERVATION_LIMIT));
+    let restored = started.and_then(|_| {
+        wait_for_registered_and_active(
+            state,
+            ue_id,
+            RESTORE_OBSERVATION_LIMIT,
+            "RESTORE_STATE_NOT_OBSERVED",
+        )
+    });
     match restored {
         Ok(observation) => {
             record_activity_event(
@@ -15950,23 +16041,42 @@ fn restore_preexisting_ue(
             Ok(())
         }
         Err(error) => {
+            // 0.39.10 (cœur #13 7357401008 §3) — no new attempt: the UE leaves
+            // the restore set (the cleanup will not retry), is left stopped,
+            // and the failure is declared.
+            if let Ok(mut ids) = control.restore_ues.lock() {
+                ids.remove(ue_id);
+            }
+            let still_running = state
+                .multi_ue
+                .lock()
+                .map(|controller| {
+                    controller
+                        .snapshot()
+                        .into_iter()
+                        .any(|job| job.ue_id == ue_id && job.process_state == "RUNNING")
+                })
+                .unwrap_or(false);
+            let left_stopped = !still_running || stop_one_live(state, ue_id).is_ok();
             record_activity_event(
                 state,
                 ue_id,
                 "restore",
                 "FAILED",
-                json!({ "error": &error }),
+                json!({ "error": &error, "left_stopped": left_stopped }),
             );
             Err(error)
         }
     }
 }
 
-/// 0.39.10 — observe the UE until `REGISTERED` and `ACTIVE`, at most `limit`.
+/// 0.39.10 — observe the UE until `REGISTERED` and `ACTIVE`, at most `limit`;
+/// `timeout_code` otherwise.
 fn wait_for_registered_and_active(
     state: &AppState,
     ue_id: &str,
     limit: std::time::Duration,
+    timeout_code: &str,
 ) -> Result<UeObservation, String> {
     let started = std::time::Instant::now();
     loop {
@@ -15977,7 +16087,7 @@ fn wait_for_registered_and_active(
             return Ok(observation);
         }
         if started.elapsed() >= limit {
-            return Err("RESTORE_STATE_NOT_OBSERVED".into());
+            return Err(timeout_code.into());
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
