@@ -15,6 +15,8 @@
 // passent.
 import { chromium } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 
 const HEADING_MS = 30_000;
 const STEPS = [
@@ -156,7 +158,9 @@ async function run(found) {
   return report;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Lancé directement (chemin encodé et liens résolus), pas importé par un test.
+const direct = process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+if (direct) {
   try {
     const report = await run(options(process.argv.slice(2)));
     console.log(JSON.stringify(report));
