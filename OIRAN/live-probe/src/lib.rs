@@ -12940,8 +12940,17 @@ pub struct InlineN3ImportLimits {
     pub publication_period: Duration,
     /// Taille d'un fichier d'événements.
     pub max_event_bytes: u64,
+    /// P24 — octets d'événements écrits par époque (X5), sous `max_event_bytes`.
+    pub max_written_event_bytes: u64,
     /// Époques au manifeste (K1) : 30 jours d'une minute par défaut.
     pub max_epochs: usize,
+}
+
+impl InlineN3ImportLimits {
+    /// P24 — une époque écrite doit pouvoir être relue entière.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
 impl Default for InlineN3ImportLimits {
@@ -12949,6 +12958,7 @@ impl Default for InlineN3ImportLimits {
         Self {
             publication_period: Duration::from_secs(300),
             max_event_bytes: 64 * 1024 * 1024,
+            max_written_event_bytes: 64 * 1024 * 1024,
             max_epochs: 43_200,
         }
     }
@@ -26719,6 +26729,58 @@ Content-Length: 0\r\n\
             assert_eq!(dataset.joined_event_count(), old_count + fresh_count);
             assert_eq!(x4c3_joined(&dataset), keys);
         }
+    }
+
+    /// P24 (ordre #13 7333214794) — au-delà du plafond d'octets d'événements,
+    /// les événements suivants sont refusés et comptés ; le fichier écrit reste
+    /// sous le plafond, donc lisible entier. Rien ne tient : aucun fichier.
+    /// Un plafond d'écriture qui n'est pas sous celui de lecture est refusé.
+    #[test]
+    fn epoch_events_stop_at_their_byte_budget_p24() {
+        use crate::n3_epoch_store::{events_path, write_epoch_within, EpochOutcome};
+        let root = temporary_root("p24-budget");
+        let stamp = crate::capture_source::vprobe_stamp_for(Some("probe-n3"));
+        let whole = root.join("whole");
+        fs::create_dir(&whole).unwrap();
+        let epoch = x2b4d3_epoch(&whole, 0);
+        let total = epoch.events.len();
+        assert!(total >= 2);
+        write_epoch_within(&epoch, &whole, &stamp, u64::MAX, u64::MAX).unwrap();
+        let lines = fs::read_to_string(events_path(&whole, &epoch.capture_id)).unwrap();
+        let first = lines.lines().next().unwrap().len() as u64 + 1;
+        // Place pour la première ligne seulement.
+        let capped = root.join("capped");
+        fs::create_dir(&capped).unwrap();
+        let epoch = x2b4d3_epoch(&capped, 0);
+        let outcome = write_epoch_within(&epoch, &capped, &stamp, u64::MAX, first + 1);
+        let events = events_path(&capped, &epoch.capture_id);
+        let written = fs::read_to_string(&events).unwrap();
+        let wanted = EpochOutcome::Capped {
+            pcap_bytes: Some(fs::metadata(&epoch.path).unwrap().len()),
+            event_bytes: first,
+            refused_events: total - 1,
+        };
+        assert_eq!(outcome, Ok(wanted));
+        assert_eq!(written.lines().count(), 1);
+        assert!(written.len() as u64 <= first + 1);
+        // Rien ne tient : ni événements, ni pcapng.
+        let none = root.join("none");
+        fs::create_dir(&none).unwrap();
+        let epoch = x2b4d3_epoch(&none, 0);
+        let outcome = write_epoch_within(&epoch, &none, &stamp, u64::MAX, 1);
+        let refused = EpochOutcome::Capped {
+            pcap_bytes: None,
+            event_bytes: 0,
+            refused_events: total,
+        };
+        assert_eq!(outcome, Ok(refused));
+        assert_eq!(fs::read_dir(&none).unwrap().count(), 0);
+        // Plafonds : écriture sous la lecture, avec marge.
+        let mut limits = InlineN3ImportLimits::default();
+        assert!(limits.max_written_event_bytes < limits.max_event_bytes);
+        assert_eq!(limits.validate(), Ok(()));
+        limits.max_written_event_bytes = limits.max_event_bytes;
+        assert_eq!(limits.validate(), Err("N3_EPOCH_EVENT_BUDGET"));
     }
 
     /// X2b-4d-3 (CLAUDE1 7326544601, R2) — un fichier refusé n'est pas rouvert

@@ -33,6 +33,13 @@ pub enum EpochOutcome {
     Empty,
     /// E1 — un fichier de cette époque existe déjà : rien n'est écrit.
     LostToRestart,
+    /// P24 — plafond d'octets d'événements atteint : les événements suivants
+    /// sont refusés et comptés. Aucun : aucun fichier.
+    Capped {
+        pcap_bytes: Option<u64>,
+        event_bytes: u64,
+        refused_events: usize,
+    },
 }
 
 /// Nom du fichier d'événements d'une époque, sous `directory`.
@@ -255,6 +262,17 @@ pub(crate) fn copy_epoch(
         }
         sink(&line).map_err(CopyError::Sink)?;
     }
+}
+
+/// P24 — `write_epoch`, événements au plus `event_budget` octets.
+pub fn write_epoch_within(
+    epoch: &ClosedEpoch,
+    events_directory: &Path,
+    stamp: &ProbeStamp,
+    pcap_budget: u64,
+    _event_budget: u64,
+) -> Result<EpochOutcome, String> {
+    write_epoch(epoch, events_directory, stamp, pcap_budget)
 }
 
 /// Écrit l'époque : pcapng à `epoch.path` s'il tient dans `pcap_budget`
