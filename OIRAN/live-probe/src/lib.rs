@@ -13852,6 +13852,31 @@ fn expand_session_evidence_ids_disk(
     Ok(())
 }
 
+/// P23 — âge au-delà duquel le temporaire d'une écriture atomique est
+/// abandonné.
+const ATOMIC_WRITE_GRACE: Duration = Duration::from_secs(600);
+
+/// P23 — temporaire d'`atomic_write_inner` (`.<nom>.<pid>.<ms>.<n>.tmp`),
+/// récent ou de date illisible : une écriture peut être en cours.
+fn is_recent_atomic_write(path: &Path, name: &str) -> bool {
+    let inner = name.strip_prefix('.');
+    let inner = inner.and_then(|rest| rest.strip_suffix(".tmp"));
+    let Some(inner) = inner else {
+        return false;
+    };
+    let mut parts = inner.rsplitn(4, '.');
+    let numbers = parts.by_ref().take(3).all(|part| {
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    if !numbers || parts.next().is_none_or(str::is_empty) {
+        return false;
+    }
+    let modified = fs::metadata(path).and_then(|metadata| metadata.modified());
+    let now = SystemTime::now();
+    let age = modified.ok().and_then(|at| now.duration_since(at).ok());
+    age.is_none_or(|age| age < ATOMIC_WRITE_GRACE)
+}
+
 /// 2.7.21 (issue #10 comment 6653514332, ANR2 recette): remove every
 /// never-committed artifact under `<base>` at worker startup, but leave
 /// the committed `dataset/` subtree STRICTLY byte-identical.
@@ -13937,6 +13962,14 @@ fn clean_continuous_import_root(base: &Path) -> Result<CompactionReport, String>
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            // P23 (ordre #13 7332653104, CLAUDE1 7332739228) — le temporaire
+            // d'une écriture atomique en cours (`job.json` par le registre,
+            // `import_state.json` par l'ancien fil) reste : l'effacer ferait
+            // échouer son `rename` (ENOENT). Seul un temporaire abandonné,
+            // plus vieux que `ATOMIC_WRITE_GRACE`, part.
+            if is_recent_atomic_write(&path, name) {
+                continue;
+            }
             if name.ends_with(".tmp")
                 || name.ends_with(".compact-tmp")
                 || name.ends_with(".spool")
@@ -18213,6 +18246,38 @@ mod tests {
         assert_eq!(final_state.seen_checksums.len(), 3);
 
         manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+    }
+
+    /// P23 (ordre #13 7332653104, CLAUDE1 7332739228) — le nettoyage de
+    /// démarrage d'un worker n'efface pas le temporaire d'une écriture
+    /// atomique en cours dans sa base (`job.json` par le registre,
+    /// `import_state.json` par l'ancien fil) : arrêté entre l'écriture et le
+    /// `rename`, l'écrivain reprend et réussit. Un tel temporaire vieux d'une
+    /// heure (arrêt brutal) et les autres temporaires partent comme avant.
+    #[test]
+    fn startup_cleanup_spares_a_write_in_progress_p23() {
+        let root = temporary_root("p23-write");
+        let base = root.join(CONTINUOUS_CAPTURE_ID);
+        fs::create_dir_all(&base).unwrap();
+        let pid = std::process::id();
+        let job = base.join(format!(".job.json.{pid}.1.1.tmp"));
+        let state = base.join(format!(".import_state.json.{pid}.1.2.tmp"));
+        let crashed = base.join(".job.json.1.1.3.tmp");
+        let other = base.join("import_state.json.tmp");
+        for path in [&job, &state, &crashed, &other] {
+            fs::write(path, b"{}").unwrap();
+        }
+        let hour_ago = SystemTime::now() - Duration::from_secs(3_600);
+        let file = fs::File::options().write(true).open(&crashed).unwrap();
+        file.set_modified(hour_ago).unwrap();
+        drop(file);
+        clean_continuous_import_root(&base).unwrap();
+        let kept = job.is_file() && state.is_file();
+        assert!(kept, "écriture en cours effacée");
+        assert!(!crashed.exists() && !other.exists());
+        // Les écrivains reprennent : leur `rename` réussit.
+        assert!(fs::rename(&job, base.join("job.json")).is_ok());
+        assert!(fs::rename(&state, base.join("import_state.json")).is_ok());
     }
 
     /// 2.7.21 (issue #10 comment 6653514332): `clean_continuous_import_root`

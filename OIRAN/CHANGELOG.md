@@ -182,6 +182,10 @@
 
 ## Unreleased — RTP loss and jitter, decoder-rtp 0.3.3 (RTP-1, order #10 7325441600)
 
+## Unreleased — startup cleanup spares a job.json write in progress, P23 (order #13 7332653104)
+
+- A worker's startup cleanup no longer removes the temporary file of an atomic write in progress in its base (`job.json` by the registry, `import_state.json` by the previous worker thread after a quick stop and restart), whose `rename` then failed with ENOENT. Such a temporary older than ten minutes is still removed as abandoned; other files as before.
+
 ## oiran-api 2.26.4 — the local worker keeps its vTAP reading (P20, order #10 7326042179)
 
 - `polaris.toml`: `inherit_vtap = true` on the local probe keeps the vTAP reading of an installation without the file (`OIRAN_VTAP_OUT_DIRS`, otherwise `/var/lib/oiran/vtap`, whatever the probe of the manifests). Refused on another probe, or when any vTAP probe is declared. Absent, a file without a vTAP probe stops that reading, as before. An older version ignores the key and stops it.
@@ -189,6 +193,10 @@
 ## oiran-api 2.26.4 — the captures of the reference dataset are found (P17/P19, order #10 7325752713)
 
 - Versioned reference dataset: the 64 packet references of `oiran_events.jsonl` cite `datasets/…`, from the API storage directory as the call flow does, instead of `OIRAN/datasets/…`, which was never found. Event identities do not depend on this path. No code served in production changes.
+
+## oiran-api 2.26.4 — version of live-probe unchanged by derogation (order #10 7327406316)
+
+- `live-probe`: code changed (P20, P21), version kept at 0.7.21 by derogation of the cœur, because a new version changes the reuse key of the call flows and would rebuild them all at the first publication, while no decoded result changes and the code acts only with a `polaris.toml`. The first lot that changes a decoded result of `live-probe` changes its version.
 
 ## oiran-api 2.26.4 — a refused vTAP worker leaves no state (P21, order #10 7326951282)
 
