@@ -204,6 +204,12 @@ pub fn check_mirror(sys_class_net: &Path, device: &str) -> Result<(), String> {
             return refused(why);
         }
     }
+    // X5-d3b2 (CLAUDE1 7338319035 §1) — ARPHRD_ETHER seulement : l'écrivain
+    // décode un en-tête Ethernet.
+    let kind = std::fs::read_to_string(directory.join("type")).unwrap_or_default();
+    if kind.trim() != "1" {
+        return Err(format!("N3_SOURCE_LINK: {device} ({})", kind.trim()));
+    }
     Ok(())
 }
 

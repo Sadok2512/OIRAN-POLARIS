@@ -2505,6 +2505,24 @@ impl CaptureManager {
         n3_writer::check_mirror(&plan.sys_class_net, &plan.device)?;
         let probe = plan.probe_id.clone();
         let base = ContinuousWorkerId::for_probe(&self.root, &probe).base;
+        // X5-d3b2 (CLAUDE1 7338319035 §2) — l'écrivain précédent finit d'abord,
+        // au plus `lock_wait` ; sinon rien ne démarre.
+        if let Some(worker) = self.continuous_worker_for_base(&base) {
+            let state = self.worker_state(&worker)?;
+            let mut runs = state.n3_writer_run.lock().unwrap();
+            if let Some(previous) = runs.take() {
+                previous.stop.store(true, Ordering::Release);
+                let deadline = Instant::now() + plan.timing.lock_wait;
+                while !previous.handle.is_finished() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if !previous.handle.is_finished() {
+                    *runs = Some(previous);
+                    return Err("N3_WRITER_STILL_RUNNING".into());
+                }
+                let _ = previous.handle.join();
+            }
+        }
         let epochs = base.join("epochs");
         // Une seule interface lue, Ethernet (AF_PACKET), comme le lien du pcap.
         let config = n3_inline::InlineN3Config::for_probe(
@@ -2517,9 +2535,11 @@ impl CaptureManager {
         );
         n3_inline::InlineN3::new(config.clone())?;
         let job = self.start_inline_n3_import_for_probe(&probe, import, import_limits)?;
-        let stop_reader = |error: String| {
-            let _ = self.stop(&job.capture_id, "n3-writer");
-            Err(error)
+        // Au nom du propriétaire du job : un autre acteur serait refusé, et le
+        // lecteur resterait actif. Un refus d'arrêt n'est jamais jeté.
+        let stop_reader = |error: String| match self.stop(&job.capture_id, &job.owner) {
+            Ok(_) => Err(error),
+            Err(refused) => Err(format!("{error}; N3_READER_NOT_STOPPED: {refused}")),
         };
         let worker = match self.continuous_worker_for_base(&base) {
             Some(worker) => worker,
@@ -2537,6 +2557,10 @@ impl CaptureManager {
         let stamp = capture_source::vprobe_stamp_for(Some(&probe));
         let (limits, timing) = (plan.writer, plan.timing);
         let name = format!("n3-writer-{probe}");
+        // X5-d3b2 — drapeau propre à l'écrivain, levé par `stop` ; le lecteur
+        // ne le remet jamais à zéro.
+        let writer_stop = Arc::new(AtomicBool::new(false));
+        let (runs, own_stop) = (Arc::clone(&state), Arc::clone(&writer_stop));
         let spawned = thread::Builder::new().name(name).spawn(move || {
             let mut open = || {
                 let inline = n3_inline::InlineN3::new(config.clone())?;
@@ -2548,7 +2572,7 @@ impl CaptureManager {
                 let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
                 elapsed.map_or(0, |elapsed| elapsed.as_nanos() as i128)
             };
-            let (stop, refusals) = (&state.stop, &state.n3_writer_lock_refusals);
+            let (stop, refusals) = (&*own_stop, &state.n3_writer_lock_refusals);
             loop {
                 let source = source.as_mut();
                 let publish = &mut publish;
@@ -2577,7 +2601,11 @@ impl CaptureManager {
             }
         });
         match spawned {
-            Ok(_) => Ok(job),
+            Ok(handle) => {
+                let stop = writer_stop;
+                *runs.n3_writer_run.lock().unwrap() = Some(WriterRun { stop, handle });
+                Ok(job)
+            }
             Err(error) => stop_reader(display_error(error)),
         }
     }
@@ -3044,9 +3072,12 @@ impl CaptureManager {
         }
         // M3d-2c-i — tout worker continu inscrit s'arrête par ce chemin.
         if let Some(worker) = self.continuous_worker_for_capture(capture_id) {
-            self.worker_state(&worker)?
-                .stop
-                .store(true, Ordering::Release);
+            let state = self.worker_state(&worker)?;
+            state.stop.store(true, Ordering::Release);
+            // X5-d3b2 — l'écrivain de la sonde N3 s'arrête avec son worker.
+            if let Some(run) = state.n3_writer_run.lock().unwrap().as_ref() {
+                run.stop.store(true, Ordering::Release);
+            }
             self.update(capture_id, |job| {
                 job.state = CaptureState::Stopping;
                 job.stop_reason = Some("OPERATOR_REQUEST".into());

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Ethernet sources, own writer stop, reader stopped as its owner, step X5-d3b2a (CLAUDE1 #13 7338319035)
+
+- `check_mirror` also requires an Ethernet link (`/sys/class/net/<dev>/type` = 1, else `N3_SOURCE_LINK`): the writer decodes an Ethernet header. The writer thread stops on its own flag, raised by `CaptureManager::stop`, which a reader restart never resets; a new start first raises it on the previous writer and waits for its thread, at most `lock_wait`, else nothing starts (`N3_WRITER_STILL_RUNNING`). X5-d3a defect fixed: a started reader is stopped under the job owner, as `stop` requires, instead of an actor it refused; a refused stop is no longer discarded (`N3_READER_NOT_STOPPED` joins the error).
+
 ## Unreleased — writer poll and held lock, step X5-d3b1 (order #13 7337502207, CLAUDE1 7338156561)
 
 - `InlineN3ProbePlan::validate`: a writer poll of 30 s or more (`MAX_WRITER_POLL`) is refused (`N3_WRITER_POLL`), so a sound writer never reads `stale`; checked before anything starts. A writer whose lock is still held by the previous one beyond the wait is counted (`InlineN3Status::writer_lock_refusals`, absent at zero) and asked again until the worker stops, never given up in silence.
