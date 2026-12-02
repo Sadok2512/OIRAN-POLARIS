@@ -121,8 +121,9 @@ impl JoinSource {
 /// X5-c2 — choix d'un cycle de jointure, et ce qu'il laisse.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct JoinPlan {
-    /// À joindre, les plus anciennes d'abord : `(nom, époque)`.
-    pub to_join: Vec<(String, String)>,
+    /// Candidates, les plus anciennes d'abord : `(nom, époque)`. Le plafond
+    /// par cycle compte les jointures réussies (CLAUDE1 7337962353 §2).
+    pub candidates: Vec<(String, String)>,
     /// Comptes du cycle.
     pub counts: JoinCounts,
 }
@@ -139,27 +140,25 @@ pub struct JoinCounts {
 }
 
 /// X5-c2 (A2, CLAUDE1 7337395482) — parmi les époques publiées, triées de la
-/// plus ancienne à la plus récente : les `max_epochs` dernières seulement, au
-/// plus `max_per_cycle`, jamais une époque déjà jointe ni hors rétention
-/// (`oldest` : identité de la coupure, à la seconde). Identités de même sonde
-/// et de largeur fixe : l'ordre du texte est celui du temps.
+/// plus ancienne à la plus récente : les `max_epochs` dernières seulement,
+/// jamais une époque déjà jointe ni hors rétention (`oldest` : identité de la
+/// coupure, à la seconde). Identités de même sonde et de largeur fixe : l'ordre
+/// du texte est celui du temps.
 pub(crate) fn join_plan(
     published: &[(String, String)],
     max_epochs: usize,
-    max_per_cycle: usize,
     oldest: Option<&str>,
     joined: &dyn Fn(&str) -> bool,
 ) -> JoinPlan {
     let older = published.len().saturating_sub(max_epochs);
     let retained = |epoch: &str| oldest.is_none_or(|oldest| epoch >= oldest);
     let mut plan = JoinPlan::default();
-    // Preuve X5-c2 : ni plafond par cycle, ni comptes.
-    let _ = max_per_cycle;
+    // Preuve X5-c2 : aucun compte.
     for (index, (name, epoch)) in published.iter().enumerate() {
         if index < older || joined(name) || !retained(epoch) {
             continue;
         }
-        plan.to_join.push((name.clone(), epoch.clone()));
+        plan.candidates.push((name.clone(), epoch.clone()));
     }
     plan
 }
