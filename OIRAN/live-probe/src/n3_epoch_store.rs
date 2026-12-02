@@ -270,9 +270,47 @@ pub fn write_epoch_within(
     events_directory: &Path,
     stamp: &ProbeStamp,
     pcap_budget: u64,
-    _event_budget: u64,
+    event_budget: u64,
 ) -> Result<EpochOutcome, String> {
-    write_epoch(epoch, events_directory, stamp, pcap_budget)
+    if epoch.events.is_empty() {
+        return Ok(EpochOutcome::Empty);
+    }
+    let mut lines = String::new();
+    let mut kept = 0;
+    for event in &epoch.events {
+        let line = crate::stamped_event_line(event, stamp)?;
+        if (lines.len() + line.len() + 1) as u64 > event_budget {
+            break;
+        }
+        lines.push_str(&line);
+        lines.push('\n');
+        kept += 1;
+    }
+    let refused_events = epoch.events.len() - kept;
+    if refused_events == 0 {
+        return write_epoch(epoch, events_directory, stamp, pcap_budget);
+    }
+    // Une époque sans événement n'a pas de pcapng à citer.
+    if kept == 0 {
+        let capped = EpochOutcome::Capped {
+            pcap_bytes: None,
+            event_bytes: 0,
+            refused_events,
+        };
+        return Ok(capped);
+    }
+    let outcome = write_lines(epoch, events_directory, &lines, pcap_budget)?;
+    Ok(match outcome {
+        EpochOutcome::Written {
+            pcap_bytes,
+            event_bytes,
+        } => EpochOutcome::Capped {
+            pcap_bytes,
+            event_bytes,
+            refused_events,
+        },
+        other => other,
+    })
 }
 
 /// Écrit l'époque : pcapng à `epoch.path` s'il tient dans `pcap_budget`
@@ -297,6 +335,22 @@ pub fn write_epoch(
     for event in &epoch.events {
         lines.push_str(&crate::stamped_event_line(event, stamp)?);
         lines.push('\n');
+    }
+    write_lines(epoch, events_directory, &lines, pcap_budget)
+}
+
+/// Écrit le pcapng puis les lignes d'événements déjà marquées.
+fn write_lines(
+    epoch: &ClosedEpoch,
+    events_directory: &Path,
+    lines: &str,
+    pcap_budget: u64,
+) -> Result<EpochOutcome, String> {
+    let events = events_path(events_directory, &epoch.capture_id);
+    for path in [&epoch.path, &events] {
+        if path.symlink_metadata().is_ok() {
+            return Ok(EpochOutcome::LostToRestart);
+        }
     }
     let pcap = epoch.packets.encode();
     let pcap_bytes = (pcap.len() as u64 <= pcap_budget).then_some(pcap.len() as u64);

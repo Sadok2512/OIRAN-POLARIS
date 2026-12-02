@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — per-epoch event byte budget, step P24 (order #13 7333214794)
+
+- `n3_epoch_store::write_epoch_within`: events of an in-line N3 epoch are written up to a byte budget; the following ones are refused and counted (`EpochOutcome::Capped`), so the file stays readable whole. Nothing fits: nothing is written. `InlineN3ImportLimits::max_written_event_bytes` (56 MiB by default) must stay under `max_event_bytes` (64 MiB), checked when an epoch worker starts. Nothing writes epochs yet (X5).
+
 ## Unreleased — keys of the removed joined copies, step X4c-3e (programme X, Sadok 7328013381)
 
 - A `joined:` key leaves the control manifest together with the joined copy that the retention removes, in the same publication. No effect while nothing is joined.

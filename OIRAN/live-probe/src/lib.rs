@@ -2472,6 +2472,7 @@ impl CaptureManager {
         if self.probe_identity.source_root(probe_id).is_some() {
             return Err("N3_INLINE_PROBE_SOURCE".into());
         }
+        limits.validate()?;
         let worker = self.register_continuous_worker(probe_id)?;
         let epochs = worker.base.join("epochs");
         config.source_root = epochs.clone();
@@ -12949,6 +12950,9 @@ pub struct InlineN3ImportLimits {
 impl InlineN3ImportLimits {
     /// P24 — une époque écrite doit pouvoir être relue entière.
     pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_written_event_bytes >= self.max_event_bytes {
+            return Err("N3_EPOCH_EVENT_BUDGET");
+        }
         Ok(())
     }
 }
@@ -12958,7 +12962,8 @@ impl Default for InlineN3ImportLimits {
         Self {
             publication_period: Duration::from_secs(300),
             max_event_bytes: 64 * 1024 * 1024,
-            max_written_event_bytes: 64 * 1024 * 1024,
+            // Un huitième de marge sous la lecture (M3-A : 64 Mo au maximum).
+            max_written_event_bytes: 56 * 1024 * 1024,
             max_epochs: 43_200,
         }
     }
