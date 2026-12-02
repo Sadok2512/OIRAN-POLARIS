@@ -11501,6 +11501,10 @@ async fn restore_scenario_definition(
 #[derive(Deserialize)]
 struct CloneScenarioDefinitionInput {
     target_id: String,
+    /// 0.39.11 (c) — « Cloner en TCP » : le trafic UDP 5G du clone passe en
+    /// TCP autorisé.
+    #[serde(default)]
+    as_tcp: bool,
 }
 
 async fn clone_scenario_definition(
@@ -11513,10 +11517,16 @@ async fn clone_scenario_definition(
         return error;
     }
     let mut catalog = state.scenario_catalog.lock().unwrap();
-    match state
-        .scenario_definition_store
-        .clone_definition(&mut catalog, &id, &input.target_id)
-    {
+    let cloned = if input.as_tcp {
+        state
+            .scenario_definition_store
+            .clone_definition_as_tcp(&mut catalog, &id, &input.target_id)
+    } else {
+        state
+            .scenario_definition_store
+            .clone_definition(&mut catalog, &id, &input.target_id)
+    };
+    match cloned {
         Ok(definition) => (
             StatusCode::CREATED,
             Json(scenario_definition_view(

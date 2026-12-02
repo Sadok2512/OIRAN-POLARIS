@@ -8,7 +8,7 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Card, PageHeader } from '@/components/mockup';
 import { useUes } from '@/data/queries';
-import { useCreateScenarioDefinition, useScenarioDefinitions } from '@/data/scenarioApi';
+import { useCloneScenarioDefinition, useCreateScenarioDefinition, useScenarioDefinitions } from '@/data/scenarioApi';
 import { polarisApi } from '@/data/polarisClient';
 import { useCreateLiveGrant } from '@/data/liveGrantApi';
 import type { WireScenarioDefinition, WireScenarioStep } from '@/scenarios/wireCodec';
@@ -81,6 +81,30 @@ export function LabScenariosPage() {
   const [callBusy, setCallBusy] = useState(false);
 
   const list = useMemo(() => (defs.data?.items ?? []).filter(isListed), [defs.data]);
+  // 0.39.11 (c) (cœur #13 7361097836) — user definitions whose 5G traffic
+  // declares UDP: shown with their reason and « Cloner en TCP ».
+  const clone = useCloneScenarioDefinition();
+  const udpUser = useMemo(
+    () =>
+      (defs.data?.items ?? []).filter(
+        (d) =>
+          !d.id.startsWith('tpl-') &&
+          d.rat !== 'LTE' &&
+          (d as { execution_block_reason?: string | null }).execution_block_reason === 'TRAFFIC_UDP_NOT_MEASURED_ON_5G',
+      ),
+    [defs.data],
+  );
+  async function cloneAsTcp(d: WireScenarioDefinition) {
+    setMsg(null);
+    const targetId = `${d.id}-tcp`.slice(0, 64);
+    try {
+      const created = await clone.mutateAsync({ id: d.id, targetId, asTcp: true });
+      setMsg(`« ${created.name} » créé en TCP.`);
+    } catch (error) {
+      const e = error as { code?: string; message?: string };
+      setMsg(`Clonage refusé — ${reasonFr(e.code) || e.message || 'erreur'}`);
+    }
+  }
   const calls = useMemo(() => callScenarios(list), [list]);
   const [callDefId, setCallDefId] = useState('');
   const voiceDef = calls.find((d) => d.id === callDefId) ?? calls[0];
@@ -198,6 +222,25 @@ export function LabScenariosPage() {
               ))}
             </ul>
           </Card>
+
+          {udpUser.length > 0 && (
+            <Card className="p-4 flex flex-col gap-2" data-testid="lab-udp-5g">
+              <h2 className="text-ep-lg font-semibold">Non exécutables en 5G</h2>
+              {udpUser.map((d) => (
+                <div key={d.id} className="flex flex-wrap items-center gap-2 text-ep-sm">
+                  <span>{`${d.name} — UDP non mesurable en 5G`}</span>
+                  <button
+                    type="button"
+                    className="h-8 px-3 rounded-md border border-line font-semibold disabled:text-mute"
+                    disabled={clone.isPending}
+                    onClick={() => void cloneAsTcp(d)}
+                  >
+                    Cloner en TCP
+                  </button>
+                </div>
+              ))}
+            </Card>
+          )}
 
           <Card className="p-4 flex flex-col gap-2" data-testid="lab-call">
             <h2 className="text-ep-lg font-semibold">Appel voix entre 2 UE</h2>

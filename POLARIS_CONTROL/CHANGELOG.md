@@ -19,6 +19,10 @@
   - subscriber not verified;
   - 5G UE with no executable 5G scenario: « aucun scénario exécutable ».
   Guard: `lab.test.tsx` « 0.39.11 (b) », red at the proof `test(control): proof 0.39.11 (3)`.
+- **(c) « Cloner en TCP ».** After (a0) the system templates are TCP. A **user** 5G definition whose traffic declares UDP is never rewritten (operator data). It stays non executable with its reason, and the scenarios page lists it under « Non exécutables en 5G » with a « Cloner en TCP » action.
+  - `POST /scenario-definitions/:id/clone` takes `as_tcp: true` (`clone_definition_as_tcp`): every `traffic_ul`/`traffic_dl` step declaring UDP, nested ones included, becomes TCP with `tcp_authorized`. The clone is named « <name> (TCP) » and keeps its `source_definition_id`. The source is untouched.
+  - A definition without 5G UDP traffic, or an LTE one, is refused with `SCENARIO_CLONE_TCP_NOT_APPLICABLE`. Without `as_tcp` the clone is unchanged.
+  - Guards: `clone_as_tcp_rewrites_udp_5g_traffic_steps_0_39_11` and `lab.test.tsx` « 0.39.11 (c) », red at the proof `test(control): proof 0.39.11 (4)`.
 - Guard updated, with reason: `a_stored_udp_5g_traffic_step_is_not_executable_0_39_11` expected `SUPPORTED` for the stored UDP copy and now expects `BACKEND_REQUIRED`, which is the fix itself.
 - Guards: `a_stored_udp_5g_traffic_step_is_not_executable_0_39_11`, `an_invalid_stored_definition_is_not_executable_0_39_11`, and `lab.test.tsx` « 0.39.11 — a non-executable 5G scenario is greyed… », all red at the proof `test(control): proof 0.39.11`.
 

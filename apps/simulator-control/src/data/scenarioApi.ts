@@ -133,10 +133,11 @@ export function useCloneScenarioDefinition() {
   const client = useQueryClient();
   return useMutation({
     // The backend requires the new definition id: { "target_id": "..." }.
-    mutationFn: ({ id, targetId }: { id: string; targetId: string }) =>
+    // 0.39.11 (c) — `asTcp`: « Cloner en TCP » (UDP 5G traffic becomes TCP).
+    mutationFn: ({ id, targetId, asTcp }: { id: string; targetId: string; asTcp?: boolean }) =>
       polarisApi<WireScenarioDefinition>(`/scenario-definitions/${id}/clone`, {
         method: 'POST',
-        body: JSON.stringify({ target_id: targetId }),
+        body: JSON.stringify(asTcp ? { target_id: targetId, as_tcp: true } : { target_id: targetId }),
       }),
     onSuccess: async () => {
       await client.invalidateQueries({ queryKey: ['polaris', 'scenario-definitions'] });

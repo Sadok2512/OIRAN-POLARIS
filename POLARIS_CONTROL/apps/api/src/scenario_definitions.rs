@@ -351,17 +351,49 @@ impl ScenarioDefinitionStore {
         source_id: &str,
         target_id: &str,
     ) -> Result<ScenarioDefinition, String> {
+        self.clone_definition_with(catalog, source_id, target_id, false)
+    }
+
+    /// 0.39.11 (c) (cœur #13 7361097836, plan CLAUDE1 7360873718) — clone
+    /// d'une définition 5G dont des étapes de trafic déclarent UDP (non
+    /// mesurable en 5G) : ces étapes passent en TCP autorisé, le reste est
+    /// copié tel quel. La source n'est jamais réécrite.
+    pub fn clone_definition_as_tcp(
+        &self,
+        catalog: &mut ScenarioCatalog,
+        source_id: &str,
+        target_id: &str,
+    ) -> Result<ScenarioDefinition, String> {
+        self.clone_definition_with(catalog, source_id, target_id, true)
+    }
+
+    fn clone_definition_with(
+        &self,
+        catalog: &mut ScenarioCatalog,
+        source_id: &str,
+        target_id: &str,
+        as_tcp: bool,
+    ) -> Result<ScenarioDefinition, String> {
         let source = catalog
             .definitions
             .iter()
             .find(|item| item.id == source_id)
             .cloned()
             .ok_or("SCENARIO_DEFINITION_NOT_FOUND")?;
+        let (name, steps) = if as_tcp {
+            let mut steps = source.steps.clone();
+            if source.rat == "LTE" || udp_traffic_steps_to_tcp(&mut steps) == 0 {
+                return Err("SCENARIO_CLONE_TCP_NOT_APPLICABLE".into());
+            }
+            (format!("{} (TCP)", source.name), steps)
+        } else {
+            (format!("{} (clone)", source.name), source.steps.clone())
+        };
         let mutation = ScenarioMutation {
             id: target_id.into(),
-            name: format!("{} (clone)", source.name),
+            name,
             loop_count: source.loop_count,
-            steps: source.steps,
+            steps,
             rat: Some(source.rat.clone()),
             simulator: Some(source.simulator.clone()),
             description: Some(source.description.clone()),
@@ -405,18 +437,24 @@ impl ScenarioDefinitionStore {
     }
 }
 
-impl ScenarioDefinitionStore {
-    /// 0.39.11 (c) (cœur #13 7361097836, plan CLAUDE1 7360873718) — clone
-    /// d'une définition 5G dont des étapes de trafic déclarent UDP, ces
-    /// étapes passées en TCP autorisé. Preuve : non implémenté.
-    pub fn clone_definition_as_tcp(
-        &self,
-        _catalog: &mut ScenarioCatalog,
-        _source_id: &str,
-        _target_id: &str,
-    ) -> Result<ScenarioDefinition, String> {
-        Err("NOT_IMPLEMENTED".into())
+/// 0.39.11 (c) — passe en TCP autorisé chaque étape `traffic_ul`/`traffic_dl`
+/// (imbriquée comprise) qui déclare UDP ; rend le nombre d'étapes changées.
+fn udp_traffic_steps_to_tcp(steps: &mut [ScenarioStep]) -> usize {
+    let mut changed = 0;
+    for step in steps {
+        changed += udp_traffic_steps_to_tcp(&mut step.steps);
+        let udp = matches!(step.step_type.as_str(), "traffic_ul" | "traffic_dl")
+            && matches!(
+                step.parameters.get("protocol"),
+                Some(ParameterSpec::Fixed { fixed }) if fixed.as_str() == Some("UDP")
+            );
+        if udp {
+            step.parameters.insert("protocol".into(), fixed("TCP"));
+            step.parameters.insert("tcp_authorized".into(), fixed(true));
+            changed += 1;
+        }
     }
+    changed
 }
 
 fn reject_name_version_conflict(
