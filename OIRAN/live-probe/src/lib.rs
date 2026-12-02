@@ -3645,6 +3645,7 @@ impl CaptureManager {
         let mut status = InlineN3Status {
             pending: state.n3_pending.load(Ordering::Relaxed),
             beyond_limit: state.n3_epochs_beyond_limit.load(Ordering::Relaxed),
+            writer: state.n3_writer.lock().unwrap().clone(),
             ..InlineN3Status::default()
         };
         for (_, code) in state.n3_epochs_refused.lock().unwrap().values() {
@@ -3661,6 +3662,18 @@ impl CaptureManager {
             status.published = inline.filter(|value| value.starts_with(prefix)).count();
         }
         Some(status)
+    }
+
+    /// X5-c — dernier état de l'écrivain de la sonde N3 du worker `worker`.
+    pub fn publish_n3_writer_status(
+        &self,
+        worker: &ContinuousWorkerId,
+        status: n3_writer::WriterStatus,
+    ) -> Result<(), String> {
+        let state = self.worker_state(worker)?;
+        // Preuve X5-c : l'état n'est pas retenu.
+        drop((state, status));
+        Ok(())
     }
 
     /// M3d-3b (ordre #10 7314905888 §2) — tous les workers inscrits, avec leur
@@ -13083,6 +13096,10 @@ pub struct InlineN3Status {
     pub refused: BTreeMap<String, usize>,
     /// Époques au-delà du plafond du manifeste, au dernier cycle.
     pub beyond_limit: usize,
+    /// X5-c — écrivain de la sonde, s'il a publié un état. Absent : forme
+    /// inchangée.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer: Option<n3_writer::WriterStatus>,
 }
 
 /// 0.7.0 — bilan d'une rétention incrémentale.
@@ -14048,6 +14065,8 @@ struct WorkerState {
     n3_join: Mutex<Vec<n3_epoch_store::JoinSource>>,
     /// X4c-3b — refus de jointure du dernier cycle, par code.
     n3_join_refused: Mutex<BTreeMap<String, usize>>,
+    /// X5-c — dernier état publié par l'écrivain de la sonde N3.
+    n3_writer: Mutex<Option<n3_writer::WriterStatus>>,
     /// X2b-4d-3b — époques refusées : état du fichier au refus, et code. Comptées
     /// une fois, rouvertes seulement si le fichier change (R2).
     n3_epochs_refused: Mutex<BTreeMap<String, (Option<(u64, i64, i64)>, &'static str)>>,
@@ -14145,6 +14164,7 @@ impl Default for WorkerState {
             n3_epochs_refused: Mutex::new(BTreeMap::new()),
             n3_join: Mutex::new(Vec::new()),
             n3_join_refused: Mutex::new(BTreeMap::new()),
+            n3_writer: Mutex::new(None),
             n3_epochs_read: AtomicU64::new(0),
             n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize::new(0),
             inline_n3: AtomicBool::new(false),
@@ -27188,6 +27208,44 @@ Content-Length: 0\r\n\
         assert_eq!(status(), Some(wanted));
         let local = bench.manager.local_continuous_worker();
         assert_eq!(bench.manager.inline_n3_status(&local), None);
+    }
+
+    /// X5-c (ordre #13 7337502207) — l'état de l'écrivain arrive dans les comptes
+    /// du worker d'époques ; sans écrivain, leur forme ne change pas.
+    #[test]
+    fn the_writer_status_reaches_the_epoch_worker_counts_x5c() {
+        let bench = N3EpochBench::new("x5c-status");
+        bench.state.inline_n3.store(true, Ordering::SeqCst);
+        let worker = bench.manager.continuous_worker_for_base(&bench.base);
+        let worker = worker.unwrap();
+        let status = || bench.manager.inline_n3_status(&worker).unwrap();
+        let json = serde_json::to_value(status()).unwrap();
+        let keys = json.as_object().unwrap().keys();
+        let keys = keys.cloned().collect::<Vec<_>>();
+        assert_eq!(keys, ["beyond_limit", "pending", "published", "refused"]);
+        let root = temporary_root("x5c-writer");
+        let error = Err("LIVE_SOURCE_SOCKET".to_owned());
+        let (writer, _) = x5a_run(&root, X5A_ALL, &[0], error);
+        let manager = &bench.manager;
+        let published = manager.publish_n3_writer_status(&worker, writer.status());
+        assert_eq!(published, Ok(()));
+        let reported = status().writer;
+        assert_eq!(reported.as_ref(), Some(&writer.status()));
+        let reported = reported.unwrap();
+        assert_eq!(reported.state, "terminated");
+        assert_eq!(reported.error.as_deref(), Some("LIVE_SOURCE_SOCKET"));
+        assert_eq!(reported.counters.epochs_written, 1);
+        let json = serde_json::to_value(status()).unwrap();
+        assert_eq!(json["writer"]["state"], "terminated");
+        assert_eq!(json["writer"]["counters"]["epochs_written"], 1);
+        // Un worker inconnu est refusé.
+        let local = bench.manager.local_continuous_worker();
+        let unknown = ContinuousWorkerId {
+            capture_id: "continuous-absent".into(),
+            ..local
+        };
+        let refused = manager.publish_n3_writer_status(&unknown, writer.status());
+        assert!(refused.is_err());
     }
 
     /// X2b-4 (R4, ordre #10 7326951282) — rien de neuf : le répertoire n'est plus

@@ -64,6 +64,17 @@ pub enum WriterState {
     Terminated(String),
 }
 
+/// X5-c (ordre #13 7337502207) — état publié de l'écrivain, pour `/health`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct WriterStatus {
+    /// `running`, `ended` ou `terminated`.
+    pub state: &'static str,
+    /// Erreur de la source qui l'a terminé.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub counters: WriterCounters,
+}
+
 /// Écrivain d'une sonde N3 en ligne.
 pub struct EpochWriter {
     inline: InlineN3,
@@ -100,6 +111,19 @@ impl EpochWriter {
 
     pub fn state(&self) -> &WriterState {
         &self.state
+    }
+
+    pub fn status(&self) -> WriterStatus {
+        let (state, error) = match &self.state {
+            WriterState::Running => ("running", None),
+            WriterState::Ended => ("ended", None),
+            WriterState::Terminated(error) => ("terminated", Some(error.clone())),
+        };
+        WriterStatus {
+            state,
+            error,
+            counters: self.counters.clone(),
+        }
     }
 
     pub fn inline(&self) -> &InlineN3 {
