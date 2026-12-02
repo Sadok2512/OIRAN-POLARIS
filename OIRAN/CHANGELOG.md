@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — writer poll and held lock, step X5-d3b1 (order #13 7337502207, CLAUDE1 7338156561)
+
+- `InlineN3ProbePlan::validate`: a writer poll of 30 s or more (`MAX_WRITER_POLL`) is refused (`N3_WRITER_POLL`), so a sound writer never reads `stale`; checked before anything starts. A writer whose lock is still held by the previous one beyond the wait is counted (`InlineN3Status::writer_lock_refusals`, absent at zero) and asked again until the worker stops, never given up in silence.
+
 ## Unreleased — an in-line N3 probe starts with its writer, step X5-d3a (order #13 7337502207)
 
 - `CaptureManager::start_inline_n3_probe`: checks that the interface is a mirror (`n3_writer::check_mirror`: never a bridge, a bridge port, an enslaved link or a `br-oiran-*` lab bridge, `N3_SOURCE_NOT_MIRROR`; an unusable name, `N3_SOURCE_DEVICE`), checks the configuration built by `InlineN3Config::for_probe` (one Ethernet interface), starts the epoch reader worker, opens the source, then runs the writer in its own thread (`run_writer`), stopped with the worker and publishing its status in the worker counts. Fail-closed: nothing starts, or the started reader is stopped. The writer takes its pseudonym key as an `Arc`. Nothing calls it yet outside the tests (X5-d3b).

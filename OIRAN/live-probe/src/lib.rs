@@ -2548,18 +2548,32 @@ impl CaptureManager {
                 let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
                 elapsed.map_or(0, |elapsed| elapsed.as_nanos() as i128)
             };
-            let source = source.as_mut();
-            let stop = &state.stop;
-            let run = n3_writer::run_writer(&mut open, source, &mut publish, stop, &now, timing);
-            if let Err(error) = run {
+            let (stop, refusals) = (&state.stop, &state.n3_writer_lock_refusals);
+            loop {
+                let source = source.as_mut();
+                let publish = &mut publish;
+                let run = n3_writer::run_writer(&mut open, source, publish, stop, &now, timing);
+                let Err(error) = run else {
+                    break;
+                };
+                // Le précédent tient encore le verrou : compté, et redemandé tant
+                // que le worker n'est pas arrêté (CLAUDE1 7338156561).
+                let held = error == "N3_WRITER_LOCK_HELD" && !stop.load(Ordering::Acquire);
+                if held {
+                    refusals.fetch_add(1, Ordering::Relaxed);
+                }
                 eprintln!(
                     "{}",
                     serde_json::json!({
                         "event": "N3_WRITER_NOT_STARTED",
                         "probe_id": probe,
                         "error": error,
+                        "asked_again": held,
                     })
                 );
+                if !held {
+                    break;
+                }
             }
         });
         match spawned {

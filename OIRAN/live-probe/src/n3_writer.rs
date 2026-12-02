@@ -167,7 +167,9 @@ pub const MAX_WRITER_POLL: Duration = Duration::from_secs(30);
 impl InlineN3ProbePlan {
     /// X5-d3b — refus d'un plan dont l'écrivain paraîtrait muet.
     pub fn validate(&self) -> Result<(), String> {
-        // Preuve X5-d3b : tout est accepté.
+        if self.timing.poll >= MAX_WRITER_POLL {
+            return Err("N3_WRITER_POLL".into());
+        }
         Ok(())
     }
 }
