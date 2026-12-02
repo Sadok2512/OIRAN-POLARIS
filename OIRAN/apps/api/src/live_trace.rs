@@ -1820,14 +1820,6 @@ fn is_subscriber_scoped_key(name: &str, value: &str, pseudonymized: bool) -> boo
     pseudonymized || name.ends_with("_pseudonym") || value.starts_with("evt-")
 }
 
-/// 2.21.103 (ordre #9 7046282778, défaut ANR2 #10 7045891820) — vrai si le
-/// message PFCP est de **niveau nœud** (Heartbeat, Association, PFD
-/// Management) et ne porte PAS une session abonné. Ces messages sont exclus
-/// de la trace abonné : ANR2 a mesuré que 99,92 % des 22 769 PFCP d'une
-/// trace voix étaient des Heartbeat d'association N4 sans portée abonné,
-/// rejoués par le routage via IE values communes apprises (recovery_time_ntp,
-/// node_id). La liste est explicite — l'ajout d'un nouveau type PFCP côté
-/// décodeur n'autorise pas automatiquement son routage s'il est node-level.
 /// 2.27.1 (cœur #13 7359127817 A, audit CLAUDE2 7359271489) — technologie
 /// annoncée par `ue_info`. Avant : `interface.starts_with('S')`, donc SBI
 /// (plan 5G) annonçait `LTE` et une trace 5G s'affichait en colonnes LTE.
@@ -1840,6 +1832,14 @@ fn live_technology(interface: &str) -> &'static str {
     }
 }
 
+/// 2.21.103 (ordre #9 7046282778, défaut ANR2 #10 7045891820) — vrai si le
+/// message PFCP est de **niveau nœud** (Heartbeat, Association, PFD
+/// Management) et ne porte PAS une session abonné. Ces messages sont exclus
+/// de la trace abonné : ANR2 a mesuré que 99,92 % des 22 769 PFCP d'une
+/// trace voix étaient des Heartbeat d'association N4 sans portée abonné,
+/// rejoués par le routage via IE values communes apprises (recovery_time_ntp,
+/// node_id). La liste est explicite — l'ajout d'un nouveau type PFCP côté
+/// décodeur n'autorise pas automatiquement son routage s'il est node-level.
 /// 2.21.157 — prédicat de l'écart des PFCP de niveau nœud, extrait sans
 /// changement de `route_event_with` (2.21.103 / 2.21.113) pour être aussi
 /// compté par l'amorçage.
