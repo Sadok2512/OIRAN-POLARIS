@@ -2,6 +2,10 @@
 
 Format: SemVer. Pre-release suffix `-dev` indicates this is cut from main.
 
+## 2.14.9 — 2026-12-02 — Packet Analyzer ne tombe plus sur un statut absent (P22)
+
+- `StatusBadge` affiche UNKNOWN pour une valeur absente, nulle ou non textuelle au lieu de lever une erreur. Défaut déjà présent en 2.10.2 : un élément décodé sans `status` texte faisait tomber Packet Analyzer.
+
 ## 2.14.8 — 2026-12-01 — Carte des sondes (bundle 3c)
 
 - Le bundle Analyzer affiche la carte des sondes.
