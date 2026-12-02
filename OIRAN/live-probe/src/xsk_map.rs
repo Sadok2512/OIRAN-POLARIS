@@ -33,13 +33,35 @@ pub struct MapInfo {
 
 /// Refus d'une carte qui n'est pas une XSKMAP à clés et valeurs de 4 octets,
 /// ou trop petite pour `queue`.
-pub fn check_map(_info: &MapInfo, _queue: u32) -> Result<(), &'static str> {
+pub fn check_map(info: &MapInfo, queue: u32) -> Result<(), &'static str> {
+    if info.map_type != BPF_MAP_TYPE_XSKMAP || info.key_size != 4 || info.value_size != 4 {
+        return Err("XSK_MAP_KIND");
+    }
+    if queue >= info.max_entries {
+        return Err("XSK_MAP_QUEUE");
+    }
     Ok(())
 }
 
 /// R4 — refus d'une interface qui n'est pas un miroir possible, lue sous
-/// `net` (`/sys/class/net` de l'espace réseau courant).
-pub fn check_mirror(_net: &Path, _device: &str) -> Result<(), &'static str> {
+/// `net` (`/sys/class/net` de l'espace réseau courant : dans un espace privé,
+/// `/sys` doit y être remonté). Absente, pont, port de pont, esclave d'un
+/// maître quelconque, ou `br-oiran-*` : refus.
+pub fn check_mirror(net: &Path, device: &str) -> Result<(), &'static str> {
+    let plain =
+        !device.is_empty() && !device.contains(['/', '\0']) && device != "." && device != "..";
+    if !plain || device.starts_with("br-oiran") {
+        return Err("XSK_NOT_A_MIRROR");
+    }
+    let link = net.join(device);
+    if !link.is_dir() {
+        return Err("XSK_MIRROR_ABSENT");
+    }
+    for part in ["bridge", "brport", "master"] {
+        if link.join(part).symlink_metadata().is_ok() {
+            return Err("XSK_NOT_A_MIRROR");
+        }
+    }
     Ok(())
 }
 

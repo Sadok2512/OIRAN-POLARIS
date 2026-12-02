@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — XSK registration, mirror refusal and redirection bench, step X4b-3 (programme X, order #13 7329992018)
+
+- `live_probe::xsk_map`: registers an XSK socket in the pinned `xsks` map of X4a (checked as an XSKMAP first), removed on drop. A bridge, a bridge port, an enslaved link or `br-oiran-*` is never a mirror, whatever the configuration says; `XskSource::open` now refuses them.
+- `examples/xsk_redirect_check` and `xdp-n3/bpf/redirect-check.sh`: redirection guard (R1) in a private namespace, with the `return XDP_PASS` mutation expected red. **It attaches a program to a private veth: not to be run without Sadok's attach agreement.**
+
 ## Unreleased — AF_XDP socket source, copy mode, step X4b-2 (programme X, order #13 7329733226)
 
 - `live_probe::xsk_source::XskSource`: UMEM, fill and RX rings mapped, bound in copy mode with need-wakeup, read in batches each with its own time. Refused without a declared mirror. Falls back to AF_PACKET only when the kernel or driver lacks the feature. Nothing opens it, nothing attaches a program; its trial waits for Sadok's attach agreement.
