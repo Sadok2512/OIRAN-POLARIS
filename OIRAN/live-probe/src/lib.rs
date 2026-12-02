@@ -17671,7 +17671,8 @@ mod tests {
         file.set_modified(hour_ago).unwrap();
         drop(file);
         clean_continuous_import_root(&base).unwrap();
-        assert!(job.is_file() && state.is_file(), "écriture en cours effacée");
+        let kept = job.is_file() && state.is_file();
+        assert!(kept, "écriture en cours effacée");
         assert!(!crashed.exists() && !other.exists());
         // Les écrivains reprennent : leur `rename` réussit.
         assert!(fs::rename(&job, base.join("job.json")).is_ok());
