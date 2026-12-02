@@ -190,6 +190,35 @@ describe('LabUeMonitorPage — 0.36.1 (ANR2 FAIL 0.36.0)', () => {
     expect(run[3].detail).toContain('1.3 Mo reçus');
   });
 
+  // 0.39.10 (cœur #13 7357039049) — real cycle and restore are shown; a step only observed,
+  // preserved or restored is never shown as OK.
+  it('shows the real cycle, the restore and the honest statuses', () => {
+    expect(toneFor('OBSERVED')).toBe('run');
+    expect(toneFor('PRESERVED')).toBe('run');
+    expect(toneFor('RESTORED')).toBe('run');
+    expect(toneFor('OK')).toBe('ok');
+    expect(toneFor('NOT_OBSERVED')).not.toBe('run');
+    const cycled = lastRun([
+      { detail: { process_state: 'STOPPED', pdu_state: 'INACTIVE' }, epoch_s: 1, kind: 'cycle_stop', outcome: 'OK' },
+      { detail: {}, epoch_s: 2, kind: 'live_start', outcome: 'OK' },
+      { detail: { already_running: true, registration_state: 'REGISTERED' }, epoch_s: 3, kind: 'registration', outcome: 'OK' },
+      { detail: { dnn: 'internet' }, epoch_s: 4, kind: 'pdu_establish', outcome: 'OK' },
+      { detail: { pdu_state: 'INACTIVE', process_state: 'STOPPED' }, epoch_s: 5, kind: 'detach', outcome: 'OK' },
+      { detail: { process_state: 'RUNNING', registration_state: 'REGISTERED', pdu_session_state: 'ACTIVE' }, epoch_s: 6, kind: 'restore', outcome: 'RESTORED' },
+    ]);
+    expect(cycled.map((r) => r.label)).toEqual(['Arrêt de l’UE (cycle)', 'Démarrage UE', 'RRC + enregistrement 5G', 'Session PDU', 'Détachement', 'Remise en service']);
+    expect(cycled[5].detail).toBe('RUNNING · REGISTERED · PDU ACTIVE');
+    const shared = lastRun([
+      { detail: {}, epoch_s: 1, kind: 'live_start', outcome: 'OK' },
+      { detail: { already_running: true, registration_state: 'REGISTERED' }, epoch_s: 2, kind: 'registration', outcome: 'OBSERVED' },
+      { detail: { dnn: 'internet', already_present: true }, epoch_s: 3, kind: 'pdu_establish', outcome: 'OBSERVED' },
+      { detail: { process_state: 'RUNNING', registration_state: 'REGISTERED', preexisting_ue_preserved: true }, epoch_s: 4, kind: 'detach', outcome: 'PRESERVED' },
+    ]);
+    expect(shared[1].detail).toBe('UE déjà démarrée, état constaté');
+    expect(shared[2].detail).toBe('DNN internet · déjà présente');
+    expect(shared[3].detail).toBe('UE préexistante conservée · RUNNING');
+  });
+
   it('keeps polling while SSE is open and shows the last run', async () => {
     class FakeES {
       static OPEN = 1;

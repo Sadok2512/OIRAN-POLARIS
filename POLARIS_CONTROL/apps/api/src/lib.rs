@@ -26862,6 +26862,425 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         assert!(control.established_pdus.lock().unwrap().is_empty());
     }
 
+    /// 0.39.10 (cœur #13 7357039049) — faux runtime qui suit un vrai cycle :
+    /// `launch` rend l'UE active et visible du gNB, `stop` l'arrête. Chaque
+    /// geste est journalisé dans l'ordre (`launch:`, `stop:`, `deregister:`,
+    /// `release:`).
+    struct CyclingUeRuntime {
+        inner: FakeLiveUeRuntime,
+        running: Mutex<BTreeSet<String>>,
+        actions: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl CyclingUeRuntime {
+        fn new(running: &[&str]) -> (Self, Arc<Mutex<Vec<String>>>) {
+            let actions = Arc::new(Mutex::new(Vec::new()));
+            let runtime = Self {
+                inner: control_03910_fake_runtime(running),
+                running: Mutex::new(running.iter().map(|ue| (*ue).to_string()).collect()),
+                actions: actions.clone(),
+            };
+            (runtime, actions)
+        }
+
+        fn handle(ue_id: &str) -> String {
+            let digit = ue_id.chars().last().unwrap_or('0');
+            format!("container:{}", digit.to_string().repeat(64))
+        }
+    }
+
+    impl UeRuntime for CyclingUeRuntime {
+        fn verify_provisioning(
+            &self,
+            profiles: &[UeProfileSpec],
+        ) -> Result<BTreeMap<String, String>, String> {
+            self.inner.verify_provisioning(profiles)
+        }
+
+        fn approve_launch(
+            &self,
+            profile: &UeProfileSpec,
+            profile_sha256: &str,
+        ) -> Result<LiveLaunchSpec, String> {
+            self.inner.approve_launch(profile, profile_sha256)
+        }
+
+        fn launch(&self, spec: &LiveLaunchSpec) -> Result<String, UeLaunchFailure> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("launch:{}", spec.ue_id));
+            self.running.lock().unwrap().insert(spec.ue_id.clone());
+            Ok(Self::handle(&spec.ue_id))
+        }
+
+        fn discover(&self, spec: &LiveLaunchSpec) -> Result<Option<String>, String> {
+            Ok(self
+                .running
+                .lock()
+                .unwrap()
+                .contains(&spec.ue_id)
+                .then(|| Self::handle(&spec.ue_id)))
+        }
+
+        fn observe_owned(
+            &self,
+            spec: &LiveLaunchSpec,
+            handle: &str,
+        ) -> Result<UeObservation, String> {
+            if !self.running.lock().unwrap().contains(&spec.ue_id) {
+                return Ok(UeObservation {
+                    process_state: "STOPPED".into(),
+                    registration_state: "DEREGISTERED".into(),
+                    pdu_session_state: "INACTIVE".into(),
+                    ue_ip: None,
+                });
+            }
+            self.inner.observe_owned(spec, handle)
+        }
+
+        fn observe_shared(&self) -> Result<UeObservation, String> {
+            self.inner.observe_shared()
+        }
+
+        fn owns(&self, spec: &LiveLaunchSpec, handle: &str) -> bool {
+            self.inner.owns(spec, handle)
+        }
+
+        fn stop(&self, spec: &LiveLaunchSpec, _: &str) -> Result<(), String> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("stop:{}", spec.ue_id));
+            self.running.lock().unwrap().remove(&spec.ue_id);
+            Ok(())
+        }
+
+        fn snapshot_gnb_contexts(&self) -> Result<Vec<GnbUeContext>, String> {
+            Ok(self
+                .running
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|ue_id| {
+                    let numeric_id = ue_id.trim_start_matches("UE-").parse::<u32>().ok()?;
+                    Some(GnbUeContext {
+                        ue_id: numeric_id,
+                        ran_ngap_id: 1_000 + numeric_id,
+                        amf_ngap_id: 2_000 + i64::from(numeric_id),
+                    })
+                })
+                .collect())
+        }
+
+        fn establish_pdu(
+            &self,
+            job: &simulator_controller::UeJob,
+            profile: &UeProfileSpec,
+            timeout_seconds: u64,
+            cancel: &AtomicBool,
+        ) -> Result<(), String> {
+            self.inner
+                .establish_pdu(job, profile, timeout_seconds, cancel)
+        }
+
+        fn release_pdu(
+            &self,
+            job: &simulator_controller::UeJob,
+            _: u64,
+            _: &AtomicBool,
+        ) -> Result<(), String> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("release:{}", job.ue_id));
+            Ok(())
+        }
+
+        fn release_pdu_dnn(
+            &self,
+            job: &simulator_controller::UeJob,
+            dnn: &str,
+            _: u64,
+            _: &AtomicBool,
+        ) -> Result<(), String> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("release:{}:{dnn}", job.ue_id));
+            Ok(())
+        }
+
+        fn deregister_switch_off(&self, job: &simulator_controller::UeJob) -> Result<(), String> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("deregister:{}", job.ue_id));
+            Ok(())
+        }
+
+        fn resolve_traffic_target(
+            &self,
+            job: &simulator_controller::UeJob,
+            destination: &str,
+        ) -> Result<VerifiedTrafficTarget, String> {
+            self.inner.resolve_traffic_target(job, destination)
+        }
+    }
+
+    fn control_03910_step(index: usize, step_type: &str, dnn: Option<&str>) -> ResolvedStep {
+        ResolvedStep {
+            index,
+            step_type: step_type.into(),
+            scenario_loop_iteration: 1,
+            scenario_loop_count: 1,
+            step_loop_iteration: 1,
+            step_loop_count: 1,
+            parameters: dnn
+                .map(|dnn| BTreeMap::from([("dnn".to_string(), json!(dnn))]))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn control_03910_last_outcome(test_state: &AppState, ue_id: &str, kind: &str) -> String {
+        test_state
+            .activity_events
+            .snapshot(ue_id)
+            .into_iter()
+            .rev()
+            .find(|event| event.kind == kind)
+            .map(|event| event.outcome)
+            .unwrap_or_else(|| panic!("no {kind} event for {ue_id}"))
+    }
+
+    fn control_03910_fake_runtime(launched: &[&str]) -> FakeLiveUeRuntime {
+        FakeLiveUeRuntime {
+            stopped: Arc::new(Mutex::new(Vec::new())),
+            launched: Arc::new(Mutex::new(
+                launched.iter().map(|ue| (*ue).to_string()).collect(),
+            )),
+            fail_observation: false,
+            fail_verification: false,
+            fail_stop: false,
+            fail_policy_route_cleanup: None,
+        }
+    }
+
+    fn control_03910_position(actions: &[String], action: &str) -> usize {
+        actions
+            .iter()
+            .position(|item| item == action)
+            .unwrap_or_else(|| panic!("{action} was never called: {actions:?}"))
+    }
+
+    fn control_03910_registry_state(
+        test_state: &AppState,
+        ue_id: &str,
+    ) -> (String, String, String) {
+        let job = test_state
+            .multi_ue
+            .lock()
+            .unwrap()
+            .snapshot()
+            .into_iter()
+            .find(|job| job.ue_id == ue_id)
+            .unwrap();
+        (
+            job.process_state,
+            job.registration_state,
+            job.pdu_session_state,
+        )
+    }
+
+    /// (a) Une UE partagée RUNNING mais **non** enregistrée ne donne jamais
+    /// `registration OK` : l'état est lu, et l'étape échoue avec sa cause.
+    #[test]
+    fn control_03910_running_unregistered_ue_is_never_registration_ok() {
+        let mut test_state = state();
+        prepare_owned_traffic_target(&test_state, "UE-01", true);
+        test_state.ue_runtime = Arc::new(DelayedRegistrationRuntime {
+            inner: control_03910_fake_runtime(&["UE-01"]),
+            observations: AtomicU64::new(0),
+        });
+        let control = definition_control_for(&["UE-01"]);
+
+        let result = execute_live_definition_step(
+            &test_state,
+            &control_03910_step(0, "ue_start", None),
+            &["UE-01".into()],
+            &control,
+        );
+
+        assert_eq!(result.unwrap_err(), "REGISTRATION_NOT_OBSERVED");
+        assert_eq!(
+            control_03910_last_outcome(&test_state, "UE-01", "registration"),
+            "FAILED"
+        );
+    }
+
+    /// (b) Une UE déjà RUNNING et possédée par Control est réellement
+    /// cyclée : Deregistration, arrêt, puis démarrage ; `registration OK`
+    /// n'arrive qu'après ce démarrage.
+    #[test]
+    fn control_03910_running_owned_ue_is_really_cycled_by_ue_start() {
+        let mut test_state = state();
+        prepare_owned_traffic_target(&test_state, "UE-05", true);
+        let (runtime, actions) = CyclingUeRuntime::new(&["UE-05"]);
+        test_state.ue_runtime = Arc::new(runtime);
+        let control = definition_control_for(&["UE-05"]);
+
+        execute_live_definition_step(
+            &test_state,
+            &control_03910_step(0, "ue_start", None),
+            &["UE-05".into()],
+            &control,
+        )
+        .unwrap();
+
+        let actions = actions.lock().unwrap().clone();
+        let deregistered = control_03910_position(&actions, "deregister:UE-05");
+        let stopped = control_03910_position(&actions, "stop:UE-05");
+        let launched = control_03910_position(&actions, "launch:UE-05");
+        assert!(deregistered < stopped && stopped < launched, "{actions:?}");
+        let events = test_state.activity_events.snapshot("UE-05");
+        let started = events
+            .iter()
+            .rposition(|event| event.kind == "live_start" && event.outcome == "OK")
+            .expect("a real start");
+        let registration = events
+            .iter()
+            .rposition(|event| event.kind == "registration")
+            .expect("a registration event");
+        assert!(registration > started);
+        assert_eq!(events[registration].outcome, "OK");
+        assert!(control.started_ues.lock().unwrap().contains("UE-05"));
+    }
+
+    /// (c) Après le cycle, `detach` est réel, puis l'UE est remise dans son
+    /// état d'avant le scénario (`restore`, REGISTERED et ACTIVE observés).
+    #[test]
+    fn control_03910_detach_is_real_then_restores_the_preexisting_ue() {
+        let mut test_state = state();
+        prepare_owned_traffic_target(&test_state, "UE-05", true);
+        let (runtime, actions) = CyclingUeRuntime::new(&["UE-05"]);
+        test_state.ue_runtime = Arc::new(runtime);
+        let control = definition_control_for(&["UE-05"]);
+        let ue_ids = ["UE-05".to_string()];
+
+        for (index, step_type, dnn) in [
+            (0, "ue_start", None),
+            (1, "pdu_establish", Some("internet")),
+            (4, "detach", None),
+        ] {
+            execute_live_definition_step(
+                &test_state,
+                &control_03910_step(index, step_type, dnn),
+                &ue_ids,
+                &control,
+            )
+            .unwrap();
+        }
+
+        let actions = actions.lock().unwrap().clone();
+        let launches = actions
+            .iter()
+            .filter(|item| *item == "launch:UE-05")
+            .count();
+        let stops = actions.iter().filter(|item| *item == "stop:UE-05").count();
+        assert_eq!((stops, launches), (2, 2), "{actions:?}");
+        assert_eq!(
+            control_03910_last_outcome(&test_state, "UE-05", "pdu_establish"),
+            "OK"
+        );
+        let events = test_state.activity_events.snapshot("UE-05");
+        let detached = events
+            .iter()
+            .rposition(|event| event.kind == "detach" && event.outcome == "OK")
+            .expect("a real detach");
+        let restored = events
+            .iter()
+            .rposition(|event| event.kind == "restore" && event.outcome == "RESTORED")
+            .expect("a restore");
+        assert!(restored > detached);
+        assert_eq!(
+            control_03910_registry_state(&test_state, "UE-05"),
+            ("RUNNING".into(), "REGISTERED".into(), "ACTIVE".into())
+        );
+        assert!(!control.started_ues.lock().unwrap().contains("UE-05"));
+    }
+
+    /// (c bis) Un job en échec après le cycle remet aussi l'UE en service
+    /// au nettoyage.
+    #[test]
+    fn control_03910_failed_job_cleanup_restores_the_cycled_ue() {
+        let mut test_state = state();
+        prepare_owned_traffic_target(&test_state, "UE-05", true);
+        let (runtime, _actions) = CyclingUeRuntime::new(&["UE-05"]);
+        test_state.ue_runtime = Arc::new(runtime);
+        let control = definition_control_for(&["UE-05"]);
+
+        execute_live_definition_step(
+            &test_state,
+            &control_03910_step(0, "ue_start", None),
+            &["UE-05".into()],
+            &control,
+        )
+        .unwrap();
+        let errors = cleanup_definition_started_ues(&test_state, &control);
+
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            control_03910_last_outcome(&test_state, "UE-05", "restore"),
+            "RESTORED"
+        );
+        assert_eq!(
+            control_03910_registry_state(&test_state, "UE-05"),
+            ("RUNNING".into(), "REGISTERED".into(), "ACTIVE".into())
+        );
+    }
+
+    /// (d) Une UE partagée (non possédée par Control) n'est jamais arrêtée :
+    /// `registration OBSERVED`, `detach PRESERVED`, jamais OK.
+    #[test]
+    fn control_03910_shared_ue_is_observed_and_preserved_never_stopped() {
+        let mut test_state = state();
+        prepare_owned_traffic_target(&test_state, "UE-01", true);
+        let (runtime, actions) = CyclingUeRuntime::new(&["UE-01"]);
+        test_state.ue_runtime = Arc::new(runtime);
+        let control = definition_control_for(&["UE-01"]);
+        let ue_ids = ["UE-01".to_string()];
+
+        execute_live_definition_step(
+            &test_state,
+            &control_03910_step(0, "ue_start", None),
+            &ue_ids,
+            &control,
+        )
+        .unwrap();
+        assert_eq!(
+            control_03910_last_outcome(&test_state, "UE-01", "registration"),
+            "OBSERVED"
+        );
+        execute_live_definition_step(
+            &test_state,
+            &control_03910_step(4, "detach", None),
+            &ue_ids,
+            &control,
+        )
+        .unwrap();
+        assert_eq!(
+            control_03910_last_outcome(&test_state, "UE-01", "detach"),
+            "PRESERVED"
+        );
+        let actions = actions.lock().unwrap().clone();
+        assert!(
+            !actions
+                .iter()
+                .any(|item| item == "stop:UE-01" || item == "deregister:UE-01"),
+            "{actions:?}"
+        );
+    }
+
     #[test]
     fn control_03629_persists_initial_states_and_cumulative_started_ues() {
         let mut test_state = state();
