@@ -3645,7 +3645,13 @@ impl CaptureManager {
         let mut status = InlineN3Status {
             pending: state.n3_pending.load(Ordering::Relaxed),
             beyond_limit: state.n3_epochs_beyond_limit.load(Ordering::Relaxed),
-            writer: state.n3_writer.lock().unwrap().clone(),
+            // X5-d2 — un écrivain muet se lit `stale`.
+            writer: state
+                .n3_writer
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|status| status.as_seen_at(epoch_ms())),
             ..InlineN3Status::default()
         };
         for (_, code) in state.n3_epochs_refused.lock().unwrap().values() {
@@ -25982,6 +25988,185 @@ Content-Length: 0\r\n\
         assert_eq!(linked.map_err(|error| error.kind()), Ok(()));
     }
 
+    /// X5-d2 — ouverture d'un écrivain de production sous `directory`.
+    fn x5d2_open(
+        directory: &Path,
+    ) -> impl FnMut() -> Result<crate::n3_writer::EpochWriter, String> + '_ {
+        move || {
+            let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+            config.pcap_dir = directory.to_path_buf();
+            let inline = crate::n3_inline::InlineN3::new(config).unwrap();
+            let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
+            let key = PseudonymKey::from_bytes([7; 32]);
+            let events = directory.to_path_buf();
+            crate::n3_writer::EpochWriter::start(inline, events, stamp, key, X5A_ALL)
+        }
+    }
+
+    /// X5-d2 — une source qui rend les minutes `minutes`, puis sa fin.
+    fn x5d2_source(minutes: std::ops::Range<u64>) -> X5aSource {
+        X5aSource {
+            batches: minutes.map(x5a_minute).collect(),
+            end: Ok(()),
+            polls: 0,
+        }
+    }
+
+    const X5D2_TIMING: crate::n3_writer::WriterTiming = crate::n3_writer::WriterTiming {
+        poll: Duration::ZERO,
+        lock_wait: Duration::from_secs(10),
+        lock_retry: Duration::from_millis(20),
+    };
+
+    const X5D2_NOW: i128 = (X5A_START_S as i128 + 3_600) * 1_000_000_000;
+
+    /// X5-d2 (CLAUDE1 7337795570) — l'écrivain publie son état à chaque tour,
+    /// daté ; le dernier est celui qu'il rend.
+    #[test]
+    fn the_writer_run_publishes_every_turn_x5d2() {
+        use crate::n3_writer::run_writer;
+        let root = temporary_root("x5d2-turns");
+        let mut source = x5d2_source(0..2);
+        let mut published = Vec::new();
+        let stop = AtomicBool::new(false);
+        let outcome = run_writer(
+            &mut x5d2_open(&root),
+            &mut source,
+            &mut |status| published.push(status),
+            &stop,
+            &|| X5D2_NOW,
+            X5D2_TIMING,
+        );
+        assert_eq!((published.len(), source.polls), (3, 3));
+        let at = crate::n3_writer::millis(X5D2_NOW);
+        assert!(published.iter().all(|status| status.updated_at_ms == at));
+        let states = published.iter().map(|status| status.state);
+        assert_eq!(states.collect::<Vec<_>>(), ["running", "running", "ended"]);
+        let last = outcome.unwrap();
+        assert_eq!(last.counters.epochs_written, 2);
+        assert_eq!(published.last(), Some(&last));
+    }
+
+    /// X5-d2 — une source qui panique au premier tour.
+    struct X5d2Panic;
+
+    impl crate::packet_source::PacketSource for X5d2Panic {
+        fn poll(
+            &mut self,
+            _timeout: Duration,
+            _sink: &mut crate::packet_source::PacketSink<'_>,
+        ) -> Result<crate::packet_source::PollOutcome, String> {
+            panic!("X5-d2 : source en panique");
+        }
+
+        fn counters(&mut self) -> crate::packet_source::SourceCounters {
+            crate::packet_source::SourceCounters::default()
+        }
+    }
+
+    /// X5-d2 (P7) — un fil d'écrivain qui panique publie `terminated`, et rend
+    /// son verrou : la panique ne laisse pas `running` pour toujours.
+    #[test]
+    fn a_panicking_writer_publishes_terminated_x5d2() {
+        use crate::n3_writer::run_writer;
+        let root = temporary_root("x5d2-panic");
+        let mut published = Vec::new();
+        let stop = AtomicBool::new(false);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_writer(
+                &mut x5d2_open(&root),
+                &mut X5d2Panic,
+                &mut |status| published.push(status),
+                &stop,
+                &|| X5D2_NOW,
+                X5D2_TIMING,
+            )
+        }));
+        assert!(outcome.is_ok(), "la panique est restée dans l'écrivain");
+        let last = outcome.unwrap().unwrap();
+        let panic = Some("N3_WRITER_PANIC");
+        assert_eq!((last.state, last.error.as_deref()), ("terminated", panic));
+        assert_eq!(published, [last]);
+        assert!(x5d2_open(&root)().is_ok());
+    }
+
+    /// X5-d2 (CLAUDE1 7337998254) — un nouvel écrivain attend que l'ancien rende
+    /// le verrou, sans rien publier avant ; au-delà de l'attente, il est refusé
+    /// et ne publie rien.
+    #[test]
+    fn a_new_writer_waits_for_the_old_lock_x5d2() {
+        use crate::n3_writer::{run_writer, WriterLock, WriterTiming};
+        let root = temporary_root("x5d2-lock");
+        let held = WriterLock::acquire(&root).unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let at = Instant::now();
+            drop(held);
+            at
+        });
+        let mut first = None;
+        let stop = AtomicBool::new(false);
+        let outcome = run_writer(
+            &mut x5d2_open(&root),
+            &mut x5d2_source(0..1),
+            &mut |_| {
+                first.get_or_insert_with(Instant::now);
+            },
+            &stop,
+            &|| X5D2_NOW,
+            X5D2_TIMING,
+        );
+        let released = release.join().unwrap();
+        assert_eq!(outcome.map(|status| status.state), Ok("ended"));
+        assert!(first.unwrap() >= released);
+        // L'ancien tient le verrou au-delà de l'attente : refus, rien de publié.
+        let root = temporary_root("x5d2-held");
+        let held = WriterLock::acquire(&root).unwrap();
+        let mut published = 0;
+        let timing = WriterTiming {
+            lock_wait: Duration::from_millis(100),
+            ..X5D2_TIMING
+        };
+        let outcome = run_writer(
+            &mut x5d2_open(&root),
+            &mut x5d2_source(0..1),
+            &mut |_| published += 1,
+            &stop,
+            &|| X5D2_NOW,
+            timing,
+        );
+        assert_eq!(outcome.err().as_deref(), Some("N3_WRITER_LOCK_HELD"));
+        assert_eq!(published, 0);
+        drop(held);
+    }
+
+    /// X5-d2 — un arrêt demandé clôt et écrit les époques ouvertes, publie
+    /// `stopped` et ne relit plus la source.
+    #[test]
+    fn a_stopped_writer_writes_its_open_epochs_x5d2() {
+        use crate::n3_writer::run_writer;
+        let root = temporary_root("x5d2-stop");
+        let mut source = x5d2_source(0..5);
+        let stop = AtomicBool::new(false);
+        let mut published = Vec::new();
+        let outcome = run_writer(
+            &mut x5d2_open(&root),
+            &mut source,
+            &mut |status| {
+                stop.store(status.counters.packets >= 5, Ordering::Release);
+                published.push(status.state);
+            },
+            &stop,
+            &|| X5D2_NOW,
+            X5D2_TIMING,
+        );
+        assert_eq!(published, ["running", "stopped"]);
+        assert_eq!(source.polls, 1);
+        let last = outcome.unwrap();
+        assert_eq!(last.counters.epochs_written, 1);
+        assert!(x5a_files(&root, 0).2.exists());
+    }
+
     /// X2b-4d-3b — banc : worker de la sonde N3, sa base, ses époques.
     struct N3EpochBench {
         root: TempRoot,
@@ -27501,6 +27686,30 @@ Content-Length: 0\r\n\
         };
         let refused = manager.publish_n3_writer_status(&unknown, writer.status());
         assert!(refused.is_err());
+    }
+
+    /// X5-d2 (CLAUDE1 7337795570) — un écrivain `running` qui ne publie plus
+    /// depuis `WRITER_STALE_MS` se lit `stale` ; publié à l'instant, `running`.
+    #[test]
+    fn a_silent_writer_reads_stale_x5d2() {
+        use crate::n3_writer::{WriterStatus, WRITER_STALE_MS};
+        let bench = N3EpochBench::new("x5d2-stale");
+        bench.state.inline_n3.store(true, Ordering::SeqCst);
+        let worker = bench.manager.continuous_worker_for_base(&bench.base);
+        let worker = worker.unwrap();
+        let read = |updated_at_ms| {
+            let status = WriterStatus {
+                state: "running",
+                updated_at_ms,
+                ..WriterStatus::default()
+            };
+            let manager = &bench.manager;
+            manager.publish_n3_writer_status(&worker, status).unwrap();
+            let status = manager.inline_n3_status(&worker).unwrap();
+            status.writer.unwrap().state
+        };
+        assert_eq!(read(epoch_ms() - WRITER_STALE_MS - 1_000), "stale");
+        assert_eq!(read(epoch_ms()), "running");
     }
 
     /// X2b-4 (R4, ordre #10 7326951282) — rien de neuf : le répertoire n'est plus

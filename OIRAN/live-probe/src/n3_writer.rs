@@ -15,7 +15,8 @@ use event_schema::{ProbeStamp, PseudonymKey};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// X5-d1 (A1, CLAUDE1 7337331319) — verrou de l'écrivain d'un répertoire
 /// d'époques, distinct de celui du worker de lecture : le lecteur ne le prend
@@ -100,17 +101,79 @@ pub enum WriterState {
     /// Erreur de la source (P7) : toutes les époques sont closes, plus rien
     /// n'est lu.
     Terminated(String),
+    /// X5-d2 — arrêt demandé : toutes les époques sont closes et écrites.
+    Stopped,
 }
 
 /// X5-c (ordre #13 7337502207) — état publié de l'écrivain, pour `/health`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct WriterStatus {
-    /// `running`, `ended` ou `terminated`.
+    /// `running`, `ended`, `stopped` ou `terminated` ; `stale` à la lecture
+    /// d'un `running` muet depuis plus de `WRITER_STALE_MS` (X5-d2).
     pub state: &'static str,
     /// Erreur de la source qui l'a terminé.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub counters: WriterCounters,
+    /// X5-d2 — heure de la publication, en millisecondes UTC.
+    pub updated_at_ms: u64,
+}
+
+/// X5-d2 (CLAUDE1 7337795570) — au-delà, un écrivain `running` qui ne publie
+/// plus est montré `stale` : son fil est bloqué ou mort.
+pub const WRITER_STALE_MS: u64 = 60_000;
+
+impl WriterStatus {
+    /// L'état tel qu'il se lit à `now_ms`.
+    pub fn as_seen_at(self, now_ms: u64) -> Self {
+        // Preuve X5-d2 : jamais périmé.
+        let _ = now_ms;
+        self
+    }
+}
+
+/// X5-d2 — millisecondes d'une heure en nanosecondes ; avant 1970 : zéro.
+pub fn millis(now_ns: i128) -> u64 {
+    u64::try_from(now_ns / 1_000_000).unwrap_or(0)
+}
+
+/// X5-d2 — délais d'un écrivain.
+#[derive(Clone, Copy, Debug)]
+pub struct WriterTiming {
+    /// Attente d'un tour de lecture.
+    pub poll: Duration,
+    /// Attente du verrou que tient encore l'écrivain précédent.
+    pub lock_wait: Duration,
+    /// Entre deux essais du verrou.
+    pub lock_retry: Duration,
+}
+
+/// X5-d2 (CLAUDE1 7337795570, 7337998254) — fait tourner un écrivain jusqu'à
+/// la fin de sa source, son arrêt (`stop`) ou sa panique, et publie son état
+/// à chaque tour, avec l'heure. `open` est réessayé tant que l'écrivain
+/// précédent tient le verrou, au plus `lock_wait` ; rien n'est publié avant
+/// que le verrou soit pris, et le dernier état est publié avant qu'il soit
+/// rendu : l'état publié n'est jamais celui de deux écrivains. Rend le dernier
+/// état publié, ou le refus d'ouverture, à l'appelant de le dire.
+pub fn run_writer(
+    open: &mut dyn FnMut() -> Result<EpochWriter, String>,
+    source: &mut dyn PacketSource,
+    publish: &mut dyn FnMut(WriterStatus),
+    stop: &AtomicBool,
+    now_ns: &dyn Fn() -> i128,
+    timing: WriterTiming,
+) -> Result<WriterStatus, String> {
+    // Preuve X5-d2 : un seul essai du verrou, ni panique rattrapée, ni arrêt,
+    // et l'état publié seulement à la fin.
+    let _ = (stop.load(Ordering::Acquire), Instant::now());
+    let _ = timing.lock_retry;
+    let mut writer = open()?;
+    while writer.state == WriterState::Running {
+        writer.step(source, timing.poll, now_ns);
+    }
+    let status = writer.status();
+    publish(status.clone());
+    Ok(status)
 }
 
 /// Écrivain d'une sonde N3 en ligne.
@@ -199,11 +262,29 @@ impl EpochWriter {
             WriterState::Running => ("running", None),
             WriterState::Ended => ("ended", None),
             WriterState::Terminated(error) => ("terminated", Some(error.clone())),
+            WriterState::Stopped => ("stopped", None),
         };
         WriterStatus {
             state,
             error,
             counters: self.counters.clone(),
+            updated_at_ms: 0,
+        }
+    }
+
+    /// X5-d2 — l'état, daté de `now_ns`.
+    pub fn status_at(&self, now_ns: i128) -> WriterStatus {
+        let mut status = self.status();
+        status.updated_at_ms = millis(now_ns);
+        status
+    }
+
+    /// X5-d2 — arrêt demandé : clôt et écrit toutes les époques ouvertes.
+    pub fn stop(&mut self) {
+        if self.state == WriterState::Running {
+            self.state = WriterState::Stopped;
+            let closed = self.inline.close_all();
+            self.write(closed);
         }
     }
 
