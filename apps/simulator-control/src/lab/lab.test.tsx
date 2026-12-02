@@ -1,6 +1,6 @@
 // 0.36.0 — simplified lab pages: pure helpers + the run flow (grant → start → « En cours »).
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { LabUesPage, rowState } from './LabUes';
@@ -134,6 +134,43 @@ describe('LabUesPage run flow', () => {
     const greyed = (await screen.findByRole('option', { name: '5G SA Data UL — UDP 1 Mbit/s — UDP non mesurable en 5G' })) as HTMLOptionElement;
     expect(greyed.disabled).toBe(true);
     expect((screen.getByRole('option', { name: 'Données UL/DL' }) as HTMLOptionElement).disabled).toBe(false);
+  });
+
+  // 0.39.11 (a, per UE) (plan CLAUDE1 7360873718 (a), relecture 7361280306) —
+  // a scenario that does not start the UE needs it: traffic alone needs a
+  // running UE with an ACTIVE PDU session, detach alone a running UE.
+  // Otherwise it is greyed on that row with its reason, never offered.
+  it('0.39.11 (a, per UE) — traffic-only and detach-only scenarios are greyed on a stopped UE, offered on a running one', async () => {
+    const UL = { ...DATA, id: 'tpl-5g-data-ul', name: 'Data UL seul', steps: [{ type: 'traffic_ul', loop_count: 1, parameters: {} }] } as WireScenarioDefinition;
+    const DEREG = { ...DATA, id: 'tpl-5g-deregistration', name: 'Désenregistrement', steps: [{ type: 'detach', loop_count: 1, parameters: {} }] } as WireScenarioDefinition;
+    const ue = (id: string, up: boolean) => ({
+      id, subscriber_identity: null, subscription_status: 'VERIFIED', registration_state: up ? 'REGISTERED' : 'DEREGISTERED',
+      pdu_session: up ? 'ACTIVE' : 'NONE', process_state: up ? 'RUNNING' : 'STOPPED', ue_ip: null, traffic_state: 'IDLE',
+      last_event: null, controller_owned: true, technology: '5G SA', scenario_id: null,
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/ues')) {
+        return json(200, { items: [ue('UE-204', false), ue('UE-205', true)], configured_profiles: [], configured_count: 2, active_count: 1, registered_count: 1 });
+      }
+      if (url.endsWith('/scenario-definitions')) return json(200, { items: [DATA, UL, DEREG], total: 3, schema_version: 2 });
+      return json(200, {});
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/lab/ues']}>
+          <Routes><Route path="/lab/ues" element={<LabUesPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const stopped = within(await screen.findByTestId('lab-ue-row-UE-204'));
+    expect((stopped.getByRole('option', { name: 'Data UL seul — UE sans session PDU active' }) as HTMLOptionElement).disabled).toBe(true);
+    expect((stopped.getByRole('option', { name: 'Désenregistrement — UE arrêté' }) as HTMLOptionElement).disabled).toBe(true);
+    expect((stopped.getByRole('option', { name: 'Données UL/DL' }) as HTMLOptionElement).disabled).toBe(false);
+    const running = within(screen.getByTestId('lab-ue-row-UE-205'));
+    expect((running.getByRole('option', { name: 'Data UL seul' }) as HTMLOptionElement).disabled).toBe(false);
+    expect((running.getByRole('option', { name: 'Désenregistrement' }) as HTMLOptionElement).disabled).toBe(false);
   });
 
   // 0.39.11 (b) (cœur #13 7361097836, plan CLAUDE1 7360873718) — a UE that
