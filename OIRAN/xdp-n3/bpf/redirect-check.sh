@@ -56,8 +56,8 @@ try:
 except (ValueError, KeyError, TypeError):
     print("SANS-COMPTES", line[0])'
 }
-good=$(run "$1" "$5" | counts) || good="SANS-COMPTES"
-muted=$(run "$3" "$5" | counts) || muted="SANS-COMPTES"
+good=$(run "$1" "$5" | counts || true)
+muted=$(run "$3" "$5" | counts || true)
 echo "objet : $good (attendu 32 32 0 0 32)"
 echo "muté return XDP_PASS : $muted (attendu 32 0 0 32 32)"
 # Le rouge attendu a son motif : tout est passé au noyau, rien à la socket.
