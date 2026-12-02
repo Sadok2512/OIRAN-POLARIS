@@ -160,6 +160,18 @@ pub struct InlineN3ProbePlan {
     pub timing: WriterTiming,
 }
 
+/// X5-d3b (CLAUDE1 7338156561) — un tour de lecture reste loin de
+/// `WRITER_STALE_MS` : sinon un écrivain sain se lirait `stale`.
+pub const MAX_WRITER_POLL: Duration = Duration::from_secs(30);
+
+impl InlineN3ProbePlan {
+    /// X5-d3b — refus d'un plan dont l'écrivain paraîtrait muet.
+    pub fn validate(&self) -> Result<(), String> {
+        // Preuve X5-d3b : tout est accepté.
+        Ok(())
+    }
+}
+
 /// X5-d3a — ouverture de la source d'une sonde, dans le fil qui démarre.
 pub type SourceOpener = Box<dyn FnOnce() -> Result<Box<dyn PacketSource + Send>, String> + Send>;
 

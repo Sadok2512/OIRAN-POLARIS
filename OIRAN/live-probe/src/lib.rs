@@ -2501,6 +2501,7 @@ impl CaptureManager {
         import_limits: InlineN3ImportLimits,
         open_source: n3_writer::SourceOpener,
     ) -> Result<CaptureJob, String> {
+        plan.validate()?;
         n3_writer::check_mirror(&plan.sys_class_net, &plan.device)?;
         let probe = plan.probe_id.clone();
         let base = ContinuousWorkerId::for_probe(&self.root, &probe).base;
@@ -3725,6 +3726,7 @@ impl CaptureManager {
             pending: state.n3_pending.load(Ordering::Relaxed),
             beyond_limit: state.n3_epochs_beyond_limit.load(Ordering::Relaxed),
             // X5-d2 — un écrivain muet se lit `stale`.
+            writer_lock_refusals: state.n3_writer_lock_refusals.load(Ordering::Relaxed),
             writer: state
                 .n3_writer
                 .lock()
@@ -13195,6 +13197,14 @@ pub struct InlineN3Status {
     /// inchangée.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writer: Option<n3_writer::WriterStatus>,
+    /// X5-d3b — démarrages de l'écrivain refusés parce que le précédent tenait
+    /// encore le verrou ; redemandés. Zéro : absent.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub writer_lock_refusals: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// 0.7.0 — bilan d'une rétention incrémentale.
@@ -14164,6 +14174,8 @@ struct WorkerState {
     n3_writer: Mutex<Option<n3_writer::WriterStatus>>,
     /// X5-c2 — ce que le dernier cycle de jointure a laissé.
     n3_join_counts: Mutex<n3_epoch_store::JoinCounts>,
+    /// X5-d3b — refus de verrou de l'écrivain, redemandés.
+    n3_writer_lock_refusals: AtomicU64,
     /// X2b-4d-3b — époques refusées : état du fichier au refus, et code. Comptées
     /// une fois, rouvertes seulement si le fichier change (R2).
     n3_epochs_refused: Mutex<BTreeMap<String, (Option<(u64, i64, i64)>, &'static str)>>,
@@ -14263,6 +14275,7 @@ impl Default for WorkerState {
             n3_join_refused: Mutex::new(BTreeMap::new()),
             n3_writer: Mutex::new(None),
             n3_join_counts: Mutex::new(n3_epoch_store::JoinCounts::default()),
+            n3_writer_lock_refusals: AtomicU64::new(0),
             n3_epochs_read: AtomicU64::new(0),
             n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize::new(0),
             inline_n3: AtomicBool::new(false),
@@ -26364,6 +26377,67 @@ Content-Length: 0\r\n\
         let refused = manager.start_inline_n3_probe(plan, x5d3_import(&bench), limits, failing);
         assert_eq!(refused.err().as_deref(), Some("LIVE_SOURCE_OPEN"));
         wait_for(|| manager.get(capture).is_none_or(|job| !job.state.active()));
+    }
+
+    /// X5-d3b (CLAUDE1 7338156561) — un tour de lecture de 30 s ou plus est
+    /// refusé : un écrivain sain se lirait `stale`. Rien ne démarre.
+    #[test]
+    fn a_writer_poll_must_stay_under_stale_x5d3b() {
+        let bench = N3EpochBench::new("x5d3b-poll");
+        let sys = x5d3_sys(&bench.root);
+        let mut plan = x5d3_plan(&sys, "mirror0");
+        plan.timing.poll = Duration::from_secs(29);
+        assert_eq!(plan.validate(), Ok(()));
+        plan.timing.poll = crate::n3_writer::MAX_WRITER_POLL;
+        assert_eq!(plan.validate().err().as_deref(), Some("N3_WRITER_POLL"));
+        let manager = &bench.manager;
+        let (import, source) = (x5d3_import(&bench), x5d3_source(0..1));
+        let limits = InlineN3ImportLimits::default();
+        let started = manager.start_inline_n3_probe(plan, import, limits, source);
+        assert_eq!(started.err().as_deref(), Some("N3_WRITER_POLL"));
+        assert!(manager.get("continuous-oiran-vprobe-n3-01").is_none());
+    }
+
+    /// X5-d3b (CLAUDE1 7338156561) — un écrivain dont le verrou est encore tenu
+    /// au-delà de l'attente est compté et redemandé, puis démarre quand le
+    /// verrou est rendu ; il ne publie rien avant.
+    #[test]
+    fn a_held_writer_lock_is_counted_and_asked_again_x5d3b() {
+        if skip_if_disk_too_full("a_held_writer_lock_is_counted_and_asked_again_x5d3b") {
+            return;
+        }
+        let bench = N3EpochBench::new("x5d3b-lock");
+        let sys = x5d3_sys(&bench.root);
+        let held = crate::n3_writer::WriterLock::acquire(&bench.source.events_dir);
+        let held = held.unwrap();
+        let mut plan = x5d3_plan(&sys, "mirror0");
+        plan.timing.lock_wait = Duration::from_millis(100);
+        let manager = &bench.manager;
+        let (import, source) = (x5d3_import(&bench), x5d3_source(0..2));
+        let limits = InlineN3ImportLimits::default();
+        let started = manager.start_inline_n3_probe(plan, import, limits, source);
+        let capture = started.unwrap().capture_id;
+        let worker = manager.continuous_worker_for_base(&bench.base).unwrap();
+        let status = || manager.inline_n3_status(&worker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status().writer_lock_refusals < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let refusals = status().writer_lock_refusals;
+        let silent = status().writer.is_none();
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let state = || status().writer.map(|writer| writer.state);
+        while state() != Some("ended") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let last = status().writer;
+        let last = last.map(|writer| (writer.state, writer.counters.epochs_written));
+        manager.stop(&capture, "operator").unwrap();
+        wait_for(|| manager.get(&capture).is_some_and(|job| !job.state.active()));
+        assert!(refusals >= 2, "{refusals}");
+        assert!(silent);
+        assert_eq!(last, Some(("ended", 2)));
     }
 
     /// X2b-4d-3b — banc : worker de la sonde N3, sa base, ses époques.
