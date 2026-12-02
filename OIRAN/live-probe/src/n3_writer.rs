@@ -126,9 +126,12 @@ pub const WRITER_STALE_MS: u64 = 60_000;
 impl WriterStatus {
     /// L'état tel qu'il se lit à `now_ms`.
     pub fn as_seen_at(self, now_ms: u64) -> Self {
-        // Preuve X5-d2 : jamais périmé.
-        let _ = now_ms;
-        self
+        let mut status = self;
+        let silent = now_ms.saturating_sub(status.updated_at_ms);
+        if status.state == "running" && silent > WRITER_STALE_MS {
+            status.state = "stale";
+        }
+        status
     }
 }
 
@@ -163,17 +166,42 @@ pub fn run_writer(
     now_ns: &dyn Fn() -> i128,
     timing: WriterTiming,
 ) -> Result<WriterStatus, String> {
-    // Preuve X5-d2 : un seul essai du verrou, ni panique rattrapée, ni arrêt,
-    // et l'état publié seulement à la fin.
-    let _ = (stop.load(Ordering::Acquire), Instant::now());
-    let _ = timing.lock_retry;
-    let mut writer = open()?;
-    while writer.state == WriterState::Running {
-        writer.step(source, timing.poll, now_ns);
+    let deadline = Instant::now() + timing.lock_wait;
+    let mut writer = loop {
+        match open() {
+            Ok(writer) => break writer,
+            Err(error)
+                if error == "N3_WRITER_LOCK_HELD"
+                    && Instant::now() < deadline
+                    && !stop.load(Ordering::Acquire) =>
+            {
+                std::thread::sleep(timing.lock_retry);
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    loop {
+        if stop.load(Ordering::Acquire) {
+            writer.stop();
+        } else {
+            let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                writer.step(source, timing.poll, now_ns);
+            }));
+            // L'état de l'assemblage n'est plus sûr : rien n'est plus écrit.
+            if turn.is_err() {
+                let mut status = writer.status_at(now_ns());
+                status.state = "terminated";
+                status.error = Some("N3_WRITER_PANIC".into());
+                publish(status.clone());
+                return Ok(status);
+            }
+        }
+        let status = writer.status_at(now_ns());
+        publish(status.clone());
+        if writer.state != WriterState::Running {
+            return Ok(status);
+        }
     }
-    let status = writer.status();
-    publish(status.clone());
-    Ok(status)
 }
 
 /// Écrivain d'une sonde N3 en ligne.

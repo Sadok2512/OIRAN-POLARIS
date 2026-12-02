@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — the epoch writer run, step X5-d2 (order #13 7337502207, CLAUDE1 7337795570, 7337998254)
+
+- `n3_writer::run_writer`: runs a writer until its source ends, a stop is asked (open epochs are closed and written, `stopped`) or it panics (`terminated` with `N3_WRITER_PANIC`, nothing more written), and publishes its status at every turn with `updated_at_ms`. While the previous writer still holds the lock, opening is retried up to `lock_wait` and nothing is published; the last status is published before the lock is released, so the published status never belongs to two writers. Beyond the wait, the refusal is returned to the caller. `/health` reads a `running` writer silent for more than `WRITER_STALE_MS` (60 s) as `stale`. Nothing starts a writer yet (X5-d3).
+
 ## Unreleased — the epoch writer owns its lock and its cleanup, step X5-d1 (order #13 7337502207, A1)
 
 - `n3_writer::WriterLock` (`<epochs>/.writer.lock`, `flock`, refused at once with `N3_WRITER_LOCK_HELD`) and `EpochWriter::start`: the production writer takes this lock, removes the temporaries left by an abrupt stop (`temporaries_removed`), and resumes the probe pcapng budget from the files already there (E3). The epoch reader worker no longer removes temporaries when it starts: restarting it during a write no longer loses the epoch. Nothing starts a writer yet.
