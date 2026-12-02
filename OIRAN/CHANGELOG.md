@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — join cycles count what they leave, step X5-c2 (order #13 7337502207)
+
+- `JoinSource::max_per_cycle` and `n3_epoch_store::join_plan`: a join cycle takes the oldest epochs of its window first, at most `max_per_cycle`; the rest waits for the next cycle. It counts apart (`JoinCounts`, kept in the control worker state; not yet served by `/health`) the published epochs that left the window unjoined while still in the retention (`window_missed`) and the epochs of the window that the retention skips (`retention_skipped`). `JoinSource::validate` refuses a window or a per-cycle cap below five epochs (one K5 period), `N3_JOIN_WINDOW` / `N3_JOIN_PER_CYCLE`, counted among the join refusals. Nothing joins epochs by default.
+
 ## Unreleased — one interface per epoch writer, step X5-a (CLAUDE1 #13 7337733525)
 
 - `EpochWriter::new` refuses an `InlineN3` with more than one capture interface (`N3_WRITER_INTERFACES`): a `PacketSource` does not tell the interface of its packets. The X5-a guard on a failing epoch now closes it in the same list as the next one, so stopping at the first error is seen.

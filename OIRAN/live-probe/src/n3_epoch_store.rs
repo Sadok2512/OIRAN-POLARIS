@@ -113,7 +113,15 @@ impl JoinSource {
     /// X5-c2 (A2) — une fenêtre ou un plafond plus petits qu'une période
     /// laisseraient sortir des époques avant leur tour. Inactive : valide.
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        // Preuve X5-c2 : tout est accepté.
+        if self.max_epochs == 0 || self.max_events == 0 {
+            return Ok(());
+        }
+        if self.max_epochs < MIN_JOIN_EPOCHS {
+            return Err("N3_JOIN_WINDOW");
+        }
+        if self.max_per_cycle < MIN_JOIN_EPOCHS {
+            return Err("N3_JOIN_PER_CYCLE");
+        }
         Ok(())
     }
 }
@@ -153,13 +161,22 @@ pub(crate) fn join_plan(
     let older = published.len().saturating_sub(max_epochs);
     let retained = |epoch: &str| oldest.is_none_or(|oldest| epoch >= oldest);
     let mut plan = JoinPlan::default();
-    // Preuve X5-c2 : ni plafond par cycle, ni comptes.
-    let _ = max_per_cycle;
     for (index, (name, epoch)) in published.iter().enumerate() {
-        if index < older || joined(name) || !retained(epoch) {
+        if joined(name) {
             continue;
         }
-        plan.to_join.push((name.clone(), epoch.clone()));
+        if !retained(epoch) {
+            // Hors fenêtre et hors rétention : ni l'un ni l'autre ici.
+            if index >= older {
+                plan.counts.retention_skipped += 1;
+            }
+            continue;
+        }
+        if index < older {
+            plan.counts.window_missed += 1;
+        } else if plan.to_join.len() < max_per_cycle {
+            plan.to_join.push((name.clone(), epoch.clone()));
+        }
     }
     plan
 }
