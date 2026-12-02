@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — in-line N3 endpoint table, step X5-b (order #13 7337502207)
+
+- `InlineN3Config::for_probe`: the configuration of an in-line N3 probe takes the endpoint table of the continuous import (`endpoint_map`: defaults plus `OIRAN_ENDPOINT_MAP_FILE`, read once per process), never `polaris.toml` `[endpoints]` nor an empty table, so participants and directions match the pcap path (#13 7332335580). X5-d builds every writer through it.
+
 ## Unreleased — in-line N3 epoch writer, step X5-a (order #13 7337502207)
 
 - `n3_writer::EpochWriter`: packets of a `PacketSource` go through `InlineN3`; each closed epoch is written by `write_epoch_within` under the probe caps (pcapng bytes for the probe, E3; event bytes per epoch, P24). Every outcome is counted apart (`WriterCounters`: written, empty, capped with `refused_events`, pcapng not written, lost to a restart, epoch errors, write errors by code, packet errors); one failed epoch never stops the next. A source error terminates the writer, which closes its epochs and never reads the source again (P7). Nothing starts a writer yet (X5-d).

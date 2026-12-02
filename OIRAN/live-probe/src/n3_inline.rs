@@ -78,8 +78,7 @@ impl InlineN3Config {
             probe_id: probe_id.into(),
             interface: interface.into(),
             link_types,
-            // Preuve X5-b : aucune table.
-            endpoints: HashMap::new(),
+            endpoints: crate::endpoint_map(),
             pcap_dir,
             epoch,
             limits,
