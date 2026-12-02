@@ -83,7 +83,7 @@ export function LabUesPage() {
   const runnable = useMemo(
     () =>
       (defs.data?.items ?? []).filter(
-        (d) => d.backend_support === 'SUPPORTED' && (d as { executable?: boolean }).executable !== false && !needsTwoUes(d),
+        (d) => d.backend_support === 'SUPPORTED' && d.executable !== false && !needsTwoUes(d),
       ),
     [defs.data],
   );
@@ -95,7 +95,7 @@ export function LabUesPage() {
       (defs.data?.items ?? []).filter(
         (d) =>
           d.backend_support !== 'CERTIFICATION_REQUIRED' &&
-          (d as { executable?: boolean }).executable === false &&
+          d.executable === false &&
           !needsTwoUes(d),
       ),
     [defs.data],

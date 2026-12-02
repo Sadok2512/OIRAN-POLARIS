@@ -82,6 +82,11 @@ export interface WireScenarioDefinition extends WireScenarioMutation {
   mutable?: boolean;
   cloneable?: boolean;
   backend_support?: 'SUPPORTED' | 'BACKEND_REQUIRED' | 'CERTIFICATION_REQUIRED';
+  /** 0.39.11 (cœur #13 7362220575) — fields the server already sends
+   * (`scenario_definition_view`): runnable or not, and why. */
+  executable?: boolean;
+  execution_block_reason?: string | null;
+  execution_message?: string | null;
 }
 
 export interface WireScenarioDefinitionList {

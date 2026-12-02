@@ -60,7 +60,7 @@ export function isListed(d: WireScenarioDefinition): boolean {
   if (d.id.startsWith('anr2-') || d.id.startsWith('test-')) return false;
   if (d.rat === 'LTE') return false;
   if (d.backend_support && d.backend_support !== 'SUPPORTED') return false;
-  return (d as { executable?: boolean }).executable !== false;
+  return d.executable !== false;
 }
 
 /** 0.36.4 — 2-UE call scenarios; the certified simple-voice-call first (ANR2 FAIL 0.36.3). */
@@ -90,7 +90,7 @@ export function LabScenariosPage() {
         (d) =>
           !d.id.startsWith('tpl-') &&
           d.rat !== 'LTE' &&
-          (d as { execution_block_reason?: string | null }).execution_block_reason === 'TRAFFIC_UDP_NOT_MEASURED_ON_5G',
+          d.execution_block_reason === 'TRAFFIC_UDP_NOT_MEASURED_ON_5G',
       ),
     [defs.data],
   );
