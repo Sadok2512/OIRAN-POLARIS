@@ -27146,6 +27146,13 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         inner: FakeLiveUeRuntime,
         running: Mutex<BTreeSet<String>>,
         actions: Arc<Mutex<Vec<String>>>,
+        /// Launches still allowed; `None` is unlimited (0.39.10, restore
+        /// failure guard).
+        launch_budget: Mutex<Option<usize>>,
+        /// `ensure_policy_routing` fails when set.
+        fail_routing: bool,
+        /// Observation of the shared (not owned) UE, `observe_shared`.
+        shared: Option<UeObservation>,
     }
 
     impl CyclingUeRuntime {
@@ -27155,8 +27162,28 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
                 inner: control_03910_fake_runtime(running),
                 running: Mutex::new(running.iter().map(|ue| (*ue).to_string()).collect()),
                 actions: actions.clone(),
+                launch_budget: Mutex::new(None),
+                fail_routing: false,
+                shared: None,
             };
             (runtime, actions)
+        }
+
+        fn shared_observation(registered: bool) -> UeObservation {
+            UeObservation {
+                process_state: "RUNNING".into(),
+                registration_state: if registered {
+                    "REGISTERED".into()
+                } else {
+                    "NOT_OBSERVED".into()
+                },
+                pdu_session_state: if registered {
+                    "ACTIVE".into()
+                } else {
+                    "INACTIVE".into()
+                },
+                ue_ip: registered.then(|| "10.46.0.4".to_string()),
+            }
         }
 
         fn handle(ue_id: &str) -> String {
@@ -27182,6 +27209,14 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         }
 
         fn launch(&self, spec: &LiveLaunchSpec) -> Result<String, UeLaunchFailure> {
+            if let Some(budget) = self.launch_budget.lock().unwrap().as_mut() {
+                if *budget == 0 {
+                    return Err(UeLaunchFailure::before_launch(
+                        "INJECTED_LAUNCH_FAILURE".into(),
+                    ));
+                }
+                *budget -= 1;
+            }
             self.actions
                 .lock()
                 .unwrap()
@@ -27216,7 +27251,10 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         }
 
         fn observe_shared(&self) -> Result<UeObservation, String> {
-            self.inner.observe_shared()
+            match self.shared.as_ref() {
+                Some(observation) => Ok(observation.clone()),
+                None => self.inner.observe_shared(),
+            }
         }
 
         fn owns(&self, spec: &LiveLaunchSpec, handle: &str) -> bool {
@@ -27302,6 +27340,41 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         ) -> Result<VerifiedTrafficTarget, String> {
             self.inner.resolve_traffic_target(job, destination)
         }
+
+        fn ensure_policy_routing(&self, _: &VerifiedTrafficTarget) -> Result<(), String> {
+            if self.fail_routing {
+                return Err("INJECTED_ROUTING_FAILURE".into());
+            }
+            Ok(())
+        }
+    }
+
+    /// 0.39.10 — the shared UE as Control sees it: RUNNING in the registry,
+    /// **without** launch approval (`start_offline` then an observation).
+    fn control_03910_shared_ue_running(test_state: &AppState, registered: bool) {
+        let mut controller = test_state.multi_ue.lock().unwrap();
+        controller.configure_count(1).unwrap();
+        controller.start_offline("UE-01").unwrap();
+        let observation = CyclingUeRuntime::shared_observation(registered);
+        controller
+            .apply_observation(
+                "UE-01",
+                &observation.process_state,
+                &observation.registration_state,
+                &observation.pdu_session_state,
+                observation.ue_ip.as_deref(),
+            )
+            .unwrap();
+    }
+
+    fn control_03910_outcomes(test_state: &AppState, ue_id: &str, kind: &str) -> Vec<String> {
+        test_state
+            .activity_events
+            .snapshot(ue_id)
+            .into_iter()
+            .filter(|event| event.kind == kind)
+            .map(|event| event.outcome)
+            .collect()
     }
 
     fn control_03910_step(index: usize, step_type: &str, dnn: Option<&str>) -> ResolvedStep {
@@ -27373,11 +27446,10 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
     #[test]
     fn control_03910_running_unregistered_ue_is_never_registration_ok() {
         let mut test_state = state();
-        prepare_owned_traffic_target(&test_state, "UE-01", true);
-        test_state.ue_runtime = Arc::new(DelayedRegistrationRuntime {
-            inner: control_03910_fake_runtime(&["UE-01"]),
-            observations: AtomicU64::new(0),
-        });
+        control_03910_shared_ue_running(&test_state, false);
+        let (mut runtime, _actions) = CyclingUeRuntime::new(&[]);
+        runtime.shared = Some(CyclingUeRuntime::shared_observation(false));
+        test_state.ue_runtime = Arc::new(runtime);
         let control = definition_control_for(&["UE-01"]);
 
         let result = execute_live_definition_step(
@@ -27554,6 +27626,157 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
                 .iter()
                 .any(|item| item == "stop:UE-01" || item == "deregister:UE-01"),
             "{actions:?}"
+        );
+    }
+
+    /// 0.39.10 (cœur #13 7357401008 §1) — a shared UE without launch approval
+    /// is read by `observe_shared`: `OBSERVED` then `PRESERVED`, never
+    /// `FAILED` for `LIVE_RUNTIME_APPROVAL_MISSING`, and never stopped.
+    #[test]
+    fn control_03910_shared_ue_without_approval_is_observed_then_preserved() {
+        let mut test_state = state();
+        control_03910_shared_ue_running(&test_state, true);
+        let (mut runtime, actions) = CyclingUeRuntime::new(&[]);
+        runtime.shared = Some(CyclingUeRuntime::shared_observation(true));
+        test_state.ue_runtime = Arc::new(runtime);
+        let control = definition_control_for(&["UE-01"]);
+        let ue_ids = ["UE-01".to_string()];
+
+        for (index, step_type) in [(0, "ue_start"), (4, "detach")] {
+            execute_live_definition_step(
+                &test_state,
+                &control_03910_step(index, step_type, None),
+                &ue_ids,
+                &control,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            control_03910_outcomes(&test_state, "UE-01", "registration"),
+            vec!["OBSERVED".to_string()]
+        );
+        assert_eq!(
+            control_03910_outcomes(&test_state, "UE-01", "detach"),
+            vec!["PRESERVED".to_string()]
+        );
+        assert!(actions.lock().unwrap().is_empty());
+    }
+
+    /// 0.39.10 (cœur #13 7357401008 §2) — `pdu_establish` writes its outcome
+    /// after `ensure_policy_routing`: a routing failure is `FAILED` alone.
+    #[test]
+    fn control_03910_pdu_routing_failure_is_failed_without_ok() {
+        let mut test_state = state();
+        test_state
+            .multi_ue
+            .lock()
+            .unwrap()
+            .configure_count(6)
+            .unwrap();
+        let (mut runtime, _actions) = CyclingUeRuntime::new(&[]);
+        runtime.fail_routing = true;
+        test_state.ue_runtime = Arc::new(runtime);
+        let control = definition_control_for(&["UE-06"]);
+        let ue_ids = ["UE-06".to_string()];
+
+        execute_live_definition_step(
+            &test_state,
+            &control_03910_step(0, "ue_start", None),
+            &ue_ids,
+            &control,
+        )
+        .unwrap();
+        let result = execute_live_definition_step(
+            &test_state,
+            &control_03910_step(1, "pdu_establish", Some("internet")),
+            &ue_ids,
+            &control,
+        );
+
+        assert_eq!(result.unwrap_err(), "INJECTED_ROUTING_FAILURE");
+        assert_eq!(
+            control_03910_outcomes(&test_state, "UE-06", "pdu_establish"),
+            vec!["FAILED".to_string()]
+        );
+    }
+
+    /// 0.39.10 (cœur #13 7357401008 §3) — a failed restore is explicit and
+    /// never retried: one `restore FAILED`, the UE left stopped, even after
+    /// the cleanup of the failed job.
+    #[test]
+    fn control_03910_failed_restore_is_explicit_and_never_retried() {
+        let mut test_state = state();
+        prepare_owned_traffic_target(&test_state, "UE-05", true);
+        let (runtime, _actions) = CyclingUeRuntime::new(&["UE-05"]);
+        *runtime.launch_budget.lock().unwrap() = Some(1);
+        test_state.ue_runtime = Arc::new(runtime);
+        let control = definition_control_for(&["UE-05"]);
+        let ue_ids = ["UE-05".to_string()];
+
+        execute_live_definition_step(
+            &test_state,
+            &control_03910_step(0, "ue_start", None),
+            &ue_ids,
+            &control,
+        )
+        .unwrap();
+        let detach = execute_live_definition_step(
+            &test_state,
+            &control_03910_step(4, "detach", None),
+            &ue_ids,
+            &control,
+        );
+        assert!(detach.is_err());
+        let _ = cleanup_definition_started_ues(&test_state, &control);
+
+        assert_eq!(
+            control_03910_outcomes(&test_state, "UE-05", "restore"),
+            vec!["FAILED".to_string()]
+        );
+        // Launch refused: the registry fails the operation closed (`UNKNOWN`),
+        // the UE is not running and nothing starts it again.
+        assert_ne!(
+            control_03910_registry_state(&test_state, "UE-05").0,
+            "RUNNING"
+        );
+    }
+
+    /// 0.39.10 (cœur #13 7357039049 §2) — a `detach` on a UE owned by Control
+    /// and running before the job (template `tpl-5g-deregistration`, no
+    /// `ue_start`) is real, then the UE is restored.
+    #[test]
+    fn control_03910_detach_only_on_owned_running_ue_is_real_then_restored() {
+        let mut test_state = state();
+        prepare_owned_traffic_target(&test_state, "UE-05", true);
+        let (runtime, actions) = CyclingUeRuntime::new(&["UE-05"]);
+        test_state.ue_runtime = Arc::new(runtime);
+        let control = definition_control_for(&["UE-05"]);
+
+        execute_live_definition_step(
+            &test_state,
+            &control_03910_step(0, "detach", None),
+            &["UE-05".into()],
+            &control,
+        )
+        .unwrap();
+
+        let actions = actions.lock().unwrap().clone();
+        let deregistered = control_03910_position(&actions, "deregister:UE-05");
+        let stopped = control_03910_position(&actions, "stop:UE-05");
+        let launched = control_03910_position(&actions, "launch:UE-05");
+        assert!(deregistered < stopped && stopped < launched, "{actions:?}");
+        assert_eq!(
+            control_03910_outcomes(&test_state, "UE-05", "detach"),
+            vec!["OK".to_string()]
+        );
+        assert_eq!(
+            control_03910_outcomes(&test_state, "UE-05", "restore"),
+            vec!["RESTORED".to_string()]
+        );
+        assert_eq!(
+            control_03910_registry_state(&test_state, "UE-05"),
+            ("RUNNING".into(), "REGISTERED".into(), "ACTIVE".into())
         );
     }
 
