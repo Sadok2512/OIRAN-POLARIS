@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — join refusal memory, pcapng directory refusal not remembered, step X4c-3f (CLAUDE1 #13 7339063038)
+
+- `N3_EPOCH_PCAP_DIR` (the pcapng directory does not resolve) does not depend on the epoch file: like a full dataset, it is never remembered, so a passing failure does not last until a restart.
+
 ## Unreleased — join refusal memory, settled files only, step X4c-3f (CLAUDE1 #13 7338979551)
 
 - A join refusal is remembered only for a file unchanged for at least one second (`settled_since`): its change time moves by clock steps, and a change in the same step would keep the same state and never be read again. A guard shows that a full-dataset refusal (`N3_JOIN_EVENTS`) is joined once room is back, without its file changing.

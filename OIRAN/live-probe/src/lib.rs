@@ -13244,12 +13244,14 @@ fn join_published_epochs(
             };
             decoded_spool_rewind(writer, mark)?;
             *refused.entry(code.to_owned()).or_insert(0) += 1;
-            // Le jeu plein ne tient pas au fichier : jamais mémorisé. Un fichier
-            // changé depuis moins d'une seconde ne l'est pas encore (R4).
+            // Le jeu plein et le répertoire des pcapng ne tiennent pas au
+            // fichier : jamais mémorisés (CLAUDE1 7339063038). Un fichier changé
+            // depuis moins d'une seconde ne l'est pas encore (R4).
             let bounded = memory.refused.len() < n3_epoch_store::MAX_REMEMBERED_REFUSALS
                 || memory.refused.contains_key(&remembered_as);
             let settled = n3_epoch_store::file_settled(&source.epochs, &name);
-            if code != "N3_JOIN_EVENTS" && bounded && settled {
+            let of_the_file = !matches!(code, "N3_JOIN_EVENTS" | "N3_EPOCH_PCAP_DIR");
+            if of_the_file && bounded && settled {
                 memory.refused.insert(remembered_as, (stamp, code));
             }
             // Jeu plein : les suivantes ne sont pas jointes non plus.
