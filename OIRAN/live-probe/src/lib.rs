@@ -9388,7 +9388,7 @@ impl CaptureManager {
             // rejointe ; rejointe plus tard, elle l'est une fois.
             if let Some(stale) = &membership_shortcut {
                 checksums.retain(|name, capture| {
-                    !(stale.removes(capture))
+                    !(name.starts_with("joined:") && stale.removes(capture))
                 });
             }
             // 0.7.19 (lot G1b, ordre #10 7303528608 §3) — voie rapide : C1 jeton du
