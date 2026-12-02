@@ -11,6 +11,7 @@ pub mod n3_epoch;
 pub mod n3_epoch_file;
 pub mod n3_epoch_store;
 pub mod n3_inline;
+pub mod n3_writer;
 pub mod packet_source;
 
 pub use event_id_set::{SpillingEventIdSet, DEFAULT_MEM_CAP as EVENT_ID_SET_DEFAULT_MEM_CAP};
@@ -25582,6 +25583,239 @@ Content-Length: 0\r\n\
         let outcome = write_epoch(&epoch, &directory, &stamp, u64::MAX);
         assert_eq!(outcome, Ok(EpochOutcome::Empty));
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    }
+
+    /// X5-a — source factice : ses lots dans l'ordre, puis la fin ou une erreur.
+    struct X5aSource {
+        batches: Vec<Vec<(i128, Vec<u8>)>>,
+        end: Result<(), String>,
+        polls: usize,
+    }
+
+    impl crate::packet_source::PacketSource for X5aSource {
+        fn poll(
+            &mut self,
+            _timeout: Duration,
+            sink: &mut crate::packet_source::PacketSink<'_>,
+        ) -> Result<crate::packet_source::PollOutcome, String> {
+            use crate::packet_source::{PollOutcome, SourcePacket};
+            self.polls += 1;
+            if self.batches.is_empty() {
+                return self.end.clone().map(|()| PollOutcome::Ended);
+            }
+            let batch = self.batches.remove(0);
+            for (at, frame) in &batch {
+                sink(SourcePacket {
+                    timestamp_ns: *at,
+                    captured_length: frame.len() as u32,
+                    original_length: frame.len() as u32,
+                    bytes: frame,
+                })?;
+            }
+            Ok(PollOutcome::Packets(batch.len()))
+        }
+
+        fn counters(&mut self) -> crate::packet_source::SourceCounters {
+            crate::packet_source::SourceCounters::default()
+        }
+    }
+
+    const X5A_PROBE: &str = "oiran-vprobe-n3-01";
+    const X5A_START_S: u64 = 1_795_200_000;
+
+    /// X5-a — les paquets de la minute `minute`, comme `x2b4d3_epoch`.
+    fn x5a_minute(minute: u64) -> Vec<(i128, Vec<u8>)> {
+        let start = i128::from(X5A_START_S + 60 * minute) * 1_000_000_000;
+        let (gnb, upf) = ([10, 77, 11, 13], [10, 77, 22, 13]);
+        let (ue, server) = ([10, 45, 0, 2], [10, 77, 24, 40]);
+        let mut batch = Vec::new();
+        for at in 0..4 {
+            let frame = x1b_frame((gnb, upf), 255, 1, None, (ue, server, 1));
+            batch.push((start + at, frame));
+        }
+        batch.push((start + 5, x2b4c_invite()));
+        batch
+    }
+
+    /// X5-a — identité et fichiers de l'époque `minute` sous `directory`.
+    fn x5a_files(directory: &Path, minute: u64) -> (String, PathBuf, PathBuf) {
+        let start = X5A_START_S + 60 * minute;
+        let capture_id = crate::n3_epoch::n3_epoch_capture_id(X5A_PROBE, start).unwrap();
+        let stem = capture_id.replace(':', "_");
+        let pcap = directory.join(format!("{stem}.pcapng"));
+        let events = crate::n3_epoch_store::events_path(directory, &capture_id);
+        (capture_id, pcap, events)
+    }
+
+    /// X5-a — fait tourner un écrivain sur les minutes `minutes` jusqu'à la fin
+    /// de la source ; rend ses comptes, son état et la source.
+    fn x5a_run(
+        directory: &Path,
+        limits: crate::n3_writer::WriterLimits,
+        minutes: &[u64],
+        end: Result<(), String>,
+    ) -> (crate::n3_writer::EpochWriter, X5aSource) {
+        let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+        config.pcap_dir = directory.to_path_buf();
+        let inline = crate::n3_inline::InlineN3::new(config).unwrap();
+        let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
+        let key = PseudonymKey::from_bytes([7; 32]);
+        let events_dir = directory.to_path_buf();
+        let mut writer = crate::n3_writer::EpochWriter::new(inline, events_dir, stamp, key, limits);
+        let batches = minutes.iter().map(|minute| x5a_minute(*minute)).collect();
+        let mut source = X5aSource {
+            batches,
+            end,
+            polls: 0,
+        };
+        // L'heure de la sonde : après tous les paquets, rien n'est « futur ».
+        let now = i128::from(X5A_START_S + 3_600) * 1_000_000_000;
+        for _ in 0..=minutes.len() {
+            writer.step(&mut source, Duration::ZERO, &|| now);
+        }
+        (writer, source)
+    }
+
+    const X5A_ALL: crate::n3_writer::WriterLimits = crate::n3_writer::WriterLimits {
+        pcap_bytes: u64::MAX,
+        event_bytes: u64::MAX,
+    };
+
+    /// X5-a (ordre #13 7337502207) — l'écrivain écrit chaque époque close, et
+    /// le jeu N3 la relit sans refus ; la fin de la source clôt la dernière.
+    #[test]
+    fn the_writer_writes_epochs_the_n3_dataset_reads_x5a() {
+        use crate::n3_writer::{WriterCounters, WriterState};
+        let root = temporary_root("x5a-read");
+        let (writer, source) = x5a_run(&root, X5A_ALL, &[0, 1], Ok(()));
+        assert_eq!(writer.state(), &WriterState::Ended);
+        assert_eq!(source.polls, 3);
+        assert_eq!(writer.counters().epochs_written, 2);
+        let mut pcap_bytes = 0;
+        let epochs = crate::n3_epoch_store::EpochSource {
+            events_dir: root.to_path_buf(),
+            pcap_dir: root.to_path_buf(),
+            probe_id: X5A_PROBE.into(),
+            max_event_bytes: 64 * 1024 * 1024,
+            max_epochs: 100,
+            publication_period: Duration::from_secs(300),
+        };
+        for minute in [0, 1] {
+            let (capture_id, pcap, events) = x5a_files(&root, minute);
+            pcap_bytes += fs::metadata(&pcap).unwrap().len();
+            let lines = fs::read_to_string(&events).unwrap().lines().count();
+            let name = events.file_name().unwrap().to_str().unwrap();
+            let mut sink = |_: &[u8]| Ok::<(), String>(());
+            let copied = crate::n3_epoch_store::copy_epoch(&epochs, name, &capture_id, &mut sink);
+            assert_eq!(copied.ok(), Some(lines), "minute {minute}");
+        }
+        let expected = WriterCounters {
+            packets: 10,
+            epochs_written: 2,
+            pcap_bytes,
+            ..WriterCounters::default()
+        };
+        assert_eq!(writer.counters(), &expected);
+    }
+
+    /// X5-a (P7) — une erreur de la source termine l'écrivain, qui clôt ses
+    /// époques et ne la relit plus.
+    #[test]
+    fn a_failing_source_terminates_the_writer_x5a() {
+        use crate::n3_writer::WriterState;
+        let root = temporary_root("x5a-source");
+        let error = Err("LIVE_SOURCE_SOCKET".to_owned());
+        let (mut writer, mut source) = x5a_run(&root, X5A_ALL, &[0], error);
+        let terminated = WriterState::Terminated("LIVE_SOURCE_SOCKET".into());
+        assert_eq!(writer.state(), &terminated);
+        assert_eq!((source.polls, writer.counters().epochs_written), (2, 1));
+        assert!(x5a_files(&root, 0).2.exists());
+        let now = i128::from(X5A_START_S + 3_600) * 1_000_000_000;
+        writer.step(&mut source, Duration::ZERO, &|| now);
+        assert_eq!((writer.state(), source.polls), (&terminated, 2));
+    }
+
+    /// X5-a (7325914696) — l'échec d'une époque n'arrête pas les suivantes :
+    /// chaque issue est comptée à part.
+    #[test]
+    fn one_failed_epoch_does_not_stop_the_next_x5a() {
+        let root = temporary_root("x5a-errors");
+        // Minute 0 : le provisoire du pcapng est un répertoire, l'écriture échoue.
+        let (_, pcap, _) = x5a_files(&root, 0);
+        let name = pcap.file_name().unwrap().to_str().unwrap();
+        fs::create_dir(root.join(format!(".{name}.tmp"))).unwrap();
+        // Minute 1 : ses événements existent déjà (E1).
+        let (_, _, events) = x5a_files(&root, 1);
+        fs::write(&events, b"before").unwrap();
+        let (writer, _) = x5a_run(&root, X5A_ALL, &[0, 1, 2], Ok(()));
+        let counters = writer.counters();
+        let errors = BTreeMap::from([("N3_EPOCH_WRITE_PCAP".to_owned(), 1)]);
+        assert_eq!(counters.write_errors, errors);
+        assert_eq!((counters.lost_to_restart, counters.epochs_written), (1, 1));
+        assert_eq!(fs::read(&events).unwrap(), b"before");
+        assert!(x5a_files(&root, 2).2.exists());
+    }
+
+    /// X5-a (E3, P24) — plafonds de la sonde : pcapng non écrit, ou événements
+    /// refusés, comptés ; rien d'écrit sans événement gardé.
+    #[test]
+    fn the_writer_counts_what_its_caps_refuse_x5a() {
+        use crate::n3_writer::WriterLimits;
+        let whole = temporary_root("x5a-whole");
+        let (writer, _) = x5a_run(&whole, X5A_ALL, &[0, 1], Ok(()));
+        assert_eq!(writer.counters().epochs_written, 2);
+        let events: u64 = [0, 1]
+            .map(|minute| fs::read_to_string(x5a_files(&whole, minute).2).unwrap())
+            .map(|lines| lines.lines().count() as u64)
+            .iter()
+            .sum();
+        assert!(events > 0);
+        // Le plafond de la sonde se cumule. Le pcapng ne cite aucun chemin (sa
+        // seule identité est celle de l'époque) : sa taille ne dépend pas du
+        // répertoire, celle de `whole` vaut ailleurs.
+        let size = |minute| fs::metadata(x5a_files(&whole, minute).1).unwrap().len();
+        let sizes = [size(0), size(1)];
+        let cumulative = temporary_root("x5a-cumulative");
+        let limits = WriterLimits {
+            pcap_bytes: sizes[0] + sizes[1] - 1,
+            ..X5A_ALL
+        };
+        let (writer, _) = x5a_run(&cumulative, limits, &[0, 1], Ok(()));
+        let counters = writer.counters();
+        assert_eq!(
+            (counters.pcap_bytes, counters.pcap_not_written),
+            (sizes[0], 1)
+        );
+        let pcaps = [0, 1].map(|minute| x5a_files(&cumulative, minute).1.exists());
+        assert_eq!(pcaps, [true, false]);
+        // Pcapng au-delà du plafond de la sonde : événements seuls.
+        let pcap = temporary_root("x5a-pcap");
+        let limits = WriterLimits {
+            pcap_bytes: 0,
+            ..X5A_ALL
+        };
+        let (writer, _) = x5a_run(&pcap, limits, &[0, 1], Ok(()));
+        let counters = writer.counters();
+        assert_eq!((counters.epochs_written, counters.pcap_not_written), (2, 2));
+        assert_eq!(counters.pcap_bytes, 0);
+        for minute in [0, 1] {
+            let (_, pcap, events) = x5a_files(&pcap, minute);
+            assert_eq!((pcap.exists(), events.exists()), (false, true));
+        }
+        // Aucun événement ne tient : refusés et comptés, aucun fichier.
+        let capped = temporary_root("x5a-capped");
+        let limits = WriterLimits {
+            event_bytes: 1,
+            ..X5A_ALL
+        };
+        let (writer, _) = x5a_run(&capped, limits, &[0, 1], Ok(()));
+        let counters = writer.counters();
+        assert_eq!(
+            (counters.epochs_capped, counters.refused_events),
+            (2, events)
+        );
+        assert_eq!((counters.epochs_written, counters.pcap_not_written), (0, 0));
+        assert_eq!(fs::read_dir(&*capped).unwrap().count(), 0);
     }
 
     /// X2b-4d-3b — banc : worker de la sonde N3, sa base, ses époques.
