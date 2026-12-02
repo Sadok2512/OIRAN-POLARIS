@@ -5,10 +5,13 @@
 #
 #   step-a.sh releve                 lecture seule : préconditions et état
 #   step-a.sh pose <sha toml> <sha drop-in>
-#   step-a.sh retour                 retire le drop-in, redémarre, vérifie
+#   step-a.sh retour                 écarte le drop-in, redémarre, vérifie
 #
-# `pose` revient seul en arrière au premier écart. Le fichier polaris.toml,
-# inerte sans drop-in, reste en place après un retour : il est listé.
+# `pose` revient seul en arrière au premier écart, y compris quand une
+# commande de la pose échoue. Le retour ne supprime rien : il déplace le
+# drop-in, s'il est bien celui de l'étape A, vers un nom libre que systemd ne
+# charge plus. Le fichier polaris.toml, inerte sans drop-in, reste en place
+# après un retour : il est listé.
 # STEP_A_ROOT préfixe les chemins de fichiers (banc seulement).
 set -euo pipefail
 shopt -s inherit_errexit
@@ -75,16 +78,34 @@ ecart() { # attendu : chemin de config du processus, ou « absent »
     [ "$(restarts)" = "$restarts_before" ] || echo "relance automatique"
 }
 
+# Écarte le drop-in A sans le supprimer (ANR2 7344085609, CLAUDE1 7344114992) :
+# empreinte vérifiée contre celle du dépôt, destination libre, déplacement
+# vérifié. Un fichier inattendu n'est pas touché.
+ecarte_dropin() {
+    [ -e "$DROPIN" ] || [ -L "$DROPIN" ] || return 0
+    local found wanted aside
+    found=$(sha256sum "$DROPIN" | cut -c1-64) || fin "ECHEC du retour : empreinte du drop-in illisible ; ARRET, rapport immédiat" 3
+    wanted=$(sha256sum "$HERE/60-polaris-config.conf" | cut -c1-64)
+    [ "$found" = "$wanted" ] || fin "ECHEC du retour : drop-in inattendu ($found), laissé en place ; ARRET, rapport immédiat" 3
+    aside="$DROPIN.disabled-$(date -u +%Y%m%dT%H%M%SZ)"
+    if [ -e "$aside" ] || [ -L "$aside" ]; then
+        fin "ECHEC du retour : destination occupée $aside ; ARRET, rapport immédiat" 3
+    fi
+    mv -n -- "$DROPIN" "$aside" || fin "ECHEC du retour : déplacement du drop-in ; ARRET, rapport immédiat" 3
+    if [ -e "$DROPIN" ] || [ ! -e "$aside" ]; then
+        fin "ECHEC du retour : déplacement non vérifié ; ARRET, rapport immédiat" 3
+    fi
+    echo "drop-in A écarté vers $aside"
+}
+
 retour() { # code de sortie si le retour réussit ; message ; exécutable d'avant la pose
     local code=${1:-0} message=${2:-RETOUR A fait}
     # Relevé au retour seulement s'il n'est pas transmis ; service arrêté : inconnu.
     local exe_before=${3:-$(exe || echo inconnu)} restarts_before
-    restarts_before=$(restarts)
-    if [ -e "$DROPIN" ]; then
-        rm -f -- "$DROPIN"
-    fi
-    systemctl daemon-reload
-    systemctl restart "$UNIT"
+    restarts_before=$(restarts || echo inconnu)
+    ecarte_dropin
+    systemctl daemon-reload || fin "ECHEC du retour : daemon-reload ; ARRET, rapport immédiat" 3
+    systemctl restart "$UNIT" || fin "ECHEC du retour : restart ; ARRET, rapport immédiat" 3
     local gap; gap=$(ecart absent "$exe_before" "$restarts_before") || gap="relevé impossible"
     [ -z "$gap" ] || fin "ECHEC du retour : $gap ; ARRET, rapport immédiat" 3
     echo "polaris.toml laissé, inerte : $([ -e "$TOML" ] && echo "$TOML" || echo absent)"
@@ -103,11 +124,15 @@ pose() {
     local exe_before restarts_before
     exe_before=$(exe) || fin "ARRET service sans processus" 1
     restarts_before=$(restarts)
-    install -d -m 0755 -o root -g root "$(dirname "$TOML")" "$(dirname "$DROPIN")"
-    install -m 0644 -o root -g root "$HERE/polaris.toml" "$TOML"
-    install -m 0644 -o root -g root "$HERE/60-polaris-config.conf" "$DROPIN"
-    systemctl daemon-reload
-    systemctl restart "$UNIT"
+    install -d -m 0755 -o root -g root "$(dirname "$TOML")" "$(dirname "$DROPIN")" \
+        || fin "ARRET install des répertoires" 1
+    install -m 0644 -o root -g root "$HERE/polaris.toml" "$TOML" || fin "ARRET install de polaris.toml" 1
+    # À partir d'ici, tout échec revient en arrière : `set -e` n'y sort jamais.
+    install -m 0644 -o root -g root "$HERE/60-polaris-config.conf" "$DROPIN" \
+        || retour 2 "POSE A en échec (install du drop-in), retour A fait" "$exe_before"
+    systemctl daemon-reload \
+        || retour 2 "POSE A en échec (daemon-reload), retour A fait" "$exe_before"
+    systemctl restart "$UNIT" || retour 2 "POSE A en échec (restart), retour A fait" "$exe_before"
     local gap; gap=$(ecart "$SERVED" "$exe_before" "$restarts_before") || gap="relevé impossible"
     if [ -n "$gap" ]; then
         echo "ECART : $gap ; retour arrière A"

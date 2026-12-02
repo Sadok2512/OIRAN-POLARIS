@@ -275,16 +275,25 @@ processus ; drop-in absent ; état sain (CAPTURING, 13 dumpcap). Puis fichier et
 drop-in (root, 0644, répertoires 0755), `daemon-reload`, redémarrage. **Écart =
 retour automatique** : pas prêt en 180 s, `POLARIS_CONFIG` du processus différent
 de `/etc/oiran/probes/polaris.toml`, exécutable changé, `continuous_workers`
-présent dans `/health`, relance automatique (`NRestarts`).
+présent dans `/health`, relance automatique (`NRestarts`). **Un échec de
+l'installation du drop-in, de `daemon-reload` ou du redémarrage revient aussi
+en arrière** : `set -e` n'y sort jamais sans retour (ANR2 7344085609).
 
-**`retour`** : retire **ce seul** drop-in, `daemon-reload`, redémarrage, puis les
-mêmes contrôles avec `POLARIS_CONFIG` **absent**. Le `polaris.toml` reste,
-inerte, et est listé. Un retour qui échoue : ARRÊT, rapport immédiat (code 3).
+**`retour`** : **ne supprime rien**. Il écarte **ce seul** drop-in, s'il a
+l'empreinte de celui du dépôt, en le **déplaçant** vers
+`60-polaris-config.conf.disabled-<horodatage UTC>`, destination libre vérifiée
+avant et déplacement vérifié après ; systemd ne charge plus un nom sans `.conf`.
+Puis `daemon-reload`, redémarrage, et les mêmes contrôles avec `POLARIS_CONFIG`
+**absent**. Un drop-in d'une autre empreinte n'est pas touché : ARRÊT. Le
+`polaris.toml` reste, inerte, et est listé. Un retour qui échoue, `systemctl`
+compris : ARRÊT, rapport immédiat (code 3).
 
 **Éprouvé sur banc, sans service** (Back100, `systemctl`, `curl`, `pgrep`,
 `install` et `/proc` factices, `STEP_A_ROOT`) : pose saine → posée ; retour →
-drop-in retiré ; pose avec service non prêt, **service arrêté** ou relance
-automatique → **retour fait, code 2, drop-in absent** ; exécutable changé et
+drop-in **écarté** (un fichier `.disabled-…`, aucun supprimé) ; pose avec service
+non prêt, **service arrêté**, relance automatique, **échec de `daemon-reload`**
+ou **échec du redémarrage** → **retour fait, code 2, drop-in écarté** ; retour
+face à un drop-in d'une autre empreinte → **ARRÊT, code 3, fichier laissé** ; exécutable changé et
 resté changé après le retour (autre geste que le nôtre) → **ARRÊT, code 3** ;
 service sans processus avant la pose, empreinte fausse ou `/etc/polaris.toml`
 présent → ARRÊT avant tout geste. Le retour compare à l'exécutable relevé
