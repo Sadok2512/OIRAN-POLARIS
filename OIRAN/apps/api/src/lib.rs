@@ -10167,28 +10167,22 @@ fn packet_source_digest(path: &FsPath) -> Option<String> {
     }
 }
 
-async fn packet_dissect(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((capture_id, packet_number)): Path<(String, u64)>,
-    Query(query): Query<SessionDatasetQuery>,
-) -> Response {
-    if let Err(response) = require_operator(&state, &headers) {
-        return response;
-    }
-    // 2.21.17 — tshark sub-process + fs::read paquets. Déport dans
-    // spawn_blocking (sinon le runtime bloque pendant l'invocation tshark).
-    tokio::task::spawn_blocking(move || packet_dissect_blocking(&state, &capture_id, packet_number, query.dataset_id.as_deref()))
-        .await
-        .unwrap_or_else(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "PACKET_DISSECT_FAILED",
-                "packet dissect handler panicked",
-            )
-        })
+/// 2.27.2 (cœur #13 7360123658, audit CLAUDE2 7359827124) — coupée : la
+/// route servait `tshark -V` brut, vecteurs d'authentification (RAND, AUTN,
+/// RES*/XRES*, KAUSF, KSEAF, AIA) et identités en clair compris. Elle répond
+/// 410 sans rien lire ni lancer, jusqu'à la réouverture sur liste blanche
+/// (P-0).
+async fn packet_dissect() -> Response {
+    api_error(
+        StatusCode::GONE,
+        "DISSECT_DISABLED_SECURITY",
+        "packet dissection is disabled for security (authentication vectors)",
+    )
 }
 
+/// 2.27.2 — n'est plus servie par aucune route ; gardée pour P-0 et couverte
+/// par ses tests de résolution.
+#[allow(dead_code)]
 fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u64, dataset_id: Option<&str>) -> Response {
     if let Some(error) = unknown_dataset(state, dataset_id) {
         return error;
@@ -12098,15 +12092,16 @@ mod tests {
         ]));
         let capture_id = fixture_event["capture_id"].as_str().unwrap();
         let packet_number = fixture_ref["packet_number"].as_u64().unwrap();
-        let dissect = format!("/api/v1/packets/{capture_id}/{packet_number}/dissect");
+        // 2.27.2 — la route est coupée (410) ; la résolution reste gardée
+        // directement, pour P-0.
         let wrong_export = app.clone().oneshot(request(format!("{export}&dataset_id=dataset-c"))).await.unwrap();
         assert_eq!(wrong_export.status(), StatusCode::NOT_FOUND);
         assert_eq!(json_body(wrong_export).await["error"]["code"], "SESSION_NOT_FOUND");
         let mut matching = None;
-        for suffix in ["", "?dataset_id=dataset-a", "?dataset_id=dataset-b"] {
-            let response = app.clone().oneshot(request(format!("{dissect}{suffix}"))).await.unwrap();
+        for dataset in [None, Some("dataset-a"), Some("dataset-b")] {
+            let response = packet_dissect_blocking(&state, capture_id, packet_number, dataset);
             let status = response.status();
-            assert_eq!(status, StatusCode::OK, "{dissect}{suffix}");
+            assert_eq!(status, StatusCode::OK, "{dataset:?}");
             let body = json_body(response).await;
             if let Some(expected) = &matching {
                 assert_eq!(&body, expected);
@@ -12117,7 +12112,7 @@ mod tests {
         let mut altered = fs::read(&pcap_b).unwrap();
         altered.push(0);
         fs::write(pcap_b, altered).unwrap();
-        let collision = app.clone().oneshot(request(dissect)).await.unwrap();
+        let collision = packet_dissect_blocking(&state, capture_id, packet_number, None);
         assert_eq!(collision.status(), StatusCode::CONFLICT);
         let collision = json_body(collision).await;
         assert_eq!(collision["error"]["code"], "SESSION_AMBIGUOUS");
@@ -15353,43 +15348,19 @@ mod tests {
             .expect("reference dataset must expose a readable packet source");
         let capture_id = packet["capture_id"].as_str().unwrap();
         let packet_number = packet["packet_number"].as_u64().unwrap();
-        let app = router(state, None);
-        let operator_request = |uri: String| {
-            Request::builder()
-                .uri(uri)
-                .header(header::AUTHORIZATION, "Bearer test-operator-token")
-                .body(Body::empty())
-                .unwrap()
-        };
-        let resolved = app
-            .clone()
-            .oneshot(operator_request(format!(
-                "/api/v1/packets/{capture_id}/{packet_number}/dissect"
-            )))
-            .await
-            .unwrap();
+        // 2.27.2 — la route est coupée (410) ; la résolution est appelée
+        // directement, pour P-0.
+        let resolved = packet_dissect_blocking(&state, capture_id, packet_number, None);
         assert_eq!(resolved.status(), StatusCode::OK);
 
-        let out_of_range = app
-            .clone()
-            .oneshot(operator_request(format!(
-                "/api/v1/packets/{capture_id}/{}/dissect",
-                u64::MAX
-            )))
-            .await
-            .unwrap();
+        let out_of_range = packet_dissect_blocking(&state, capture_id, u64::MAX, None);
         assert_eq!(out_of_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(
             json_body(out_of_range).await["error"]["code"],
             "PACKET_OUT_OF_RANGE"
         );
 
-        let unknown = app
-            .oneshot(operator_request(
-                "/api/v1/packets/sha256:unknown-capture/1/dissect".into(),
-            ))
-            .await
-            .unwrap();
+        let unknown = packet_dissect_blocking(&state, "sha256:unknown-capture", 1, None);
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
         assert_eq!(
             json_body(unknown).await["error"]["code"],
@@ -15411,12 +15382,8 @@ mod tests {
         let inner = Arc::get_mut(&mut missing_state.inner).unwrap();
         inner.flow_values.insert(missing_id.clone(), missing_value);
         inner.flows.insert(missing_id, missing_flow);
-        let missing = router(missing_state, None)
-            .oneshot(operator_request(
-                "/api/v1/packets/sha256:missing-source-capture/7/dissect".into(),
-            ))
-            .await
-            .unwrap();
+        let missing =
+            packet_dissect_blocking(&missing_state, "sha256:missing-source-capture", 7, None);
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert_eq!(
             json_body(missing).await["error"]["code"],
@@ -15461,19 +15428,10 @@ mod tests {
         let inner = Arc::get_mut(&mut state.inner).unwrap();
         inner.flow_values.insert(id.clone(), value);
         inner.flows.insert(id, flow);
-        let app = router(state, None);
+        // 2.27.2 — la route est coupée (410) ; la résolution est appelée
+        // directement, pour P-0.
         for (number, code) in [(1, "PACKET_NOT_KEPT"), (2, "PACKET_OUT_OF_RANGE")] {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/api/v1/packets/{epoch}/{number}/dissect"))
-                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let response = packet_dissect_blocking(&state, epoch, number, None);
             assert_eq!(json_body(response).await["error"]["code"], code);
         }
     }
@@ -15603,20 +15561,11 @@ mod tests {
         let inner = Arc::get_mut(&mut state.inner).unwrap();
         inner.flow_values.insert(id.clone(), value);
         inner.flows.insert(id, flow);
-        let app = router(state, None);
+        // 2.27.2 — la route est coupée (410) ; la résolution est appelée
+        // directement, pour P-0.
         let mut answers = Vec::new();
         for number in numbers {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/api/v1/packets/{capture_id}/{number}/dissect"))
-                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let response = packet_dissect_blocking(&state, capture_id, *number, None);
             let status = response.status();
             answers.push((status, json_body(response).await));
         }

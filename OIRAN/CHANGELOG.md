@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.27.2 — the dissect route is cut: 410 `DISSECT_DISABLED_SECURITY`, tshark never launched (order #13 7360123658)
+
+- Security, absolute priority. `GET /api/v1/packets/:capture_id/:packet_number/dissect` (the web **Hex** tab) served raw `tshark -V` with no sanitizing: it could expose RAND, AUTN, RES*/XRES*, KAUSF, KSEAF, Diameter AIA vectors and clear identities. The p900 UI is open to every operator. Audit CLAUDE2 #13 7359827124, CLAUDE1 7359868641.
+- Fix: the handler takes no input and answers `410` `{"error":{"code":"DISSECT_DISABLED_SECURITY"}}`, the error envelope of every other route. It reads no file and launches no process. No other route changes.
+- `packet_dissect_blocking` (resolution, epoch rank, collision, tshark) is no longer served by any route; it is kept for the allowlist reopening (P-0) and its four tests now call it directly instead of through the route (population pairs, `packet_dissect_resolves_…`, X2b-2b, X2b-2d/X2b-4b through `inline_n3_dissections`). Their assertions are unchanged.
+- Guards, red at the proof `test(oiran-api): proof 2.27.2`: `dissect_route_is_disabled_for_security_2_27_2` (410 for a packet the base dissects, with and without token, with `dataset_id`) and `dissect_handler_never_reaches_tshark_2_27_2` (the handler body holds no `Command::new`, `packet_dissect_blocking` or `spawn_blocking`).
+
 ## oiran-api 2.27.1 — the live trace `ue_info` announces 5G for SBI (order #13 7359127817 A)
 
 - Sadok's live trace of 02/12 21:17Z: 52 5G messages drawn as LTE (S1-MME/S6a/S11/S5 chips, UE/eNB/MME/HSS/SGW/PGW columns). Audit CLAUDE2 #13 7359271489.
