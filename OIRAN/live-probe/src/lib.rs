@@ -14223,6 +14223,8 @@ struct WorkerState {
     n3_join_counts: Mutex<n3_epoch_store::JoinCounts>,
     /// X5-d3b — refus de verrou de l'écrivain, redemandés.
     n3_writer_lock_refusals: AtomicU64,
+    /// X5-d3b2 — fil de l'écrivain de la sonde N3, et son drapeau d'arrêt.
+    n3_writer_run: Mutex<Option<WriterRun>>,
     /// X2b-4d-3b — époques refusées : état du fichier au refus, et code. Comptées
     /// une fois, rouvertes seulement si le fichier change (R2).
     n3_epochs_refused: Mutex<BTreeMap<String, (Option<(u64, i64, i64)>, &'static str)>>,
@@ -14323,6 +14325,7 @@ impl Default for WorkerState {
             n3_writer: Mutex::new(None),
             n3_join_counts: Mutex::new(n3_epoch_store::JoinCounts::default()),
             n3_writer_lock_refusals: AtomicU64::new(0),
+            n3_writer_run: Mutex::new(None),
             n3_epochs_read: AtomicU64::new(0),
             n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize::new(0),
             inline_n3: AtomicBool::new(false),
@@ -14357,6 +14360,13 @@ impl Default for WorkerState {
 /// `CONTINUOUS_WORKER_LOCK_HELD`, sans aucun nettoyage. `repair_partial_imports`
 /// et les deux restaurations ne le prennent PAS encore (point ouvert, porté à
 /// Sadok) : elles restent sérialisées par `.publication.lock` seulement.
+/// X5-d3b2 (CLAUDE1 7338319035) — fil d'écrivain d'un worker, avec son propre
+/// drapeau d'arrêt : le lecteur remet le sien à zéro quand il redémarre.
+struct WriterRun {
+    stop: Arc<AtomicBool>,
+    handle: thread::JoinHandle<()>,
+}
+
 struct WorkerLock {
     _file: fs::File,
 }
@@ -26344,7 +26354,11 @@ Content-Length: 0\r\n\
         let sys = root.join("sys-class-net");
         for device in ["mirror0", "br0", "eth1", "veth2", "br-oiran-n3"] {
             fs::create_dir_all(sys.join(device)).unwrap();
+            fs::write(sys.join(device).join("type"), "1\n").unwrap();
         }
+        // X5-d3b2 : une interface IP brute (`ARPHRD_NONE`).
+        fs::create_dir(sys.join("tun0")).unwrap();
+        fs::write(sys.join("tun0/type"), "65534\n").unwrap();
         fs::create_dir(sys.join("br0/bridge")).unwrap();
         fs::create_dir(sys.join("eth1/brport")).unwrap();
         std::os::unix::fs::symlink("../br0", sys.join("veth2/master")).unwrap();
@@ -26517,6 +26531,116 @@ Content-Length: 0\r\n\
         assert!(refusals >= 2, "{refusals}");
         assert!(silent);
         assert_eq!(last, Some(("ended", 2)));
+    }
+
+    /// X5-d3b2 — une source qui rend ses lots, puis reste muette : chaque
+    /// lecture à vide dure `idle`.
+    struct X5d3Endless {
+        batches: Vec<Vec<(i128, Vec<u8>)>>,
+        idle: Duration,
+    }
+
+    impl crate::packet_source::PacketSource for X5d3Endless {
+        fn poll(
+            &mut self,
+            _timeout: Duration,
+            sink: &mut crate::packet_source::PacketSink<'_>,
+        ) -> Result<crate::packet_source::PollOutcome, String> {
+            use crate::packet_source::{PollOutcome, SourcePacket};
+            if self.batches.is_empty() {
+                thread::sleep(self.idle);
+                return Ok(PollOutcome::Idle);
+            }
+            let batch = self.batches.remove(0);
+            for (at, frame) in &batch {
+                sink(SourcePacket {
+                    timestamp_ns: *at,
+                    captured_length: frame.len() as u32,
+                    original_length: frame.len() as u32,
+                    bytes: frame,
+                })?;
+            }
+            Ok(PollOutcome::Packets(batch.len()))
+        }
+
+        fn counters(&mut self) -> crate::packet_source::SourceCounters {
+            crate::packet_source::SourceCounters::default()
+        }
+    }
+
+    /// X5-d3b2 (CLAUDE1 7338319035 §1) — une interface qui n'est pas Ethernet
+    /// (`type` ≠ 1) serait décodée avec un faux en-tête : refusée.
+    #[test]
+    fn a_non_ethernet_source_is_refused_x5d3b2() {
+        use crate::n3_writer::check_mirror;
+        let root = temporary_root("x5d3b2-link");
+        let sys = x5d3_sys(&root);
+        assert_eq!(check_mirror(&sys, "mirror0"), Ok(()));
+        let refused = check_mirror(&sys, "tun0").err().unwrap_or_default();
+        assert!(refused.starts_with("N3_SOURCE_LINK"), "{refused}");
+        // Sans `type` lisible : refus aussi.
+        fs::create_dir(sys.join("bare0")).unwrap();
+        let refused = check_mirror(&sys, "bare0").err().unwrap_or_default();
+        assert!(refused.starts_with("N3_SOURCE_LINK"), "{refused}");
+    }
+
+    /// X5-d3b2 (CLAUDE1 7338319035 §2) — l'arrêt de la sonde arrête son
+    /// écrivain par un drapeau propre, que le redémarrage du lecteur ne remet
+    /// pas à zéro ; le redémarrage attend l'ancien écrivain, et le nouveau
+    /// démarre sans refus de verrou.
+    #[test]
+    fn a_restarted_probe_stops_its_old_writer_x5d3b2() {
+        if skip_if_disk_too_full("a_restarted_probe_stops_its_old_writer_x5d3b2") {
+            return;
+        }
+        let bench = N3EpochBench::new("x5d3b2-restart");
+        let sys = x5d3_sys(&bench.root);
+        let manager = &bench.manager;
+        let start = || {
+            let source: crate::n3_writer::SourceOpener = Box::new(|| {
+                let source = X5d3Endless {
+                    batches: vec![x5a_minute(0)],
+                    idle: Duration::from_secs(3),
+                };
+                let source: Box<dyn crate::packet_source::PacketSource + Send> = Box::new(source);
+                Ok(source)
+            });
+            let plan = x5d3_plan(&sys, "mirror0");
+            let limits = InlineN3ImportLimits::default();
+            let started = manager.start_inline_n3_probe(plan, x5d3_import(&bench), limits, source);
+            started.map(|job| job.capture_id)
+        };
+        let worker = manager.continuous_worker_for_base(&bench.base).unwrap();
+        let status = || manager.inline_n3_status(&worker);
+        let reaches = |wanted: &str| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let writer = status().and_then(|status| status.writer);
+                let state = writer.map(|writer| writer.state);
+                if state == Some(wanted) || Instant::now() > deadline {
+                    return state == Some(wanted);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let capture = start().unwrap();
+        let first = reaches("running");
+        manager.stop(&capture, "operator").unwrap();
+        wait_for(|| manager.get(&capture).is_some_and(|job| !job.state.active()));
+        // Le lecteur redémarre aussitôt : l'ancien écrivain dort encore dans sa
+        // lecture à vide de 3 s.
+        let restarted = start();
+        let running_again = reaches("running");
+        thread::sleep(Duration::from_secs(4));
+        let refusals = status().map_or(0, |status| status.writer_lock_refusals);
+        if restarted.is_ok() {
+            manager.stop(&capture, "operator").unwrap();
+            wait_for(|| manager.get(&capture).is_some_and(|job| !job.state.active()));
+        }
+        assert!(first);
+        assert_eq!(restarted.as_deref(), Ok("continuous-oiran-vprobe-n3-01"));
+        assert!(running_again);
+        assert_eq!(refusals, 0);
     }
 
     /// X2b-4d-3b — banc : worker de la sonde N3, sa base, ses époques.
