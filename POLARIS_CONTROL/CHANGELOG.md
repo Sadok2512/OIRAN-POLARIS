@@ -13,6 +13,12 @@
 - UI « UE du lab » (simulator-control 0.39.11): a non-executable definition stays in the picker, greyed (`disabled`), as « <name> — <reason> », and can never be chosen. The executable ones are unchanged.
 - **(a0) Migration by content** (order 7361097836, GO for the lab at the pose). A stored `tpl-` template whose content (name, description, loop, RAT, simulator, steps and parameters; neither version, timestamps nor archiving) differs from the code's, **at equal version**, is replaced by the code's. The old definition goes to the audit, like a version upgrade. The operator's archiving is kept, in both cases. A newer stored version is never touched, user (non-`tpl-`) definitions are never touched, and a second startup changes nothing. The lab's `tpl-5g-data-ul`/`-dl` (v1, UDP) thus become the code's TCP definitions again.
 - **No false `SUPPORTED`.** `definition_support_status` judges the stored steps first: a 5G definition with a step declaring UDP is `BACKEND_REQUIRED`, even under a TCP template id. Its block reason stays the precise one (`TRAFFIC_UDP_NOT_MEASURED_ON_5G`), and the UI greys it whatever its `backend_support` (LTE excepted).
+- **(b) « Hors service : <raison> »** (UI « UE du lab »). A UE that can run nothing says why, before any last event, and its **Lancer** stays disabled:
+  - shared UE: `SHARED_UE_PROTECTED` or the server's reason;
+  - LTE: certification required;
+  - subscriber not verified;
+  - 5G UE with no executable 5G scenario: « aucun scénario exécutable ».
+  Guard: `lab.test.tsx` « 0.39.11 (b) », red at the proof `test(control): proof 0.39.11 (3)`.
 - Guard updated, with reason: `a_stored_udp_5g_traffic_step_is_not_executable_0_39_11` expected `SUPPORTED` for the stored UDP copy and now expects `BACKEND_REQUIRED`, which is the fix itself.
 - Guards: `a_stored_udp_5g_traffic_step_is_not_executable_0_39_11`, `an_invalid_stored_definition_is_not_executable_0_39_11`, and `lab.test.tsx` « 0.39.11 — a non-executable 5G scenario is greyed… », all red at the proof `test(control): proof 0.39.11`.
 

@@ -189,17 +189,24 @@ export function LabUesPage() {
               const pilotable = row.controller_owned && verified && !lte;
               const selected = choice[id] ?? row.scenario_id ?? '';
               const selectable = runnable.some((d) => d.id === selected);
-              const reason = row.last_event
-                ? reasonFr(row.last_event)
-                : !row.controller_owned
-                ? reasonFr(row.actions?.reason)
+              // 0.39.11 (b) (cœur #13 7361097836) — a UE that can run nothing
+              // says why, prefixed « Hors service », and Lancer stays disabled.
+              const outOfService = !row.controller_owned
+                ? reasonFr(row.actions?.reason || 'SHARED_UE_PROTECTED')
                 : lte
                   ? reasonFr(row.actions?.reason || 'LTE_E2E_CERTIFICATION_REQUIRED')
                   : !verified
                     ? 'Abonné non vérifié dans Open5GS'
-                    : !selectable
-                      ? 'Choisis un scénario'
+                    : runnable.every((d) => d.rat === 'LTE')
+                      ? 'aucun scénario exécutable'
                       : '';
+              const reason = outOfService
+                ? `Hors service : ${outOfService}`
+                : row.last_event
+                  ? reasonFr(row.last_event)
+                  : !selectable
+                    ? 'Choisis un scénario'
+                    : '';
               return (
                 <tr key={id} className="border-t border-line" data-testid={`lab-ue-row-${id}`}>
                   <td className="px-4 py-3">
@@ -244,7 +251,7 @@ export function LabUesPage() {
                       <button
                         type="button"
                         className="h-10 px-5 rounded-md bg-brand text-white font-semibold disabled:bg-track disabled:text-mute"
-                        disabled={!pilotable || !selectable || busy === id}
+                        disabled={!pilotable || !!outOfService || !selectable || busy === id}
                         onClick={() => void launch(row)}
                         data-testid={`lab-run-${id}`}
                       >
