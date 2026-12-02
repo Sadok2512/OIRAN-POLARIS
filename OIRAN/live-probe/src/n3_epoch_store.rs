@@ -14,7 +14,7 @@ use crate::n3_epoch_file::write_new;
 use crate::n3_inline::ClosedEpoch;
 use event_schema::ProbeStamp;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -134,6 +134,17 @@ pub(crate) struct JoinPlan {
     pub candidates: Vec<(String, String)>,
     /// Comptes du cycle.
     pub counts: JoinCounts,
+}
+
+/// X4c-3f (ordre #13 7338875208, CLAUDE1 7338076067) — refus de jointure
+/// mémorisés d'un worker de contrôle : état du fichier au refus, et code. Un
+/// fichier inchangé n'est pas rouvert ; son refus est recompté à chaque cycle.
+#[derive(Debug, Default)]
+pub(crate) struct JoinMemory {
+    /// `(répertoire d'événements, nom)` → `(état du fichier, code)`.
+    pub refused: BTreeMap<(PathBuf, String), (Option<(u64, i64, i64)>, &'static str)>,
+    /// Fichiers d'époque ouverts par la jointure.
+    pub reads: u64,
 }
 
 /// X5-c2 — ce qu'un cycle de jointure n'a pas pu joindre ; jamais additionnés.

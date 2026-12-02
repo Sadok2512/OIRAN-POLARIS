@@ -8717,8 +8717,15 @@ impl CaptureManager {
         let join_sources = owner_state.n3_join.lock().unwrap().clone();
         if is_continuous && !join_sources.is_empty() {
             let prior = prior_continuous.as_ref().map(|(_, dataset)| dataset);
-            let (refused, counts) =
-                join_published_epochs(&join_sources, prior, &joined_spool_path, &mut checksums)?;
+            let mut memory = owner_state.n3_join_memory.lock().unwrap();
+            let (refused, counts) = join_published_epochs(
+                &join_sources,
+                prior,
+                &joined_spool_path,
+                &mut checksums,
+                &mut memory,
+            )?;
+            drop(memory);
             if !refused.is_empty() {
                 eprintln!(
                     "{}",
@@ -13167,6 +13174,7 @@ fn join_published_epochs(
     prior: Option<&LiveDataset>,
     spool: &Path,
     checksums: &mut BTreeMap<String, String>,
+    memory: &mut n3_epoch_store::JoinMemory,
 ) -> Result<(BTreeMap<String, usize>, n3_epoch_store::JoinCounts), String> {
     let mut refused = BTreeMap::<String, usize>::new();
     let mut counts = n3_epoch_store::JoinCounts::default();
@@ -13210,6 +13218,8 @@ fn join_published_epochs(
             let writer = writer.as_mut().expect("spool ouvert");
             let mark = decoded_spool_mark(writer)?;
             let mut sink = |line: &[u8]| writer.write_all(line).map_err(display_error);
+            // Preuve X4c-3f : chaque candidate est rouverte, refusée ou non.
+            memory.reads += 1;
             let copied = n3_epoch_store::copy_epoch(&source.epochs, &name, &epoch, &mut sink);
             let code = match copied {
                 Err(n3_epoch_store::CopyError::Sink(error)) => return Err(error),
@@ -14295,6 +14305,8 @@ struct WorkerState {
     n3_writer: Mutex<Option<n3_writer::WriterStatus>>,
     /// X5-c2 — ce que le dernier cycle de jointure a laissé.
     n3_join_counts: Mutex<n3_epoch_store::JoinCounts>,
+    /// X4c-3f — refus de jointure mémorisés, et fichiers ouverts.
+    n3_join_memory: Mutex<n3_epoch_store::JoinMemory>,
     /// X5-d3b — refus de verrou de l'écrivain, redemandés.
     n3_writer_lock_refusals: AtomicU64,
     /// X5-d3b2 — fil de l'écrivain de la sonde N3, et son drapeau d'arrêt.
@@ -14398,6 +14410,7 @@ impl Default for WorkerState {
             n3_join_refused: Mutex::new(BTreeMap::new()),
             n3_writer: Mutex::new(None),
             n3_join_counts: Mutex::new(n3_epoch_store::JoinCounts::default()),
+            n3_join_memory: Mutex::new(n3_epoch_store::JoinMemory::default()),
             n3_writer_lock_refusals: AtomicU64::new(0),
             n3_writer_run: Mutex::new(None),
             n3_epochs_read: AtomicU64::new(0),
@@ -27523,6 +27536,34 @@ Content-Length: 0\r\n\
         assert_eq!(counts.window_missed, 2);
         let wanted = epochs[2..].iter().map(|epoch| x2b4d3_key(&epoch.1));
         assert_eq!(x4c3_joined(&dataset), wanted.collect::<Vec<_>>());
+    }
+
+    /// X4c-3f (ordre #13 7338875208, CLAUDE1 7338076067) — une époque refusée à
+    /// la jointure n'est pas rouverte tant que son fichier ne change pas ; son
+    /// refus est recompté à chaque cycle. Changée, elle est relue et jointe.
+    #[test]
+    fn a_refused_join_epoch_is_not_reread_until_it_changes_x4c3f() {
+        use std::os::unix::fs::PermissionsExt;
+        let bench = JoinBench::new("x4c3f-memory");
+        let epochs = (0..6).map(|minute| bench.n3.write(minute));
+        let epochs = epochs.collect::<Vec<_>>();
+        bench.n3.cycle().unwrap();
+        let first = &epochs[0].1;
+        fs::set_permissions(first, fs::Permissions::from_mode(0o640)).unwrap();
+        bench.join_within(10, 10_000, 5);
+        let reads = || bench.state.n3_join_memory.lock().unwrap().reads;
+        let refused = BTreeMap::from([("N3_EPOCH_FILE".to_owned(), 1)]);
+        let dataset = bench.cycle().unwrap();
+        assert_eq!((reads(), bench.refusals()), (6, refused.clone()));
+        assert_eq!(x4c3_joined(&dataset).len(), 5);
+        // Inchangée : ni rouverte, toujours comptée.
+        bench.cycle().unwrap();
+        assert_eq!((reads(), bench.refusals()), (6, refused));
+        // Changée (droits rendus, donc `ctime`) : relue, puis jointe.
+        fs::set_permissions(first, fs::Permissions::from_mode(0o600)).unwrap();
+        let dataset = bench.cycle().unwrap();
+        assert_eq!((reads(), bench.refusals()), (7, BTreeMap::new()));
+        assert!(x4c3_joined(&dataset).contains(&x2b4d3_key(first)));
     }
 
     /// X4c-3b (F1, F4) — une époque publiée du jeu N3 entre une fois dans le jeu
