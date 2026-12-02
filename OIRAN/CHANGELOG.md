@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — the epoch writer owns its lock and its cleanup, step X5-d1 (order #13 7337502207, A1)
+
+- `n3_writer::WriterLock` (`<epochs>/.writer.lock`, `flock`, refused at once with `N3_WRITER_LOCK_HELD`) and `EpochWriter::start`: the production writer takes this lock, removes the temporaries left by an abrupt stop (`temporaries_removed`), and resumes the probe pcapng budget from the files already there (E3). The epoch reader worker no longer removes temporaries when it starts: restarting it during a write no longer loses the epoch. Nothing starts a writer yet.
+
 ## Unreleased — join cycles count what they leave, step X5-c2 (order #13 7337502207)
 
 - `JoinSource::max_per_cycle` and `n3_epoch_store::join_plan`: a join cycle takes the oldest epochs of its window first, at most `max_per_cycle`; the rest waits for the next cycle. It counts apart (`JoinCounts`, kept in the control worker state; not yet served by `/health`) the published epochs that left the window unjoined while still in the retention (`window_missed`) and the epochs of the window that the retention skips (`retention_skipped`). `JoinSource::validate` refuses a window or a per-cycle cap below five epochs (one K5 period), `N3_JOIN_WINDOW` / `N3_JOIN_PER_CYCLE`, counted among the join refusals. Nothing joins epochs by default.

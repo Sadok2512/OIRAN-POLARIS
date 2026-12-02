@@ -2657,14 +2657,14 @@ impl CaptureManager {
             fs::create_dir_all(&source.events_dir).map_err(display_error)?;
             fs::set_permissions(&source.events_dir, fs::Permissions::from_mode(0o700))
                 .map_err(display_error)?;
-            let removed = n3_epoch_file::remove_stale_temporaries(&source.events_dir)
-                .map_err(display_error)?;
+            // X5-d1 (A1) — les provisoires sont à l'écrivain, qui les retire
+            // sous son propre verrou (`EpochWriter::start`) : un lecteur qui
+            // redémarre pendant une écriture la perdrait.
             eprintln!(
                 "{}",
                 serde_json::json!({
                     "event": "CONTINUOUS_N3_EPOCHS_READY",
                     "capture_id": worker.capture_id,
-                    "temporaries_removed": removed,
                     "pcaps_without_events": n3_epoch_store::orphan_pcaps(&source)?,
                 })
             );

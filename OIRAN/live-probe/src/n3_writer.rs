@@ -7,7 +7,8 @@
 //! jamais pour inactif. Aucun démarrage ici (X5-d) : rien n'appelle encore ce
 //! module hors des tests.
 
-use crate::n3_epoch_store::{write_epoch_within, EpochOutcome};
+use crate::n3_epoch_file::remove_stale_temporaries;
+use crate::n3_epoch_store::{remaining_pcap_bytes, write_epoch_within, EpochOutcome};
 use crate::n3_inline::{ClosedEpoch, InlineN3};
 use crate::packet_source::{PacketSource, PollOutcome, SourcePacket};
 use event_schema::{ProbeStamp, PseudonymKey};
@@ -160,8 +161,19 @@ impl EpochWriter {
         key: PseudonymKey,
         limits: WriterLimits,
     ) -> Result<Self, String> {
-        // Preuve X5-d1 : ni verrou, ni nettoyage, ni budget repris.
-        Self::new(inline, events_dir, stamp, key, limits)
+        let lock = WriterLock::acquire(&events_dir)?;
+        let failed = |error: std::io::Error| format!("N3_WRITER_CLEAN: {error}");
+        let mut removed = remove_stale_temporaries(&events_dir).map_err(failed)?;
+        let pcap_dir = inline.pcap_dir().to_path_buf();
+        if pcap_dir != events_dir {
+            removed += remove_stale_temporaries(&pcap_dir).map_err(failed)?;
+        }
+        let mut limits = limits;
+        limits.pcap_bytes = remaining_pcap_bytes(&pcap_dir, limits.pcap_bytes)?;
+        let mut writer = Self::new(inline, events_dir, stamp, key, limits)?;
+        writer.counters.temporaries_removed = removed;
+        writer.lock = Some(lock);
+        Ok(writer)
     }
 
     /// Plafonds en vigueur.
