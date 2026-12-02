@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — one PACKET_FANOUT group per in-line N3 probe, step X5-d3b2c (CLAUDE1 #13 7338617113)
+
+- `n3_writer::inline_fanout_id`: `try_open` always joins a `PACKET_FANOUT` group, and group ids are shared across the network namespace; each in-line probe now takes its own non-zero group (FNV-1a of its name, folded to 16 bits) instead of group 0, and the `polaris.toml` loader refuses two declared writers whose groups collide. A new start waits for the previous writer without holding the run lock.
+
 ## Unreleased — declared in-line N3 writers, step X5-d3b2b (order #13 7337502207)
 
 - `polaris.toml`: `inline_writer = true` starts the in-line writer of an N3 probe, only for a paired (`control_probe`), non-local `live_interface` probe with exactly one N3 interface, kernel timestamps (`hw_ptp` refused) and `inline_pcap_bytes` (no default). Absent: nothing starts. `AppState::load` calls `CaptureManager::start_declared_inline_n3_probes`, fail-closed like the other workers, with an AF_PACKET source (`n3_writer::live_interface_opener`, CAP_NET_RAW) and production delays (`declared_plan`: poll 1 s, lock wait 30 s). The lab declares none.

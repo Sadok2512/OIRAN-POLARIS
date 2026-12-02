@@ -2528,17 +2528,20 @@ impl CaptureManager {
         // au plus `lock_wait` ; sinon rien ne démarre.
         if let Some(worker) = self.continuous_worker_for_base(&base) {
             let state = self.worker_state(&worker)?;
-            let mut runs = state.n3_writer_run.lock().unwrap();
-            if let Some(previous) = runs.take() {
+            // Sorti du verrou avant l'attente : un `stop` n'attend pas 30 s
+            // (CLAUDE1 7338617113).
+            let previous = state.n3_writer_run.lock().unwrap().take();
+            if let Some(previous) = previous {
                 previous.stop.store(true, Ordering::Release);
                 let deadline = Instant::now() + plan.timing.lock_wait;
                 while !previous.handle.is_finished() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(10));
                 }
                 if !previous.handle.is_finished() {
-                    *runs = Some(previous);
+                    *state.n3_writer_run.lock().unwrap() = Some(previous);
                     return Err("N3_WRITER_STILL_RUNNING".into());
                 }
+                // Une panique du fil a déjà publié `terminated`.
                 let _ = previous.handle.join();
             }
         }

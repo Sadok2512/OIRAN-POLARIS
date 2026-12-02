@@ -199,9 +199,13 @@ pub fn declared_plan(probe_id: &str, decl: &InlineWriterDecl, sys: &Path) -> Inl
 /// l'espace réseau : deux sondes, ou un autre outil, ne doivent pas en
 /// partager un. FNV-1a 32 bits du nom, replié sur 16 bits, jamais 0.
 pub fn inline_fanout_id(probe_id: &str) -> u16 {
-    // Preuve X5-d3b2c : le groupe 0, pour toutes.
-    let _ = probe_id;
-    0
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in probe_id.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let folded = ((hash >> 16) ^ (hash & 0xffff)) as u16;
+    folded.max(1)
 }
 
 /// X5-d3b2b — ouverture AF_PACKET (TPACKET_V3) de l'interface déclarée ;

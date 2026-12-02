@@ -484,6 +484,14 @@ fn validate_inline_writers(probes: &[ProbeConfig]) -> Result<(), PolarisConfigEr
             return refused("inline_writer requires inline_pcap_bytes");
         }
     }
+    // X5-d3b2c (CLAUDE1 7338617113) — un groupe `PACKET_FANOUT` par écrivain.
+    let writers = probes.iter().filter(|probe| probe.inline_writer);
+    let mut groups = std::collections::BTreeSet::new();
+    for probe in writers {
+        if !groups.insert(live_probe::n3_writer::inline_fanout_id(&probe.id)) {
+            return refused("inline_writer fanout group collides with another probe");
+        }
+    }
     Ok(())
 }
 
