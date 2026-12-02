@@ -2638,9 +2638,16 @@ impl CaptureManager {
         import: &ContinuousImportConfig,
         open: &dyn Fn(&str, &n3_writer::InlineWriterDecl) -> n3_writer::SourceOpener,
     ) -> Result<Vec<CaptureJob>, String> {
-        // Preuve X5-d3b2b : aucune sonde n'est démarrée.
-        let _ = (sys_class_net, import, open);
-        Ok(Vec::new())
+        let declared = self.probe_identity.inline_writers();
+        let declared = declared.map(|(probe, decl)| (probe.to_owned(), decl.clone()));
+        let mut jobs = Vec::new();
+        for (probe, decl) in declared.collect::<Vec<_>>() {
+            let plan = n3_writer::declared_plan(&probe, &decl, sys_class_net);
+            let limits = InlineN3ImportLimits::default();
+            let source = open(&probe, &decl);
+            jobs.push(self.start_inline_n3_probe(plan, import.clone(), limits, source)?);
+        }
+        Ok(jobs)
     }
 
     /// X2b-4d-3c — une époque écrite n'est ni publiée ni refusée, et la période

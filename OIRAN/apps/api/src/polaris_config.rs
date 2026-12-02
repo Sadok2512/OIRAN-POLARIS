@@ -243,11 +243,26 @@ impl PolarisConfig {
             .iter()
             .filter_map(|probe| Some((probe.id.clone(), probe.control_probe.clone()?)))
             .collect();
-        // Preuve X5-d3b2b : aucun écrivain déclaré n'est porté.
+        // X5-d3b2b — écrivains en ligne déclarés, validés au chargement.
+        let inline_writers = self
+            .probes
+            .iter()
+            .filter(|probe| probe.inline_writer)
+            .filter_map(|probe| {
+                let interface = probe.interfaces.first()?;
+                let decl = live_probe::n3_writer::InlineWriterDecl {
+                    device: interface.device.clone(),
+                    interface: interface.label.clone(),
+                    pcap_bytes: probe.inline_pcap_bytes?,
+                };
+                Some((probe.id.clone(), decl))
+            })
+            .collect();
         live_probe::ProbeIdentity::configured(local, declared, vtap)
             .with_source_roots(sources)
             .with_inherited_vtap(inherit_vtap)
             .with_control_probes(control)
+            .with_inline_writers(inline_writers)
     }
 
     /// M3d-2c-i (compléments CLAUDE1 7310621449, cœur 7310796073 §4) — règles
@@ -446,8 +461,29 @@ fn validate_control_probes(probes: &[ProbeConfig]) -> Result<(), PolarisConfigEr
 /// AF_PACKET appariée (`control_probe`), non locale, à une seule interface
 /// N3, horodatée par le noyau, avec son budget de pcapng. AF_XDP attend X4b.
 fn validate_inline_writers(probes: &[ProbeConfig]) -> Result<(), PolarisConfigError> {
-    // Preuve X5-d3b2b : tout est accepté.
-    let _ = probes;
+    use live_probe::capture_source::CaptureSourceKind;
+    let refused = |reason| Err(PolarisConfigError::InvalidProbeIdentity(reason));
+    for probe in probes.iter().filter(|probe| probe.inline_writer) {
+        let kind = CaptureSourceKind::parse(&probe.engine);
+        if kind != Some(CaptureSourceKind::LiveInterface) {
+            return refused("inline_writer requires engine live_interface");
+        }
+        if probe.local || probe.control_probe.is_none() {
+            return refused("inline_writer requires a paired, non-local N3 probe");
+        }
+        let [interface] = probe.interfaces.as_slice() else {
+            return refused("inline_writer requires exactly one N3 interface");
+        };
+        if interface.label != "N3" {
+            return refused("inline_writer requires exactly one N3 interface");
+        }
+        if interface.timestamp_source.as_deref() == Some("hw_ptp") {
+            return refused("inline_writer refuses hw_ptp timestamps");
+        }
+        if !probe.inline_pcap_bytes.is_some_and(|bytes| bytes > 0) {
+            return refused("inline_writer requires inline_pcap_bytes");
+        }
+    }
     Ok(())
 }
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — declared in-line N3 writers, step X5-d3b2b (order #13 7337502207)
+
+- `polaris.toml`: `inline_writer = true` starts the in-line writer of an N3 probe, only for a paired (`control_probe`), non-local `live_interface` probe with exactly one N3 interface, kernel timestamps (`hw_ptp` refused) and `inline_pcap_bytes` (no default). Absent: nothing starts. `AppState::load` calls `CaptureManager::start_declared_inline_n3_probes`, fail-closed like the other workers, with an AF_PACKET source (`n3_writer::live_interface_opener`, CAP_NET_RAW) and production delays (`declared_plan`: poll 1 s, lock wait 30 s). The lab declares none.
+
 ## Unreleased — Ethernet sources, own writer stop, reader stopped as its owner, step X5-d3b2a (CLAUDE1 #13 7338319035)
 
 - `check_mirror` also requires an Ethernet link (`/sys/class/net/<dev>/type` = 1, else `N3_SOURCE_LINK`): the writer decodes an Ethernet header. The writer thread stops on its own flag, raised by `CaptureManager::stop`, which a reader restart never resets; a new start first raises it on the previous writer and waits for its thread, at most `lock_wait`, else nothing starts (`N3_WRITER_STILL_RUNNING`). X5-d3a defect fixed: a started reader is stopped under the job owner, as `stop` requires, instead of an actor it refused; a refused stop is no longer discarded (`N3_READER_NOT_STOPPED` joins the error).

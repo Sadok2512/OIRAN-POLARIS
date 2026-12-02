@@ -198,9 +198,33 @@ pub fn declared_plan(probe_id: &str, decl: &InlineWriterDecl, sys: &Path) -> Inl
 /// demande CAP_NET_RAW. Horodatage noyau seulement (`hw_ptp` refusé au
 /// chargement).
 pub fn live_interface_opener(probe_id: &str, decl: &InlineWriterDecl) -> SourceOpener {
-    // Preuve X5-d3b2b : aucune ouverture.
-    let _ = (probe_id, decl);
-    Box::new(|| Err("LIVE_SOURCE_OPEN: preuve".into()))
+    use crate::capture_source::{LiveInterfaceSource, PacketFanoutMode, PacketFanoutParams};
+    let (probe, decl) = (probe_id.to_owned(), decl.clone());
+    Box::new(move || {
+        let spec = crate::CaptureInterface {
+            interface: decl.interface,
+            role: None,
+            device: decl.device,
+            protocol: "GTP-U".into(),
+            capture_point: "mirror".into(),
+            bpf_filter: String::new(),
+            available: true,
+            operstate: "up".into(),
+            reason: None,
+        };
+        // Une seule socket : le groupe de répartition n'est pas utilisé.
+        let fanout = PacketFanoutParams {
+            fanout_id: 0,
+            mode: PacketFanoutMode::Hash,
+        };
+        let params = crate::capture_source::Tpacketv3Params::default();
+        let mut source = LiveInterfaceSource::new(probe, spec, params, fanout, false, None);
+        source
+            .try_open()
+            .map_err(|error| format!("LIVE_SOURCE_OPEN: {error}"))?;
+        let source: Box<dyn PacketSource + Send> = Box::new(source);
+        Ok(source)
+    })
 }
 
 /// X5-d3b (CLAUDE1 7338156561) — un tour de lecture reste loin de

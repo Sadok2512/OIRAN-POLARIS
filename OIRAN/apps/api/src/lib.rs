@@ -619,6 +619,16 @@ impl AppState {
                 );
                 capture_manager.start_vtap_import_for_probe(&probe, worker)?;
             }
+            // X5-d3b2b (ordre #13 7337502207) — écrivain de chaque sonde N3 en
+            // ligne déclarée (`inline_writer = true`) ; aucune : rien ne démarre.
+            // Échec fermé comme ci-dessus.
+            let mut inline = ContinuousImportConfig::bounded(config.capture_root.clone());
+            inline.max_segment_bytes = config.continuous_max_segment_bytes;
+            capture_manager.start_declared_inline_n3_probes(
+                FsPath::new("/sys/class/net"),
+                &inline,
+                &live_probe::n3_writer::live_interface_opener,
+            )?;
         }
         Self::load_with_capture_manager(config, capture_manager)
     }
