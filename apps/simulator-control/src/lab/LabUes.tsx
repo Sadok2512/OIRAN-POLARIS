@@ -16,6 +16,14 @@ import { Badge, needsTwoUes, reasonFr, stepsSummary, type Tone } from './labShar
 
 type Row = UeState & { subscriber_identity?: string | null; scenario_id?: string | null };
 
+/** 0.39.11 — the reason a definition cannot run, from the server's
+ * `execution_message` (« Non exécutable : UDP non mesurable en 5G. » →
+ * « UDP non mesurable en 5G »). */
+export function blockedReason(d: { execution_message?: string | null; execution_block_reason?: string | null }): string {
+  const text = (d.execution_message ?? d.execution_block_reason ?? 'non exécutable').trim();
+  return text.replace(/^(?:Brouillon )?non exécutable\s*:\s*/i, '').replace(/\.$/, '');
+}
+
 const TERMINAL = new Set(['COMPLETED', 'FAILED', 'STOPPED', 'CANCELLED', 'ABORTED', 'SUCCEEDED']);
 
 /** Local run memory: UE id → job started from this page. */
@@ -57,6 +65,15 @@ export function LabUesPage() {
     () =>
       (defs.data?.items ?? []).filter(
         (d) => d.backend_support === 'SUPPORTED' && (d as { executable?: boolean }).executable !== false && !needsTwoUes(d),
+      ),
+    [defs.data],
+  );
+  // 0.39.11 (cœur #13 7360863117) — what the server refuses stays visible,
+  // greyed, with its reason; it can never be chosen.
+  const blocked = useMemo(
+    () =>
+      (defs.data?.items ?? []).filter(
+        (d) => d.backend_support === 'SUPPORTED' && (d as { executable?: boolean }).executable === false && !needsTwoUes(d),
       ),
     [defs.data],
   );
@@ -203,6 +220,9 @@ export function LabUesPage() {
                       <option value="">— choisir un scénario —</option>
                       {runnable.filter((d) => d.rat !== 'LTE').map((d) => (
                         <option key={d.id} value={d.id} title={stepsSummary(d)}>{d.name}</option>
+                      ))}
+                      {blocked.filter((d) => d.rat !== 'LTE').map((d) => (
+                        <option key={d.id} value={d.id} disabled title={blockedReason(d)}>{`${d.name} — ${blockedReason(d)}`}</option>
                       ))}
                     </select>
                   </td>

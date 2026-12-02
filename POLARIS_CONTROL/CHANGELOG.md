@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.39.11 — a scenario that cannot succeed on 5G is never offered as runnable (order #13 7360863117, plan CLAUDE1 7360873718 §0 and (a))
+
+- Sadok's capture of 02/12: UE-02 (5G SA) offered « 5G SA Data UL — UDP 1 Mbit/s ». The 5G path refuses UDP by construction (`TRAFFIC_UDP_NOT_MEASURED_ON_5G`). Root cause (CLAUDE1): the lab's stored `tpl-5g-*` definitions from before 0.37.0 still declare UDP (builtin version 1 never bumped). `definition_support_status` judges the code descriptor (TCP), so the listing said `SUPPORTED`, `executable: true`.
+- **Executable is judged on the stored steps.** `scenario_definition_block_reason` runs the contract the execution applies (`five_g_traffic_step_contract`) on every resolved `traffic_ul`/`traffic_dl` step. A refused step makes the definition non executable, with its reason:
+  - `TRAFFIC_UDP_NOT_MEASURED_ON_5G`, « Non exécutable : UDP non mesurable en 5G. » ;
+  - `TRAFFIC_PROTOCOL_INVALID` ;
+  - `TCP_EXPLICIT_AUTHORIZATION_REQUIRED` ;
+  - `TRAFFIC_STEP_PARAMETER_INVALID`.
+  `POST /scenarios/start` refuses such a definition up front (422 and the message) instead of failing at the step.
+- **No false OK from an invalid definition.** The listing turned a resolution error into « executable » (`.ok().flatten()`). It is now `executable: false`, `SCENARIO_DEFINITION_INVALID`, « Non exécutable : définition invalide. »
+- UI « UE du lab » (simulator-control 0.39.11): a non-executable definition stays in the picker, greyed (`disabled`), as « <name> — <reason> », and can never be chosen. The executable ones are unchanged.
+- Not in this lot: the TCP equivalent through a content-fingerprint migration of `tpl-` templates (plan (a0)), on the cœur's GO.
+- Guards: `a_stored_udp_5g_traffic_step_is_not_executable_0_39_11`, `an_invalid_stored_definition_is_not_executable_0_39_11`, and `lab.test.tsx` « 0.39.11 — a non-executable 5G scenario is greyed… », all red at the proof `test(control): proof 0.39.11`.
+
 ## 0.39.10 — scenario steps make real gestures, and never say OK for a gesture not made (orders #13 7356954287, 7357039049, decisions 7357401008)
 
 - Lab run of 02/12 19:42Z (Sadok): `registration`, `pdu_establish` and `detach` were OK on UE-02, already running since 18:35Z, while no Registration, PDU establishment or Deregistration reached the AMF (CLAUDE1 #13 7356825602). `registration` was even written OK without reading anything.

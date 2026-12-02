@@ -9800,6 +9800,24 @@ fn scenario_definition_block_reason(
         return Ok(Some("SCENARIO_BACKEND_REQUIRED"));
     }
     let resolved = resolve_steps(definition)?;
+    // 0.39.11 (cœur #13 7360863117, plan CLAUDE1 7360873718 §0) — les étapes
+    // STOCKÉES sont jugées par le contrat que l'exécution applique : une
+    // étape de trafic 5G que ce contrat refuse (UDP, protocole invalide,
+    // TCP sans autorisation, débit hors bornes) rend la définition non
+    // exécutable avant d'être proposée.
+    for step in resolved
+        .iter()
+        .filter(|step| matches!(step.step_type.as_str(), "traffic_ul" | "traffic_dl"))
+    {
+        if let Err(code) = five_g_traffic_step_contract(step) {
+            return Ok(Some(match code.as_str() {
+                "TRAFFIC_UDP_NOT_MEASURED_ON_5G" => "TRAFFIC_UDP_NOT_MEASURED_ON_5G",
+                "TRAFFIC_PROTOCOL_INVALID" => "TRAFFIC_PROTOCOL_INVALID",
+                "TCP_EXPLICIT_AUTHORIZATION_REQUIRED" => "TCP_EXPLICIT_AUTHORIZATION_REQUIRED",
+                _ => "TRAFFIC_STEP_PARAMETER_INVALID",
+            }));
+        }
+    }
     if !dl_sender_available && resolved.iter().any(|step| step.step_type == "traffic_dl") {
         return Ok(Some("DL_SENDER_NOT_AVAILABLE"));
     }
@@ -9816,6 +9834,13 @@ fn scenario_execution_message(reason: &str) -> &'static str {
         "UL_RECEIVER_NOT_AVAILABLE" => "Brouillon non exécutable : récepteur DN indisponible.",
         "SCENARIO_BACKEND_REQUIRED" => "Brouillon non exécutable : prérequis backend manquant.",
         "SCENARIO_ARCHIVED" => "Scénario archivé : restaurez-le avant de l’exécuter.",
+        "TRAFFIC_UDP_NOT_MEASURED_ON_5G" => "Non exécutable : UDP non mesurable en 5G.",
+        "TRAFFIC_PROTOCOL_INVALID" => "Non exécutable : protocole de trafic invalide.",
+        "TCP_EXPLICIT_AUTHORIZATION_REQUIRED" => {
+            "Non exécutable : TCP déclaré sans autorisation explicite."
+        }
+        "TRAFFIC_STEP_PARAMETER_INVALID" => "Non exécutable : paramètre de trafic hors bornes.",
+        "SCENARIO_DEFINITION_INVALID" => "Non exécutable : définition invalide.",
         _ => "Brouillon non exécutable.",
     }
 }
@@ -11294,9 +11319,10 @@ fn scenario_definition_view(
             .filter(|profile| profile.scenario_id.as_deref() == Some(definition.id.as_str()))
             .count();
         object.insert("assigned_ues".into(), json!(assigned));
+        // 0.39.11 — une définition que la résolution refuse n'est jamais
+        // annoncée exécutable (avant : `.ok().flatten()`).
         let block = scenario_definition_block_reason(definition, dl_available)
-            .ok()
-            .flatten();
+            .unwrap_or(Some("SCENARIO_DEFINITION_INVALID"));
         object.insert("executable".into(), json!(block.is_none()));
         object.insert("execution_block_reason".into(), json!(block));
         object.insert(
