@@ -246,6 +246,9 @@ impl XskSource {
     /// l'inscrit dans aucune carte.
     pub fn open(config: &XskConfig) -> Result<Self, XskError> {
         config.validate()?;
+        // X4b-3 (R4) — la déclaration ne suffit pas : ni pont ni port de pont.
+        let net = std::path::Path::new("/sys/class/net");
+        crate::xsk_map::check_mirror(net, &config.device).map_err(XskError::Config)?;
         let name = std::ffi::CString::new(config.device.as_str());
         let name = name.map_err(|_| XskError::Interface)?;
         // SAFETY : nom terminé par un zéro, vivant pendant l'appel.
@@ -337,6 +340,11 @@ impl XskSource {
             _rings: [rx_map, fill_map],
             _umem: umem,
         })
+    }
+
+    /// Descripteur à inscrire dans `xsks` (X4b-3).
+    pub fn socket(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
     }
 
     pub fn refusals(&self) -> XskCounters {
@@ -436,6 +444,12 @@ mod tests {
         unmirrored.mirror = false;
         let error = XskSource::open(&unmirrored).err().expect("refus");
         assert_eq!(error.to_string(), "XSK_NOT_A_MIRROR");
+        assert_eq!(fallback_reason(&error), None);
+        // X4b-3 — déclarée, mais absente de l'espace réseau : refus, sans repli.
+        let mut absent = config();
+        absent.device = "x4b3-absent0".into();
+        let error = XskSource::open(&absent).err().expect("refus");
+        assert_eq!(error.to_string(), "XSK_MIRROR_ABSENT");
         assert_eq!(fallback_reason(&error), None);
     }
 
