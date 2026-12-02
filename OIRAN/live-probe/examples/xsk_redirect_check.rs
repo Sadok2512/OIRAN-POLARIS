@@ -39,7 +39,8 @@ fn frame(port: u16, number: u32) -> Vec<u8> {
     frame.extend_from_slice(&[0x02, 0, 0, 0, 0x0b, 0x02, 0x08, 0x00]);
     frame.extend_from_slice(&[0x45, 0]);
     frame.extend_from_slice(&(20 + udp_length).to_be_bytes());
-    frame.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0, 198, 18, 0, 1, 198, 18, 0, 2]);
+    // Adresses de documentation (TEST-NET-1, RFC 5737).
+    frame.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2]);
     frame.extend_from_slice(&port.to_be_bytes());
     frame.extend_from_slice(&port.to_be_bytes());
     frame.extend_from_slice(&udp_length.to_be_bytes());
