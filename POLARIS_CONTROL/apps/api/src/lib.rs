@@ -27876,10 +27876,21 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         let stopped = control_03910_position(&actions, "stop:UE-05");
         let launched = control_03910_position(&actions, "launch:UE-05");
         assert!(deregistered < stopped && stopped < launched, "{actions:?}");
-        assert_eq!(
-            control_03910_outcomes(&test_state, "UE-05", "detach"),
-            vec!["OK".to_string()]
-        );
+        // The real detach path writes two `detach` events since 0.36.x: the
+        // Deregistration request (`trace_step_result`, phase
+        // `release_requested`), then the terminal state (`STOPPED`).
+        let detach_events: Vec<(String, Value)> = test_state
+            .activity_events
+            .snapshot("UE-05")
+            .into_iter()
+            .filter(|event| event.kind == "detach")
+            .map(|event| (event.outcome, event.detail))
+            .collect();
+        assert_eq!(detach_events.len(), 2, "{detach_events:?}");
+        assert_eq!(detach_events[0].0, "OK");
+        assert_eq!(detach_events[0].1["phase"], "release_requested");
+        assert_eq!(detach_events[1].0, "OK");
+        assert_eq!(detach_events[1].1["process_state"], "STOPPED");
         assert_eq!(
             control_03910_outcomes(&test_state, "UE-05", "restore"),
             vec!["RESTORED".to_string()]
