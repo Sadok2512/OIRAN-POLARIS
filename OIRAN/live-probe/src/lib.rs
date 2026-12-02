@@ -26609,6 +26609,8 @@ Content-Length: 0\r\n\
     struct X5d3Endless {
         batches: Vec<Vec<(i128, Vec<u8>)>>,
         idle: Duration,
+        /// Levé à la première lecture : un écrivain lit cette source.
+        polled: Arc<AtomicBool>,
     }
 
     impl crate::packet_source::PacketSource for X5d3Endless {
@@ -26618,6 +26620,7 @@ Content-Length: 0\r\n\
             sink: &mut crate::packet_source::PacketSink<'_>,
         ) -> Result<crate::packet_source::PollOutcome, String> {
             use crate::packet_source::{PollOutcome, SourcePacket};
+            self.polled.store(true, Ordering::Release);
             if self.batches.is_empty() {
                 thread::sleep(self.idle);
                 return Ok(PollOutcome::Idle);
@@ -26667,16 +26670,21 @@ Content-Length: 0\r\n\
         let bench = N3EpochBench::new("x5d3b2-restart");
         let sys = x5d3_sys(&bench.root);
         let manager = &bench.manager;
-        let start = || {
-            let source: crate::n3_writer::SourceOpener = Box::new(|| {
+        let start = |polled: Arc<AtomicBool>| {
+            let source: crate::n3_writer::SourceOpener = Box::new(move || {
+                // 15 s de lecture à vide : l'arrêt et le redémarrage du lecteur
+                // tiennent dedans (CLAUDE1 7339504795).
                 let source = X5d3Endless {
                     batches: vec![x5a_minute(0)],
-                    idle: Duration::from_secs(3),
+                    idle: Duration::from_secs(15),
+                    polled,
                 };
                 let source: Box<dyn crate::packet_source::PacketSource + Send> = Box::new(source);
                 Ok(source)
             });
-            let plan = x5d3_plan(&sys, "mirror0");
+            let mut plan = x5d3_plan(&sys, "mirror0");
+            // L'ancien écrivain finit son sommeil avant ce délai.
+            plan.timing.lock_wait = Duration::from_secs(30);
             let limits = InlineN3ImportLimits::default();
             let started = manager.start_inline_n3_probe(plan, x5d3_import(&bench), limits, source);
             started.map(|job| job.capture_id)
@@ -26694,15 +26702,21 @@ Content-Length: 0\r\n\
                 thread::sleep(Duration::from_millis(50));
             }
         };
-        let capture = start().unwrap();
+        let capture = start(Arc::new(AtomicBool::new(false))).unwrap();
         let first = reaches("running");
         manager.stop(&capture, "operator").unwrap();
         wait_for(|| manager.get(&capture).is_some_and(|job| !job.state.active()));
         // Le lecteur redémarre aussitôt : l'ancien écrivain dort encore dans sa
-        // lecture à vide de 3 s.
-        let restarted = start();
+        // lecture à vide de 15 s. Le nouveau ne lit sa source qu'une fois le
+        // verrou pris, donc une fois l'ancien arrêté.
+        let second = Arc::new(AtomicBool::new(false));
+        let restarted = start(Arc::clone(&second));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !second.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let second_read = second.load(Ordering::Acquire);
         let running_again = reaches("running");
-        thread::sleep(Duration::from_secs(4));
         let refusals = status().map_or(0, |status| status.writer_lock_refusals);
         if restarted.is_ok() {
             manager.stop(&capture, "operator").unwrap();
@@ -26710,6 +26724,7 @@ Content-Length: 0\r\n\
         }
         assert!(first);
         assert_eq!(restarted.as_deref(), Ok("continuous-oiran-vprobe-n3-01"));
+        assert!(second_read, "le nouvel écrivain n'a jamais lu sa source");
         assert!(running_again);
         assert_eq!(refusals, 0);
     }
