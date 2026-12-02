@@ -16057,13 +16057,13 @@ fn restore_preexisting_ue(
                         .any(|job| job.ue_id == ue_id && job.process_state == "RUNNING")
                 })
                 .unwrap_or(false);
-            let left_stopped = !still_running || stop_one_live(state, ue_id).is_ok();
+            let left_not_running = !still_running || stop_one_live(state, ue_id).is_ok();
             record_activity_event(
                 state,
                 ue_id,
                 "restore",
                 "FAILED",
-                json!({ "error": &error, "left_stopped": left_stopped }),
+                json!({ "error": &error, "left_not_running": left_not_running }),
             );
             Err(error)
         }
