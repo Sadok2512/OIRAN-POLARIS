@@ -271,7 +271,10 @@ fichier d'état d'import** (`is_configured`, lecture de `failed_ingestions`) ;
 coût à relever au gate (durée de cycle).
 
 **`pose`** : empreintes ; `/etc/polaris.toml` absent ; `POLARIS_CONFIG` absent du
-processus ; drop-in absent ; état sain (CAPTURING, 13 dumpcap). Puis fichier et
+processus ; drop-in absent ; **un `polaris.toml` déjà présent à
+`/etc/oiran/probes` n'est jamais remplacé** : d'une autre empreinte, ou pas un
+fichier ordinaire, ARRÊT sans rien toucher ; de la bonne empreinte, laissé tel
+quel (CLAUDE1 7345058520) ; état sain (CAPTURING, 13 dumpcap). Puis fichier et
 drop-in (root, 0644 ; un répertoire **absent** est créé en 0755, un répertoire
 **présent** garde son mode et son propriétaire, `oiran-api.service.d` en 750 au
 lab, ANR2 7344573585), `daemon-reload`, redémarrage. **Écart =

@@ -120,6 +120,14 @@ pose() {
     [ ! -e "$DEFAULT" ] || fin "ARRET /etc/polaris.toml présent (piège 1)" 1
     [ "$(process_config)" = absent ] || fin "ARRET POLARIS_CONFIG déjà défini" 1
     [ ! -e "$DROPIN" ] || fin "ARRET drop-in déjà présent" 1
+    # Un polaris.toml déjà présent n'est jamais remplacé (CLAUDE1 7345058520) :
+    # d'une autre empreinte, ARRÊT sans rien toucher ; de la bonne, laissé tel quel.
+    local toml_present=0
+    if [ -e "$TOML" ] || [ -L "$TOML" ]; then
+        [ -f "$TOML" ] && [ ! -L "$TOML" ] || fin "ARRET $TOML présent, pas un fichier ordinaire" 1
+        [ "$(sha256sum "$TOML" | cut -c1-64)" = "$toml_sha" ] || fin "ARRET $TOML présent, autre empreinte" 1
+        toml_present=1
+    fi
     [ "$(state || echo inconnu)" = CAPTURING ] && [ "$(dumpcaps)" = 13 ] || fin "ARRET état d'avant non sain" 1
     local exe_before restarts_before
     exe_before=$(exe) || fin "ARRET service sans processus" 1
@@ -132,7 +140,9 @@ pose() {
         [ -d "$directory" ] && continue
         install -d -m 0755 -o root -g root "$directory" || fin "ARRET création de $directory" 1
     done
-    install -m 0644 -o root -g root "$HERE/polaris.toml" "$TOML" || fin "ARRET install de polaris.toml" 1
+    if [ "$toml_present" = 0 ]; then
+        install -m 0644 -o root -g root "$HERE/polaris.toml" "$TOML" || fin "ARRET install de polaris.toml" 1
+    fi
     # À partir d'ici, tout échec revient en arrière : `set -e` n'y sort jamais.
     install -m 0644 -o root -g root "$HERE/60-polaris-config.conf" "$DROPIN" \
         || retour 2 "POSE A en échec (install du drop-in), retour A fait" "$exe_before"
