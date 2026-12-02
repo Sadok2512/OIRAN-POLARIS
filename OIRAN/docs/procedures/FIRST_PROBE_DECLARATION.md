@@ -272,7 +272,9 @@ coût à relever au gate (durée de cycle).
 
 **`pose`** : empreintes ; `/etc/polaris.toml` absent ; `POLARIS_CONFIG` absent du
 processus ; drop-in absent ; état sain (CAPTURING, 13 dumpcap). Puis fichier et
-drop-in (root, 0644, répertoires 0755), `daemon-reload`, redémarrage. **Écart =
+drop-in (root, 0644 ; un répertoire **absent** est créé en 0755, un répertoire
+**présent** garde son mode et son propriétaire, `oiran-api.service.d` en 750 au
+lab, ANR2 7344573585), `daemon-reload`, redémarrage. **Écart =
 retour automatique** : pas prêt en 180 s, `POLARIS_CONFIG` du processus différent
 de `/etc/oiran/probes/polaris.toml`, exécutable changé, `continuous_workers`
 présent dans `/health`, relance automatique (`NRestarts`). **Un échec de

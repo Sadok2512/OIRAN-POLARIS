@@ -124,8 +124,14 @@ pose() {
     local exe_before restarts_before
     exe_before=$(exe) || fin "ARRET service sans processus" 1
     restarts_before=$(restarts)
-    install -d -m 0755 -o root -g root "$(dirname "$TOML")" "$(dirname "$DROPIN")" \
-        || fin "ARRET install des répertoires" 1
+    # Un répertoire absent est créé ; un répertoire présent garde son mode et
+    # son propriétaire (`install -d -m` les réécrirait : 750 → 755 au lab,
+    # ANR2 7344573585). Le retour ne touche à aucun répertoire.
+    local directory
+    for directory in "$(dirname "$TOML")" "$(dirname "$DROPIN")"; do
+        [ -d "$directory" ] && continue
+        install -d -m 0755 -o root -g root "$directory" || fin "ARRET création de $directory" 1
+    done
     install -m 0644 -o root -g root "$HERE/polaris.toml" "$TOML" || fin "ARRET install de polaris.toml" 1
     # À partir d'ici, tout échec revient en arrière : `set -e` n'y sort jamais.
     install -m 0644 -o root -g root "$HERE/60-polaris-config.conf" "$DROPIN" \
