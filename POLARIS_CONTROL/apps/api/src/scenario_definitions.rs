@@ -1972,6 +1972,101 @@ mod tests {
         assert!(!idempotent.changed(), "second startup must be a no-op");
     }
 
+    /// 0.39.11 (a0, cœur #13 7361097836, plan CLAUDE1 7360873718 §0) —
+    /// copie d'un `tpl-5g-data-ul` d'avant 0.37.0, telle que le catalogue du
+    /// lab la garde : MÊME version (1) que le code, mais trafic UDP et libellé
+    /// UDP.
+    fn stale_udp_data_ul() -> ScenarioDefinition {
+        let mut stale = builtin_templates()
+            .into_iter()
+            .find(|definition| definition.id == "tpl-5g-data-ul")
+            .unwrap();
+        stale.name = "5G SA Data UL — UDP 1 Mbit/s for 60 seconds".into();
+        for step in &mut stale.steps {
+            step.parameters.insert("protocol".into(), fixed("UDP"));
+            step.parameters
+                .insert("tcp_authorized".into(), fixed(false));
+        }
+        stale.created_at_epoch_s = 1;
+        stale.updated_at_epoch_s = 1;
+        stale
+    }
+
+    /// 0.39.11 (a0) — un gabarit `tpl-` stocké dont le CONTENU (libellé,
+    /// étapes, paramètres) diffère du code, à version égale, est remplacé par
+    /// celui du code ; l'ancien est rendu pour l'audit, l'archivage de
+    /// l'opérateur est gardé, une définition utilisateur reste intacte à
+    /// l'octet, et un second passage ne change rien.
+    #[test]
+    fn builtin_migration_replaces_a_same_version_template_whose_content_changed_0_39_11() {
+        let code = builtin_templates()
+            .into_iter()
+            .find(|definition| definition.id == "tpl-5g-data-ul")
+            .unwrap();
+        let mut stale = stale_udp_data_ul();
+        assert_eq!(stale.version, code.version);
+        stale.archived = true;
+        let mut operator = stale_udp_data_ul();
+        operator.id = "operator-udp-5g".into();
+        operator.archived = false;
+        let operator_bytes = serde_json::to_vec(&operator).unwrap();
+        let mut catalog = ScenarioCatalog::default();
+        for template in builtin_templates() {
+            catalog.definitions.push(if template.id == code.id {
+                stale.clone()
+            } else {
+                template
+            });
+        }
+        catalog.definitions.push(operator.clone());
+
+        let report = migrate_builtin_templates(&mut catalog).unwrap();
+        assert!(report.added_ids.is_empty(), "{:?}", report.added_ids);
+        assert_eq!(report.replaced, vec![stale.clone()]);
+        let migrated = catalog
+            .definitions
+            .iter()
+            .find(|definition| definition.id == code.id)
+            .unwrap();
+        assert_eq!(migrated.steps, code.steps);
+        assert_eq!(migrated.name, code.name);
+        assert!(migrated.archived, "the operator's archiving is kept");
+        let kept = catalog
+            .definitions
+            .iter()
+            .find(|definition| definition.id == "operator-udp-5g")
+            .unwrap();
+        assert_eq!(serde_json::to_vec(kept).unwrap(), operator_bytes);
+
+        let second = migrate_builtin_templates(&mut catalog).unwrap();
+        assert!(
+            !second.changed(),
+            "second startup must be a no-op: {second:?}"
+        );
+    }
+
+    /// 0.39.11 — `definition_support_status` juge les étapes STOCKÉES : une
+    /// définition 5G dont une étape déclare UDP n'est pas `SUPPORTED`, même
+    /// si son identifiant est celui d'un gabarit TCP du code.
+    #[test]
+    fn a_stored_udp_5g_definition_is_not_supported_0_39_11() {
+        let code = builtin_templates()
+            .into_iter()
+            .find(|definition| definition.id == "tpl-5g-data-ul")
+            .unwrap();
+        assert_eq!(definition_support_status(&code), SUPPORT_SUPPORTED);
+        assert_eq!(
+            definition_support_status(&stale_udp_data_ul()),
+            SUPPORT_BACKEND_REQUIRED
+        );
+        let mut operator = stale_udp_data_ul();
+        operator.id = "operator-udp-5g".into();
+        assert_eq!(
+            definition_support_status(&operator),
+            SUPPORT_BACKEND_REQUIRED
+        );
+    }
+
     /// 0.19.3 — If the catalog ALREADY holds a newer version of a
     /// builtin (operator-side override, or a future lab-local hotfix),
     /// the migration must NOT downgrade it.

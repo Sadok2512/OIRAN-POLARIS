@@ -135,6 +135,38 @@ describe('LabUesPage run flow', () => {
     expect(greyed.disabled).toBe(true);
     expect((screen.getByRole('option', { name: 'Données UL/DL' }) as HTMLOptionElement).disabled).toBe(false);
   });
+
+  // 0.39.11 (cœur #13 7361097836) — the server now says BACKEND_REQUIRED for a
+  // stored UDP 5G definition (support judged on the stored steps): it is still
+  // greyed with its reason, never hidden, never choosable.
+  it('0.39.11 — a stored UDP definition reported BACKEND_REQUIRED is greyed too', async () => {
+    const UDP = {
+      ...DATA, id: 'operator-udp-5g', name: 'Opérateur UDP', catalog_scope: 'USER', backend_support: 'BACKEND_REQUIRED',
+      executable: false, execution_block_reason: 'TRAFFIC_UDP_NOT_MEASURED_ON_5G',
+      execution_message: 'Non exécutable : UDP non mesurable en 5G.',
+    } as unknown as WireScenarioDefinition;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/ues')) {
+        return json(200, {
+          items: [{ id: 'UE-203', subscriber_identity: null, subscription_status: 'VERIFIED', registration_state: 'REGISTERED', pdu_session: 'ACTIVE', ue_ip: null, traffic_state: 'IDLE', last_event: null, controller_owned: true, technology: '5G SA', scenario_id: null }],
+          configured_profiles: [], configured_count: 1, active_count: 1, registered_count: 1,
+        });
+      }
+      if (url.endsWith('/scenario-definitions')) return json(200, { items: [DATA, UDP], total: 2, schema_version: 2 });
+      return json(200, {});
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/lab/ues']}>
+          <Routes><Route path="/lab/ues" element={<LabUesPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const greyed = (await screen.findByRole('option', { name: 'Opérateur UDP — UDP non mesurable en 5G' })) as HTMLOptionElement;
+    expect(greyed.disabled).toBe(true);
+  });
 });
 
 describe('LabScenariosPage voice call flow — 0.36.14', () => {
