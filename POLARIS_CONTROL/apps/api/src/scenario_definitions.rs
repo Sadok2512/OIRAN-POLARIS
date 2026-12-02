@@ -405,6 +405,20 @@ impl ScenarioDefinitionStore {
     }
 }
 
+impl ScenarioDefinitionStore {
+    /// 0.39.11 (c) (cœur #13 7361097836, plan CLAUDE1 7360873718) — clone
+    /// d'une définition 5G dont des étapes de trafic déclarent UDP, ces
+    /// étapes passées en TCP autorisé. Preuve : non implémenté.
+    pub fn clone_definition_as_tcp(
+        &self,
+        _catalog: &mut ScenarioCatalog,
+        _source_id: &str,
+        _target_id: &str,
+    ) -> Result<ScenarioDefinition, String> {
+        Err("NOT_IMPLEMENTED".into())
+    }
+}
+
 fn reject_name_version_conflict(
     catalog: &ScenarioCatalog,
     name: &str,
@@ -2099,6 +2113,55 @@ mod tests {
             definition_support_status(&operator),
             SUPPORT_BACKEND_REQUIRED
         );
+    }
+
+    /// 0.39.11 (c) — « Cloner en TCP » : une définition utilisateur 5G dont
+    /// le trafic déclare UDP (non mesurable en 5G) est clonée avec ses
+    /// étapes de trafic en TCP autorisé ; la source reste intacte, le clone
+    /// est exécutable. Une définition sans trafic UDP 5G est refusée.
+    #[test]
+    fn clone_as_tcp_rewrites_udp_5g_traffic_steps_0_39_11() {
+        let root = std::env::temp_dir().join(format!(
+            "polaris-clone-tcp-{}-{}",
+            epoch_seconds(),
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = ScenarioDefinitionStore::new(root.join("catalog.json"));
+        let mut catalog = store.load().unwrap();
+        let mut operator = stale_udp_data_ul();
+        operator.id = "operator-udp-5g".into();
+        operator.name = "Opérateur UDP".into();
+        catalog.definitions.push(operator.clone());
+
+        let clone = store
+            .clone_definition_as_tcp(&mut catalog, "operator-udp-5g", "operator-udp-5g-tcp")
+            .unwrap();
+        assert_eq!(clone.id, "operator-udp-5g-tcp");
+        assert_eq!(clone.name, "Opérateur UDP (TCP)");
+        assert_eq!(
+            clone.source_definition_id.as_deref(),
+            Some("operator-udp-5g")
+        );
+        for step in &clone.steps {
+            assert_eq!(step.parameters["protocol"], fixed("TCP"));
+            assert_eq!(step.parameters["tcp_authorized"], fixed(true));
+        }
+        assert_eq!(definition_support_status(&clone), SUPPORT_SUPPORTED);
+        let source = catalog
+            .definitions
+            .iter()
+            .find(|definition| definition.id == "operator-udp-5g")
+            .unwrap();
+        assert_eq!(source, &operator, "the source is never rewritten");
+
+        assert_eq!(
+            store
+                .clone_definition_as_tcp(&mut catalog, "tpl-5g-data-ul", "already-tcp")
+                .unwrap_err(),
+            "SCENARIO_CLONE_TCP_NOT_APPLICABLE"
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// 0.19.3 — If the catalog ALREADY holds a newer version of a

@@ -242,6 +242,40 @@ describe('LabScenariosPage voice call flow — 0.36.14', () => {
     });
   });
 
+  // 0.39.11 (c) (cœur #13 7361097836, plan CLAUDE1 7360873718) — a user
+  // definition whose 5G traffic declares UDP is listed with its reason and a
+  // « Cloner en TCP » action; the clone request asks the server for TCP.
+  it('0.39.11 (c) — offers « Cloner en TCP » for a user UDP 5G definition', async () => {
+    const UDP = {
+      ...DATA, id: 'operator-udp-5g', name: 'Opérateur UDP', catalog_scope: 'USER', backend_support: 'BACKEND_REQUIRED',
+      executable: false, execution_block_reason: 'TRAFFIC_UDP_NOT_MEASURED_ON_5G',
+      execution_message: 'Non exécutable : UDP non mesurable en 5G.',
+    } as unknown as WireScenarioDefinition;
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      calls.push({ url, method: init?.method, body: init?.body as string | undefined });
+      if (url.endsWith('/ues')) return json(200, { items: [] });
+      if (url.endsWith('/scenario-definitions')) return json(200, { items: [DATA, UDP], total: 2, schema_version: 2 });
+      if (url.endsWith('/clone')) return json(201, { ...UDP, id: 'operator-udp-5g-tcp', name: 'Opérateur UDP (TCP)', executable: true });
+      return json(200, {});
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/lab/scenarios']}>
+          <Routes><Route path="/lab/scenarios" element={<LabScenariosPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText('Opérateur UDP — UDP non mesurable en 5G')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cloner en TCP' }));
+    await waitFor(() => expect(calls.some((c) => c.url.endsWith('/scenario-definitions/operator-udp-5g/clone'))).toBe(true));
+    const clone = calls.find((c) => c.url.endsWith('/scenario-definitions/operator-udp-5g/clone'))!;
+    expect(clone.method).toBe('POST');
+    expect(JSON.parse(clone.body!)).toEqual({ target_id: 'operator-udp-5g-tcp', as_tcp: true });
+  });
+
   it('shows the scenarios/start failure after the grant instead of failing silently', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
