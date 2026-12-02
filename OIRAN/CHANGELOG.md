@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.27.1 — the live trace `ue_info` announces 5G for SBI (order #13 7359127817 A)
+
+- Sadok's live trace of 02/12 21:17Z: 52 5G messages drawn as LTE (S1-MME/S6a/S11/S5 chips, UE/eNB/MME/HSS/SGW/PGW columns). Audit CLAUDE2 #13 7359271489.
+- Cause: `ue_info` set `technology` with `interface.starts_with('S')` (`live_trace.rs`). SBI, a 5G plane, starts with « S »: every `ue_info` emitted on an SBI message announced LTE, and the UI follows the last `ue_info`.
+- Fix: `live_technology` names the EPC planes (`S1-MME`, `S1-U`, `S6a`, `S11`, `S5`, `S5-C`, `S5-U`, `S8`, `Sxa`, `Sxb`, `Sxab`, `SGi`, `Gx`) as LTE; every other plane, SBI included, is 5G.
+- Guard `live_technology_counts_sbi_as_5g_2_27_1`, red at the proof `test(oiran-api): proof 2.27.1` (2.27.0 rule extracted unchanged).
+- Nothing else changes. Web p900 2.8.19 covers the symptom without this lot (technology from the majority of the messages' interfaces).
+
 ## oiran-api 2.27.0 / live-probe 0.8.0 / oiran-decode 0.13.0 / decoder-rtp 0.4.0 / decoder-gtpu 0.3.0 / correlation-engine 0.7.0 / event-schema 1.14.0 — production 2.26.4 plus programme X, all inactive (order #13 7340197016)
 
 One line per lot; details below. Nothing of the in-line N3 path starts without an in-line N3 probe declared in `polaris.toml` (`inline_writer = true`), and nothing joins epochs without a join source.

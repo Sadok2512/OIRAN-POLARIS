@@ -1828,13 +1828,15 @@ fn is_subscriber_scoped_key(name: &str, value: &str, pseudonymized: bool) -> boo
 /// rejoués par le routage via IE values communes apprises (recovery_time_ntp,
 /// node_id). La liste est explicite — l'ajout d'un nouveau type PFCP côté
 /// décodeur n'autorise pas automatiquement son routage s'il est node-level.
-/// 2.27.1 (cœur #13 7359127817 A) — technologie annoncée par `ue_info`.
-/// Preuve : règle de 2.27.0, inchangée (tout plan en « S » est LTE).
+/// 2.27.1 (cœur #13 7359127817 A, audit CLAUDE2 7359271489) — technologie
+/// annoncée par `ue_info`. Avant : `interface.starts_with('S')`, donc SBI
+/// (plan 5G) annonçait `LTE` et une trace 5G s'affichait en colonnes LTE.
+/// LTE : les plans EPC nommés par le décodeur ; tout autre plan est 5G.
 fn live_technology(interface: &str) -> &'static str {
-    if interface.starts_with('S') {
-        "LTE"
-    } else {
-        "5G"
+    match interface {
+        "S1-MME" | "S1-U" | "S6a" | "S11" | "S5" | "S5-C" | "S5-U" | "S8" | "Sxa" | "Sxb"
+        | "Sxab" | "SGi" | "Gx" => "LTE",
+        _ => "5G",
     }
 }
 
