@@ -13209,6 +13209,15 @@ fn join_published_epochs(
             if joined_now >= source.max_per_cycle {
                 break;
             }
+            // X4c-3f — refusée, et inchangée depuis : ni rouverte, recomptée.
+            let remembered_as = (source.epochs.events_dir.clone(), name.clone());
+            let stamp = n3_epoch_store::file_stamp(&source.epochs, &name);
+            let remembered = memory.refused.get(&remembered_as);
+            let remembered = remembered.filter(|(seen, _)| *seen == stamp);
+            if let Some((_, code)) = remembered {
+                *refused.entry((*code).to_owned()).or_insert(0) += 1;
+                continue;
+            }
             let key = format!("joined:{name}");
             if writer.is_none() {
                 let file = OpenOptions::new().create_new(true).write(true).open(spool);
@@ -13218,7 +13227,6 @@ fn join_published_epochs(
             let writer = writer.as_mut().expect("spool ouvert");
             let mark = decoded_spool_mark(writer)?;
             let mut sink = |line: &[u8]| writer.write_all(line).map_err(display_error);
-            // Preuve X4c-3f : chaque candidate est rouverte, refusée ou non.
             memory.reads += 1;
             let copied = n3_epoch_store::copy_epoch(&source.epochs, &name, &epoch, &mut sink);
             let code = match copied {
@@ -13229,12 +13237,19 @@ fn join_published_epochs(
                     joined_now += 1;
                     written = true;
                     checksums.insert(key, epoch);
+                    memory.refused.remove(&remembered_as);
                     continue;
                 }
                 Ok(_) => "N3_JOIN_EVENTS",
             };
             decoded_spool_rewind(writer, mark)?;
             *refused.entry(code.to_owned()).or_insert(0) += 1;
+            // Le jeu plein ne tient pas au fichier : jamais mémorisé.
+            let bounded = memory.refused.len() < n3_epoch_store::MAX_REMEMBERED_REFUSALS
+                || memory.refused.contains_key(&remembered_as);
+            if code != "N3_JOIN_EVENTS" && bounded {
+                memory.refused.insert(remembered_as, (stamp, code));
+            }
             // Jeu plein : les suivantes ne sont pas jointes non plus.
             if code == "N3_JOIN_EVENTS" {
                 break;
