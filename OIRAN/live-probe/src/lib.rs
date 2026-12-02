@@ -13019,8 +13019,13 @@ fn join_published_epochs(
         let plan = n3_epoch_store::join_plan(&epochs, last, oldest.as_deref(), &joined);
         counts.window_missed += plan.counts.window_missed;
         counts.retention_skipped += plan.counts.retention_skipped;
-        // Preuve X5-c2 : le plafond coupe avant la copie (CLAUDE1 7337962353 §2).
-        for (name, epoch) in plan.candidates.into_iter().take(source.max_per_cycle) {
+        // Le plafond compte les jointures réussies : une époque refusée à chaque
+        // cycle n'y prend pas de place (CLAUDE1 7337962353 §2).
+        let mut joined_now = 0;
+        for (name, epoch) in plan.candidates {
+            if joined_now >= source.max_per_cycle {
+                break;
+            }
             let key = format!("joined:{name}");
             if writer.is_none() {
                 let file = OpenOptions::new().create_new(true).write(true).open(spool);
@@ -13036,6 +13041,7 @@ fn join_published_epochs(
                 Err(n3_epoch_store::CopyError::Refused(code)) => code,
                 Ok(count) if joined_events + count <= source.max_events => {
                     joined_events += count;
+                    joined_now += 1;
                     written = true;
                     checksums.insert(key, epoch);
                     continue;
