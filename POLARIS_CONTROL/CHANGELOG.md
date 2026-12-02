@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.39.10 — scenario steps make real gestures, and never say OK for a gesture not made (orders #13 7356954287, 7357039049)
+
+- Lab run of 02/12 19:42Z (Sadok): `registration`, `pdu_establish` and `detach` were OK on UE-02, already running since 18:35Z, while no Registration, PDU establishment or Deregistration reached the AMF (CLAUDE1 #13 7356825602). `registration` was even written OK without reading anything.
+- **Real cycle.** `ue_start` on a UE already running **and owned by Control** stops it for real (`stop_one_live_inner`: PDU release and switch-off Deregistration, then stop, `STOPPED`/`INACTIVE` required, event `cycle_stop`), then starts it. Registration and PDU establishment are really played. The UE is recorded for restore before the stop.
+- **Restore.** After a real `detach` (`STOPPED`/`INACTIVE`), a UE running before the job is started again, and `REGISTERED` then `ACTIVE` must be observed within 20 s (event `restore` `RESTORED`, or `FAILED` with the cause, which fails the step). The cleanup of a job that did not complete restores it too, after its stops. A restored UE stays out of `started_ues`.
+- **Shared UE** (not owned by Control, e.g. historical UE-01): never stopped. `registration` `OBSERVED`, `detach` `PRESERVED`. Its route cleanup is skipped when Control owns no traffic target for it.
+- `registration`: never written without reading the UE. `OK` only after a start by the step, `OBSERVED` for a shared UE kept running, `FAILED` `REGISTRATION_NOT_OBSERVED` otherwise.
+- `pdu_establish`: the outcome is recorded only after `ACTIVE` is observed. `OK` when the PDU came up during the job (established by the step, or opened by UERANSIM after the job's start). `OBSERVED` for a DNN present on a UE the job did not start (an unknown prior state counts as present).
+- UI « Suivi UE » (simulator-control 0.39.10): `OBSERVED`, `PRESERVED`, `RESTORED` badges in the `run` colour, distinct from OK; steps « Arrêt de l’UE (cycle) » and « Remise en service ». No layout change.
+- Unchanged: `gnb_ngap_check` (gNB restarted by Control when NGAP is down), declared to Sadok.
+- Two 0.36.29 guards encoded the behaviour this order replaces (a pre-existing owned UE kept untouched) and are adapted in this commit: `control_03629_final_detach_preserves_preexisting_voice_ue_and_stops_job_started_peer` becomes `control_03910_final_detach_restores_cycled_voice_ue_and_stops_job_started_peer`; `control_03629_persists_initial_states_and_cumulative_started_ues` now expects UE-05 in `started_ues`, `restore_requested` and UE-05 restored. Both use `CyclingUeRuntime`, `FakeLiveUeRuntime` cannot restart a stopped UE.
+- Guards (proof `test(control): proof 0.39.10`, red on 0.39.9 `ed40c58`): (a) `control_03910_running_unregistered_ue_is_never_registration_ok`, (b) `control_03910_running_owned_ue_is_really_cycled_by_ue_start`, (c) `control_03910_detach_is_real_then_restores_the_preexisting_ue`, (c bis) `control_03910_failed_job_cleanup_restores_the_cycled_ue`, (d) `control_03910_shared_ue_is_observed_and_preserved_never_stopped`, UI `shows the real cycle, the restore and the honest statuses`. Test double `CyclingUeRuntime`.
+
 ## 0.39.9 — the implicit probe is the Analyzer local probe (M3d-3e)
 
 - Order #10 7315229642 §2, option (a) of CLAUDE1 7315045620. `DEFAULT_PROBE_ID` becomes `oiran-vprobe-local-01`, the local probe of the Analyzer registry (common identifier decided in 7304988076 §0). `probe-01` was refused by the Analyzer LTE import (lot 31).

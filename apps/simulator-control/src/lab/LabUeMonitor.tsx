@@ -32,17 +32,27 @@ export function lastRun(events: Ev[] | undefined): RunStep[] {
     if (e.kind === 'live_start') start = i;
   });
   if (start < 0) return [];
+  // 0.39.10 (cœur #13 7357039049) — the real stop of a cycled UE belongs to the run.
+  if (start > 0 && evs[start - 1].kind === 'cycle_stop') start -= 1;
   return evs.slice(start).map((e) => {
     const d = e.detail ?? {};
     const n = (k: string) => (typeof d[k] === 'number' ? (d[k] as number) : null);
     const str = (k: string) => (typeof d[k] === 'string' ? (d[k] as string) : null);
     switch (e.kind) {
+      case 'cycle_stop':
+        return { label: 'Arrêt de l’UE (cycle)', outcome: e.outcome, at: e.epoch_s, detail: str('error') ?? str('process_state') ?? '' };
       case 'live_start':
         return { label: 'Démarrage UE', outcome: e.outcome, at: e.epoch_s, detail: str('error') ?? '' };
+      // 0.39.10 — OBSERVED: state read on a UE kept running, no Registration / no PDU establishment triggered.
       case 'registration':
-        return { label: 'RRC + enregistrement 5G', outcome: e.outcome, at: e.epoch_s, detail: '' };
+        return { label: 'RRC + enregistrement 5G', outcome: e.outcome, at: e.epoch_s, detail: e.outcome === 'OBSERVED' ? 'UE déjà démarrée, état constaté' : '' };
       case 'pdu_establish':
-        return { label: 'Session PDU', outcome: e.outcome, at: e.epoch_s, detail: `DNN ${str('dnn') ?? '?'}` };
+        return {
+          label: 'Session PDU',
+          outcome: e.outcome,
+          at: e.epoch_s,
+          detail: `DNN ${str('dnn') ?? '?'}${e.outcome === 'OBSERVED' ? ' · déjà présente' : ''}`,
+        };
       case 'iperf3':
         return {
           label: `Trafic ${str('direction') ?? ''}`.trim(),
@@ -66,8 +76,22 @@ export function lastRun(events: Ev[] | undefined): RunStep[] {
         const qis = Array.isArray(d.five_qi) ? (d.five_qi as number[]).join(', ') : null;
         return { label: `QoS N2 (${str('dnn') ?? '?'})`, outcome: e.outcome, at: e.epoch_s, detail: qis ? `5QI ${qis}` : str('error') ?? '-- (aucun établissement N2 capté dans la fenêtre)' };
       }
+      // 0.39.10 — PRESERVED: no Deregistration, the shared UE is kept.
       case 'detach':
-        return { label: 'Détachement', outcome: e.outcome, at: e.epoch_s, detail: str('process_state') ?? str('phase') ?? '' };
+        return {
+          label: 'Détachement',
+          outcome: e.outcome,
+          at: e.epoch_s,
+          detail: `${e.outcome === 'PRESERVED' ? 'UE préexistante conservée · ' : ''}${str('process_state') ?? str('phase') ?? ''}`,
+        };
+      // 0.39.10 — RESTORED: the UE running before the job is running again.
+      case 'restore':
+        return {
+          label: 'Remise en service',
+          outcome: e.outcome,
+          at: e.epoch_s,
+          detail: str('error') ?? `${str('process_state') ?? '--'} · ${str('registration_state') ?? '--'} · PDU ${str('pdu_session_state') ?? '--'}`,
+        };
       case 'live_stop':
         return { label: 'Arrêt UE', outcome: e.outcome, at: e.epoch_s, detail: '' };
       default:
@@ -79,6 +103,8 @@ export function lastRun(events: Ev[] | undefined): RunStep[] {
 export function toneFor(value: string | null | undefined): Tone {
   const v = (value ?? '').toUpperCase();
   if (!v) return 'idle';
+  // 0.39.10 — observed, preserved or restored: never the OK colour.
+  if (v === 'OBSERVED' || v === 'PRESERVED' || v === 'RESTORED') return 'run';
   if (/(CONNECTED|REGISTERED|ACTIVE|ESTABLISHED|RUNNING|OK|SUCCE)/.test(v) && !/(DE-?REGISTERED|NOT|IN-?ACTIVE)/.test(v)) return 'ok';
   if (/(FAIL|ERROR|REJECT)/.test(v)) return 'bad';
   if (/(IDLE|PENDING|INIT|PROGRESS)/.test(v)) return 'warn';

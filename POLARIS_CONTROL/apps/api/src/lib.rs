@@ -772,6 +772,12 @@ struct DefinitionJobControl {
     // steps and cleanup remain authorized by the job-owned copy until the job
     // reaches a terminal state.
     started_jobs: Arc<Mutex<BTreeMap<String, simulator_controller::UeJob>>>,
+    // 0.39.10 (cœur #13 7357039049) — UEs which were RUNNING and owned by
+    // Control before this job, and which the job really cycled (stop with
+    // switch-off Deregistration, then start). They must be RUNNING again when
+    // the job ends: `detach` restores them, and so does the cleanup of a job
+    // which did not complete.
+    restore_ues: Arc<Mutex<BTreeSet<String>>>,
     // 0.19.2 — Authorisation snapshot captured when the HTTP handler passed
     // the Run / Start gate. ANY subsequent step (idle, detach, cleanup)
     // uses this flag instead of re-checking `active_grant_covers` or
@@ -14206,7 +14212,20 @@ fn execute_live_definition_step(
                     .into_iter()
                     .find(|job| job.ue_id == *ue_id && job.process_state == "RUNNING");
                 let already_running = existing_job.is_some();
-                if !already_running {
+                // 0.39.10 (cœur #13 7357039049) — a UE already running and
+                // owned by Control is really cycled: stop (with switch-off
+                // Deregistration), `STOPPED`/`INACTIVE` observed, then start.
+                // Registration and PDU establishment are thus really played,
+                // and the UE is restored at the end of the job. A shared UE
+                // (not owned by Control) is never stopped.
+                let cycle_job = existing_job
+                    .as_ref()
+                    .filter(|job| job.controller_owned && controller_owns_ue(state, ue_id))
+                    .cloned();
+                if let Some(job) = cycle_job.as_ref() {
+                    cycle_stop_owned_ue(state, control, ue_id, job)?;
+                }
+                if !already_running || cycle_job.is_some() {
                     // 0.36.2 — UERANSIM opens its configured PDU (internet) right
                     // after registration: capture N2 across the start (ANR2 #10
                     // 6883071989, n2_qos internet five_qi=[]).
@@ -14250,6 +14269,7 @@ fn execute_live_definition_step(
                         .map_err(|_| "SCENARIO_RUNTIME_UNAVAILABLE".to_string())?
                         .insert(ue_id.clone(), started_job);
                 } else if let Some(existing_job) = existing_job {
+                    // Shared UE, kept as it is: never stopped by the job.
                     // 0.36.26 — `ue_start=COMPLETED` is also an immutable
                     // runtime approval for a UE which was already running.
                     // Keep it available to IMS and terminal steps, but do not
@@ -14261,16 +14281,49 @@ fn execute_live_definition_step(
                         .map_err(|_| "SCENARIO_RUNTIME_UNAVAILABLE".to_string())?
                         .insert(ue_id.clone(), existing_job);
                 }
-                // 0.19.1 (#37) — `ue_start` completing implies the UE
-                // was registered on the AMF (UERANSIM runs register
-                // immediately after boot). Push a dedicated "registration"
-                // event so the Activity timeline shows the handshake.
+                // 0.39.10 (cœur #13 7357039049) — `registration` is never
+                // written without reading the UE. `OK` only when this step
+                // started the UE (its start waited for the registration),
+                // `OBSERVED` for a shared UE kept running, `FAILED` with the
+                // cause when `REGISTERED` is not observed.
+                let observed_only = already_running && cycle_job.is_none();
+                let observation = match observe_controller_ue(state, ue_id) {
+                    Ok(observation) => observation,
+                    Err(error) => {
+                        record_activity_event(
+                            state,
+                            ue_id,
+                            "registration",
+                            "FAILED",
+                            json!({ "error": &error, "already_running": already_running }),
+                        );
+                        return Err(error);
+                    }
+                };
+                if observation.registration_state != "REGISTERED" {
+                    record_activity_event(
+                        state,
+                        ue_id,
+                        "registration",
+                        "FAILED",
+                        json!({
+                            "error": "REGISTRATION_NOT_OBSERVED",
+                            "registration_state": &observation.registration_state,
+                            "already_running": already_running,
+                        }),
+                    );
+                    return Err("REGISTRATION_NOT_OBSERVED".into());
+                }
                 record_activity_event(
                     state,
                     ue_id,
                     "registration",
-                    "OK",
-                    json!({ "already_running": already_running }),
+                    if observed_only { "OBSERVED" } else { "OK" },
+                    json!({
+                        "already_running": already_running,
+                        "cycled": cycle_job.is_some(),
+                        "registration_state": &observation.registration_state,
+                    }),
                 );
             }
             Ok(json!({}))
@@ -14357,15 +14410,22 @@ fn execute_live_definition_step(
                 } else {
                     N2QosCapture::start(ue_id, timeout)
                 };
-                trace_step_result(
-                    state,
-                    ue_id,
-                    "pdu_establish",
-                    |_: &()| json!({ "dnn": &pdu_profile_dnn }),
+                // 0.39.10 (cœur #13 7357039049) — the outcome is recorded
+                // only after `ACTIVE` is observed (below), never before.
+                if let Err(error) =
                     state
                         .ue_runtime
-                        .establish_pdu(&job, &profile, timeout, &control.cancel),
-                )?;
+                        .establish_pdu(&job, &profile, timeout, &control.cancel)
+                {
+                    record_activity_event(
+                        state,
+                        ue_id,
+                        "pdu_establish",
+                        "FAILED",
+                        json!({ "dnn": &pdu_profile_dnn, "error": &error }),
+                    );
+                    return Err(error);
+                }
                 if !already_present {
                     control
                         .established_pdus
@@ -14405,6 +14465,32 @@ fn execute_live_definition_step(
                     );
                     return Err("PDU_STATE_ACTIVE_NOT_OBSERVED".into());
                 }
+                // 0.39.10 — `OK` when the PDU came up during this job: either
+                // established by this step, or opened by UERANSIM right after
+                // the start made by this job (`ue_start`, cycle included).
+                // A DNN present on a UE the job did not start is only
+                // observed. An unknown prior state counts as present
+                // (conservative default of `pdu_dnn_existed`).
+                let started_by_job = control
+                    .started_ues
+                    .lock()
+                    .map_err(|_| "SCENARIO_RUNTIME_UNAVAILABLE".to_string())?
+                    .contains(ue_id);
+                record_activity_event(
+                    state,
+                    ue_id,
+                    "pdu_establish",
+                    if already_present && !started_by_job {
+                        "OBSERVED"
+                    } else {
+                        "OK"
+                    },
+                    json!({
+                        "dnn": &pdu_profile_dnn,
+                        "already_present": already_present,
+                        "started_by_job": started_by_job,
+                    }),
+                );
                 let target = resolve_controller_traffic_target(state, ue_id)?;
                 state.ue_runtime.ensure_policy_routing(&target)?;
             }
@@ -14703,20 +14789,28 @@ fn execute_live_definition_step(
                     .get(ue_id)
                     .cloned()
                     .unwrap_or_default();
-                let target = resolve_controller_traffic_target(state, ue_id)?;
+                // 0.39.10 (cœur #13 7357039049) — a shared UE kept by the job
+                // has no traffic target owned by Control: no route to clean.
+                let target = match resolve_controller_traffic_target(state, ue_id) {
+                    Ok(target) => Some(target),
+                    Err(_) if !scenario_started_ue => None,
+                    Err(error) => return Err(error),
+                };
                 // 0.19.4 — Best-effort cleanup; detach must land
                 // STOPPED even if the stale route rule can't be
                 // deleted (missing table, duplicate from a prior
                 // crash, etc.). We warn on the Activity timeline and
                 // continue to the release + stop flow.
-                if let Err(error) = state.ue_runtime.remove_policy_routing(&target) {
-                    record_activity_event(
-                        state,
-                        ue_id,
-                        "UE_POLICY_ROUTE_CLEANUP_WARNING",
-                        "WARNING",
-                        json!({ "reason": error, "ue_ip": target.ue_ip }),
-                    );
+                if let Some(target) = target.as_ref() {
+                    if let Err(error) = state.ue_runtime.remove_policy_routing(target) {
+                        record_activity_event(
+                            state,
+                            ue_id,
+                            "UE_POLICY_ROUTE_CLEANUP_WARNING",
+                            "WARNING",
+                            json!({ "reason": error, "ue_ip": target.ue_ip }),
+                        );
+                    }
                 }
                 if !scenario_started_ue {
                     for dnn in established_dnns {
@@ -14744,11 +14838,13 @@ fn execute_live_definition_step(
                     {
                         return Err("DETACH_PREEXISTING_UE_NOT_PRESERVED".into());
                     }
+                    // 0.39.10 — no Deregistration was sent: the shared UE is
+                    // kept, so `PRESERVED`, never `OK`.
                     record_activity_event(
                         state,
                         ue_id,
                         "detach",
-                        "OK",
+                        "PRESERVED",
                         json!({
                             "process_state": &observation.process_state,
                             "registration_state": &observation.registration_state,
@@ -14812,12 +14908,21 @@ fn execute_live_definition_step(
                         "pdu_state": &final_job.pdu_session_state,
                     }),
                 );
+                // 0.39.10 (cœur #13 7357039049) — a UE which was running
+                // before the job is put back as it was: restarted, with
+                // `REGISTERED` and `ACTIVE` observed.
+                let restore = control
+                    .restore_ues
+                    .lock()
+                    .map_err(|_| "SCENARIO_RUNTIME_UNAVAILABLE".to_string())?
+                    .contains(ue_id);
                 per_ue.push(json!({
                     "ue_id": ue_id,
                     "process_state": final_job.process_state,
                     "registration_state": final_job.registration_state,
                     "pdu_session_state": final_job.pdu_session_state,
                     "scenario_started_ue": true,
+                    "restore_requested": restore,
                     "completion_evidence": "CONTROLLER_TERMINAL_STATE_OBSERVED"
                 }));
                 control
@@ -14835,6 +14940,9 @@ fn execute_live_definition_step(
                     .lock()
                     .map_err(|_| "SCENARIO_RUNTIME_UNAVAILABLE".to_string())?
                     .remove(ue_id);
+                if restore {
+                    restore_preexisting_ue(state, control, ue_id)?;
+                }
             }
             for ue_id in ue_ids {
                 decode_parked_n2(state, ue_id);
@@ -15732,6 +15840,149 @@ fn request_terminal_detach(
     runtime.deregister_switch_off(job)
 }
 
+/// 0.39.10 (cœur #13 7357039049) — real stop of a UE which was running and
+/// owned by Control before the job: switch-off Deregistration and stop
+/// (`stop_one_live_inner`), then `STOPPED`/`INACTIVE` must be observed. The UE
+/// is recorded for restore *before* the stop, so that a stop failing half-way
+/// is still restored by the cleanup.
+fn cycle_stop_owned_ue(
+    state: &AppState,
+    control: &DefinitionJobControl,
+    ue_id: &str,
+    job: &simulator_controller::UeJob,
+) -> Result<(), String> {
+    control
+        .restore_ues
+        .lock()
+        .map_err(|_| "SCENARIO_RUNTIME_UNAVAILABLE".to_string())?
+        .insert(ue_id.to_string());
+    let stopped = match stop_one_live_for_definition(state, ue_id, job) {
+        Ok(stopped) => stopped,
+        Err(error) => {
+            record_activity_event(
+                state,
+                ue_id,
+                "cycle_stop",
+                "FAILED",
+                json!({ "error": &error }),
+            );
+            return Err(error);
+        }
+    };
+    if stopped.process_state != "STOPPED" || stopped.pdu_session_state != "INACTIVE" {
+        record_activity_event(
+            state,
+            ue_id,
+            "cycle_stop",
+            "FAILED",
+            json!({
+                "error": "CYCLE_STOP_STATE_NOT_OBSERVED",
+                "process_state": &stopped.process_state,
+                "pdu_state": &stopped.pdu_session_state,
+            }),
+        );
+        return Err("CYCLE_STOP_STATE_NOT_OBSERVED".into());
+    }
+    record_activity_event(
+        state,
+        ue_id,
+        "cycle_stop",
+        "OK",
+        json!({
+            "process_state": &stopped.process_state,
+            "pdu_state": &stopped.pdu_session_state,
+        }),
+    );
+    Ok(())
+}
+
+/// 0.39.10 — longest wait for `REGISTERED` and `ACTIVE` after a restore.
+const RESTORE_OBSERVATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 0.39.10 (cœur #13 7357039049) — put a cycled UE back as it was before the
+/// job: started again if it is not running, then `REGISTERED` and `ACTIVE`
+/// observed. Records `restore` `RESTORED` (or `FAILED` with the cause) and
+/// leaves the UE out of `started_ues`: nothing of the job stops it afterwards.
+fn restore_preexisting_ue(
+    state: &AppState,
+    control: &DefinitionJobControl,
+    ue_id: &str,
+) -> Result<(), String> {
+    let running = state
+        .multi_ue
+        .lock()
+        .map_err(|_| "UE_REGISTRY_UNAVAILABLE".to_string())?
+        .snapshot()
+        .into_iter()
+        .any(|job| job.ue_id == ue_id && job.process_state == "RUNNING");
+    let started: Result<(), String> = if running {
+        Ok(())
+    } else {
+        // Not `start_one_live`: its `live_start` event would hide the run in
+        // the « Suivi UE » timeline, which starts at the last `live_start`.
+        state
+            .ue_operations
+            .lock()
+            .map_err(|_| "UE_OPERATION_COORDINATOR_UNAVAILABLE".to_string())
+            .and_then(|_operation_guard| start_one_live_inner(state, ue_id).map(|_| ()))
+    };
+    let restored = started
+        .and_then(|_| wait_for_registered_and_active(state, ue_id, RESTORE_OBSERVATION_LIMIT));
+    match restored {
+        Ok(observation) => {
+            record_activity_event(
+                state,
+                ue_id,
+                "restore",
+                "RESTORED",
+                json!({
+                    "process_state": &observation.process_state,
+                    "registration_state": &observation.registration_state,
+                    "pdu_session_state": &observation.pdu_session_state,
+                    "was_running": running,
+                }),
+            );
+            control
+                .restore_ues
+                .lock()
+                .map_err(|_| "SCENARIO_RUNTIME_UNAVAILABLE".to_string())?
+                .remove(ue_id);
+            Ok(())
+        }
+        Err(error) => {
+            record_activity_event(
+                state,
+                ue_id,
+                "restore",
+                "FAILED",
+                json!({ "error": &error }),
+            );
+            Err(error)
+        }
+    }
+}
+
+/// 0.39.10 — observe the UE until `REGISTERED` and `ACTIVE`, at most `limit`.
+fn wait_for_registered_and_active(
+    state: &AppState,
+    ue_id: &str,
+    limit: std::time::Duration,
+) -> Result<UeObservation, String> {
+    let started = std::time::Instant::now();
+    loop {
+        let observation = observe_controller_ue(state, ue_id)?;
+        if observation.registration_state == "REGISTERED"
+            && observation.pdu_session_state == "ACTIVE"
+        {
+            return Ok(observation);
+        }
+        if started.elapsed() >= limit {
+            return Err("RESTORE_STATE_NOT_OBSERVED".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 fn cleanup_definition_started_ues(state: &AppState, control: &DefinitionJobControl) -> Vec<String> {
     let ims_clients = control
         .ims_clients
@@ -15807,6 +16058,18 @@ fn cleanup_definition_started_ues(state: &AppState, control: &DefinitionJobContr
             if let Ok(mut jobs) = control.started_jobs.lock() {
                 jobs.remove(&ue_id);
             }
+        }
+    }
+    // 0.39.10 (cœur #13 7357039049) — a UE cycled by the job was running
+    // before it: put it back as it was, after the stops above.
+    let restore = control
+        .restore_ues
+        .lock()
+        .map(|ids| ids.iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    for ue_id in restore {
+        if let Err(error) = restore_preexisting_ue(state, control, &ue_id) {
+            errors.push(format!("{ue_id}:{error}"));
         }
     }
     errors
@@ -16070,6 +16333,7 @@ fn start_live_definition_scenario(
         established_pdus: Arc::new(Mutex::new(BTreeMap::new())),
         ims_clients: Arc::new(Mutex::new(BTreeSet::new())),
         started_jobs: Arc::new(Mutex::new(BTreeMap::new())),
+        restore_ues: Arc::new(Mutex::new(BTreeSet::new())),
         authorised_at_start: Arc::new(authorisation),
     };
     {
@@ -18766,6 +19030,7 @@ mod p0_tests {
             established_pdus: Arc::new(Mutex::new(BTreeMap::new())),
             ims_clients: Arc::new(Mutex::new(BTreeSet::new())),
             started_jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            restore_ues: Arc::new(Mutex::new(BTreeSet::new())),
             authorised_at_start: Arc::new(GrantAuthorisationSnapshot::authorised(
                 &["UE-05".into()],
                 "test-fixture",
@@ -19106,6 +19371,7 @@ mod p0_tests {
             established_pdus: Arc::new(Mutex::new(BTreeMap::new())),
             ims_clients: Arc::new(Mutex::new(BTreeSet::new())),
             started_jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            restore_ues: Arc::new(Mutex::new(BTreeSet::new())),
             authorised_at_start: Arc::new(GrantAuthorisationSnapshot::authorised(&owned, "test-fixture")),
         }
     }
@@ -26637,6 +26903,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             )]))),
             // 0.19.2 — Fixture job was already authorised at Start; the
             // snapshot carries the covered UE for future assertions.
+            restore_ues: Arc::new(Mutex::new(BTreeSet::new())),
             authorised_at_start: Arc::new(GrantAuthorisationSnapshot::authorised(
                 &["UE-02".into()],
                 "test-fixture",
@@ -26669,6 +26936,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             established_pdus: Arc::new(Mutex::new(BTreeMap::new())),
             ims_clients: Arc::new(Mutex::new(BTreeSet::new())),
             started_jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            restore_ues: Arc::new(Mutex::new(BTreeSet::new())),
             authorised_at_start: Arc::new(GrantAuthorisationSnapshot::authorised(
                 &["UE-05".into(), "UE-06".into()],
                 "test-fixture",
@@ -26706,8 +26974,12 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         );
     }
 
+    /// 0.39.10 (cœur #13 7357039049) — replaces the 0.36.29 guard
+    /// `control_03629_final_detach_preserves_preexisting_voice_ue_and_stops_job_started_peer`:
+    /// a pre-existing UE owned by Control is no longer kept untouched, it is
+    /// really cycled by `ue_start`, really detached, then restored.
     #[test]
-    fn control_03629_final_detach_preserves_preexisting_voice_ue_and_stops_job_started_peer() {
+    fn control_03910_final_detach_restores_cycled_voice_ue_and_stops_job_started_peer() {
         let mut test_state = state();
         prepare_owned_traffic_target(&test_state, "UE-05", true);
         test_state
@@ -26716,21 +26988,15 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             .unwrap()
             .configure_count(6)
             .unwrap();
-        let stopped = Arc::new(Mutex::new(Vec::new()));
-        test_state.ue_runtime = Arc::new(FakeLiveUeRuntime {
-            stopped: stopped.clone(),
-            launched: Arc::new(Mutex::new(vec!["UE-05".into()])),
-            fail_observation: false,
-            fail_verification: false,
-            fail_stop: false,
-            fail_policy_route_cleanup: None,
-        });
+        let (runtime, actions) = CyclingUeRuntime::new(&["UE-05"]);
+        test_state.ue_runtime = Arc::new(runtime);
         let control = DefinitionJobControl {
             cancel: Arc::new(AtomicBool::new(false)),
             started_ues: Arc::new(Mutex::new(BTreeSet::new())),
             established_pdus: Arc::new(Mutex::new(BTreeMap::new())),
             ims_clients: Arc::new(Mutex::new(BTreeSet::new())),
             started_jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            restore_ues: Arc::new(Mutex::new(BTreeSet::new())),
             authorised_at_start: Arc::new(GrantAuthorisationSnapshot::authorised(
                 &["UE-05".into(), "UE-06".into()],
                 "test-fixture",
@@ -26749,33 +27015,41 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
 
         execute_live_definition_step(&test_state, &step(0, "ue_start"), &ue_ids, &control)
             .unwrap();
-        control
-            .established_pdus
-            .lock()
-            .unwrap()
-            .insert("UE-05".into(), BTreeSet::from(["ims".into()]));
         let measurements =
             execute_live_definition_step(&test_state, &step(4, "detach"), &ue_ids, &control)
                 .unwrap();
 
         let observed = measurements["ues"].as_array().unwrap();
-        let preserved = observed.iter().find(|item| item["ue_id"] == "UE-05").unwrap();
-        assert_eq!(preserved["process_state"], "RUNNING");
-        assert_eq!(preserved["registration_state"], "REGISTERED");
-        assert_eq!(preserved["pdu_session_state"], "ACTIVE");
-        assert_eq!(preserved["scenario_started_ue"], false);
+        let cycled = observed
+            .iter()
+            .find(|item| item["ue_id"] == "UE-05")
+            .unwrap();
+        assert_eq!(cycled["process_state"], "STOPPED");
+        assert_eq!(cycled["scenario_started_ue"], true);
+        assert_eq!(cycled["restore_requested"], true);
         let stopped_peer = observed.iter().find(|item| item["ue_id"] == "UE-06").unwrap();
         assert_eq!(stopped_peer["process_state"], "STOPPED");
         assert_eq!(stopped_peer["registration_state"], "DEREGISTERED");
         assert_eq!(stopped_peer["pdu_session_state"], "INACTIVE");
         assert_eq!(stopped_peer["scenario_started_ue"], true);
+        assert_eq!(stopped_peer["restore_requested"], false);
+        assert_eq!(
+            control_03910_registry_state(&test_state, "UE-05"),
+            ("RUNNING".into(), "REGISTERED".into(), "ACTIVE".into())
+        );
+        assert_eq!(
+            control_03910_registry_state(&test_state, "UE-06").0,
+            "STOPPED"
+        );
 
-        let actions = stopped.lock().unwrap();
-        assert!(actions.contains(&"PDU_DNN_RELEASED:UE-05:ims".into()));
-        assert!(!actions.contains(&"DEREGISTERED:UE-05".into()));
-        assert!(!actions.contains(&"UE-05".into()));
-        assert!(actions.contains(&"DEREGISTERED:UE-06".into()));
-        assert!(actions.contains(&"UE-06".into()));
+        let actions = actions.lock().unwrap().clone();
+        let launches = actions
+            .iter()
+            .filter(|item| *item == "launch:UE-05")
+            .count();
+        assert_eq!(launches, 2, "{actions:?}");
+        assert!(actions.contains(&"deregister:UE-06".to_string()));
+        assert!(actions.contains(&"stop:UE-06".to_string()));
     }
 
     #[test]
@@ -26801,6 +27075,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             established_pdus: Arc::new(Mutex::new(BTreeMap::new())),
             ims_clients: Arc::new(Mutex::new(BTreeSet::new())),
             started_jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            restore_ues: Arc::new(Mutex::new(BTreeSet::new())),
             authorised_at_start: Arc::new(GrantAuthorisationSnapshot::authorised(&ue_ids, "test")),
         };
         let step = |index, step_type: &str| ResolvedStep {
@@ -26837,6 +27112,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             established_pdus: Arc::new(Mutex::new(BTreeMap::new())),
             ims_clients: Arc::new(Mutex::new(BTreeSet::new())),
             started_jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            restore_ues: Arc::new(Mutex::new(BTreeSet::new())),
             authorised_at_start: Arc::new(GrantAuthorisationSnapshot::authorised(
                 &["UE-05".into()],
                 "test-fixture",
@@ -27294,14 +27570,10 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             .unwrap()
             .configure_count(6)
             .unwrap();
-        test_state.ue_runtime = Arc::new(FakeLiveUeRuntime {
-            stopped: Arc::new(Mutex::new(Vec::new())),
-            launched: Arc::new(Mutex::new(vec!["UE-05".into()])),
-            fail_observation: false,
-            fail_verification: false,
-            fail_stop: false,
-            fail_policy_route_cleanup: None,
-        });
+        // 0.39.10 (cœur #13 7357039049) — UE-05, running and owned before the
+        // job, is now really cycled then restored: a runtime which can restart
+        // a stopped UE is needed.
+        test_state.ue_runtime = Arc::new(CyclingUeRuntime::new(&["UE-05"]).0);
         install_definition(
             &mut test_state,
             "ownership-persistence",
@@ -27349,20 +27621,24 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             .find(|record| record["job_id"] == job_id)
             .unwrap();
         assert_eq!(record["state"], "COMPLETED");
-        assert_eq!(record["started_ues"], json!(["UE-06"]));
+        assert_eq!(record["started_ues"], json!(["UE-05", "UE-06"]));
         assert_eq!(record["initial_ue_states"][0]["ue_id"], "UE-05");
         assert_eq!(record["initial_ue_states"][0]["process_state"], "RUNNING");
         assert_eq!(record["initial_ue_states"][1]["ue_id"], "UE-06");
         assert_eq!(record["initial_ue_states"][1]["process_state"], "STOPPED");
         let detach_measurements = &record["steps"][1]["measurements"]["ues"];
-        let preserved = detach_measurements
+        let cycled = detach_measurements
             .as_array()
             .unwrap()
             .iter()
             .find(|item| item["ue_id"] == "UE-05")
             .unwrap();
-        assert_eq!(preserved["process_state"], "RUNNING");
-        assert_eq!(preserved["registration_state"], "REGISTERED");
+        assert_eq!(cycled["scenario_started_ue"], true);
+        assert_eq!(cycled["restore_requested"], true);
+        assert_eq!(
+            control_03910_registry_state(&state, "UE-05"),
+            ("RUNNING".into(), "REGISTERED".into(), "ACTIVE".into())
+        );
         let stopped_peer = detach_measurements
             .as_array()
             .unwrap()
