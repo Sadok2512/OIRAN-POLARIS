@@ -34,7 +34,8 @@ process_config() {
     local p; p=$(pid)
     tr '\0' '\n' <"${STEP_A_PROC:-/proc}/$p/environ" | sed -n 's/^POLARIS_CONFIG=//p' | grep . || echo absent
 }
-exe() { readlink -f "${STEP_A_PROC:-/proc}/$(pid)/exe"; }
+# Exécutable servi ; échec explicite si le service n'a pas de processus.
+exe() { local p; p=$(pid) || return 1; readlink -f "${STEP_A_PROC:-/proc}/$p/exe"; }
 state() { curl -fsS --max-time 5 "$HEALTH" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["data"]["continuous_import"]["state"])'; }
 workers() { curl -fsS --max-time 5 "$HEALTH" | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)["data"].get("continuous_workers") or []))'; }
 dumpcaps() { pgrep -cx dumpcap || true; }
@@ -66,16 +67,19 @@ ecart() { # attendu : chemin de config du processus, ou « absent »
     local wanted=$1 exe_before=$2 restarts_before=$3
     ready || { echo "pas prêt en ${READY_SECONDS} s"; return; }
     [ "$(process_config)" = "$wanted" ] || { echo "POLARIS_CONFIG du processus : $(process_config)"; return; }
-    [ "$(exe)" = "$exe_before" ] || { echo "exécutable changé"; return; }
+    if [ "$exe_before" != inconnu ] && [ "$(exe || echo absent)" != "$exe_before" ]; then
+        echo "exécutable changé"; return
+    fi
     [ "$(workers)" = 0 ] || { echo "workers listés dans /health"; return; }
     # Une relance de plus que le redémarrage demandé : redémarrée seule (§7).
     [ "$(restarts)" = "$restarts_before" ] || echo "relance automatique"
 }
 
-retour() { # code de sortie si le retour réussit ; message
+retour() { # code de sortie si le retour réussit ; message ; exécutable d'avant la pose
     local code=${1:-0} message=${2:-RETOUR A fait}
-    local exe_before restarts_before
-    exe_before=$(exe); restarts_before=$(restarts)
+    # Relevé au retour seulement s'il n'est pas transmis ; service arrêté : inconnu.
+    local exe_before=${3:-$(exe || echo inconnu)} restarts_before
+    restarts_before=$(restarts)
     if [ -e "$DROPIN" ]; then
         rm -f -- "$DROPIN"
     fi
@@ -97,7 +101,8 @@ pose() {
     [ ! -e "$DROPIN" ] || fin "ARRET drop-in déjà présent" 1
     [ "$(state || echo inconnu)" = CAPTURING ] && [ "$(dumpcaps)" = 13 ] || fin "ARRET état d'avant non sain" 1
     local exe_before restarts_before
-    exe_before=$(exe); restarts_before=$(restarts)
+    exe_before=$(exe) || fin "ARRET service sans processus" 1
+    restarts_before=$(restarts)
     install -d -m 0755 -o root -g root "$(dirname "$TOML")" "$(dirname "$DROPIN")"
     install -m 0644 -o root -g root "$HERE/polaris.toml" "$TOML"
     install -m 0644 -o root -g root "$HERE/60-polaris-config.conf" "$DROPIN"
@@ -106,7 +111,7 @@ pose() {
     local gap; gap=$(ecart "$SERVED" "$exe_before" "$restarts_before") || gap="relevé impossible"
     if [ -n "$gap" ]; then
         echo "ECART : $gap ; retour arrière A"
-        retour 2 "POSE A en échec ($gap), retour A fait"
+        retour 2 "POSE A en échec ($gap), retour A fait" "$exe_before"
     fi
     fin "POSE A faite ; gate A à jouer (FIRST_PROBE_DECLARATION.md §6)" 0
 }

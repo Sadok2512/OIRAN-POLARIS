@@ -283,9 +283,12 @@ inerte, et est listé. Un retour qui échoue : ARRÊT, rapport immédiat (code 3
 
 **Éprouvé sur banc, sans service** (Back100, `systemctl`, `curl`, `pgrep`,
 `install` et `/proc` factices, `STEP_A_ROOT`) : pose saine → posée ; retour →
-drop-in retiré ; pose avec service non prêt, exécutable changé ou relance
-automatique → **retour fait, code 2, drop-in absent** ; empreinte fausse ou
-`/etc/polaris.toml` présent → ARRÊT avant tout geste. **Non éprouvé** : le vrai
+drop-in retiré ; pose avec service non prêt, **service arrêté** ou relance
+automatique → **retour fait, code 2, drop-in absent** ; exécutable changé et
+resté changé après le retour (autre geste que le nôtre) → **ARRÊT, code 3** ;
+service sans processus avant la pose, empreinte fausse ou `/etc/polaris.toml`
+présent → ARRÊT avant tout geste. Le retour compare à l'exécutable relevé
+**avant la pose** (CLAUDE1 7330563598). **Non éprouvé** : le vrai
 `systemd`, le vrai service, la durée réelle de démarrage.
 
 **Gate A** : le tableau du §6, colonne « Après A », plus la parité du jeu local
