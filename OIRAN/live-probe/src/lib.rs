@@ -27550,6 +27550,8 @@ Content-Length: 0\r\n\
         bench.n3.cycle().unwrap();
         let first = &epochs[0].1;
         fs::set_permissions(first, fs::Permissions::from_mode(0o640)).unwrap();
+        // Posé depuis plus d'une seconde : le refus sera mémorisé.
+        thread::sleep(Duration::from_millis(1_100));
         bench.join_within(10, 10_000, 5);
         let reads = || bench.state.n3_join_memory.lock().unwrap().reads;
         let refused = BTreeMap::from([("N3_EPOCH_FILE".to_owned(), 1)]);
@@ -27564,6 +27566,38 @@ Content-Length: 0\r\n\
         let dataset = bench.cycle().unwrap();
         assert_eq!((reads(), bench.refusals()), (7, BTreeMap::new()));
         assert!(x4c3_joined(&dataset).contains(&x2b4d3_key(first)));
+    }
+
+    /// X4c-3f (CLAUDE1 7338979551 §2) — un fichier changé depuis moins d'une
+    /// seconde n'est pas encore posé ; à une seconde, il l'est.
+    #[test]
+    fn a_refusal_is_remembered_only_once_settled_x4c3f() {
+        use crate::n3_epoch_store::settled_since;
+        let now = 1_795_200_000_i128 * 1_000_000_000;
+        assert!(!settled_since(now - 999_999_999, now));
+        assert!(!settled_since(now, now));
+        assert!(settled_since(now - 1_000_000_000, now));
+    }
+
+    /// X4c-3f (CLAUDE1 7338979551 §1) — un refus « jeu plein » ne tient pas au
+    /// fichier : la place revenue, l'époque est jointe sans que son fichier ait
+    /// changé. Garde de non-régression : verte aussi sans mémoire.
+    #[test]
+    fn a_full_join_refusal_is_not_remembered_x4c3f() {
+        let bench = JoinBench::new("x4c3f-full");
+        let epochs = [0, 1].map(|minute| bench.n3.write(minute));
+        bench.n3.cycle().unwrap();
+        thread::sleep(Duration::from_millis(1_100));
+        bench.join_within(10, epochs[0].2 + epochs[1].2 - 1, 5);
+        let dataset = bench.cycle().unwrap();
+        let full = BTreeMap::from([("N3_JOIN_EVENTS".to_owned(), 1)]);
+        assert_eq!(bench.refusals(), full);
+        assert_eq!(x4c3_joined(&dataset), vec![x2b4d3_key(&epochs[0].1)]);
+        bench.join_within(10, 10_000, 5);
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(bench.refusals(), BTreeMap::new());
+        let both = epochs.iter().map(|epoch| x2b4d3_key(&epoch.1));
+        assert_eq!(x4c3_joined(&dataset), both.collect::<Vec<_>>());
     }
 
     /// X4c-3b (F1, F4) — une époque publiée du jeu N3 entre une fois dans le jeu

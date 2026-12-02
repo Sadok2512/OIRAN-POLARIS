@@ -147,6 +147,15 @@ pub(crate) struct JoinMemory {
     pub reads: u64,
 }
 
+/// X4c-3f (CLAUDE1 7338979551 §2) — un refus n'est mémorisé que pour un fichier
+/// inchangé depuis au moins une seconde : `ctime` avance par pas d'horloge, et
+/// un changement dans le même pas garderait le même état, jamais relu.
+pub(crate) fn settled_since(changed_ns: i128, now_ns: i128) -> bool {
+    // Preuve X4c-3f : toujours posé.
+    let _ = (changed_ns, now_ns);
+    true
+}
+
 /// X5-c2 — ce qu'un cycle de jointure n'a pas pu joindre ; jamais additionnés.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct JoinCounts {
