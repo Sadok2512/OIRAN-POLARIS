@@ -26768,6 +26768,13 @@ Content-Length: 0\r\n\
         assert_eq!(outcome, Ok(wanted));
         assert_eq!(written.lines().count(), 1);
         assert!(written.len() as u64 <= first + 1);
+        // Budget égal à la première ligne : elle passe (CLAUDE1 7333294707).
+        let exact = root.join("exact");
+        fs::create_dir(&exact).unwrap();
+        let epoch = x2b4d3_epoch(&exact, 0);
+        write_epoch_within(&epoch, &exact, &stamp, u64::MAX, first).unwrap();
+        let written = fs::read_to_string(events_path(&exact, &epoch.capture_id)).unwrap();
+        assert_eq!(written.len() as u64, first);
         // Rien ne tient : ni événements, ni pcapng.
         let none = root.join("none");
         fs::create_dir(&none).unwrap();
