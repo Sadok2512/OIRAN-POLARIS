@@ -30,3 +30,22 @@ Exemple : en mono-sonde, la carte des sondes 2.14.8 n'affiche **aucune** ligne
 de worker. Une page qui fait une requête de plus (`/api/v1/health`) peut produire
 une erreur réseau en console sans être cassée : la publier avec son URL et son
 code avant de conclure.
+
+## 4. Drop-in et variable effective, avant le gate (7332653104, 7332663386)
+
+Deuxième échec du 02/12 (7332451101) : candidat 2.14.9 activé, asset **non
+servi** après redémarrage. Avant tout gate :
+
+1. Le nom du nouveau drop-in **trie après tous** les drop-ins existants qui
+   définissent la même variable (systemd lit les drop-ins dans l'ordre
+   alphabétique ; pour `Environment=`, le dernier lu gagne). Exemple : après
+   `80-analyzer-2.14.8-….conf`, un `81-analyzer-2.14.9-….conf`.
+2. `systemctl show oiran-polaris-preview -p DropInPaths` : le candidat est le
+   **dernier** qui définit la variable du répertoire servi.
+3. `systemctl show oiran-polaris-preview -p Environment` : **noms** des
+   variables, et la **seule valeur de la variable de chemin** (un chemin de
+   release) : elle désigne le nouveau dossier.
+4. Si le serveur lit le chemin ailleurs (fichier, lien `current`), le dire :
+   le drop-in ne suffit pas.
+5. Après `restart`, **avant le gate** : l'asset principal servi a le nom et
+   l'empreinte du candidat ; sinon retour arrière, **sans gate**.
