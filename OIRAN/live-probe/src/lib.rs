@@ -9388,7 +9388,7 @@ impl CaptureManager {
             // rejointe ; rejointe plus tard, elle l'est une fois.
             if let Some(stale) = &membership_shortcut {
                 checksums.retain(|name, capture| {
-                    !(name.starts_with("joined:") && stale.removes(capture))
+                    !(stale.removes(capture))
                 });
             }
             // 0.7.19 (lot G1b, ordre #10 7303528608 §3) — voie rapide : C1 jeton du
@@ -26698,9 +26698,16 @@ Content-Length: 0\r\n\
         bench.n3.cycle().unwrap();
         bench.join(10, 10_000);
         let keys = [x2b4d3_key(&old_file), x2b4d3_key(&fresh_file)];
-        let first = retained(None);
+        let mut first = retained(None);
         assert_eq!(x4c3_joined(&first), keys);
         assert!(!own_keys(&first).is_empty());
+        // X4c-3e (ordre #13 7332341750) — une clé ORDINAIRE qui porte la
+        // capture retirée reste : seul le préfixe `joined:` désigne une copie.
+        let old = first.checksums[&format!("joined:{}", keys[0])].clone();
+        first.checksums.insert("x4c3e-ordinary".into(), old);
+        let manifest = bench.local.join("dataset/dataset_manifest.json");
+        fs::write(&manifest, serde_json::to_vec(&first).unwrap()).unwrap();
+        assert!(own_keys(&first).contains(&"x4c3e-ordinary".to_owned()));
         for _ in 0..2 {
             let dataset = retained(Some(1));
             assert_eq!(dataset.joined_event_count(), fresh_count);
