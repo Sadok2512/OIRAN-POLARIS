@@ -13356,6 +13356,21 @@ fn expand_session_evidence_ids_disk(
 /// Returns a `CompactionReport` listing every file touched with its
 /// size before / after so the operator can verify the shrink from the
 /// log line emitted by `run_continuous_import_inner`.
+/// P23 — âge au-delà duquel un temporaire de `job.json` est abandonné.
+const JOB_WRITE_GRACE: Duration = Duration::from_secs(600);
+
+/// P23 — temporaire d'`atomic_write` de `job.json`, récent ou de date
+/// illisible : une écriture peut être en cours.
+fn is_recent_job_write(path: &Path, name: &str) -> bool {
+    if !(name.starts_with(".job.json.") && name.ends_with(".tmp")) {
+        return false;
+    }
+    let modified = fs::metadata(path).and_then(|metadata| metadata.modified());
+    let now = SystemTime::now();
+    let age = modified.ok().and_then(|at| now.duration_since(at).ok());
+    age.is_none_or(|age| age < JOB_WRITE_GRACE)
+}
+
 fn clean_continuous_import_root(base: &Path) -> Result<CompactionReport, String> {
     let mut report = CompactionReport::default();
     // 2.21.150 (ordre cœur #9 7086361017) — au démarrage, compte les
@@ -13405,6 +13420,13 @@ fn clean_continuous_import_root(base: &Path) -> Result<CompactionReport, String>
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            // P23 (ordre #13 7332653104) — le temporaire d'une écriture de
+            // `job.json` en cours (`persist_job`, autre fil) reste : l'effacer
+            // ferait échouer son `rename` (ENOENT). Seul un temporaire
+            // abandonné, plus vieux que `JOB_WRITE_GRACE`, part.
+            if is_recent_job_write(&path, name) {
+                continue;
+            }
             if name.ends_with(".tmp")
                 || name.ends_with(".compact-tmp")
                 || name.ends_with(".spool")

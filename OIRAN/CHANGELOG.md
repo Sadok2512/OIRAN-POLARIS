@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — startup cleanup spares a job.json write in progress, P23 (order #13 7332653104)
+
+- A worker's startup cleanup no longer removes the temporary file of a `job.json` write in progress in its base (written by another thread after a quick stop and restart), whose `rename` then failed with ENOENT. A `job.json` temporary older than ten minutes is still removed as abandoned; other temporaries as before.
+
 ## oiran-api 2.26.4 — the local worker keeps its vTAP reading (P20, order #10 7326042179)
 
 - `polaris.toml`: `inherit_vtap = true` on the local probe keeps the vTAP reading of an installation without the file (`OIRAN_VTAP_OUT_DIRS`, otherwise `/var/lib/oiran/vtap`, whatever the probe of the manifests). Refused on another probe, or when any vTAP probe is declared. Absent, a file without a vTAP probe stops that reading, as before. An older version ignores the key and stops it.
