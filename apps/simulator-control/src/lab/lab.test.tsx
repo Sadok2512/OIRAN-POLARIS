@@ -136,6 +136,41 @@ describe('LabUesPage run flow', () => {
     expect((screen.getByRole('option', { name: 'Données UL/DL' }) as HTMLOptionElement).disabled).toBe(false);
   });
 
+  // 0.39.11 (b) (cœur #13 7361097836, plan CLAUDE1 7360873718) — a UE that
+  // cannot run anything says « Hors service : <raison> » and its Lancer is
+  // disabled: a shared UE, and a 5G UE when no scenario is executable.
+  it('0.39.11 (b) — a shared UE and a UE with no executable scenario are « Hors service » with Lancer disabled', async () => {
+    const UDP = {
+      ...DATA, id: 'tpl-5g-data-ul', name: 'UDP seul', catalog_scope: 'SYSTEM', executable: false,
+      execution_block_reason: 'TRAFFIC_UDP_NOT_MEASURED_ON_5G', execution_message: 'Non exécutable : UDP non mesurable en 5G.',
+    } as unknown as WireScenarioDefinition;
+    const ue = (id: string, owned: boolean) => ({
+      id, subscriber_identity: null, subscription_status: 'VERIFIED', registration_state: 'REGISTERED', pdu_session: 'ACTIVE',
+      ue_ip: null, traffic_state: 'IDLE', last_event: null, controller_owned: owned, technology: '5G SA', scenario_id: null,
+      actions: { start: false, stop: false, reason: owned ? '' : 'SHARED_UE_PROTECTED' },
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/ues')) {
+        return json(200, { items: [ue('UE-01', false), ue('UE-02', true)], configured_profiles: [], configured_count: 2, active_count: 2, registered_count: 2 });
+      }
+      if (url.endsWith('/scenario-definitions')) return json(200, { items: [UDP], total: 1, schema_version: 2 });
+      return json(200, {});
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/lab/ues']}>
+          <Routes><Route path="/lab/ues" element={<LabUesPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText('Hors service : UE partagé protégé (non pilotable) · SHARED_UE_PROTECTED')).toBeTruthy();
+    expect(await screen.findByText('Hors service : aucun scénario exécutable')).toBeTruthy();
+    expect((screen.getByTestId('lab-run-UE-01') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('lab-run-UE-02') as HTMLButtonElement).disabled).toBe(true);
+  });
+
   // 0.39.11 (cœur #13 7361097836) — the server now says BACKEND_REQUIRED for a
   // stored UDP 5G definition (support judged on the stored steps): it is still
   // greyed with its reason, never hidden, never choosable.
