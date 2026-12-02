@@ -102,6 +102,39 @@ describe('LabUesPage run flow', () => {
     expect(screen.getByRole('link', { name: 'UE-201' }).getAttribute('href')).toBe('/lab/ues/UE-201');
     await waitFor(() => expect(calls.findIndex((c) => c.url.endsWith('/live/grant'))).toBeLessThan(calls.findIndex((c) => c.url.endsWith('/scenarios/start'))));
   });
+
+  // 0.39.11 (cœur OIRAN-POLARIS #13 7360863117) — Sadok : UE-02 proposait
+  // « 5G SA Data UL — UDP », refusé par construction en 5G. Un scénario non
+  // exécutable reste visible, grisé, avec sa raison, et ne se choisit pas.
+  it('0.39.11 — a non-executable 5G scenario is greyed with its reason and cannot be chosen', async () => {
+    const UDP = {
+      ...DATA, id: 'tpl-5g-data-ul', name: '5G SA Data UL — UDP 1 Mbit/s', catalog_scope: 'SYSTEM',
+      executable: false, execution_block_reason: 'TRAFFIC_UDP_NOT_MEASURED_ON_5G',
+      execution_message: 'Non exécutable : UDP non mesurable en 5G.',
+    } as unknown as WireScenarioDefinition;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/ues')) {
+        return json(200, {
+          items: [{ id: 'UE-202', subscriber_identity: null, subscription_status: 'VERIFIED', registration_state: 'REGISTERED', pdu_session: 'ACTIVE', ue_ip: null, traffic_state: 'IDLE', last_event: null, controller_owned: true, technology: '5G SA', scenario_id: null }],
+          configured_profiles: [], configured_count: 1, active_count: 1, registered_count: 1,
+        });
+      }
+      if (url.endsWith('/scenario-definitions')) return json(200, { items: [DATA, UDP], total: 2, schema_version: 2 });
+      return json(200, {});
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/lab/ues']}>
+          <Routes><Route path="/lab/ues" element={<LabUesPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const greyed = (await screen.findByRole('option', { name: '5G SA Data UL — UDP 1 Mbit/s — UDP non mesurable en 5G' })) as HTMLOptionElement;
+    expect(greyed.disabled).toBe(true);
+    expect((screen.getByRole('option', { name: 'Données UL/DL' }) as HTMLOptionElement).disabled).toBe(false);
+  });
 });
 
 describe('LabScenariosPage voice call flow — 0.36.14', () => {

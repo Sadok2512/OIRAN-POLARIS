@@ -26706,6 +26706,76 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         scenario_definitions::ParameterSpec::Fixed { fixed: value }
     }
 
+    /// 0.39.11 (cœur #13 7360863117 ; plan CLAUDE1 7360873718 §0 et (a)) —
+    /// le catalogue stocké du lab garde des `tpl-5g-*` d'avant 0.37.0 dont
+    /// l'étape de trafic déclare UDP. Le chemin 5G refuse UDP à l'exécution
+    /// (`TRAFFIC_UDP_NOT_MEASURED_ON_5G`) : la définition est annoncée non
+    /// exécutable, avec sa raison, avant d'être proposée.
+    #[test]
+    fn a_stored_udp_5g_traffic_step_is_not_executable_0_39_11() {
+        let test_state = state();
+        let code = scenario_definitions::builtin_templates()
+            .into_iter()
+            .find(|definition| definition.id == "tpl-5g-data-ul")
+            .unwrap();
+        assert_eq!(
+            scenario_definition_view(&test_state, &code, true)["executable"],
+            true
+        );
+        let mut stored = code.clone();
+        for step in stored
+            .steps
+            .iter_mut()
+            .filter(|step| step.step_type == "traffic_ul")
+        {
+            step.parameters
+                .insert("protocol".into(), fixed_parameter(json!("UDP")));
+            step.parameters
+                .insert("tcp_authorized".into(), fixed_parameter(json!(false)));
+        }
+        assert_eq!(definition_support_status(&stored), "SUPPORTED");
+        let view = scenario_definition_view(&test_state, &stored, true);
+        assert_eq!(view["executable"], false);
+        assert_eq!(
+            view["execution_block_reason"],
+            "TRAFFIC_UDP_NOT_MEASURED_ON_5G"
+        );
+        assert_eq!(
+            view["execution_message"],
+            "Non exécutable : UDP non mesurable en 5G."
+        );
+    }
+
+    /// 0.39.11 — une définition stockée que la validation refuse n'est
+    /// jamais annoncée exécutable. Avant : `.ok().flatten()` transformait
+    /// l'erreur de résolution en « exécutable ».
+    #[test]
+    fn an_invalid_stored_definition_is_not_executable_0_39_11() {
+        let test_state = state();
+        let mut stored = scenario_definitions::builtin_templates()
+            .into_iter()
+            .find(|definition| definition.id == "tpl-5g-data-ul")
+            .unwrap();
+        for step in stored
+            .steps
+            .iter_mut()
+            .filter(|step| step.step_type == "traffic_ul")
+        {
+            step.parameters
+                .insert("tcp_authorized".into(), fixed_parameter(json!(false)));
+        }
+        let view = scenario_definition_view(&test_state, &stored, true);
+        assert_eq!(view["executable"], false);
+        assert_eq!(
+            view["execution_block_reason"],
+            "SCENARIO_DEFINITION_INVALID"
+        );
+        assert_eq!(
+            view["execution_message"],
+            "Non exécutable : définition invalide."
+        );
+    }
+
     #[test]
     fn definition_live_execution_is_locked_by_default() {
         let test_state = Arc::new(state());
