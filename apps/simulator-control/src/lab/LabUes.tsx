@@ -11,6 +11,7 @@ import { useStopScenario, useUes } from '@/data/queries';
 import { fetchScenarioSteps, useScenarioDefinitions, useStartScenarioRun } from '@/data/scenarioApi';
 import { useCreateLiveGrant } from '@/data/liveGrantApi';
 import type { UeState } from '@/data/polarisTypes';
+import type { WireScenarioDefinition } from '@/scenarios/wireCodec';
 import { enterQuiet, leaveQuiet } from '@/data/quietMode';
 import { Badge, needsTwoUes, reasonFr, stepsSummary, type Tone } from './labShared';
 
@@ -31,6 +32,24 @@ export interface LocalRun {
   jobId: string;
   scenarioName: string;
   state: string;
+}
+
+/** 0.39.11 (a, per UE) (plan CLAUDE1 7360873718 (a), review 7361280306) —
+ * why a definition that does not start the UE cannot run on this row:
+ * traffic alone needs a running UE with an ACTIVE PDU session (the traffic
+ * target does not resolve otherwise), detach alone a running UE
+ * (`UE_NOT_STARTED`). Empty when compatible. */
+export function ueIncompatibility(
+  d: Pick<WireScenarioDefinition, 'steps'>,
+  row: { process_state?: string | null; registration_state?: string | null; pdu_session?: string | null },
+): string {
+  const first = (d.steps ?? [])[0]?.type;
+  const running = row.process_state === 'RUNNING' || row.registration_state === 'REGISTERED';
+  if ((first === 'traffic_ul' || first === 'traffic_dl') && !(running && row.pdu_session === 'ACTIVE')) {
+    return 'UE sans session PDU active';
+  }
+  if (first === 'detach' && !running) return 'UE arrêté';
+  return '';
 }
 
 export function ueKey(row: Row): string {
@@ -188,7 +207,7 @@ export function LabUesPage() {
               const verified = row.subscription_status === 'VERIFIED';
               const pilotable = row.controller_owned && verified && !lte;
               const selected = choice[id] ?? row.scenario_id ?? '';
-              const selectable = runnable.some((d) => d.id === selected);
+              const selectable = runnable.some((d) => d.id === selected && !ueIncompatibility(d, row));
               // 0.39.11 (b) (cœur #13 7361097836) — a UE that can run nothing
               // says why, prefixed « Hors service », and Lancer stays disabled.
               const outOfService = !row.controller_owned
@@ -229,9 +248,14 @@ export function LabUesPage() {
                       onChange={(e) => setChoice((prev) => ({ ...prev, [id]: e.target.value }))}
                     >
                       <option value="">— choisir un scénario —</option>
-                      {runnable.filter((d) => d.rat !== 'LTE').map((d) => (
-                        <option key={d.id} value={d.id} title={stepsSummary(d)}>{d.name}</option>
-                      ))}
+                      {runnable.filter((d) => d.rat !== 'LTE').map((d) => {
+                        const why = ueIncompatibility(d, row);
+                        return why ? (
+                          <option key={d.id} value={d.id} disabled title={why}>{`${d.name} — ${why}`}</option>
+                        ) : (
+                          <option key={d.id} value={d.id} title={stepsSummary(d)}>{d.name}</option>
+                        );
+                      })}
                       {blocked.filter((d) => d.rat !== 'LTE').map((d) => (
                         <option key={d.id} value={d.id} disabled title={blockedReason(d)}>{`${d.name} — ${blockedReason(d)}`}</option>
                       ))}

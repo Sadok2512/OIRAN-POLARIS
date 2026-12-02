@@ -13,6 +13,12 @@
 - UI « UE du lab » (simulator-control 0.39.11): a non-executable definition stays in the picker, greyed (`disabled`), as « <name> — <reason> », and can never be chosen. The executable ones are unchanged.
 - **(a0) Migration by content** (order 7361097836, GO for the lab at the pose). A stored `tpl-` template whose content (name, description, loop, RAT, simulator, steps and parameters; neither version, timestamps nor archiving) differs from the code's, **at equal version**, is replaced by the code's. The old definition goes to the audit, like a version upgrade. The operator's archiving is kept, in both cases. A newer stored version is never touched, user (non-`tpl-`) definitions are never touched, and a second startup changes nothing. The lab's `tpl-5g-data-ul`/`-dl` (v1, UDP) thus become the code's TCP definitions again.
 - **No false `SUPPORTED`.** `definition_support_status` judges the stored steps first: a 5G definition with a step declaring UDP is `BACKEND_REQUIRED`, even under a TCP template id. Its block reason stays the precise one (`TRAFFIC_UDP_NOT_MEASURED_ON_5G`), and the UI greys it whatever its `backend_support` (LTE excepted).
+- **(a) per UE** (plan CLAUDE1 7360873718 (a), review 7361280306). On each row of « UE du lab », a definition that does not start the UE is greyed with its reason when the UE cannot run it:
+  - traffic alone (first step `traffic_ul`/`traffic_dl`) needs a running UE with an ACTIVE PDU session, otherwise « UE sans session PDU active » (the traffic target does not resolve);
+  - detach alone needs a running UE, otherwise « UE arrêté » (`UE_NOT_STARTED`).
+  It can never be chosen or launched on that row.
+  - Declared gap: done in the UI from the row's fields (`process_state`/`registration_state`, `pdu_session`), without the `GET /ues/:id/scenarios` route of the plan. The server still refuses at run time.
+  - Guard: `lab.test.tsx` « 0.39.11 (a, per UE) », red at the proof `test(control): proof 0.39.11 (5)`.
 - **(b) « Hors service : <raison> »** (UI « UE du lab »). A UE that can run nothing says why, before any last event, and its **Lancer** stays disabled:
   - shared UE: `SHARED_UE_PROTECTED` or the server's reason;
   - LTE: certification required;
