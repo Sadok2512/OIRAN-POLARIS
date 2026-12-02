@@ -13327,7 +13327,8 @@ const ATOMIC_WRITE_GRACE: Duration = Duration::from_secs(600);
 /// P23 — temporaire d'`atomic_write_inner` (`.<nom>.<pid>.<ms>.<n>.tmp`),
 /// récent ou de date illisible : une écriture peut être en cours.
 fn is_recent_atomic_write(path: &Path, name: &str) -> bool {
-    let inner = name.strip_prefix('.').and_then(|rest| rest.strip_suffix(".tmp"));
+    let inner = name.strip_prefix('.');
+    let inner = inner.and_then(|rest| rest.strip_suffix(".tmp"));
     let Some(inner) = inner else {
         return false;
     };
