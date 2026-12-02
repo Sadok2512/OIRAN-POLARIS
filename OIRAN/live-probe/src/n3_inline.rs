@@ -198,6 +198,11 @@ impl InlineN3 {
         })
     }
 
+    /// Répertoire des pcapng d'époque.
+    pub fn pcap_dir(&self) -> &std::path::Path {
+        &self.config.pcap_dir
+    }
+
     /// Interfaces de capture de la voie.
     pub fn interfaces(&self) -> usize {
         self.config.link_types.len()

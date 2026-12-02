@@ -25902,6 +25902,79 @@ Content-Length: 0\r\n\
         assert_eq!(fs::read_dir(&*capped).unwrap().count(), 0);
     }
 
+    /// X5-d1 (A1, E3) — l'écrivain de production prend son verrou, retire les
+    /// provisoires d'un arrêt brutal et reprend le budget pcapng de la sonde
+    /// là où les fichiers présents l'ont laissé ; un second est refusé.
+    #[test]
+    fn the_writer_takes_its_lock_and_cleans_x5d1() {
+        use crate::n3_writer::{EpochWriter, WriterLimits};
+        let root = temporary_root("x5d1-writer");
+        let (_, pcap, events) = x5a_files(&root, 0);
+        let stale = |path: &Path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            root.join(format!(".{name}.tmp"))
+        };
+        for path in [&pcap, &events] {
+            fs::write(stale(path), b"x").unwrap();
+        }
+        // Une époque d'avant l'arrêt : 100 octets de pcapng déjà pris.
+        let (_, earlier, _) = x5a_files(&root, 1);
+        fs::write(&earlier, [0; 100]).unwrap();
+        let start = || {
+            let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
+            config.pcap_dir = root.to_path_buf();
+            let inline = crate::n3_inline::InlineN3::new(config).unwrap();
+            let stamp = crate::capture_source::vprobe_stamp_for(Some(X5A_PROBE));
+            let key = PseudonymKey::from_bytes([7; 32]);
+            let limits = WriterLimits {
+                pcap_bytes: 1_000,
+                event_bytes: u64::MAX,
+            };
+            EpochWriter::start(inline, root.to_path_buf(), stamp, key, limits)
+        };
+        let writer = start().unwrap();
+        assert_eq!(writer.counters().temporaries_removed, 2);
+        assert!(!stale(&pcap).exists());
+        assert!(!stale(&events).exists());
+        assert_eq!(writer.limits().pcap_bytes, 900);
+        assert!(writer.holds_lock());
+        assert_eq!(start().err().as_deref(), Some("N3_WRITER_LOCK_HELD"));
+        drop(writer);
+        assert!(start().is_ok());
+    }
+
+    /// X5-d1 (A1, CLAUDE1 7337331319) — le worker de lecture, à son démarrage,
+    /// laisse les provisoires de l'écrivain : un lien commencé avant aboutit.
+    #[test]
+    fn the_epoch_reader_leaves_the_writer_temporaries_x5d1() {
+        if skip_if_disk_too_full("the_epoch_reader_leaves_the_writer_temporaries_x5d1") {
+            return;
+        }
+        let bench = N3EpochBench::new("x5d1-reader");
+        let epochs = bench.source.events_dir.clone();
+        let (_, _, events) = x5a_files(&epochs, 0);
+        let name = events.file_name().unwrap().to_str().unwrap();
+        let temporary = epochs.join(format!(".{name}.tmp"));
+        fs::write(&temporary, b"{}\n").unwrap();
+        let mut config = ContinuousImportConfig::bounded(epochs.clone());
+        config.scan_interval = Duration::from_millis(200);
+        config.stable_age = Duration::from_millis(200);
+        let limits = InlineN3ImportLimits::default();
+        let probe = bench.source.probe_id.clone();
+        let manager = &bench.manager;
+        let started = manager.start_inline_n3_import_for_probe(&probe, config, limits);
+        let capture = started.unwrap().capture_id;
+        let present = temporary.exists();
+        let linked = fs::hard_link(&temporary, bench.root.join("linked"));
+        bench.manager.stop(&capture, "operator").unwrap();
+        wait_for(|| {
+            let job = bench.manager.get(&capture);
+            job.is_some_and(|job| !job.state.active())
+        });
+        assert!(present);
+        assert_eq!(linked.map_err(|error| error.kind()), Ok(()));
+    }
+
     /// X2b-4d-3b — banc : worker de la sonde N3, sa base, ses époques.
     struct N3EpochBench {
         root: TempRoot,
@@ -26170,7 +26243,9 @@ Content-Length: 0\r\n\
         drop(lock);
         let capture = start(&bench.manager, &bench.source.probe_id);
         assert_eq!(capture.as_deref(), Ok("continuous-oiran-vprobe-n3-01"));
-        assert!(!stale.exists());
+        // X5-d1 (A1) : le lecteur ne nettoie plus ; ce provisoire est à
+        // l'écrivain, qui le retire sous son propre verrou.
+        assert!(stale.exists());
         let capture = capture.unwrap();
         let job = bench.manager.get(&capture).unwrap();
         let planes = job.planes.iter().map(|plane| plane.interface.clone());

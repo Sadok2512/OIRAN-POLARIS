@@ -13,8 +13,43 @@ use crate::packet_source::{PacketSource, PollOutcome, SourcePacket};
 use event_schema::{ProbeStamp, PseudonymKey};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// X5-d1 (A1, CLAUDE1 7337331319) — verrou de l'écrivain d'un répertoire
+/// d'époques, distinct de celui du worker de lecture : le lecteur ne le prend
+/// jamais, et ne nettoie plus rien.
+pub struct WriterLock {
+    _file: std::fs::File,
+}
+
+impl WriterLock {
+    /// Nom du verrou sous le répertoire d'époques ; ce n'est pas un fichier
+    /// d'époque.
+    pub const FILE: &'static str = ".writer.lock";
+
+    /// Tenu ailleurs : `N3_WRITER_LOCK_HELD`, sans attente.
+    pub fn acquire(directory: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(directory.join(Self::FILE))
+            .map_err(|error| format!("N3_WRITER_LOCK_OPEN: {error}"))?;
+        // SAFETY : descripteur ouvert ci-dessus, tenu par `file`.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Self { _file: file });
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err("N3_WRITER_LOCK_HELD".into());
+        }
+        Err(format!("N3_WRITER_LOCK_FLOCK: {error}"))
+    }
+}
 
 /// Plafonds d'écriture d'une sonde.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +86,8 @@ pub struct WriterCounters {
     pub write_errors: BTreeMap<String, u64>,
     /// Octets de pcapng écrits.
     pub pcap_bytes: u64,
+    /// X5-d1 — provisoires d'un arrêt brutal retirés au démarrage.
+    pub temporaries_removed: usize,
 }
 
 /// État de l'écrivain.
@@ -84,6 +121,8 @@ pub struct EpochWriter {
     limits: WriterLimits,
     counters: WriterCounters,
     state: WriterState,
+    /// X5-d1 — tenu toute la vie de l'écrivain de production.
+    lock: Option<WriterLock>,
 }
 
 impl EpochWriter {
@@ -106,7 +145,33 @@ impl EpochWriter {
             limits,
             counters: WriterCounters::default(),
             state: WriterState::Running,
+            lock: None,
         })
+    }
+
+    /// X5-d1 (A1, E3) — écrivain de production : prend le verrou d'écrivain de
+    /// `events_dir`, retire seul les provisoires qu'un arrêt brutal a laissés,
+    /// et reprend le budget pcapng de la sonde là où les fichiers présents
+    /// l'ont laissé.
+    pub fn start(
+        inline: InlineN3,
+        events_dir: PathBuf,
+        stamp: ProbeStamp,
+        key: PseudonymKey,
+        limits: WriterLimits,
+    ) -> Result<Self, String> {
+        // Preuve X5-d1 : ni verrou, ni nettoyage, ni budget repris.
+        Self::new(inline, events_dir, stamp, key, limits)
+    }
+
+    /// Plafonds en vigueur.
+    pub fn limits(&self) -> WriterLimits {
+        self.limits
+    }
+
+    /// Verrou d'écrivain tenu.
+    pub fn holds_lock(&self) -> bool {
+        self.lock.is_some()
     }
 
     pub fn counters(&self) -> &WriterCounters {
