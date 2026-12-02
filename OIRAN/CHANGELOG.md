@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — epoch writer status in /health, step X5-c1 (order #13 7337502207)
+
+- `EpochWriter::status` (`running`, `ended` or `terminated` with the source error, and the writer counters) and `CaptureManager::publish_n3_writer_status`: the last status of the N3 probe writer is reported in `InlineN3Status::writer`, hence in the `inline_n3` block of `/health`. No writer, no key: the block keeps its form. Nothing publishes a status yet (X5-d).
+
 ## Unreleased — in-line N3 endpoint table, step X5-b (order #13 7337502207)
 
 - `InlineN3Config::for_probe`: the configuration of an in-line N3 probe takes the endpoint table of the continuous import (`endpoint_map`: defaults plus `OIRAN_ENDPOINT_MAP_FILE`, read once per process), never `polaris.toml` `[endpoints]` nor an empty table, so participants and directions match the pcap path (#13 7332335580). X5-d builds every writer through it.

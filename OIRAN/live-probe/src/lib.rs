@@ -3671,8 +3671,7 @@ impl CaptureManager {
         status: n3_writer::WriterStatus,
     ) -> Result<(), String> {
         let state = self.worker_state(worker)?;
-        // Preuve X5-c : l'état n'est pas retenu.
-        drop((state, status));
+        *state.n3_writer.lock().unwrap() = Some(status);
         Ok(())
     }
 
