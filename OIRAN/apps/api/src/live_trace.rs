@@ -1828,6 +1828,16 @@ fn is_subscriber_scoped_key(name: &str, value: &str, pseudonymized: bool) -> boo
 /// rejoués par le routage via IE values communes apprises (recovery_time_ntp,
 /// node_id). La liste est explicite — l'ajout d'un nouveau type PFCP côté
 /// décodeur n'autorise pas automatiquement son routage s'il est node-level.
+/// 2.27.1 (cœur #13 7359127817 A) — technologie annoncée par `ue_info`.
+/// Preuve : règle de 2.27.0, inchangée (tout plan en « S » est LTE).
+fn live_technology(interface: &str) -> &'static str {
+    if interface.starts_with('S') {
+        "LTE"
+    } else {
+        "5G"
+    }
+}
+
 /// 2.21.157 — prédicat de l'écart des PFCP de niveau nœud, extrait sans
 /// changement de `route_event_with` (2.21.103 / 2.21.113) pour être aussi
 /// compté par l'amorçage.
@@ -3804,7 +3814,7 @@ impl LiveTraceRegistry {
                     // chiffres canoniques de la saisie et les IE values non
                     // pseudonymisées restent dans `match_keys` (interne
                     // non-Serialize, `MatchKeys`), donc ne peuvent fuiter.
-                    payload: json!({"technology":if event.interface.starts_with('S'){"LTE"}else{"5G"},"keys":state.exposed_keys,"capture_id":event.capture_id,"packet_number":packet}),
+                    payload: json!({"technology":live_technology(&event.interface),"keys":state.exposed_keys,"capture_id":event.capture_id,"packet_number":packet}),
                 };
                 state.buffer(info.clone());
                 let _ = state.tx.send(info);
@@ -12238,6 +12248,19 @@ mod tests {
             0,
             "le buffer SSE ne doit contenir aucun event issu des heartbeats"
         );
+    }
+
+    /// 2.27.1 (cœur #13 7359127817 A, audit CLAUDE2 7359271489) — une trace
+    /// 5G de Sadok s'affichait en LTE : `ue_info` émis sur un message SBI
+    /// annonçait `LTE`, parce que « SBI » commence par « S ».
+    #[test]
+    fn live_technology_counts_sbi_as_5g_2_27_1() {
+        for interface in ["N2", "N3", "N4", "N6", "SBI"] {
+            assert_eq!(live_technology(interface), "5G", "{interface}");
+        }
+        for interface in ["S1-MME", "S1-U", "S6a", "S11", "S5-C", "S5-U", "Sxab"] {
+            assert_eq!(live_technology(interface), "LTE", "{interface}");
+        }
     }
 
     /// 2.21.103 (ordre #9 7046282778) — N messages routés **sans changement
