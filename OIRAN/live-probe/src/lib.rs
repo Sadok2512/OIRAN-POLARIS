@@ -13244,10 +13244,12 @@ fn join_published_epochs(
             };
             decoded_spool_rewind(writer, mark)?;
             *refused.entry(code.to_owned()).or_insert(0) += 1;
-            // Le jeu plein ne tient pas au fichier : jamais mémorisé.
+            // Le jeu plein ne tient pas au fichier : jamais mémorisé. Un fichier
+            // changé depuis moins d'une seconde ne l'est pas encore (R4).
             let bounded = memory.refused.len() < n3_epoch_store::MAX_REMEMBERED_REFUSALS
                 || memory.refused.contains_key(&remembered_as);
-            if code != "N3_JOIN_EVENTS" && bounded {
+            let settled = n3_epoch_store::file_settled(&source.epochs, &name);
+            if code != "N3_JOIN_EVENTS" && bounded && settled {
                 memory.refused.insert(remembered_as, (stamp, code));
             }
             // Jeu plein : les suivantes ne sont pas jointes non plus.

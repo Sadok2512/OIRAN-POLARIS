@@ -151,9 +151,18 @@ pub(crate) struct JoinMemory {
 /// inchangé depuis au moins une seconde : `ctime` avance par pas d'horloge, et
 /// un changement dans le même pas garderait le même état, jamais relu.
 pub(crate) fn settled_since(changed_ns: i128, now_ns: i128) -> bool {
-    // Preuve X4c-3f : toujours posé.
-    let _ = (changed_ns, now_ns);
-    true
+    now_ns - changed_ns >= 1_000_000_000
+}
+
+/// X4c-3f — le fichier `name` n'a pas changé depuis au moins une seconde.
+pub(crate) fn file_settled(source: &EpochSource, name: &str) -> bool {
+    let Ok(metadata) = source.events_dir.join(name).symlink_metadata() else {
+        return false;
+    };
+    let changed = i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_nanos() as i128);
+    settled_since(changed, now)
 }
 
 /// X5-c2 — ce qu'un cycle de jointure n'a pas pu joindre ; jamais additionnés.

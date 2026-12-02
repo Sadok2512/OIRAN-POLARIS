@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — join refusal memory, settled files only, step X4c-3f (CLAUDE1 #13 7338979551)
+
+- A join refusal is remembered only for a file unchanged for at least one second (`settled_since`): its change time moves by clock steps, and a change in the same step would keep the same state and never be read again. A guard shows that a full-dataset refusal (`N3_JOIN_EVENTS`) is joined once room is back, without its file changing.
+
 ## Unreleased — join refusal memory, step X4c-3f (order #13 7338875208)
 
 - A published epoch refused at the join (`copy_epoch`: rights, size, identity, cited pcapng…) is remembered with the state of its file (size and change time, as in X2b-4d-3); while the file does not change, it is not reopened, and its refusal is counted again at each cycle. A changed file is read again. A full control dataset (`N3_JOIN_EVENTS`) is never remembered. At most 4 096 remembered refusals per control worker. A prerequisite of X4c-3; nothing joins epochs by default.
