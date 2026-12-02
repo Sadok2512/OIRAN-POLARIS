@@ -93,8 +93,12 @@ impl EpochWriter {
         stamp: ProbeStamp,
         key: PseudonymKey,
         limits: WriterLimits,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, String> {
+        // Une source ne dit pas l'interface de ses paquets (CLAUDE1 7337733525).
+        if inline.interfaces() != 1 {
+            return Err("N3_WRITER_INTERFACES".into());
+        }
+        Ok(Self {
             inline,
             events_dir,
             stamp,
@@ -102,7 +106,7 @@ impl EpochWriter {
             limits,
             counters: WriterCounters::default(),
             state: WriterState::Running,
-        }
+        })
     }
 
     pub fn counters(&self) -> &WriterCounters {

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — one interface per epoch writer, step X5-a (CLAUDE1 #13 7337733525)
+
+- `EpochWriter::new` refuses an `InlineN3` with more than one capture interface (`N3_WRITER_INTERFACES`): a `PacketSource` does not tell the interface of its packets. The X5-a guard on a failing epoch now closes it in the same list as the next one, so stopping at the first error is seen.
+
 ## Unreleased — epoch writer status in /health, step X5-c1 (order #13 7337502207)
 
 - `EpochWriter::status` (`running`, `ended` or `terminated` with the source error, and the writer counters) and `CaptureManager::publish_n3_writer_status`: the last status of the N3 probe writer is reported in `InlineN3Status::writer`, hence in the `inline_n3` block of `/health`. No writer, no key: the block keeps its form. Nothing publishes a status yet (X5-d).
