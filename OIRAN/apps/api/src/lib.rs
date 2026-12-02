@@ -15290,6 +15290,60 @@ mod tests {
         assert_eq!(packet_id_for(&other, &reference), "pkt-cap-certifie-7");
     }
 
+    /// 2.27.2 (cœur #13 7360123658, audit CLAUDE2 7359827124) — la route de
+    /// dissection servait `tshark -V` brut : vecteurs d'authentification et
+    /// identités en clair. Elle est coupée : 410 `DISSECT_DISABLED_SECURITY`,
+    /// pour un paquet que la base dissèque (200 avec tshark, 501 sans), avec
+    /// ou sans jeton, avec ou sans `dataset_id`.
+    #[tokio::test]
+    async fn dissect_route_is_disabled_for_security_2_27_2() {
+        let state = operator_state();
+        let packet = find_packet(&state, |_, event, reference| {
+            packet_source_path(&state, &packet_value_for(event, reference)).is_some()
+        })
+        .expect("reference dataset must expose a readable packet source");
+        let capture_id = packet["capture_id"].as_str().unwrap().to_owned();
+        let packet_number = packet["packet_number"].as_u64().unwrap();
+        let app = router(state, None);
+        for (suffix, token) in [("", true), ("", false), ("?dataset_id=reference", true)] {
+            let mut request = Request::builder().uri(format!(
+                "/api/v1/packets/{capture_id}/{packet_number}/dissect{suffix}"
+            ));
+            if token {
+                request = request.header(header::AUTHORIZATION, "Bearer test-operator-token");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::GONE,
+                "{suffix} token={token}"
+            );
+            let body = json_body(response).await;
+            assert_eq!(body["error"]["code"], "DISSECT_DISABLED_SECURITY");
+            assert!(body.get("data").is_none(), "{body}");
+        }
+    }
+
+    /// 2.27.2 — le gestionnaire de la route ne lance ni tshark ni la
+    /// dissection (doublure structurelle : son corps est lu dans la source).
+    #[test]
+    fn dissect_handler_never_reaches_tshark_2_27_2() {
+        let source = include_str!("lib.rs");
+        let start = source.find("\nasync fn packet_dissect(").expect("handler");
+        let end = start + source[start..].find("\n}\n").expect("handler end");
+        let handler = &source[start..end];
+        for forbidden in ["Command::new", "packet_dissect_blocking", "spawn_blocking"] {
+            assert!(
+                !handler.contains(forbidden),
+                "{forbidden} in packet_dissect"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn packet_dissect_resolves_a_listed_reference_and_classifies_failures() {
         let state = operator_state();
