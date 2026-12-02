@@ -176,6 +176,11 @@ impl InlineN3 {
         })
     }
 
+    /// Interfaces de capture de la voie.
+    pub fn interfaces(&self) -> usize {
+        self.config.link_types.len()
+    }
+
     pub fn epochs(&self) -> EpochCounters {
         self.windows.counters()
     }

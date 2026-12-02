@@ -83,7 +83,10 @@ impl EpochWriter {
         key: PseudonymKey,
         limits: WriterLimits,
     ) -> Result<Self, String> {
-        // Preuve X5-a : toute configuration est acceptée.
+        // Une source ne dit pas l'interface de ses paquets (CLAUDE1 7337733525).
+        if inline.interfaces() != 1 {
+            return Err("N3_WRITER_INTERFACES".into());
+        }
         Ok(Self {
             inline,
             events_dir,

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — one interface per epoch writer, step X5-a (CLAUDE1 #13 7337733525)
+
+- `EpochWriter::new` refuses an `InlineN3` with more than one capture interface (`N3_WRITER_INTERFACES`): a `PacketSource` does not tell the interface of its packets. The X5-a guard on a failing epoch now closes it in the same list as the next one, so stopping at the first error is seen.
+
 ## Unreleased — in-line N3 epoch writer, step X5-a (order #13 7337502207)
 
 - `n3_writer::EpochWriter`: packets of a `PacketSource` go through `InlineN3`; each closed epoch is written by `write_epoch_within` under the probe caps (pcapng bytes for the probe, E3; event bytes per epoch, P24). Every outcome is counted apart (`WriterCounters`: written, empty, capped with `refused_events`, pcapng not written, lost to a restart, epoch errors, write errors by code, packet errors); one failed epoch never stops the next. A source error terminates the writer, which closes its epochs and never reads the source again (P7). Nothing starts a writer yet (X5-d).
