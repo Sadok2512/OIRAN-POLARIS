@@ -148,7 +148,7 @@ class Run(unittest.TestCase):
         code, result = self.launch(self.lines())
         self.assertEqual((code, result["reason"], result["cycle_judged"]), (0, None, False))
         for word in ("--kill-child", "--net", "--pid", "--mount", "MemoryMax=2G", "TasksMax=64",
-                     "RuntimeMaxSec=121"):
+                     "RuntimeMaxSec=121", "AllowedCPUs=8,9"):
             self.assertIn(word, self.words)
         at = self.words.index("taskset")
         self.assertEqual(self.words[at:at + 3], ["taskset", "--cpu-list", "8,9"])

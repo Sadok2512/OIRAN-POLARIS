@@ -270,6 +270,8 @@ def run(options):
             "systemd-run", "--scope", "--quiet", "--collect", f"--unit={UNIT}",
             "-p", "MemoryMax=2G", "-p", "MemorySwapMax=0",
             "-p", "CPUQuota=200%", "-p", "TasksMax=64",
+            # Borne du cgroup : tous les fils du banc, pas seulement le premier.
+            "-p", f"AllowedCPUs={options.cpus}",
             # Borne un superviseur tué sans avoir pu arrêter.
             "-p", f"RuntimeMaxSec={options.seconds + 120}",
             "taskset", "--cpu-list", options.cpus,
