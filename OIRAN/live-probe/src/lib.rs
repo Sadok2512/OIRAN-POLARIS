@@ -17625,6 +17625,37 @@ mod tests {
         manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
     }
 
+    /// P23 (ordre #13 7332653104, CLAUDE1 7332739228) — le nettoyage de
+    /// démarrage d'un worker n'efface pas le temporaire d'une écriture
+    /// atomique en cours dans sa base (`job.json` par le registre,
+    /// `import_state.json` par l'ancien fil) : arrêté entre l'écriture et le
+    /// `rename`, l'écrivain reprend et réussit. Un tel temporaire vieux d'une
+    /// heure (arrêt brutal) et les autres temporaires partent comme avant.
+    #[test]
+    fn startup_cleanup_spares_a_write_in_progress_p23() {
+        let root = temporary_root("p23-write");
+        let base = root.join(CONTINUOUS_CAPTURE_ID);
+        fs::create_dir_all(&base).unwrap();
+        let pid = std::process::id();
+        let job = base.join(format!(".job.json.{pid}.1.1.tmp"));
+        let state = base.join(format!(".import_state.json.{pid}.1.2.tmp"));
+        let crashed = base.join(".job.json.1.1.3.tmp");
+        let other = base.join("import_state.json.tmp");
+        for path in [&job, &state, &crashed, &other] {
+            fs::write(path, b"{}").unwrap();
+        }
+        let hour_ago = SystemTime::now() - Duration::from_secs(3_600);
+        let file = fs::File::options().write(true).open(&crashed).unwrap();
+        file.set_modified(hour_ago).unwrap();
+        drop(file);
+        clean_continuous_import_root(&base).unwrap();
+        assert!(job.is_file() && state.is_file(), "écriture en cours effacée");
+        assert!(!crashed.exists() && !other.exists());
+        // Les écrivains reprennent : leur `rename` réussit.
+        assert!(fs::rename(&job, base.join("job.json")).is_ok());
+        assert!(fs::rename(&state, base.join("import_state.json")).is_ok());
+    }
+
     /// 2.7.21 (issue #10 comment 6653514332): `clean_continuous_import_root`
     /// removes ONLY the never-committed artifacts and leaves `dataset/`
     /// strictly byte-identical. The 2.7.20 variant filtered
@@ -17634,33 +17665,6 @@ mod tests {
     /// still on disk; the ANR2 recette observed 25 537 → 77 events on
     /// 51 → 1 capture_id. The decision here: do not touch the published
     /// dataset at startup.
-    /// P23 (ordre #13 7332653104) — le nettoyage de démarrage d'un worker
-    /// n'efface pas le temporaire d'une écriture de `job.json` en cours dans
-    /// sa base : arrêté entre l'écriture et le `rename`, l'écrivain reprend et
-    /// réussit. Un temporaire de `job.json` vieux d'une heure (arrêt brutal)
-    /// et les autres temporaires partent comme avant.
-    #[test]
-    fn startup_cleanup_spares_a_job_write_in_progress_p23() {
-        let root = temporary_root("p23-job-write");
-        let base = root.join(CONTINUOUS_CAPTURE_ID);
-        fs::create_dir_all(&base).unwrap();
-        let writing = base.join(format!(".job.json.{}.1.1.tmp", std::process::id()));
-        let crashed = base.join(".job.json.1.1.2.tmp");
-        let other = base.join("import_state.json.tmp");
-        for path in [&writing, &crashed, &other] {
-            fs::write(path, b"{}").unwrap();
-        }
-        let hour_ago = SystemTime::now() - Duration::from_secs(3_600);
-        let file = fs::File::options().write(true).open(&crashed).unwrap();
-        file.set_modified(hour_ago).unwrap();
-        drop(file);
-        clean_continuous_import_root(&base).unwrap();
-        assert!(writing.is_file(), "écriture en cours effacée");
-        assert!(!crashed.exists() && !other.exists());
-        // L'écrivain reprend : son `rename` réussit.
-        assert!(fs::rename(&writing, base.join("job.json")).is_ok());
-    }
-
     #[test]
     fn startup_cleanup_removes_rollback_only_and_leaves_dataset_byte_identical() {
         use serde_json::json;
