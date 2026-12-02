@@ -101,10 +101,72 @@ pub(crate) struct JoinSource {
     pub max_epochs: usize,
     /// Événements joints du jeu de contrôle. Zéro : inactif.
     pub max_events: usize,
+    /// X5-c2 — époques jointes au plus par cycle ; les autres attendent.
+    pub max_per_cycle: usize,
 }
 
-/// Dernières époques publiées du jeu N3, de la plus ancienne à la plus récente.
-/// Jeu absent : aucune. Le manifeste n'arrive qu'avec les événements.
+/// X5-c2 (ordre #13 7337502207) — époques d'une période K5 (300 s d'époques
+/// de 60 s) : la fenêtre et le plafond par cycle n'en valent jamais moins.
+pub(crate) const MIN_JOIN_EPOCHS: usize = 5;
+
+impl JoinSource {
+    /// X5-c2 (A2) — une fenêtre ou un plafond plus petits qu'une période
+    /// laisseraient sortir des époques avant leur tour. Inactive : valide.
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        // Preuve X5-c2 : tout est accepté.
+        Ok(())
+    }
+}
+
+/// X5-c2 — choix d'un cycle de jointure, et ce qu'il laisse.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct JoinPlan {
+    /// À joindre, les plus anciennes d'abord : `(nom, époque)`.
+    pub to_join: Vec<(String, String)>,
+    /// Comptes du cycle.
+    pub counts: JoinCounts,
+}
+
+/// X5-c2 — ce qu'un cycle de jointure n'a pas pu joindre ; jamais additionnés.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct JoinCounts {
+    /// Époques sorties de la fenêtre sans avoir été jointes, encore dans la
+    /// rétention : perdues pour la jointure (A2).
+    pub window_missed: usize,
+    /// Époques de la fenêtre, non jointes, dont le début précède la rétention
+    /// (X4c-3c) : jamais jointes.
+    pub retention_skipped: usize,
+}
+
+/// X5-c2 (A2, CLAUDE1 7337395482) — parmi les époques publiées, triées de la
+/// plus ancienne à la plus récente : les `max_epochs` dernières seulement, au
+/// plus `max_per_cycle`, jamais une époque déjà jointe ni hors rétention
+/// (`oldest` : identité de la coupure, à la seconde). Identités de même sonde
+/// et de largeur fixe : l'ordre du texte est celui du temps.
+pub(crate) fn join_plan(
+    published: &[(String, String)],
+    max_epochs: usize,
+    max_per_cycle: usize,
+    oldest: Option<&str>,
+    joined: &dyn Fn(&str) -> bool,
+) -> JoinPlan {
+    let older = published.len().saturating_sub(max_epochs);
+    let retained = |epoch: &str| oldest.is_none_or(|oldest| epoch >= oldest);
+    let mut plan = JoinPlan::default();
+    // Preuve X5-c2 : ni plafond par cycle, ni comptes.
+    let _ = max_per_cycle;
+    for (index, (name, epoch)) in published.iter().enumerate() {
+        if index < older || joined(name) || !retained(epoch) {
+            continue;
+        }
+        plan.to_join.push((name.clone(), epoch.clone()));
+    }
+    plan
+}
+
+/// Époques publiées du jeu N3, de la plus ancienne à la plus récente ; la
+/// fenêtre est celle de `join_plan` (X5-c2). Jeu absent : aucune. Le manifeste
+/// n'arrive qu'avec les événements.
 pub(crate) fn joinable(source: &JoinSource) -> Result<Vec<(String, String)>, &'static str> {
     #[derive(serde::Deserialize)]
     struct Published {
@@ -125,8 +187,7 @@ pub(crate) fn joinable(source: &JoinSource) -> Result<Vec<(String, String)>, &'s
         })
         .collect::<Vec<_>>();
     epochs.sort();
-    let older = epochs.len().saturating_sub(source.max_epochs);
-    Ok(epochs.split_off(older))
+    Ok(epochs)
 }
 
 /// Refus mémorisés d'un worker : au-delà, refusés de même mais relus.

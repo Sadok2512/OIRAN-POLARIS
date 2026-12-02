@@ -8542,7 +8542,7 @@ impl CaptureManager {
         let join_sources = owner_state.n3_join.lock().unwrap().clone();
         if is_continuous && !join_sources.is_empty() {
             let prior = prior_continuous.as_ref().map(|(_, dataset)| dataset);
-            let refused =
+            let (refused, counts) =
                 join_published_epochs(&join_sources, prior, &joined_spool_path, &mut checksums)?;
             if !refused.is_empty() {
                 eprintln!(
@@ -8555,6 +8555,7 @@ impl CaptureManager {
                 );
             }
             *owner_state.n3_join_refused.lock().unwrap() = refused;
+            *owner_state.n3_join_counts.lock().unwrap() = counts;
         }
         // 2.21.7 — persistance du journal mis à jour. On ne réécrit
         // le fichier QUE si une nouvelle entrée a été ajoutée dans
@@ -12984,39 +12985,42 @@ impl Default for InlineN3ImportLimits {
 
 /// X4c-3b — copie dans `spool` les époques publiées à joindre, contrôlées comme
 /// par le jeu N3, et inscrit leurs clés `joined:<nom>`. Déjà jointe (clé au
-/// manifeste précédent) : ignorée. Rend les refus par code ; rien n'est purgé.
-/// Aucune époque : aucun fichier.
+/// manifeste précédent) : ignorée. Rend les refus par code, et ce que le cycle
+/// laisse (X5-c2) ; rien n'est purgé. Aucune époque : aucun fichier.
 fn join_published_epochs(
     sources: &[n3_epoch_store::JoinSource],
     prior: Option<&LiveDataset>,
     spool: &Path,
     checksums: &mut BTreeMap<String, String>,
-) -> Result<BTreeMap<String, usize>, String> {
+) -> Result<(BTreeMap<String, usize>, n3_epoch_store::JoinCounts), String> {
     let mut refused = BTreeMap::<String, usize>::new();
+    let mut counts = n3_epoch_store::JoinCounts::default();
     let mut joined_events = prior.map_or(0, LiveDataset::joined_event_count);
     let mut writer: Option<BufWriter<fs::File>> = None;
     let mut written = false;
     for source in sources.iter().filter(|source| source.max_events > 0) {
-        let epochs = match n3_epoch_store::joinable(source) {
+        let valid = source.validate();
+        let epochs = match valid.and_then(|()| n3_epoch_store::joinable(source)) {
             Ok(epochs) => epochs,
             Err(code) => {
                 *refused.entry(code.to_owned()).or_insert(0) += 1;
                 continue;
             }
         };
-        // X4c-3c — une époque hors fenêtre n'est jamais jointe. Identités de même
-        // sonde et de largeur fixe : l'ordre du texte est celui du temps.
+        // X4c-3c — une époque hors fenêtre n'est jamais jointe.
         let window = retention_cutoff_epoch_s();
         let probe = &source.epochs.probe_id;
         let oldest = window.and_then(|start| n3_epoch::n3_epoch_capture_id(probe, start));
-        for (name, epoch) in epochs {
-            if oldest.as_ref().is_some_and(|oldest| epoch < *oldest) {
-                continue;
-            }
+        let joined = |name: &str| {
             let key = format!("joined:{name}");
-            if prior.is_some_and(|dataset| dataset.checksums.contains_key(&key)) {
-                continue;
-            }
+            prior.is_some_and(|dataset| dataset.checksums.contains_key(&key))
+        };
+        let (last, per_cycle) = (source.max_epochs, source.max_per_cycle);
+        let plan = n3_epoch_store::join_plan(&epochs, last, per_cycle, oldest.as_deref(), &joined);
+        counts.window_missed += plan.counts.window_missed;
+        counts.retention_skipped += plan.counts.retention_skipped;
+        for (name, epoch) in plan.to_join {
+            let key = format!("joined:{name}");
             if writer.is_none() {
                 let file = OpenOptions::new().create_new(true).write(true).open(spool);
                 let file = file.map_err(display_error)?;
@@ -13053,7 +13057,7 @@ fn join_published_epochs(
             fs::remove_file(spool).map_err(display_error)?;
         }
     }
-    Ok(refused)
+    Ok((refused, counts))
 }
 
 /// X4c-3b — fragments joints d'un jeu de contrôle, reconnus à leur nom.
@@ -14066,6 +14070,8 @@ struct WorkerState {
     n3_join_refused: Mutex<BTreeMap<String, usize>>,
     /// X5-c — dernier état publié par l'écrivain de la sonde N3.
     n3_writer: Mutex<Option<n3_writer::WriterStatus>>,
+    /// X5-c2 — ce que le dernier cycle de jointure a laissé.
+    n3_join_counts: Mutex<n3_epoch_store::JoinCounts>,
     /// X2b-4d-3b — époques refusées : état du fichier au refus, et code. Comptées
     /// une fois, rouvertes seulement si le fichier change (R2).
     n3_epochs_refused: Mutex<BTreeMap<String, (Option<(u64, i64, i64)>, &'static str)>>,
@@ -14164,6 +14170,7 @@ impl Default for WorkerState {
             n3_join: Mutex::new(Vec::new()),
             n3_join_refused: Mutex::new(BTreeMap::new()),
             n3_writer: Mutex::new(None),
+            n3_join_counts: Mutex::new(n3_epoch_store::JoinCounts::default()),
             n3_epochs_read: AtomicU64::new(0),
             n3_epochs_beyond_limit: std::sync::atomic::AtomicUsize::new(0),
             inline_n3: AtomicBool::new(false),
@@ -26464,11 +26471,17 @@ Content-Length: 0\r\n\
         }
 
         fn join(&self, max_epochs: usize, max_events: usize) {
+            self.join_within(max_epochs, max_events, usize::MAX);
+        }
+
+        /// X5-c2 — avec un plafond d'époques jointes par cycle.
+        fn join_within(&self, max_epochs: usize, max_events: usize, max_per_cycle: usize) {
             let source = crate::n3_epoch_store::JoinSource {
                 epochs: self.n3.source.clone(),
                 dataset_dir: self.n3.base.join("dataset"),
                 max_epochs,
                 max_events,
+                max_per_cycle,
             };
             *self.state.n3_join.lock().unwrap() = vec![source];
         }
@@ -26496,6 +26509,119 @@ Content-Length: 0\r\n\
         let names = dataset.checksums.keys();
         let joined = names.filter_map(|name| name.strip_prefix("joined:"));
         joined.map(str::to_owned).collect()
+    }
+
+    /// X5-c2 — époque publiée `minute` d'une sonde : `(nom, identité)`.
+    fn x5c2_epoch(minute: u64) -> (String, String) {
+        let start = 1_795_200_000 + 60 * minute;
+        let epoch = crate::n3_epoch::n3_epoch_capture_id("probe-n3", start).unwrap();
+        let name = crate::n3_epoch_store::events_path(Path::new(""), &epoch);
+        (name.to_str().unwrap().to_owned(), epoch)
+    }
+
+    /// X5-c2 (ordre #13 7337502207, A2, CLAUDE1 7337395482, 7337436254) — un
+    /// cycle de jointure prend les plus anciennes de sa fenêtre, au plus son
+    /// plafond, et compte à part ce qu'il laisse : sorties de la fenêtre, ou
+    /// hors rétention.
+    #[test]
+    fn a_join_plan_counts_what_it_leaves_x5c2() {
+        use crate::n3_epoch_store::{join_plan, JoinCounts, JoinPlan};
+        let epochs = |minutes: std::ops::Range<u64>| minutes.map(x5c2_epoch).collect::<Vec<_>>();
+        let none = |_: &str| false;
+        // Fenêtre : 7 publiées, fenêtre et plafond de 5 ; les 2 premières sortent.
+        let published = epochs(0..7);
+        let wanted = JoinPlan {
+            to_join: published[2..].to_vec(),
+            counts: JoinCounts {
+                window_missed: 2,
+                retention_skipped: 0,
+            },
+        };
+        assert_eq!(join_plan(&published, 5, 5, None, &none), wanted);
+        // Plafond : fenêtre 10, plafond 5, 8 publiées puis une jointure par
+        // période, sur 3 périodes (simulation publiée avec 7337411665).
+        let mut joined = BTreeSet::<String>::new();
+        let mut missed = Vec::new();
+        for period in 1..=3 {
+            let published = epochs(0..8 * period);
+            let is_joined = |name: &str| joined.contains(name);
+            let plan = join_plan(&published, 10, 5, None, &is_joined);
+            assert_eq!(plan.to_join.len(), 5, "période {period}");
+            missed.push(plan.counts.window_missed);
+            joined.extend(plan.to_join.into_iter().map(|(name, _)| name));
+        }
+        assert_eq!(missed, [0, 1, 4]);
+        let minutes = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18];
+        let names = minutes.map(|minute| x5c2_epoch(minute).0);
+        assert_eq!(joined, BTreeSet::from(names));
+        // Rétention : coupure à la seconde 0 de la minute 2, puis à la seconde 1.
+        let published = epochs(0..6);
+        let cut = |second: u64| {
+            let start = 1_795_200_000 + 120 + second;
+            crate::n3_epoch::n3_epoch_capture_id("probe-n3", start).unwrap()
+        };
+        let at_zero = join_plan(&published, 10, 10, Some(cut(0).as_str()), &none);
+        assert_eq!(at_zero.to_join, published[2..].to_vec());
+        assert_eq!(at_zero.counts.retention_skipped, 2);
+        let at_one = join_plan(&published, 10, 10, Some(cut(1).as_str()), &none);
+        assert_eq!(at_one.to_join, published[3..].to_vec());
+        assert_eq!(at_one.counts.retention_skipped, 3);
+        // Jointe puis retirée par la rétention (clé partie) : jamais rejointe,
+        // jamais « manquée ». Jointe et gardée : ni l'un ni l'autre.
+        let kept = published[4].0.clone();
+        let is_joined = |name: &str| name == kept;
+        let plan = join_plan(&published, 3, 10, Some(cut(0).as_str()), &is_joined);
+        let wanted = JoinPlan {
+            to_join: vec![published[3].clone(), published[5].clone()],
+            counts: JoinCounts {
+                window_missed: 1,
+                retention_skipped: 0,
+            },
+        };
+        assert_eq!(plan, wanted);
+    }
+
+    /// X5-c2 (A2) — une fenêtre ou un plafond par cycle plus petits qu'une
+    /// période K5 sont refusés, et rien n'est joint ; une jointure inactive
+    /// reste valide.
+    #[test]
+    fn a_join_below_one_period_is_refused_x5c2() {
+        let bench = JoinBench::new("x5c2-refused");
+        for minute in 0..6 {
+            bench.n3.write(minute);
+        }
+        bench.n3.cycle().unwrap();
+        let source = |max_epochs, max_per_cycle| crate::n3_epoch_store::JoinSource {
+            epochs: bench.n3.source.clone(),
+            dataset_dir: bench.n3.base.join("dataset"),
+            max_epochs,
+            max_events: 10_000,
+            max_per_cycle,
+        };
+        assert_eq!(source(4, 5).validate(), Err("N3_JOIN_WINDOW"));
+        assert_eq!(source(5, 4).validate(), Err("N3_JOIN_PER_CYCLE"));
+        assert_eq!(source(5, 5).validate(), Ok(()));
+        assert_eq!(source(0, 0).validate(), Ok(()));
+        bench.join_within(5, 10_000, 4);
+        let dataset = bench.cycle().unwrap();
+        assert_eq!(x4c3_joined(&dataset), Vec::<String>::new());
+        let refused = BTreeMap::from([("N3_JOIN_PER_CYCLE".to_owned(), 1)]);
+        assert_eq!(bench.refusals(), refused);
+    }
+
+    /// X5-c2 (A2) — un cycle réel compte les époques sorties de sa fenêtre.
+    #[test]
+    fn a_join_cycle_reports_what_it_leaves_x5c2() {
+        let bench = JoinBench::new("x5c2-cycle");
+        let epochs = (0..7).map(|minute| bench.n3.write(minute));
+        let epochs = epochs.collect::<Vec<_>>();
+        bench.n3.cycle().unwrap();
+        bench.join_within(5, 10_000, 5);
+        let dataset = bench.cycle().unwrap();
+        let counts = *bench.state.n3_join_counts.lock().unwrap();
+        assert_eq!(counts.window_missed, 2);
+        let wanted = epochs[2..].iter().map(|epoch| x2b4d3_key(&epoch.1));
+        assert_eq!(x4c3_joined(&dataset), wanted.collect::<Vec<_>>());
     }
 
     /// X4c-3b (F1, F4) — une époque publiée du jeu N3 entre une fois dans le jeu
@@ -26570,12 +26696,20 @@ Content-Length: 0\r\n\
         assert_eq!(zero.event_shards, alone.event_shards);
         assert!(bench.refusals().is_empty());
         // Les dernières époques seulement : la plus ancienne n'entre jamais.
-        let (bench, epochs) = prepared("x4c3b-last");
-        bench.join(1, 10_000);
+        // X5-c2 : une fenêtre vaut au moins 5 époques, d'où six ici.
+        let bench = JoinBench::new("x4c3b-last");
+        let epochs = (0..6).map(|minute| bench.n3.write(minute));
+        let epochs = epochs.collect::<Vec<_>>();
+        bench.n3.cycle().unwrap();
+        bench.join(5, 10_000);
+        let last = &epochs[1..];
+        let wanted = last.iter().map(|epoch| x2b4d3_key(&epoch.1));
+        let wanted = wanted.collect::<Vec<_>>();
+        let events = last.iter().map(|epoch| epoch.2).sum::<usize>();
         for _ in 0..2 {
             let dataset = bench.cycle().unwrap();
-            assert_eq!(x4c3_joined(&dataset), vec![x2b4d3_key(&epochs[1].1)]);
-            assert_eq!(dataset.joined_event_count(), epochs[1].2);
+            assert_eq!(x4c3_joined(&dataset), wanted);
+            assert_eq!(dataset.joined_event_count(), events);
         }
         // Événements joints du jeu : la seconde ne tient pas.
         let (bench, epochs) = prepared("x4c3b-events");
