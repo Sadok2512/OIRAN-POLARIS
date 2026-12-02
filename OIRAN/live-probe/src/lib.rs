@@ -26740,18 +26740,25 @@ Content-Length: 0\r\n\
         use crate::n3_epoch_store::{events_path, write_epoch_within, EpochOutcome};
         let root = temporary_root("p24-budget");
         let stamp = crate::capture_source::vprobe_stamp_for(Some("probe-n3"));
-        let whole = root.join("whole");
-        fs::create_dir(&whole).unwrap();
-        let epoch = x2b4d3_epoch(&whole, 0);
+        // La ligne cite le chemin du pcapng : elle se mesure dans le répertoire
+        // même du cas (ANR1 7333965680), époque écrite sans plafond puis
+        // effacée, sinon la seconde écriture serait `LostToRestart`.
+        let prepared = |name: &str| {
+            let directory = root.join(name);
+            fs::create_dir(&directory).unwrap();
+            let epoch = x2b4d3_epoch(&directory, 0);
+            write_epoch_within(&epoch, &directory, &stamp, u64::MAX, u64::MAX).unwrap();
+            let events = events_path(&directory, &epoch.capture_id);
+            let lines = fs::read_to_string(&events).unwrap();
+            let first = lines.lines().next().unwrap().len() as u64 + 1;
+            fs::remove_file(&events).unwrap();
+            fs::remove_file(&epoch.path).unwrap();
+            (directory, epoch, first)
+        };
+        // Place pour la première ligne seulement.
+        let (capped, epoch, first) = prepared("capped");
         let total = epoch.events.len();
         assert!(total >= 2);
-        write_epoch_within(&epoch, &whole, &stamp, u64::MAX, u64::MAX).unwrap();
-        let lines = fs::read_to_string(events_path(&whole, &epoch.capture_id)).unwrap();
-        let first = lines.lines().next().unwrap().len() as u64 + 1;
-        // Place pour la première ligne seulement.
-        let capped = root.join("capped");
-        fs::create_dir(&capped).unwrap();
-        let epoch = x2b4d3_epoch(&capped, 0);
         let outcome = write_epoch_within(&epoch, &capped, &stamp, u64::MAX, first + 1);
         let events = events_path(&capped, &epoch.capture_id);
         let written = fs::read_to_string(&events).unwrap();
@@ -26762,7 +26769,11 @@ Content-Length: 0\r\n\
         };
         assert_eq!(outcome, Ok(wanted));
         assert_eq!(written.lines().count(), 1);
-        assert!(written.len() as u64 <= first + 1);
+        // Budget égal à la première ligne : elle passe (CLAUDE1 7333294707).
+        let (exact, epoch, first) = prepared("exact-budget");
+        write_epoch_within(&epoch, &exact, &stamp, u64::MAX, first).unwrap();
+        let written = fs::read_to_string(events_path(&exact, &epoch.capture_id)).unwrap();
+        assert_eq!(written.len() as u64, first);
         // Rien ne tient : ni événements, ni pcapng.
         let none = root.join("none");
         fs::create_dir(&none).unwrap();
