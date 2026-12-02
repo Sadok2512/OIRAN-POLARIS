@@ -25576,9 +25576,16 @@ Content-Length: 0\r\n\
         }
 
         fn with(label: &str, identity: ProbeIdentity) -> Self {
+            Self::under(label, identity, None)
+        }
+
+        /// `captures` : racine du gestionnaire sous ce sous-répertoire du banc.
+        fn under(label: &str, identity: ProbeIdentity, captures: Option<&str>) -> Self {
             let root = temporary_root(label);
-            let key = root.join(".oiran-pseudonym.key");
-            let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, key);
+            let base = captures.map_or_else(|| root.to_path_buf(), |dir| root.join(dir));
+            fs::create_dir_all(&base).unwrap();
+            let key = base.join(".oiran-pseudonym.key");
+            let manager = CaptureManager::with_pseudonym_key_path(base, false, key);
             let manager = manager.unwrap().with_probe_identity(identity);
             let probe = "oiran-vprobe-n3-01";
             let worker = manager.register_continuous_worker(probe).unwrap();
@@ -26479,7 +26486,11 @@ Content-Length: 0\r\n\
         }
         let local = Some((LEGACY_LOCAL_PROBE_ID.to_owned(), true));
         let identity = ProbeIdentity::configured(local, declared, BTreeMap::new());
-        let mut n3 = N3EpochBench::with(label, identity.with_control_probes(pairs));
+        // Comme au lab (`/var/lib/oiran/captures/<capture>/…`) : sans ce
+        // segment, la portée d'un fichier importé tombe sur son répertoire
+        // `pcap` et ne vaut plus celle du jeu (X4c-3d2, ANR1 7332268178).
+        let identity = identity.with_control_probes(pairs);
+        let mut n3 = N3EpochBench::under(label, identity, Some("captures"));
         n3.source.max_epochs = 200;
         *n3.state.n3_epochs.lock().unwrap() = Some(n3.source.clone());
         JoinBench::over(n3)
