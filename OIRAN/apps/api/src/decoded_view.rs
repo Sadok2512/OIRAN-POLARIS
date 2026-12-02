@@ -338,11 +338,6 @@ pub(crate) enum DecodeOutcome {
 
 /// Point d'entrée : la sortie tshark d'un paquet, la clé du vault.
 pub(crate) fn decoded_view(tshark_json: &Value, key: &PseudonymKey) -> DecodeOutcome {
-    // Preuve 2.28.0-p0 : rien ne sort, rien n'est refusé.
-    if true {
-        let _ = (tshark_json, key);
-        return DecodeOutcome::Decoded(json!({"protocols":[],"fields":[]}));
-    }
     let Some(layers) = packet_layers(tshark_json) else {
         return DecodeOutcome::Decoded(json!({"protocols":[],"fields":[]}));
     };
@@ -643,10 +638,6 @@ fn name_tokens(name: &str) -> Vec<String> {
 /// Dernier rempart : vrai si le nom ou la valeur ressemble à une clé ou à
 /// un vecteur d'authentification.
 pub(crate) fn guard_trips(name: &str, value: &str) -> bool {
-    // Preuve 2.28.0-p0 : garde inerte.
-    if true {
-        return false;
-    }
     let name_hit = name_tokens(name)
         .iter()
         .any(|token| GUARD_NAME_TOKENS.contains(&token.as_str()));

@@ -1,5 +1,34 @@
 # Changelog
 
+## oiran-api 2.28.0-p0 — P-0 : `GET /packets/:capture_id/:packet_number/decoded`, dissection sur liste blanche (order #13 7360754030)
+
+- New route `/packets/:capture_id/:packet_number/decoded` (operator token, like the other packet routes). `dissect` stays at 410.
+- The packet is resolved exactly as before: `resolve_packet_source` is extracted unchanged from `packet_dissect_blocking`, with the same codes (unknown dataset, collision, not kept, out of range, capture or source not found). `packet_dissect_blocking` now calls it; its tests are unchanged.
+- `tshark -n [-o nas-5gs.null_decipher:TRUE] -r <source> -Y "frame.number == <rank>" -T json --no-duplicate-keys` runs on that one packet only, and its output goes through `decoded_view` (new module `decoded_view.rs`):
+  1. **Refusal**: 403 `DECODE_REFUSED_AUTH_VECTOR`, with no field and no value, when the message carries an authentication vector:
+     - NAS 5GS 0x56/0x57/0x59/0x5a, NAS EPS 0x52/0x53/0x5c, any EAP layer;
+     - SBI path `nudm-ueau`/`nausf-auth`, or an authentication JSON key in the body;
+     - Diameter command 318 (AIR/AIA), or S6a authentication AVPs 1408/1413/1414/1447–1450;
+     - tshark fields `gsm_a.dtap.rand/autn/xres/auts`, `nas_eps.emm.res`, `diameter.RAND/XRES/AUTN/KASME/Authentication-Info/E-UTRAN-Vector`.
+  2. **Allowlist**: only the fields of `ALLOWED_FIELDS` (NGAP, NAS-5GS, S1AP, NAS-EPS, GTPv2-C, PFCP, HTTP/2, Diameter, SIP; tshark 3.6.2 names) and the SBI JSON keys of `ALLOWED_JSON_KEYS` are returned. Everything else is dropped: frame, IP, SCTP, NAS_PDU bytes, cell, TAC, GUAMI and temporary identities.
+  3. **Pseudonyms**, in the shared domains:
+     - IMSI, SUPI, MSIN, User-Name, SIP users → `subscriber`;
+     - MSISDN/GPSI → `gpsi-msisdn`;
+     - IMEI/IMEISV/PEI → `pei`;
+     - UE IP → `pfcp-ue-ip`;
+     - SBI path: each identity segment is replaced.
+  4. **Anti-key guard, last line of defence**: any returned field whose name or value looks like RAND, AUTN, RES, XRES, HXRES, AUTS, KAUSF, KSEAF, KAMF, K, OPc, KASME, CK/IK, KgNB/KeNB, NH or SecurityKey fails the whole response with 500 `DECODE_GUARD_TRIPPED`, never a partial output.
+- Response: `{"capture_id","packet_number","event_id","format":"allowlist-v1","protocols":[…],"fields":[{"protocol","field","value"}]}`.
+- Guards, all on synthetic fixtures (no capture), red at the proof `test(oiran-api): proof 2.28.0-p0`:
+  - `a_registration_request_is_decoded_and_pseudonymized_p0`;
+  - `a_nas_authentication_response_is_refused_p0`;
+  - `a_diameter_aia_and_sbi_authentication_are_refused_p0`;
+  - `an_injected_kausf_trips_the_guard_p0`;
+  - `an_sbi_request_keeps_its_path_with_pseudonyms_p0`;
+  - `decoded_route_is_served_and_dissect_stays_gone_p0`;
+  - `decoded_response_maps_refusal_and_guard_without_values_p0`.
+  - `no_allowed_name_trips_the_guard_p0` is green at the proof, by design: it checks that the allowlist and the guard are consistent.
+
 ## oiran-api 2.27.2 — the dissect route is cut: 410 `DISSECT_DISABLED_SECURITY`, tshark never launched (order #13 7360123658)
 
 - Security, absolute priority. `GET /api/v1/packets/:capture_id/:packet_number/dissect` (the web **Hex** tab) served raw `tshark -V` with no sanitizing: it could expose RAND, AUTN, RES*/XRES*, KAUSF, KSEAF, Diameter AIA vectors and clear identities. The p900 UI is open to every operator. Audit CLAUDE2 #13 7359827124, CLAUDE1 7359868641.

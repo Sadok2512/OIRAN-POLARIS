@@ -1310,6 +1310,10 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
             "/packets/:capture_id/:packet_number/dissect",
             get(packet_dissect),
         )
+        .route(
+            "/packets/:capture_id/:packet_number/decoded",
+            get(packet_decoded),
+        )
         .route("/correlation/edges", get(correlation_edges))
         .route("/correlation/rules", get(correlation_rules))
         .route("/exports/callflow/:id", get(export_callflow))
@@ -10422,11 +10426,6 @@ fn decoded_response(
     packet_number: u64,
     event_id: &Value,
 ) -> Response {
-    // Preuve 2.28.0-p0 : réponse vide quel que soit le résultat.
-    if true {
-        let _ = (&outcome, capture_id, packet_number, event_id);
-        return operator_envelope(json!({}));
-    }
     match outcome {
         decoded_view::DecodeOutcome::Decoded(view) => operator_envelope(json!({
             "capture_id": capture_id,
