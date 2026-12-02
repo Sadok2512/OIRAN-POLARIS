@@ -2,7 +2,7 @@
 
 ## Unreleased — startup cleanup spares a job.json write in progress, P23 (order #13 7332653104)
 
-- A worker's startup cleanup no longer removes the temporary file of a `job.json` write in progress in its base (written by another thread after a quick stop and restart), whose `rename` then failed with ENOENT. A `job.json` temporary older than ten minutes is still removed as abandoned; other temporaries as before.
+- A worker's startup cleanup no longer removes the temporary file of an atomic write in progress in its base (`job.json` by the registry, `import_state.json` by the previous worker thread after a quick stop and restart), whose `rename` then failed with ENOENT. Such a temporary older than ten minutes is still removed as abandoned; other files as before.
 
 ## oiran-api 2.26.4 — the local worker keeps its vTAP reading (P20, order #10 7326042179)
 
