@@ -25323,6 +25323,47 @@ Content-Length: 0\r\n\
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// X5-b (ordre #13 7337502207, 7332335580) — la configuration d'une sonde
+    /// N3 en ligne nomme les extrémités comme l'import continu : mêmes
+    /// participants et même sens, sur le plan N3 de la table du lab.
+    #[test]
+    fn the_inline_path_names_endpoints_as_the_import_x5b() {
+        // gNB et UPF du plan N3 dans la table par défaut (`default_endpoint_map`).
+        let (gnb, upf) = ([10, 77, 22, 20], [10, 77, 22, 13]);
+        let (ue, server) = ([10, 45, 0, 2], [10, 77, 24, 40]);
+        let up = || x1b_frame((gnb, upf), 255, 1, None, (ue, server, 1));
+        let down = || x1b_frame((upf, gnb), 255, 2, None, (server, ue, 1));
+        let frames = vec![up(), down(), up(), down(), x2b4c_invite()];
+        let root = temporary_root("x5b-endpoints");
+        let capture = x1b_capture(&root, &frames);
+        let import = |endpoints: &HashMap<String, String>| {
+            let (flows, keepalives, others, _) = x1b_run(&capture, "N3", endpoints, true);
+            x2b4c_contents([flows, keepalives, others].concat())
+        };
+        let with_table = import(&endpoint_map());
+        // La table change bien ce que l'import écrit de ces paquets.
+        assert_ne!(with_table, import(&HashMap::new()));
+        let config = crate::n3_inline::InlineN3Config::for_probe(
+            "oiran-vprobe-n3-01",
+            "N3",
+            vec![1],
+            PathBuf::from("epochs"),
+            crate::n3_epoch::EpochConfig::default(),
+            crate::n3_inline::InlineN3Limits::default(),
+        );
+        assert_eq!(config.endpoints, endpoint_map());
+        let mut inline = crate::n3_inline::InlineN3::new(config).unwrap();
+        for packet in &capture.2 {
+            let at = packet.metadata.timestamp.unix_nanoseconds().unwrap();
+            x2b4c_feed(&mut inline, &packet.data, at);
+        }
+        let epochs = inline.close_all();
+        let epoch = epochs[0].as_ref().unwrap();
+        let lines = epoch.events.iter().map(NormalizedEvent::to_json);
+        assert_eq!(x2b4c_contents(lines.collect()), with_table);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// X2b-4c (P3, P18) — un appel suivi sur deux époques : chaque époque
     /// compte sa perte, la frontière la sienne.
     #[test]

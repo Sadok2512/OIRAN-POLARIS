@@ -63,6 +63,29 @@ pub struct InlineN3Config {
 }
 
 impl InlineN3Config {
+    /// X5-b (ordre #13 7337502207) — configuration d'une sonde. La table
+    /// d'extrémités est celle de l'import continu (`endpoint_map`) : sans
+    /// elle, participants et sens différeraient de la voie pcap.
+    pub fn for_probe(
+        probe_id: &str,
+        interface: &str,
+        link_types: Vec<u16>,
+        pcap_dir: PathBuf,
+        epoch: EpochConfig,
+        limits: InlineN3Limits,
+    ) -> Self {
+        Self {
+            probe_id: probe_id.into(),
+            interface: interface.into(),
+            link_types,
+            // Preuve X5-b : aucune table.
+            endpoints: HashMap::new(),
+            pcap_dir,
+            epoch,
+            limits,
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         let interfaces = self.link_types.len();
         if interfaces == 0 || interfaces > MAX_INTERFACES {
