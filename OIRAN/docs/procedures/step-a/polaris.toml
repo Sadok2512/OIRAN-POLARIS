@@ -1,0 +1,9 @@
+# Étape A de FIRST_PROBE_DECLARATION.md : la sonde locale seule.
+# Posé à /etc/oiran/probes/polaris.toml (inerte), activé par le drop-in.
+# JAMAIS à /etc/polaris.toml (piège 1).
+
+[[probes]]
+id           = "oiran-vprobe-local-01"
+local        = true
+engine       = "pcap_rotating"
+inherit_vtap = true

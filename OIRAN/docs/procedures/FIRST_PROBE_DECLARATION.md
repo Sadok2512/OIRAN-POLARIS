@@ -249,3 +249,46 @@ routes sont relevées en comptes, et rien n'est supprimé.
   répertoire.
 - `dataset-restore` et la réparation n'ont pas d'option de sonde, et restent
   interdites au lab (B1).
+
+## 10. Étape A, prête à poser (ordre #13 7330456964)
+
+**Rien n'est posé : B2-c (accord de Sadok) reste OUVERT.** Fichiers dans
+`step-a/` :
+
+| Fichier | Rôle | SHA-256 |
+|---|---|---|
+| `polaris.toml` | sonde locale seule, `inherit_vtap = true` ; posé à `/etc/oiran/probes/polaris.toml` | `6ad68f0bc5cb4bcb4ab47852d187967de84e6cad103a4f82dfee36e0cf86c30e` |
+| `60-polaris-config.conf` | drop-in `Environment=POLARIS_CONFIG=…` ; posé à `/etc/systemd/system/oiran-api.service.d/` | `b38a55360998737f219de37c74785c8a9e478c820a353ae327aba94d07cce9fd` |
+| `step-a.sh` | `releve` (lecture seule), `pose <sha> <sha>`, `retour` | — |
+
+**Préconditions relues au code servi (`0c9a0a6`, 2.26.4)** : P15 (`1f66b72`) et
+P20 (`d0e3d64`) y sont (`git merge-base --is-ancestor`) : **P10 tenue au dépôt**,
+à confirmer par l'exécutable du processus (`releve`). Le fichier n'agit que sur
+l'identité de sonde : ni les interfaces capturées, ni dumpcap n'en dépendent
+(`polaris_config` n'est lu que pour `probe_identity` et les racines source).
+**Effet de bord, déclaré** : avec un fichier, chaque publication **relit le
+fichier d'état d'import** (`is_configured`, lecture de `failed_ingestions`) ;
+coût à relever au gate (durée de cycle).
+
+**`pose`** : empreintes ; `/etc/polaris.toml` absent ; `POLARIS_CONFIG` absent du
+processus ; drop-in absent ; état sain (CAPTURING, 13 dumpcap). Puis fichier et
+drop-in (root, 0644, répertoires 0755), `daemon-reload`, redémarrage. **Écart =
+retour automatique** : pas prêt en 180 s, `POLARIS_CONFIG` du processus différent
+de `/etc/oiran/probes/polaris.toml`, exécutable changé, `continuous_workers`
+présent dans `/health`, relance automatique (`NRestarts`).
+
+**`retour`** : retire **ce seul** drop-in, `daemon-reload`, redémarrage, puis les
+mêmes contrôles avec `POLARIS_CONFIG` **absent**. Le `polaris.toml` reste,
+inerte, et est listé. Un retour qui échoue : ARRÊT, rapport immédiat (code 3).
+
+**Éprouvé sur banc, sans service** (Back100, `systemctl`, `curl`, `pgrep`,
+`install` et `/proc` factices, `STEP_A_ROOT`) : pose saine → posée ; retour →
+drop-in retiré ; pose avec service non prêt, exécutable changé ou relance
+automatique → **retour fait, code 2, drop-in absent** ; empreinte fausse ou
+`/etc/polaris.toml` présent → ARRÊT avant tout geste. **Non éprouvé** : le vrai
+`systemd`, le vrai service, la durée réelle de démarrage.
+
+**Gate A** : le tableau du §6, colonne « Après A », plus la parité du jeu local
+(`gate-next.py` d'ANR2, même version d'Analyzer avant et après). Avant la pose :
+**charger ce fichier hors service** par le binaire servi, dans un banc isolé
+selon les conditions de CLAUDE1 (7329529178), `POLARIS_CONFIG` vers ce fichier.
