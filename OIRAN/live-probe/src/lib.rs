@@ -739,6 +739,8 @@ pub struct ProbeIdentity {
     inherit_vtap: bool,
     /// X4c-3a — sonde N3 en ligne → sonde de contrôle.
     control: BTreeMap<String, String>,
+    /// X5-d3b2b — sonde N3 en ligne → son écrivain déclaré.
+    inline_writers: BTreeMap<String, n3_writer::InlineWriterDecl>,
 }
 
 impl Default for ProbeIdentity {
@@ -750,6 +752,7 @@ impl Default for ProbeIdentity {
             sources: BTreeMap::new(),
             inherit_vtap: false,
             control: BTreeMap::new(),
+            inline_writers: BTreeMap::new(),
         }
     }
 }
@@ -771,7 +774,23 @@ impl ProbeIdentity {
             sources: BTreeMap::new(),
             inherit_vtap: false,
             control: BTreeMap::new(),
+            inline_writers: BTreeMap::new(),
         }
+    }
+
+    /// X5-d3b2b — écrivains en ligne déclarés (`inline_writer = true`),
+    /// validés par le chargeur de `polaris.toml`. Vide : aucun ne démarre.
+    pub fn with_inline_writers(
+        mut self,
+        writers: BTreeMap<String, n3_writer::InlineWriterDecl>,
+    ) -> Self {
+        self.inline_writers = writers;
+        self
+    }
+
+    pub fn inline_writers(&self) -> impl Iterator<Item = (&str, &n3_writer::InlineWriterDecl)> {
+        let writers = self.inline_writers.iter();
+        writers.map(|(probe, decl)| (probe.as_str(), decl))
     }
 
     /// P20 — sans effet si une sonde vTAP est déclarée (que le chargeur de
@@ -2608,6 +2627,20 @@ impl CaptureManager {
             }
             Err(error) => stop_reader(display_error(error)),
         }
+    }
+
+    /// X5-d3b2b (ordre #13 7337502207) — démarre l'écrivain de chaque sonde N3
+    /// en ligne déclarée (`inline_writer`), par `start_inline_n3_probe` ;
+    /// aucune déclarée : rien. Échec fermé à la première refusée.
+    pub fn start_declared_inline_n3_probes(
+        &self,
+        sys_class_net: &Path,
+        import: &ContinuousImportConfig,
+        open: &dyn Fn(&str, &n3_writer::InlineWriterDecl) -> n3_writer::SourceOpener,
+    ) -> Result<Vec<CaptureJob>, String> {
+        // Preuve X5-d3b2b : aucune sonde n'est démarrée.
+        let _ = (sys_class_net, import, open);
+        Ok(Vec::new())
     }
 
     /// X2b-4d-3c — une époque écrite n'est ni publiée ni refusée, et la période
@@ -26672,6 +26705,53 @@ Content-Length: 0\r\n\
         assert_eq!(restarted.as_deref(), Ok("continuous-oiran-vprobe-n3-01"));
         assert!(running_again);
         assert_eq!(refusals, 0);
+    }
+
+    /// X5-d3b2b (ordre #13 7337502207) — l'écrivain d'une sonde N3 en ligne
+    /// déclarée dans l'identité démarre, et écrit ; sans déclaration, rien.
+    #[test]
+    fn declared_inline_writers_start_x5d3b2b() {
+        use crate::n3_writer::InlineWriterDecl;
+        if skip_if_disk_too_full("declared_inline_writers_start_x5d3b2b") {
+            return;
+        }
+        let capture = "continuous-oiran-vprobe-n3-01";
+        let open = |_: &str, _: &InlineWriterDecl| x5d3_source(0..2);
+        let bench = N3EpochBench::new("x5d3b2b-none");
+        let sys = x5d3_sys(&bench.root);
+        let import = x5d3_import(&bench);
+        let alone = &bench.manager;
+        let none = alone.start_declared_inline_n3_probes(&sys, &import, &open);
+        assert_eq!(none.map(|jobs| jobs.len()), Ok(0));
+        assert!(alone.get(capture).is_none());
+        let decl = InlineWriterDecl {
+            device: "mirror0".into(),
+            interface: "N3".into(),
+            pcap_bytes: 1 << 30,
+        };
+        let writers = BTreeMap::from([(X5A_PROBE.to_owned(), decl)]);
+        let identity = ProbeIdentity::default().with_inline_writers(writers);
+        let bench = N3EpochBench::with("x5d3b2b-declared", identity);
+        let sys = x5d3_sys(&bench.root);
+        let manager = &bench.manager;
+        let import = x5d3_import(&bench);
+        let jobs = manager.start_declared_inline_n3_probes(&sys, &import, &open);
+        let captures = jobs.map(|jobs| jobs.into_iter().map(|job| job.capture_id));
+        let captures = captures.map(|captures| captures.collect::<Vec<_>>());
+        assert_eq!(captures, Ok(vec![capture.to_owned()]));
+        let worker = manager.continuous_worker_for_base(&bench.base).unwrap();
+        let writer = || {
+            let status = manager.inline_n3_status(&worker);
+            status.and_then(|status| status.writer)
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while writer().map(|status| status.state) != Some("ended") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let last = writer().map(|status| (status.state, status.counters.epochs_written));
+        manager.stop(capture, "operator").unwrap();
+        wait_for(|| manager.get(capture).is_some_and(|job| !job.state.active()));
+        assert_eq!(last, Some(("ended", 2)));
     }
 
     /// X2b-4d-3b — banc : worker de la sonde N3, sa base, ses époques.

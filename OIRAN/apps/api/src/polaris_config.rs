@@ -96,6 +96,14 @@ pub struct ProbeConfig {
     /// réseaux réemploient les mêmes TEID (`validate_control_probes`).
     #[serde(default)]
     pub control_probe: Option<String>,
+    /// X5-d3b2b (ordre #13 7337502207) — démarre l'écrivain en ligne de cette
+    /// sonde N3. Absent ou faux : rien ne démarre (inactif par défaut).
+    #[serde(default)]
+    pub inline_writer: bool,
+    /// X5-d3b2b (E3) — octets de pcapng de l'écrivain, à vie ; requis avec
+    /// `inline_writer`, sans valeur par défaut.
+    #[serde(default)]
+    pub inline_pcap_bytes: Option<u64>,
     #[serde(default)]
     pub interfaces: Vec<ProbeInterfaceConfig>,
 }
@@ -235,6 +243,7 @@ impl PolarisConfig {
             .iter()
             .filter_map(|probe| Some((probe.id.clone(), probe.control_probe.clone()?)))
             .collect();
+        // Preuve X5-d3b2b : aucun écrivain déclaré n'est porté.
         live_probe::ProbeIdentity::configured(local, declared, vtap)
             .with_source_roots(sources)
             .with_inherited_vtap(inherit_vtap)
@@ -360,6 +369,7 @@ impl PolarisConfig {
         // M3d-2h-ii (7311330570 §3) — plusieurs sondes vTAP : chacune a son
         // worker (refus M3a « more than one vtap probe » levé).
         validate_control_probes(&self.probes)?;
+        validate_inline_writers(&self.probes)?;
         validate_source_roots(&self.probes)
     }
 
@@ -429,6 +439,15 @@ fn validate_control_probes(probes: &[ProbeConfig]) -> Result<(), PolarisConfigEr
             return refused("control_probe does not name a control probe");
         }
     }
+    Ok(())
+}
+
+/// X5-d3b2b (ordre #13 7337502207) — `inline_writer` : une sonde N3 en ligne
+/// AF_PACKET appariée (`control_probe`), non locale, à une seule interface
+/// N3, horodatée par le noyau, avec son budget de pcapng. AF_XDP attend X4b.
+fn validate_inline_writers(probes: &[ProbeConfig]) -> Result<(), PolarisConfigError> {
+    // Preuve X5-d3b2b : tout est accepté.
+    let _ = probes;
     Ok(())
 }
 
@@ -1020,6 +1039,68 @@ out_dir = "/tmp/vtap"
             );
             PolarisConfig::load_from_str(&text, &tmp_path(&format!("engine-{engine}")))
                 .expect("engine accepted");
+        }
+    }
+
+    /// X5-d3b2b (ordre #13 7337502207) — l'écrivain en ligne d'une sonde N3 se
+    /// déclare explicitement (`inline_writer`), seulement pour une sonde
+    /// AF_PACKET appariée, à une interface N3, horodatée par le noyau, avec son
+    /// budget de pcapng ; sans déclaration, aucun écrivain n'est porté.
+    #[test]
+    fn an_inline_writer_is_declared_explicitly_x5d3b2b() {
+        let load = |probe: &str| {
+            let text = format!(
+                r#"
+[[probes]]
+id = "control-a"
+local = true
+engine = "pcap_rotating"
+{probe}"#
+            );
+            PolarisConfig::load_from_str(&text, &tmp_path("x5d3b2b"))
+                .map_err(|error| error.to_string())
+        };
+        let n3 = |extra: &str| {
+            format!(
+                r#"
+[[probes]]
+id = "n3-a"
+engine = "live_interface"
+control_probe = "control-a"
+{extra}
+interfaces = [{{ label = "N3", device = "mirror0" }}]
+"#
+            )
+        };
+        let writer = "inline_writer = true\ninline_pcap_bytes = 1073741824";
+        let zero = "inline_writer = true\ninline_pcap_bytes = 0";
+        let quiet = load(&n3("")).unwrap();
+        assert_eq!(quiet.probe_identity().inline_writers().count(), 0);
+        let declared = load(&n3(writer)).unwrap();
+        let identity = declared.probe_identity();
+        let writers = identity.inline_writers();
+        let writers = writers.map(|(probe, decl)| (probe.to_owned(), decl.clone()));
+        let wanted = live_probe::n3_writer::InlineWriterDecl {
+            device: "mirror0".into(),
+            interface: "N3".into(),
+            pcap_bytes: 1 << 30,
+        };
+        let wanted = vec![("n3-a".to_owned(), wanted)];
+        assert_eq!(writers.collect::<Vec<_>>(), wanted);
+        let one = r#"device = "mirror0" }"#;
+        let ptp = r#"device = "mirror0", timestamp_source = "hw_ptp" }"#;
+        let two = r#"device = "mirror0" }, { label = "N3", device = "mirror1" }"#;
+        let pairing = r#"control_probe = "control-a""#;
+        for (case, probe) in [
+            ("af_xdp", n3(writer).replace("live_interface", "af_xdp")),
+            ("sans appariement", n3(writer).replace(pairing, "")),
+            ("sans budget", n3("inline_writer = true")),
+            ("budget nul", n3(zero)),
+            ("hw_ptp", n3(writer).replace(one, ptp)),
+            ("deux interfaces", n3(writer).replace(one, two)),
+        ] {
+            let error = load(&probe).err().unwrap_or_default();
+            assert!(error.contains("inline_writer"), "{case}: {error:?}");
         }
     }
 }

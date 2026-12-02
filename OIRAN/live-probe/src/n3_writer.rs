@@ -160,6 +160,49 @@ pub struct InlineN3ProbePlan {
     pub timing: WriterTiming,
 }
 
+/// X5-d3b2b — écrivain déclaré d'une sonde N3 en ligne (`polaris.toml`,
+/// `inline_writer = true`), validé par son chargeur.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InlineWriterDecl {
+    /// Interface miroir lue.
+    pub device: String,
+    /// Plan GTP-U de l'interface.
+    pub interface: String,
+    /// E3 — octets de pcapng de la sonde, à vie (E2 : rien n'est supprimé).
+    pub pcap_bytes: u64,
+}
+
+/// X5-d3b2b — plan d'une sonde déclarée : délais et plafonds de production.
+pub fn declared_plan(probe_id: &str, decl: &InlineWriterDecl, sys: &Path) -> InlineN3ProbePlan {
+    let events = crate::InlineN3ImportLimits::default().max_written_event_bytes;
+    InlineN3ProbePlan {
+        probe_id: probe_id.into(),
+        device: decl.device.clone(),
+        interface: decl.interface.clone(),
+        sys_class_net: sys.to_path_buf(),
+        epoch: EpochConfig::default(),
+        inline: InlineN3Limits::default(),
+        writer: WriterLimits {
+            pcap_bytes: decl.pcap_bytes,
+            event_bytes: events,
+        },
+        timing: WriterTiming {
+            poll: Duration::from_secs(1),
+            lock_wait: Duration::from_secs(30),
+            lock_retry: Duration::from_millis(100),
+        },
+    }
+}
+
+/// X5-d3b2b — ouverture AF_PACKET (TPACKET_V3) de l'interface déclarée ;
+/// demande CAP_NET_RAW. Horodatage noyau seulement (`hw_ptp` refusé au
+/// chargement).
+pub fn live_interface_opener(probe_id: &str, decl: &InlineWriterDecl) -> SourceOpener {
+    // Preuve X5-d3b2b : aucune ouverture.
+    let _ = (probe_id, decl);
+    Box::new(|| Err("LIVE_SOURCE_OPEN: preuve".into()))
+}
+
 /// X5-d3b (CLAUDE1 7338156561) — un tour de lecture reste loin de
 /// `WRITER_STALE_MS` : sinon un écrivain sain se lirait `stale`.
 pub const MAX_WRITER_POLL: Duration = Duration::from_secs(30);
