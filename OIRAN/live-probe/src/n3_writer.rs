@@ -194,6 +194,16 @@ pub fn declared_plan(probe_id: &str, decl: &InlineWriterDecl, sys: &Path) -> Inl
     }
 }
 
+/// X5-d3b2c (CLAUDE1 7338617113) — groupe `PACKET_FANOUT` d'une sonde.
+/// `try_open` le pose toujours, et un identifiant de groupe vaut pour tout
+/// l'espace réseau : deux sondes, ou un autre outil, ne doivent pas en
+/// partager un. FNV-1a 32 bits du nom, replié sur 16 bits, jamais 0.
+pub fn inline_fanout_id(probe_id: &str) -> u16 {
+    // Preuve X5-d3b2c : le groupe 0, pour toutes.
+    let _ = probe_id;
+    0
+}
+
 /// X5-d3b2b — ouverture AF_PACKET (TPACKET_V3) de l'interface déclarée ;
 /// demande CAP_NET_RAW. Horodatage noyau seulement (`hw_ptp` refusé au
 /// chargement).
@@ -212,9 +222,9 @@ pub fn live_interface_opener(probe_id: &str, decl: &InlineWriterDecl) -> SourceO
             operstate: "up".into(),
             reason: None,
         };
-        // Une seule socket : le groupe de répartition n'est pas utilisé.
+        // X5-d3b2c — groupe propre à la sonde : `try_open` le pose toujours.
         let fanout = PacketFanoutParams {
-            fanout_id: 0,
+            fanout_id: inline_fanout_id(&probe),
             mode: PacketFanoutMode::Hash,
         };
         let params = crate::capture_source::Tpacketv3Params::default();

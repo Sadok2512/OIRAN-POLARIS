@@ -26761,6 +26761,20 @@ Content-Length: 0\r\n\
         assert_eq!(last, Some(("ended", 2)));
     }
 
+    /// X5-d3b2c (CLAUDE1 7338617113) — chaque sonde a son groupe
+    /// `PACKET_FANOUT`, non nul, stable, et différent d'une sonde à l'autre.
+    #[test]
+    fn each_inline_probe_has_its_fanout_group_x5d3b2c() {
+        use crate::n3_writer::inline_fanout_id;
+        let ids = ["n3-a", "n3-b", X5A_PROBE].map(inline_fanout_id);
+        assert!(ids.iter().all(|id| *id != 0), "{ids:?}");
+        assert_eq!(ids, ["n3-a", "n3-b", X5A_PROBE].map(inline_fanout_id));
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+        // Paire en collision, trouvée hors du code (FNV-1a replié) : le
+        // chargeur de `polaris.toml` la refuse.
+        assert_eq!(inline_fanout_id("n3-7"), inline_fanout_id("n3-287"));
+    }
+
     /// X2b-4d-3b — banc : worker de la sonde N3, sa base, ses époques.
     struct N3EpochBench {
         root: TempRoot,

@@ -1139,4 +1139,42 @@ interfaces = [{{ label = "N3", device = "mirror0" }}]
             assert!(error.contains("inline_writer"), "{case}: {error:?}");
         }
     }
+
+    /// X5-d3b2c (CLAUDE1 7338617113) — deux écrivains déclarés ne partagent
+    /// jamais un groupe `PACKET_FANOUT` : la collision est refusée au
+    /// chargement, deux groupes distincts passent.
+    #[test]
+    fn inline_writers_never_share_a_fanout_group_x5d3b2c() {
+        let load = |names: [&str; 2]| {
+            let mut text = r#"
+[[probes]]
+id = "control-a"
+local = true
+engine = "pcap_rotating"
+"#
+            .to_owned();
+            for (name, device) in names.into_iter().zip(["mirror0", "mirror1"]) {
+                text += &format!(
+                    r#"
+[[probes]]
+id = "{name}"
+engine = "live_interface"
+control_probe = "control-a"
+inline_writer = true
+inline_pcap_bytes = 1073741824
+interfaces = [{{ label = "N3", device = "{device}" }}]
+"#
+                );
+            }
+            PolarisConfig::load_from_str(&text, &tmp_path("x5d3b2c"))
+                .map_err(|error| error.to_string())
+        };
+        let distinct = load(["n3-a", "n3-b"]).map(|config| {
+            let identity = config.probe_identity();
+            identity.inline_writers().count()
+        });
+        assert_eq!(distinct, Ok(2));
+        let error = load(["n3-7", "n3-287"]).err().unwrap_or_default();
+        assert!(error.contains("fanout"), "{error:?}");
+    }
 }
