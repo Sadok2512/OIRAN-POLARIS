@@ -16259,6 +16259,12 @@ fn classify_lines(lines: &[String], exited: bool) -> &'static str {
     if let Some(class) = errors.iter().find_map(|line| line_class(line)) {
         return class;
     }
+    // Seulement de l'information (au lab : `data link type`, puis la
+    // sortie) : ce n'est pas un stderr muet (relecture ANR2 7390045002,
+    // CLAUDE1 7390068199).
+    if errors.is_empty() && lines.iter().any(|line| !line.trim().is_empty()) {
+        return if exited { "exited" } else { "timeout" };
+    }
     tcpdump_error_class(errors.first().map(|line| line.as_str()), exited)
 }
 

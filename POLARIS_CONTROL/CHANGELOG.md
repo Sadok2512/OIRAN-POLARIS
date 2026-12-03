@@ -7,6 +7,7 @@
   - `wait_for_capture_listening` keeps the lines read **in memory** (at most 64, never published), then `classify_lines` classifies them.
   - Information lines are skipped: `WARNING`, `(promiscuous…`, `data link type`, `verbose output suppressed`.
   - **The first line of a known class wins, wherever it is.** With none, the result is as in 0.39.17: `exited`, `exited_silent` or `timeout`.
+  - Information lines only (in the lab: `data link type`, then the exit) give `exited`, not `exited_silent`: stderr was not silent. Found by ANR2 7390045002: the first candidate `ffb52fa` failed its own guard here.
 - **Five new classes** (`line_class`, never any text published):
   - `read_only_fs`;
   - `no_space`;
