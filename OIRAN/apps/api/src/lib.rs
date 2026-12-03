@@ -10,6 +10,7 @@
 // 2.28.0-p0 (cœur #13 7360754030) — décodage d'un paquet sur liste blanche.
 mod decoded_view;
 mod identity_vault;
+mod ie_tree;
 mod live_trace;
 mod n3_epoch_index;
 mod polaris_config;
@@ -8051,6 +8052,17 @@ fn push_identity_full(
     });
 }
 
+/// 2.29.0 (cœur #13 7389177513 ; audit CLAUDE1 7389254075, A5) — identité
+/// temporaire (S-TMSI, GUTI) assemblée depuis ses composants tshark.
+fn temporary_identity_from_parts(parts: &[&str]) -> Option<String> {
+    let present = parts
+        .iter()
+        .copied()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    (!present.is_empty()).then(|| present.join("-"))
+}
+
 fn tshark_identities(
     state: &AppState,
     session_id: &str,
@@ -8189,23 +8201,11 @@ fn tshark_identities(
                 );
                 let is_5g = !field(8).is_empty();
                 let components = if is_5g {
-                    [field(5), field(6), field(7), field(8)]
-                        .into_iter()
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("-")
+                    temporary_identity_from_parts(&[field(5), field(6), field(7), field(8)])
                 } else {
-                    [field(9), field(10), field(11)]
-                        .into_iter()
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("-")
+                    temporary_identity_from_parts(&[field(9), field(10), field(11)])
                 };
-                let temporary = if components.is_empty() {
-                    m_tmsi.clone()
-                } else {
-                    components
-                };
+                let temporary = components.unwrap_or_else(|| m_tmsi.clone());
                 push_identity(
                     &mut observations,
                     evidence,
@@ -13018,6 +13018,73 @@ mod tests {
         let mut provenance = json!({"source_file":"/capture/capture-00000000000000.pcapng"});
         sanitize_value(&mut provenance);
         assert_eq!(provenance["source_file"], "capture://REDACTED.pcapng");
+    }
+
+    /// 2.29.0 (A5) — un S-TMSI (ou un GUTI) n'est jamais le M-TMSI seul :
+    /// sans ses autres composants, il n'est pas publié (« S-TMSI = M-TMSI »
+    /// à l'écran, capture de Sadok 03/12).
+    #[test]
+    fn temporary_identity_is_never_the_m_tmsi_alone_2_29_0() {
+        assert_eq!(
+            temporary_identity_from_parts(&["", "", "", "c0ffee01"]),
+            None
+        );
+        assert_eq!(temporary_identity_from_parts(&["", "", ""]), None);
+        assert_eq!(
+            temporary_identity_from_parts(&["", "1", "2", "c0ffee01"]).as_deref(),
+            Some("1-2-c0ffee01")
+        );
+        assert_eq!(
+            temporary_identity_from_parts(&["", "01", "c0ffee01"]).as_deref(),
+            Some("01-c0ffee01")
+        );
+    }
+
+    /// 2.29.0 (cœur #13 7389177513 ; audit CLAUDE1 7389254075, A1 et A4) —
+    /// sur le routeur réel, le détail d'un event sert l'arbre lisible : les
+    /// identifiants de session sous un seul nœud, et des `fields` par IE.
+    #[tokio::test]
+    async fn event_detail_serves_the_readable_ie_tree_2_29_0() {
+        let fixture = state();
+        let raw = flow_value_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let flat = |tree: &Value| {
+            tree.as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| item["source"] == "session_identifiers")
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let event = raw["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| flat(&event["decoded_ie_tree"]) >= 2)
+            .expect("un event avec au moins 2 identifiants de session")
+            .clone();
+        let event_id = event["event_id"].as_str().unwrap();
+        let response = router(fixture.clone(), None)
+            .oneshot(req(&format!("/api/v1/events/{event_id}"), false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let served = json_body(response).await["data"]["decoded_ie_tree"].clone();
+        assert_eq!(flat(&served), 1, "un seul nœud session_identifiers");
+        let node = served
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["source"] == "session_identifiers")
+            .unwrap();
+        assert_eq!(node["name"], "session_identifiers");
+        assert!(!node["fields"].as_array().unwrap().is_empty());
+        assert!(served
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["fields"].is_array() && item["source"] != "session_identifiers"));
     }
 
     /// 2.28.2 (cœur #13 7388885916 §1(a)) — le motif du refus est publié
