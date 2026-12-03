@@ -1,6 +1,6 @@
 {
   "name": "@telecom/simulator-control",
-  "version": "0.39.16",
+  "version": "0.39.17",
   "private": true,
   "type": "module",
   "description": "POLARIS Simulator Control — UE Manager, scenario library, scenario builder, execution monitor.",

@@ -14657,9 +14657,13 @@ fn execute_live_definition_step(
                             }
                         }
                         (Err(error), _) if error.is_empty() => {}
-                        (Err(error), _) => {
-                            record_activity_event(state, ue_id, "n2_qos", "FAILED", json!({"error": error}))
-                        }
+                        (Err(error), _) => record_activity_event(
+                            state,
+                            ue_id,
+                            "n2_qos",
+                            "FAILED",
+                            capture_error_detail(&error),
+                        ),
                     }
                     let started_job = started?;
                     // 0.39.10 (cœur #13 7357401008 §3) — a cycled UE counts
@@ -14878,13 +14882,11 @@ fn execute_live_definition_step(
                         park_n2_capture(ue_id, path, vec![(pdu_profile_dnn.clone(), psi)]);
                     }
                     Err(error) if error.is_empty() => {}
-                    Err(error) => record_activity_event(
-                        state,
-                        ue_id,
-                        "n2_qos",
-                        "FAILED",
-                        json!({"dnn": &pdu_profile_dnn, "error": error}),
-                    ),
+                    Err(error) => {
+                        let mut detail = capture_error_detail(&error);
+                        detail["dnn"] = json!(&pdu_profile_dnn);
+                        record_activity_event(state, ue_id, "n2_qos", "FAILED", detail)
+                    }
                 }
                 let observation = observe_controller_ue(state, ue_id)?;
                 if observation.pdu_session_state != "ACTIVE" {
@@ -15908,8 +15910,22 @@ fn execute_voice_call(
         .and_then(|pdu| pdu.ready_address().map(str::to_string))
         .ok_or("IMS_PDU_NOT_ACTIVE")?;
     let capture_seconds = duration_ms.div_ceil(1_000) + 30;
-    let caller_capture = CallPcap::start(caller_name, caller_id, &caller_ip, capture_seconds)?;
-    let callee_capture = CallPcap::start(callee_name, callee_id, &callee_ip, capture_seconds)?;
+    // 0.39.17 — l'échec de démarrage d'une capture est un événement, avec la
+    // classe de l'erreur. L'étape garde `error` = le code exact de 0.39.16 ;
+    // la classe va dans `failure_evidence` (erreur JSON, comme `iperf_failure`).
+    let capture_failed = |ue_id: &str, error: String| {
+        let detail = capture_error_detail(&error);
+        record_activity_event(state, ue_id, "voice_call", "FAILED", detail.clone());
+        if detail.get("error_class").is_some() {
+            detail.to_string()
+        } else {
+            capture_error_code(&error).to_string()
+        }
+    };
+    let caller_capture = CallPcap::start(caller_name, caller_id, &caller_ip, capture_seconds)
+        .map_err(|error| capture_failed(caller_id.as_str(), error))?;
+    let callee_capture = CallPcap::start(callee_name, callee_id, &callee_ip, capture_seconds)
+        .map_err(|error| capture_failed(callee_id.as_str(), error))?;
     let target = format!("sip:{callee_aor}@ims-lite.audit");
     baresip_control(caller_name, "dial", &target)?;
     let started = std::time::Instant::now();
@@ -16092,27 +16108,88 @@ const CAPTURE_ERROR_CLASSES: [&str; 9] = [
     "timeout",
 ];
 
-fn tcpdump_error_class(_first_error: Option<&str>, _exited: bool) -> &'static str {
-    "timeout"
+fn tcpdump_error_class(first_error: Option<&str>, exited: bool) -> &'static str {
+    let Some(line) = first_error else {
+        return if exited { "exited_silent" } else { "timeout" };
+    };
+    let line = line.to_ascii_lowercase();
+    if line.contains("apparmor") {
+        "apparmor"
+    } else if line.contains("permission denied")
+        || line.contains("operation not permitted")
+        || line.contains("don't have permission")
+    {
+        "permission_denied"
+    } else if line.starts_with("nsenter:") {
+        "nsenter_failed"
+    } else if line.contains("no such device") || line.contains("no suitable device") {
+        "no_such_device"
+    } else if line.contains("no such file or directory") {
+        "no_such_file"
+    } else if line.contains("syntax error") || line.contains("can't parse filter") {
+        "filter_syntax"
+    } else if exited {
+        "exited"
+    } else {
+        "timeout"
+    }
 }
 
+/// Lit stderr jusqu'à « listening on » (`Ok`) ; sinon, à l'échéance ou dès
+/// que le processus a fermé stderr, rend la classe de la 1re ligne lue.
 fn wait_for_capture_listening(
-    _child: &mut std::process::Child,
-    _lines: &std::sync::mpsc::Receiver<String>,
-    _wait: std::time::Duration,
+    child: &mut std::process::Child,
+    lines: &std::sync::mpsc::Receiver<String>,
+    wait: std::time::Duration,
 ) -> Result<(), &'static str> {
-    Err("timeout")
+    use std::sync::mpsc::RecvTimeoutError;
+    let deadline = std::time::Instant::now() + wait;
+    let mut first_error: Option<String> = None;
+    let mut closed = false;
+    while std::time::Instant::now() < deadline {
+        match lines.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(line) if line.contains("listening on") => return Ok(()),
+            Ok(line) => {
+                // `-i any` annonce « WARNING: … promiscuous mode » : ce
+                // n'est pas l'erreur qui empêche l'écoute.
+                let notice = line.to_ascii_lowercase();
+                let warning = notice.contains("warning") || notice.starts_with("(promiscuous");
+                if first_error.is_none() && !warning && !line.trim().is_empty() {
+                    first_error = Some(line);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    // stderr fermé : le processus se termine ; laisser 1 s pour le constater.
+    let mut exited = matches!(child.try_wait(), Ok(Some(_)));
+    let settle = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while closed && !exited && std::time::Instant::now() < settle {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        exited = matches!(child.try_wait(), Ok(Some(_)));
+    }
+    Err(tcpdump_error_class(first_error.as_deref(), exited))
 }
 
 /// L'erreur d'une capture, `CODE` ou `CODE#classe`, en détail d'événement :
-/// `{"error": CODE, "error_class": classe}`.
+/// `{"error": CODE, "error_class": classe}`. Une classe hors liste n'est
+/// jamais publiée.
 fn capture_error_detail(error: &str) -> Value {
-    json!({ "error": error })
+    match error.split_once('#') {
+        Some((code, class)) if CAPTURE_ERROR_CLASSES.contains(&class) => {
+            json!({ "error": code, "error_class": class })
+        }
+        _ => json!({ "error": capture_error_code(error) }),
+    }
 }
 
 /// Le code seul, tel que rendu au web.
 fn capture_error_code(error: &str) -> &str {
-    error
+    error.split_once('#').map_or(error, |(code, _)| code)
 }
 
 struct CallPcap {
@@ -16203,21 +16280,16 @@ impl CallPcap {
                 let _ = tx.send(line);
             }
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut ready = false;
-        while std::time::Instant::now() < deadline {
-            if let Ok(line) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                if line.contains("listening on") {
-                    ready = true;
-                    break;
-                }
-            }
-        }
-        if !ready {
-            let _ = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status();
+        // 0.39.17 — la classe de la 1re erreur de tcpdump accompagne le code.
+        if let Err(class) =
+            wait_for_capture_listening(&mut child, &rx, std::time::Duration::from_secs(5))
+        {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
             let _ = child.wait();
             let _ = fs::remove_file(&path);
-            return Err("IMS_CALL_CAPTURE_NOT_READY".into());
+            return Err(format!("IMS_CALL_CAPTURE_NOT_READY#{class}"));
         }
         let capture = Self { child, path, ip: ip.to_string() };
         CALL_STDERR.lock().map_err(|_| "IMS_CALL_CAPTURE_FAILED")?.insert(capture.child.id(), rx);
@@ -16459,21 +16531,24 @@ impl N2QosCapture {
             .spawn()
             .map_err(|_| "N2_QOS_CAPTURE_UNAVAILABLE".to_string())?;
         let stderr = child.stderr.take().ok_or("N2_QOS_CAPTURE_UNAVAILABLE")?;
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if line.contains("listening on") {
-                    let _ = tx.send(());
-                }
+                let _ = tx.send(line);
             }
         });
-        if rx.recv_timeout(std::time::Duration::from_secs(5)).is_err() {
-            let _ = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status();
+        // 0.39.17 — la classe de la 1re erreur de tcpdump accompagne le code.
+        if let Err(class) =
+            wait_for_capture_listening(&mut child, &rx, std::time::Duration::from_secs(5))
+        {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
             std::thread::sleep(std::time::Duration::from_millis(300));
             let _ = child.kill();
             let _ = child.wait();
             let _ = fs::remove_file(&path);
-            return Err("N2_QOS_CAPTURE_NOT_READY".into());
+            return Err(format!("N2_QOS_CAPTURE_NOT_READY#{class}"));
         }
         Ok(Self { child, path })
     }

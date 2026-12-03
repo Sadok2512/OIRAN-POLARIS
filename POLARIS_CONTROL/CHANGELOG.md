@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.39.17 — a capture that never says « listening on » names the class of tcpdump's first error (order #13 7382223291 §1)
+
+- **The need.** On 0.39.16 the UE-02 → UE-03 call failed with `IMS_CALL_CAPTURE_NOT_READY`: tcpdump did not print « listening on » within 5 s. ANR2's read-only checks (7382354106) found 0 AppArmor `DENIED` line in the call window, and they do not tell the possible causes apart. The event carried the code alone, and stderr was read only to look for « listening on ».
+- **Change.** `wait_for_capture_listening` reads tcpdump's stderr until « listening on ». Otherwise it returns at the deadline (5 s, unchanged), or **as soon as the process closes stderr**, with the class of the first line read. Warnings are skipped: `-i any` first prints « WARNING … promiscuous mode ». The class is one of `apparmor`, `permission_denied`, `no_such_device`, `no_such_file`, `filter_syntax`, `nsenter_failed`, `exited`, `exited_silent` or `timeout`.
+  - The line itself (paths, interfaces, addresses) is **never** recorded. Only a class from the list `CAPTURE_ERROR_CLASSES` reaches the event.
+- **Events.**
+  - `voice_call` `FAILED` now records `{"error":"IMS_CALL_CAPTURE_NOT_READY","error_class":…}` for the UE whose capture did not start. Before, no event was recorded for it.
+  - `n2_qos` `FAILED` records `{"error":"N2_QOS_CAPTURE_NOT_READY","error_class":…}`, plus `dnn` on the PDU path.
+  - The `voice_call` step fails with the JSON error `{"error":"IMS_CALL_CAPTURE_NOT_READY","error_class":…}`, the pattern of `iperf_failure`. The step record keeps `error` = the code exactly, and gets the class in `failure_evidence`, which the Execution Monitor shows.
+- **Unchanged.**
+  - The step `error` code read by the web stays exactly `IMS_CALL_CAPTURE_NOT_READY`, so the `api.ts` messages are unchanged.
+  - The tcpdump arguments of 0.39.16 (`/dev/shm`, `-Z root`), the 5 s deadline, and the kill and removal of the file on failure are unchanged.
+  - Cause not fixed here, because it is still OPEN. This version makes it readable at the next call.
+- Guards, red at the proof `test(control): proof 0.39.17`:
+  - `tcpdump_first_error_is_classified_0_39_17`;
+  - `capture_readiness_wait_reports_the_error_class_0_39_17`, on real `/bin/sh` children: ready; permission denied without waiting for the deadline; warning then error; missing binary through `timeout(1)`; silent exit; slow start;
+  - `capture_error_detail_carries_code_and_class_only_0_39_17`.
+
 ## 0.39.16 — transient pcaps in a private tmpfs and removed on every exit path, subscriber read failure reported as such, memory guard 2 able to give a verdict (order #13 7379947960)
 
 - **Transient captures in RAM.** Before, `CallPcap` (voice call) and `N2QosCapture` (N2 5QI) wrote raw pcaps under `std::env::temp_dir()`, which is on ext4 for the service. ANR2 stopped the voice call on that point (7379923751). Those pcaps hold identities and addresses.
