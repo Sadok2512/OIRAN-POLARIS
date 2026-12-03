@@ -1,5 +1,34 @@
 # Changelog
 
+## oiran-api 2.29.0 — readable decoded tree: structured fields per IE, labelled enums, UTC timestamp, session identifiers grouped; S-TMSI never the M-TMSI alone (order #13 7389177513, audit CLAUDE1 7389254075)
+
+- **The need (Sadok, 03/12).** « Le décodage UI est catastrophique. » On an `InitialUEMessage`:
+  - every IE was a flat `key=value,key=value` string;
+  - `ran_ue_ngap_id`, `plmn`, `nr_cell_id` and `tac` were repeated flat under the IEs;
+  - `rrc_establishment_cause=3` and a raw NTP `location_timestamp` were shown as is;
+  - S-TMSI showed the same value as M-TMSI.
+- **Served, not stored.** New module `ie_tree.rs`: `structured_tree` rewrites `decoded_ie_tree` **when a response is served**, in `sanitize_value`, **before** the identity cleaning. This covers `/sessions/:id/callflow`, `/sessions/:id/events`, `/events/:id` and every other response that goes through it.
+  - **Already published call flows are covered** too, with no change to `event-schema` or `callflow-schema` (shared crates, `vtap`).
+  - Internal logic (pseudonyms, S-TMSI and IMEISV tokens, correlation) still reads the original tree.
+- (A1) Every IE whose `value` is `key=value,…` gets `fields: [{name, value, label?}]`. `value` is kept for compatibility. A comma inside a value stays in that value, and a value with no `=` gets no invented field.
+- (A2) Labelled enums, with the raw value kept:
+  - `rrc_establishment_cause` (TS 38.413 §9.3.1.111): `3` gives `3 (mo-Signalling)`;
+  - `ue_context_request`: `0` gives `requested`;
+  - a value outside the table gets no label.
+- (A3) `location_timestamp` (NTP seconds, 1900 epoch) gets an ISO UTC `label` (`4005292121` gives `2026-12-03T13:08:41Z`), with the raw value kept.
+- (A4) The `source: "session_identifiers"` entries are grouped under **one** `session_identifiers` node with its `fields`; they are no longer repeated flat. The transformation is idempotent.
+- (A5) `tshark_identities`: S-TMSI and GUTI are published **only with at least one component besides the TMSI** (`temporary_identity_from_parts`). Without one, they are not published, where before they fell back to the M-TMSI. The composition itself is unchanged.
+- **OPEN, declared**:
+  - (A6) the session cell: the API emits no `cell` field in the session summary at all, while the web reads `s.cell`. It is to be built from the ULI `nr_cell_id` in the session rows (list cache and filters), in a follow-up lot;
+  - (A7) nested NAS: in 2.29.1, as the audit proposes.
+- **Web**: the grouped `session_identifiers` node and `fields` are read by web **2.9.0**. Web 2.8.22 shows the grouped node as one line. Analyzer 2.29.0 and web 2.9.0 are meant to be posed together.
+- Guards, red at the proof `test(oiran-api): proof 2.29.0`:
+  - `every_key_value_ie_gets_structured_fields_2_29_0`;
+  - `enums_and_ntp_timestamp_are_labelled_with_the_raw_kept_2_29_0`;
+  - `session_identifiers_are_grouped_under_one_node_2_29_0`;
+  - `event_detail_serves_the_readable_ie_tree_2_29_0` (real router);
+  - `temporary_identity_is_never_the_m_tmsi_alone_2_29_0`.
+
 ## oiran-api 2.28.3 — decoder-ngap 0.6.6: `UEAggregateMaximumBitRate` (IE 110) and `PDUSessionAggregateMaximumBitRate` (IE 130) decoded as APER BitRates (order #13 7389096197 §1)
 
 - **The defect, found on a capture by Sadok.** A `PDUSessionResourceSetupRequest` showed an UE-AMBR of **52.5 Gb/s DL and 207 Gb/s UL**; the real value is **1 Gb/s and 1 Gb/s**, the default Control writes. The cause, traced to the byte by CLAUDE1 (7389087762): `decode_aggregate_bitrate`, routed for IE 110 and 130 at message level, did **no APER decoding**. It split the field in raw 4+4 or 5+5 octets.

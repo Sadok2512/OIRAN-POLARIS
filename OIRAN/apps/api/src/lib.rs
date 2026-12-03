@@ -8060,7 +8060,8 @@ fn temporary_identity_from_parts(parts: &[&str]) -> Option<String> {
         .copied()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
-    (!present.is_empty()).then(|| present.join("-"))
+    // Au moins un composant en plus du TMSI : sinon ce serait le M-TMSI seul.
+    (present.len() >= 2).then(|| present.join("-"))
 }
 
 fn tshark_identities(
@@ -8205,26 +8206,29 @@ fn tshark_identities(
                 } else {
                     temporary_identity_from_parts(&[field(9), field(10), field(11)])
                 };
-                let temporary = components.unwrap_or_else(|| m_tmsi.clone());
-                push_identity(
-                    &mut observations,
-                    evidence,
-                    "s_tmsi",
-                    temporary.clone(),
-                    Some(if is_5g { "5G-S-TMSI" } else { "S-TMSI" }),
-                    role,
-                    pseudo.clone(),
-                );
-                if role == "assigned" {
+                // 2.29.0 (A5) — sans ses autres composants, pas de S-TMSI ni
+                // de GUTI : jamais le M-TMSI seul sous un autre nom.
+                if let Some(temporary) = components {
                     push_identity(
                         &mut observations,
                         evidence,
-                        "tmsi",
-                        temporary,
-                        Some(if is_5g { "5G-GUTI" } else { "GUTI" }),
+                        "s_tmsi",
+                        temporary.clone(),
+                        Some(if is_5g { "5G-S-TMSI" } else { "S-TMSI" }),
                         role,
-                        pseudo,
+                        pseudo.clone(),
                     );
+                    if role == "assigned" {
+                        push_identity(
+                            &mut observations,
+                            evidence,
+                            "tmsi",
+                            temporary,
+                            Some(if is_5g { "5G-GUTI" } else { "GUTI" }),
+                            role,
+                            pseudo,
+                        );
+                    }
                 }
             }
             for raw in split_field(field(12))
@@ -11054,6 +11058,12 @@ fn sanitize_all(values: &mut Vec<Value>) {
 fn sanitize_value(value: &mut Value) {
     match value {
         Value::Object(map) => {
+            // 2.29.0 (cœur #13 7389177513) — arbre d'IE lisible, au moment
+            // de servir, AVANT le nettoyage : les nouveaux `fields` sont
+            // nettoyés comme le reste.
+            if let Some(tree) = map.get_mut("decoded_ie_tree") {
+                *tree = ie_tree::structured_tree(tree);
+            }
             if ["name", "type", "field", "key"]
                 .iter()
                 .filter_map(|key| map.get(*key).and_then(Value::as_str))

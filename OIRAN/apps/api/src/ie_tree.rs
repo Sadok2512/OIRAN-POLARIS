@@ -4,19 +4,142 @@
 //! `callflow-schema`. La logique interne (pseudonymes, jetons, corrélation)
 //! continue de lire l'arbre d'origine.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// L'arbre servi d'un event : (A1) `fields` par IE `clé=valeur,…`, (A2)
 /// énumérés étiquetés, (A3) horodatage NTP en UTC, (A4) identifiants de
 /// session sous un seul nœud.
 pub(crate) fn structured_tree(tree: &Value) -> Value {
-    tree.clone()
+    let Some(items) = tree.as_array() else {
+        return tree.clone();
+    };
+    // Déjà structuré (un nœud `session_identifiers` regroupé) : inchangé.
+    if items
+        .iter()
+        .any(|item| item["name"] == "session_identifiers" && item["fields"].is_array())
+    {
+        return tree.clone();
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut identifiers = Vec::new();
+    for item in items {
+        if item.get("source").and_then(Value::as_str) == Some("session_identifiers") {
+            identifiers.push(json!({"name": item["name"], "value": item["value"]}));
+            continue;
+        }
+        let mut item = item.clone();
+        if item.get("fields").is_none() {
+            if let Some(fields) = item
+                .get("value")
+                .and_then(Value::as_str)
+                .and_then(parse_fields)
+            {
+                item["fields"] = Value::Array(fields);
+            }
+        }
+        out.push(item);
+    }
+    if !identifiers.is_empty() {
+        out.push(json!({
+            "name": "session_identifiers",
+            "source": "session_identifiers",
+            "fields": identifiers,
+        }));
+    }
+    Value::Array(out)
+}
+
+/// `clé=valeur,clé=valeur` en champs. Un segment sans `=` est la suite de la
+/// valeur précédente (une virgule dans une valeur). Sans aucun `=` : `None`.
+fn parse_fields(text: &str) -> Option<Vec<Value>> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for part in text.split(',') {
+        match part.split_once('=') {
+            Some((name, value)) if !name.trim().is_empty() => {
+                pairs.push((name.trim().to_owned(), value.trim().to_owned()));
+            }
+            _ => match pairs.last_mut() {
+                Some((_, value)) => {
+                    value.push(',');
+                    value.push_str(part);
+                }
+                None => return None,
+            },
+        }
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    Some(
+        pairs
+            .into_iter()
+            .map(|(name, value)| {
+                let mut field = json!({"name": name, "value": value});
+                if let Some(label) = label_for(&name, &value) {
+                    field["label"] = Value::String(label);
+                }
+                field
+            })
+            .collect(),
+    )
+}
+
+/// TS 38.413 §9.3.1.111 `RRCEstablishmentCause` (valeurs de la racine).
+const RRC_ESTABLISHMENT_CAUSE: [&str; 10] = [
+    "emergency",
+    "highPriorityAccess",
+    "mt-Access",
+    "mo-Signalling",
+    "mo-Data",
+    "mo-VoiceCall",
+    "mo-VideoCall",
+    "mo-SMS",
+    "mps-PriorityAccess",
+    "mcs-PriorityAccess",
+];
+
+/// (A2) énumérés étiquetés, (A3) horodatage NTP. Hors table : `None`.
+fn label_for(name: &str, value: &str) -> Option<String> {
+    match name {
+        "rrc_establishment_cause" => {
+            let index = value.parse::<usize>().ok()?;
+            RRC_ESTABLISHMENT_CAUSE
+                .get(index)
+                .map(|label| format!("{value} ({label})"))
+        }
+        // TS 38.413 §9.3.1.76 `UEContextRequest` ::= ENUMERATED { requested, ... }.
+        "ue_context_request" => (value == "0").then(|| "requested".to_owned()),
+        "location_timestamp" => ntp_seconds_to_utc(value),
+        _ => None,
+    }
+}
+
+/// TS 38.413 `TimeStamp` : 4 octets, secondes NTP (époque 1900, RFC 5905).
+fn ntp_seconds_to_utc(value: &str) -> Option<String> {
+    let seconds = value.parse::<u64>().ok()?;
+    let unix = seconds.checked_sub(2_208_988_800)?;
+    let (days, rest) = (unix / 86_400, unix % 86_400);
+    // Date civile depuis un nombre de jours (H. Hinnant, « days_from_civil » inverse).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn sadok_initial_ue_message() -> Value {
         json!([
