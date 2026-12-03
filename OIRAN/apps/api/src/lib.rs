@@ -12934,6 +12934,10 @@ mod tests {
             "HEAVY_WORK_IN_PROGRESS"
         );
         drop(publication);
+        // ANR2 7383379984 — libéré, le repli PFCP lance la construction de
+        // l'index compact (503 `EVENT_INDEX_BUILDING`, comportement
+        // préexistant) ; une fois l'index prêt, l'id inconnu est un 404.
+        wait_for_compact_index_ready(&fixture, std::time::Duration::from_secs(10)).await;
         let unknown = app
             .oneshot(req("/api/v1/events/evt-unknown-p0", false))
             .await
