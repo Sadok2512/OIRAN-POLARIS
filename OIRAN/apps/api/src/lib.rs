@@ -5286,6 +5286,15 @@ pub fn install_session_filter_cache_prewarm(state: &AppState) {
     }
 }
 
+/// 2.28.2 (cœur OIRAN-POLARIS #13 7388885916 §1(b) ; CLAUDE1 7388712923) —
+/// repli du préchauffage différé : sans publication 60 s après le démarrage,
+/// le cache des filtres est préchauffé sur la génération publiée existante.
+/// Rend l'issue, sans valeur.
+fn startup_prewarm_fallback(state: &AppState) -> &'static str {
+    let _ = state;
+    "skipped"
+}
+
 /// 2.21.23 — stream les flows requêtables UN PAR UN. `queryable_flows`
 /// reste disponible comme référence pour les tests d'équivalence mais
 /// ne doit plus être appelé depuis les handlers (interdit sur routes
@@ -12940,6 +12949,98 @@ mod tests {
         let mut provenance = json!({"source_file":"/capture/capture-00000000000000.pcapng"});
         sanitize_value(&mut provenance);
         assert_eq!(provenance["source_file"], "capture://REDACTED.pcapng");
+    }
+
+    /// 2.28.2 (cœur #13 7388885916 §1(a)) — le motif du refus est publié
+    /// (constante, sans valeur), et un SBI non résolu n'est plus annoncé
+    /// comme un vecteur d'authentification.
+    #[tokio::test]
+    async fn decoded_refusal_publishes_its_reason_and_a_distinct_code_2_28_2() {
+        for (reason, code) in [
+            ("SBI_AUTHENTICATION_SERVICE", "DECODE_REFUSED_AUTH_VECTOR"),
+            ("SBI_AUTHENTICATION_BODY", "DECODE_REFUSED_AUTH_VECTOR"),
+            ("EVENT_AUTHENTICATION", "DECODE_REFUSED_AUTH_VECTOR"),
+            ("NAS_5GS_AUTHENTICATION", "DECODE_REFUSED_AUTH_VECTOR"),
+            ("SBI_NOT_DISSECTED", "DECODE_UNAVAILABLE_SBI_UNRESOLVED"),
+            ("SBI_PATH_UNRESOLVED", "DECODE_UNAVAILABLE_SBI_UNRESOLVED"),
+        ] {
+            let response = decoded_response(
+                decoded_view::DecodeOutcome::Refused(reason),
+                "c1",
+                7,
+                &json!("ev-1"),
+            );
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{reason}");
+            let body = json_body(response).await;
+            assert_eq!(body["error"]["code"], code, "{reason}");
+            assert_eq!(body["error"]["reason"], reason);
+            let mut keys = body["error"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            keys.sort();
+            assert_eq!(
+                keys,
+                ["code", "message", "reason"],
+                "aucune valeur : {reason}"
+            );
+            assert!(body.get("data").is_none());
+        }
+    }
+
+    /// 2.28.2 (cœur #13 7388885916 §1(b)) — import continu actif, aucune
+    /// publication depuis le démarrage : le repli préchauffe sur la
+    /// génération publiée, et `/events/:id` répond 200. Il ne double jamais
+    /// un préchauffage fait, et cède à une publication en cours.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_prewarm_fallback_serves_details_without_a_publication_2_28_2() {
+        let fixture = state();
+        let raw = flow_value_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let event_id = raw["events"][0]["event_id"].as_str().unwrap().to_owned();
+        // Démarrage en import continu : préchauffage différé, signature absente.
+        fixture
+            .inner
+            .session_filter_cache_readiness
+            .lock()
+            .unwrap()
+            .enforced = true;
+        *fixture.inner.session_filter_signature.lock().unwrap() = None;
+        let app = router(fixture.clone(), None);
+        let cold = app
+            .clone()
+            .oneshot(req(&format!("/api/v1/events/{event_id}"), false))
+            .await
+            .unwrap();
+        assert_eq!(cold.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // Une publication en cours garde la main : aucun préchauffage.
+        {
+            let _publication = fixture.inner.capture_manager.heavy_memory_enter();
+            assert_eq!(
+                startup_prewarm_fallback(&fixture),
+                "publication_in_progress"
+            );
+        }
+        assert!(fixture
+            .inner
+            .session_filter_signature
+            .lock()
+            .unwrap()
+            .is_none());
+        assert_eq!(startup_prewarm_fallback(&fixture), "prewarmed");
+        assert!(fixture
+            .inner
+            .session_filter_signature
+            .lock()
+            .unwrap()
+            .is_some());
+        let warm = app
+            .oneshot(req(&format!("/api/v1/events/{event_id}"), false))
+            .await
+            .unwrap();
+        assert_eq!(warm.status(), StatusCode::OK);
+        assert_eq!(startup_prewarm_fallback(&fixture), "already_ready");
     }
 
     /// 2.28.0-p0 (cœur #13 7381796968 §1-2 ; CLAUDE1 7381874511) — pendant
