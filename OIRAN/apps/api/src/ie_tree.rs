@@ -388,6 +388,7 @@ mod tests {
                    "decoded_ie_tree": [
                        {"id": 33, "name": "RAND", "length": 16, "raw_sha256": "aa"},
                        {"name": "ABBA", "value": "0000"},
+                       {"name": "Payload container", "length": 12, "raw_sha256": "ee"},
                        {"name": "ran_ue_ngap_id", "value": "1", "source": "session_identifiers"}]}),
             json!({"event_id": "o", "protocol": "NGAP", "message_name": "Other",
                    "capture_id": "c1", "packet_references": [{"packet_number": 5}],
@@ -401,9 +402,15 @@ mod tests {
             .iter()
             .map(|field| field["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["nas_protected", "NAS message", "RAND", "ABBA"]);
+        assert_eq!(
+            names,
+            vec!["nas_protected", "NAS message", "RAND", "ABBA", "Payload container"]
+        );
         assert_eq!(fields[1]["value"], "Authentication Request");
+        // Relecture CLAUDE1 7390693585 : « masqué » pour un secret seulement,
+        // « non décodé » pour une IE sans valeur ordinaire.
         assert_eq!(fields[2]["value"], "masqué");
+        assert_eq!(fields[4]["value"], "non décodé");
         assert!(!tree.to_string().contains("raw_sha256"));
         assert!(nas.get("nas").is_none());
         // Un autre paquet n'est pas touché.
