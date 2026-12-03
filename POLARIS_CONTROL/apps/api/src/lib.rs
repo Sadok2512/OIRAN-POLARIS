@@ -3714,13 +3714,7 @@ impl AppState {
         let job_state_path: PathBuf = std::env::var("POLARIS_JOB_STATE_PATH")
             .unwrap_or_else(|_| "/var/lib/polaris-control/jobs.json".into())
             .into();
-        let stored = fs::read_to_string(&job_state_path)
-            .ok()
-            .and_then(|value| serde_json::from_str::<Value>(&value).ok());
-        let mut runtime = recover_runtime(stored);
-        // 0.39.13 (m1) — un historique chargé au-delà de la borne archive
-        // d'abord ses plus anciens enregistrements.
-        bound_history(&job_state_path, &mut runtime.history);
+        let runtime = load_job_runtime(&job_state_path);
         let ue_job_state_path: PathBuf = std::env::var("POLARIS_UE_JOB_STATE_PATH")
             .unwrap_or_else(|_| "/var/lib/polaris-control/ue-jobs.json".into())
             .into();
@@ -3991,6 +3985,18 @@ fn discover_and_reconcile_reserved_handles(state: &AppState) -> Result<(), Strin
             .ok()
     })?;
     persist_ue_registry(state, &controller)
+}
+
+/// 0.39.14 (2) (ANR2 #13 7375002560) — état des jobs au démarrage : lecture de
+/// `jobs.json`, reprise des jobs interrompus, puis borne de l'historique
+/// (0.39.13 m1), qui archive d'abord les plus anciens enregistrements.
+fn load_job_runtime(job_state_path: &Path) -> ControlRuntime {
+    let stored = fs::read_to_string(job_state_path)
+        .ok()
+        .and_then(|value| serde_json::from_str::<Value>(&value).ok());
+    let mut runtime = recover_runtime(stored);
+    bound_history(job_state_path, &mut runtime.history);
+    runtime
 }
 
 fn recover_runtime(stored: Option<Value>) -> ControlRuntime {
@@ -8446,6 +8452,12 @@ fn push_history(state: &AppState, runtime: &mut ControlRuntime, record: Value) {
 }
 
 fn persist_runtime(state: &AppState, runtime: &ControlRuntime) {
+    persist_runtime_at(&state.job_state_path, runtime);
+}
+
+/// 0.39.14 (2) — `persist_runtime` sur un chemin, sans `AppState` : le démarrage
+/// (`load_job_runtime`) persiste avant que l'état n'existe.
+fn persist_runtime_at(job_state_path: &Path, runtime: &ControlRuntime) {
     // Defence in depth: never persist a History value before recursively
     // removing address and identity material. Existing files are not rewritten
     // merely by being read; the API applies the same guard on response.
@@ -8454,14 +8466,14 @@ fn persist_runtime(state: &AppState, runtime: &ControlRuntime) {
     // enregistrement nettoyé à la fois : la mémoire ne tient plus deux copies
     // de tout l'historique plus un tampon `pretty`. Fichier temporaire puis
     // renommage : un document tronqué ne remplace jamais le précédent.
-    if let Some(parent) = state.job_state_path.parent() {
+    if let Some(parent) = job_state_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let temporary = state.job_state_path.with_extension("json.persist-tmp");
+    let temporary = job_state_path.with_extension("json.persist-tmp");
     // 0.39.13 (m2) (CLAUDE1 7365404721) — le renommage remplace `jobs.json` :
     // le temporaire reprend le mode du fichier existant (0600 s'il n'existe
     // pas), indépendamment de l'umask, pour ne jamais l'élargir.
-    let mode = fs::metadata(&state.job_state_path)
+    let mode = fs::metadata(job_state_path)
         .map(|metadata| metadata.mode() & 0o777)
         .unwrap_or(0o600);
     let permissions = <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode);
@@ -8487,7 +8499,7 @@ fn persist_runtime(state: &AppState, runtime: &ControlRuntime) {
             out.flush()
         });
     if written.is_ok() {
-        let _ = fs::rename(&temporary, &state.job_state_path);
+        let _ = fs::rename(&temporary, job_state_path);
     }
 }
 
@@ -27291,6 +27303,57 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             let kept = fs::metadata(&test_state.job_state_path).unwrap().mode() & 0o777;
             assert_eq!(kept, mode, "{mode:o} became {kept:o}");
         }
+    }
+
+    /// 0.39.14 (2) (ANR2 #13 7375002560) — un `jobs.json` au-delà de la borne :
+    /// le démarrage archive l'excédent et réécrit `jobs.json` borné ; un
+    /// second démarrage n'archive plus rien, donc aucun doublon dans l'archive.
+    #[test]
+    fn startup_bound_is_persisted_and_a_second_start_archives_nothing_0_39_14() {
+        let test_state = state();
+        let path = test_state.job_state_path.clone();
+        let archive = history_archive_path(&path);
+        let _ = fs::remove_file(&archive);
+        let excess = 44;
+        let history = (0..MAX_HISTORY_IN_MEMORY + excess)
+            .map(|index| json!({"job_id": format!("startup-job-{index}"), "state": "COMPLETED"}))
+            .collect::<Vec<_>>();
+        let document = json!({"active": null, "history": history});
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let archived_lines = || {
+            fs::read_to_string(&archive)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let stored_ids = || {
+            let stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            stored["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|record| record["job_id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let first = load_job_runtime(&path);
+        assert_eq!(first.history.len(), MAX_HISTORY_IN_MEMORY);
+        assert_eq!(archived_lines(), excess);
+        let kept = stored_ids();
+        assert_eq!(
+            kept.len(),
+            MAX_HISTORY_IN_MEMORY,
+            "jobs.json not rewritten at startup"
+        );
+        assert_eq!(kept[0], format!("startup-job-{excess}"));
+
+        let second = load_job_runtime(&path);
+        assert_eq!(second.history.len(), MAX_HISTORY_IN_MEMORY);
+        assert_eq!(
+            archived_lines(),
+            excess,
+            "a second start archived the same records again"
+        );
     }
 
     /// 0.39.13 (m3) — audit synthétique de 50 Mio produit à la volée : aucun
