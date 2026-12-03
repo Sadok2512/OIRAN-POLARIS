@@ -12,6 +12,10 @@
     - the prerequisite check costs one `docker inspect` per list, assignment, start or `/capabilities` call, where `ims_available` used to be read from memory.
 - **(C1) SIP client name and AoR derived from the UE profile id.** `UE-02` gives `sip-ue-02` and `ue02`, and `UE-<1 to 4 digits>` is accepted. Before, only `UE-201` and `UE-05` were allowed, and UE-02 and UE-03 got `IMS_UE_NOT_AUTHORIZED`. Names already in service are unchanged. Kamailio ims-lite accepts any AoR in its domain (SOP §3).
 - **Register refusal read from the status line** (CLAUDE1 7376877433 (b)). Success is detected as before. A refusal now comes only from the code of a registration status line (`{0/UDP/v4} 401 …` or `403 …`). Before, any "401" in the client log, such as a port or an address, ended the REGISTER as refused.
+  - **The refusal is concluded only at the 30 s deadline** (order 7377435423, CLAUDE1 7377432602). `docker logs` is cumulative, so a 401 challenge, if baresip logs it, stays visible until the 200 arrives. Success stays immediate.
+  - Declared deviation from the order's wording: the rule "same line seen on two successive polls" was not coded, because it does not protect a cumulative log. The order's other branch, "at the deadline", was coded.
+  - Cost: a real refusal is reported after 30 s instead of about one second. The poll loop also reads the log once at the deadline.
+  - Guard: `ims_register_refusal_is_concluded_only_at_the_deadline_0_39_15`, red at the proof `test(control): proof 0.39.15 (2)`.
 - Guards, red at the proof `test(control): proof 0.39.15`:
   - `ims_client_name_is_derived_from_the_ue_profile_id_0_39_15`;
   - `ims_prerequisites_unlock_the_register_but_not_the_call_0_39_15`;

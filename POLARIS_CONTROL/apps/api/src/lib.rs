@@ -15459,9 +15459,15 @@ fn ims_register_outcome(logs: &str) -> Option<Result<(), u16>> {
 /// Décision d'un relevé du journal du client pendant le REGISTER :
 /// `Some(Ok)` enregistré, `Some(Err(code))` refusé, `None` on relit.
 /// `deadline_reached` : ce relevé est le dernier avant l'échéance.
+///
+/// 0.39.15 (cœur #13 7377435423 ; CLAUDE1 7377432602) — `docker logs` est
+/// cumulatif : un défi 401 déjà journalisé resterait visible jusqu'au 200.
+/// Le succès est immédiat ; un refus n'est conclu qu'à l'échéance.
 fn ims_register_decision(logs: &str, deadline_reached: bool) -> Option<Result<(), u16>> {
-    let _ = deadline_reached;
-    ims_register_outcome(logs)
+    match ims_register_outcome(logs) {
+        Some(Err(_)) if !deadline_reached => None,
+        outcome => outcome,
+    }
 }
 
 fn ims_interface_for_ip(links: &str, ims_ip: &str) -> Option<String> {
