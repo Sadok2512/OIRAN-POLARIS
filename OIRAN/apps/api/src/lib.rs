@@ -13307,15 +13307,28 @@ mod tests {
     /// NAS enfant sous l'IE NAS-PDU de son InitialUEMessage.
     #[tokio::test]
     async fn ngap_detail_and_callflow_show_the_nested_nas_2_30_0() {
-        let fixture = state();
-        let raw = flow_value_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
-        let initial = raw["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|event| event["message_name"] == "InitialUEMessage")
-            .expect("InitialUEMessage dans le fixture")
-            .clone();
+        let mut fixture = state();
+        // Fusion sur 2.29.2 (cœur #13 7395857817 §4) — retracé sur la fixture :
+        // l'`InitialUEMessage` de `5g-UE-A-pdu-1` n'a AUCUN event NAS dans son
+        // paquet. La garde pose donc elle-même l'enfant NAS (même capture, même
+        // paquet) dans `inner.flows`, que lisent `/events/:id` et le call flow.
+        let id = {
+            let inner = Arc::get_mut(&mut fixture.inner).unwrap();
+            let flow = inner.flows.get_mut("5g-UE-A-pdu-1").unwrap();
+            let parent = flow
+                .events
+                .iter()
+                .find(|event| event.message_name == "InitialUEMessage")
+                .expect("InitialUEMessage dans le fixture")
+                .clone();
+            let mut child = parent.clone();
+            child.event_id = format!("{}-nas", parent.event_id);
+            child.protocol = "NAS-5GMM".into();
+            child.message_name = "Registration Request".into();
+            child.decoded_ie_tree = json!([{"name": "5GS registration type", "value": "initial"}]);
+            flow.events.push(child);
+            parent.event_id
+        };
         let has_nested = |event: &Value| {
             event["decoded_ie_tree"].as_array().is_some_and(|tree| {
                 tree.iter().any(|ie| {
@@ -13329,7 +13342,6 @@ mod tests {
                 })
             })
         };
-        let id = initial["event_id"].as_str().unwrap();
         let detail = router(fixture.clone(), None)
             .oneshot(req(&format!("/api/v1/events/{id}"), false))
             .await

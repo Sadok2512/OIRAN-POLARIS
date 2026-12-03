@@ -44,6 +44,8 @@
   - `nas_child_is_attached_under_the_ngap_nas_pdu_2_30_0`;
   - `ngap_detail_and_callflow_show_the_nested_nas_2_30_0` (real router).
 
+- **Rebased by merge onto 2.29.2** (cœur 7395857817 §4): `4b14a61` merged into `554d5fe`, and versions moved to 2.30.0. **Guard corrected before any run, declared**: `ngap_detail_and_callflow_show_the_nested_nas_2_30_0` looked for a NAS child in the packet of the reference `InitialUEMessage`, but the fixture has **none** (retraced on `OIRAN_5G_E2E_CALLFLOW.json`: no other event in its capture and packet). It would have failed on its own data, as the 2.29.0 guard did. It now places the NAS child (same capture, same packet, `NAS-5GMM` « Registration Request ») in `inner.flows`, the source of `/events/:id` and of the call flow. Test only.
+
 ## oiran-api 2.29.2 — the Live Trace serves the session identifiers under one node, as the Ladder (CLAUDE1 7393051863, 7393148136)
 
 - **The gap (2.29.0).** `trace_message_payload` built the trace tree from the event's `information_elements` only. `session_identifiers` were not merged, unlike the call flow (`decoded_tree_with_identifiers`). `structured_tree` therefore found no identifier and served **no** `session_identifiers` node in `message` or `history`, which made the gate check `initial_trace_fields_unique` fail by construction (ANR2 7392900075). This was an absent node, not a leak.
