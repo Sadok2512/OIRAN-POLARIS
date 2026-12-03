@@ -1015,9 +1015,13 @@ fn trace_message_payload(
         .get("information_elements")
         .cloned()
         .unwrap_or_else(|| Value::Array(Vec::new()));
+    // 2.29.2 (ANR1 #13 7394993796, cœur 7395008748) — seuls les identifiants
+    // PSEUDONYMISÉS : la règle 2.21.98 interdit de servir dans le flux SSE la
+    // valeur d'un identifiant non pseudonymisé (`pdu_session_id`, TEID…).
     let identifiers = event
         .session_identifiers
         .iter()
+        .filter(|id| id.pseudonymized)
         .map(|id| json!({"name": id.name, "value": id.value, "source": "session_identifiers"}));
     if let Some(items) = tree.as_array_mut() {
         items.extend(identifiers);
@@ -7231,8 +7235,9 @@ mod tests {
             3,
             Direction::Uplink,
             vec![
-                ("ran_ue_ngap_id", "1"),
+                ("subscriber_pseudonym", "psn-own"),
                 ("subscriber_pseudonym", "psn-other"),
+                ("ran_ue_ngap_id", "1"),
             ],
             vec![("RRCEstablishmentCause", "mo-Signalling")],
         );
@@ -7249,7 +7254,13 @@ mod tests {
                 .filter(|item| item["source"] == "session_identifiers")
                 .collect::<Vec<_>>();
             assert_eq!(nodes.len(), 1, "un seul nœud session_identifiers");
-            assert_eq!(nodes[0]["fields"].as_array().unwrap().len(), 2);
+            // Les deux identifiants pseudonymisés ; jamais `ran_ue_ngap_id`,
+            // non pseudonymisé (règle 2.21.98).
+            let fields = nodes[0]["fields"].as_array().unwrap();
+            assert_eq!(fields.len(), 2);
+            assert!(fields
+                .iter()
+                .all(|field| field["name"] == "subscriber_pseudonym"));
             assert!(tree
                 .iter()
                 .any(|item| item["name"] == "RRCEstablishmentCause"));
@@ -13535,7 +13546,10 @@ mod tests {
         for unknown in ["psn-ue-x", "psn-ue-y"] {
             assert!(!t.match_keys.contains(unknown) && !t.exposed_keys.contains(unknown));
         }
-        assert_eq!(t.trace.masked_foreign_pseudonyms, 2);
+        // 2.29.2 (cœur 7395008748 §2) — l'event 2 porte aussi `psn-ue-x` et
+        // `psn-ue-y` dans ses identifiants PSEUDONYMISÉS, servis et masqués :
+        // 2 occurrences d'IE + 2 d'identifiants = 4.
+        assert_eq!(t.trace.masked_foreign_pseudonyms, 4);
     }
     /// 2.21.159 (accord cœur #9 7116145380, condition 2) — sur un ring
     /// nominal, les deux sources de rang donnent le MÊME ordre ; et une passe
