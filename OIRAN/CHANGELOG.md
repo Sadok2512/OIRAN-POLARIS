@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.29.2 — the Live Trace serves the session identifiers under one node, as the Ladder (CLAUDE1 7393051863, 7393148136)
+
+- **The gap (2.29.0).** `trace_message_payload` built the trace tree from the event's `information_elements` only. `session_identifiers` were not merged, unlike the call flow (`decoded_tree_with_identifiers`). `structured_tree` therefore found no identifier and served **no** `session_identifiers` node in `message` or `history`, which made the gate check `initial_trace_fields_unique` fail by construction (ANR2 7392900075). This was an absent node, not a leak.
+- **Change.** Each session identifier joins the trace tree as `{"name","value","source":"session_identifiers"}`, **before** `mask_trace_message`. A pseudonym of another subscriber is therefore masked there too, then `structured_tree` groups them into one node with its `fields`.
+- Guard, red at the proof `test(oiran-api): proof 2.29.2`: `live_trace_message_groups_the_session_identifiers_2_29_2`. For a live message and a late message, an `InitialUEMessage` with 2 identifiers gives **1** node with 2 `fields`, its IE is kept, and the foreign pseudonym is absent. It runs on a fixture only, so no real HMAC enters the trace audit.
+- Version: `oiran-api` 2.29.1 → 2.29.2 (`OIRAN/Cargo.lock`, one line by hand).
+
 ## oiran-api 2.29.1 — /decoded bounded: one scan limited by the compact index, tshark stopped at the packet and bounded in time, durations per phase (order #13 7392670312 §3)
 
 - **The need.** At the 2.29.0 gate, the first `/decoded` (nudm-sdm) exceeded the client's 10 s (ANR2 7392435776). Read at the code (CLAUDE2 7392477083, CLAUDE1 7392462862, 7392690456), one call did the following:

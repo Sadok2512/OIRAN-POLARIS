@@ -1007,7 +1007,24 @@ fn trace_message_payload(
     packet: u64,
     late: bool,
 ) -> Value {
-    json!({"interface":event.interface,"protocol":event.protocol.as_str(),"message_name":event.message_name,"direction":event.direction.as_str(),"source":value.get("source_endpoint"),"destination":value.get("destination_endpoint"),"capture_id":event.capture_id,"packet_number":packet,"event_id":event.event_id,"stable_event_key":event.stable_event_key,"timestamp":{"seconds":event.timestamp.seconds,"nanoseconds":event.timestamp.nanoseconds},"decoded_ie_tree":value.get("information_elements"),"late":late})
+    // 2.29.2 (relecture CLAUDE1 #13 7393051863) — comme le call flow
+    // (`decoded_tree_with_identifiers`) : les identifiants de session
+    // rejoignent l'arbre, AVANT le masquage, qui masque donc aussi un
+    // pseudonyme d'un autre abonné, puis `structured_tree` les regroupe.
+    let mut tree = value
+        .get("information_elements")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let identifiers = event
+        .session_identifiers
+        .iter()
+        .map(|id| json!({"name": id.name, "value": id.value, "source": "session_identifiers"}));
+    if let Some(items) = tree.as_array_mut() {
+        items.extend(identifiers);
+    } else {
+        tree = Value::Array(identifiers.collect());
+    }
+    json!({"interface":event.interface,"protocol":event.protocol.as_str(),"message_name":event.message_name,"direction":event.direction.as_str(),"source":value.get("source_endpoint"),"destination":value.get("destination_endpoint"),"capture_id":event.capture_id,"packet_number":packet,"event_id":event.event_id,"stable_event_key":event.stable_event_key,"timestamp":{"seconds":event.timestamp.seconds,"nanoseconds":event.timestamp.nanoseconds},"decoded_ie_tree":tree,"late":late})
 }
 
 /// Masquage d'un message de trace : pseudonymes d'un autre abonné
