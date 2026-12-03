@@ -178,12 +178,29 @@ export function useScenarioRuntime() {
   });
 }
 
-export function useScenarioHistory() {
-  return useQuery({
+/** 0.39.14 (r4) (cœur OIRAN-POLARIS #13 7366502077) — `poll`: re-read every
+ * 10 s (History page only); `limit`: page size asked of the server. Proof:
+ * same query for every caller, as before. */
+export interface ScenarioHistoryOptions {
+  poll?: boolean;
+  limit?: number;
+}
+
+export function scenarioHistoryPath(options: ScenarioHistoryOptions = {}): string {
+  void options;
+  return '/scenarios/history';
+}
+
+export function scenarioHistoryQuery(options: ScenarioHistoryOptions = {}) {
+  return {
     queryKey: ['polaris', 'scenario-history'],
-    queryFn: () => polarisApi<ScenarioList>('/scenarios/history'),
-    refetchInterval: 10_000,
-  });
+    queryFn: () => polarisApi<ScenarioList>(scenarioHistoryPath(options)),
+    refetchInterval: 10_000 as number | false,
+  };
+}
+
+export function useScenarioHistory(options: ScenarioHistoryOptions = {}) {
+  return useQuery(scenarioHistoryQuery(options));
 }
 
 export function useTraffic() {

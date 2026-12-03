@@ -154,6 +154,9 @@ pub struct TrafficSessionManager {
     /// `session_id`. Separate map so the hot path for `get` / `list`
     /// never has to iterate the sample history.
     samples: Mutex<BTreeMap<String, VecDeque<TrafficSample>>>,
+    /// 0.39.14 (r3) (cœur #13 7366502077) — ordre de création des sessions,
+    /// pour évincer d'abord les plus anciennes sessions terminées.
+    order: Mutex<VecDeque<String>>,
 }
 
 impl TrafficSessionManager {
@@ -230,7 +233,41 @@ impl TrafficSessionManager {
             session_id.clone(),
             VecDeque::with_capacity(SAMPLES_RING_MAX),
         );
+        self.order.lock().unwrap().push_back(session_id);
         Ok(session)
+    }
+
+    /// 0.39.14 (r3) — identifiants des plus anciennes sessions terminées au
+    /// delà de `keep` sessions terminées, de la plus ancienne à la plus
+    /// récente. Preuve : aucune.
+    pub fn terminal_overflow(&self, keep: usize) -> Vec<String> {
+        let _ = keep;
+        Vec::new()
+    }
+
+    /// 0.39.14 (r3) — la session et ses échantillons, pour l'archive.
+    pub fn archive_entry(&self, session_id: &str) -> Option<serde_json::Value> {
+        let session = self.sessions.lock().unwrap().get(session_id).cloned()?;
+        let samples = self
+            .samples
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|ring| ring.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        Some(serde_json::json!({"session": session, "samples": samples}))
+    }
+
+    /// 0.39.14 (r3) — retire des sessions déjà archivées.
+    pub fn remove(&self, session_ids: &[String]) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut samples = self.samples.lock().unwrap();
+        let mut order = self.order.lock().unwrap();
+        for session_id in session_ids {
+            sessions.remove(session_id);
+            samples.remove(session_id);
+        }
+        order.retain(|id| !session_ids.contains(id));
     }
 
     pub fn transition_running(&self, session_id: &str) -> Result<(), &'static str> {

@@ -164,6 +164,8 @@ pub struct AppState {
     // application. Live process actions stay fail-closed behind both the
     // deployment gate and the external LTE E2E certification gate.
     srsran_runtime: Arc<dyn srsran_controller::SrsranRuntime>,
+    /// 0.39.14 (r2) — statut LTE des routes sondées, mis en cache.
+    lte_status_cache: Arc<LteStatusCache>,
     srsran_live_enabled: bool,
     lte_certification_run_enabled: bool,
     lte_e2e_certified: bool,
@@ -3939,6 +3941,7 @@ impl AppState {
             activity_rate_cache: Arc::new(Mutex::new(BTreeMap::new())),
             traffic_manager: Arc::new(traffic_sessions::TrafficSessionManager::new()),
             srsran_runtime: Arc::new(srsran_controller::DockerSrsranRuntime::default()),
+            lte_status_cache: Arc::new(LteStatusCache::new(LTE_STATUS_CACHE_TTL)),
             srsran_live_enabled: std::env::var("POLARIS_SRSRAN_LIVE_ENABLED")
                 .is_ok_and(|value| value == "true"),
             lte_certification_run_enabled: std::env::var("POLARIS_LTE_CERTIFICATION_RUN_ENABLED")
@@ -4408,10 +4411,7 @@ async fn version() -> Json<Value> {
 }
 async fn capabilities(State(state): State<Arc<AppState>>) -> Json<Value> {
     let ue_profile = Path::new("/root/POLARIS/runtime/ueransim/ue.yaml").exists();
-    let lte = state
-        .srsran_runtime
-        .status(state.lte_e2e_certified, state.srsran_live_enabled)
-        .ok();
+    let lte = cached_lte_status(&state).ok();
     let lte_available = lte
         .as_ref()
         .is_some_and(|status| status.enb.observed || status.ue.observed || status.epc.observed);
@@ -4759,9 +4759,7 @@ async fn lab(State(state): State<Arc<AppState>>) -> Json<Value> {
         .lock()
         .map(|runtime| usize::from(runtime.active.is_some()))
         .unwrap_or(0);
-    let lte_attach = state
-        .srsran_runtime
-        .status(state.lte_e2e_certified, state.srsran_live_enabled)
+    let lte_attach = cached_lte_status(&state)
         .ok()
         .map(|status| status.attach_state)
         .unwrap_or_else(|| "UNKNOWN".into());
@@ -5573,13 +5571,56 @@ fn schedule_lte_temporary_activation_expiry(
     });
 }
 
+/// 0.39.14 (r2) (cœur #13 7366502077) — durée de vie du statut LTE servi aux
+/// routes sondées par l'UI (`/lte/status`, `/lte/profiles/…`, `/capabilities`,
+/// `/lab`, `/nodes`, `/ues`). Chaque calcul lance plusieurs `docker logs` et
+/// `docker exec` ; les gestes LTE (démarrage, arrêt, attachement) lisent
+/// toujours le statut frais.
+const LTE_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+type CachedLteStatus = Result<srsran_controller::LteStatus, String>;
+
+/// 0.39.14 (r2) — cache à durée de vie, un seul calcul en vol à la fois.
+struct LteStatusCache {
+    ttl: std::time::Duration,
+    entry: Mutex<Option<(std::time::Instant, CachedLteStatus)>>,
+    flight: Mutex<()>,
+}
+
+impl LteStatusCache {
+    fn new(ttl: std::time::Duration) -> Self {
+        Self {
+            ttl,
+            entry: Mutex::new(None),
+            flight: Mutex::new(()),
+        }
+    }
+
+    /// Preuve : calcule à chaque appel.
+    fn get_or_compute(&self, compute: impl FnOnce() -> CachedLteStatus) -> CachedLteStatus {
+        let _ = (&self.ttl, &self.entry, &self.flight);
+        compute()
+    }
+
+    fn invalidate(&self) {
+        if let Ok(mut entry) = self.entry.lock() {
+            *entry = None;
+        }
+    }
+}
+
+fn cached_lte_status(state: &AppState) -> CachedLteStatus {
+    state.lte_status_cache.get_or_compute(|| {
+        state
+            .srsran_runtime
+            .status(state.lte_e2e_certified, state.srsran_live_enabled)
+    })
+}
+
 fn lte_status_value(state: &AppState) -> Result<Value, String> {
-    let mut value = state
-        .srsran_runtime
-        .status(state.lte_e2e_certified, state.srsran_live_enabled)
-        .and_then(|status| {
-            serde_json::to_value(status).map_err(|_| "SRSRAN_STATUS_INVALID".into())
-        })?;
+    let mut value = cached_lte_status(&state).and_then(|status| {
+        serde_json::to_value(status).map_err(|_| "SRSRAN_STATUS_INVALID".into())
+    })?;
     let grant_active = active_lte_run_grant(state).is_some();
     let temporary_activation = active_lte_temporary_activation(state);
     let safety_ready = lte_start_resource_gate(state).is_ok();
@@ -5730,10 +5771,7 @@ async fn lte_profile(
     };
     let profile = registry.profile();
     let compose_model_sha256 = current_lte_compose_model_sha256(&state).ok();
-    let observed = state
-        .srsran_runtime
-        .status(state.lte_e2e_certified, state.srsran_live_enabled)
-        .ok();
+    let observed = cached_lte_status(&state).ok();
     let runtime_state = observed
         .as_ref()
         .map(|status| status.ue.process_state.as_str())
@@ -7639,6 +7677,9 @@ async fn start_lte_component(
     if let Err(error) = require_operator(&identity) {
         return error;
     }
+    // 0.39.14 (r2) — un geste LTE change le statut : le cache des routes
+    // sondées est vidé.
+    state.lte_status_cache.invalidate();
     let target = match lte_action_target(&input) {
         Ok(target) => target,
         Err(error) => {
@@ -7745,6 +7786,9 @@ async fn stop_lte_component(
     if let Err(error) = require_operator(&identity) {
         return error;
     }
+    // 0.39.14 (r2) — un geste LTE change le statut : le cache des routes
+    // sondées est vidé.
+    state.lte_status_cache.invalidate();
     let target = match lte_action_target(&input) {
         Ok(target) => target,
         Err(error) => {
@@ -7839,10 +7883,7 @@ async fn nodes(State(state): State<Arc<AppState>>) -> Json<Value> {
     } else {
         "NOT_OBSERVED".into()
     };
-    let lte = state
-        .srsran_runtime
-        .status(state.lte_e2e_certified, state.srsran_live_enabled)
-        .ok();
+    let lte = cached_lte_status(&state).ok();
     let enb_state = lte
         .as_ref()
         .map(|status| status.enb.process_state.as_str())
@@ -10881,24 +10922,52 @@ async fn scenario_status(State(state): State<Arc<AppState>>) -> Json<Value> {
         "source":"controller registry"
     }))
 }
-async fn history(State(state): State<Arc<AppState>>) -> Json<Value> {
+/// 0.39.14 (r1) (cœur #13 7366502077) — page servie par défaut par
+/// `GET /scenarios/history`, et plafond de `?limit=`.
+const HISTORY_PAGE_DEFAULT: usize = 50;
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    limit: Option<usize>,
+}
+
+async fn history(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
     // 0.39.13 (m3) — l'audit est lu en flux, AVANT de prendre le verrou
     // `runtime` : rien de lourd sous ce verrou.
     let error_summary = fs::File::open(&state.audit_path)
         .map(|file| aggregate_certified_errors_from_reader(std::io::BufReader::new(file)))
         .unwrap_or_default();
+    let limit = query
+        .limit
+        .unwrap_or(HISTORY_PAGE_DEFAULT)
+        .clamp(1, MAX_HISTORY_IN_MEMORY);
     let mut runtime = state.runtime.lock().unwrap();
     if refresh_runtime_with_state(&state, &mut runtime) {
         persist_runtime(&state, &runtime);
     }
-    let items = runtime
-        .history
+    let body = history_response_body(&runtime.history, limit, &error_summary);
+    drop(runtime);
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// 0.39.14 (r1) — corps de `GET /scenarios/history`. Preuve : tout
+/// l'historique, cloné puis sérialisé d'un bloc, `limit` ignoré.
+fn history_response_body(history: &[Value], limit: usize, error_summary: &[Value]) -> Vec<u8> {
+    let _ = limit;
+    let items = history
         .iter()
         .map(sanitize_history_record)
         .collect::<Vec<_>>();
-    Json(
-        json!({"items":items,"total":runtime.history.len(),"source":"controller registry","error_summary":error_summary}),
-    )
+    serde_json::to_vec(&json!({
+        "items": items,
+        "total": history.len(),
+        "source": "controller registry",
+        "error_summary": error_summary
+    }))
+    .unwrap_or_default()
 }
 
 fn sanitize_history_record(record: &Value) -> Value {
@@ -12133,9 +12202,7 @@ async fn ues(
             })
         })
         .collect::<Vec<_>>();
-    let lte_snapshot = state
-        .srsran_runtime
-        .status(state.lte_e2e_certified, state.srsran_live_enabled)
+    let lte_snapshot = cached_lte_status(&state)
         .ok()
         // Preserve the existing 5G inventory when the bounded LTE runtime
         // cannot observe any srsRAN/EPC component. `/lte/status` still
@@ -13267,6 +13334,48 @@ async fn traffic_status(State(state): State<Arc<AppState>>) -> Json<Value> {
 // resolution fails (test mode, unavailable UE, inactive PDU), the session
 // becomes FAILED and exposes no fabricated counter.
 
+/// 0.39.14 (r3) (cœur #13 7366502077) — sessions de trafic TERMINÉES gardées
+/// en mémoire. Les plus anciennes au-delà partent en ajout dans l'archive
+/// `traffic_sessions_archive_path` ; aucune n'est supprimée sans y être.
+const MAX_TERMINAL_TRAFFIC_SESSIONS: usize = 256;
+
+fn traffic_sessions_archive_path(state: &AppState) -> PathBuf {
+    state
+        .job_state_path
+        .with_file_name("traffic-sessions-archive.jsonl")
+}
+
+fn bound_traffic_sessions(state: &AppState) {
+    let overflow = state
+        .traffic_manager
+        .terminal_overflow(MAX_TERMINAL_TRAFFIC_SESSIONS);
+    if overflow.is_empty() {
+        return;
+    }
+    let archive = traffic_sessions_archive_path(state);
+    if let Some(parent) = archive.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let written = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&archive)
+        .and_then(|file| {
+            let mut out = std::io::BufWriter::new(file);
+            for session_id in &overflow {
+                if let Some(entry) = state.traffic_manager.archive_entry(session_id) {
+                    serde_json::to_writer(&mut out, &entry)?;
+                    out.write_all(b"\n")?;
+                }
+            }
+            out.flush()
+        });
+    if written.is_ok() {
+        state.traffic_manager.remove(&overflow);
+    }
+}
+
 async fn list_traffic_sessions(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let items = state.traffic_manager.list();
     let total = items.len();
@@ -13403,6 +13512,7 @@ async fn post_traffic_session(
             );
         }
     };
+    bound_traffic_sessions(&state);
     if let Err(code) = state
         .traffic_manager
         .transition_running(&session.session_id)
@@ -19536,6 +19646,7 @@ mod p0_tests {
             activity_rate_cache: Arc::new(Mutex::new(BTreeMap::new())),
             traffic_manager: Arc::new(traffic_sessions::TrafficSessionManager::new()),
             srsran_runtime: Arc::new(srsran_controller::MockSrsranRuntime::default()),
+            lte_status_cache: Arc::new(LteStatusCache::new(LTE_STATUS_CACHE_TTL)),
             srsran_live_enabled: false,
             lte_certification_run_enabled: false,
             lte_e2e_certified: false,
@@ -23723,7 +23834,7 @@ mod p0_tests {
             "terminal_result":sensitive
         }));
 
-        let payload = history(State(test_state)).await.0;
+        let payload = history_payload(test_state).await;
         let serialized = payload.to_string();
         assert!(!serialized.contains(sensitive));
         for field in ["error_code", "cause", "terminal_result"] {
@@ -23764,7 +23875,7 @@ mod p0_tests {
         fs::write(&test_state.job_state_path, &legacy_document).unwrap();
         test_state.runtime.lock().unwrap().history.push(legacy);
 
-        let payload = history(State(test_state.clone())).await.0;
+        let payload = history_payload(test_state.clone()).await;
         let serialized = payload.to_string();
         assert!(!serialized.contains("198.51.100.7"));
         assert!(!serialized.contains("2001:db8::7"));
@@ -25590,7 +25701,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         .unwrap();
         check("mise à jour", &updated);
         // 4. réponse
-        let payload = history(State(shared.clone())).await.0;
+        let payload = history_payload(shared.clone()).await;
         let item = payload["items"]
             .as_array()
             .unwrap()
@@ -25621,7 +25732,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         })
         .unwrap();
         check("mise à jour", &updated);
-        let payload = history(State(shared.clone())).await.0;
+        let payload = history_payload(shared.clone()).await;
         let item = payload["items"]
             .as_array()
             .unwrap()
@@ -26178,7 +26289,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             assert_eq!(twin["started_at"], "1795600000", "{stage} : started_at concordant remplacé");
         };
         let find = |items: &[Value], id: &str| items.iter().find(|item| item["job_id"] == id).cloned().expect(id);
-        let served = history(State(shared.clone())).await.0;
+        let served = history_payload(shared.clone()).await;
         let items = served["items"].as_array().unwrap().clone();
         check("réponse", &find(&items, "c9-no-twin"), &find(&items, "c9-twin"));
         let updated = update_definition_record(&shared, "c9-no-twin", |record| {
@@ -26198,7 +26309,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         let written_items = written["history"].as_array().unwrap().clone();
         check("écriture", &find(&written_items, "c9-no-twin"), &find(&written_items, "c9-twin"));
         *shared.runtime.lock().unwrap() = recover_runtime(Some(written));
-        let served = history(State(shared.clone())).await.0;
+        let served = history_payload(shared.clone()).await;
         let items = served["items"].as_array().unwrap().clone();
         check("seconde reprise", &find(&items, "c9-no-twin"), &find(&items, "c9-twin"));
         TEST_TELEMETRY_KEY.with(|key| key.set(None));
@@ -26334,7 +26445,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             "error_code": format!("UE_START_FAILED imsi-{IMSI}"),
             "detail": format!("subscriber {IMSI} refused"),
         }));
-        let history_payload = history(State(shared.clone())).await.0;
+        let history_payload = history_payload(shared.clone()).await;
         assert!(!history_payload.to_string().contains(IMSI), "History : {history_payload}");
     }
 
@@ -26938,6 +27049,168 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
 
     fn fixed_parameter(value: Value) -> scenario_definitions::ParameterSpec {
         scenario_definitions::ParameterSpec::Fixed { fixed: value }
+    }
+
+    /// 0.39.14 (r1) — réponse de `GET /scenarios/history` décodée, avec la
+    /// page la plus large : les tests existants lisent tout l'historique.
+    async fn history_payload(state: Arc<AppState>) -> Value {
+        let response = history(
+            State(state),
+            Query(HistoryQuery {
+                limit: Some(MAX_HISTORY_IN_MEMORY),
+            }),
+        )
+        .await;
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+    }
+
+    /// 0.39.14 (r1) — historique synthétique : `records` enregistrements de
+    /// `steps` étapes chacun, aucune donnée réelle.
+    fn synthetic_history(records: usize, steps: usize) -> Vec<Value> {
+        (0..records)
+            .map(|index| {
+                json!({
+                    "job_id": format!("poll-job-{index}"),
+                    "state": "COMPLETED",
+                    "steps": (0..steps)
+                        .map(|step| json!({
+                            "type": "traffic_ul",
+                            "state": "COMPLETED",
+                            "index": step,
+                            "note": "synthetic-polling-history-step"
+                        }))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect()
+    }
+
+    /// 0.39.14 (r1) (cœur #13 7366502077) — `GET /scenarios/history` sert les
+    /// `limit` plus récents, dans l'ordre de l'historique, avec le total.
+    #[test]
+    fn history_response_serves_the_most_recent_page_0_39_14() {
+        let history = synthetic_history(120, 1);
+        let body: Value =
+            serde_json::from_slice(&history_response_body(&history, 50, &[])).unwrap();
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 50);
+        assert_eq!(items[0]["job_id"], "poll-job-70");
+        assert_eq!(items[49]["job_id"], "poll-job-119");
+        assert_eq!(body["total"], 120);
+        assert_eq!(body["source"], "controller registry");
+    }
+
+    /// 0.39.14 (r1) — sonde exécutée dans un processus de test SÉPARÉ :
+    /// 2 000 réponses d'historique (environ 5 h 30 de sondage à 10 s) sur un
+    /// historique de 256 enregistrements ; la croissance du pic mémoire reste
+    /// sous 16 Mio. Hors lancement par la garde, elle ne fait rien.
+    #[test]
+    fn history_polling_memory_probe_child_0_39_14() {
+        if std::env::var("POLARIS_HISTORY_POLL_PROBE").as_deref() != Ok("1") {
+            return;
+        }
+        let history = synthetic_history(MAX_HISTORY_IN_MEMORY, 300);
+        let rss_before = proc_status_kib("VmRSS:");
+        for _ in 0..2_000 {
+            let body = history_response_body(&history, HISTORY_PAGE_DEFAULT, &[]);
+            assert!(!body.is_empty());
+        }
+        let grown_kib = proc_status_kib("VmHWM:").saturating_sub(rss_before);
+        assert!(
+            grown_kib < 16 * 1024,
+            "history polling grew the peak by {grown_kib} KiB"
+        );
+        println!("history-poll-probe-ok grown_kib={grown_kib}");
+    }
+
+    #[test]
+    fn history_polling_stays_under_a_memory_ceiling_0_39_14() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "history_polling_memory_probe_child_0_39_14",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("POLARIS_HISTORY_POLL_PROBE", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("history-poll-probe-ok"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    /// 0.39.14 (r2) — le statut LTE des routes sondées est calculé une fois
+    /// par durée de vie, une seule fois en vol, et recalculé après
+    /// invalidation ou expiration.
+    #[test]
+    fn lte_status_is_cached_and_computed_once_in_flight_0_39_14() {
+        use std::sync::atomic::AtomicUsize;
+        let cache = LteStatusCache::new(std::time::Duration::from_secs(60));
+        let calls = AtomicUsize::new(0);
+        let compute = || -> CachedLteStatus {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Err("SYNTHETIC_LTE_STATUS".into())
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| cache.get_or_compute(compute));
+            }
+        });
+        for _ in 0..1_000 {
+            let _ = cache.get_or_compute(compute);
+        }
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        cache.invalidate();
+        let _ = cache.get_or_compute(compute);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+        let expired = LteStatusCache::new(std::time::Duration::ZERO);
+        let _ = expired.get_or_compute(compute);
+        let _ = expired.get_or_compute(compute);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 4);
+    }
+
+    /// 0.39.14 (r3) — au-delà de 256 sessions de trafic terminées, les plus
+    /// anciennes partent dans l'archive, en ajout ; aucune n'est perdue.
+    #[test]
+    fn terminal_traffic_sessions_are_bounded_and_archived_0_39_14() {
+        let test_state = state();
+        let archive = traffic_sessions_archive_path(&test_state);
+        let _ = fs::remove_file(&archive);
+        let mut created = Vec::new();
+        for _ in 0..MAX_TERMINAL_TRAFFIC_SESSIONS + 4 {
+            let session = test_state
+                .traffic_manager
+                .start(traffic_sessions::SessionRequest {
+                    ue_ids: vec!["UE-02".into()],
+                    direction: traffic_sessions::Direction::Ul,
+                    protocol: traffic_sessions::Protocol::Tcp,
+                    rate_mbps: 1,
+                    duration_s: 1,
+                })
+                .unwrap();
+            test_state
+                .traffic_manager
+                .stop(&session.session_id)
+                .unwrap();
+            created.push(session.session_id);
+        }
+        bound_traffic_sessions(&test_state);
+        assert_eq!(
+            test_state.traffic_manager.list().len(),
+            MAX_TERMINAL_TRAFFIC_SESSIONS
+        );
+        let archived = fs::read_to_string(&archive).unwrap_or_default();
+        let ids = archived
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|entry| entry["session"]["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, created[..4].to_vec());
     }
 
     /// 0.39.13 (m1) (cœur #13 7365264236) — N+1 jobs : N en mémoire, et
