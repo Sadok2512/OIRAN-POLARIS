@@ -15456,6 +15456,14 @@ fn ims_register_outcome(logs: &str) -> Option<Result<(), u16>> {
     })
 }
 
+/// Décision d'un relevé du journal du client pendant le REGISTER :
+/// `Some(Ok)` enregistré, `Some(Err(code))` refusé, `None` on relit.
+/// `deadline_reached` : ce relevé est le dernier avant l'échéance.
+fn ims_register_decision(logs: &str, deadline_reached: bool) -> Option<Result<(), u16>> {
+    let _ = deadline_reached;
+    ims_register_outcome(logs)
+}
+
 fn ims_interface_for_ip(links: &str, ims_ip: &str) -> Option<String> {
     links
         .lines()
@@ -15684,7 +15692,8 @@ fn execute_single_ims_register(
     }
     let started = std::time::Instant::now();
     let deadline = started + std::time::Duration::from_secs(30);
-    while std::time::Instant::now() < deadline {
+    loop {
+        let deadline_reached = std::time::Instant::now() >= deadline;
         if control.cancel.load(Ordering::SeqCst) {
             stop_definition_ims_client(control, ue_id);
             return Err("SCENARIO_STOP_REQUESTED".into());
@@ -15698,7 +15707,7 @@ fn execute_single_ims_register(
             String::from_utf8_lossy(&logs.stdout),
             String::from_utf8_lossy(&logs.stderr)
         );
-        match ims_register_outcome(&text) {
+        match ims_register_decision(&text, deadline_reached) {
             Some(Ok(())) => {
                 let elapsed = started.elapsed().as_millis() as u64;
                 let result = json!({"sip_code":200,"registration_time_ms":elapsed,"pcscf":IMS_PROXY_IP,
@@ -15718,6 +15727,7 @@ fn execute_single_ims_register(
                 );
                 return Err(format!("IMS_REGISTER_REFUSED_{code}"));
             }
+            None if deadline_reached => break,
             None => {}
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -27543,6 +27553,23 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         assert_eq!(ims_register_outcome(refused), Some(Err(403)));
         let unauthorized = "sip:ue02@ims-lite.audit: {0/UDP/v4} 401 Unauthorized (Kamailio)\n";
         assert_eq!(ims_register_outcome(unauthorized), Some(Err(401)));
+    }
+
+    /// 0.39.15 (cœur #13 7377435423 ; CLAUDE1 7377432602) — `docker logs` est
+    /// cumulatif : un défi 401 journalisé reste visible aux relevés suivants.
+    /// Un refus n'est conclu qu'à l'échéance ; un 200 arrivé entre-temps
+    /// l'emporte, et le succès reste immédiat.
+    #[test]
+    fn ims_register_refusal_is_concluded_only_at_the_deadline_0_39_15() {
+        let challenge = "sip:ue02@ims-lite.audit: {0/UDP/v4} 401 Unauthorized (Kamailio)\n";
+        let registered = format!(
+            "{challenge}sip:ue02@ims-lite.audit: {{0/UDP/v4}} 200 OK (Kamailio) [1 binding]\n"
+        );
+        assert_eq!(ims_register_decision(challenge, false), None);
+        assert_eq!(ims_register_decision(challenge, false), None);
+        assert_eq!(ims_register_decision(&registered, false), Some(Ok(())));
+        assert_eq!(ims_register_decision(challenge, true), Some(Err(401)));
+        assert_eq!(ims_register_decision("baresip is ready.\n", true), None);
     }
 
     /// 0.39.13 (m3) — audit synthétique de 50 Mio produit à la volée : aucun
