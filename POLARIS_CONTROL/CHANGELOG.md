@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.39.15 — IMS: the first REGISTER can run, any UE profile can register, register refusal read from the status line (order #13 7377156316)
+
+- **(C2) Prerequisites separated from voice availability** (CLAUDE1 7376877433). 0.39.12 (e) gated every IMS step on `ims_available`, which is true only after a REGISTER 200 has been observed. That REGISTER could therefore never be launched: a deadlock, which is CLAUDE2's defect.
+  - New `ims_prerequisites`: the Kamailio ims-lite container is running, and the digest file and the client script exist. Existence only; neither file is read.
+  - These prerequisites now gate `pdu_establish(ims)`, `ims_register` and IMS definitions, in the list, the assignment and the start. They are read before the catalog lock.
+  - In `/capabilities`, `ims_register` is executable on the prerequisites. `voice_call` also requires voice to be available (200 observed); otherwise it stays 423 `IMS_NOT_AVAILABLE`.
+  - At run time, `voice_call` still requires both UEs to be registered in the same job (`IMS_CALL_REQUIRES_REGISTERED_UES`).
+  - Declared:
+    - the subscriber holding the `ims` DNN is not checked here, since it depends on the UE: Open5GS refuses the PDU, and the step reports that refusal;
+    - the prerequisite check costs one `docker inspect` per list, assignment, start or `/capabilities` call, where `ims_available` used to be read from memory.
+- **(C1) SIP client name and AoR derived from the UE profile id.** `UE-02` gives `sip-ue-02` and `ue02`, and `UE-<1 to 4 digits>` is accepted. Before, only `UE-201` and `UE-05` were allowed, and UE-02 and UE-03 got `IMS_UE_NOT_AUTHORIZED`. Names already in service are unchanged. Kamailio ims-lite accepts any AoR in its domain (SOP §3).
+- **Register refusal read from the status line** (CLAUDE1 7376877433 (b)). Success is detected as before. A refusal now comes only from the code of a registration status line (`{0/UDP/v4} 401 …` or `403 …`). Before, any "401" in the client log, such as a port or an address, ended the REGISTER as refused.
+- Guards, red at the proof `test(control): proof 0.39.15`:
+  - `ims_client_name_is_derived_from_the_ue_profile_id_0_39_15`;
+  - `ims_prerequisites_unlock_the_register_but_not_the_call_0_39_15`;
+  - `ims_register_outcome_reads_the_status_line_not_any_401_0_39_15`.
+- No change for Open5GS, Kamailio or the web client: the web version follows the API version.
+
 ## 0.39.14 — polled routes stop re-allocating: paged History, cached LTE status, bounded traffic sessions, History polled only on its page (order #13 7366502077)
 
 - Control grows by about 35 MB per 15 min **without any job** (ANR2 7365941076). The code inventories of CLAUDE1 and CLAUDE2 agree that no collection grows at rest, so the growth comes from what runs at rest: the UI polling. Mechanism hypothesis: large transient allocations the heap does not return. This lot removes them from the two candidate routes, whatever the verdict of the observation.

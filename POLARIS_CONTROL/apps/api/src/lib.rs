@@ -4444,10 +4444,16 @@ async fn capabilities(State(state): State<Arc<AppState>>) -> Json<Value> {
         "repeat",
     ];
     // 0.39.12 (h) (cœur #13 7364630103) — même critère IMS que les
-    // définitions (e) : sans REGISTER 200 observé, verrouillés (423).
-    let ims = ims_available(&state);
+    // définitions (e), verrouillés (423) sinon. 0.39.15 (C2) : les prérequis
+    // ouvrent `ims_register` ; `voice_call` exige en plus la voix disponible
+    // (REGISTER 200 observé).
+    let ims = ims_ready(&state);
+    let voice = ims && ims_available(&state);
     if ims {
-        executable_steps.extend(["ims_register", "voice_call"]);
+        executable_steps.push("ims_register");
+    }
+    if voice {
+        executable_steps.push("voice_call");
     }
     let mut unavailable_steps: Vec<Value> = Vec::new();
     if dl_sender.is_ok() {
@@ -4468,8 +4474,8 @@ async fn capabilities(State(state): State<Arc<AppState>>) -> Json<Value> {
             json!({"type":"transfer_verify","http_status":422,"reason":"TRANSFER_PEER_NOT_AVAILABLE"}),
         );
     }
-    if !ims {
-        for step in ["ims_register", "voice_call"] {
+    for (step, available) in [("ims_register", ims), ("voice_call", voice)] {
+        if !available {
             unavailable_steps.push(json!({
                 "type":step,
                 "http_status":423,
@@ -10008,6 +10014,10 @@ fn scenario_definition_block_reason(
     }
     // 0.39.12 (e) (cœur #13 7364298883) — une PDU `ims`, un REGISTER IMS ou
     // un appel ne peuvent pas réussir tant que l'IMS n'est pas disponible.
+    // 0.39.15 (C2) — `ims_available` reçoit ici les prérequis IMS
+    // (`ims_ready`), et non plus le 200 observé : sinon le premier REGISTER
+    // ne pouvait jamais être lancé. `voice_call` exige à l'exécution des UE
+    // enregistrées dans le même job (`IMS_CALL_REQUIRES_REGISTERED_UES`).
     if !ims_available && resolved.iter().any(requires_ims) {
         return Ok(Some("IMS_NOT_AVAILABLE"));
     }
@@ -10090,12 +10100,14 @@ async fn assign_ue_profile_scenario(
         return profile_mutation_error("SHARED_UE_PROTECTED".into());
     }
     if let Some(scenario_id) = input.scenario_id.as_deref() {
+        // 0.39.15 (C2) — prérequis IMS lus avant le verrou du catalogue.
+        let ims = ims_ready(&state);
         let catalog = state.scenario_catalog.lock().unwrap();
         match scenario_assignment_block_reason(
             &catalog,
             scenario_id,
             dl_sender_health(&state).is_ok(),
-            ims_available(&state),
+            ims,
         ) {
             Ok(Some(reason)) => return profile_mutation_error(reason.into()),
             Ok(None) => {}
@@ -11559,10 +11571,11 @@ async fn list_scenario_definitions(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListScenarioDefinitionsQuery>,
 ) -> Json<Value> {
+    // 0.39.12 (g) — une seule lecture de l'IMS par liste ; 0.39.15 (C2) :
+    // ses prérequis, lus avant le verrou du catalogue.
+    let ims = ims_ready(&state);
     let catalog = state.scenario_catalog.lock().unwrap();
     let dl_available = dl_sender_health(&state).is_ok();
-    // 0.39.12 (g) — une seule lecture de la disponibilité IMS par liste.
-    let ims = ims_available(&state);
     let items = catalog
         .definitions
         .iter()
@@ -11588,7 +11601,7 @@ fn scenario_definition_view(
     definition: &ScenarioDefinition,
     dl_available: bool,
 ) -> Value {
-    scenario_definition_view_with(state, definition, dl_available, ims_available(state))
+    scenario_definition_view_with(state, definition, dl_available, ims_ready(state))
 }
 
 fn scenario_definition_view_with(
@@ -15406,25 +15419,41 @@ const IMS_AUTH_FILE: &str = "/etc/oiran/secrets/ims-lite-auth.cfg";
 const IMS_REGISTER_SCRIPT: &str = "/opt/polaris-control/libexec/baresip-register";
 
 /// Nom du conteneur client SIP et AoR d'un UE.
+///
+/// 0.39.15 (C1) (cœur #13 7377156316) — déduits de l'identifiant du profil
+/// UE (`UE-02` → `sip-ue-02`, `ue02`), et non plus d'une liste en dur
+/// (`UE-201`, `UE-05`). Kamailio ims-lite accepte toute AoR du domaine ; seul
+/// l'utilisateur Digest est contrôlé (SOP §3). Les noms déjà en service ne
+/// changent pas.
 fn ims_client_name(ue_id: &str) -> Result<(String, String), String> {
-    match ue_id {
-        "UE-201" => Ok(("sip-ue-201".into(), "ue201".into())),
-        "UE-05" => Ok(("sip-ue-05".into(), "ue05".into())),
-        _ => Err("IMS_UE_NOT_AUTHORIZED".into()),
-    }
+    let digits = ue_id
+        .strip_prefix("UE-")
+        .filter(|digits| {
+            (1..=4).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .ok_or("IMS_UE_NOT_AUTHORIZED")?;
+    Ok((format!("sip-ue-{digits}"), format!("ue{digits}")))
 }
 
 /// Issue du REGISTER lue dans les journaux du client baresip : `Some(Ok)`
 /// pour un 200, `Some(Err(code))` pour un refus, `None` tant que rien n'est
 /// conclu.
+///
+/// 0.39.15 (CLAUDE1 7376877433) — le succès est lu comme avant. Le refus ne
+/// vient plus que du code d'une ligne d'état d'enregistrement
+/// (`{0/UDP/v4} 403 Forbidden`) : la plus récente en 401 ou 403. Un « 401 »
+/// ailleurs dans le journal (port, adresse, horodatage) ne conclut plus rien.
 fn ims_register_outcome(logs: &str) -> Option<Result<(), u16>> {
     if logs.contains("200 OK") || logs.contains("SIP/2.0 200") {
         return Some(Ok(()));
     }
-    if logs.contains("401") || logs.contains("403") {
-        return Some(Err(if logs.contains("403") { 403 } else { 401 }));
-    }
-    None
+    logs.lines().rev().find_map(|line| {
+        let (_, status) = line.split_once("} ")?;
+        match status.split_whitespace().next()?.parse::<u16>().ok()? {
+            code @ (401 | 403) => Some(Err(code)),
+            _ => None,
+        }
+    })
 }
 
 fn ims_interface_for_ip(links: &str, ims_ip: &str) -> Option<String> {
@@ -17210,6 +17239,35 @@ fn ims_available(state: &AppState) -> bool {
     voice_status_value(state)["voice"]["available"] == true
 }
 
+/// Conteneur Kamailio ims-lite, le proxy SIP `IMS_PROXY_IP`.
+const IMS_PROXY_CONTAINER: &str = "oiran-ims-lite-ims-lite-proxy-1";
+
+/// 0.39.15 (C2) (cœur #13 7377156316 ; CLAUDE1 7376877433) — prérequis
+/// exécutables de l'IMS : Kamailio ims-lite en marche, fichier digest et
+/// script du client présents (existence seulement, jamais lus). Ils
+/// autorisent `pdu_establish(ims)` et `ims_register` ; la voix disponible
+/// (`ims_available`, 200 observé) reste exigée pour `voice_call` au
+/// catalogue. Avant, `ims_available` gardait aussi le premier REGISTER, qui
+/// ne pouvait donc jamais avoir lieu (0.39.12 (e)).
+fn ims_prerequisites(state: &AppState) -> Result<(), String> {
+    if let Some(result) = &state.ims_prerequisites_override {
+        return result.clone();
+    }
+    let running = inspect_container_state(IMS_PROXY_CONTAINER)
+        .is_some_and(|(process_state, _)| process_state == "running");
+    if !running {
+        return Err("IMS_PROXY_NOT_RUNNING".into());
+    }
+    if !Path::new(IMS_AUTH_FILE).exists() || !Path::new(IMS_REGISTER_SCRIPT).exists() {
+        return Err("IMS_CLIENT_CONFIGURATION_UNAVAILABLE".into());
+    }
+    Ok(())
+}
+
+fn ims_ready(state: &AppState) -> bool {
+    ims_prerequisites(state).is_ok()
+}
+
 fn voice_status_value(state: &AppState) -> Value {
     let profiles = state
         .multi_ue
@@ -17299,7 +17357,7 @@ async fn start_scenario(
         if let Ok(Some(reason)) = scenario_definition_block_reason(
             &definition,
             dl_sender_health(&state).is_ok(),
-            ims_available(&state),
+            ims_ready(&state),
         ) {
             let status = if reason == "IMS_NOT_AVAILABLE" {
                 StatusCode::LOCKED
