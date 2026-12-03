@@ -16268,6 +16268,33 @@ fn classify_lines(lines: &[String], exited: bool) -> &'static str {
     tcpdump_error_class(errors.first().map(|line| line.as_str()), exited)
 }
 
+/// 0.39.21 (cœur OIRAN-POLARIS #13 7391974670 §3) — options communes des
+/// captures N2 et d'appel.
+fn tcpdump_capture_options() -> Vec<String> {
+    [
+        "-n", "-U",
+        // 0.39.16 — sans abandon de privilèges : le fichier est
+        // ouvert dans le répertoire 0700 de Control.
+        "-Z", "root", "-s", "0", "-i", "any",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// 0.39.21 — la sortie standard de la capture.
+fn capture_stdout(path: &std::path::Path) -> Result<Stdio, String> {
+    let _ = path;
+    Ok(Stdio::null())
+}
+
+/// 0.39.21 (cœur #13 7391974670 §3, CLAUDE1 7391364815) — classe d'une
+/// capture qui s'est terminée sur un signal de plantage.
+fn crash_class(class: &'static str, exit: Option<&str>) -> &'static str {
+    let _ = exit;
+    class
+}
+
 /// 0.39.19 — code de sortie d'une capture qui s'est terminée seule :
 /// `N`, ou `signal:N`. Un nombre, jamais un texte.
 fn exit_label(status: std::process::ExitStatus) -> Option<String> {
@@ -16366,32 +16393,26 @@ impl CallPcap {
         .ok_or("IMS_CALL_CAPTURE_FAILED")?
         .to_string();
         let path = capture_path(&capture_dir()?, "call", ue_id);
+        let mut args = vec![
+            "-t".to_string(),
+            pid,
+            "-n".into(),
+            "/usr/bin/timeout".into(),
+            seconds.to_string(),
+            "/usr/bin/tcpdump".into(),
+        ];
+        args.extend(tcpdump_capture_options());
+        args.extend([
+            "-w".into(),
+            path.to_string_lossy().into_owned(),
+            "host".into(),
+            ip.into(),
+            "and".into(),
+            "udp".into(),
+        ]);
         let mut child = Command::new("/usr/bin/nsenter")
-            .args([
-                "-t".to_string(),
-                pid,
-                "-n".into(),
-                "/usr/bin/timeout".into(),
-                seconds.to_string(),
-                "/usr/bin/tcpdump".into(),
-                "-n".into(),
-                "-U".into(),
-                // 0.39.16 — sans abandon de privilèges : le fichier est
-                // ouvert dans le répertoire 0700 de Control.
-                "-Z".into(),
-                "root".into(),
-                "-s".into(),
-                "0".into(),
-                "-i".into(),
-                "any".into(),
-                "-w".into(),
-                path.to_string_lossy().into_owned(),
-                "host".into(),
-                ip.into(),
-                "and".into(),
-                "udp".into(),
-            ])
-            .stdout(Stdio::null())
+            .args(args)
+            .stdout(capture_stdout(&path).map_err(|_| "IMS_CALL_CAPTURE_FAILED")?)
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| "IMS_CALL_CAPTURE_FAILED")?;
@@ -16415,6 +16436,7 @@ impl CallPcap {
                 .status();
             let _ = child.wait();
             let _ = fs::remove_file(&path);
+            let class = crash_class(class, exit.as_deref());
             return Err(match exit {
                 Some(exit) => format!("IMS_CALL_CAPTURE_NOT_READY#{class}#{exit}"),
                 None => format!("IMS_CALL_CAPTURE_NOT_READY#{class}"),
@@ -16635,27 +16657,18 @@ impl N2QosCapture {
     fn start(ue_id: &str, timeout_s: u64) -> Result<Self, String> {
         use std::io::{BufRead, BufReader};
         let path = capture_path(&capture_dir()?, "n2qos", ue_id);
+        let mut args = vec![(timeout_s + 15).to_string(), "/usr/bin/tcpdump".into()];
+        args.extend(tcpdump_capture_options());
+        args.extend([
+            "-w".into(),
+            path.to_string_lossy().into_owned(),
+            "sctp".into(),
+            "port".into(),
+            "38412".into(),
+        ]);
         let mut child = Command::new("/usr/bin/timeout")
-            .args([
-                (timeout_s + 15).to_string(),
-                "/usr/bin/tcpdump".into(),
-                "-n".into(),
-                "-U".into(),
-                // 0.39.16 — sans abandon de privilèges : le fichier est
-                // ouvert dans le répertoire 0700 de Control.
-                "-Z".into(),
-                "root".into(),
-                "-s".into(),
-                "0".into(),
-                "-i".into(),
-                "any".into(),
-                "-w".into(),
-                path.to_string_lossy().into_owned(),
-                "sctp".into(),
-                "port".into(),
-                "38412".into(),
-            ])
-            .stdout(Stdio::null())
+            .args(args)
+            .stdout(capture_stdout(&path).map_err(|_| "N2_QOS_CAPTURE_UNAVAILABLE".to_string())?)
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| "N2_QOS_CAPTURE_UNAVAILABLE".to_string())?;
@@ -16679,6 +16692,7 @@ impl N2QosCapture {
             let _ = child.kill();
             let _ = child.wait();
             let _ = fs::remove_file(&path);
+            let class = crash_class(class, exit.as_deref());
             return Err(match exit {
                 Some(exit) => format!("N2_QOS_CAPTURE_NOT_READY#{class}#{exit}"),
                 None => format!("N2_QOS_CAPTURE_NOT_READY#{class}"),
@@ -31600,5 +31614,95 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             ims_evidence_container_name("sip-ue-201", 1_794_655_074, "a1b2c3"),
             "sip-ue-201-evidence-1794655074-a1b2c3"
         );
+    }
+}
+
+#[cfg(test)]
+mod capture_crash_and_privileges_0_39_21 {
+    use super::*;
+
+    /// tcpdump n'abandonne plus ses privilèges : ni `-Z`, ni utilisateur.
+    /// `-Z root` passe par `getpwnam` / `initgroups` dans la libc, où il
+    /// plante au lab (`exit_signal=11`, ANR2 7391340238 et 7391433152).
+    #[test]
+    fn tcpdump_capture_options_carry_no_privilege_drop_0_39_21() {
+        assert_eq!(
+            tcpdump_capture_options(),
+            ["-n", "-U", "-s", "0", "-i", "any"]
+        );
+    }
+
+    /// Le pcap est écrit par la sortie standard (`-w -`) dans un fichier que
+    /// Control ouvre lui-même, en 0600 dans son répertoire 0700 : la capture
+    /// reste lisible même si tcpdump passe à son utilisateur système après
+    /// l'ouverture de l'interface (changelog 0.39.16).
+    #[test]
+    fn capture_stdout_writes_the_pcap_into_the_private_file_0_39_21() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("polaris-capture-stdout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("polaris-n2qos-UE-01-1.pcap");
+        let status = Command::new("/bin/sh")
+            .args(["-c", "printf pcap"])
+            .stdout(capture_stdout(&path).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let written = fs::read(&path);
+        let mode = fs::metadata(&path).map(|m| m.permissions().mode() & 0o777);
+        let again = capture_stdout(&path).is_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(written.unwrap(), b"pcap");
+        assert_eq!(mode.unwrap(), 0o600);
+        assert!(again, "un fichier existant n'est jamais réutilisé");
+    }
+
+    #[test]
+    fn segv_abrt_bus_are_crashed_0_39_21() {
+        for signal in ["signal:11", "signal:6", "signal:7"] {
+            assert_eq!(crash_class("exited", Some(signal)), "crashed", "{signal}");
+            assert_eq!(
+                crash_class("exited_silent", Some(signal)),
+                "crashed",
+                "{signal}"
+            );
+        }
+        assert_eq!(crash_class("exited", Some("signal:9")), "exited");
+        assert_eq!(crash_class("exited", Some("3")), "exited");
+        assert_eq!(crash_class("exited", None), "exited");
+        assert_eq!(crash_class("no_space", Some("signal:11")), "no_space");
+        assert_eq!(
+            capture_error_detail("N2_QOS_CAPTURE_NOT_READY#crashed#signal:11"),
+            json!({"error": "N2_QOS_CAPTURE_NOT_READY", "error_class": "crashed", "exit_signal": 11})
+        );
+    }
+
+    /// Un vrai processus tué par SIGSEGV, après une ligne d'information.
+    #[test]
+    fn a_child_killed_by_sigsegv_is_crashed_with_signal_11_0_39_21() {
+        use std::io::{BufRead, BufReader};
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "echo 'tcpdump: data link type LINUX_SLL2' >&2; kill -SEGV $$",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let class = wait_for_capture_listening(&mut child, &rx, std::time::Duration::from_secs(3))
+            .unwrap_err();
+        let exit = child.try_wait().unwrap().and_then(exit_label);
+        assert_eq!(exit.as_deref(), Some("signal:11"));
+        assert_eq!(crash_class(class, exit.as_deref()), "crashed");
     }
 }
