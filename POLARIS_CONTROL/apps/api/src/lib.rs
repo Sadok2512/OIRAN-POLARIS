@@ -172,6 +172,8 @@ pub struct AppState {
     certified_subject_override: Option<Result<(), String>>,
     profile_configuration_override: Option<Result<String, String>>,
     compose_model_override: Option<Result<String, String>>,
+    /// 0.39.15 (C2) — tests : prérequis IMS imposés, sans `docker inspect`.
+    ims_prerequisites_override: Option<Result<(), String>>,
 }
 
 fn provisioning_attestation_observation(
@@ -3945,6 +3947,7 @@ impl AppState {
             certified_subject_override: None,
             profile_configuration_override: None,
             compose_model_override: None,
+            ims_prerequisites_override: None,
         })
     }
 }
@@ -15402,12 +15405,26 @@ const IMS_CLIENT_IMAGE: &str =
 const IMS_AUTH_FILE: &str = "/etc/oiran/secrets/ims-lite-auth.cfg";
 const IMS_REGISTER_SCRIPT: &str = "/opt/polaris-control/libexec/baresip-register";
 
-fn ims_client_name(ue_id: &str) -> Result<(&'static str, &'static str), String> {
+/// Nom du conteneur client SIP et AoR d'un UE.
+fn ims_client_name(ue_id: &str) -> Result<(String, String), String> {
     match ue_id {
-        "UE-201" => Ok(("sip-ue-201", "ue201")),
-        "UE-05" => Ok(("sip-ue-05", "ue05")),
+        "UE-201" => Ok(("sip-ue-201".into(), "ue201".into())),
+        "UE-05" => Ok(("sip-ue-05".into(), "ue05".into())),
         _ => Err("IMS_UE_NOT_AUTHORIZED".into()),
     }
+}
+
+/// Issue du REGISTER lue dans les journaux du client baresip : `Some(Ok)`
+/// pour un 200, `Some(Err(code))` pour un refus, `None` tant que rien n'est
+/// conclu.
+fn ims_register_outcome(logs: &str) -> Option<Result<(), u16>> {
+    if logs.contains("200 OK") || logs.contains("SIP/2.0 200") {
+        return Some(Ok(()));
+    }
+    if logs.contains("401") || logs.contains("403") {
+        return Some(Err(if logs.contains("403") { 403 } else { 401 }));
+    }
+    None
 }
 
 fn ims_interface_for_ip(links: &str, ims_ip: &str) -> Option<String> {
@@ -15451,6 +15468,7 @@ fn wait_for_ims_interface(
 
 fn stop_ims_client(ue_id: &str) {
     if let Ok((name, _)) = ims_client_name(ue_id) {
+        let name = name.as_str();
         let owned = DockerUeRuntime::output(&[
             "inspect".into(), "--format".into(),
             "{{index .Config.Labels \"polaris.control.owner\"}}|{{index .Config.Labels \"polaris.control.ue-id\"}}".into(),
@@ -15470,6 +15488,7 @@ fn ims_evidence_container_name(name: &str, observed_at_epoch_s: u64, suffix: &st
 
 fn archive_stopped_ims_client(ue_id: &str) -> Result<(), String> {
     let (name, _) = ims_client_name(ue_id)?;
+    let name = name.as_str();
     let inspect = Command::new("/usr/bin/docker")
         .args([
             "inspect",
@@ -15537,6 +15556,7 @@ fn execute_single_ims_register(
     control: &DefinitionJobControl,
 ) -> Result<Value, String> {
     let (client_name, aor) = ims_client_name(ue_id)?;
+    let (client_name, aor) = (client_name.as_str(), aor.as_str());
     let job = definition_job_approval(control, ue_id)?.ok_or("UE_NOT_STARTED")?;
     if observe_controller_ue(state, ue_id)?.pdu_session_state != "ACTIVE" {
         return Err("IMS_PDU_NOT_ACTIVE".into());
@@ -15649,25 +15669,27 @@ fn execute_single_ims_register(
             String::from_utf8_lossy(&logs.stdout),
             String::from_utf8_lossy(&logs.stderr)
         );
-        if text.contains("200 OK") || text.contains("SIP/2.0 200") {
-            let elapsed = started.elapsed().as_millis() as u64;
-            let result = json!({"sip_code":200,"registration_time_ms":elapsed,"pcscf":IMS_PROXY_IP,
-                "ims_ip":ims_ip,"ims_interface":ims_iface,
-                "route":route.lines().next().unwrap_or_default(),"client":client_name});
-            record_activity_event(state, ue_id, "ims_register", "OK", result.clone());
-            return Ok(result);
-        }
-        if text.contains("401") || text.contains("403") {
-            stop_definition_ims_client(control, ue_id);
-            let code = if text.contains("403") { 403 } else { 401 };
-            record_activity_event(
-                state,
-                ue_id,
-                "ims_register",
-                "FAILED",
-                json!({"error":"IMS_REGISTER_REFUSED","sip_code":code}),
-            );
-            return Err(format!("IMS_REGISTER_REFUSED_{code}"));
+        match ims_register_outcome(&text) {
+            Some(Ok(())) => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                let result = json!({"sip_code":200,"registration_time_ms":elapsed,"pcscf":IMS_PROXY_IP,
+                    "ims_ip":ims_ip,"ims_interface":ims_iface,
+                    "route":route.lines().next().unwrap_or_default(),"client":client_name});
+                record_activity_event(state, ue_id, "ims_register", "OK", result.clone());
+                return Ok(result);
+            }
+            Some(Err(code)) => {
+                stop_definition_ims_client(control, ue_id);
+                record_activity_event(
+                    state,
+                    ue_id,
+                    "ims_register",
+                    "FAILED",
+                    json!({"error":"IMS_REGISTER_REFUSED","sip_code":code}),
+                );
+                return Err(format!("IMS_REGISTER_REFUSED_{code}"));
+            }
+            None => {}
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
@@ -15782,6 +15804,11 @@ fn execute_voice_call(
     let callee_id = &ue_ids[1];
     let (caller_name, _) = ims_client_name(caller_id)?;
     let (callee_name, callee_aor) = ims_client_name(callee_id)?;
+    let (caller_name, callee_name, callee_aor) = (
+        caller_name.as_str(),
+        callee_name.as_str(),
+        callee_aor.as_str(),
+    );
     for ue_id in ue_ids {
         if !control
             .ims_clients
@@ -19699,6 +19726,7 @@ mod p0_tests {
             certified_subject_override: Some(Ok(())),
             profile_configuration_override: Some(Ok("a".repeat(64))),
             compose_model_override: Some(Ok("c".repeat(64))),
+            ims_prerequisites_override: Some(Err("IMS_PROXY_NOT_RUNNING".into())),
         }
     }
 
@@ -27361,6 +27389,102 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
             excess,
             "a second start archived the same records again"
         );
+    }
+
+    /// 0.39.15 (C1) (cœur #13 7377156316 ; CLAUDE1 7376877433) — le client
+    /// SIP et l'AoR se déduisent de l'identifiant du profil UE ; un
+    /// identifiant hors forme `UE-<chiffres>` reste refusé.
+    #[test]
+    fn ims_client_name_is_derived_from_the_ue_profile_id_0_39_15() {
+        for (ue_id, client, aor) in [
+            ("UE-02", "sip-ue-02", "ue02"),
+            ("UE-03", "sip-ue-03", "ue03"),
+            ("UE-05", "sip-ue-05", "ue05"),
+            ("UE-201", "sip-ue-201", "ue201"),
+        ] {
+            assert_eq!(
+                ims_client_name(ue_id),
+                Ok((client.to_string(), aor.to_string())),
+                "{ue_id}"
+            );
+        }
+        for ue_id in ["ue-02", "UE-", "UE-0a", "UE-12345", "UE-02;x", "UE-02 ", ""] {
+            assert_eq!(
+                ims_client_name(ue_id),
+                Err("IMS_UE_NOT_AUTHORIZED".to_string()),
+                "{ue_id:?}"
+            );
+        }
+    }
+
+    /// 0.39.15 (C2) (cœur #13 7377156316 ; CLAUDE1 7376877433) — prérequis
+    /// IMS présents et aucun REGISTER 200 observé : une PDU `ims` et un
+    /// `ims_register` sont exécutables (le premier REGISTER devient possible),
+    /// `voice_call` reste verrouillé tant que la voix n'est pas disponible.
+    #[tokio::test]
+    async fn ims_prerequisites_unlock_the_register_but_not_the_call_0_39_15() {
+        let mut test_state = state();
+        test_state.ims_prerequisites_override = Some(Ok(()));
+        assert!(!ims_available(&test_state));
+        let pdu = scenario_definitions::builtin_templates()
+            .into_iter()
+            .find(|definition| definition.id == "tpl-5g-pdu-session")
+            .unwrap();
+        let mut ims_pdu = pdu.clone();
+        for step in ims_pdu
+            .steps
+            .iter_mut()
+            .filter(|step| step.step_type == "pdu_establish")
+        {
+            step.parameters
+                .insert("dnn".into(), fixed_parameter(json!("ims")));
+        }
+        let mut ims_register = ims_pdu.clone();
+        ims_register.steps.push(scenario_definitions::ScenarioStep {
+            step_type: "ims_register".into(),
+            loop_count: 1,
+            parameters: BTreeMap::new(),
+            steps: Vec::new(),
+        });
+        for definition in [&ims_pdu, &ims_register] {
+            let view = scenario_definition_view(&test_state, definition, true);
+            assert_eq!(view["executable"], true, "{}", definition.steps.len());
+        }
+        let response = app(test_state)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/capabilities")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let executable = body["executable_scenario_step_types"].as_array().unwrap();
+        assert!(executable.iter().any(|step| step == "ims_register"));
+        assert!(!executable.iter().any(|step| step == "voice_call"));
+        let unavailable = body["unavailable_scenario_step_types"].as_array().unwrap();
+        assert!(!unavailable.iter().any(|step| step["type"] == "ims_register"));
+        assert!(unavailable.contains(
+            &json!({"type":"voice_call","http_status":423,"reason":"IMS_NOT_AVAILABLE"})
+        ));
+    }
+
+    /// 0.39.15 (CLAUDE1 7376877433 (b)) — l'issue du REGISTER se lit sur la
+    /// ligne d'état du client, jamais sur un « 401 » quelconque du journal.
+    #[test]
+    fn ims_register_outcome_reads_the_status_line_not_any_401_0_39_15() {
+        let pending = "baresip is ready.\naudio: rtp local port 40118\n";
+        assert_eq!(ims_register_outcome(pending), None);
+        let registered = "sip:ue02@ims-lite.audit: {0/UDP/v4} 200 OK (Kamailio) [1 binding]\n";
+        assert_eq!(ims_register_outcome(registered), Some(Ok(())));
+        let refused = "audio: rtp local port 40118\nsip:ue02@ims-lite.audit: {0/UDP/v4} 403 Forbidden (Kamailio)\n";
+        assert_eq!(ims_register_outcome(refused), Some(Err(403)));
+        let unauthorized = "sip:ue02@ims-lite.audit: {0/UDP/v4} 401 Unauthorized (Kamailio)\n";
+        assert_eq!(ims_register_outcome(unauthorized), Some(Err(401)));
     }
 
     /// 0.39.13 (m3) — audit synthétique de 50 Mio produit à la volée : aucun
