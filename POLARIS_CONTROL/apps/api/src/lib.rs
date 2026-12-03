@@ -26955,6 +26955,30 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         assert_eq!(lines[0]["job_id"], "bounded-job-0");
     }
 
+    /// 0.39.13 (m2) (CLAUDE1 7365404721) — la persistance par fichier
+    /// temporaire puis renommage garde le mode de `jobs.json` existant ; elle
+    /// ne l'élargit jamais au mode par défaut.
+    #[test]
+    fn persist_runtime_keeps_the_mode_of_the_existing_state_file_0_39_13() {
+        use std::os::unix::fs::PermissionsExt;
+        let test_state = state();
+        for mode in [0o600, 0o640] {
+            fs::write(
+                &test_state.job_state_path,
+                b"{\"active\":null,\"history\":[]}",
+            )
+            .unwrap();
+            fs::set_permissions(&test_state.job_state_path, fs::Permissions::from_mode(mode))
+                .unwrap();
+            {
+                let runtime = test_state.runtime.lock().unwrap();
+                persist_runtime(&test_state, &runtime);
+            }
+            let kept = fs::metadata(&test_state.job_state_path).unwrap().mode() & 0o777;
+            assert_eq!(kept, mode, "{mode:o} became {kept:o}");
+        }
+    }
+
     /// 0.39.13 (m3) — audit synthétique de 50 Mio produit à la volée : aucun
     /// fichier, aucune donnée réelle. Une ligne sur 100 est un refus certifié.
     struct SyntheticAudit {
