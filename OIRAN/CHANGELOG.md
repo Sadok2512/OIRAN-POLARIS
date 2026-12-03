@@ -7,6 +7,13 @@
   - **D2**: in 5GS, IEIs **0x70 to 0x7f are TLV-E** (2-octet length): EPS NAS message container 0x70, NAS message container 0x71, LADN indication 0x74, Additional GUTI 0x77, EAP 0x78, QoS flow descriptions 0x79, Payload container 0x7b. Only 0x78, 0x79 and 0x7b were read that way, which shifted the rest of a Registration Request. EPS keeps its previous list. `find_tlv_e` follows the same rule (`is_tlv_e`).
   - **D3, corrected (relecture CLAUDE1 7390606842)**: the first version excluded 0x22 and 0x25 from **every** 5GMM message, which dropped the S-NSSAI and DNN of the **UL NAS Transport** (0x67, TS 24.501 §8.2.10.1). That is often the only place the DNN appears, and `session-engine` reads `s_nssai`. 0x67 now accepts 0x22 and 0x25, while 0x29, 0x2a and 0x59 stay excluded there; 0x59 is the *Old PDU session ID* in that message. In the UL and DL NAS Transport, **0x12 (PDU session ID) and 0x59 (Old PDU session ID) are TV of 2 octets**, no longer TLV. Before 2.30.0 too, a PSI other than 1 shifted the rest of the message.
   - **EAP (0x78)** in 5GMM and 5GSM is named `EAP message`, with **no value**, so the API fingerprint guard recognises it: EAP-AKA′ carries RAND and AUTN. In EPS, 0x78 stays the ESM message container. The optional 0x2a is `Partial` when its value cannot be decoded.
+  - **Authentication messages (relecture CLAUDE1 7390749737)**:
+    - **0x58 Authentication Reject** and **0x5a Authentication Result** had no arm. They fell into « Unparsed 5GMM body » **with the `raw_sha256` of the whole body, which holds the EAP**, a fingerprint under a name the guard did not recognise. This existed before 2.30.0.
+    - 0x58 now reads its optional IEs (EAP 0x78, named).
+    - 0x5a reads ngKSI, then its **mandatory EAP in LV-E** (§8.2.5), named `EAP message`, with no value and no fingerprint.
+    - **Their names were swapped**: 0x58 is the *Authentication Reject* and 0x5a the *Authentication Result* (table 9.7.1). This is corrected.
+    - 0x57 (Authentication Response) already had its arm, so RES* and EAP were already read and named: the 2.30.0 EAP guard passed.
+  - **DL NAS Transport**: the 5GMM cause (0x58) is a TV of 2 octets, like 0x12 and 0x59.
   - Original D3 wording: The 5GSM IEIs (0x22 S-NSSAI, 0x25 DNN, 0x29, 0x2a, 0x59) are no longer read in a 5GMM message (0x25 is *Allowed PDU session status* there, no longer a « DNN »), and the 5GMM ones (0x2e, 0x36, 0x20, 0x2d, 0x30) not in a 5GSM message. Out of family, the IE is `Unknown optional IE` (`Unsupported`). EPS is unchanged.
 - **(c) Fingerprint guard** (§4): `decoder-nas` emits RAND, AUTN, Authentication response and failure parameters without a value but **with `raw_sha256`**, the fingerprint of the vector. `ie_tree::structured_tree` now serves such an IE (`withholds_fingerprint`: those names, EAP, or any name that trips the anti-key guard) with **its name and length only**: no `value`, no `raw_sha256`, no `fields`. This covers every output of the readable tree: `sanitize_value` responses, the Live Trace and `/packets`.
 - **(a) A7, nested NAS** (`ie_tree::attach_nas_children`).
@@ -14,6 +21,7 @@
   - **Display.** `structured_tree` turns the attached NAS into **fields of the NAS-PDU**: its own `key=value` fields, then `NAS message` (the child's name), then each child IE. An authentication IE goes through the fingerprint guard first and shows as `masqué`. The raw copy of the child is never served.
   - **Where.** Every response that goes through `sanitize_value` and carries an `events` list (`/sessions/:id/callflow`, exports), and **`/events/:id`**: `find_event` attaches the NAS from the same packet in the session's flow.
   - **Not covered, declared**: the Live Trace, where messages arrive one by one; a NAS carried in a list IE (PDU Session Resource Setup, IE 74); and pagination that would split a parent from its child.
+- **Stored events, read-time patch**: an « Unparsed … body » is served **without `raw_sha256`**, which covers the Authentication Reject and Result bodies already published.
 - **To follow on this branch, declared**:
   - (d) NEA0, only with ANR1's reading and the cœur's GO;
   - stored events keep the old IE readings (D1 to D3) until re-decoded. This is OPEN, and the read path cannot rebuild them since the octets are not stored.
@@ -22,6 +30,11 @@
   - `pdu_session_establishment_accept_reads_session_ambr_then_optionals_2_30_0`;
   - `registration_request_reads_tlv_e_and_5gmm_ieis_2_30_0`;
   - `authentication_ies_lose_value_and_fingerprint_2_30_0`.
+- Guards, red at the proof `test(decoder-nas, oiran-api): proof 2.30.0 (5)`:
+  - `authentication_messages_never_fingerprint_an_unnamed_body_2_30_0`;
+  - `dl_nas_transport_reads_5gmm_cause_as_tv_2_30_0`;
+  - `unparsed_bodies_never_carry_their_fingerprint_2_30_0`.
+  - Coverage guard: `authentication_response_reads_res_and_eap_2_30_0`.
 - Guards, red at the proof `test(decoder-nas): proof 2.30.0 (3)`: `ul_nas_transport_keeps_snssai_and_dnn_2_30_0`, `eap_message_is_named_and_carries_no_value_2_30_0`.
 - Guards, red at the proof `test(oiran-api): proof 2.30.0 (2)`:
   - `nas_child_is_attached_under_the_ngap_nas_pdu_2_30_0`;

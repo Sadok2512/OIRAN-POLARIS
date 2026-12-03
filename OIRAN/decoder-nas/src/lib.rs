@@ -343,8 +343,39 @@ fn parse_5gmm_body(
             }
             parse_optional_tlvs(msg, &payload[3..], 3)
         }
-        0x57 | 0x5e | 0x5f | 0x43 | 0x45 | 0x46 | 0x47 | 0x48 | 0x4c | 0x4d
-        | 0x54 | 0x55 | 0x5b | 0x5c => parse_optional_tlvs(msg, &payload[3..], 3),
+        // 2.30.0 (relecture CLAUDE1 7390749737) — 0x58 Authentication Reject
+        // n'a que des IE optionnelles (EAP 0x78) : elles sont lues, plus de
+        // corps non analysé avec empreinte.
+        0x57 | 0x58 | 0x5e | 0x5f | 0x43 | 0x45 | 0x46 | 0x47 | 0x48 | 0x4c | 0x4d | 0x54
+        | 0x55 | 0x5b | 0x5c => parse_optional_tlvs(msg, &payload[3..], 3),
+        // 0x5a Authentication Result : ngKSI, puis EAP obligatoire en LV-E
+        // (TS 24.501 §8.2.5), nommé, sans valeur ni empreinte.
+        0x5a => {
+            if payload.len() < 6 {
+                return mark_truncated(msg, "Authentication Result mandatory fields");
+            }
+            let len = u16::from_be_bytes([payload[4], payload[5]]) as usize;
+            if 6 + len > payload.len() {
+                return mark_truncated(msg, "Authentication Result EAP message");
+            }
+            msg.information_elements.push(InformationElement {
+                id: None,
+                name: "ngKSI".into(),
+                length: 1,
+                value: Some((payload[3] & 0x0f).to_string()),
+                raw_sha256: None,
+                status: DecodeStatus::Decoded,
+            });
+            msg.information_elements.push(InformationElement {
+                id: Some(0x78),
+                name: "EAP message".into(),
+                length: len as u32,
+                value: None,
+                raw_sha256: None,
+                status: DecodeStatus::Decoded,
+            });
+            parse_optional_tlvs(msg, &payload[6 + len..], 6 + len);
+        }
         0x67 | 0x68 => {
             if payload.len() < 6 {
                 return mark_truncated(msg, "NAS transport payload container header");
@@ -618,14 +649,14 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
         // 2 octets (TS 24.501 §8.2.10, §8.2.11), pas des TLV.
         if msg.epd == 0x7e
             && matches!(msg.message_type, Some(0x67 | 0x68))
-            && matches!(octet, 0x12 | 0x59)
+            && (matches!(octet, 0x12 | 0x59) || (msg.message_type == Some(0x68) && octet == 0x58))
         {
             msg.information_elements.push(InformationElement {
                 id: Some(u16::from(octet)),
-                name: if octet == 0x12 {
-                    "PDU session ID".into()
-                } else {
-                    "Old PDU session ID".into()
+                name: match octet {
+                    0x12 => "PDU session ID".into(),
+                    0x58 => "5GMM cause".into(),
+                    _ => "Old PDU session ID".into(),
                 },
                 length: 1,
                 value: Some(bytes[pos + 1].to_string()),
@@ -944,9 +975,10 @@ pub fn mm_name(mt: u8) -> (&'static str, &'static str) {
         0x55 => ("Configuration Update Complete", "CONFIGURATION_UPDATE"),
         0x56 => ("Authentication Request", "AUTHENTICATION"),
         0x57 => ("Authentication Response", "AUTHENTICATION"),
-        0x58 => ("Authentication Result", "AUTHENTICATION"),
+        // 2.30.0 — TS 24.501 table 9.7.1 : 0x58 reject, 0x5a result (inversés avant).
+        0x58 => ("Authentication Reject", "AUTHENTICATION"),
         0x59 => ("Authentication Failure", "AUTHENTICATION"),
-        0x5a => ("Authentication Reject", "AUTHENTICATION"),
+        0x5a => ("Authentication Result", "AUTHENTICATION"),
         0x5b => ("Identity Request", "IDENTITY"),
         0x5c => ("Identity Response", "IDENTITY"),
         0x5d => ("Security Mode Command", "SECURITY_MODE"),

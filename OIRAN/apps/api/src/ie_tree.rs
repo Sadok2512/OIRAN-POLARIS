@@ -28,6 +28,18 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
             continue;
         }
         let mut item = item.clone();
+        // 2.30.0 (relecture CLAUDE1 7390749737) — un corps non analysé (par
+        // exemple d'une Authentication Reject ou Result déjà publiée, avec
+        // l'EAP) ne sort jamais avec son empreinte.
+        if item
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.starts_with("Unparsed "))
+        {
+            if let Some(map) = item.as_object_mut() {
+                map.remove("raw_sha256");
+            }
+        }
         // 2.30.0 (§4) — un IE d'authentification ne sort qu'avec son nom et
         // sa longueur : ni valeur, ni empreinte, ni champs.
         if item
