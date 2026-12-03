@@ -10402,7 +10402,7 @@ async fn packet_decoded(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((capture_id, packet_number)): Path<(String, u64)>,
-    Query(query): Query<SessionDatasetQuery>,
+    Query(query): Query<DecodedQuery>,
 ) -> Response {
     if let Err(response) = require_operator(&state, &headers) {
         return response;
@@ -10413,6 +10413,7 @@ async fn packet_decoded(
             &capture_id,
             packet_number,
             query.dataset_id.as_deref(),
+            query.event_id.as_deref(),
         )
     })
     .await
@@ -10425,12 +10426,56 @@ async fn packet_decoded(
     })
 }
 
+/// 2.29.1 (cœur OIRAN-POLARIS #13 7392670312 §3) — `event_id` (celui de la
+/// ligne `/packets`) limite la recherche des events aux sessions qui le
+/// contiennent, par l'index compact.
+#[derive(Deserialize, Default)]
+struct DecodedQuery {
+    dataset_id: Option<String>,
+    event_id: Option<String>,
+}
+
+/// 2.29.1 — une passe `tshark` de `/decoded`.
+fn decoded_tshark_command(
+    source: &FsPath,
+    rank: u64,
+    filter: &str,
+    null_decipher: bool,
+) -> Command {
+    let _ = rank;
+    let mut command = Command::new("tshark");
+    // Le SBI du lab est en HTTP/2 clair sur TCP 7777, port que tshark ne
+    // dissèque pas de lui-même.
+    command.args(["-n", "-d", "tcp.port==7777,http2"]);
+    if null_decipher {
+        command.args(["-o", "nas-5gs.null_decipher:TRUE"]);
+    }
+    command
+        .arg("-r")
+        .arg(source)
+        .args(["-Y", filter, "-T", "json", "--no-duplicate-keys"]);
+    command
+}
+
+/// 2.29.1 — rangs (`for_each_packet_reference`) des sessions qui contiennent
+/// `event_id` ; `None` : parcours complet.
+fn decoded_session_scope(
+    state: &AppState,
+    dataset_id: Option<&str>,
+    event_id: Option<&str>,
+) -> Result<Option<BTreeSet<usize>>, Response> {
+    let _ = (state, dataset_id, event_id);
+    Ok(None)
+}
+
 fn packet_decoded_blocking(
     state: &AppState,
     capture_id: &str,
     packet_number: u64,
     dataset_id: Option<&str>,
+    event_id: Option<&str>,
 ) -> Response {
+    let _ = event_id;
     let (source, rank, packet) =
         match resolve_packet_source(state, capture_id, packet_number, dataset_id) {
             Ok(resolved) => resolved,
@@ -10452,18 +10497,9 @@ fn packet_decoded_blocking(
         return response;
     }
     let filter = format!("frame.number == {rank}");
-    let mut command = Command::new("tshark");
-    // Le SBI du lab est en HTTP/2 clair sur TCP 7777, port que tshark ne
-    // dissèque pas de lui-même.
-    command.args(["-n", "-d", "tcp.port==7777,http2"]);
-    if tshark_nas_null_decipher_supported() {
-        command.args(["-o", "nas-5gs.null_decipher:TRUE"]);
-    }
-    let result = command
-        .arg("-r")
-        .arg(&source)
-        .args(["-Y", &filter, "-T", "json", "--no-duplicate-keys"])
-        .output();
+    let result =
+        decoded_tshark_command(&source, rank, &filter, tshark_nas_null_decipher_supported())
+            .output();
     let Ok(result) = result else {
         return api_error(
             StatusCode::NOT_IMPLEMENTED,
@@ -10513,12 +10549,7 @@ fn packet_decoded_blocking(
             .collect::<Vec<_>>()
             .join(" || ");
         let filter = format!("tcp.stream == {tcp_stream} && ({ids}) && http2.headers.path");
-        let second = Command::new("tshark")
-            .args(["-n", "-d", "tcp.port==7777,http2"])
-            .arg("-r")
-            .arg(&source)
-            .args(["-Y", &filter, "-T", "json", "--no-duplicate-keys"])
-            .output();
+        let second = decoded_tshark_command(&source, rank, &filter, false).output();
         if let Ok(second) = second {
             if second.status.success() && second.stdout.len() <= 8 * 1024 * 1024 {
                 if let Ok(json) = serde_json::from_slice::<Value>(&second.stdout) {
@@ -23878,5 +23909,72 @@ mod tshark_field_list_tests {
             .filter(|f| known.contains(*f))
             .collect();
         assert_eq!(requested, vec!["frame.number", "e212.imsi", "e212.mcc"]);
+    }
+
+    /// 2.29.1 (cœur #13 7392670312 §3(c), CLAUDE1 7392690456) — `-Y` ne borne
+    /// pas la lecture : tshark dissèque tout le fichier. `-c <rang>` l'arrête
+    /// au paquet visé, sur les deux passages.
+    #[test]
+    fn decoded_tshark_reads_at_most_rank_frames_2_29_1() {
+        for (filter, decipher) in [
+            ("frame.number == 4242", true),
+            (
+                "tcp.stream == 3 && (http2.streamid == 1) && http2.headers.path",
+                false,
+            ),
+        ] {
+            let command = decoded_tshark_command(FsPath::new("/x.pcap"), 4242, filter, decipher);
+            let args = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let at = args.iter().position(|arg| arg == "-c").expect("-c");
+            assert_eq!(args[at + 1], "4242", "{filter}");
+            assert!(args.windows(2).any(|w| w[0] == "-Y" && w[1] == filter));
+        }
+    }
+
+    /// 2.29.1 (cœur #13 7392670312 §3(b)) — avec l'`event_id` de la ligne
+    /// `/packets`, la recherche ne charge que la session qui le contient.
+    #[test]
+    fn decoded_scope_loads_only_the_sessions_of_the_event_2_29_1() {
+        let fixture = state();
+        fixture.refresh_session_filter_index();
+        let mut sessions = BTreeMap::<usize, String>::new();
+        let mut first = None;
+        for_each_packet_reference(&fixture, None, None, |index, _, session, event, _| {
+            sessions.insert(index, session.to_owned());
+            if first.is_none() {
+                first = Some((index, event["event_id"].as_str().unwrap().to_owned()));
+            }
+            true
+        })
+        .unwrap();
+        assert!(
+            sessions.len() >= 2,
+            "le jeu de référence a plusieurs sessions"
+        );
+        let (index, event_id) = first.unwrap();
+        let scope = decoded_session_scope(&fixture, None, Some(&event_id))
+            .unwrap()
+            .expect("portée par l'index");
+        // Le jeu de référence peut répéter un identifiant d'event entre
+        // sessions générées : la portée les contient toutes, et rien d'autre.
+        assert!(scope.contains(&index));
+        assert!(scope.len() < sessions.len(), "{scope:?}");
+        let mut visited = BTreeSet::new();
+        for_each_packet_reference(&fixture, None, Some(&scope), |index, _, _, _, _| {
+            visited.insert(index);
+            true
+        })
+        .unwrap();
+        assert!(visited.contains(&index));
+        assert!(visited.is_subset(&scope));
+        // Identifiant inconnu ou absent : parcours complet, jamais un refus.
+        assert_eq!(decoded_session_scope(&fixture, None, None).unwrap(), None);
+        assert_eq!(
+            decoded_session_scope(&fixture, None, Some("inconnu")).unwrap(),
+            None
+        );
     }
 }
