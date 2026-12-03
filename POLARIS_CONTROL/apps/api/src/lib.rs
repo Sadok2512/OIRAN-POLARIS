@@ -240,6 +240,24 @@ fn apply_startup_subscription_verification(
     }
 }
 
+/// 0.39.18 (CLAUDE1 OIRAN-POLARIS #13 7387635337 ; ANR2 7387594561) — le
+/// résultat de la vérification de démarrage, profil par profil : les profils
+/// vérifiés, et le code de la 1re erreur rencontrée (pour l'audit).
+fn collect_startup_verification(
+    results: impl IntoIterator<Item = (String, Result<String, String>)>,
+) -> (BTreeMap<String, String>, Option<String>) {
+    let mut verified = BTreeMap::new();
+    for (ue_id, result) in results {
+        match result {
+            Ok(profile_sha256) => {
+                verified.insert(ue_id, profile_sha256);
+            }
+            Err(error) => return (BTreeMap::new(), Some(error)),
+        }
+    }
+    (verified, None)
+}
+
 fn verify_startup_profiles_against_open5gs(
     profile_store: &ProfileStore,
     registry: &UeProfileRegistry,
@@ -24122,6 +24140,62 @@ mod p0_tests {
             controller.start_offline("UE-02").unwrap_err(),
             "SUBSCRIBER_PROVISIONING_REQUIRED"
         );
+    }
+
+    /// 0.39.18 (CLAUDE1 #13 7387635337) — un profil `configured` dont
+    /// l'abonné n'est pas `polaris.owned` (UE-04, chemin `provisioning_slot`)
+    /// ne fait plus perdre `VERIFIED` aux autres au démarrage.
+    #[test]
+    fn one_unverifiable_profile_never_revokes_the_others_at_startup_0_39_18() {
+        let (verified, first_error) = collect_startup_verification([
+            ("UE-02".to_string(), Ok("sha-02".to_string())),
+            (
+                "UE-04".to_string(),
+                Err("OPEN5GS_IDENTITY_NOT_FOUND".to_string()),
+            ),
+            ("UE-03".to_string(), Ok("sha-03".to_string())),
+        ]);
+        assert_eq!(
+            verified.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["UE-02", "UE-03"]
+        );
+        assert_eq!(first_error.as_deref(), Some("OPEN5GS_IDENTITY_NOT_FOUND"));
+
+        let test_state = state();
+        let mut registry = test_state.profile_registry.lock().unwrap().clone();
+        let mut profiles = registry
+            .profiles
+            .iter()
+            .map(|record| record.profile.clone())
+            .collect::<Vec<_>>();
+        for profile in profiles.iter_mut().take(4) {
+            profile.configured = true;
+            profile.subscription_verified = true;
+        }
+        for record in registry.profiles.iter_mut().take(4) {
+            record.profile.configured = true;
+            record.profile.subscription_verified = true;
+        }
+        let candidates = startup_attestation_profiles(&profiles[..4], false);
+        let covered = verified.keys().cloned().collect::<BTreeSet<_>>();
+        apply_startup_subscription_verification(
+            &mut profiles,
+            &mut registry,
+            &candidates,
+            &covered,
+        );
+        let state_of = |ue: &str| {
+            profiles
+                .iter()
+                .find(|profile| profile.ue_id == ue)
+                .map(|profile| profile.subscription_verified)
+        };
+        assert_eq!(state_of("UE-02"), Some(true));
+        assert_eq!(state_of("UE-03"), Some(true));
+        assert_eq!(state_of("UE-04"), Some(false));
+        let observation =
+            provisioning_attestation_observation(&candidates, &covered, first_error.as_deref());
+        assert_eq!(observation["uncovered_ue_ids"], json!(["UE-04"]));
     }
 
     #[test]
