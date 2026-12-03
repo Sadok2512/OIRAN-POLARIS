@@ -7060,6 +7060,109 @@ mod tests {
         assert!(live > MAX_EVENTS - 10, "direct retenu : {live}");
     }
 
+    /// LT-H lot 3 (relecture CLAUDE1 7382046221) — le filtre d'interfaces
+    /// de la trace vaut pour l'historique comme pour le direct :
+    /// l'amorçage APPREND sur toutes les interfaces, il n'ÉMET que celles de
+    /// la trace. Un G-PDU appris à l'amorçage ne devient jamais `history`.
+    #[test]
+    fn history_follows_the_trace_interface_filter_and_never_carries_a_gpdu_lth3() {
+        use event_schema::{Direction, Protocol};
+        let history_ids = |r: &LiveTraceRegistry| -> (Vec<String>, u64) {
+            let traces = r.traces.lock().unwrap();
+            let t = &traces["t"];
+            let ids = t
+                .events
+                .iter()
+                .filter(|e| e.kind == "history")
+                .map(|e| {
+                    e.payload["event_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect();
+            (ids, t.trace.seed.events_learned)
+        };
+
+        // Trace sur N2 seulement : NGAP et SBI de l'abonné relus.
+        let filtered = LiveTraceRegistry::new();
+        let mut on_n2 = state(u64::MAX, false, vec!["psn-own".into()]);
+        on_n2.trace.interfaces = vec!["N2".into()];
+        filtered.traces.lock().unwrap().insert("t".into(), on_n2);
+        assert!(filtered.begin_seed());
+        learn_history(
+            &filtered,
+            vec![
+                ngap_between(
+                    "10.77.22.13",
+                    true,
+                    "InitialUEMessage",
+                    1,
+                    vec![("subscriber_pseudonym", "psn-own")],
+                ),
+                mk_event(
+                    "SBI",
+                    Protocol::SbiHttp2,
+                    "POST /namf-comm/v1/ue-contexts",
+                    2,
+                    Direction::Uplink,
+                    vec![("subscriber_pseudonym", "psn-own")],
+                    vec![],
+                ),
+            ],
+        );
+        filtered.finish_seed(&SeedReport::default());
+        let (ids, learned) = history_ids(&filtered);
+        assert_eq!(learned, 2, "l'amorçage apprend sur toutes les interfaces");
+        assert_eq!(
+            ids,
+            vec!["evt-ngap-0001".to_string()],
+            "N2 seulement en historique"
+        );
+
+        // Sans filtre : NGAP portant les tunnels, puis G-PDU de la session.
+        let open = trace_on("psn-own");
+        assert!(open.begin_seed());
+        let mut setup = ngap_between(
+            "10.77.22.13",
+            false,
+            "PDUSessionResourceSetupRequest",
+            3,
+            vec![("subscriber_pseudonym", "psn-own")],
+        );
+        setup.information_elements = mk_event(
+            "N2",
+            Protocol::Ngap,
+            "x",
+            0,
+            Direction::Downlink,
+            vec![],
+            vec![(
+                "PDUSessionResourceSetupRequestTransfer",
+                "item_0_tunnel_ip_ul=10.77.22.13,item_0_gtp_teid_ul=0xf1240001",
+            )],
+        )
+        .information_elements;
+        let gpdu = mk_event(
+            "N3",
+            Protocol::Gtpu,
+            "G-PDU",
+            4,
+            Direction::Uplink,
+            vec![("teid", "0xf1240001")],
+            vec![],
+        );
+        learn_history(&open, vec![setup, gpdu]);
+        open.finish_seed(&SeedReport::default());
+        let (ids, learned) = history_ids(&open);
+        assert_eq!(learned, 2, "le G-PDU est rattaché à l'amorçage");
+        assert_eq!(
+            ids,
+            vec!["evt-ngap-0003".to_string()],
+            "un G-PDU n'est jamais historique"
+        );
+    }
+
     fn trace_on(pseudonym: &str) -> LiveTraceRegistry {
         let r = LiveTraceRegistry::new();
         r.traces
