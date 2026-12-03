@@ -10,6 +10,7 @@ import { polarisApi } from '@/data/polarisClient';
 import { useStopScenario, useUes } from '@/data/queries';
 import type { UeActivityPayload } from '@/pages/UeActivity';
 import { Badge, Kpi, ThroughputChart, formatBps, formatBytes, hhmmss, type RateSample, type Tone } from './labShared';
+import { captureFailureText } from './labCall';
 
 const MAX_SAMPLES = 60;
 const POLL_MS = 3000;
@@ -63,6 +64,9 @@ export function lastRun(events: Ev[] | undefined): RunStep[] {
       case 'ims_register':
         return { label: 'REGISTER IMS', outcome: e.outcome, at: e.epoch_s, detail: `SIP ${n('sip_code') ?? '--'} · ${n('registration_time_ms') ?? '--'} ms` };
       case 'voice_call': {
+        // 0.39.20 (audit CLAUDE1 7391171849 §2a) — a capture failure shows its class and exit.
+        const failure = e.outcome === 'FAILED' ? captureFailureText(d) : null;
+        if (failure) return { label: 'Appel voix', outcome: e.outcome, at: e.epoch_s, detail: failure };
         const rtp = (d.rtp ?? {}) as Record<string, number>;
         const qos = (d.qos ?? {}) as { five_qi?: number | null; status?: string };
         return {
@@ -74,7 +78,14 @@ export function lastRun(events: Ev[] | undefined): RunStep[] {
       }
       case 'n2_qos': {
         const qis = Array.isArray(d.five_qi) ? (d.five_qi as number[]).join(', ') : null;
-        return { label: `QoS N2 (${str('dnn') ?? '?'})`, outcome: e.outcome, at: e.epoch_s, detail: qis ? `5QI ${qis}` : str('error') ?? '-- (aucun établissement N2 capté dans la fenêtre)' };
+        // 0.39.20 (audit CLAUDE1 7391171849 §2b) — without a DNN, the capture
+        // is the one of the UE start (PDU opened by UERANSIM): « démarrage », never « ? ».
+        return {
+          label: `QoS N2 (${str('dnn') ?? 'démarrage'})`,
+          outcome: e.outcome,
+          at: e.epoch_s,
+          detail: qis ? `5QI ${qis}` : captureFailureText(d) ?? '-- (aucun établissement N2 capté dans la fenêtre)',
+        };
       }
       // 0.39.10 — PRESERVED: no Deregistration, the shared UE is kept.
       case 'detach':

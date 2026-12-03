@@ -14,6 +14,7 @@ import type { UeState } from '@/data/polarisTypes';
 import type { WireScenarioDefinition } from '@/scenarios/wireCodec';
 import { enterQuiet, leaveQuiet } from '@/data/quietMode';
 import { Badge, isTestDefinition, needsTwoUes, reasonFr, requiresIms, stepsSummary, type Tone } from './labShared';
+import { callIneligibility, startVoiceCall } from './labCall';
 
 type Row = UeState & {
   subscriber_identity?: string | null;
@@ -92,6 +93,9 @@ export function LabUesPage() {
   const [runs, setRuns] = useState<Record<string, LocalRun>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  // 0.39.20 (cœur #13 7391115740 §3) — « Appeler… » : open panel and chosen callee per caller.
+  const [callOpen, setCallOpen] = useState<string | null>(null);
+  const [callee, setCallee] = useState<Record<string, string>>({});
 
   const rows: Row[] = useMemo(() => (ues.data?.items ?? []) as Row[], [ues.data]);
   const runnable = useMemo(
@@ -159,6 +163,33 @@ export function LabUesPage() {
     }
   }
 
+  async function launchCall(caller: string) {
+    const target = callee[caller];
+    if (!target || target === caller) return;
+    setBusy(caller);
+    setMessage(null);
+    enterQuiet(90_000); // two UE starts + IMS + call: keep the API cgroup quiet
+    let phase = 'autorisation live';
+    try {
+      const job = await startVoiceCall(createGrant.mutateAsync, caller, target, (p) => {
+        phase = p;
+      });
+      const state = job.state || 'RUNNING';
+      setRuns((prev) => ({
+        ...prev,
+        [caller]: { jobId: job.job_id, scenarioName: `Appel → ${target}`, state },
+        [target]: { jobId: job.job_id, scenarioName: `Appel ← ${caller}`, state },
+      }));
+      setCallOpen(null);
+      setMessage(`Appel ${caller} → ${target} lancé (job ${job.job_id}). Résultat dans « Dernier run » de ${caller}.`);
+    } catch (error) {
+      const e = error as { code?: string; message?: string; status?: number };
+      setMessage(`Appel refusé pendant ${phase} — ${reasonFr(e.code) || e.message || 'erreur'}${e.status ? ` (HTTP ${e.status})` : ''}`);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function stop(id: string) {
     const run = runs[id];
     if (!run) return;
@@ -215,6 +246,12 @@ export function LabUesPage() {
             )}
             {rows.map((row) => {
               const id = ueKey(row);
+              // 0.39.20 — the UI only offers a call that can start: eligible callees only.
+              const callReason = callIneligibility(row, rowState(row, runs[id]).tone === 'run');
+              const callees = rows.filter(
+                (other) => ueKey(other) !== id && !callIneligibility(other, rowState(other, runs[ueKey(other)]).tone === 'run'),
+              );
+              const callTitle = callReason || (callees.length === 0 ? 'Aucun autre UE appelable' : 'Appeler un autre UE (simple-voice-call)');
               const run = runs[id];
               const st = rowState(row, run);
               const running = st.tone === 'run';
@@ -298,6 +335,41 @@ export function LabUesPage() {
                       </button>
                     )}
                     {!running && reason && <div className="text-ep-xs text-mute mt-1 max-w-[180px] ml-auto">{reason}</div>}
+                    <button
+                      type="button"
+                      className="mt-2 h-9 px-3 rounded-md border border-brand text-brand text-ep-sm font-semibold disabled:border-line disabled:text-mute"
+                      disabled={!!callReason || callees.length === 0 || busy === id}
+                      title={callTitle}
+                      aria-expanded={callOpen === id}
+                      onClick={() => setCallOpen((open) => (open === id ? null : id))}
+                      data-testid={`lab-call-${id}`}
+                    >
+                      Appeler…
+                    </button>
+                    {callOpen === id && !callReason && callees.length > 0 && (
+                      <div className="mt-2 flex flex-col items-end gap-2" data-testid={`lab-call-panel-${id}`}>
+                        <select
+                          aria-label={`Appelé par ${id}`}
+                          className="h-9 w-full max-w-[210px] rounded-md border border-line bg-surface px-2 text-ep-sm"
+                          value={callee[id] ?? ''}
+                          onChange={(e) => setCallee((prev) => ({ ...prev, [id]: e.target.value }))}
+                        >
+                          <option value="">— appelé —</option>
+                          {callees.map((other) => (
+                            <option key={ueKey(other)} value={ueKey(other)}>{ueKey(other)}</option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="h-9 px-4 rounded-md bg-brand text-white font-semibold disabled:bg-track disabled:text-mute"
+                          disabled={!callee[id] || !callees.some((other) => ueKey(other) === callee[id]) || busy === id}
+                          onClick={() => void launchCall(id)}
+                          data-testid={`lab-call-run-${id}`}
+                        >
+                          {busy === id ? 'Lancement…' : 'Lancer l’appel'}
+                        </button>
+                      </div>
+                    )}
                   </td>
                 </tr>
               );
@@ -306,7 +378,7 @@ export function LabUesPage() {
         </table>
       </Card>
       <p className="text-ep-xs text-mute">
-        L’appel voix entre deux UE se lance depuis <Link to="/lab/scenarios" className="underline">Scénarios</Link>. Le lancement crée une autorisation live de 15 min pour l’UE.
+        L’appel voix entre deux UE se lance par « Appeler… » sur la ligne de l’appelant, ou depuis <Link to="/lab/scenarios" className="underline">Scénarios</Link>. Le lancement crée une autorisation live de 15 min pour l’UE.
       </p>
     </>
   );

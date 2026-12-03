@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.39.20 — « Appeler… » on each UE row of /simulator/lab/ues; capture failures show class and exit; « QoS N2 (démarrage) » (order #13 7391115740 §3, audit CLAUDE1 7391171849)
+
+- **Web only.** The API is unchanged: its version follows the web, and `Cargo.lock` is edited by hand on one line, to be checked with `--locked`.
+- **« Appeler… »** on each UE row:
+  - It opens a small panel. The caller is this UE, and **the callee list holds eligible UEs only**.
+  - « Lancer l'appel » makes the **same API call** as the « Scénarios » page: grant on [caller, callee] for 15 min, then `POST /scenarios/start {scenario_definition_id:"simple-voice-call", ue_ids:[caller, callee]}`. One module, `labCall.ts` (`startVoiceCall`), serves both places.
+  - The caller row shows « En cours · Appel → <appelé> », and the result is in the caller's « Dernier run ».
+  - The « Scénarios » place stays.
+- **Eligibility** (`callIneligibility`): owned by the controller, subscriber VERIFIED, 5G (not LTE), subscriber with the `ims` DNN (`ims_subscribed !== false`), no run in progress from this page.
+  - With no eligible callee, the button is disabled, with the reason as a tooltip (« Aucun autre UE appelable »). An ineligible caller shows its own reason.
+- **Declared deviation, OPEN.** The order required RUNNING, an active `ims` PDU session and IMS REGISTERED. I did not apply it:
+  - `simple-voice-call` **starts the UEs itself**, then the `ims` PDU and the REGISTER (CLAUDE1 audit);
+  - the API exposes **no** IMS registration state (`ims.state` is the constant `NOT_OBSERVED`).
+  - The strict rule would therefore exclude every stopped UE the scenario knows how to prepare, and would need a new API field. This is CLAUDE1's prudent option, pending the cœur's decision. If the strict rule is kept, `ims_registered` comes in the API, with its guard.
+- **Capture failures** (audit §2a): the `n2_qos` and `voice_call` (FAILED) lines show `error · classe <class> · code <n>` or `· signal <n>`, from the fields 0.39.19 publishes (`captureFailureText`). Before, only `error` was shown.
+- **« QoS N2 (?) »** (audit §2b): the N2 capture at UE start is recorded without a DNN. It now reads « QoS N2 (démarrage) », never `?`.
+- Guards, red at the proof `test(control): proof 0.39.20` (`lab.test.tsx`):
+  - `callIneligibility` reasons;
+  - eligible callees only, and payload identical to « Scénarios »;
+  - button disabled with its reason (no callee; ineligible caller);
+  - `lastRun`: class and exit, « QoS N2 (démarrage) ».
+  - The 0.36.14 « Scénarios » call test stays green on the shared module.
+
 ## 0.39.19 — every stderr line of a capture that never listens is classified; exit code or signal published; five new classes (order #13 7389442234 §2)
 
 - **The need.** The 0.39.18 call failed with `IMS_CALL_CAPTURE_NOT_READY`, `error_class=exited`. 0.39.17 classified the **first** stderr line that was not a warning. With `-i any`, tcpdump 4.99 first prints the information line `tcpdump: data link type LINUX_SLL2`: it was retained, matched no class, and the real error further down was lost (CLAUDE2 7389246762).

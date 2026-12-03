@@ -1,5 +1,9 @@
 # @telecom/simulator-control — Changelog
 
+## 0.39.20 — 2026-12-03 — « Appeler… » sur la ligne d'UE
+
+- Voir `POLARIS_CONTROL/CHANGELOG.md` 0.39.20 : bouton « Appeler… » par UE, appelés éligibles seulement, même appel d'API que « Scénarios » (`labCall.ts`), classe et sortie des échecs de capture, « QoS N2 (démarrage) ».
+
 ## 0.37.5 — 2026-11-27 — Identifiants de scénario sans marqueur d'abonné (patch, lot C5bis ; contenu web de C5 0.37.4, refusé et jamais posé)
 
 - `newScenarioId` et `duplicateScenario` tirent en hexadécimal au lieu de la

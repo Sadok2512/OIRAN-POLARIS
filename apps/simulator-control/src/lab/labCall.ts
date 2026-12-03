@@ -15,14 +15,24 @@ export interface CallRow {
 
 /** Why this UE cannot take part in a call; empty when it can. */
 export function callIneligibility(row: CallRow, busy = false): string {
-  void row; void busy;
+  if (!row.controller_owned) return 'UE partagé protégé';
+  if (row.technology === 'LTE 4G' || row.simulator === 'srsRAN') return 'UE LTE';
+  if (row.subscription_status !== 'VERIFIED') return 'Abonné non vérifié dans Open5GS';
+  // The server refuses an IMS scenario without the `ims` DNN (`IMS_DNN_NOT_SUBSCRIBED`).
+  if (row.ims_subscribed === false) return 'Abonné sans DNN ims';
+  if (busy) return 'Run en cours';
   return '';
 }
 
 /** A capture failure as published by Control 0.39.19 (`error`, `error_class`,
  * `exit_code` / `exit_signal`): codes, classes and numbers only. */
 export function captureFailureText(detail: Record<string, unknown>): string | null {
-  return typeof detail.error === 'string' ? detail.error : null;
+  if (typeof detail.error !== 'string') return null;
+  const parts = [detail.error];
+  if (typeof detail.error_class === 'string') parts.push(`classe ${detail.error_class}`);
+  if (typeof detail.exit_code === 'number') parts.push(`code ${detail.exit_code}`);
+  if (typeof detail.exit_signal === 'number') parts.push(`signal ${detail.exit_signal}`);
+  return parts.join(' · ');
 }
 
 /** Live grant on both UEs (15 min), then `simple-voice-call` on [caller, callee]. */

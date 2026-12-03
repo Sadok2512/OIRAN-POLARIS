@@ -9,7 +9,7 @@ import { Link } from 'react-router-dom';
 import { Card, PageHeader } from '@/components/mockup';
 import { useUes } from '@/data/queries';
 import { useCloneScenarioDefinition, useCreateScenarioDefinition, useScenarioDefinitions } from '@/data/scenarioApi';
-import { polarisApi } from '@/data/polarisClient';
+import { startVoiceCall } from './labCall';
 import { useCreateLiveGrant } from '@/data/liveGrantApi';
 import type { WireScenarioDefinition, WireScenarioStep } from '@/scenarios/wireCodec';
 import { enterQuiet } from '@/data/quietMode';
@@ -147,15 +147,10 @@ export function LabScenariosPage() {
     enterQuiet(90_000); // two UE starts + IMS + call: keep the API cgroup quiet
     let phase = 'autorisation live';
     try {
-      await grant.mutateAsync({ ue_ids: [callA, callB], duration_minutes: 15 });
-      phase = 'démarrage du scénario';
-      setMsg('Autorisation créée · lancement de l’appel…');
-      const job = await polarisApi<{ job_id: string; state: string }>('/scenarios/start', {
-        method: 'POST',
-        body: JSON.stringify({
-          scenario_definition_id: 'simple-voice-call',
-          ue_ids: [callA, callB],
-        }),
+      // 0.39.20 — same call as « Appeler… » on a UE row (labCall.ts).
+      const job = await startVoiceCall(grant.mutateAsync, callA, callB, (p) => {
+        phase = p;
+        if (p === 'démarrage du scénario') setMsg('Autorisation créée · lancement de l’appel…');
       });
       setMsg(`Appel ${callA} → ${callB} lancé (job ${job.job_id}). Suivi : clique sur ${callA} ou ${callB}.`);
     } catch (error) {
