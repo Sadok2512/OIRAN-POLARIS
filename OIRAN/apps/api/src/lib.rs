@@ -13097,6 +13097,55 @@ mod tests {
             .any(|item| item["fields"].is_array() && item["source"] != "session_identifiers"));
     }
 
+    /// 2.30.0 (A7) — `/events/:id` et `/sessions/:id/callflow` servent le
+    /// NAS enfant sous l'IE NAS-PDU de son InitialUEMessage.
+    #[tokio::test]
+    async fn ngap_detail_and_callflow_show_the_nested_nas_2_30_0() {
+        let fixture = state();
+        let raw = flow_value_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let initial = raw["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["message_name"] == "InitialUEMessage")
+            .expect("InitialUEMessage dans le fixture")
+            .clone();
+        let has_nested = |event: &Value| {
+            event["decoded_ie_tree"].as_array().is_some_and(|tree| {
+                tree.iter().any(|ie| {
+                    ie["name"] == "NAS-PDU"
+                        && ie["fields"].as_array().is_some_and(|fields| {
+                            fields.iter().any(|field| {
+                                field["name"] == "NAS message"
+                                    && field["value"] == "Registration Request"
+                            })
+                        })
+                })
+            })
+        };
+        let id = initial["event_id"].as_str().unwrap();
+        let detail = router(fixture.clone(), None)
+            .oneshot(req(&format!("/api/v1/events/{id}"), false))
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        assert!(has_nested(&json_body(detail).await["data"]));
+        let flow = router(fixture, None)
+            .oneshot(req(
+                "/api/v1/sessions/5g-UE-A-pdu-1/callflow?limit=500",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(flow.status(), StatusCode::OK);
+        let body = json_body(flow).await;
+        assert!(body["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["event_id"] == id && has_nested(event)));
+    }
+
     /// 2.29.0 (relecture CLAUDE1 7389500787) — `/packets` sert l'arbre sous
     /// `information_elements` : il est lisible lui aussi.
     #[tokio::test]

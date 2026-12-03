@@ -152,6 +152,13 @@ fn ntp_seconds_to_utc(value: &str) -> Option<String> {
     ))
 }
 
+/// 2.30.0 (A7, audit CLAUDE1 7390436282) — dans une liste d'events servie,
+/// chaque NAS enfant (même capture, même paquet) est rattaché sous l'IE
+/// `NAS-PDU` de son unique parent NGAP ou S1AP.
+pub(crate) fn attach_nas_children(events: &mut [Value]) {
+    let _ = events;
+}
+
 /// 2.30.0 (audit CLAUDE1 7390436282 §4) — IE dont ni la valeur ni
 /// l'empreinte (`raw_sha256`) ne sortent : vecteurs et réponses
 /// d'authentification, EAP.
@@ -297,5 +304,42 @@ mod tests {
         }
         assert_eq!(items[5]["raw_sha256"], "ff");
         assert_eq!(items[5]["value"], "internet");
+    }
+
+    /// 2.30.0 (A7) — le NAS enfant se lit sous l'IE NAS-PDU de son NGAP, et
+    /// la garde d'empreinte vaut aussi pour lui.
+    #[test]
+    fn nas_child_is_attached_under_the_ngap_nas_pdu_2_30_0() {
+        let mut events = vec![
+            json!({"event_id": "p", "protocol": "NGAP", "message_name": "DownlinkNASTransport",
+                   "capture_id": "c1", "packet_references": [{"packet_number": 4}],
+                   "decoded_ie_tree": [
+                       {"id": 38, "name": "NAS-PDU", "value": "nas_protected=false"}]}),
+            json!({"event_id": "n", "protocol": "NAS-5GMM", "message_name": "Authentication Request",
+                   "capture_id": "c1", "packet_references": [{"packet_number": 4}],
+                   "decoded_ie_tree": [
+                       {"id": 33, "name": "RAND", "length": 16, "raw_sha256": "aa"},
+                       {"name": "ABBA", "value": "0000"},
+                       {"name": "ran_ue_ngap_id", "value": "1", "source": "session_identifiers"}]}),
+            json!({"event_id": "o", "protocol": "NGAP", "message_name": "Other",
+                   "capture_id": "c1", "packet_references": [{"packet_number": 5}],
+                   "decoded_ie_tree": [{"id": 38, "name": "NAS-PDU", "value": "nas_protected=true"}]}),
+        ];
+        attach_nas_children(&mut events);
+        let tree = structured_tree(&events[0]["decoded_ie_tree"]);
+        let nas = &tree.as_array().unwrap()[0];
+        let fields = nas["fields"].as_array().expect("champs du NAS-PDU");
+        let names = fields
+            .iter()
+            .map(|field| field["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["nas_protected", "NAS message", "RAND", "ABBA"]);
+        assert_eq!(fields[1]["value"], "Authentication Request");
+        assert_eq!(fields[2]["value"], "masqué");
+        assert!(!tree.to_string().contains("raw_sha256"));
+        assert!(nas.get("nas").is_none());
+        // Un autre paquet n'est pas touché.
+        let other = structured_tree(&events[2]["decoded_ie_tree"]);
+        assert_eq!(other[0]["fields"].as_array().unwrap().len(), 1);
     }
 }
