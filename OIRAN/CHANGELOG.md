@@ -25,6 +25,7 @@
 - **To follow on this branch, declared**:
   - (d) NEA0, only with ANR1's reading and the cœur's GO;
   - stored events keep the old IE readings (D1 to D3) until re-decoded. This is OPEN, and the read path cannot rebuild them since the octets are not stored.
+  - stored events also keep the **swapped names** of 0x58 and 0x5a (« Authentication Result » for a reject, and the reverse) until re-decoded. This is OPEN (relecture CLAUDE1 7390889398). No consumer of these strings outside `decoder-nas`.
 - Versions: `decoder-nas` 0.4.3 → 0.4.4 (in `OIRAN/Cargo.lock` and `OIRAN/vtap/Cargo.lock`, one version line each, edited by hand) and `oiran-api` 2.30.0.
 - Guards, red at the proof `test(oiran-api, decoder-nas): proof 2.30.0`:
   - `pdu_session_establishment_accept_reads_session_ambr_then_optionals_2_30_0`;
