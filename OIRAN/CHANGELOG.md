@@ -1,5 +1,22 @@
 # Changelog
 
+## oiran-api 2.28.0 (in progress) — LT-H lot 3: a trace armed on an already-attached UE emits its ring history as `history` (order #13 7381613289)
+
+- **The need (Sadok, 03/12 14:27Z).** A trace on an already-attached UE showed throughput but **0 message**. The seeding (2.21.105) relearned the attachment state from the ring **without emitting** anything, so the attachment call flow was never visible.
+- **Change.** During the seeding, a signalling event that is **attached to the trace's subscriber**, by the same rule as live, is emitted as an SSE event **`history`**: the same payload as a `message`, plus `historical: true`, with the same masking of foreign pseudonyms and equipment. It is also kept in the trace call flow (`/live/traces/:id/callflow`).
+  - Excluded: G-PDU (never a message) and RTP flows (live revisions).
+  - Deduplicated with the live path by `(capture_id, packet, event_id)`.
+- **Unchanged.** The live `message` events, the `messages` counter and the `created_at` filter of the live path.
+- **Buffer.** `history` has its own class (`MAX_HISTORY_EVENTS` = 400). Live traffic never evicts it, and it takes nothing from live traffic's 2,000.
+- **Counter.** `seed.events_emitted` (in `stats`).
+- **Web.** The live page has to listen to `history`; p900 2.8.20, not yet posed, will receive this listener.
+- **Existing tests adapted**, because the seeding contract changes on purpose. Three assertions said « the seeding emits nothing »; they now say « the seeding emits only `history` »:
+  - `gpdu_rejected_when_pdu_session_established_before_trace_2_21_105`;
+  - `seed_alone_learns_the_ue_ip_and_attaches_the_register_2_21_136`;
+  - `five_real_subscribers_on_one_gnb_each_trace_holds_only_its_subscriber_2_21_124`, which gains a guard that no other subscriber's pseudonym appears in the history.
+- Guard, red at the proof `test(oiran-api): proof 2.28.0 LT-H lot 3`: `seeded_subscriber_messages_are_emitted_as_historical_lth3`. It checks the subscriber's 2 messages emitted, the other subscriber's message never emitted, `messages` = 0 and `events_emitted` = 2, and that after 2,050 live messages the 2 history events are still in the buffer (guard 3e).
+- Version: the single 2.28.0 bump comes with the last LT-H lot (plan 7359474113). Crates are unchanged here.
+
 ## oiran-api 2.27.2 — the dissect route is cut: 410 `DISSECT_DISABLED_SECURITY`, tshark never launched (order #13 7360123658)
 
 - Security, absolute priority. `GET /api/v1/packets/:capture_id/:packet_number/dissect` (the web **Hex** tab) served raw `tshark -V` with no sanitizing: it could expose RAND, AUTN, RES*/XRES*, KAUSF, KSEAF, Diameter AIA vectors and clear identities. The p900 UI is open to every operator. Audit CLAUDE2 #13 7359827124, CLAUDE1 7359868641.

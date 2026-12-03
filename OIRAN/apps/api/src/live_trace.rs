@@ -1076,6 +1076,10 @@ impl BufferClass {
         match kind {
             "throughput" => Self::Throughput,
             "stats" => Self::Stats,
+            // LT-H lot 3 — les messages HISTORIQUE ont leur propre classe,
+            // `MAX_HISTORY_EVENTS` au plus : le direct ne les évince pas,
+            // et ils ne prennent rien au direct.
+            "history" => Self::History,
             _ => Self::Signalling,
         }
     }
@@ -3679,10 +3683,58 @@ impl LiveTraceRegistry {
                 state.ended_sip_call_ids.clear();
             }
             if seed_only {
-                // Amorçage : l'état de rattachement est appris, rien
-                // n'est émis ni compté comme message.
+                // Amorçage : l'état de rattachement est appris ; rien n'est
+                // compté comme message direct.
                 state.trace.seed.events_learned =
                     state.trace.seed.events_learned.saturating_add(1);
+                // LT-H lot 3 (cœur #13 7381613289) — un message de
+                // signalisation de l'abonné relu dans l'anneau est émis en
+                // event SSE `history` (même forme qu'un `message`, plus
+                // `historical: true`), dans sa propre classe du tampon : le
+                // call flow d'attachement d'un UE déjà connecté. Le direct
+                // (`message`, compteur `messages`) ne change pas. Ni G-PDU
+                // (jamais un message), ni flux RTP (révisions du direct).
+                // Le filtre du direct (`created_at`) ne change pas.
+                if !is_gpdu_data && !is_rtp {
+                    let packet = event
+                        .packet_references
+                        .first()
+                        .map(|p| p.packet_number)
+                        .unwrap_or(0);
+                    let message_key = (event.capture_id.clone(), packet, event.event_id.clone());
+                    if state.seen.insert(message_key) {
+                        let mut payload = trace_message_payload(event, &value, packet, false);
+                        payload["historical"] = json!(true);
+                        let equipment: BTreeSet<String> = ev_equipment_pseudonyms
+                            .iter()
+                            .cloned()
+                            .chain(state.equipment_keys.iter().cloned())
+                            .collect();
+                        let masked = mask_trace_message(
+                            &mut payload,
+                            &foreign_on_event,
+                            &equipment,
+                            sip_side_inferred,
+                        );
+                        if masked > 0 {
+                            state.trace.masked_foreign_pseudonyms = state
+                                .trace
+                                .masked_foreign_pseudonyms
+                                .saturating_add(masked as u64);
+                        }
+                        state.next_id += 1;
+                        let item = BufferedEvent {
+                            id: state.next_id,
+                            kind: "history".into(),
+                            payload,
+                        };
+                        state.buffer(item.clone());
+                        state.keep_signalling(event, false, foreign_on_event.clone());
+                        state.trace.seed.events_emitted =
+                            state.trace.seed.events_emitted.saturating_add(1);
+                        let _ = state.tx.send(item);
+                    }
+                }
                 continue;
             }
             let packet = event
@@ -5856,7 +5908,18 @@ mod tests {
             assert_eq!(s.trace.seed.events_learned, 2);
             assert!(s.trace.seed.done);
             assert_eq!(s.trace.messages, 0, "l'amorçage n'émet aucun message");
-            assert!(s.events.is_empty(), "l'amorçage ne met rien dans le tampon SSE");
+            // LT-H lot 3 (cœur #13 7381613289) — test adapté : l'amorçage
+            // émet désormais l'historique de l'abonné (`history`), et rien
+            // d'autre. Avant : tampon vide.
+            assert_eq!(
+                s.events.iter().filter(|e| e.kind == "history").count(),
+                2,
+                "l'historique de l'abonné est émis"
+            );
+            assert!(
+                s.events.iter().all(|e| e.kind == "history"),
+                "l'amorçage ne met que de l'historique dans le tampon SSE"
+            );
             assert!(s.tunnel_teids.contains("0xf1240001"), "TEID UL appris");
             assert!(s.tunnel_teids.contains("0xf1240002"), "TEID DL appris");
             assert!(s.seids.contains("0x0000000000001001"), "SEID appris par tunnel");
@@ -9149,7 +9212,12 @@ mod tests {
             let traces = r.traces.lock().unwrap();
             for k in 0..subs.len() {
                 let t = &traces[&format!("t{k}")];
-                assert!(t.events.is_empty(), "l'amorçage n'émet rien");
+                // LT-H lot 3 — test adapté : l'amorçage n'émet que de
+                // l'historique (`history`). Avant : rien.
+                assert!(
+                    t.events.iter().all(|e| e.kind == "history"),
+                    "l'amorçage n'émet que de l'historique"
+                );
                 assert!(t.ue_ip_keys.contains_key(&ue_ip_of[k]), "trace {k} : IP de son UE apprise à l'amorçage");
                 for (o, ip) in ue_ip_of.iter().enumerate() {
                     if o != k {
@@ -10045,7 +10113,31 @@ mod tests {
             registry.finish_seed(&SeedReport::default());
             let traces = registry.traces.lock().unwrap();
             let t = &traces["t"];
-            assert!(t.trace.seed.events_learned > 0 && t.events.is_empty());
+            // LT-H lot 3 — test adapté : l'amorçage n'émet que de
+            // l'historique, et jamais rien d'un autre abonné (garde ajoutée).
+            assert!(t.trace.seed.events_learned > 0);
+            assert!(t.events.iter().all(|e| e.kind == "history"));
+            // Même critère que le direct (2) ci-dessous : aucun event émis
+            // en historique ne porte le pseudonyme d'un autre abonné.
+            let emitted: HashSet<String> = t
+                .events
+                .iter()
+                .filter_map(|e| e.payload["event_id"].as_str().map(str::to_owned))
+                .collect();
+            let foreign_history: Vec<String> = events
+                .iter()
+                .filter(|e| emitted.contains(&e.event_id))
+                .filter(|e| {
+                    e.session_identifiers
+                        .iter()
+                        .any(|id| all_pseudonyms.contains(&id.value) && !own.contains(&id.value))
+                })
+                .map(|e| format!("{}:{}", e.interface, e.message_name))
+                .collect();
+            assert!(
+                foreign_history.is_empty(),
+                "amorçage : historique d'un autre abonné : {foreign_history:?}"
+            );
             for other in all_pseudonyms.iter().filter(|other| !own.contains(*other)) {
                 assert!(!t.match_keys.contains(other), "amorçage : pseudonyme tiers appris");
             }
