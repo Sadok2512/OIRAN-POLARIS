@@ -23992,59 +23992,6 @@ mod tests {
         assert_eq!(builds(), steady + 3, "aucune reconstruction de plus une fois la nouvelle signature en cache");
         fs::remove_dir_all(capture_root).ok();
     }
-}
-
-#[cfg(test)]
-mod suci_null_scheme_tests {
-    use super::supi_from_null_scheme_suci;
-
-    #[test]
-    fn rebuilds_supi_from_anr1_frame_1217_shape() {
-        // ANR1 #10 6894182928 : type_id=1, supi_fmt=0, scheme_id=0, MCC 001, MNC 01, MSIN 10 digits.
-        assert_eq!(
-            supi_from_null_scheme_suci("0", "0", "001", "01", "0000000201").as_deref(),
-            Some("001010000000201")
-        );
-        // aggregated fields keep the first occurrence
-        assert_eq!(
-            supi_from_null_scheme_suci("0", "0", "001,208", "01,93", "0000000201").as_deref(),
-            Some("001010000000201")
-        );
-    }
-
-    #[test]
-    fn refuses_ciphered_or_non_imsi_suci() {
-        assert_eq!(
-            supi_from_null_scheme_suci("0", "1", "001", "01", "0000000201"),
-            None
-        ); // ECIES profile A
-        assert_eq!(
-            supi_from_null_scheme_suci("1", "0", "001", "01", "0000000201"),
-            None
-        ); // NAI
-        assert_eq!(supi_from_null_scheme_suci("", "", "", "", ""), None);
-        assert_eq!(supi_from_null_scheme_suci("0", "0", "001", "01", ""), None);
-    }
-}
-
-#[cfg(test)]
-mod tshark_field_list_tests {
-    use super::{parse_tshark_field_list, IDENTITY_TSHARK_FIELDS};
-
-    #[test]
-    fn keeps_only_fields_known_by_this_tshark() {
-        // TShark 3.6.2 shape: no nas-5gs.mm.suci.* (CLAUDE DEVMAT #10 6895890080).
-        let listing = "P\tNAS-5GS\tnas-5gs\nF\tIMSI\te212.imsi\tFT_STRING\te212\nF\tMCC\te212.mcc\tFT_UINT16\te212\nF\tFrame\tframe.number\tFT_UINT32\tframe\n";
-        let known = parse_tshark_field_list(listing);
-        assert!(known.contains("e212.imsi") && known.contains("frame.number"));
-        assert!(!known.contains("nas-5gs.mm.suci.msin"));
-        let requested: Vec<&str> = IDENTITY_TSHARK_FIELDS
-            .iter()
-            .copied()
-            .filter(|f| known.contains(*f))
-            .collect();
-        assert_eq!(requested, vec!["frame.number", "e212.imsi", "e212.mcc"]);
-    }
 
     /// 2.29.1 (cœur #13 7392670312 §3(c), CLAUDE1 7392690456) — `-Y` ne borne
     /// pas la lecture : tshark dissèque tout le fichier. `-c <rang>` l'arrête
@@ -24111,5 +24058,58 @@ mod tshark_field_list_tests {
             decoded_session_scope(&fixture, None, Some("inconnu")).unwrap(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod suci_null_scheme_tests {
+    use super::supi_from_null_scheme_suci;
+
+    #[test]
+    fn rebuilds_supi_from_anr1_frame_1217_shape() {
+        // ANR1 #10 6894182928 : type_id=1, supi_fmt=0, scheme_id=0, MCC 001, MNC 01, MSIN 10 digits.
+        assert_eq!(
+            supi_from_null_scheme_suci("0", "0", "001", "01", "0000000201").as_deref(),
+            Some("001010000000201")
+        );
+        // aggregated fields keep the first occurrence
+        assert_eq!(
+            supi_from_null_scheme_suci("0", "0", "001,208", "01,93", "0000000201").as_deref(),
+            Some("001010000000201")
+        );
+    }
+
+    #[test]
+    fn refuses_ciphered_or_non_imsi_suci() {
+        assert_eq!(
+            supi_from_null_scheme_suci("0", "1", "001", "01", "0000000201"),
+            None
+        ); // ECIES profile A
+        assert_eq!(
+            supi_from_null_scheme_suci("1", "0", "001", "01", "0000000201"),
+            None
+        ); // NAI
+        assert_eq!(supi_from_null_scheme_suci("", "", "", "", ""), None);
+        assert_eq!(supi_from_null_scheme_suci("0", "0", "001", "01", ""), None);
+    }
+}
+
+#[cfg(test)]
+mod tshark_field_list_tests {
+    use super::{parse_tshark_field_list, IDENTITY_TSHARK_FIELDS};
+
+    #[test]
+    fn keeps_only_fields_known_by_this_tshark() {
+        // TShark 3.6.2 shape: no nas-5gs.mm.suci.* (CLAUDE DEVMAT #10 6895890080).
+        let listing = "P\tNAS-5GS\tnas-5gs\nF\tIMSI\te212.imsi\tFT_STRING\te212\nF\tMCC\te212.mcc\tFT_UINT16\te212\nF\tFrame\tframe.number\tFT_UINT32\tframe\n";
+        let known = parse_tshark_field_list(listing);
+        assert!(known.contains("e212.imsi") && known.contains("frame.number"));
+        assert!(!known.contains("nas-5gs.mm.suci.msin"));
+        let requested: Vec<&str> = IDENTITY_TSHARK_FIELDS
+            .iter()
+            .copied()
+            .filter(|f| known.contains(*f))
+            .collect();
+        assert_eq!(requested, vec!["frame.number", "e212.imsi", "e212.mcc"]);
     }
 }
