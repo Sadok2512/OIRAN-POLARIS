@@ -669,39 +669,160 @@ fn is_key_sized_hex(value: &str) -> bool {
     (compact.len() == 64 || compact.len() == 128) && compact.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// 2.28.1 (ANR2 OIRAN-POLARIS #13 7387431798, FAIL du gate 2.28.0) — le
-/// refus ne repose plus sur la seule dissection tshark. `events` : chaque
-/// event de l'Analyzer qui référence ce paquet (`packet_value_for`).
-/// `stream_paths` : les `(http2.streamid, :path)` des trames HEADERS des
-/// flux de ce paquet, lus par un second passage tshark sur la même capture.
+/// 2.28.1 (ANR2 OIRAN-POLARIS #13 7387431798, FAIL du gate 2.28.0 ; cœur
+/// 7387482440 §1) — le refus ne repose plus sur la seule dissection tshark
+/// du paquet. `events` : chaque event de l'Analyzer qui référence ce paquet
+/// (`packet_value_for`). `stream_paths` : les `(http2.streamid, :path)` des
+/// trames HEADERS des flux de ce paquet, lus par un second passage tshark
+/// sur la même capture.
 pub(crate) fn decoded_view_for(
     tshark_json: &Value,
     key: &PseudonymKey,
     events: &[Value],
     stream_paths: &[(u64, String)],
 ) -> DecodeOutcome {
-    let _ = (events, stream_paths);
+    // 1. Un seul event d'authentification parmi ceux du paquet suffit.
+    if let Some(reason) = events.iter().find_map(event_refusal) {
+        return DecodeOutcome::Refused(reason);
+    }
+    // 2. Fail-closed : un SBI que tshark n'a pas disséqué en HTTP/2 (port
+    //    non déclaré, préface ou table HPACK absentes en milieu de flux)
+    //    ne sort jamais, même vide.
+    let sbi = events.iter().any(|event| {
+        event["protocol"].as_str() == Some("SBI-HTTP2")
+            || event["interface"].as_str() == Some("SBI")
+    });
+    let (_, streams) = sbi_streams(tshark_json);
+    if sbi && streams.is_empty() && !has_http2_layer(tshark_json) {
+        return DecodeOutcome::Refused("SBI_NOT_DISSECTED");
+    }
+    // 3. Refus par le flux entier : chaque flux du paquet doit avoir un
+    //    `:path` résoluble, et aucun ne doit viser un service refusé.
+    for stream in &streams {
+        let mut paths = stream_paths
+            .iter()
+            .filter(|(id, _)| id == stream)
+            .map(|(_, path)| path.to_ascii_lowercase())
+            .peekable();
+        if paths.peek().is_none() {
+            return DecodeOutcome::Refused("SBI_PATH_UNRESOLVED");
+        }
+        if paths.any(|path| {
+            REFUSED_SBI_SERVICES
+                .iter()
+                .chain(REFUSED_SBI_PATH_TOKENS)
+                .any(|service| path.contains(service))
+        }) {
+            return DecodeOutcome::Refused("SBI_AUTHENTICATION_SERVICE");
+        }
+    }
+    // 4. Le refus et la garde par les champs tshark, inchangés.
     decoded_view(tshark_json, key)
 }
 
-/// `(tcp.stream, flux HTTP/2 non nuls)` du paquet, pour le second passage.
-pub(crate) fn sbi_streams(tshark_json: &Value) -> (Option<u64>, Vec<u64>) {
-    let _ = tshark_json;
-    (None, Vec::new())
-}
-
-/// Les couples `(http2.streamid, http2.headers.path)` d'une sortie tshark
-/// JSON, appariés trame par trame.
-pub(crate) fn stream_paths_from(tshark_json: &Value) -> Vec<(u64, String)> {
-    let _ = tshark_json;
-    Vec::new()
-}
+/// Segments de chemin d'authentification, en plus des services refusés.
+const REFUSED_SBI_PATH_TOKENS: &[&str] = &["ue-authentications", "generate-auth-data"];
 
 /// Refus d'après l'event de l'Analyzer (son propre décodage, état HPACK
 /// compris), sans aucune valeur.
 pub(crate) fn event_refusal(event: &Value) -> Option<&'static str> {
-    let _ = event;
+    let name = event["message_name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let tree = &event["information_elements"];
+    let tree_text = tree.to_string().to_ascii_lowercase();
+    if REFUSED_SBI_SERVICES
+        .iter()
+        .chain(REFUSED_SBI_PATH_TOKENS)
+        .any(|service| name.contains(service) || tree_text.contains(service))
+    {
+        return Some("SBI_AUTHENTICATION_SERVICE");
+    }
+    if name.contains("authentication") || name.contains("auth-data") {
+        return Some("EVENT_AUTHENTICATION");
+    }
+    if has_refused_json_key(tree) {
+        return Some("SBI_AUTHENTICATION_BODY");
+    }
     None
+}
+
+fn has_refused_json_key(node: &Value) -> bool {
+    match node {
+        Value::Object(map) => map.iter().any(|(name, value)| {
+            REFUSED_JSON_KEYS.contains(&name.to_ascii_lowercase().as_str())
+                || has_refused_json_key(value)
+        }),
+        Value::Array(items) => items.iter().any(has_refused_json_key),
+        _ => false,
+    }
+}
+
+fn has_http2_layer(tshark_json: &Value) -> bool {
+    packet_layers(tshark_json).is_some_and(|layers| layers.contains_key("http2"))
+}
+
+/// `(tcp.stream, flux HTTP/2 non nuls)` du paquet, pour le second passage.
+/// Le flux 0 (SETTINGS, PING, WINDOW_UPDATE de connexion) n'a jamais de
+/// `:path`.
+pub(crate) fn sbi_streams(tshark_json: &Value) -> (Option<u64>, Vec<u64>) {
+    let Some(layers) = packet_layers(tshark_json) else {
+        return (None, Vec::new());
+    };
+    let mut tcp = Vec::new();
+    if let Some(tree) = layers.get("tcp") {
+        leaves(tree, &mut tcp);
+    }
+    let tcp_stream = tcp
+        .iter()
+        .find(|(name, _)| *name == "tcp.stream")
+        .and_then(|(_, value)| numeric(value));
+    let mut http2 = Vec::new();
+    if let Some(tree) = layers.get("http2") {
+        leaves(tree, &mut http2);
+    }
+    let mut streams = http2
+        .iter()
+        .filter(|(name, _)| *name == "http2.streamid")
+        .filter_map(|(_, value)| numeric(value))
+        .filter(|id| *id != 0)
+        .collect::<Vec<_>>();
+    streams.sort_unstable();
+    streams.dedup();
+    (tcp_stream, streams)
+}
+
+/// Les couples `(http2.streamid, http2.headers.path)` d'une sortie tshark
+/// JSON, appariés trame par trame : chaque objet qui porte directement un
+/// `http2.streamid` donne ses `:path`, et seulement les siens.
+pub(crate) fn stream_paths_from(tshark_json: &Value) -> Vec<(u64, String)> {
+    fn frames(node: &Value, out: &mut Vec<(u64, String)>) {
+        match node {
+            Value::Object(map) => {
+                if let Some(id) = map
+                    .get("http2.streamid")
+                    .and_then(Value::as_str)
+                    .and_then(numeric)
+                {
+                    let mut all = Vec::new();
+                    leaves(node, &mut all);
+                    out.extend(
+                        all.into_iter()
+                            .filter(|(name, _)| *name == "http2.headers.path")
+                            .map(|(_, path)| (id, path.to_owned())),
+                    );
+                    return;
+                }
+                map.values().for_each(|value| frames(value, out));
+            }
+            Value::Array(items) => items.iter().for_each(|item| frames(item, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    frames(tshark_json, &mut out);
+    out
 }
 
 #[cfg(test)]

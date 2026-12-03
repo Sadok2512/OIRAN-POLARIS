@@ -10367,15 +10367,32 @@ fn packet_decoded_blocking(
             Ok(resolved) => resolved,
             Err(response) => return response,
         };
+    // 2.28.1 (ANR2 #13 7387431798) — tous les events de l'Analyzer qui
+    // référencent ce paquet : le refus ne dépend plus de la seule dissection.
+    let mut events = Vec::new();
+    if let Err(response) =
+        for_each_packet_reference(state, dataset_id, None, |_, _, _, event, reference| {
+            if event["capture_id"] == capture_id
+                && reference["packet_number"].as_u64().unwrap_or(0) == packet_number
+            {
+                events.push(packet_value_for(event, reference));
+            }
+            true
+        })
+    {
+        return response;
+    }
     let filter = format!("frame.number == {rank}");
     let mut command = Command::new("tshark");
-    command.arg("-n");
+    // Le SBI du lab est en HTTP/2 clair sur TCP 7777, port que tshark ne
+    // dissèque pas de lui-même.
+    command.args(["-n", "-d", "tcp.port==7777,http2"]);
     if tshark_nas_null_decipher_supported() {
         command.args(["-o", "nas-5gs.null_decipher:TRUE"]);
     }
     let result = command
         .arg("-r")
-        .arg(source)
+        .arg(&source)
         .args(["-Y", &filter, "-T", "json", "--no-duplicate-keys"])
         .output();
     let Ok(result) = result else {
@@ -10414,7 +10431,34 @@ fn packet_decoded_blocking(
         );
     }
     let key = state.inner.capture_manager.pseudonym_key();
-    let outcome = decoded_view::decoded_view(&tshark_json, &key);
+    // 2.28.1 (cœur #13 7387482440 §1) — refus par le flux HTTP/2 entier :
+    // un second passage tshark, sur la même capture, lit les `:path` des
+    // trames HEADERS des flux de ce paquet. Échec du passage : aucun chemin,
+    // donc refus par défaut (`SBI_PATH_UNRESOLVED`).
+    let (tcp_stream, streams) = decoded_view::sbi_streams(&tshark_json);
+    let mut stream_paths = Vec::new();
+    if let (Some(tcp_stream), false) = (tcp_stream, streams.is_empty()) {
+        let ids = streams
+            .iter()
+            .map(|id| format!("http2.streamid == {id}"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        let filter = format!("tcp.stream == {tcp_stream} && ({ids}) && http2.headers.path");
+        let second = Command::new("tshark")
+            .args(["-n", "-d", "tcp.port==7777,http2"])
+            .arg("-r")
+            .arg(&source)
+            .args(["-Y", &filter, "-T", "json", "--no-duplicate-keys"])
+            .output();
+        if let Ok(second) = second {
+            if second.status.success() && second.stdout.len() <= 8 * 1024 * 1024 {
+                if let Ok(json) = serde_json::from_slice::<Value>(&second.stdout) {
+                    stream_paths = decoded_view::stream_paths_from(&json);
+                }
+            }
+        }
+    }
+    let outcome = decoded_view::decoded_view_for(&tshark_json, &key, &events, &stream_paths);
     decoded_response(outcome, capture_id, packet_number, &packet["event_id"])
 }
 

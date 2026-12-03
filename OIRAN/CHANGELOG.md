@@ -1,5 +1,32 @@
 # Changelog
 
+## oiran-api 2.28.1 — `/decoded` refuses every frame of an authentication HTTP/2 stream, and every packet an Analyzer event marks as authentication; an SBI frame without a resolvable `:path` never comes out (gate FAIL ANR2 #13 7387431798, order 7387482440 §1)
+
+- **The defect, in my P-0 lot.** At the 2.28.0 gate, 3 `GET /decoded` of `nudm-ueau … generate-auth-data` packets answered **200** instead of 403. The refusal was per packet and read tshark's fields only:
+  - a **response** (HEADERS `:status`, or DATA) never carries `:path` in HTTP/2;
+  - tshark may also not dissect the lab SBI as HTTP/2 at all (TCP **7777**, long-lived connections whose preface is in an earlier segment).
+  - The P-0 guards were all on synthetic tshark output already dissected as a request; I had not checked what the lab frames look like.
+  - No value is expected to have leaked, since `http2.data.data`, `tcp` and `data` are not on the allowlist, but the refusal must be guaranteed. Which case it was stays OPEN until the class reading of CLAUDE1 7387476498.
+- **Change** (`decoded_view_for`), in this order:
+  1. **Analyzer events.** Every event that references the packet is read, not only the first owner. Each of these gives 403 `DECODE_REFUSED_AUTH_VECTOR`:
+     - a refused SBI service or path segment (`nudm-ueau`, `nausf-auth`, `ue-authentications`, `generate-auth-data`) in its name or decoded tree;
+     - a message name with `authentication` or `auth-data` (NAS, Diameter AIR/AIA);
+     - a refused JSON key anywhere in its tree.
+  2. **SBI not dissected.** An SBI event, with no `http2` layer from tshark: 403.
+  3. **Whole HTTP/2 stream.** For each non-zero `http2.streamid` of the packet, a second tshark pass on the same capture (`tcp.stream == S && http2.streamid == N && http2.headers.path`, JSON) pairs each HEADERS frame's `:path` with its stream (`stream_paths_from`). A refused service or segment in one `:path` of the stream gives 403. **A stream with no resolvable `:path` gives 403 (`SBI_PATH_UNRESOLVED`)**, and so does a failed second pass.
+  4. The tshark-field refusal and the anti-key guard of 2.28.0, unchanged.
+- tshark is run with `-d tcp.port==7777,http2`, so lab SBI is dissected when tshark can.
+- **Cost, declared**:
+  - one more pass over the packet references (`for_each_packet_reference`), to collect every event of the packet;
+  - for an HTTP/2 packet, one more tshark run over the capture file, limited by its display filter.
+- Guards, red at the proof `test(oiran-api): proof 2.28.1`:
+  - `sbi_authentication_is_refused_even_when_tshark_sees_only_data_2_28_1`;
+  - `one_authentication_event_among_several_refuses_the_packet_2_28_1`;
+  - `every_frame_of_an_authentication_stream_is_refused_2_28_1`: DATA alone and response HEADERS of a `generate-auth-data` stream refused; a stream without `:path` refused; an ordinary `nudm-sdm` stream served;
+  - `stream_paths_are_paired_frame_by_frame_2_28_1`.
+  - Mutation: drop step 3 (per-packet refusal only), and the DATA and response frames turn red.
+- **NGAP « no pseudonym »** (gate observation): expected outside a SUCI. Of the allowlisted NGAP fields, only `nas_5gs.mm.suci.msin` and `e212.imsi` / `e212.assoc.imsi` are subscriber identities (CLAUDE1 7387512850). The gate sample must be an `InitialUEMessage` carrying a Registration Request with SUCI.
+
 ## oiran-api 2.28.0 — integration of P-0 (decoded payload, `GET /events/:id` served during publication) and LT-H lot 3 (history at arming) (order #13 7382223291 §3)
 
 - Branch `release/oiran-2.28.0` from 2.27.2 `4482908`, by **merge, no rebase**: `fix/oiran-2.28.0-p0-decoded` `0b3e468`, then `feat/oiran-2.28.0-lth3-history` `f3c99ca`. The only conflict was this changelog; no code conflict.
