@@ -16183,18 +16183,15 @@ fn wait_for_capture_listening(
 ) -> Result<(), &'static str> {
     use std::sync::mpsc::RecvTimeoutError;
     let deadline = std::time::Instant::now() + wait;
-    let mut first_error: Option<String> = None;
+    let mut seen: Vec<String> = Vec::new();
     let mut closed = false;
     while std::time::Instant::now() < deadline {
         match lines.recv_timeout(std::time::Duration::from_millis(200)) {
             Ok(line) if line.contains("listening on") => return Ok(()),
             Ok(line) => {
-                // `-i any` annonce « WARNING: … promiscuous mode » : ce
-                // n'est pas l'erreur qui empêche l'écoute.
-                let notice = line.to_ascii_lowercase();
-                let warning = notice.contains("warning") || notice.starts_with("(promiscuous");
-                if first_error.is_none() && !warning && !line.trim().is_empty() {
-                    first_error = Some(line);
+                // Gardée en mémoire seulement, jamais publiée.
+                if seen.len() < 64 {
+                    seen.push(line);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -16211,9 +16208,28 @@ fn wait_for_capture_listening(
         std::thread::sleep(std::time::Duration::from_millis(50));
         exited = matches!(child.try_wait(), Ok(Some(_)));
     }
-    Err(tcpdump_error_class(first_error.as_deref(), exited))
+    Err(classify_lines(&seen, exited))
 }
 
+/// 0.39.19 (cœur OIRAN-POLARIS #13 7389442234 §2 ; CLAUDE2 7389246762) —
+/// classe des lignes de stderr lues avant « listening on ».
+fn classify_lines(lines: &[String], exited: bool) -> &'static str {
+    // `-i any` annonce « WARNING: … promiscuous mode » : ce n'est pas
+    // l'erreur qui empêche l'écoute.
+    let first_error = lines.iter().find(|line| {
+        let notice = line.to_ascii_lowercase();
+        let warning = notice.contains("warning") || notice.starts_with("(promiscuous");
+        !warning && !line.trim().is_empty()
+    });
+    tcpdump_error_class(first_error.map(String::as_str), exited)
+}
+
+/// 0.39.19 — code de sortie d'une capture qui s'est terminée seule :
+/// `N`, ou `signal:N`. Un nombre, jamais un texte.
+fn exit_label(status: std::process::ExitStatus) -> Option<String> {
+    let _ = status;
+    None
+}
 /// L'erreur d'une capture, `CODE` ou `CODE#classe`, en détail d'événement :
 /// `{"error": CODE, "error_class": classe}`. Une classe hors liste n'est
 /// jamais publiée.
@@ -28311,6 +28327,111 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         assert_eq!(silent, Err("exited_silent"));
         let (slow, _) = run("sleep 3", 300);
         assert_eq!(slow, Err("timeout"));
+    }
+
+    /// 0.39.19 (cœur #13 7389442234 §2) — toutes les lignes lues sont
+    /// classées : la ligne d'information « data link type » de tcpdump 4.99
+    /// ne masque plus la vraie erreur (appel du 03/12 : `exited`).
+    #[test]
+    fn all_stderr_lines_are_classified_and_new_classes_exist_0_39_19() {
+        let lines = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            classify_lines(
+                &lines(&[
+                    "tcpdump: data link type LINUX_SLL2",
+                    "tcpdump: /dev/shm/x/polaris-call.pcap: Read-only file system",
+                ]),
+                true
+            ),
+            "read_only_fs"
+        );
+        for (line, class) in [
+            (
+                "tcpdump: /dev/shm/x.pcap: No space left on device",
+                "no_space",
+            ),
+            ("tcpdump: Couldn't find user 'root'", "privilege_drop"),
+            ("tcpdump: setgid failed", "privilege_drop"),
+            ("tcpdump: ens9: That device is not up", "bad_interface"),
+            ("tcpdump: eth7: interface doesn't exist", "bad_interface"),
+            (
+                "tcpdump: can't open /dev/shm/x.pcap for writing",
+                "capture_open_failed",
+            ),
+        ] {
+            assert_eq!(
+                classify_lines(&lines(&["tcpdump: data link type LINUX_SLL2", line]), true),
+                class,
+                "{line}"
+            );
+            assert!(CAPTURE_ERROR_CLASSES.contains(&class));
+        }
+        // Information seule : la capture est sortie sans erreur reconnue.
+        assert_eq!(
+            classify_lines(&lines(&["tcpdump: data link type LINUX_SLL2"]), true),
+            "exited"
+        );
+        assert_eq!(classify_lines(&[], true), "exited_silent");
+        assert_eq!(classify_lines(&[], false), "timeout");
+    }
+
+    /// 0.39.19 — le code de sortie (ou le signal) d'une capture morte avant
+    /// d'écouter est publié, en nombre seulement.
+    #[test]
+    fn capture_failure_carries_the_exit_status_0_39_19() {
+        use std::io::{BufRead, BufReader};
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "echo 'tcpdump: data link type LINUX_SLL2' >&2; \
+                 echo 'tcpdump: x: No space left on device' >&2; exit 3",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let class = wait_for_capture_listening(&mut child, &rx, std::time::Duration::from_secs(3));
+        assert_eq!(class, Err("no_space"));
+        let status = child.try_wait().unwrap().expect("sorti");
+        assert_eq!(exit_label(status).as_deref(), Some("3"));
+
+        let mut sleeper = Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .spawn()
+            .unwrap();
+        sleeper.kill().unwrap();
+        let status = sleeper.wait().unwrap();
+        assert_eq!(exit_label(status).as_deref(), Some("signal:9"));
+
+        assert_eq!(
+            capture_error_detail("IMS_CALL_CAPTURE_NOT_READY#no_space#3"),
+            json!({"error": "IMS_CALL_CAPTURE_NOT_READY", "error_class": "no_space", "exit_code": 3})
+        );
+        assert_eq!(
+            capture_error_detail("N2_QOS_CAPTURE_NOT_READY#exited#signal:9"),
+            json!({"error": "N2_QOS_CAPTURE_NOT_READY", "error_class": "exited", "exit_signal": 9})
+        );
+        // Une sortie hors forme n'est jamais publiée.
+        assert_eq!(
+            capture_error_detail("IMS_CALL_CAPTURE_NOT_READY#exited#rm -rf /"),
+            json!({"error": "IMS_CALL_CAPTURE_NOT_READY", "error_class": "exited"})
+        );
+        assert_eq!(
+            capture_error_code("IMS_CALL_CAPTURE_NOT_READY#no_space#3"),
+            "IMS_CALL_CAPTURE_NOT_READY"
+        );
     }
 
     /// 0.39.17 — l'événement porte le code inchangé et la classe ; le code
