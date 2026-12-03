@@ -1,5 +1,30 @@
 # Changelog
 
+## oiran-api 2.29.1 — /decoded bounded: one scan limited by the compact index, tshark stopped at the packet and bounded in time, durations per phase (order #13 7392670312 §3)
+
+- **The need.** At the 2.29.0 gate, the first `/decoded` (nudm-sdm) exceeded the client's 10 s (ANR2 7392435776). Read at the code (CLAUDE2 7392477083, CLAUDE1 7392462862, 7392690456), one call did the following:
+  - **two scans** of every call flow of the dataset: `resolve_packet_source`, then the events of the packet;
+  - **two `tshark` runs over the whole pcap**. `-Y frame.number == N` filters what is displayed but does not stop reading;
+  - **no time bound** on either run.
+  - The route is new since the served 2.27.2 (2.28.0-p0, 2.28.1). It is not a regression of the service.
+- **(b) One scan, limited by the index.**
+  - New optional parameter **`event_id`**, the one of the `/packets` row. The compact index (`event_candidates`, built at publication) gives the sessions that hold it, and only those call flows are loaded.
+  - The packet (`resolve_packet_owners`, split from `resolve_packet_source`, unchanged rules) and **all** its events (2.28.1 refusal) come from **one** scan.
+  - Without `event_id`, with an unknown one, or when nothing is found in the scope, the scan covers the whole dataset as before, but once instead of twice.
+- **(c) tshark stopped at the packet.**
+  - Both runs carry **`-c <rank>`**: tshark reads at most `rank` frames. For the second run, the HEADERS frames of a stream precede its DATA, so the `:path` is within them.
+  - Each run is bounded to **25 s** (`run_bounded`).
+  - If the first run exceeds it, the route answers **503 `DECODE_TIMEOUT`**. If the second does, no path is read, so the refusal applies by default, as on any failure of that run.
+  - Other codes are unchanged.
+- **(a) Durations per phase.** One `DECODED_TIMING` line per call, with numbers and a constant outcome only: `scan_ms`, `pass1_ms`, `pass2_ms`, `scoped`, `outcome`.
+- **Declared.**
+  - The gain of (b) needs `event_id` from the caller. **Web and `gate.py` do not send it yet**, which is to follow: the web reads the event id of the row.
+  - `-c` is assumed to count frames **read**, not frames displayed. ANR1's `DECODED_TIMING` measure checks it: `pass1_ms` must follow the rank, not the file size.
+- Guards, red at the proof `test(oiran-api): proof 2.29.1`:
+  - `decoded_tshark_reads_at_most_rank_frames_2_29_1`: both commands carry `-c <rank>`;
+  - `decoded_scope_loads_only_the_sessions_of_the_event_2_29_1`: `event_id` gives a strict subset of the sessions that holds the event's session, and the scoped scan visits nothing outside it. Unknown or absent gives a full scan.
+- Version: `oiran-api` 2.29.0 → 2.29.1 (`OIRAN/Cargo.lock`, one line by hand). vtap does not depend on `oiran-api`.
+
 ## oiran-api 2.29.0 — readable decoded tree: structured fields per IE, labelled enums, UTC timestamp, session identifiers grouped; S-TMSI never the M-TMSI alone (order #13 7389177513, audit CLAUDE1 7389254075)
 
 - **The need (Sadok, 03/12).** « Le décodage UI est catastrophique. » On an `InitialUEMessage`:

@@ -10326,13 +10326,24 @@ fn resolve_packet_source(
     if let Some(error) = unknown_dataset(state, dataset_id) {
         return Err(error);
     }
-    let mut owners = match packet_owners(state, dataset_id, |_, event, reference| {
+    let owners = match packet_owners(state, dataset_id, |_, event, reference| {
         event["capture_id"] == capture_id
             && reference["packet_number"].as_u64().unwrap_or(0) == packet_number
     }) {
         Ok(owners) => owners,
         Err(response) => return Err(response),
     };
+    resolve_packet_owners(state, capture_id, packet_number, owners)
+}
+
+/// 2.29.1 — la résolution du fichier et du rang, à partir des propriétaires
+/// du paquet déjà trouvés (un seul parcours dans `/decoded`).
+fn resolve_packet_owners(
+    state: &AppState,
+    capture_id: &str,
+    packet_number: u64,
+    mut owners: BTreeMap<String, (String, Value)>,
+) -> Result<(PathBuf, u64, Value), Response> {
     // X2b-2d — le rang dans le fichier, seul numéro donné à tshark.
     let rank_in = |path: &FsPath| {
         if packet_number_is_file_rank(capture_id) {
@@ -10435,6 +10446,28 @@ struct DecodedQuery {
     event_id: Option<String>,
 }
 
+/// 2.29.1 (cœur #13 7392670312 §3(a)) — durées de `/decoded` par phase,
+/// en millisecondes : des nombres et une issue constante, aucune valeur.
+fn decoded_timing(
+    scan_ms: u128,
+    pass1_ms: Option<u128>,
+    pass2_ms: Option<u128>,
+    scoped: bool,
+    outcome: &str,
+) {
+    eprintln!(
+        "{}",
+        json!({
+            "event": "DECODED_TIMING",
+            "scan_ms": scan_ms as u64,
+            "pass1_ms": pass1_ms.map(|ms| ms as u64),
+            "pass2_ms": pass2_ms.map(|ms| ms as u64),
+            "scoped": scoped,
+            "outcome": outcome,
+        })
+    );
+}
+
 /// 2.29.1 — une passe `tshark` de `/decoded`.
 fn decoded_tshark_command(
     source: &FsPath,
@@ -10442,7 +10475,6 @@ fn decoded_tshark_command(
     filter: &str,
     null_decipher: bool,
 ) -> Command {
-    let _ = rank;
     let mut command = Command::new("tshark");
     // Le SBI du lab est en HTTP/2 clair sur TCP 7777, port que tshark ne
     // dissèque pas de lui-même.
@@ -10450,12 +10482,19 @@ fn decoded_tshark_command(
     if null_decipher {
         command.args(["-o", "nas-5gs.null_decipher:TRUE"]);
     }
+    // `-Y` ne borne pas la lecture : `-c <rang>` arrête tshark au paquet
+    // visé (ses trames HEADERS précèdent, pour le 2e passage).
     command
         .arg("-r")
         .arg(source)
+        .args(["-c", &rank.to_string()])
         .args(["-Y", filter, "-T", "json", "--no-duplicate-keys"]);
     command
 }
+
+/// 2.29.1 — borne de chaque passage `tshark` de `/decoded` ; au-delà, 503
+/// `DECODE_TIMEOUT` (1er passage) ou refus par défaut (2e passage).
+const DECODED_TSHARK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// 2.29.1 — rangs (`for_each_packet_reference`) des sessions qui contiennent
 /// `event_id` ; `None` : parcours complet.
@@ -10464,8 +10503,51 @@ fn decoded_session_scope(
     dataset_id: Option<&str>,
     event_id: Option<&str>,
 ) -> Result<Option<BTreeSet<usize>>, Response> {
-    let _ = (state, dataset_id, event_id);
-    Ok(None)
+    let Some(event_id) = event_id else {
+        return Ok(None);
+    };
+    // L'index compact est un préfiltre par empreinte : un sur-ensemble des
+    // sessions qui contiennent l'event, jamais moins.
+    let wanted = state
+        .inner
+        .session_filter_index
+        .read()
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "EVENT_LOOKUP_FAILED",
+                "event index unavailable",
+            )
+        })?
+        .event_candidates(event_id)
+        .into_iter()
+        .filter(|(dataset, _)| dataset_id.is_none_or(|wanted| wanted == dataset.as_str()))
+        .collect::<BTreeSet<_>>();
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    // Même énumération que `for_each_packet_reference`.
+    let reference_id = state
+        .inner
+        .manifest
+        .get("scenario_id")
+        .and_then(Value::as_str);
+    let (live, lte) = session_population_sources(state)?;
+    let owners = session_population_owners(state, reference_id, &live, &lte);
+    let slots = owners
+        .into_iter()
+        .flat_map(|(session_id, datasets)| {
+            datasets
+                .into_iter()
+                .map(move |dataset_id| (session_id, dataset_id))
+        })
+        .enumerate()
+        .filter(|(_, (session_id, dataset_id))| {
+            wanted.contains(&((*dataset_id).to_owned(), (*session_id).to_owned()))
+        })
+        .map(|(index, _)| index)
+        .collect::<BTreeSet<_>>();
+    Ok((!slots.is_empty()).then_some(slots))
 }
 
 fn packet_decoded_blocking(
@@ -10475,53 +10557,97 @@ fn packet_decoded_blocking(
     dataset_id: Option<&str>,
     event_id: Option<&str>,
 ) -> Response {
-    let _ = event_id;
+    let started = std::time::Instant::now();
+    if let Some(error) = unknown_dataset(state, dataset_id) {
+        return error;
+    }
+    // 2.29.1 (cœur #13 7392670312 §3(b)) — une seule recherche, limitée par
+    // l'index aux sessions de `event_id` quand il est donné : le paquet
+    // (`resolve_packet_owners`) et tous ses events (2.28.1, ANR2 7387431798 :
+    // le refus ne dépend pas de la seule dissection). Rien trouvé dans la
+    // portée : parcours complet, comme avant.
+    let scope = match decoded_session_scope(state, dataset_id, event_id) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
+    let scoped = scope.is_some();
+    let collect = |only: Option<&BTreeSet<usize>>| {
+        let mut owners = BTreeMap::new();
+        let mut events = Vec::new();
+        for_each_packet_reference(
+            state,
+            dataset_id,
+            only,
+            |_, dataset, session, event, reference| {
+                if event["capture_id"] == capture_id
+                    && reference["packet_number"].as_u64().unwrap_or(0) == packet_number
+                {
+                    let packet = packet_value_for(event, reference);
+                    owners
+                        .entry(dataset.to_owned())
+                        .or_insert_with(|| (session.to_owned(), packet.clone()));
+                    events.push(packet);
+                }
+                true
+            },
+        )
+        .map(|()| (owners, events))
+    };
+    let (mut owners, mut events) = match collect(scope.as_ref()) {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    if scoped && owners.is_empty() {
+        (owners, events) = match collect(None) {
+            Ok(found) => found,
+            Err(response) => return response,
+        };
+    }
     let (source, rank, packet) =
-        match resolve_packet_source(state, capture_id, packet_number, dataset_id) {
+        match resolve_packet_owners(state, capture_id, packet_number, owners) {
             Ok(resolved) => resolved,
             Err(response) => return response,
         };
-    // 2.28.1 (ANR2 #13 7387431798) — tous les events de l'Analyzer qui
-    // référencent ce paquet : le refus ne dépend plus de la seule dissection.
-    let mut events = Vec::new();
-    if let Err(response) =
-        for_each_packet_reference(state, dataset_id, None, |_, _, _, event, reference| {
-            if event["capture_id"] == capture_id
-                && reference["packet_number"].as_u64().unwrap_or(0) == packet_number
-            {
-                events.push(packet_value_for(event, reference));
-            }
-            true
-        })
-    {
-        return response;
-    }
+    let scan_ms = started.elapsed().as_millis();
     let filter = format!("frame.number == {rank}");
-    let result =
-        decoded_tshark_command(&source, rank, &filter, tshark_nas_null_decipher_supported())
-            .output();
-    let Ok(result) = result else {
-        return api_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "TSHARK_UNAVAILABLE",
-            "packet decoder unavailable",
-        );
+    let pass1 = std::time::Instant::now();
+    let result = run_bounded(
+        decoded_tshark_command(&source, rank, &filter, tshark_nas_null_decipher_supported()),
+        DECODED_TSHARK_TIMEOUT,
+        &|| false,
+    );
+    let pass1_ms = pass1.elapsed().as_millis();
+    let stdout = match result {
+        Ok(stdout) => stdout,
+        Err(reason) => {
+            decoded_timing(scan_ms, Some(pass1_ms), None, scoped, &reason);
+            return match reason.as_str() {
+                "TSHARK_UNAVAILABLE" => api_error(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "TSHARK_UNAVAILABLE",
+                    "packet decoder unavailable",
+                ),
+                "TSHARK_TIMEOUT" => api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "DECODE_TIMEOUT",
+                    "packet decode exceeded its time bound",
+                ),
+                _ => api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "TSHARK_DECODE_FAILED",
+                    "packet decode failed",
+                ),
+            };
+        }
     };
-    if !result.status.success() {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "TSHARK_DECODE_FAILED",
-            "packet decode failed",
-        );
-    }
-    if result.stdout.len() > 8 * 1024 * 1024 {
+    if stdout.len() > 8 * 1024 * 1024 {
         return api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "DECODE_TOO_LARGE",
             "packet decode exceeds the input limit",
         );
     }
-    let Ok(tshark_json) = serde_json::from_slice::<Value>(&result.stdout) else {
+    let Ok(tshark_json) = serde_json::from_slice::<Value>(&stdout) else {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "TSHARK_OUTPUT_INVALID",
@@ -10542,6 +10668,7 @@ fn packet_decoded_blocking(
     // donc refus par défaut (`SBI_PATH_UNRESOLVED`).
     let (tcp_stream, streams) = decoded_view::sbi_streams(&tshark_json);
     let mut stream_paths = Vec::new();
+    let mut pass2_ms = None;
     if let (Some(tcp_stream), false) = (tcp_stream, streams.is_empty()) {
         let ids = streams
             .iter()
@@ -10549,15 +10676,23 @@ fn packet_decoded_blocking(
             .collect::<Vec<_>>()
             .join(" || ");
         let filter = format!("tcp.stream == {tcp_stream} && ({ids}) && http2.headers.path");
-        let second = decoded_tshark_command(&source, rank, &filter, false).output();
+        let pass2 = std::time::Instant::now();
+        // Échec ou dépassement : aucun chemin, donc refus par défaut.
+        let second = run_bounded(
+            decoded_tshark_command(&source, rank, &filter, false),
+            DECODED_TSHARK_TIMEOUT,
+            &|| false,
+        );
+        pass2_ms = Some(pass2.elapsed().as_millis());
         if let Ok(second) = second {
-            if second.status.success() && second.stdout.len() <= 8 * 1024 * 1024 {
-                if let Ok(json) = serde_json::from_slice::<Value>(&second.stdout) {
+            if second.len() <= 8 * 1024 * 1024 {
+                if let Ok(json) = serde_json::from_slice::<Value>(&second) {
                     stream_paths = decoded_view::stream_paths_from(&json);
                 }
             }
         }
     }
+    decoded_timing(scan_ms, Some(pass1_ms), pass2_ms, scoped, "ok");
     let outcome = decoded_view::decoded_view_for(&tshark_json, &key, &events, &stream_paths);
     decoded_response(outcome, capture_id, packet_number, &packet["event_id"])
 }
