@@ -3715,7 +3715,10 @@ impl AppState {
         let stored = fs::read_to_string(&job_state_path)
             .ok()
             .and_then(|value| serde_json::from_str::<Value>(&value).ok());
-        let runtime = recover_runtime(stored);
+        let mut runtime = recover_runtime(stored);
+        // 0.39.13 (m1) — un historique chargé au-delà de la borne archive
+        // d'abord ses plus anciens enregistrements.
+        bound_history(&job_state_path, &mut runtime.history);
         let ue_job_state_path: PathBuf = std::env::var("POLARIS_UE_JOB_STATE_PATH")
             .unwrap_or_else(|_| "/var/lib/polaris-control/ue-jobs.json".into())
             .into();
@@ -8247,7 +8250,7 @@ fn record_certified_failure(
     });
     // M3d-3a — sondes déclarées au moment de l'échec, hors déclaration par défaut.
     insert_probe_ids(&mut failure, declared_probe_ids(state).as_deref());
-    runtime.history.push(failure);
+    push_history(state, runtime, failure);
     persist_runtime(state, runtime);
 }
 
@@ -8317,6 +8320,8 @@ fn refresh_runtime_with_state(state: &AppState, runtime: &mut ControlRuntime) ->
     let Some((target_ue_id, traffic_state)) = refresh_runtime(runtime) else {
         return false;
     };
+    // 0.39.13 (m1) — `refresh_runtime` vient d'ajouter le job terminé.
+    bound_history(&state.job_state_path, &mut runtime.history);
     if controller_owns_ue(state, &target_ue_id) {
         if let Ok(mut controller) = state.multi_ue.lock() {
             if controller
@@ -8328,6 +8333,28 @@ fn refresh_runtime_with_state(state: &AppState, runtime: &mut ControlRuntime) ->
         }
     }
     true
+}
+
+/// 0.39.13 (m1) (cœur #13 7365264236 ; recette ANR2 7365028484, OOM
+/// 7365109202) — nombre d'enregistrements de l'historique gardés en mémoire,
+/// sur le modèle de `MAX_CPU_DECISIONS`. Les plus anciens partent, en ajout,
+/// dans l'archive `history_archive_path` ; aucun n'est jamais supprimé.
+const MAX_HISTORY_IN_MEMORY: usize = 256;
+
+fn history_archive_path(job_state_path: &Path) -> PathBuf {
+    job_state_path.with_extension("history-archive.jsonl")
+}
+
+/// 0.39.13 (m1) — garde l'historique sous `MAX_HISTORY_IN_MEMORY`. Preuve :
+/// inactif.
+fn bound_history(job_state_path: &Path, history: &mut Vec<Value>) {
+    let _ = (job_state_path, history.len());
+}
+
+/// 0.39.13 (m1) — tout ajout à l'historique passe par ici.
+fn push_history(state: &AppState, runtime: &mut ControlRuntime, record: Value) {
+    runtime.history.push(record);
+    bound_history(&state.job_state_path, &mut runtime.history);
 }
 
 fn persist_runtime(state: &AppState, runtime: &ControlRuntime) {
@@ -11121,6 +11148,14 @@ fn replace_address_tokens(
         index += character.len_utf8();
     }
     output
+}
+
+/// 0.39.13 (m3) — agrégat des refus certifiés lu depuis un flux. Preuve :
+/// le flux est encore chargé en entier.
+fn aggregate_certified_errors_from_reader<R: std::io::BufRead>(mut reader: R) -> Vec<Value> {
+    let mut document = String::new();
+    let _ = std::io::Read::read_to_string(&mut reader, &mut document);
+    aggregate_certified_errors(&document)
 }
 
 fn aggregate_certified_errors(document: &str) -> Vec<Value> {
@@ -13951,7 +13986,7 @@ fn run_mock_definition_scenario(
     });
     insert_probe_ids(&mut record, declared_probe_ids(state).as_deref());
     let mut runtime = state.runtime.lock().unwrap();
-    runtime.history.push(record);
+    push_history(state, &mut runtime, record);
     persist_runtime(state, &runtime);
     // Mock mode is the deterministic offline executor. Each PENDING state is durably published
     // before the ordered transition; no UE process, PDU session or traffic generator is touched.
@@ -16578,7 +16613,7 @@ fn start_live_definition_scenario(
     }
     {
         let mut runtime = state.runtime.lock().unwrap();
-        runtime.history.push(record.clone());
+        push_history(&state, &mut runtime, record.clone());
         persist_runtime(&state, &runtime);
     }
     let worker_state = state.clone();
@@ -17520,7 +17555,7 @@ async fn stop_scenario(
         }
     }
     let value = job_json(&job);
-    runtime.history.push(value.clone());
+    push_history(&state, &mut runtime, value.clone());
     persist_runtime(&state, &runtime);
     audit(
         &state,
@@ -26829,6 +26864,134 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
 
     fn fixed_parameter(value: Value) -> scenario_definitions::ParameterSpec {
         scenario_definitions::ParameterSpec::Fixed { fixed: value }
+    }
+
+    /// 0.39.13 (m1) (cœur #13 7365264236) — N+1 jobs : N en mémoire, et
+    /// l'enregistrement sorti est dans l'archive, en ajout, jamais perdu.
+    #[test]
+    fn history_is_bounded_in_memory_and_the_oldest_record_is_archived_0_39_13() {
+        let test_state = state();
+        let archive = history_archive_path(&test_state.job_state_path);
+        let _ = fs::remove_file(&archive);
+        {
+            let mut runtime = test_state.runtime.lock().unwrap();
+            runtime.history.clear();
+            for index in 0..=MAX_HISTORY_IN_MEMORY {
+                push_history(
+                    &test_state,
+                    &mut runtime,
+                    json!({"job_id": format!("bounded-job-{index}"), "state": "COMPLETED"}),
+                );
+            }
+            assert_eq!(runtime.history.len(), MAX_HISTORY_IN_MEMORY);
+            assert_eq!(runtime.history[0]["job_id"], "bounded-job-1");
+        }
+        let archived = fs::read_to_string(&archive).unwrap_or_default();
+        let lines = archived
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1, "{archived}");
+        assert_eq!(lines[0]["job_id"], "bounded-job-0");
+    }
+
+    /// 0.39.13 (m3) — audit synthétique de 50 Mio produit à la volée : aucun
+    /// fichier, aucune donnée réelle. Une ligne sur 100 est un refus certifié.
+    struct SyntheticAudit {
+        remaining: usize,
+        index: u64,
+        line: Vec<u8>,
+        offset: usize,
+    }
+
+    impl std::io::Read for SyntheticAudit {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.offset == self.line.len() {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                self.line = if self.index % 100 == 0 {
+                    format!(
+                        "{{\"type\":\"http_refusal\",\"action\":\"START_CERTIFIED_TRAFFIC\",\"error_code\":\"SYNTHETIC_REFUSAL\",\"status\":422,\"timestamp_epoch_s\":{}}}\n",
+                        self.index
+                    )
+                } else {
+                    format!(
+                        "{{\"type\":\"action\",\"action\":\"SYNTHETIC\",\"index\":{},\"padding\":\"{}\"}}\n",
+                        self.index,
+                        "x".repeat(400)
+                    )
+                }
+                .into_bytes();
+                self.remaining = self.remaining.saturating_sub(self.line.len());
+                self.index += 1;
+                self.offset = 0;
+            }
+            let count = buffer.len().min(self.line.len() - self.offset);
+            buffer[..count].copy_from_slice(&self.line[self.offset..self.offset + count]);
+            self.offset += count;
+            Ok(count)
+        }
+    }
+
+    fn proc_status_kib(field: &str) -> u64 {
+        fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with(field))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse().ok())
+            .unwrap()
+    }
+
+    /// 0.39.13 (m3) — sonde exécutée dans un processus de test SÉPARÉ (lancé
+    /// par la garde ci-dessous, CLAUDE1 7365280394) : le pic mémoire
+    /// (`VmHWM`) mesure alors la seule lecture. Hors de ce lancement, elle
+    /// ne fait rien.
+    #[test]
+    fn audit_stream_memory_probe_child_0_39_13() {
+        if std::env::var("POLARIS_AUDIT_STREAM_PROBE").as_deref() != Ok("1") {
+            return;
+        }
+        let audit = SyntheticAudit {
+            remaining: 50 * 1024 * 1024,
+            index: 0,
+            line: Vec::new(),
+            offset: 0,
+        };
+        let rss_before = proc_status_kib("VmRSS:");
+        let summary = aggregate_certified_errors_from_reader(std::io::BufReader::new(audit));
+        let peak = proc_status_kib("VmHWM:");
+        assert_eq!(summary.len(), 1, "{summary:?}");
+        assert!(summary[0]["count"].as_u64().unwrap() > 1000, "{summary:?}");
+        let grown_kib = peak.saturating_sub(rss_before);
+        assert!(
+            grown_kib < 32 * 1024,
+            "audit read grew the peak by {grown_kib} KiB"
+        );
+        println!("audit-stream-probe-ok grown_kib={grown_kib}");
+    }
+
+    /// 0.39.13 (m3) — la lecture d'un audit de 50 Mio reste sous 32 Mio de
+    /// pic, mesurée dans un processus séparé.
+    #[test]
+    fn audit_is_read_as_a_stream_under_a_memory_ceiling_0_39_13() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "audit_stream_memory_probe_child_0_39_13",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("POLARIS_AUDIT_STREAM_PROBE", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("audit-stream-probe-ok"),
+            "{stdout}\n{stderr}"
+        );
     }
 
     /// 0.39.11 (cœur #13 7360863117 ; plan CLAUDE1 7360873718 §0 et (a)) —
