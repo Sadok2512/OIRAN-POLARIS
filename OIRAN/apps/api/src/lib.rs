@@ -13311,7 +13311,9 @@ mod tests {
         // Fusion sur 2.29.2 (cœur #13 7395857817 §4) — retracé sur la fixture :
         // l'`InitialUEMessage` de `5g-UE-A-pdu-1` n'a AUCUN event NAS dans son
         // paquet. La garde pose donc elle-même l'enfant NAS (même capture, même
-        // paquet) dans `inner.flows`, que lisent `/events/:id` et le call flow.
+        // paquet) dans les DEUX sources : `inner.flows` (lu par `/events/:id`)
+        // et `inner.flow_values` (lu par le call flow de référence une fois le
+        // fichier sur disque, `flow_paths`, retiré) — relecture CLAUDE1 7395953741.
         let id = {
             let inner = Arc::get_mut(&mut fixture.inner).unwrap();
             let flow = inner.flows.get_mut("5g-UE-A-pdu-1").unwrap();
@@ -13326,7 +13328,14 @@ mod tests {
             child.protocol = "NAS-5GMM".into();
             child.message_name = "Registration Request".into();
             child.decoded_ie_tree = json!([{"name": "5GS registration type", "value": "initial"}]);
-            flow.events.push(child);
+            flow.events.push(child.clone());
+            inner.flow_paths.remove("5g-UE-A-pdu-1");
+            inner
+                .flow_values
+                .get_mut("5g-UE-A-pdu-1")
+                .and_then(|value| value["events"].as_array_mut())
+                .expect("call flow de référence en mémoire")
+                .push(serde_json::to_value(&child).unwrap());
             parent.event_id
         };
         let has_nested = |event: &Value| {

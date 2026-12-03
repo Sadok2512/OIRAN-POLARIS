@@ -44,7 +44,7 @@
   - `nas_child_is_attached_under_the_ngap_nas_pdu_2_30_0`;
   - `ngap_detail_and_callflow_show_the_nested_nas_2_30_0` (real router).
 
-- **Rebased by merge onto 2.29.2** (cœur 7395857817 §4): `4b14a61` merged into `554d5fe`, and versions moved to 2.30.0. **Guard corrected before any run, declared**: `ngap_detail_and_callflow_show_the_nested_nas_2_30_0` looked for a NAS child in the packet of the reference `InitialUEMessage`, but the fixture has **none** (retraced on `OIRAN_5G_E2E_CALLFLOW.json`: no other event in its capture and packet). It would have failed on its own data, as the 2.29.0 guard did. It now places the NAS child (same capture, same packet, `NAS-5GMM` « Registration Request ») in `inner.flows`, the source of `/events/:id` and of the call flow. Test only.
+- **Rebased by merge onto 2.29.2** (cœur 7395857817 §4): `4b14a61` merged into `554d5fe`, and versions moved to 2.30.0. **Guard corrected before any run, declared**: `ngap_detail_and_callflow_show_the_nested_nas_2_30_0` looked for a NAS child in the packet of the reference `InitialUEMessage`, but the fixture has **none** (retraced on `OIRAN_5G_E2E_CALLFLOW.json`: no other event in its capture and packet). It would have failed on its own data, as the 2.29.0 guard did. It now places the NAS child (same capture, same packet, `NAS-5GMM` « Registration Request ») in **both** sources: `inner.flows`, read by `/events/:id`, and `inner.flow_values`, read by the reference call flow once its on-disk file (`flow_paths`) is removed for the test (relecture CLAUDE1 7395953741: the call flow does not read `inner.flows`). Test only.
 
 ## oiran-api 2.29.2 — the Live Trace serves the session identifiers under one node, as the Ladder (CLAUDE1 7393051863, 7393148136)
 
