@@ -13,7 +13,7 @@ import { useCreateLiveGrant } from '@/data/liveGrantApi';
 import type { UeState } from '@/data/polarisTypes';
 import type { WireScenarioDefinition } from '@/scenarios/wireCodec';
 import { enterQuiet, leaveQuiet } from '@/data/quietMode';
-import { Badge, needsTwoUes, reasonFr, stepsSummary, type Tone } from './labShared';
+import { Badge, isTestDefinition, needsTwoUes, reasonFr, stepsSummary, type Tone } from './labShared';
 
 type Row = UeState & { subscriber_identity?: string | null; scenario_id?: string | null };
 
@@ -83,7 +83,7 @@ export function LabUesPage() {
   const runnable = useMemo(
     () =>
       (defs.data?.items ?? []).filter(
-        (d) => d.backend_support === 'SUPPORTED' && d.executable !== false && !needsTwoUes(d),
+        (d) => !isTestDefinition(d) && d.backend_support === 'SUPPORTED' && d.executable !== false && !needsTwoUes(d),
       ),
     [defs.data],
   );
@@ -94,6 +94,7 @@ export function LabUesPage() {
     () =>
       (defs.data?.items ?? []).filter(
         (d) =>
+          !isTestDefinition(d) &&
           d.backend_support !== 'CERTIFICATION_REQUIRED' &&
           d.executable === false &&
           !needsTwoUes(d),

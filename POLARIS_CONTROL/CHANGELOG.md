@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.39.12 — IMS scenarios are not offered while the IMS is unavailable; test definitions hidden on « UE du lab » (order #13 7364298883)
+
+- Real acceptance run of 0.39.11 on UE-02 (ANR2 7364245460): 6 OK; the 3 IMS scenarios FAILED with `IMS_PDU_PENDING`, because the network does not grant the `ims` PDU. CLAUDE1 7364278708 traced both points below.
+- **(e) IMS.** `scenario_definition_block_reason` now takes the lab's IMS availability, given by the same check as the voice header: `ims_available` = `voice_status_value(...)["voice"]["available"]`, i.e. an IMS REGISTER 200 really observed. `voice_status` itself is unchanged; its body is extracted into `voice_status_value`.
+  - A definition with `ims_register`, `voice_call` or `pdu_establish` on DNN `ims` is non executable while the IMS is unavailable: `IMS_NOT_AVAILABLE`, « Non exécutable : IMS non disponible au lab. »
+  - The same contract applies to the selector (listing view), to assignment and to `POST /scenarios/start`, which answers 423.
+  - Declared: `voice_call` is added to the two step types of the order, because a call needs the IMS.
+  - Declared, OPEN: the availability comes from an observed REGISTER 200, so an IMS scenario cannot itself make the IMS available again. A REGISTER observed by another path (the voice client) is needed.
+- **(d) Test definitions.** `isTestDefinition` (`anr2-`, `test-`) is shared in `labShared.tsx`. It is used by `isListed` (Scénarios page), by the « UE du lab » picker (`runnable` and `blocked`), and by the « Non exécutables en 5G » card. Nothing is deleted.
+- **Test changed, with reason:** the start test of `tpl-voice-short` expected 422 `VOICE_TWO_DISTINCT_UES_REQUIRED`. Without an observed IMS on the bench, the start now refuses first with 423 `IMS_NOT_AVAILABLE`. The `tpl-small-traffic` assignment test passes the new IMS argument.
+- Guards: `ims_definitions_are_not_executable_while_ims_is_unavailable_0_39_12` and `lab.test.tsx` « 0.39.12 (d) », red at the proof `test(control): proof 0.39.12`.
+
 ## 0.39.11 — a scenario that cannot succeed on 5G is never offered as runnable (order #13 7360863117, plan CLAUDE1 7360873718 §0 and (a))
 
 - Sadok's capture of 02/12: UE-02 (5G SA) offered « 5G SA Data UL — UDP 1 Mbit/s ». The 5G path refuses UDP by construction (`TRAFFIC_UDP_NOT_MEASURED_ON_5G`). Root cause (CLAUDE1): the lab's stored `tpl-5g-*` definitions from before 0.37.0 still declare UDP (builtin version 1 never bumped). `definition_support_status` judges the code descriptor (TCP), so the listing said `SUPPORTED`, `executable: true`.

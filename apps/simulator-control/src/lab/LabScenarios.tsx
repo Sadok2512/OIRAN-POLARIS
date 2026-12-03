@@ -13,7 +13,7 @@ import { polarisApi } from '@/data/polarisClient';
 import { useCreateLiveGrant } from '@/data/liveGrantApi';
 import type { WireScenarioDefinition, WireScenarioStep } from '@/scenarios/wireCodec';
 import { enterQuiet } from '@/data/quietMode';
-import { Badge, needsTwoUes, reasonFr, stepsSummary } from './labShared';
+import { Badge, isTestDefinition, needsTwoUes, reasonFr, stepsSummary } from './labShared';
 
 const MB = 1024 * 1024;
 
@@ -57,7 +57,7 @@ export function slugify(name: string): string {
 
 /** What the simplified list shows: runnable 5G scenarios, no test leftovers. */
 export function isListed(d: WireScenarioDefinition): boolean {
-  if (d.id.startsWith('anr2-') || d.id.startsWith('test-')) return false;
+  if (isTestDefinition(d)) return false;
   if (d.rat === 'LTE') return false;
   if (d.backend_support && d.backend_support !== 'SUPPORTED') return false;
   return d.executable !== false;
@@ -89,6 +89,7 @@ export function LabScenariosPage() {
       (defs.data?.items ?? []).filter(
         (d) =>
           !d.id.startsWith('tpl-') &&
+          !isTestDefinition(d) &&
           d.rat !== 'LTE' &&
           d.execution_block_reason === 'TRAFFIC_UDP_NOT_MEASURED_ON_5G',
       ),

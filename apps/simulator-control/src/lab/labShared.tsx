@@ -52,6 +52,12 @@ export function reasonFr(code: string | null | undefined): string {
   return map[code] ? `${map[code]} · ${code}` : code;
 }
 
+/** 0.39.12 (d) (cœur #13 7364298883) — test definitions (`anr2-`, `test-`):
+ * never offered to the operator, on any lab page. Shared, not copied. */
+export function isTestDefinition(d: Pick<WireScenarioDefinition, 'id'>): boolean {
+  return d.id.startsWith('anr2-') || d.id.startsWith('test-');
+}
+
 /** Scenario needs two UEs (voice call) → not runnable from a single UE row. */
 export function needsTwoUes(def: Pick<WireScenarioDefinition, 'steps'>): boolean {
   const walk = (steps: WireScenarioStep[]): boolean =>

@@ -9780,18 +9780,20 @@ fn scenario_execution_block_reason(
     catalog: &ScenarioCatalog,
     scenario_id: &str,
     dl_sender_available: bool,
+    ims_available: bool,
 ) -> Result<Option<&'static str>, String> {
     let definition = catalog
         .definitions
         .iter()
         .find(|item| item.id == scenario_id)
         .ok_or("SCENARIO_DEFINITION_NOT_FOUND")?;
-    scenario_definition_block_reason(definition, dl_sender_available)
+    scenario_definition_block_reason(definition, dl_sender_available, ims_available)
 }
 
 fn scenario_definition_block_reason(
     definition: &ScenarioDefinition,
     dl_sender_available: bool,
+    ims_available: bool,
 ) -> Result<Option<&'static str>, String> {
     if definition.archived {
         return Ok(Some("SCENARIO_ARCHIVED"));
@@ -9806,6 +9808,11 @@ fn scenario_definition_block_reason(
     let resolved = resolve_steps(definition)?;
     if let Some(reason) = five_g_traffic_block_reason(&resolved) {
         return Ok(Some(reason));
+    }
+    // 0.39.12 (e) (cœur #13 7364298883) — une PDU `ims`, un REGISTER IMS ou
+    // un appel ne peuvent pas réussir tant que l'IMS n'est pas disponible.
+    if !ims_available && resolved.iter().any(requires_ims) {
+        return Ok(Some("IMS_NOT_AVAILABLE"));
     }
     if !dl_sender_available && resolved.iter().any(|step| step.step_type == "traffic_dl") {
         return Ok(Some("DL_SENDER_NOT_AVAILABLE"));
@@ -9838,9 +9845,17 @@ fn five_g_traffic_block_reason(resolved: &[ResolvedStep]) -> Option<&'static str
     None
 }
 
+/// 0.39.12 (e) — étape qui exige l'IMS : `ims_register`, `voice_call`, ou
+/// `pdu_establish` sur le DNN `ims`.
+fn requires_ims(step: &ResolvedStep) -> bool {
+    matches!(step.step_type.as_str(), "ims_register" | "voice_call")
+        || (step.step_type == "pdu_establish"
+            && step.parameters.get("dnn").and_then(Value::as_str) == Some("ims"))
+}
+
 fn scenario_execution_message(reason: &str) -> &'static str {
     match reason {
-        "IMS_NOT_AVAILABLE" => "Brouillon non exécutable : pile IMS et client SIP requis.",
+        "IMS_NOT_AVAILABLE" => "Non exécutable : IMS non disponible au lab.",
         "DL_SENDER_NOT_AVAILABLE" => "Brouillon non exécutable : émetteur DN indisponible.",
         "UL_RECEIVER_NOT_AVAILABLE" => "Brouillon non exécutable : récepteur DN indisponible.",
         "SCENARIO_BACKEND_REQUIRED" => "Brouillon non exécutable : prérequis backend manquant.",
@@ -9860,8 +9875,9 @@ fn scenario_assignment_block_reason(
     catalog: &ScenarioCatalog,
     scenario_id: &str,
     dl_sender_available: bool,
+    ims_available: bool,
 ) -> Result<Option<&'static str>, String> {
-    scenario_execution_block_reason(catalog, scenario_id, dl_sender_available)
+    scenario_execution_block_reason(catalog, scenario_id, dl_sender_available, ims_available)
 }
 
 async fn assign_ue_profile_scenario(
@@ -9882,6 +9898,7 @@ async fn assign_ue_profile_scenario(
             &catalog,
             scenario_id,
             dl_sender_health(&state).is_ok(),
+            ims_available(&state),
         ) {
             Ok(Some(reason)) => return profile_mutation_error(reason.into()),
             Ok(None) => {}
@@ -11332,8 +11349,9 @@ fn scenario_definition_view(
         object.insert("assigned_ues".into(), json!(assigned));
         // 0.39.11 — une définition que la résolution refuse n'est jamais
         // annoncée exécutable (avant : `.ok().flatten()`).
-        let block = scenario_definition_block_reason(definition, dl_available)
-            .unwrap_or(Some("SCENARIO_DEFINITION_INVALID"));
+        let block =
+            scenario_definition_block_reason(definition, dl_available, ims_available(state))
+                .unwrap_or(Some("SCENARIO_DEFINITION_INVALID"));
         object.insert("executable".into(), json!(block.is_none()));
         object.insert("execution_block_reason".into(), json!(block));
         object.insert(
@@ -16847,6 +16865,16 @@ async fn ue_activity_stream(
 /// Global header projection backed by the exact same `voice_probe` used by
 /// per-UE Activity. Infrastructure health alone can never produce IMS up.
 async fn voice_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(voice_status_value(&state))
+}
+
+/// 0.39.12 (e) — la disponibilité IMS du lab, par la même vérification que
+/// la voix (`voice_status`) : un REGISTER IMS 200 réellement observé.
+fn ims_available(state: &AppState) -> bool {
+    voice_status_value(state)["voice"]["available"] == true
+}
+
+fn voice_status_value(state: &AppState) -> Value {
     let profiles = state
         .multi_ue
         .lock()
@@ -16863,13 +16891,13 @@ async fn voice_status(State(state): State<Arc<AppState>>) -> Json<Value> {
             ue_has_live_launch(&state, &profile.ue_id),
         );
         if probe["available"] == true {
-            return Json(json!({"ue_id": profile.ue_id, "voice": probe}));
+            return json!({"ue_id": profile.ue_id, "voice": probe});
         }
         if probe["detail"] != "IMS_CLIENT_STOPPED" {
             fallback = probe;
         }
     }
-    Json(json!({"ue_id": Value::Null, "voice": fallback}))
+    json!({"ue_id": Value::Null, "voice": fallback})
 }
 
 async fn start_scenario(
@@ -16932,9 +16960,11 @@ async fn start_scenario(
             return scenario_definition_error("SCENARIO_DEFINITION_NOT_FOUND".into())
                 .into_response();
         };
-        if let Ok(Some(reason)) =
-            scenario_definition_block_reason(&definition, dl_sender_health(&state).is_ok())
-        {
+        if let Ok(Some(reason)) = scenario_definition_block_reason(
+            &definition,
+            dl_sender_health(&state).is_ok(),
+            ims_available(&state),
+        ) {
             let status = if reason == "IMS_NOT_AVAILABLE" {
                 StatusCode::LOCKED
             } else {
@@ -20824,11 +20854,11 @@ mod p0_tests {
             definitions: scenario_definitions::builtin_templates(),
         };
         assert_eq!(
-            scenario_assignment_block_reason(&catalog, "tpl-small-traffic", false).unwrap(),
+            scenario_assignment_block_reason(&catalog, "tpl-small-traffic", false, true).unwrap(),
             Some("DL_SENDER_NOT_AVAILABLE")
         );
         assert_eq!(
-            scenario_assignment_block_reason(&catalog, "tpl-small-traffic", true).unwrap(),
+            scenario_assignment_block_reason(&catalog, "tpl-small-traffic", true, true).unwrap(),
             None
         );
     }
@@ -26563,11 +26593,10 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         assert_eq!(imported["suggestion"], "High runner (2)");
 
         for (id, expected, error) in [
-            (
-                "tpl-voice-short",
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "VOICE_TWO_DISTINCT_UES_REQUIRED",
-            ),
+            // 0.39.12 (e) — sans IMS observé au banc, le départ refuse
+            // d'abord par la disponibilité IMS (423), avant le contrôle des
+            // deux UE.
+            ("tpl-voice-short", StatusCode::LOCKED, "IMS_NOT_AVAILABLE"),
             (
                 "tpl-small-traffic",
                 StatusCode::UNPROCESSABLE_ENTITY,
