@@ -13277,10 +13277,13 @@ mod tests {
             let t = &traces["t"];
             assert!(!t.match_keys.contains("psn-ue-b"), "le pseudonyme étranger n'est pas appris");
             assert!(!t.exposed_keys.contains("psn-ue-b"), "ni exposé dans ue_info");
-            assert_eq!(t.trace.masked_foreign_pseudonyms, 1, "une occurrence masquée dans le message servi");
-            assert_eq!(a.stats_payload(&t.trace)["masked_pseudonyms"], 1);
+            // 2.29.2 (CLAUDE1 #13 7393051863) — le message sert aussi ses
+            // identifiants de session : `psn-ue-b` y figure une seconde fois
+            // (identifiant + IE), et les deux occurrences sont masquées.
+            assert_eq!(t.trace.masked_foreign_pseudonyms, 2, "IE et identifiant masqués");
+            assert_eq!(a.stats_payload(&t.trace)["masked_pseudonyms"], 2);
             let mixed = t.events.iter().find(|e| e.payload["event_id"] == "evt-0002").unwrap();
-            assert_eq!(mixed.payload["masked_pseudonyms"], 1, "le message dit combien il a masqué");
+            assert_eq!(mixed.payload["masked_pseudonyms"], 2, "le message dit combien il a masqué");
             assert!(mixed.payload.to_string().contains("psn-autre-abonne"));
         }
         let served = served_text_2_21_144(&a);
@@ -13348,8 +13351,10 @@ mod tests {
         for foreign in ["psn-ue-b", "psn-ue-c", "psn-ue-d", "psn-ue-e"] {
             assert!(!t.match_keys.contains(foreign) && !t.exposed_keys.contains(foreign), "{foreign} jamais appris");
         }
-        // Event 2 : URI, IE d'identité, copie = 3 ; event 3 : deux IE = 2.
-        assert_eq!(t.trace.masked_foreign_pseudonyms, 5);
+        // Event 2 : URI, IE d'identité, copie = 3 ; event 3 : deux IE = 2,
+        // plus, depuis 2.29.2, ses deux identifiants de session étrangers
+        // (`psn-ue-d`, `psn-ue-e`) servis et masqués = 2. Total 7.
+        assert_eq!(t.trace.masked_foreign_pseudonyms, 7);
     }
 
     /// 2.21.144 — OUVERT, figé ici : un pseudonyme d'abonné inconnu qui
