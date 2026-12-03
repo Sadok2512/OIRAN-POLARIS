@@ -43,6 +43,31 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
             out.push(item);
             continue;
         }
+        // 2.30.0 (A7) — NAS enfant rattaché : ses IE deviennent des champs du
+        // NAS-PDU, après la garde d'empreinte ; la copie brute ne sort pas.
+        if let Some(children) = item.as_object_mut().and_then(|map| map.remove("nas")) {
+            let mut fields = item
+                .get("value")
+                .and_then(Value::as_str)
+                .and_then(parse_fields)
+                .unwrap_or_default();
+            for child in children.as_array().into_iter().flatten() {
+                fields.push(json!({"name": "NAS message", "value": child["message_name"]}));
+                let tree = structured_tree(&child["decoded_ie_tree"]);
+                for ie in tree.as_array().into_iter().flatten() {
+                    if ie["source"] == "session_identifiers" {
+                        continue;
+                    }
+                    let value = match ie.get("value") {
+                        Some(Value::String(text)) => text.clone(),
+                        Some(Value::Null) | None => "masqué".to_owned(),
+                        Some(other) => other.to_string(),
+                    };
+                    fields.push(json!({"name": ie["name"], "value": value}));
+                }
+            }
+            item["fields"] = Value::Array(fields);
+        }
         if item.get("fields").is_none() {
             if let Some(fields) = item
                 .get("value")
@@ -156,7 +181,50 @@ fn ntp_seconds_to_utc(value: &str) -> Option<String> {
 /// chaque NAS enfant (même capture, même paquet) est rattaché sous l'IE
 /// `NAS-PDU` de son unique parent NGAP ou S1AP.
 pub(crate) fn attach_nas_children(events: &mut [Value]) {
-    let _ = events;
+    let key = |event: &Value| {
+        (
+            event["capture_id"].as_str().map(str::to_owned),
+            event["packet_references"][0]["packet_number"].as_u64(),
+        )
+    };
+    let mut groups: std::collections::BTreeMap<_, Vec<usize>> = std::collections::BTreeMap::new();
+    for (index, event) in events.iter().enumerate() {
+        let (capture, packet) = key(event);
+        if let (Some(capture), Some(packet)) = (capture, packet) {
+            groups.entry((capture, packet)).or_default().push(index);
+        }
+    }
+    for indexes in groups.values() {
+        let protocol = |index: &usize| events[*index]["protocol"].as_str().unwrap_or_default();
+        let parents = indexes
+            .iter()
+            .filter(|index| matches!(protocol(index), "NGAP" | "S1AP"))
+            .copied()
+            .collect::<Vec<_>>();
+        // Un seul parent dans le paquet, sinon l'attache serait ambiguë.
+        let [parent] = parents[..] else {
+            continue;
+        };
+        let children = indexes
+            .iter()
+            .filter(|index| protocol(index).starts_with("NAS"))
+            .map(|index| {
+                json!({
+                    "message_name": events[*index]["message_name"],
+                    "decoded_ie_tree": events[*index]["decoded_ie_tree"],
+                })
+            })
+            .collect::<Vec<_>>();
+        if children.is_empty() {
+            continue;
+        }
+        if let Some(nas) = events[parent]["decoded_ie_tree"]
+            .as_array_mut()
+            .and_then(|tree| tree.iter_mut().find(|ie| ie["name"] == "NAS-PDU"))
+        {
+            nas["nas"] = Value::Array(children);
+        }
+    }
 }
 
 /// 2.30.0 (audit CLAUDE1 7390436282 §4) — IE dont ni la valeur ni

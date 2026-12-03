@@ -10609,7 +10609,29 @@ fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(St
         // A hash is only a prefilter. Verify the full ID in the exact flow.
         if let Some(event) = flow.events.iter().find(|event| event.event_id == id) {
             let Ok(value) = serde_json::to_value(event) else { continue };
-            owners.insert(dataset, (session, value));
+            // 2.30.0 (A7) — les events du même paquet, pour rattacher le NAS
+            // enfant sous le NAS-PDU (même règle que les call flows servis).
+            let packet = event
+                .packet_references
+                .first()
+                .map(|reference| reference.packet_number);
+            let mut group = vec![value];
+            group.extend(
+                flow.events
+                    .iter()
+                    .filter(|other| {
+                        other.event_id != event.event_id
+                            && other.capture_id == event.capture_id
+                            && other
+                                .packet_references
+                                .first()
+                                .map(|reference| reference.packet_number)
+                                == packet
+                    })
+                    .filter_map(|other| serde_json::to_value(other).ok()),
+            );
+            ie_tree::attach_nas_children(&mut group);
+            owners.insert(dataset, (session, group.swap_remove(0)));
         }
     }
     // 2.28.0-p0 — le repli parcourt plusieurs call flows : il garde le
@@ -11061,6 +11083,10 @@ fn sanitize_value(value: &mut Value) {
             // 2.29.0 (cœur #13 7389177513) — arbre d'IE lisible, au moment
             // de servir, AVANT le nettoyage : les nouveaux `fields` sont
             // nettoyés comme le reste.
+            // 2.30.0 (A7) — une liste d'events : le NAS enfant sous son parent.
+            if let Some(Value::Array(events)) = map.get_mut("events") {
+                ie_tree::attach_nas_children(events);
+            }
             if let Some(tree) = map.get_mut("decoded_ie_tree") {
                 *tree = ie_tree::structured_tree(tree);
             }

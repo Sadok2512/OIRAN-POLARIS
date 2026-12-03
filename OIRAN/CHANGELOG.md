@@ -7,8 +7,12 @@
   - **D2**: in 5GS, IEIs **0x70 to 0x7f are TLV-E** (2-octet length): EPS NAS message container 0x70, NAS message container 0x71, LADN indication 0x74, Additional GUTI 0x77, EAP 0x78, QoS flow descriptions 0x79, Payload container 0x7b. Only 0x78, 0x79 and 0x7b were read that way, which shifted the rest of a Registration Request. EPS keeps its previous list. `find_tlv_e` follows the same rule (`is_tlv_e`).
   - **D3**: an IEI only makes sense in its family. The 5GSM IEIs (0x22 S-NSSAI, 0x25 DNN, 0x29, 0x2a, 0x59) are no longer read in a 5GMM message (0x25 is *Allowed PDU session status* there, no longer a « DNN »), and the 5GMM ones (0x2e, 0x36, 0x20, 0x2d, 0x30) not in a 5GSM message. Out of family, the IE is `Unknown optional IE` (`Unsupported`). EPS is unchanged.
 - **(c) Fingerprint guard** (§4): `decoder-nas` emits RAND, AUTN, Authentication response and failure parameters without a value but **with `raw_sha256`**, the fingerprint of the vector. `ie_tree::structured_tree` now serves such an IE (`withholds_fingerprint`: those names, EAP, or any name that trips the anti-key guard) with **its name and length only**: no `value`, no `raw_sha256`, no `fields`. This covers every output of the readable tree: `sanitize_value` responses, the Live Trace and `/packets`.
+- **(a) A7, nested NAS** (`ie_tree::attach_nas_children`).
+  - **Matching.** A NAS event (`NAS-5GMM`, `NAS-5GSM`, `NAS-EPS`) from the **same capture and packet** as a **single** NGAP or S1AP event is attached under that event's `NAS-PDU` IE. If the packet carries several NGAP or S1AP events, nothing is attached, since the match would be ambiguous. The served call flow carries no `parent_event_id`; the same packet is the rule CLAUDE1's audit suggests.
+  - **Display.** `structured_tree` turns the attached NAS into **fields of the NAS-PDU**: its own `key=value` fields, then `NAS message` (the child's name), then each child IE. An authentication IE goes through the fingerprint guard first and shows as `masqué`. The raw copy of the child is never served.
+  - **Where.** Every response that goes through `sanitize_value` and carries an `events` list (`/sessions/:id/callflow`, exports), and **`/events/:id`**: `find_event` attaches the NAS from the same packet in the session's flow.
+  - **Not covered, declared**: the Live Trace, where messages arrive one by one; a NAS carried in a list IE (PDU Session Resource Setup, IE 74); and pagination that would split a parent from its child.
 - **To follow on this branch, declared**:
-  - (a) A7, nested NAS under IE 38;
   - (d) NEA0, only with ANR1's reading and the cœur's GO;
   - stored events keep the old IE readings (D1 to D3) until re-decoded. This is OPEN, and the read path cannot rebuild them since the octets are not stored.
 - Versions: `decoder-nas` 0.4.3 → 0.4.4 (in `OIRAN/Cargo.lock` and `OIRAN/vtap/Cargo.lock`, one version line each, edited by hand) and `oiran-api` 2.30.0.
@@ -16,6 +20,9 @@
   - `pdu_session_establishment_accept_reads_session_ambr_then_optionals_2_30_0`;
   - `registration_request_reads_tlv_e_and_5gmm_ieis_2_30_0`;
   - `authentication_ies_lose_value_and_fingerprint_2_30_0`.
+- Guards, red at the proof `test(oiran-api): proof 2.30.0 (2)`:
+  - `nas_child_is_attached_under_the_ngap_nas_pdu_2_30_0`;
+  - `ngap_detail_and_callflow_show_the_nested_nas_2_30_0` (real router).
 
 ## oiran-api 2.29.0 — readable decoded tree: structured fields per IE, labelled enums, UTC timestamp, session identifiers grouped; S-TMSI never the M-TMSI alone (order #13 7389177513, audit CLAUDE1 7389254075)
 
