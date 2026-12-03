@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-ngap"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "decoder-nas",
  "decoder-s1ap",

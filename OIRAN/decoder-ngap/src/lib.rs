@@ -929,20 +929,72 @@ fn decode_single_enum(name: &str, v: &[u8]) -> (Option<String>, DecodeStatus, bo
     )
 }
 
+/// 2.28.3 (cœur OIRAN-POLARIS #13 7389096197 §1 ; CLAUDE1 7389087762) —
+/// IE 110 `UEAggregateMaximumBitRate` et IE 130
+/// `PDUSessionAggregateMaximumBitRate` (TS 38.413) : SEQUENCE APER
+/// { ext, iE-Extensions optionnel, DL BitRate, UL BitRate }, chaque `BitRate`
+/// étant un INTEGER (0..4000000000000, ...) lu par `transfer::decode_bitrate`,
+/// le même décodeur que GFBR/MFBR et le PDU-session AMBR du Transfer. Avant :
+/// lecture brute 4+4 / 5+5 octets (1 Gb/s affiché 52,5 Gb/s et 207 Gb/s).
+/// Extension, tronqué ou octets en trop : jamais une valeur inventée.
 fn decode_aggregate_bitrate(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
-    let (dl, ul) = match v.len() {
-        8 => (
-            u64::from(u32::from_be_bytes(v[..4].try_into().expect("four bytes"))),
-            u64::from(u32::from_be_bytes(v[4..].try_into().expect("four bytes"))),
-        ),
-        10 => (be40(&v[..5]), be40(&v[5..])),
-        _ => return malformed(),
+    let mut reader = aper::AperReader::new(v);
+    let (Ok(extended), Ok(extensions)) = (reader.read_bit(), reader.read_bit()) else {
+        return malformed();
     };
+    if extended || extensions {
+        return unsupported();
+    }
+    let mut errors = Vec::new();
+    let dl = transfer::decode_bitrate(&mut reader, &mut errors, "ambr_dl");
+    let ul = transfer::decode_bitrate(&mut reader, &mut errors, "ambr_ul");
+    if errors.iter().any(|error| !error.contains("extension")) {
+        return malformed();
+    }
+    if !errors.is_empty() {
+        return unsupported();
+    }
+    // Rien après la valeur, hors bourrage d'alignement.
+    reader.align();
+    if reader.remaining_bits() != 0 {
+        return malformed();
+    }
     (
         Some(format!("downlink_bps={dl},uplink_bps={ul}")),
         DecodeStatus::Decoded,
         false,
     )
+}
+
+/// 2.28.3 — events déjà publiés : l'ancienne lecture brute est réversible.
+/// Avec la longueur de l'IE (8 : 4+4 octets ; 10 : 5+5 octets) et les deux
+/// entiers stockés, les octets d'origine sont reconstruits exactement, puis
+/// décodés en APER. Rend la valeur corrigée, ou `None` si l'IE n'a pas la
+/// forme de l'ancienne lecture. Pour un correctif à la lecture.
+pub fn reinterpret_legacy_aggregate_bitrate(length: u32, value: &str) -> Option<String> {
+    let field = |name: &str| {
+        value
+            .split(',')
+            .find_map(|part| part.strip_prefix(name))
+            .and_then(|number| number.parse::<u64>().ok())
+    };
+    let (dl, ul) = (field("downlink_bps=")?, field("uplink_bps=")?);
+    let width = match length {
+        8 => 4,
+        10 => 5,
+        _ => return None,
+    };
+    if dl >> (8 * width) != 0 || ul >> (8 * width) != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(2 * width);
+    for number in [dl, ul] {
+        bytes.extend_from_slice(&number.to_be_bytes()[8 - width..]);
+    }
+    match decode_aggregate_bitrate(&bytes) {
+        (Some(corrected), DecodeStatus::Decoded, _) => Some(corrected),
+        _ => None,
+    }
 }
 
 fn decode_security_capabilities(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
@@ -1978,6 +2030,34 @@ mod tests {
             DecodeStatus::Unsupported
         );
         assert_eq!(decode_aggregate_bitrate(&[]).0, None);
+    }
+
+    /// 2.28.3 — la valeur fausse d'un event déjà publié se corrige à la
+    /// lecture : les octets d'origine se reconstruisent exactement.
+    #[test]
+    fn published_raw_ambr_values_are_reinterpreted_exactly_2_28_3() {
+        assert_eq!(
+            reinterpret_legacy_aggregate_bitrate(
+                10,
+                "downlink_bps=52539607552,uplink_bps=207158430208"
+            )
+            .as_deref(),
+            Some("downlink_bps=1000000000,uplink_bps=1000000000")
+        );
+        assert_eq!(
+            reinterpret_legacy_aggregate_bitrate(8, "downlink_bps=135265728,uplink_bps=537918912")
+                .as_deref(),
+            Some("downlink_bps=1048000,uplink_bps=1048000")
+        );
+        assert_eq!(
+            reinterpret_legacy_aggregate_bitrate(9, "downlink_bps=1,uplink_bps=1"),
+            None
+        );
+        assert_eq!(
+            reinterpret_legacy_aggregate_bitrate(8, "downlink_bps=4294967296,uplink_bps=1"),
+            None
+        );
+        assert_eq!(reinterpret_legacy_aggregate_bitrate(10, "garbage"), None);
     }
 
     #[test]

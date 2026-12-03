@@ -1,5 +1,23 @@
 # Changelog
 
+## oiran-api 2.28.3 — decoder-ngap 0.6.6: `UEAggregateMaximumBitRate` (IE 110) and `PDUSessionAggregateMaximumBitRate` (IE 130) decoded as APER BitRates (order #13 7389096197 §1)
+
+- **The defect, found on a capture by Sadok.** A `PDUSessionResourceSetupRequest` showed an UE-AMBR of **52.5 Gb/s DL and 207 Gb/s UL**; the real value is **1 Gb/s and 1 Gb/s**, the default Control writes. The cause, traced to the byte by CLAUDE1 (7389087762): `decode_aggregate_bitrate`, routed for IE 110 and 130 at message level, did **no APER decoding**. It split the field in raw 4+4 or 5+5 octets.
+  - Example: `0c 3b9aca00 | 30 3b9aca00` was read as `be40` 52 539 607 552 and 207 158 430 208, the APER headers `0x0c` and `0x30` included.
+  - The GFBR/MFBR of QoS flows and the PDU-session AMBR inside the *Transfer* already used the correct `transfer::decode_bitrate`. They are not affected.
+- **Change.** `decode_aggregate_bitrate` reads the SEQUENCE with `AperReader`: extension bit, iE-Extensions bit, then `transfer::decode_bitrate` twice (now `pub(crate)`). Nothing may follow, alignment padding aside.
+  - Extension or iE-Extensions present gives `Unsupported`.
+  - Truncated, or trailing octets, gives `Malformed`.
+  - **Never an invented value.**
+- **The old test froze the raw reading.** It is **corrected**, not kept (`aggregate_bitrate_accepts_observed_32_bit_and_schema_40_bit_forms` becomes `aggregate_bitrate_is_decoded_as_aper_bitrates_2_28_3`). Its « observed » fixture `08 0ffdc0 | 20 0ffdc0` is an APER of length 3: 1 048 000 / 1 048 000 b/s.
+- **Already published data: OPEN, declared.** Published events carry the wrong value, and so does the reference dataset `OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl` (1 event, IE 110). Events keep neither the raw octets nor a way back through the decoder, **but the old raw reading is reversible**: with the IE length (8 or 10) and the two stored integers, the original octets are rebuilt exactly. `decoder_ngap::reinterpret_legacy_aggregate_bitrate(length, value)` returns the corrected value, and its guard covers both forms. **Plugging it into the read paths** (callflow, events, packets, live trace), or a redecode, **is not done in this lot**; it is left for the cœur to plan. No published file is modified.
+- Versions:
+  - `decoder-ngap` 0.6.5 → **0.6.6**, in `OIRAN/Cargo.lock` and in `OIRAN/vtap/Cargo.lock` (the single version line of the entry, edited by hand, without `cargo` on Back100);
+  - `oiran-api` 2.28.2 → 2.28.3.
+- Guards:
+  - `aggregate_bitrate_is_decoded_as_aper_bitrates_2_28_3` is red at the proof `test(decoder-ngap): proof 2.28.3`: Sadok's capture gives 1 Gb/s / 1 Gb/s, the old fixture gives 1 048 000, and truncated, trailing and extension inputs give Malformed or Unsupported. Mutation: revert to the raw reading, and it turns red.
+  - `published_raw_ambr_values_are_reinterpreted_exactly_2_28_3` is a coverage guard, introduced with the candidate.
+
 ## oiran-api 2.28.2 — `/decoded` publishes its refusal reason, and an unresolved SBI has its own code; startup prewarm fallback, so a restart without publication no longer serves 503 for an hour (order #13 7388885916 §1)
 
 - **(a) Refusal reason.**

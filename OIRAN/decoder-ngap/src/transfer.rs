@@ -303,7 +303,11 @@ fn decode_large_constrained_integer(
 
 /// Decode a BitRate (INTEGER (0..4000000000000, ...)). TS 38.413 BitRate
 /// upper bound requires at most 6 octets; the length prefix is 3 bits.
-fn decode_bitrate(reader: &mut AperReader<'_>, errors: &mut Vec<String>, context: &str) -> u64 {
+pub(crate) fn decode_bitrate(
+    reader: &mut AperReader<'_>,
+    errors: &mut Vec<String>,
+    context: &str,
+) -> u64 {
     let ext = reader.read_bit().unwrap_or(true);
     if ext {
         errors.push(format!("{context} extension value not supported"));
