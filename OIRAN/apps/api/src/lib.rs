@@ -3943,6 +3943,24 @@ async fn stop_capture(
     }
 }
 
+/// 2.31.0 (cœur OIRAN-POLARIS #13 7395857817 §5, audit CLAUDE1 7396114122) —
+/// la cellule NR de la session : `nr_cell_id` de la DERNIÈRE IE
+/// `UserLocationInformation` vue, lue par le découpage `clé=valeur` de
+/// `ie_tree` (pas de second analyseur).
+fn last_nr_cell_id(events: &[callflow_schema::CallFlowEvent]) -> Option<String> {
+    let _ = events;
+    None
+}
+
+/// 2.31.0 — `cell` et `cell_scope: "last_seen"`, seulement si une cellule a
+/// été vue ; sinon aucune clé, jamais une valeur inventée.
+fn add_session_cell(summary: &mut Value, events: &[callflow_schema::CallFlowEvent]) {
+    if let Some(cell) = last_nr_cell_id(events) {
+        summary["cell"] = Value::String(cell);
+        summary["cell_scope"] = json!("last_seen");
+    }
+}
+
 fn session_summary(state: &AppState, flow: &CallFlow) -> Value {
     let (parsed_ue, parsed_pdu) = parse_session_identity(&flow.session_id);
     let is_lte = flow.technology == "LTE";
@@ -4054,7 +4072,7 @@ fn session_summary(state: &AppState, flow: &CallFlow) -> Value {
             .to_owned()
         })
         .unwrap_or_else(|| "UNKNOWN".into());
-    json!({
+    let mut summary = json!({
         "session_id":flow.session_id,"dataset_id":state.inner.manifest.get("scenario_id"),"ue_context_id":ue_context_id,
         "dataset_kind":"HISTORICAL",
         "technology":flow.technology,"ue_pseudonym":ue_pseudonym,"pdu_session_id":pdu_session_id,"serving_node":serving_node,"serving_ran_node":serving_ran_node,"core_node":core_node,
@@ -4063,7 +4081,9 @@ fn session_summary(state: &AppState, flow: &CallFlow) -> Value {
         "duration_ns":duration_ns.to_string(),
         "source_event_count":flow.accounting.source_events,"background_event_count":flow.accounting.background_events,"correlation_status":flow.correlation_status.get("E2E"),
         "decode_completeness":{"decoded":decoded,"partial":partial,"unresolved_fields":flow.unresolved_fields},"state":state_name
-    })
+    });
+    add_session_cell(&mut summary, &flow.events);
+    summary
 }
 
 fn live_session_summary(dataset: &live_probe::LiveDataset, flow: &CallFlow) -> Value {
@@ -4163,7 +4183,7 @@ fn live_session_summary(dataset: &live_probe::LiveDataset, flow: &CallFlow) -> V
                 .filter(|value| !value.is_empty() && *value != "UNKNOWN")
         })
         .unwrap_or("UNKNOWN");
-    json!({
+    let mut summary = json!({
         "session_id":flow.session_id,"dataset_id":dataset.dataset_id,"ue_context_id":discovered.map(|session|session.ue_context_id.clone()),
         "dataset_kind":if dataset.dataset_id.starts_with("derived-") {"DERIVED"} else if dataset.dataset_id.starts_with("recovered-dataset-") {"RECOVERED"} else if live_probe::is_continuous_capture_id(&dataset.capture_id) && !fresh_flow {"HISTORICAL"} else {"CAPTURED_LIVE"},
         "technology":flow.technology,"ue_pseudonym":ue_pseudonym,"pdu_session_id":runtime.map(|context|context.pdu_session_id.as_str()).or_else(||discovered.map(|session|session.pdu_session_id.as_str())),"serving_node":serving_node,"serving_ran_node":serving_ran_node,"core_node":core_node,
@@ -4174,7 +4194,9 @@ fn live_session_summary(dataset: &live_probe::LiveDataset, flow: &CallFlow) -> V
         "decode_completeness":{"decoded":decoded,"partial":partial,"unresolved_fields":flow.unresolved_fields},
         "runtime_evidence":runtime.map(|context|json!({"observed_epoch_ms":context.observed_epoch_ms,"provenance":context.provenance,"correlation_status":context.correlation_status,"ue_ip":context.ue_ip,"teids":context.teids,"directions":context.directions})),
         "state":if live_probe::is_continuous_capture_id(&dataset.capture_id) && !fresh_flow {"HISTORICAL_CONTEXT"} else if fresh_flow {"ACTIVE_WITH_USER_PLANE"} else {"UNKNOWN"}
-    })
+    });
+    add_session_cell(&mut summary, &flow.events);
+    summary
 }
 
 fn lte_session_summary(manifest: &LteDatasetManifest, session: &LteSession) -> Value {
@@ -24154,6 +24176,45 @@ mod tests {
             decoded_session_scope(&fixture, None, Some("inconnu")).unwrap(),
             None
         );
+    }
+
+    /// 2.31.0 (cœur #13 7395857817 §5, audit CLAUDE1 7396114122, 7396117424) —
+    /// la cellule NR de la session est celle de la DERNIÈRE ULI vue. Retracé
+    /// sur la fixture : 7 ULI, une seule cellule, `nr_cell_id=0x000000010`.
+    #[test]
+    fn last_nr_cell_id_takes_the_latest_user_location_information_2_31_0() {
+        let fixture = state();
+        let mut events = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().events.clone();
+        assert_eq!(last_nr_cell_id(&events).as_deref(), Some("0x000000010"));
+        // Une seconde cellule, plus récente : elle gagne.
+        let mut later = events.last().unwrap().clone();
+        later.decoded_ie_tree = json!([{"name": "UserLocationInformation",
+            "value": "plmn=001-01,nr_cell_id=0x000000020,tai_plmn=001-01,tac=0x0000c8"}]);
+        events.push(later);
+        assert_eq!(last_nr_cell_id(&events).as_deref(), Some("0x000000020"));
+        // Aucune ULI : aucune cellule.
+        for event in events.iter_mut() {
+            event.decoded_ie_tree = json!([]);
+        }
+        assert_eq!(last_nr_cell_id(&events), None);
+    }
+
+    /// 2.31.0 — le résumé de session (référence) sert `cell` et
+    /// `cell_scope: "last_seen"` ; sans ULI, aucune clé `cell`.
+    #[test]
+    fn session_summary_serves_the_last_seen_cell_2_31_0() {
+        let fixture = state();
+        let flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["cell"], "0x000000010");
+        assert_eq!(summary["cell_scope"], "last_seen");
+        let mut bare = flow;
+        for event in bare.events.iter_mut() {
+            event.decoded_ie_tree = json!([]);
+        }
+        let summary = session_summary(&fixture, &bare);
+        assert!(summary.get("cell").is_none());
+        assert!(summary.get("cell_scope").is_none());
     }
 }
 

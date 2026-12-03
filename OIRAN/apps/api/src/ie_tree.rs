@@ -107,7 +107,7 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
 
 /// `clé=valeur,clé=valeur` en champs. Un segment sans `=` est la suite de la
 /// valeur précédente (une virgule dans une valeur). Sans aucun `=` : `None`.
-fn parse_fields(text: &str) -> Option<Vec<Value>> {
+pub(crate) fn parse_fields(text: &str) -> Option<Vec<Value>> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     for part in text.split(',') {
         match part.split_once('=') {
