@@ -22,15 +22,18 @@
   - **Where.** Every response that goes through `sanitize_value` and carries an `events` list (`/sessions/:id/callflow`, exports), and **`/events/:id`**: `find_event` attaches the NAS from the same packet in the session's flow.
   - **Not covered, declared**: the Live Trace, where messages arrive one by one; a NAS carried in a list IE (PDU Session Resource Setup, IE 74); and pagination that would split a parent from its child.
 - **Stored events, read-time patch**: an « Unparsed … body » is served **without `raw_sha256`**, which covers the Authentication Reject and Result bodies already published.
+- **`decoder-ngap` 0.6.7, `nas_protected`** (cœur 7391000174, a capture from Sadok): in 5GMM (TS 24.501 §9.3), octet 2 carries the **security header type in its low nibble**, and the high nibble is spare, always zero. IE 38 read the high nibble (`v >> 4`), so every NAS-PDU was `nas_protected=false`, even a ciphered one: on the UL NAS Transport after the Security Mode Command, the NGAP said « not protected » while its NAS child said « NAS chiffré ». This existed before 2.30.0. Now `nas[0] == 0x7e && nas[1] & 0x0f != 0`. Stored events keep the wrong value until re-decoded: OPEN.
+- **« NAS rattaché »** (cœur 7391000174): an attached NAS child is now **marked `nested_in`** (the parent `event_id`), wherever it is attached (`sanitize_value` lists, `/events/:id`). **Nothing is removed from `events`**: the call flow is paginated (`limit`, `cursor`) and its totals and pages are tested, so removing rows in the API would break them. **Web 2.9.2 hides marked rows by default** (the « NAS rattaché » option): 8 rows instead of 16 for 8 messages. A NAS alone in its packet is not marked and stays a row. The Live Trace is OPEN, since messages arrive one at a time.
 - **To follow on this branch, declared**:
   - (d) NEA0, only with ANR1's reading and the cœur's GO;
   - stored events keep the old IE readings (D1 to D3) until re-decoded. This is OPEN, and the read path cannot rebuild them since the octets are not stored.
   - stored events also keep the **swapped names** of 0x58 and 0x5a (« Authentication Result » for a reject, and the reverse) until re-decoded. This is OPEN (relecture CLAUDE1 7390889398). No consumer of these strings outside `decoder-nas`.
-- Versions: `decoder-nas` 0.4.3 → 0.4.4 (in `OIRAN/Cargo.lock` and `OIRAN/vtap/Cargo.lock`, one version line each, edited by hand) and `oiran-api` 2.30.0.
+- Versions: `decoder-ngap` 0.6.6 → **0.6.7** (both `Cargo.lock`, one line each, edited by hand); `decoder-nas` 0.4.3 → 0.4.4 (in `OIRAN/Cargo.lock` and `OIRAN/vtap/Cargo.lock`, one version line each, edited by hand) and `oiran-api` 2.30.0.
 - Guards, red at the proof `test(oiran-api, decoder-nas): proof 2.30.0`:
   - `pdu_session_establishment_accept_reads_session_ambr_then_optionals_2_30_0`;
   - `registration_request_reads_tlv_e_and_5gmm_ieis_2_30_0`;
   - `authentication_ies_lose_value_and_fingerprint_2_30_0`.
+- Guards, red at the proof `test(decoder-ngap, oiran-api): proof 2.30.0 (6)`: `nas_protected_reads_the_low_nibble_of_octet_2_2_30_0`, and `nas_child_is_attached_under_the_ngap_nas_pdu_2_30_0` (`nested_in`).
 - Guards, red at the proof `test(decoder-nas, oiran-api): proof 2.30.0 (5)`:
   - `authentication_messages_never_fingerprint_an_unnamed_body_2_30_0`;
   - `dl_nas_transport_reads_5gmm_cause_as_tv_2_30_0`;

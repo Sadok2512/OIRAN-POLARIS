@@ -221,9 +221,13 @@ pub(crate) fn attach_nas_children(events: &mut [Value]) {
         let [parent] = parents[..] else {
             continue;
         };
-        let children = indexes
+        let child_indexes = indexes
             .iter()
             .filter(|index| protocol(index).starts_with("NAS"))
+            .copied()
+            .collect::<Vec<_>>();
+        let children = child_indexes
+            .iter()
             .map(|index| {
                 json!({
                     "message_name": events[*index]["message_name"],
@@ -234,11 +238,23 @@ pub(crate) fn attach_nas_children(events: &mut [Value]) {
         if children.is_empty() {
             continue;
         }
-        if let Some(nas) = events[parent]["decoded_ie_tree"]
+        let parent_id = events[parent]["event_id"].clone();
+        let attached = if let Some(nas) = events[parent]["decoded_ie_tree"]
             .as_array_mut()
             .and_then(|tree| tree.iter_mut().find(|ie| ie["name"] == "NAS-PDU"))
         {
             nas["nas"] = Value::Array(children);
+            true
+        } else {
+            false
+        };
+        // 2.30.0 (cœur 7391000174, « NAS rattaché ») — l'enfant rattaché est
+        // marqué : le web masque sa ligne par défaut. Rien n'est retiré de la
+        // liste, ce qui garde la pagination et les totaux du call flow.
+        if attached {
+            for index in child_indexes {
+                events[index]["nested_in"] = parent_id.clone();
+            }
         }
     }
 }

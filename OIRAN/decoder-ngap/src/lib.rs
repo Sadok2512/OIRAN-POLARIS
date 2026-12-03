@@ -170,11 +170,13 @@ fn decode_ie(ie: &NgapIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
             let Ok((nas, _)) = nas_pdu_contents(&ie.value) else {
                 return (None, DecodeStatus::Malformed, true);
             };
-            // TS 24.501 places the security-header type in the high nibble of
-            // octet 2. The NGAP decoder has fully decoded the NAS-PDU envelope
-            // once its APER length is bounded; the child NAS event carries the
-            // independent protected/partial status of the nested payload.
-            let protected = nas.get(1).map(|v| v >> 4 != 0).unwrap_or(false);
+            // 2.30.0 (cœur OIRAN-POLARIS #13 7391000174) — TS 24.501 §9.3 :
+            // en 5GMM (EPD 0x7e), le security header type est dans les 4 bits
+            // BAS de l'octet 2 ; le quartet haut est une réserve. Avant, le
+            // quartet haut était lu : `nas_protected=false` pour tout NAS-PDU.
+            // The child NAS event carries the independent protected/partial
+            // status of the nested payload.
+            let protected = nas.first() == Some(&0x7e) && nas.get(1).is_some_and(|v| v & 0x0f != 0);
             (
                 Some(if protected {
                     format!(
