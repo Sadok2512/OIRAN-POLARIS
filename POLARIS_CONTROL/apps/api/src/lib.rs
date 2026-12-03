@@ -3990,12 +3990,19 @@ fn discover_and_reconcile_reserved_handles(state: &AppState) -> Result<(), Strin
 /// 0.39.14 (2) (ANR2 #13 7375002560) — état des jobs au démarrage : lecture de
 /// `jobs.json`, reprise des jobs interrompus, puis borne de l'historique
 /// (0.39.13 m1), qui archive d'abord les plus anciens enregistrements.
+/// Si la borne a archivé, `jobs.json` est réécrit tout de suite : sinon il
+/// garde l'excédent, et chaque redémarrage avant la prochaine persistance
+/// l'archiverait de nouveau, en doublon.
 fn load_job_runtime(job_state_path: &Path) -> ControlRuntime {
     let stored = fs::read_to_string(job_state_path)
         .ok()
         .and_then(|value| serde_json::from_str::<Value>(&value).ok());
     let mut runtime = recover_runtime(stored);
+    let loaded = runtime.history.len();
     bound_history(job_state_path, &mut runtime.history);
+    if runtime.history.len() < loaded {
+        persist_runtime_at(job_state_path, &runtime);
+    }
     runtime
 }
 

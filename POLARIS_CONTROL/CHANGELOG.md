@@ -23,6 +23,10 @@
   - `lte_status_is_cached_and_computed_once_in_flight_0_39_14`;
   - `terminal_traffic_sessions_are_bounded_and_archived_0_39_14`;
   - `historyQuery.test.ts`.
+- **Startup bound persisted** (ANR2 7375002560). At startup, `load_job_runtime` reads `jobs.json`, recovers interrupted jobs and bounds the history (0.39.13 m1). When the bound has archived records, `jobs.json` is rewritten at once (`persist_runtime_at`).
+  - Before, the startup archived the excess but left `jobs.json` with it until the next persistence, which only a finished job triggers now that the GET no longer persists (r1). Each restart before that archived the same records again, in duplicate.
+  - Declared: a startup over the bound now rewrites `jobs.json` (same streamed, temporary-then-rename write, same mode). A crash between the archive append and the rename can still duplicate that one batch.
+  - Guard: `startup_bound_is_persisted_and_a_second_start_archives_nothing_0_39_14`, red at the proof `test(control): proof 0.39.14 (2)`.
 
 ## 0.39.13 — Control no longer accumulates memory: bounded history, streamed persistence, audit read as a stream (order #13 7365264236)
 
