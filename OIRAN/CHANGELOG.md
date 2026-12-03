@@ -81,6 +81,8 @@
   - `event_detail_serves_the_readable_ie_tree_2_29_0` (real router);
   - `temporary_identity_is_never_the_m_tmsi_alone_2_29_0`.
 
+- **Guard corrected before pose** (ANR1 OIRAN-POLARIS #13 7391427390): `event_detail_serves_the_readable_ie_tree_2_29_0` looked for an event with at least two `session_identifiers` entries in the reference dataset, which has **none** (0 of 54 events). It failed before the HTTP request: the guard guarded nothing. It now places two identifiers on the first event of `5g-UE-A-pdu-1` in `inner.flows`, the source `/events/:id` reads, then checks through the real router that they are served under one `session_identifiers` node with `fields`. Test only; the served code is unchanged.
+
 ## oiran-api 2.28.3 — decoder-ngap 0.6.6: `UEAggregateMaximumBitRate` (IE 110) and `PDUSessionAggregateMaximumBitRate` (IE 130) decoded as APER BitRates (order #13 7389096197 §1)
 
 - **The defect, found on a capture by Sadok.** A `PDUSessionResourceSetupRequest` showed an UE-AMBR of **52.5 Gb/s DL and 207 Gb/s UL**; the real value is **1 Gb/s and 1 Gb/s**, the default Control writes. The cause, traced to the byte by CLAUDE1 (7389087762): `decode_aggregate_bitrate`, routed for IE 110 and 130 at message level, did **no APER decoding**. It split the field in raw 4+4 or 5+5 octets.

@@ -13081,8 +13081,30 @@ mod tests {
     /// identifiants de session sous un seul nœud, et des `fields` par IE.
     #[tokio::test]
     async fn event_detail_serves_the_readable_ie_tree_2_29_0() {
-        let fixture = state();
-        let raw = flow_value_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let mut fixture = state();
+        // ANR1 OIRAN-POLARIS #13 7391427390 — le jeu de référence ne porte
+        // aucun identifiant de session (0 sur 54 events) : la garde les pose
+        // elle-même sur un event du flux en mémoire, au format publié par
+        // les décodeurs (`source: "session_identifiers"`).
+        // `/events/:id` lit `inner.flows` (`flow_for`), pas `flow_values`.
+        let event_id = {
+            let inner = Arc::get_mut(&mut fixture.inner).unwrap();
+            let flow = inner.flows.get_mut("5g-UE-A-pdu-1").unwrap();
+            let event = flow.events.first_mut().unwrap();
+            let mut tree = event
+                .decoded_ie_tree
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            tree.push(
+                json!({"name": "ran_ue_ngap_id", "value": "1", "source": "session_identifiers"}),
+            );
+            tree.push(
+                json!({"name": "amf_ue_ngap_id", "value": "2", "source": "session_identifiers"}),
+            );
+            event.decoded_ie_tree = Value::Array(tree);
+            event.event_id.clone()
+        };
         let flat = |tree: &Value| {
             tree.as_array()
                 .map(|items| {
@@ -13093,14 +13115,6 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        let event = raw["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|event| flat(&event["decoded_ie_tree"]) >= 2)
-            .expect("un event avec au moins 2 identifiants de session")
-            .clone();
-        let event_id = event["event_id"].as_str().unwrap();
         let response = router(fixture.clone(), None)
             .oneshot(req(&format!("/api/v1/events/{event_id}"), false))
             .await
