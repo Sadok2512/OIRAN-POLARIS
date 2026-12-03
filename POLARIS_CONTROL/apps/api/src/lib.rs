@@ -8395,20 +8395,34 @@ fn persist_runtime(state: &AppState, runtime: &ControlRuntime) {
         let _ = fs::create_dir_all(parent);
     }
     let temporary = state.job_state_path.with_extension("json.persist-tmp");
-    let written = fs::File::create(&temporary).and_then(|file| {
-        let mut out = std::io::BufWriter::new(file);
-        out.write_all(b"{\"active\":")?;
-        serde_json::to_writer(&mut out, &runtime.active.as_ref().map(job_json))?;
-        out.write_all(b",\"history\":[")?;
-        for (index, record) in runtime.history.iter().enumerate() {
-            if index > 0 {
-                out.write_all(b",")?;
+    // 0.39.13 (m2) (CLAUDE1 7365404721) — le renommage remplace `jobs.json` :
+    // le temporaire reprend le mode du fichier existant (0600 s'il n'existe
+    // pas), indépendamment de l'umask, pour ne jamais l'élargir.
+    let mode = fs::metadata(&state.job_state_path)
+        .map(|metadata| metadata.mode() & 0o777)
+        .unwrap_or(0o600);
+    let permissions = <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode);
+    let written = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(mode)
+        .open(&temporary)
+        .and_then(|file| {
+            file.set_permissions(permissions)?;
+            let mut out = std::io::BufWriter::new(file);
+            out.write_all(b"{\"active\":")?;
+            serde_json::to_writer(&mut out, &runtime.active.as_ref().map(job_json))?;
+            out.write_all(b",\"history\":[")?;
+            for (index, record) in runtime.history.iter().enumerate() {
+                if index > 0 {
+                    out.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut out, &sanitize_history_record(record))?;
             }
-            serde_json::to_writer(&mut out, &sanitize_history_record(record))?;
-        }
-        out.write_all(b"]}")?;
-        out.flush()
-    });
+            out.write_all(b"]}")?;
+            out.flush()
+        });
     if written.is_ok() {
         let _ = fs::rename(&temporary, &state.job_state_path);
     }

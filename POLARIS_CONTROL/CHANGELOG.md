@@ -9,6 +9,7 @@
 - **(m2) Streamed persistence.** `persist_runtime` writes the document compact, one cleaned record at a time, through a `BufWriter`. It writes to a temporary file, then renames it.
   - Before, each call held two full copies of the history plus a `pretty` buffer, on 22 call sites, including the step polling during a job.
   - A failed write no longer leaves a truncated file in place of the previous one.
+- **Mode of `jobs.json`** (CLAUDE1 7365404721). The temporary file of (m2) takes the mode of the existing `jobs.json` (`set_permissions`, so independent of the umask), or 0600 if there is none. Without this, the first persistence after the pose would have replaced a 0600 file with one at the default mode. Declared: a `jobs.json` created for the first time is 0600, where it used to be at the umask mode. Guard: `persist_runtime_keeps_the_mode_of_the_existing_state_file_0_39_13` (0600 and 0640 kept), red at the proof `test(control): proof 0.39.13 (2)`.
 - **(m3) Audit as a stream.** `GET /scenarios/history` reads the audit line by line (`read_until`), and only decodes lines containing `http_refusal`. It does so **before** taking the `runtime` lock. Before, the whole append-only audit file was loaded on each call, under that lock. The aggregate is unchanged (`add_certified_error` / `certified_error_groups`).
 - Guards, red at the proof `test(control): proof 0.39.13`:
   - `history_is_bounded_in_memory_and_the_oldest_record_is_archived_0_39_13`: 257 jobs give 256 in memory, and the archive holds the oldest;
