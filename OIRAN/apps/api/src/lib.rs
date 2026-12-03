@@ -12934,15 +12934,31 @@ mod tests {
             "HEAVY_WORK_IN_PROGRESS"
         );
         drop(publication);
-        // ANR2 7383379984 — libéré, le repli PFCP lance la construction de
-        // l'index compact (503 `EVENT_INDEX_BUILDING`, comportement
-        // préexistant) ; une fois l'index prêt, l'id inconnu est un 404.
-        wait_for_compact_index_ready(&fixture, std::time::Duration::from_secs(10)).await;
-        let unknown = app
-            .oneshot(req("/api/v1/events/evt-unknown-p0", false))
-            .await
-            .unwrap();
-        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        // ANR2 7383379984, CLAUDE1 7383446760 — libéré, le repli PFCP lance
+        // la construction de l'index compact : 503 `EVENT_INDEX_BUILDING`
+        // (comportement préexistant), jamais `HEAVY_WORK_IN_PROGRESS` puisque
+        // le verrou est libre ; une fois l'index prêt, l'id inconnu est 404.
+        let mut outcome = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+        for _ in 0..200 {
+            let response = app
+                .clone()
+                .oneshot(req("/api/v1/events/evt-unknown-p0", false))
+                .await
+                .unwrap();
+            let status = response.status();
+            outcome = (status, json_body(response).await);
+            if status != StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            assert_eq!(
+                outcome.1["error"]["code"], "EVENT_INDEX_BUILDING",
+                "gate released: body={}",
+                outcome.1
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let (status, body) = outcome;
+        assert_eq!(status, StatusCode::NOT_FOUND, "body={body}");
     }
 
     #[tokio::test]
