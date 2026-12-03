@@ -28,6 +28,21 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
             continue;
         }
         let mut item = item.clone();
+        // 2.30.0 (§4) — un IE d'authentification ne sort qu'avec son nom et
+        // sa longueur : ni valeur, ni empreinte, ni champs.
+        if item
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(withholds_fingerprint)
+        {
+            if let Some(map) = item.as_object_mut() {
+                map.remove("value");
+                map.remove("raw_sha256");
+                map.remove("fields");
+            }
+            out.push(item);
+            continue;
+        }
         if item.get("fields").is_none() {
             if let Some(fields) = item
                 .get("value")
@@ -141,8 +156,16 @@ fn ntp_seconds_to_utc(value: &str) -> Option<String> {
 /// l'empreinte (`raw_sha256`) ne sortent : vecteurs et réponses
 /// d'authentification, EAP.
 fn withholds_fingerprint(name: &str) -> bool {
-    let _ = name;
-    false
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "rand"
+            | "autn"
+            | "authentication response parameter"
+            | "authentication failure parameter"
+            | "eap message"
+            | "eap"
+    ) || crate::decoded_view::guard_trips(name, "")
 }
 
 #[cfg(test)]

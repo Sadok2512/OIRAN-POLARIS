@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-nas"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "event-schema",
 ]
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.29.0"
+version = "2.30.0"
 dependencies = [
  "axum",
  "callflow-renderer",

@@ -1,5 +1,22 @@
 # Changelog
 
+## oiran-api 2.30.0 — decoder-nas 0.4.4: readable NAS (Session-AMBR, 5GS TLV-E, IEI per family); no fingerprint of an authentication IE in any output (order #13 7390337461, audit CLAUDE1 7390436282)
+
+- **(b) `decoder-nas` 0.4.4**, three defects found by reading (CLAUDE1 7390436282 §5):
+  - **D1**: in the PDU Session Establishment Accept (0xc2, TS 24.501 §8.3.2.1), the mandatory **Session-AMBR (LV)** that follows the QoS rules was not skipped, so every optional IE (PDU address, S-NSSAI, DNN…) was read one octet off. It is now read and decoded (`decode_session_ambr`, §9.11.4.14 units: 1, 4, 16, 64 or 256 × 1000^k kbit/s), then the optional IEs follow. The optional 0x2a (Modification Command) uses the same decoder.
+  - **D2**: in 5GS, IEIs **0x70 to 0x7f are TLV-E** (2-octet length): EPS NAS message container 0x70, NAS message container 0x71, LADN indication 0x74, Additional GUTI 0x77, EAP 0x78, QoS flow descriptions 0x79, Payload container 0x7b. Only 0x78, 0x79 and 0x7b were read that way, which shifted the rest of a Registration Request. EPS keeps its previous list. `find_tlv_e` follows the same rule (`is_tlv_e`).
+  - **D3**: an IEI only makes sense in its family. The 5GSM IEIs (0x22 S-NSSAI, 0x25 DNN, 0x29, 0x2a, 0x59) are no longer read in a 5GMM message (0x25 is *Allowed PDU session status* there, no longer a « DNN »), and the 5GMM ones (0x2e, 0x36, 0x20, 0x2d, 0x30) not in a 5GSM message. Out of family, the IE is `Unknown optional IE` (`Unsupported`). EPS is unchanged.
+- **(c) Fingerprint guard** (§4): `decoder-nas` emits RAND, AUTN, Authentication response and failure parameters without a value but **with `raw_sha256`**, the fingerprint of the vector. `ie_tree::structured_tree` now serves such an IE (`withholds_fingerprint`: those names, EAP, or any name that trips the anti-key guard) with **its name and length only**: no `value`, no `raw_sha256`, no `fields`. This covers every output of the readable tree: `sanitize_value` responses, the Live Trace and `/packets`.
+- **To follow on this branch, declared**:
+  - (a) A7, nested NAS under IE 38;
+  - (d) NEA0, only with ANR1's reading and the cœur's GO;
+  - stored events keep the old IE readings (D1 to D3) until re-decoded. This is OPEN, and the read path cannot rebuild them since the octets are not stored.
+- Versions: `decoder-nas` 0.4.3 → 0.4.4 (in `OIRAN/Cargo.lock` and `OIRAN/vtap/Cargo.lock`, one version line each, edited by hand) and `oiran-api` 2.30.0.
+- Guards, red at the proof `test(oiran-api, decoder-nas): proof 2.30.0`:
+  - `pdu_session_establishment_accept_reads_session_ambr_then_optionals_2_30_0`;
+  - `registration_request_reads_tlv_e_and_5gmm_ieis_2_30_0`;
+  - `authentication_ies_lose_value_and_fingerprint_2_30_0`.
+
 ## oiran-api 2.29.0 — readable decoded tree: structured fields per IE, labelled enums, UTC timestamp, session identifiers grouped; S-TMSI never the M-TMSI alone (order #13 7389177513, audit CLAUDE1 7389254075)
 
 - **The need (Sadok, 03/12).** « Le décodage UI est catastrophique. » On an `InitialUEMessage`:

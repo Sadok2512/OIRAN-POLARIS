@@ -533,7 +533,29 @@ fn decode_5gsm(payload: &[u8], source_offset: usize) -> NasMessage {
                 None,
                 DecodeStatus::Partial,
             ));
-            parse_optional_tlvs(&mut msg, &payload[7 + qos_len..], 7 + qos_len);
+            // 2.30.0 (D1, audit CLAUDE1 7390436282) — TS 24.501 §8.3.2.1 :
+            // le Session-AMBR obligatoire (LV) suit les règles de QoS ; les
+            // IE optionnelles ne commencent qu'après lui.
+            let ambr_at = 7 + qos_len;
+            let Some(&ambr_len) = payload.get(ambr_at) else {
+                mark_truncated(&mut msg, "Session AMBR");
+                return msg;
+            };
+            let ambr_end = ambr_at + 1 + ambr_len as usize;
+            if ambr_end > payload.len() {
+                mark_truncated(&mut msg, "Session AMBR");
+                return msg;
+            }
+            let ambr = &payload[ambr_at + 1..ambr_end];
+            let decoded = decode_session_ambr(ambr);
+            let status = if decoded.is_some() {
+                DecodeStatus::Decoded
+            } else {
+                DecodeStatus::Partial
+            };
+            msg.information_elements
+                .push(ie("Session AMBR", ambr, decoded, status));
+            parse_optional_tlvs(&mut msg, &payload[ambr_end..], ambr_end);
         }
         0xc3 | 0xc7 | 0xcb | 0xd2 | 0xd4 | 0xd6 => {
             if payload.len() < 5 {
@@ -592,7 +614,7 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
             return;
         }
         let iei = octet;
-        let (header, len) = if matches!(iei, 0x7b | 0x78 | 0x79) {
+        let (header, len) = if is_tlv_e(msg.epd, iei) {
             if pos + 3 > bytes.len() {
                 mark_truncated(msg, "TLV-E length");
                 return;
@@ -609,7 +631,15 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
             return;
         }
         let value = &bytes[pos + header..pos + header + len];
+        // 2.30.0 (D3) — un IEI n'a de sens que dans sa famille : 0x25 est le
+        // DNN en 5GSM, mais « Allowed PDU session status » en 5GMM.
+        let family_ok = match msg.epd {
+            0x2e => !matches!(iei, 0x2e | 0x36 | 0x20 | 0x2d | 0x30),
+            0x7e => !matches!(iei, 0x22 | 0x25 | 0x29 | 0x2a | 0x59),
+            _ => true,
+        };
         let (name, decoded, status) = match iei {
+            _ if !family_ok => ("Unknown optional IE", None, DecodeStatus::Unsupported),
             0x25 => ("DNN", decode_dnn(value), DecodeStatus::Decoded),
             0x22 => ("S-NSSAI", decode_snssai(value), DecodeStatus::Decoded),
             0x59 => (
@@ -622,7 +652,11 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
                 decode_pdu_address(value),
                 DecodeStatus::Partial,
             ),
-            0x2a => ("Session AMBR", None, DecodeStatus::Partial),
+            0x2a => (
+                "Session AMBR",
+                decode_session_ambr(value),
+                DecodeStatus::Decoded,
+            ),
             0x2e => (
                 "UE security capability",
                 decode_ue_security_capability(value),
@@ -647,18 +681,18 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
             ),
             _ => ("Unknown optional IE", None, DecodeStatus::Unsupported),
         };
-        if iei == 0x25 {
+        if iei == 0x25 && family_ok {
             if let Some(ref dnn) = decoded {
                 msg.identifiers.push(nv("dnn", dnn.clone()));
             }
         }
-        if iei == 0x59 && msg.cause.is_none() {
+        if iei == 0x59 && family_ok && msg.cause.is_none() {
             msg.cause = value.first().copied();
             if let Some(cause) = msg.cause {
                 msg.identifiers.push(nv("5gsm_cause", cause.to_string()));
             }
         }
-        if iei == 0x22 {
+        if iei == 0x22 && family_ok {
             if let Some(ref snssai) = decoded {
                 msg.identifiers.push(nv("s_nssai", snssai.clone()));
             }
@@ -691,12 +725,50 @@ fn find_tlv(bytes: &[u8], wanted: u8) -> Option<&[u8]> {
     None
 }
 
+/// 2.30.0 (D2) — format TLV-E (longueur sur 2 octets). En 5GS, les IEI
+/// 0x70 à 0x7f sont TLV-E (EPS NAS message container 0x70, NAS message
+/// container 0x71, LADN indication 0x74, Additional GUTI 0x77, EAP 0x78,
+/// QoS flow descriptions 0x79, Payload container 0x7b…). En EPS, la liste
+/// connue avant 2.30.0 est gardée.
+fn is_tlv_e(epd: u8, iei: u8) -> bool {
+    if matches!(epd, 0x7e | 0x2e) {
+        (0x70..=0x7f).contains(&iei)
+    } else {
+        matches!(iei, 0x7b | 0x78 | 0x79)
+    }
+}
+
+/// 2.30.0 (D1) — Session-AMBR (TS 24.501 §9.11.4.14) : unité, débit DL sur
+/// 2 octets, unité, débit UL sur 2 octets. Unité n (1..=25) : 1, 4, 16, 64
+/// ou 256 × 1000^((n-1)/5) kbit/s. Hors table ou débordement : `None`.
+fn decode_session_ambr(value: &[u8]) -> Option<String> {
+    let [dl_unit, dl_hi, dl_lo, ul_unit, ul_hi, ul_lo] = value else {
+        return None;
+    };
+    let rate = |unit: u8, hi: u8, lo: u8| -> Option<u64> {
+        if !(1..=25).contains(&unit) {
+            return None;
+        }
+        let step = u64::from(unit - 1);
+        let base = [1u64, 4, 16, 64, 256][(step % 5) as usize];
+        let kbps = base.checked_mul(1000u64.checked_pow((step / 5) as u32)?)?;
+        u64::from(u16::from_be_bytes([hi, lo]))
+            .checked_mul(kbps)?
+            .checked_mul(1000)
+    };
+    Some(format!(
+        "downlink_bps={},uplink_bps={}",
+        rate(*dl_unit, *dl_hi, *dl_lo)?,
+        rate(*ul_unit, *ul_hi, *ul_lo)?
+    ))
+}
+
 fn find_tlv_e(bytes: &[u8], wanted: u8) -> Option<&[u8]> {
     let mut pos = 0usize;
     while pos + 3 <= bytes.len() {
         let iei = bytes[pos];
         if iei & 0x80 != 0 { pos += 1; continue; }
-        let extended = matches!(iei, 0x77 | 0x78 | 0x79 | 0x7b);
+        let extended = is_tlv_e(0x7e, iei);
         let (header, len) = if extended {
             (3, u16::from_be_bytes([bytes[pos + 1], bytes[pos + 2]]) as usize)
         } else {
