@@ -16135,13 +16135,19 @@ fn capture_path(dir: &std::path::Path, kind: &str, ue_id: &str) -> std::path::Pa
 /// 0.39.17 (cœur OIRAN-POLARIS #13 7382223291 §1) — classe de la 1re erreur
 /// de tcpdump quand « listening on » n'arrive pas. Seule la classe sort,
 /// jamais la ligne (elle porte chemins, interfaces et adresses).
-const CAPTURE_ERROR_CLASSES: [&str; 9] = [
+const CAPTURE_ERROR_CLASSES: [&str; 14] = [
     "apparmor",
     "permission_denied",
     "no_such_device",
     "no_such_file",
     "filter_syntax",
     "nsenter_failed",
+    // 0.39.19 (cœur #13 7389442234 §2)
+    "read_only_fs",
+    "no_space",
+    "privilege_drop",
+    "bad_interface",
+    "capture_open_failed",
     "exited",
     "exited_silent",
     "timeout",
@@ -16151,27 +16157,49 @@ fn tcpdump_error_class(first_error: Option<&str>, exited: bool) -> &'static str 
     let Some(line) = first_error else {
         return if exited { "exited_silent" } else { "timeout" };
     };
+    line_class(line).unwrap_or(if exited { "exited" } else { "timeout" })
+}
+
+/// La classe d'une ligne de stderr, si elle en a une. L'ordre compte :
+/// `nsenter:` avant les motifs de fichier, qu'il peut aussi contenir.
+fn line_class(line: &str) -> Option<&'static str> {
     let line = line.to_ascii_lowercase();
-    if line.contains("apparmor") {
+    let has = |patterns: &[&str]| patterns.iter().any(|pattern| line.contains(pattern));
+    Some(if line.contains("apparmor") {
         "apparmor"
-    } else if line.contains("permission denied")
-        || line.contains("operation not permitted")
-        || line.contains("don't have permission")
-    {
+    } else if has(&[
+        "permission denied",
+        "operation not permitted",
+        "don't have permission",
+    ]) {
         "permission_denied"
     } else if line.starts_with("nsenter:") {
         "nsenter_failed"
-    } else if line.contains("no such device") || line.contains("no suitable device") {
+    } else if has(&["read-only file system"]) {
+        "read_only_fs"
+    } else if has(&["no space left"]) {
+        "no_space"
+    } else if has(&["no such device", "no suitable device"]) {
         "no_such_device"
-    } else if line.contains("no such file or directory") {
+    } else if has(&["doesn't exist", "is not up"]) {
+        "bad_interface"
+    } else if has(&["no such file or directory"]) {
         "no_such_file"
-    } else if line.contains("syntax error") || line.contains("can't parse filter") {
+    } else if has(&["syntax error", "can't parse filter"]) {
         "filter_syntax"
-    } else if exited {
-        "exited"
+    } else if has(&[
+        "couldn't find user",
+        "setuid",
+        "setgid",
+        "chroot",
+        "initgroups",
+    ]) {
+        "privilege_drop"
+    } else if has(&["can't open", "couldn't open", "cannot open"]) {
+        "capture_open_failed"
     } else {
-        "timeout"
-    }
+        return None;
+    })
 }
 
 /// Lit stderr jusqu'à « listening on » (`Ok`) ; sinon, à l'échéance ou dès
@@ -16214,32 +16242,67 @@ fn wait_for_capture_listening(
 /// 0.39.19 (cœur OIRAN-POLARIS #13 7389442234 §2 ; CLAUDE2 7389246762) —
 /// classe des lignes de stderr lues avant « listening on ».
 fn classify_lines(lines: &[String], exited: bool) -> &'static str {
-    // `-i any` annonce « WARNING: … promiscuous mode » : ce n'est pas
-    // l'erreur qui empêche l'écoute.
-    let first_error = lines.iter().find(|line| {
-        let notice = line.to_ascii_lowercase();
-        let warning = notice.contains("warning") || notice.starts_with("(promiscuous");
-        !warning && !line.trim().is_empty()
-    });
-    tcpdump_error_class(first_error.map(String::as_str), exited)
+    // Lignes d'information de tcpdump : jamais l'erreur. `-i any` annonce
+    // « WARNING: … promiscuous mode », et tcpdump 4.99 « data link type ».
+    let errors = lines
+        .iter()
+        .filter(|line| {
+            let notice = line.to_ascii_lowercase();
+            !line.trim().is_empty()
+                && !notice.contains("warning")
+                && !notice.starts_with("(promiscuous")
+                && !notice.contains("data link type")
+                && !notice.contains("verbose output suppressed")
+        })
+        .collect::<Vec<_>>();
+    // La 1re ligne d'une classe connue l'emporte, où qu'elle soit.
+    if let Some(class) = errors.iter().find_map(|line| line_class(line)) {
+        return class;
+    }
+    tcpdump_error_class(errors.first().map(|line| line.as_str()), exited)
 }
 
 /// 0.39.19 — code de sortie d'une capture qui s'est terminée seule :
 /// `N`, ou `signal:N`. Un nombre, jamais un texte.
 fn exit_label(status: std::process::ExitStatus) -> Option<String> {
-    let _ = status;
-    None
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .map(|code| code.to_string())
+        .or_else(|| status.signal().map(|signal| format!("signal:{signal}")))
 }
 /// L'erreur d'une capture, `CODE` ou `CODE#classe`, en détail d'événement :
 /// `{"error": CODE, "error_class": classe}`. Une classe hors liste n'est
 /// jamais publiée.
 fn capture_error_detail(error: &str) -> Value {
-    match error.split_once('#') {
-        Some((code, class)) if CAPTURE_ERROR_CLASSES.contains(&class) => {
-            json!({ "error": code, "error_class": class })
+    let mut parts = error.splitn(3, '#');
+    let code = parts.next().unwrap_or_default();
+    let Some(class) = parts
+        .next()
+        .filter(|class| CAPTURE_ERROR_CLASSES.contains(class))
+    else {
+        return json!({ "error": capture_error_code(error) });
+    };
+    let mut detail = json!({ "error": code, "error_class": class });
+    // 0.39.19 — le code de sortie ou le signal, en nombre seulement.
+    match parts.next() {
+        Some(exit) if !exit.is_empty() && exit.bytes().all(|b| b.is_ascii_digit()) => {
+            if let Ok(code) = exit.parse::<i64>() {
+                detail["exit_code"] = json!(code);
+            }
         }
-        _ => json!({ "error": capture_error_code(error) }),
+        Some(exit) => {
+            if let Some(signal) = exit
+                .strip_prefix("signal:")
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse::<i64>().ok())
+            {
+                detail["exit_signal"] = json!(signal);
+            }
+        }
+        None => {}
     }
+    detail
 }
 
 /// Le code seul, tel que rendu au web.
@@ -16339,12 +16402,17 @@ impl CallPcap {
         if let Err(class) =
             wait_for_capture_listening(&mut child, &rx, std::time::Duration::from_secs(5))
         {
+            // 0.39.19 — sortie lue AVANT l'arrêt : seulement si elle est seule.
+            let exit = child.try_wait().ok().flatten().and_then(exit_label);
             let _ = Command::new("/bin/kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status();
             let _ = child.wait();
             let _ = fs::remove_file(&path);
-            return Err(format!("IMS_CALL_CAPTURE_NOT_READY#{class}"));
+            return Err(match exit {
+                Some(exit) => format!("IMS_CALL_CAPTURE_NOT_READY#{class}#{exit}"),
+                None => format!("IMS_CALL_CAPTURE_NOT_READY#{class}"),
+            });
         }
         let capture = Self { child, path, ip: ip.to_string() };
         CALL_STDERR.lock().map_err(|_| "IMS_CALL_CAPTURE_FAILED")?.insert(capture.child.id(), rx);
@@ -16596,6 +16664,8 @@ impl N2QosCapture {
         if let Err(class) =
             wait_for_capture_listening(&mut child, &rx, std::time::Duration::from_secs(5))
         {
+            // 0.39.19 — sortie lue AVANT l'arrêt : seulement si elle est seule.
+            let exit = child.try_wait().ok().flatten().and_then(exit_label);
             let _ = Command::new("/bin/kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status();
@@ -16603,7 +16673,10 @@ impl N2QosCapture {
             let _ = child.kill();
             let _ = child.wait();
             let _ = fs::remove_file(&path);
-            return Err(format!("N2_QOS_CAPTURE_NOT_READY#{class}"));
+            return Err(match exit {
+                Some(exit) => format!("N2_QOS_CAPTURE_NOT_READY#{class}#{exit}"),
+                None => format!("N2_QOS_CAPTURE_NOT_READY#{class}"),
+            });
         }
         Ok(Self { child, path })
     }

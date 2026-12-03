@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.39.19 — every stderr line of a capture that never listens is classified; exit code or signal published; five new classes (order #13 7389442234 §2)
+
+- **The need.** The 0.39.18 call failed with `IMS_CALL_CAPTURE_NOT_READY`, `error_class=exited`. 0.39.17 classified the **first** stderr line that was not a warning. With `-i any`, tcpdump 4.99 first prints the information line `tcpdump: data link type LINUX_SLL2`: it was retained, matched no class, and the real error further down was lost (CLAUDE2 7389246762).
+- **Change.**
+  - `wait_for_capture_listening` keeps the lines read **in memory** (at most 64, never published), then `classify_lines` classifies them.
+  - Information lines are skipped: `WARNING`, `(promiscuous…`, `data link type`, `verbose output suppressed`.
+  - **The first line of a known class wins, wherever it is.** With none, the result is as in 0.39.17: `exited`, `exited_silent` or `timeout`.
+- **Five new classes** (`line_class`, never any text published):
+  - `read_only_fs`;
+  - `no_space`;
+  - `privilege_drop` (`couldn't find user`, `setuid`, `setgid`, `chroot`, `initgroups`);
+  - `bad_interface` (`doesn't exist`, `is not up`);
+  - `capture_open_failed` (`can't open`, `couldn't open`, `cannot open`).
+  - `nsenter:` is still recognised before the file patterns it can contain.
+- **Exit status.** If the capture ended **on its own**, which is read before Control stops it, its status is added: `CODE#class#N` or `CODE#class#signal:N`. The event detail and the step `failure_evidence` then carry `exit_code` or `exit_signal`, **a number only**. Any malformed exit text is never published. The code returned to the web is unchanged.
+- **Unchanged**: the 0.39.16 capture arguments, the 5 s deadline, and the stop and file removal on failure.
+- Guards, red at the proof `test(control): proof 0.39.19`:
+  - `all_stderr_lines_are_classified_and_new_classes_exist_0_39_19`;
+  - `capture_failure_carries_the_exit_status_0_39_19`, on real `/bin/sh` children: `no_space` and exit 3, SIGKILL giving `signal:9`, detail with `exit_code` or `exit_signal`, a malformed exit never published.
+  - The 0.39.17 guards are unchanged and still hold.
+  - Mutation: revert to « first line only » and the guards turn red.
+
 ## 0.39.18 — startup subscription verification per profile: one unverifiable profile no longer revokes VERIFIED for all (CLAUDE1 #13 7387635337, ANR2 7387594561)
 
 - **The defect, older than 0.39.17.** At startup, `verify_startup_profiles_against_open5gs` checked every `configured` profile against Open5GS (`lookup_many`, `polaris.owned` filter) and stopped at the **first** failure (`?`). The coverage was then **empty**, and `apply_startup_subscription_verification` set `subscription_verified = false` on **every** candidate profile.
