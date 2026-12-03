@@ -613,6 +613,28 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
             mark_truncated(msg, &format!("optional IE header at offset {}", base + pos));
             return;
         }
+        // 2.30.0 (relecture CLAUDE1 7390606842) — UL/DL NAS Transport :
+        // PDU session ID (0x12) et Old PDU session ID (0x59) sont des TV de
+        // 2 octets (TS 24.501 §8.2.10, §8.2.11), pas des TLV.
+        if msg.epd == 0x7e
+            && matches!(msg.message_type, Some(0x67 | 0x68))
+            && matches!(octet, 0x12 | 0x59)
+        {
+            msg.information_elements.push(InformationElement {
+                id: Some(u16::from(octet)),
+                name: if octet == 0x12 {
+                    "PDU session ID".into()
+                } else {
+                    "Old PDU session ID".into()
+                },
+                length: 1,
+                value: Some(bytes[pos + 1].to_string()),
+                raw_sha256: None,
+                status: DecodeStatus::Decoded,
+            });
+            pos += 2;
+            continue;
+        }
         let iei = octet;
         let (header, len) = if is_tlv_e(msg.epd, iei) {
             if pos + 3 > bytes.len() {
@@ -635,6 +657,9 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
         // DNN en 5GSM, mais « Allowed PDU session status » en 5GMM.
         let family_ok = match msg.epd {
             0x2e => !matches!(iei, 0x2e | 0x36 | 0x20 | 0x2d | 0x30),
+            // L'UL NAS Transport (0x67) porte l'S-NSSAI et le DNN de
+            // l'établissement de session (TS 24.501 §8.2.10.1).
+            0x7e if msg.message_type == Some(0x67) => !matches!(iei, 0x29 | 0x2a | 0x59),
             0x7e => !matches!(iei, 0x22 | 0x25 | 0x29 | 0x2a | 0x59),
             _ => true,
         };
@@ -652,11 +677,19 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
                 decode_pdu_address(value),
                 DecodeStatus::Partial,
             ),
-            0x2a => (
-                "Session AMBR",
-                decode_session_ambr(value),
-                DecodeStatus::Decoded,
-            ),
+            0x2a => {
+                let decoded = decode_session_ambr(value);
+                let status = if decoded.is_some() {
+                    DecodeStatus::Decoded
+                } else {
+                    DecodeStatus::Partial
+                };
+                ("Session AMBR", decoded, status)
+            }
+            // 2.30.0 (relecture CLAUDE1, (c)) — l'EAP (EAP-AKA' porte RAND et
+            // AUTN) est nommé, sans valeur : la garde d'empreinte de l'API le
+            // reconnaît. En EPS, 0x78 est l'ESM message container.
+            0x78 if matches!(msg.epd, 0x7e | 0x2e) => ("EAP message", None, DecodeStatus::Decoded),
             0x2e => (
                 "UE security capability",
                 decode_ue_security_capability(value),
