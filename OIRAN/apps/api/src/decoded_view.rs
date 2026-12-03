@@ -271,6 +271,10 @@ const REFUSED_JSON_KEYS: &[&str] = &[
     "ik",
     "ckprime",
     "ikprime",
+    // P-0, reprise (CLAUDE1 7360795683 point 1) — Namf_Communication
+    // UEContextTransfer / CreateUEContext.
+    "keyamf",
+    "seafdata",
 ];
 
 /// Garde anti-clé : jetons de NOM (découpés sur la ponctuation et la casse
@@ -300,6 +304,8 @@ const GUARD_NAME_TOKENS: &[&str] = &[
     "nh",
     "kgnb",
     "kenb",
+    "keyamf",
+    "seafdata",
 ];
 /// Garde anti-clé : jetons de VALEUR. Plus courte que la liste des noms :
 /// `k`, `ck`, `ik`, `res`, `nh` sont trop fréquents dans un texte ordinaire.
@@ -323,6 +329,8 @@ const GUARD_VALUE_TOKENS: &[&str] = &[
     "nexthopnh",
     "kgnb",
     "kenb",
+    "keyamf",
+    "seafdata",
 ];
 
 #[derive(Debug, PartialEq)]
@@ -644,7 +652,21 @@ pub(crate) fn guard_trips(name: &str, value: &str) -> bool {
     let value_hit = name_tokens(value)
         .iter()
         .any(|token| GUARD_VALUE_TOKENS.contains(&token.as_str()));
-    name_hit || value_hit
+    name_hit || value_hit || is_key_sized_hex(value)
+}
+
+/// P-0, reprise (CLAUDE1 7360795683 point 3) — règle de valeur : une chaîne
+/// hexadécimale de 32 ou 64 octets exactement (`aa:bb:…`, `aabb…` ou
+/// `0xaabb…`), la taille d'une clé (KgNB, KAMF, KAUSF, KSEAF…). Un
+/// pseudonyme (`psn-` et 16 octets) n'a ni cette forme ni cette taille.
+fn is_key_sized_hex(value: &str) -> bool {
+    let trimmed = value.trim();
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let compact: String = body.chars().filter(|c| *c != ':').collect();
+    (compact.len() == 64 || compact.len() == 128) && compact.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
