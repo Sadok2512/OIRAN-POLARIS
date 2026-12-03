@@ -1065,6 +1065,66 @@ fn attach_preflight_to_failure(
 /// zero bytes; that broke jobs when iperf3 ran successfully but the
 /// counter path was unavailable (for example `server_output_json`
 /// missing AND client receive counter missing on the same run).
+/// 0.39.12 (f) (cœur #13 7364630103) — mesure UL à partir du rapport du
+/// client iperf3 et de la sortie JSON du récepteur. Extraite sans changement
+/// de `execute_iperf_ul` pour être gardée.
+fn ul_iperf_measurement(
+    client_report: &Value,
+    receiver_stdout: &[u8],
+    rate: String,
+    preflight: UeRoutePreflight,
+) -> IperfMeasurement {
+    let receiver_report = client_report.get("server_output_json").cloned();
+    let server_missing = receiver_report.is_none();
+    let client_sent = client_report
+        .pointer("/end/sum_sent/bytes")
+        .and_then(Value::as_u64);
+    let server_received = match &receiver_report {
+        Some(report) => report
+            .pointer("/end/sum_received/bytes")
+            .and_then(Value::as_u64),
+        None => client_report
+            .pointer("/end/sum_received/bytes")
+            .and_then(Value::as_u64),
+    };
+    let client_sent_bytes = client_sent.unwrap_or(0);
+    let server_received_bytes = server_received.unwrap_or(0);
+    let _ = receiver_stdout;
+    let retransmissions = client_report
+        .pointer("/end/sum_sent/retransmits")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let delivery_warning =
+        classify_iperf_delivery("UL", client_sent_bytes, server_received_bytes, &preflight);
+    let warning = compose_iperf_warning_v2(&[
+        if server_missing {
+            "IPERF3_SERVER_OUTPUT_MISSING"
+        } else {
+            ""
+        },
+        if client_sent.is_none() {
+            "IPERF3_UL_CLIENT_BYTES_NOT_MEASURED"
+        } else {
+            ""
+        },
+        if server_received.is_none() {
+            "IPERF3_UL_RECEIVER_BYTES_NOT_MEASURED"
+        } else {
+            ""
+        },
+        delivery_warning.as_deref().unwrap_or(""),
+    ]);
+    IperfMeasurement {
+        client_sent_bytes,
+        server_received_bytes,
+        retransmissions,
+        warning,
+        rate,
+        tcp_window: IPERF_TCP_WINDOW.into(),
+        preflight,
+    }
+}
+
 fn classify_iperf_delivery(
     direction: &str,
     sender: u64,
@@ -1904,56 +1964,13 @@ trait UeRuntime: Send + Sync {
         // attempted) still fail the step. The caller's step payload still
         // carries the measurement codes, and the operator sees a yellow
         // "measurement incomplete" chip instead of a red failure.
-        let receiver_report = client_report.get("server_output_json").cloned();
-        let server_missing = receiver_report.is_none();
-        let client_sent = client_report
-            .pointer("/end/sum_sent/bytes")
-            .and_then(Value::as_u64);
-        let server_received = match &receiver_report {
-            Some(report) => report
-                .pointer("/end/sum_received/bytes")
-                .and_then(Value::as_u64),
-            None => client_report
-                .pointer("/end/sum_received/bytes")
-                .and_then(Value::as_u64),
-        };
-        let client_sent_bytes = client_sent.unwrap_or(0);
-        let server_received_bytes = server_received.unwrap_or(0);
-        let _ = receiver_output;
         let _ = receiver_command;
-        let retransmissions = client_report
-            .pointer("/end/sum_sent/retransmits")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let delivery_warning =
-            classify_iperf_delivery("UL", client_sent_bytes, server_received_bytes, &preflight);
-        let warning = compose_iperf_warning_v2(&[
-            if server_missing {
-                "IPERF3_SERVER_OUTPUT_MISSING"
-            } else {
-                ""
-            },
-            if client_sent.is_none() {
-                "IPERF3_UL_CLIENT_BYTES_NOT_MEASURED"
-            } else {
-                ""
-            },
-            if server_received.is_none() {
-                "IPERF3_UL_RECEIVER_BYTES_NOT_MEASURED"
-            } else {
-                ""
-            },
-            delivery_warning.as_deref().unwrap_or(""),
-        ]);
-        Ok(IperfMeasurement {
-            client_sent_bytes,
-            server_received_bytes,
-            retransmissions,
-            warning,
+        Ok(ul_iperf_measurement(
+            &client_report,
+            &receiver_output.stdout,
             rate,
-            tcp_window: IPERF_TCP_WINDOW.into(),
             preflight,
-        })
+        ))
     }
     fn execute_iperf_dl(
         &self,
@@ -19860,17 +19877,19 @@ mod p0_tests {
                 "wait",
                 "idle",
                 "detach",
-                "repeat",
-                "ims_register",
-                "voice_call"
+                "repeat"
             ])
         );
+        // 0.39.12 (h) (cœur #13 7364630103) — sans REGISTER IMS 200 observé
+        // au banc, `ims_register` et `voice_call` sont verrouillés (423).
         assert_eq!(
             body["unavailable_scenario_step_types"],
             json!([
                 {"type":"traffic_dl","http_status":422,"reason":"DL_SENDER_NOT_AVAILABLE"},
                 {"type":"traffic_ul","http_status":422,"reason":"UL_RECEIVER_NOT_AVAILABLE"},
-                {"type":"transfer_verify","http_status":422,"reason":"TRANSFER_PEER_NOT_AVAILABLE"}
+                {"type":"transfer_verify","http_status":422,"reason":"TRANSFER_PEER_NOT_AVAILABLE"},
+                {"type":"ims_register","http_status":423,"reason":"IMS_NOT_AVAILABLE"},
+                {"type":"voice_call","http_status":423,"reason":"IMS_NOT_AVAILABLE"}
             ])
         );
         assert_eq!(
@@ -20834,16 +20853,19 @@ mod p0_tests {
             .unwrap()
             .iter()
             .any(|step| step["type"] == "traffic_dl"));
-        assert!(body["executable_scenario_step_types"]
+        // 0.39.12 (h) — l'IMS reste indépendant de l'émetteur DN, mais sans
+        // REGISTER 200 observé il est verrouillé : `ims_register` n'est pas
+        // exécutable et figure parmi les indisponibles.
+        assert!(!body["executable_scenario_step_types"]
             .as_array()
             .unwrap()
             .iter()
             .any(|step| step == "ims_register"));
-        assert!(!body["unavailable_scenario_step_types"]
+        assert!(body["unavailable_scenario_step_types"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|step| step["type"] == "ims_register"));
+            .any(|step| step["type"] == "ims_register" && step["reason"] == "IMS_NOT_AVAILABLE"));
         assert_eq!(body["dl_sender"]["healthy"], true);
     }
 
@@ -26820,6 +26842,41 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         assert_eq!(
             view["execution_message"],
             "Non exécutable : UDP non mesurable en 5G."
+        );
+    }
+
+    /// 0.39.12 (f) (cœur #13 7364630103, CLAUDE1 7364543908 ; recette ANR2
+    /// 7364506428) — quand le rapport client n'a pas `server_output_json`, le
+    /// compteur reçu vient du JSON du récepteur (jeté jusqu'ici) ; sans aucun
+    /// des deux, l'avertissement reste.
+    #[test]
+    fn ul_measurement_reads_the_receiver_report_when_server_output_is_missing_0_39_12() {
+        let preflight = || UeRoutePreflight {
+            destination: "192.0.2.1".into(),
+            expected_dev: "uesimtun0".into(),
+            actual_dev: Some("uesimtun0".into()),
+            src: None,
+            raw: String::new(),
+            ok: true,
+            code: None,
+        };
+        let client = json!({"end": {
+            "sum_sent": {"bytes": 3_801_088_u64, "retransmits": 0},
+            "sum_received": {"bytes": 0}
+        }});
+        let receiver =
+            serde_json::to_vec(&json!({"end": {"sum_received": {"bytes": 3_801_088_u64}}}))
+                .unwrap();
+        let measured = ul_iperf_measurement(&client, &receiver, "1M".into(), preflight());
+        assert_eq!(measured.client_sent_bytes, 3_801_088);
+        assert_eq!(measured.server_received_bytes, 3_801_088);
+        assert_eq!(measured.warning, None);
+
+        let unmeasured = ul_iperf_measurement(&client, b"", "1M".into(), preflight());
+        let warning = unmeasured.warning.unwrap_or_default();
+        assert!(
+            warning.contains("IPERF3_SERVER_OUTPUT_MISSING"),
+            "{warning}"
         );
     }
 
