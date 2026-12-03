@@ -16853,6 +16853,12 @@ fn execute_live_definition_job(
     } else {
         cleanup_definition_started_ues(&state, &control)
     };
+    // 0.39.16 (cœur #13 7380428658 §3 ; CLAUDE1 7380223173) — les captures
+    // N2 mises en attente pour les UE du job sont décodées puis supprimées à
+    // la fin de CHAQUE job, et non plus seulement au `detach` ou à l'appel.
+    for ue_id in &ue_ids {
+        decode_parked_n2(&state, ue_id);
+    }
     if !cleanup_errors.is_empty() {
         terminal_state = "FAILED";
         terminal_result = "UE_CLEANUP_FAILED".into();

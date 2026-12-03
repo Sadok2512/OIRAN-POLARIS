@@ -12,6 +12,7 @@
   - Before, the file and a running `tcpdump` stayed behind when, for example, the callee's capture failed after the caller's had started, or a `?` happened between `start` and `finish`. The same held when a UE start failed after the N2 capture had started.
   - A process that has already been waited for is never signalled (no recycled PID).
   - `N2QosCapture::stop` hands its path over to decoding, which removes it as before.
+  - **Parked N2 captures are removed at the end of every job** (order 7380428658 §3 (a), CLAUDE1 7380223173). `decode_parked_n2` now runs for the job's UEs whatever the outcome. Before, they were decoded only on a `detach` or in a voice call, so after `tpl-high-runner` or `simple-data-ul-dl` they stayed until Control restarted. Guard: `parked_n2_captures_are_removed_at_the_end_of_every_job_0_39_16`, red at the proof `test(control): proof 0.39.16 (2)`.
 - **tcpdump `-Z root`**: tcpdump keeps its privileges so it can open its file in the 0700 directory. Declared: before, it could drop to its system user once the interface was open.
 - **Subscriber read failure** (CLAUDE1 7378746568 nit 1).
   - At start, a failed subscriber read now answers **503 `OPEN5GS_DATABASE_UNAVAILABLE`** (`subscriber_error`, as `get_ue_profile` does), no longer 423 `IMS_DNN_NOT_SUBSCRIBED`.
