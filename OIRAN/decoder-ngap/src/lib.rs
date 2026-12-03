@@ -1936,25 +1936,50 @@ mod tests {
         assert!(value.contains("nested_list_sha256="));
     }
 
+    /// 2.28.3 (cœur OIRAN-POLARIS #13 7389096197 §1 ; CLAUDE1 7389087762) —
+    /// `UEAggregateMaximumBitRate` (IE 110) et `PDUSessionAggregateMaximumBitRate`
+    /// (IE 130) sont une SEQUENCE APER de deux `BitRate` (INTEGER
+    /// (0..4000000000000, ...)) : bit d'extension, bit d'optionnel, puis pour
+    /// chaque débit un bit d'extension, 3 bits de longueur, l'alignement et
+    /// les octets. Le test d'avant figeait une lecture brute 4+4 / 5+5 octets :
+    /// il est corrigé, pas conservé.
     #[test]
-    fn aggregate_bitrate_accepts_observed_32_bit_and_schema_40_bit_forms() {
+    fn aggregate_bitrate_is_decoded_as_aper_bitrates_2_28_3() {
+        // Capture de Sadok (PDUSessionResourceSetupRequest, 03/12) : 1 Gb/s.
+        let (value, status, _) =
+            decode_aggregate_bitrate(&[0x0c, 0x3b, 0x9a, 0xca, 0x00, 0x30, 0x3b, 0x9a, 0xca, 0x00]);
+        assert_eq!(status, DecodeStatus::Decoded);
+        assert_eq!(
+            value.as_deref(),
+            Some("downlink_bps=1000000000,uplink_bps=1000000000")
+        );
+        // L'ancienne fixture « observée » est un APER de longueur 3.
         let (value, status, _) =
             decode_aggregate_bitrate(&[0x08, 0x0f, 0xfd, 0xc0, 0x20, 0x0f, 0xfd, 0xc0]);
         assert_eq!(status, DecodeStatus::Decoded);
         assert_eq!(
             value.as_deref(),
-            Some("downlink_bps=135265728,uplink_bps=537918912")
+            Some("downlink_bps=1048000,uplink_bps=1048000")
         );
-
-        let (value, status, _) =
-            decode_aggregate_bitrate(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a]);
-        assert_eq!(status, DecodeStatus::Decoded);
+        // Jamais une valeur inventée : tronqué, octets en trop, extensions.
         assert_eq!(
-            value.as_deref(),
-            Some("downlink_bps=4328719365,uplink_bps=25887770890")
+            decode_aggregate_bitrate(&[0x0c, 0x3b]).1,
+            DecodeStatus::Malformed
         );
         assert_eq!(decode_aggregate_bitrate(&[0; 9]).1, DecodeStatus::Malformed);
+        assert_eq!(
+            decode_aggregate_bitrate(&[0x8c, 0x3b, 0x9a, 0xca, 0x00, 0x30, 0x3b, 0x9a, 0xca, 0x00])
+                .1,
+            DecodeStatus::Unsupported
+        );
+        assert_eq!(
+            decode_aggregate_bitrate(&[0x4c, 0x3b, 0x9a, 0xca, 0x00, 0x30, 0x3b, 0x9a, 0xca, 0x00])
+                .1,
+            DecodeStatus::Unsupported
+        );
+        assert_eq!(decode_aggregate_bitrate(&[]).0, None);
     }
+
     #[test]
     fn malformed_and_unsupported_extension() {
         assert!(parse(&[0, 1, 2]).is_err());
