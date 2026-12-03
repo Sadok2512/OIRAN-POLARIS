@@ -474,4 +474,43 @@ mod tests {
         assert_eq!(tree[0]["length"], 22);
         assert_eq!(tree[1]["raw_sha256"], "ff");
     }
+
+    /// 2.30.0 (relecture CLAUDE1 7391136192 / 7391184404) — événements déjà
+    /// stockés avec `nas_protected=false` (quartet de réserve lu avant
+    /// decoder-ngap 0.6.7) : si le NAS rattaché porte le MAC, émis par
+    /// decoder-nas pour tout security header type non nul, le NAS-PDU sert
+    /// `nas_protected=true`. Sans MAC, la valeur reste telle quelle.
+    #[test]
+    fn stored_nas_protected_is_read_from_the_attached_child_2_30_0() {
+        let parent = |id: &str, packet: u64| {
+            json!({"event_id": id, "protocol": "NGAP", "message_name": "UplinkNASTransport",
+                   "capture_id": "c1", "packet_references": [{"packet_number": packet}],
+                   "decoded_ie_tree": [
+                       {"id": 38, "name": "NAS-PDU", "value": "nas_protected=false,pseudonym=psn-1"}]})
+        };
+        let child = |id: &str, packet: u64, mac: bool| {
+            let mut tree = vec![json!({"name": "Security header type", "value": "2"})];
+            if mac {
+                tree.push(json!({"name": "NAS message authentication code", "length": 4}));
+            }
+            json!({"event_id": id, "protocol": "NAS-5GMM", "message_name": "NAS chiffré",
+                   "capture_id": "c1", "packet_references": [{"packet_number": packet}],
+                   "decoded_ie_tree": tree})
+        };
+        let mut events = vec![
+            parent("p1", 7),
+            child("n1", 7, true),
+            parent("p2", 8),
+            child("n2", 8, false),
+        ];
+        attach_nas_children(&mut events);
+        assert_eq!(
+            events[0]["decoded_ie_tree"][0]["value"],
+            "nas_protected=true,pseudonym=psn-1"
+        );
+        assert_eq!(
+            events[2]["decoded_ie_tree"][0]["value"],
+            "nas_protected=false,pseudonym=psn-1"
+        );
+    }
 }
