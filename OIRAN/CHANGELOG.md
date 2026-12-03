@@ -31,6 +31,7 @@
   - `decoded_tshark_reads_at_most_rank_frames_2_29_1`: both commands carry `-c <rank>`;
   - `decoded_scope_loads_only_the_sessions_of_the_event_2_29_1`: `event_id` gives a strict subset of the sessions that holds the event's session, and the scoped scan visits nothing outside it. Unknown or absent gives a full scan.
 - Version: `oiran-api` 2.29.0 → 2.29.1 (`OIRAN/Cargo.lock`, one line by hand). vtap does not depend on `oiran-api`.
+- **Corrected before pose** (ANR2 7393211189, CLAUDE1 7393244555): the two guards had been appended to `mod tshark_field_list_tests`, which imports two names only, so they did not compile (E0425 / E0433), at the proof and at the candidate alike. They are moved into `mod tests` (`use super::*`, `state()`). The proof is rebuilt as `test/oiran-2.29.1-proof2` (513220d2 plus the move) and merged into the candidate.
 
 ## oiran-api 2.29.0 — readable decoded tree: structured fields per IE, labelled enums, UTC timestamp, session identifiers grouped; S-TMSI never the M-TMSI alone (order #13 7389177513, audit CLAUDE1 7389254075)
 
