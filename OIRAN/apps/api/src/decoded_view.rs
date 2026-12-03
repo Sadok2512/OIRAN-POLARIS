@@ -830,6 +830,119 @@ mod tests {
         assert!(!guard_trips("ngap.RRCEstablishmentCause", "3"));
     }
 
+    /// P-0, reprise (cœur #13 7381796968 §2 ; CLAUDE1 7360795683 point 1) —
+    /// `keyAmf` et `seafData` (Namf_Communication UEContextTransfer,
+    /// CreateUEContext) portent des clés : un corps qui les contient est
+    /// refusé, et la garde les nomme.
+    #[test]
+    fn key_amf_and_seaf_data_are_refused_and_named_in_the_guard_p0() {
+        for member in ["keyAmf", "seafData"] {
+            let body = packet(json!({"http2": {"http2.headers.status": "201"},
+            "json": {"json.object_tree": {"json.member_tree": [
+                {"json.key": "supi", "json.value.string": format!("imsi-{IMSI}")},
+                {"json.key": member, "json.value.string": "{}"}
+            ]}}}));
+            assert_eq!(
+                decoded_view(&body, &key()),
+                DecodeOutcome::Refused("SBI_AUTHENTICATION_BODY"),
+                "{member}"
+            );
+            assert!(guard_trips(&format!("json:{member}"), "x"), "{member}");
+        }
+    }
+
+    /// P-0, reprise (CLAUDE1 7360795683 point 3) — règle de valeur : une
+    /// chaîne hexadécimale de 32 ou 64 octets (avec ou sans `:`) dans un
+    /// champ sortant fait échouer toute la réponse. Un pseudonyme
+    /// (`psn-` et 16 octets) ou une valeur courte ne la font pas échouer.
+    #[test]
+    fn a_key_sized_hex_value_trips_the_guard_p0() {
+        let bytes32 = (0..32)
+            .map(|i| format!("{:02x}", i * 7 % 256))
+            .collect::<Vec<_>>();
+        let bytes64 = (0..64)
+            .map(|i| format!("{:02x}", i * 5 % 256))
+            .collect::<Vec<_>>();
+        assert!(guard_trips(
+            "ngap.RRCEstablishmentCause",
+            &bytes32.join(":")
+        ));
+        assert!(guard_trips("ngap.RRCEstablishmentCause", &bytes32.concat()));
+        assert!(guard_trips("ngap.RRCEstablishmentCause", &bytes64.concat()));
+        assert!(guard_trips(
+            "ngap.RRCEstablishmentCause",
+            &format!("0x{}", bytes32.concat())
+        ));
+        assert!(!guard_trips(
+            "ngap.RRCEstablishmentCause",
+            &bytes32[..16].concat()
+        ));
+        assert!(!guard_trips(
+            "json:supi",
+            &pseudonym(&key(), "subscriber", b"imsi-1")
+        ));
+        assert!(!guard_trips("ngap.RRCEstablishmentCause", "3"));
+        let injected = packet(json!({"ngap": {
+            "ngap.procedureCode": "15",
+            "ngap.RRCEstablishmentCause": bytes32.join(":")
+        }}));
+        assert_eq!(
+            decoded_view(&injected, &key()),
+            DecodeOutcome::GuardTripped("ngap.RRCEstablishmentCause".into())
+        );
+    }
+
+    /// P-0, reprise (CLAUDE1 7360795683 point 1) — un
+    /// `InitialContextSetupRequest` synthétique : sa `SecurityKey` (KgNB,
+    /// IE 94) et son `NextHopChainingCount` ne sortent jamais, et la
+    /// réponse reste servie.
+    #[test]
+    fn an_initial_context_setup_request_never_outputs_its_security_key_p0() {
+        let kgnb = (0..32)
+            .map(|i| format!("{:02x}", 255 - i))
+            .collect::<Vec<_>>();
+        let ics = packet(json!({
+            "frame": {"frame.number": "3", "frame.protocols": "eth:ip:sctp:ngap"},
+            "ngap": {"ngap.NGAP_PDU_tree": {"ngap.initiatingMessage_element": {
+                "ngap.procedureCode": "14",
+                "ngap.value_element": {"ngap.protocolIEs_tree": [
+                    {"ngap.ProtocolIE_Field_element": {"ngap.id": "10", "ngap.AMF_UE_NGAP_ID": "1"}},
+                    {"ngap.ProtocolIE_Field_element": {"ngap.id": "85", "ngap.RAN_UE_NGAP_ID": "1"}},
+                    {"ngap.ProtocolIE_Field_element": {"ngap.id": "94", "ngap.SecurityKey": kgnb.join(":")}},
+                    {"ngap.ProtocolIE_Field_element": {"ngap.id": "31", "ngap.NextHopChainingCount": "2"}}
+                ]}
+            }}}
+        }));
+        let DecodeOutcome::Decoded(view) = decoded_view(&ics, &key()) else {
+            panic!("InitialContextSetupRequest must be decoded");
+        };
+        let text = view.to_string();
+        assert!(!text.contains(&kgnb.join(":")), "{text}");
+        assert!(!text.contains(&kgnb.concat()), "{text}");
+        assert!(
+            !text.contains("SecurityKey") && !text.contains("NextHopChainingCount"),
+            "{text}"
+        );
+    }
+
+    /// P-0, reprise (CLAUDE1 7360795683 point 3) — la garde compare des
+    /// jetons EXACTS. Des noms qui contiennent `k`, `res`, `ik` ou `nh` en
+    /// sous-chaîne ne bloquent pas une réponse ordinaire. Mutation : une
+    /// correspondance par sous-chaîne rend ce test rouge.
+    #[test]
+    fn exact_tokens_never_block_an_ordinary_response_p0() {
+        for (name, value) in [
+            ("ngap.transportLayerAddress", "192.0.2.1"),
+            ("nas_5gs.mm.nas_key_set_id", "7"),
+            ("pfcp.resource_id", "1"),
+            ("ngap.RAN_UE_NGAP_ID", "1"),
+            ("http2.headers.content_type", "application/json"),
+            ("ngap.linkType", "unknown"),
+        ] {
+            assert!(!guard_trips(name, value), "{name}={value}");
+        }
+    }
+
     /// La liste blanche et la garde sont cohérentes : aucun champ autorisé
     /// ne ferait déclencher la garde par son nom.
     #[test]
