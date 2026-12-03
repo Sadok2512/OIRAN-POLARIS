@@ -5268,6 +5268,9 @@ pub fn install_session_filter_cache_prewarm(state: &AppState) {
                 "reason": "continuous_publication_will_notify"
             })
         );
+        // 2.28.2 — sans publication dans les 60 s (aucun segment en
+        // attente), le repli préchauffe sur la génération publiée.
+        schedule_startup_prewarm_fallback(state);
     } else if let Some(_gate) = state
         .inner
         .capture_manager
@@ -5291,8 +5294,61 @@ pub fn install_session_filter_cache_prewarm(state: &AppState) {
 /// le cache des filtres est préchauffé sur la génération publiée existante.
 /// Rend l'issue, sans valeur.
 fn startup_prewarm_fallback(state: &AppState) -> &'static str {
-    let _ = state;
-    "skipped"
+    let warm = |state: &AppState| {
+        state
+            .inner
+            .session_filter_signature
+            .lock()
+            .map(|signature| signature.is_some())
+            .unwrap_or(false)
+    };
+    if warm(state) {
+        return "already_ready";
+    }
+    // Même garde que le chemin sans import continu : une publication qui
+    // tient l'écriture garde la main, et son observateur préchauffera.
+    let Some(_gate) = state
+        .inner
+        .capture_manager
+        .heavy_memory_try_enter_exclusive()
+    else {
+        return "publication_in_progress";
+    };
+    // Une publication a pu se terminer entre-temps : jamais deux fois.
+    if warm(state) {
+        return "already_ready";
+    }
+    prewarm_session_filter_caches_locked(state, "startup-fallback");
+    "prewarmed"
+}
+
+/// 2.28.2 — délai du repli : 60 s après le démarrage (cœur 7388885916 §1(b)).
+const STARTUP_PREWARM_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn schedule_startup_prewarm_fallback(state: &AppState) {
+    if cfg!(test) {
+        // En test : la fonction est appelée directement, sans thread réel.
+        return;
+    }
+    let weak = Arc::downgrade(&state.inner);
+    let runtime_handle = tokio::runtime::Handle::try_current().ok();
+    std::thread::spawn(move || {
+        std::thread::sleep(STARTUP_PREWARM_FALLBACK_DELAY);
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let state = AppState { inner };
+        let _runtime_guard = runtime_handle.as_ref().map(|handle| handle.enter());
+        let outcome = startup_prewarm_fallback(&state);
+        eprintln!(
+            "{}",
+            json!({
+                "event": "SESSIONS_FILTER_PREWARM_FALLBACK",
+                "delay_s": STARTUP_PREWARM_FALLBACK_DELAY.as_secs(),
+                "outcome": outcome,
+            })
+        );
+    });
 }
 
 /// 2.21.23 — stream les flows requêtables UN PAR UN. `queryable_flows`
@@ -10488,11 +10544,24 @@ fn decoded_response(
             "protocols": view["protocols"],
             "fields": view["fields"],
         })),
-        decoded_view::DecodeOutcome::Refused(_) => api_error(
-            StatusCode::FORBIDDEN,
-            "DECODE_REFUSED_AUTH_VECTOR",
-            "authentication messages are never decoded",
-        ),
+        // 2.28.2 (cœur #13 7388885916 §1(a)) — le motif, une constante sans
+        // valeur, est publié ; un SBI non résolu a son propre code.
+        decoded_view::DecodeOutcome::Refused(reason) => {
+            let code = decoded_view::refusal_code(reason);
+            let message = if code == "DECODE_REFUSED_AUTH_VECTOR" {
+                "authentication messages are never decoded"
+            } else {
+                "SBI headers could not be resolved; the packet is not decoded"
+            };
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": {"code": code, "message": message, "reason": reason},
+                    "meta": {"api_version": API_VERSION}
+                })),
+            )
+                .into_response()
+        }
         decoded_view::DecodeOutcome::GuardTripped(_) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "DECODE_GUARD_TRIPPED",

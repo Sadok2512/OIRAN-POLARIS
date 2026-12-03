@@ -723,6 +723,15 @@ pub(crate) fn decoded_view_for(
 /// Segments de chemin d'authentification, en plus des services refusés.
 const REFUSED_SBI_PATH_TOKENS: &[&str] = &["ue-authentications", "generate-auth-data"];
 
+/// 2.28.2 — le code HTTP d'un motif de refus : un SBI non résolu n'est pas
+/// un vecteur d'authentification.
+pub(crate) fn refusal_code(reason: &str) -> &'static str {
+    match reason {
+        "SBI_NOT_DISSECTED" | "SBI_PATH_UNRESOLVED" => "DECODE_UNAVAILABLE_SBI_UNRESOLVED",
+        _ => "DECODE_REFUSED_AUTH_VECTOR",
+    }
+}
+
 /// Refus d'après l'event de l'Analyzer (son propre décodage, état HPACK
 /// compris), sans aucune valeur.
 pub(crate) fn event_refusal(event: &Value) -> Option<&'static str> {

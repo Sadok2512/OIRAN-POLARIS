@@ -1,5 +1,25 @@
 # Changelog
 
+## oiran-api 2.28.2 — `/decoded` publishes its refusal reason, and an unresolved SBI has its own code; startup prewarm fallback, so a restart without publication no longer serves 503 for an hour (order #13 7388885916 §1)
+
+- **(a) Refusal reason.**
+  - **Before**: `decoded_response` turned every refusal into 403 `DECODE_REFUSED_AUTH_VECTOR`. A lab `nudm-sdm` refused because its HTTP/2 headers could not be resolved therefore read as an authentication vector. The label was misleading for the web, and from the response alone nobody could tell a prudent limit from a false positive (CLAUDE2 7388781462).
+  - **Now**: `error.reason` carries the internal reason, a constant with no value: `SBI_AUTHENTICATION_SERVICE`, `SBI_AUTHENTICATION_BODY`, `EVENT_AUTHENTICATION`, `NAS_5GS_AUTHENTICATION`, `SBI_NOT_DISSECTED`, `SBI_PATH_UNRESOLVED`…
+  - **Codes** (`refusal_code`): `SBI_NOT_DISSECTED` and `SBI_PATH_UNRESOLVED` give 403 **`DECODE_UNAVAILABLE_SBI_UNRESOLVED`**. Every other reason stays 403 `DECODE_REFUSED_AUTH_VECTOR`. The error object has only `code`, `message` and `reason`, and still no field and no value.
+- **(b) Startup prewarm fallback** (pre-existing defect, CLAUDE1 7388712923).
+  - **Before**: with continuous import, startup deferred the filter-cache prewarm to the next publication's observer. With no segment waiting, as after several restarts, `/events/:id` and the filter routes answered 503 until the next `dumpcap` rotation, up to about an hour at low traffic.
+  - **Now**: 60 s after startup, `startup_prewarm_fallback` runs.
+    - If the signature is present, it does nothing (`already_ready`).
+    - If a publication holds the gate (`heavy_memory_try_enter_exclusive` fails), it yields (`publication_in_progress`), and the observer will prewarm.
+    - Otherwise it checks again under the exclusive gate, then prewarms the published generation (`prewarmed`), as the path without continuous import does.
+    - No double prewarm, and no blocking wait on the gate, hence no deadlock with the observer that holds the write.
+  - Event `SESSIONS_FILTER_PREWARM_FALLBACK` with its `outcome`.
+  - **Declared**: a publication starting during the fallback waits for the prewarm to end, as it does on the path without continuous import.
+- Guards, red at the proof `test(oiran-api): proof 2.28.2`:
+  - `decoded_refusal_publishes_its_reason_and_a_distinct_code_2_28_2`;
+  - `startup_prewarm_fallback_serves_details_without_a_publication_2_28_2`: cold 503; yields to a held publication; prewarms, then `/events/:id` 200; never twice.
+  - Mutations: map every reason to `DECODE_REFUSED_AUTH_VECTOR`, and the first guard turns red; make the fallback do nothing, and the second turns red.
+
 ## oiran-api 2.28.1 — `/decoded` refuses every frame of an authentication HTTP/2 stream, and every packet an Analyzer event marks as authentication; an SBI frame without a resolvable `:path` never comes out (gate FAIL ANR2 #13 7387431798, order 7387482440 §1)
 
 - **The defect, in my P-0 lot.** At the 2.28.0 gate, 3 `GET /decoded` of `nudm-ueau … generate-auth-data` packets answered **200** instead of 403. The refusal was per packet and read tshark's fields only:
