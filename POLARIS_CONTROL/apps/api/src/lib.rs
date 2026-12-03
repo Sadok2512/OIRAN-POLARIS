@@ -26794,6 +26794,49 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         );
     }
 
+    /// 0.39.12 (e) (cœur #13 7364298883 ; recette ANR2 7364245460 :
+    /// 3 scénarios IMS en `IMS_PDU_PENDING`) — une définition qui demande une
+    /// PDU `ims` ou un `ims_register` n'est pas exécutable tant que l'IMS
+    /// n'est pas disponible (même vérification que la voix) ; une définition
+    /// sans IMS ne change pas.
+    #[test]
+    fn ims_definitions_are_not_executable_while_ims_is_unavailable_0_39_12() {
+        let test_state = state();
+        let pdu = scenario_definitions::builtin_templates()
+            .into_iter()
+            .find(|definition| definition.id == "tpl-5g-pdu-session")
+            .unwrap();
+        assert_eq!(
+            scenario_definition_view(&test_state, &pdu, true)["executable"],
+            true
+        );
+        let mut ims_pdu = pdu.clone();
+        for step in ims_pdu
+            .steps
+            .iter_mut()
+            .filter(|step| step.step_type == "pdu_establish")
+        {
+            step.parameters
+                .insert("dnn".into(), fixed_parameter(json!("ims")));
+        }
+        let mut ims_register = pdu.clone();
+        ims_register.steps.push(scenario_definitions::ScenarioStep {
+            step_type: "ims_register".into(),
+            loop_count: 1,
+            parameters: BTreeMap::new(),
+            steps: Vec::new(),
+        });
+        for definition in [&ims_pdu, &ims_register] {
+            let view = scenario_definition_view(&test_state, definition, true);
+            assert_eq!(view["executable"], false, "{}", definition.steps.len());
+            assert_eq!(view["execution_block_reason"], "IMS_NOT_AVAILABLE");
+            assert_eq!(
+                view["execution_message"],
+                "Non exécutable : IMS non disponible au lab."
+            );
+        }
+    }
+
     /// 0.39.11 — une définition stockée que la validation refuse n'est
     /// jamais annoncée exécutable. Avant : `.ok().flatten()` transformait
     /// l'erreur de résolution en « exécutable ».

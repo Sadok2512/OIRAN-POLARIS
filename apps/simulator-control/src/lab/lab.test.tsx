@@ -136,6 +136,39 @@ describe('LabUesPage run flow', () => {
     expect((screen.getByRole('option', { name: 'Données UL/DL' }) as HTMLOptionElement).disabled).toBe(false);
   });
 
+  // 0.39.12 (d) (cœur #13 7364298883) — test definitions (`anr2-`, `test-`)
+  // are hidden on « UE du lab » exactly as on the Scénarios page.
+  it('0.39.12 (d) — test definitions are never offered on « UE du lab »', async () => {
+    const TEST = { ...DATA, id: 'anr2-c7-reversible-20261122', name: 'Test ANR2' } as WireScenarioDefinition;
+    const BLOCKED_TEST = {
+      ...DATA, id: 'test-udp', name: 'Test bloqué', executable: false,
+      execution_block_reason: 'TRAFFIC_UDP_NOT_MEASURED_ON_5G', execution_message: 'Non exécutable : UDP non mesurable en 5G.',
+    } as WireScenarioDefinition;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/ues')) {
+        return json(200, {
+          items: [{ id: 'UE-206', subscriber_identity: null, subscription_status: 'VERIFIED', registration_state: 'DEREGISTERED', pdu_session: 'NONE', ue_ip: null, traffic_state: 'IDLE', last_event: null, controller_owned: true, technology: '5G SA', scenario_id: null }],
+          configured_profiles: [], configured_count: 1, active_count: 0, registered_count: 0,
+        });
+      }
+      if (url.endsWith('/scenario-definitions')) return json(200, { items: [DATA, TEST, BLOCKED_TEST], total: 3, schema_version: 2 });
+      return json(200, {});
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/lab/ues']}>
+          <Routes><Route path="/lab/ues" element={<LabUesPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const row = within(await screen.findByTestId('lab-ue-row-UE-206'));
+    expect(row.getByRole('option', { name: 'Données UL/DL' })).toBeTruthy();
+    expect(row.queryByRole('option', { name: /Test ANR2/ })).toBeNull();
+    expect(row.queryByRole('option', { name: /Test bloqué/ })).toBeNull();
+  });
+
   // 0.39.11 (a, per UE) (plan CLAUDE1 7360873718 (a), relecture 7361280306) —
   // a scenario that does not start the UE needs it: traffic alone needs a
   // running UE with an ACTIVE PDU session, detach alone a running UE.
