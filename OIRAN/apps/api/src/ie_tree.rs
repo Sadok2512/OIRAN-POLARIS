@@ -58,9 +58,13 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
                     if ie["source"] == "session_identifiers" {
                         continue;
                     }
+                    // « masqué » pour un secret retenu par la garde seulement ;
+                    // sinon une IE sans valeur est « non décodé ».
+                    let withheld = ie["name"].as_str().is_some_and(withholds_fingerprint);
                     let value = match ie.get("value") {
                         Some(Value::String(text)) => text.clone(),
-                        Some(Value::Null) | None => "masqué".to_owned(),
+                        _ if withheld => "masqué".to_owned(),
+                        Some(Value::Null) | None => "non décodé".to_owned(),
                         Some(other) => other.to_string(),
                     };
                     fields.push(json!({"name": ie["name"], "value": value}));
@@ -404,7 +408,13 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             names,
-            vec!["nas_protected", "NAS message", "RAND", "ABBA", "Payload container"]
+            vec![
+                "nas_protected",
+                "NAS message",
+                "RAND",
+                "ABBA",
+                "Payload container"
+            ]
         );
         assert_eq!(fields[1]["value"], "Authentication Request");
         // Relecture CLAUDE1 7390693585 : « masqué » pour un secret seulement,
