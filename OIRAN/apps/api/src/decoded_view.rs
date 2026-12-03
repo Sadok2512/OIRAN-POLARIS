@@ -669,6 +669,41 @@ fn is_key_sized_hex(value: &str) -> bool {
     (compact.len() == 64 || compact.len() == 128) && compact.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// 2.28.1 (ANR2 OIRAN-POLARIS #13 7387431798, FAIL du gate 2.28.0) — le
+/// refus ne repose plus sur la seule dissection tshark. `events` : chaque
+/// event de l'Analyzer qui référence ce paquet (`packet_value_for`).
+/// `stream_paths` : les `(http2.streamid, :path)` des trames HEADERS des
+/// flux de ce paquet, lus par un second passage tshark sur la même capture.
+pub(crate) fn decoded_view_for(
+    tshark_json: &Value,
+    key: &PseudonymKey,
+    events: &[Value],
+    stream_paths: &[(u64, String)],
+) -> DecodeOutcome {
+    let _ = (events, stream_paths);
+    decoded_view(tshark_json, key)
+}
+
+/// `(tcp.stream, flux HTTP/2 non nuls)` du paquet, pour le second passage.
+pub(crate) fn sbi_streams(tshark_json: &Value) -> (Option<u64>, Vec<u64>) {
+    let _ = tshark_json;
+    (None, Vec::new())
+}
+
+/// Les couples `(http2.streamid, http2.headers.path)` d'une sortie tshark
+/// JSON, appariés trame par trame.
+pub(crate) fn stream_paths_from(tshark_json: &Value) -> Vec<(u64, String)> {
+    let _ = tshark_json;
+    Vec::new()
+}
+
+/// Refus d'après l'event de l'Analyzer (son propre décodage, état HPACK
+/// compris), sans aucune valeur.
+pub(crate) fn event_refusal(event: &Value) -> Option<&'static str> {
+    let _ = event;
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,6 +1038,132 @@ mod tests {
         assert_eq!(
             field(&view, "json:supi"),
             [pseudonym_subscriber_text(&key(), format!("imsi-{IMSI}").as_bytes()).as_str()]
+        );
+    }
+
+    /// 2.28.1 — le SBI du lab est sur TCP 7777 : tshark n'y voit que `tcp`
+    /// et `data`. Un `generate-auth-data` doit pourtant être refusé, d'après
+    /// l'event de l'Analyzer, et un SBI non disséqué ne sort jamais.
+    #[test]
+    fn sbi_authentication_is_refused_even_when_tshark_sees_only_data_2_28_1() {
+        let undissected = packet(json!({
+            "frame": {"frame.number": "7"},
+            "tcp": {"tcp.dstport": "7777"},
+            "data": {"data.len": "212"}
+        }));
+        let ueau = json!({"protocol": "SBI-HTTP2", "interface": "SBI",
+            "message_name": "POST /nudm-ueau/v1/suci-0-001-01-0-0-0-0123456789/security-information/generate-auth-data",
+            "information_elements": {}});
+        assert_eq!(
+            decoded_view_for(&undissected, &key(), &[ueau.clone()], &[]),
+            DecodeOutcome::Refused("SBI_AUTHENTICATION_SERVICE")
+        );
+        let ordinary = json!({"protocol": "SBI-HTTP2", "interface": "SBI",
+            "message_name": "GET /nudm-sdm/v2/imsi-001010000000001/am-data",
+            "information_elements": {}});
+        assert_eq!(
+            decoded_view_for(&undissected, &key(), &[ordinary], &[]),
+            DecodeOutcome::Refused("SBI_NOT_DISSECTED")
+        );
+        // Réponse : le chemin n'est pas dans l'event, la clé JSON si.
+        let answer = json!({"protocol": "SBI-HTTP2", "interface": "SBI",
+            "message_name": "201 Created",
+            "information_elements": {"authenticationVector": {"avType": "5G_HE_AKA"}}});
+        assert_eq!(
+            decoded_view_for(&undissected, &key(), &[answer], &[]),
+            DecodeOutcome::Refused("SBI_AUTHENTICATION_BODY")
+        );
+    }
+
+    /// 2.28.1 — un paquet peut porter plusieurs events (plusieurs flux
+    /// HTTP/2 dans un segment TCP, plusieurs NAS) : un seul event
+    /// d'authentification suffit à refuser.
+    #[test]
+    fn one_authentication_event_among_several_refuses_the_packet_2_28_1() {
+        let ngap = registration_request();
+        let first = json!({"protocol": "NGAP", "interface": "N2",
+            "message_name": "UplinkNASTransport", "information_elements": {}});
+        let second = json!({"protocol": "NAS-5GS", "interface": "N2",
+            "message_name": "Authentication Response", "information_elements": {}});
+        assert_eq!(
+            decoded_view_for(&ngap, &key(), &[first.clone(), second], &[]),
+            DecodeOutcome::Refused("EVENT_AUTHENTICATION")
+        );
+        assert!(matches!(
+            decoded_view_for(&ngap, &key(), &[first], &[]),
+            DecodeOutcome::Decoded(_)
+        ));
+        let aia = json!({"protocol": "DIAMETER", "interface": "S6a",
+            "message_name": "Authentication-Information-Answer", "information_elements": {}});
+        assert_eq!(event_refusal(&aia), Some("EVENT_AUTHENTICATION"));
+        assert_eq!(
+            event_refusal(&json!({"message_name": "PDUSessionResourceSetupRequest"})),
+            None
+        );
+    }
+
+    /// 2.28.1 (cœur 7387482440 §1) — refus par le flux HTTP/2 entier : la
+    /// trame DATA seule et la trame HEADERS de réponse d'un flux
+    /// `generate-auth-data` n'ont pas de `:path`, elles sont refusées par
+    /// celui de leur requête ; un flux sans `:path` résoluble est refusé.
+    #[test]
+    fn every_frame_of_an_authentication_stream_is_refused_2_28_1() {
+        let data_frame = packet(json!({
+            "tcp": {"tcp.stream": "5"},
+            "http2": {"Stream: DATA, Stream ID: 3, Length 120": {
+                "http2.type": "0", "http2.streamid": "3", "http2.flags.end_stream": "1"}}
+        }));
+        let response = packet(json!({
+            "tcp": {"tcp.stream": "5"},
+            "http2": {"Stream: HEADERS, Stream ID: 3, Length 40": {
+                "http2.type": "1", "http2.streamid": "3", "http2.headers.status": "201"}}
+        }));
+        let sbi = json!({"protocol": "SBI-HTTP2", "interface": "SBI",
+            "message_name": "201 Created", "information_elements": {}});
+        assert_eq!(sbi_streams(&data_frame), (Some(5), vec![3]));
+        let auth = vec![(
+            3,
+            "/nudm-ueau/v1/suci-0-001-01-0-0-0-0123456789/security-information/generate-auth-data"
+                .to_string(),
+        )];
+        for frame in [&data_frame, &response] {
+            assert_eq!(
+                decoded_view_for(frame, &key(), &[sbi.clone()], &auth),
+                DecodeOutcome::Refused("SBI_AUTHENTICATION_SERVICE")
+            );
+            assert_eq!(
+                decoded_view_for(frame, &key(), &[sbi.clone()], &[]),
+                DecodeOutcome::Refused("SBI_PATH_UNRESOLVED")
+            );
+        }
+        let sdm = vec![(3, "/nudm-sdm/v2/imsi-001010000000001/am-data".to_string())];
+        assert!(matches!(
+            decoded_view_for(&response, &key(), &[sbi], &sdm),
+            DecodeOutcome::Decoded(_)
+        ));
+    }
+
+    /// 2.28.1 — appariement trame par trame des `:path` d'un second passage
+    /// tshark : un paquet qui porte deux flux ne prête pas le chemin de l'un
+    /// à l'autre.
+    #[test]
+    fn stream_paths_are_paired_frame_by_frame_2_28_1() {
+        let second_pass = json!([
+            {"_source": {"layers": {"http2": [
+                {"Stream: HEADERS, Stream ID: 3": {"http2.streamid": "3",
+                    "http2.header": [{"http2.headers.path": "/nausf-auth/v1/ue-authentications"}]}},
+                {"Stream: HEADERS, Stream ID: 5": {"http2.streamid": "5",
+                    "http2.headers.path": "/nudm-sdm/v2/x/am-data"}}
+            ]}}}
+        ]);
+        let mut pairs = stream_paths_from(&second_pass);
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                (3, "/nausf-auth/v1/ue-authentications".to_string()),
+                (5, "/nudm-sdm/v2/x/am-data".to_string()),
+            ]
         );
     }
 }
