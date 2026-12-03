@@ -427,4 +427,18 @@ mod tests {
         let other = structured_tree(&events[2]["decoded_ie_tree"]);
         assert_eq!(other[0]["fields"].as_array().unwrap().len(), 1);
     }
+
+    /// 2.30.0 (relecture CLAUDE1 7390749737) — events déjà publiés : un
+    /// « Unparsed … body » (par exemple d'une Authentication Response, avec
+    /// RES* ou l'EAP) ne sort jamais avec son empreinte.
+    #[test]
+    fn unparsed_bodies_never_carry_their_fingerprint_2_30_0() {
+        let tree = structured_tree(&json!([
+            {"name": "Unparsed 5GMM body", "length": 22, "raw_sha256": "aa", "status": "Unsupported"},
+            {"name": "DNN", "length": 9, "value": "internet", "raw_sha256": "ff"}
+        ]));
+        assert!(tree[0].get("raw_sha256").is_none());
+        assert_eq!(tree[0]["length"], 22);
+        assert_eq!(tree[1]["raw_sha256"], "ff");
+    }
 }
