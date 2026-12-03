@@ -26,6 +26,9 @@ const MAX_EVENTS: usize = 2_000;
 const MAX_THROUGHPUT_EVENTS: usize = 1_800;
 /// 2.21.141 — quota des instantanés `stats` : seuls les derniers servent.
 const MAX_STATS_EVENTS: usize = 8;
+/// LT-H lot 3 — messages HISTORIQUE émis à l'armement (amorçage), dans
+/// leur propre classe du tampon : le direct ne les évince pas.
+const MAX_HISTORY_EVENTS: usize = 400;
 /// 2.21.142 — nombre d'ids de traces expirées retenus.
 const MAX_REMEMBERED_EXPIRED_TRACES: usize = 64;
 
@@ -184,6 +187,10 @@ pub(crate) struct SeedStats {
     /// 2.21.130 — durée de la relecture, en ms.
     #[serde(default)]
     duration_ms: u64,
+    /// LT-H lot 3 — events appris à l'amorçage puis émis en message
+    /// HISTORIQUE (`historical: true`).
+    #[serde(default)]
+    events_emitted: u64,
     /// 2.21.157 (ordre cœur #9 7110886701) — segments relus qui n'ont
     /// donné aucun event décodé (en-tête seul, ou trafic non décodable).
     /// Explique un `files > 0` avec `events_scanned = 0` ; `files` garde
@@ -992,6 +999,37 @@ fn foreign_subscriber_pseudonyms(
 /// pseudonyme de `foreign` par le jeton de masquage. Rend le nombre de
 /// remplacements. Le pseudonyme est remplacé en entier, jamais un
 /// préfixe d'un pseudonyme plus long.
+/// Payload SSE d'un message de trace (direct, et HISTORIQUE à partir du
+/// lot LT-H 3).
+fn trace_message_payload(
+    event: &event_schema::NormalizedEvent,
+    value: &Value,
+    packet: u64,
+    late: bool,
+) -> Value {
+    json!({"interface":event.interface,"protocol":event.protocol.as_str(),"message_name":event.message_name,"direction":event.direction.as_str(),"source":value.get("source_endpoint"),"destination":value.get("destination_endpoint"),"capture_id":event.capture_id,"packet_number":packet,"event_id":event.event_id,"stable_event_key":event.stable_event_key,"timestamp":{"seconds":event.timestamp.seconds,"nanoseconds":event.timestamp.nanoseconds},"decoded_ie_tree":value.get("information_elements"),"late":late})
+}
+
+/// Masquage d'un message de trace : pseudonymes d'un autre abonné
+/// (2.21.144), IMEISV masqué (2.21.154), côté SIP déduit. Rend le nombre
+/// de pseudonymes masqués, aussi posé dans `masked_pseudonyms`.
+fn mask_trace_message(
+    payload: &mut Value,
+    foreign: &BTreeSet<String>,
+    equipment: &BTreeSet<String>,
+    sip_side_inferred: bool,
+) -> usize {
+    let masked = mask_pseudonyms(payload, foreign);
+    callflow_schema::relabel_masked_imeisv(payload, equipment);
+    if sip_side_inferred {
+        payload["subscriber_side_inferred"] = json!("ue-address");
+    }
+    if masked > 0 {
+        payload["masked_pseudonyms"] = json!(masked);
+    }
+    masked
+}
+
 fn mask_pseudonyms(value: &mut Value, foreign: &BTreeSet<String>) -> usize {
     if foreign.is_empty() {
         return 0;
@@ -1030,6 +1068,7 @@ enum BufferClass {
     Signalling,
     Throughput,
     Stats,
+    History,
 }
 
 impl BufferClass {
@@ -1040,11 +1079,16 @@ impl BufferClass {
             _ => Self::Signalling,
         }
     }
+    /// Classe d'un event du tampon.
+    fn of_event(item: &BufferedEvent) -> Self {
+        Self::of(&item.kind)
+    }
     fn quota(self) -> usize {
         match self {
             Self::Signalling => MAX_EVENTS,
             Self::Throughput => MAX_THROUGHPUT_EVENTS,
             Self::Stats => MAX_STATS_EVENTS,
+            Self::History => MAX_HISTORY_EVENTS,
         }
     }
 }
@@ -1079,11 +1123,19 @@ impl TraceState {
     }
 
     fn buffer(&mut self, item: BufferedEvent) {
-        let class = BufferClass::of(&item.kind);
+        let class = BufferClass::of_event(&item);
         self.events.push_back(item);
-        let mut held = self.events.iter().filter(|e| BufferClass::of(&e.kind) == class).count();
+        let mut held = self
+            .events
+            .iter()
+            .filter(|e| BufferClass::of_event(e) == class)
+            .count();
         while held > class.quota() {
-            match self.events.iter().position(|e| BufferClass::of(&e.kind) == class) {
+            match self
+                .events
+                .iter()
+                .position(|e| BufferClass::of_event(e) == class)
+            {
                 Some(oldest) => {
                     self.events.remove(oldest);
                     held -= 1;
@@ -3707,8 +3759,7 @@ impl LiveTraceRegistry {
                 // 2.21.91 (défaut #9 7033006772) — expose `stable_event_key`
                 // dans le payload SSE. Clé de corrélation live↔publi
                 // indépendante de `capture_id` (voir event-schema 1.6.0).
-                let payload = json!({"interface":event.interface,"protocol":event.protocol.as_str(),"message_name":event.message_name,"direction":event.direction.as_str(),"source":value.get("source_endpoint"),"destination":value.get("destination_endpoint"),"capture_id":event.capture_id,"packet_number":packet,"event_id":event.event_id,"stable_event_key":event.stable_event_key,"timestamp":{"seconds":event.timestamp.seconds,"nanoseconds":event.timestamp.nanoseconds},"decoded_ie_tree":value.get("information_elements"),"late":late});
-                let mut payload = payload;
+                let mut payload = trace_message_payload(event, &value, packet, late);
                 if let Some(revision) = flow_revision {
                     payload["revision"] = json!(revision);
                 }
@@ -3718,7 +3769,6 @@ impl LiveTraceRegistry {
                 // d'IE, URI). Même liste gardée avec l'event, pour le
                 // call flow de la trace.
                 let foreign = foreign_on_event.clone();
-                let masked = mask_pseudonyms(&mut payload, &foreign);
                 // 2.21.154 (décision du cœur #9 7099347809) — un IMEISV
                 // masqué (équipement) n'est pas servi sous un nom d'abonné.
                 // Jetons : l'IE 34 de cet event, et ceux que la trace a déjà
@@ -3728,12 +3778,9 @@ impl LiveTraceRegistry {
                     .cloned()
                     .chain(state.equipment_keys.iter().cloned())
                     .collect();
-                callflow_schema::relabel_masked_imeisv(&mut payload, &equipment);
-                if sip_side_inferred {
-                    payload["subscriber_side_inferred"] = json!("ue-address");
-                }
+                let masked =
+                    mask_trace_message(&mut payload, &foreign, &equipment, sip_side_inferred);
                 if masked > 0 {
-                    payload["masked_pseudonyms"] = json!(masked);
                     state.trace.masked_foreign_pseudonyms =
                         state.trace.masked_foreign_pseudonyms.saturating_add(masked as u64);
                 }
@@ -6866,6 +6913,88 @@ mod tests {
             .filter(|e| e.kind == "message")
             .map(|e| e.payload["event_id"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    /// LT-H lot 3 (cœur OIRAN-POLARIS #13 7381613289 ; plan 7359474113,
+    /// 7359591651) — à l'armement, les messages de l'abonné relus dans
+    /// l'anneau sont ÉMIS en event `history` (`historical: true`), pour
+    /// montrer le call flow d'attachement d'un UE déjà connecté. Un message
+    /// d'un autre abonné de l'anneau n'est jamais émis. L'historique ne
+    /// compte pas comme message direct, et le direct ne l'évince pas du
+    /// tampon (garde 3e).
+    #[test]
+    fn seeded_subscriber_messages_are_emitted_as_historical_lth3() {
+        let r = trace_on("psn-own");
+        assert!(r.begin_seed());
+        let own = ngap_between(
+            "10.77.22.13",
+            true,
+            "InitialUEMessage",
+            1,
+            vec![("subscriber_pseudonym", "psn-own")],
+        );
+        let other = ngap_between(
+            "10.77.22.14",
+            true,
+            "InitialUEMessage",
+            2,
+            vec![("subscriber_pseudonym", "psn-other")],
+        );
+        let reply = ngap_between(
+            "10.77.22.13",
+            false,
+            "DownlinkNASTransport",
+            3,
+            vec![("subscriber_pseudonym", "psn-own")],
+        );
+        learn_history(&r, vec![own, other, reply]);
+        r.finish_seed(&SeedReport::default());
+        {
+            let traces = r.traces.lock().unwrap();
+            let t = &traces["t"];
+            let historical: Vec<String> = t
+                .events
+                .iter()
+                .filter(|e| e.kind == "history" && e.payload["historical"] == true)
+                .map(|e| {
+                    e.payload["event_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(
+                historical,
+                vec!["evt-ngap-0001".to_string(), "evt-ngap-0003".to_string()]
+            );
+            assert!(
+                t.events
+                    .iter()
+                    .all(|e| !e.payload.to_string().contains("psn-other")),
+                "un message d'un autre abonné est émis"
+            );
+            assert_eq!(
+                t.trace.messages, 0,
+                "l'historique ne compte pas comme message direct"
+            );
+            assert_eq!(t.trace.seed.events_learned, 2);
+            assert_eq!(t.trace.seed.events_emitted, 2);
+        }
+        for packet in 100..(100 + MAX_EVENTS as u64 + 50) {
+            r.route_normalized(&ngap_between(
+                "10.77.22.13",
+                true,
+                "UplinkNASTransport",
+                packet,
+                vec![("subscriber_pseudonym", "psn-own")],
+            ));
+        }
+        let traces = r.traces.lock().unwrap();
+        let t = &traces["t"];
+        let historical = t.events.iter().filter(|e| e.kind == "history").count();
+        let live = t.events.iter().filter(|e| e.kind == "message").count();
+        assert_eq!(historical, 2, "l'historique a été évincé par le direct");
+        assert!(live > MAX_EVENTS - 10, "direct retenu : {live}");
     }
 
     fn trace_on(pseudonym: &str) -> LiveTraceRegistry {
