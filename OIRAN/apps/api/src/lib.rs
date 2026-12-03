@@ -7,6 +7,8 @@
 // handlers API.
 #![recursion_limit = "512"]
 
+// 2.28.0-p0 (cœur #13 7360754030) — décodage d'un paquet sur liste blanche.
+mod decoded_view;
 mod identity_vault;
 mod live_trace;
 mod n3_epoch_index;
@@ -1307,6 +1309,10 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route(
             "/packets/:capture_id/:packet_number/dissect",
             get(packet_dissect),
+        )
+        .route(
+            "/packets/:capture_id/:packet_number/decoded",
+            get(packet_decoded),
         )
         .route("/correlation/edges", get(correlation_edges))
         .route("/correlation/rules", get(correlation_rules))
@@ -10184,74 +10190,9 @@ async fn packet_dissect() -> Response {
 /// par ses tests de résolution.
 #[allow(dead_code)]
 fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u64, dataset_id: Option<&str>) -> Response {
-    if let Some(error) = unknown_dataset(state, dataset_id) {
-        return error;
-    }
-    let mut owners = match packet_owners(state, dataset_id, |_, event, reference| {
-        event["capture_id"] == capture_id
-            && reference["packet_number"].as_u64().unwrap_or(0) == packet_number
-    }) {
-        Ok(owners) => owners,
+    let (source, rank, packet) = match resolve_packet_source(state, capture_id, packet_number, dataset_id) {
+        Ok(resolved) => resolved,
         Err(response) => return response,
-    };
-    // X2b-2d — le rang dans le fichier, seul numéro donné à tshark.
-    let rank_in = |path: &FsPath| {
-        if packet_number_is_file_rank(capture_id) {
-            Some(packet_number)
-        } else {
-            n3_epoch_index::epoch_packet_rank(path, capture_id, packet_number)
-        }
-    };
-    let not_kept = || {
-        api_error(
-            StatusCode::NOT_FOUND,
-            "PACKET_NOT_KEPT",
-            "in-line N3 packet is not kept in a readable capture file",
-        )
-    };
-    if !owners.is_empty()
-        && !packet_number_is_file_rank(capture_id)
-        && !owners.values().any(|(_, packet)| {
-            packet_source_path(state, packet).is_some_and(|path| rank_in(&path).is_some())
-        })
-    {
-        return not_kept();
-    }
-    if owners.len() > 1 {
-        let mut digest = None;
-        for (_, packet) in owners.values() {
-            let actual = packet_source_path(state, packet).and_then(|path| packet_source_digest(&path));
-            if actual.is_none() || digest.as_ref().is_some_and(|previous| Some(previous) != actual.as_ref()) {
-                return scoped_failure(StatusCode::CONFLICT, "SESSION_AMBIGUOUS",
-                    "packet capture differs across datasets", &owners.into_keys().collect::<Vec<_>>());
-            }
-            digest = actual;
-        }
-    }
-    let Some((_, (_, packet))) = owners.pop_first() else {
-        return if capture_is_known(state, capture_id) {
-            api_error(
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                "PACKET_OUT_OF_RANGE",
-                "packet number is outside the referenced capture",
-            )
-        } else {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "CAPTURE_NOT_FOUND",
-                "unknown capture id",
-            )
-        };
-    };
-    let Some(source) = packet_source_path(state, &packet) else {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "CAPTURE_SOURCE_NOT_FOUND",
-            "capture source is unavailable",
-        );
-    };
-    let Some(rank) = rank_in(&source) else {
-        return not_kept();
     };
     let filter = format!("frame.number == {rank}");
     let result = Command::new("tshark")
@@ -10303,10 +10244,220 @@ fn packet_dissect_blocking(state: &AppState, capture_id: &str, packet_number: u6
     }))
 }
 
-fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(String, String, Value), Response> {
-    let Some(_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
-        return Err(heavy_work_in_progress());
+/// 2.28.0-p0 — résolution d'un paquet référencé vers sa source lisible et
+/// son rang dans le fichier, extraite de `packet_dissect_blocking` sans
+/// changement (mêmes codes : dataset inconnu, collision, non conservé, hors
+/// plage, capture ou source introuvable).
+fn resolve_packet_source(
+    state: &AppState,
+    capture_id: &str,
+    packet_number: u64,
+    dataset_id: Option<&str>,
+) -> Result<(PathBuf, u64, Value), Response> {
+    if let Some(error) = unknown_dataset(state, dataset_id) {
+        return Err(error);
+    }
+    let mut owners = match packet_owners(state, dataset_id, |_, event, reference| {
+        event["capture_id"] == capture_id
+            && reference["packet_number"].as_u64().unwrap_or(0) == packet_number
+    }) {
+        Ok(owners) => owners,
+        Err(response) => return Err(response),
     };
+    // X2b-2d — le rang dans le fichier, seul numéro donné à tshark.
+    let rank_in = |path: &FsPath| {
+        if packet_number_is_file_rank(capture_id) {
+            Some(packet_number)
+        } else {
+            n3_epoch_index::epoch_packet_rank(path, capture_id, packet_number)
+        }
+    };
+    let not_kept = || {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "PACKET_NOT_KEPT",
+            "in-line N3 packet is not kept in a readable capture file",
+        )
+    };
+    if !owners.is_empty()
+        && !packet_number_is_file_rank(capture_id)
+        && !owners.values().any(|(_, packet)| {
+            packet_source_path(state, packet).is_some_and(|path| rank_in(&path).is_some())
+        })
+    {
+        return Err(not_kept());
+    }
+    if owners.len() > 1 {
+        let mut digest = None;
+        for (_, packet) in owners.values() {
+            let actual = packet_source_path(state, packet).and_then(|path| packet_source_digest(&path));
+            if actual.is_none() || digest.as_ref().is_some_and(|previous| Some(previous) != actual.as_ref()) {
+                return Err(scoped_failure(StatusCode::CONFLICT, "SESSION_AMBIGUOUS",
+                    "packet capture differs across datasets", &owners.into_keys().collect::<Vec<_>>()));
+            }
+            digest = actual;
+        }
+    }
+    let Some((_, (_, packet))) = owners.pop_first() else {
+        return Err(if capture_is_known(state, capture_id) {
+            api_error(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "PACKET_OUT_OF_RANGE",
+                "packet number is outside the referenced capture",
+            )
+        } else {
+            api_error(
+                StatusCode::NOT_FOUND,
+                "CAPTURE_NOT_FOUND",
+                "unknown capture id",
+            )
+        });
+    };
+    let Some(source) = packet_source_path(state, &packet) else {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "CAPTURE_SOURCE_NOT_FOUND",
+            "capture source is unavailable",
+        ));
+    };
+    let Some(rank) = rank_in(&source) else {
+        return Err(not_kept());
+    };
+    Ok((source, rank, packet))
+}
+
+/// 2.28.0-p0 (cœur #13 7360754030) — `tshark -T json` sur le seul paquet
+/// demandé, filtré par `decoded_view` : liste blanche, refus des messages
+/// d'authentification (403), pseudonymes du vault, garde anti-clé (500).
+async fn packet_decoded(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((capture_id, packet_number)): Path<(String, u64)>,
+    Query(query): Query<SessionDatasetQuery>,
+) -> Response {
+    if let Err(response) = require_operator(&state, &headers) {
+        return response;
+    }
+    tokio::task::spawn_blocking(move || {
+        packet_decoded_blocking(
+            &state,
+            &capture_id,
+            packet_number,
+            query.dataset_id.as_deref(),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PACKET_DECODE_FAILED",
+            "packet decode handler panicked",
+        )
+    })
+}
+
+fn packet_decoded_blocking(
+    state: &AppState,
+    capture_id: &str,
+    packet_number: u64,
+    dataset_id: Option<&str>,
+) -> Response {
+    let (source, rank, packet) =
+        match resolve_packet_source(state, capture_id, packet_number, dataset_id) {
+            Ok(resolved) => resolved,
+            Err(response) => return response,
+        };
+    let filter = format!("frame.number == {rank}");
+    let mut command = Command::new("tshark");
+    command.arg("-n");
+    if tshark_nas_null_decipher_supported() {
+        command.args(["-o", "nas-5gs.null_decipher:TRUE"]);
+    }
+    let result = command
+        .arg("-r")
+        .arg(source)
+        .args(["-Y", &filter, "-T", "json", "--no-duplicate-keys"])
+        .output();
+    let Ok(result) = result else {
+        return api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "TSHARK_UNAVAILABLE",
+            "packet decoder unavailable",
+        );
+    };
+    if !result.status.success() {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "TSHARK_DECODE_FAILED",
+            "packet decode failed",
+        );
+    }
+    if result.stdout.len() > 8 * 1024 * 1024 {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "DECODE_TOO_LARGE",
+            "packet decode exceeds the input limit",
+        );
+    }
+    let Ok(tshark_json) = serde_json::from_slice::<Value>(&result.stdout) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "TSHARK_OUTPUT_INVALID",
+            "packet decode is not JSON",
+        );
+    };
+    if tshark_json.as_array().is_some_and(Vec::is_empty) {
+        return api_error(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "PACKET_OUT_OF_RANGE",
+            "packet number is outside the capture file",
+        );
+    }
+    let key = state.inner.capture_manager.pseudonym_key();
+    let outcome = decoded_view::decoded_view(&tshark_json, &key);
+    decoded_response(outcome, capture_id, packet_number, &packet["event_id"])
+}
+
+/// Réponse HTTP d'un décodage. Un refus ou une garde ne renvoie jamais de
+/// champ ni de valeur, seulement son code.
+fn decoded_response(
+    outcome: decoded_view::DecodeOutcome,
+    capture_id: &str,
+    packet_number: u64,
+    event_id: &Value,
+) -> Response {
+    match outcome {
+        decoded_view::DecodeOutcome::Decoded(view) => operator_envelope(json!({
+            "capture_id": capture_id,
+            "packet_number": packet_number,
+            "event_id": event_id,
+            "format": "allowlist-v1",
+            "protocols": view["protocols"],
+            "fields": view["fields"],
+        })),
+        decoded_view::DecodeOutcome::Refused(_) => api_error(
+            StatusCode::FORBIDDEN,
+            "DECODE_REFUSED_AUTH_VECTOR",
+            "authentication messages are never decoded",
+        ),
+        decoded_view::DecodeOutcome::GuardTripped(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "DECODE_GUARD_TRIPPED",
+            "decode refused: a field looked like key material",
+        ),
+    }
+}
+
+fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(String, String, Value), Response> {
+    // 2.28.0-p0 (cœur #13 7381796968 ; CLAUDE1 7381874511) — le chemin
+    // principal (index compact, puis LE call flow de la session candidate)
+    // est borné en mémoire : il ne prend plus le verrou mémoire de la
+    // publication continue, et le détail est servi depuis la génération
+    // publiée pendant qu'elle tourne. Avant : 503 `HEAVY_WORK_IN_PROGRESS`
+    // une grande partie du temps (publication de 55 à 99 s par cycle).
+    // L'identifiant est toujours vérifié dans le call flow exact : un échange
+    // de génération concurrent donne au pire un 503 ou, plus bas, le 503 du
+    // repli, jamais un autre event.
     let enforced = state.inner.session_filter_cache_readiness.lock().map(|state| state.enforced).unwrap_or(true);
     let ready = state.inner.session_filter_signature.lock().map(|signature| signature.is_some()).unwrap_or(false);
     if enforced && !ready {
@@ -10335,6 +10486,18 @@ fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(St
             owners.insert(dataset, (session, value));
         }
     }
+    // 2.28.0-p0 — le repli parcourt plusieurs call flows : il garde le
+    // verrou mémoire, et son 503 pendant la publication. Ce 503 couvre aussi
+    // un identifiant introuvable pendant un échange de génération : jamais un
+    // 404 trompeur tant que la publication tient le verrou.
+    let _fallback_gate = if owners.is_empty() {
+        let Some(gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+            return Err(heavy_work_in_progress());
+        };
+        Some(gate)
+    } else {
+        None
+    };
     if owners.is_empty() {
         // 2.22.5 (lot 28-6) — pas dans un call flow persisté : peut-être un
         // frère PFCP ajouté à la lecture, que `/callflow` sert sans qu'il soit
@@ -12733,6 +12896,49 @@ mod tests {
         let mut provenance = json!({"source_file":"/capture/capture-00000000000000.pcapng"});
         sanitize_value(&mut provenance);
         assert_eq!(provenance["source_file"], "capture://REDACTED.pcapng");
+    }
+
+    /// 2.28.0-p0 (cœur #13 7381796968 §1-2 ; CLAUDE1 7381874511) — pendant
+    /// la publication continue (verrou mémoire tenu en écriture), le détail
+    /// d'un event connu est servi depuis la génération publiée : 200, sur le
+    /// routeur réel, pour deux requêtes concurrentes (détail et provenance).
+    /// Un id inconnu répond 503 `HEAVY_WORK_IN_PROGRESS` tant que le repli
+    /// PFCP, qui parcourt plusieurs call flows, ne peut pas tourner ; jamais
+    /// un 404 trompeur. Libéré, il répond 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn event_detail_is_served_during_continuous_publication_p0() {
+        let fixture = state();
+        let raw = flow_value_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let event_id = raw["events"][0]["event_id"].as_str().unwrap().to_owned();
+        let app = router(fixture.clone(), None);
+        let publication = fixture.inner.capture_manager.heavy_memory_enter();
+        let (detail, provenance) = tokio::join!(
+            app.clone()
+                .oneshot(req(&format!("/api/v1/events/{event_id}"), false)),
+            app.clone()
+                .oneshot(req(&format!("/api/v1/events/{event_id}/provenance"), false)),
+        );
+        let detail = detail.unwrap();
+        let provenance = provenance.unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        assert_eq!(provenance.status(), StatusCode::OK);
+        assert!(json_body(detail).await.to_string().contains(&event_id));
+        let unknown = app
+            .clone()
+            .oneshot(req("/api/v1/events/evt-unknown-p0", false))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_body(unknown).await["error"]["code"],
+            "HEAVY_WORK_IN_PROGRESS"
+        );
+        drop(publication);
+        let unknown = app
+            .oneshot(req("/api/v1/events/evt-unknown-p0", false))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -15321,6 +15527,98 @@ mod tests {
             assert_eq!(body["error"]["code"], "DISSECT_DISABLED_SECURITY");
             assert!(body.get("data").is_none(), "{body}");
         }
+    }
+
+    /// 2.28.0-p0 (cœur #13 7360754030) — la route `decoded` existe, exige le
+    /// jeton opérateur et résout le paquet comme la dissection (capture
+    /// inconnue : 404 avant tout tshark) ; `dissect` reste à 410.
+    #[tokio::test]
+    async fn decoded_route_is_served_and_dissect_stays_gone_p0() {
+        let app = router(operator_state(), None);
+        let ask = |uri: &str, token: bool| {
+            let mut request = Request::builder().uri(uri.to_owned());
+            if token {
+                request = request.header(header::AUTHORIZATION, "Bearer test-operator-token");
+            }
+            request.body(Body::empty()).unwrap()
+        };
+        let unknown = app
+            .clone()
+            .oneshot(ask(
+                "/api/v1/packets/sha256:unknown-capture/1/decoded",
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            json_body(unknown).await["error"]["code"],
+            "CAPTURE_NOT_FOUND"
+        );
+        let anonymous = app
+            .clone()
+            .oneshot(ask(
+                "/api/v1/packets/sha256:unknown-capture/1/decoded",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json_body(anonymous).await["error"]["code"],
+            "OPERATOR_REQUIRED"
+        );
+        let dissect = app
+            .oneshot(ask(
+                "/api/v1/packets/sha256:unknown-capture/1/dissect",
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(dissect.status(), StatusCode::GONE);
+    }
+
+    /// 2.28.0-p0 — un refus rend 403 `DECODE_REFUSED_AUTH_VECTOR`, une garde
+    /// 500 `DECODE_GUARD_TRIPPED`, sans aucun champ ni valeur ; un décodage
+    /// rend ses champs.
+    #[tokio::test]
+    async fn decoded_response_maps_refusal_and_guard_without_values_p0() {
+        let event = json!("event-1");
+        let refused = decoded_response(
+            decoded_view::DecodeOutcome::Refused("NAS_5GS_AUTHENTICATION"),
+            "capture-1",
+            4,
+            &event,
+        );
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = json_body(refused).await;
+        assert_eq!(body["error"]["code"], "DECODE_REFUSED_AUTH_VECTOR");
+        assert!(body.get("data").is_none(), "{body}");
+        let tripped = decoded_response(
+            decoded_view::DecodeOutcome::GuardTripped("ngap.RRCEstablishmentCause".into()),
+            "capture-1",
+            4,
+            &event,
+        );
+        assert_eq!(tripped.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = json_body(tripped).await;
+        assert_eq!(body["error"]["code"], "DECODE_GUARD_TRIPPED");
+        assert!(body.get("data").is_none(), "{body}");
+        assert!(
+            !body.to_string().contains("RRCEstablishmentCause"),
+            "{body}"
+        );
+        let fields = json!([{"protocol": "ngap", "field": "ngap.procedureCode", "value": "15"}]);
+        let decoded = decoded_response(
+            decoded_view::DecodeOutcome::Decoded(json!({"protocols": ["ngap"], "fields": fields})),
+            "capture-1",
+            4,
+            &event,
+        );
+        assert_eq!(decoded.status(), StatusCode::OK);
+        let body = json_body(decoded).await;
+        assert_eq!(body["data"]["fields"], fields);
+        assert_eq!(body["data"]["format"], "allowlist-v1");
     }
 
     /// 2.27.2 — le gestionnaire de la route ne lance ni tshark ni la

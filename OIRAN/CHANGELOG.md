@@ -1,5 +1,49 @@
 # Changelog
 
+## oiran-api 2.28.0-p0 — P-0 : `GET /packets/:capture_id/:packet_number/decoded`, dissection sur liste blanche (order #13 7360754030)
+
+- New route `/packets/:capture_id/:packet_number/decoded` (operator token, like the other packet routes). `dissect` stays at 410.
+- The packet is resolved exactly as before: `resolve_packet_source` is extracted unchanged from `packet_dissect_blocking`, with the same codes (unknown dataset, collision, not kept, out of range, capture or source not found). `packet_dissect_blocking` now calls it; its tests are unchanged.
+- `tshark -n [-o nas-5gs.null_decipher:TRUE] -r <source> -Y "frame.number == <rank>" -T json --no-duplicate-keys` runs on that one packet only, and its output goes through `decoded_view` (new module `decoded_view.rs`):
+  1. **Refusal**: 403 `DECODE_REFUSED_AUTH_VECTOR`, with no field and no value, when the message carries an authentication vector:
+     - NAS 5GS 0x56/0x57/0x59/0x5a, NAS EPS 0x52/0x53/0x5c, any EAP layer;
+     - SBI path `nudm-ueau`/`nausf-auth`, or an authentication JSON key in the body;
+     - Diameter command 318 (AIR/AIA), or S6a authentication AVPs 1408/1413/1414/1447–1450;
+     - tshark fields `gsm_a.dtap.rand/autn/xres/auts`, `nas_eps.emm.res`, `diameter.RAND/XRES/AUTN/KASME/Authentication-Info/E-UTRAN-Vector`.
+  2. **Allowlist**: only the fields of `ALLOWED_FIELDS` (NGAP, NAS-5GS, S1AP, NAS-EPS, GTPv2-C, PFCP, HTTP/2, Diameter, SIP; tshark 3.6.2 names) and the SBI JSON keys of `ALLOWED_JSON_KEYS` are returned. Everything else is dropped: frame, IP, SCTP, NAS_PDU bytes, cell, TAC, GUAMI and temporary identities.
+  3. **Pseudonyms**, in the shared domains:
+     - IMSI, SUPI, MSIN, User-Name, SIP users → `subscriber`;
+     - MSISDN/GPSI → `gpsi-msisdn`;
+     - IMEI/IMEISV/PEI → `pei`;
+     - UE IP → `pfcp-ue-ip`;
+     - SBI path: each identity segment is replaced.
+  4. **Anti-key guard, last line of defence**: any returned field whose name or value looks like RAND, AUTN, RES, XRES, HXRES, AUTS, KAUSF, KSEAF, KAMF, K, OPc, KASME, CK/IK, KgNB/KeNB, NH or SecurityKey fails the whole response with 500 `DECODE_GUARD_TRIPPED`, never a partial output.
+- Response: `{"capture_id","packet_number","event_id","format":"allowlist-v1","protocols":[…],"fields":[{"protocol","field","value"}]}`.
+- Guards, all on synthetic fixtures (no capture), red at the proof `test(oiran-api): proof 2.28.0-p0`:
+  - `a_registration_request_is_decoded_and_pseudonymized_p0`;
+  - `a_nas_authentication_response_is_refused_p0`;
+  - `a_diameter_aia_and_sbi_authentication_are_refused_p0`;
+  - `an_injected_kausf_trips_the_guard_p0`;
+  - `an_sbi_request_keeps_its_path_with_pseudonyms_p0`;
+  - `decoded_route_is_served_and_dissect_stays_gone_p0`;
+  - `decoded_response_maps_refusal_and_guard_without_values_p0`.
+  - `no_allowed_name_trips_the_guard_p0` is green at the proof, by design: it checks that the allowlist and the guard are consistent.
+- **Resumption (order #13 7381796968 §2): the 4 points left OPEN by CLAUDE1 (7360795683).**
+  - `keyAmf` and `seafData` (Namf_Communication UEContextTransfer and CreateUEContext) refuse the body (`SBI_AUTHENTICATION_BODY`) and are named in the anti-key guard.
+  - **Hex value rule.** A hex string of exactly 32 or 64 bytes (`aa:bb:…`, `aabb…` or `0x…`), which is the size of a key, trips the guard. A pseudonym (`psn-` and 16 bytes) does not.
+  - Synthetic `InitialContextSetupRequest` fixture: its `SecurityKey` (KgNB, IE 94) and `NextHopChainingCount` are never returned, and the response is still served.
+  - Guard on exact tokens: names containing `k`, `res`, `ik` or `nh` as a substring do not block an ordinary response. The mutation « substring match » turns it red.
+  - Guards, red at the proof `test(oiran-api): proof 2.28.0-p0 (2)`:
+    - `key_amf_and_seaf_data_are_refused_and_named_in_the_guard_p0`;
+    - `a_key_sized_hex_value_trips_the_guard_p0`.
+  - Coverage guards, green at the proof by design: `an_initial_context_setup_request_never_outputs_its_security_key_p0` and `exact_tokens_never_block_an_ordinary_response_p0`.
+- **`GET /events/:id` and `/events/:id/provenance` served during the continuous publication** (order #13 7381796968 §1-2; reading CLAUDE1 7381874511).
+  - Before: `find_event` took the memory gate first. The publication holds it in write for 55 to 99 s per cycle, so opening a message detail very often answered 503 `HEAVY_WORK_IN_PROGRESS`, and the web then showed only the minimal call flow tree.
+  - Now the main path (compact index, then **the** call flow of the candidate session, the identifier checked in that exact flow) no longer takes the gate. It is bounded to one session.
+  - The PFCP sibling fallback, which walks several call flows, keeps the gate and its 503. That 503 also covers an identifier not found while the publication holds the gate, so a generation swap never yields a misleading 404.
+  - Declared: no separate gate for the generation swap (CLAUDE1's proposal), because live-probe is not changed. During a swap, a lookup can answer `SESSION_OWNERS_UNAVAILABLE` (503) or the fallback's 503, never another event. Memory: one call flow loaded during a publication. The `VmHWM` peak over 10 detail openings under publication is to be measured at the lab.
+  - Guard, red at the proof `test(oiran-api): proof 2.28.0-p0 (3)`: `event_detail_is_served_during_continuous_publication_p0`. On the real router, with the gate held in write: detail and provenance of a known event in parallel give 200. An unknown id gives 503 `HEAVY_WORK_IN_PROGRESS`, then 404 once released.
+
 ## oiran-api 2.27.2 — the dissect route is cut: 410 `DISSECT_DISABLED_SECURITY`, tshark never launched (order #13 7360123658)
 
 - Security, absolute priority. `GET /api/v1/packets/:capture_id/:packet_number/dissect` (the web **Hex** tab) served raw `tshark -V` with no sanitizing: it could expose RAND, AUTN, RES*/XRES*, KAUSF, KSEAF, Diameter AIA vectors and clear identities. The p900 UI is open to every operator. Audit CLAUDE2 #13 7359827124, CLAUDE1 7359868641.
