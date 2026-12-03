@@ -5,6 +5,7 @@
 - **The need (Sadok, 03/12 14:27Z).** A trace on an already-attached UE showed throughput but **0 message**. The seeding (2.21.105) relearned the attachment state from the ring **without emitting** anything, so the attachment call flow was never visible.
 - **Change.** During the seeding, a signalling event that is **attached to the trace's subscriber**, by the same rule as live, is emitted as an SSE event **`history`**: the same payload as a `message`, plus `historical: true`, with the same masking of foreign pseudonyms and equipment. It is also kept in the trace call flow (`/live/traces/:id/callflow`).
   - Excluded: G-PDU (never a message) and RTP flows (live revisions).
+  - **The trace interface filter applies to the history as to live traffic** (review CLAUDE1 7382046221): the seeding *learns* on every interface, as before, but *emits* only the trace's interfaces. Guard: `history_follows_the_trace_interface_filter_and_never_carries_a_gpdu_lth3` (trace on N2: the NGAP is emitted, the SBI is learned but not emitted; a G-PDU attached at seeding never becomes history), red at the proof `test(oiran-api): proof 2.28.0 LT-H lot 3 (2)` for the filter. Mutation: drop the condition, the guard turns red.
   - Deduplicated with the live path by `(capture_id, packet, event_id)`.
 - **Unchanged.** The live `message` events, the `messages` counter and the `created_at` filter of the live path.
 - **Buffer.** `history` has its own class (`MAX_HISTORY_EVENTS` = 400). Live traffic never evicts it, and it takes nothing from live traffic's 2,000.

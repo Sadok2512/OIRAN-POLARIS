@@ -3695,7 +3695,16 @@ impl LiveTraceRegistry {
                 // (`message`, compteur `messages`) ne change pas. Ni G-PDU
                 // (jamais un message), ni flux RTP (révisions du direct).
                 // Le filtre du direct (`created_at`) ne change pas.
-                if !is_gpdu_data && !is_rtp {
+                // Relecture CLAUDE1 7382046221 — le filtre d'interfaces de la
+                // trace vaut pour l'historique comme pour le direct :
+                // l'amorçage apprend partout, il n'émet que ces interfaces.
+                let shown_interface = state.trace.interfaces.is_empty()
+                    || state
+                        .trace
+                        .interfaces
+                        .iter()
+                        .any(|item| trace_interface_matches(item, &event.interface));
+                if !is_gpdu_data && !is_rtp && shown_interface {
                     let packet = event
                         .packet_references
                         .first()
