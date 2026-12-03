@@ -1066,15 +1066,20 @@ fn attach_preflight_to_failure(
 /// counter path was unavailable (for example `server_output_json`
 /// missing AND client receive counter missing on the same run).
 /// 0.39.12 (f) (cœur #13 7364630103) — mesure UL à partir du rapport du
-/// client iperf3 et de la sortie JSON du récepteur. Extraite sans changement
-/// de `execute_iperf_ul` pour être gardée.
+/// client iperf3 et de la sortie JSON du récepteur, que la mesure jetait
+/// jusqu'ici. Un avertissement ne fait jamais échouer l'étape.
 fn ul_iperf_measurement(
     client_report: &Value,
     receiver_stdout: &[u8],
     rate: String,
     preflight: UeRoutePreflight,
 ) -> IperfMeasurement {
-    let receiver_report = client_report.get("server_output_json").cloned();
+    // 0.39.12 (f) — `server_output_json` d'abord, sinon le JSON du récepteur
+    // lui-même ; « manquant » seulement si aucun des deux n'existe.
+    let receiver_report = client_report
+        .get("server_output_json")
+        .cloned()
+        .or_else(|| serde_json::from_slice::<Value>(receiver_stdout).ok());
     let server_missing = receiver_report.is_none();
     let client_sent = client_report
         .pointer("/end/sum_sent/bytes")
@@ -1089,7 +1094,6 @@ fn ul_iperf_measurement(
     };
     let client_sent_bytes = client_sent.unwrap_or(0);
     let server_received_bytes = server_received.unwrap_or(0);
-    let _ = receiver_stdout;
     let retransmissions = client_report
         .pointer("/end/sum_sent/retransmits")
         .and_then(Value::as_u64)
@@ -4419,9 +4423,13 @@ async fn capabilities(State(state): State<Arc<AppState>>) -> Json<Value> {
         "idle",
         "detach",
         "repeat",
-        "ims_register",
-        "voice_call",
     ];
+    // 0.39.12 (h) (cœur #13 7364630103) — même critère IMS que les
+    // définitions (e) : sans REGISTER 200 observé, verrouillés (423).
+    let ims = ims_available(&state);
+    if ims {
+        executable_steps.extend(["ims_register", "voice_call"]);
+    }
     let mut unavailable_steps: Vec<Value> = Vec::new();
     if dl_sender.is_ok() {
         executable_steps.push("traffic_dl");
@@ -4440,6 +4448,15 @@ async fn capabilities(State(state): State<Arc<AppState>>) -> Json<Value> {
             2,
             json!({"type":"transfer_verify","http_status":422,"reason":"TRANSFER_PEER_NOT_AVAILABLE"}),
         );
+    }
+    if !ims {
+        for step in ["ims_register", "voice_call"] {
+            unavailable_steps.push(json!({
+                "type":step,
+                "http_status":423,
+                "reason":"IMS_NOT_AVAILABLE"
+            }));
+        }
     }
     if state.lte_e2e_certified && state.srsran_live_enabled {
         executable_steps.extend([
@@ -11317,11 +11334,13 @@ async fn list_scenario_definitions(
 ) -> Json<Value> {
     let catalog = state.scenario_catalog.lock().unwrap();
     let dl_available = dl_sender_health(&state).is_ok();
+    // 0.39.12 (g) — une seule lecture de la disponibilité IMS par liste.
+    let ims = ims_available(&state);
     let items = catalog
         .definitions
         .iter()
         .filter(|definition| query.include_archived || !definition.archived)
-        .map(|definition| scenario_definition_view(&state, definition, dl_available))
+        .map(|definition| scenario_definition_view_with(&state, definition, dl_available, ims))
         .collect::<Vec<_>>();
     let archived_total = catalog
         .definitions
@@ -11341,6 +11360,15 @@ fn scenario_definition_view(
     state: &AppState,
     definition: &ScenarioDefinition,
     dl_available: bool,
+) -> Value {
+    scenario_definition_view_with(state, definition, dl_available, ims_available(state))
+}
+
+fn scenario_definition_view_with(
+    state: &AppState,
+    definition: &ScenarioDefinition,
+    dl_available: bool,
+    ims: bool,
 ) -> Value {
     let mut value = serde_json::to_value(definition).unwrap_or(Value::Null);
     if let Some(object) = value.as_object_mut() {
@@ -11366,9 +11394,8 @@ fn scenario_definition_view(
         object.insert("assigned_ues".into(), json!(assigned));
         // 0.39.11 — une définition que la résolution refuse n'est jamais
         // annoncée exécutable (avant : `.ok().flatten()`).
-        let block =
-            scenario_definition_block_reason(definition, dl_available, ims_available(state))
-                .unwrap_or(Some("SCENARIO_DEFINITION_INVALID"));
+        let block = scenario_definition_block_reason(definition, dl_available, ims)
+            .unwrap_or(Some("SCENARIO_DEFINITION_INVALID"));
         object.insert("executable".into(), json!(block.is_none()));
         object.insert("execution_block_reason".into(), json!(block));
         object.insert(
