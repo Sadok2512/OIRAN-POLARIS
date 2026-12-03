@@ -7236,7 +7236,9 @@ mod tests {
             ],
             vec![("RRCEstablishmentCause", "mo-Signalling")],
         );
-        let value = serde_json::to_value(&event).unwrap();
+        // Le chemin exact de la production (l. ~2454) : `NormalizedEvent` ne
+        // dérive pas `Serialize` (ANR2 7393638129, CLAUDE1 7393662418).
+        let value: Value = serde_json::from_str(&event.to_json()).unwrap();
         let foreign: BTreeSet<String> = ["psn-other".to_string()].into_iter().collect();
         for late in [false, true] {
             let mut payload = trace_message_payload(&event, &value, 3, late);
