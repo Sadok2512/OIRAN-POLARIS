@@ -1,6 +1,13 @@
 # Changelog
 
-## oiran-api 2.28.0-p0 — P-0 : `GET /packets/:capture_id/:packet_number/decoded`, dissection sur liste blanche (order #13 7360754030)
+## oiran-api 2.28.0 — integration of P-0 (decoded payload, `GET /events/:id` served during publication) and LT-H lot 3 (history at arming) (order #13 7382223291 §3)
+
+- Branch `release/oiran-2.28.0` from 2.27.2 `4482908`, by **merge, no rebase**: `fix/oiran-2.28.0-p0-decoded` `0b3e468`, then `feat/oiran-2.28.0-lth3-history` `f3c99ca`. The only conflict was this changelog; no code conflict.
+- Version `2.28.0-p0` → `2.28.0` (crate `oiran-api` and its `Cargo.lock` entry).
+- **Pose gate added (CLAUDE1 7382211983)**: `find_event`'s main path still walks the session population (`session_population_sources`, `session_owners`) without the gate. Peak `VmHWM` of `oiran-api` over 10 detail openings during a publication, against the same window without openings: PASS if the gap is < 64 MB. The narrowing (owner resolved in the candidate's dataset only) is planned for 2.28.1.
+- Declared (CLAUDE1 7382211983): any decoded 32- or 64-byte hex value (a SHA-256 digest, for example) fails the whole `/decoded` response with 500 `DECODE_GUARD_TRIPPED`. That is intended and cautious; such a 500 on an ordinary message at the recette signals this case.
+
+### P-0 — `GET /packets/:capture_id/:packet_number/decoded`, dissection sur liste blanche (order #13 7360754030)
 
 - New route `/packets/:capture_id/:packet_number/decoded` (operator token, like the other packet routes). `dissect` stays at 410.
 - The packet is resolved exactly as before: `resolve_packet_source` is extracted unchanged from `packet_dissect_blocking`, with the same codes (unknown dataset, collision, not kept, out of range, capture or source not found). `packet_dissect_blocking` now calls it; its tests are unchanged.
@@ -43,6 +50,24 @@
   - The PFCP sibling fallback, which walks several call flows, keeps the gate and its 503. That 503 also covers an identifier not found while the publication holds the gate, so a generation swap never yields a misleading 404.
   - Declared: no separate gate for the generation swap (CLAUDE1's proposal), because live-probe is not changed. During a swap, a lookup can answer `SESSION_OWNERS_UNAVAILABLE` (503) or the fallback's 503, never another event. Memory: one call flow loaded during a publication. The `VmHWM` peak over 10 detail openings under publication is to be measured at the lab.
   - Guard, red at the proof `test(oiran-api): proof 2.28.0-p0 (3)`: `event_detail_is_served_during_continuous_publication_p0`. On the real router, with the gate held in write: detail and provenance of a known event in parallel give 200. An unknown id gives 503 `HEAVY_WORK_IN_PROGRESS`, then 404 once released.
+
+### LT-H lot 3 — a trace armed on an already-attached UE emits its ring history as `history` (order #13 7381613289)
+
+- **The need (Sadok, 03/12 14:27Z).** A trace on an already-attached UE showed throughput but **0 message**. The seeding (2.21.105) relearned the attachment state from the ring **without emitting** anything, so the attachment call flow was never visible.
+- **Change.** During the seeding, a signalling event that is **attached to the trace's subscriber**, by the same rule as live, is emitted as an SSE event **`history`**: the same payload as a `message`, plus `historical: true`, with the same masking of foreign pseudonyms and equipment. It is also kept in the trace call flow (`/live/traces/:id/callflow`).
+  - Excluded: G-PDU (never a message) and RTP flows (live revisions).
+  - **The trace interface filter applies to the history as to live traffic** (review CLAUDE1 7382046221): the seeding *learns* on every interface, as before, but *emits* only the trace's interfaces. Guard: `history_follows_the_trace_interface_filter_and_never_carries_a_gpdu_lth3` (trace on N2: the NGAP is emitted, the SBI is learned but not emitted; a G-PDU attached at seeding never becomes history), red at the proof `test(oiran-api): proof 2.28.0 LT-H lot 3 (2)` for the filter. Mutation: drop the condition, the guard turns red.
+  - Deduplicated with the live path by `(capture_id, packet, event_id)`.
+- **Unchanged.** The live `message` events, the `messages` counter and the `created_at` filter of the live path.
+- **Buffer.** `history` has its own class (`MAX_HISTORY_EVENTS` = 400). Live traffic never evicts it, and it takes nothing from live traffic's 2,000.
+- **Counter.** `seed.events_emitted` (in `stats`).
+- **Web.** The live page has to listen to `history`; p900 2.8.20, not yet posed, will receive this listener.
+- **Existing tests adapted**, because the seeding contract changes on purpose. Three assertions said « the seeding emits nothing »; they now say « the seeding emits only `history` »:
+  - `gpdu_rejected_when_pdu_session_established_before_trace_2_21_105`;
+  - `seed_alone_learns_the_ue_ip_and_attaches_the_register_2_21_136`;
+  - `five_real_subscribers_on_one_gnb_each_trace_holds_only_its_subscriber_2_21_124`, which gains a guard that no other subscriber's pseudonym appears in the history.
+- Guard, red at the proof `test(oiran-api): proof 2.28.0 LT-H lot 3`: `seeded_subscriber_messages_are_emitted_as_historical_lth3`. It checks the subscriber's 2 messages emitted, the other subscriber's message never emitted, `messages` = 0 and `events_emitted` = 2, and that after 2,050 live messages the 2 history events are still in the buffer (guard 3e).
+- Version: carried by the integration 2.28.0 (cœur 7382223291 §3); the remaining LT-H lots (2, 1, 6, 4, 5) come in later versions.
 
 ## oiran-api 2.27.2 — the dissect route is cut: 410 `DISSECT_DISABLED_SECURITY`, tshark never launched (order #13 7360123658)
 
