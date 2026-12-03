@@ -12069,7 +12069,9 @@ async fn ues(
     let (shared_observation, owned_observations) = observed;
     // 0.39.15 (C2b) — par UE, l'abonné sert-il `ims` ? Lecture en cache,
     // faite avant le verrou du contrôleur (aucun verrou tenu sur `.await`).
-    let ims_subscribed = ims_subscribed_ue_ids_blocking(&state, false).await;
+    let ims_subscribed = ims_subscribed_ue_ids_blocking(&state, false)
+        .await
+        .unwrap_or_default();
     let managed_profiles = state
         .profile_registry
         .lock()
@@ -15968,22 +15970,97 @@ fn execute_voice_call(
     Ok(caller_measurements)
 }
 
+/// 0.39.16 (cœur #13 7379947960) — répertoire par défaut des captures
+/// transitoires : tmpfs, jamais le disque. `POLARIS_CAPTURE_DIR` le remplace
+/// (par exemple un `RuntimeDirectory` systemd), toujours sur tmpfs.
+const CAPTURE_DIR_DEFAULT: &str = "/dev/shm/polaris-control-captures";
+
+static CAPTURE_DIR: OnceLock<Result<std::path::PathBuf, String>> = OnceLock::new();
+
 /// Répertoire des captures pcap transitoires (`CallPcap`, `N2QosCapture`).
+///
+/// 0.39.16 — tmpfs privé (0700), préparé une seule fois par processus : la
+/// purge des restes d'un processus précédent ne touche donc jamais une
+/// capture en cours. Hors tmpfs, aucune capture n'est écrite
+/// (`CAPTURE_DIR_NOT_TMPFS`).
 fn capture_dir() -> Result<std::path::PathBuf, String> {
-    Ok(std::env::temp_dir())
+    CAPTURE_DIR
+        .get_or_init(|| {
+            let dir = std::env::var_os("POLARIS_CAPTURE_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(CAPTURE_DIR_DEFAULT));
+            prepare_capture_dir(&dir)?;
+            let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+                .map_err(|_| "CAPTURE_DIR_UNAVAILABLE".to_string())?;
+            if mount_fstype(&dir, &mountinfo).as_deref() != Some("tmpfs") {
+                return Err("CAPTURE_DIR_NOT_TMPFS".into());
+            }
+            Ok(dir)
+        })
+        .clone()
 }
 
-/// Prépare `dir` pour les captures transitoires.
+/// Prépare `dir` pour les captures transitoires : un vrai répertoire (pas
+/// un lien), en 0700, vidé des captures `polaris-*.pcap` restées d'un
+/// processus précédent. Les autres fichiers ne sont pas touchés.
 fn prepare_capture_dir(dir: &std::path::Path) -> Result<(), String> {
-    let _ = dir;
+    use std::os::unix::fs::PermissionsExt;
+    match fs::create_dir_all(dir) {
+        Ok(()) => {}
+        Err(_) => return Err("CAPTURE_DIR_UNAVAILABLE".into()),
+    }
+    let metadata = fs::symlink_metadata(dir).map_err(|_| "CAPTURE_DIR_UNAVAILABLE".to_string())?;
+    if !metadata.is_dir() {
+        return Err("CAPTURE_DIR_UNAVAILABLE".into());
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|_| "CAPTURE_DIR_UNAVAILABLE".to_string())?;
+    let entries = fs::read_dir(dir).map_err(|_| "CAPTURE_DIR_UNAVAILABLE".to_string())?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("polaris-") && name.ends_with(".pcap") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
     Ok(())
 }
 
 /// Type du système de fichiers qui porte `path`, lu dans `mountinfo`
-/// (`/proc/self/mountinfo`).
+/// (`/proc/self/mountinfo`) : le point de montage le plus long qui est un
+/// préfixe de `path`, composant par composant.
 fn mount_fstype(path: &std::path::Path, mountinfo: &str) -> Option<String> {
-    let _ = (path, mountinfo);
-    None
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            let mount_point = left.split_whitespace().nth(4)?;
+            let fstype = right.split_whitespace().next()?;
+            path.starts_with(mount_point)
+                .then(|| (mount_point.len(), fstype.to_string()))
+        })
+        .max_by_key(|(length, _)| *length)
+        .map(|(_, fstype)| fstype)
+}
+
+/// 0.39.16 — arrête le processus d'une capture encore vivant : SIGTERM à
+/// `timeout`, qui le transmet à tcpdump, puis SIGKILL en dernier recours.
+/// Un processus déjà attendu n'est jamais signalé (pas de PID recyclé).
+fn stop_capture_process(child: &mut std::process::Child) {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    let _ = Command::new("/bin/kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    for _ in 0..30 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Chemin d'une capture transitoire de `kind` pour `ue_id` dans `dir`.
@@ -16060,6 +16137,10 @@ impl CallPcap {
                 "/usr/bin/tcpdump".into(),
                 "-n".into(),
                 "-U".into(),
+                // 0.39.16 — sans abandon de privilèges : le fichier est
+                // ouvert dans le répertoire 0700 de Control.
+                "-Z".into(),
+                "root".into(),
                 "-s".into(),
                 "0".into(),
                 "-i".into(),
@@ -16139,6 +16220,19 @@ impl CallPcap {
             rx_bytes: rtp.3,
             kernel_drops,
         })
+    }
+}
+
+/// 0.39.16 — une capture d'appel abandonnée sans `finish` (erreur, `?`)
+/// arrête son processus et supprime son fichier ; après `finish`, ces gestes
+/// sont sans effet.
+impl Drop for CallPcap {
+    fn drop(&mut self) {
+        stop_capture_process(&mut self.child);
+        if let Ok(mut stderr) = CALL_STDERR.lock() {
+            stderr.remove(&self.child.id());
+        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -16308,6 +16402,10 @@ impl N2QosCapture {
                 "/usr/bin/tcpdump".into(),
                 "-n".into(),
                 "-U".into(),
+                // 0.39.16 — sans abandon de privilèges : le fichier est
+                // ouvert dans le répertoire 0700 de Control.
+                "-Z".into(),
+                "root".into(),
                 "-s".into(),
                 "0".into(),
                 "-i".into(),
@@ -16359,6 +16457,17 @@ impl N2QosCapture {
         let _ = self.child.kill();
         let _ = self.child.wait();
         Ok(std::mem::take(&mut self.path))
+    }
+}
+
+/// 0.39.16 — une capture N2 abandonnée sans `stop` arrête son processus et
+/// supprime son fichier ; après `stop`, le chemin est remis au décodage.
+impl Drop for N2QosCapture {
+    fn drop(&mut self) {
+        stop_capture_process(&mut self.child);
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -17332,15 +17441,15 @@ const IMS_SUBSCRIPTION_TTL: std::time::Duration = std::time::Duration::from_secs
 /// identité du profil, puis `subscriber_backend.lookup_many`. Une lecture
 /// impossible ne rend aucun UE (refus prudent). `fresh` : le départ relit ;
 /// `/ues` se contente d'une lecture de moins de `IMS_SUBSCRIPTION_TTL`.
-fn ims_subscribed_ue_ids(state: &AppState, fresh: bool) -> BTreeSet<String> {
+fn ims_subscribed_ue_ids(state: &AppState, fresh: bool) -> Result<BTreeSet<String>, String> {
     if let Some(result) = &state.ims_subscribed_override {
-        return result.clone().unwrap_or_default();
+        return result.clone();
     }
     if !fresh {
         if let Ok(cache) = state.ims_subscription_cache.lock() {
             if let Some((read_at, subscribed)) = cache.as_ref() {
                 if read_at.elapsed() < IMS_SUBSCRIPTION_TTL {
-                    return subscribed.clone();
+                    return Ok(subscribed.clone());
                 }
             }
         }
@@ -17364,9 +17473,9 @@ fn ims_subscribed_ue_ids(state: &AppState, fresh: bool) -> BTreeSet<String> {
         .iter()
         .map(|(_, imsi)| imsi.clone())
         .collect::<Vec<_>>();
-    let Ok(subscribers) = state.subscriber_backend.lookup_many(&imsis) else {
-        return BTreeSet::new();
-    };
+    // 0.39.16 (CLAUDE1 7378746568 nit 1) — l'échec de lecture remonte tel
+    // quel ; il n'est jamais mis en cache.
+    let subscribers = state.subscriber_backend.lookup_many(&imsis)?;
     let subscribed = identities
         .into_iter()
         .filter(|(_, imsi)| subscribers.get(imsi).is_some_and(subscriber_serves_ims))
@@ -17375,14 +17484,17 @@ fn ims_subscribed_ue_ids(state: &AppState, fresh: bool) -> BTreeSet<String> {
     if let Ok(mut cache) = state.ims_subscription_cache.lock() {
         *cache = Some((std::time::Instant::now(), subscribed.clone()));
     }
-    subscribed
+    Ok(subscribed)
 }
 
-async fn ims_subscribed_ue_ids_blocking(state: &Arc<AppState>, fresh: bool) -> BTreeSet<String> {
+async fn ims_subscribed_ue_ids_blocking(
+    state: &Arc<AppState>,
+    fresh: bool,
+) -> Result<BTreeSet<String>, String> {
     let state = state.clone();
     tokio::task::spawn_blocking(move || ims_subscribed_ue_ids(&state, fresh))
         .await
-        .unwrap_or_default()
+        .unwrap_or_else(|_| Err("OPEN5GS_DATABASE_UNAVAILABLE".into()))
 }
 
 fn voice_status_value(state: &AppState) -> Value {
@@ -17497,7 +17609,10 @@ async fn start_scenario(
         // 0.39.15 (C2b) (cœur #13 7378494483) — prérequis par UE : l'abonné
         // de chaque UE doit servir le DNN `ims`, relu au départ.
         if resolved.iter().any(requires_ims) {
-            let subscribed = ims_subscribed_ue_ids_blocking(&state, true).await;
+            let subscribed = match ims_subscribed_ue_ids_blocking(&state, true).await {
+                Ok(subscribed) => subscribed,
+                Err(error) => return subscriber_error(error).into_response(),
+            };
             if input.ue_ids.iter().any(|ue_id| !subscribed.contains(ue_id)) {
                 return (
                     StatusCode::LOCKED,
@@ -27367,9 +27482,14 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
     }
 
     /// 0.39.14 (r1) — sonde exécutée dans un processus de test SÉPARÉ :
-    /// 2 000 réponses d'historique (environ 5 h 30 de sondage à 10 s) sur un
-    /// historique de 256 enregistrements ; la croissance du pic mémoire reste
-    /// sous 16 Mio. Hors lancement par la garde, elle ne fait rien.
+    /// 10 réponses d'historique sur un historique de 256 enregistrements ; la
+    /// croissance du pic mémoire reste sous 16 Mio. Hors lancement par la
+    /// garde, elle ne fait rien.
+    ///
+    /// 0.39.16 (cœur #13 7377724723) — 10 réponses au lieu de 2 000 : la garde
+    /// mesure le PIC (`VmHWM`), atteint dès la 1re réponse quand tout
+    /// l'historique est cloné. 2 000 appels ne rendaient pas de verdict en
+    /// profil debug (plus de 1 h 48, ANR1 7377659796).
     #[test]
     fn history_polling_memory_probe_child_0_39_14() {
         if std::env::var("POLARIS_HISTORY_POLL_PROBE").as_deref() != Ok("1") {
@@ -27377,7 +27497,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         }
         let history = synthetic_history(MAX_HISTORY_IN_MEMORY, 300);
         let rss_before = proc_status_kib("VmRSS:");
-        for _ in 0..2_000 {
+        for _ in 0..10 {
             let body = history_response_body(&history, HISTORY_PAGE_DEFAULT, &[]);
             assert!(!body.is_empty());
         }

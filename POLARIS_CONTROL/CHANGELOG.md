@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.39.16 — transient pcaps in a private tmpfs and removed on every exit path, subscriber read failure reported as such, memory guard 2 able to give a verdict (order #13 7379947960)
+
+- **Transient captures in RAM.** Before, `CallPcap` (voice call) and `N2QosCapture` (N2 5QI) wrote raw pcaps under `std::env::temp_dir()`, which is on ext4 for the service. ANR2 stopped the voice call on that point (7379923751). Those pcaps hold identities and addresses.
+  - They now go to `/dev/shm/polaris-control-captures`, or to `POLARIS_CAPTURE_DIR` if it is set.
+  - That directory is checked to be on **tmpfs** (`/proc/self/mountinfo`). If it is not, no capture is written: `CAPTURE_DIR_NOT_TMPFS`.
+  - It is a real directory, not a symlink, set to **0700**.
+  - It is prepared **once per process**: the `polaris-*.pcap` files left by a previous process are purged then, so a capture in progress is never touched. Other files are left alone.
+- **Removal on every exit path.**
+  - `Drop` on `CallPcap` and on `N2QosCapture`: a capture abandoned without `finish` or `stop` stops its process (SIGTERM to `timeout`, which passes it on to tcpdump, then SIGKILL), then removes its file.
+  - Before, the file and a running `tcpdump` stayed behind when, for example, the callee's capture failed after the caller's had started, or a `?` happened between `start` and `finish`. The same held when a UE start failed after the N2 capture had started.
+  - A process that has already been waited for is never signalled (no recycled PID).
+  - `N2QosCapture::stop` hands its path over to decoding, which removes it as before.
+- **tcpdump `-Z root`**: tcpdump keeps its privileges so it can open its file in the 0700 directory. Declared: before, it could drop to its system user once the interface was open.
+- **Subscriber read failure** (CLAUDE1 7378746568 nit 1).
+  - At start, a failed subscriber read now answers **503 `OPEN5GS_DATABASE_UNAVAILABLE`** (`subscriber_error`, as `get_ue_profile` does), no longer 423 `IMS_DNN_NOT_SUBSCRIBED`.
+  - `/ues` publishes no UE with `ims` in that case.
+  - A failure is never cached.
+- **0.39.14 memory guard 2**: 10 responses instead of 2,000. It measures the **peak** (`VmHWM`), which is reached at the first response when the whole history is cloned. In debug, 2,000 calls gave no verdict within 1 h 48 (ANR1 7377659796).
+- Guards, red at the proof `test(control): proof 0.39.16`:
+  - `transient_captures_stay_in_a_private_tmpfs_and_are_removed_0_39_16`: tmpfs detection component by component, 0700, purge of leftovers only, and removal of the file plus stop of the process when a capture is abandoned;
+  - `ims_subscriber_read_failure_is_reported_as_database_unavailable_0_39_16`.
+- Existing guard adapted, override type only: `ims_definitions_need_the_ims_dnn_on_each_ue_subscriber_0_39_15` passes `Some(Ok(set))`.
+
 ## 0.39.15 — IMS: the first REGISTER can run, any UE profile can register, register refusal read from the status line (order #13 7377156316)
 
 - **(C2) Prerequisites separated from voice availability** (CLAUDE1 7376877433). 0.39.12 (e) gated every IMS step on `ims_available`, which is true only after a REGISTER 200 has been observed. That REGISTER could therefore never be launched: a deadlock, which is CLAUDE2's defect.
