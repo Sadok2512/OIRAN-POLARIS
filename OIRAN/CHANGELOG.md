@@ -1,5 +1,19 @@
 # Changelog
 
+## oiran-api 2.31.0 — session cell (A6): `cell` and `cell_scope: "last_seen"` from the last NGAP UserLocationInformation (order #13 7395857817 §5, audit CLAUDE1 7396114122)
+
+- **The need.** The web already reads `cell` from a session (`adapters.ts` l. 7), but no summary served it. Every NGAP event with the `UserLocationInformation` IE carries it as `nr_cell_id=0x…` (`decoder-ngap` l. 1038).
+- **Change.**
+  - `last_nr_cell_id` walks the session events **from the most recent**, takes the last `UserLocationInformation` and reads `nr_cell_id` with `ie_tree::parse_fields`, made `pub(crate)` so that there is no second parser.
+  - `add_session_cell` adds **`cell`** (the hexadecimal value as the decoder publishes it) and **`cell_scope: "last_seen"`** to `session_summary` (reference) and `live_session_summary` (live, hence the `/sessions/filter` rows at their next publication).
+  - With no cell seen, **no key**: never an invented value.
+- **Cost and stored data.** One extra reverse walk of events the summaries already hold, stopping at the first cell found; no extra file. **Stored events are covered at read time**: the ULI value is in each stored tree.
+- **Declared, OPEN.** LTE: `decoder-s1ap` publishes no cell identifier, so `lte_session_summary` serves no `cell` (separate lot). `nr_cell_id` names a network cell, not a subscriber: it is not pseudonymized, as in the IE tree already served.
+- Guards, red at the proof `test(oiran-api): proof 2.31.0`:
+  - `last_nr_cell_id_takes_the_latest_user_location_information_2_31_0`: fixture cell `0x000000010` (retraced: 7 ULI, one cell), an injected later cell `0x000000020` wins, none without ULI;
+  - `session_summary_serves_the_last_seen_cell_2_31_0`: `cell` and `cell_scope` served, both absent without ULI.
+- Version: `oiran-api` 2.30.0 → 2.31.0 (`OIRAN/Cargo.lock`, one line by hand).
+
 ## oiran-api 2.30.0 — decoder-nas 0.4.4: readable NAS (Session-AMBR, 5GS TLV-E, IEI per family); no fingerprint of an authentication IE in any output (order #13 7390337461, audit CLAUDE1 7390436282)
 
 - **(b) `decoder-nas` 0.4.4**, three defects found by reading (CLAUDE1 7390436282 §5):

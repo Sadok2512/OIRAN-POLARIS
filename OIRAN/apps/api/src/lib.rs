@@ -3948,8 +3948,24 @@ async fn stop_capture(
 /// `UserLocationInformation` vue, lue par le découpage `clé=valeur` de
 /// `ie_tree` (pas de second analyseur).
 fn last_nr_cell_id(events: &[callflow_schema::CallFlowEvent]) -> Option<String> {
-    let _ = events;
-    None
+    events.iter().rev().find_map(|event| {
+        event
+            .decoded_ie_tree
+            .as_array()?
+            .iter()
+            .rev()
+            .filter(|ie| ie["name"] == "UserLocationInformation")
+            .filter_map(|ie| ie["value"].as_str())
+            .filter_map(ie_tree::parse_fields)
+            .find_map(|fields| {
+                fields
+                    .iter()
+                    .find(|field| field["name"] == "nr_cell_id")
+                    .and_then(|field| field["value"].as_str())
+                    .filter(|cell| !cell.is_empty())
+                    .map(str::to_owned)
+            })
+    })
 }
 
 /// 2.31.0 — `cell` et `cell_scope: "last_seen"`, seulement si une cellule a
