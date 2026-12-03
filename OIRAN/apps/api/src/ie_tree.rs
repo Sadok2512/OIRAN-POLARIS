@@ -435,6 +435,11 @@ mod tests {
         assert_eq!(fields[4]["value"], "non décodé");
         assert!(!tree.to_string().contains("raw_sha256"));
         assert!(nas.get("nas").is_none());
+        // L'enfant rattaché est marqué : le web peut masquer sa ligne
+        // (cœur 7391000174, « NAS rattaché »).
+        assert_eq!(events[1]["nested_in"], "p");
+        assert!(events[0].get("nested_in").is_none());
+        assert!(events[2].get("nested_in").is_none());
         // Un autre paquet n'est pas touché.
         let other = structured_tree(&events[2]["decoded_ie_tree"]);
         assert_eq!(other[0]["fields"].as_array().unwrap().len(), 1);
