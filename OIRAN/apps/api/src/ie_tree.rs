@@ -226,6 +226,17 @@ pub(crate) fn attach_nas_children(events: &mut [Value]) {
             .filter(|index| protocol(index).starts_with("NAS"))
             .copied()
             .collect::<Vec<_>>();
+        // 2.30.0 (relecture CLAUDE1 7391136192) — decoder-nas émet le MAC pour
+        // tout security header type non nul : c'est la preuve de protection
+        // pour les NAS-PDU stockés avant decoder-ngap 0.6.7.
+        let child_protected = child_indexes.iter().any(|index| {
+            events[*index]["decoded_ie_tree"]
+                .as_array()
+                .is_some_and(|tree| {
+                    tree.iter()
+                        .any(|ie| ie["name"] == "NAS message authentication code")
+                })
+        });
         let children = child_indexes
             .iter()
             .map(|index| {
@@ -244,6 +255,13 @@ pub(crate) fn attach_nas_children(events: &mut [Value]) {
             .and_then(|tree| tree.iter_mut().find(|ie| ie["name"] == "NAS-PDU"))
         {
             nas["nas"] = Value::Array(children);
+            if child_protected {
+                if let Some(value) = nas["value"].as_str() {
+                    if let Some(rest) = value.strip_prefix("nas_protected=false") {
+                        nas["value"] = Value::String(format!("nas_protected=true{rest}"));
+                    }
+                }
+            }
             true
         } else {
             false
