@@ -1027,6 +1027,11 @@ fn mask_trace_message(
     if masked > 0 {
         payload["masked_pseudonyms"] = json!(masked);
     }
+    // 2.29.0 (cœur #13 7389442234 §4) — arbre lisible, comme le Ladder,
+    // construit APRÈS le masquage : les champs n'en sont qu'un découpage.
+    if let Some(tree) = payload.get_mut("decoded_ie_tree") {
+        *tree = crate::ie_tree::structured_tree(tree);
+    }
     masked
 }
 

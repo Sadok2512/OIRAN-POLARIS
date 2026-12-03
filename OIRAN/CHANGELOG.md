@@ -17,11 +17,19 @@
   - a value outside the table gets no label.
 - (A3) `location_timestamp` (NTP seconds, 1900 epoch) gets an ISO UTC `label` (`4005292121` gives `2026-12-03T13:08:41Z`), with the raw value kept.
 - (A4) The `source: "session_identifiers"` entries are grouped under **one** `session_identifiers` node with its `fields`; they are no longer repeated flat. The transformation is idempotent.
+- **Every output that serves the tree** (relecture CLAUDE1 7389500787, cœur 7389442234 §4):
+  - the responses that go through `sanitize_value` (`decoded_ie_tree` key);
+  - the **Live Trace** `message` and `history` payloads, at the end of `mask_trace_message`, so **after** the masking of foreign pseudonyms and IMEISV; the live trace call flow reuses these payloads;
+  - **`/packets`** (`packet_value_for`, key `information_elements`), which `/decoded` also reads; its refusal reads the same strings.
+  - **Exports**: `export_callflow` goes through `sanitize_value`, so it is covered. The HTML export reads back `CallFlow`, ignores `fields`, and keeps `value`, which is acceptable and declared.
 - (A5) `tshark_identities`: S-TMSI and GUTI are published **only with at least one component besides the TMSI** (`temporary_identity_from_parts`). Without one, they are not published, where before they fell back to the M-TMSI. The composition itself is unchanged.
 - **OPEN, declared**:
   - (A6) the session cell: the API emits no `cell` field in the session summary at all, while the web reads `s.cell`. It is to be built from the ULI `nr_cell_id` in the session rows (list cache and filters), in a follow-up lot;
   - (A7) nested NAS: in 2.29.1, as the audit proposes.
 - **Web**: the grouped `session_identifiers` node and `fields` are read by web **2.9.0**. Web 2.8.22 shows the grouped node as one line. Analyzer 2.29.0 and web 2.9.0 are meant to be posed together.
+- Guards, red at the proof `test(oiran-api): proof 2.29.0 (2)`:
+  - `live_trace_messages_carry_the_readable_ie_tree_after_masking_2_29_0`: a foreign pseudonym is masked in the fields too, and the own pseudonym is unchanged;
+  - `packets_serve_the_readable_ie_tree_2_29_0`.
 - Guards, red at the proof `test(oiran-api): proof 2.29.0`:
   - `every_key_value_ie_gets_structured_fields_2_29_0`;
   - `enums_and_ntp_timestamp_are_labelled_with_the_raw_kept_2_29_0`;

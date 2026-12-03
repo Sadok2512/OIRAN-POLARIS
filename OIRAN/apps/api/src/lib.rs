@@ -10029,7 +10029,7 @@ fn packet_value_for(event: &Value, reference: &Value) -> Value {
         "byte_offset":reference["byte_offset"],"packet_number":number,
         "source_file":reference["source_file"],"decode_status":event["decoding_status"],
         "decoder_name":event["decoder_name"],"decoder_version":event["decoder_version"],
-        "raw_payload_reference":event["raw_payload_reference"],"information_elements":event["decoded_ie_tree"],
+        "raw_payload_reference":event["raw_payload_reference"],"information_elements":ie_tree::structured_tree(&event["decoded_ie_tree"]),
         "raw_bytes":"RESTRICTED_NOT_STORED_IN_EVENT_MODEL"
     })
 }
