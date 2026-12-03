@@ -13097,6 +13097,32 @@ mod tests {
             .any(|item| item["fields"].is_array() && item["source"] != "session_identifiers"));
     }
 
+    /// 2.29.0 (relecture CLAUDE1 7389500787) — `/packets` sert l'arbre sous
+    /// `information_elements` : il est lisible lui aussi.
+    #[tokio::test]
+    async fn packets_serve_the_readable_ie_tree_2_29_0() {
+        let response = router(state(), None)
+            .oneshot(req("/api/v1/packets?page_size=100", false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let items = body["data"].as_array().unwrap();
+        assert!(!items.is_empty());
+        assert!(items.iter().any(|item| item["information_elements"]
+            .as_array()
+            .is_some_and(|tree| tree.iter().any(|ie| ie["fields"].is_array()))));
+        assert!(items
+            .iter()
+            .all(|item| item["information_elements"]
+                .as_array()
+                .map_or(true, |tree| tree
+                    .iter()
+                    .filter(|ie| ie["source"] == "session_identifiers")
+                    .count()
+                    <= 1)));
+    }
+
     /// 2.28.2 (cœur #13 7388885916 §1(a)) — le motif du refus est publié
     /// (constante, sans valeur), et un SBI non résolu n'est plus annoncé
     /// comme un vecteur d'authentification.

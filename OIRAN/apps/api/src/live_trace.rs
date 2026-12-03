@@ -7172,6 +7172,28 @@ mod tests {
         );
     }
 
+    /// 2.29.0 (cœur #13 7389442234 §4 ; relecture CLAUDE1 7389500787) —
+    /// la Live Trace (`message`, `history`) sert le même arbre lisible que
+    /// le Ladder, construit APRÈS le masquage : un pseudonyme étranger est
+    /// masqué dans les champs aussi, et le sien reste identique.
+    #[test]
+    fn live_trace_messages_carry_the_readable_ie_tree_after_masking_2_29_0() {
+        let mut payload = json!({"decoded_ie_tree": [
+            {"id": 26, "name": "FiveG-S-TMSI", "value": "subscriber_pseudonym=psn-other,amf_set=1"},
+            {"id": 121, "name": "UserLocationInformation",
+             "value": "plmn=00101,location_timestamp=4005292121"},
+            {"id": 85, "name": "Own", "value": "subscriber_pseudonym=psn-own"}
+        ]});
+        let foreign: BTreeSet<String> = ["psn-other".to_string()].into_iter().collect();
+        mask_trace_message(&mut payload, &foreign, &BTreeSet::new(), false);
+        let tree = payload["decoded_ie_tree"].as_array().unwrap();
+        assert_eq!(tree[1]["fields"][1]["label"], "2026-12-03T13:08:41Z");
+        assert_eq!(tree[2]["fields"][0]["value"], "psn-own");
+        assert!(tree[0]["fields"].is_array());
+        assert!(!tree[0].to_string().contains("psn-other"));
+        assert_eq!(tree[0]["fields"][0]["value"], FOREIGN_PSEUDONYM_MASK);
+    }
+
     fn trace_on(pseudonym: &str) -> LiveTraceRegistry {
         let r = LiveTraceRegistry::new();
         r.traces
