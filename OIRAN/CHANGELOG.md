@@ -28,6 +28,21 @@
   - `decoded_route_is_served_and_dissect_stays_gone_p0`;
   - `decoded_response_maps_refusal_and_guard_without_values_p0`.
   - `no_allowed_name_trips_the_guard_p0` is green at the proof, by design: it checks that the allowlist and the guard are consistent.
+- **Resumption (order #13 7381796968 §2): the 4 points left OPEN by CLAUDE1 (7360795683).**
+  - `keyAmf` and `seafData` (Namf_Communication UEContextTransfer and CreateUEContext) refuse the body (`SBI_AUTHENTICATION_BODY`) and are named in the anti-key guard.
+  - **Hex value rule.** A hex string of exactly 32 or 64 bytes (`aa:bb:…`, `aabb…` or `0x…`), which is the size of a key, trips the guard. A pseudonym (`psn-` and 16 bytes) does not.
+  - Synthetic `InitialContextSetupRequest` fixture: its `SecurityKey` (KgNB, IE 94) and `NextHopChainingCount` are never returned, and the response is still served.
+  - Guard on exact tokens: names containing `k`, `res`, `ik` or `nh` as a substring do not block an ordinary response. The mutation « substring match » turns it red.
+  - Guards, red at the proof `test(oiran-api): proof 2.28.0-p0 (2)`:
+    - `key_amf_and_seaf_data_are_refused_and_named_in_the_guard_p0`;
+    - `a_key_sized_hex_value_trips_the_guard_p0`.
+  - Coverage guards, green at the proof by design: `an_initial_context_setup_request_never_outputs_its_security_key_p0` and `exact_tokens_never_block_an_ordinary_response_p0`.
+- **`GET /events/:id` and `/events/:id/provenance` served during the continuous publication** (order #13 7381796968 §1-2; reading CLAUDE1 7381874511).
+  - Before: `find_event` took the memory gate first. The publication holds it in write for 55 to 99 s per cycle, so opening a message detail very often answered 503 `HEAVY_WORK_IN_PROGRESS`, and the web then showed only the minimal call flow tree.
+  - Now the main path (compact index, then **the** call flow of the candidate session, the identifier checked in that exact flow) no longer takes the gate. It is bounded to one session.
+  - The PFCP sibling fallback, which walks several call flows, keeps the gate and its 503. That 503 also covers an identifier not found while the publication holds the gate, so a generation swap never yields a misleading 404.
+  - Declared: no separate gate for the generation swap (CLAUDE1's proposal), because live-probe is not changed. During a swap, a lookup can answer `SESSION_OWNERS_UNAVAILABLE` (503) or the fallback's 503, never another event. Memory: one call flow loaded during a publication. The `VmHWM` peak over 10 detail openings under publication is to be measured at the lab.
+  - Guard, red at the proof `test(oiran-api): proof 2.28.0-p0 (3)`: `event_detail_is_served_during_continuous_publication_p0`. On the real router, with the gate held in write: detail and provenance of a known event in parallel give 200. An unknown id gives 503 `HEAVY_WORK_IN_PROGRESS`, then 404 once released.
 
 ## oiran-api 2.27.2 — the dissect route is cut: 410 `DISSECT_DISABLED_SECURITY`, tshark never launched (order #13 7360123658)
 

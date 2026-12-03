@@ -10449,9 +10449,15 @@ fn decoded_response(
 }
 
 fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(String, String, Value), Response> {
-    let Some(_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
-        return Err(heavy_work_in_progress());
-    };
+    // 2.28.0-p0 (cœur #13 7381796968 ; CLAUDE1 7381874511) — le chemin
+    // principal (index compact, puis LE call flow de la session candidate)
+    // est borné en mémoire : il ne prend plus le verrou mémoire de la
+    // publication continue, et le détail est servi depuis la génération
+    // publiée pendant qu'elle tourne. Avant : 503 `HEAVY_WORK_IN_PROGRESS`
+    // une grande partie du temps (publication de 55 à 99 s par cycle).
+    // L'identifiant est toujours vérifié dans le call flow exact : un échange
+    // de génération concurrent donne au pire un 503 ou, plus bas, le 503 du
+    // repli, jamais un autre event.
     let enforced = state.inner.session_filter_cache_readiness.lock().map(|state| state.enforced).unwrap_or(true);
     let ready = state.inner.session_filter_signature.lock().map(|signature| signature.is_some()).unwrap_or(false);
     if enforced && !ready {
@@ -10480,6 +10486,18 @@ fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(St
             owners.insert(dataset, (session, value));
         }
     }
+    // 2.28.0-p0 — le repli parcourt plusieurs call flows : il garde le
+    // verrou mémoire, et son 503 pendant la publication. Ce 503 couvre aussi
+    // un identifiant introuvable pendant un échange de génération : jamais un
+    // 404 trompeur tant que la publication tient le verrou.
+    let _fallback_gate = if owners.is_empty() {
+        let Some(gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+            return Err(heavy_work_in_progress());
+        };
+        Some(gate)
+    } else {
+        None
+    };
     if owners.is_empty() {
         // 2.22.5 (lot 28-6) — pas dans un call flow persisté : peut-être un
         // frère PFCP ajouté à la lecture, que `/callflow` sert sans qu'il soit
