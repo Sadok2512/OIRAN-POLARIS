@@ -7199,6 +7199,45 @@ mod tests {
         assert_eq!(tree[0]["fields"][0]["value"], FOREIGN_PSEUDONYM_MASK);
     }
 
+    /// 2.29.2 (relecture CLAUDE1 OIRAN-POLARIS #13 7393051863, 7393148136) —
+    /// la Live Trace sert, comme le Ladder, les identifiants de session de
+    /// l'event sous UN nœud `session_identifiers` avec ses `fields` ; un
+    /// pseudonyme d'un autre abonné y est masqué. Avant : 0 nœud, l'arbre de
+    /// la trace ne reprenait que les IE.
+    #[test]
+    fn live_trace_message_groups_the_session_identifiers_2_29_2() {
+        use event_schema::{Direction, Protocol};
+        let event = mk_event(
+            "N2",
+            Protocol::Ngap,
+            "InitialUEMessage",
+            3,
+            Direction::Uplink,
+            vec![
+                ("ran_ue_ngap_id", "1"),
+                ("subscriber_pseudonym", "psn-other"),
+            ],
+            vec![("RRCEstablishmentCause", "mo-Signalling")],
+        );
+        let value = serde_json::to_value(&event).unwrap();
+        let foreign: BTreeSet<String> = ["psn-other".to_string()].into_iter().collect();
+        for late in [false, true] {
+            let mut payload = trace_message_payload(&event, &value, 3, late);
+            mask_trace_message(&mut payload, &foreign, &BTreeSet::new(), false);
+            let tree = payload["decoded_ie_tree"].as_array().unwrap();
+            let nodes = tree
+                .iter()
+                .filter(|item| item["source"] == "session_identifiers")
+                .collect::<Vec<_>>();
+            assert_eq!(nodes.len(), 1, "un seul nœud session_identifiers");
+            assert_eq!(nodes[0]["fields"].as_array().unwrap().len(), 2);
+            assert!(tree
+                .iter()
+                .any(|item| item["name"] == "RRCEstablishmentCause"));
+            assert!(!payload.to_string().contains("psn-other"));
+        }
+    }
+
     fn trace_on(pseudonym: &str) -> LiveTraceRegistry {
         let r = LiveTraceRegistry::new();
         r.traces
