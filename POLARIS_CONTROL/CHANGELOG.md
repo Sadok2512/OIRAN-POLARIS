@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.39.18 — startup subscription verification per profile: one unverifiable profile no longer revokes VERIFIED for all (CLAUDE1 #13 7387635337, ANR2 7387594561)
+
+- **The defect, older than 0.39.17.** At startup, `verify_startup_profiles_against_open5gs` checked every `configured` profile against Open5GS (`lookup_many`, `polaris.owned` filter) and stopped at the **first** failure (`?`). The coverage was then **empty**, and `apply_startup_subscription_verification` set `subscription_verified = false` on **every** candidate profile.
+  - UE-04 is `configured`, created by `provisioning_slot` at 16:26Z, and its subscriber is not `polaris.owned`. It therefore made UE-02 and UE-03 lose `VERIFIED` at each restart after it: the 0.39.17 pose, then the rollback to 0.39.16. The voice-call prerequisite was lost with them.
+- **Change.** Each profile is verified on its own (`collect_startup_verification`): identity, presence of the `polaris.owned` subscriber, and profile-to-record agreement.
+  - A failure leaves **that profile alone** unverified.
+  - The first error code is kept for the `provisioning_attestation` audit, with `uncovered_ue_ids`.
+  - Only a database failure (`lookup_many`) stays global, as before.
+- **Unchanged**: the 0.39.17 capture error class, and the per-profile `validate-provisioning` path.
+- Guard, red at the proof `test(control): proof 0.39.18`: `one_unverifiable_profile_never_revokes_the_others_at_startup_0_39_18`. With UE-02 and UE-03 verified and UE-04 not found, UE-02 and UE-03 stay `VERIFIED`, UE-04 alone is uncovered, and the first error is kept. Mutation: put back the « first error empties the coverage » and the guard turns red.
+
 ## 0.39.17 — a capture that never says « listening on » names the class of tcpdump's first error (order #13 7382223291 §1)
 
 - **The need.** On 0.39.16 the UE-02 → UE-03 call failed with `IMS_CALL_CAPTURE_NOT_READY`: tcpdump did not print « listening on » within 5 s. ANR2's read-only checks (7382354106) found 0 AppArmor `DENIED` line in the call window, and they do not tell the possible causes apart. The event carried the code alone, and stderr was read only to look for « listening on ».

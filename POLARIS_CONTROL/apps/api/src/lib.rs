@@ -247,15 +247,20 @@ fn collect_startup_verification(
     results: impl IntoIterator<Item = (String, Result<String, String>)>,
 ) -> (BTreeMap<String, String>, Option<String>) {
     let mut verified = BTreeMap::new();
+    let mut first_error = None;
     for (ue_id, result) in results {
         match result {
             Ok(profile_sha256) => {
                 verified.insert(ue_id, profile_sha256);
             }
-            Err(error) => return (BTreeMap::new(), Some(error)),
+            Err(error) => {
+                // Ce profil seul reste non vérifié ; les autres ne sont pas
+                // touchés. La 1re erreur est gardée pour l'audit.
+                first_error.get_or_insert(error);
+            }
         }
     }
-    (verified, None)
+    (verified, first_error)
 }
 
 fn verify_startup_profiles_against_open5gs(
@@ -264,7 +269,7 @@ fn verify_startup_profiles_against_open5gs(
     backend: &dyn SubscriberBackend,
     served_network: &ServedNetworkPolicy,
     ue01_controller_owned: bool,
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<(BTreeMap<String, String>, Option<String>), String> {
     let candidates = registry
         .profiles
         .iter()
@@ -273,26 +278,39 @@ fn verify_startup_profiles_against_open5gs(
                 && (record.profile.ue_id != "UE-01" || ue01_controller_owned)
         })
         .collect::<Vec<_>>();
+    // 0.39.18 — chaque profil est vérifié seul : une identité illisible, un
+    // abonné absent ou non `polaris.owned`, ou un profil qui ne concorde
+    // pas, ne rend non vérifié que ce profil. Seule une panne de la base
+    // (lookup) reste globale.
     let identities = candidates
         .iter()
         .map(|record| profile_store.subscriber_imsi(record))
-        .collect::<Result<Vec<_>, _>>()?;
-    let subscribers = backend.lookup_many(&identities)?;
-    let mut verified = BTreeMap::new();
-    for (record, identity) in candidates.into_iter().zip(identities) {
-        let subscriber = subscribers
-            .get(&identity)
-            .ok_or_else(|| "OPEN5GS_IDENTITY_NOT_FOUND".to_string())?;
-        let profile_bytes = profile_store.profile_bytes_for_attestation(record)?;
-        let profile_sha256 = verify_mongo_subscriber_profile_bytes(
-            &record.profile,
-            &profile_bytes,
-            subscriber,
-            served_network,
-        )?;
-        verified.insert(record.profile.ue_id.clone(), profile_sha256);
-    }
-    Ok(verified)
+        .collect::<Vec<_>>();
+    let readable = identities
+        .iter()
+        .filter_map(|identity| identity.as_ref().ok().cloned())
+        .collect::<Vec<_>>();
+    let subscribers = backend.lookup_many(&readable)?;
+    Ok(collect_startup_verification(
+        candidates
+            .into_iter()
+            .zip(identities)
+            .map(|(record, identity)| {
+                let result = identity.and_then(|identity| {
+                    let subscriber = subscribers
+                        .get(&identity)
+                        .ok_or_else(|| "OPEN5GS_IDENTITY_NOT_FOUND".to_string())?;
+                    let profile_bytes = profile_store.profile_bytes_for_attestation(record)?;
+                    verify_mongo_subscriber_profile_bytes(
+                        &record.profile,
+                        &profile_bytes,
+                        subscriber,
+                        served_network,
+                    )
+                });
+                (record.profile.ue_id.clone(), result)
+            }),
+    ))
 }
 
 fn audit_provisioning_attestation(audit_path: &Path, observation: &Value) {
@@ -3818,7 +3836,10 @@ impl AppState {
             ue01_controller_owned,
         );
         let (covered_ue_ids, provisioning_error) = match &provisioning_verification {
-            Ok(verified) => (verified.keys().cloned().collect::<BTreeSet<_>>(), None),
+            Ok((verified, first_error)) => (
+                verified.keys().cloned().collect::<BTreeSet<_>>(),
+                first_error.as_deref(),
+            ),
             Err(error) => (BTreeSet::new(), Some(error.as_str())),
         };
         let provisioning_attestation = provisioning_attestation_observation(
