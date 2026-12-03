@@ -27982,6 +27982,40 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 0.39.16 (cœur #13 7380428658 §3 ; CLAUDE1 7380223173) — une capture
+    /// N2 mise en attente au `ue_start` est décodée puis supprimée à la fin
+    /// de **chaque** job, même sans `detach` : aucun `polaris-n2qos-*` ne
+    /// reste après le job.
+    #[test]
+    fn parked_n2_captures_are_removed_at_the_end_of_every_job_0_39_16() {
+        let test_state = state();
+        let dir = std::env::temp_dir().join(format!(
+            "polaris-parked-guard-{}-{}",
+            std::process::id(),
+            TEST_ID.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let parked = capture_path(&dir, "n2qos", "UE-05");
+        fs::write(&parked, b"synthetic").unwrap();
+        park_n2_capture("UE-05", parked.clone(), vec![("internet".into(), Some(1))]);
+
+        execute_live_definition_job(
+            Arc::new(test_state),
+            "job-parked-n2-guard".into(),
+            Vec::new(),
+            vec!["UE-05".into()],
+            definition_control_for(&["UE-05"]),
+        );
+
+        assert!(!parked.exists(), "parked N2 capture left after the job");
+        assert!(!PARKED_N2
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, path, _)| path == &parked));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// 0.39.16 (CLAUDE1 7378746568 nit 1) — une lecture des abonnés
     /// impossible est rapportée comme telle au départ
     /// (`OPEN5GS_DATABASE_UNAVAILABLE`, 503), et non comme un abonné sans
