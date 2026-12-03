@@ -2026,4 +2026,65 @@ mod tests {
             assert_eq!(sm_eps_name(mt).0, name);
         }
     }
+
+    /// 2.30.0 (audit CLAUDE1 OIRAN-POLARIS #13 7390436282, D1) — PDU Session
+    /// Establishment Accept (TS 24.501 §8.3.2.1) : le Session-AMBR obligatoire
+    /// (LV) est lu, puis les IE optionnelles ne sont plus décalées.
+    #[test]
+    fn pdu_session_establishment_accept_reads_session_ambr_then_optionals_2_30_0() {
+        let mut payload = vec![0x2e, 0x05, 0x01, 0xc2, 0x11, 0x00, 0x09];
+        payload.extend_from_slice(&[0x01, 0x00, 0x06, 0x31, 0x31, 0x01, 0x01, 0xff, 0x09]);
+        payload.extend_from_slice(&[0x06, 0x06, 0x00, 0x01, 0x06, 0x00, 0x02]);
+        payload.extend_from_slice(&[0x22, 0x04, 0x01, 0x01, 0x02, 0x03]);
+        payload.extend_from_slice(&[0x25, 0x09, 0x08]);
+        payload.extend_from_slice(b"internet");
+        let msg = decode(&payload);
+        let ambr = msg
+            .information_elements
+            .iter()
+            .find(|ie| ie.name == "Session AMBR")
+            .expect("Session AMBR décodé");
+        assert_eq!(
+            ambr.value.as_deref(),
+            Some("downlink_bps=1000000,uplink_bps=2000000")
+        );
+        assert!(msg
+            .identifiers
+            .iter()
+            .any(|nv| nv.name == "dnn" && nv.value == "internet"));
+        assert!(msg
+            .identifiers
+            .iter()
+            .any(|nv| nv.name == "s_nssai" && nv.value == "sst=1,sd=010203"));
+        assert!(msg.errors.is_empty(), "{:?}", msg.errors);
+    }
+
+    /// 2.30.0 (D2, D3) — Registration Request : les IE 0x70 à 0x7f du 5GS
+    /// sont des TLV-E (longueur sur 2 octets), et un IEI de 5GSM (0x25 = DNN)
+    /// n'est pas lu comme tel dans un message 5GMM (0x25 = Allowed PDU
+    /// session status).
+    #[test]
+    fn registration_request_reads_tlv_e_and_5gmm_ieis_2_30_0() {
+        let mut payload = vec![0x7e, 0x00, 0x41, 0x79, 0x00, 0x0b];
+        payload.extend_from_slice(&[
+            0x01, 0x00, 0xf1, 0x10, 0xf0, 0xff, 0x00, 0x00, 0x10, 0x32, 0x54,
+        ]);
+        payload.extend_from_slice(&[0x71, 0x00, 0x03, 0x7e, 0x00, 0x41]);
+        payload.extend_from_slice(&[0x25, 0x02, 0x00, 0x00]);
+        payload.extend_from_slice(&[0x2e, 0x02, 0xf0, 0xf0]);
+        let msg = decode(&payload);
+        let container = msg
+            .information_elements
+            .iter()
+            .find(|ie| ie.id == Some(0x71))
+            .expect("NAS message container lu");
+        assert_eq!(container.length, 3);
+        assert!(msg
+            .information_elements
+            .iter()
+            .any(|ie| ie.name == "UE security capability" && ie.status == DecodeStatus::Decoded));
+        assert!(!msg.identifiers.iter().any(|nv| nv.name == "dnn"));
+        assert!(!msg.information_elements.iter().any(|ie| ie.name == "DNN"));
+        assert!(msg.errors.is_empty(), "{:?}", msg.errors);
+    }
 }

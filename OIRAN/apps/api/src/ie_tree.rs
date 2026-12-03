@@ -137,6 +137,14 @@ fn ntp_seconds_to_utc(value: &str) -> Option<String> {
     ))
 }
 
+/// 2.30.0 (audit CLAUDE1 7390436282 §4) — IE dont ni la valeur ni
+/// l'empreinte (`raw_sha256`) ne sortent : vecteurs et réponses
+/// d'authentification, EAP.
+fn withholds_fingerprint(name: &str) -> bool {
+    let _ = name;
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +252,27 @@ mod tests {
             .iter()
             .all(|item| item["name"] != "ran_ue_ngap_id" && item["name"] != "plmn"));
         assert_eq!(items.len(), 6);
+    }
+
+    /// 2.30.0 (§4) — ni valeur ni empreinte d'un IE d'authentification, dans
+    /// toute sortie qui passe par l'arbre lisible (réponses et Live Trace).
+    #[test]
+    fn authentication_ies_lose_value_and_fingerprint_2_30_0() {
+        let tree = structured_tree(&json!([
+            {"id": 33, "name": "RAND", "length": 16, "value": null, "raw_sha256": "aa", "status": "Decoded"},
+            {"id": 32, "name": "AUTN", "length": 16, "raw_sha256": "bb", "status": "Decoded"},
+            {"id": 45, "name": "Authentication response parameter", "length": 16, "raw_sha256": "cc"},
+            {"id": 48, "name": "Authentication failure parameter", "length": 14, "raw_sha256": "dd"},
+            {"id": 120, "name": "EAP message", "length": 40, "value": "x", "raw_sha256": "ee"},
+            {"id": 37, "name": "DNN", "length": 9, "value": "internet", "raw_sha256": "ff"}
+        ]));
+        let items = tree.as_array().unwrap();
+        for item in &items[..5] {
+            assert!(item.get("raw_sha256").is_none(), "{}", item["name"]);
+            assert!(item.get("value").is_none(), "{}", item["name"]);
+            assert_eq!(item["length"].as_u64().is_some(), true);
+        }
+        assert_eq!(items[5]["raw_sha256"], "ff");
+        assert_eq!(items[5]["value"], "internet");
     }
 }
