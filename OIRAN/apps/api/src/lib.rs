@@ -10775,7 +10775,29 @@ fn find_event(state: &AppState, id: &str, requested: Option<&str>) -> Result<(St
         // A hash is only a prefilter. Verify the full ID in the exact flow.
         if let Some(event) = flow.events.iter().find(|event| event.event_id == id) {
             let Ok(value) = serde_json::to_value(event) else { continue };
-            owners.insert(dataset, (session, value));
+            // 2.30.0 (A7) — les events du même paquet, pour rattacher le NAS
+            // enfant sous le NAS-PDU (même règle que les call flows servis).
+            let packet = event
+                .packet_references
+                .first()
+                .map(|reference| reference.packet_number);
+            let mut group = vec![value];
+            group.extend(
+                flow.events
+                    .iter()
+                    .filter(|other| {
+                        other.event_id != event.event_id
+                            && other.capture_id == event.capture_id
+                            && other
+                                .packet_references
+                                .first()
+                                .map(|reference| reference.packet_number)
+                                == packet
+                    })
+                    .filter_map(|other| serde_json::to_value(other).ok()),
+            );
+            ie_tree::attach_nas_children(&mut group);
+            owners.insert(dataset, (session, group.swap_remove(0)));
         }
     }
     // 2.28.0-p0 — le repli parcourt plusieurs call flows : il garde le
@@ -11227,6 +11249,10 @@ fn sanitize_value(value: &mut Value) {
             // 2.29.0 (cœur #13 7389177513) — arbre d'IE lisible, au moment
             // de servir, AVANT le nettoyage : les nouveaux `fields` sont
             // nettoyés comme le reste.
+            // 2.30.0 (A7) — une liste d'events : le NAS enfant sous son parent.
+            if let Some(Value::Array(events)) = map.get_mut("events") {
+                ie_tree::attach_nas_children(events);
+            }
             if let Some(tree) = map.get_mut("decoded_ie_tree") {
                 *tree = ie_tree::structured_tree(tree);
             }
@@ -13275,6 +13301,55 @@ mod tests {
             .unwrap()
             .iter()
             .any(|item| item["fields"].is_array() && item["source"] != "session_identifiers"));
+    }
+
+    /// 2.30.0 (A7) — `/events/:id` et `/sessions/:id/callflow` servent le
+    /// NAS enfant sous l'IE NAS-PDU de son InitialUEMessage.
+    #[tokio::test]
+    async fn ngap_detail_and_callflow_show_the_nested_nas_2_30_0() {
+        let fixture = state();
+        let raw = flow_value_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let initial = raw["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["message_name"] == "InitialUEMessage")
+            .expect("InitialUEMessage dans le fixture")
+            .clone();
+        let has_nested = |event: &Value| {
+            event["decoded_ie_tree"].as_array().is_some_and(|tree| {
+                tree.iter().any(|ie| {
+                    ie["name"] == "NAS-PDU"
+                        && ie["fields"].as_array().is_some_and(|fields| {
+                            fields.iter().any(|field| {
+                                field["name"] == "NAS message"
+                                    && field["value"] == "Registration Request"
+                            })
+                        })
+                })
+            })
+        };
+        let id = initial["event_id"].as_str().unwrap();
+        let detail = router(fixture.clone(), None)
+            .oneshot(req(&format!("/api/v1/events/{id}"), false))
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        assert!(has_nested(&json_body(detail).await["data"]));
+        let flow = router(fixture, None)
+            .oneshot(req(
+                "/api/v1/sessions/5g-UE-A-pdu-1/callflow?limit=500",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(flow.status(), StatusCode::OK);
+        let body = json_body(flow).await;
+        assert!(body["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["event_id"] == id && has_nested(event)));
     }
 
     /// 2.29.0 (relecture CLAUDE1 7389500787) — `/packets` sert l'arbre sous

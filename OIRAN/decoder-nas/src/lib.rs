@@ -343,8 +343,39 @@ fn parse_5gmm_body(
             }
             parse_optional_tlvs(msg, &payload[3..], 3)
         }
-        0x57 | 0x5e | 0x5f | 0x43 | 0x45 | 0x46 | 0x47 | 0x48 | 0x4c | 0x4d
-        | 0x54 | 0x55 | 0x5b | 0x5c => parse_optional_tlvs(msg, &payload[3..], 3),
+        // 2.30.0 (relecture CLAUDE1 7390749737) — 0x58 Authentication Reject
+        // n'a que des IE optionnelles (EAP 0x78) : elles sont lues, plus de
+        // corps non analysé avec empreinte.
+        0x57 | 0x58 | 0x5e | 0x5f | 0x43 | 0x45 | 0x46 | 0x47 | 0x48 | 0x4c | 0x4d | 0x54
+        | 0x55 | 0x5b | 0x5c => parse_optional_tlvs(msg, &payload[3..], 3),
+        // 0x5a Authentication Result : ngKSI, puis EAP obligatoire en LV-E
+        // (TS 24.501 §8.2.5), nommé, sans valeur ni empreinte.
+        0x5a => {
+            if payload.len() < 6 {
+                return mark_truncated(msg, "Authentication Result mandatory fields");
+            }
+            let len = u16::from_be_bytes([payload[4], payload[5]]) as usize;
+            if 6 + len > payload.len() {
+                return mark_truncated(msg, "Authentication Result EAP message");
+            }
+            msg.information_elements.push(InformationElement {
+                id: None,
+                name: "ngKSI".into(),
+                length: 1,
+                value: Some((payload[3] & 0x0f).to_string()),
+                raw_sha256: None,
+                status: DecodeStatus::Decoded,
+            });
+            msg.information_elements.push(InformationElement {
+                id: Some(0x78),
+                name: "EAP message".into(),
+                length: len as u32,
+                value: None,
+                raw_sha256: None,
+                status: DecodeStatus::Decoded,
+            });
+            parse_optional_tlvs(msg, &payload[6 + len..], 6 + len);
+        }
         0x67 | 0x68 => {
             if payload.len() < 6 {
                 return mark_truncated(msg, "NAS transport payload container header");
@@ -533,7 +564,29 @@ fn decode_5gsm(payload: &[u8], source_offset: usize) -> NasMessage {
                 None,
                 DecodeStatus::Partial,
             ));
-            parse_optional_tlvs(&mut msg, &payload[7 + qos_len..], 7 + qos_len);
+            // 2.30.0 (D1, audit CLAUDE1 7390436282) — TS 24.501 §8.3.2.1 :
+            // le Session-AMBR obligatoire (LV) suit les règles de QoS ; les
+            // IE optionnelles ne commencent qu'après lui.
+            let ambr_at = 7 + qos_len;
+            let Some(&ambr_len) = payload.get(ambr_at) else {
+                mark_truncated(&mut msg, "Session AMBR");
+                return msg;
+            };
+            let ambr_end = ambr_at + 1 + ambr_len as usize;
+            if ambr_end > payload.len() {
+                mark_truncated(&mut msg, "Session AMBR");
+                return msg;
+            }
+            let ambr = &payload[ambr_at + 1..ambr_end];
+            let decoded = decode_session_ambr(ambr);
+            let status = if decoded.is_some() {
+                DecodeStatus::Decoded
+            } else {
+                DecodeStatus::Partial
+            };
+            msg.information_elements
+                .push(ie("Session AMBR", ambr, decoded, status));
+            parse_optional_tlvs(&mut msg, &payload[ambr_end..], ambr_end);
         }
         0xc3 | 0xc7 | 0xcb | 0xd2 | 0xd4 | 0xd6 => {
             if payload.len() < 5 {
@@ -591,8 +644,30 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
             mark_truncated(msg, &format!("optional IE header at offset {}", base + pos));
             return;
         }
+        // 2.30.0 (relecture CLAUDE1 7390606842) — UL/DL NAS Transport :
+        // PDU session ID (0x12) et Old PDU session ID (0x59) sont des TV de
+        // 2 octets (TS 24.501 §8.2.10, §8.2.11), pas des TLV.
+        if msg.epd == 0x7e
+            && matches!(msg.message_type, Some(0x67 | 0x68))
+            && (matches!(octet, 0x12 | 0x59) || (msg.message_type == Some(0x68) && octet == 0x58))
+        {
+            msg.information_elements.push(InformationElement {
+                id: Some(u16::from(octet)),
+                name: match octet {
+                    0x12 => "PDU session ID".into(),
+                    0x58 => "5GMM cause".into(),
+                    _ => "Old PDU session ID".into(),
+                },
+                length: 1,
+                value: Some(bytes[pos + 1].to_string()),
+                raw_sha256: None,
+                status: DecodeStatus::Decoded,
+            });
+            pos += 2;
+            continue;
+        }
         let iei = octet;
-        let (header, len) = if matches!(iei, 0x7b | 0x78 | 0x79) {
+        let (header, len) = if is_tlv_e(msg.epd, iei) {
             if pos + 3 > bytes.len() {
                 mark_truncated(msg, "TLV-E length");
                 return;
@@ -609,7 +684,18 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
             return;
         }
         let value = &bytes[pos + header..pos + header + len];
+        // 2.30.0 (D3) — un IEI n'a de sens que dans sa famille : 0x25 est le
+        // DNN en 5GSM, mais « Allowed PDU session status » en 5GMM.
+        let family_ok = match msg.epd {
+            0x2e => !matches!(iei, 0x2e | 0x36 | 0x20 | 0x2d | 0x30),
+            // L'UL NAS Transport (0x67) porte l'S-NSSAI et le DNN de
+            // l'établissement de session (TS 24.501 §8.2.10.1).
+            0x7e if msg.message_type == Some(0x67) => !matches!(iei, 0x29 | 0x2a | 0x59),
+            0x7e => !matches!(iei, 0x22 | 0x25 | 0x29 | 0x2a | 0x59),
+            _ => true,
+        };
         let (name, decoded, status) = match iei {
+            _ if !family_ok => ("Unknown optional IE", None, DecodeStatus::Unsupported),
             0x25 => ("DNN", decode_dnn(value), DecodeStatus::Decoded),
             0x22 => ("S-NSSAI", decode_snssai(value), DecodeStatus::Decoded),
             0x59 => (
@@ -622,7 +708,19 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
                 decode_pdu_address(value),
                 DecodeStatus::Partial,
             ),
-            0x2a => ("Session AMBR", None, DecodeStatus::Partial),
+            0x2a => {
+                let decoded = decode_session_ambr(value);
+                let status = if decoded.is_some() {
+                    DecodeStatus::Decoded
+                } else {
+                    DecodeStatus::Partial
+                };
+                ("Session AMBR", decoded, status)
+            }
+            // 2.30.0 (relecture CLAUDE1, (c)) — l'EAP (EAP-AKA' porte RAND et
+            // AUTN) est nommé, sans valeur : la garde d'empreinte de l'API le
+            // reconnaît. En EPS, 0x78 est l'ESM message container.
+            0x78 if matches!(msg.epd, 0x7e | 0x2e) => ("EAP message", None, DecodeStatus::Decoded),
             0x2e => (
                 "UE security capability",
                 decode_ue_security_capability(value),
@@ -647,18 +745,18 @@ fn parse_optional_tlvs(msg: &mut NasMessage, bytes: &[u8], base: usize) {
             ),
             _ => ("Unknown optional IE", None, DecodeStatus::Unsupported),
         };
-        if iei == 0x25 {
+        if iei == 0x25 && family_ok {
             if let Some(ref dnn) = decoded {
                 msg.identifiers.push(nv("dnn", dnn.clone()));
             }
         }
-        if iei == 0x59 && msg.cause.is_none() {
+        if iei == 0x59 && family_ok && msg.cause.is_none() {
             msg.cause = value.first().copied();
             if let Some(cause) = msg.cause {
                 msg.identifiers.push(nv("5gsm_cause", cause.to_string()));
             }
         }
-        if iei == 0x22 {
+        if iei == 0x22 && family_ok {
             if let Some(ref snssai) = decoded {
                 msg.identifiers.push(nv("s_nssai", snssai.clone()));
             }
@@ -691,12 +789,50 @@ fn find_tlv(bytes: &[u8], wanted: u8) -> Option<&[u8]> {
     None
 }
 
+/// 2.30.0 (D2) — format TLV-E (longueur sur 2 octets). En 5GS, les IEI
+/// 0x70 à 0x7f sont TLV-E (EPS NAS message container 0x70, NAS message
+/// container 0x71, LADN indication 0x74, Additional GUTI 0x77, EAP 0x78,
+/// QoS flow descriptions 0x79, Payload container 0x7b…). En EPS, la liste
+/// connue avant 2.30.0 est gardée.
+fn is_tlv_e(epd: u8, iei: u8) -> bool {
+    if matches!(epd, 0x7e | 0x2e) {
+        (0x70..=0x7f).contains(&iei)
+    } else {
+        matches!(iei, 0x7b | 0x78 | 0x79)
+    }
+}
+
+/// 2.30.0 (D1) — Session-AMBR (TS 24.501 §9.11.4.14) : unité, débit DL sur
+/// 2 octets, unité, débit UL sur 2 octets. Unité n (1..=25) : 1, 4, 16, 64
+/// ou 256 × 1000^((n-1)/5) kbit/s. Hors table ou débordement : `None`.
+fn decode_session_ambr(value: &[u8]) -> Option<String> {
+    let [dl_unit, dl_hi, dl_lo, ul_unit, ul_hi, ul_lo] = value else {
+        return None;
+    };
+    let rate = |unit: u8, hi: u8, lo: u8| -> Option<u64> {
+        if !(1..=25).contains(&unit) {
+            return None;
+        }
+        let step = u64::from(unit - 1);
+        let base = [1u64, 4, 16, 64, 256][(step % 5) as usize];
+        let kbps = base.checked_mul(1000u64.checked_pow((step / 5) as u32)?)?;
+        u64::from(u16::from_be_bytes([hi, lo]))
+            .checked_mul(kbps)?
+            .checked_mul(1000)
+    };
+    Some(format!(
+        "downlink_bps={},uplink_bps={}",
+        rate(*dl_unit, *dl_hi, *dl_lo)?,
+        rate(*ul_unit, *ul_hi, *ul_lo)?
+    ))
+}
+
 fn find_tlv_e(bytes: &[u8], wanted: u8) -> Option<&[u8]> {
     let mut pos = 0usize;
     while pos + 3 <= bytes.len() {
         let iei = bytes[pos];
         if iei & 0x80 != 0 { pos += 1; continue; }
-        let extended = matches!(iei, 0x77 | 0x78 | 0x79 | 0x7b);
+        let extended = is_tlv_e(0x7e, iei);
         let (header, len) = if extended {
             (3, u16::from_be_bytes([bytes[pos + 1], bytes[pos + 2]]) as usize)
         } else {
@@ -839,9 +975,10 @@ pub fn mm_name(mt: u8) -> (&'static str, &'static str) {
         0x55 => ("Configuration Update Complete", "CONFIGURATION_UPDATE"),
         0x56 => ("Authentication Request", "AUTHENTICATION"),
         0x57 => ("Authentication Response", "AUTHENTICATION"),
-        0x58 => ("Authentication Result", "AUTHENTICATION"),
+        // 2.30.0 — TS 24.501 table 9.7.1 : 0x58 reject, 0x5a result (inversés avant).
+        0x58 => ("Authentication Reject", "AUTHENTICATION"),
         0x59 => ("Authentication Failure", "AUTHENTICATION"),
-        0x5a => ("Authentication Reject", "AUTHENTICATION"),
+        0x5a => ("Authentication Result", "AUTHENTICATION"),
         0x5b => ("Identity Request", "IDENTITY"),
         0x5c => ("Identity Response", "IDENTITY"),
         0x5d => ("Security Mode Command", "SECURITY_MODE"),
@@ -2025,5 +2162,185 @@ mod tests {
         ] {
             assert_eq!(sm_eps_name(mt).0, name);
         }
+    }
+
+    /// 2.30.0 (audit CLAUDE1 OIRAN-POLARIS #13 7390436282, D1) — PDU Session
+    /// Establishment Accept (TS 24.501 §8.3.2.1) : le Session-AMBR obligatoire
+    /// (LV) est lu, puis les IE optionnelles ne sont plus décalées.
+    #[test]
+    fn pdu_session_establishment_accept_reads_session_ambr_then_optionals_2_30_0() {
+        let mut payload = vec![0x2e, 0x05, 0x01, 0xc2, 0x11, 0x00, 0x09];
+        payload.extend_from_slice(&[0x01, 0x00, 0x06, 0x31, 0x31, 0x01, 0x01, 0xff, 0x09]);
+        payload.extend_from_slice(&[0x06, 0x06, 0x00, 0x01, 0x06, 0x00, 0x02]);
+        payload.extend_from_slice(&[0x22, 0x04, 0x01, 0x01, 0x02, 0x03]);
+        payload.extend_from_slice(&[0x25, 0x09, 0x08]);
+        payload.extend_from_slice(b"internet");
+        let msg = decode(&payload);
+        let ambr = msg
+            .information_elements
+            .iter()
+            .find(|ie| ie.name == "Session AMBR")
+            .expect("Session AMBR décodé");
+        assert_eq!(
+            ambr.value.as_deref(),
+            Some("downlink_bps=1000000,uplink_bps=2000000")
+        );
+        assert!(msg
+            .identifiers
+            .iter()
+            .any(|nv| nv.name == "dnn" && nv.value == "internet"));
+        assert!(msg
+            .identifiers
+            .iter()
+            .any(|nv| nv.name == "s_nssai" && nv.value == "sst=1,sd=010203"));
+        assert!(msg.errors.is_empty(), "{:?}", msg.errors);
+    }
+
+    /// 2.30.0 (D2, D3) — Registration Request : les IE 0x70 à 0x7f du 5GS
+    /// sont des TLV-E (longueur sur 2 octets), et un IEI de 5GSM (0x25 = DNN)
+    /// n'est pas lu comme tel dans un message 5GMM (0x25 = Allowed PDU
+    /// session status).
+    #[test]
+    fn registration_request_reads_tlv_e_and_5gmm_ieis_2_30_0() {
+        let mut payload = vec![0x7e, 0x00, 0x41, 0x79, 0x00, 0x0b];
+        payload.extend_from_slice(&[
+            0x01, 0x00, 0xf1, 0x10, 0xf0, 0xff, 0x00, 0x00, 0x10, 0x32, 0x54,
+        ]);
+        payload.extend_from_slice(&[0x71, 0x00, 0x03, 0x7e, 0x00, 0x41]);
+        payload.extend_from_slice(&[0x25, 0x02, 0x00, 0x00]);
+        payload.extend_from_slice(&[0x2e, 0x02, 0xf0, 0xf0]);
+        let msg = decode(&payload);
+        let container = msg
+            .information_elements
+            .iter()
+            .find(|ie| ie.id == Some(0x71))
+            .expect("NAS message container lu");
+        assert_eq!(container.length, 3);
+        assert!(msg
+            .information_elements
+            .iter()
+            .any(|ie| ie.name == "UE security capability" && ie.status == DecodeStatus::Decoded));
+        assert!(!msg.identifiers.iter().any(|nv| nv.name == "dnn"));
+        assert!(!msg.information_elements.iter().any(|ie| ie.name == "DNN"));
+        assert!(msg.errors.is_empty(), "{:?}", msg.errors);
+    }
+
+    /// 2.30.0 (relecture CLAUDE1 7390606842, D3) — l'UL NAS Transport (0x67,
+    /// 5GMM) porte l'S-NSSAI (0x22) et le DNN (0x25) de l'établissement de
+    /// session ; 0x12 (PDU session ID) et 0x59 (Old PDU session ID) y sont
+    /// des TV de 2 octets.
+    #[test]
+    fn ul_nas_transport_keeps_snssai_and_dnn_2_30_0() {
+        let mut payload = vec![
+            0x7e, 0x00, 0x67, 0x01, 0x00, 0x06, 0x2e, 0x05, 0x01, 0xc1, 0xff, 0xff,
+        ];
+        payload.extend_from_slice(&[0x12, 0x05, 0x81]);
+        payload.extend_from_slice(&[0x22, 0x04, 0x01, 0x01, 0x02, 0x03]);
+        payload.extend_from_slice(&[0x25, 0x09, 0x08]);
+        payload.extend_from_slice(b"internet");
+        let msg = decode(&payload);
+        assert!(msg
+            .identifiers
+            .iter()
+            .any(|nv| nv.name == "dnn" && nv.value == "internet"));
+        assert!(msg
+            .identifiers
+            .iter()
+            .any(|nv| nv.name == "s_nssai" && nv.value == "sst=1,sd=010203"));
+        assert!(msg
+            .information_elements
+            .iter()
+            .any(|ie| ie.id == Some(0x12) && ie.value.as_deref() == Some("5")));
+        assert!(msg.errors.is_empty(), "{:?}", msg.errors);
+    }
+
+    /// 2.30.0 (relecture CLAUDE1 7390606842, (c)) — l'EAP (0x78) est nommé
+    /// et sort sans valeur : la garde d'empreinte de l'API le reconnaît.
+    #[test]
+    fn eap_message_is_named_and_carries_no_value_2_30_0() {
+        let msg = decode(&[0x7e, 0x00, 0x57, 0x78, 0x00, 0x05, 1, 2, 3, 4, 5]);
+        let eap = msg
+            .information_elements
+            .iter()
+            .find(|ie| ie.id == Some(0x78))
+            .expect("EAP lu");
+        assert_eq!(eap.name, "EAP message");
+        assert_eq!(eap.value, None);
+    }
+
+    /// 2.30.0 (relecture CLAUDE1 7390749737) — l'Authentication Response
+    /// (0x57) lit ses IE : RES* (0x2d) et EAP (0x78) sont nommés.
+    #[test]
+    fn authentication_response_reads_res_and_eap_2_30_0() {
+        let mut payload = vec![0x7e, 0x00, 0x57, 0x2d, 0x10];
+        payload.extend_from_slice(&[0xab; 16]);
+        payload.extend_from_slice(&[0x78, 0x00, 0x05, 1, 2, 3, 4, 5]);
+        let msg = decode(&payload);
+        let names = msg
+            .information_elements
+            .iter()
+            .map(|ie| ie.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["Authentication response parameter", "EAP message"]
+        );
+        assert!(msg.information_elements.iter().all(|ie| ie.value.is_none()));
+    }
+
+    /// 2.30.0 — TS 24.501 table 9.7.1 : 0x58 Authentication reject, 0x5a
+    /// Authentication result (EAP obligatoire en LV-E). Aucune IE d'un
+    /// message d'authentification ne porte d'empreinte hors d'un nom que la
+    /// garde de l'API reconnaît.
+    #[test]
+    fn authentication_messages_never_fingerprint_an_unnamed_body_2_30_0() {
+        let result = decode(&[0x7e, 0x00, 0x5a, 0x01, 0x00, 0x04, 9, 8, 7, 6]);
+        assert_eq!(result.message_name, "Authentication Result");
+        let eap = result
+            .information_elements
+            .iter()
+            .find(|ie| ie.name == "EAP message")
+            .expect("EAP du résultat");
+        assert_eq!(eap.value, None);
+        assert_eq!(eap.length, 4);
+        let reject = decode(&[0x7e, 0x00, 0x58, 0x78, 0x00, 0x03, 1, 2, 3]);
+        assert_eq!(reject.message_name, "Authentication Reject");
+        let guarded = [
+            "RAND",
+            "AUTN",
+            "Authentication response parameter",
+            "Authentication failure parameter",
+            "EAP message",
+        ];
+        for msg in [&result, &reject] {
+            for ie in &msg.information_elements {
+                assert!(
+                    ie.raw_sha256.is_none() || guarded.contains(&ie.name.as_str()),
+                    "{} : {}",
+                    msg.message_name,
+                    ie.name
+                );
+            }
+        }
+    }
+
+    /// 2.30.0 (nit CLAUDE1 7390749737) — DL NAS Transport : la cause 5GMM
+    /// (0x58) est un TV de 2 octets.
+    #[test]
+    fn dl_nas_transport_reads_5gmm_cause_as_tv_2_30_0() {
+        let payload = vec![
+            0x7e, 0x00, 0x68, 0x01, 0x00, 0x06, 0x2e, 0x05, 0x01, 0xc1, 0xff, 0xff, 0x12, 0x05,
+            0x58, 0x16, 0x37, 0x01, 0x05,
+        ];
+        let msg = decode(&payload);
+        assert!(msg
+            .information_elements
+            .iter()
+            .any(|ie| ie.id == Some(0x58) && ie.value.as_deref() == Some("22")));
+        assert!(msg
+            .information_elements
+            .iter()
+            .any(|ie| ie.id == Some(0x37)));
+        assert!(msg.errors.is_empty(), "{:?}", msg.errors);
     }
 }

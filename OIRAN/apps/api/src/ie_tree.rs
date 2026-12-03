@@ -28,6 +28,62 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
             continue;
         }
         let mut item = item.clone();
+        // 2.30.0 (relecture CLAUDE1 7390749737) — un corps non analysé (par
+        // exemple d'une Authentication Reject ou Result déjà publiée, avec
+        // l'EAP) ne sort jamais avec son empreinte.
+        if item
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.starts_with("Unparsed "))
+        {
+            if let Some(map) = item.as_object_mut() {
+                map.remove("raw_sha256");
+            }
+        }
+        // 2.30.0 (§4) — un IE d'authentification ne sort qu'avec son nom et
+        // sa longueur : ni valeur, ni empreinte, ni champs.
+        if item
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(withholds_fingerprint)
+        {
+            if let Some(map) = item.as_object_mut() {
+                map.remove("value");
+                map.remove("raw_sha256");
+                map.remove("fields");
+            }
+            out.push(item);
+            continue;
+        }
+        // 2.30.0 (A7) — NAS enfant rattaché : ses IE deviennent des champs du
+        // NAS-PDU, après la garde d'empreinte ; la copie brute ne sort pas.
+        if let Some(children) = item.as_object_mut().and_then(|map| map.remove("nas")) {
+            let mut fields = item
+                .get("value")
+                .and_then(Value::as_str)
+                .and_then(parse_fields)
+                .unwrap_or_default();
+            for child in children.as_array().into_iter().flatten() {
+                fields.push(json!({"name": "NAS message", "value": child["message_name"]}));
+                let tree = structured_tree(&child["decoded_ie_tree"]);
+                for ie in tree.as_array().into_iter().flatten() {
+                    if ie["source"] == "session_identifiers" {
+                        continue;
+                    }
+                    // « masqué » pour un secret retenu par la garde seulement ;
+                    // sinon une IE sans valeur est « non décodé ».
+                    let withheld = ie["name"].as_str().is_some_and(withholds_fingerprint);
+                    let value = match ie.get("value") {
+                        Some(Value::String(text)) => text.clone(),
+                        _ if withheld => "masqué".to_owned(),
+                        Some(Value::Null) | None => "non décodé".to_owned(),
+                        Some(other) => other.to_string(),
+                    };
+                    fields.push(json!({"name": ie["name"], "value": value}));
+                }
+            }
+            item["fields"] = Value::Array(fields);
+        }
         if item.get("fields").is_none() {
             if let Some(fields) = item
                 .get("value")
@@ -137,6 +193,106 @@ fn ntp_seconds_to_utc(value: &str) -> Option<String> {
     ))
 }
 
+/// 2.30.0 (A7, audit CLAUDE1 7390436282) — dans une liste d'events servie,
+/// chaque NAS enfant (même capture, même paquet) est rattaché sous l'IE
+/// `NAS-PDU` de son unique parent NGAP ou S1AP.
+pub(crate) fn attach_nas_children(events: &mut [Value]) {
+    let key = |event: &Value| {
+        (
+            event["capture_id"].as_str().map(str::to_owned),
+            event["packet_references"][0]["packet_number"].as_u64(),
+        )
+    };
+    let mut groups: std::collections::BTreeMap<_, Vec<usize>> = std::collections::BTreeMap::new();
+    for (index, event) in events.iter().enumerate() {
+        let (capture, packet) = key(event);
+        if let (Some(capture), Some(packet)) = (capture, packet) {
+            groups.entry((capture, packet)).or_default().push(index);
+        }
+    }
+    for indexes in groups.values() {
+        let protocol = |index: &usize| events[*index]["protocol"].as_str().unwrap_or_default();
+        let parents = indexes
+            .iter()
+            .filter(|index| matches!(protocol(index), "NGAP" | "S1AP"))
+            .copied()
+            .collect::<Vec<_>>();
+        // Un seul parent dans le paquet, sinon l'attache serait ambiguë.
+        let [parent] = parents[..] else {
+            continue;
+        };
+        let child_indexes = indexes
+            .iter()
+            .filter(|index| protocol(index).starts_with("NAS"))
+            .copied()
+            .collect::<Vec<_>>();
+        // 2.30.0 (relecture CLAUDE1 7391136192) — decoder-nas émet le MAC pour
+        // tout security header type non nul : c'est la preuve de protection
+        // pour les NAS-PDU stockés avant decoder-ngap 0.6.7.
+        let child_protected = child_indexes.iter().any(|index| {
+            events[*index]["decoded_ie_tree"]
+                .as_array()
+                .is_some_and(|tree| {
+                    tree.iter()
+                        .any(|ie| ie["name"] == "NAS message authentication code")
+                })
+        });
+        let children = child_indexes
+            .iter()
+            .map(|index| {
+                json!({
+                    "message_name": events[*index]["message_name"],
+                    "decoded_ie_tree": events[*index]["decoded_ie_tree"],
+                })
+            })
+            .collect::<Vec<_>>();
+        if children.is_empty() {
+            continue;
+        }
+        let parent_id = events[parent]["event_id"].clone();
+        let attached = if let Some(nas) = events[parent]["decoded_ie_tree"]
+            .as_array_mut()
+            .and_then(|tree| tree.iter_mut().find(|ie| ie["name"] == "NAS-PDU"))
+        {
+            nas["nas"] = Value::Array(children);
+            if child_protected {
+                if let Some(value) = nas["value"].as_str() {
+                    if let Some(rest) = value.strip_prefix("nas_protected=false") {
+                        nas["value"] = Value::String(format!("nas_protected=true{rest}"));
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
+        // 2.30.0 (cœur 7391000174, « NAS rattaché ») — l'enfant rattaché est
+        // marqué : le web masque sa ligne par défaut. Rien n'est retiré de la
+        // liste, ce qui garde la pagination et les totaux du call flow.
+        if attached {
+            for index in child_indexes {
+                events[index]["nested_in"] = parent_id.clone();
+            }
+        }
+    }
+}
+
+/// 2.30.0 (audit CLAUDE1 7390436282 §4) — IE dont ni la valeur ni
+/// l'empreinte (`raw_sha256`) ne sortent : vecteurs et réponses
+/// d'authentification, EAP.
+fn withholds_fingerprint(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "rand"
+            | "autn"
+            | "authentication response parameter"
+            | "authentication failure parameter"
+            | "eap message"
+            | "eap"
+    ) || crate::decoded_view::guard_trips(name, "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +400,135 @@ mod tests {
             .iter()
             .all(|item| item["name"] != "ran_ue_ngap_id" && item["name"] != "plmn"));
         assert_eq!(items.len(), 6);
+    }
+
+    /// 2.30.0 (§4) — ni valeur ni empreinte d'un IE d'authentification, dans
+    /// toute sortie qui passe par l'arbre lisible (réponses et Live Trace).
+    #[test]
+    fn authentication_ies_lose_value_and_fingerprint_2_30_0() {
+        let tree = structured_tree(&json!([
+            {"id": 33, "name": "RAND", "length": 16, "value": null, "raw_sha256": "aa", "status": "Decoded"},
+            {"id": 32, "name": "AUTN", "length": 16, "raw_sha256": "bb", "status": "Decoded"},
+            {"id": 45, "name": "Authentication response parameter", "length": 16, "raw_sha256": "cc"},
+            {"id": 48, "name": "Authentication failure parameter", "length": 14, "raw_sha256": "dd"},
+            {"id": 120, "name": "EAP message", "length": 40, "value": "x", "raw_sha256": "ee"},
+            {"id": 37, "name": "DNN", "length": 9, "value": "internet", "raw_sha256": "ff"}
+        ]));
+        let items = tree.as_array().unwrap();
+        for item in &items[..5] {
+            assert!(item.get("raw_sha256").is_none(), "{}", item["name"]);
+            assert!(item.get("value").is_none(), "{}", item["name"]);
+            assert_eq!(item["length"].as_u64().is_some(), true);
+        }
+        assert_eq!(items[5]["raw_sha256"], "ff");
+        assert_eq!(items[5]["value"], "internet");
+    }
+
+    /// 2.30.0 (A7) — le NAS enfant se lit sous l'IE NAS-PDU de son NGAP, et
+    /// la garde d'empreinte vaut aussi pour lui.
+    #[test]
+    fn nas_child_is_attached_under_the_ngap_nas_pdu_2_30_0() {
+        let mut events = vec![
+            json!({"event_id": "p", "protocol": "NGAP", "message_name": "DownlinkNASTransport",
+                   "capture_id": "c1", "packet_references": [{"packet_number": 4}],
+                   "decoded_ie_tree": [
+                       {"id": 38, "name": "NAS-PDU", "value": "nas_protected=false"}]}),
+            json!({"event_id": "n", "protocol": "NAS-5GMM", "message_name": "Authentication Request",
+                   "capture_id": "c1", "packet_references": [{"packet_number": 4}],
+                   "decoded_ie_tree": [
+                       {"id": 33, "name": "RAND", "length": 16, "raw_sha256": "aa"},
+                       {"name": "ABBA", "value": "0000"},
+                       {"name": "Payload container", "length": 12, "raw_sha256": "ee"},
+                       {"name": "ran_ue_ngap_id", "value": "1", "source": "session_identifiers"}]}),
+            json!({"event_id": "o", "protocol": "NGAP", "message_name": "Other",
+                   "capture_id": "c1", "packet_references": [{"packet_number": 5}],
+                   "decoded_ie_tree": [{"id": 38, "name": "NAS-PDU", "value": "nas_protected=true"}]}),
+        ];
+        attach_nas_children(&mut events);
+        let tree = structured_tree(&events[0]["decoded_ie_tree"]);
+        let nas = &tree.as_array().unwrap()[0];
+        let fields = nas["fields"].as_array().expect("champs du NAS-PDU");
+        let names = fields
+            .iter()
+            .map(|field| field["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "nas_protected",
+                "NAS message",
+                "RAND",
+                "ABBA",
+                "Payload container"
+            ]
+        );
+        assert_eq!(fields[1]["value"], "Authentication Request");
+        // Relecture CLAUDE1 7390693585 : « masqué » pour un secret seulement,
+        // « non décodé » pour une IE sans valeur ordinaire.
+        assert_eq!(fields[2]["value"], "masqué");
+        assert_eq!(fields[4]["value"], "non décodé");
+        assert!(!tree.to_string().contains("raw_sha256"));
+        assert!(nas.get("nas").is_none());
+        // L'enfant rattaché est marqué : le web peut masquer sa ligne
+        // (cœur 7391000174, « NAS rattaché »).
+        assert_eq!(events[1]["nested_in"], "p");
+        assert!(events[0].get("nested_in").is_none());
+        assert!(events[2].get("nested_in").is_none());
+        // Un autre paquet n'est pas touché.
+        let other = structured_tree(&events[2]["decoded_ie_tree"]);
+        assert_eq!(other[0]["fields"].as_array().unwrap().len(), 1);
+    }
+
+    /// 2.30.0 (relecture CLAUDE1 7390749737) — events déjà publiés : un
+    /// « Unparsed … body » (par exemple d'une Authentication Response, avec
+    /// RES* ou l'EAP) ne sort jamais avec son empreinte.
+    #[test]
+    fn unparsed_bodies_never_carry_their_fingerprint_2_30_0() {
+        let tree = structured_tree(&json!([
+            {"name": "Unparsed 5GMM body", "length": 22, "raw_sha256": "aa", "status": "Unsupported"},
+            {"name": "DNN", "length": 9, "value": "internet", "raw_sha256": "ff"}
+        ]));
+        assert!(tree[0].get("raw_sha256").is_none());
+        assert_eq!(tree[0]["length"], 22);
+        assert_eq!(tree[1]["raw_sha256"], "ff");
+    }
+
+    /// 2.30.0 (relecture CLAUDE1 7391136192 / 7391184404) — événements déjà
+    /// stockés avec `nas_protected=false` (quartet de réserve lu avant
+    /// decoder-ngap 0.6.7) : si le NAS rattaché porte le MAC, émis par
+    /// decoder-nas pour tout security header type non nul, le NAS-PDU sert
+    /// `nas_protected=true`. Sans MAC, la valeur reste telle quelle.
+    #[test]
+    fn stored_nas_protected_is_read_from_the_attached_child_2_30_0() {
+        let parent = |id: &str, packet: u64| {
+            json!({"event_id": id, "protocol": "NGAP", "message_name": "UplinkNASTransport",
+                   "capture_id": "c1", "packet_references": [{"packet_number": packet}],
+                   "decoded_ie_tree": [
+                       {"id": 38, "name": "NAS-PDU", "value": "nas_protected=false,pseudonym=psn-1"}]})
+        };
+        let child = |id: &str, packet: u64, mac: bool| {
+            let mut tree = vec![json!({"name": "Security header type", "value": "2"})];
+            if mac {
+                tree.push(json!({"name": "NAS message authentication code", "length": 4}));
+            }
+            json!({"event_id": id, "protocol": "NAS-5GMM", "message_name": "NAS chiffré",
+                   "capture_id": "c1", "packet_references": [{"packet_number": packet}],
+                   "decoded_ie_tree": tree})
+        };
+        let mut events = vec![
+            parent("p1", 7),
+            child("n1", 7, true),
+            parent("p2", 8),
+            child("n2", 8, false),
+        ];
+        attach_nas_children(&mut events);
+        assert_eq!(
+            events[0]["decoded_ie_tree"][0]["value"],
+            "nas_protected=true,pseudonym=psn-1"
+        );
+        assert_eq!(
+            events[2]["decoded_ie_tree"][0]["value"],
+            "nas_protected=false,pseudonym=psn-1"
+        );
     }
 }

@@ -1,5 +1,49 @@
 # Changelog
 
+## oiran-api 2.30.0 — decoder-nas 0.4.4: readable NAS (Session-AMBR, 5GS TLV-E, IEI per family); no fingerprint of an authentication IE in any output (order #13 7390337461, audit CLAUDE1 7390436282)
+
+- **(b) `decoder-nas` 0.4.4**, three defects found by reading (CLAUDE1 7390436282 §5):
+  - **D1**: in the PDU Session Establishment Accept (0xc2, TS 24.501 §8.3.2.1), the mandatory **Session-AMBR (LV)** that follows the QoS rules was not skipped, so every optional IE (PDU address, S-NSSAI, DNN…) was read one octet off. It is now read and decoded (`decode_session_ambr`, §9.11.4.14 units: 1, 4, 16, 64 or 256 × 1000^k kbit/s), then the optional IEs follow. The optional 0x2a (Modification Command) uses the same decoder.
+  - **D2**: in 5GS, IEIs **0x70 to 0x7f are TLV-E** (2-octet length): EPS NAS message container 0x70, NAS message container 0x71, LADN indication 0x74, Additional GUTI 0x77, EAP 0x78, QoS flow descriptions 0x79, Payload container 0x7b. Only 0x78, 0x79 and 0x7b were read that way, which shifted the rest of a Registration Request. EPS keeps its previous list. `find_tlv_e` follows the same rule (`is_tlv_e`).
+  - **D3, corrected (relecture CLAUDE1 7390606842)**: the first version excluded 0x22 and 0x25 from **every** 5GMM message, which dropped the S-NSSAI and DNN of the **UL NAS Transport** (0x67, TS 24.501 §8.2.10.1). That is often the only place the DNN appears, and `session-engine` reads `s_nssai`. 0x67 now accepts 0x22 and 0x25, while 0x29, 0x2a and 0x59 stay excluded there; 0x59 is the *Old PDU session ID* in that message. In the UL and DL NAS Transport, **0x12 (PDU session ID) and 0x59 (Old PDU session ID) are TV of 2 octets**, no longer TLV. Before 2.30.0 too, a PSI other than 1 shifted the rest of the message.
+  - **EAP (0x78)** in 5GMM and 5GSM is named `EAP message`, with **no value**, so the API fingerprint guard recognises it: EAP-AKA′ carries RAND and AUTN. In EPS, 0x78 stays the ESM message container. The optional 0x2a is `Partial` when its value cannot be decoded.
+  - **Authentication messages (relecture CLAUDE1 7390749737)**:
+    - **0x58 Authentication Reject** and **0x5a Authentication Result** had no arm. They fell into « Unparsed 5GMM body » **with the `raw_sha256` of the whole body, which holds the EAP**, a fingerprint under a name the guard did not recognise. This existed before 2.30.0.
+    - 0x58 now reads its optional IEs (EAP 0x78, named).
+    - 0x5a reads ngKSI, then its **mandatory EAP in LV-E** (§8.2.5), named `EAP message`, with no value and no fingerprint.
+    - **Their names were swapped**: 0x58 is the *Authentication Reject* and 0x5a the *Authentication Result* (table 9.7.1). This is corrected.
+    - 0x57 (Authentication Response) already had its arm, so RES* and EAP were already read and named: the 2.30.0 EAP guard passed.
+  - **DL NAS Transport**: the 5GMM cause (0x58) is a TV of 2 octets, like 0x12 and 0x59.
+  - Original D3 wording: The 5GSM IEIs (0x22 S-NSSAI, 0x25 DNN, 0x29, 0x2a, 0x59) are no longer read in a 5GMM message (0x25 is *Allowed PDU session status* there, no longer a « DNN »), and the 5GMM ones (0x2e, 0x36, 0x20, 0x2d, 0x30) not in a 5GSM message. Out of family, the IE is `Unknown optional IE` (`Unsupported`). EPS is unchanged.
+- **(c) Fingerprint guard** (§4): `decoder-nas` emits RAND, AUTN, Authentication response and failure parameters without a value but **with `raw_sha256`**, the fingerprint of the vector. `ie_tree::structured_tree` now serves such an IE (`withholds_fingerprint`: those names, EAP, or any name that trips the anti-key guard) with **its name and length only**: no `value`, no `raw_sha256`, no `fields`. This covers every output of the readable tree: `sanitize_value` responses, the Live Trace and `/packets`.
+- **(a) A7, nested NAS** (`ie_tree::attach_nas_children`).
+  - **Matching.** A NAS event (`NAS-5GMM`, `NAS-5GSM`, `NAS-EPS`) from the **same capture and packet** as a **single** NGAP or S1AP event is attached under that event's `NAS-PDU` IE. If the packet carries several NGAP or S1AP events, nothing is attached, since the match would be ambiguous. The served call flow carries no `parent_event_id`; the same packet is the rule CLAUDE1's audit suggests.
+  - **Display.** `structured_tree` turns the attached NAS into **fields of the NAS-PDU**: its own `key=value` fields, then `NAS message` (the child's name), then each child IE. An authentication IE goes through the fingerprint guard first and shows as `masqué`. The raw copy of the child is never served.
+  - **Where.** Every response that goes through `sanitize_value` and carries an `events` list (`/sessions/:id/callflow`, exports), and **`/events/:id`**: `find_event` attaches the NAS from the same packet in the session's flow.
+  - **Not covered, declared**: the Live Trace, where messages arrive one by one; a NAS carried in a list IE (PDU Session Resource Setup, IE 74); and pagination that would split a parent from its child.
+- **Stored events, read-time patch**: an « Unparsed … body » is served **without `raw_sha256`**, which covers the Authentication Reject and Result bodies already published.
+- **`decoder-ngap` 0.6.7, `nas_protected`** (cœur 7391000174, a capture from Sadok): in 5GMM (TS 24.501 §9.3), octet 2 carries the **security header type in its low nibble**, and the high nibble is spare, always zero. IE 38 read the high nibble (`v >> 4`), so every NAS-PDU was `nas_protected=false`, even a ciphered one: on the UL NAS Transport after the Security Mode Command, the NGAP said « not protected » while its NAS child said « NAS chiffré ». This existed before 2.30.0. Now `nas[0] == 0x7e && nas[1] & 0x0f != 0`. **Stored events, read-time patch** (CLAUDE1 7391136192): when a stored NGAP / S1AP NAS-PDU says `nas_protected=false` and its attached NAS child (A7) carries the `NAS message authentication code`, which `decoder-nas` emits for every non-zero security header type, the NAS-PDU is served `nas_protected=true`. A NAS-PDU with no attached child, or a child without MAC, keeps its stored value: that remainder is OPEN. Guard `stored_nas_protected_is_read_from_the_attached_child_2_30_0`, red at the proof `test(oiran-api): proof 2.30.0 (7)`.
+- **« NAS rattaché »** (cœur 7391000174): an attached NAS child is now **marked `nested_in`** (the parent `event_id`), wherever it is attached (`sanitize_value` lists, `/events/:id`). **Nothing is removed from `events`**: the call flow is paginated (`limit`, `cursor`) and its totals and pages are tested, so removing rows in the API would break them. **Web 2.9.2 hides marked rows by default** (the « NAS rattaché » option): 8 rows instead of 16 for 8 messages. A NAS alone in its packet is not marked and stays a row. The Live Trace is OPEN, since messages arrive one at a time.
+- **To follow on this branch, declared**:
+  - (d) NEA0, only with ANR1's reading and the cœur's GO;
+  - stored events keep the old IE readings (D1 to D3) until re-decoded. This is OPEN, and the read path cannot rebuild them since the octets are not stored.
+  - stored events also keep the **swapped names** of 0x58 and 0x5a (« Authentication Result » for a reject, and the reverse) until re-decoded. This is OPEN (relecture CLAUDE1 7390889398). No consumer of these strings outside `decoder-nas`.
+- Versions: `decoder-ngap` 0.6.6 → **0.6.7** (both `Cargo.lock`, one line each, edited by hand); `decoder-nas` 0.4.3 → 0.4.4 (in `OIRAN/Cargo.lock` and `OIRAN/vtap/Cargo.lock`, one version line each, edited by hand) and `oiran-api` 2.30.0.
+- Guards, red at the proof `test(oiran-api, decoder-nas): proof 2.30.0`:
+  - `pdu_session_establishment_accept_reads_session_ambr_then_optionals_2_30_0`;
+  - `registration_request_reads_tlv_e_and_5gmm_ieis_2_30_0`;
+  - `authentication_ies_lose_value_and_fingerprint_2_30_0`.
+- Guards, red at the proof `test(decoder-ngap, oiran-api): proof 2.30.0 (6)`: `nas_protected_reads_the_low_nibble_of_octet_2_2_30_0`, and `nas_child_is_attached_under_the_ngap_nas_pdu_2_30_0` (`nested_in`).
+- Guards, red at the proof `test(decoder-nas, oiran-api): proof 2.30.0 (5)`:
+  - `authentication_messages_never_fingerprint_an_unnamed_body_2_30_0`;
+  - `dl_nas_transport_reads_5gmm_cause_as_tv_2_30_0`;
+  - `unparsed_bodies_never_carry_their_fingerprint_2_30_0`.
+  - Coverage guard: `authentication_response_reads_res_and_eap_2_30_0`.
+- Guards, red at the proof `test(decoder-nas): proof 2.30.0 (3)`: `ul_nas_transport_keeps_snssai_and_dnn_2_30_0`, `eap_message_is_named_and_carries_no_value_2_30_0`.
+- Guards, red at the proof `test(oiran-api): proof 2.30.0 (2)`:
+  - `nas_child_is_attached_under_the_ngap_nas_pdu_2_30_0`;
+  - `ngap_detail_and_callflow_show_the_nested_nas_2_30_0` (real router).
+
 ## oiran-api 2.29.2 — the Live Trace serves the session identifiers under one node, as the Ladder (CLAUDE1 7393051863, 7393148136)
 
 - **The gap (2.29.0).** `trace_message_payload` built the trace tree from the event's `information_elements` only. `session_identifiers` were not merged, unlike the call flow (`decoded_tree_with_identifiers`). `structured_tree` therefore found no identifier and served **no** `session_identifiers` node in `message` or `history`, which made the gate check `initial_trace_fields_unique` fail by construction (ANR2 7392900075). This was an absent node, not a leak.
