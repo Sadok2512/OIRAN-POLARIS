@@ -2159,4 +2159,47 @@ mod tests {
         assert!(!msg.information_elements.iter().any(|ie| ie.name == "DNN"));
         assert!(msg.errors.is_empty(), "{:?}", msg.errors);
     }
+
+    /// 2.30.0 (relecture CLAUDE1 7390606842, D3) — l'UL NAS Transport (0x67,
+    /// 5GMM) porte l'S-NSSAI (0x22) et le DNN (0x25) de l'établissement de
+    /// session ; 0x12 (PDU session ID) et 0x59 (Old PDU session ID) y sont
+    /// des TV de 2 octets.
+    #[test]
+    fn ul_nas_transport_keeps_snssai_and_dnn_2_30_0() {
+        let mut payload = vec![
+            0x7e, 0x00, 0x67, 0x01, 0x00, 0x06, 0x2e, 0x05, 0x01, 0xc1, 0xff, 0xff,
+        ];
+        payload.extend_from_slice(&[0x12, 0x05, 0x81]);
+        payload.extend_from_slice(&[0x22, 0x04, 0x01, 0x01, 0x02, 0x03]);
+        payload.extend_from_slice(&[0x25, 0x09, 0x08]);
+        payload.extend_from_slice(b"internet");
+        let msg = decode(&payload);
+        assert!(msg
+            .identifiers
+            .iter()
+            .any(|nv| nv.name == "dnn" && nv.value == "internet"));
+        assert!(msg
+            .identifiers
+            .iter()
+            .any(|nv| nv.name == "s_nssai" && nv.value == "sst=1,sd=010203"));
+        assert!(msg
+            .information_elements
+            .iter()
+            .any(|ie| ie.id == Some(0x12) && ie.value.as_deref() == Some("5")));
+        assert!(msg.errors.is_empty(), "{:?}", msg.errors);
+    }
+
+    /// 2.30.0 (relecture CLAUDE1 7390606842, (c)) — l'EAP (0x78) est nommé
+    /// et sort sans valeur : la garde d'empreinte de l'API le reconnaît.
+    #[test]
+    fn eap_message_is_named_and_carries_no_value_2_30_0() {
+        let msg = decode(&[0x7e, 0x00, 0x57, 0x78, 0x00, 0x05, 1, 2, 3, 4, 5]);
+        let eap = msg
+            .information_elements
+            .iter()
+            .find(|ie| ie.id == Some(0x78))
+            .expect("EAP lu");
+        assert_eq!(eap.name, "EAP message");
+        assert_eq!(eap.value, None);
+    }
 }
