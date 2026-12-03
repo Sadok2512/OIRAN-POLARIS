@@ -16077,6 +16077,44 @@ fn capture_path(dir: &std::path::Path, kind: &str, ue_id: &str) -> std::path::Pa
 }
 
 /// 0.36.3 — Per-UE call capture written to a pcap (no stdout pipe).
+/// 0.39.17 (cœur OIRAN-POLARIS #13 7382223291 §1) — classe de la 1re erreur
+/// de tcpdump quand « listening on » n'arrive pas. Seule la classe sort,
+/// jamais la ligne (elle porte chemins, interfaces et adresses).
+const CAPTURE_ERROR_CLASSES: [&str; 9] = [
+    "apparmor",
+    "permission_denied",
+    "no_such_device",
+    "no_such_file",
+    "filter_syntax",
+    "nsenter_failed",
+    "exited",
+    "exited_silent",
+    "timeout",
+];
+
+fn tcpdump_error_class(_first_error: Option<&str>, _exited: bool) -> &'static str {
+    "timeout"
+}
+
+fn wait_for_capture_listening(
+    _child: &mut std::process::Child,
+    _lines: &std::sync::mpsc::Receiver<String>,
+    _wait: std::time::Duration,
+) -> Result<(), &'static str> {
+    Err("timeout")
+}
+
+/// L'erreur d'une capture, `CODE` ou `CODE#classe`, en détail d'événement :
+/// `{"error": CODE, "error_class": classe}`.
+fn capture_error_detail(error: &str) -> Value {
+    json!({ "error": error })
+}
+
+/// Le code seul, tel que rendu au web.
+fn capture_error_code(error: &str) -> &str {
+    error
+}
+
 struct CallPcap {
     child: std::process::Child,
     path: std::path::PathBuf,
@@ -27986,6 +28024,154 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         assert!(!n2.exists());
         assert!(!Path::new(&format!("/proc/{n2_pid}")).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 0.39.17 (cœur #13 7382223291 §1) — la 1re erreur de tcpdump est
+    /// classée ; la ligne elle-même ne sort jamais.
+    #[test]
+    fn tcpdump_first_error_is_classified_0_39_17() {
+        let cases = [
+            (
+                Some("tcpdump: any: You don't have permission to capture on that device"),
+                true,
+                "permission_denied",
+            ),
+            (
+                Some("tcpdump: /dev/shm/x/polaris-call.pcap: Permission denied"),
+                true,
+                "permission_denied",
+            ),
+            (
+                Some("tcpdump: socket: Operation not permitted"),
+                true,
+                "permission_denied",
+            ),
+            (
+                Some("tcpdump: Couldn't change ownership of savefile: apparmor"),
+                true,
+                "apparmor",
+            ),
+            (
+                Some("tcpdump: ens9: No such device exists"),
+                true,
+                "no_such_device",
+            ),
+            (
+                Some(
+                    "timeout: failed to run command '/usr/bin/tcpdump': No such file or directory",
+                ),
+                true,
+                "no_such_file",
+            ),
+            (
+                Some("tcpdump: can't parse filter expression: syntax error"),
+                true,
+                "filter_syntax",
+            ),
+            (
+                Some("nsenter: cannot open /proc/1/ns/net: No such file or directory"),
+                true,
+                "nsenter_failed",
+            ),
+            (Some("tcpdump: something unexpected"), true, "exited"),
+            (None, true, "exited_silent"),
+            (None, false, "timeout"),
+        ];
+        for (line, exited, class) in cases {
+            assert_eq!(tcpdump_error_class(line, exited), class, "{line:?}");
+            assert!(CAPTURE_ERROR_CLASSES.contains(&class));
+        }
+    }
+
+    /// 0.39.17 — l'attente lit stderr jusqu'à « listening on » ou la fin du
+    /// processus, et classe ce qui l'a empêché.
+    #[test]
+    fn capture_readiness_wait_reports_the_error_class_0_39_17() {
+        use std::io::{BufRead, BufReader};
+        let run = |script: &str, wait_ms: u64| {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stderr = child.stderr.take().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let _ = tx.send(line);
+                }
+            });
+            let started = std::time::Instant::now();
+            let result = wait_for_capture_listening(
+                &mut child,
+                &rx,
+                std::time::Duration::from_millis(wait_ms),
+            );
+            let elapsed = started.elapsed();
+            let _ = child.kill();
+            let _ = child.wait();
+            (result, elapsed)
+        };
+        let (ready, _) = run(
+            "echo 'tcpdump: listening on any, link-type LINUX_SLL2' >&2; sleep 2",
+            3_000,
+        );
+        assert_eq!(ready, Ok(()));
+        let (denied, elapsed) = run(
+            "echo \"tcpdump: any: You don't have permission to capture on that device\" >&2; exit 1",
+            3_000,
+        );
+        assert_eq!(denied, Err("permission_denied"));
+        // `-i any` annonce d'abord un avertissement : ce n'est pas l'erreur.
+        let (warned, _) = run(
+            "echo \"tcpdump: WARNING: any: That device doesn't support promiscuous mode\" >&2; \
+             echo '(Promiscuous mode not supported on the \"any\" device)' >&2; \
+             echo 'tcpdump: socket: Operation not permitted' >&2; exit 1",
+            3_000,
+        );
+        assert_eq!(warned, Err("permission_denied"));
+        assert!(
+            elapsed < std::time::Duration::from_millis(2_000),
+            "a dead tcpdump is not waited for: {elapsed:?}"
+        );
+        let (missing, _) = run("/usr/bin/timeout 5 /nonexistent/polaris-tcpdump", 3_000);
+        assert_eq!(missing, Err("no_such_file"));
+        let (silent, _) = run("exit 1", 3_000);
+        assert_eq!(silent, Err("exited_silent"));
+        let (slow, _) = run("sleep 3", 300);
+        assert_eq!(slow, Err("timeout"));
+    }
+
+    /// 0.39.17 — l'événement porte le code inchangé et la classe ; le code
+    /// rendu au web reste exactement `IMS_CALL_CAPTURE_NOT_READY`.
+    #[test]
+    fn capture_error_detail_carries_code_and_class_only_0_39_17() {
+        assert_eq!(
+            capture_error_detail("IMS_CALL_CAPTURE_NOT_READY#permission_denied"),
+            json!({"error": "IMS_CALL_CAPTURE_NOT_READY", "error_class": "permission_denied"})
+        );
+        assert_eq!(
+            capture_error_detail("N2_QOS_CAPTURE_NOT_READY#timeout"),
+            json!({"error": "N2_QOS_CAPTURE_NOT_READY", "error_class": "timeout"})
+        );
+        assert_eq!(
+            capture_error_detail("IMS_CALL_CAPTURE_FAILED"),
+            json!({"error": "IMS_CALL_CAPTURE_FAILED"})
+        );
+        // Une classe hors liste n'est jamais publiée.
+        assert_eq!(
+            capture_error_detail("N2_QOS_CAPTURE_NOT_READY#/dev/shm/x 10.0.0.1"),
+            json!({"error": "N2_QOS_CAPTURE_NOT_READY"})
+        );
+        assert_eq!(
+            capture_error_code("IMS_CALL_CAPTURE_NOT_READY#apparmor"),
+            "IMS_CALL_CAPTURE_NOT_READY"
+        );
+        assert_eq!(
+            capture_error_code("IMS_CALL_CAPTURE_FAILED"),
+            "IMS_CALL_CAPTURE_FAILED"
+        );
     }
 
     /// 0.39.16 (cœur #13 7380428658 §3 ; CLAUDE1 7380223173) — une capture
