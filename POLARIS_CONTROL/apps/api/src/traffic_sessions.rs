@@ -239,10 +239,24 @@ impl TrafficSessionManager {
 
     /// 0.39.14 (r3) — identifiants des plus anciennes sessions terminées au
     /// delà de `keep` sessions terminées, de la plus ancienne à la plus
-    /// récente. Preuve : aucune.
+    /// récente. Une session en cours n'est jamais rendue.
     pub fn terminal_overflow(&self, keep: usize) -> Vec<String> {
-        let _ = keep;
-        Vec::new()
+        let sessions = self.sessions.lock().unwrap();
+        let order = self.order.lock().unwrap();
+        let terminal = order
+            .iter()
+            .filter(|id| {
+                sessions.get(*id).is_some_and(|session| {
+                    matches!(
+                        session.state,
+                        SessionState::Completed | SessionState::Stopped | SessionState::Failed
+                    )
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let excess = terminal.len().saturating_sub(keep);
+        terminal.into_iter().take(excess).collect()
     }
 
     /// 0.39.14 (r3) — la session et ses échantillons, pour l'archive.

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.39.14 — polled routes stop re-allocating: paged History, cached LTE status, bounded traffic sessions, History polled only on its page (order #13 7366502077)
+
+- Control grows by about 35 MB per 15 min **without any job** (ANR2 7365941076). The code inventories of CLAUDE1 and CLAUDE2 agree that no collection grows at rest, so the growth comes from what runs at rest: the UI polling. Mechanism hypothesis: large transient allocations the heap does not return. This lot removes them from the two candidate routes, whatever the verdict of the observation.
+- **(r1) `GET /scenarios/history` paged.**
+  - `?limit=`, 50 by default, capped at `MAX_HISTORY_IN_MEMORY`. The most recent records are returned in history order, with `total` and `limit`.
+  - The body is written record by record (`history_response_body`), each one cleaned in turn: the whole History is no longer cloned in one block.
+  - **The GET no longer refreshes or persists**: `/scenarios/status`, polled every 2 s, already does.
+- **(r2) LTE status cached.**
+  - `LteStatusCache`: TTL 5 s, a single computation in flight (`flight`), the others re-read its result. It serves the polled routes `/lte/status`, `/lte/profiles/…`, `/capabilities`, `/lab`, `/nodes` and `/ues`.
+  - Each computation ran several `docker logs --tail 400` and `docker exec` calls. The LTE gestures (`start/stop_lte_component`, `ensure_lte_attached`) still read the fresh status, and starting or stopping a component empties the cache.
+  - The `docker logs` reads were already bounded (`--tail 400`/`--tail 200`).
+  - Declared: an error is cached too, for 5 s.
+- **(r3) `TrafficSessionStore` bounded.**
+  - At most 256 **finished** sessions are kept in memory. The oldest are appended, with their samples, to `traffic-sessions-archive.jsonl` (mode 0600). They leave memory only once the write has succeeded.
+  - A running session is never evicted, and nothing is deleted.
+- **(r4) UI.** The History is polled (10 s) **only on the History page**. The Console reads its last 4 runs once (`?limit=4`).
+- Existing tests adapted, with reason: the seven direct calls `history(State(…)).await.0` go through `history_payload`, which asks for the widest page, since the handler now takes the query and returns a body. Their assertions are unchanged.
+- Guards, red at the proof `test(control): proof 0.39.14`:
+  - `history_response_serves_the_most_recent_page_0_39_14`;
+  - `history_polling_stays_under_a_memory_ceiling_0_39_14`: in a **separate process**, 2,000 responses on 256 records of 300 steps, with peak growth under 16 MiB;
+  - `lte_status_is_cached_and_computed_once_in_flight_0_39_14`;
+  - `terminal_traffic_sessions_are_bounded_and_archived_0_39_14`;
+  - `historyQuery.test.ts`.
+
 ## 0.39.13 — Control no longer accumulates memory: bounded history, streamed persistence, audit read as a stream (order #13 7365264236)
 
 - Acceptance run of 0.39.11 (ANR2 7365028484, 7365109202): `polaris-control` was killed by the OOM killer twice, at 01:33Z and 01:45Z. The `anon-rss` was about 200 MB for a `MemoryMax` of 256 MiB, on unrelated scenarios (a 1 MiB transfer included). This is Control's own memory, so any job could be cut. Causes traced in the code (CLAUDE2 7365038446, CLAUDE1 7365064047, 7365139809).

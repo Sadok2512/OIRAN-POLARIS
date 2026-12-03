@@ -179,23 +179,24 @@ export function useScenarioRuntime() {
 }
 
 /** 0.39.14 (r4) (cœur OIRAN-POLARIS #13 7366502077) — `poll`: re-read every
- * 10 s (History page only); `limit`: page size asked of the server. Proof:
- * same query for every caller, as before. */
+ * 10 s (History page only); `limit`: page size asked of the server (default:
+ * the server's page of 50). */
 export interface ScenarioHistoryOptions {
   poll?: boolean;
   limit?: number;
 }
 
 export function scenarioHistoryPath(options: ScenarioHistoryOptions = {}): string {
-  void options;
-  return '/scenarios/history';
+  return options.limit ? `/scenarios/history?limit=${options.limit}` : '/scenarios/history';
 }
 
 export function scenarioHistoryQuery(options: ScenarioHistoryOptions = {}) {
   return {
-    queryKey: ['polaris', 'scenario-history'],
+    queryKey: options.limit
+      ? ['polaris', 'scenario-history', options.limit]
+      : ['polaris', 'scenario-history'],
     queryFn: () => polarisApi<ScenarioList>(scenarioHistoryPath(options)),
-    refetchInterval: 10_000 as number | false,
+    refetchInterval: (options.poll ? 10_000 : false) as number | false,
   };
 }
 

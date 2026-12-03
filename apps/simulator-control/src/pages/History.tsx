@@ -3,7 +3,8 @@ import { EmptyState, ErrorState, LoadingSkeleton } from '@/ui/EmptyErrorLoading'
 import { useScenarioHistory } from '@/data/queries';
 
 export function HistoryPage() {
-  const history = useScenarioHistory();
+  // 0.39.14 (r4) — the only page that polls the History.
+  const history = useScenarioHistory({ poll: true });
 
   return (
     <>

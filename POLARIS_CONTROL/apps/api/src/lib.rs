@@ -5596,10 +5596,32 @@ impl LteStatusCache {
         }
     }
 
-    /// Preuve : calcule à chaque appel.
+    /// Valeur en cache si elle a moins de `ttl` ; sinon un seul appelant
+    /// calcule, les autres attendent puis relisent son résultat.
     fn get_or_compute(&self, compute: impl FnOnce() -> CachedLteStatus) -> CachedLteStatus {
-        let _ = (&self.ttl, &self.entry, &self.flight);
-        compute()
+        if let Some(value) = self.fresh() {
+            return value;
+        }
+        let _flight = self
+            .flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(value) = self.fresh() {
+            return value;
+        }
+        let value = compute();
+        if let Ok(mut entry) = self.entry.lock() {
+            *entry = Some((std::time::Instant::now(), value.clone()));
+        }
+        value
+    }
+
+    fn fresh(&self) -> Option<CachedLteStatus> {
+        let entry = self.entry.lock().ok()?;
+        entry
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < self.ttl)
+            .map(|(_, value)| value.clone())
     }
 
     fn invalidate(&self) {
@@ -10944,30 +10966,35 @@ async fn history(
         .limit
         .unwrap_or(HISTORY_PAGE_DEFAULT)
         .clamp(1, MAX_HISTORY_IN_MEMORY);
-    let mut runtime = state.runtime.lock().unwrap();
-    if refresh_runtime_with_state(&state, &mut runtime) {
-        persist_runtime(&state, &runtime);
-    }
+    // 0.39.14 (r1) — un GET ne rafraîchit ni ne persiste : `/scenarios/status`
+    // (sondé toutes les 2 s) le fait déjà.
+    let runtime = state.runtime.lock().unwrap();
     let body = history_response_body(&runtime.history, limit, &error_summary);
     drop(runtime);
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-/// 0.39.14 (r1) — corps de `GET /scenarios/history`. Preuve : tout
-/// l'historique, cloné puis sérialisé d'un bloc, `limit` ignoré.
+/// 0.39.14 (r1) — corps de `GET /scenarios/history` : les `limit` plus
+/// récents, dans l'ordre de l'historique, chacun nettoyé puis sérialisé à
+/// son tour ; jamais tout l'historique cloné d'un bloc.
 fn history_response_body(history: &[Value], limit: usize, error_summary: &[Value]) -> Vec<u8> {
-    let _ = limit;
-    let items = history
-        .iter()
-        .map(sanitize_history_record)
-        .collect::<Vec<_>>();
-    serde_json::to_vec(&json!({
-        "items": items,
-        "total": history.len(),
-        "source": "controller registry",
-        "error_summary": error_summary
-    }))
-    .unwrap_or_default()
+    let start = history.len().saturating_sub(limit);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"{\"items\":[");
+    for (index, record) in history[start..].iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        let _ = serde_json::to_writer(&mut out, &sanitize_history_record(record));
+    }
+    out.extend_from_slice(b"],\"total\":");
+    out.extend_from_slice(history.len().to_string().as_bytes());
+    out.extend_from_slice(b",\"limit\":");
+    out.extend_from_slice(limit.to_string().as_bytes());
+    out.extend_from_slice(b",\"source\":\"controller registry\",\"error_summary\":");
+    let _ = serde_json::to_writer(&mut out, error_summary);
+    out.push(b'}');
+    out
 }
 
 fn sanitize_history_record(record: &Value) -> Value {

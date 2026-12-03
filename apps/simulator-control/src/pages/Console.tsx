@@ -109,7 +109,8 @@ export function ConsolePage() {
   const ues = useUes();
   const nodes = useNodes();
   const runtime = useScenarioRuntime();
-  const history = useScenarioHistory();
+  // 0.39.14 (r4) — the last 4 runs, read once; never polled in the background.
+  const history = useScenarioHistory({ limit: 4 });
   const health = useSystemHealth();
 
   const loading = lab.isLoading && ues.isLoading && nodes.isLoading;
