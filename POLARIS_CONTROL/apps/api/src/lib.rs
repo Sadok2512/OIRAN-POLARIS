@@ -10069,6 +10069,7 @@ fn requires_ims(step: &ResolvedStep) -> bool {
 fn scenario_execution_message(reason: &str) -> &'static str {
     match reason {
         "IMS_NOT_AVAILABLE" => "Non exécutable : IMS non disponible au lab.",
+        "IMS_DNN_NOT_SUBSCRIBED" => "Non exécutable : abonné sans DNN ims.",
         "DL_SENDER_NOT_AVAILABLE" => "Brouillon non exécutable : émetteur DN indisponible.",
         "UL_RECEIVER_NOT_AVAILABLE" => "Brouillon non exécutable : récepteur DN indisponible.",
         "SCENARIO_BACKEND_REQUIRED" => "Brouillon non exécutable : prérequis backend manquant.",
@@ -12065,6 +12066,9 @@ async fn ues(
         )
     });
     let (shared_observation, owned_observations) = observed;
+    // 0.39.15 (C2b) — par UE, l'abonné sert-il `ims` ? Lecture en cache,
+    // faite avant le verrou du contrôleur (aucun verrou tenu sur `.await`).
+    let ims_subscribed = ims_subscribed_ue_ids_blocking(&state, false).await;
     let managed_profiles = state
         .profile_registry
         .lock()
@@ -12262,6 +12266,7 @@ async fn ues(
                 "ownership":if shared {"SHARED_PROTECTED"} else {"POLARIS_CONTROLLER"},
                 "subscriber_identity": subscriber_identity,
                 "authentication_material": "PROTECTED",
+                "ims_subscribed": ims_subscribed.contains(&profile.ue_id),
                 "scenario_id":managed.and_then(|record|record.scenario_id.clone()),
                 "auto_run_scenario":managed.is_some_and(|record|record.auto_run_scenario),
                 "control_authorized":control_authorized,
@@ -17296,6 +17301,68 @@ fn subscriber_serves_ims(subscriber: &subscriber_provisioning::SubscriberRecord)
     subscriber.dnns.iter().any(|dnn| dnn == "ims")
 }
 
+/// 0.39.15 (C2b) — durée de vie de la lecture publiée par `/ues`, sondé
+/// toutes les 10 s : au plus une lecture des abonnés par 30 s.
+const IMS_SUBSCRIPTION_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 0.39.15 (C2b) (cœur #13 7378494483) — UE dont l'abonné sert le DNN
+/// `ims`, par la même source que la vue d'un profil (`ims.configured`) :
+/// identité du profil, puis `subscriber_backend.lookup_many`. Une lecture
+/// impossible ne rend aucun UE (refus prudent). `fresh` : le départ relit ;
+/// `/ues` se contente d'une lecture de moins de `IMS_SUBSCRIPTION_TTL`.
+fn ims_subscribed_ue_ids(state: &AppState, fresh: bool) -> BTreeSet<String> {
+    if let Some(subscribed) = &state.ims_subscribed_override {
+        return subscribed.clone();
+    }
+    if !fresh {
+        if let Ok(cache) = state.ims_subscription_cache.lock() {
+            if let Some((read_at, subscribed)) = cache.as_ref() {
+                if read_at.elapsed() < IMS_SUBSCRIPTION_TTL {
+                    return subscribed.clone();
+                }
+            }
+        }
+    }
+    let records = state
+        .profile_registry
+        .lock()
+        .map(|registry| registry.profiles.clone())
+        .unwrap_or_default();
+    let identities = records
+        .iter()
+        .filter_map(|record| {
+            state
+                .profile_store
+                .subscriber_imsi(record)
+                .ok()
+                .map(|imsi| (record.profile.ue_id.clone(), imsi))
+        })
+        .collect::<Vec<_>>();
+    let imsis = identities
+        .iter()
+        .map(|(_, imsi)| imsi.clone())
+        .collect::<Vec<_>>();
+    let Ok(subscribers) = state.subscriber_backend.lookup_many(&imsis) else {
+        return BTreeSet::new();
+    };
+    let subscribed = identities
+        .into_iter()
+        .filter(|(_, imsi)| subscribers.get(imsi).is_some_and(subscriber_serves_ims))
+        .map(|(ue_id, _)| ue_id)
+        .collect::<BTreeSet<_>>();
+    if let Ok(mut cache) = state.ims_subscription_cache.lock() {
+        *cache = Some((std::time::Instant::now(), subscribed.clone()));
+    }
+    subscribed
+}
+
+async fn ims_subscribed_ue_ids_blocking(state: &Arc<AppState>, fresh: bool) -> BTreeSet<String> {
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || ims_subscribed_ue_ids(&state, fresh))
+        .await
+        .unwrap_or_default()
+}
+
 fn voice_status_value(state: &AppState) -> Value {
     let profiles = state
         .multi_ue
@@ -17405,6 +17472,21 @@ async fn start_scenario(
             Ok(value) => value,
             Err(error) => return scenario_definition_error(error).into_response(),
         };
+        // 0.39.15 (C2b) (cœur #13 7378494483) — prérequis par UE : l'abonné
+        // de chaque UE doit servir le DNN `ims`, relu au départ.
+        if resolved.iter().any(requires_ims) {
+            let subscribed = ims_subscribed_ue_ids_blocking(&state, true).await;
+            if input.ue_ids.iter().any(|ue_id| !subscribed.contains(ue_id)) {
+                return (
+                    StatusCode::LOCKED,
+                    Json(json!({
+                        "error":"IMS_DNN_NOT_SUBSCRIBED",
+                        "message":scenario_execution_message("IMS_DNN_NOT_SUBSCRIBED")
+                    })),
+                )
+                    .into_response();
+            }
+        }
         if resolved.iter().any(|step| step.step_type == "voice_call") && input.ue_ids.len() != 2 {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,

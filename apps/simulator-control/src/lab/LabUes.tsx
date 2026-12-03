@@ -13,7 +13,7 @@ import { useCreateLiveGrant } from '@/data/liveGrantApi';
 import type { UeState } from '@/data/polarisTypes';
 import type { WireScenarioDefinition } from '@/scenarios/wireCodec';
 import { enterQuiet, leaveQuiet } from '@/data/quietMode';
-import { Badge, isTestDefinition, needsTwoUes, reasonFr, stepsSummary, type Tone } from './labShared';
+import { Badge, isTestDefinition, needsTwoUes, reasonFr, requiresIms, stepsSummary, type Tone } from './labShared';
 
 type Row = UeState & {
   subscriber_identity?: string | null;
@@ -53,6 +53,10 @@ export function ueIncompatibility(
     ims_subscribed?: boolean | null;
   },
 ): string {
+  // 0.39.15 (C2b) (cœur #13 7378494483) — an IMS scenario needs the `ims`
+  // DNN on this UE's subscriber; the server refuses the start otherwise
+  // (`IMS_DNN_NOT_SUBSCRIBED`).
+  if (row.ims_subscribed === false && requiresIms(d)) return 'Abonné sans DNN ims';
   const first = (d.steps ?? [])[0]?.type;
   const running = row.process_state === 'RUNNING' || row.registration_state === 'REGISTERED';
   if ((first === 'traffic_ul' || first === 'traffic_dl') && !(running && row.pdu_session === 'ACTIVE')) {

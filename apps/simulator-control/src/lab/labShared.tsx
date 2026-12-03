@@ -46,6 +46,7 @@ export function reasonFr(code: string | null | undefined): string {
     UE_CONTROL_VALIDATION_REQUIRED: 'Autorisation live demandée au lancement',
     UE_NOT_RUNNING: 'UE arrêté',
     SUBSCRIBER_NOT_PROVISIONED: 'Abonné absent d’Open5GS',
+    IMS_DNN_NOT_SUBSCRIBED: 'Abonné sans DNN ims',
     GNB_STOPPED_CONTEXT_AMBIGUOUS:
       'Arrêt incomplet : demande à un agent lab de redémarrer le gNB quand aucun UE n’est actif',
   };
@@ -56,6 +57,21 @@ export function reasonFr(code: string | null | undefined): string {
  * never offered to the operator, on any lab page. Shared, not copied. */
 export function isTestDefinition(d: Pick<WireScenarioDefinition, 'id'>): boolean {
   return d.id.startsWith('anr2-') || d.id.startsWith('test-');
+}
+
+/** 0.39.15 (C2b) — the definition needs IMS: a `pdu_establish` on the `ims`
+ * DNN, an `ims_register` or a `voice_call`, at any depth (server
+ * `requires_ims`). */
+export function requiresIms(def: Pick<WireScenarioDefinition, 'steps'>): boolean {
+  const walk = (steps: WireScenarioStep[]): boolean =>
+    steps.some(
+      (s) =>
+        s.type === 'ims_register' ||
+        s.type === 'voice_call' ||
+        (s.type === 'pdu_establish' && (s.parameters?.dnn as { fixed?: unknown } | undefined)?.fixed === 'ims') ||
+        (s.steps ? walk(s.steps) : false),
+    );
+  return walk(def.steps ?? []);
 }
 
 /** Scenario needs two UEs (voice call) → not runnable from a single UE row. */

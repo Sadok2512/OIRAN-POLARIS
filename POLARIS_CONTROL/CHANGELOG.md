@@ -8,8 +8,18 @@
   - In `/capabilities`, `ims_register` is executable on the prerequisites. `voice_call` also requires voice to be available (200 observed); otherwise it stays 423 `IMS_NOT_AVAILABLE`.
   - At run time, `voice_call` still requires both UEs to be registered in the same job (`IMS_CALL_REQUIRES_REGISTERED_UES`).
   - Declared:
-    - the subscriber holding the `ims` DNN is not checked here, since it depends on the UE: Open5GS refuses the PDU, and the step reports that refusal;
+    - the subscriber holding the `ims` DNN, which depends on the UE, is checked by (C2b) below;
     - the prerequisite check costs one `docker inspect` per list, assignment, start or `/capabilities` call, where `ims_available` used to be read from memory.
+- **(C2b) Per-UE prerequisite: the UE's subscriber serves the `ims` DNN** (order 7378494483). This was missing from the first head (`e117f18`), even though the C2 order listed it.
+  - Source: the same as the `ims.configured` field of a UE profile view: the profile's identity, then `subscriber_backend.lookup_many`, then `subscriber_serves_ims`, now shared with that view.
+  - Start: a definition that requires IMS is refused, 423 `IMS_DNN_NOT_SUBSCRIBED` (« Non exécutable : abonné sans DNN ims. »), if one of its UEs does not have the DNN. It is re-read at each start.
+  - `/ues`: each item carries `ims_subscribed`, read at most once every 30 s (`IMS_SUBSCRIPTION_TTL`, since `/ues` is polled every 10 s), before the controller lock.
+  - « UE du lab »: on that UE's row, an IMS scenario is greyed with « Abonné sans DNN ims » (`ueIncompatibility`, `requiresIms` at any depth).
+  - Declared:
+    - a subscriber read that fails returns no UE, so IMS is refused, which is the prudent side;
+    - after a DNN is added in Open5GS, the row greys out for up to 30 s more, while the start already reads the new state;
+    - the assignment of a scenario to a profile does not check this prerequisite.
+  - Guards, red at the proof `test(control): proof 0.39.15 (3)`: `ims_definitions_need_the_ims_dnn_on_each_ue_subscriber_0_39_15` (start, `/ues`, shared predicate), and in `lab.test.tsx`, « greys an IMS scenario on a UE whose subscriber lacks the ims DNN ».
 - **(C1) SIP client name and AoR derived from the UE profile id.** `UE-02` gives `sip-ue-02` and `ue02`, and `UE-<1 to 4 digits>` is accepted. Before, only `UE-201` and `UE-05` were allowed, and UE-02 and UE-03 got `IMS_UE_NOT_AUTHORIZED`. Names already in service are unchanged. Kamailio ims-lite accepts any AoR in its domain (SOP §3).
 - **Register refusal read from the status line** (CLAUDE1 7376877433 (b)). Success is detected as before. A refusal now comes only from the code of a registration status line (`{0/UDP/v4} 401 …` or `403 …`). Before, any "401" in the client log, such as a port or an address, ended the REGISTER as refused.
   - **The refusal is concluded only at the 30 s deadline** (order 7377435423, CLAUDE1 7377432602). `docker logs` is cumulative, so a 401 challenge, if baresip logs it, stays visible until the 200 arrives. Success stays immediate.
