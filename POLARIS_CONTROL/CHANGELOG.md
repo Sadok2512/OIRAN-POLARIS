@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.39.21 — tcpdump without « -Z root », pcap written through a file Control opens; class « crashed » for SIGSEGV / SIGABRT / SIGBUS (order #13 7391974670 §3)
+
+- **The need.** The N2 and call captures die with `exit_signal=11` (ANR2 7391340238), in `libc.so.6`, with no coredump (7391433152). `-Z root` goes through `getpwnam` / `initgroups` in libc. It is the direct suspect, and it is useless since Control runs as root.
+- **`-Z root` removed** from both captures (`tcpdump_capture_options`, shared). Nothing else in the command changes: `-n -U -s 0 -i any`, same filters, same `timeout`, same `nsenter` for the call.
+- **Added, declared — why not the removal alone.** 0.39.16 had added `-Z root` because tcpdump **on this lab drops to its system user once the interface is open** (0.39.16 entry below). Without `-Z`, it would then fail to open its file in the 0700 root directory, and every capture would turn into `permission_denied`.
+  - So tcpdump now writes with **`-w -`** to its standard output.
+  - That output is a **file Control opens itself** (`capture_stdout`): new (`create_new`, never an existing file or a link), mode 0600, in the same 0700 tmpfs directory, same path.
+  - A process that drops its privileges keeps writing to the inherited descriptor. The file is removed on spawn failure, as on the other failure paths (unchanged).
+- **Declared, OPEN.** A tcpdump built with a default user (`--with-user`) still calls `getpwnam` / `initgroups` for that user, even without `-Z`. If the crash comes from that lookup and not from `-Z root` itself, 0.39.21 does not remove it. The ANR2 diagnostic (b) / (b′) decides; CLAUDE1 asked for `/etc/os-release` as well (7391994325).
+- **Class `crashed`.** SIGSEGV (11), SIGABRT (6) and SIGBUS (7) replace the generic `exited` and `exited_silent`. A class read on stderr is kept. `exit_signal` is published as before. GNU `timeout` re-raises tcpdump's signal on itself, so the signal is tcpdump's.
+- Guards, red at the proof `test(control): proof 0.39.21` (module `capture_crash_and_privileges_0_39_21`):
+  - the options carry no `-Z` and no user;
+  - a process writing to `capture_stdout` fills the private file, which is 0600, and an existing file is refused;
+  - SEGV, ABRT and BUS give `crashed`, SIGKILL and code 3 do not, and a stderr class is kept; `capture_error_detail` publishes `crashed` with `exit_signal: 11`;
+  - a real child killed by SIGSEGV gives `signal:11`, then `crashed`.
+- Versions: 0.39.20 → 0.39.21. The API and web version lines move together, and `Cargo.lock` is edited by hand on one line, to be checked with `--locked`. The web is unchanged and shows the new class through `captureFailureText` (0.39.20).
+
 ## 0.39.20 — « Appeler… » on each UE row of /simulator/lab/ues; capture failures show class and exit; « QoS N2 (démarrage) » (order #13 7391115740 §3, audit CLAUDE1 7391171849)
 
 - **Web only.** The API is unchanged: its version follows the web, and `Cargo.lock` is edited by hand on one line, to be checked with `--locked`.

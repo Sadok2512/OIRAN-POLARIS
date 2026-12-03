@@ -16135,7 +16135,7 @@ fn capture_path(dir: &std::path::Path, kind: &str, ue_id: &str) -> std::path::Pa
 /// 0.39.17 (cœur OIRAN-POLARIS #13 7382223291 §1) — classe de la 1re erreur
 /// de tcpdump quand « listening on » n'arrive pas. Seule la classe sort,
 /// jamais la ligne (elle porte chemins, interfaces et adresses).
-const CAPTURE_ERROR_CLASSES: [&str; 14] = [
+const CAPTURE_ERROR_CLASSES: [&str; 15] = [
     "apparmor",
     "permission_denied",
     "no_such_device",
@@ -16151,6 +16151,8 @@ const CAPTURE_ERROR_CLASSES: [&str; 14] = [
     "exited",
     "exited_silent",
     "timeout",
+    // 0.39.21 (cœur #13 7391974670 §3) — SIGSEGV, SIGABRT ou SIGBUS.
+    "crashed",
 ];
 
 fn tcpdump_error_class(first_error: Option<&str>, exited: bool) -> &'static str {
@@ -16270,29 +16272,45 @@ fn classify_lines(lines: &[String], exited: bool) -> &'static str {
 
 /// 0.39.21 (cœur OIRAN-POLARIS #13 7391974670 §3) — options communes des
 /// captures N2 et d'appel.
+/// Sans `-Z root` (0.39.16) : `-Z` passe par `getpwnam` / `initgroups` dans
+/// la libc, où tcpdump plante au lab (SIGSEGV, ANR2 7391340238 et
+/// 7391433152). Le pcap sort par `-w -` dans un fichier ouvert par Control
+/// (`capture_stdout`) : si tcpdump passe à son utilisateur système après
+/// l'ouverture de l'interface, il écrit encore dans ce descripteur hérité.
 fn tcpdump_capture_options() -> Vec<String> {
-    [
-        "-n", "-U",
-        // 0.39.16 — sans abandon de privilèges : le fichier est
-        // ouvert dans le répertoire 0700 de Control.
-        "-Z", "root", "-s", "0", "-i", "any",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
+    ["-n", "-U", "-s", "0", "-i", "any"]
+        .into_iter()
+        .map(String::from)
+        .collect()
 }
 
 /// 0.39.21 — la sortie standard de la capture.
+/// Fichier neuf (`create_new`, jamais un fichier existant ni un lien), 0600,
+/// ouvert par Control dans son répertoire 0700, donné à tcpdump comme
+/// sortie standard.
 fn capture_stdout(path: &std::path::Path) -> Result<Stdio, String> {
-    let _ = path;
-    Ok(Stdio::null())
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map(Stdio::from)
+        .map_err(|_| "CAPTURE_FILE_UNAVAILABLE".to_string())
 }
 
 /// 0.39.21 (cœur #13 7391974670 §3, CLAUDE1 7391364815) — classe d'une
 /// capture qui s'est terminée sur un signal de plantage.
+/// SIGSEGV (11), SIGABRT (6) et SIGBUS (7) remplacent les classes génériques
+/// `exited` et `exited_silent` ; une classe lue sur stderr reste. GNU
+/// `timeout` relève sur lui-même le signal de tcpdump : c'est bien le sien.
 fn crash_class(class: &'static str, exit: Option<&str>) -> &'static str {
-    let _ = exit;
-    class
+    let crashed = matches!(exit, Some("signal:11" | "signal:6" | "signal:7"));
+    if crashed && matches!(class, "exited" | "exited_silent") {
+        "crashed"
+    } else {
+        class
+    }
 }
 
 /// 0.39.19 — code de sortie d'une capture qui s'est terminée seule :
@@ -16403,8 +16421,9 @@ impl CallPcap {
         ];
         args.extend(tcpdump_capture_options());
         args.extend([
+            // 0.39.21 — sur la sortie standard, un fichier ouvert par Control.
             "-w".into(),
-            path.to_string_lossy().into_owned(),
+            "-".into(),
             "host".into(),
             ip.into(),
             "and".into(),
@@ -16415,7 +16434,10 @@ impl CallPcap {
             .stdout(capture_stdout(&path).map_err(|_| "IMS_CALL_CAPTURE_FAILED")?)
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|_| "IMS_CALL_CAPTURE_FAILED")?;
+            .map_err(|_| {
+                let _ = fs::remove_file(&path);
+                "IMS_CALL_CAPTURE_FAILED"
+            })?;
         // Wait for "listening on", then keep draining stderr in the background
         // (the final statistics arrive there on exit).
         let stderr = child.stderr.take().ok_or("IMS_CALL_CAPTURE_FAILED")?;
@@ -16660,8 +16682,9 @@ impl N2QosCapture {
         let mut args = vec![(timeout_s + 15).to_string(), "/usr/bin/tcpdump".into()];
         args.extend(tcpdump_capture_options());
         args.extend([
+            // 0.39.21 — sur la sortie standard, un fichier ouvert par Control.
             "-w".into(),
-            path.to_string_lossy().into_owned(),
+            "-".into(),
             "sctp".into(),
             "port".into(),
             "38412".into(),
@@ -16671,7 +16694,10 @@ impl N2QosCapture {
             .stdout(capture_stdout(&path).map_err(|_| "N2_QOS_CAPTURE_UNAVAILABLE".to_string())?)
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|_| "N2_QOS_CAPTURE_UNAVAILABLE".to_string())?;
+            .map_err(|_| {
+                let _ = fs::remove_file(&path);
+                "N2_QOS_CAPTURE_UNAVAILABLE".to_string()
+            })?;
         let stderr = child.stderr.take().ok_or("N2_QOS_CAPTURE_UNAVAILABLE")?;
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {

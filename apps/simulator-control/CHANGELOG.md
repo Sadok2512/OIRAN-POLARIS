@@ -1,5 +1,9 @@
 # @telecom/simulator-control — Changelog
 
+## 0.39.21 — 2026-12-03 — version alignée sur l'API
+
+- Aucun changement web. Voir `POLARIS_CONTROL/CHANGELOG.md` 0.39.21 : captures sans `-Z root`, classe `crashed`, affichée telle quelle par « Dernier run ».
+
 ## 0.39.20 — 2026-12-03 — « Appeler… » sur la ligne d'UE
 
 - Voir `POLARIS_CONTROL/CHANGELOG.md` 0.39.20 : bouton « Appeler… » par UE, appelés éligibles seulement, même appel d'API que « Scénarios » (`labCall.ts`), classe et sortie des échecs de capture, « QoS N2 (démarrage) ».
