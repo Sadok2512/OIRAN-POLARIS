@@ -12880,6 +12880,49 @@ mod tests {
         assert_eq!(provenance["source_file"], "capture://REDACTED.pcapng");
     }
 
+    /// 2.28.0-p0 (cœur #13 7381796968 §1-2 ; CLAUDE1 7381874511) — pendant
+    /// la publication continue (verrou mémoire tenu en écriture), le détail
+    /// d'un event connu est servi depuis la génération publiée : 200, sur le
+    /// routeur réel, pour deux requêtes concurrentes (détail et provenance).
+    /// Un id inconnu répond 503 `HEAVY_WORK_IN_PROGRESS` tant que le repli
+    /// PFCP, qui parcourt plusieurs call flows, ne peut pas tourner ; jamais
+    /// un 404 trompeur. Libéré, il répond 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn event_detail_is_served_during_continuous_publication_p0() {
+        let fixture = state();
+        let raw = flow_value_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let event_id = raw["events"][0]["event_id"].as_str().unwrap().to_owned();
+        let app = router(fixture.clone(), None);
+        let publication = fixture.inner.capture_manager.heavy_memory_enter();
+        let (detail, provenance) = tokio::join!(
+            app.clone()
+                .oneshot(req(&format!("/api/v1/events/{event_id}"), false)),
+            app.clone()
+                .oneshot(req(&format!("/api/v1/events/{event_id}/provenance"), false)),
+        );
+        let detail = detail.unwrap();
+        let provenance = provenance.unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        assert_eq!(provenance.status(), StatusCode::OK);
+        assert!(json_body(detail).await.to_string().contains(&event_id));
+        let unknown = app
+            .clone()
+            .oneshot(req("/api/v1/events/evt-unknown-p0", false))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_body(unknown).await["error"]["code"],
+            "HEAVY_WORK_IN_PROGRESS"
+        );
+        drop(publication);
+        let unknown = app
+            .oneshot(req("/api/v1/events/evt-unknown-p0", false))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn raw_read_routes_remove_identity_material_for_viewer_and_operator() {
         let fixture = state();
