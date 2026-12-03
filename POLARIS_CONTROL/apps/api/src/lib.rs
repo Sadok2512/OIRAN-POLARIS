@@ -174,8 +174,9 @@ pub struct AppState {
     compose_model_override: Option<Result<String, String>>,
     /// 0.39.15 (C2) — tests : prérequis IMS imposés, sans `docker inspect`.
     ims_prerequisites_override: Option<Result<(), String>>,
-    /// 0.39.15 (C2b) — tests : UE dont l'abonné sert `ims`, imposés.
-    ims_subscribed_override: Option<BTreeSet<String>>,
+    /// 0.39.15 (C2b) — tests : UE dont l'abonné sert `ims`, ou l'échec de
+    /// lecture, imposés.
+    ims_subscribed_override: Option<Result<BTreeSet<String>, String>>,
     /// 0.39.15 (C2b) — UE servis en `ims`, avec l'instant de la lecture.
     ims_subscription_cache: Arc<Mutex<Option<(std::time::Instant, BTreeSet<String>)>>>,
 }
@@ -15967,6 +15968,37 @@ fn execute_voice_call(
     Ok(caller_measurements)
 }
 
+/// Répertoire des captures pcap transitoires (`CallPcap`, `N2QosCapture`).
+fn capture_dir() -> Result<std::path::PathBuf, String> {
+    Ok(std::env::temp_dir())
+}
+
+/// Prépare `dir` pour les captures transitoires.
+fn prepare_capture_dir(dir: &std::path::Path) -> Result<(), String> {
+    let _ = dir;
+    Ok(())
+}
+
+/// Type du système de fichiers qui porte `path`, lu dans `mountinfo`
+/// (`/proc/self/mountinfo`).
+fn mount_fstype(path: &std::path::Path, mountinfo: &str) -> Option<String> {
+    let _ = (path, mountinfo);
+    None
+}
+
+/// Chemin d'une capture transitoire de `kind` pour `ue_id` dans `dir`.
+fn capture_path(dir: &std::path::Path, kind: &str, ue_id: &str) -> std::path::PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let safe: String = ue_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    dir.join(format!("polaris-{kind}-{safe}-{stamp}.pcap"))
+}
+
 /// 0.36.3 — Per-UE call capture written to a pcap (no stdout pipe).
 struct CallPcap {
     child: std::process::Child,
@@ -16017,12 +16049,7 @@ impl CallPcap {
         .filter(|pid| *pid > 0)
         .ok_or("IMS_CALL_CAPTURE_FAILED")?
         .to_string();
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or_default();
-        let safe: String = ue_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-        let path = std::env::temp_dir().join(format!("polaris-call-{safe}-{stamp}.pcap"));
+        let path = capture_path(&capture_dir()?, "call", ue_id);
         let mut child = Command::new("/usr/bin/nsenter")
             .args([
                 "-t".to_string(),
@@ -16274,12 +16301,7 @@ fn decode_n2_psi_five_qis(path: &std::path::Path) -> Result<Vec<(Option<u32>, u8
 impl N2QosCapture {
     fn start(ue_id: &str, timeout_s: u64) -> Result<Self, String> {
         use std::io::{BufRead, BufReader};
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or_default();
-        let safe: String = ue_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-        let path = std::env::temp_dir().join(format!("polaris-n2qos-{safe}-{stamp}.pcap"));
+        let path = capture_path(&capture_dir()?, "n2qos", ue_id);
         let mut child = Command::new("/usr/bin/timeout")
             .args([
                 (timeout_s + 15).to_string(),
@@ -16330,13 +16352,13 @@ impl N2QosCapture {
             .status();
         for _ in 0..20 {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
-                return Ok(self.path);
+                return Ok(std::mem::take(&mut self.path));
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        Ok(self.path)
+        Ok(std::mem::take(&mut self.path))
     }
 }
 
@@ -17311,8 +17333,8 @@ const IMS_SUBSCRIPTION_TTL: std::time::Duration = std::time::Duration::from_secs
 /// impossible ne rend aucun UE (refus prudent). `fresh` : le départ relit ;
 /// `/ues` se contente d'une lecture de moins de `IMS_SUBSCRIPTION_TTL`.
 fn ims_subscribed_ue_ids(state: &AppState, fresh: bool) -> BTreeSet<String> {
-    if let Some(subscribed) = &state.ims_subscribed_override {
-        return subscribed.clone();
+    if let Some(result) = &state.ims_subscribed_override {
+        return result.clone().unwrap_or_default();
     }
     if !fresh {
         if let Ok(cache) = state.ims_subscription_cache.lock() {
@@ -19895,7 +19917,7 @@ mod p0_tests {
             profile_configuration_override: Some(Ok("a".repeat(64))),
             compose_model_override: Some(Ok("c".repeat(64))),
             ims_prerequisites_override: Some(Err("IMS_PROXY_NOT_RUNNING".into())),
-            ims_subscribed_override: Some(BTreeSet::new()),
+            ims_subscribed_override: Some(Ok(BTreeSet::new())),
             ims_subscription_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -27710,7 +27732,7 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         ] {
             let mut test_state = state();
             test_state.ims_prerequisites_override = Some(Ok(()));
-            test_state.ims_subscribed_override = Some(subscribed.clone());
+            test_state.ims_subscribed_override = Some(Ok(subscribed.clone()));
             test_state
                 .multi_ue
                 .lock()
@@ -27773,6 +27795,135 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
                 );
             }
         }
+    }
+
+    /// 0.39.16 (cœur #13 7379947960) — les captures pcap transitoires
+    /// (`CallPcap`, `N2QosCapture`) restent en tmpfs, dans un répertoire
+    /// 0700 purgé de ses restes au premier usage. Une capture abandonnée sans
+    /// `finish`/`stop` (erreur, `?`) arrête son processus et supprime son
+    /// fichier.
+    #[test]
+    fn transient_captures_stay_in_a_private_tmpfs_and_are_removed_0_39_16() {
+        use std::os::unix::fs::PermissionsExt;
+        let mountinfo = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+25 22 0:23 / /dev/shm rw,nosuid,nodev shared:4 - tmpfs tmpfs rw\n\
+26 22 0:24 / /run rw,nosuid shared:5 - tmpfs tmpfs rw,size=1g\n";
+        assert_eq!(
+            mount_fstype(Path::new("/dev/shm/polaris-control-captures"), mountinfo).as_deref(),
+            Some("tmpfs")
+        );
+        assert_eq!(
+            mount_fstype(Path::new("/tmp/polaris-call.pcap"), mountinfo).as_deref(),
+            Some("ext4")
+        );
+        assert_eq!(
+            mount_fstype(Path::new("/dev/shmx/polaris-call.pcap"), mountinfo).as_deref(),
+            Some("ext4")
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "polaris-capture-guard-{}-{}",
+            std::process::id(),
+            TEST_ID.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let leftover = dir.join("polaris-call-UE-02-1.pcap");
+        fs::write(&leftover, b"leftover").unwrap();
+        fs::write(dir.join("keep.txt"), b"keep").unwrap();
+        prepare_capture_dir(&dir).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert!(!leftover.exists());
+        assert!(dir.join("keep.txt").exists());
+
+        let call = capture_path(&dir, "call", "UE-02");
+        fs::write(&call, b"pcap").unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let call_pid = child.id();
+        drop(CallPcap {
+            child,
+            path: call.clone(),
+            ip: "synthetic".into(),
+        });
+        assert!(!call.exists());
+        assert!(!Path::new(&format!("/proc/{call_pid}")).exists());
+
+        let n2 = capture_path(&dir, "n2qos", "UE-02");
+        fs::write(&n2, b"pcap").unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let n2_pid = child.id();
+        drop(N2QosCapture {
+            child,
+            path: n2.clone(),
+        });
+        assert!(!n2.exists());
+        assert!(!Path::new(&format!("/proc/{n2_pid}")).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 0.39.16 (CLAUDE1 7378746568 nit 1) — une lecture des abonnés
+    /// impossible est rapportée comme telle au départ
+    /// (`OPEN5GS_DATABASE_UNAVAILABLE`, 503), et non comme un abonné sans
+    /// DNN `ims` ; `/ues` ne publie alors aucun UE servi en `ims`.
+    #[tokio::test]
+    async fn ims_subscriber_read_failure_is_reported_as_database_unavailable_0_39_16() {
+        let mut test_state = state();
+        test_state.ims_prerequisites_override = Some(Ok(()));
+        test_state.ims_subscribed_override = Some(Err("OPEN5GS_DATABASE_UNAVAILABLE".into()));
+        test_state
+            .multi_ue
+            .lock()
+            .unwrap()
+            .configure_count(3)
+            .unwrap();
+        test_state.configuration.lock().unwrap().ue_count = 3;
+        test_state.scenario_catalog.lock().unwrap().definitions =
+            scenario_definitions::builtin_templates();
+        let application = app(test_state);
+        let (cookie, csrf) = login_session(&application, "operator-test", OPERATOR_PASSWORD).await;
+        let response = application
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/scenarios/start")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({"scenario_definition_id":"tpl-voice-short","ue_ids":["UE-02","UE-03"]})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"], "OPEN5GS_DATABASE_UNAVAILABLE");
+        let listed = application
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/ues")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let listed: Value =
+            serde_json::from_slice(&to_bytes(listed.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert!(listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["ims_subscribed"] == false));
     }
 
     /// 0.39.13 (m3) — audit synthétique de 50 Mio produit à la volée : aucun
