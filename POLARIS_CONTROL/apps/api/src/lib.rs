@@ -8345,10 +8345,35 @@ fn history_archive_path(job_state_path: &Path) -> PathBuf {
     job_state_path.with_extension("history-archive.jsonl")
 }
 
-/// 0.39.13 (m1) — garde l'historique sous `MAX_HISTORY_IN_MEMORY`. Preuve :
-/// inactif.
+/// 0.39.13 (m1) — garde l'historique sous `MAX_HISTORY_IN_MEMORY`. Les
+/// enregistrements en trop, les plus anciens, sont d'abord écrits nettoyés
+/// (`sanitize_history_record`, comme la persistance) en ajout dans
+/// l'archive ; ils ne quittent la mémoire que si l'écriture a réussi.
 fn bound_history(job_state_path: &Path, history: &mut Vec<Value>) {
-    let _ = (job_state_path, history.len());
+    if history.len() <= MAX_HISTORY_IN_MEMORY {
+        return;
+    }
+    let excess = history.len() - MAX_HISTORY_IN_MEMORY;
+    let archive = history_archive_path(job_state_path);
+    if let Some(parent) = archive.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let written = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&archive)
+        .and_then(|file| {
+            let mut out = std::io::BufWriter::new(file);
+            for record in &history[..excess] {
+                serde_json::to_writer(&mut out, &sanitize_history_record(record))?;
+                out.write_all(b"\n")?;
+            }
+            out.flush()
+        });
+    if written.is_ok() {
+        history.drain(..excess);
+    }
 }
 
 /// 0.39.13 (m1) — tout ajout à l'historique passe par ici.
@@ -8358,23 +8383,35 @@ fn push_history(state: &AppState, runtime: &mut ControlRuntime, record: Value) {
 }
 
 fn persist_runtime(state: &AppState, runtime: &ControlRuntime) {
-    let active = runtime.active.as_ref().map(job_json);
     // Defence in depth: never persist a History value before recursively
     // removing address and identity material. Existing files are not rewritten
     // merely by being read; the API applies the same guard on response.
-    let history = runtime
-        .history
-        .iter()
-        .map(sanitize_history_record)
-        .collect::<Vec<_>>();
-    let document = json!({"active":active,"history":history});
+    //
+    // 0.39.13 (m2) (cœur #13 7365264236) — écrit en flux, compact, un
+    // enregistrement nettoyé à la fois : la mémoire ne tient plus deux copies
+    // de tout l'historique plus un tampon `pretty`. Fichier temporaire puis
+    // renommage : un document tronqué ne remplace jamais le précédent.
     if let Some(parent) = state.job_state_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(
-        &state.job_state_path,
-        serde_json::to_vec_pretty(&document).unwrap_or_default(),
-    );
+    let temporary = state.job_state_path.with_extension("json.persist-tmp");
+    let written = fs::File::create(&temporary).and_then(|file| {
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(b"{\"active\":")?;
+        serde_json::to_writer(&mut out, &runtime.active.as_ref().map(job_json))?;
+        out.write_all(b",\"history\":[")?;
+        for (index, record) in runtime.history.iter().enumerate() {
+            if index > 0 {
+                out.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut out, &sanitize_history_record(record))?;
+        }
+        out.write_all(b"]}")?;
+        out.flush()
+    });
+    if written.is_ok() {
+        let _ = fs::rename(&temporary, &state.job_state_path);
+    }
 }
 
 const MAX_CPU_DECISIONS: usize = 256;
@@ -10831,13 +10868,15 @@ async fn scenario_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 async fn history(State(state): State<Arc<AppState>>) -> Json<Value> {
+    // 0.39.13 (m3) — l'audit est lu en flux, AVANT de prendre le verrou
+    // `runtime` : rien de lourd sous ce verrou.
+    let error_summary = fs::File::open(&state.audit_path)
+        .map(|file| aggregate_certified_errors_from_reader(std::io::BufReader::new(file)))
+        .unwrap_or_default();
     let mut runtime = state.runtime.lock().unwrap();
     if refresh_runtime_with_state(&state, &mut runtime) {
         persist_runtime(&state, &runtime);
     }
-    let error_summary = fs::read_to_string(&state.audit_path)
-        .map(|document| aggregate_certified_errors(&document))
-        .unwrap_or_default();
     let items = runtime
         .history
         .iter()
@@ -11150,46 +11189,67 @@ fn replace_address_tokens(
     output
 }
 
-/// 0.39.13 (m3) — agrégat des refus certifiés lu depuis un flux. Preuve :
-/// le flux est encore chargé en entier.
+/// 0.39.13 (m3) (cœur #13 7365264236) — agrégat des refus certifiés lu
+/// ligne par ligne : la mémoire tient une ligne et les groupes, jamais le
+/// fichier d'audit entier. Seules les lignes qui contiennent `http_refusal`
+/// sont décodées (les autres ne peuvent pas être de ce type).
 fn aggregate_certified_errors_from_reader<R: std::io::BufRead>(mut reader: R) -> Vec<Value> {
-    let mut document = String::new();
-    let _ = std::io::Read::read_to_string(&mut reader, &mut document);
-    aggregate_certified_errors(&document)
-}
-
-fn aggregate_certified_errors(document: &str) -> Vec<Value> {
-    let mut groups: BTreeMap<(String, String, String, u64), (u64, u64)> = BTreeMap::new();
-    for entry in document
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-    {
-        if entry["type"] != "http_refusal"
-            || !matches!(
-                entry["action"].as_str(),
-                Some("START_CERTIFIED_TRAFFIC" | "VALIDATE_CERTIFIED_TRAFFIC")
-            )
-            || !entry["error_code"].is_string()
-        {
+    let mut groups = CertifiedErrorGroups::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if !line.windows(12).any(|window| window == b"http_refusal") {
             continue;
         }
-        let raw_error_code = entry["error_code"].as_str().unwrap_or_default();
-        let error_code = safe_telemetry_code(raw_error_code);
-        let target_pseudonym = entry["target_pseudonym"]
-            .as_str()
-            .map(|value| safe_telemetry_reference("psn", value))
-            .unwrap_or_else(|| "UNRESOLVED".to_string());
-        let key = (
-            error_code,
-            target_pseudonym,
-            entry["action"].as_str().unwrap_or_default().to_string(),
-            entry["status"].as_u64().unwrap_or_default(),
-        );
-        let timestamp = entry["timestamp_epoch_s"].as_u64().unwrap_or_default();
-        let aggregate = groups.entry(key).or_insert((0, 0));
-        aggregate.0 = aggregate.0.saturating_add(1);
-        aggregate.1 = aggregate.1.max(timestamp);
+        let Ok(entry) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        add_certified_error(&mut groups, &entry);
     }
+    certified_error_groups(groups)
+}
+
+/// Forme sur texte, gardée pour les tests de l'agrégat.
+#[cfg(test)]
+fn aggregate_certified_errors(document: &str) -> Vec<Value> {
+    aggregate_certified_errors_from_reader(document.as_bytes())
+}
+
+type CertifiedErrorGroups = BTreeMap<(String, String, String, u64), (u64, u64)>;
+
+fn add_certified_error(groups: &mut CertifiedErrorGroups, entry: &Value) {
+    if entry["type"] != "http_refusal"
+        || !matches!(
+            entry["action"].as_str(),
+            Some("START_CERTIFIED_TRAFFIC" | "VALIDATE_CERTIFIED_TRAFFIC")
+        )
+        || !entry["error_code"].is_string()
+    {
+        return;
+    }
+    let raw_error_code = entry["error_code"].as_str().unwrap_or_default();
+    let error_code = safe_telemetry_code(raw_error_code);
+    let target_pseudonym = entry["target_pseudonym"]
+        .as_str()
+        .map(|value| safe_telemetry_reference("psn", value))
+        .unwrap_or_else(|| "UNRESOLVED".to_string());
+    let key = (
+        error_code,
+        target_pseudonym,
+        entry["action"].as_str().unwrap_or_default().to_string(),
+        entry["status"].as_u64().unwrap_or_default(),
+    );
+    let timestamp = entry["timestamp_epoch_s"].as_u64().unwrap_or_default();
+    let aggregate = groups.entry(key).or_insert((0, 0));
+    aggregate.0 = aggregate.0.saturating_add(1);
+    aggregate.1 = aggregate.1.max(timestamp);
+}
+
+fn certified_error_groups(groups: CertifiedErrorGroups) -> Vec<Value> {
     groups
         .into_iter()
         .map(

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.39.13 — Control no longer accumulates memory: bounded history, streamed persistence, audit read as a stream (order #13 7365264236)
+
+- Acceptance run of 0.39.11 (ANR2 7365028484, 7365109202): `polaris-control` was killed by the OOM killer twice, at 01:33Z and 01:45Z. The `anon-rss` was about 200 MB for a `MemoryMax` of 256 MiB, on unrelated scenarios (a 1 MiB transfer included). This is Control's own memory, so any job could be cut. Causes traced in the code (CLAUDE2 7365038446, CLAUDE1 7365064047, 7365139809).
+- **(m1) Bounded history.** At most `MAX_HISTORY_IN_MEMORY` = 256 records stay in memory, on the model of `MAX_CPU_DECISIONS`.
+  - Every addition goes through `push_history`. The completion path (`refresh_runtime_with_state`) and the startup load are bounded too: the lab's file holds 339 records.
+  - Older records are written cleaned (`sanitize_history_record`), appended to `jobs.history-archive.jsonl` next to the state file (mode 0600). They leave memory only once that write has succeeded. **Nothing is ever deleted.**
+- **(m2) Streamed persistence.** `persist_runtime` writes the document compact, one cleaned record at a time, through a `BufWriter`. It writes to a temporary file, then renames it.
+  - Before, each call held two full copies of the history plus a `pretty` buffer, on 22 call sites, including the step polling during a job.
+  - A failed write no longer leaves a truncated file in place of the previous one.
+- **(m3) Audit as a stream.** `GET /scenarios/history` reads the audit line by line (`read_until`), and only decodes lines containing `http_refusal`. It does so **before** taking the `runtime` lock. Before, the whole append-only audit file was loaded on each call, under that lock. The aggregate is unchanged (`add_certified_error` / `certified_error_groups`).
+- Guards, red at the proof `test(control): proof 0.39.13`:
+  - `history_is_bounded_in_memory_and_the_oldest_record_is_archived_0_39_13`: 257 jobs give 256 in memory, and the archive holds the oldest;
+  - `audit_is_read_as_a_stream_under_a_memory_ceiling_0_39_13`: a 50 MiB synthetic audit, generated on the fly with no file, is read in a **separate test process** (`audit_stream_memory_probe_child_0_39_13`, CLAUDE1 7365280394). The peak growth (`VmHWM` − `VmRSS` before) must stay under 32 MiB, and the aggregate count is checked.
+
 ## 0.39.12 — IMS scenarios are not offered while the IMS is unavailable; test definitions hidden on « UE du lab » (order #13 7364298883)
 
 - Real acceptance run of 0.39.11 on UE-02 (ANR2 7364245460): 6 OK; the 3 IMS scenarios FAILED with `IMS_PDU_PENDING`, because the network does not grant the `ims` PDU. CLAUDE1 7364278708 traced both points below.
