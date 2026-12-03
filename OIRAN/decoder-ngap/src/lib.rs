@@ -2242,6 +2242,33 @@ mod tests {
         };
         assert!(!serialised.contains(&sha256));
     }
+
+    /// 2.30.0 (cœur OIRAN-POLARIS #13 7391000174) — TS 24.501 §9.3 : en
+    /// 5GMM, le security header type est dans les 4 bits BAS de l'octet 2 ;
+    /// le quartet haut est une réserve, toujours nulle. Avant :
+    /// `nas_protected=false` pour tout NAS-PDU, même chiffré.
+    #[test]
+    fn nas_protected_reads_the_low_nibble_of_octet_2_2_30_0() {
+        let key = PseudonymKey::from_bytes([0x66; 32]);
+        let nas_ie = |nas: &[u8]| {
+            let mut value = vec![nas.len() as u8];
+            value.extend_from_slice(nas);
+            NgapIe {
+                id: 38,
+                criticality: 0,
+                value,
+                known_name: None,
+            }
+        };
+        let protected = decode_ie(
+            &nas_ie(&[0x7e, 0x02, 1, 2, 3, 4, 5, 0x7e, 0x00, 0x67]),
+            &key,
+        )
+        .0;
+        assert!(protected.unwrap().starts_with("nas_protected=true,"));
+        let plain = decode_ie(&nas_ie(&[0x7e, 0x00, 0x41, 0x79]), &key).0;
+        assert!(plain.unwrap().starts_with("nas_protected=false,"));
+    }
 }
 #[test]
 fn up_transport_tunnel_is_structurally_normalized() {
