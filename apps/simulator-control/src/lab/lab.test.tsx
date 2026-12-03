@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { LabUesPage, rowState } from './LabUes';
+import { LabUesPage, rowState, ueIncompatibility } from './LabUes';
 import { DEFAULT_FORM, LabScenariosPage, buildSteps, callScenarios, isListed, slugify } from './LabScenarios';
 import { LabUeMonitorPage, lastRun, nextSamples, rrcView, toneFor } from './LabUeMonitor';
 import { needsTwoUes, reasonFr, stepsSummary } from './labShared';
@@ -58,6 +58,25 @@ describe('lab helpers', () => {
     expect(rowState(row, undefined).label).toBe('Arrêté');
     expect(rowState({ ...row, process_state: 'STOP_INCOMPLETE' }, undefined).label).toBe('Arrêt incomplet');
     expect(reasonFr('GNB_STOPPED_CONTEXT_AMBIGUOUS')).toContain('quand aucun UE n’est actif');
+  });
+});
+
+describe('ueIncompatibility — 0.39.15 (C2b, cœur #13 7378494483)', () => {
+  const IMS: WireScenarioDefinition = {
+    ...DATA,
+    id: 'ims-register',
+    name: 'REGISTER IMS',
+    steps: [
+      { type: 'ue_start', loop_count: 1, parameters: {} },
+      { type: 'pdu_establish', loop_count: 1, parameters: { dnn: { fixed: 'ims' } } },
+      { type: 'ims_register', loop_count: 1, parameters: {} },
+    ],
+  };
+  it('greys an IMS scenario on a UE whose subscriber lacks the ims DNN, not on one that has it', () => {
+    const stopped = { process_state: 'NOT_STARTED', registration_state: 'NOT_OBSERVED', pdu_session: 'INACTIVE' };
+    expect(ueIncompatibility(IMS, { ...stopped, ims_subscribed: false })).toBe('Abonné sans DNN ims');
+    expect(ueIncompatibility(IMS, { ...stopped, ims_subscribed: true })).toBe('');
+    expect(ueIncompatibility(DATA, { ...stopped, ims_subscribed: false })).toBe('');
   });
 });
 

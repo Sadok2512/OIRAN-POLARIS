@@ -174,6 +174,10 @@ pub struct AppState {
     compose_model_override: Option<Result<String, String>>,
     /// 0.39.15 (C2) — tests : prérequis IMS imposés, sans `docker inspect`.
     ims_prerequisites_override: Option<Result<(), String>>,
+    /// 0.39.15 (C2b) — tests : UE dont l'abonné sert `ims`, imposés.
+    ims_subscribed_override: Option<BTreeSet<String>>,
+    /// 0.39.15 (C2b) — UE servis en `ims`, avec l'instant de la lecture.
+    ims_subscription_cache: Arc<Mutex<Option<(std::time::Instant, BTreeSet<String>)>>>,
 }
 
 fn provisioning_attestation_observation(
@@ -3948,6 +3952,8 @@ impl AppState {
             profile_configuration_override: None,
             compose_model_override: None,
             ims_prerequisites_override: None,
+            ims_subscribed_override: None,
+            ims_subscription_cache: Arc::new(Mutex::new(None)),
         })
     }
 }
@@ -9916,7 +9922,7 @@ async fn get_ue_profile(
     );
     let pdu_sessions = job.as_ref().map(pdu_snapshots_for_job).unwrap_or_default();
     object.insert("pdu_sessions".into(), json!(pdu_sessions));
-    object.insert("ims".into(),json!({"configured":subscriber.as_ref().is_some_and(|s|s.dnns.iter().any(|d|d=="ims")),"state":"NOT_OBSERVED"}));
+    object.insert("ims".into(),json!({"configured":subscriber.as_ref().is_some_and(subscriber_serves_ims),"state":"NOT_OBSERVED"}));
     object.insert(
         "subscriber".into(),
         subscriber
@@ -17284,6 +17290,12 @@ fn ims_ready(state: &AppState) -> bool {
     ims_prerequisites(state).is_ok()
 }
 
+/// L'abonné sert-il le DNN `ims` ? Source de `ims.configured` dans la vue
+/// d'un profil UE.
+fn subscriber_serves_ims(subscriber: &subscriber_provisioning::SubscriberRecord) -> bool {
+    subscriber.dnns.iter().any(|dnn| dnn == "ims")
+}
+
 fn voice_status_value(state: &AppState) -> Value {
     let profiles = state
         .multi_ue
@@ -19801,6 +19813,8 @@ mod p0_tests {
             profile_configuration_override: Some(Ok("a".repeat(64))),
             compose_model_override: Some(Ok("c".repeat(64))),
             ims_prerequisites_override: Some(Err("IMS_PROXY_NOT_RUNNING".into())),
+            ims_subscribed_override: Some(BTreeSet::new()),
+            ims_subscription_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -27576,6 +27590,107 @@ PDU Session 2:\n  state: PS-ACTIVE\n  dnn: ims\n  ipv4: 10.47.0.6/16\n";
         assert_eq!(ims_register_decision(&registered, false), Some(Ok(())));
         assert_eq!(ims_register_decision(challenge, true), Some(Err(401)));
         assert_eq!(ims_register_decision("baresip is ready.\n", true), None);
+    }
+
+    /// 0.39.15 (C2b) (cœur #13 7378494483) — prérequis par UE : l'abonné de
+    /// chaque UE doit servir le DNN `ims` (même source que la vue profil).
+    /// Sans lui, le départ d'une définition IMS refuse avec
+    /// `IMS_DNN_NOT_SUBSCRIBED` et `/ues` le publie par UE ; avec lui, ce
+    /// refus disparaît.
+    #[tokio::test]
+    async fn ims_definitions_need_the_ims_dnn_on_each_ue_subscriber_0_39_15() {
+        let subscriber = |dnns: &[&str]| subscriber_provisioning::SubscriberRecord {
+            imsi: "001010000000000".into(),
+            msisdn: None,
+            k: "00".repeat(16),
+            opc: "00".repeat(16),
+            slot: "synthetic".into(),
+            plmn_mcc: "001".into(),
+            plmn_mnc: "01".into(),
+            sst: 1,
+            sd: Some("010203".into()),
+            dnns: dnns.iter().map(|dnn| dnn.to_string()).collect(),
+            ambr: subscriber_provisioning::SubscriberAmbr {
+                uplink: 1,
+                downlink: 1,
+            },
+        };
+        assert!(!subscriber_serves_ims(&subscriber(&["internet"])));
+        assert!(subscriber_serves_ims(&subscriber(&["internet", "ims"])));
+
+        for (subscribed, refused) in [
+            (BTreeSet::new(), true),
+            (BTreeSet::from(["UE-02".to_string()]), true),
+            (
+                BTreeSet::from(["UE-02".to_string(), "UE-03".to_string()]),
+                false,
+            ),
+        ] {
+            let mut test_state = state();
+            test_state.ims_prerequisites_override = Some(Ok(()));
+            test_state.ims_subscribed_override = Some(subscribed.clone());
+            test_state
+                .multi_ue
+                .lock()
+                .unwrap()
+                .configure_count(3)
+                .unwrap();
+            test_state.configuration.lock().unwrap().ue_count = 3;
+            test_state.scenario_catalog.lock().unwrap().definitions =
+                scenario_definitions::builtin_templates();
+            let application = app(test_state);
+            let (cookie, csrf) =
+                login_session(&application, "operator-test", OPERATOR_PASSWORD).await;
+            let response = application
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/scenarios/start")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::from(
+                            json!({"scenario_definition_id":"tpl-voice-short","ue_ids":["UE-02","UE-03"]})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            if refused {
+                assert_eq!(status, StatusCode::LOCKED, "{subscribed:?} {body}");
+                assert_eq!(body["error"], "IMS_DNN_NOT_SUBSCRIBED", "{subscribed:?}");
+            } else {
+                assert_ne!(body["error"], "IMS_DNN_NOT_SUBSCRIBED", "{body}");
+            }
+            let listed = application
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/ues")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let listed: Value =
+                serde_json::from_slice(&to_bytes(listed.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            for item in listed["items"].as_array().unwrap() {
+                let ue_id = item["internal_ue_id"].as_str().unwrap();
+                assert_eq!(
+                    item["ims_subscribed"],
+                    json!(subscribed.contains(ue_id)),
+                    "{ue_id}"
+                );
+            }
+        }
     }
 
     /// 0.39.13 (m3) — audit synthétique de 50 Mio produit à la volée : aucun

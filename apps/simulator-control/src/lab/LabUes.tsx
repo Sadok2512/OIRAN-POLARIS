@@ -15,7 +15,12 @@ import type { WireScenarioDefinition } from '@/scenarios/wireCodec';
 import { enterQuiet, leaveQuiet } from '@/data/quietMode';
 import { Badge, isTestDefinition, needsTwoUes, reasonFr, stepsSummary, type Tone } from './labShared';
 
-type Row = UeState & { subscriber_identity?: string | null; scenario_id?: string | null };
+type Row = UeState & {
+  subscriber_identity?: string | null;
+  scenario_id?: string | null;
+  /** 0.39.15 (C2b) — the UE's subscriber serves the `ims` DNN (`/ues`). */
+  ims_subscribed?: boolean | null;
+};
 
 /** 0.39.11 — the reason a definition cannot run, from the server's
  * `execution_message` (« Non exécutable : UDP non mesurable en 5G. » →
@@ -41,7 +46,12 @@ export interface LocalRun {
  * (`UE_NOT_STARTED`). Empty when compatible. */
 export function ueIncompatibility(
   d: Pick<WireScenarioDefinition, 'steps'>,
-  row: { process_state?: string | null; registration_state?: string | null; pdu_session?: string | null },
+  row: {
+    process_state?: string | null;
+    registration_state?: string | null;
+    pdu_session?: string | null;
+    ims_subscribed?: boolean | null;
+  },
 ): string {
   const first = (d.steps ?? [])[0]?.type;
   const running = row.process_state === 'RUNNING' || row.registration_state === 'REGISTERED';
