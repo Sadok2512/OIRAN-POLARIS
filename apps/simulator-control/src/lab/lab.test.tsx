@@ -7,6 +7,7 @@ import { LabUesPage, rowState, ueIncompatibility } from './LabUes';
 import { DEFAULT_FORM, LabScenariosPage, buildSteps, callScenarios, isListed, slugify } from './LabScenarios';
 import { LabUeMonitorPage, lastRun, nextSamples, rrcView, toneFor } from './LabUeMonitor';
 import { needsTwoUes, reasonFr, stepsSummary } from './labShared';
+import { callIneligibility } from './labCall';
 import type { WireScenarioDefinition } from '@/scenarios/wireCodec';
 
 const json = (status: number, body: unknown) =>
@@ -519,5 +520,89 @@ describe('quietMode — 0.36.5 (ANR2 #10 6882271073 : charge UI → throttling)'
     expect(politeInterval(10_000)()).toBe(false);
     expect(isQuiet(Date.now() + 61_000)).toBe(false);
     leaveQuiet();
+  });
+});
+
+// 0.39.20 (cœur OIRAN-POLARIS #13 7391115740 §3, audit CLAUDE1 7391171849) —
+// « Appeler… » on each UE row: the callee list holds eligible UEs only, the
+// button is disabled with its reason when none is, and the API payload is
+// the one of the « Scénarios » page.
+describe('0.39.20 — Appeler… depuis la ligne d’UE', () => {
+  afterEach(() => vi.restoreAllMocks());
+  const ue = (id: string, extra: Record<string, unknown> = {}) => ({
+    id, subscriber_identity: null, subscription_status: 'VERIFIED', registration_state: 'DEREGISTERED', pdu_session: 'NONE',
+    ue_ip: null, traffic_state: 'IDLE', last_event: null, controller_owned: true, technology: '5G SA', scenario_id: null,
+    ims_subscribed: true, ...extra,
+  });
+  const mount = (items: unknown[], calls: Array<{ url: string; body?: string }> = []) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      calls.push({ url, body: init?.body as string | undefined });
+      if (url.endsWith('/ues')) return json(200, { items, configured_profiles: [], configured_count: items.length, active_count: 0, registered_count: 0 });
+      if (url.endsWith('/scenario-definitions')) return json(200, { items: [DATA, CALL], total: 2, schema_version: 2 });
+      if (url.endsWith('/live/grant')) return json(201, { id: 'g', ue_ids: [] });
+      if (url.endsWith('/scenarios/start')) return json(200, { job_id: 'call-job', state: 'RUNNING' });
+      return json(200, {});
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/lab/ues']}>
+          <Routes><Route path="/lab/ues" element={<LabUesPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  };
+
+  it('callIneligibility: VERIFIED, owned, 5G, ims DNN, not busy', () => {
+    expect(callIneligibility(ue('UE-01'))).toBe('');
+    expect(callIneligibility(ue('UE-01'), true)).toBe('Run en cours');
+    expect(callIneligibility(ue('UE-01', { ims_subscribed: false }))).toBe('Abonné sans DNN ims');
+    expect(callIneligibility(ue('UE-01', { subscription_status: 'MISSING' }))).toBe('Abonné non vérifié dans Open5GS');
+    expect(callIneligibility(ue('UE-01', { controller_owned: false }))).toBe('UE partagé protégé');
+    expect(callIneligibility(ue('UE-01', { technology: 'LTE 4G' }))).toBe('UE LTE');
+  });
+
+  it('lists eligible callees only and starts simple-voice-call with the payload of « Scénarios »', async () => {
+    const calls: Array<{ url: string; body?: string }> = [];
+    mount([ue('UE-01'), ue('UE-02'), ue('UE-03', { ims_subscribed: false })], calls);
+    fireEvent.click(await screen.findByTestId('lab-call-UE-01'));
+    const callee = screen.getByLabelText('Appelé par UE-01');
+    const options = within(callee).getAllByRole('option').map((o) => (o as HTMLOptionElement).value).filter(Boolean);
+    expect(options).toEqual(['UE-02']);
+    fireEvent.change(callee, { target: { value: 'UE-02' } });
+    fireEvent.click(screen.getByTestId('lab-call-run-UE-01'));
+    expect(await screen.findByText('En cours · Appel → UE-02')).toBeTruthy();
+    const grant = calls.find((c) => c.url.endsWith('/live/grant') && c.body);
+    const start = calls.find((c) => c.url.endsWith('/scenarios/start'));
+    expect(JSON.parse(grant!.body!)).toEqual({ ue_ids: ['UE-01', 'UE-02'], duration_minutes: 15 });
+    expect(JSON.parse(start!.body!)).toEqual({ scenario_definition_id: 'simple-voice-call', ue_ids: ['UE-01', 'UE-02'] });
+  });
+
+  it('disables « Appeler… » with its reason when no callee is eligible, and on an ineligible caller', async () => {
+    mount([ue('UE-01'), ue('UE-03', { ims_subscribed: false })]);
+    const button = await screen.findByTestId('lab-call-UE-01');
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(button.getAttribute('title')).toBe('Aucun autre UE appelable');
+    const other = screen.getByTestId('lab-call-UE-03');
+    expect((other as HTMLButtonElement).disabled).toBe(true);
+    expect(other.getAttribute('title')).toBe('Abonné sans DNN ims');
+  });
+});
+
+// 0.39.20 (cœur #13 7391115740, audit CLAUDE1 7391171849 §2a/§2b) — the
+// capture failure shows its class and exit, and the N2 capture at UE start
+// reads « démarrage », never « ? ».
+describe('lastRun — 0.39.20 capture failures', () => {
+  it('shows error class and exit, and « QoS N2 (démarrage) »', () => {
+    const run = lastRun([
+      { detail: {}, epoch_s: 1, kind: 'live_start', outcome: 'OK' },
+      { detail: { error: 'N2_QOS_CAPTURE_NOT_READY', error_class: 'exited', exit_signal: 9 }, epoch_s: 2, kind: 'n2_qos', outcome: 'FAILED' },
+      { detail: { dnn: 'ims', error: 'N2_QOS_CAPTURE_NOT_READY', error_class: 'timeout' }, epoch_s: 3, kind: 'n2_qos', outcome: 'FAILED' },
+      { detail: { error: 'IMS_CALL_CAPTURE_NOT_READY', error_class: 'no_space', exit_code: 3 }, epoch_s: 4, kind: 'voice_call', outcome: 'FAILED' },
+    ]);
+    expect(run[1]).toMatchObject({ label: 'QoS N2 (démarrage)', detail: 'N2_QOS_CAPTURE_NOT_READY · classe exited · signal 9' });
+    expect(run[2]).toMatchObject({ label: 'QoS N2 (ims)', detail: 'N2_QOS_CAPTURE_NOT_READY · classe timeout' });
+    expect(run[3].detail).toBe('IMS_CALL_CAPTURE_NOT_READY · classe no_space · code 3');
   });
 });
