@@ -268,6 +268,20 @@ pub fn columns_catalog() -> Vec<Value> {
             false,
             "Next session_id for the same subscriber",
         ),
+        // 2.38.0 (cœur OIRAN-POLARIS #13 7405300148 ; CLAUDE1 7405254930) —
+        // la cellule (2.31.0) et les champs xDR dérivés des events décodés ;
+        // chacun absent quand la donnée n'a pas été vue.
+        col("cell", "string", historical_live, false, "Last seen NR cell id (ULI)"),
+        col("cell_scope", "string", historical_live, false, "last_seen"),
+        col("result", "string", historical_live, false, "FAILURE | NO_FAILURE_OBSERVED"),
+        col("failure_causes", "array", historical_live, false, "Failure causes {domain, value}"),
+        col("failure_step", "string", historical_live, false, "First failing procedure"),
+        col("session_type", "string", historical_live, false, "DATA | SIGNALLING"),
+        col("tac", "string", historical_live, false, "TAC of the last ULI"),
+        col("dnn", "string", historical_live, false, "Last DNN seen (NAS)"),
+        col("qfi", "string", historical_live, false, "Last QFI seen (GTP-U)"),
+        col("registration_setup_ms", "integer", historical_live, false, "Registration setup time"),
+        col("pdu_setup_ms", "integer", historical_live, false, "PDU setup time"),
         col(
             "user_plane_packets",
             "integer",

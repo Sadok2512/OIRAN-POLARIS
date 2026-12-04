@@ -1,5 +1,24 @@
 # Changelog
 
+## oiran-api 2.38.0 — session rows serve the xDR fields derivable from the decoded events (order #13 7405300148 and 7405167580; sources CLAUDE1 7405254930, 7405354254)
+
+- **The cause.** The xDR view requested by Sadok, already shown by web 2.9.6, needs per-row fields the API did not serve. Résultat and Cause stayed empty, and Type de session, Étape en échec, TAC, DNN and setup times stayed « à venir ». The data was already in the decoded events or in the filter index, so **no redecode is needed**.
+- **New keys**, in `session_summary` and `live_session_summary` (`add_session_xdr`). Each key is **absent** when the data was not seen, except `result` and `session_type`, which are always set:
+  - `result` is `FAILURE` when an event is `semantic_status == "FAILURE"` (the index's `has_failure`), otherwise `NO_FAILURE_OBSERVED`. It is never a guessed « Succès ».
+  - `failure_causes` lists the causes classified as failure by the index (`extract_causes`), as `{domain, value}`, sorted, without duplicates.
+  - `failure_step` is the `procedure_group` of the first failing event, or of the first event carrying a failure cause.
+  - `session_type` is `DATA` when a GTP-U plane or a PDU Session procedure is seen, otherwise `SIGNALLING`. Voice and SMS are not derived yet (D? / N).
+  - `tac` comes from the last ULI, read with the same parsing as `cell`.
+  - `dnn` is the last `DNN` IE seen (NAS), and `qfi` the last `qfi` seen (GTP-U).
+  - `registration_setup_ms` (Registration Request to Accept) and `pdu_setup_ms` (PDU Session Establishment Request to Accept) are measured on the event timestamps. Names are read by segment (« procedure · NAS »). They are absent when the Accept is not readable (ciphered NAS).
+- The **failure logic is the index's**: `session_filters::session_failure` reuses `extract_causes` and `semantic_status`, so the row and the « Résultat / Cause » filters agree.
+- **Column catalog** (`session_catalog.rs`): `cell`, `cell_scope` (missing since 2.31.0) and the 11 new keys are added, so they are accepted by `columns` projections.
+- **Guard** `session_summary_serves_the_xdr_fields_derived_from_decoded_events_2_38_0`, red at the proof `test(oiran-api): proof 2.38.0`:
+  - with a failure, all keys carry their expected values;
+  - for a signalling-only session, `NO_FAILURE_OBSERVED` and `SIGNALLING`, with the absent keys checked;
+  - the row's failure equals the index's.
+- **Not in this lot** (CLAUDE1 D?/N): voice (VoNR/VoLTE, SIP code, called party), 5QI, volumes and rates, APN LTE, traffic type and application (N3/N6 lot), terminal (TAC base), and Succès / Abandon / Coupure.
+
 ## oiran-api 2.37.2 — a multi-occurrence temporary identity is never served in clear (review CLAUDE1, order #13 7404091075)
 
 - **The cause.** tshark runs with `occurrence=a` and `aggregator=,`. `temporary_identity_from_parts` joins the raw fields, so a frame with several occurrences stores an S-TMSI or GUTI such as `aa,bb-…` in the vault. In 2.37.1, `cleartext_temporary_identity_hex` removed only one leading `0x` and the separators ` `, `:` and `-`. The `,` therefore made it answer « not hexadecimal », and the value was served **in clear** (fail-open).

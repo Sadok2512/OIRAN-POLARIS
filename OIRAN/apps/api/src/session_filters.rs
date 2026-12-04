@@ -716,8 +716,36 @@ pub(crate) struct SessionFailure {
 }
 
 pub(crate) fn session_failure(events: &[callflow_schema::CallFlowEvent]) -> SessionFailure {
-    let _ = events;
-    SessionFailure::default()
+    let mut failure = SessionFailure::default();
+    let mut causes = BTreeSet::new();
+    for event in events {
+        if event.message_name.is_empty() {
+            continue;
+        }
+        let failed_event = event.semantic_status == "FAILURE";
+        failure.has_failure |= failed_event;
+        let mut carries_failure_cause = false;
+        for (domain, value, is_failure) in extract_causes(
+            event.interface.as_str(),
+            event.protocol.as_str(),
+            &event.decoded_ie_tree,
+            event.semantic_status.as_str(),
+        ) {
+            if is_failure {
+                carries_failure_cause = true;
+                causes.insert((domain, value));
+            }
+        }
+        if failure.step.is_none()
+            && (failed_event || carries_failure_cause)
+            && !event.procedure_group.is_empty()
+            && event.procedure_group != "Background / Lifecycle"
+        {
+            failure.step = Some(event.procedure_group.clone());
+        }
+    }
+    failure.causes = causes.into_iter().collect();
+    failure
 }
 
 fn classify_failure(domain: &str, value: &str, semantic_status: &str) -> bool {

@@ -3975,7 +3975,99 @@ fn last_nr_cell_id(events: &[callflow_schema::CallFlowEvent]) -> Option<String> 
 /// colonnes « D ») — les champs xDR dérivés des events déjà décodés, sans
 /// redécodage. Une clé n'est posée que si la donnée a été vue.
 fn add_session_xdr(summary: &mut Value, events: &[callflow_schema::CallFlowEvent]) {
-    let _ = (summary, events);
+    let failure = session_filters::session_failure(events);
+    summary["result"] = json!(if failure.has_failure { "FAILURE" } else { "NO_FAILURE_OBSERVED" });
+    if !failure.causes.is_empty() {
+        summary["failure_causes"] = failure
+            .causes
+            .iter()
+            .map(|(domain, value)| json!({"domain": domain, "value": value}))
+            .collect();
+    }
+    if let Some(step) = failure.step {
+        summary["failure_step"] = json!(step);
+    }
+    // Data : un plan usager (GTP-U) ou une procédure PDU Session vus ; sinon
+    // signalisation seule. Voix et SMS : pas encore dérivés (CLAUDE1, D? / N).
+    let data = events.iter().any(|event| {
+        event.protocol.eq_ignore_ascii_case("GTP-U")
+            || event
+                .message_name
+                .split(" · ")
+                .any(|part| part.contains("PDU Session") || part.starts_with("PDUSession"))
+    });
+    summary["session_type"] = json!(if data { "DATA" } else { "SIGNALLING" });
+    if let Some(tac) = last_uli_field(events, "tac") {
+        summary["tac"] = json!(tac);
+    }
+    if let Some(dnn) = last_ie_value(events, &["DNN", "dnn"]) {
+        summary["dnn"] = json!(dnn);
+    }
+    if let Some(qfi) = last_ie_value(events, &["qfi"]) {
+        summary["qfi"] = json!(qfi);
+    }
+    if let Some(ms) = setup_ms(events, "Registration Request", "Registration Accept") {
+        summary["registration_setup_ms"] = json!(ms);
+    }
+    let pdu = ("PDU Session Establishment Request", "PDU Session Establishment Accept");
+    if let Some(ms) = setup_ms(events, pdu.0, pdu.1) {
+        summary["pdu_setup_ms"] = json!(ms);
+    }
+}
+
+/// 2.38.0 — la valeur de `key` dans la DERNIÈRE IE `UserLocationInformation`
+/// vue (même découpage que `last_nr_cell_id`).
+fn last_uli_field(events: &[callflow_schema::CallFlowEvent], key: &str) -> Option<String> {
+    events.iter().rev().find_map(|event| {
+        event
+            .decoded_ie_tree
+            .as_array()?
+            .iter()
+            .rev()
+            .filter(|ie| ie["name"] == "UserLocationInformation")
+            .filter_map(|ie| ie["value"].as_str())
+            .filter_map(ie_tree::parse_fields)
+            .find_map(|fields| {
+                fields
+                    .iter()
+                    .find(|field| field["name"] == key)
+                    .and_then(|field| field["value"].as_str())
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+    })
+}
+
+/// 2.38.0 — la dernière valeur non vide d'une IE de nom donné.
+fn last_ie_value(events: &[callflow_schema::CallFlowEvent], names: &[&str]) -> Option<String> {
+    events.iter().rev().find_map(|event| {
+        event
+            .decoded_ie_tree
+            .as_array()?
+            .iter()
+            .rev()
+            .filter(|ie| ie["name"].as_str().is_some_and(|name| names.contains(&name)))
+            .filter_map(|ie| ie["value"].as_str())
+            .find(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// 2.38.0 — millisecondes entre le premier `request` et le premier `accept`
+/// qui le suit ; les noms se lisent par segment (« procédure · NAS »).
+/// `None` si l'un manque (un Accept chiffré n'est pas lisible).
+fn setup_ms(events: &[callflow_schema::CallFlowEvent], request: &str, accept: &str) -> Option<i64> {
+    let named = |event: &callflow_schema::CallFlowEvent, name: &str| {
+        event.message_name.split(" · ").any(|part| part == name)
+    };
+    let at = |event: &callflow_schema::CallFlowEvent| event.timestamp_ns.parse::<i128>().ok();
+    let start = events.iter().filter(|event| named(*event, request)).find_map(at)?;
+    let end = events
+        .iter()
+        .filter(|event| named(*event, accept))
+        .filter_map(at)
+        .find(|end| *end >= start)?;
+    i64::try_from((end - start) / 1_000_000).ok()
 }
 
 /// 2.31.0 — `cell` et `cell_scope: "last_seen"`, seulement si une cellule a
