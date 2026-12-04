@@ -49,6 +49,11 @@ pub enum Protocol {
     /// 2.11.0 (devmat) — RTCP Sender/Receiver Reports (RFC 3550 §6).
     /// Also aggregated per SSRC.
     Rtcp,
+    /// 1.15.0 (oiran-api 2.39.0, cœur OIRAN-POLARIS #13 7414599129 §2) —
+    /// trafic utilisateur du plan N6 agrégé par flux (`oiran-decode`
+    /// `n6_traffic`) : un event par flux, catégories seulement, jamais de
+    /// nom de domaine.
+    TrafficFlow,
     Unknown,
 }
 impl Protocol {
@@ -70,6 +75,7 @@ impl Protocol {
             Self::Sip => "SIP",
             Self::Rtp => "RTP",
             Self::Rtcp => "RTCP",
+            Self::TrafficFlow => "N6-FLOW",
             Self::Unknown => "UNKNOWN",
         }
     }

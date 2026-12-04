@@ -1825,4 +1825,49 @@ mod tests {
         cause.decoded_ie_tree = serde_json::json!([{"id": 2, "name": "Cause", "value": "cause_category=radio_network,cause_aper=0x1004"}]);
         assert!(matches!(crate::ie_tree::served_event_tree(&cause), std::borrow::Cow::Owned(_)));
     }
+
+    /// 2.39.0 (cœur OIRAN-POLARIS #13 7414599129 §2) — la ligne de session sert
+    /// le trafic N6 par catégorie (`traffic`), `traffic_main` et `app_main`,
+    /// depuis ses seuls events de flux ; catégories seulement, aucun nom de
+    /// domaine ; une session sans flux n'a aucune de ces clés.
+    #[test]
+    fn session_rows_serve_n6_traffic_categories_2_39_0() {
+        let flow = |id: &str, category: &str, app: Option<&str>, ul: u64, dl: u64| {
+            let mut ies = vec![
+                serde_json::json!({"name": "traffic_category", "value": category}),
+                serde_json::json!({"name": "ul_bytes", "value": ul.to_string()}),
+                serde_json::json!({"name": "dl_bytes", "value": dl.to_string()}),
+            ];
+            if let Some(app) = app {
+                ies.push(serde_json::json!({"name": "app_category", "value": app}));
+            }
+            event(id, "N6", "N6-FLOW", "Traffic flow", serde_json::Value::Array(ies), "NORMAL")
+        };
+        let events = vec![
+            event("ngap", "N2", "NGAP", "InitialUEMessage", serde_json::json!([]), "NORMAL"),
+            flow("f1", "Web (TLS)", Some("Video"), 1_000, 90_000),
+            flow("f2", "Web (TLS)", Some("Social"), 500, 2_000),
+            flow("f3", "DNS", Some("Video"), 80, 120),
+            flow("f4", "Web (QUIC)", None, 300, 4_000),
+        ];
+        let mut summary = serde_json::json!({});
+        crate::add_session_xdr(&mut summary, &events);
+        assert_eq!(summary["traffic_main"], "Web (TLS)");
+        assert_eq!(summary["app_main"], "Video");
+        assert_eq!(
+            summary["traffic"],
+            serde_json::json!([
+                {"category": "Web (TLS)", "ul_bytes": 1_500, "dl_bytes": 92_000, "flows": 2},
+                {"category": "Web (QUIC)", "ul_bytes": 300, "dl_bytes": 4_000, "flows": 1},
+                {"category": "DNS", "ul_bytes": 80, "dl_bytes": 120, "flows": 1}
+            ])
+        );
+        let served = summary.to_string();
+        assert!(!served.contains(".com") && !served.contains("youtube"), "{served}");
+        let mut quiet = serde_json::json!({});
+        crate::add_session_xdr(&mut quiet, &events[..1]);
+        for key in ["traffic", "traffic_main", "app_main"] {
+            assert!(quiet.get(key).is_none(), "{key}: {quiet}");
+        }
+    }
 }

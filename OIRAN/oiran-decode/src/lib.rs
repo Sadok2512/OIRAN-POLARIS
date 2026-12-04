@@ -1,6 +1,8 @@
 //! Reusable native decoder pipeline used by both the CLI and live capture service.
 
 pub mod lte_fixture;
+/// 0.14.0 — trafic utilisateur du plan N6, agrégé par flux.
+pub mod n6_traffic;
 
 use capture_pcap::{
     transport_view, visit_capture, visit_capture_from, CapturePacket, TransportProtocol, TransportView,
@@ -277,6 +279,8 @@ where
 struct DecodeState {
     key_ordinals: HashMap<String, u32>,
     rtp_aggregator: RtpFlowAggregator,
+    /// 0.14.0 — flux de trafic utilisateur du plan N6.
+    traffic: n6_traffic::TrafficFlowAggregator,
     sctp: SctpReassembler,
     tcp: TcpReassembler,
     /// Reprise seulement — ordinaux des paquets qui ouvrent un flux RTP
@@ -295,6 +299,7 @@ impl DecodeState {
         Self {
             key_ordinals: HashMap::new(),
             rtp_aggregator: RtpFlowAggregator::new(),
+            traffic: n6_traffic::TrafficFlowAggregator::new(),
             sctp: SctpReassembler::new(),
             tcp: TcpReassembler::new(),
             retained_ordinals: HashMap::new(),
@@ -470,6 +475,42 @@ where
     emit_rtp_flow_events(config, aggregator, &mut state.key_ordinals, sink, event_count)
 }
 
+/// 0.14.0 (cœur OIRAN-POLARIS #13 7414599129 §2) — émet un event par flux de
+/// trafic N6 agrégé et vide l'agrégateur. Même numérotation stable que RTP.
+fn emit_traffic_flows<F>(
+    config: &DecodeConfig,
+    pseudonym_key: &PseudonymKey,
+    state: &mut DecodeState,
+    sink: &mut F,
+    event_count: &mut usize,
+) -> Result<(), String>
+where
+    F: FnMut(NormalizedEvent) -> Result<(), String>,
+{
+    let aggregator = std::mem::take(&mut state.traffic);
+    for mut event in aggregator.finish(&config.capture_id, &config.interface, pseudonym_key, VERSION) {
+        if !config.stable_source_file.is_empty() {
+            if let Some(packet) = event.packet_references.first() {
+                let lookup = event_schema::packet_lookup_key(
+                    &config.stable_source_file,
+                    packet.interface_id,
+                    packet.packet_number,
+                    packet.byte_offset,
+                );
+                let ordinal = *state
+                    .key_ordinals
+                    .entry(lookup)
+                    .and_modify(|v| *v = v.saturating_add(1))
+                    .or_insert(0);
+                event.assign_stable_event_key(&config.stable_source_file, ordinal);
+            }
+        }
+        sink(event)?;
+        *event_count = event_count.saturating_add(1);
+    }
+    Ok(())
+}
+
 fn emit_rtp_flow_events<F>(
     config: &DecodeConfig,
     aggregator: RtpFlowAggregator,
@@ -611,7 +652,7 @@ where
                     let arrival_ns = packet_arrival_ns(&packet);
                     let packet_ref = build_packet_reference(&packet, config);
                     let ts = build_timestamp(&packet);
-                    let _ = state.rtp_aggregator.observe_rtp(
+                    let rtp = state.rtp_aggregator.observe_rtp(
                         src_ip,
                         ports.0,
                         dst_ip,
@@ -621,7 +662,24 @@ where
                         &packet_ref,
                         &ts,
                     );
-                    let _ = state.rtp_aggregator.observe_rtcp(src_ip, ports.0, dst_ip, ports.1, payload);
+                    let rtcp = state.rtp_aggregator.observe_rtcp(src_ip, ports.0, dst_ip, ports.1, payload);
+                    // 0.14.0 (cœur #13 7414599129 §2) — sur N6, un datagramme
+                    // qui n'est ni du RTP ni du RTCP négocié est du trafic
+                    // utilisateur, agrégé par flux.
+                    if config.interface == "N6" && !rtp && !rtcp {
+                        state.traffic.observe(
+                            n6_traffic::L4::Udp,
+                            src_ip,
+                            ports.0,
+                            dst_ip,
+                            ports.1,
+                            u64::from(packet.metadata.original_length),
+                            payload,
+                            &ts,
+                            &packet_ref,
+                            decoder_gtpu::is_ue_address,
+                        );
+                    }
                 }
             }
             TransportProtocol::Sctp => {
@@ -721,6 +779,29 @@ where
                     &mut sink_error,
                 );
             }
+            // 0.14.0 (cœur #13 7414599129 §2) — le TCP du plan N6, hors SIP,
+            // est du trafic utilisateur, agrégé par flux (sans réassemblage).
+            TransportProtocol::Tcp
+                if config.interface == "N6"
+                    && view.source_port != Some(SIP_DEFAULT_PORT)
+                    && view.destination_port != Some(SIP_DEFAULT_PORT) =>
+            {
+                let payload = packet_payload_slice(&packet, &view);
+                let packet_ref = build_packet_reference(&packet, config);
+                let ts = build_timestamp(&packet);
+                state.traffic.observe(
+                    n6_traffic::L4::Tcp,
+                    view.source_ip.as_str(),
+                    view.source_port.unwrap_or(0),
+                    view.destination_ip.as_str(),
+                    view.destination_port.unwrap_or(0),
+                    u64::from(packet.metadata.original_length),
+                    payload,
+                    &ts,
+                    &packet_ref,
+                    decoder_gtpu::is_ue_address,
+                );
+            }
             TransportProtocol::Tcp | TransportProtocol::Other(_) => {}
         }
     };
@@ -788,6 +869,8 @@ where
     // par paquet. L'agrégateur peut être vide si le dataset n'a vu
     // aucune SDP + RTP ; c'est le cas habituel hors IMS.
     emit_rtp_flows(config, state, &mut sink, &mut event_count)?;
+    // 0.14.0 — un event par flux de trafic N6 (vide hors N6).
+    emit_traffic_flows(config, pseudonym_key, state, &mut sink, &mut event_count)?;
     Ok(DecodeReport {
         capture_format: format!("{:?}", capture.format),
         packets: capture.packets,
@@ -1800,9 +1883,17 @@ Content-Length: 0\r\n\
             from_n6[0].raw_payload_reference,
             from_ims[0].raw_payload_reference
         );
-        // Le reste du trafic N6 (données UE hors SIP) n'émet rien.
+        // 0.14.0 (cœur #13 7414599129 §2) — changement de garde déclaré : le
+        // reste du trafic N6 (données UE hors SIP/RTP) est agrégé par flux,
+        // un event `N6-FLOW` (avant 0.14.0 : aucun event).
         single_udp_pcap(&path, 40_000, 443, b"not sip, not rtp");
-        assert!(decode("N6").is_empty());
+        let flows = decode("N6");
+        assert_eq!(flows.len(), 1, "un flux N6");
+        assert_eq!(flows[0].protocol.as_str(), "N6-FLOW");
+        assert_eq!(flows[0].interface, "N6");
+        assert!(flows[0].information_elements.iter().any(|ie| {
+            ie.name == "traffic_category" && ie.value.as_deref() == Some("Web (QUIC)")
+        }));
         let _ = std::fs::remove_file(&path);
         assert_eq!(ims_event_interface("N6"), "IMS");
         // 2.21.110 : le média d'un plan tunnel est publié `N3-IMS`.

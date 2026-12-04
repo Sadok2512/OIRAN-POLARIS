@@ -283,6 +283,22 @@ pub fn columns_catalog() -> Vec<Value> {
         col("registration_setup_ms", "integer", historical_live, false, "Registration setup time"),
         col("pdu_setup_ms", "integer", historical_live, false, "PDU setup time"),
         col("interface_events", "array", historical_live, false, "Events per interface"),
+        // 2.39.0 (cœur #13 7414599129 §2) — trafic N6, catégories seulement.
+        col(
+            "traffic",
+            "array",
+            historical_live,
+            false,
+            "N6 traffic per category (bytes UL/DL, flows)",
+        ),
+        col(
+            "traffic_main",
+            "string",
+            historical_live,
+            false,
+            "Main traffic category (port heuristic)",
+        ),
+        col("app_main", "string", historical_live, false, "Main application category (SNI or DNS)"),
         col(
             "user_plane_packets",
             "integer",

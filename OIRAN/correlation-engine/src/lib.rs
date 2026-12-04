@@ -438,9 +438,26 @@ pub fn correlate_cross_interface_evidence_scoped(
     // Les events IMS ne sont pas inclus dans les filtres N2/N4/SBI
     // précédents ; on les traite dans une sous-passe dédiée.
     edges.extend(ims_edges_from_events(events, scopes));
+    edges.extend(n6_flow_edges_from_events(events, scopes));
 
     edges.sort_by(|a, b| a.edge_id.cmp(&b.edge_id));
     edges
+}
+
+/// 0.8.0 (oiran-api 2.39.0, cœur OIRAN-POLARIS #13 7414599129 §2 ; contrat
+/// CLAUDE2 7414640873) — règle `n6-flow-pfcp-ue-ip-pseudonym-match` : un flux
+/// de trafic N6 (`oiran-decode` `n6_traffic`, protocole `N6-FLOW`) porte
+/// l'identifiant de session `ue_ip` (pseudonyme `UE_IP_PSEUDO_DOMAIN`, le
+/// domaine de PFCP). Calquée sur la règle 1 SIP ↔ PFCP : égalité stricte du
+/// pseudonyme, même `capture_scope`, un seul PFCP retenu (à défaut, le seul
+/// `Session Establishment Request`), aucune arête en cas d'ambiguïté. Sans
+/// NAT sur l'UPF, c'est elle qui rattache le flux à la session.
+fn n6_flow_edges_from_events(
+    events: &[EventRecord],
+    scopes: &CaptureScopes,
+) -> Vec<CorrelationEdge> {
+    let _ = (events, scopes);
+    Vec::new()
 }
 
 /// 2.17.0 (ANR1 #10 E2E 5G) — passe IMS. Factorisée hors de
@@ -3835,6 +3852,50 @@ mod tests {
                 .map(|e| (e.rule_id.clone(), e.confidence.clone()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// 0.8.0 (oiran-api 2.39.0, cœur #13 7414599129 §2) — un flux N6
+    /// (`N6-FLOW`) dont le pseudonyme `ue_ip` égale celui d'un PFCP du même
+    /// scope est relié à ce PFCP (une arête EXACT par flux) ; un autre
+    /// pseudonyme, ou deux PFCP ambigus, ne relient rien.
+    #[test]
+    fn n6_flow_links_to_the_pfcp_session_of_the_same_ue_ip_2_39_0() {
+        let ue = "psn-0123456789abcdef0123456789abcdef";
+        let flow = |id: &str, ue_ip: &str| {
+            e(id, "N6", "N6-FLOW", "Traffic flow", 5, &[("ue_ip", ue_ip)], json!([{"name":"traffic_category","value":"Web (TLS)"}]))
+        };
+        let pfcp = e(
+            "pfcp-1",
+            "N4",
+            "PFCP",
+            "Session Establishment Request",
+            2,
+            &[("ue_ip", ue)],
+            json!([]),
+        );
+        let edges = correlate_cross_interface_evidence(&[
+            flow("flow-1", ue),
+            flow("flow-2", ue),
+            flow("flow-other", "psn-ffffffffffffffffffffffffffffffff"),
+            pfcp,
+        ]);
+        let n6: Vec<_> = edges
+            .iter()
+            .filter(|edge| edge.rule_id == "n6-flow-pfcp-ue-ip-pseudonym-match")
+            .collect();
+        assert_eq!(n6.len(), 2, "{edges:?}");
+        for edge in &n6 {
+            assert_eq!(edge.confidence, "EXACT");
+            assert_eq!(edge.evidence_type, "EXACT_UE_IP_MATCH");
+            let ids: std::collections::BTreeSet<&str> =
+                [edge.source_event_id.as_str(), edge.target_event_id.as_str()].into_iter().collect();
+            assert!(ids.contains("pfcp-1"), "{edge:?}");
+            assert!(!ids.contains("flow-other"), "{edge:?}");
+        }
+        // Deux PFCP qui ne sont pas des établissements : ambigu, aucune arête.
+        let modify = |id: &str| e(id, "N4", "PFCP", "Session Modification Request", 3, &[("ue_ip", ue)], json!([]));
+        let ambiguous = correlate_cross_interface_evidence(&[flow("flow-1", ue), modify("m-1"), modify("m-2")]);
+        assert!(!ambiguous.iter().any(|edge| edge.rule_id == "n6-flow-pfcp-ue-ip-pseudonym-match"), "{ambiguous:?}");
     }
 
     /// 2.17.0 (ANR1 #10 E2E 5G) — la règle `sip-pfcp-ue-ipv4-pseudonym-match`

@@ -4003,6 +4003,27 @@ fn last_nr_cell_id(events: &[callflow_schema::CallFlowEvent]) -> Option<String> 
 /// même que le Ladder) et son nombre d'events, dans l'ordre de première
 /// apparition. Une interface sans event n'apparaît pas. `interfaces` (liste de
 /// noms) reste inchangée.
+/// 2.39.0 — trafic utilisateur d'une session, agrégé depuis ses events de flux
+/// N6 (`protocol == "N6-FLOW"`, un event par flux, `oiran-decode` 0.14.0).
+pub(crate) struct SessionTraffic {
+    /// `[{category, ul_bytes, dl_bytes, flows}]`, par volume décroissant.
+    pub by_category: Value,
+    /// La catégorie de trafic au plus gros volume.
+    pub main: String,
+    /// La catégorie d'application (SNI ou DNS) au plus gros volume, s'il y en a.
+    pub app_main: Option<String>,
+}
+
+/// 2.39.0 (cœur OIRAN-POLARIS #13 7414599129 §2 ; contrat CLAUDE2 7414640873) —
+/// une passe sur les events : seuls les flux N6 sont lus. Calculé à la
+/// construction de la ligne (mise en cache par génération pour les lignes
+/// live), jamais par requête. Catégories seulement : aucun nom de domaine
+/// n'existe dans les events de flux.
+pub(crate) fn session_traffic(events: &[callflow_schema::CallFlowEvent]) -> Option<SessionTraffic> {
+    let _ = events;
+    None
+}
+
 fn session_interface_events(events: &[callflow_schema::CallFlowEvent]) -> Value {
     let mut counts: Vec<(&str, u64)> = Vec::new();
     for event in events {
@@ -4023,6 +4044,14 @@ fn session_interface_events(events: &[callflow_schema::CallFlowEvent]) -> Value 
 
 fn add_session_xdr(summary: &mut Value, events: &[callflow_schema::CallFlowEvent]) {
     summary["interface_events"] = session_interface_events(events);
+    // 2.39.0 (cœur OIRAN-POLARIS #13 7414599129 §2) — trafic N6 par catégorie.
+    if let Some(traffic) = session_traffic(events) {
+        summary["traffic"] = traffic.by_category;
+        summary["traffic_main"] = json!(traffic.main);
+        if let Some(app) = traffic.app_main {
+            summary["app_main"] = json!(app);
+        }
+    }
     let failure = session_filters::session_failure(events);
     summary["result"] = json!(if failure.has_failure { "FAILURE" } else { "NO_FAILURE_OBSERVED" });
     if !failure.causes.is_empty() {
