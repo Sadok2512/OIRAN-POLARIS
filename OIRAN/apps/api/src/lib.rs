@@ -12544,10 +12544,6 @@ mod tests {
             .candidate_pseudonyms(key.as_ref(), &msisdn)
             .unwrap()
             .remove(0);
-        let expected_tmsi = session_filters::IdentityKind::GutiOrFiveGsTmsi
-            .candidate_pseudonyms(key.as_ref(), &tmsi)
-            .unwrap()
-            .remove(0);
         let response = router(state.clone(), None)
             .oneshot(req("/api/v1/sessions", true))
             .await
@@ -12569,8 +12565,9 @@ mod tests {
             .expect("session servie");
         let identities = &target["identities"];
         assert_eq!(identities["msisdn"], expected_msisdn.as_str());
-        assert_eq!(identities["tmsi"], json!([expected_tmsi]));
-        for kind in ["m_tmsi", "s_tmsi"] {
+        // 2.37.2 (CLAUDE1 7404091075, CLAUDE2 7404065321) — le format seul :
+        // la correspondance S7 des clés temporaires du coffre reste OUVERTE.
+        for kind in ["tmsi", "m_tmsi", "s_tmsi"] {
             let values = identities[kind].as_array().unwrap();
             assert_eq!(values.len(), 1, "{kind}");
             assert!(values[0].as_str().unwrap().starts_with("psn-"), "{kind}");
@@ -12587,6 +12584,61 @@ mod tests {
         assert_eq!(kept[0].value, "sha256-tmsi-abcd1234");
         assert_eq!(kept[1].value, "msisdn-from-vault");
         assert_eq!(kept[2].value, "s-tmsi-cafebabe");
+    }
+
+    /// 2.37.2 (relecture CLAUDE1 OIRAN-POLARIS #13 7404091075) — tshark est
+    /// lancé avec `occurrence=a` et `aggregator=,` : une trame à plusieurs
+    /// occurrences range un S-TMSI / GUTI `aa,bb-…` dans le coffre. Il sort
+    /// pseudonymisé comme les autres, jamais en clair.
+    #[tokio::test]
+    async fn multi_occurrence_temporary_identities_are_never_served_in_clear_2_37_2() {
+        let state = state();
+        let session_id = state.inner.primary_session_id.clone();
+        let marker = ["c0ff", "ee12"].concat();
+        let s_tmsi = format!("0x01,0x02-0040,0080-{marker}");
+        let tmsi = format!("0x0040,0x0080-0x{marker},0xc0ffee13");
+        let observation = |kind: &str, value: &str, packet_number: u64| IdentityObservation {
+            dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
+            session_id: session_id.clone(),
+            subscriber_pseudonym: Some("psn-test-c330d205adafa233".into()),
+            kind: kind.into(),
+            value: value.into(),
+            value_type: None,
+            role: "assigned".into(),
+            event_id: format!("event-multi-{packet_number}"),
+            capture_id: "cap-identity".into(),
+            packet_number,
+            cleartext: None,
+        };
+        state
+            .inner
+            .identity_vault
+            .upsert(vec![
+                observation("s_tmsi", &s_tmsi, 1),
+                observation("tmsi", &tmsi, 2),
+            ])
+            .unwrap();
+        let response = router(state.clone(), None)
+            .oneshot(req("/api/v1/sessions", true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert!(
+            !body.to_string().contains(&marker),
+            "jamais la valeur multi-occurrence en clair"
+        );
+        let target = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["session_id"] == session_id.as_str())
+            .expect("session servie");
+        for kind in ["s_tmsi", "tmsi"] {
+            let values = target["identities"][kind].as_array().unwrap();
+            assert_eq!(values.len(), 1, "{kind}");
+            assert!(values[0].as_str().unwrap().starts_with("psn-"), "{kind}");
+        }
     }
 
     /// 2.36.1 (cœur #13 7400815362 ; ANR2 7400908478) — un IMEI rangé en
