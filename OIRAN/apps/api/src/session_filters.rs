@@ -1680,4 +1680,30 @@ mod tests {
             assert_eq!(causes[0].0, domain, "{protocol} {name}");
         }
     }
+
+    /// 2.38.6 (ANR1 OIRAN-POLARIS #13 7412785340, CLAUDE1 7412797425 (b)) — la
+    /// normalisation du nom, seule : une IE « 5GSM cause » (avec une espace)
+    /// portée par un event dont le protocole n'est PAS NAS (ici NGAP sur N2).
+    /// Le domaine ne peut venir que du nom normalisé (`5gsm_cause`) ; sans la
+    /// normalisation, il retombe sur `domain_for("N2", "NGAP")` = NGAP.
+    #[test]
+    fn a_spaced_nas_cause_name_is_normalised_whatever_the_protocol_2_38_6() {
+        for (name, domain) in [
+            ("5GSM cause", "5GSM"),
+            ("5GMM cause", "5GMM"),
+            ("5GSM-cause", "5GSM"),
+            ("ESM cause", "ESM"),
+            ("EMM cause", "EMM"),
+        ] {
+            let causes = super::extract_causes(
+                "N2",
+                "NGAP",
+                &serde_json::json!([{"name": name, "value": "26"}]),
+                "NORMAL",
+            );
+            assert_eq!(causes.len(), 1, "{name}");
+            assert_eq!(causes[0].0, domain, "{name}");
+            assert_eq!(causes[0].1, "26", "{name}");
+        }
+    }
 }

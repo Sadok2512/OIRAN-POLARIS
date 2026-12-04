@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.38.6 — tests only: guard on the cause-name normalisation of 2.38.5 (ANR1 #13 7412785340; CLAUDE1 7412797425 (b))
+
+- **Gap declared by CLAUDE2**: the 2.38.5 mutation 1 (« removing the normalisation turns the guard red ») was announced **without being retraced on the guard's values**. It survives at the ANR1 bench. On the lab's shape (`protocol: "NAS-5GSM"`), `domain_for` reads the protocol first, so « 5GSM cause » gets the 5GSM domain even without normalisation. The 2.38.5 guard proves only the protocol rule (mutation 2, red).
+- **Guard** `session_filters::tests::a_spaced_nas_cause_name_is_normalised_whatever_the_protocol_2_38_6`: « 5GSM cause », « 5GMM cause », « 5GSM-cause », « ESM cause » and « EMM cause » on an event `N2` / `NGAP`. The domain can only come from the normalised name.
+  - Green on 2.38.5 `f084b7d`.
+  - **Red under the mutation** « remove `.replace([' ', '-'], "_")` »: the domain falls back to NGAP. Retraced on the values: without the replacement, `lower` = `5gsm cause` contains none of the four markers and ends with `cause`, so `domain_for("N2", "NGAP")` gives NGAP.
+- No production code changes.
+
 ## oiran-api 2.38.5 — NAS causes on N2 take their NAS domain (CLAUDE1 #13 7411612242; order 7411640083 §1)
 
 - **Defect of 2.38.4** (FAIL by CLAUDE1): on the lab, a NAS event that is a child of NGAP has `interface: "N2"` and `protocol: "NAS-5GSM"`. It carries the IE **« 5GSM cause »** (with a space) next to the flattened identifier `5gsm_cause`.
