@@ -4020,8 +4020,65 @@ pub(crate) struct SessionTraffic {
 /// live), jamais par requête. Catégories seulement : aucun nom de domaine
 /// n'existe dans les events de flux.
 pub(crate) fn session_traffic(events: &[callflow_schema::CallFlowEvent]) -> Option<SessionTraffic> {
-    let _ = events;
-    None
+    let mut by_category: Vec<(String, u64, u64, u64)> = Vec::new();
+    let mut by_app: Vec<(String, u64)> = Vec::new();
+    for event in events {
+        if event.protocol != "N6-FLOW" {
+            continue;
+        }
+        let field = |name: &str| {
+            event
+                .decoded_ie_tree
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|ie| ie["name"] == name)
+                .and_then(|ie| ie["value"].as_str())
+        };
+        let number = |name: &str| {
+            field(name)
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let category = field("traffic_category").unwrap_or("Other").to_owned();
+        let (ul, dl) = (number("ul_bytes"), number("dl_bytes"));
+        match by_category.iter_mut().find(|(name, ..)| *name == category) {
+            Some(entry) => {
+                entry.1 = entry.1.saturating_add(ul);
+                entry.2 = entry.2.saturating_add(dl);
+                entry.3 = entry.3.saturating_add(1);
+            }
+            None => by_category.push((category, ul, dl, 1)),
+        }
+        if let Some(app) = field("app_category") {
+            let total = ul.saturating_add(dl);
+            match by_app.iter_mut().find(|(name, _)| name == app) {
+                Some(entry) => entry.1 = entry.1.saturating_add(total),
+                None => by_app.push((app.to_owned(), total)),
+            }
+        }
+    }
+    if by_category.is_empty() {
+        return None;
+    }
+    // Volume décroissant, puis nom : un ordre stable.
+    by_category.sort_by(|a, b| {
+        (b.1.saturating_add(b.2))
+            .cmp(&a.1.saturating_add(a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    by_app.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let main = by_category[0].0.clone();
+    Some(SessionTraffic {
+        by_category: by_category
+            .iter()
+            .map(|(category, ul, dl, flows)| {
+                json!({"category": category, "ul_bytes": ul, "dl_bytes": dl, "flows": flows})
+            })
+            .collect(),
+        main,
+        app_main: by_app.first().map(|(name, _)| name.clone()),
+    })
 }
 
 fn session_interface_events(events: &[callflow_schema::CallFlowEvent]) -> Value {

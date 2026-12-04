@@ -118,15 +118,90 @@ pub(crate) fn traffic_category_of(l4: L4, server_port: u16) -> &'static str {
 /// Catégorie d'application lue dans le SNI d'un ClientHello TLS porté par ce
 /// segment TCP (sans réassemblage). `None` si le segment n'en porte pas.
 pub(crate) fn sni_app_category(payload: &[u8]) -> Option<&'static str> {
-    let _ = payload;
+    let mut reader = Reader::new(payload);
+    // Enregistrement TLS : handshake (22), version, longueur.
+    if reader.u8()? != 22 {
+        return None;
+    }
+    reader.skip(4)?;
+    // Handshake : ClientHello (1), longueur sur 3 octets.
+    if reader.u8()? != 1 {
+        return None;
+    }
+    reader.skip(3)?;
+    // Version (2) et aléa (32).
+    reader.skip(34)?;
+    let session_id = usize::from(reader.u8()?);
+    reader.skip(session_id)?;
+    let suites = usize::from(reader.u16()?);
+    reader.skip(suites)?;
+    let compression = usize::from(reader.u8()?);
+    reader.skip(compression)?;
+    let extensions_len = usize::from(reader.u16()?);
+    let mut extensions = Reader::new(reader.take(extensions_len)?);
+    while extensions.remaining() >= 4 {
+        let kind = extensions.u16()?;
+        let len = usize::from(extensions.u16()?);
+        let data = extensions.take(len)?;
+        if kind != 0 {
+            continue;
+        }
+        // server_name : liste (2), type (1, host_name = 0), longueur (2), nom.
+        let mut names = Reader::new(data);
+        let list_len = usize::from(names.u16()?);
+        let mut list = Reader::new(names.take(list_len)?);
+        while list.remaining() >= 3 {
+            let name_type = list.u8()?;
+            let name_len = usize::from(list.u16()?);
+            let raw = list.take(name_len)?;
+            if name_type == 0 {
+                let name = std::str::from_utf8(raw).ok()?;
+                return Some(app_category_of(name));
+            }
+        }
+        return None;
+    }
     None
 }
 
 /// Catégorie d'application lue dans la question d'une requête DNS (UDP). Le
 /// QNAME est reconstruit dans une variable locale, converti, puis abandonné.
 pub(crate) fn dns_query_app_category(payload: &[u8]) -> Option<&'static str> {
-    let _ = payload;
-    None
+    let mut reader = Reader::new(payload);
+    reader.skip(2)?;
+    let flags = reader.u16()?;
+    // QR = 0 : une requête.
+    if flags & 0x8000 != 0 {
+        return None;
+    }
+    let questions = reader.u16()?;
+    if questions == 0 {
+        return None;
+    }
+    reader.skip(6)?;
+    let mut name = String::new();
+    loop {
+        let len = usize::from(reader.u8()?);
+        if len == 0 {
+            break;
+        }
+        // Un pointeur de compression n'a pas sa place dans une question.
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        let label = std::str::from_utf8(reader.take(len)?).ok()?;
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(label);
+        if name.len() > 253 {
+            return None;
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+    Some(app_category_of(&name))
 }
 
 struct Reader<'a> {
@@ -294,8 +369,98 @@ impl TrafficFlowAggregator {
         pseudonym_key: &PseudonymKey,
         decoder_version: &str,
     ) -> Vec<NormalizedEvent> {
-        let _ = (capture_id, interface, pseudonym_key, decoder_version, self.flows);
-        Vec::new()
+        let mut out = Vec::with_capacity(self.flows.len());
+        for (key, state) in self.flows {
+            let Some(ue_pseudonym) = pseudonym_ip_text(pseudonym_key, &key.ue_ip) else {
+                continue;
+            };
+            let first_ns = state.first.unix_nanoseconds().unwrap_or(0);
+            let last_ns = state.last.unix_nanoseconds().unwrap_or(0);
+            let traffic_category = traffic_category_of(key.l4, key.server_port);
+            let ie = |name: &str, value: String| InformationElement {
+                id: None,
+                name: name.into(),
+                length: 0,
+                value: Some(value),
+                raw_sha256: None,
+                status: DecodeStatus::Decoded,
+            };
+            let mut ies = vec![
+                ie("l4", key.l4.as_str().into()),
+                ie("server_port", key.server_port.to_string()),
+                ie("ul_bytes", state.ul_bytes.to_string()),
+                ie("dl_bytes", state.dl_bytes.to_string()),
+                ie("ul_packets", state.ul_packets.to_string()),
+                ie("dl_packets", state.dl_packets.to_string()),
+                ie("first_ns", first_ns.to_string()),
+                ie("last_ns", last_ns.to_string()),
+                ie("traffic_category", traffic_category.into()),
+                ie("traffic_category_source", "port-heuristic".into()),
+            ];
+            if let Some((category, source)) = state.app_category {
+                ies.push(ie("app_category", category.into()));
+                ies.push(ie("app_category_source", source.into()));
+                ies.push(ie(
+                    "app_category_table_version",
+                    APP_CATEGORY_TABLE_VERSION.into(),
+                ));
+            }
+            let reference = format!(
+                "n6-flow-aggregate:l4={},server_port={},ue={},packets={}",
+                key.l4.as_str(),
+                key.server_port,
+                ue_pseudonym,
+                state.ul_packets.saturating_add(state.dl_packets)
+            );
+            out.push(NormalizedEvent {
+                event_id: String::new(),
+                stable_event_key: String::new(),
+                parent_event_id: None,
+                probe_id: String::new(),
+                capture_point_id: interface.into(),
+                capture_id: capture_id.into(),
+                packet_references: vec![state.first_packet_reference],
+                timestamp: state.first,
+                interface: interface.into(),
+                protocol: Protocol::TrafficFlow,
+                message_name: "Traffic flow".into(),
+                message_type: 0,
+                procedure_code: None,
+                procedure: Some("User plane traffic".into()),
+                security_state: None,
+                source_byte_offset: None,
+                source_endpoint: Endpoint {
+                    address: ue_pseudonym.clone(),
+                    port: None,
+                    network_function: Some("UE".into()),
+                },
+                destination_endpoint: Endpoint {
+                    address: String::new(),
+                    port: Some(key.server_port),
+                    network_function: Some("DN".into()),
+                },
+                direction: Direction::Unknown,
+                session_identifiers: vec![NamedValue {
+                    name: "ue_ip".into(),
+                    value: ue_pseudonym,
+                    pseudonymized: true,
+                }],
+                information_elements: ies,
+                decoder_name: DECODER_NAME.into(),
+                decoder_version: decoder_version.into(),
+                schema_version: NormalizedEvent::SCHEMA_VERSION,
+                decoding_status: DecodeStatus::Decoded,
+                errors: Vec::new(),
+                raw_payload_reference: reference.clone(),
+                evidence_references: vec![EvidenceReference {
+                    state: EvidenceState::Exact,
+                    kind: "n6-flow-aggregate".into(),
+                    reference,
+                }],
+                sbi: None,
+            });
+        }
+        out
     }
 }
 

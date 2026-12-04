@@ -1,5 +1,33 @@
 # Changelog
 
+## oiran-api 2.39.0 / oiran-decode 0.14.0 / correlation-engine 0.8.0 / event-schema 1.15.0 — N6 traffic: type and application (order #13 7414599129 §2; audit CLAUDE1 7413866080; contract CLAUDE2 7414640873)
+
+- **oiran-decode 0.14.0**, new `n6_traffic` module.
+  - **Input**: on the N6 plane, TCP (except 5060) and UDP that is neither SIP nor negotiated RTP/RTCP feed a `TrafficFlowAggregator`.
+  - **Output**: **one event per flow**, at closing (like RTP), never one per packet. The flow is a 5-tuple oriented on the UE side (`decoder_gtpu::is_ue_address`: UL/DL). Flows are capped at 20,000 per capture (`dropped_flows`).
+  - **Event**: `interface "N6"`, `protocol "N6-FLOW"`, `message_name "Traffic flow"`. Its IEs are `l4`, `server_port`, `ul_bytes`, `dl_bytes` (wire frame length), `ul_packets`, `dl_packets`, `first_ns` and `last_ns`. They also carry:
+    - `traffic_category` with `traffic_category_source = port-heuristic`;
+    - `app_category` with `app_category_source = sni | dns` and `app_category_table_version`, only when a SNI or a QNAME was read.
+  - **SNI and QNAME**:
+    - the SNI comes from a ClientHello in a TCP segment to 443 (no reassembly);
+    - the QNAME comes from a UDP 53 query.
+    - The name is **converted on the spot into a category** by a versioned suffix table (`APP_CATEGORY_TABLE_VERSION = 1`: Video, Social, Messaging, Web, System, Gaming, Other). **The domain is never stored, copied into an IE, or logged.**
+    - QUIC is classified by port only (declared).
+  - **Session identifier**: `ue_ip` = UE IP pseudonym (`UE_IP_PSEUDO_DOMAIN`, the PFCP domain). The server IP is **not** published.
+  - **Declared guard change**: a lone N6 UDP 443 datagram from a UE now gives one `N6-FLOW` event (before: no event).
+- **event-schema 1.15.0**: `Protocol::TrafficFlow` (« N6-FLOW »). The live trace recognises it.
+- **correlation-engine 0.8.0**: rule `n6-flow-pfcp-ue-ip-pseudonym-match`, modelled on the SIP ↔ PFCP rule (strict pseudonym equality, same capture scope, a single PFCP, no edge on ambiguity). It ties the flow to the session. **Assumption: no NAT on the UPF** (ANR2 survey, order §1).
+- **oiran-api 2.39.0**: session rows serve `traffic` (`[{category, ul_bytes, dl_bytes, flows}]`, by decreasing volume), `traffic_main` and `app_main` (`session_traffic`).
+  - They are computed in one pass, when the row is built (cached per generation for live rows), from the flow events only.
+  - **Categories only**, and the three columns are added to the catalog.
+- **No re-import**: only traffic captured after the pose is classified.
+- **Locks**: `Cargo.lock` and `vtap/Cargo.lock` (`event-schema`, `oiran-decode`, `correlation-engine`) are edited by hand. To be proved with `cargo test --locked`, including in `OIRAN/vtap`.
+- **Guards**, red at the proof `proof 2.39.0`:
+  - oiran-decode: the SNI/DNS category; one flow → one event (UL/DL, `ue_ip` pseudonym, no domain and no address in clear in any published field); the N6 UDP 443 datagram;
+  - correlation-engine: N6 flow ↔ PFCP;
+  - oiran-api: `traffic`, `traffic_main` and `app_main` on the row, nothing for a session without flows, no domain.
+- Stacked on 2.38.8 `cfb3ad6`.
+
 ## oiran-api 2.38.8 — causes without copying the tree (order #13 7413790524 §2; audit CLAUDE1 7413853596)
 
 - **Measured cost of 2.38.3**: prewarm 87 → 98 s, `/sessions` 149 → 190 ms, `/sessions/filter` 75 → 104 ms. The cause, confirmed in the code by CLAUDE1: `served_event_tree` **deep-copied `decoded_ie_tree` for every event** of a decoder older than its fixes (NGAP < 0.6.6, S1AP < 0.3.3), and did so in two hot paths. Most of those copies served nothing for the causes.

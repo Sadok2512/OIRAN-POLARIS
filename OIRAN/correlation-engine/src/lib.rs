@@ -456,8 +456,60 @@ fn n6_flow_edges_from_events(
     events: &[EventRecord],
     scopes: &CaptureScopes,
 ) -> Vec<CorrelationEdge> {
-    let _ = (events, scopes);
-    Vec::new()
+    let flows: Vec<(&EventRecord, String)> = events
+        .iter()
+        .filter(|e| e.interface == "N6" && protocol_is(e, "N6-FLOW"))
+        .filter_map(|e| {
+            e.identifier_values("ue_ip")
+                .into_iter()
+                .find(|value| !value.is_empty())
+                .map(|value| (e, value.to_owned()))
+        })
+        .collect();
+    if flows.is_empty() {
+        return Vec::new();
+    }
+    let pfcp_ue_ip: Vec<(&EventRecord, BTreeSet<String>)> = events
+        .iter()
+        .filter(|e| e.interface == "N4" && protocol_is(e, "PFCP"))
+        .map(|e| (e, pfcp_ue_ip_pseudonyms(e)))
+        .filter(|(_, values)| !values.is_empty())
+        .collect();
+    let mut edges = Vec::new();
+    for (flow, ue_ip) in &flows {
+        let mut matches: Vec<&EventRecord> = pfcp_ue_ip
+            .iter()
+            .filter(|(pfcp, values)| {
+                values.contains(ue_ip) && capture_scope(pfcp, scopes) == capture_scope(flow, scopes)
+            })
+            .map(|(pfcp, _)| *pfcp)
+            .collect();
+        if matches.len() > 1 {
+            matches.retain(|pfcp| pfcp.message_name.contains("Session Establishment Request"));
+        }
+        if matches.len() != 1 {
+            continue;
+        }
+        let mut found = edge(
+            flow,
+            matches[0],
+            vec![
+                format!("ue_ip_pseudonym={ue_ip}"),
+                format!("capture_scope={}", capture_scope(flow, scopes)),
+            ],
+            "n6-flow-pfcp-ue-ip-pseudonym-match",
+            "EXACT",
+            "An N6 traffic flow UE address pseudonym equals the PFCP UE IP pseudonym in the same capture scope",
+        );
+        found.rule_version = E2E_EVIDENCE_RULE_VERSION.into();
+        found.evidence_type = "EXACT_UE_IP_MATCH".into();
+        found.scope = "ue-ip-only".into();
+        found.limitations = vec![
+            "The UE IP pseudonym match binds the N6 flow to the N4 PFCP session on the same UE allocation; it assumes no NAT on the UPF".into(),
+        ];
+        edges.push(found);
+    }
+    edges
 }
 
 /// 2.17.0 (ANR1 #10 E2E 5G) — passe IMS. Factorisée hors de
