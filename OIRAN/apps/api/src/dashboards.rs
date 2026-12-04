@@ -23,10 +23,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// PREUVE 2.41.0 — les garde-fous du contrat 7416685267 désactivés ; retiré
-/// par la tête.
-pub(crate) const PREUVE_2_41_0: bool = true;
-
 pub(crate) const SCHEMA_VERSION: u64 = 1;
 /// Tableaux non archivés.
 pub(crate) const MAX_ACTIVE: usize = 200;
@@ -176,8 +172,7 @@ impl DashboardStore {
                 .iter()
                 .filter(|dashboard| dashboard["archived"] != Value::Bool(true))
                 .count();
-            // PREUVE 2.41.0 — aucune limite.
-            if !PREUVE_2_41_0 && active >= MAX_ACTIVE {
+            if active >= MAX_ACTIVE {
                 return Err(error(
                     409,
                     "DASHBOARD_LIMIT",
@@ -225,8 +220,7 @@ impl DashboardStore {
                 return Err(not_found());
             };
             let current = dashboards[index]["revision"].as_u64().unwrap_or(0);
-            // PREUVE 2.41.0 — pas de contrôle de révision.
-            if !PREUVE_2_41_0 && input.revision != Some(current) {
+            if input.revision != Some(current) {
                 return Err(error(
                     409,
                     "DASHBOARD_REVISION_CONFLICT",
@@ -269,10 +263,6 @@ impl DashboardStore {
     /// Écrit le document complet ; en cas d'échec, l'ancien fichier reste
     /// intact et le temporaire est supprimé.
     fn persist(&self, dashboards: &[Value]) -> Result<(), DashboardError> {
-        // PREUVE 2.41.0 — rien n'est écrit.
-        if PREUVE_2_41_0 {
-            return Ok(());
-        }
         let document = json!({"schema_version": SCHEMA_VERSION, "dashboards": dashboards});
         #[cfg(test)]
         let fail = self
@@ -294,10 +284,6 @@ fn not_found() -> DashboardError {
 }
 
 fn is_visible(dashboard: &Value, role: OwnerRole) -> bool {
-    // PREUVE 2.41.0 — tout est visible.
-    if PREUVE_2_41_0 {
-        return true;
-    }
     match role {
         OwnerRole::Administrator => true,
         OwnerRole::Operator => {
@@ -326,11 +312,9 @@ fn served(dashboard: &Value) -> Value {
     let mut out = dashboard.clone();
     if let Some(widgets) = out.get_mut("widgets").and_then(Value::as_array_mut) {
         for widget in widgets {
-            // PREUVE 2.41.0 — jamais marqué.
-            let available = PREUVE_2_41_0
-                || widget["kpi"]
-                    .as_str()
-                    .is_some_and(|kpi| crate::kpi_series::KPI_IDS.contains(&kpi));
+            let available = widget["kpi"]
+                .as_str()
+                .is_some_and(|kpi| crate::kpi_series::KPI_IDS.contains(&kpi));
             if let Some(object) = widget.as_object_mut() {
                 object.insert("kpi_available".into(), Value::Bool(available));
             }
@@ -377,10 +361,6 @@ fn check_keys(
     allowed: &[&str],
     what: &str,
 ) -> Result<(), DashboardError> {
-    // PREUVE 2.41.0 — clés inconnues acceptées.
-    if PREUVE_2_41_0 {
-        return Ok(());
-    }
     match object.keys().find(|key| !allowed.contains(&key.as_str())) {
         Some(key) => Err(error(
             400,
@@ -564,10 +544,6 @@ fn validate_widget(widget: &Value) -> Result<Value, DashboardError> {
 /// un pseudonyme `psn-` + 32 hex, ou un préfixe d'identité. Déclaré : une
 /// date-heure écrite en chiffres (« 2026-12-04 10 ») est aussi refusée.
 pub(crate) fn text_has_identity(text: &str) -> bool {
-    // PREUVE 2.41.0 — aucun contrôle d'identité.
-    if PREUVE_2_41_0 {
-        return false;
-    }
     let mut digits = 0usize;
     for character in text.chars() {
         if character.is_ascii_digit() {

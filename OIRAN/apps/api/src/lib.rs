@@ -2801,8 +2801,6 @@ fn dashboard_role(
     match role_from_headers(state, headers) {
         Role::Operator => Ok(dashboards::OwnerRole::Operator),
         Role::Administrator => Ok(dashboards::OwnerRole::Administrator),
-        // PREUVE 2.41.0 — le Viewer public lit et écrit comme l'Operator.
-        Role::Viewer if dashboards::PREUVE_2_41_0 => Ok(dashboards::OwnerRole::Operator),
         Role::Viewer => Err(api_error(
             StatusCode::UNAUTHORIZED,
             "AUTHENTICATION_REQUIRED",
