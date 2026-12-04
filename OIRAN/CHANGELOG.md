@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.38.1 — « Interfaces impliquées »: events per interface on every session row (order #13 7406138035, 7406169955)
+
+- **Request** (Sadok): an « Interfaces impliquées » column in the xDR view, right after RAT, with the number of events per interface.
+- **New key** `interface_events: [{name, events}]` on `session_summary` and `live_session_summary` rows (through `add_session_xdr`). `name` is the event's own interface (`event.interface`, the name the Ladder shows), and `events` is the number of session events on that interface, in order of first appearance. An interface with no event (not captured, for example N6) never appears, and nothing is simulated. Events with an empty interface are skipped.
+- **Kept unchanged, declared**: the existing `interfaces` key, a list of names read by the web (column, criteria) and by the API (filter index, `distinct_interfaces`). Replacing it with objects would break those readers.
+- **N1 / N2**: when the decoder files NAS under `N2`, the row shows N2. The interface is never re-labelled.
+- **Catalog**: `interface_events` is added.
+- **Guard** `session_rows_count_events_per_interface_2_38_1`, red at the proof `test(oiran-api): proof 2.38.1`. It checks the counts and their order, that an empty interface is skipped, that `interfaces` stays a list, and that a session without events gives `[]`.
+
 ## oiran-api 2.38.0 — session rows serve the xDR fields derivable from the decoded events (order #13 7405300148 and 7405167580; sources CLAUDE1 7405254930, 7405354254)
 
 - **The cause.** The xDR view requested by Sadok, already shown by web 2.9.6, needs per-row fields the API did not serve. Résultat and Cause stayed empty, and Type de session, Étape en échec, TAC, DNN and setup times stayed « à venir ». The data was already in the decoded events or in the filter index, so **no redecode is needed**.

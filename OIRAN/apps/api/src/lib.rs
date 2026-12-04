@@ -3980,8 +3980,21 @@ fn last_nr_cell_id(events: &[callflow_schema::CallFlowEvent]) -> Option<String> 
 /// apparition. Une interface sans event n'apparaît pas. `interfaces` (liste de
 /// noms) reste inchangée.
 fn session_interface_events(events: &[callflow_schema::CallFlowEvent]) -> Value {
-    let _ = events;
-    json!([])
+    let mut counts: Vec<(&str, u64)> = Vec::new();
+    for event in events {
+        let name = event.interface.as_str();
+        if name.is_empty() {
+            continue;
+        }
+        match counts.iter_mut().find(|(seen, _)| *seen == name) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((name, 1)),
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(name, events)| json!({"name": name, "events": events}))
+        .collect()
 }
 
 fn add_session_xdr(summary: &mut Value, events: &[callflow_schema::CallFlowEvent]) {
