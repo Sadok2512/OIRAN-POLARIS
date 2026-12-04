@@ -9093,16 +9093,93 @@ fn served_identity_observations(
     observations
         .into_iter()
         .map(|mut item| {
-            if item.kind == "imei" && is_cleartext_equipment_identity(&item.value) {
-                item.value = session_filters::IdentityKind::ImeiOrPei
-                    .candidate_pseudonyms(key.as_ref(), &item.value)
-                    .ok()
-                    .and_then(|pseudonyms| pseudonyms.into_iter().next())
-                    .unwrap_or_else(|| "masqué".to_owned());
+            if let Some(served) = served_identity_value(key.as_ref(), &item.kind, &item.value) {
+                item.value = served;
             }
             item
         })
         .collect()
+}
+
+/// 2.37.1 (cœur OIRAN-POLARIS #13 7403968874) — la valeur servie d'une
+/// observation du coffre ; `None` la laisse telle quelle (un pseudonyme, quel
+/// que soit son format, ou un kind autorisé en clair comme l'IMSI).
+/// - `imei` (2.36.1) : chiffres d'identité → pseudonyme SBI `pei`, sinon
+///   `masqué` ;
+/// - `msisdn` : chiffres → `gpsi-msisdn` de `msisdn-<chiffres>`, le pseudonyme
+///   de la recherche S7 (`msisdn_or_gpsi`) et de `msisdn_pseudonym` ;
+/// - `tmsi` / `s_tmsi` / `m_tmsi` : hexadécimal → le pseudonyme S7
+///   (`guti_or_tmsi`, 5 derniers octets) quand la forme le permet, sinon un
+///   pseudonyme du domaine des identités temporaires sur la forme
+///   normalisée : toujours `psn-…`, jamais la valeur.
+fn served_identity_value(
+    key: &event_schema::PseudonymKey,
+    kind: &str,
+    value: &str,
+) -> Option<String> {
+    match kind {
+        "imei" if is_cleartext_equipment_identity(value) => Some(
+            session_filters::IdentityKind::ImeiOrPei
+                .candidate_pseudonyms(key, value)
+                .ok()
+                .and_then(|pseudonyms| pseudonyms.into_iter().next())
+                .unwrap_or_else(|| "masqué".to_owned()),
+        ),
+        "msisdn" => {
+            let digits = cleartext_msisdn_digits(value)?;
+            Some(event_schema::pseudonym(
+                key,
+                decoder_sbi::GPSI_MSISDN_PSEUDO_DOMAIN,
+                format!("msisdn-{digits}").as_bytes(),
+            ))
+        }
+        "tmsi" | "s_tmsi" | "m_tmsi" => {
+            let hex = cleartext_temporary_identity_hex(value)?;
+            Some(
+                session_filters::IdentityKind::GutiOrFiveGsTmsi
+                    .candidate_pseudonyms(key, value)
+                    .ok()
+                    .and_then(|pseudonyms| pseudonyms.into_iter().next())
+                    .unwrap_or_else(|| {
+                        event_schema::pseudonym(
+                            key,
+                            event_schema::TEMPORARY_IDENTITY_PSEUDO_DOMAIN,
+                            hex.as_bytes(),
+                        )
+                    }),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// 2.37.1 — les chiffres d'un MSISDN en clair (`tel:`, `+`, `msisdn-` et
+/// séparateurs retirés) ; `None` pour toute autre forme.
+fn cleartext_msisdn_digits(value: &str) -> Option<String> {
+    let mut text = value.trim().to_ascii_lowercase();
+    for prefix in ["tel:", "+", "msisdn-"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.to_owned();
+        }
+    }
+    let digits = text
+        .chars()
+        .filter(|character| !matches!(character, ' ' | '.' | '-'))
+        .collect::<String>();
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(digits)
+}
+
+/// 2.37.1 — l'hexadécimal d'une identité temporaire en clair (`0x` et
+/// séparateurs retirés) ; `None` pour toute autre forme (un pseudonyme
+/// contient des lettres hors `a-f`).
+fn cleartext_temporary_identity_hex(value: &str) -> Option<String> {
+    let text = value.trim().to_ascii_lowercase();
+    let text = text.strip_prefix("0x").unwrap_or(&text);
+    let hex = text
+        .chars()
+        .filter(|character| !matches!(character, ' ' | ':' | '-'))
+        .collect::<String>();
+    (!hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hex)
 }
 
 /// 2.36.1 — une valeur faite de chiffres d'identité, une fois retirés les

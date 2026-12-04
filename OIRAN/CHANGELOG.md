@@ -1,5 +1,20 @@
 # Changelog
 
+## oiran-api 2.37.1 — the vault never serves the MSISDN or the temporary identities in clear; contains 2.36.1 and 2.37.0 (order #13 7403968874; CLAUDE2 7403541717, CLAUDE1 7403991928)
+
+- **Base.** A `--no-ff` merge of 2.36.1 (`06ced98`, the IMEI fix in service) into 2.37.0 (`789119e`, S9 bis). Both are ancestors of this version (CLAUDE1 7403991928: built on `789119e` alone, the IMEI would have come back in clear).
+- **The cause, pre-existing.** The tshark hydration stores the **MSISDN** as digits and the **temporary identities** `tmsi` / `s_tmsi` / `m_tmsi` as hexadecimal (`canonical_tmsi`, `temporary_identity_from_parts`). `identity_summary_for_session` and `identity_bundle` served them as is under `identities`. 2.36.1 covered only IMEI and IMEISV.
+- **The fix, at read time, without touching the vault**: `served_identity_value`, called by `served_identity_observations` at the two serve points of 2.36.1.
+  - **`msisdn`** in digits (`tel:`, `+`, `msisdn-` and separators removed) becomes `pseudonym(gpsi-msisdn, "msisdn-<digits>")`. This is the S7 search pseudonym (`msisdn_or_gpsi`) and the same as the SBI `msisdn_pseudonym`.
+  - **`tmsi` / `s_tmsi` / `m_tmsi`** in hexadecimal (`0x` and separators removed) become the S7 pseudonym (`guti_or_tmsi`, last 5 bytes) when the form allows it (at least 10 hex digits, even count). Otherwise they become a pseudonym of the temporary-identity domain over the normalized form. The result is always `psn-…`, never the value.
+  - `imei` keeps its 2.36.1 rule. A pseudonym of any format (it contains letters outside `0-9a-f`) and the IMSI are unchanged.
+- **Guard** `vault_msisdn_and_temporary_identities_are_served_pseudonymized_2_37_1`, red at the proof `test(oiran-api): proof 2.37.1`:
+  - none of the four clear values appears in `/sessions`;
+  - `identities.msisdn` and `identities.tmsi` equal the S7 pseudonyms;
+  - `m_tmsi` and `s_tmsi` are `psn-…`;
+  - stored pseudonyms (`sha256-tmsi-…`, `msisdn-from-vault`, `s-tmsi-cafebabe`) are unchanged.
+- **Declared**: a composite S-TMSI or an M-TMSI (fewer than 10 hex digits, or an odd count) gets a stable `psn-…` that keeps correlation, but does **not** match the S7 search. S7 hashes the last 5 bytes that the NAS decoder reads, which the tshark components do not give back.
+
 ## oiran-api 2.37.0 / live-probe 0.8.2 — tests independent of the bench's retention (S9 bis, order #13 7398589765; bench ANR1 7398433258), test only
 
 - **The cause.** With `OIRAN_DATASET_RETENTION_DAYS=7` on the bench, `oiran-api` had 2 failures (`tests::m2`) and `live-probe` 53. Their fixtures carry **fixed dates**: the reference captures (2026-10-24), the synthetic N3 epochs (`1_795_200_000`, 22 sites), and a synthetic SBI pcap dated 1970. The environment's retention archived them.
