@@ -53,8 +53,14 @@ pub(crate) fn kpi_series<'a>(
     // PDU (demande, réponse) ; et les causes d'échec sur la fenêtre.
     let mut counts = vec![[0u64; 6]; buckets as usize];
     let mut causes: BTreeMap<(String, String), u64> = BTreeMap::new();
+    // Relecture CLAUDE1 7397049348 — un nom composé
+    // (`decoder_s1ap::combined_message_name`, « procédure · NAS ») se lit
+    // segment par segment.
     let has = |entry: &SessionFilterEntry, name: &str| {
-        entry.messages.iter().any(|(_, message)| message == name)
+        entry
+            .messages
+            .iter()
+            .any(|(_, message)| message.split(" · ").any(|part| part == name))
     };
     for entry in entries {
         let Some(first) = entry.first_timestamp_ns else {
@@ -68,9 +74,13 @@ pub(crate) fn kpi_series<'a>(
         if entry.has_failure {
             bucket[1] += 1;
         }
+        // Le succès d'un enregistrement se lit sur un message EN CLAIR :
+        // l'`InitialContextSetupResponse` du gNB (NGAP), ou l'Accept quand il
+        // est lisible. Au lab, l'Accept part chiffré (« NAS chiffré ») :
+        // jamais un numérateur structurellement invisible.
         if has(entry, "Registration Request") {
             bucket[2] += 1;
-            if has(entry, "Registration Accept") {
+            if has(entry, "Registration Accept") || has(entry, "InitialContextSetupResponse") {
                 bucket[3] += 1;
             }
         }
@@ -279,7 +289,11 @@ mod tests {
                 None,
             ),
             // Demande sans aucun succès lisible : au dénominateur seulement.
-            entry(Some(t0 + 1), &["initialUEMessage · Registration Request"], None),
+            entry(
+                Some(t0 + 1),
+                &["initialUEMessage · Registration Request"],
+                None,
+            ),
             // Ni demande ni succès : hors du ratio.
             entry(Some(t0 + 2), &["uplinkNASTransport · NAS chiffré"], None),
         ];
