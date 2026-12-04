@@ -330,9 +330,14 @@ impl TrafficFlowAggregator {
         } else if is_ue(destination_ip) {
             Some(false)
         } else {
-            // PREUVE 2.39.1 : comportement 2.39.0, pas de repli.
-            let _ = (is_server_port(l4, source_port), is_server_port(l4, destination_port));
-            None
+            match (
+                is_server_port(l4, source_port),
+                is_server_port(l4, destination_port),
+            ) {
+                (false, true) => Some(true),
+                (true, false) => Some(false),
+                _ => None,
+            }
         };
         let Some(uplink) = source_is_ue else {
             self.unknown_direction_packets = self.unknown_direction_packets.saturating_add(1);

@@ -484,21 +484,40 @@ fn n6_flow_edges_from_events(
         // établissements au même instant : ambigu, aucune arête. Sans
         // établissement antérieur, un PFCP unique (capture commencée en cours
         // de session) suffit ; plusieurs : aucune arête.
-        // PREUVE 2.39.1 : comportement 2.39.0, sans borne temporelle.
-        let mut matches: Vec<&EventRecord> = pfcp_ue_ip
+        let candidates: Vec<&EventRecord> = pfcp_ue_ip
             .iter()
             .filter(|(pfcp, values)| {
-                values.contains(ue_ip) && capture_scope(pfcp, scopes) == capture_scope(flow, scopes)
+                values.contains(ue_ip)
+                    && pfcp.timestamp_ns <= flow.timestamp_ns
+                    && capture_scope(pfcp, scopes) == capture_scope(flow, scopes)
             })
             .map(|(pfcp, _)| *pfcp)
             .collect();
-        if matches.len() > 1 {
-            matches.retain(|pfcp| pfcp.message_name.contains("Session Establishment Request"));
-        }
-        if matches.len() != 1 {
-            continue;
-        }
-        let chosen = matches[0];
+        let establishments: Vec<&EventRecord> = candidates
+            .iter()
+            .copied()
+            .filter(|pfcp| pfcp.message_name.contains("Session Establishment Request"))
+            .collect();
+        let chosen = if establishments.is_empty() {
+            match candidates.as_slice() {
+                [only] => *only,
+                _ => continue,
+            }
+        } else {
+            let latest = establishments
+                .iter()
+                .map(|pfcp| pfcp.timestamp_ns)
+                .max()
+                .unwrap_or_default();
+            let at_latest: Vec<&EventRecord> = establishments
+                .into_iter()
+                .filter(|pfcp| pfcp.timestamp_ns == latest)
+                .collect();
+            match at_latest.as_slice() {
+                [only] => *only,
+                _ => continue,
+            }
+        };
         let mut found = edge(
             flow,
             chosen,

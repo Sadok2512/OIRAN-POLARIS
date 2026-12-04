@@ -425,7 +425,9 @@ where
     std::mem::swap(&mut state.key_ordinals, &mut state.retained_ordinals);
     let mut event_count = 0usize;
     emit_rtp_flows(config, state, &mut sink, &mut event_count)?;
-    // PREUVE 2.39.1 : comportement 2.39.0, pas d'émission en reprise.
+    // 0.14.1 — les flux de trafic N6 sortent aussi à la clôture d'une
+    // session incrémentale (le plan N6 est décodé par reprise en live).
+    emit_traffic_flows(config, state, &mut sink, &mut event_count)?;
     Ok(event_count)
 }
 
@@ -616,8 +618,7 @@ where
             } else if config.interface == "N6" {
                 // 0.14.1 — le TCP du plan N6 alimente les flux de trafic,
                 // sans réassemblage ni état autre que l'agrégateur.
-                // PREUVE 2.39.1 : comportement 2.39.0, UDP seul.
-                matches!(view.protocol, TransportProtocol::Udp)
+                matches!(view.protocol, TransportProtocol::Udp | TransportProtocol::Tcp)
             } else {
                 matches!(view.protocol, TransportProtocol::Udp)
             };
@@ -808,9 +809,7 @@ where
                     .get(12)
                     .map(|byte| usize::from(byte >> 4) * 4)
                     .unwrap_or(segment.len());
-                // PREUVE 2.39.1 : comportement 2.39.0, en-tête TCP non sauté.
-                let _ = header_len;
-                let payload = segment;
+                let payload = segment.get(header_len..).unwrap_or(&[]);
                 let ip_bytes = (segment.len() + ip_header_len(&view.source_ip)) as u64;
                 let packet_ref = build_packet_reference(&packet, config);
                 let ts = build_timestamp(&packet);
