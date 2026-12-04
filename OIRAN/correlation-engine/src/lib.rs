@@ -477,6 +477,14 @@ fn n6_flow_edges_from_events(
         .collect();
     let mut edges = Vec::new();
     for (flow, ue_ip) in &flows {
+        // 0.8.1 (revue CLAUDE1 #13 7414701323 §1) — borne temporelle : une IP
+        // d'UE est réattribuée après la fin d'une session. Seuls les PFCP
+        // ANTÉRIEURS (ou simultanés) au début du flux comptent ; parmi eux,
+        // l'établissement le plus récent porte l'allocation en cours. Deux
+        // établissements au même instant : ambigu, aucune arête. Sans
+        // établissement antérieur, un PFCP unique (capture commencée en cours
+        // de session) suffit ; plusieurs : aucune arête.
+        // PREUVE 2.39.1 : comportement 2.39.0, sans borne temporelle.
         let mut matches: Vec<&EventRecord> = pfcp_ue_ip
             .iter()
             .filter(|(pfcp, values)| {
@@ -490,9 +498,10 @@ fn n6_flow_edges_from_events(
         if matches.len() != 1 {
             continue;
         }
+        let chosen = matches[0];
         let mut found = edge(
             flow,
-            matches[0],
+            chosen,
             vec![
                 format!("ue_ip_pseudonym={ue_ip}"),
                 format!("capture_scope={}", capture_scope(flow, scopes)),
@@ -3904,6 +3913,62 @@ mod tests {
                 .map(|e| (e.rule_id.clone(), e.confidence.clone()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// 0.8.1 (revue CLAUDE1 #13 7414701323 §2) — un flux N6 sans PFCP ne
+    /// crée aucune session : la découverte ne l'ancre à rien (ni contexte UE,
+    /// ni session PDU ou PFCP, ni tunnel), et aucune arête ne le relie.
+    #[test]
+    fn unattributed_n6_flows_create_no_session_2_39_1() {
+        let mut events = vec![
+            e("flow-a", "N6", "N6-FLOW", "Traffic flow", 1, &[("ue_ip", "psn-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], json!([])),
+            e("flow-b", "N6", "N6-FLOW", "Traffic flow", 2, &[("ue_ip", "psn-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")], json!([])),
+        ];
+        let edges = correlate_cross_interface_evidence(&events);
+        assert!(edges.is_empty(), "{edges:?}");
+        let discovery = discover_sessions(&mut events);
+        assert!(discovery.ue_contexts.is_empty());
+        assert!(discovery.pdu_sessions.is_empty());
+        assert!(discovery.pfcp_sessions.is_empty());
+        assert!(discovery.gtpu_tunnels.is_empty());
+    }
+
+    /// 0.8.1 (revue CLAUDE1 #13 7414701323 §1) — une IP d'UE réattribuée :
+    /// deux sessions PFCP successives de même `ue_ip`. Un flux entre les deux
+    /// se rattache à la première, un flux après la seconde à la seconde seule ;
+    /// un flux antérieur à tout PFCP ne se rattache à rien.
+    #[test]
+    fn n6_flow_links_to_the_session_alive_at_its_start_2_39_1() {
+        let ue = "psn-0123456789abcdef0123456789abcdef";
+        let flow = |id: &str, at: u64| {
+            e(id, "N6", "N6-FLOW", "Traffic flow", at, &[("ue_ip", ue)], json!([]))
+        };
+        let establish = |id: &str, at: u64| {
+            e(id, "N4", "PFCP", "Session Establishment Request", at, &[("ue_ip", ue)], json!([]))
+        };
+        let edges = correlate_cross_interface_evidence(&[
+            flow("before", 1),
+            establish("first", 2),
+            flow("during-first", 5),
+            establish("second", 10),
+            flow("during-second", 12),
+        ]);
+        let linked: std::collections::BTreeMap<String, String> = edges
+            .iter()
+            .filter(|edge| edge.rule_id == "n6-flow-pfcp-ue-ip-pseudonym-match")
+            .map(|edge| {
+                let (flow, pfcp) = if edge.source_interface == "N6" {
+                    (&edge.source_event_id, &edge.target_event_id)
+                } else {
+                    (&edge.target_event_id, &edge.source_event_id)
+                };
+                (flow.clone(), pfcp.clone())
+            })
+            .collect();
+        assert_eq!(linked.get("during-first").map(String::as_str), Some("first"), "{edges:?}");
+        assert_eq!(linked.get("during-second").map(String::as_str), Some("second"), "{edges:?}");
+        assert!(!linked.contains_key("before"), "{edges:?}");
+        assert_eq!(linked.len(), 2);
     }
 
     /// 0.8.0 (oiran-api 2.39.0, cœur #13 7414599129 §2) — un flux N6

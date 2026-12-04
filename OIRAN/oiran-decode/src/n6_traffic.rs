@@ -234,6 +234,12 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Un port de serveur : bien connu (< 1024) ou présent dans la table des
+/// types de trafic.
+fn is_server_port(l4: L4, port: u16) -> bool {
+    port != 0 && (port < 1024 || traffic_category_of(l4, port) != "Other")
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum L4 {
     Tcp,
@@ -260,6 +266,9 @@ struct FlowKey {
 
 #[derive(Clone, Debug)]
 struct FlowState {
+    /// Pseudonyme de l'IP de l'UE (`UE_IP_PSEUDO_DOMAIN`), calculé à la
+    /// création du flux.
+    ue_pseudonym: String,
     ul_bytes: u64,
     dl_bytes: u64,
     ul_packets: u64,
@@ -276,6 +285,7 @@ struct FlowState {
 pub struct TrafficFlowAggregator {
     flows: BTreeMap<FlowKey, FlowState>,
     dropped_flows: u64,
+    unknown_direction_packets: u64,
 }
 
 impl TrafficFlowAggregator {
@@ -288,8 +298,18 @@ impl TrafficFlowAggregator {
         self.dropped_flows
     }
 
-    /// Un paquet N6. `is_ue` dit si une adresse appartient aux pools d'IP UE ;
-    /// un paquet dont aucune extrémité n'est un UE est ignoré.
+    /// Un paquet N6. Rend `true` si le paquet ouvre un nouveau flux (le
+    /// décodage incrémental garde alors les ordinaux de ce paquet, comme pour
+    /// un flux RTP).
+    ///
+    /// Orientation (0.14.1, revue CLAUDE1 7414701323 §3) : l'UE est
+    /// l'extrémité qui appartient aux pools d'IP UE (`is_ue`) ; à défaut, si
+    /// une seule extrémité porte un port de serveur (< 1024 ou un port de la
+    /// table des catégories), l'autre est l'UE ; sinon le paquet est ignoré,
+    /// sans deviner (compté dans `unknown_direction_packets`).
+    ///
+    /// Le pseudonyme de l'IP de l'UE est calculé à la création du flux ;
+    /// l'adresse en clair ne sort jamais de l'agrégateur.
     #[allow(clippy::too_many_arguments)]
     pub fn observe(
         &mut self,
@@ -298,57 +318,77 @@ impl TrafficFlowAggregator {
         source_port: u16,
         destination_ip: &str,
         destination_port: u16,
-        wire_bytes: u64,
+        ip_bytes: u64,
         payload: &[u8],
         timestamp: &ExactTimestamp,
         packet_reference: &PacketReference,
+        pseudonym_key: &PseudonymKey,
         is_ue: impl Fn(&str) -> bool,
-    ) {
-        let (uplink, key) = if is_ue(source_ip) {
-            (
-                true,
-                FlowKey {
-                    ue_ip: source_ip.to_owned(),
-                    ue_port: source_port,
-                    server_ip: destination_ip.to_owned(),
-                    server_port: destination_port,
-                    l4,
-                },
-            )
+    ) -> bool {
+        let source_is_ue = if is_ue(source_ip) {
+            Some(true)
         } else if is_ue(destination_ip) {
-            (
-                false,
-                FlowKey {
-                    ue_ip: destination_ip.to_owned(),
-                    ue_port: destination_port,
-                    server_ip: source_ip.to_owned(),
-                    server_port: source_port,
-                    l4,
-                },
-            )
+            Some(false)
         } else {
-            return;
+            // PREUVE 2.39.1 : comportement 2.39.0, pas de repli.
+            let _ = (is_server_port(l4, source_port), is_server_port(l4, destination_port));
+            None
+        };
+        let Some(uplink) = source_is_ue else {
+            self.unknown_direction_packets = self.unknown_direction_packets.saturating_add(1);
+            return false;
+        };
+        let key = if uplink {
+            FlowKey {
+                ue_ip: source_ip.to_owned(),
+                ue_port: source_port,
+                server_ip: destination_ip.to_owned(),
+                server_port: destination_port,
+                l4,
+            }
+        } else {
+            FlowKey {
+                ue_ip: destination_ip.to_owned(),
+                ue_port: destination_port,
+                server_ip: source_ip.to_owned(),
+                server_port: source_port,
+                l4,
+            }
         };
         let server_port = key.server_port;
-        if !self.flows.contains_key(&key) && self.flows.len() >= MAX_FLOWS_PER_CAPTURE {
-            self.dropped_flows = self.dropped_flows.saturating_add(1);
-            return;
+        let mut opened = false;
+        if !self.flows.contains_key(&key) {
+            if self.flows.len() >= MAX_FLOWS_PER_CAPTURE {
+                self.dropped_flows = self.dropped_flows.saturating_add(1);
+                return false;
+            }
+            let Some(ue_pseudonym) = pseudonym_ip_text(pseudonym_key, &key.ue_ip) else {
+                return false;
+            };
+            self.flows.insert(
+                key.clone(),
+                FlowState {
+                    ue_pseudonym,
+                    ul_bytes: 0,
+                    dl_bytes: 0,
+                    ul_packets: 0,
+                    dl_packets: 0,
+                    first: timestamp.clone(),
+                    last: timestamp.clone(),
+                    first_packet_reference: packet_reference.clone(),
+                    app_category: None,
+                },
+            );
+            opened = true;
         }
-        let state = self.flows.entry(key).or_insert_with(|| FlowState {
-            ul_bytes: 0,
-            dl_bytes: 0,
-            ul_packets: 0,
-            dl_packets: 0,
-            first: timestamp.clone(),
-            last: timestamp.clone(),
-            first_packet_reference: packet_reference.clone(),
-            app_category: None,
-        });
+        let Some(state) = self.flows.get_mut(&key) else {
+            return opened;
+        };
         if uplink {
-            state.ul_bytes = state.ul_bytes.saturating_add(wire_bytes);
+            state.ul_bytes = state.ul_bytes.saturating_add(ip_bytes);
             state.ul_packets = state.ul_packets.saturating_add(1);
         } else {
-            state.dl_bytes = state.dl_bytes.saturating_add(wire_bytes);
+            state.dl_bytes = state.dl_bytes.saturating_add(ip_bytes);
             state.dl_packets = state.dl_packets.saturating_add(1);
         }
         state.last = timestamp.clone();
@@ -359,6 +399,13 @@ impl TrafficFlowAggregator {
                 _ => None,
             };
         }
+        opened
+    }
+
+    /// Paquets ignorés faute d'orientation sûre (ni pool UE, ni port serveur
+    /// unique).
+    pub fn unknown_direction_packets(&self) -> u64 {
+        self.unknown_direction_packets
     }
 
     /// Un event par flux, dans l'ordre des clés (déterministe).
@@ -366,14 +413,11 @@ impl TrafficFlowAggregator {
         self,
         capture_id: &str,
         interface: &str,
-        pseudonym_key: &PseudonymKey,
         decoder_version: &str,
     ) -> Vec<NormalizedEvent> {
         let mut out = Vec::with_capacity(self.flows.len());
         for (key, state) in self.flows {
-            let Some(ue_pseudonym) = pseudonym_ip_text(pseudonym_key, &key.ue_ip) else {
-                continue;
-            };
+            let ue_pseudonym = state.ue_pseudonym;
             let first_ns = state.first.unix_nanoseconds().unwrap_or(0);
             let last_ns = state.last.unix_nanoseconds().unwrap_or(0);
             let traffic_category = traffic_category_of(key.l4, key.server_port);
@@ -465,7 +509,7 @@ impl TrafficFlowAggregator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn packet_reference(packet_number: u64) -> PacketReference {
@@ -501,7 +545,7 @@ mod tests {
 
     /// Un ClientHello TLS minimal qui porte `sni` dans l'extension
     /// `server_name` (RFC 6066).
-    fn client_hello(sni: &str) -> Vec<u8> {
+    pub(crate) fn client_hello(sni: &str) -> Vec<u8> {
         let name = sni.as_bytes();
         let mut server_name = Vec::new();
         server_name.extend(((3 + name.len()) as u16).to_be_bytes());
@@ -598,6 +642,7 @@ mod tests {
             &hello,
             &timestamp(10),
             &packet_reference(1),
+            &key,
             is_ue,
         );
         aggregator.observe(
@@ -610,6 +655,7 @@ mod tests {
             &[0x16, 3, 3],
             &timestamp(11),
             &packet_reference(2),
+            &key,
             is_ue,
         );
         aggregator.observe(
@@ -622,22 +668,26 @@ mod tests {
             &[],
             &timestamp(12),
             &packet_reference(3),
+            &key,
             is_ue,
         );
-        // Ni l'une ni l'autre extrémité n'est un UE : ignoré.
+        // Aucune extrémité en pool UE et deux ports éphémères : orientation
+        // inconnue, ignoré sans deviner (0.14.1).
         aggregator.observe(
             L4::Udp,
             "192.0.2.1",
-            5000,
+            50000,
             "192.0.2.2",
-            53,
+            50001,
             80,
             &dns_query("x.youtube.com"),
             &timestamp(13),
             &packet_reference(4),
+            &key,
             is_ue,
         );
-        let events = aggregator.finish("cap-n6", "N6", &key, "0.14.0");
+        assert_eq!(aggregator.unknown_direction_packets(), 1);
+        let events = aggregator.finish("cap-n6", "N6", "0.14.0");
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!(event.protocol, Protocol::TrafficFlow);
@@ -692,5 +742,74 @@ mod tests {
                 "address leaked: {text}"
             );
         }
+    }
+
+    /// 0.14.1 (revue CLAUDE1 #13 7414701323 §3) — hors pools d'IP UE,
+    /// l'extrémité au port de serveur unique (< 1024 ou table) est le
+    /// serveur, l'autre l'UE ; deux ports de serveur, ou aucun : ignoré.
+    #[test]
+    fn orientation_falls_back_on_the_single_server_port_2_39_1() {
+        let key = PseudonymKey::from_bytes([0x5a; 32]);
+        let no_pool = |_: &str| false;
+        let mut aggregator = TrafficFlowAggregator::new();
+        let opened = aggregator.observe(
+            L4::Udp,
+            "172.16.0.9",
+            41000,
+            "192.0.2.53",
+            53,
+            70,
+            &dns_query("www.instagram.com"),
+            &timestamp(1),
+            &packet_reference(1),
+            &key,
+            no_pool,
+        );
+        assert!(opened, "a new flow is opened");
+        let reply = aggregator.observe(
+            L4::Udp,
+            "192.0.2.53",
+            53,
+            "172.16.0.9",
+            41000,
+            120,
+            &[],
+            &timestamp(2),
+            &packet_reference(2),
+            &key,
+            no_pool,
+        );
+        assert!(!reply, "the reply continues the same flow");
+        // Deux ports de serveur : pas d'orientation sûre.
+        aggregator.observe(
+            L4::Tcp,
+            "192.0.2.1",
+            80,
+            "192.0.2.2",
+            443,
+            60,
+            &[],
+            &timestamp(3),
+            &packet_reference(3),
+            &key,
+            no_pool,
+        );
+        assert_eq!(aggregator.unknown_direction_packets(), 1);
+        let events = aggregator.finish("cap-n6", "N6", "0.14.1");
+        assert_eq!(events.len(), 1);
+        let value = |name: &str| {
+            events[0]
+                .information_elements
+                .iter()
+                .find(|ie| ie.name == name)
+                .and_then(|ie| ie.value.clone())
+        };
+        assert_eq!(value("ul_bytes").as_deref(), Some("70"));
+        assert_eq!(value("dl_bytes").as_deref(), Some("120"));
+        assert_eq!(value("app_category").as_deref(), Some("Social"));
+        assert_eq!(
+            events[0].session_identifiers[0].value,
+            pseudonym_ip_text(&key, "172.16.0.9").unwrap()
+        );
     }
 }

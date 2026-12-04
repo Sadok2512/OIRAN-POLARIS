@@ -18076,7 +18076,7 @@ mod tests {
     /// `OPERATOR_REQUIRED`, sans corps de sonde ; avec le bearer Operator, 200.
     #[tokio::test]
     async fn probe_reads_require_an_operator_2_38_7() {
-        let state = state();
+        let state = operator_state();
         let listed = json_body(
             router(state.clone(), None)
                 .oneshot(operator_get("/api/v1/probes"))
@@ -18118,7 +18118,7 @@ mod tests {
     #[tokio::test]
     async fn probe_heartbeat_is_null_without_measured_liveness() {
         let value = json_body(
-            router(state(), None)
+            router(operator_state(), None)
                 .oneshot(operator_get("/api/v1/probes"))
                 .await
                 .unwrap(),
@@ -18151,7 +18151,7 @@ mod tests {
     #[tokio::test]
     async fn probe_online_is_false_without_a_real_heartbeat() {
         let value = json_body(
-            router(state(), None)
+            router(operator_state(), None)
                 .oneshot(operator_get("/api/v1/probes"))
                 .await
                 .unwrap(),
