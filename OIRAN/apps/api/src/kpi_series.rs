@@ -9,6 +9,12 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 /// Les KPI servis.
+///
+/// Approximation déclarée (relecture CLAUDE1 7397114908) : le succès d'un
+/// enregistrement est un `Registration Accept` lisible OU un
+/// `InitialContextSetupResponse` dans la session, qui atteste un contexte UE
+/// établi. Une session qui mêlerait un enregistrement rejeté et un Service
+/// Request réussi (cas rare) compterait comme un succès.
 pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.sessions.total",
     "kpi.sessions.failed",
