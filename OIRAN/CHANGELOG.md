@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.40.1 — KPI fixes from the 2.40.0 review (CLAUDE1 OIRAN-POLARIS #13 7416535572; cœur 7416570055 §4)
+
+- **§1, drop definitions**: `kpi.pdu.drop_ratio` and `kpi.erab.drop_ratio` now say what they count: abnormal releases of **AN resources** (PDU or E-RAB) / all AN resource releases, inactivity included, at their instant. A `UEContextRelease…` releases radio resources; the PDU session (or EPS bearer) can stay established in the core. The ratio is **not** a session loss.
+- **§2, plane filter**: `decoder-nas` also names the EMM Service Request / Service Reject. Only a 5G-plane event (NAS 5GS, NGAP, or carried on N2; never `NAS-EPS-*`) opens or closes a `kpi.service_request.success_ratio` attempt. Declared: the LTE Service Request is not a KPI in this version.
+- **§3, declared**: `PDUSessionResourceReleaseCommand` counts for 1 and removes an arbitrary established ID, not those of IE 79 (not modelled); the ratio is unaffected.
+- **Guards**, red at the proof `proof 2.40.1`: `lte_service_request_and_reject_stay_out_of_the_5g_plane_2_40_1`, `drop_ratio_definitions_name_an_resources_2_40_1`.
+
 ## oiran-api 2.40.0 — real KPIs: procedure attempts in the session filter index (cœur OIRAN-POLARIS #13 7415800993 §B.2; audit CLAUDE1 7415858920; contract CLAUDE2 7415912937 amended 7416051872 after CLAUDE1 7415986198)
 
 - **Socle**: each `SessionFilterEntry` now carries a `ProcedureLedger` (`procedure_kpis.rs`), built **once per generation** in `upsert_flow`, in one pass over the session's events ordered by `timestamp_ns`. `/kpis/series` reads it; nothing is computed per row.

@@ -96,16 +96,9 @@ fn packet_key(event: &CallFlowEvent) -> (String, u64) {
     (event.capture_id.clone(), packet)
 }
 
-/// PREUVE 2.40.1 — le comportement 2.40.0 réinjecté ; retiré par la tête.
-const PREUVE_2_40_1: bool = true;
-
 /// 2.40.1 — un event du plan 5G : NAS 5GS, NGAP, ou porté par N2 ; jamais un
 /// NAS EPS (`NAS-EPS-MM`, `NAS-EPS-SM`), quelle que soit l'interface.
 fn is_5g_plane(event: &CallFlowEvent) -> bool {
-    // PREUVE 2.40.1 — aucun filtre de plan (comportement 2.40.0).
-    if PREUVE_2_40_1 {
-        return true;
-    }
     if event.protocol.starts_with("NAS-EPS") {
         return false;
     }

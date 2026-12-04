@@ -67,9 +67,6 @@ struct ProcedureKpi {
 
 const TO_CONFIRM: &str = "à confirmer au texte";
 
-/// PREUVE 2.40.1 — le comportement 2.40.0 réinjecté ; retiré par la tête.
-const PREUVE_2_40_1: bool = true;
-
 fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
     fn ratio(
         definition: &'static str,
@@ -162,10 +159,7 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             // 2.40.1 (CLAUDE1 7416535572 §1) — une `UEContextRelease…`
             // libère les ressources radio (AN) des bearers ; la PDU session
             // (ou le bearer EPS) peut rester établie dans le cœur.
-            // PREUVE 2.40.1 — la définition 2.40.0.
-            definition: if PREUVE_2_40_1 {
-                "libérations anormales (cause d'échec sur le message) / toutes les libérations, à leur instant"
-            } else if kpi == "kpi.pdu.drop_ratio" {
+            definition: if kpi == "kpi.pdu.drop_ratio" {
                 "libérations anormales de ressources PDU (AN) / toutes les libérations de ressources PDU (AN, dont inactivité), à leur instant ; pas une perte de PDU session dans le cœur"
             } else {
                 "libérations anormales de ressources E-RAB (AN) / toutes les libérations de ressources E-RAB (AN, dont inactivité), à leur instant ; pas une perte de bearer dans le cœur"
