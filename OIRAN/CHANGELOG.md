@@ -1,5 +1,32 @@
 # Changelog
 
+## oiran-api 2.39.1 / oiran-decode 0.14.1 / correlation-engine 0.8.1 — N6 fixes before the pose (CLAUDE1 contract review #13 7414701323; CLAUDE2 7414848561)
+
+2.39.0 is **not to be posed alone**: 2.39.1 contains it.
+
+- **Defect found by CLAUDE2 — TCP payload**: on TCP, `TransportView` covers the whole segment, **header included**. 0.14.0 looked for the ClientHello at the start of the TCP header, so the **SNI was never recognised on a real capture**; the unit test passed the ClientHello without a header. The payload now starts after the data offset.
+- **Defect found by CLAUDE2 — incremental mode**: the N6 plane is decoded by resumption in live (lot B2, `supports_incremental`).
+  - In 0.14.0, resumption admitted UDP only (no TCP) and `finish_incremental` emitted no traffic flow, so **no N6 flow would have come out on the lab**.
+  - Now: TCP is admitted on N6. A packet that opens a flow keeps its ordinals (`retain_current_packet`, as for RTP). Flows are emitted at the closing of the incremental session.
+  - **The UE pseudonym is computed when the flow is created**, so `finish` no longer needs the key, and the clear address does not leave the aggregator.
+  - Declared: no mid-file snapshot of traffic flows; they come out at the segment closing.
+- **§1, time bound** (`n6-flow-pfcp-ue-ip-pseudonym-match`): only PFCP events earlier than or simultaneous with the flow start count. The most recent Establishment is kept, and two Establishments at the same instant give no edge. Without an Establishment, a single PFCP is enough (capture started mid-session).
+  - Declared: the PFCP Deletion does not carry the UE IP, so a session's end of life is read from the next Establishment with the same IP.
+- **§2, unattributed flows**: an N6 flow without PFCP creates no session. Discovery anchors it to nothing, and no edge links it (non-regression guard). The `n6_flows_unattributed` counter is **not** added: it would require the publication (live-probe), which is out of scope (declared).
+- **§3, orientation**: outside the UE pools, the endpoint with the **single server port** (< 1024, or in the traffic-type table) is the server. Otherwise the packet is ignored without guessing, and counted in `unknown_direction_packets`. The pools remain configurable (`decoder_gtpu::set_ue_ip_pools`).
+- **§4, privacy**: `ue_ip` and `ue_ipv6` are **not exposable** (`segment_is_exposable`): no catalog, column or criterion. The TLS/DNS parsers log nothing.
+- **§5, volume**: **IP length**, with a minimal header (20 IPv4 / 40 IPv6, options and extensions not counted) plus the transport segment. In 2.39.0 it was the frame length.
+  - Declared: `flows` counts flow events **per segment** (a flow spanning two segments counts twice).
+- **Guards**, red at the proof `proof 2.39.1` (the 2.39.1 code with the 2.39.0 behaviour re-injected):
+  - oiran-decode: `n6_tcp_client_hello_is_classified_in_full_and_incremental_decode_2_39_1` (real TCP capture, SNI, IP volume, incremental ≡ full) and `orientation_falls_back_on_the_single_server_port_2_39_1`;
+  - correlation-engine: `n6_flow_links_to_the_session_alive_at_its_start_2_39_1`;
+  - oiran-api: `ue_ip_pseudonym_is_not_exposable_2_39_1`.
+  - Green at the proof (non-regression, declared): `unattributed_n6_flows_create_no_session_2_39_1`.
+- **Test isolation** (CLAUDE1 7414948309, 7415059439; ANR1 7414927304): **every** caller of `operator_get` (5 calls in 4 tests) runs on a state whose config fixes the Operator token SHA, without reading `OIRAN_OPERATOR_TOKEN_SHA256` from the bench environment. They now pass with `env -u OIRAN_OPERATOR_TOKEN_SHA256`.
+  - the three tests that read `/probes` build `operator_state()`;
+  - `continuous_capture_state_and_incremental_sessions_are_truthful` sets `operator_token_sha256` in its config; it was missed in `-r2`.
+- **Branches**: the first 2.39.1 branches (`2aeb858` / `99b053c`), then `-r2` (`9f3d74c` / `cac921c`), are **replaced** by `-r3`, so that the version stays a single one. There was no force-push.
+
 ## oiran-api 2.39.0 / oiran-decode 0.14.0 / correlation-engine 0.8.0 / event-schema 1.15.0 — N6 traffic: type and application (order #13 7414599129 §2; audit CLAUDE1 7413866080; contract CLAUDE2 7414640873)
 
 - **oiran-decode 0.14.0**, new `n6_traffic` module.

@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",
