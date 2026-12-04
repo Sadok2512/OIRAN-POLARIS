@@ -258,6 +258,55 @@ mod tests {
         );
     }
 
+    /// 2.36.0 (relecture CLAUDE1 7397049348) — en production, le nom d'un
+    /// NAS est composé (`initialUEMessage · Registration Request`,
+    /// `decoder_s1ap::combined_message_name`) et le Registration Accept part
+    /// chiffré (« · NAS chiffré ») : la demande se lit par segment du nom, le
+    /// succès sur un message en clair (`InitialContextSetupResponse`) ; jamais
+    /// un 0 % dont le numérateur est invisible.
+    #[test]
+    fn registration_ratio_reads_composed_names_and_a_clear_success_2_36_0() {
+        let t0 = 1_000 * MINUTE;
+        let sessions = vec![
+            // Lab : demande composée, Accept chiffré, ICS Response en clair.
+            entry(
+                Some(t0),
+                &[
+                    "initialUEMessage · Registration Request",
+                    "initialContextSetupRequest · NAS chiffré",
+                    "InitialContextSetupResponse",
+                ],
+                None,
+            ),
+            // Demande sans aucun succès lisible : au dénominateur seulement.
+            entry(Some(t0 + 1), &["initialUEMessage · Registration Request"], None),
+            // Ni demande ni succès : hors du ratio.
+            entry(Some(t0 + 2), &["uplinkNASTransport · NAS chiffré"], None),
+        ];
+        let registration = kpi_series(
+            sessions.iter(),
+            "kpi.registration.success_ratio",
+            t0,
+            t0 + MINUTE,
+            60,
+        )
+        .unwrap();
+        assert_eq!(registration["points"][0]["denominator"], 2);
+        assert_eq!(registration["points"][0]["numerator"], 1);
+        assert_eq!(registration["points"][0]["value"], 0.5);
+        // Un nom NGAP composé se lit aussi par segment.
+        let pdu = vec![entry(
+            Some(t0),
+            &[
+                "PDUSessionResourceSetupRequest · PDU Session Establishment Accept",
+                "PDUSessionResourceSetupResponse",
+            ],
+            None,
+        )];
+        let ratio = kpi_series(pdu.iter(), "kpi.pdu.success_ratio", t0, t0 + MINUTE, 60).unwrap();
+        assert_eq!(ratio["points"][0]["value"], 1.0);
+    }
+
     /// 2.36.0 (S8) — les bornes : 500 tranches au plus, 60 s au moins, une
     /// fenêtre non vide, un KPI connu.
     #[test]
