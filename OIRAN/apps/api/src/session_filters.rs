@@ -506,7 +506,7 @@ impl SessionFilterIndex {
                 if !messages.is_empty()
                     && !messages.iter().any(|(iface, name)| {
                         entry.messages.iter().any(|(entry_iface, entry_name)| {
-                            entry_name == name
+                            message_name_matches(entry_name, name)
                                 && iface.as_deref().map_or(true, |i| entry_iface == i)
                         })
                     })
@@ -660,6 +660,21 @@ fn collect_pseudonyms(ies: &Value, out: &mut BTreeSet<String>) {
 /// (`ie_tree::served_cause_value`), le seul correctif de relecture qui touche
 /// une valeur lue ici (l'AMBR NGAP n'est pas une cause, la cause RRC est
 /// exclue). Sortie identique à `extract_causes` sur `served_event_tree`.
+/// 2.41.1 (banc ANR1 OIRAN-POLARIS #13 7416919183 ; CLAUDE1 7416535572 §4) —
+/// un nom indexé composé (`decoder_s1ap::combined_message_name`,
+/// « procédure · NAS ») répond à chacun de ses segments, comme le comptage des
+/// KPI de procédure (`procedure_kpis::has_part`) : la requête `proof` d'un KPI
+/// rouvre les sessions comptées. Le nom entier répond toujours.
+/// PREUVE 2.41.1 — l'égalité exacte de 2.41.0 réinjectée ; retiré par la tête.
+const PREUVE_2_41_1: bool = true;
+
+fn message_name_matches(indexed: &str, requested: &str) -> bool {
+    if PREUVE_2_41_1 {
+        return indexed == requested;
+    }
+    indexed == requested || indexed.split(" · ").any(|part| part == requested)
+}
+
 pub(crate) fn extract_event_causes(
     event: &callflow_schema::CallFlowEvent,
 ) -> Vec<(String, String, bool)> {
@@ -1085,6 +1100,36 @@ mod tests {
         assert_eq!(matches, vec!["s1"]);
         assert!(filter(&index, &[(None, "AbsentMessage".into())], &[], false, None)
             .is_empty());
+    }
+
+    /// 2.41.1 (banc ANR1 7416919183) — la requête `proof` d'un KPI
+    /// Registration (`Registration Request`) rouvre la session dont seul le nom
+    /// composé est indexé ; un segment partiel ne répond pas.
+    #[test]
+    fn message_filter_matches_a_segment_of_a_composed_name_2_41_1() {
+        let flows = vec![flow(
+            "composed",
+            vec![event(
+                "e1",
+                "N2",
+                "NAS-5GMM",
+                "initialUEMessage · Registration Request",
+                serde_json::json!([]),
+                "NORMAL",
+            )],
+            vec!["N2"],
+        )];
+        let index = SessionFilterIndex::from_flows("fixture", &flows);
+        for name in ["Registration Request", "initialUEMessage · Registration Request"] {
+            assert_eq!(
+                filter(&index, &[(None, name.into())], &[], false, None),
+                vec!["composed"],
+                "{name}"
+            );
+        }
+        for name in ["Registration", "initialUEMessage · Registration"] {
+            assert!(filter(&index, &[(None, name.into())], &[], false, None).is_empty(), "{name}");
+        }
     }
 
     #[test]
