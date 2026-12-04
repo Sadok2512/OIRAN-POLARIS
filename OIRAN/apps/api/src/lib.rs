@@ -9093,7 +9093,7 @@ fn served_identity_observations(
     observations
         .into_iter()
         .map(|mut item| {
-            if item.kind == "imei" && !item.value.starts_with("psn-") {
+            if item.kind == "imei" && is_cleartext_equipment_identity(&item.value) {
                 item.value = session_filters::IdentityKind::ImeiOrPei
                     .candidate_pseudonyms(key.as_ref(), &item.value)
                     .ok()
@@ -9103,6 +9103,24 @@ fn served_identity_observations(
             item
         })
         .collect()
+}
+
+/// 2.36.1 — une valeur faite de chiffres d'identité, une fois retirés les
+/// préfixes `imei-` / `imeisv-` / `pei-` et les séparateurs : un IMEI en
+/// clair. Un pseudonyme (`psn-…` ou autre format) contient des lettres.
+fn is_cleartext_equipment_identity(value: &str) -> bool {
+    let mut text = value.trim().to_ascii_lowercase();
+    for prefix in ["imeisv-", "imei-", "pei-"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.to_owned();
+            break;
+        }
+    }
+    let digits = text
+        .chars()
+        .filter(|character| !matches!(character, ' ' | '.' | '-'))
+        .collect::<String>();
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// 2.18.1 — identités SBI (MSISDN via `gpsi`, IMEI/IMEISV via `pei`)
