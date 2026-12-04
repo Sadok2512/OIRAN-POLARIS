@@ -11,6 +11,7 @@
 mod decoded_view;
 mod identity_vault;
 mod ie_tree;
+mod kpi_series;
 mod live_trace;
 mod n3_epoch_index;
 mod polaris_config;
@@ -1279,6 +1280,8 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/captures/:id/stop", post(stop_capture))
         .route("/sessions", get(sessions))
         .route("/sessions/filter", post(sessions_filter))
+        // 2.36.0 (S8) — séries KPI réseau, en lecture seule.
+        .route("/kpi/series", get(kpi_series_route))
         .route("/sessions/available_causes", get(sessions_available_causes))
         // 2.19.0 — catalog + columns (ANR1 p900 2.7.0 en dépend).
         .route("/sessions/catalog", get(sessions_catalog))
@@ -6217,6 +6220,28 @@ fn insert_list_identities(
 ///   `sanitize_all`, plus `identity_matched_pseudonym` (le `psn-...`
 ///   recherché, pas la valeur brute). Si `identity` était absent,
 ///   ce champ est absent aussi.
+/// 2.36.0 (cœur OIRAN-POLARIS #13 7396229645 S8 ; CLAUDE1 7396391117 (A))
+/// — `GET /api/v1/kpi/series?kpi=<id>&from=<ns>&to=<ns>&step=<s>`.
+#[derive(Deserialize, Default)]
+struct KpiSeriesQuery {
+    kpi: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    step: Option<String>,
+}
+
+async fn kpi_series_route(
+    State(state): State<AppState>,
+    Query(query): Query<KpiSeriesQuery>,
+) -> Response {
+    let _ = (state, query);
+    api_error(
+        StatusCode::NOT_IMPLEMENTED,
+        "KPI_NOT_IMPLEMENTED",
+        "kpi series not implemented",
+    )
+}
+
 async fn sessions_filter(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -13631,6 +13656,65 @@ mod tests {
             .unwrap();
         assert_eq!(warm.status(), StatusCode::OK);
         assert_eq!(startup_prewarm_fallback(&fixture), "already_ready");
+    }
+
+    /// 2.36.0 (cœur #13 7396229645 S8, ordre 7396906278) — `/kpi/series`
+    /// sur le routeur réel : la somme des sessions servies est celle de
+    /// l'index sur la fenêtre ; les bornes répondent 400 avec leur code.
+    #[tokio::test]
+    async fn kpi_series_route_counts_the_index_sessions_2_36_0() {
+        let fixture = state();
+        let firsts = fixture
+            .inner
+            .session_filter_index
+            .read()
+            .unwrap()
+            .entries()
+            .filter_map(|entry| entry.first_timestamp_ns)
+            .collect::<Vec<_>>();
+        assert!(!firsts.is_empty(), "précondition : des sessions horodatées");
+        let minute = 60_000_000_000i128;
+        let from = firsts.iter().min().unwrap() / minute * minute;
+        let to = (firsts.iter().max().unwrap() / minute + 1) * minute;
+        assert!(
+            (to - from) / minute <= 500,
+            "précondition : fenêtre de la fixture"
+        );
+        let app = router(fixture.clone(), None);
+        let path = format!("/api/v1/kpi/series?kpi=kpi.sessions.total&from={from}&to={to}&step=60");
+        let response = app.clone().oneshot(req(&path, false)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let served: i64 = body["data"]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point["value"].as_i64().unwrap())
+            .sum();
+        assert_eq!(served, firsts.len() as i64);
+        assert_eq!(body["data"]["source"], "session_filter_index");
+        for (query, code) in [
+            (
+                format!("kpi=kpi.sessions.total&from={from}&to={to}&step=30"),
+                "KPI_STEP_INVALID",
+            ),
+            (
+                format!("kpi=kpi.nope&from={from}&to={to}&step=60"),
+                "KPI_UNKNOWN",
+            ),
+            (
+                format!("kpi=kpi.sessions.total&from=abc&to={to}&step=60"),
+                "KPI_WINDOW_INVALID",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(req(&format!("/api/v1/kpi/series?{query}"), false))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(json_body(response).await["error"]["code"], code, "{query}");
+        }
     }
 
     /// 2.35.0 (cœur #13 7396229645 S4 ; audit CLAUDE1 7396281383) — le

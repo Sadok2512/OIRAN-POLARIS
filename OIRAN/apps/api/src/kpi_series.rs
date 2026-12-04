@@ -1,0 +1,196 @@
+//! 2.36.0 (cœur OIRAN-POLARIS #13 7396229645 S8, ordre 7396906278 ;
+//! inventaire CLAUDE1 7396391117 (A)) — séries KPI réseau, calculées sur
+//! l'index des filtres de session (la génération READY, même source que
+//! `/sessions/filter`) : des COMPTES de sessions par tranche de temps, jamais
+//! une identité ni une valeur de paquet.
+
+use crate::session_filters::SessionFilterEntry;
+use serde_json::Value;
+
+/// Les KPI servis.
+pub(crate) const KPI_IDS: &[&str] = &[
+    "kpi.sessions.total",
+    "kpi.sessions.failed",
+    "kpi.sessions.failure_ratio",
+    "kpi.registration.success_ratio",
+    "kpi.pdu.success_ratio",
+    "kpi.causes.top",
+];
+/// Au plus 500 tranches ; une tranche dure au moins 60 s.
+pub(crate) const MAX_BUCKETS: i128 = 500;
+pub(crate) const MIN_STEP_S: u64 = 60;
+/// `kpi.causes.top` : les 10 causes d'échec les plus fréquentes.
+pub(crate) const TOP_CAUSES: usize = 10;
+
+/// La série `kpi` sur `[from_ns, to_ns)` par tranches de `step_s` secondes.
+/// Une session compte dans la tranche de son `first_timestamp_ns` ; une
+/// session sans horodatage valide ne compte nulle part. Erreur : un code
+/// stable (`KPI_UNKNOWN`, `KPI_STEP_INVALID`, `KPI_WINDOW_INVALID`,
+/// `KPI_TOO_MANY_BUCKETS`).
+pub(crate) fn kpi_series<'a>(
+    entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    kpi: &str,
+    from_ns: i128,
+    to_ns: i128,
+    step_s: u64,
+) -> Result<Value, &'static str> {
+    let _ = (entries.count(), kpi, from_ns, to_ns, step_s);
+    Err("KPI_NOT_IMPLEMENTED")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    const MINUTE: i128 = 60_000_000_000;
+
+    fn entry(
+        first_ns: Option<i128>,
+        messages: &[&str],
+        failure_cause: Option<&str>,
+    ) -> SessionFilterEntry {
+        SessionFilterEntry {
+            interfaces: vec!["N2".into()],
+            messages: messages
+                .iter()
+                .map(|m| ("N2".to_owned(), (*m).to_owned()))
+                .collect(),
+            causes: failure_cause
+                .map(|cause| BTreeSet::from([("NGAP".to_owned(), cause.to_owned(), true)]))
+                .unwrap_or_default(),
+            pseudonyms: BTreeSet::new(),
+            pseudonym_tokens: BTreeSet::new(),
+            has_failure: failure_cause.is_some(),
+            first_timestamp_ns: first_ns,
+            last_timestamp_ns: first_ns,
+            anchor_capture_id: "c1".into(),
+            first_packet_number: 1,
+        }
+    }
+
+    fn sample() -> Vec<SessionFilterEntry> {
+        let t0 = 1_000 * MINUTE;
+        vec![
+            // Tranche 0 : deux enregistrements, un accepté ; une PDU réussie.
+            entry(
+                Some(t0),
+                &["Registration Request", "Registration Accept"],
+                None,
+            ),
+            entry(
+                Some(t0 + 1),
+                &["Registration Request"],
+                Some("radioNetwork/unspecified"),
+            ),
+            entry(
+                Some(t0 + 2),
+                &[
+                    "PDUSessionResourceSetupRequest",
+                    "PDUSessionResourceSetupResponse",
+                ],
+                None,
+            ),
+            // Tranche 1 : une PDU sans réponse, en échec.
+            entry(
+                Some(t0 + MINUTE),
+                &["PDUSessionResourceSetupRequest"],
+                Some("radioNetwork/unspecified"),
+            ),
+            // Hors fenêtre, puis sans horodatage : jamais comptées.
+            entry(Some(t0 + 10 * MINUTE), &["Registration Request"], None),
+            entry(None, &["Registration Request"], Some("nas/congestion")),
+        ]
+    }
+
+    fn values(series: &Value) -> Vec<Value> {
+        series["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point["value"].clone())
+            .collect()
+    }
+
+    /// 2.36.0 (S8) — les comptes par tranche, les ratios (numérateur ⊂
+    /// dénominateur, `null` sans dénominateur), les causes d'échec.
+    #[test]
+    fn kpi_series_counts_sessions_per_bucket_2_36_0() {
+        let sessions = sample();
+        let t0 = 1_000 * MINUTE;
+        let run = |kpi: &str| kpi_series(sessions.iter(), kpi, t0, t0 + 3 * MINUTE, 60).unwrap();
+        let total = run("kpi.sessions.total");
+        assert_eq!(
+            values(&total),
+            vec![Value::from(3), Value::from(1), Value::from(0)]
+        );
+        assert_eq!(total["points"][1]["t_ns"], (t0 + MINUTE).to_string());
+        assert_eq!(
+            values(&run("kpi.sessions.failed")),
+            vec![Value::from(1), Value::from(1), Value::from(0)]
+        );
+        let ratio = run("kpi.sessions.failure_ratio");
+        assert_eq!(ratio["points"][0]["numerator"], 1);
+        assert_eq!(ratio["points"][0]["denominator"], 3);
+        assert_eq!(
+            ratio["points"][2]["value"],
+            Value::Null,
+            "aucune session : pas de ratio"
+        );
+        let registration = run("kpi.registration.success_ratio");
+        assert_eq!(registration["points"][0]["numerator"], 1);
+        assert_eq!(registration["points"][0]["denominator"], 2);
+        assert_eq!(registration["points"][0]["value"], 0.5);
+        let pdu = run("kpi.pdu.success_ratio");
+        assert_eq!(values(&pdu)[..2], [Value::from(1.0), Value::from(0.0)]);
+        let causes = run("kpi.causes.top");
+        assert_eq!(causes["causes"][0]["value"], "radioNetwork/unspecified");
+        assert_eq!(causes["causes"][0]["sessions"], 2);
+        assert_eq!(
+            causes["causes"].as_array().unwrap().len(),
+            1,
+            "la session sans horodatage ne compte pas"
+        );
+    }
+
+    /// 2.36.0 (S8) — les bornes : 500 tranches au plus, 60 s au moins, une
+    /// fenêtre non vide, un KPI connu.
+    #[test]
+    fn kpi_series_bounds_are_enforced_2_36_0() {
+        let sessions = sample();
+        let t0 = 1_000 * MINUTE;
+        let err = |kpi: &str, from: i128, to: i128, step: u64| {
+            kpi_series(sessions.iter(), kpi, from, to, step).unwrap_err()
+        };
+        assert_eq!(err("kpi.unknown", t0, t0 + MINUTE, 60), "KPI_UNKNOWN");
+        assert_eq!(
+            err("kpi.sessions.total", t0, t0 + MINUTE, 59),
+            "KPI_STEP_INVALID"
+        );
+        assert_eq!(err("kpi.sessions.total", t0, t0, 60), "KPI_WINDOW_INVALID");
+        assert_eq!(
+            err("kpi.sessions.total", t0, t0 + 501 * MINUTE, 60),
+            "KPI_TOO_MANY_BUCKETS"
+        );
+        let full = kpi_series(
+            sessions.iter(),
+            "kpi.sessions.total",
+            t0,
+            t0 + 500 * MINUTE,
+            60,
+        )
+        .unwrap();
+        assert_eq!(full["points"].as_array().unwrap().len(), 500);
+        // Une tranche partielle en fin de fenêtre compte comme une tranche.
+        let partial = kpi_series(
+            sessions.iter(),
+            "kpi.sessions.total",
+            t0,
+            t0 + MINUTE + 1,
+            60,
+        )
+        .unwrap();
+        assert_eq!(partial["points"].as_array().unwrap().len(), 2);
+        assert!(!full.to_string().contains("psn-"), "aucune identité");
+    }
+}
