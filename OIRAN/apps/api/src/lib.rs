@@ -13341,6 +13341,29 @@ mod tests {
             .any(|item| item["fields"].is_array() && item["source"] != "session_identifiers"));
     }
 
+    /// 2.30.0 (ANR1 7396615132, CLAUDE1 7396637551) — réassainir une
+    /// réponse déjà assainie ne change rien, même avec un NAS enfant rattaché
+    /// qui porte une IE d'identité (propriété de 2.21.142).
+    #[test]
+    fn sanitize_value_is_idempotent_with_an_attached_nas_child_2_30_0() {
+        let original = json!({"events": [
+            {"event_id": "p", "protocol": "NGAP", "message_name": "UplinkNASTransport",
+             "capture_id": "c1", "packet_references": [{"packet_number": 3}],
+             "decoded_ie_tree": [{"id": 38, "name": "NAS-PDU", "value": "nas_protected=false"}]},
+            {"event_id": "n", "protocol": "NAS-5GMM", "message_name": "Registration request",
+             "capture_id": "c1", "packet_references": [{"packet_number": 3}],
+             "decoded_ie_tree": [
+                 {"name": "5GS registration type", "value": "initial"},
+                 {"name": "5GS mobile identity", "value": "SUCI"}]}
+        ]});
+        let mut once = original.clone();
+        sanitize_value(&mut once);
+        assert_eq!(once["events"][1]["nested_in"], "p", "précondition : l'enfant est rattaché");
+        let mut twice = once.clone();
+        sanitize_value(&mut twice);
+        assert_eq!(twice, once);
+    }
+
     /// 2.30.0 (A7) — `/events/:id` et `/sessions/:id/callflow` servent le
     /// NAS enfant sous l'IE NAS-PDU de son InitialUEMessage.
     #[tokio::test]
@@ -13397,7 +13420,7 @@ mod tests {
         assert!(has_nested(&json_body(detail).await["data"]));
         let flow = router(fixture, None)
             .oneshot(req(
-                "/api/v1/sessions/5g-UE-A-pdu-1/callflow?limit=500",
+                "/api/v1/sessions/5g-UE-A-pdu-1/callflow?limit=256",
                 false,
             ))
             .await

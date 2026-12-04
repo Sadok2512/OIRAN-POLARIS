@@ -221,6 +221,16 @@ pub(crate) fn attach_nas_children(events: &mut [Value]) {
         let [parent] = parents[..] else {
             continue;
         };
+        // 2.30.0 (ANR1 7396615132, CLAUDE1 7396637551) — rattachement
+        // idempotent : un enfant déjà rattaché (`nested_in`) ne l'est pas une
+        // seconde fois, sinon réassainir une réponse reconstruirait le NAS-PDU
+        // à partir de l'enfant déjà assaini.
+        if indexes
+            .iter()
+            .any(|index| events[*index].get("nested_in").is_some())
+        {
+            continue;
+        }
         let child_indexes = indexes
             .iter()
             .filter(|index| protocol(index).starts_with("NAS"))
