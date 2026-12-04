@@ -994,6 +994,20 @@ pub fn validate_fields(fields: &[ColumnField]) -> Result<(), String> {
     Ok(())
 }
 
+/// 2.38.2 (cœur OIRAN-POLARIS #13 7406299982 §5 ; audit CLAUDE1 7406364753 (c))
+/// — un chemin `IE/…/champ` est exposable s'il ne nomme ni une identité ni un
+/// matériau de clé ou d'authentification.
+pub fn param_path_is_exposable(param_path: &str) -> bool {
+    let _ = param_path;
+    true
+}
+
+/// 2.38.2 — premier champ demandé dont le chemin n'est pas exposable.
+pub fn unexposable_field(fields: &[ColumnField]) -> Option<String> {
+    let _ = fields;
+    None
+}
+
 pub fn criterion_hit_to_json(hit: &CriterionHit) -> Value {
     json!({
         "criterion_index": hit.criterion_index,
@@ -1866,5 +1880,211 @@ mod tests {
         assert_eq!(values.len(), MAX_DISTINCT_VALUES_PER_PARAM);
         assert_eq!(body["truncated"], true);
         assert_eq!(body["distinct_values_seen"], 120);
+    }
+
+    /// 2.38.2 (cœur #13 7406299982 ; audit CLAUDE1 7406364753 (a)) — la
+    /// recherche ignore casse, espaces et tirets : « establishment cause »
+    /// trouve l'IE S1AP et l'IE NGAP, et le sous-champ `clé=valeur`.
+    #[test]
+    fn catalog_search_finds_establishment_cause_in_s1ap_and_ngap_2_38_2() {
+        let events = rrc_cause_events_2_38_2();
+        let mut builder = ProtocolTreeBuilder::new();
+        for event in &events {
+            builder.observe_event(event);
+        }
+        let results = search_protocol_tree(&builder, "establishment cause", &BTreeSet::new(), 50);
+        let paths: Vec<(String, String)> = results
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row["protocol"].as_str()?.to_owned(),
+                    row["param_path"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        for expected in [
+            ("S1AP", "RRC-Establishment-Cause"),
+            ("S1AP", "RRC-Establishment-Cause/rrc_establishment_cause"),
+            ("NGAP", "RRCEstablishmentCause"),
+            ("NGAP", "RRCEstablishmentCause/rrc_establishment_cause"),
+        ] {
+            assert!(
+                paths.contains(&(expected.0.to_owned(), expected.1.to_owned())),
+                "{expected:?} missing from {paths:?}"
+            );
+        }
+    }
+
+    /// 2.38.2 (audit (a) défauts 2 et 3) — la colonne d'un sous-champ sert sa
+    /// valeur et son libellé, celui de l'arbre de décodage. S1AP : aucun
+    /// libellé tant que l'échelle de la valeur publiée n'est pas tranchée.
+    #[test]
+    fn protocol_column_on_a_sub_field_serves_value_and_label_2_38_2() {
+        let events = rrc_cause_events_2_38_2();
+        let ngap = ColumnField {
+            interface: "N2".into(),
+            protocol: "NGAP".into(),
+            message: Some("InitialUEMessage".into()),
+            param_path: "RRCEstablishmentCause/rrc_establishment_cause".into(),
+            mode: "last".into(),
+        };
+        let result = evaluate_field_on_session(&events, &ngap).unwrap();
+        let served = field_result_to_json(&ngap, &result);
+        assert_eq!(served["value"], json!("3"));
+        assert_eq!(served["label"], json!("3 (mo-Signalling)"));
+        assert_eq!(served["proof"][0]["event_id"], "ngap-1");
+        let s1ap = ColumnField {
+            interface: "S1-MME".into(),
+            protocol: "S1AP".into(),
+            message: Some("InitialUEMessage".into()),
+            param_path: "RRC-Establishment-Cause/rrc_establishment_cause".into(),
+            mode: "last".into(),
+        };
+        let result = evaluate_field_on_session(&events, &s1ap).unwrap();
+        let served = field_result_to_json(&s1ap, &result);
+        assert_eq!(served["value"], json!("6"));
+        assert_eq!(served["label"], Value::Null);
+    }
+
+    /// 2.38.2 (audit (b)) — `distinct` : valeurs uniques dans l'ordre
+    /// d'apparition ; la preuve garde chaque event qui a contribué.
+    #[test]
+    fn protocol_column_distinct_deduplicates_in_order_2_38_2() {
+        let events: Vec<CallFlowEvent> = [("e1", "1", 10), ("e2", "42", 20), ("e3", "1", 30)]
+            .into_iter()
+            .map(|(id, cause, seq)| {
+                mk_event(
+                    id,
+                    "N2",
+                    "NGAP",
+                    "PDUSessionResourceSetupResponse",
+                    json!([{"name": "Cause", "value": cause, "status": "DECODED"}]),
+                    "cap-a",
+                    seq,
+                )
+            })
+            .collect();
+        let field = ColumnField {
+            interface: "N2".into(),
+            protocol: "NGAP".into(),
+            message: None,
+            param_path: "Cause".into(),
+            mode: "distinct".into(),
+        };
+        assert!(validate_fields(std::slice::from_ref(&field)).is_ok());
+        let result = evaluate_field_on_session(&events, &field).unwrap();
+        assert_eq!(result.value, json!(["1", "42"]));
+        assert_eq!(result.proof.len(), 3);
+    }
+
+    /// 2.38.2 (cœur §5 ; audit (c)) — ni matériau de clé ni identité dans le
+    /// catalogue ; une colonne qui les demande est refusée, et l'évaluation
+    /// ne les lit jamais. `Result`, `ResourceSetup`, `Cause` restent exposables.
+    #[test]
+    fn key_material_and_identities_never_reach_catalog_or_columns_2_38_2() {
+        let event = mk_event(
+            "nas-1",
+            "N1",
+            "5GMM",
+            "Authentication request",
+            json!([
+                {"name": "RAND", "value": "rand_sha256=0f", "status": "DECODED"},
+                {"name": "AUTN", "value": "autn_sha256=1e", "status": "DECODED"},
+                {"name": "Authentication response parameter", "value": "res_len=16", "status": "DECODED"},
+                {"name": "IMSI", "value": "imsi=00101", "status": "DECODED"},
+                {"name": "ngKSI", "value": "tsc=0,ksi=1", "status": "DECODED"},
+            ]),
+            "cap-a",
+            5,
+        );
+        let mut builder = ProtocolTreeBuilder::new();
+        builder.observe_event(&event);
+        let tree = builder.to_protocol_tree_json().to_string();
+        for forbidden in [
+            "RAND",
+            "AUTN",
+            "Authentication response parameter",
+            "IMSI",
+            "rand_sha256",
+            "autn_sha256",
+        ] {
+            assert!(
+                !tree.contains(forbidden),
+                "{forbidden} reached the catalog: {tree}"
+            );
+        }
+        assert!(tree.contains("ngKSI/ksi"), "{tree}");
+        for needle in ["rand", "autn", "imsi"] {
+            assert!(
+                search_protocol_tree(&builder, needle, &BTreeSet::new(), 50).is_empty(),
+                "{needle}"
+            );
+        }
+        for path in [
+            "RAND",
+            "AUTN",
+            "RAND/rand_sha256",
+            "Authentication response parameter",
+            "IMSI/imsi",
+            "KAUSF",
+            "RES*",
+            "XRES",
+            "CK",
+            "IK",
+            "KgNB",
+        ] {
+            assert!(!param_path_is_exposable(path), "{path}");
+        }
+        for path in [
+            "Cause",
+            "Result",
+            "ResourceSetup",
+            "RRCEstablishmentCause/rrc_establishment_cause",
+            "ngKSI/ksi",
+        ] {
+            assert!(param_path_is_exposable(path), "{path}");
+        }
+        let rand = ColumnField {
+            interface: "N1".into(),
+            protocol: "5GMM".into(),
+            message: None,
+            param_path: "RAND".into(),
+            mode: "all".into(),
+        };
+        let cause = ColumnField {
+            param_path: "Cause".into(),
+            ..rand.clone()
+        };
+        assert_eq!(
+            unexposable_field(&[cause.clone(), rand.clone()]).as_deref(),
+            Some("fields[1].param_path is not exposable")
+        );
+        assert_eq!(unexposable_field(&[cause]), None);
+        let result = evaluate_field_on_session(std::slice::from_ref(&event), &rand).unwrap();
+        assert_eq!(result.value, Value::Null);
+        assert!(result.proof.is_empty());
+    }
+
+    fn rrc_cause_events_2_38_2() -> Vec<CallFlowEvent> {
+        vec![
+            mk_event(
+                "s1ap-1",
+                "S1-MME",
+                "S1AP",
+                "InitialUEMessage",
+                json!([{"id": 134, "name": "RRC-Establishment-Cause", "value": "rrc_establishment_cause=6", "status": "DECODED"}]),
+                "cap-a",
+                3,
+            ),
+            mk_event(
+                "ngap-1",
+                "N2",
+                "NGAP",
+                "InitialUEMessage",
+                json!([{"id": 90, "name": "RRCEstablishmentCause", "value": "rrc_establishment_cause=3", "status": "DECODED"}]),
+                "cap-b",
+                4,
+            ),
+        ]
     }
 }

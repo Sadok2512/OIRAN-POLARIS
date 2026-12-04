@@ -22519,6 +22519,56 @@ mod tests {
         assert_eq!(body["meta"]["field_count"], 1);
     }
 
+    /// 2.38.2 (cœur OIRAN-POLARIS #13 7406299982 §5 ; audit CLAUDE1
+    /// 7406364753 (c)) — une colonne ou une fiche de paramètre sur un matériau
+    /// de clé ou une identité est refusée en 400 `FIELD_NOT_EXPOSABLE`, jamais
+    /// servie vide ; un chemin ordinaire passe la garde.
+    #[tokio::test]
+    async fn protocol_columns_refuse_key_material_and_identities_2_38_2() {
+        let state = state();
+        for path in ["RAND", "AUTN", "IMSI", "RES*", "NAS-PDU/rand_sha256"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions/columns")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "session_ids": ["s-2-38-2"],
+                        "fields": [
+                            {"interface": "N2", "protocol": "NGAP", "param_path": "Cause", "mode": "last"},
+                            {"interface": "N1", "protocol": "5GMM", "param_path": path, "mode": "last"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let response = router(state.clone(), None).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = json_body(response).await;
+            assert_eq!(body["error"]["code"], "FIELD_NOT_EXPOSABLE", "{path}");
+            let request = Request::builder()
+                .uri(format!(
+                    "/api/v1/sessions/catalog/param?interface=N1&protocol=5GMM&message=Authentication%20request&param_path={}",
+                    path.replace('*', "%2A").replace('/', "%2F")
+                ))
+                .body(Body::empty())
+                .unwrap();
+            let response = router(state.clone(), None).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(
+                json_body(response).await["error"]["code"],
+                "FIELD_NOT_EXPOSABLE",
+                "{path}"
+            );
+        }
+        let request = Request::builder()
+            .uri("/api/v1/sessions/catalog/param?interface=N2&protocol=NGAP&message=PDUSessionResourceSetupResponse&param_path=NoSuchParamHere")
+            .body(Body::empty())
+            .unwrap();
+        let response = router(state, None).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
     /// 2.19.1 — rétro-compat avec la shape 2.19.0 : `{limit:100}`
     /// seul retourne exactement le même set de lignes qu'en 2.19.0.
     #[tokio::test]
