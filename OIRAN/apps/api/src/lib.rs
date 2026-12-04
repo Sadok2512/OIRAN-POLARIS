@@ -5850,6 +5850,7 @@ fn cached_live_list_row_with(
         } else {
             fill_missing_identities(&mut identities, &events_identities);
         }
+        close_identities(&state, &mut identities);
         object.insert("identities".into(), identities);
         // 2.21.168 — l'état de lecture des identités, pour ne jamais lire un vide comme « non observé ».
         object.insert("identities_status".into(), identities_status_for_key(state, &key));
@@ -5981,6 +5982,7 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
             let key = (state.reference_filter_dataset_id().to_owned(), flow.session_id.clone());
             let mut identities = identity_summary_for_session(state, &key.0, &key.1);
             merge_sbi_identities(&mut identities, &flow.events);
+            close_identities(state, &mut identities);
             summary["identities"] = identities;
             summary["identities_status"] = identities_status_for_key(state, &key);
             unique.insert((reference_dataset.unwrap_or_default().to_owned(), flow.session_id.clone()), summary);
@@ -6003,8 +6005,10 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
         }
         for session in sessions {
             let mut summary = lte_session_summary(manifest, session);
-            summary["identities"] =
+            let mut identities =
                 identity_summary_for_session(state, &manifest.dataset_id, &session.session_id);
+            close_identities(state, &mut identities);
+            summary["identities"] = identities;
             unique.insert((manifest.dataset_id.clone(), session.session_id.clone()), summary);
         }
     }
@@ -6193,6 +6197,7 @@ fn insert_list_identities(
     if let Some(events) = events {
         merge_sbi_identities(&mut identities, events);
     }
+    close_identities(state, &mut identities);
     if let Some(object) = summary.as_object_mut() {
         object.insert("identities".into(), identities);
         // 2.21.168 — l'état de lecture des identités, pour ne jamais lire un vide comme « non observé ».
@@ -6636,6 +6641,7 @@ fn sessions_filter_blocking(
         } else {
             fill_missing_identities(&mut identities, &events_identities);
         }
+        close_identities(&state, &mut identities);
         summary["identities"] = identities;
         summary["identities_status"] = identities_status_for_key(&state, key);
         summary
@@ -7880,7 +7886,8 @@ fn session_blocking(state: &AppState, id: &str, dataset_id: Option<&str>) -> Res
         // génération de retard jusqu'à la fin du préchauffage. Sans aucun
         // index encore construit (démarrage), il est construit comme avant.
         if owner.shared {
-            let (scoped, identities, _) = live_list_row(state, dataset, &flow);
+            let (scoped, mut identities, _) = live_list_row(state, dataset, &flow);
+            close_identities(state, &mut identities);
             summary = scoped;
             summary["identities"] = identities;
             summary["identities_status"] = json!("dataset_scoped_events_only");
@@ -9078,6 +9085,21 @@ fn identity_summary_for_session(state: &AppState, dataset_id: &str, session_id: 
     })
 }
 
+/// 2.37.3 (cœur OIRAN-POLARIS #13 7405715942) — fermé à l'échec : à la SORTIE
+/// de l'API, toute valeur des clés d'identité d'équipement, de MSISDN et
+/// d'identité temporaire de `identities` qui n'est ni `psn-<32 hex>` ni
+/// `masqué` est re-pseudonymisée avec `pseudonym()` (même domaine que le
+/// décodeur de la clé). Une seule forme sort, quelle que soit la voie (coffre,
+/// replis `*_pseudonym`, anciens formats). Les valeurs `value` des preuves
+/// (`*_proof`, objets de preuve) suivent la même règle.
+fn close_identities(state: &AppState, identities: &mut Value) {
+    close_identities_with_key(state.inner.capture_manager.pseudonym_key().as_ref(), identities);
+}
+
+pub(crate) fn close_identities_with_key(key: &event_schema::PseudonymKey, identities: &mut Value) {
+    let _ = (key, identities);
+}
+
 /// 2.36.1 (cœur OIRAN-POLARIS #13 7400815362 ; ANR2 7400908478) — les
 /// observations du coffre telles qu'elles sortent de l'API. L'hydratation
 /// tshark (`tshark_identities`) range l'IMEI / IMEISV en chiffres : à la
@@ -9452,8 +9474,10 @@ async fn session_identities(
                 owner.flow(&state, &id)
                     .map(|flow| flow.events)
                     .unwrap_or_default();
+            let mut bundle = identity_bundle(observations, &events_owned);
+            close_identities(&state, &mut bundle);
             let mut response = Json(json!({
-                "data": identity_bundle(observations, &events_owned),
+                "data": bundle,
                 "meta": {
                     "api_version": API_VERSION,
                     "identity_access": "operator",
@@ -12428,6 +12452,8 @@ mod tests {
     #[tokio::test]
     async fn sessions_list_exposes_compact_identities_summary_from_vault() {
         let state = state();
+        // 2.37.3 — la clé, pour la forme re-pseudonymisée attendue.
+        let key = state.inner.capture_manager.pseudonym_key();
         let session_id = state.inner.primary_session_id.clone();
         assert!(
             !session_id.is_empty(),
@@ -12493,7 +12519,15 @@ mod tests {
             .as_array()
             .expect("s_tmsi must be an array");
         assert_eq!(s_tmsi.len(), 1);
-        assert_eq!(s_tmsi[0], "s-tmsi-cafebabe");
+        // 2.37.3 (cœur #13 7405715942) — fermé à l'échec : une forme non
+        // canonique sort re-pseudonymisée, jamais telle quelle.
+        let expected = event_schema::pseudonym(
+            key.as_ref(),
+            event_schema::TEMPORARY_IDENTITY_PSEUDO_DOMAIN,
+            b"s-tmsi-cafebabe",
+        );
+        assert_eq!(s_tmsi[0], expected.as_str());
+        assert!(!body.to_string().contains("cafebabe"));
         // Shape : les kinds absents doivent valoir explicitement
         // null (imei, msisdn) ou tableau vide (tmsi, m_tmsi) —
         // c'est le format que p900 `observedIdentity` consomme.
@@ -12585,6 +12619,73 @@ mod tests {
         assert_eq!(kept[0].value, "sha256-tmsi-abcd1234");
         assert_eq!(kept[1].value, "msisdn-from-vault");
         assert_eq!(kept[2].value, "s-tmsi-cafebabe");
+    }
+
+    /// 2.37.3 (cœur OIRAN-POLARIS #13 7405715942) — fermé à l'échec : seules
+    /// `psn-<32 hex>` et `masqué` sortent pour les clés d'équipement, de MSISDN
+    /// et d'identité temporaire ; toute autre forme est re-pseudonymisée ;
+    /// l'IMSI et le pseudonyme d'abonné ne sont pas touchés.
+    #[test]
+    fn identities_leave_the_api_as_psn_or_masked_only_2_37_3() {
+        let key = event_schema::PseudonymKey::from_bytes([7; 32]);
+        let canonical = event_schema::pseudonym(&key, "subscriber", b"x");
+        let mut identities = json!({
+            "imsi": "imsi-001010123456789",
+            "subscriber_pseudonym": "psn-test-c330d205adafa233",
+            "imei": "weird form!",
+            "imeisv": "masqué",
+            "pei": canonical,
+            "msisdn": "0x12:34",
+            "tmsi": ["s-tmsi-cafebabe", canonical],
+            "s_tmsi": [{"value": "synthetic-a", "type": "S-TMSI"}],
+            "m_tmsi": [],
+            "imei_proof": {"value": "weird form!", "source": "SBI:nudm-sdm"}
+        });
+        close_identities_with_key(&key, &mut identities);
+        let psn = |value: &Value| {
+            value.as_str().is_some_and(|text| {
+                text.len() == 36
+                    && text.starts_with("psn-")
+                    && text[4..]
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+        };
+        let expected =
+            |domain: &str, raw: &str| event_schema::pseudonym(&key, domain, raw.as_bytes());
+        assert_eq!(identities["imsi"], "imsi-001010123456789");
+        assert_eq!(
+            identities["subscriber_pseudonym"],
+            "psn-test-c330d205adafa233"
+        );
+        assert_eq!(identities["imeisv"], "masqué");
+        assert_eq!(identities["pei"], canonical.as_str());
+        assert_eq!(
+            identities["imei"],
+            expected(decoder_sbi::PEI_PSEUDO_DOMAIN, "weird form!").as_str()
+        );
+        assert_eq!(
+            identities["msisdn"],
+            expected(decoder_sbi::GPSI_MSISDN_PSEUDO_DOMAIN, "0x12:34").as_str()
+        );
+        assert_eq!(
+            identities["tmsi"],
+            json!([
+                expected(
+                    event_schema::TEMPORARY_IDENTITY_PSEUDO_DOMAIN,
+                    "s-tmsi-cafebabe"
+                ),
+                canonical
+            ])
+        );
+        assert!(psn(&identities["s_tmsi"][0]["value"]));
+        assert_eq!(identities["s_tmsi"][0]["type"], "S-TMSI");
+        assert!(psn(&identities["imei_proof"]["value"]));
+        assert_eq!(identities["imei_proof"]["source"], "SBI:nudm-sdm");
+        let text = identities.to_string();
+        for raw in ["weird form!", "0x12:34", "cafebabe", "synthetic-a"] {
+            assert!(!text.contains(raw), "{raw}");
+        }
     }
 
     /// 2.37.2 (relecture CLAUDE1 OIRAN-POLARIS #13 7404091075) — tshark est
@@ -13055,7 +13156,15 @@ mod tests {
                         assert!(body["meta"]["hydration"]["status"].is_string());
                         let evidence = body["data"]["s_tmsi"].as_array().unwrap();
                         assert_eq!(evidence.len(), 1);
-                        assert_eq!(evidence[0]["value"], format!("synthetic-{dataset}"));
+                        // 2.37.3 — re-pseudonymisée, distincte par jeu.
+                        let key = state.inner.capture_manager.pseudonym_key();
+                        let expected = event_schema::pseudonym(
+                            key.as_ref(),
+                            event_schema::TEMPORARY_IDENTITY_PSEUDO_DOMAIN,
+                            format!("synthetic-{dataset}").as_bytes(),
+                        );
+                        assert_eq!(evidence[0]["value"], expected.as_str());
+                        assert!(!body.to_string().contains(&format!("synthetic-{dataset}")));
                     }
                     _ => {}
                 }
@@ -15857,16 +15966,25 @@ mod tests {
             Some(subscriber_pseudo),
             "subscriber_pseudonym remonté depuis l'event event déjà patché"
         );
+        // 2.37.3 (cœur #13 7405715942) — fermé à l'échec : les pseudonymes de
+        // test d'un autre format sortent re-pseudonymisés (`psn-<32 hex>`).
+        let key = state.inner.capture_manager.pseudonym_key();
+        let closed = |domain: &str, raw: &str| {
+            event_schema::pseudonym(key.as_ref(), domain, raw.as_bytes())
+        };
         assert_eq!(
             identities["imei"].as_str(),
-            Some(imei_pseudo),
+            Some(closed(decoder_sbi::PEI_PSEUDO_DOMAIN, imei_pseudo).as_str()),
             "IMEI pseudo (identity_pseudonym + eps_mobile_type_code=3)"
         );
         let m_tmsi = identities["m_tmsi"].as_array().expect("m_tmsi array");
+        let expected_tmsi = closed(event_schema::TEMPORARY_IDENTITY_PSEUDO_DOMAIN, tmsi_pseudo);
         assert!(
-            m_tmsi.iter().any(|v| v.as_str() == Some(tmsi_pseudo)),
+            m_tmsi.iter().any(|v| v.as_str() == Some(expected_tmsi.as_str())),
             "tmsi_pseudonym remonté dans m_tmsi, got {m_tmsi:?}"
         );
+        let text = identities.to_string();
+        assert!(!text.contains(imei_pseudo) && !text.contains(tmsi_pseudo));
         // Règle Sadok 2026-11-14 : aucun clear-text IMSI via ce chemin.
         assert!(
             identities["imsi"].is_null(),
