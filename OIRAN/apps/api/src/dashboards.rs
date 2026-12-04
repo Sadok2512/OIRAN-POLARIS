@@ -1,0 +1,985 @@
+//! 2.41.0 (cœur OIRAN-POLARIS #13 7415800993 §B.3 ; contrat CLAUDE2 7416638573
+//! amendé 7416685267 après la relecture CLAUDE1 7416657441) — persistance des
+//! Dashboards.
+//!
+//! - **Un rôle, jamais une personne** : l'API n'a pas d'identité par
+//!   utilisateur (`role_from_headers`). Un tableau porte `owner_role`
+//!   (`operator` | `administrator`) et `visibility` (`private` | `shared`).
+//!   `private` = rôle propriétaire + Administrator ; `shared` = Operator et
+//!   Administrator. Le Viewer public ne lit rien (401, côté route).
+//! - **Aucune valeur de données** : un tableau ne contient que des
+//!   identifiants de KPI et de la mise en page ; le texte libre est refusé s'il
+//!   ressemble à une identité d'abonné.
+//! - **Aucune suppression** : `archived: true` sort le tableau de la liste.
+//! - **Fichier** : JSON `{schema_version, dashboards}`, 0600, écrit de façon
+//!   atomique (temporaire, `sync`, `rename`) ; un fichier illisible n'est
+//!   jamais écrasé (503 en lecture comme en écriture).
+
+use serde_json::{json, Map, Value};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// PREUVE 2.41.0 — les garde-fous du contrat 7416685267 désactivés ; retiré
+/// par la tête.
+pub(crate) const PREUVE_2_41_0: bool = true;
+
+pub(crate) const SCHEMA_VERSION: u64 = 1;
+/// Tableaux non archivés.
+pub(crate) const MAX_ACTIVE: usize = 200;
+/// Archives comprises.
+pub(crate) const MAX_TOTAL: usize = 1_000;
+pub(crate) const MAX_WIDGETS: usize = 24;
+pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_NAME_CHARS: usize = 80;
+const MAX_DESCRIPTION_CHARS: usize = 500;
+const MAX_TITLE_CHARS: usize = 80;
+const GRID_COLUMNS: u64 = 12;
+const MAX_GRID_Y: u64 = 1_000;
+const MAX_WIDGET_HEIGHT: u64 = 100;
+/// Mêmes bornes que `/kpi/series` (`kpi_series::MIN_STEP_S`, `MAX_BUCKETS`).
+const MIN_STEP_S: u64 = crate::kpi_series::MIN_STEP_S;
+const MAX_BUCKETS: u64 = crate::kpi_series::MAX_BUCKETS as u64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OwnerRole {
+    Operator,
+    Administrator,
+}
+
+impl OwnerRole {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::Administrator => "administrator",
+        }
+    }
+}
+
+/// Une erreur à code stable ; `status` est un code HTTP.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DashboardError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn error(status: u16, code: &'static str, message: impl Into<String>) -> DashboardError {
+    DashboardError {
+        status,
+        code,
+        message: message.into(),
+    }
+}
+
+enum StoreState {
+    Ready(Vec<Value>),
+    /// Le fichier existe mais ne se relit pas : il n'est jamais écrasé.
+    Unreadable,
+}
+
+pub(crate) struct DashboardStore {
+    path: PathBuf,
+    state: Mutex<StoreState>,
+    /// Garde : fait échouer la prochaine écriture APRÈS la création du
+    /// temporaire (le nettoyage est exercé, y compris sous root).
+    #[cfg(test)]
+    fail_next_write: std::sync::atomic::AtomicBool,
+}
+
+impl DashboardStore {
+    /// Charge le magasin. Un fichier absent = magasin vide (rien n'est écrit
+    /// avant la première création) ; un fichier illisible = 503 partout.
+    pub(crate) fn load(path: PathBuf) -> Self {
+        let state = match fs::read(&path) {
+            Ok(bytes) => match parse_document(&bytes) {
+                Some(dashboards) => StoreState::Ready(dashboards),
+                None => StoreState::Unreadable,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                StoreState::Ready(Vec::new())
+            }
+            Err(_) => StoreState::Unreadable,
+        };
+        Self {
+            path,
+            state: Mutex::new(state),
+            #[cfg(test)]
+            fail_next_write: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn with_ready<T>(
+        &self,
+        f: impl FnOnce(&mut Vec<Value>) -> Result<T, DashboardError>,
+    ) -> Result<T, DashboardError> {
+        let mut state = self.state.lock().map_err(|_| {
+            error(
+                503,
+                "DASHBOARD_STORE_UNREADABLE",
+                "dashboard store lock poisoned",
+            )
+        })?;
+        match &mut *state {
+            StoreState::Ready(dashboards) => f(dashboards),
+            StoreState::Unreadable => Err(error(
+                503,
+                "DASHBOARD_STORE_UNREADABLE",
+                "the dashboard store file cannot be read; it is left untouched",
+            )),
+        }
+    }
+
+    /// La liste autorisée : tableaux visibles et non archivés, sans widgets,
+    /// du plus récent au plus ancien.
+    pub(crate) fn list(&self, role: OwnerRole) -> Result<Value, DashboardError> {
+        self.with_ready(|dashboards| {
+            let mut visible: Vec<&Value> = dashboards
+                .iter()
+                .filter(|dashboard| is_visible(dashboard, role))
+                .filter(|dashboard| dashboard["archived"] != Value::Bool(true))
+                .collect();
+            visible.sort_by(|left, right| {
+                let key = |d: &Value| {
+                    d["updated_at_ns"]
+                        .as_str()
+                        .unwrap_or("")
+                        .parse::<u128>()
+                        .unwrap_or(0)
+                };
+                key(*right)
+                    .cmp(&key(*left))
+                    .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+            });
+            Ok(Value::Array(visible.into_iter().map(summary).collect()))
+        })
+    }
+
+    /// Un tableau complet ; 404 s'il n'existe pas OU n'est pas visible.
+    pub(crate) fn get(&self, role: OwnerRole, id: &str) -> Result<Value, DashboardError> {
+        self.with_ready(|dashboards| {
+            dashboards
+                .iter()
+                .find(|dashboard| dashboard["id"] == id && is_visible(dashboard, role))
+                .map(served)
+                .ok_or_else(not_found)
+        })
+    }
+
+    pub(crate) fn create(&self, role: OwnerRole, body: &Value) -> Result<Value, DashboardError> {
+        let input = validate(body, false)?;
+        self.with_ready(|dashboards| {
+            let active = dashboards
+                .iter()
+                .filter(|dashboard| dashboard["archived"] != Value::Bool(true))
+                .count();
+            // PREUVE 2.41.0 — aucune limite.
+            if !PREUVE_2_41_0 && active >= MAX_ACTIVE {
+                return Err(error(
+                    409,
+                    "DASHBOARD_LIMIT",
+                    format!("at most {MAX_ACTIVE} active dashboards"),
+                ));
+            }
+            if dashboards.len() >= MAX_TOTAL {
+                return Err(error(
+                    409,
+                    "DASHBOARD_STORE_FULL",
+                    format!("at most {MAX_TOTAL} dashboards, archives included"),
+                ));
+            }
+            let now = now_ns();
+            let mut dashboard = Map::new();
+            dashboard.insert("id".into(), Value::String(uuid_v4()?));
+            dashboard.insert("owner_role".into(), Value::String(role.name().into()));
+            dashboard.insert("revision".into(), json!(1));
+            dashboard.insert("created_at_ns".into(), Value::String(now.clone()));
+            dashboard.insert("updated_at_ns".into(), Value::String(now));
+            dashboard.insert("archived".into(), Value::Bool(false));
+            apply(&mut dashboard, input);
+            let dashboard = Value::Object(dashboard);
+            let mut next = dashboards.clone();
+            next.push(dashboard.clone());
+            self.persist(&next)?;
+            *dashboards = next;
+            Ok(served(&dashboard))
+        })
+    }
+
+    /// Enregistrement complet ; `revision` doit être la révision courante.
+    pub(crate) fn update(
+        &self,
+        role: OwnerRole,
+        id: &str,
+        body: &Value,
+    ) -> Result<Value, DashboardError> {
+        let input = validate(body, true)?;
+        self.with_ready(|dashboards| {
+            let Some(index) = dashboards
+                .iter()
+                .position(|dashboard| dashboard["id"] == id && is_visible(dashboard, role))
+            else {
+                return Err(not_found());
+            };
+            let current = dashboards[index]["revision"].as_u64().unwrap_or(0);
+            // PREUVE 2.41.0 — pas de contrôle de révision.
+            if !PREUVE_2_41_0 && input.revision != Some(current) {
+                return Err(error(
+                    409,
+                    "DASHBOARD_REVISION_CONFLICT",
+                    format!("the dashboard is at revision {current}; reload before saving"),
+                ));
+            }
+            let was_archived = dashboards[index]["archived"] == Value::Bool(true);
+            if was_archived && !input.archived {
+                let active = dashboards
+                    .iter()
+                    .filter(|dashboard| dashboard["archived"] != Value::Bool(true))
+                    .count();
+                if active >= MAX_ACTIVE {
+                    return Err(error(
+                        409,
+                        "DASHBOARD_LIMIT",
+                        format!("at most {MAX_ACTIVE} active dashboards"),
+                    ));
+                }
+            }
+            let mut next = dashboards.clone();
+            let Some(dashboard) = next[index].as_object_mut() else {
+                return Err(error(
+                    503,
+                    "DASHBOARD_STORE_UNREADABLE",
+                    "stored dashboard is not an object",
+                ));
+            };
+            dashboard.insert("revision".into(), json!(current + 1));
+            dashboard.insert("updated_at_ns".into(), Value::String(now_ns()));
+            dashboard.insert("archived".into(), Value::Bool(input.archived));
+            apply(dashboard, input);
+            self.persist(&next)?;
+            let out = served(&next[index]);
+            *dashboards = next;
+            Ok(out)
+        })
+    }
+
+    /// Écrit le document complet ; en cas d'échec, l'ancien fichier reste
+    /// intact et le temporaire est supprimé.
+    fn persist(&self, dashboards: &[Value]) -> Result<(), DashboardError> {
+        // PREUVE 2.41.0 — rien n'est écrit.
+        if PREUVE_2_41_0 {
+            return Ok(());
+        }
+        let document = json!({"schema_version": SCHEMA_VERSION, "dashboards": dashboards});
+        #[cfg(test)]
+        let fail = self
+            .fail_next_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let fail = false;
+        write_atomic(&self.path, &document, fail)
+            .map_err(|message| error(503, "DASHBOARD_STORE_WRITE_FAILED", message))
+    }
+}
+
+fn not_found() -> DashboardError {
+    error(
+        404,
+        "DASHBOARD_NOT_FOUND",
+        "no visible dashboard with this id",
+    )
+}
+
+fn is_visible(dashboard: &Value, role: OwnerRole) -> bool {
+    // PREUVE 2.41.0 — tout est visible.
+    if PREUVE_2_41_0 {
+        return true;
+    }
+    match role {
+        OwnerRole::Administrator => true,
+        OwnerRole::Operator => {
+            dashboard["visibility"] == "shared" || dashboard["owner_role"] == "operator"
+        }
+    }
+}
+
+fn summary(dashboard: &Value) -> Value {
+    json!({
+        "id": dashboard["id"],
+        "name": dashboard["name"],
+        "description": dashboard["description"],
+        "visibility": dashboard["visibility"],
+        "owner_role": dashboard["owner_role"],
+        "archived": dashboard["archived"],
+        "revision": dashboard["revision"],
+        "updated_at_ns": dashboard["updated_at_ns"],
+        "widget_count": dashboard["widgets"].as_array().map_or(0, Vec::len),
+    })
+}
+
+/// Le tableau servi : chaque widget dit si son KPI est encore servi
+/// (relecture CLAUDE1 7416657441 §3) ; jamais un rejet du fichier.
+fn served(dashboard: &Value) -> Value {
+    let mut out = dashboard.clone();
+    if let Some(widgets) = out.get_mut("widgets").and_then(Value::as_array_mut) {
+        for widget in widgets {
+            // PREUVE 2.41.0 — jamais marqué.
+            let available = PREUVE_2_41_0
+                || widget["kpi"]
+                    .as_str()
+                    .is_some_and(|kpi| crate::kpi_series::KPI_IDS.contains(&kpi));
+            if let Some(object) = widget.as_object_mut() {
+                object.insert("kpi_available".into(), Value::Bool(available));
+            }
+        }
+    }
+    out
+}
+
+fn parse_document(bytes: &[u8]) -> Option<Vec<Value>> {
+    let document: Value = serde_json::from_slice(bytes).ok()?;
+    if document["schema_version"].as_u64() != Some(SCHEMA_VERSION) {
+        return None;
+    }
+    let dashboards = document["dashboards"].as_array()?;
+    dashboards
+        .iter()
+        .all(|dashboard| dashboard["id"].is_string() && dashboard.is_object())
+        .then(|| dashboards.clone())
+}
+
+/// Un corps validé.
+struct Input {
+    name: String,
+    description: String,
+    visibility: &'static str,
+    widgets: Vec<Value>,
+    revision: Option<u64>,
+    archived: bool,
+}
+
+fn apply(dashboard: &mut Map<String, Value>, input: Input) {
+    dashboard.insert("name".into(), Value::String(input.name));
+    dashboard.insert("description".into(), Value::String(input.description));
+    dashboard.insert("visibility".into(), Value::String(input.visibility.into()));
+    dashboard.insert("widgets".into(), Value::Array(input.widgets));
+}
+
+fn invalid(message: impl Into<String>) -> DashboardError {
+    error(400, "DASHBOARD_FIELD_INVALID", message)
+}
+
+fn check_keys(
+    object: &Map<String, Value>,
+    allowed: &[&str],
+    what: &str,
+) -> Result<(), DashboardError> {
+    // PREUVE 2.41.0 — clés inconnues acceptées.
+    if PREUVE_2_41_0 {
+        return Ok(());
+    }
+    match object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Some(key) => Err(error(
+            400,
+            "DASHBOARD_FIELD_UNKNOWN",
+            format!("unknown {what} field `{key}`"),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn text(
+    object: &Map<String, Value>,
+    key: &str,
+    max_chars: usize,
+    required: bool,
+) -> Result<String, DashboardError> {
+    let value = match object.get(key) {
+        None | Some(Value::Null) if !required => return Ok(String::new()),
+        None | Some(Value::Null) => return Err(invalid(format!("`{key}` is required"))),
+        Some(Value::String(value)) => value.trim().to_owned(),
+        Some(_) => return Err(invalid(format!("`{key}` must be a string"))),
+    };
+    if required && value.is_empty() {
+        return Err(invalid(format!("`{key}` must not be empty")));
+    }
+    if value.chars().count() > max_chars {
+        return Err(invalid(format!(
+            "`{key}` is longer than {max_chars} characters"
+        )));
+    }
+    if text_has_identity(&value) {
+        return Err(error(
+            400,
+            "DASHBOARD_TEXT_IDENTITY",
+            format!("`{key}` looks like a subscriber identity; it is not stored"),
+        ));
+    }
+    Ok(value)
+}
+
+fn unsigned(object: &Map<String, Value>, key: &str) -> Result<u64, DashboardError> {
+    object
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid(format!("`{key}` must be a non-negative integer")))
+}
+
+fn validate(body: &Value, update: bool) -> Result<Input, DashboardError> {
+    let Some(object) = body.as_object() else {
+        return Err(invalid("the body must be a JSON object"));
+    };
+    let allowed: &[&str] = if update {
+        &[
+            "name",
+            "description",
+            "visibility",
+            "widgets",
+            "revision",
+            "archived",
+        ]
+    } else {
+        &["name", "description", "visibility", "widgets"]
+    };
+    check_keys(object, allowed, "dashboard")?;
+    let name = text(object, "name", MAX_NAME_CHARS, true)?;
+    let description = text(object, "description", MAX_DESCRIPTION_CHARS, false)?;
+    let visibility = match object.get("visibility") {
+        None | Some(Value::Null) => "private",
+        Some(Value::String(value)) if value == "private" => "private",
+        Some(Value::String(value)) if value == "shared" => "shared",
+        Some(_) => return Err(invalid("`visibility` must be `private` or `shared`")),
+    };
+    let widgets_in = match object.get("widgets") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => return Err(invalid("`widgets` must be an array")),
+    };
+    if widgets_in.len() > MAX_WIDGETS {
+        return Err(error(
+            400,
+            "DASHBOARD_TOO_MANY_WIDGETS",
+            format!("at most {MAX_WIDGETS} widgets"),
+        ));
+    }
+    let mut widgets = Vec::with_capacity(widgets_in.len());
+    for widget in &widgets_in {
+        widgets.push(validate_widget(widget)?);
+    }
+    let revision = if update {
+        Some(unsigned(object, "revision")?)
+    } else {
+        None
+    };
+    let archived = match object.get("archived") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(invalid("`archived` must be a boolean")),
+    };
+    Ok(Input {
+        name,
+        description,
+        visibility,
+        widgets,
+        revision,
+        archived,
+    })
+}
+
+fn validate_widget(widget: &Value) -> Result<Value, DashboardError> {
+    let Some(object) = widget.as_object() else {
+        return Err(invalid("a widget must be a JSON object"));
+    };
+    check_keys(
+        object,
+        &["kpi", "title", "step_s", "window_s", "layout"],
+        "widget",
+    )?;
+    let kpi = match object.get("kpi") {
+        Some(Value::String(kpi)) => kpi.clone(),
+        _ => return Err(invalid("`kpi` must be a string")),
+    };
+    if !crate::kpi_series::KPI_IDS.contains(&kpi.as_str()) {
+        return Err(error(
+            400,
+            "KPI_UNKNOWN",
+            format!("`{kpi}` is not a served KPI"),
+        ));
+    }
+    let title = text(object, "title", MAX_TITLE_CHARS, false)?;
+    let step_s = unsigned(object, "step_s")?;
+    if step_s < MIN_STEP_S {
+        return Err(error(
+            400,
+            "KPI_STEP_INVALID",
+            format!("`step_s` is at least {MIN_STEP_S}"),
+        ));
+    }
+    let window_s = unsigned(object, "window_s")?;
+    if window_s == 0 {
+        return Err(error(
+            400,
+            "KPI_WINDOW_INVALID",
+            "`window_s` must be positive",
+        ));
+    }
+    if window_s.div_ceil(step_s) > MAX_BUCKETS {
+        return Err(error(
+            400,
+            "KPI_TOO_MANY_BUCKETS",
+            format!("at most {MAX_BUCKETS} buckets per widget"),
+        ));
+    }
+    let Some(layout) = object.get("layout").and_then(Value::as_object) else {
+        return Err(invalid("`layout` must be an object {x, y, w, h}"));
+    };
+    check_keys(layout, &["x", "y", "w", "h"], "layout")?;
+    let (x, y, w, h) = (
+        unsigned(layout, "x")?,
+        unsigned(layout, "y")?,
+        unsigned(layout, "w")?,
+        unsigned(layout, "h")?,
+    );
+    if w == 0 || h == 0 || x + w > GRID_COLUMNS || y > MAX_GRID_Y || h > MAX_WIDGET_HEIGHT {
+        return Err(error(
+            400,
+            "DASHBOARD_LAYOUT_INVALID",
+            format!("layout must fit a {GRID_COLUMNS}-column grid"),
+        ));
+    }
+    Ok(json!({
+        "kpi": kpi,
+        "title": title,
+        "step_s": step_s,
+        "window_s": window_s,
+        "layout": {"x": x, "y": y, "w": w, "h": h},
+    }))
+}
+
+/// Relecture CLAUDE1 7416657441 §1 — une identité d'abonné tapée en texte
+/// libre : 10 chiffres ou plus (séparés ou non par espace, point ou tiret),
+/// un pseudonyme `psn-` + 32 hex, ou un préfixe d'identité. Déclaré : une
+/// date-heure écrite en chiffres (« 2026-12-04 10 ») est aussi refusée.
+pub(crate) fn text_has_identity(text: &str) -> bool {
+    // PREUVE 2.41.0 — aucun contrôle d'identité.
+    if PREUVE_2_41_0 {
+        return false;
+    }
+    let mut digits = 0usize;
+    for character in text.chars() {
+        if character.is_ascii_digit() {
+            digits += 1;
+            if digits >= 10 {
+                return true;
+            }
+        } else if !(digits > 0 && matches!(character, ' ' | '.' | '-')) {
+            digits = 0;
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if ["imsi-", "imei-", "imeisv-", "msisdn-", "supi-"]
+        .iter()
+        .any(|prefix| lower.contains(prefix))
+    {
+        return true;
+    }
+    lower.match_indices("psn-").any(|(index, _)| {
+        let rest = &lower[index + 4..];
+        rest.len() >= 32 && rest[..32].chars().all(|c| c.is_ascii_hexdigit())
+    })
+}
+
+fn now_ns() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+        .to_string()
+}
+
+/// UUID v4 depuis `/dev/urandom` (16 octets) ; jamais de repli prévisible.
+fn uuid_v4() -> Result<String, DashboardError> {
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|_| {
+            error(
+                503,
+                "DASHBOARD_ID_UNAVAILABLE",
+                "no system randomness for the dashboard id",
+            )
+        })?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+fn write_atomic(path: &Path, document: &Value, fail_after_temporary: bool) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "dashboard store has no parent directory".to_owned())?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "dashboard store file name is invalid".to_owned())?;
+    let temporary = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        now_ns()
+    ));
+    let result = (|| -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(document).map_err(|error| error.to_string())?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| error.to_string())?;
+        if fail_after_temporary {
+            return Err("injected write failure".to_owned());
+        }
+        file.write_all(&bytes).map_err(|error| error.to_string())?;
+        file.write_all(b"\n").map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+        fs::rename(&temporary, path).map_err(|error| error.to_string())?;
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temporary_store(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "oiran-dashboards-{label}-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        directory.join("dashboards.json")
+    }
+
+    fn widget(kpi: &str) -> Value {
+        json!({"kpi": kpi, "title": "t", "step_s": 60, "window_s": 3600,
+               "layout": {"x": 0, "y": 0, "w": 6, "h": 4}})
+    }
+
+    fn body(name: &str, visibility: &str) -> Value {
+        json!({"name": name, "description": "d", "visibility": visibility,
+               "widgets": [widget("kpi.sessions.total")]})
+    }
+
+    fn files_in(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// 2.41.0 — création, réouverture du magasin, relecture identique ; le
+    /// fichier est en 0600 et porte `schema_version`.
+    #[test]
+    fn dashboards_persist_across_a_reload_2_41_0() {
+        let path = temporary_store("persist");
+        let store = DashboardStore::load(path.clone());
+        let created = store
+            .create(OwnerRole::Operator, &body("Cœur 5G", "shared"))
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4", "UUID v4");
+        assert_eq!(created["revision"], 1);
+        let reloaded = DashboardStore::load(path.clone());
+        assert_eq!(reloaded.get(OwnerRole::Operator, &id).unwrap(), created);
+        let document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["schema_version"], SCHEMA_VERSION);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(files_in(&path), vec!["dashboards.json".to_owned()]);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 2.41.0 (CLAUDE1 7416657441 §1) — une identité tapée en texte libre est
+    /// refusée et rien n'est écrit.
+    #[test]
+    fn identity_in_free_text_is_refused_without_writing_2_41_0() {
+        let path = temporary_store("identity");
+        let store = DashboardStore::load(path.clone());
+        for name in [
+            "appels 208930000000001",
+            "UE 2089 3000 0000 001",
+            "psn-0123456789abcdef0123456789abcdef",
+            "trace IMSI-x",
+        ] {
+            let refused = store
+                .create(OwnerRole::Operator, &body(name, "private"))
+                .unwrap_err();
+            assert_eq!(refused.code, "DASHBOARD_TEXT_IDENTITY", "{name}");
+        }
+        let mut titled = body("ok", "private");
+        titled["widgets"][0]["title"] = json!("msisdn-33612345678");
+        assert_eq!(
+            store.create(OwnerRole::Operator, &titled).unwrap_err().code,
+            "DASHBOARD_TEXT_IDENTITY"
+        );
+        assert!(!path.exists(), "rien n'est écrit");
+        assert!(!text_has_identity("Taux PDU 5G, tranche 60 s"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 2.41.0 — un tableau privé de l'Administrator est invisible pour
+    /// l'Operator (liste et 404) ; partagé, il devient visible.
+    #[test]
+    fn private_dashboards_follow_the_owner_role_2_41_0() {
+        let path = temporary_store("visibility");
+        let store = DashboardStore::load(path.clone());
+        let created = store
+            .create(OwnerRole::Administrator, &body("admin", "private"))
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(store.list(OwnerRole::Operator).unwrap(), json!([]));
+        assert_eq!(store.get(OwnerRole::Operator, &id).unwrap_err().status, 404);
+        assert_eq!(
+            store
+                .update(
+                    OwnerRole::Operator,
+                    &id,
+                    &json!({"name": "x", "revision": 1})
+                )
+                .unwrap_err()
+                .status,
+            404
+        );
+        let mut shared = body("admin", "shared");
+        shared["revision"] = json!(1);
+        store
+            .update(OwnerRole::Administrator, &id, &shared)
+            .unwrap();
+        assert_eq!(
+            store.list(OwnerRole::Operator).unwrap()[0]["id"],
+            id.as_str()
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 2.41.0 — une révision périmée donne 409 et ne change rien ; l'archive
+    /// sort le tableau de la liste sans le supprimer.
+    #[test]
+    fn stale_revision_conflicts_and_archive_keeps_the_dashboard_2_41_0() {
+        let path = temporary_store("revision");
+        let store = DashboardStore::load(path.clone());
+        let created = store
+            .create(OwnerRole::Operator, &body("v1", "private"))
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        let mut v2 = body("v2", "private");
+        v2["revision"] = json!(1);
+        assert_eq!(
+            store.update(OwnerRole::Operator, &id, &v2).unwrap()["revision"],
+            2
+        );
+        let before = fs::read(&path).unwrap();
+        let conflict = store.update(OwnerRole::Operator, &id, &v2).unwrap_err();
+        assert_eq!(
+            (conflict.status, conflict.code),
+            (409, "DASHBOARD_REVISION_CONFLICT")
+        );
+        assert_eq!(fs::read(&path).unwrap(), before, "rien n'est écrit");
+        let mut archived = body("v2", "private");
+        archived["revision"] = json!(2);
+        archived["archived"] = json!(true);
+        store.update(OwnerRole::Operator, &id, &archived).unwrap();
+        assert_eq!(store.list(OwnerRole::Operator).unwrap(), json!([]));
+        assert_eq!(
+            store.get(OwnerRole::Operator, &id).unwrap()["archived"],
+            true
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 2.41.0 — la validation : KPI inconnu, clé inconnue, 25 widgets, 501
+    /// tranches, mise en page hors grille.
+    #[test]
+    fn dashboard_bodies_are_validated_2_41_0() {
+        let path = temporary_store("validation");
+        let store = DashboardStore::load(path.clone());
+        let code = |body: Value| store.create(OwnerRole::Operator, &body).unwrap_err().code;
+        let mut unknown_kpi = body("x", "private");
+        unknown_kpi["widgets"][0]["kpi"] = json!("kpi.unknown");
+        assert_eq!(code(unknown_kpi), "KPI_UNKNOWN");
+        let mut unknown_key = body("x", "private");
+        unknown_key["owner_role"] = json!("administrator");
+        assert_eq!(code(unknown_key), "DASHBOARD_FIELD_UNKNOWN");
+        let mut widget_key = body("x", "private");
+        widget_key["widgets"][0]["filters"] = json!({"imsi": "x"});
+        assert_eq!(code(widget_key), "DASHBOARD_FIELD_UNKNOWN");
+        let mut many = body("x", "private");
+        many["widgets"] = Value::Array(vec![widget("kpi.sessions.total"); 25]);
+        assert_eq!(code(many), "DASHBOARD_TOO_MANY_WIDGETS");
+        let mut buckets = body("x", "private");
+        buckets["widgets"][0]["window_s"] = json!(501 * 60);
+        assert_eq!(code(buckets), "KPI_TOO_MANY_BUCKETS");
+        let mut layout = body("x", "private");
+        layout["widgets"][0]["layout"]["x"] = json!(8);
+        assert_eq!(code(layout), "DASHBOARD_LAYOUT_INVALID");
+        let mut revision_on_create = body("x", "private");
+        revision_on_create["revision"] = json!(1);
+        assert_eq!(code(revision_on_create), "DASHBOARD_FIELD_UNKNOWN");
+        assert!(!path.exists(), "rien n'est écrit");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 2.41.0 (CLAUDE1 7416657441 §3) — un magasin qui cite un KPI retiré se
+    /// relit en entier ; le widget est marqué `kpi_available: false`.
+    #[test]
+    fn a_removed_kpi_is_marked_not_rejected_2_41_0() {
+        let path = temporary_store("removed-kpi");
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"schema_version": 1, "dashboards": [{
+                "id": "00000000-0000-4000-8000-000000000001", "name": "old",
+                "description": "", "visibility": "shared", "owner_role": "operator",
+                "archived": false, "revision": 3, "created_at_ns": "1", "updated_at_ns": "2",
+                "widgets": [widget("kpi.retired"), widget("kpi.sessions.total")]
+            }]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = DashboardStore::load(path.clone());
+        let served = store
+            .get(OwnerRole::Operator, "00000000-0000-4000-8000-000000000001")
+            .unwrap();
+        assert_eq!(served["widgets"][0]["kpi_available"], false);
+        assert_eq!(served["widgets"][1]["kpi_available"], true);
+        assert_eq!(
+            store
+                .list(OwnerRole::Operator)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 2.41.0 (CLAUDE1 7416657441 §5) — un échec d'écriture rend 503, laisse
+    /// l'ancien fichier et la mémoire intacts, et ne laisse aucun temporaire.
+    /// Un fichier illisible n'est jamais écrasé.
+    #[test]
+    fn write_failures_and_unreadable_files_leave_the_store_intact_2_41_0() {
+        let path = temporary_store("write-failure");
+        let store = DashboardStore::load(path.clone());
+        store
+            .create(OwnerRole::Operator, &body("kept", "private"))
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        store
+            .fail_next_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = store
+            .create(OwnerRole::Operator, &body("lost", "private"))
+            .unwrap_err();
+        assert_eq!(
+            (failed.status, failed.code),
+            (503, "DASHBOARD_STORE_WRITE_FAILED")
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            files_in(&path),
+            vec!["dashboards.json".to_owned()],
+            "aucun temporaire"
+        );
+        assert_eq!(
+            store
+                .list(OwnerRole::Operator)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        fs::write(&path, b"{ not json").unwrap();
+        let unreadable = DashboardStore::load(path.clone());
+        assert_eq!(
+            unreadable.list(OwnerRole::Operator).unwrap_err().status,
+            503
+        );
+        assert_eq!(
+            unreadable
+                .create(OwnerRole::Operator, &body("x", "private"))
+                .unwrap_err()
+                .code,
+            "DASHBOARD_STORE_UNREADABLE"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"{ not json", "jamais écrasé");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 2.41.0 (CLAUDE1 7416657441 §4) — 200 tableaux actifs au plus ;
+    /// archiver libère une place.
+    #[test]
+    fn active_limit_counts_unarchived_dashboards_2_41_0() {
+        let path = temporary_store("limit");
+        let dashboards: Vec<Value> = (0..MAX_ACTIVE)
+            .map(|index| {
+                json!({"id": format!("00000000-0000-4000-8000-{index:012}"), "name": "n",
+                       "description": "", "visibility": "private", "owner_role": "operator",
+                       "archived": false, "revision": 1, "created_at_ns": "1",
+                       "updated_at_ns": "1", "widgets": []})
+            })
+            .collect();
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"schema_version": 1, "dashboards": dashboards})).unwrap(),
+        )
+        .unwrap();
+        let store = DashboardStore::load(path.clone());
+        assert_eq!(
+            store
+                .create(OwnerRole::Operator, &body("x", "private"))
+                .unwrap_err()
+                .code,
+            "DASHBOARD_LIMIT"
+        );
+        let archive = json!({"name": "n", "revision": 1, "archived": true});
+        store
+            .update(
+                OwnerRole::Operator,
+                "00000000-0000-4000-8000-000000000000",
+                &archive,
+            )
+            .unwrap();
+        store
+            .create(OwnerRole::Operator, &body("x", "private"))
+            .unwrap();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}

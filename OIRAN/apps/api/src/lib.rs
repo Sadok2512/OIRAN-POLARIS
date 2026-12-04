@@ -11,6 +11,7 @@
 mod decoded_view;
 mod identity_vault;
 mod ie_tree;
+mod dashboards;
 mod kpi_series;
 mod procedure_kpis;
 mod live_trace;
@@ -84,6 +85,8 @@ pub const PLATFORM_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const WEB_FRONTEND_VERSION: &str = env!("OIRAN_WEB_FRONTEND_VERSION");
 const HEARTBEAT_ONLINE_WINDOW_SECONDS: u64 = 15;
 const CSRF_HEADER: &str = "x-csrf-token";
+/// 2.41.0 — hors de toute release (`/opt`), comme le coffre d'identités.
+const DEFAULT_DASHBOARD_STORE_PATH: &str = "/var/lib/oiran/dashboards/dashboards.json";
 const DEFAULT_IDENTITY_VAULT_DIR: &str = "/var/lib/oiran/identity-vault";
 const DEFAULT_IDENTITY_VAULT_PATH: &str = "/var/lib/oiran/identity-vault/vault.json";
 
@@ -108,6 +111,8 @@ struct Inner {
     /// l'unique frontière de préchauffage dans ce mode.
     continuous_import_enabled: bool,
     probe_registry: ProbeRegistry,
+    /// 2.41.0 — persistance des Dashboards.
+    dashboards: dashboards::DashboardStore,
     derived_import_root: PathBuf,
     lte_evidence_store: LteEvidenceStore,
     lte_evidence_bundle_root: PathBuf,
@@ -280,6 +285,10 @@ pub struct ApiConfig {
     pub callflow_html: PathBuf,
     pub capture_root: PathBuf,
     pub probe_registry_path: PathBuf,
+    /// 2.41.0 — magasin des Dashboards (`OIRAN_DASHBOARD_STORE_PATH`, par
+    /// défaut `/var/lib/oiran/dashboards/dashboards.json` : hors du répertoire
+    /// de release, il survit à une pose).
+    pub dashboard_store_path: PathBuf,
     pub derived_import_root: PathBuf,
     pub lte_evidence_root: PathBuf,
     pub lte_evidence_bundle_root: PathBuf,
@@ -324,6 +333,9 @@ impl ApiConfig {
             probe_registry_path: std::env::var_os("OIRAN_PROBE_REGISTRY_PATH")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| workspace.join("runtime/probe-registry.json")),
+            dashboard_store_path: std::env::var_os("OIRAN_DASHBOARD_STORE_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_DASHBOARD_STORE_PATH)),
             derived_import_root: std::env::var_os("OIRAN_DERIVED_IMPORT_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| workspace.join("benchmarks/E2E_002")),
@@ -652,6 +664,7 @@ impl AppState {
         let html_export = config.callflow_html.canonicalize().map_err(io_error)?;
         let capture_root = config.capture_root;
         let probe_registry = ProbeRegistry::load_for_probe(config.probe_registry_path, capture_manager.probe_identity())?;
+        let dashboards = load_dashboard_store(&workspace, config.dashboard_store_path)?;
         let derived_import_root = config
             .derived_import_root
             .canonicalize()
@@ -909,6 +922,7 @@ impl AppState {
                 capture_manager,
                 continuous_import_enabled: config.continuous_import_enabled,
                 probe_registry,
+                dashboards,
                 derived_import_root,
                 lte_evidence_store,
                 lte_evidence_bundle_root,
@@ -982,6 +996,7 @@ impl AppState {
             return Err("probe registry path escapes the allowlist".into());
         }
         let probe_registry = ProbeRegistry::load_for_probe(config.probe_registry_path, capture_manager.probe_identity())?;
+        let dashboards = load_dashboard_store(&workspace, config.dashboard_store_path)?;
         let derived_import_root = config
             .derived_import_root
             .canonicalize()
@@ -1029,6 +1044,7 @@ impl AppState {
                 capture_manager,
                 continuous_import_enabled: config.continuous_import_enabled,
                 probe_registry,
+                dashboards,
                 derived_import_root,
                 lte_evidence_store,
                 lte_evidence_bundle_root,
@@ -1223,6 +1239,8 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/auth/me", get(auth_me))
         .route("/modules", get(modules))
         .route("/probes", get(probes).post(create_probe))
+        .route("/dashboards", get(dashboards_list).post(dashboards_create))
+        .route("/dashboards/:id", get(dashboards_get).put(dashboards_update))
         .route("/probes/:id", get(probe))
         .route("/probes/:id/interfaces", get(probe_interfaces))
         .route("/interfaces", get(interfaces))
@@ -2762,6 +2780,137 @@ async fn probes(State(state): State<AppState>, headers: HeaderMap) -> Response {
     .into_response()
 }
 
+/// 2.41.0 — le magasin des Dashboards, sous la même liste autorisée que le
+/// registre des sondes (workspace ou `/var/lib/oiran`).
+fn load_dashboard_store(
+    workspace: &FsPath,
+    path: PathBuf,
+) -> Result<dashboards::DashboardStore, String> {
+    if !path.starts_with(workspace) && !path.starts_with("/var/lib/oiran") && !cfg!(test) {
+        return Err("dashboard store path escapes the allowlist".into());
+    }
+    Ok(dashboards::DashboardStore::load(path))
+}
+
+/// 2.41.0 (contrat 7416685267 §2) — il n'existe pas de jeton Viewer : sans
+/// jeton Operator ou Administrator valide, 401.
+fn dashboard_role(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<dashboards::OwnerRole, Response> {
+    match role_from_headers(state, headers) {
+        Role::Operator => Ok(dashboards::OwnerRole::Operator),
+        Role::Administrator => Ok(dashboards::OwnerRole::Administrator),
+        // PREUVE 2.41.0 — le Viewer public lit et écrit comme l'Operator.
+        Role::Viewer if dashboards::PREUVE_2_41_0 => Ok(dashboards::OwnerRole::Operator),
+        Role::Viewer => Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "AUTHENTICATION_REQUIRED",
+            "an Operator or Administrator bearer is required",
+        )),
+    }
+}
+
+fn dashboard_response(
+    result: Result<Value, dashboards::DashboardError>,
+    success: StatusCode,
+) -> Response {
+    match result {
+        Ok(data) => (
+            success,
+            Json(json!({"data": data, "meta": {"api_version": API_VERSION}})),
+        )
+            .into_response(),
+        Err(error) => api_error(
+            StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            error.code,
+            &error.message,
+        ),
+    }
+}
+
+/// Le corps d'une écriture : au plus 64 Kio, un JSON.
+fn dashboard_body(body: &[u8]) -> Result<Value, Response> {
+    if body.len() > dashboards::MAX_BODY_BYTES {
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "DASHBOARD_TOO_LARGE",
+            "a dashboard body is at most 64 KiB",
+        ));
+    }
+    serde_json::from_slice(body).map_err(|_| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "DASHBOARD_FIELD_INVALID",
+            "the body must be a JSON object",
+        )
+    })
+}
+
+async fn dashboards_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    dashboard_response(state.inner.dashboards.list(role), StatusCode::OK)
+}
+
+async fn dashboards_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    dashboard_response(state.inner.dashboards.get(role, &id), StatusCode::OK)
+}
+
+async fn dashboards_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    dashboard_response(
+        state.inner.dashboards.create(role, &value),
+        StatusCode::CREATED,
+    )
+}
+
+async fn dashboards_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    dashboard_response(
+        state.inner.dashboards.update(role, &id, &value),
+        StatusCode::OK,
+    )
+}
 async fn create_probe(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -12327,6 +12476,8 @@ mod tests {
     fn test_config(root: &FsPath, label: &str) -> ApiConfig {
         let mut config = ApiConfig::from_workspace(root);
         config.probe_registry_path = temporary_directory(label).join("probe-registry.json");
+        config.dashboard_store_path =
+            temporary_directory(&format!("{label}-dashboards")).join("dashboards.json");
         let evidence = temporary_directory(&format!("{label}-lte-evidence"));
         config.lte_evidence_root = evidence.join("store");
         config.lte_evidence_bundle_root = evidence.join("inbox");
@@ -12519,6 +12670,132 @@ mod tests {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
     }
 
+    /// 2.41.0 (contrat 7416685267) — par le vrai routeur : 401 sans jeton,
+    /// 403 sans CSRF, création 201 puis liste, révision périmée 409, corps
+    /// de plus de 64 Kio 413, tableau privé de l'Administrator en 404 pour
+    /// l'Operator.
+    #[tokio::test]
+    async fn dashboard_routes_require_a_role_csrf_and_revision_2_41_0() {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut config = test_config(root, "dashboards-routes");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        config.administrator_token_sha256 = Some(sha256_hex(b"test-admin-token"));
+        let state = AppState::load(config).unwrap();
+        let write = |method: &str, uri: &str, token: &str, csrf: bool, body: String| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json");
+            if csrf {
+                builder = builder.header(
+                    CSRF_HEADER,
+                    sha256_hex(format!("oiran-csrf-v1:{token}").as_bytes()),
+                );
+            }
+            builder.body(Body::from(body)).unwrap()
+        };
+        let dashboard = |name: &str, visibility: &str| {
+            json!({"name": name, "visibility": visibility, "widgets": [{
+                "kpi": "kpi.sessions.total", "step_s": 60, "window_s": 3600,
+                "layout": {"x": 0, "y": 0, "w": 6, "h": 4}}]})
+        };
+        let app = router(state, None);
+        let anonymous = app
+            .clone()
+            .oneshot(req("/api/v1/dashboards", true))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let body = dashboard("5G", "private").to_string();
+        let no_csrf = app
+            .clone()
+            .oneshot(write(
+                "POST",
+                "/api/v1/dashboards",
+                "test-operator-token",
+                false,
+                body.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let created = app
+            .clone()
+            .oneshot(write(
+                "POST",
+                "/api/v1/dashboards",
+                "test-operator-token",
+                true,
+                body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = json_body(created).await;
+        let id = created["data"]["id"].as_str().unwrap().to_owned();
+        let list = json_body(
+            app.clone()
+                .oneshot(operator_get("/api/v1/dashboards"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(list["data"][0]["id"], id.as_str());
+        assert_eq!(list["data"][0]["widget_count"], 1);
+        let mut stale = dashboard("5G v2", "private");
+        stale["revision"] = json!(7);
+        let conflict = app
+            .clone()
+            .oneshot(write(
+                "PUT",
+                &format!("/api/v1/dashboards/{id}"),
+                "test-operator-token",
+                true,
+                stale.to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let large = app
+            .clone()
+            .oneshot(write(
+                "POST",
+                "/api/v1/dashboards",
+                "test-operator-token",
+                true,
+                " ".repeat(dashboards::MAX_BODY_BYTES + 1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let admin = app
+            .clone()
+            .oneshot(write(
+                "POST",
+                "/api/v1/dashboards",
+                "test-admin-token",
+                true,
+                dashboard("admin", "private").to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(admin.status(), StatusCode::CREATED);
+        let admin_id = json_body(admin).await["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let hidden = app
+            .clone()
+            .oneshot(operator_get(&format!("/api/v1/dashboards/{admin_id}")))
+            .await
+            .unwrap();
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    }
     /// 2.14.11 (ANR1 #10 6860508699) — garde RAII pour supprimer un
     /// répertoire test MÊME si le test panic. `remove_dir_all` en fin
     /// de fonction ne suffit pas : un `assert!` qui saute laisse 3 GiB
