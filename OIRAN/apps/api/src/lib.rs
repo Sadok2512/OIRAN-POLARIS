@@ -12,6 +12,7 @@ mod decoded_view;
 mod identity_vault;
 mod ie_tree;
 mod kpi_series;
+mod procedure_kpis;
 mod live_trace;
 mod n3_epoch_index;
 mod polaris_config;

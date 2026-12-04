@@ -232,6 +232,10 @@ pub struct SessionFilterEntry {
     /// Jamais de `ts` dans la clé (règle ANR2).
     pub anchor_capture_id: String,
     pub first_packet_number: u64,
+    /// 2.40.0 (cœur #13 7415800993 §B.2, contrat 7416051872) — tentatives de
+    /// procédure et libérations de la session, construites une fois par
+    /// génération ; lues par `/kpis/series`, jamais recalculées par ligne.
+    pub procedures: crate::procedure_kpis::ProcedureLedger,
 }
 
 pub(crate) type SessionKey = (String, String);
@@ -317,6 +321,7 @@ impl SessionFilterIndex {
             for token in &entry.pseudonym_tokens {
                 total = total.saturating_add(token.capacity() as u64);
             }
+            total = total.saturating_add(entry.procedures.estimated_bytes());
             total = total.saturating_add(std::mem::size_of::<SessionFilterEntry>() as u64);
         }
         for id in self.session_game_counts.keys() {
@@ -400,6 +405,7 @@ impl SessionFilterIndex {
             last_timestamp_ns,
             anchor_capture_id,
             first_packet_number,
+            procedures: crate::procedure_kpis::build_ledger(&flow.events),
         };
         for event in &flow.events {
             if event.message_name.is_empty() {
