@@ -12425,6 +12425,93 @@ mod tests {
         assert!(identities["m_tmsi"].as_array().unwrap().is_empty());
     }
 
+    /// 2.37.1 (cœur OIRAN-POLARIS #13 7403968874 ; CLAUDE2 7403541717) — le
+    /// MSISDN (chiffres) et les identités temporaires (hexadécimal) rangés en
+    /// clair par l'hydratation tshark sortent pseudonymisés : le pseudonyme
+    /// même de la recherche S7 (`candidate_pseudonyms`) quand la forme le
+    /// permet, sinon un pseudonyme du domaine des identités temporaires ;
+    /// jamais la valeur. Un pseudonyme déjà stocké passe tel quel.
+    #[tokio::test]
+    async fn vault_msisdn_and_temporary_identities_are_served_pseudonymized_2_37_1() {
+        let state = state();
+        let session_id = state.inner.primary_session_id.clone();
+        let msisdn = ["336", "12345678"].concat();
+        let tmsi = ["01c0", "ffee", "1234"].concat();
+        let m_tmsi = ["c0ff", "ee12"].concat();
+        let s_tmsi = ["001", "-01-", "c0ffee12"].concat();
+        let observation = |kind: &str, value: &str, packet_number: u64| IdentityObservation {
+            dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
+            session_id: session_id.clone(),
+            subscriber_pseudonym: Some("psn-test-c330d205adafa233".into()),
+            kind: kind.into(),
+            value: value.into(),
+            value_type: None,
+            role: "presented".into(),
+            event_id: format!("event-temporary-{packet_number}"),
+            capture_id: "cap-identity".into(),
+            packet_number,
+            cleartext: None,
+        };
+        state
+            .inner
+            .identity_vault
+            .upsert(vec![
+                observation("msisdn", &msisdn, 1),
+                observation("tmsi", &tmsi, 2),
+                observation("m_tmsi", &m_tmsi, 3),
+                observation("s_tmsi", &s_tmsi, 4),
+            ])
+            .unwrap();
+        let key = state.inner.capture_manager.pseudonym_key();
+        let expected_msisdn = session_filters::IdentityKind::MsisdnOrGpsi
+            .candidate_pseudonyms(key.as_ref(), &msisdn)
+            .unwrap()
+            .remove(0);
+        let expected_tmsi = session_filters::IdentityKind::GutiOrFiveGsTmsi
+            .candidate_pseudonyms(key.as_ref(), &tmsi)
+            .unwrap()
+            .remove(0);
+        let response = router(state.clone(), None)
+            .oneshot(req("/api/v1/sessions", true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let text = body.to_string();
+        for clear in [&msisdn, &tmsi, &m_tmsi, &s_tmsi] {
+            assert!(
+                !text.contains(clear.as_str()),
+                "aucune identité temporaire ni MSISDN en clair"
+            );
+        }
+        let target = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["session_id"] == session_id.as_str())
+            .expect("session servie");
+        let identities = &target["identities"];
+        assert_eq!(identities["msisdn"], expected_msisdn.as_str());
+        assert_eq!(identities["tmsi"], json!([expected_tmsi]));
+        for kind in ["m_tmsi", "s_tmsi"] {
+            let values = identities[kind].as_array().unwrap();
+            assert_eq!(values.len(), 1, "{kind}");
+            assert!(values[0].as_str().unwrap().starts_with("psn-"), "{kind}");
+        }
+        // Un pseudonyme déjà stocké, quel que soit son format, passe tel quel.
+        let kept = served_identity_observations(
+            &state,
+            vec![
+                observation("tmsi", "sha256-tmsi-abcd1234", 5),
+                observation("msisdn", "msisdn-from-vault", 6),
+                observation("s_tmsi", "s-tmsi-cafebabe", 7),
+            ],
+        );
+        assert_eq!(kept[0].value, "sha256-tmsi-abcd1234");
+        assert_eq!(kept[1].value, "msisdn-from-vault");
+        assert_eq!(kept[2].value, "s-tmsi-cafebabe");
+    }
+
     /// 2.36.1 (cœur #13 7400815362 ; ANR2 7400908478) — un IMEI rangé en
     /// chiffres par l'hydratation tshark ne sort jamais en clair : `/sessions`
     /// sert le pseudonyme canonique du décodeur SBI (le même que
