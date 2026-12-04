@@ -9097,7 +9097,49 @@ fn close_identities(state: &AppState, identities: &mut Value) {
 }
 
 pub(crate) fn close_identities_with_key(key: &event_schema::PseudonymKey, identities: &mut Value) {
-    let _ = (key, identities);
+    let Some(object) = identities.as_object_mut() else {
+        return;
+    };
+    for (name, value) in object.iter_mut() {
+        let base = name.strip_suffix("_proof").unwrap_or(name);
+        let domain = match base {
+            "imei" | "imeisv" | "pei" => decoder_sbi::PEI_PSEUDO_DOMAIN,
+            "msisdn" => decoder_sbi::GPSI_MSISDN_PSEUDO_DOMAIN,
+            "tmsi" | "s_tmsi" | "m_tmsi" => event_schema::TEMPORARY_IDENTITY_PSEUDO_DOMAIN,
+            _ => continue,
+        };
+        close_identity_value(key, domain, value);
+    }
+}
+
+/// 2.37.3 — une valeur, une liste, ou un objet de preuve (`value`).
+fn close_identity_value(key: &event_schema::PseudonymKey, domain: &str, value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if text != "masqué" && !is_canonical_pseudonym(text) {
+                *text = event_schema::pseudonym(key, domain, text.as_bytes());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                close_identity_value(key, domain, item);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(inner) = map.get_mut("value") {
+                close_identity_value(key, domain, inner);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 2.37.3 — la forme de `event_schema::pseudonym` : `psn-` + 32 hexadécimaux
+/// minuscules.
+fn is_canonical_pseudonym(text: &str) -> bool {
+    text.len() == 36
+        && text.starts_with("psn-")
+        && text[4..].bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// 2.36.1 (cœur OIRAN-POLARIS #13 7400815362 ; ANR2 7400908478) — les
