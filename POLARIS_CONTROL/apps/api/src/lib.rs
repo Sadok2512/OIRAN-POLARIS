@@ -178,7 +178,8 @@ pub struct AppState {
     /// lecture, imposés.
     ims_subscribed_override: Option<Result<BTreeSet<String>, String>>,
     /// 0.39.15 (C2b) — UE servis en `ims`, avec l'instant de la lecture.
-    ims_subscription_cache: Arc<Mutex<Option<(std::time::Instant, BTreeSet<String>)>>>,
+    /// 0.39.23 (S6) — DNN servies par l'abonné de chaque UE (lecture en cache).
+    ims_subscription_cache: Arc<Mutex<Option<SubscribedDnnsCache>>>,
 }
 
 fn provisioning_attestation_observation(
@@ -10110,6 +10111,9 @@ fn requires_ims(step: &ResolvedStep) -> bool {
             && step.parameters.get("dnn").and_then(Value::as_str) == Some("ims"))
 }
 
+/// 0.39.23 (S6) — lecture en cache des DNN servies par l'abonné de chaque UE.
+type SubscribedDnnsCache = (std::time::Instant, BTreeMap<String, BTreeSet<String>>);
+
 /// 0.39.23 (cœur OIRAN-POLARIS #13 7396229645 S6, audit CLAUDE1 7396321341) —
 /// ce que l'on sait d'un UE pour décider si un scénario peut y réussir. Pas
 /// d'état transitoire (PDU active, UE lancé, IMS enregistré) : le scénario les
@@ -10126,8 +10130,13 @@ struct UeScenarioFacts<'a> {
 
 /// 0.39.23 — la DNN non `ims` d'un `pdu_establish` que l'abonné ne sert pas.
 fn dnn_block_reason(steps: &[ResolvedStep], dnns: Option<&BTreeSet<String>>) -> Option<String> {
-    let _ = (steps, dnns);
-    None
+    let dnns = dnns?;
+    steps
+        .iter()
+        .filter(|step| step.step_type == "pdu_establish")
+        .filter_map(|step| step.parameters.get("dnn").and_then(Value::as_str))
+        .find(|dnn| *dnn != "ims" && !dnns.contains(*dnn))
+        .map(|dnn| format!("DNN_NOT_SUBSCRIBED:{dnn}"))
 }
 
 /// 0.39.23 — LA règle « ce couple UE × scénario peut-il réussir ? », publiée
@@ -10138,14 +10147,33 @@ fn ue_scenario_block_reason(
     definition_reason: Option<&'static str>,
     steps: &[ResolvedStep],
 ) -> Option<String> {
-    let _ = (facts, steps);
-    definition_reason.map(str::to_owned)
+    if let Some(reason) = definition_reason {
+        return Some(reason.to_owned());
+    }
+    if !facts.controller_owned {
+        return Some("SHARED_UE_PROTECTED".into());
+    }
+    if !facts.verified {
+        return Some("SUBSCRIBER_NOT_VERIFIED".into());
+    }
+    if facts.lte {
+        return Some("LTE_E2E_CERTIFICATION_REQUIRED".into());
+    }
+    if !facts.ims_subscribed && steps.iter().any(requires_ims) {
+        return Some("IMS_DNN_NOT_SUBSCRIBED".into());
+    }
+    dnn_block_reason(steps, facts.dnns)
 }
 
 fn scenario_execution_message(reason: &str) -> &'static str {
     match reason {
         "IMS_NOT_AVAILABLE" => "Non exécutable : IMS non disponible au lab.",
         "IMS_DNN_NOT_SUBSCRIBED" => "Non exécutable : abonné sans DNN ims.",
+        // 0.39.23 (S6) — `DNN_NOT_SUBSCRIBED:<dnn>`.
+        reason if reason.starts_with("DNN_NOT_SUBSCRIBED:") => {
+            "Non exécutable : l'abonné ne sert pas la DNN de ce scénario."
+        }
+        "SUBSCRIBER_NOT_VERIFIED" => "Non exécutable : abonné non vérifié dans Open5GS.",
         "DL_SENDER_NOT_AVAILABLE" => "Brouillon non exécutable : émetteur DN indisponible.",
         "UL_RECEIVER_NOT_AVAILABLE" => "Brouillon non exécutable : récepteur DN indisponible.",
         "SCENARIO_BACKEND_REQUIRED" => "Brouillon non exécutable : prérequis backend manquant.",
@@ -12149,6 +12177,36 @@ async fn ues(
         .unwrap_or_default();
     // 0.39.22 (cœur #13 7395857817 §5, audit CLAUDE1 7396149587).
     let ims_registered = ims_registered_ue_ids(&state).await;
+    // 0.39.23 (cœur #13 7396229645 S6) — la matrice UE × scénario : les causes
+    // propres à chaque définition (lues comme la liste des définitions), puis
+    // les DNN servies par l'abonné de chaque UE. Avant tout verrou du contrôleur.
+    let definitions_ims = ims_ready(&state);
+    let definitions_dl = dl_sender_health(&state).is_ok();
+    let definition_blocks = state
+        .scenario_catalog
+        .lock()
+        .map(|catalog| {
+            catalog
+                .definitions
+                .iter()
+                .filter(|definition| !definition.archived)
+                .map(|definition| {
+                    let block = scenario_definition_block_reason(
+                        definition,
+                        definitions_dl,
+                        definitions_ims,
+                    )
+                    .unwrap_or(Some("SCENARIO_DEFINITION_INVALID"));
+                    let steps = resolve_steps(definition).unwrap_or_default();
+                    (definition.id.clone(), block, steps)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let subscribed_dnns = subscribed_dnns_by_ue_blocking(&state, false)
+        .await
+        .ok()
+        .flatten();
     let managed_profiles = state
         .profile_registry
         .lock()
@@ -12323,6 +12381,21 @@ async fn ues(
             } else {
                 "UE_NOT_RUNNING"
             };
+            // 0.39.23 (S6) — la matrice UE × scénario de cet UE.
+            let eligibility_facts = UeScenarioFacts {
+                controller_owned: !shared,
+                verified: profile.subscription_verified,
+                lte: false,
+                ims_subscribed: ims_subscribed.contains(&profile.ue_id),
+                dnns: subscribed_dnns.as_ref().and_then(|dnns| dnns.get(&profile.ue_id)),
+            };
+            let scenario_eligibility = definition_blocks
+                .iter()
+                .map(|(id, block, steps)| {
+                    let reason = ue_scenario_block_reason(&eligibility_facts, *block, steps);
+                    (id.clone(), reason.map_or(Value::Null, Value::from))
+                })
+                .collect::<serde_json::Map<_, _>>();
             let subscriber_identity = identity_by_ue_id
                 .get(&profile.ue_id)
                 .cloned()
@@ -12348,6 +12421,7 @@ async fn ues(
                 "authentication_material": "PROTECTED",
                 "ims_subscribed": ims_subscribed.contains(&profile.ue_id),
                 "ims_registered": ims_registered.contains(&profile.ue_id),
+                "scenario_eligibility": scenario_eligibility,
                 "scenario_id":managed.and_then(|record|record.scenario_id.clone()),
                 "auto_run_scenario":managed.is_some_and(|record|record.auto_run_scenario),
                 "control_authorized":control_authorized,
@@ -17844,11 +17918,31 @@ fn ims_subscribed_ue_ids(state: &AppState, fresh: bool) -> Result<BTreeSet<Strin
     if let Some(result) = &state.ims_subscribed_override {
         return result.clone();
     }
+    Ok(subscribed_dnns_by_ue(state, fresh)?
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, dnns)| dnns.contains("ims"))
+        .map(|(ue_id, _)| ue_id)
+        .collect())
+}
+
+/// 0.39.23 (cœur #13 7396229645 S6) — les DNN que sert l'abonné de chaque UE,
+/// par la même source que `ims_subscribed_ue_ids` (`lookup_many`, en lecture
+/// seule, en cache `IMS_SUBSCRIPTION_TTL`). `None` sous le remplacement de test
+/// (`ims_subscribed_override`) : aucune hypothèse sur les autres DNN. Un UE
+/// dont l'identité est illisible est absent de la carte (pas de refus DNN).
+fn subscribed_dnns_by_ue(
+    state: &AppState,
+    fresh: bool,
+) -> Result<Option<BTreeMap<String, BTreeSet<String>>>, String> {
+    if state.ims_subscribed_override.is_some() {
+        return Ok(None);
+    }
     if !fresh {
         if let Ok(cache) = state.ims_subscription_cache.lock() {
-            if let Some((read_at, subscribed)) = cache.as_ref() {
+            if let Some((read_at, dnns)) = cache.as_ref() {
                 if read_at.elapsed() < IMS_SUBSCRIPTION_TTL {
-                    return Ok(subscribed.clone());
+                    return Ok(Some(dnns.clone()));
                 }
             }
         }
@@ -17875,15 +17969,30 @@ fn ims_subscribed_ue_ids(state: &AppState, fresh: bool) -> Result<BTreeSet<Strin
     // 0.39.16 (CLAUDE1 7378746568 nit 1) — l'échec de lecture remonte tel
     // quel ; il n'est jamais mis en cache.
     let subscribers = state.subscriber_backend.lookup_many(&imsis)?;
-    let subscribed = identities
+    let dnns = identities
         .into_iter()
-        .filter(|(_, imsi)| subscribers.get(imsi).is_some_and(subscriber_serves_ims))
-        .map(|(ue_id, _)| ue_id)
-        .collect::<BTreeSet<_>>();
+        .map(|(ue_id, imsi)| {
+            let served = subscribers
+                .get(&imsi)
+                .map(|subscriber| subscriber.dnns.iter().cloned().collect::<BTreeSet<String>>())
+                .unwrap_or_default();
+            (ue_id, served)
+        })
+        .collect::<BTreeMap<_, _>>();
     if let Ok(mut cache) = state.ims_subscription_cache.lock() {
-        *cache = Some((std::time::Instant::now(), subscribed.clone()));
+        *cache = Some((std::time::Instant::now(), dnns.clone()));
     }
-    Ok(subscribed)
+    Ok(Some(dnns))
+}
+
+async fn subscribed_dnns_by_ue_blocking(
+    state: &Arc<AppState>,
+    fresh: bool,
+) -> Result<Option<BTreeMap<String, BTreeSet<String>>>, String> {
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || subscribed_dnns_by_ue(&state, fresh))
+        .await
+        .unwrap_or_else(|_| Err("OPEN5GS_DATABASE_UNAVAILABLE".into()))
 }
 
 async fn ims_subscribed_ue_ids_blocking(
@@ -18021,6 +18130,30 @@ async fn start_scenario(
                     })),
                 )
                     .into_response();
+            }
+        }
+        // 0.39.23 (cœur #13 7396229645 S6) — même règle DNN que `/ues`
+        // (`dnn_block_reason`), relue au départ, avant tout geste.
+        if resolved.iter().any(|step| step.step_type == "pdu_establish") {
+            let dnns = match subscribed_dnns_by_ue_blocking(&state, true).await {
+                Ok(dnns) => dnns,
+                Err(error) => return subscriber_error(error).into_response(),
+            };
+            if let Some(dnns) = dnns {
+                if let Some(reason) = input
+                    .ue_ids
+                    .iter()
+                    .find_map(|ue_id| dnn_block_reason(&resolved, dnns.get(ue_id)))
+                {
+                    return (
+                        StatusCode::LOCKED,
+                        Json(json!({
+                            "error":reason,
+                            "message":scenario_execution_message(&reason)
+                        })),
+                    )
+                        .into_response();
+                }
             }
         }
         if resolved.iter().any(|step| step.step_type == "voice_call") && input.ue_ids.len() != 2 {

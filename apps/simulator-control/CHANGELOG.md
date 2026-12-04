@@ -1,5 +1,9 @@
 # @telecom/simulator-control — Changelog
 
+## 0.39.23 — 2026-12-04 — matrice UE × scénario du serveur
+
+- La ligne d'UE lit `scenario_eligibility` de `/ues` : un scénario refusé par le serveur (DNN non servie, abonné non vérifié…) est grisé avec sa raison. Voir `POLARIS_CONTROL/CHANGELOG.md` 0.39.23.
+
 ## 0.39.22 — 2026-12-04 — « IMS enregistré » sur la ligne d'UE
 
 - Badge « IMS enregistré » sur la ligne d'UE, lu dans `ims_registered` de `/ues`. C'est une **information**, pas une condition d'« Appeler… » : un UE non enregistré reste appelable, puisque l'appel l'enregistre lui-même. Voir `POLARIS_CONTROL/CHANGELOG.md` 0.39.22.

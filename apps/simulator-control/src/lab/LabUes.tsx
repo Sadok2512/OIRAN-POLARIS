@@ -23,7 +23,17 @@ type Row = UeState & {
   ims_subscribed?: boolean | null;
   /** 0.39.22 (cœur #13 7396229645 S5) — IMS REGISTERED now (`/ues`): information only. */
   ims_registered?: boolean | null;
+  /** 0.39.23 (S6) — the server's UE × scenario matrix: definition id → null (OK) or reason. */
+  scenario_eligibility?: Record<string, string | null> | null;
 };
+
+/** 0.39.23 (S6) — French text of a server eligibility reason. */
+export function eligibilityText(reason: string): string {
+  if (reason.startsWith('DNN_NOT_SUBSCRIBED:')) return `Abonné sans DNN ${reason.slice('DNN_NOT_SUBSCRIBED:'.length)}`;
+  if (reason === 'IMS_DNN_NOT_SUBSCRIBED') return 'Abonné sans DNN ims';
+  if (reason === 'SUBSCRIBER_NOT_VERIFIED') return 'Abonné non vérifié dans Open5GS';
+  return reasonFr(reason) || reason;
+}
 
 /** 0.39.11 — the reason a definition cannot run, from the server's
  * `execution_message` (« Non exécutable : UDP non mesurable en 5G. » →
@@ -48,14 +58,18 @@ export interface LocalRun {
  * target does not resolve otherwise), detach alone a running UE
  * (`UE_NOT_STARTED`). Empty when compatible. */
 export function ueIncompatibility(
-  d: Pick<WireScenarioDefinition, 'steps'>,
+  d: Pick<WireScenarioDefinition, 'steps'> & { id?: string },
   row: {
     process_state?: string | null;
     registration_state?: string | null;
     pdu_session?: string | null;
     ims_subscribed?: boolean | null;
+    scenario_eligibility?: Record<string, string | null> | null;
   },
 ): string {
+  // 0.39.23 (S6, cœur #13 7396229645) — the server's single rule first (`/ues`).
+  const server = d.id ? row.scenario_eligibility?.[d.id] : undefined;
+  if (server) return eligibilityText(server);
   // 0.39.15 (C2b) (cœur #13 7378494483) — an IMS scenario needs the `ims`
   // DNN on this UE's subscriber; the server refuses the start otherwise
   // (`IMS_DNN_NOT_SUBSCRIBED`).

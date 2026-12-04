@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.39.23 — UE × scenario matrix: one server rule, published by /ues and applied by start_scenario (order #13 7396229645 S6, audit CLAUDE1 7396321341)
+
+- **The cause.** Whether a UE × scenario pair can succeed was decided in four places (definition, start, execution, web copy), and none gave it whole. Nothing checked that the subscriber serves the `internet` DNN of a data scenario. The UI could offer a pair that would fail, or hide one that would succeed, by depending on a transient state.
+- **One rule**, `ue_scenario_block_reason(facts, definition_reason, steps)`, in this order:
+  - the definition's own cause (`scenario_definition_block_reason`, unchanged);
+  - `SHARED_UE_PROTECTED`, `SUBSCRIBER_NOT_VERIFIED`, `LTE_E2E_CERTIFICATION_REQUIRED`;
+  - `IMS_DNN_NOT_SUBSCRIBED`;
+  - **`DNN_NOT_SUBSCRIBED:<dnn>`** for any non-`ims` DNN of a `pdu_establish` that the subscriber does not serve (`dnn_block_reason`).
+  - **No condition on a transient state** (active PDU, started UE, IMS registered): the scenario establishes them itself. The existing web warnings (traffic first, detach) are unchanged.
+- **The subscribers' DNNs**: `subscribed_dnns_by_ue` uses the same read-only source as `ims_subscribed_ue_ids` (`lookup_many`), with the same cache, now holding every DNN per UE. `ims_subscribed_ue_ids` derives from it. Under the test override, or when a UE's identity cannot be read, there is **no** DNN check: no assumption.
+- **`/ues`** serves `scenario_eligibility: { <definition_id>: null | <reason> }` for every non-archived definition. It is computed before any controller lock.
+- **`start_scenario`** applies the same DNN rule, re-read fresh, **before any gesture**, and refuses with 423 and the same reason.
+- **Web**: `ueIncompatibility` reads the server matrix first (`eligibilityText`: « Abonné sans DNN internet », « Abonné non vérifié dans Open5GS »…). A definition refused for the row is greyed with its reason. Without a matrix (older Control), the local rules stay.
+- **No Open5GS gesture**: the subscribers are read only, as before.
+- Guards, red at the proofs `test(control): proof 0.39.23` (module `ue_scenario_matrix_0_39_23`) and `proof 0.39.23 (2)` (`lab.test.tsx`):
+  - `DNN_NOT_SUBSCRIBED:internet` on a UE without internet, none with it, and none when the read is unavailable;
+  - one order of causes;
+  - the web shows the server reason, and `null` or an absent matrix keeps the local rules.
+  - **Declared**: the `/ues` and `start_scenario` wiring is not exercised by a route test, since the test state uses the subscriber override. The rule itself is guarded.
+- Versions: 0.39.22 → 0.39.23 (5 version lines, `Cargo.lock` one line by hand).
+
 ## 0.39.22 — « IMS REGISTERED » exposed by the API: `ims_registered` in /ues, `ims.state` REGISTERED / NOT_REGISTERED in the profile view (order #13 7395857817 §5, audit CLAUDE1 7396149587)
 
 - **The need.** The IMS registration state was stored nowhere. The profile view served the constant `ims.state: "NOT_OBSERVED"`, and `/ues` only `ims_subscribed`. The state exists only as an `ims_register` activity event, in the per-UE in-memory ring, and the IMS client (the UE's baresip container) is stopped at five places.
