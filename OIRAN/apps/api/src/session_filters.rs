@@ -650,6 +650,19 @@ fn collect_pseudonyms(ies: &Value, out: &mut BTreeSet<String>) {
 /// ex. `"radio_network:12"` ou `"cause=64"`). `is_failure` vrai quand
 /// la valeur n'est pas la « non-failure » canonique (`cause=1`,
 /// HTTP 2xx pour SBI).
+/// 2.38.8 (cœur OIRAN-POLARIS #13 7413790524 §2 ; audit CLAUDE1 7413853596) —
+/// les causes d'un event tel qu'il est servi.
+pub(crate) fn extract_event_causes(
+    event: &callflow_schema::CallFlowEvent,
+) -> Vec<(String, String, bool)> {
+    extract_causes(
+        event.interface.as_str(),
+        event.protocol.as_str(),
+        &crate::ie_tree::served_event_tree(event),
+        event.semantic_status.as_str(),
+    )
+}
+
 fn extract_causes(
     interface: &str,
     protocol: &str,
@@ -1705,5 +1718,94 @@ mod tests {
             assert_eq!(causes[0].0, domain, "{name}");
             assert_eq!(causes[0].1, "26", "{name}");
         }
+    }
+
+    /// 2.38.8 (cœur #13 7413790524 §2 ; audit CLAUDE1 7413853596) — oracle
+    /// d'équivalence : pour des events de décodeurs antérieurs à leurs
+    /// correctifs (NGAP 0.6.0 avec AMBR et Cause ; S1AP 0.3.2 avec Cause
+    /// transport, cause RRC et RelativeMMECapacity) et un event récent, les
+    /// causes de l'event servi sont exactement celles de l'ancien chemin
+    /// (`extract_causes` sur l'arbre relu en entier par `served_event_tree`).
+    #[test]
+    fn served_causes_match_the_full_tree_reread_2_38_8() {
+        let mut ngap = event(
+            "ngap",
+            "N2",
+            "NGAP",
+            "UEContextReleaseRequest",
+            serde_json::json!([
+                {"id": 110, "name": "UEAggregateMaximumBitRate", "length": 6, "value": "ue_ambr_dl=1,ue_ambr_ul=2"},
+                {"id": 15, "name": "Cause", "value": "cause_category=radio_network,cause_value=21"}
+            ]),
+            "NORMAL",
+        );
+        ngap.decoder_name = "decoder-ngap".into();
+        ngap.decoder_version = "0.6.0".into();
+        let mut s1ap = event(
+            "s1ap",
+            "S1-MME",
+            "S1AP",
+            "UEContextReleaseRequest",
+            serde_json::json!([
+                {"id": 2, "name": "Cause", "value": "cause_category=radio_network,cause_aper=0x1004"},
+                {"id": 134, "name": "RRC-Establishment-Cause", "value": "rrc_establishment_cause=6"},
+                {"id": 87, "name": "RelativeMMECapacity", "value": "relative_mme_capacity=7"}
+            ]),
+            "NORMAL",
+        );
+        s1ap.decoder_name = "decoder-s1ap".into();
+        s1ap.decoder_version = "0.3.2".into();
+        let mut recent = s1ap.clone();
+        recent.decoder_version = "0.3.3".into();
+        recent.decoded_ie_tree = serde_json::json!([
+            {"id": 2, "name": "Cause", "value": "cause_category=nas,cause_aper=0x22"}
+        ]);
+        for item in [&ngap, &s1ap, &recent] {
+            let oracle = super::extract_causes(
+                item.interface.as_str(),
+                item.protocol.as_str(),
+                &crate::ie_tree::served_event_tree(item),
+                item.semantic_status.as_str(),
+            );
+            assert_eq!(super::extract_event_causes(item), oracle, "{}", item.event_id);
+        }
+        // La catégorie S1AP est bien recalculée sur le chemin servi.
+        assert_eq!(
+            super::extract_event_causes(&s1ap),
+            vec![(
+                "S1AP".to_owned(),
+                "cause_category=transport,cause_aper=0x1004".to_owned(),
+                true
+            )]
+        );
+    }
+
+    /// 2.38.8 (audit CLAUDE1 7413853596 §2) — un event d'un décodeur ancien
+    /// dont l'arbre ne porte aucune IE à relire n'est pas copié : l'arbre servi
+    /// est emprunté. Un arbre qui porte une IE visée est relu (copie).
+    #[test]
+    fn served_tree_is_borrowed_when_no_ie_needs_a_reread_2_38_8() {
+        let mut plain = event(
+            "plain",
+            "N2",
+            "NGAP",
+            "InitialUEMessage",
+            serde_json::json!([{"id": 85, "name": "RAN-UE-NGAP-ID", "value": "ran_ue_ngap_id=1"}]),
+            "NORMAL",
+        );
+        plain.decoder_name = "decoder-ngap".into();
+        plain.decoder_version = "0.6.0".into();
+        assert!(matches!(crate::ie_tree::served_event_tree(&plain), std::borrow::Cow::Borrowed(_)));
+        let mut s1ap = plain.clone();
+        s1ap.decoder_name = "decoder-s1ap".into();
+        s1ap.decoder_version = "0.3.2".into();
+        s1ap.decoded_ie_tree = serde_json::json!([{"id": 8, "name": "ENB-UE-S1AP-ID", "value": "enb_ue_s1ap_id=1"}]);
+        assert!(matches!(crate::ie_tree::served_event_tree(&s1ap), std::borrow::Cow::Borrowed(_)));
+        let mut ambr = plain.clone();
+        ambr.decoded_ie_tree = serde_json::json!([{"id": 110, "name": "UEAggregateMaximumBitRate", "length": 6, "value": "ue_ambr_dl=1,ue_ambr_ul=2"}]);
+        assert!(matches!(crate::ie_tree::served_event_tree(&ambr), std::borrow::Cow::Owned(_)));
+        let mut cause = s1ap.clone();
+        cause.decoded_ie_tree = serde_json::json!([{"id": 2, "name": "Cause", "value": "cause_category=radio_network,cause_aper=0x1004"}]);
+        assert!(matches!(crate::ie_tree::served_event_tree(&cause), std::borrow::Cow::Owned(_)));
     }
 }
