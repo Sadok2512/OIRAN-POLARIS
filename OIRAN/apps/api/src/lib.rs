@@ -9169,15 +9169,16 @@ fn cleartext_msisdn_digits(value: &str) -> Option<String> {
     (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(digits)
 }
 
-/// 2.37.1 — l'hexadécimal d'une identité temporaire en clair (`0x` et
-/// séparateurs retirés) ; `None` pour toute autre forme (un pseudonyme
-/// contient des lettres hors `a-f`).
+/// 2.37.1 — l'hexadécimal d'une identité temporaire en clair ; `None` pour
+/// toute autre forme (un pseudonyme contient des lettres hors `a-f`).
+/// 2.37.2 (relecture CLAUDE1 7404091075) — tshark joint plusieurs occurrences
+/// par `,` (`aggregator=,`) : chaque `0x` est retiré, et `,` `;` `.` comptent
+/// parmi les séparateurs, avec ` ` `:` `-`.
 fn cleartext_temporary_identity_hex(value: &str) -> Option<String> {
-    let text = value.trim().to_ascii_lowercase();
-    let text = text.strip_prefix("0x").unwrap_or(&text);
+    let text = value.trim().to_ascii_lowercase().replace("0x", "");
     let hex = text
         .chars()
-        .filter(|character| !matches!(character, ' ' | ':' | '-'))
+        .filter(|character| !matches!(character, ' ' | ':' | '-' | ',' | ';' | '.'))
         .collect::<String>();
     (!hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hex)
 }

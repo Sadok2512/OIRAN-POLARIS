@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.37.2 — a multi-occurrence temporary identity is never served in clear (review CLAUDE1, order #13 7404091075)
+
+- **The cause.** tshark runs with `occurrence=a` and `aggregator=,`. `temporary_identity_from_parts` joins the raw fields, so a frame with several occurrences stores an S-TMSI or GUTI such as `aa,bb-…` in the vault. In 2.37.1, `cleartext_temporary_identity_hex` removed only one leading `0x` and the separators ` `, `:` and `-`. The `,` therefore made it answer « not hexadecimal », and the value was served **in clear** (fail-open).
+- **The fix**: every `0x` is removed, and `,`, `;` and `.` are separators too. A multi-occurrence value is recognized and comes out as `psn-…`. Pseudonyms of any format (letters outside `a-f`) stay unchanged.
+- **Guards**, red at the proof `test(oiran-api): proof 2.37.2`:
+  - **new**: `multi_occurrence_temporary_identities_are_never_served_in_clear_2_37_2` (`s_tmsi` `0x01,0x02-0040,0080-…` and `tmsi` `0x0040,0x0080-0x…,0x…`). The marker is absent from `/sessions`, and both values are `psn-…`.
+  - **changed, declared**: the 2.37.1 guard now checks the `psn-…` format for `tmsi`, instead of an equality with `candidate_pseudonyms` that held by construction only. **The S7 match of the vault's temporary keys stays OPEN** (CLAUDE1 7404041033, CLAUDE2 7404065321). The MSISDN does match S7.
+
 ## oiran-api 2.37.1 — the vault never serves the MSISDN or the temporary identities in clear; contains 2.36.1 and 2.37.0 (order #13 7403968874; CLAUDE2 7403541717, CLAUDE1 7403991928)
 
 - **Base.** A `--no-ff` merge of 2.36.1 (`06ced98`, the IMEI fix in service) into 2.37.0 (`789119e`, S9 bis). Both are ancestors of this version (CLAUDE1 7403991928: built on `789119e` alone, the IMEI would have come back in clear).
