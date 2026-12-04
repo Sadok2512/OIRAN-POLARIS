@@ -757,13 +757,125 @@ pub(crate) fn session_failure(events: &[callflow_schema::CallFlowEvent]) -> Sess
     failure
 }
 
-/// 2.38.4 (cœur OIRAN-POLARIS #13 7409601595 §2) — causes de fin normale.
+/// 2.38.4 (cœur OIRAN-POLARIS #13 7409601595 §2) — causes de fin normale,
+/// qui ne sont jamais des échecs : (alternative du CHOICE Cause, index de
+/// l'énumération).
+///
+/// NGAP, TS 38.413 §9.3.1.2 `Cause` ::= CHOICE { radioNetwork (0), transport
+/// (1), nas (2), protocol (3), misc (4), choice-Extensions } :
+const NGAP_NORMAL_END_CAUSES: &[(u8, u8)] = &[
+    // CauseRadioNetwork : user-inactivity (index 20).
+    (0, 20),
+    // CauseNas : normal-release (0).
+    (2, 0),
+    // CauseNas : deregister (2).
+    (2, 2),
+    // CauseMisc : om-intervention (3).
+    (4, 3),
+];
+
+/// S1AP, TS 36.413 §9.2.1.3 `Cause` ::= CHOICE { radioNetwork (0), transport
+/// (1), nas (2), protocol (3), misc (4), ... } :
+const S1AP_NORMAL_END_CAUSES: &[(u8, u8)] = &[
+    // CauseNas : normal-release (0).
+    (2, 0),
+    // CauseNas : detach (2).
+    (2, 2),
+    // CauseRadioNetwork : user-inactivity (index 20).
+    (0, 20),
+];
+
+/// 5GSM (TS 24.501 §9.11.4.2) et ESM (TS 24.301 §9.9.4.4) : cause #36
+/// « regular deactivation ». Il n'existe pas de 5GMM #36.
+const SM_REGULAR_DEACTIVATION: &str = "36";
+
 fn is_normal_end_cause(domain: &str, value: &str) -> bool {
-    let _ = (domain, value);
-    false
+    match domain {
+        "NGAP" => ngap_cause(value).is_some_and(|cause| NGAP_NORMAL_END_CAUSES.contains(&cause)),
+        "S1AP" => s1ap_cause(value).is_some_and(|cause| S1AP_NORMAL_END_CAUSES.contains(&cause)),
+        "5GSM" | "ESM" => value.trim() == SM_REGULAR_DEACTIVATION,
+        _ => false,
+    }
+}
+
+/// Valeur d'un champ `clé=valeur` d'une cause publiée.
+fn cause_field<'a>(value: &'a str, key: &str) -> Option<&'a str> {
+    value
+        .split(',')
+        .find_map(|part| part.split_once('=').filter(|(name, _)| name.trim() == key))
+        .map(|(_, field)| field.trim())
+}
+
+/// Les octets de `cause_aper=0x…`.
+fn cause_octets(value: &str) -> Option<Vec<u8>> {
+    let hex = cause_field(value, "cause_aper")?.strip_prefix("0x")?;
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok())
+        .collect()
+}
+
+/// NGAP : `cause_category=…,cause_value=n` (radio_network, nas, décodés par
+/// `decoder-ngap`), sinon les octets APER : 3 bits d'alternative (pas de bit
+/// d'extension sur le CHOICE), puis le bit d'extension de l'énumération et son
+/// index (6 bits radioNetwork, 2 bits nas, 3 bits misc). Une valeur
+/// d'extension n'est jamais « normale ».
+fn ngap_cause(value: &str) -> Option<(u8, u8)> {
+    if let (Some(category), Some(index)) = (
+        cause_field(value, "cause_category"),
+        cause_field(value, "cause_value").and_then(|index| index.parse::<u8>().ok()),
+    ) {
+        let choice = match category {
+            "radio_network" => 0,
+            "transport" => 1,
+            "nas" => 2,
+            "protocol" => 3,
+            "misc" => 4,
+            _ => return None,
+        };
+        return Some((choice, index));
+    }
+    let octets = cause_octets(value)?;
+    let first = *octets.first()?;
+    let choice = first >> 5;
+    if first & 0x10 != 0 {
+        return None;
+    }
+    let index = match choice {
+        0 => ((first & 0x0f) << 2) | (octets.get(1)? >> 6),
+        2 => (first >> 2) & 0x03,
+        4 => (first >> 1) & 0x07,
+        _ => return None,
+    };
+    Some((choice, index))
+}
+
+/// S1AP : les octets de `cause_aper` (TS 36.413, APER) : bit d'extension du
+/// CHOICE, 3 bits d'alternative, bit d'extension de l'énumération, puis son
+/// index (6 bits radioNetwork, 2 bits nas).
+fn s1ap_cause(value: &str) -> Option<(u8, u8)> {
+    let octets = cause_octets(value)?;
+    let first = *octets.first()?;
+    if first & 0x80 != 0 || first & 0x08 != 0 {
+        return None;
+    }
+    let choice = (first >> 4) & 0x07;
+    let index = match choice {
+        0 => ((first & 0x07) << 3) | (octets.get(1)? >> 5),
+        2 => (first >> 1) & 0x03,
+        _ => return None,
+    };
+    Some((choice, index))
 }
 
 fn classify_failure(domain: &str, value: &str, semantic_status: &str) -> bool {
+    // 2.38.4 — une cause de fin normale n'est jamais une cause d'échec.
+    if is_normal_end_cause(domain, value) {
+        return false;
+    }
     if semantic_status == "FAILURE" {
         return true;
     }

@@ -1,5 +1,20 @@
 # Changelog
 
+## oiran-api 2.38.4 — normal-end causes are not failures (order #13 7409601595 §2)
+
+- **Order**: stacked on 2.38.3 `80b70d9`, pushed after its pose.
+- **Table** (`session_filters.rs`, each entry with its 3GPP reference): `classify_failure` never counts these causes as failures, so they leave `failure_causes` and `failure_step`. `has_failure` still comes from `semantic_status` alone.
+  - **NGAP** (TS 38.413 §9.3.1.2): radioNetwork/user-inactivity (20), nas/normal-release (0), nas/deregister (2), misc/om-intervention (3).
+    - radio_network and nas are read from `cause_category` / `cause_value` (`decoder-ngap`).
+    - misc is not decoded by `decoder-ngap`, so it is read from the APER octets of `cause_aper`: 3 choice bits, then the enumeration's extension bit and its index.
+  - **S1AP** (TS 36.413 §9.2.1.3): nas/normal-release (0), nas/detach (2), radioNetwork/user-inactivity (20), read from the APER octets of `cause_aper` (the 2.38.3 encoding: CHOICE extension bit, 3 choice bits, enumeration extension bit, index).
+  - **5GSM** (TS 24.501 §9.11.4.2) and **ESM** (TS 24.301 §9.9.4.4) **#36** « regular deactivation ».
+  - **Not in the table, declared**: there is no 5GMM #36. An enumeration extension value is never « normal ».
+- **SIP 200, 487 after CANCEL, BYE**: no SIP IE is a « cause », and these message names contain neither « Reject » nor « Failure ». They were therefore already not failures; a non-regression guard is added, green at the proof (declared).
+- **Guards**:
+  - `session_filters::tests::normal_end_causes_are_not_failures_2_38_4`, red at the proof `proof 2.38.4`: 9 normal causes, 10 neighbouring causes that stay failures, and a session (NGAP release on user-inactivity + 5GSM #36) with no failure, no cause and no step;
+  - `a_normally_ended_sip_call_is_not_a_failure_2_38_4`, green at the proof (non-regression).
+
 ## oiran-api 2.38.3 / decoder-s1ap 0.3.3 — S1AP one-octet values (RRC establishment cause, Cause category, RelativeMMECapacity, CNDomain), RRC establishment cause out of the causes, and /sessions/filter refuses unexposable criteria (order #13 7408162187 §2, 7407046163 §1; CLAUDE1 7406645539, 7408224226)
 
 - **Order**: GO after the single 2.38.2 pose, on a new branch over `24e8ca3`.
