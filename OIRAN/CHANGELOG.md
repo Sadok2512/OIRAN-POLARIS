@@ -14,6 +14,16 @@
   - `reference_now_is_fixed_once_per_process_2_37_0`: same anchor and same bytes 1.1 s apart;
   - `tests::m2::synthetic_sbi_pcap_is_dated_now_2_37_0`.
 - **Not covered, declared**: `shard_inventory_ignores_unlisted_foreign_0700_directory` (its `chown` to 995/987 is impossible in a sandbox that maps only UID 0) is a bench limit, unrelated to retention.
+## oiran-api 2.36.1 — an IMEI stored in digits by the identity vault is never served in clear (order #13 7400815362, ANR2 7400908478)
+
+- **The cause, pre-existing.** The tshark hydration (`tshark_identities`, `lib.rs` l. 8427-8458) stores IMEI and IMEISV observations as **digits** (`identity_digits`, via `push_identity`). `identity_summary_for_session` (`/sessions`, `/sessions/filter` rows) and `session_identities` (`/sessions/:id/identities`) served them as is under `identities.imei`. This breaks Sadok's rule of 2026-11-14 (only IMSI/SUPI in clear in the authenticated UI). The gate's permanent check (`identities.imei` must be `psn-…`) caught it on the live sample.
+- **The fix, at read time, so it also covers stored observations**: `served_identity_observations`, applied to what the vault returns at both serve points. Every `imei` observation (IMEISV included) whose value is **identity digits** (`is_cleartext_equipment_identity`: once the `imei-`, `imeisv-` and `pei-` prefixes and the separators are removed, digits only) becomes the **canonical pseudonym of the SBI decoder** (`IdentityKind::ImeiOrPei.candidate_pseudonyms`: `imei-<15>`, 14 digits plus Luhn, or `imeisv-<16>`, in the `pei` domain). This is the same value as `imei_pseudonym`, so correlation and S7 search still match. Digits of any other length become `masqué`. A pseudonym, whatever its format (`psn-…`, or the 2.15.2 test's `sha256-imei-…`), and every other kind are unchanged.
+- **Guard** `vault_imei_digits_are_served_as_the_sbi_pseudonym_2_36_1`, red at the proof `test(oiran-api): proof 2.36.1`:
+  - the digits are absent from `/sessions`;
+  - `identities.imei` equals the expected pseudonym;
+  - `psn-…` and IMSI values are unchanged;
+  - an unreadable form is masked.
+- **OPEN, declared**: the same hydration stores the **MSISDN** (digits) and the **temporary identities** (`tmsi`, `s_tmsi`, `m_tmsi`, hex) in clear too. They are outside this order's scope (IMEI / IMEISV / PEI), so they await the cœur's decision.
 
 ## oiran-api 2.36.0 — `GET /api/v1/kpi/series`: network KPI series computed on the session filter index (order #13 7396229645 S8, 7396906278; inventory CLAUDE1 7396391117 (A))
 

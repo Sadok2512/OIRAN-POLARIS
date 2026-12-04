@@ -9028,7 +9028,7 @@ pub(crate) struct IdentityCacheEntry {
 /// sous auth UI) est portée par un chemin séparé, pas par ce helper.
 fn identity_summary_for_session(state: &AppState, dataset_id: &str, session_id: &str) -> Value {
     let observations = match state.inner.identity_vault.for_session(dataset_id, session_id) {
-        Ok(observations) => observations,
+        Ok(observations) => served_identity_observations(state, observations),
         Err(_) => return Value::Null,
     };
     if observations.is_empty() {
@@ -9076,6 +9076,51 @@ fn identity_summary_for_session(state: &AppState, dataset_id: &str, session_id: 
         "m_tmsi": all_values("m_tmsi"),
         "subscriber_pseudonym": subscriber_pseudonym,
     })
+}
+
+/// 2.36.1 (cœur OIRAN-POLARIS #13 7400815362 ; ANR2 7400908478) — les
+/// observations du coffre telles qu'elles sortent de l'API. L'hydratation
+/// tshark (`tshark_identities`) range l'IMEI / IMEISV en chiffres : à la
+/// lecture, toute valeur `imei` qui n'est pas déjà un pseudonyme (`psn-…`)
+/// devient le pseudonyme canonique du décodeur SBI (domaine `pei`, `imei-…` /
+/// `imeisv-…`), le même que `imei_pseudonym` ; une forme illisible devient
+/// `masqué`. Couvre aussi les observations déjà stockées.
+fn served_identity_observations(
+    state: &AppState,
+    observations: Vec<IdentityObservation>,
+) -> Vec<IdentityObservation> {
+    let key = state.inner.capture_manager.pseudonym_key();
+    observations
+        .into_iter()
+        .map(|mut item| {
+            if item.kind == "imei" && is_cleartext_equipment_identity(&item.value) {
+                item.value = session_filters::IdentityKind::ImeiOrPei
+                    .candidate_pseudonyms(key.as_ref(), &item.value)
+                    .ok()
+                    .and_then(|pseudonyms| pseudonyms.into_iter().next())
+                    .unwrap_or_else(|| "masqué".to_owned());
+            }
+            item
+        })
+        .collect()
+}
+
+/// 2.36.1 — une valeur faite de chiffres d'identité, une fois retirés les
+/// préfixes `imei-` / `imeisv-` / `pei-` et les séparateurs : un IMEI en
+/// clair. Un pseudonyme (`psn-…` ou autre format) contient des lettres.
+fn is_cleartext_equipment_identity(value: &str) -> bool {
+    let mut text = value.trim().to_ascii_lowercase();
+    for prefix in ["imeisv-", "imei-", "pei-"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.to_owned();
+            break;
+        }
+    }
+    let digits = text
+        .chars()
+        .filter(|character| !matches!(character, ' ' | '.' | '-'))
+        .collect::<String>();
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// 2.18.1 — identités SBI (MSISDN via `gpsi`, IMEI/IMEISV via `pei`)
@@ -9323,6 +9368,7 @@ async fn session_identities(
     };
     match state.inner.identity_vault.for_session(&owner.dataset_id, &id) {
         Ok(observations) => {
+            let observations = served_identity_observations(&state, observations);
             // 2.18.4 (ANR1 #10) — events de la session pour les identités SBI.
             let events_owned: Vec<callflow_schema::CallFlowEvent> =
                 owner.flow(&state, &id)
@@ -12377,6 +12423,80 @@ mod tests {
         assert!(identities["msisdn"].is_null());
         assert!(identities["tmsi"].as_array().unwrap().is_empty());
         assert!(identities["m_tmsi"].as_array().unwrap().is_empty());
+    }
+
+    /// 2.36.1 (cœur #13 7400815362 ; ANR2 7400908478) — un IMEI rangé en
+    /// chiffres par l'hydratation tshark ne sort jamais en clair : `/sessions`
+    /// sert le pseudonyme canonique du décodeur SBI (le même que
+    /// `imei_pseudonym`) ; un pseudonyme déjà stocké passe tel quel.
+    #[tokio::test]
+    async fn vault_imei_digits_are_served_as_the_sbi_pseudonym_2_36_1() {
+        let state = state();
+        let session_id = state.inner.primary_session_id.clone();
+        let digits = ["4901542", "03237518"].concat();
+        let observation = |kind: &str, value: &str, packet_number: u64| IdentityObservation {
+            dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
+            session_id: session_id.clone(),
+            subscriber_pseudonym: Some("psn-test-c330d205adafa233".into()),
+            kind: kind.into(),
+            value: value.into(),
+            value_type: Some("IMEI".into()),
+            role: "presented".into(),
+            event_id: format!("event-imei-{packet_number}"),
+            capture_id: "cap-identity".into(),
+            packet_number,
+            cleartext: None,
+        };
+        state
+            .inner
+            .identity_vault
+            .upsert(vec![observation("imei", &digits, 1)])
+            .unwrap();
+        let key = state.inner.capture_manager.pseudonym_key();
+        let expected = session_filters::IdentityKind::ImeiOrPei
+            .candidate_pseudonyms(key.as_ref(), &digits)
+            .unwrap()
+            .remove(0);
+        let response = router(state.clone(), None)
+            .oneshot(req("/api/v1/sessions", true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert!(
+            !body.to_string().contains(&digits),
+            "aucun IMEI en clair dans /sessions"
+        );
+        let target = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["session_id"] == session_id.as_str())
+            .expect("session servie");
+        assert_eq!(target["identities"]["imei"], expected.as_str());
+        assert!(expected.starts_with("psn-"));
+        // Un pseudonyme déjà stocké, ou un autre kind, passe tel quel.
+        let kept = served_identity_observations(
+            &state,
+            vec![
+                observation("imei", "psn-already", 2),
+                observation("imsi", "imsi-001010123456789", 3),
+            ],
+        );
+        assert_eq!(kept[0].value, "psn-already");
+        assert_eq!(kept[1].value, "imsi-001010123456789");
+        // Des chiffres d'une autre longueur ne sont jamais rendus ; une valeur
+        // qui n'est pas faite de chiffres (un pseudonyme, même d'un autre
+        // format, comme le test 2.15.2 « sha256-imei-… ») passe telle quelle.
+        let unreadable = served_identity_observations(
+            &state,
+            vec![
+                observation("imei", "12345", 4),
+                observation("imei", "sha256-imei-ef5678", 5),
+            ],
+        );
+        assert_eq!(unreadable[0].value, "masqué");
+        assert_eq!(unreadable[1].value, "sha256-imei-ef5678");
     }
 
     /// 2.15.0 (D4, règle Sadok 2026-11-14) — quand l'ingestion
