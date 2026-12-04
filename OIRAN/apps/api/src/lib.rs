@@ -22583,6 +22583,42 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    /// 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7406645539 ; cœur 7407046163 §1) — un
+    /// critère de `/sessions/filter` sur une identité ou un matériau de clé
+    /// rend 400 `FIELD_NOT_EXPOSABLE`, comme `/sessions/columns` et
+    /// `catalog/param`, au lieu de 0 session sans erreur.
+    #[tokio::test]
+    async fn sessions_filter_refuses_criteria_on_key_material_and_identities_2_38_3() {
+        let state = state();
+        for path in ["RAND", "IMSI", "NAS-PDU/rand_sha256"] {
+            let (status, body) = post_sessions_filter(
+                &state,
+                json!({
+                    "limit": 10,
+                    "criteria": [
+                        {"interface": "N2", "protocol": "NGAP", "message": "InitialUEMessage", "param_path": "Cause", "op": "eq", "value": "1"},
+                        {"interface": "N1", "protocol": "5GMM", "message": "Authentication request", "param_path": path, "op": "eq", "value": "x"}
+                    ]
+                }),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(body["error"]["code"], "FIELD_NOT_EXPOSABLE", "{path}");
+            assert_eq!(
+                body["error"]["message"], "criteria[1].param_path is not exposable",
+                "{path}"
+            );
+        }
+        let (status, body) = post_sessions_filter(
+            &state,
+            json!({"limit": 10, "criteria": [{"interface": "N2", "protocol": "NGAP", "message": "InitialUEMessage", "param_path": "Cause", "op": "eq", "value": "1"}]}),
+            None,
+        )
+        .await;
+        assert_ne!(body["error"]["code"], "FIELD_NOT_EXPOSABLE", "{status}");
+    }
+
     /// 2.19.1 — rétro-compat avec la shape 2.19.0 : `{limit:100}`
     /// seul retourne exactement le même set de lignes qu'en 2.19.0.
     #[tokio::test]

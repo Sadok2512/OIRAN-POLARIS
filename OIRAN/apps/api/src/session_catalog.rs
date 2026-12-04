@@ -1110,6 +1110,13 @@ pub fn unexposable_field(fields: &[ColumnField]) -> Option<String> {
         .map(|index| format!("fields[{index}].param_path is not exposable"))
 }
 
+/// 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7406645539 ; cœur 7407046163 §1) — premier
+/// critère de `/sessions/filter` dont le chemin n'est pas exposable.
+pub fn unexposable_criterion(criteria: &[FilterCriterion]) -> Option<String> {
+    let _ = criteria;
+    None
+}
+
 pub fn criterion_hit_to_json(hit: &CriterionHit) -> Value {
     json!({
         "criterion_index": hit.criterion_index,
@@ -2071,8 +2078,10 @@ mod tests {
         };
         let result = evaluate_field_on_session(&events, &s1ap).unwrap();
         let served = field_result_to_json(&s1ap, &result);
-        assert_eq!(served["value"], json!("6"));
-        assert_eq!(served["label"], Value::Null);
+        // 2.38.3 (cœur #13 7408162187 §2) — changement de garde déclaré : la
+        // cause S1AP est l'index (décodeur 0.3.3), étiquetée par TS 36.413.
+        assert_eq!(served["value"], json!("3"));
+        assert_eq!(served["label"], json!("3 (mo-Signalling)"));
     }
 
     /// 2.38.2 (audit (b)) — `distinct` : valeurs uniques dans l'ordre
@@ -2201,7 +2210,7 @@ mod tests {
                 "S1-MME",
                 "S1AP",
                 "InitialUEMessage",
-                json!([{"id": 134, "name": "RRC-Establishment-Cause", "value": "rrc_establishment_cause=6", "status": "DECODED"}]),
+                json!([{"id": 134, "name": "RRC-Establishment-Cause", "value": "rrc_establishment_cause=3", "status": "DECODED"}]),
                 "cap-a",
                 3,
             ),
@@ -2215,5 +2224,57 @@ mod tests {
                 4,
             ),
         ]
+    }
+
+    /// 2.38.3 (cœur #13 7408162187 §2) — un event S1AP déjà publié par
+    /// `decoder-s1ap` < 0.3.3 (`octet >> 3`, index doublé) est réinterprété à la
+    /// lecture : le catalogue, les critères et les colonnes servent l'index et
+    /// son libellé TS 36.413.
+    #[test]
+    fn protocol_column_reinterprets_a_stored_s1ap_rrc_cause_2_38_3() {
+        let mut stored = mk_event(
+            "s1ap-legacy",
+            "S1-MME",
+            "S1AP",
+            "InitialUEMessage",
+            json!([{"id": 134, "name": "RRC-Establishment-Cause", "value": "rrc_establishment_cause=6", "status": "DECODED"}]),
+            "cap-a",
+            3,
+        );
+        stored.decoder_name = "decoder-s1ap".into();
+        stored.decoder_version = "0.3.2".into();
+        let field = ColumnField {
+            interface: "S1-MME".into(),
+            protocol: "S1AP".into(),
+            message: Some("InitialUEMessage".into()),
+            param_path: "RRC-Establishment-Cause/rrc_establishment_cause".into(),
+            mode: "last".into(),
+        };
+        let events = vec![stored.clone()];
+        let served =
+            field_result_to_json(&field, &evaluate_field_on_session(&events, &field).unwrap());
+        assert_eq!(served["value"], json!("3"));
+        assert_eq!(served["label"], json!("3 (mo-Signalling)"));
+        let mut builder = ProtocolTreeBuilder::new();
+        builder.observe_event(&stored);
+        let body = lookup_param(
+            &builder,
+            "S1-MME",
+            "S1AP",
+            "InitialUEMessage",
+            "RRC-Establishment-Cause/rrc_establishment_cause",
+        )
+        .unwrap();
+        assert_eq!(body["observed_values"][0]["value"], "3", "{body}");
+        let criterion = FilterCriterion {
+            interface: Some("S1-MME".into()),
+            protocol: Some("S1AP".into()),
+            message: "InitialUEMessage".into(),
+            param_path: Some("RRC-Establishment-Cause/rrc_establishment_cause".into()),
+            op: "eq".into(),
+            value: Some(json!("3")),
+            values: None,
+        };
+        assert_eq!(evaluate_criterion(&stored, &criterion), Some(3));
     }
 }

@@ -145,6 +145,26 @@ pub(crate) fn patch_legacy_ngap_ambr(
     }
 }
 
+/// 2.38.3 (cœur OIRAN-POLARIS #13 7408162187 §2) — cause RRC S1AP d'un event
+/// décodé par `decoder-s1ap` avant 0.3.3, réinterprétée à la lecture.
+pub(crate) fn patch_legacy_s1ap_rrc_cause(
+    decoder_name: Option<&str>,
+    decoder_version: Option<&str>,
+    tree: &mut Value,
+) {
+    let _ = (decoder_name, decoder_version, tree);
+}
+
+/// 2.38.3 — toutes les relectures d'events publiés par un décodeur antérieur
+/// à sa correction.
+pub(crate) fn patch_legacy_trees(
+    decoder_name: Option<&str>,
+    decoder_version: Option<&str>,
+    tree: &mut Value,
+) {
+    patch_legacy_ngap_ambr(decoder_name, decoder_version, tree);
+}
+
 /// 2.35.0 (S4) — `version` < `floor`, en comparaison NUMÉRIQUE
 /// `major.minor.patch` (`"0.6.10"` n'est pas avant `"0.6.6"`). Une version
 /// illisible n'est jamais « avant » : rien n'est corrigé.
@@ -659,5 +679,129 @@ mod tests {
             events[2]["decoded_ie_tree"][0]["value"],
             "nas_protected=false,pseudonym=psn-1"
         );
+    }
+
+    /// 2.38.3 (cœur #13 7408162187 §2) — `decoder-s1ap` < 0.3.3 publiait
+    /// `octet >> 3` : l'index racine doublé. La lecture rend l'index et le
+    /// libellé TS 36.413 ; une valeur d'extension, dont les bits d'index sont
+    /// perdus, n'est jamais étiquetée (clé `rrc_establishment_cause_legacy`).
+    #[test]
+    fn legacy_s1ap_rrc_cause_is_reinterpreted_at_read_time_2_38_3() {
+        let s1ap_ie = |value: &str| json!([{"id": 134, "name": "RRC-Establishment-Cause", "length": 1, "value": value, "status": "Decoded"}]);
+        for (stored, served) in [
+            ("rrc_establishment_cause=0", "rrc_establishment_cause=0"),
+            ("rrc_establishment_cause=6", "rrc_establishment_cause=3"),
+            ("rrc_establishment_cause=8", "rrc_establishment_cause=4"),
+            (
+                "rrc_establishment_cause=16",
+                "rrc_establishment_cause_legacy=16",
+            ),
+            (
+                "rrc_establishment_cause=7",
+                "rrc_establishment_cause_legacy=7",
+            ),
+        ] {
+            let mut tree = s1ap_ie(stored);
+            patch_legacy_s1ap_rrc_cause(Some("decoder-s1ap"), Some("0.3.2"), &mut tree);
+            assert_eq!(tree[0]["value"], served, "{stored}");
+            assert!(
+                tree[0]["fields"].is_array(),
+                "the reinterpreted IE is structured: {stored}"
+            );
+            let mut again = tree.clone();
+            patch_legacy_s1ap_rrc_cause(Some("decoder-s1ap"), Some("0.3.2"), &mut again);
+            assert_eq!(
+                again, tree,
+                "a structured IE is never reinterpreted twice: {stored}"
+            );
+        }
+        for (name, version) in [
+            ("decoder-s1ap", "0.3.3"),
+            ("decoder-s1ap", "0.10.0"),
+            ("decoder-ngap", "0.3.2"),
+        ] {
+            let mut tree = s1ap_ie("rrc_establishment_cause=6");
+            patch_legacy_s1ap_rrc_cause(Some(name), Some(version), &mut tree);
+            assert_eq!(
+                tree[0]["value"], "rrc_establishment_cause=6",
+                "{name} {version}"
+            );
+        }
+        let mut tree = s1ap_ie("rrc_establishment_cause=6");
+        patch_legacy_s1ap_rrc_cause(Some("decoder-s1ap"), Some("0.3.2"), &mut tree);
+        let served = structured_tree(&tree);
+        assert_eq!(
+            field(
+                ie(&served, "RRC-Establishment-Cause"),
+                "rrc_establishment_cause"
+            )["label"],
+            "3 (mo-Signalling)"
+        );
+        // Table S1AP, et non NGAP, au-delà de l'index 4.
+        let extension = structured_tree(&s1ap_ie("rrc_establishment_cause=5"));
+        assert_eq!(
+            field(
+                ie(&extension, "RRC-Establishment-Cause"),
+                "rrc_establishment_cause"
+            )["label"],
+            "5 (delay-TolerantAccess)"
+        );
+        let legacy = structured_tree(&s1ap_ie("rrc_establishment_cause_legacy=16"));
+        assert!(field(
+            ie(&legacy, "RRC-Establishment-Cause"),
+            "rrc_establishment_cause_legacy"
+        )
+        .get("label")
+        .is_none());
+    }
+
+    /// 2.38.3 (CLAUDE1 #13 7408224226) — la catégorie de la Cause S1AP d'un
+    /// event `decoder-s1ap` < 0.3.3 (lue `>> 5`) est recalculée à la lecture
+    /// depuis l'octet brut `cause_aper` ; la Cause NGAP n'est jamais touchée.
+    /// `RelativeMMECapacity` stockée sur 3 bits n'est pas récupérable.
+    #[test]
+    fn legacy_s1ap_cause_category_is_recomputed_from_the_raw_octet_2_38_3() {
+        let tree = |name: &str, value: &str| json!([{"id": 2, "name": name, "value": value, "status": "Partial"}]);
+        for (stored, served) in [
+            (
+                "cause_category=radio_network,cause_aper=0x1004",
+                "cause_category=transport,cause_aper=0x1004",
+            ),
+            (
+                "cause_category=transport,cause_aper=0x2002",
+                "cause_category=nas,cause_aper=0x2002",
+            ),
+            (
+                "cause_category=nas,cause_aper=0x4000",
+                "cause_category=misc,cause_aper=0x4000",
+            ),
+            (
+                "cause_category=radio_network,cause_aper=0x0a00",
+                "cause_category=radio_network,cause_aper=0x0a00",
+            ),
+            (
+                "cause_category=nas,cause_aper=0x8000",
+                "cause_category=extension,cause_aper=0x8000",
+            ),
+        ] {
+            let mut legacy = tree("Cause", stored);
+            patch_legacy_trees(Some("decoder-s1ap"), Some("0.3.2"), &mut legacy);
+            assert_eq!(legacy[0]["value"], served, "{stored}");
+        }
+        let mut ngap = tree("Cause", "cause_category=radio_network,cause_aper=0x1004");
+        patch_legacy_trees(Some("decoder-ngap"), Some("0.6.0"), &mut ngap);
+        assert_eq!(
+            ngap[0]["value"],
+            "cause_category=radio_network,cause_aper=0x1004"
+        );
+        let mut fixed = tree("Cause", "cause_category=transport,cause_aper=0x1004");
+        patch_legacy_trees(Some("decoder-s1ap"), Some("0.3.3"), &mut fixed);
+        assert_eq!(
+            fixed[0]["value"],
+            "cause_category=transport,cause_aper=0x1004"
+        );
+        let mut capacity = json!([{"id": 87, "name": "RelativeMMECapacity", "value": "relative_mme_capacity=7", "status": "Decoded"}]);
+        patch_legacy_trees(Some("decoder-s1ap"), Some("0.3.2"), &mut capacity);
+        assert_eq!(capacity[0]["value"], "relative_mme_capacity_legacy=7");
     }
 }

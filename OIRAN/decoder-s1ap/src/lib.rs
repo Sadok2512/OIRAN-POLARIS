@@ -1103,6 +1103,75 @@ pub fn infer_direction_from_network_functions(
 mod tests {
     use super::*;
 
+    /// 2.38.3 (cœur OIRAN-POLARIS #13 7408162187 §2) — TS 36.413
+    /// `RRC-Establishment-Cause` ::= ENUMERATED { emergency, highPriorityAccess,
+    /// mt-Access, mo-Signalling, mo-Data, ..., delay-TolerantAccess,
+    /// mo-VoiceCall, mo-ExceptionData }. APER : bit d'extension, puis l'index
+    /// racine sur 3 bits ; une valeur d'extension : bit « normally small » à 0,
+    /// puis l'index sur 6 bits. `0x30` est mo-Signalling (index 3), pas 6.
+    #[test]
+    fn rrc_establishment_cause_reads_extension_bit_then_three_bit_index_2_38_3() {
+        for (byte, expected) in [
+            (0x00, "rrc_establishment_cause=0"),
+            (0x10, "rrc_establishment_cause=1"),
+            (0x20, "rrc_establishment_cause=2"),
+            (0x30, "rrc_establishment_cause=3"),
+            (0x40, "rrc_establishment_cause=4"),
+            (0x80, "rrc_establishment_cause=5"),
+            (0x81, "rrc_establishment_cause=6"),
+            (0x82, "rrc_establishment_cause=7"),
+        ] {
+            let (value, status, _) = decode_rrc_establishment_cause(&[byte]);
+            assert_eq!(value.as_deref(), Some(expected), "{byte:#04x}");
+            assert_eq!(status, DecodeStatus::Decoded, "{byte:#04x}");
+        }
+        // Index racine hors des 5 valeurs, ou extension non « normally small ».
+        for byte in [0x50, 0x70, 0xc0] {
+            let (value, status, _) = decode_rrc_establishment_cause(&[byte]);
+            assert_eq!(value, None, "{byte:#04x}");
+            assert_eq!(status, DecodeStatus::Malformed, "{byte:#04x}");
+        }
+    }
+
+    /// 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7408224226) — TS 36.413 `Cause` ::=
+    /// CHOICE { radioNetwork, transport, nas, protocol, misc, ... } : APER, bit
+    /// d'extension puis l'index sur 3 bits (NGAP n'a pas d'extension : `>> 5`).
+    /// `RelativeMMECapacity` ::= INTEGER (0..255) : l'octet entier.
+    /// `CNDomain` (id 109) ::= ENUMERATED { ps, cs } : 1 bit ; l'id 50
+    /// (E-RABSetupItemCtxtSURes, un conteneur) n'est pas une valeur à un octet.
+    #[test]
+    fn cause_capacity_and_cn_domain_follow_their_aper_widths_2_38_3() {
+        for (byte, category) in [
+            (0x00, "radio_network"),
+            (0x10, "transport"),
+            (0x20, "nas"),
+            (0x30, "protocol"),
+            (0x40, "misc"),
+            (0x80, "extension"),
+        ] {
+            let (value, _, _) = decode_cause(&[byte, 0x04]);
+            assert_eq!(
+                value.as_deref(),
+                Some(format!("cause_category={category},cause_aper=0x{byte:02x}04").as_str()),
+                "{byte:#04x}"
+            );
+        }
+        let ie = |id: u16, value: &[u8]| S1apIe {
+            id,
+            criticality: 0,
+            value: value.to_vec(),
+            known_name: None,
+        };
+        let key = PseudonymKey::from_bytes([0x11; 32]);
+        let decoded = |id: u16, value: &[u8]| decode_ie(&ie(id, value), &key);
+        assert_eq!(decoded(87, &[0xff]).0.as_deref(), Some("relative_mme_capacity=255"));
+        assert_eq!(decoded(87, &[0x0a]).0.as_deref(), Some("relative_mme_capacity=10"));
+        assert_eq!(decoded(109, &[0x00]).0.as_deref(), Some("cn_domain=ps"));
+        assert_eq!(decoded(109, &[0x80]).0.as_deref(), Some("cn_domain=cs"));
+        assert_eq!(decoded(50, &[0x00]).1, DecodeStatus::Unsupported);
+        assert_eq!(decoded(137, &[0x40]).0.as_deref(), Some("drx_or_domain=2"));
+    }
+
     fn is_psn_32(value: &str) -> bool {
         value.len() == 36
             && value.starts_with("psn-")

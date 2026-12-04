@@ -1338,4 +1338,70 @@ mod tests {
             BTreeSet::from(["psn-a".to_owned(), "psn-b".to_owned(), "psn-c".to_owned()])
         );
     }
+
+    /// 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7408224226) — `RRC-Establishment-Cause`
+    /// (S1AP) et `RRCEstablishmentCause` (NGAP) disent pourquoi le terminal se
+    /// connecte, pas une cause d'échec : jamais dans les causes, ni dans
+    /// `failure_causes`. La catégorie S1AP d'un event `decoder-s1ap` < 0.3.3
+    /// est celle de l'octet brut.
+    #[test]
+    fn rrc_establishment_cause_is_not_a_cause_and_legacy_s1ap_category_is_recomputed_2_38_3() {
+        let ies = serde_json::json!([
+            {"name": "RRC-Establishment-Cause", "value": "rrc_establishment_cause=3"},
+            {"name": "RRCEstablishmentCause", "value": "rrc_establishment_cause=3"},
+            {"name": "Cause", "value": "cause_category=transport,cause_aper=0x1004"}
+        ]);
+        let causes = super::extract_causes("S1-MME", "S1AP", &ies, "NORMAL");
+        assert_eq!(causes.len(), 1, "{causes:?}");
+        assert_eq!(causes[0].1, "cause_category=transport,cause_aper=0x1004");
+
+        let mut event = event(
+            "e1",
+            "S1-MME",
+            "S1AP",
+            "UEContextReleaseRequest",
+            serde_json::json!([
+                {"id": 134, "name": "RRC-Establishment-Cause", "value": "rrc_establishment_cause=6"},
+                {"id": 2, "name": "Cause", "value": "cause_category=radio_network,cause_aper=0x1004"}
+            ]),
+            "NORMAL",
+        );
+        event.decoder_name = "decoder-s1ap".into();
+        event.decoder_version = "0.3.2".into();
+        let failure = super::session_failure(std::slice::from_ref(&event));
+        assert_eq!(
+            failure.causes,
+            vec![(
+                "S1AP".to_owned(),
+                "cause_category=transport,cause_aper=0x1004".to_owned()
+            )]
+        );
+        // CLAUDE1 7408393536 — une session sans échec, dont l'InitialUEMessage
+        // porte la cause d'établissement RRC, n'a ni cause d'échec ni étape.
+        for (interface, protocol, name) in [
+            ("S1-MME", "S1AP", "RRC-Establishment-Cause"),
+            ("N2", "NGAP", "RRCEstablishmentCause"),
+        ] {
+            let initial = super::tests::event(
+                "initial",
+                interface,
+                protocol,
+                "InitialUEMessage",
+                serde_json::json!([{"name": name, "value": "rrc_establishment_cause=3"}]),
+                "NORMAL",
+            );
+            let clean = super::session_failure(std::slice::from_ref(&initial));
+            assert!(!clean.has_failure, "{protocol}");
+            assert!(clean.causes.is_empty(), "{protocol}: {:?}", clean.causes);
+            assert_eq!(clean.step, None, "{protocol}");
+        }
+        event.decoder_version = "0.3.3".into();
+        event.decoded_ie_tree = serde_json::json!([{"id": 2, "name": "Cause", "value": "cause_category=transport,cause_aper=0x1004"}]);
+        assert_eq!(
+            super::session_failure(std::slice::from_ref(&event))
+                .causes
+                .len(),
+            1
+        );
+    }
 }
