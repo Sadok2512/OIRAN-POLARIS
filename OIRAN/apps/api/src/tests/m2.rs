@@ -500,7 +500,9 @@ fn publish(state: &AppState, base: &FsPath) -> live_probe::LiveDataset {
     let pcap = base.join("pcap");
     fs::create_dir_all(&pcap).unwrap();
     for plane in ["N2", "N3", "N4"] {
-        fs::copy(fixture().join(format!("{plane}.pcapng")), pcap.join(format!("{plane}.pcapng"))).unwrap();
+        // 2.37.0 (S9 bis) — copie redatée, même instant pour les deux publications.
+        let original = fs::read(fixture().join(format!("{plane}.pcapng"))).unwrap();
+        fs::write(pcap.join(format!("{plane}.pcapng")), super::redate_pcapng_to_now(&original)).unwrap();
     }
     write_sbi_pcap(&pcap.join("SBI.pcap"), 51001, 7777,
         &sbi_block1_preface_and_literal_headers(b"/nnrf-nfm/v1/nf-instances/lab"));
@@ -688,7 +690,8 @@ fn config_rejects_bad_probe_ids() {
             0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 1, 0, 0, 0,
         ];
         for (index, packet) in packets.iter().enumerate() {
-            bytes.extend_from_slice(&(index as u32 + 1).to_le_bytes());
+            // 2.37.0 (S9 bis) — daté « maintenant », pas en 1970.
+            bytes.extend_from_slice(&(super::reference_now_s() as u32 + index as u32).to_le_bytes());
             bytes.extend_from_slice(&0u32.to_le_bytes());
             bytes.extend_from_slice(&(packet.len() as u32).to_le_bytes());
             bytes.extend_from_slice(&(packet.len() as u32).to_le_bytes());

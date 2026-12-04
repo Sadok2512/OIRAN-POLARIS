@@ -1,5 +1,20 @@
 # Changelog
 
+## oiran-api 2.37.0 / live-probe 0.8.2 — tests independent of the bench's retention (S9 bis, order #13 7398589765; bench ANR1 7398433258), test only
+
+- **The cause.** With `OIRAN_DATASET_RETENTION_DAYS=7` on the bench, `oiran-api` had 2 failures (`tests::m2`) and `live-probe` 53. Their fixtures carry **fixed dates**: the reference captures (2026-10-24), the synthetic N3 epochs (`1_795_200_000`, 22 sites), and a synthetic SBI pcap dated 1970. The environment's retention archived them.
+- **live-probe 0.8.2**: no `live-probe` test sets the variable; those that need retention set `TEST_RETENTION_DAYS`. So in test builds (`cfg!(test)`), `effective_retention_days` takes the retention **only** from `TEST_RETENTION_DAYS` and ignores the environment. In production, `parse_retention_days` keeps the **unchanged** semantics (unset, invalid or 0 disables; otherwise 1..=3650 days). Redating each site was not enough: the synthetic epochs carry their timestamps in code.
+- **oiran-api 2.37.0** (`oiran-api` tests read `live-probe` as a normal dependency, so the environment still applies there):
+  - `tests::m2::publish` copies the reference captures **re-dated** with `redate_pcapng_to_now`;
+  - the synthetic SBI pcap of `m2` is dated « now »;
+  - `reference_now_s()` fixes « now » **once per process** (`OnceLock`), so the two publications compared byte for byte by `single_probe_without_config_is_byte_identical` are identical;
+  - the 2.33.0 guard accepts a « now » up to one hour old.
+- **Guards**, red at the proof `test(oiran-api, live-probe): proof 2.37.0`:
+  - `test_builds_ignore_the_environment_retention_0_8_2` (`live-probe`): the environment is ignored, `TEST_RETENTION_DAYS` applies, and the parsing semantics are unchanged;
+  - `reference_now_is_fixed_once_per_process_2_37_0`: same anchor and same bytes 1.1 s apart;
+  - `tests::m2::synthetic_sbi_pcap_is_dated_now_2_37_0`.
+- **Not covered, declared**: `shard_inventory_ignores_unlisted_foreign_0700_directory` (its `chown` to 995/987 is impossible in a sandbox that maps only UID 0) is a bench limit, unrelated to retention.
+
 ## oiran-api 2.36.0 — `GET /api/v1/kpi/series`: network KPI series computed on the session filter index (order #13 7396229645 S8, 7396906278; inventory CLAUDE1 7396391117 (A))
 
 - **The cause.** In live mode, the dashboards and the KPI catalogue had only the probe health (`/metrics`, `/captures/:id/metrics`). There was no network KPI and no time series.

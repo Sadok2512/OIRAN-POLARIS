@@ -24067,10 +24067,13 @@ mod tests {
     /// « maintenant » : écarts inchangés, octets des paquets inchangés.
     /// 2.37.0 (S9 bis) — l'instant « maintenant » des fixtures redatées.
     fn reference_now_s() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
+        static NOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *NOW.get_or_init(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        })
     }
 
     fn redate_pcapng_to_now(bytes: &[u8]) -> Vec<u8> {

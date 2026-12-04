@@ -12906,6 +12906,9 @@ fn effective_retention_days(env: Option<&str>) -> Option<u64> {
     if let Some(days) = TEST_RETENTION_DAYS.with(|value| value.get()) {
         return Some(days.clamp(1, 3650));
     }
+    if cfg!(test) {
+        return None;
+    }
     parse_retention_days(env)
 }
 
