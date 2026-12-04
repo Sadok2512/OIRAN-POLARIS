@@ -1,5 +1,27 @@
 # Changelog
 
+## oiran-api 2.32.0 — identity search (Requêtes): IMEI / PEI, MSISDN / GPSI and TMSI / GUTI under the decoders' canonical forms; `decoder-sbi` 0.4.13 (order #13 7396229645 S7, audit CLAUDE1 7396196243)
+
+- **The cause.** The API pseudonymized the **raw input** in a domain the decoders never use: IMEI as `masked-imeisv`, TMSI as `five-g-s-tmsi`. MSISDN was not a kind. The index also ignored the IMEI pseudonyms (SBI `imei_pseudonym` / `imeisv_pseudonym`) and the NAS `temporary_identity_pseudonym`. Every search other than IMSI was empty, **without an error**.
+- **Change: `IdentityKind::candidate_pseudonyms`** gives the pseudonyms the **decoders** produce for the input:
+  - **IMEI / PEI**: 15 digits gives `pei` + `imei-<15>`; 14 digits gives `imei-` with the Luhn check digit computed; 16 digits gives `pei` + `imeisv-<16>`. This is the SBI form, with the domain exported by `decoder-sbi`.
+  - **MSISDN / GPSI** (new kind `msisdn_or_gpsi`): **two** candidates combined by OR, `gpsi-msisdn` + `msisdn-<digits>` (SBI) **and** `pseudonym_subscriber_digits` (SIP).
+  - **TMSI / GUTI**: the hexadecimal input, then its **last 5 bytes**, in `temporary-mobile-identity`. This is exactly what `decoder-nas` publishes for a GUTI or an S-TMSI.
+  - **IMSI / SUPI** and **S-TMSI LTE** are unchanged. LTE stays **OPEN**: `decoder-s1ap` hashes the raw IE bytes, so a decoder lot and a re-decode are needed.
+  - An input of the wrong form gives **400 `IDENTITY_VALUE_INVALID`**, and the value is never echoed.
+- **The index** (`PSEUDONYM_IE_NAMES`) also keeps `imei_pseudonym`, `imeisv_pseudonym` and `temporary_identity_pseudonym`. **Stored events are covered**: the index is built from the stored trees.
+- **`/sessions/filter`** combines the candidates by OR. `meta.identity_matched_pseudonym` gives the first one.
+- **Rules unchanged**: the input travels in the POST body, is pseudonymized and dropped, and is never logged nor put in a URL. An operator bearer is required.
+- **Declared limits**:
+  - an IMEI seen only in NGAP (IE 34, Masked IMEISV) cannot match, since the network masks its digits;
+  - a TMSI seen only in NGAP IE 26 (raw APER bytes) does not match either. The NAS covers registration.
+- **`decoder-sbi` 0.4.13**: `PEI_PSEUDO_DOMAIN` and `GPSI_MSISDN_PSEUDO_DOMAIN` become `pub`. This is a visibility change only, so that the API never copies a domain. Both `Cargo.lock` files, vtap included, are edited by hand on one line each, to be checked with `--locked`.
+- Guards, red at the proof `test(oiran-api, decoder-sbi 0.4.13): proof 2.32.0` (`session_filters` mod tests):
+  - IMEI (15, 14 + Luhn, 16) and MSISDN (SBI + SIP) forms, and an IMEI searched as an MSISDN never giving the IMEI pseudonym;
+  - TMSI **equal to the pseudonym `decoder_nas::decode` publishes** for a 5G-GUTI, from three input spellings;
+  - the index keeps the three new pseudonym names.
+- Version: `oiran-api` 2.31.0 → 2.32.0.
+
 ## oiran-api 2.31.0 — session cell (A6): `cell` and `cell_scope: "last_seen"` from the last NGAP UserLocationInformation (order #13 7395857817 §5, audit CLAUDE1 7396114122)
 
 - **The need.** The web already reads `cell` from a session (`adapters.ts` l. 7), but no summary served it. Every NGAP event with the `UserLocationInformation` IE carries it as `nr_cell_id=0x…` (`decoder-ngap` l. 1038).

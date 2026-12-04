@@ -63,11 +63,71 @@ impl IdentityKind {
         key: &event_schema::PseudonymKey,
         value: &str,
     ) -> Result<Vec<String>, &'static str> {
-        Ok(vec![event_schema::pseudonym(
-            key,
-            self.pseudo_domain(),
-            value.as_bytes(),
-        )])
+        match self {
+            Self::SupiOrImsi | Self::STmsi => Ok(vec![event_schema::pseudonym(
+                key,
+                self.pseudo_domain(),
+                value.as_bytes(),
+            )]),
+            // SBI `pei` : `imei-<15>` ou `imeisv-<16>`, domaine `pei`.
+            Self::ImeiOrPei => {
+                let digits = identity_digits(value, &["imeisv-", "imei-", "pei-"])?;
+                let text = match digits.len() {
+                    14 => format!("imei-{digits}{}", luhn_check_digit(&digits)),
+                    15 => format!("imei-{digits}"),
+                    16 => format!("imeisv-{digits}"),
+                    _ => return Err("IDENTITY_VALUE_INVALID"),
+                };
+                Ok(vec![event_schema::pseudonym(
+                    key,
+                    decoder_sbi::PEI_PSEUDO_DOMAIN,
+                    text.as_bytes(),
+                )])
+            }
+            // SBI `gpsi` : `msisdn-<chiffres>`, domaine `gpsi-msisdn` ; SIP :
+            // les chiffres dans le domaine abonné.
+            Self::MsisdnOrGpsi => {
+                let digits = identity_digits(value, &["msisdn-", "tel:", "+"])?;
+                if !(5..=15).contains(&digits.len()) {
+                    return Err("IDENTITY_VALUE_INVALID");
+                }
+                Ok(vec![
+                    event_schema::pseudonym(
+                        key,
+                        decoder_sbi::GPSI_MSISDN_PSEUDO_DOMAIN,
+                        format!("msisdn-{digits}").as_bytes(),
+                    ),
+                    event_schema::pseudonym_subscriber_digits(key, digits.as_bytes()),
+                ])
+            }
+            // NAS : les 5 derniers octets du GUTI ou du S-TMSI, domaine des
+            // identités temporaires (`decoder-nas`, `temporary_identity_pseudonym`).
+            Self::GutiOrFiveGsTmsi => {
+                let hex = value
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X")
+                    .chars()
+                    .filter(|c| !matches!(c, ' ' | '-' | ':'))
+                    .collect::<String>();
+                if hex.len() < 10
+                    || hex.len() % 2 != 0
+                    || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err("IDENTITY_VALUE_INVALID");
+                }
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|at| u8::from_str_radix(&hex[at..at + 2], 16))
+                    .collect::<Result<Vec<u8>, _>>()
+                    .map_err(|_| "IDENTITY_VALUE_INVALID")?;
+                Ok(vec![event_schema::pseudonym(
+                    key,
+                    event_schema::TEMPORARY_IDENTITY_PSEUDO_DOMAIN,
+                    &bytes[bytes.len() - 5..],
+                )])
+            }
+        }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -76,9 +136,53 @@ impl IdentityKind {
             "imei_or_pei" => Some(Self::ImeiOrPei),
             "guti_or_tmsi" | "guti_or_five_g_s_tmsi" => Some(Self::GutiOrFiveGsTmsi),
             "s_tmsi" => Some(Self::STmsi),
+            "msisdn_or_gpsi" => Some(Self::MsisdnOrGpsi),
             _ => None,
         }
     }
+}
+
+/// 2.32.0 (S7) — les chiffres d'une saisie d'identité, préfixe connu retiré,
+/// espaces, points et tirets ignorés. Tout autre caractère est refusé.
+fn identity_digits(value: &str, prefixes: &[&str]) -> Result<String, &'static str> {
+    let mut text = value.trim().to_ascii_lowercase();
+    for prefix in prefixes {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.to_owned();
+            break;
+        }
+    }
+    let digits = text
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '.' | '-'))
+        .collect::<String>();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("IDENTITY_VALUE_INVALID");
+    }
+    Ok(digits)
+}
+
+/// 2.32.0 — chiffre de contrôle de Luhn d'un IMEI de 14 chiffres.
+fn luhn_check_digit(digits: &str) -> char {
+    let sum: u32 = digits
+        .bytes()
+        .rev()
+        .enumerate()
+        .map(|(position, byte)| {
+            let digit = u32::from(byte - b'0');
+            if position % 2 == 0 {
+                let doubled = digit * 2;
+                if doubled > 9 {
+                    doubled - 9
+                } else {
+                    doubled
+                }
+            } else {
+                digit
+            }
+        })
+        .sum();
+    char::from(b'0' + ((10 - sum % 10) % 10) as u8)
 }
 
 /// Noms d'IE qui portent un pseudonyme d'identité. Grep exhaustif sur
@@ -86,6 +190,10 @@ impl IdentityKind {
 /// ignorée par l'index — on ne collecte pas d'identité en clair, même
 /// transitoirement.
 const PSEUDONYM_IE_NAMES: &[&str] = &[
+    // 2.32.0 (S7) — PEI SBI et identité temporaire NAS, cherchables.
+    "imei_pseudonym",
+    "imeisv_pseudonym",
+    "temporary_identity_pseudonym",
     "subscriber_pseudonym",
     "imsi_pseudonym",
     "mei_pseudonym",
