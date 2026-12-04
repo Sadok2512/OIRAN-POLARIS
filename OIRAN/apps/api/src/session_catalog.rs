@@ -727,6 +727,10 @@ fn served_ie_tree(event: &CallFlowEvent) -> std::borrow::Cow<'_, Value> {
 /// `decoded_view::guard_trips`), ni IE d'authentification retenue par l'arbre
 /// lisible (`ie_tree::withholds_fingerprint`).
 fn segment_is_exposable(segment: &str) -> bool {
+    // 2.39.1 (revue CLAUDE1 #13 7414701323 §4) — le pseudonyme de l'IP de
+    // l'UE (`ue_ip`, porté par PFCP et par les flux N6) n'est ni proposé au
+    // catalogue ni servi en colonne ou en critère.
+    // PREUVE 2.39.1 : comportement 2.39.0, `ue_ip` exposable.
     !(crate::is_identity_label_pub(segment)
         || crate::decoded_view::guard_trips(segment, "")
         || crate::ie_tree::withholds_fingerprint(segment))
@@ -2306,5 +2310,36 @@ mod tests {
             values: None,
         };
         assert_eq!(evaluate_criterion(&stored, &criterion), Some(3));
+    }
+
+    /// 2.39.1 (revue CLAUDE1 #13 7414701323 §4) — `ue_ip` (pseudonyme de l'IP
+    /// de l'UE) n'entre pas au catalogue et n'est pas exposable, ni comme IE
+    /// ni comme sous-champ `clé=valeur` ; les catégories N6 le sont.
+    #[test]
+    fn ue_ip_pseudonym_is_not_exposable_2_39_1() {
+        for path in ["ue_ip", "UE_IP", "ue_ipv6", "Create PDR/PDI/UE IP Address/ue_ip"] {
+            assert!(!param_path_is_exposable(path), "{path}");
+        }
+        for path in ["traffic_category", "app_category", "Create PDR/PDI/UE IP Address"] {
+            assert!(param_path_is_exposable(path), "{path}");
+        }
+        let flow = mk_event(
+            "n6-1",
+            "N6",
+            "N6-FLOW",
+            "Traffic flow",
+            json!([
+                {"name": "ue_ip", "value": "psn-0123456789abcdef0123456789abcdef", "status": "DECODED"},
+                {"name": "traffic_category", "value": "Web (TLS)", "status": "DECODED"},
+                {"name": "app_category", "value": "Video", "status": "DECODED"}
+            ]),
+            "cap-a",
+            1,
+        );
+        let mut builder = ProtocolTreeBuilder::new();
+        builder.observe_event(&flow);
+        let tree = builder.to_protocol_tree_json().to_string();
+        assert!(!tree.contains("ue_ip") && !tree.contains("psn-"), "{tree}");
+        assert!(tree.contains("traffic_category") && tree.contains("app_category"), "{tree}");
     }
 }

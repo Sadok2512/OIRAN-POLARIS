@@ -425,6 +425,7 @@ where
     std::mem::swap(&mut state.key_ordinals, &mut state.retained_ordinals);
     let mut event_count = 0usize;
     emit_rtp_flows(config, state, &mut sink, &mut event_count)?;
+    // PREUVE 2.39.1 : comportement 2.39.0, pas d'émission en reprise.
     Ok(event_count)
 }
 
@@ -479,7 +480,6 @@ where
 /// trafic N6 agrégé et vide l'agrégateur. Même numérotation stable que RTP.
 fn emit_traffic_flows<F>(
     config: &DecodeConfig,
-    pseudonym_key: &PseudonymKey,
     state: &mut DecodeState,
     sink: &mut F,
     event_count: &mut usize,
@@ -488,7 +488,7 @@ where
     F: FnMut(NormalizedEvent) -> Result<(), String>,
 {
     let aggregator = std::mem::take(&mut state.traffic);
-    for mut event in aggregator.finish(&config.capture_id, &config.interface, pseudonym_key, VERSION) {
+    for mut event in aggregator.finish(&config.capture_id, &config.interface, VERSION) {
         if !config.stable_source_file.is_empty() {
             if let Some(packet) = event.packet_references.first() {
                 let lookup = event_schema::packet_lookup_key(
@@ -613,6 +613,11 @@ where
         if incremental {
             let admitted = if incremental_sctp {
                 matches!(view.protocol, TransportProtocol::Sctp)
+            } else if config.interface == "N6" {
+                // 0.14.1 — le TCP du plan N6 alimente les flux de trafic,
+                // sans réassemblage ni état autre que l'agrégateur.
+                // PREUVE 2.39.1 : comportement 2.39.0, UDP seul.
+                matches!(view.protocol, TransportProtocol::Udp)
             } else {
                 matches!(view.protocol, TransportProtocol::Udp)
             };
@@ -667,18 +672,26 @@ where
                     // qui n'est ni du RTP ni du RTCP négocié est du trafic
                     // utilisateur, agrégé par flux.
                     if config.interface == "N6" && !rtp && !rtcp {
-                        state.traffic.observe(
+                        // 0.14.1 — volume en longueur IP (en-tête minimal).
+                        let ip_bytes = (payload.len() + 8 + ip_header_len(src_ip)) as u64;
+                        let opened = state.traffic.observe(
                             n6_traffic::L4::Udp,
                             src_ip,
                             ports.0,
                             dst_ip,
                             ports.1,
-                            u64::from(packet.metadata.original_length),
+                            ip_bytes,
                             payload,
                             &ts,
                             &packet_ref,
+                            pseudonym_key,
                             decoder_gtpu::is_ue_address,
                         );
+                        // Reprise : le paquet qui ouvre un flux garde ses
+                        // ordinaux pour l'event émis à la clôture.
+                        if incremental && opened {
+                            state.retain_current_packet = true;
+                        }
                     }
                 }
             }
@@ -786,21 +799,37 @@ where
                     && view.source_port != Some(SIP_DEFAULT_PORT)
                     && view.destination_port != Some(SIP_DEFAULT_PORT) =>
             {
-                let payload = packet_payload_slice(&packet, &view);
+                // 0.14.1 — `TransportView` donne pour TCP le segment entier,
+                // en-tête compris : la charge commence après l'en-tête TCP
+                // (data offset). Avant 0.14.1, le ClientHello n'était jamais
+                // reconnu sur une vraie capture.
+                let segment = packet_payload_slice(&packet, &view);
+                let header_len = segment
+                    .get(12)
+                    .map(|byte| usize::from(byte >> 4) * 4)
+                    .unwrap_or(segment.len());
+                // PREUVE 2.39.1 : comportement 2.39.0, en-tête TCP non sauté.
+                let _ = header_len;
+                let payload = segment;
+                let ip_bytes = (segment.len() + ip_header_len(&view.source_ip)) as u64;
                 let packet_ref = build_packet_reference(&packet, config);
                 let ts = build_timestamp(&packet);
-                state.traffic.observe(
+                let opened = state.traffic.observe(
                     n6_traffic::L4::Tcp,
                     view.source_ip.as_str(),
                     view.source_port.unwrap_or(0),
                     view.destination_ip.as_str(),
                     view.destination_port.unwrap_or(0),
-                    u64::from(packet.metadata.original_length),
+                    ip_bytes,
                     payload,
                     &ts,
                     &packet_ref,
+                    pseudonym_key,
                     decoder_gtpu::is_ue_address,
                 );
+                if incremental && opened {
+                    state.retain_current_packet = true;
+                }
             }
             TransportProtocol::Tcp | TransportProtocol::Other(_) => {}
         }
@@ -870,7 +899,7 @@ where
     // aucune SDP + RTP ; c'est le cas habituel hors IMS.
     emit_rtp_flows(config, state, &mut sink, &mut event_count)?;
     // 0.14.0 — un event par flux de trafic N6 (vide hors N6).
-    emit_traffic_flows(config, pseudonym_key, state, &mut sink, &mut event_count)?;
+    emit_traffic_flows(config, state, &mut sink, &mut event_count)?;
     Ok(DecodeReport {
         capture_format: format!("{:?}", capture.format),
         packets: capture.packets,
@@ -1647,6 +1676,16 @@ fn build_timestamp(packet: &CapturePacket) -> event_schema::ExactTimestamp {
     packet.metadata.timestamp.clone()
 }
 
+/// 0.14.1 — longueur minimale de l'en-tête IP (sans options ni en-têtes
+/// d'extension) : 40 pour IPv6, 20 pour IPv4.
+fn ip_header_len(address: &str) -> usize {
+    if address.contains(':') {
+        40
+    } else {
+        20
+    }
+}
+
 fn packet_payload_slice<'a>(packet: &'a CapturePacket, view: &TransportView) -> &'a [u8] {
     let start = view.payload_offset;
     let end = start.saturating_add(view.payload_length);
@@ -1799,6 +1838,98 @@ mod tests {
             assert!(!check(refused, "N3"), "{refused}");
         }
         assert!(check(&format!("sha256:{}", "ab".repeat(32)), "N3"));
+    }
+
+    /// 0.14.1 — pcap classique (Ethernet) d'un seul segment TCP (en-tête de
+    /// 20 octets, drapeaux PSH+ACK) de 10.47.0.2 vers 10.77.24.20.
+    fn single_tcp_pcap(path: &std::path::Path, src_port: u16, dst_port: u16, payload: &[u8]) {
+        let tcp_len = (20 + payload.len()) as u16;
+        let ip_len = 20 + tcp_len;
+        let mut frame = vec![0u8; 12];
+        frame.extend_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(&[0x45, 0x00]);
+        frame.extend_from_slice(&ip_len.to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0, 64, 6, 0, 0]);
+        frame.extend_from_slice(&[10, 47, 0, 2]);
+        frame.extend_from_slice(&[10, 77, 24, 20]);
+        frame.extend_from_slice(&src_port.to_be_bytes());
+        frame.extend_from_slice(&dst_port.to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+        frame.extend_from_slice(&[0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+        frame.extend_from_slice(payload);
+        let mut file = Vec::new();
+        file.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+        file.extend_from_slice(&2u16.to_le_bytes());
+        file.extend_from_slice(&4u16.to_le_bytes());
+        file.extend_from_slice(&[0u8; 8]);
+        file.extend_from_slice(&65_535u32.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&1_795_200_000u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        file.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        file.extend_from_slice(&frame);
+        std::fs::write(path, file).unwrap();
+    }
+
+    /// 0.14.1 (oiran-api 2.39.1) — sur une vraie capture N6, le SNI d'un
+    /// ClientHello porté par un segment TCP (en-tête compris dans la vue de
+    /// transport) donne la catégorie ; le volume est la longueur IP ; le
+    /// décodage par reprise (le mode live du plan N6) émet le même event à
+    /// la clôture que le décodage intégral.
+    #[test]
+    fn n6_tcp_client_hello_is_classified_in_full_and_incremental_decode_2_39_1() {
+        let hello = crate::n6_traffic::tests::client_hello("i.ytimg.com");
+        let path = std::env::temp_dir().join(format!(
+            "oiran-n6-tls-{}-{:?}.pcap",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        single_tcp_pcap(&path, 40_123, 443, &hello);
+        let key = PseudonymKey::from_bytes([9; 32]);
+        let config = DecodeConfig {
+            input: path.clone(),
+            capture_id: format!("sha256:{}", "d".repeat(64)),
+            interface: "N6".into(),
+            endpoints: HashMap::new(),
+            stable_source_file: "n6_00001_20261204.pcap".into(),
+        };
+        let mut full = Vec::new();
+        decode_capture_streaming(&config, &key, |event| {
+            full.push(event);
+            Ok(())
+        })
+        .unwrap();
+        let mut session = DecodeSession::new();
+        let mut incremental = Vec::new();
+        decode_capture_incremental(&config, &key, &mut session, |event| {
+            incremental.push(event);
+            Ok(())
+        })
+        .unwrap();
+        assert!(incremental.is_empty(), "a flow is emitted at closing only");
+        finish_incremental(&config, &mut session, |event| {
+            incremental.push(event);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(full.len(), 1, "one N6 flow");
+        let value = |name: &str| {
+            full[0]
+                .information_elements
+                .iter()
+                .find(|ie| ie.name == name)
+                .and_then(|ie| ie.value.clone())
+        };
+        assert_eq!(full[0].protocol.as_str(), "N6-FLOW");
+        assert_eq!(value("app_category").as_deref(), Some("Video"));
+        assert_eq!(value("app_category_source").as_deref(), Some("sni"));
+        assert_eq!(value("ul_bytes"), Some((20 + 20 + hello.len()).to_string()));
+        assert_eq!(
+            incremental.iter().map(|event| event.to_json()).collect::<Vec<_>>(),
+            full.iter().map(|event| event.to_json()).collect::<Vec<_>>()
+        );
     }
 
     /// 2.21.107 — pcap classique (Ethernet) d'un seul datagramme UDP.
