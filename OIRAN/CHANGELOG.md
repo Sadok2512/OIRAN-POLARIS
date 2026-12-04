@@ -18,6 +18,17 @@
   - for a signalling-only session, `NO_FAILURE_OBSERVED` and `SIGNALLING`, with the absent keys checked;
   - the row's failure equals the index's.
 - **Not in this lot** (CLAUDE1 D?/N): voice (VoNR/VoLTE, SIP code, called party), 5QI, volumes and rates, APN LTE, traffic type and application (N3/N6 lot), terminal (TAC base), and Succès / Abandon / Coupure.
+## oiran-api 2.37.3 — identities leave the API fail-closed: psn-<32 hex> or masqué, nothing else (order #13 7405715942; CLAUDE1 7405479735)
+
+- **The cause.** The 2.37.2 gate failed on the format check. The 2.36.1, 2.37.1 and 2.37.2 rules rewrote only the forms they recognized as clear, so they were **fail-open**: an unrecognized form, an older pseudonym format (`sha256-…`, `synthetic-…`, `s-tmsi-…`) or a historical `*_pseudonym` fallback left as is. The cœur decided: no sorting of harmless forms, the exit is closed by default.
+- **The fix**: `close_identities` is applied at **every** exit of `identities`: cached live rows, `/sessions` (reference, LTE, list rows), `/sessions/filter`, `/sessions/:id`, and the `/sessions/:id/identities` bundle. For the keys `imei`, `imeisv`, `pei`, `msisdn`, `tmsi`, `s_tmsi`, `m_tmsi` (and their `*_proof`), every string, every list element and every `value` of a proof object that is neither **`psn-` + 32 lowercase hex** nor **`masqué`** is re-pseudonymized with `event_schema::pseudonym` in the key's domain: `pei`, `gpsi-msisdn` or `temporary-mobile-identity`.
+  - A canonical pseudonym is unchanged, so S7 correlation is kept.
+  - `masqué` is unchanged.
+  - `imsi`, `imsi_cleartext` and `subscriber_pseudonym` are not touched.
+  - The 2.36.1, 2.37.1 and 2.37.2 rules still run first, at the vault read, so their S7-matching pseudonyms are kept. The closing is the **last net**.
+  - The step is idempotent.
+- **Guard** `identities_leave_the_api_as_psn_or_masked_only_2_37_3`, red at the proof `test(oiran-api): proof 2.37.3`. Odd forms, a test pseudonym, a list and a proof object come out as `psn-<32 hex>`. `masqué`, a canonical value, the IMSI and `subscriber_pseudonym` are unchanged. No original value remains.
+- **Adapted tests (declared, stronger)**: `sessions_list_exposes_compact_identities_summary_from_vault`, the dataset-scoped `/identities` evidence test, and `prod_sessions_list_exposes_identities_from_items_when_vault_empty` (imei, m_tmsi). They now expect the exact re-pseudonymized value and check that the original value is absent.
 
 ## oiran-api 2.37.2 — a multi-occurrence temporary identity is never served in clear (review CLAUDE1, order #13 7404091075)
 
