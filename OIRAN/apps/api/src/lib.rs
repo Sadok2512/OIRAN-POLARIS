@@ -6465,8 +6465,7 @@ async fn sessions(State(state): State<AppState>, Query(query): Query<ListQuery>)
 /// opérations (fs::read callflow, parse JSON) restent sur un thread du
 /// pool bloquant tokio.
 fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Response> {
-    // PREUVE 2.41.4 — l'ancien chemin réinjecté ; retiré par la tête.
-    sessions_blocking_with(state, query, SessionsSanitize::PopulationTwice)
+    sessions_blocking_with(state, query, SessionsSanitize::Page)
 }
 
 /// 2.41.4 (cœur OIRAN-POLARIS #13 7421737961 ; mesure ANR2 7422073882 ;
