@@ -282,6 +282,7 @@ pub fn columns_catalog() -> Vec<Value> {
         col("qfi", "string", historical_live, false, "Last QFI seen (GTP-U)"),
         col("registration_setup_ms", "integer", historical_live, false, "Registration setup time"),
         col("pdu_setup_ms", "integer", historical_live, false, "PDU setup time"),
+        col("interface_events", "array", historical_live, false, "Events per interface {name, events}"),
         col(
             "user_plane_packets",
             "integer",

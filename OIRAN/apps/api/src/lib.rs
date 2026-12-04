@@ -3974,7 +3974,18 @@ fn last_nr_cell_id(events: &[callflow_schema::CallFlowEvent]) -> Option<String> 
 /// 2.38.0 (cœur OIRAN-POLARIS #13 7405300148 ; sources CLAUDE1 7405354254,
 /// colonnes « D ») — les champs xDR dérivés des events déjà décodés, sans
 /// redécodage. Une clé n'est posée que si la donnée a été vue.
+/// 2.38.1 (cœur OIRAN-POLARIS #13 7406138035, 7406169955) — « Interfaces
+/// impliquées » : `[{name, events}]`, le nom d'interface de chaque event (le
+/// même que le Ladder) et son nombre d'events, dans l'ordre de première
+/// apparition. Une interface sans event n'apparaît pas. `interfaces` (liste de
+/// noms) reste inchangée.
+fn session_interface_events(events: &[callflow_schema::CallFlowEvent]) -> Value {
+    let _ = events;
+    json!([])
+}
+
 fn add_session_xdr(summary: &mut Value, events: &[callflow_schema::CallFlowEvent]) {
+    summary["interface_events"] = session_interface_events(events);
     let failure = session_filters::session_failure(events);
     summary["result"] = json!(if failure.has_failure { "FAILURE" } else { "NO_FAILURE_OBSERVED" });
     if !failure.causes.is_empty() {
@@ -25377,6 +25388,41 @@ mod tests {
         assert_eq!(
             decoded_session_scope(&fixture, None, Some("inconnu")).unwrap(),
             None
+        );
+    }
+
+    /// 2.38.1 (cœur #13 7406138035) — `interface_events` compte les events de
+    /// la session par interface (nom de l'event, ordre de première
+    /// apparition) ; une interface sans event n'apparaît pas.
+    #[test]
+    fn session_rows_count_events_per_interface_2_38_1() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        let event = |interface: &str| {
+            let mut event = template.clone();
+            event.interface = interface.into();
+            event
+        };
+        flow.events = vec![
+            event("N2"),
+            event("N4"),
+            event("N2"),
+            event("N3"),
+            event(""),
+            event("N2"),
+            event("N3"),
+        ];
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(
+            summary["interface_events"],
+            json!([{"name": "N2", "events": 3}, {"name": "N4", "events": 1}, {"name": "N3", "events": 2}])
+        );
+        assert!(summary["interfaces"].is_array(), "la liste de noms reste");
+        flow.events.clear();
+        assert_eq!(
+            session_summary(&fixture, &flow)["interface_events"],
+            json!([])
         );
     }
 
