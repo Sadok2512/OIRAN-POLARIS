@@ -6752,7 +6752,9 @@ fn sessions_blocking_with(
             let start = (page - 1).saturating_mul(page_size);
             let mut data = Vec::with_capacity(page_size);
             for (mut summary, pending) in items.into_iter().skip(start).take(page_size) {
-                if let Some(pending) = pending {
+                // PREUVE 2.41.5 — divergence réinjectée : aucune décoration
+                // différée au-delà de la page 1.
+                if let Some(pending) = pending.filter(|_| page == 1) {
                     apply_pending_decoration(state, pending, &mut summary, &journey_index);
                 }
                 data.push(summary);
@@ -26598,6 +26600,92 @@ mod tests {
             (population, 1),
             "repli déclaré : tri sur un champ décoré"
         );
+    }
+    /// 2.41.5 (cœur #13 7422901557 §5) — parité de `/sessions` page d'abord
+    /// contre l'oracle du chemin historique, sur un jeu live de 30 sessions :
+    /// TOUTES les clés de premier niveau d'une ligne servie (décorées
+    /// comprises, par le repli), en sens croissant et `desc`, pages 1, 2
+    /// (milieu, non vide) et 3 de taille 10, plus `search` et le filtre
+    /// `interface` ; corps entier, `total` compris.
+    ///
+    /// `identities_status` est un état EN MÉMOIRE de l'hydratation (CLAUDE1
+    /// 7422933600) : l'oracle, qui décore toute la population, amorce
+    /// l'hydratation de chaque ligne ; la garde attend deux séries oracle
+    /// identiques, puis ne compare une page qu'entre deux oracles égaux.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_page_first_matches_the_legacy_path_on_thirty_rows_2_41_5() {
+        let (state, capture_root, _) =
+            continuous_sessions_fixture_2_21_165("sessions-parity-2-41-5", 30);
+        let run = |query: &Value, sanitize: SessionsSanitize| -> Vec<u8> {
+            let parsed: ListQuery = serde_json::from_value(query.clone()).unwrap();
+            serde_json::to_vec(&sessions_blocking_with(&state, &parsed, sanitize).unwrap()).unwrap()
+        };
+        let all = json!({"page_size": 100});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let mut previous = run(&all, SessionsSanitize::PopulationTwice);
+        let mut stable = 0;
+        while stable < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "oracle jamais stabilisé"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let current = run(&all, SessionsSanitize::PopulationTwice);
+            if current == previous {
+                stable += 1;
+            } else {
+                stable = 0;
+                previous = current;
+            }
+        }
+        let population: Value = serde_json::from_slice(&previous).unwrap();
+        assert_eq!(population["meta"]["total"], 30);
+        let keys: Vec<String> = population["data"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert!(keys.len() > 10, "clés de tri : {keys:?}");
+        let mut queries = Vec::new();
+        for key in keys.iter().map(String::as_str).chain([""]) {
+            for order in [None, Some("desc")] {
+                for page in [1, 2, 3] {
+                    let mut query = json!({"page": page, "page_size": 10});
+                    if !key.is_empty() {
+                        query["sort"] = json!(key);
+                    }
+                    if let Some(order) = order {
+                        query["order"] = json!(order);
+                    }
+                    queries.push(query);
+                }
+            }
+        }
+        queries.push(json!({"search": "5g-session-seq0000000001", "page_size": 10}));
+        queries.push(json!({"interface": "N2", "page": 2, "page_size": 10}));
+        let middle = run(&json!({"page": 2, "page_size": 10}), SessionsSanitize::Page);
+        let middle: Value = serde_json::from_slice(&middle).unwrap();
+        assert_eq!(
+            middle["data"].as_array().unwrap().len(),
+            10,
+            "page du milieu non vide"
+        );
+        for query in &queries {
+            let mut compared = false;
+            for _ in 0..3 {
+                let before = run(query, SessionsSanitize::PopulationTwice);
+                let page = run(query, SessionsSanitize::Page);
+                let after = run(query, SessionsSanitize::PopulationTwice);
+                if before == after {
+                    assert_eq!(page, before, "{query}");
+                    compared = true;
+                    break;
+                }
+            }
+            assert!(compared, "oracle instable pendant la comparaison : {query}");
+        }
+        fs::remove_dir_all(capture_root).ok();
     }
     /// 2.29.1 (cœur #13 7392670312 §3(c), CLAUDE1 7392690456) — `-Y` ne borne
     /// pas la lecture : tshark dissèque tout le fichier. `-c <rang>` l'arrête
