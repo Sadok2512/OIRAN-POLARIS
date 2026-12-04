@@ -57,11 +57,16 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
         }
         // 2.30.0 (A7) — NAS enfant rattaché : ses IE deviennent des champs du
         // NAS-PDU, après la garde d'empreinte ; la copie brute ne sort pas.
+        let ie_name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         if let Some(children) = item.as_object_mut().and_then(|map| map.remove("nas")) {
             let mut fields = item
                 .get("value")
                 .and_then(Value::as_str)
-                .and_then(parse_fields)
+                .and_then(|text| parse_fields_for(&ie_name, text))
                 .unwrap_or_default();
             for child in children.as_array().into_iter().flatten() {
                 fields.push(json!({"name": "NAS message", "value": child["message_name"]}));
@@ -88,7 +93,7 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
             if let Some(fields) = item
                 .get("value")
                 .and_then(Value::as_str)
-                .and_then(parse_fields)
+                .and_then(|text| parse_fields_for(&ie_name, text))
             {
                 item["fields"] = Value::Array(fields);
             }
@@ -159,6 +164,12 @@ fn version_below(version: &str, floor: (u64, u64, u64)) -> bool {
 /// `clé=valeur,clé=valeur` en champs. Un segment sans `=` est la suite de la
 /// valeur précédente (une virgule dans une valeur). Sans aucun `=` : `None`.
 pub(crate) fn parse_fields(text: &str) -> Option<Vec<Value>> {
+    parse_fields_for("", text)
+}
+
+/// 2.38.2 — `parse_fields` avec le nom de l'IE qui porte la valeur : un
+/// libellé dépend de la norme de l'IE (voir `label_for`).
+pub(crate) fn parse_fields_for(ie_name: &str, text: &str) -> Option<Vec<Value>> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     for part in text.split(',') {
         match part.split_once('=') {
@@ -182,7 +193,7 @@ pub(crate) fn parse_fields(text: &str) -> Option<Vec<Value>> {
             .into_iter()
             .map(|(name, value)| {
                 let mut field = json!({"name": name, "value": value});
-                if let Some(label) = label_for(&name, &value) {
+                if let Some(label) = label_for(ie_name, &name, &value) {
                     field["label"] = Value::String(label);
                 }
                 field
@@ -206,8 +217,16 @@ const RRC_ESTABLISHMENT_CAUSE: [&str; 10] = [
 ];
 
 /// (A2) énumérés étiquetés, (A3) horodatage NTP. Hors table : `None`.
-fn label_for(name: &str, value: &str) -> Option<String> {
+///
+/// 2.38.2 (cœur OIRAN-POLARIS #13 7406299982 §3) — la table est celle de NGAP
+/// (TS 38.413). L'IE S1AP `RRC-Establishment-Cause` (TS 36.413, autre
+/// énumération à partir de l'index 5) n'est pas étiquetée : `decoder-s1ap`
+/// publie `octet >> 3`, alors que l'énumération S1AP n'a que 3 bits de valeur
+/// après le bit d'extension (le décalage NGAP, 4 bits, est `>> 3`). Valeur
+/// brute seule tant que l'échelle n'est pas tranchée au décodeur.
+fn label_for(ie_name: &str, name: &str, value: &str) -> Option<String> {
     match name {
+        "rrc_establishment_cause" if ie_name == "RRC-Establishment-Cause" => None,
         "rrc_establishment_cause" => {
             let index = value.parse::<usize>().ok()?;
             RRC_ESTABLISHMENT_CAUSE
@@ -341,7 +360,7 @@ pub(crate) fn attach_nas_children(events: &mut [Value]) {
 /// 2.30.0 (audit CLAUDE1 7390436282 §4) — IE dont ni la valeur ni
 /// l'empreinte (`raw_sha256`) ne sortent : vecteurs et réponses
 /// d'authentification, EAP.
-fn withholds_fingerprint(name: &str) -> bool {
+pub(crate) fn withholds_fingerprint(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),

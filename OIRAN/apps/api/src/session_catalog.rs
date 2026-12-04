@@ -546,17 +546,9 @@ impl ProtocolTreeBuilder {
             event.message_name.clone(),
         );
         *self.message_counts.entry(key_msg.clone()).or_insert(0) += 1;
-        walk_ie_tree(&event.decoded_ie_tree, Vec::new(), &mut |path, ie_obj| {
-            let name = ie_obj.get("name").and_then(Value::as_str).unwrap_or("");
-            if crate::is_identity_label_pub(name) {
-                return; // jamais d'identité en clair dans l'arbre
-            }
-            let value = ie_obj.get("value").cloned().unwrap_or(Value::Null);
-            let decoded = ie_obj
-                .get("status")
-                .and_then(Value::as_str)
-                .map(|s| s == "DECODED")
-                .unwrap_or(false);
+        // 2.38.2 — feuilles exposables seulement (ni identité ni matériau de
+        // clé, sur tout le chemin), sous-champs `clé=valeur` compris.
+        for_each_exposable_leaf(&event.decoded_ie_tree, &mut |path, value, _label, decoded| {
             let path_joined = path.join("/");
             let key = (
                 event.interface.clone(),
@@ -566,9 +558,9 @@ impl ProtocolTreeBuilder {
             );
             let entry = self.params.entry(key.clone()).or_default();
             let seen_before = entry.observed_values.contains_key(
-                &classify_value(&value).1,
+                &classify_value(value).1,
             );
-            entry.observe(&value, decoded);
+            entry.observe(value, decoded);
             let distinct = self.distinct_seen.entry(key).or_insert(0);
             if !seen_before {
                 *distinct += 1;
@@ -706,6 +698,72 @@ where
     }
 }
 
+/// 2.38.2 (cœur OIRAN-POLARIS #13 7406299982 §5 ; audit CLAUDE1 7406364753
+/// (c)) — un segment de chemin exposable : ni identité (`is_identity_label`),
+/// ni matériau de clé ou d'authentification (la garde anti-clé de `/decoded`,
+/// `decoded_view::guard_trips`), ni IE d'authentification retenue par l'arbre
+/// lisible (`ie_tree::withholds_fingerprint`).
+fn segment_is_exposable(segment: &str) -> bool {
+    !(crate::is_identity_label_pub(segment)
+        || crate::decoded_view::guard_trips(segment, "")
+        || crate::ie_tree::withholds_fingerprint(segment))
+}
+
+/// 2.38.2 (audit (a) défauts 2 et 3, (c)) — parcourt les feuilles
+/// adressables d'un arbre d'IE : chaque IE (chemin de ses `name`), puis chaque
+/// sous-champ `IE/clé` d'une valeur `clé=valeur,…`, découpée par
+/// `ie_tree::parse_fields_for`, le découpage de l'arbre lisible, avec son
+/// libellé. Un chemin dont un segment n'est pas exposable, ou une valeur qui
+/// déclenche la garde anti-clé, n'est jamais visité. Seule source du
+/// catalogue, des critères, des exemples et des colonnes.
+fn for_each_exposable_leaf<F>(tree: &Value, visitor: &mut F)
+where
+    F: FnMut(&[String], &Value, Option<&str>, bool),
+{
+    walk_ie_tree(tree, Vec::new(), &mut |path, map| {
+        if !path.iter().all(|segment| segment_is_exposable(segment)) {
+            return;
+        }
+        let value = map.get("value").cloned().unwrap_or(Value::Null);
+        if value
+            .as_str()
+            .is_some_and(|text| crate::decoded_view::guard_trips("", text))
+        {
+            return;
+        }
+        let decoded = map
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| s == "DECODED")
+            .unwrap_or(false);
+        visitor(path, &value, None, decoded);
+        let ie_name = path.last().map(String::as_str).unwrap_or("");
+        let Some(fields) = value
+            .as_str()
+            .and_then(|text| crate::ie_tree::parse_fields_for(ie_name, text))
+        else {
+            return;
+        };
+        for field in &fields {
+            let Some(name) = field.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if !segment_is_exposable(name) {
+                continue;
+            }
+            let mut sub_path = path.to_vec();
+            sub_path.push(name.to_owned());
+            let sub_value = field.get("value").cloned().unwrap_or(Value::Null);
+            visitor(
+                &sub_path,
+                &sub_value,
+                field.get("label").and_then(Value::as_str),
+                decoded,
+            );
+        }
+    });
+}
+
 // =====================================================================
 // 2.19.1 — CRITERIA (POST /sessions/filter)
 // =====================================================================
@@ -765,17 +823,27 @@ pub fn evaluate_criterion(event: &CallFlowEvent, criterion: &FilterCriterion) ->
     }
     let matches = match &criterion.param_path {
         Some(path) => {
-            let path_segments: Vec<String> =
-                path.split('/').map(str::to_owned).filter(|s| !s.is_empty()).collect();
+            let path_segments: Vec<String> = path
+                .split('/')
+                .map(str::to_owned)
+                .filter(|s| !s.is_empty())
+                .collect();
             let mut found = false;
-            walk_ie_tree(&event.decoded_ie_tree, Vec::new(), &mut |ie_path, map| {
-                if ie_path == path_segments.as_slice() {
-                    let value = map.get("value").cloned().unwrap_or(Value::Null);
-                    if apply_op(&criterion.op, &value, criterion.value.as_ref(), criterion.values.as_deref()) {
+            for_each_exposable_leaf(
+                &event.decoded_ie_tree,
+                &mut |ie_path, value, _label, _decoded| {
+                    if ie_path == path_segments.as_slice()
+                        && apply_op(
+                            &criterion.op,
+                            value,
+                            criterion.value.as_ref(),
+                            criterion.values.as_deref(),
+                        )
+                    {
                         found = true;
                     }
-                }
-            });
+                },
+            );
             found
         }
         None => {
@@ -889,6 +957,10 @@ pub struct ColumnField {
 #[derive(Debug, Clone)]
 pub struct ColumnFieldResult {
     pub value: Value,
+    /// 2.38.2 — libellé de l'arbre lisible (`3 (mo-Signalling)`) : une chaîne
+    /// pour `first`/`last`, un tableau aligné sur `value` pour `all`/`distinct`,
+    /// `null` sans libellé connu et pour `count`.
+    pub label: Value,
     pub proof: Vec<CriterionHit>,
 }
 
@@ -902,7 +974,7 @@ pub fn evaluate_field_on_session(
         .map(str::to_owned)
         .filter(|s| !s.is_empty())
         .collect();
-    let mut hits: Vec<(String, u64, String, Value)> = Vec::new();
+    let mut hits: Vec<(String, u64, String, Value, Value)> = Vec::new();
     for event in events {
         if event.interface != field.interface || event.protocol != field.protocol {
             continue;
@@ -912,33 +984,35 @@ pub fn evaluate_field_on_session(
                 continue;
             }
         }
-        walk_ie_tree(&event.decoded_ie_tree, Vec::new(), &mut |ie_path, map| {
-            if ie_path == path_segments.as_slice() {
-                let value = map.get("value").cloned().unwrap_or(Value::Null);
-                let seq = event
-                    .packet_references
-                    .first()
-                    .map(|pr| pr.packet_number)
-                    .unwrap_or(0);
-                hits.push((
-                    event.capture_id.clone(),
-                    seq,
-                    event.event_id.clone(),
-                    value,
-                ));
-            }
-        });
+        for_each_exposable_leaf(
+            &event.decoded_ie_tree,
+            &mut |ie_path, value, label, _decoded| {
+                if ie_path == path_segments.as_slice() {
+                    let seq = event
+                        .packet_references
+                        .first()
+                        .map(|pr| pr.packet_number)
+                        .unwrap_or(0);
+                    hits.push((
+                        event.capture_id.clone(),
+                        seq,
+                        event.event_id.clone(),
+                        value.clone(),
+                        label.map_or(Value::Null, |label| Value::String(label.to_owned())),
+                    ));
+                }
+            },
+        );
     }
     if hits.is_empty() {
         return Some(ColumnFieldResult {
             value: Value::Null,
+            label: Value::Null,
             proof: Vec::new(),
         });
     }
     // Ordre canonique : (capture_id, seq, event_id).
-    hits.sort_by(|a, b| {
-        a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
-    });
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let pick_proof = |i: usize| CriterionHit {
         criterion_index: 0,
         event_id: hits[i].2.clone(),
@@ -948,26 +1022,50 @@ pub fn evaluate_field_on_session(
     let result = match field.mode.as_str() {
         "last" => ColumnFieldResult {
             value: hits.last().map(|h| h.3.clone()).unwrap_or(Value::Null),
+            label: hits.last().map(|h| h.4.clone()).unwrap_or(Value::Null),
             proof: vec![pick_proof(hits.len() - 1)],
         },
         "first" => ColumnFieldResult {
             value: hits.first().map(|h| h.3.clone()).unwrap_or(Value::Null),
+            label: hits.first().map(|h| h.4.clone()).unwrap_or(Value::Null),
             proof: vec![pick_proof(0)],
         },
         "all" => {
             let values: Vec<Value> = hits.iter().map(|h| h.3.clone()).collect();
+            let labels: Vec<Value> = hits.iter().map(|h| h.4.clone()).collect();
             let proofs: Vec<CriterionHit> = (0..hits.len()).map(pick_proof).collect();
             ColumnFieldResult {
                 value: Value::Array(values),
+                label: Value::Array(labels),
                 proof: proofs,
+            }
+        }
+        // 2.38.2 (audit CLAUDE1 7406364753 (b)) — valeurs uniques dans l'ordre
+        // d'apparition ; la preuve garde chaque event qui a contribué.
+        "distinct" => {
+            let mut seen = BTreeSet::new();
+            let mut values = Vec::new();
+            let mut labels = Vec::new();
+            for hit in &hits {
+                if seen.insert(classify_value(&hit.3).1) {
+                    values.push(hit.3.clone());
+                    labels.push(hit.4.clone());
+                }
+            }
+            ColumnFieldResult {
+                value: Value::Array(values),
+                label: Value::Array(labels),
+                proof: (0..hits.len()).map(pick_proof).collect(),
             }
         }
         "count" => ColumnFieldResult {
             value: Value::from(hits.len()),
+            label: Value::Null,
             proof: (0..hits.len()).map(pick_proof).collect(),
         },
         _ => ColumnFieldResult {
             value: Value::Null,
+            label: Value::Null,
             proof: Vec::new(),
         },
     };
@@ -985,9 +1083,9 @@ pub fn validate_fields(fields: &[ColumnField]) -> Result<(), String> {
         if f.param_path.is_empty() {
             return Err(format!("fields[{i}].param_path is required"));
         }
-        if !matches!(f.mode.as_str(), "last" | "first" | "all" | "count") {
+        if !matches!(f.mode.as_str(), "last" | "first" | "all" | "distinct" | "count") {
             return Err(format!(
-                "fields[{i}].mode must be one of last|first|all|count"
+                "fields[{i}].mode must be one of last|first|all|distinct|count"
             ));
         }
     }
@@ -998,14 +1096,18 @@ pub fn validate_fields(fields: &[ColumnField]) -> Result<(), String> {
 /// — un chemin `IE/…/champ` est exposable s'il ne nomme ni une identité ni un
 /// matériau de clé ou d'authentification.
 pub fn param_path_is_exposable(param_path: &str) -> bool {
-    let _ = param_path;
-    true
+    param_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .all(segment_is_exposable)
 }
 
 /// 2.38.2 — premier champ demandé dont le chemin n'est pas exposable.
 pub fn unexposable_field(fields: &[ColumnField]) -> Option<String> {
-    let _ = fields;
-    None
+    fields
+        .iter()
+        .position(|field| !param_path_is_exposable(&field.param_path))
+        .map(|index| format!("fields[{index}].param_path is not exposable"))
 }
 
 pub fn criterion_hit_to_json(hit: &CriterionHit) -> Value {
@@ -1024,18 +1126,41 @@ pub fn criterion_hit_to_json(hit: &CriterionHit) -> Value {
 /// Classe un match sur le nom (message ou paramètre). Pertinence
 /// décroissante : exact (1000), préfixe (500), contient (100). Comparaison
 /// insensible à la casse ; la casse d'origine est préservée pour l'affichage.
+///
+/// 2.38.2 (audit CLAUDE1 7406364753 (a) défaut 1) — comparaison sur la forme
+/// normalisée (alphanumérique, minuscules) : « establishment cause » trouve
+/// `RRC-Establishment-Cause` et `RRCEstablishmentCause`. À défaut, tous les
+/// mots de la saisie présents dans le nom (50).
 fn relevance_score(haystack: &str, needle: &str) -> i32 {
-    let hay = haystack.to_ascii_lowercase();
-    let n = needle.to_ascii_lowercase();
+    let hay = normalized_search_label(haystack);
+    let words: Vec<String> = needle
+        .split(char::is_whitespace)
+        .map(normalized_search_label)
+        .filter(|word| !word.is_empty())
+        .collect();
+    if hay.is_empty() || words.is_empty() {
+        return 0;
+    }
+    let n = words.concat();
     if hay == n {
         1000
     } else if hay.starts_with(&n) {
         500
     } else if hay.contains(&n) {
         100
+    } else if words.iter().all(|word| hay.contains(word.as_str())) {
+        50
     } else {
         0
     }
+}
+
+fn normalized_search_label(value: &str) -> String {
+    value
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
 }
 
 /// Résultat d'un `/sessions/catalog/search`. Matches sur message
@@ -1205,11 +1330,14 @@ where
                 continue;
             }
             let mut found = false;
-            walk_ie_tree(&event.decoded_ie_tree, Vec::new(), &mut |ie_path, _map| {
-                if ie_path == path_segments.as_slice() {
-                    found = true;
-                }
-            });
+            for_each_exposable_leaf(
+                &event.decoded_ie_tree,
+                &mut |ie_path, _value, _label, _decoded| {
+                    if ie_path == path_segments.as_slice() {
+                        found = true;
+                    }
+                },
+            );
             if !found {
                 continue;
             }
@@ -1259,6 +1387,7 @@ pub fn field_result_to_json(field: &ColumnField, result: &ColumnFieldResult) -> 
         "param_path": field.param_path,
         "mode": field.mode,
         "value": result.value,
+        "label": result.label,
         "proof": proof,
     })
 }

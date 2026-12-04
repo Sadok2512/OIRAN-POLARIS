@@ -1,5 +1,27 @@
 # Changelog
 
+## oiran-api 2.38.2 — protocol columns: any field of any message, sub-fields, labels, distinct, anti-key guard (order #13 7406299982; audit CLAUDE1 7406364753)
+
+- **Request** (Sadok): add any field of any message of any protocol as a session column, for example S1AP · InitialUEMessage · RRC Establishment Cause. Stacked on 2.38.1 `9d46a9a`.
+- **Search** (`GET /sessions/catalog/search`, audit (a) defect 1): names are compared in normalised form (alphanumeric, lower case), so « establishment cause » finds `RRC-Establishment-Cause` (S1AP) and `RRCEstablishmentCause` (NGAP). A name that contains every word of the query scores 50.
+- **Sub-fields** (audit (a) defect 2): every `key=value,…` value is also split into addressable `IE/key` paths, using the readable tree's own split (`ie_tree::parse_fields_for`). Examples: `RRCEstablishmentCause/rrc_establishment_cause`, `UserLocationInformation/tac`.
+  - The new helper `for_each_exposable_leaf` is the single source for the catalog, the filter criteria, the parameter examples and the columns.
+- **Labels** (audit (a) defect 3): a column field carries `label`, the readable tree's label, for example `3 (mo-Signalling)`.
+  - `label` is a string for `first` / `last`, an array aligned on `value` for `all` / `distinct`, and `null` for `count` or when no label is known.
+  - `value` stays the raw value.
+- **`distinct` mode** (audit (b)): unique values in order of first appearance. The proof keeps every event that contributed.
+- **Anti-key guard** (order §5, audit (c)): a path is exposable only if none of its segments is an identity (`is_identity_label`), key or authentication material (`decoded_view::guard_trips`, the guard of `/decoded`: RAND, AUTN, RES/RES*, XRES, HXRES*, KAUSF, KSEAF, KAMF, KASME, KgNB/KeNB, CK, IK, NH…), or an authentication IE withheld by the readable tree (`withholds_fingerprint`). A value that trips the guard is skipped too.
+  - Such paths never enter the catalog, the search or a criterion.
+  - `POST /sessions/columns` and `GET /sessions/catalog/param` refuse them with **400 `FIELD_NOT_EXPOSABLE`**, never an empty value.
+  - Identities are refused, not pseudonymised (CLAUDE1's recommendation).
+- **S1AP RRC establishment cause, not labelled, OPEN**: the label table is TS 38.413 (NGAP). The S1AP enumeration (TS 36.413) differs from index 5, and `decoder-s1ap` publishes `octet >> 3`, as NGAP does. With 5 root values, the S1AP value takes 3 bits after the extension bit, so the published number would be twice the index (mo-Signalling `0x30` → 6).
+  - The S1AP IE stays raw, in the tree and in the columns.
+  - Before 2.38.2 the tree labelled it with the NGAP table, which this version removes.
+  - The decoder scale is for the cœur to decide (lab evidence and a `decoder-s1ap` lot).
+- **Guards**, red at the proof `proof 2.38.2`:
+  - `session_catalog::tests`: `catalog_search_finds_establishment_cause_in_s1ap_and_ngap_2_38_2`, `protocol_column_on_a_sub_field_serves_value_and_label_2_38_2`, `protocol_column_distinct_deduplicates_in_order_2_38_2` and `key_material_and_identities_never_reach_catalog_or_columns_2_38_2`;
+  - the router test `protocol_columns_refuse_key_material_and_identities_2_38_2`.
+
 ## oiran-api 2.38.1 — « Interfaces impliquées »: events per interface on every session row (order #13 7406138035, 7406169955)
 
 - **Request** (Sadok): an « Interfaces impliquées » column in the xDR view, right after RAT, with the number of events per interface.

@@ -7364,6 +7364,14 @@ async fn sessions_catalog_param(
             );
         }
     }
+    // 2.38.2 (cœur #13 7406299982 §5) — même refus que `/sessions/columns`.
+    if !session_catalog::param_path_is_exposable(&query.param_path) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "FIELD_NOT_EXPOSABLE",
+            "`param_path` names an identity or key material",
+        );
+    }
     let empty_set = std::collections::BTreeSet::<String>::new();
     let builder = build_protocol_tree(&state, &empty_set, &empty_set, None, None, None);
     let mut body = match session_catalog::lookup_param(
@@ -7614,6 +7622,12 @@ fn sessions_columns_blocking(
     // 2.19.1 — valider les fields PROTOCOLAIRES.
     if let Err(msg) = session_catalog::validate_fields(&request.fields) {
         return api_error(StatusCode::BAD_REQUEST, "INVALID_FIELD", &msg);
+    }
+    // 2.38.2 (cœur OIRAN-POLARIS #13 7406299982 §5 ; audit CLAUDE1
+    // 7406364753 (c)) — un chemin d'identité ou de matériau de clé est refusé,
+    // jamais servi vide.
+    if let Some(msg) = session_catalog::unexposable_field(&request.fields) {
+        return api_error(StatusCode::BAD_REQUEST, "FIELD_NOT_EXPOSABLE", &msg);
     }
     if (request.session_ids.is_empty() && request.pairs.is_empty())
         || (!request.pairs.is_empty() && (!request.session_ids.is_empty() || request.dataset_id.is_some()))
