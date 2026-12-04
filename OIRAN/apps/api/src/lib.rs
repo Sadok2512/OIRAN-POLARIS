@@ -2845,12 +2845,37 @@ fn dashboard_body(body: &[u8]) -> Result<Value, Response> {
     })
 }
 
+/// 2.41.2 (CLAUDE1 OIRAN-POLARIS #13 7416935750 §2) — le magasin tient un
+/// `std::sync::Mutex` pendant la sérialisation, `sync_all` et `rename` : ses
+/// appels passent par `spawn_blocking`, jamais sur un worker tokio.
+async fn dashboard_blocking(
+    state: AppState,
+    success: StatusCode,
+    call: impl FnOnce(&dashboards::DashboardStore) -> Result<Value, dashboards::DashboardError>
+        + Send
+        + 'static,
+) -> Response {
+    // PREUVE 2.41.2 — appel direct sur le worker tokio (2.41.0).
+    if dashboards::PREUVE_2_41_2 {
+        return dashboard_response(call(&state.inner.dashboards), success);
+    }
+    tokio::task::spawn_blocking(move || dashboard_response(call(&state.inner.dashboards), success))
+        .await
+        .unwrap_or_else(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DASHBOARD_FAILED",
+                "dashboard handler panicked",
+            )
+        })
+}
+
 async fn dashboards_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let role = match dashboard_role(&state, &headers) {
         Ok(role) => role,
         Err(response) => return response,
     };
-    dashboard_response(state.inner.dashboards.list(role), StatusCode::OK)
+    dashboard_blocking(state, StatusCode::OK, move |store| store.list(role)).await
 }
 
 async fn dashboards_get(
@@ -2862,7 +2887,7 @@ async fn dashboards_get(
         Ok(role) => role,
         Err(response) => return response,
     };
-    dashboard_response(state.inner.dashboards.get(role, &id), StatusCode::OK)
+    dashboard_blocking(state, StatusCode::OK, move |store| store.get(role, &id)).await
 }
 
 async fn dashboards_create(
@@ -2881,10 +2906,10 @@ async fn dashboards_create(
         Ok(value) => value,
         Err(response) => return response,
     };
-    dashboard_response(
-        state.inner.dashboards.create(role, &value),
-        StatusCode::CREATED,
-    )
+    dashboard_blocking(state, StatusCode::CREATED, move |store| {
+        store.create(role, &value)
+    })
+    .await
 }
 
 async fn dashboards_update(
@@ -2904,10 +2929,10 @@ async fn dashboards_update(
         Ok(value) => value,
         Err(response) => return response,
     };
-    dashboard_response(
-        state.inner.dashboards.update(role, &id, &value),
-        StatusCode::OK,
-    )
+    dashboard_blocking(state, StatusCode::OK, move |store| {
+        store.update(role, &id, &value)
+    })
+    .await
 }
 async fn create_probe(
     State(state): State<AppState>,
@@ -12794,6 +12819,134 @@ mod tests {
             .unwrap();
         assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
     }
+    /// 2.41.2 — un état de test avec les jetons Operator et Administrator.
+    fn dashboards_state(label: &str) -> AppState {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut config = test_config(root, label);
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        config.administrator_token_sha256 = Some(sha256_hex(b"test-admin-token"));
+        AppState::load(config).unwrap()
+    }
+
+    /// 2.41.2 — une écriture `/dashboards` avec bearer et preuve CSRF.
+    fn dashboard_write(method: &str, uri: &str, token: &str, body: Value) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                CSRF_HEADER,
+                sha256_hex(format!("oiran-csrf-v1:{token}").as_bytes()),
+            )
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn dashboard_fixture(name: &str, visibility: &str) -> Value {
+        json!({"name": name, "visibility": visibility, "widgets": [{
+            "kpi": "kpi.sessions.total", "step_s": 60, "window_s": 3600,
+            "layout": {"x": 0, "y": 0, "w": 6, "h": 4}}]})
+    }
+
+    /// 2.41.2 (CLAUDE1 7416935750 §1) — par le vrai routeur : un `PUT` de
+    /// l'Operator sur le tableau partagé de l'Administrator donne 403 et ne
+    /// change rien.
+    #[tokio::test]
+    async fn operator_cannot_rewrite_an_administrator_dashboard_2_41_2() {
+        let app = router(dashboards_state("dashboards-owner"), None);
+        let created = app
+            .clone()
+            .oneshot(dashboard_write(
+                "POST",
+                "/api/v1/dashboards",
+                "test-admin-token",
+                dashboard_fixture("admin", "shared"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = json_body(created).await["data"].clone();
+        let id = created["id"].as_str().unwrap().to_owned();
+        let mut hide = dashboard_fixture("admin", "private");
+        hide["revision"] = json!(1);
+        let refused = app
+            .clone()
+            .oneshot(dashboard_write(
+                "PUT",
+                &format!("/api/v1/dashboards/{id}"),
+                "test-operator-token",
+                hide,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json_body(refused).await["error"]["code"],
+            "DASHBOARD_NOT_OWNER"
+        );
+        let after = app
+            .clone()
+            .oneshot(operator_get(&format!("/api/v1/dashboards/{id}")))
+            .await
+            .unwrap();
+        assert_eq!(json_body(after).await["data"], created);
+    }
+
+    /// 2.41.2 (CLAUDE1 7416935750 §2 ; règle 2026-11-17) — par le vrai
+    /// routeur, sur un runtime à un seul thread : une écriture lente (verrou
+    /// tenu) ne bloque pas un `GET /health` concurrent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_dashboard_write_does_not_block_health_2_41_2() {
+        let state = dashboards_state("dashboards-blocking");
+        let app = router(state.clone(), None);
+        let created = app
+            .clone()
+            .oneshot(dashboard_write(
+                "POST",
+                "/api/v1/dashboards",
+                "test-operator-token",
+                dashboard_fixture("slow", "private"),
+            ))
+            .await
+            .unwrap();
+        let id = json_body(created).await["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        state
+            .inner
+            .dashboards
+            .write_delay_ms
+            .store(1_500, std::sync::atomic::Ordering::SeqCst);
+        let mut save = dashboard_fixture("slow v2", "private");
+        save["revision"] = json!(1);
+        let started = std::time::Instant::now();
+        let slow = tokio::spawn(app.clone().oneshot(dashboard_write(
+            "PUT",
+            &format!("/api/v1/dashboards/{id}"),
+            "test-operator-token",
+            save,
+        )));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let health = app
+            .clone()
+            .oneshot(req("/api/v1/health", true))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_000),
+            "health waited {elapsed:?} behind a dashboard write"
+        );
+        assert_eq!(slow.await.unwrap().unwrap().status(), StatusCode::OK);
+    }
+
     /// 2.14.11 (ANR1 #10 6860508699) — garde RAII pour supprimer un
     /// répertoire test MÊME si le test panic. `remove_dir_all` en fin
     /// de fonction ne suffit pas : un `assert!` qui saute laisse 3 GiB

@@ -30,6 +30,9 @@ pub(crate) const MAX_ACTIVE: usize = 200;
 pub(crate) const MAX_TOTAL: usize = 1_000;
 pub(crate) const MAX_WIDGETS: usize = 24;
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
+/// 2.41.2 (CLAUDE1 OIRAN-POLARIS #13 7416935750 §2) — taille sérialisée du
+/// magasin : borne le clone et le `fsync` de chaque écriture.
+pub(crate) const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NAME_CHARS: usize = 80;
 const MAX_DESCRIPTION_CHARS: usize = 500;
 const MAX_TITLE_CHARS: usize = 80;
@@ -83,7 +86,11 @@ pub(crate) struct DashboardStore {
     /// Garde : fait échouer la prochaine écriture APRÈS la création du
     /// temporaire (le nettoyage est exercé, y compris sous root).
     #[cfg(test)]
-    fail_next_write: std::sync::atomic::AtomicBool,
+    pub(crate) fail_next_write: std::sync::atomic::AtomicBool,
+    /// Garde 2.41.2 : une écriture lente (ms), verrou tenu, pour prouver que
+    /// les routes ne bloquent pas un worker tokio.
+    #[cfg(test)]
+    pub(crate) write_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl DashboardStore {
@@ -105,6 +112,8 @@ impl DashboardStore {
             state: Mutex::new(state),
             #[cfg(test)]
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            write_delay_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -219,6 +228,16 @@ impl DashboardStore {
             else {
                 return Err(not_found());
             };
+            // 2.41.2 (CLAUDE1 7416935750 §1) — écrire = rôle propriétaire ou
+            // Administrator ; voir un tableau partagé ne donne pas le droit
+            // de le modifier, l'archiver ou le rendre privé.
+            if !can_write(&dashboards[index], role) {
+                return Err(error(
+                    403,
+                    "DASHBOARD_NOT_OWNER",
+                    "only the owner role or an Administrator can save this dashboard",
+                ));
+            }
             let current = dashboards[index]["revision"].as_u64().unwrap_or(0);
             if input.revision != Some(current) {
                 return Err(error(
@@ -264,14 +283,42 @@ impl DashboardStore {
     /// intact et le temporaire est supprimé.
     fn persist(&self, dashboards: &[Value]) -> Result<(), DashboardError> {
         let document = json!({"schema_version": SCHEMA_VERSION, "dashboards": dashboards});
+        let bytes = serde_json::to_vec_pretty(&document)
+            .map_err(|message| error(503, "DASHBOARD_STORE_WRITE_FAILED", message.to_string()))?;
+        if bytes.len() > MAX_STORE_BYTES {
+            return Err(error(
+                409,
+                "DASHBOARD_STORE_FULL",
+                format!("the dashboard store is limited to {MAX_STORE_BYTES} bytes"),
+            ));
+        }
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_millis(
+            self.write_delay_ms
+                .load(std::sync::atomic::Ordering::SeqCst),
+        ));
         #[cfg(test)]
         let fail = self
             .fail_next_write
             .swap(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(not(test))]
         let fail = false;
-        write_atomic(&self.path, &document, fail)
+        write_atomic(&self.path, &bytes, fail)
             .map_err(|message| error(503, "DASHBOARD_STORE_WRITE_FAILED", message))
+    }
+}
+
+/// PREUVE 2.41.2 — le comportement 2.41.0 réinjecté ; retiré par la tête.
+pub(crate) const PREUVE_2_41_2: bool = true;
+
+fn can_write(dashboard: &Value, role: OwnerRole) -> bool {
+    // PREUVE 2.41.2 — écrire = voir.
+    if PREUVE_2_41_2 {
+        return true;
+    }
+    match role {
+        OwnerRole::Administrator => true,
+        OwnerRole::Operator => dashboard["owner_role"] == "operator",
     }
 }
 
@@ -601,7 +648,7 @@ fn uuid_v4() -> Result<String, DashboardError> {
     ))
 }
 
-fn write_atomic(path: &Path, document: &Value, fail_after_temporary: bool) -> Result<(), String> {
+fn write_atomic(path: &Path, bytes: &[u8], fail_after_temporary: bool) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "dashboard store has no parent directory".to_owned())?;
@@ -616,7 +663,6 @@ fn write_atomic(path: &Path, document: &Value, fail_after_temporary: bool) -> Re
         now_ns()
     ));
     let result = (|| -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(document).map_err(|error| error.to_string())?;
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -626,7 +672,7 @@ fn write_atomic(path: &Path, document: &Value, fail_after_temporary: bool) -> Re
         if fail_after_temporary {
             return Err("injected write failure".to_owned());
         }
-        file.write_all(&bytes).map_err(|error| error.to_string())?;
+        file.write_all(bytes).map_err(|error| error.to_string())?;
         file.write_all(b"\n").map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
@@ -761,6 +807,26 @@ mod tests {
             store.list(OwnerRole::Operator).unwrap()[0]["id"],
             id.as_str()
         );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 2.41.2 (CLAUDE1 7416935750 §1) — l'Operator voit le tableau partagé de
+    /// l'Administrator mais ne peut ni le modifier ni le rendre privé.
+    #[test]
+    fn only_the_owner_role_or_an_administrator_writes_2_41_2() {
+        let path = temporary_store("owner");
+        let store = DashboardStore::load(path.clone());
+        let created = store
+            .create(OwnerRole::Administrator, &body("admin", "shared"))
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        let before = fs::read(&path).unwrap();
+        let mut hide = body("admin", "private");
+        hide["revision"] = json!(1);
+        let refused = store.update(OwnerRole::Operator, &id, &hide).unwrap_err();
+        assert_eq!((refused.status, refused.code), (403, "DASHBOARD_NOT_OWNER"));
+        assert_eq!(fs::read(&path).unwrap(), before, "rien n'est écrit");
+        assert_eq!(store.get(OwnerRole::Operator, &id).unwrap(), created);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
