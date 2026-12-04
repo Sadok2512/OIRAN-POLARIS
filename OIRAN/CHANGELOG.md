@@ -1,5 +1,19 @@
 # Changelog
 
+## oiran-api 2.38.5 — NAS causes on N2 take their NAS domain (CLAUDE1 #13 7411612242; order 7411640083 §1)
+
+- **Defect of 2.38.4** (FAIL by CLAUDE1): on the lab, a NAS event that is a child of NGAP has `interface: "N2"` and `protocol: "NAS-5GSM"`. It carries the IE **« 5GSM cause »** (with a space) next to the flattened identifier `5gsm_cause`.
+  - `extract_causes` only recognised `5gsm_cause` or `5gsm-cause`. « 5GSM cause » therefore fell into the generic « …cause » rule, with the interface's domain (`domain_for("N2", …)` = NGAP).
+  - `("NGAP", "36")` is not in the NGAP table, so 5GSM #36 regular deactivation **stayed a failure cause** (`failure_causes`, `failure_step`).
+- **Fix**:
+  - the IE name is normalised (lower case, spaces and hyphens to `_`) before the 5GMM, 5GSM, EMM and ESM tests, so « 5GSM cause » becomes `5gsm_cause`;
+  - `domain_for` takes the domain from the **served protocol first**: `NAS-5GSM` → 5GSM, `NAS-5GMM` / `NAS-5GS-MM` → 5GMM, `NAS-EPS-SM` → ESM, `NAS-EPS-MM` → EMM. Only then does it fall back to the interface rules.
+  - **Declared**: a NAS cause on N2 or S1-MME is no longer filed under NGAP or S1AP. The causes index (« Cause » filter) shows it under its NAS domain.
+- **Version, declared**: the order asked for a new 2.38.4 head. It is **2.38.5**, under the rule « one code commit = one version », since 2.38.4 `d0ae3a8` was already pushed. 2.38.5 contains 2.38.4.
+- **Guard** `session_filters::tests::nas_causes_on_n2_take_their_nas_domain_2_38_5`, red at the proof `proof 2.38.5` (on `d0ae3a8`):
+  - the lab's shape (N2, `NAS-5GSM`, « 5GSM cause » and `5gsm_cause`) with #36 gives no cause and no step, and #26 gives `("5GSM", "26")`;
+  - for each NAS protocol, the domain comes from the protocol.
+
 ## oiran-api 2.38.4 — normal-end causes are not failures (order #13 7409601595 §2)
 
 - **Order**: stacked on 2.38.3 `80b70d9`, pushed after its pose.

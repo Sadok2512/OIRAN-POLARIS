@@ -675,14 +675,17 @@ fn extract_causes(
             continue;
         }
         let value = ie.get("value").and_then(Value::as_str).unwrap_or("");
-        let lower = name.to_ascii_lowercase();
-        let (domain, raw_value) = if lower.contains("5gmm-cause") || lower.contains("5gmm_cause") {
+        // 2.38.5 (CLAUDE1 OIRAN-POLARIS #13 7411612242 ; cœur 7411640083 §1) —
+        // nom normalisé : minuscules, espaces et tirets en `_`. L'IE NAS
+        // publiée « 5GSM cause » (avec une espace) devient `5gsm_cause`.
+        let lower = name.to_ascii_lowercase().replace([' ', '-'], "_");
+        let (domain, raw_value) = if lower.contains("5gmm_cause") {
             ("5GMM".to_string(), value.to_string())
-        } else if lower.contains("5gsm-cause") || lower.contains("5gsm_cause") {
+        } else if lower.contains("5gsm_cause") {
             ("5GSM".to_string(), value.to_string())
-        } else if lower.contains("emm-cause") || lower.contains("emm_cause") {
+        } else if lower.contains("emm_cause") {
             ("EMM".to_string(), value.to_string())
-        } else if lower.contains("esm-cause") || lower.contains("esm_cause") {
+        } else if lower.contains("esm_cause") {
             ("ESM".to_string(), value.to_string())
         } else if lower.contains("http") && lower.contains("status") {
             ("SBI".to_string(), value.to_string())
@@ -700,7 +703,18 @@ fn extract_causes(
     out
 }
 
+/// 2.38.5 (cœur OIRAN-POLARIS #13 7411640083 §1) — le domaine d'une cause NAS
+/// vient du protocole servi, avant l'interface : un event NAS enfant de NGAP
+/// arrive sur N2 (ou S1-MME) avec `NAS-5GSM`, `NAS-5GMM`, `NAS-EPS-SM`…, et
+/// sa cause n'est jamais une cause NGAP ou S1AP.
 fn domain_for(interface: &str, protocol: &str) -> &'static str {
+    match protocol {
+        "NAS-5GSM" => return "5GSM",
+        "NAS-5GMM" | "NAS-5GS-MM" => return "5GMM",
+        "NAS-EPS-SM" => return "ESM",
+        "NAS-EPS-MM" => return "EMM",
+        _ => {}
+    }
     match (interface, protocol) {
         (_, "NGAP") | ("N2", _) => "NGAP",
         (_, "S1AP") | ("S1-MME", _) => "S1AP",
