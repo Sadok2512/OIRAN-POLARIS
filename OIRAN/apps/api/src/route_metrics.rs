@@ -14,9 +14,6 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// PREUVE 2.41.3 — l'instrumentation absente ; retiré par la tête.
-pub(crate) const PREUVE_2_41_3: bool = true;
-
 /// Les compteurs d'UNE requête.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RequestStats {
@@ -111,10 +108,6 @@ thread_local! {
 
 /// Ajoute à la requête mesurée en cours, s'il y en a une.
 pub(crate) fn record(update: impl FnOnce(&mut RequestStats)) {
-    // PREUVE 2.41.3 — aucune instrumentation (comportement 2.41.2).
-    if PREUVE_2_41_3 {
-        return;
-    }
     CURRENT.with(|current| {
         if let Some(stats) = current.borrow_mut().as_mut() {
             update(stats);

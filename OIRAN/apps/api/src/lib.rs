@@ -2434,8 +2434,7 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Json<Valu
     // Déport dans spawn_blocking pour ne pas bloquer le runtime async.
     tokio::task::spawn_blocking(move || {
         let Json(mut value) = metrics_blocking(&state);
-        // PREUVE 2.41.3 — rien n'est servi sur `/metrics`.
-        if operator && !route_metrics::PREUVE_2_41_3 {
+        if operator {
             if let Some(object) = value.as_object_mut() {
                 object.insert(
                     "session_routes".into(),
