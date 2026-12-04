@@ -37,6 +37,10 @@ pub enum IdentityKind {
     GutiOrFiveGsTmsi,
     /// S-TMSI LTE. Label décodeur : `s1ap-s-tmsi`.
     STmsi,
+    /// 2.32.0 (cœur #13 7396229645 S7, audit CLAUDE1 7396196243) — MSISDN /
+    /// GPSI : SBI (`gpsi-msisdn`, `msisdn-<chiffres>`) et SIP (chiffres,
+    /// domaine abonné).
+    MsisdnOrGpsi,
 }
 
 impl IdentityKind {
@@ -46,7 +50,24 @@ impl IdentityKind {
             Self::ImeiOrPei => "masked-imeisv",
             Self::GutiOrFiveGsTmsi => "five-g-s-tmsi",
             Self::STmsi => "s1ap-s-tmsi",
+            Self::MsisdnOrGpsi => "gpsi-msisdn",
         }
+    }
+
+    /// 2.32.0 — les pseudonymes que les DÉCODEURS produisent pour la saisie,
+    /// sous leur forme canonique. Plusieurs candidats se combinent en OU. La
+    /// saisie n'est jamais rendue ni journalisée ; une forme invalide donne
+    /// `IDENTITY_VALUE_INVALID`.
+    pub fn candidate_pseudonyms(
+        self,
+        key: &event_schema::PseudonymKey,
+        value: &str,
+    ) -> Result<Vec<String>, &'static str> {
+        Ok(vec![event_schema::pseudonym(
+            key,
+            self.pseudo_domain(),
+            value.as_bytes(),
+        )])
     }
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -1064,5 +1085,103 @@ mod tests {
         assert!(!is_pseudonym_token("psn-1234"));
         assert!(!is_pseudonym_token(&a.to_ascii_uppercase()));
         assert!(!is_pseudonym_token(&format!("{a}0")));
+    }
+
+    /// 2.32.0 (cœur OIRAN-POLARIS #13 7396229645 S7, audit CLAUDE1 7396196243) —
+    /// IMEI / PEI et MSISDN / GPSI : la saisie prend la forme que le décodeur
+    /// SBI pseudonymise (domaines exportés par `decoder-sbi`), plus le domaine
+    /// abonné du SIP pour le MSISDN.
+    #[test]
+    fn identity_search_uses_the_decoders_canonical_forms_2_32_0() {
+        let key = event_schema::PseudonymKey::from_bytes([9; 32]);
+        assert!(matches!(
+            IdentityKind::parse("msisdn_or_gpsi"),
+            Some(IdentityKind::MsisdnOrGpsi)
+        ));
+        let pei = |text: &str| {
+            event_schema::pseudonym(&key, decoder_sbi::PEI_PSEUDO_DOMAIN, text.as_bytes())
+        };
+        let imei = IdentityKind::ImeiOrPei;
+        let full = vec![pei("imei-490154203237518")];
+        assert_eq!(
+            imei.candidate_pseudonyms(&key, "490154203237518"),
+            Ok(full.clone())
+        );
+        // 14 chiffres : le chiffre de contrôle (Luhn) est calculé.
+        assert_eq!(
+            imei.candidate_pseudonyms(&key, "49015420323751"),
+            Ok(full.clone())
+        );
+        assert_eq!(
+            imei.candidate_pseudonyms(&key, "4901542032375180"),
+            Ok(vec![pei("imeisv-4901542032375180")])
+        );
+        assert_eq!(
+            imei.candidate_pseudonyms(&key, "12345"),
+            Err("IDENTITY_VALUE_INVALID")
+        );
+        let msisdn = IdentityKind::MsisdnOrGpsi;
+        assert_eq!(
+            msisdn.candidate_pseudonyms(&key, "+33600000001"),
+            Ok(vec![
+                event_schema::pseudonym(
+                    &key,
+                    decoder_sbi::GPSI_MSISDN_PSEUDO_DOMAIN,
+                    b"msisdn-33600000001"
+                ),
+                event_schema::pseudonym_subscriber_digits(&key, b"33600000001"),
+            ])
+        );
+        // Un IMEI cherché comme MSISDN ne donne jamais le pseudonyme de l'IMEI.
+        assert!(!msisdn
+            .candidate_pseudonyms(&key, "490154203237518")
+            .unwrap()
+            .contains(&full[0]));
+    }
+
+    /// 2.32.0 — TMSI / GUTI : les 5 derniers octets, dans le domaine des
+    /// identités temporaires, exactement ce que publie `decoder_nas::decode`.
+    #[test]
+    fn tmsi_search_matches_the_nas_temporary_identity_2_32_0() {
+        let key = event_schema::PseudonymKey::from_bytes([9; 32]);
+        // Registration Request (0x41), 5GS mobile identity = 5G-GUTI (type 2).
+        let payload = [
+            0x7e, 0x00, 0x41, 0x01, 0x00, 0x0b, 0xf2, 0x00, 0xf1, 0x10, 0xca, 0xfe, 0x00, 0x12,
+            0x34, 0x56, 0x78,
+        ];
+        let decoded = decoder_nas::decode(&payload, &key)
+            .information_elements
+            .iter()
+            .find(|ie| ie.name == "temporary_identity_pseudonym")
+            .and_then(|ie| ie.value.clone())
+            .expect("identité temporaire publiée par decoder-nas");
+        for typed in ["f200f110cafe0012345678", "0xFE0012345678", "fe00 1234 5678"] {
+            assert_eq!(
+                IdentityKind::GutiOrFiveGsTmsi.candidate_pseudonyms(&key, typed),
+                Ok(vec![decoded.clone()]),
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            IdentityKind::GutiOrFiveGsTmsi.candidate_pseudonyms(&key, "zz"),
+            Err("IDENTITY_VALUE_INVALID")
+        );
+    }
+
+    /// 2.32.0 — l'index retient aussi les pseudonymes d'IMEI (SBI) et
+    /// d'identité temporaire (NAS) : sans eux, aucune recherche ne trouve.
+    #[test]
+    fn the_index_keeps_imei_and_temporary_identity_pseudonyms_2_32_0() {
+        let tree = serde_json::json!([
+            {"name": "imei_pseudonym", "value": "psn-a"},
+            {"name": "imeisv_pseudonym", "value": "psn-b"},
+            {"name": "temporary_identity_pseudonym", "value": "psn-c"}
+        ]);
+        let mut out = BTreeSet::new();
+        collect_pseudonyms(&tree, &mut out);
+        assert_eq!(
+            out,
+            BTreeSet::from(["psn-a".to_owned(), "psn-b".to_owned(), "psn-c".to_owned()])
+        );
     }
 }

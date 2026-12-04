@@ -6289,13 +6289,13 @@ fn sessions_filter_blocking(
     // Calcul du pseudonyme à matcher. La valeur brute vit
     // uniquement dans cette variable locale, consommée par
     // `pseudonym(...)` et jamais relue.
-    let (identity_pseudonym, _identity_value_dropped) = match request.identity {
+    let (identity_pseudonyms, _identity_value_dropped) = match request.identity {
         Some(identity) => {
             let Some(kind) = session_filters::IdentityKind::parse(&identity.kind) else {
                 return api_error(
                     StatusCode::BAD_REQUEST,
                     "IDENTITY_KIND_UNKNOWN",
-                    "identity.kind must be one of supi_or_imsi | imei_or_pei | guti_or_tmsi | s_tmsi",
+                    "identity.kind must be one of supi_or_imsi | imei_or_pei | guti_or_tmsi | s_tmsi | msisdn_or_gpsi",
                 );
             };
             if identity.value.is_empty() {
@@ -6306,17 +6306,25 @@ fn sessions_filter_blocking(
                 );
             }
             let key = state.inner.capture_manager.pseudonym_key();
-            let pseudo = event_schema::pseudonym(
-                key.as_ref(),
-                kind.pseudo_domain(),
-                identity.value.as_bytes(),
-            );
+            // 2.32.0 (S7) — les formes canoniques des décodeurs ; plusieurs
+            // candidats (MSISDN : SBI et SIP) se combinent en OU.
+            let pseudos = match kind.candidate_pseudonyms(key.as_ref(), &identity.value) {
+                Ok(pseudos) => pseudos,
+                Err(code) => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        code,
+                        "identity.value does not have the form of this identity kind",
+                    )
+                }
+            };
             // `identity.value` goes out of scope immediately after
             // this binding — Rust drops the String.
-            (Some(pseudo), ())
+            (pseudos, ())
         }
-        None => (None, ()),
+        None => (Vec::new(), ()),
     };
+    let identity_pseudonym = identity_pseudonyms.first().cloned();
 
     // 2.10.1 (revue devmat) : la clé de tri de pagination est
     // `(anchor_capture_id, first_packet_number, session_id)` —
@@ -6335,9 +6343,18 @@ fn sessions_filter_blocking(
                 &*fallback_guard
             }
         };
-        let matching = index.matching_keys(
-            &messages, &causes, request.failures_only, identity_pseudonym.as_deref(),
-        );
+        let mut matching = Vec::new();
+        if identity_pseudonyms.is_empty() {
+            matching = index.matching_keys(&messages, &causes, request.failures_only, None);
+        } else {
+            for pseudo in &identity_pseudonyms {
+                for key in index.matching_keys(&messages, &causes, request.failures_only, Some(pseudo)) {
+                    if !matching.contains(&key) {
+                        matching.push(key);
+                    }
+                }
+            }
+        }
         let keys: BTreeMap<_, _> = matching.into_iter().filter_map(|key| {
             index.pagination_key(key).map(|(capture, seq, session, dataset)| (
                 key.clone(), (capture.to_owned(), seq, session.to_owned(), dataset.to_owned()),

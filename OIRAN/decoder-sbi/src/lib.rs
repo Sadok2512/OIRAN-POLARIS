@@ -1854,11 +1854,11 @@ fn extract_json(body: &[u8]) -> Option<&[u8]> {
 /// `SUBSCRIBER_PSEUDO_DOMAIN` pour que le hash d'un IMEI ne soit
 /// jamais confondu avec celui d'un SUPI (cross-domain collision
 /// prevention).
-const PEI_PSEUDO_DOMAIN: &str = "pei";
+pub const PEI_PSEUDO_DOMAIN: &str = "pei";
 /// 2.18.0 — domain hash pour MSISDN (GPSI préfixé `msisdn-`). Identité
 /// abonné publique, mais domain distinct de SUPI pour que le hash
 /// MSISDN ne match pas celui d'un SUPI.
-const GPSI_MSISDN_PSEUDO_DOMAIN: &str = "gpsi-msisdn";
+pub const GPSI_MSISDN_PSEUDO_DOMAIN: &str = "gpsi-msisdn";
 
 /// Convert an IMSI or a null-scheme SUCI into the common subscriber
 /// pseudonym. Other SUCIs stay opaque and cannot imply a SUPI match.
