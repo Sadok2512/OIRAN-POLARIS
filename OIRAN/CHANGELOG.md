@@ -10,7 +10,7 @@
   - **IMSI / SUPI** and **S-TMSI LTE** are unchanged. LTE stays **OPEN**: `decoder-s1ap` hashes the raw IE bytes, so a decoder lot and a re-decode are needed.
   - An input of the wrong form gives **400 `IDENTITY_VALUE_INVALID`**, and the value is never echoed.
 - **The index** (`PSEUDONYM_IE_NAMES`) also keeps `imei_pseudonym`, `imeisv_pseudonym` and `temporary_identity_pseudonym`. **Stored events are covered**: the index is built from the stored trees.
-- **`/sessions/filter`** combines the candidates by OR. `meta.identity_matched_pseudonym` gives the first one.
+- **`/sessions/filter`** combines the candidates by OR, through a set (no duplicate, no quadratic scan). `meta.identity_matched_pseudonym` keeps the first one, and **`meta.identity_matched_pseudonyms`** lists them all, so the MSISDN's SIP candidate is visible too (relecture CLAUDE1 7396482367).
 - **Rules unchanged**: the input travels in the POST body, is pseudonymized and dropped, and is never logged nor put in a URL. An operator bearer is required.
 - **Declared limits**:
   - an IMEI seen only in NGAP (IE 34, Masked IMEISV) cannot match, since the network masks its digits;

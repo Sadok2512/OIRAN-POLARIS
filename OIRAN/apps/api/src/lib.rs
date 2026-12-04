@@ -6343,18 +6343,19 @@ fn sessions_filter_blocking(
                 &*fallback_guard
             }
         };
-        let mut matching = Vec::new();
-        if identity_pseudonyms.is_empty() {
-            matching = index.matching_keys(&messages, &causes, request.failures_only, None);
+        // Union des candidats, sans doublon (relecture CLAUDE1 7396482367).
+        let matching = if identity_pseudonyms.is_empty() {
+            index.matching_keys(&messages, &causes, request.failures_only, None)
         } else {
-            for pseudo in &identity_pseudonyms {
-                for key in index.matching_keys(&messages, &causes, request.failures_only, Some(pseudo)) {
-                    if !matching.contains(&key) {
-                        matching.push(key);
-                    }
-                }
-            }
-        }
+            identity_pseudonyms
+                .iter()
+                .flat_map(|pseudo| {
+                    index.matching_keys(&messages, &causes, request.failures_only, Some(pseudo))
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
         let keys: BTreeMap<_, _> = matching.into_iter().filter_map(|key| {
             index.pagination_key(key).map(|(capture, seq, session, dataset)| (
                 key.clone(), (capture.to_owned(), seq, session.to_owned(), dataset.to_owned()),
@@ -6774,6 +6775,8 @@ fn sessions_filter_blocking(
         if let Some(pseudo) = identity_pseudonym.as_deref() {
             response["meta"]["identity_matched_pseudonym"] =
                 serde_json::Value::String(pseudo.to_owned());
+            // 2.32.0 — tous les candidats (MSISDN : SBI et SIP).
+            response["meta"]["identity_matched_pseudonyms"] = json!(identity_pseudonyms);
         }
         if let Some(pseudo) = search_pseudonym.as_deref() {
             response["meta"]["search_matched_pseudonym"] =
@@ -6843,6 +6846,8 @@ fn sessions_filter_blocking(
     if let Some(pseudo) = identity_pseudonym.as_deref() {
         response["meta"]["identity_matched_pseudonym"] =
             serde_json::Value::String(pseudo.to_owned());
+        // 2.32.0 — tous les candidats (MSISDN : SBI et SIP).
+        response["meta"]["identity_matched_pseudonyms"] = json!(identity_pseudonyms);
     }
     if let Some(pseudo) = search_pseudonym.as_deref() {
         response["meta"]["search_matched_pseudonym"] =
