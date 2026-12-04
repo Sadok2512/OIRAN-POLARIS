@@ -12395,6 +12395,15 @@ mod tests {
     fn req(path: &str, _public_access: bool) -> Request<Body> {
         Request::builder().uri(path).body(Body::empty()).unwrap()
     }
+
+    /// 2.38.7 — GET avec le bearer Operator des fixtures (`test-operator-token`).
+    fn operator_get(path: &str) -> Request<Body> {
+        Request::builder()
+            .uri(path)
+            .header(header::AUTHORIZATION, "Bearer test-operator-token")
+            .body(Body::empty())
+            .unwrap()
+    }
     async fn json_body(response: Response) -> Value {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
     }
@@ -17950,11 +17959,57 @@ mod tests {
             .unwrap()
     }
 
+    /// 2.38.7 (cœur OIRAN-POLARIS #13 7413790524 §1 ; CLAUDE1 7411372426) —
+    /// les lectures de sondes (`mgmt_ip`, `host`, interfaces de capture)
+    /// exigent un Operator ou un Administrator, comme les autres routes
+    /// protégées : sans bearer ou avec un bearer inconnu, 403
+    /// `OPERATOR_REQUIRED`, sans corps de sonde ; avec le bearer Operator, 200.
+    #[tokio::test]
+    async fn probe_reads_require_an_operator_2_38_7() {
+        let state = state();
+        let listed = json_body(
+            router(state.clone(), None)
+                .oneshot(operator_get("/api/v1/probes"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let probe_id = listed["data"][0]["probe_id"]
+            .as_str()
+            .expect("the local probe is listed for an operator")
+            .to_owned();
+        for path in [
+            "/api/v1/probes".to_owned(),
+            format!("/api/v1/probes/{probe_id}"),
+            format!("/api/v1/probes/{probe_id}/interfaces"),
+        ] {
+            for bearer in [None, Some("Bearer not-a-known-token")] {
+                let mut request = Request::builder().uri(&path);
+                if let Some(bearer) = bearer {
+                    request = request.header(header::AUTHORIZATION, bearer);
+                }
+                let response = router(state.clone(), None)
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {bearer:?}");
+                let body = json_body(response).await;
+                assert_eq!(body["error"]["code"], "OPERATOR_REQUIRED", "{path} {bearer:?}");
+                assert!(body.get("data").is_none(), "{path} {bearer:?}: {body}");
+            }
+            let response = router(state.clone(), None)
+                .oneshot(operator_get(&path))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn probe_heartbeat_is_null_without_measured_liveness() {
         let value = json_body(
             router(state(), None)
-                .oneshot(req("/api/v1/probes", true))
+                .oneshot(operator_get("/api/v1/probes"))
                 .await
                 .unwrap(),
         )
@@ -17987,7 +18042,7 @@ mod tests {
     async fn probe_online_is_false_without_a_real_heartbeat() {
         let value = json_body(
             router(state(), None)
-                .oneshot(req("/api/v1/probes", true))
+                .oneshot(operator_get("/api/v1/probes"))
                 .await
                 .unwrap(),
         )
@@ -18322,7 +18377,7 @@ mod tests {
         assert!(metrics["data"]["last_ingested_epoch_ms"].is_number());
         let probes = json_body(
             app.clone()
-                .oneshot(req("/api/v1/probes", true))
+                .oneshot(operator_get("/api/v1/probes"))
                 .await
                 .unwrap(),
         )
