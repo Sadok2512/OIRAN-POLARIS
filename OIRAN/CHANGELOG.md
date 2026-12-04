@@ -1,5 +1,16 @@
 # Changelog
 
+## oiran-api 2.38.7 — probe reads require an Operator (order #13 7413790524 §1; CLAUDE1 7411372426)
+
+- **Defect**: `GET /probes`, `GET /probes/:id` and `GET /probes/:id/interfaces` answered **200 without any role**. They exposed `mgmt_ip`, `host`, the site and the capture interfaces, which is the probe topology. Only the web hid the Nodes page (2.10.5), and that protects nothing on the API side.
+- **Fix**: the three handlers call `require_operator`, the rule of the other protected Analyzer routes. With no bearer or an unknown bearer, they return **403 `OPERATOR_REQUIRED`**, with no probe body. An Operator or Administrator gets 200, unchanged.
+- **Declared — 401 vs 403**: the order asks for « 401 without a session, 403 for an insufficient role ». The Analyzer has no session notion: a request without a known bearer is a `Viewer`, and every protected route answers 403 `OPERATOR_REQUIRED` (`require_operator`). I kept that one rule, so there is **no 401** in the Analyzer.
+- **Declared — Operator, not Administrator only**: the web's Nodes page is reserved to the administrator (2.10.5), but the API requires **Operator or Administrator**, like all its protected reads (`identities`, `decoded`…). Restricting to Administrator would be a separate decision.
+- **Effect on the web, checked in `ops/p900-proxy.mjs` (`e8716ab`)**: the proxy injects the Operator bearer when the user is authenticated (`forwardedHeaders`, `operatorAuthenticated`). An authenticated user keeps Nodes. An anonymous visitor now gets 403, as intended. The proxy could also list `/api/v1/probes` in `operatorOnlyPath` to answer 403 itself; that is a web lot.
+- **Tests**: the three existing tests that list probes now send the fixtures' Operator bearer (`operator_get`). Their assertions are unchanged.
+- **Guard** `tests::probe_reads_require_an_operator_2_38_7`, red at the proof `proof 2.38.7`. On each of the three routes it checks: without a bearer and with an unknown bearer, 403 `OPERATOR_REQUIRED` and no `data`; with the Operator bearer, 200.
+- Stacked on 2.38.6 `cb5e065`; the 2.38.6 guard is included.
+
 ## oiran-api 2.38.6 — tests only: guard on the cause-name normalisation of 2.38.5 (ANR1 #13 7412785340; CLAUDE1 7412797425 (b))
 
 - **Gap declared by CLAUDE2**: the 2.38.5 mutation 1 (« removing the normalisation turns the guard red ») was announced **without being retraced on the guard's values**. It survives at the ANR1 bench. On the lab's shape (`protocol: "NAS-5GSM"`), `domain_for` reads the protocol first, so « 5GSM cause » gets the 5GSM domain even without normalisation. The 2.38.5 guard proves only the protocol rule (mutation 2, red).

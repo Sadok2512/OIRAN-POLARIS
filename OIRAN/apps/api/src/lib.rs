@@ -2743,7 +2743,14 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
     })
 }
 
-async fn probes(State(state): State<AppState>) -> Json<Value> {
+/// 2.38.7 (cœur OIRAN-POLARIS #13 7413790524 §1 ; CLAUDE1 7411372426) — les
+/// lectures de sondes exposent la topologie (`mgmt_ip`, `host`, interfaces de
+/// capture) : Operator ou Administrator requis, comme les routes protégées
+/// (`require_operator`, 403 `OPERATOR_REQUIRED`).
+async fn probes(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_operator(&state, &headers) {
+        return response;
+    }
     ok(json!(state
         .inner
         .probe_registry
@@ -2751,6 +2758,7 @@ async fn probes(State(state): State<AppState>) -> Json<Value> {
         .iter()
         .map(|record| probe_value(&state, record))
         .collect::<Vec<_>>()))
+    .into_response()
 }
 
 async fn create_probe(
@@ -2786,7 +2794,15 @@ async fn create_probe(
     }
 }
 
-async fn probe(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn probe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    // 2.38.7 — même règle que `probes`.
+    if let Err(response) = require_operator(&state, &headers) {
+        return response;
+    }
     state
         .inner
         .probe_registry
@@ -2795,7 +2811,15 @@ async fn probe(State(state): State<AppState>, Path(id): Path<String>) -> Respons
         .unwrap_or_else(|| api_error(StatusCode::NOT_FOUND, "PROBE_NOT_FOUND", "unknown probe id"))
 }
 
-async fn probe_interfaces(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn probe_interfaces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    // 2.38.7 — même règle que `probes`.
+    if let Err(response) = require_operator(&state, &headers) {
+        return response;
+    }
     if state.inner.probe_registry.get(&id).is_none() {
         return api_error(StatusCode::NOT_FOUND, "PROBE_NOT_FOUND", "unknown probe id");
     }
