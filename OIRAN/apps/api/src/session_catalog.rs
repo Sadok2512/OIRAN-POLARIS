@@ -730,7 +730,9 @@ fn segment_is_exposable(segment: &str) -> bool {
     // 2.39.1 (revue CLAUDE1 #13 7414701323 §4) — le pseudonyme de l'IP de
     // l'UE (`ue_ip`, porté par PFCP et par les flux N6) n'est ni proposé au
     // catalogue ni servi en colonne ou en critère.
-    // PREUVE 2.39.1 : comportement 2.39.0, `ue_ip` exposable.
+    if segment.eq_ignore_ascii_case("ue_ip") || segment.eq_ignore_ascii_case("ue_ipv6") {
+        return false;
+    }
     !(crate::is_identity_label_pub(segment)
         || crate::decoded_view::guard_trips(segment, "")
         || crate::ie_tree::withholds_fingerprint(segment))
