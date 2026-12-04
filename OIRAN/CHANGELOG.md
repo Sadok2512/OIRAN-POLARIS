@@ -1,5 +1,41 @@
 # Changelog
 
+## oiran-api 2.38.3 / decoder-s1ap 0.3.3 — S1AP one-octet values (RRC establishment cause, Cause category, RelativeMMECapacity, CNDomain), RRC establishment cause out of the causes, and /sessions/filter refuses unexposable criteria (order #13 7408162187 §2, 7407046163 §1; CLAUDE1 7406645539, 7408224226)
+
+- **Order**: GO after the single 2.38.2 pose, on a new branch over `24e8ca3`.
+- **Defect** (`decoder-s1ap` before 0.3.3): the S1AP `RRC-Establishment-Cause` (IE 134) was published as `octet >> 3`, the NGAP shift. In APER, the S1AP enumeration (TS 36.413, 5 extensible root values) takes the extension bit, then the root index on **3 bits**. The published number was therefore **twice the index** (mo-Signalling `0x30` → 6), so the value was wrong, not only unlabelled.
+- **decoder-s1ap 0.3.3**: correct APER reading.
+  - A root value gives `(octet >> 4) & 7`, and an index above 4 is Malformed.
+  - An extension value gives a 0 « normally small » bit, then its rank on 6 bits, published after the roots: 5 delay-TolerantAccess, 6 mo-VoiceCall, 7 mo-ExceptionData.
+  - A non « normally small » extension is Malformed.
+- **Labels**: the S1AP IE now takes the **TS 36.413** table (`RRC_ESTABLISHMENT_CAUSE_S1AP`), in the readable tree and in the protocol columns. NGAP keeps TS 38.413.
+- **Events already published** (`decoder-s1ap` < 0.3.3) are reinterpreted at read time by `ie_tree::patch_legacy_s1ap_rrc_cause`, like the NGAP AMBR (2.35.0). The stored octets are not available (only the value string), so the stored number `n = octet >> 3` is used.
+  - An even root value becomes `n / 2`, labelled.
+  - An extension value has lost its index bits (`n` = 16 for all), and an odd value is not a valid encoding. Both are served as `rrc_establishment_cause_legacy=n`, never labelled: **declared, not recoverable**.
+  - The reinterpreted IE carries its `fields`, so it is never reinterpreted twice.
+- **Wiring**: `patch_legacy_trees` (AMBR + S1AP) replaces `patch_legacy_ngap_ambr` in the three served outputs (`packet_value_for`, the event sanitizer, the live trace). The catalog, the filter criteria, the parameter examples and the protocol columns read `served_ie_tree`, which copies a tree only when `needs_legacy_patch`.
+- **Other S1AP values** (CLAUDE1 7408224226, from TS 36.413):
+  - **`Cause` (IE 2)**: the CHOICE has an extension, so it takes the extension bit, then the index on 3 bits. `decoder-s1ap` read `>> 5`, the NGAP rule (NGAP's CHOICE has no extension). transport, nas, protocol and misc were therefore published under the wrong category; only radioNetwork was right.
+    - 0.3.3 uses `s1ap_cause_category`, and an extension value is published as `extension`.
+    - **The wrong category reached the filter index, `failure_causes` (2.38.0) and the « Cause » filters.**
+    - For events already published, the category is **recomputed at read time from the raw octet** (`cause_aper`, which is stored). This is exact.
+  - **`RelativeMMECapacity` (87)**: INTEGER (0..255), so the whole octet. It was published as `>> 5`, on 0..7. For stored values, 5 bits are lost: they are served as `relative_mme_capacity_legacy=n`, **declared, not recoverable**.
+  - **`CNDomain` (109)**: ENUMERATED {ps, cs}, decoded as `cn_domain=ps|cs`. Id 50 (E-RABSetupItemCtxtSURes, a container) is no longer read as a one-octet value. It was Malformed before, so no wrong value had been published.
+  - PagingDRX (44, 137): `>> 5` is right, unchanged.
+- **Causes**: `RRC-Establishment-Cause` (S1AP) and `RRCEstablishmentCause` (NGAP) say why the device connects. They are no longer treated as causes in `extract_causes`. Before this version they entered the filterable causes and, since `classify_failure` treats any value other than 0 or 1 as a failure, also **`failure_causes`**.
+  - `extract_causes` (filter index and `session_failure`) now reads `ie_tree::served_event_tree`, the reinterpreted tree.
+- **`/sessions/filter`**: a `criteria[].param_path` that names an identity or key material now gets **400 `FIELD_NOT_EXPOSABLE`** before any computation. This is the same rule as `/sessions/columns` and `catalog/param`; before, such a criterion matched nothing without an error. There was no leak.
+- **Locks**: `decoder-s1ap` 0.3.3 is written by hand in `Cargo.lock` and `vtap/Cargo.lock` (no cargo on Back100). The bench checks it with `cd OIRAN/vtap && cargo test --locked`.
+- **Guards**, red at the proof `proof 2.38.3`:
+  - `decoder-s1ap` `rrc_establishment_cause_reads_extension_bit_then_three_bit_index_2_38_3`: the 8 values from their normative octets, and 3 Malformed octets. **No real lab octet exists in the repository fixtures**: a lab capture of IE 134 is still to confirm;
+  - `ie_tree::tests::legacy_s1ap_rrc_cause_is_reinterpreted_at_read_time_2_38_3`;
+  - `session_catalog::tests::protocol_column_reinterprets_a_stored_s1ap_rrc_cause_2_38_3`: the column, the catalog and a criterion;
+  - `decoder-s1ap` `cause_capacity_and_cn_domain_follow_their_aper_widths_2_38_3`;
+  - `ie_tree::tests::legacy_s1ap_cause_category_is_recomputed_from_the_raw_octet_2_38_3`;
+  - `session_filters::tests::rrc_establishment_cause_is_not_a_cause_and_legacy_s1ap_category_is_recomputed_2_38_3`;
+  - `tests::sessions_filter_refuses_criteria_on_key_material_and_identities_2_38_3`.
+  - **Declared guard change**: `protocol_column_on_a_sub_field_serves_value_and_label_2_38_2` now expects the S1AP index 3, labelled.
+
 ## oiran-api 2.38.2 — protocol columns: any field of any message, sub-fields, labels, distinct, anti-key guard (order #13 7406299982; audit CLAUDE1 7406364753)
 
 - **Request** (Sadok): add any field of any message of any protocol as a session column, for example S1AP · InitialUEMessage · RRC Establishment Cause. Stacked on 2.38.1 `9d46a9a`.

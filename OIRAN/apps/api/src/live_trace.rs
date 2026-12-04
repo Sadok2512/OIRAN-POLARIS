@@ -1016,7 +1016,7 @@ fn trace_message_payload(
         .cloned()
         .unwrap_or_else(|| Value::Array(Vec::new()));
     // 2.35.0 (S4) — l'AMBR NGAP d'un event décodé avant 0.6.6.
-    crate::ie_tree::patch_legacy_ngap_ambr(
+    crate::ie_tree::patch_legacy_trees(
         Some(event.decoder_name.as_str()),
         Some(event.decoder_version.as_str()),
         &mut tree,

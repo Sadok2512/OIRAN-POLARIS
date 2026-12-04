@@ -548,7 +548,7 @@ impl ProtocolTreeBuilder {
         *self.message_counts.entry(key_msg.clone()).or_insert(0) += 1;
         // 2.38.2 — feuilles exposables seulement (ni identité ni matériau de
         // clé, sur tout le chemin), sous-champs `clé=valeur` compris.
-        for_each_exposable_leaf(&event.decoded_ie_tree, &mut |path, value, _label, decoded| {
+        for_each_exposable_leaf(&served_ie_tree(event), &mut |path, value, _label, decoded| {
             let path_joined = path.join("/");
             let key = (
                 event.interface.clone(),
@@ -698,6 +698,13 @@ where
     }
 }
 
+/// 2.38.3 (cœur OIRAN-POLARIS #13 7408162187 §2) — l'arbre servi
+/// (`ie_tree::served_event_tree`) : un event publié par un décodeur antérieur à
+/// sa correction est relu comme dans les autres sorties.
+fn served_ie_tree(event: &CallFlowEvent) -> std::borrow::Cow<'_, Value> {
+    crate::ie_tree::served_event_tree(event)
+}
+
 /// 2.38.2 (cœur OIRAN-POLARIS #13 7406299982 §5 ; audit CLAUDE1 7406364753
 /// (c)) — un segment de chemin exposable : ni identité (`is_identity_label`),
 /// ni matériau de clé ou d'authentification (la garde anti-clé de `/decoded`,
@@ -830,7 +837,7 @@ pub fn evaluate_criterion(event: &CallFlowEvent, criterion: &FilterCriterion) ->
                 .collect();
             let mut found = false;
             for_each_exposable_leaf(
-                &event.decoded_ie_tree,
+                &served_ie_tree(event),
                 &mut |ie_path, value, _label, _decoded| {
                     if ie_path == path_segments.as_slice()
                         && apply_op(
@@ -985,7 +992,7 @@ pub fn evaluate_field_on_session(
             }
         }
         for_each_exposable_leaf(
-            &event.decoded_ie_tree,
+            &served_ie_tree(event),
             &mut |ie_path, value, label, _decoded| {
                 if ie_path == path_segments.as_slice() {
                     let seq = event
@@ -1113,8 +1120,15 @@ pub fn unexposable_field(fields: &[ColumnField]) -> Option<String> {
 /// 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7406645539 ; cœur 7407046163 §1) — premier
 /// critère de `/sessions/filter` dont le chemin n'est pas exposable.
 pub fn unexposable_criterion(criteria: &[FilterCriterion]) -> Option<String> {
-    let _ = criteria;
-    None
+    criteria
+        .iter()
+        .position(|criterion| {
+            criterion
+                .param_path
+                .as_deref()
+                .is_some_and(|path| !param_path_is_exposable(path))
+        })
+        .map(|index| format!("criteria[{index}].param_path is not exposable"))
 }
 
 pub fn criterion_hit_to_json(hit: &CriterionHit) -> Value {
@@ -1338,7 +1352,7 @@ where
             }
             let mut found = false;
             for_each_exposable_leaf(
-                &event.decoded_ie_tree,
+                &served_ie_tree(event),
                 &mut |ie_path, _value, _label, _decoded| {
                     if ie_path == path_segments.as_slice() {
                         found = true;

@@ -6488,6 +6488,12 @@ fn sessions_filter_blocking(
             "identity-scoped session filtering requires an operator bearer",
         );
     }
+    // 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7406645539 ; cœur 7407046163 §1) — un
+    // critère sur une identité ou un matériau de clé est refusé avant tout
+    // calcul, comme `/sessions/columns` et `catalog/param`.
+    if let Some(msg) = session_catalog::unexposable_criterion(&request.criteria) {
+        return api_error(StatusCode::BAD_REQUEST, "FIELD_NOT_EXPOSABLE", &msg);
+    }
     // 2.21.85 (CLAUDE1, ordre #9 7015585561) — remplace l'ancien
     // couple `heavy_memory_try_enter` + `session_filter_cache_is_ready`.
     // La route sert désormais UNIQUEMENT la génération READY capturée
@@ -10542,7 +10548,7 @@ fn packet_value_for(event: &Value, reference: &Value) -> Value {
     let capture_id = event["capture_id"].as_str().unwrap_or("unknown");
     // 2.35.0 (S4) — l'AMBR NGAP d'un event décodé avant 0.6.6.
     let mut tree = event["decoded_ie_tree"].clone();
-    ie_tree::patch_legacy_ngap_ambr(
+    ie_tree::patch_legacy_trees(
         event["decoder_name"].as_str(),
         event["decoder_version"].as_str(),
         &mut tree,
@@ -11792,7 +11798,7 @@ fn sanitize_value(value: &mut Value) {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             if let Some(tree) = map.get_mut("decoded_ie_tree") {
-                ie_tree::patch_legacy_ngap_ambr(
+                ie_tree::patch_legacy_trees(
                     decoder_name.as_deref(),
                     decoder_version.as_deref(),
                     tree,

@@ -147,22 +147,129 @@ pub(crate) fn patch_legacy_ngap_ambr(
 
 /// 2.38.3 (cœur OIRAN-POLARIS #13 7408162187 §2) — cause RRC S1AP d'un event
 /// décodé par `decoder-s1ap` avant 0.3.3, réinterprétée à la lecture.
+///
+/// La valeur stockée vaut `octet >> 3`. Pour une valeur racine (bit
+/// d'extension à 0, 4 bits de remplissage à 0), c'est l'index doublé : la
+/// lecture rend `n / 2`. Une valeur d'extension a perdu ses bits d'index
+/// (`n` = 16 pour toutes), et une valeur impaire n'est pas un encodage
+/// valide : elles sortent sous `rrc_establishment_cause_legacy=n`, jamais
+/// étiquetées. L'IE réinterprétée porte ses `fields` : un second passage
+/// (ou `structured_tree`) ne la retouche pas.
 pub(crate) fn patch_legacy_s1ap_rrc_cause(
     decoder_name: Option<&str>,
     decoder_version: Option<&str>,
     tree: &mut Value,
 ) {
-    let _ = (decoder_name, decoder_version, tree);
+    if decoder_name != Some("decoder-s1ap")
+        || !decoder_version.is_some_and(|version| version_below(version, (0, 3, 3)))
+    {
+        return;
+    }
+    for ie in tree.as_array_mut().into_iter().flatten() {
+        if ie["name"] != "RRC-Establishment-Cause" || ie.get("fields").is_some() {
+            continue;
+        }
+        let Some(stored) = ie["value"]
+            .as_str()
+            .and_then(|value| value.strip_prefix("rrc_establishment_cause="))
+            .and_then(|number| number.parse::<u8>().ok())
+        else {
+            continue;
+        };
+        let value = if stored < 16 && stored % 2 == 0 && stored / 2 <= 4 {
+            format!("rrc_establishment_cause={}", stored / 2)
+        } else {
+            format!("rrc_establishment_cause_legacy={stored}")
+        };
+        let fields = parse_fields_for("RRC-Establishment-Cause", &value).unwrap_or_default();
+        ie["value"] = Value::String(value);
+        ie["fields"] = Value::Array(fields);
+    }
 }
 
 /// 2.38.3 — toutes les relectures d'events publiés par un décodeur antérieur
-/// à sa correction.
+/// à sa correction : AMBR NGAP (2.35.0) et cause RRC S1AP (2.38.3).
 pub(crate) fn patch_legacy_trees(
     decoder_name: Option<&str>,
     decoder_version: Option<&str>,
     tree: &mut Value,
 ) {
     patch_legacy_ngap_ambr(decoder_name, decoder_version, tree);
+    patch_legacy_s1ap_rrc_cause(decoder_name, decoder_version, tree);
+    patch_legacy_s1ap_one_octet_ies(decoder_name, decoder_version, tree);
+}
+
+/// 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7408224226) — autres valeurs S1AP d'un
+/// event `decoder-s1ap` < 0.3.3 :
+/// - `Cause` : la catégorie, lue `>> 5`, est recalculée depuis l'octet brut
+///   `cause_aper` (`decoder_s1ap::s1ap_cause_category`), qui est stocké ;
+/// - `RelativeMMECapacity` : `>> 5` d'un INTEGER (0..255), 5 bits perdus, sort
+///   sous `relative_mme_capacity_legacy=n`, déclaré non récupérable.
+fn patch_legacy_s1ap_one_octet_ies(
+    decoder_name: Option<&str>,
+    decoder_version: Option<&str>,
+    tree: &mut Value,
+) {
+    if decoder_name != Some("decoder-s1ap")
+        || !decoder_version.is_some_and(|version| version_below(version, (0, 3, 3)))
+    {
+        return;
+    }
+    for ie in tree.as_array_mut().into_iter().flatten() {
+        let Some(value) = ie["value"].as_str() else {
+            continue;
+        };
+        let corrected = if ie["name"] == "Cause" {
+            legacy_s1ap_cause(value)
+        } else if ie["name"] == "RelativeMMECapacity" {
+            value
+                .strip_prefix("relative_mme_capacity=")
+                .map(|stored| format!("relative_mme_capacity_legacy={stored}"))
+        } else {
+            None
+        };
+        if let Some(corrected) = corrected {
+            ie["value"] = Value::String(corrected);
+            if let Some(map) = ie.as_object_mut() {
+                map.remove("fields");
+            }
+        }
+    }
+}
+
+/// `cause_category=…,cause_aper=0xHH…` → la catégorie de l'octet `HH`.
+fn legacy_s1ap_cause(value: &str) -> Option<String> {
+    let (_, rest) = value.split_once("cause_aper=0x")?;
+    let first = u8::from_str_radix(rest.get(..2)?, 16).ok()?;
+    let category = decoder_s1ap::s1ap_cause_category(first);
+    Some(format!("cause_category={category},cause_aper=0x{rest}"))
+}
+
+/// 2.38.3 — l'arbre d'un event tel qu'il est servi : relu par
+/// `patch_legacy_trees` si son décodeur est antérieur à une correction ;
+/// sinon l'arbre stocké, sans copie. Catalogue, critères, colonnes et causes.
+pub(crate) fn served_event_tree(
+    event: &callflow_schema::CallFlowEvent,
+) -> std::borrow::Cow<'_, Value> {
+    if !needs_legacy_patch(&event.decoder_name, &event.decoder_version) {
+        return std::borrow::Cow::Borrowed(&event.decoded_ie_tree);
+    }
+    let mut tree = event.decoded_ie_tree.clone();
+    patch_legacy_trees(
+        Some(event.decoder_name.as_str()),
+        Some(event.decoder_version.as_str()),
+        &mut tree,
+    );
+    std::borrow::Cow::Owned(tree)
+}
+
+/// 2.38.3 — l'event a-t-il besoin d'une relecture (`patch_legacy_trees`) ?
+pub(crate) fn needs_legacy_patch(decoder_name: &str, decoder_version: &str) -> bool {
+    match decoder_name {
+        "decoder-ngap" => version_below(decoder_version, (0, 6, 6)),
+        "decoder-s1ap" => version_below(decoder_version, (0, 3, 3)),
+        _ => false,
+    }
 }
 
 /// 2.35.0 (S4) — `version` < `floor`, en comparaison NUMÉRIQUE
@@ -236,17 +343,33 @@ const RRC_ESTABLISHMENT_CAUSE: [&str; 10] = [
     "mcs-PriorityAccess",
 ];
 
+/// TS 36.413 §9.2.1.3a `RRC-Establishment-Cause` : 5 valeurs racines, puis
+/// les valeurs d'extension (index publié par `decoder-s1ap` 0.3.3).
+const RRC_ESTABLISHMENT_CAUSE_S1AP: [&str; 8] = [
+    "emergency",
+    "highPriorityAccess",
+    "mt-Access",
+    "mo-Signalling",
+    "mo-Data",
+    "delay-TolerantAccess",
+    "mo-VoiceCall",
+    "mo-ExceptionData",
+];
+
 /// (A2) énumérés étiquetés, (A3) horodatage NTP. Hors table : `None`.
 ///
-/// 2.38.2 (cœur OIRAN-POLARIS #13 7406299982 §3) — la table est celle de NGAP
-/// (TS 38.413). L'IE S1AP `RRC-Establishment-Cause` (TS 36.413, autre
-/// énumération à partir de l'index 5) n'est pas étiquetée : `decoder-s1ap`
-/// publie `octet >> 3`, alors que l'énumération S1AP n'a que 3 bits de valeur
-/// après le bit d'extension (le décalage NGAP, 4 bits, est `>> 3`). Valeur
-/// brute seule tant que l'échelle n'est pas tranchée au décodeur.
+/// 2.38.3 (cœur OIRAN-POLARIS #13 7408162187 §2) — l'IE S1AP
+/// `RRC-Establishment-Cause` prend la table TS 36.413 : son index est celui de
+/// `decoder-s1ap` 0.3.3, ou celui que rend `patch_legacy_s1ap_rrc_cause` pour
+/// un event plus ancien. Les autres (NGAP) prennent TS 38.413.
 fn label_for(ie_name: &str, name: &str, value: &str) -> Option<String> {
     match name {
-        "rrc_establishment_cause" if ie_name == "RRC-Establishment-Cause" => None,
+        "rrc_establishment_cause" if ie_name == "RRC-Establishment-Cause" => {
+            let index = value.parse::<usize>().ok()?;
+            RRC_ESTABLISHMENT_CAUSE_S1AP
+                .get(index)
+                .map(|label| format!("{value} ({label})"))
+        }
         "rrc_establishment_cause" => {
             let index = value.parse::<usize>().ok()?;
             RRC_ESTABLISHMENT_CAUSE

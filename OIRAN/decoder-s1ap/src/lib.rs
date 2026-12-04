@@ -376,7 +376,9 @@ fn decode_ie(ie: &S1apIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
         ),
         60 => decode_printable("enb_name", &ie.value),
         61 => decode_printable("mme_name", &ie.value),
-        87 => decode_single_byte("relative_mme_capacity", &ie.value),
+        // 0.3.3 (CLAUDE1 OIRAN-POLARIS #13 7408224226) — INTEGER (0..255) :
+        // l'octet entier (avant : `>> 5`, ramené à 0..7).
+        87 => decode_whole_byte("relative_mme_capacity", &ie.value),
         59 => decode_global_enb_id(&ie.value),
         134 => decode_rrc_establishment_cause(&ie.value),
         67 => (
@@ -405,7 +407,11 @@ fn decode_ie(ie: &S1apIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
             DecodeStatus::Partial,
             false,
         ),
-        50 | 137 | 44 => decode_single_byte("drx_or_domain", &ie.value),
+        // 0.3.3 (CLAUDE1 #13 7408224226) — PagingDRX (44, 137) : 1 bit
+        // d'extension + 2 bits, `>> 5` juste. L'id 50 (E-RABSetupItemCtxtSURes,
+        // un conteneur) n'est plus lu comme un octet ; CNDomain est l'id 109.
+        137 | 44 => decode_single_byte("drx_or_domain", &ie.value),
+        109 => decode_cn_domain(&ie.value),
         66 => decode_ue_aggregate_maximum_bitrate(&ie.value),
         _ => (None, DecodeStatus::Unsupported, false),
     }
@@ -427,21 +433,56 @@ fn decode_cause(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
     if v.is_empty() {
         return (None, DecodeStatus::Malformed, false);
     }
-    let category = v[0] >> 5;
-    let category_name = match category {
-        0 => "radio_network",
-        1 => "transport",
-        2 => "nas",
-        3 => "protocol",
-        4 => "misc",
-        _ => "unknown",
-    };
+    let category_name = s1ap_cause_category(v[0]);
     (
         Some(format!(
             "cause_category={category_name},cause_aper=0x{}",
             hex(v)
         )),
         DecodeStatus::Partial,
+        false,
+    )
+}
+
+/// 0.3.3 (CLAUDE1 OIRAN-POLARIS #13 7408224226) — TS 36.413 `Cause` ::= CHOICE
+/// { radioNetwork, transport, nas, protocol, misc, ... } : APER, le bit
+/// d'extension puis l'index sur 3 bits (avant 0.3.3 : `>> 5`, la lecture NGAP,
+/// dont le CHOICE n'a pas d'extension). Publique : l'Analyzer recalcule la
+/// catégorie des events déjà publiés depuis `cause_aper`.
+pub fn s1ap_cause_category(first_octet: u8) -> &'static str {
+    if first_octet & 0x80 != 0 {
+        return "extension";
+    }
+    match (first_octet >> 4) & 0x07 {
+        0 => "radio_network",
+        1 => "transport",
+        2 => "nas",
+        3 => "protocol",
+        4 => "misc",
+        _ => "unknown",
+    }
+}
+
+fn decode_whole_byte(name: &str, v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
+    if v.len() != 1 {
+        return (None, DecodeStatus::Malformed, false);
+    }
+    (
+        Some(format!("{name}={}", v[0])),
+        DecodeStatus::Decoded,
+        false,
+    )
+}
+
+/// 0.3.3 — `CNDomain` ::= ENUMERATED { ps, cs } : un bit.
+fn decode_cn_domain(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
+    if v.len() != 1 {
+        return (None, DecodeStatus::Malformed, false);
+    }
+    let domain = if v[0] & 0x80 == 0 { "ps" } else { "cs" };
+    (
+        Some(format!("cn_domain={domain}")),
+        DecodeStatus::Decoded,
         false,
     )
 }
@@ -471,12 +512,30 @@ fn decode_single_byte(name: &str, v: &[u8]) -> (Option<String>, DecodeStatus, bo
     )
 }
 
+/// 0.3.3 (cœur OIRAN-POLARIS #13 7408162187 §2) — TS 36.413
+/// `RRC-Establishment-Cause` : 5 valeurs racines extensibles. APER : le bit
+/// d'extension, puis l'index racine sur 3 bits (avant 0.3.3 : `octet >> 3`,
+/// l'index doublé) ; une valeur d'extension : un bit « normally small » à 0,
+/// puis son rang sur 6 bits, publiée à la suite des racines (5, 6, 7…).
 fn decode_rrc_establishment_cause(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
     if v.len() != 1 {
         return (None, DecodeStatus::Malformed, false);
     }
+    let byte = v[0];
+    let index = if byte & 0x80 == 0 {
+        let root = (byte >> 4) & 0x07;
+        if root > 4 {
+            return (None, DecodeStatus::Malformed, false);
+        }
+        root
+    } else {
+        if byte & 0x40 != 0 {
+            return (None, DecodeStatus::Malformed, false);
+        }
+        5 + (byte & 0x3f)
+    };
     (
-        Some(format!("rrc_establishment_cause={}", v[0] >> 3)),
+        Some(format!("rrc_establishment_cause={index}")),
         DecodeStatus::Decoded,
         false,
     )

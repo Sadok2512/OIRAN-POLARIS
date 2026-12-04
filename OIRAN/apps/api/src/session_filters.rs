@@ -414,7 +414,7 @@ impl SessionFilterIndex {
             for cause in extract_causes(
                 event.interface.as_str(),
                 event.protocol.as_str(),
-                &event.decoded_ie_tree,
+                &crate::ie_tree::served_event_tree(event),
                 event.semantic_status.as_str(),
             ) {
                 entry.causes.insert(cause);
@@ -665,6 +665,15 @@ fn extract_causes(
         let Some(name) = ie.get("name").and_then(Value::as_str) else {
             continue;
         };
+        // 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7408224226) — la cause
+        // d'établissement RRC (S1AP, NGAP) dit pourquoi le terminal se
+        // connecte : ce n'est pas une cause, ni d'échec.
+        // Sans allocation : appelé sur chaque IE de chaque event.
+        if name.eq_ignore_ascii_case("RRC-Establishment-Cause")
+            || name.eq_ignore_ascii_case("RRCEstablishmentCause")
+        {
+            continue;
+        }
         let value = ie.get("value").and_then(Value::as_str).unwrap_or("");
         let lower = name.to_ascii_lowercase();
         let (domain, raw_value) = if lower.contains("5gmm-cause") || lower.contains("5gmm_cause") {
@@ -728,7 +737,7 @@ pub(crate) fn session_failure(events: &[callflow_schema::CallFlowEvent]) -> Sess
         for (domain, value, is_failure) in extract_causes(
             event.interface.as_str(),
             event.protocol.as_str(),
-            &event.decoded_ie_tree,
+            &crate::ie_tree::served_event_tree(event),
             event.semantic_status.as_str(),
         ) {
             if is_failure {
