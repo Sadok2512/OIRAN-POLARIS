@@ -13303,6 +13303,47 @@ mod tests {
             .any(|item| item["fields"].is_array() && item["source"] != "session_identifiers"));
     }
 
+    /// 2.30.0 (ANR1 7397000272, CLAUDE1 7397028183) — le mécanisme réel de
+    /// 2.21.142 : un parent qui porte des identifiants de session est « déjà
+    /// structuré » au 2e passage (`structured_tree` rend l'arbre tel quel dès
+    /// qu'il voit le nœud `session_identifiers` regroupé) ; un rattachement
+    /// refait y laisse alors la clé `nas` sous le NAS-PDU. Réassainir doit ne
+    /// rien changer.
+    #[test]
+    fn sanitize_value_is_idempotent_when_the_parent_carries_session_identifiers_2_30_0() {
+        let original = json!({"events": [
+            {"event_id": "p", "protocol": "NGAP", "message_name": "UplinkNASTransport",
+             "capture_id": "c1", "packet_references": [{"packet_number": 3}],
+             "decoded_ie_tree": [
+                 {"id": 38, "name": "NAS-PDU", "value": "nas_protected=false"},
+                 {"name": "ran_ue_ngap_id", "value": "1", "source": "session_identifiers"}]},
+            {"event_id": "n", "protocol": "NAS-5GMM", "message_name": "Registration request",
+             "capture_id": "c1", "packet_references": [{"packet_number": 3}],
+             "decoded_ie_tree": [{"name": "5GS registration type", "value": "initial"}]}
+        ]});
+        let mut once = original.clone();
+        sanitize_value(&mut once);
+        assert_eq!(
+            once["events"][1]["nested_in"], "p",
+            "précondition : l'enfant est rattaché"
+        );
+        assert!(
+            once["events"][0]["decoded_ie_tree"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ie| ie["name"] == "session_identifiers" && ie["fields"].is_array()),
+            "précondition : le parent est déjà structuré après un passage"
+        );
+        let mut twice = once.clone();
+        sanitize_value(&mut twice);
+        assert!(
+            !twice.to_string().contains("\"nas\":"),
+            "aucune clé `nas` laissée par un 2e rattachement"
+        );
+        assert_eq!(twice, once);
+    }
+
     /// 2.30.0 (ANR1 7396615132, CLAUDE1 7396637551) — réassainir une
     /// réponse déjà assainie ne change rien, même avec un NAS enfant rattaché
     /// qui porte une IE d'identité (propriété de 2.21.142).
