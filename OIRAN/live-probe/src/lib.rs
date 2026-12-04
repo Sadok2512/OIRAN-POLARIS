@@ -692,14 +692,40 @@ pub enum CaptureState {
 /// (`CAPTURE_STATE_TRANSITION`), `None` sans transition. Des codes seulement :
 /// la raison est réduite à son code, jamais un chemin ni une valeur.
 fn capture_state_transition_line(from: &CaptureState, job: &CaptureJob) -> Option<String> {
-    let _ = (from, job);
-    None
+    if *from == job.state {
+        return None;
+    }
+    let reason = job
+        .error
+        .as_deref()
+        .or(job.stop_reason.as_deref())
+        .map(transition_reason_code);
+    Some(
+        serde_json::json!({
+            "event": "CAPTURE_STATE_TRANSITION",
+            "capture_id": job.capture_id,
+            "from": from,
+            "to": job.state,
+            "reason": reason,
+        })
+        .to_string(),
+    )
 }
 
 /// 0.8.1 — code d'une raison (`CODE` ou `CODE: détail`) ; `OTHER` sinon.
 fn transition_reason_code(text: &str) -> String {
-    let _ = text;
-    String::new()
+    let code = text.split(':').next().unwrap_or_default().trim();
+    if !code.is_empty()
+        && code
+            .chars()
+            .all(|character| {
+                character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+            })
+    {
+        code.to_owned()
+    } else {
+        "OTHER".to_owned()
+    }
 }
 
 #[cfg(test)]

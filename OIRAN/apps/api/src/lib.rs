@@ -5381,10 +5381,16 @@ fn startup_prewarm_fallback_until_warm(
     mut wait: impl FnMut(usize),
     mut log: impl FnMut(usize, &'static str),
 ) -> (&'static str, usize) {
-    let _ = (max_attempts, &mut wait);
-    let outcome = startup_prewarm_fallback(state);
-    log(1, outcome);
-    (outcome, 1)
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let outcome = startup_prewarm_fallback(state);
+        log(attempt, outcome);
+        if matches!(outcome, "already_ready" | "prewarmed") || attempt >= max_attempts.max(1) {
+            return (outcome, attempt);
+        }
+        wait(attempt);
+    }
 }
 
 fn schedule_startup_prewarm_fallback(state: &AppState) {

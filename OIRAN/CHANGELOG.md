@@ -1,5 +1,22 @@
 # Changelog
 
+## oiran-api 2.34.0 / live-probe 0.8.1 — one log line per capture state transition; the startup prewarm fallback retries while the gate is held (order #13 7396229645 S10)
+
+- **Capture state transitions (live-probe 0.8.1).**
+  - **The cause**: some transitions left no log line, notably the moves to `Blocked` (ANR2 7380700290). The continuity of `CAPTURING` could therefore be proven only indirectly (cœur 7381015250, « une ligne de journal par transition d'état de capture »).
+  - `CaptureManager::update`, the single path of every state change of a running job, compares the state before and after the change. Each transition writes **one line**, `{"event":"CAPTURE_STATE_TRANSITION","capture_id","from","to","reason"}`. The restart recovery (`recover_registry`, active → `FAILED`, `CONTROLLER_RESTART_RECOVERY`) writes one too.
+  - **Codes only**: `reason` is the code of `error`, else of `stop_reason`, taken as the part before `:` when it is `[A-Z0-9_]+`, and `OTHER` otherwise. A path or a value never appears.
+  - A change without a transition writes nothing.
+- **Prewarm fallback retry (oiran-api 2.34.0).**
+  - **The cause**: `heavy_memory_try_enter_exclusive` also fails when a **reader** holds the memory gate (heavy routes, identity hydration). The 2.28.2 fallback tried once, so the filter cache could stay cold until the next rotation (CLAUDE1 7392462862).
+  - `startup_prewarm_fallback_until_warm` now retries every **15 s**, up to **40 attempts (10 min)**, until `already_ready` or `prewarmed`. There is no wait after the last attempt.
+  - Each attempt writes `SESSIONS_FILTER_PREWARM_FALLBACK {delay_s, attempt, max_attempts, outcome}`.
+  - It still never blocks on the gate and never prewarms twice, since each attempt is the 2.28.2 function.
+  - **Declared**: the `publication_in_progress` label is kept for compatibility, and also covers a reader holding the gate. An `RwLock` cannot tell the two apart.
+- **Guards**, red at the proof `test(oiran-api, live-probe): proof 2.34.0`:
+  - `every_capture_state_transition_is_logged_once_0_8_1` (`live-probe` `mod tests`): no line without a transition; `CAPTURING→BLOCKED` with the code and without the path; `BLOCKED→CAPTURING` with a null reason.
+  - `startup_prewarm_fallback_retries_while_a_reader_holds_the_gate_2_34_0`: a reader at the 1st attempt is released by the wait, so the 2nd attempt gives `prewarmed`; an already warm cache takes one attempt and no wait; with the bound, a write gate held all along gives 3 attempts and 2 waits.
+
 ## oiran-api 2.33.0 — the 2.21.176 / 2.21.177 fixtures no longer depend on the environment's retention (order #13 7396229645 S9)
 
 - **The cause.** The fixtures of `the_resolver_reads_the_subscriber_links_from_a_published_n2_n4_dataset_2_21_176` and `the_resolver_never_says_ok_on_an_index_older_than_the_publication_2_21_177` replay the reference captures `datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N2|N4.pcapng`, whose packets end on **2026-10-24** (N2: 38 EPBs, N4: 30, `if_tsresol` = 9, so nanoseconds). Under `OIRAN_DATASET_RETENTION_DAYS=7` (ANR2), the publication archives them by age (`stale_captures`, capture end < cutoff). The resolver then finds no subscriber link, so the tests fail depending on the date and the environment.
