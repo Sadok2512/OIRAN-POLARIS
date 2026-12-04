@@ -23592,6 +23592,136 @@ mod tests {
         (state, capture_root, source)
     }
 
+    /// 2.33.0 (cœur OIRAN-POLARIS #13 7396229645 S9) — horodatages (secondes)
+    /// des Enhanced Packet Blocks d'une capture pcapng, avec la résolution de
+    /// leur interface (`if_tsresol`, 10⁻⁶ par défaut).
+    fn pcapng_timestamps_s(bytes: &[u8]) -> Vec<u64> {
+        pcapng_packet_slots(bytes)
+            .into_iter()
+            .map(|(at, units)| pcapng_read_ts(bytes, at) / units)
+            .collect()
+    }
+
+    /// Position du champ horodatage de chaque EPB, et unités par seconde.
+    fn pcapng_packet_slots(bytes: &[u8]) -> Vec<(usize, u64)> {
+        let little = bytes.len() >= 12
+            && u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) == 0x1A2B_3C4D;
+        let u32_at = |at: usize| {
+            let raw = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+            if little {
+                u32::from_le_bytes(raw)
+            } else {
+                u32::from_be_bytes(raw)
+            }
+        };
+        let u16_at = |at: usize| {
+            let raw = [bytes[at], bytes[at + 1]];
+            if little {
+                u16::from_le_bytes(raw)
+            } else {
+                u16::from_be_bytes(raw)
+            }
+        };
+        let mut resolutions: Vec<u64> = Vec::new();
+        let mut slots = Vec::new();
+        let mut pos = 0usize;
+        while pos + 12 <= bytes.len() {
+            let block_type = u32_at(pos);
+            let length = u32_at(pos + 4) as usize;
+            if length < 12 || pos + length > bytes.len() {
+                break;
+            }
+            match block_type {
+                0x0A0D_0D0A => resolutions.clear(),
+                1 => {
+                    let mut units = 1_000_000u64;
+                    let mut option = pos + 16;
+                    while option + 4 <= pos + length - 4 {
+                        let code = u16_at(option);
+                        let option_length = usize::from(u16_at(option + 2));
+                        if code == 0 {
+                            break;
+                        }
+                        if code == 9 && option_length >= 1 {
+                            let value = bytes[option + 4];
+                            units = if value & 0x80 == 0 {
+                                10u64.pow(u32::from(value))
+                            } else {
+                                1u64 << (value & 0x7f)
+                            };
+                        }
+                        option += 4 + ((option_length + 3) & !3);
+                    }
+                    resolutions.push(units);
+                }
+                6 => {
+                    let interface = u32_at(pos + 8) as usize;
+                    slots.push((
+                        pos + 12,
+                        resolutions.get(interface).copied().unwrap_or(1_000_000),
+                    ));
+                }
+                _ => {}
+            }
+            pos += length;
+        }
+        slots
+    }
+
+    fn pcapng_read_ts(bytes: &[u8], at: usize) -> u64 {
+        let little = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) == 0x1A2B_3C4D;
+        let word = |at: usize| {
+            let raw = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+            u64::from(if little {
+                u32::from_le_bytes(raw)
+            } else {
+                u32::from_be_bytes(raw)
+            })
+        };
+        (word(at) << 32) | word(at + 4)
+    }
+
+    /// 2.33.0 (S9) — la capture, ses paquets décalés pour que le dernier soit
+    /// « maintenant » : écarts inchangés, octets des paquets inchangés.
+    fn redate_pcapng_to_now(bytes: &[u8]) -> Vec<u8> {
+        bytes.to_vec()
+    }
+
+    /// 2.33.0 (S9) — la fixture des tests 2.21.176 / 2.21.177 ne dépend plus de
+    /// la rétention de l'environnement (ANR2 : archivée à 7 jours).
+    #[test]
+    fn reference_captures_are_redated_to_now_2_33_0() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for plane in ["N2", "N4"] {
+            let original = fs::read(workspace.join(format!(
+                "datasets/OIRAN_5G_PDU_SESSION_DATA_V1/{plane}.pcapng"
+            )))
+            .unwrap();
+            let before = pcapng_timestamps_s(&original);
+            assert!(!before.is_empty(), "{plane} : paquets lus");
+            let redated = redate_pcapng_to_now(&original);
+            let after = pcapng_timestamps_s(&redated);
+            assert_eq!(after.len(), before.len());
+            let latest = *after.iter().max().unwrap();
+            assert!(
+                latest + 120 >= now && latest <= now + 5,
+                "{plane} : dernier paquet à maintenant"
+            );
+            // Les écarts entre paquets ne changent pas.
+            let span = |ts: &[u64]| ts.iter().max().unwrap() - ts.iter().min().unwrap();
+            assert_eq!(span(&after), span(&before), "{plane}");
+            assert_eq!(redated.len(), original.len());
+        }
+    }
+
     /// 2.21.176 (volet B) — le VRAI résolveur de l'API sur un jeu RÉELLEMENT
     /// publié : import continu des captures N2 et N4 du jeu de référence,
     /// index de parcours construit, puis `resolve_published_seed` sur le
@@ -23608,9 +23738,14 @@ mod tests {
         let mut closures = fs::OpenOptions::new().create(true).append(true).open(source.join("capture-rotation.jsonl")).unwrap();
         for plane in ["N2", "N4"] {
             fs::create_dir_all(source.join(plane)).unwrap();
-            fs::copy(
-                workspace.join(format!("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/{plane}.pcapng")),
+            // 2.33.0 (S9) — capture datée à « maintenant » : la rétention
+            // (`OIRAN_DATASET_RETENTION_DAYS`) ne l'archive jamais.
+            fs::write(
                 source.join(format!("{plane}/segment-0001.pcapng")),
+                redate_pcapng_to_now(
+                    &fs::read(workspace.join(format!("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/{plane}.pcapng")))
+                        .unwrap(),
+                ),
             )
             .unwrap();
             let lower = plane.to_ascii_lowercase();
@@ -23715,9 +23850,14 @@ mod tests {
         let source = temporary_directory(&format!("{label}-source"));
         let copy_plane = |plane: &str| {
             fs::create_dir_all(source.join(plane)).unwrap();
-            fs::copy(
-                workspace.join(format!("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/{plane}.pcapng")),
+            // 2.33.0 (S9) — capture datée à « maintenant » : la rétention
+            // (`OIRAN_DATASET_RETENTION_DAYS`) ne l'archive jamais.
+            fs::write(
                 source.join(format!("{plane}/segment-0001.pcapng")),
+                redate_pcapng_to_now(
+                    &fs::read(workspace.join(format!("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/{plane}.pcapng")))
+                        .unwrap(),
+                ),
             )
             .unwrap();
             let lower = plane.to_ascii_lowercase();
