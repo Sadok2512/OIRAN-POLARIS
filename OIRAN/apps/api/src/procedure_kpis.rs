@@ -86,10 +86,6 @@ impl ProcedureLedger {
     }
 }
 
-/// PREUVE 2.40.0 — le comportement d'avant (présence par session, sans
-/// appariement) réinjecté aux points gardés ; retiré par la tête 2.40.0.
-const PREUVE_2_40_0: bool = true;
-
 /// Un paquet : `(capture_id, numéro du premier paquet)`.
 fn packet_key(event: &CallFlowEvent) -> (String, u64) {
     let packet = event
@@ -245,8 +241,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         let protocol = event.protocol.as_str();
         // --- NAS 5GMM ---------------------------------------------------
         if has_part(event, "Registration Request") {
-            // PREUVE 2.40.0 — type d'enregistrement non lu.
-            let initial = PREUVE_2_40_0 || registration_is_initial(event);
+            let initial = registration_is_initial(event);
             let key = packet_key(event);
             match registrations_by_packet.get(&key).copied() {
                 // Le même paquet lu deux fois (NGAP composé + NAS enfant) :
@@ -311,12 +306,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 ics5g_open.push(attempt);
                 // CLAUDE1 7416075379 — les PDU rétablies dans l'ICS (IE 71).
                 ics5g_pdu_requested_at = Some(at);
-                // PREUVE 2.40.0 — les PDU de l'ICS ne sont pas lues.
-                ics5g_pdu_ids = if PREUVE_2_40_0 {
-                    BTreeSet::new()
-                } else {
-                    pdu_session_ids(event, 71)
-                };
+                ics5g_pdu_ids = pdu_session_ids(event, 71);
                 for id in &ics5g_pdu_ids {
                     let attempt = open(&mut ledger, ProcedureKind::PduSession, at);
                     pdu_open.insert(id.clone(), attempt);
@@ -328,24 +318,15 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                     close(&mut ledger, attempt, Outcome::Success, at);
                 }
                 // Le fermant partagé ferme la tentative NAS la plus récente.
-                if PREUVE_2_40_0 {
-                    // PREUVE 2.40.0 — l'ICS Response vaut succès pour toute
-                    // demande NAS de la session.
-                    for attempt in nas5g_open.drain(..) {
-                        close(&mut ledger, attempt, Outcome::Success, at);
-                    }
-                } else if let Some(attempt) = nas5g_open.pop() {
+                if let Some(attempt) = nas5g_open.pop() {
                     close(&mut ledger, attempt, Outcome::Success, at);
                 }
                 // PDU de l'ICS : succès = IE 72, échecs = IE 55 (nommée) ;
                 // un ID vu dans la réponse sans l'être dans l'IE 71 (premier
                 // élément seulement) ouvre sa tentative à l'instant de la
                 // demande.
-                let (succeeded, failed) = if PREUVE_2_40_0 {
-                    (BTreeSet::new(), BTreeSet::new())
-                } else {
-                    (pdu_session_ids(event, 72), pdu_session_ids(event, 55))
-                };
+                let succeeded = pdu_session_ids(event, 72);
+                let failed = pdu_session_ids(event, 55);
                 let requested_at = ics5g_pdu_requested_at.take().unwrap_or(at);
                 for id in succeeded.iter().chain(failed.iter()) {
                     if ics5g_pdu_ids.insert(id.clone()) {
@@ -496,11 +477,8 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                                     200..=299 => Outcome::Success,
                                     // Défi d'authentification : l'INVITE ré-émis
                                     // (autre CSeq) porte la tentative.
-                                    // PREUVE 2.40.0 — défi compté en échec.
-                                    401 | 407 if PREUVE_2_40_0 => Outcome::Failure,
                                     401 | 407 => Outcome::Excluded,
                                     // Abandon de l'appelant (CANCEL).
-                                    487 if PREUVE_2_40_0 => Outcome::Failure,
                                     487 => Outcome::Excluded,
                                     // 3xx et 4xx à 6xx : échec (3xx déclaré).
                                     _ => Outcome::Failure,
@@ -510,14 +488,6 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                         }
                     }
                 }
-            }
-        }
-    }
-    if PREUVE_2_40_0 {
-        // PREUVE 2.40.0 — une demande sans réponse compte en échec.
-        for attempt in &mut ledger.attempts {
-            if attempt.outcome == Outcome::Pending {
-                attempt.outcome = Outcome::Failure;
             }
         }
     }
@@ -557,8 +527,7 @@ fn settle_pdu(
         .cloned()
         .collect();
     for id in open_ids {
-        // PREUVE 2.40.0 — une réponse = succès de toute la demande.
-        let outcome = if PREUVE_2_40_0 || succeeded.contains(&id) {
+        let outcome = if succeeded.contains(&id) {
             Outcome::Success
         } else if failed.contains(&id) || failed_list {
             Outcome::Failure
@@ -586,20 +555,6 @@ fn release_context(
     established: u64,
     ledger: &mut ProcedureLedger,
 ) -> bool {
-    if PREUVE_2_40_0
-        && (has_part(event, "UEContextReleaseRequest")
-            || has_part(event, "UEContextReleaseCommand"))
-    {
-        // PREUVE 2.40.0 — chaque message de libération compte pour 1.
-        ledger.releases.push(ReleaseRecord {
-            plane,
-            at_ns: at,
-            abnormal: message_is_abnormal(event),
-            weight: 1,
-        });
-        *requested = false;
-        return established > 0;
-    }
     if has_part(event, "UEContextReleaseRequest") {
         if established > 0 {
             ledger.releases.push(ReleaseRecord {
