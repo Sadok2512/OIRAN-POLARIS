@@ -6752,9 +6752,7 @@ fn sessions_blocking_with(
             let start = (page - 1).saturating_mul(page_size);
             let mut data = Vec::with_capacity(page_size);
             for (mut summary, pending) in items.into_iter().skip(start).take(page_size) {
-                // PREUVE 2.41.5 — divergence réinjectée : aucune décoration
-                // différée au-delà de la page 1.
-                if let Some(pending) = pending.filter(|_| page == 1) {
+                if let Some(pending) = pending {
                     apply_pending_decoration(state, pending, &mut summary, &journey_index);
                 }
                 data.push(summary);

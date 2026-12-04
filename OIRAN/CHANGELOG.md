@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.41.5 — test only: /sessions page-first parity on 30 live rows (cœur OIRAN-POLARIS #13 7422901557 §5; ANR1 7422527041)
+
+No served-code change; not to be posed (cœur §5). It closes the coverage left open on 2.41.4 (2-row reference fixture: no middle page).
+- **Guard** `sessions_page_first_matches_the_legacy_path_on_thirty_rows_2_41_5`, on the 2.21.165 live fixture with 30 sessions: for **every** top-level key of a served row (decorated keys included, through the declared fallback) and the default sort, ascending and `desc`, pages 1, 2 (middle, checked non-empty) and 3 of size 10, plus `search` and the `interface` filter, the page-first body is byte-for-byte the legacy oracle body (`SessionsSanitize::PopulationTwice`), `total` included.
+- **In-memory identity status** (CLAUDE1 7422933600): `identities_status` reflects the in-memory hydration state. The oracle, which decorates the whole population, requests every row's hydration; the guard waits for two identical oracle series, then compares a page only between two equal oracle runs (up to 3 attempts per query).
+- **Proof** `proof 2.41.5`: 2.41.4 plus this guard, with rows beyond page 1 left undecorated; the guard is red there (middle page differs).
+
 ## oiran-api 2.41.4 — GET /sessions paginates before decorating (cœur OIRAN-POLARIS #13 7422135250 §1; ANR2 service measure 7422073882; designation CLAUDE1 7422102530, CLAUDE2 7422131239)
 
 - **Measure (2.41.3-r3 in service)**: 106 `list_row_cache` hits, 0 miss, `commit_seq` unchanged; the residual is under 3 % of `total`. `rows` + `post` take 84 to 177 ms of 106 to 217 ms, for 106 rows built and 20 served; `/sessions/filter`, which builds the page first, serves the same 20 rows in 7 to 11 ms. The cache-invalidation hypothesis is refuted.
