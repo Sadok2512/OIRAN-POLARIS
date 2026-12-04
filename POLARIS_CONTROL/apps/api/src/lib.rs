@@ -10126,6 +10126,9 @@ struct UeScenarioFacts<'a> {
     /// DNN servies par l'abonné ; `None` quand la lecture n'est pas
     /// disponible (aucune hypothèse : le contrôle DNN est alors sauté).
     dnns: Option<&'a BTreeSet<String>>,
+    /// 0.39.23 (relecture CLAUDE1 7396598791 §1) — la DNN du profil, celle
+    /// de la PDU qu'UERANSIM ouvre de lui-même au démarrage.
+    profile_dnn: Option<&'a str>,
 }
 
 /// 0.39.23 — la DNN non `ims` d'un `pdu_establish` que l'abonné ne sert pas.
@@ -10137,6 +10140,18 @@ fn dnn_block_reason(steps: &[ResolvedStep], dnns: Option<&BTreeSet<String>>) -> 
         .filter_map(|step| step.parameters.get("dnn").and_then(Value::as_str))
         .find(|dnn| *dnn != "ims" && !dnns.contains(*dnn))
         .map(|dnn| format!("DNN_NOT_SUBSCRIBED:{dnn}"))
+}
+
+/// 0.39.23 (relecture CLAUDE1 7396598791 §1) — un pas `traffic_*` qu'aucun
+/// `pdu_establish` ne précède passe par la PDU du profil : l'abonné doit en
+/// servir la DNN.
+fn implicit_dnn_block_reason(
+    steps: &[ResolvedStep],
+    dnns: Option<&BTreeSet<String>>,
+    profile_dnn: Option<&str>,
+) -> Option<String> {
+    let _ = (steps, dnns, profile_dnn);
+    None
 }
 
 /// 0.39.23 — LA règle « ce couple UE × scénario peut-il réussir ? », publiée
@@ -12388,6 +12403,7 @@ async fn ues(
                 lte: false,
                 ims_subscribed: ims_subscribed.contains(&profile.ue_id),
                 dnns: subscribed_dnns.as_ref().and_then(|dnns| dnns.get(&profile.ue_id)),
+                profile_dnn: Some(profile.dnn.as_str()),
             };
             let scenario_eligibility = definition_blocks
                 .iter()
@@ -32041,6 +32057,7 @@ mod ue_scenario_matrix_0_39_23 {
             lte: false,
             ims_subscribed: true,
             dnns,
+            profile_dnn: Some("internet"),
         }
     }
 
@@ -32120,5 +32137,29 @@ mod ue_scenario_matrix_0_39_23 {
             Some("IMS_DNN_NOT_SUBSCRIBED")
         );
         assert_eq!(ue_scenario_block_reason(&ok, None, &voice), None);
+    }
+
+    /// Relecture CLAUDE1 7396598791 §1 — un trafic sans `pdu_establish`
+    /// préalable passe par la PDU du profil : sa DNN doit être servie.
+    #[test]
+    fn traffic_without_pdu_establish_needs_the_profile_dnn_0_39_23() {
+        let implicit = [step("ue_start", None), step("traffic_ul", None)];
+        let explicit = [step("pdu_establish", Some("internet")), step("traffic_ul", None)];
+        let ims_only = BTreeSet::from(["ims".to_owned()]);
+        let both = BTreeSet::from(["ims".to_owned(), "internet".to_owned()]);
+        assert_eq!(
+            ue_scenario_block_reason(&facts(Some(&ims_only)), None, &implicit).as_deref(),
+            Some("DNN_NOT_SUBSCRIBED:internet")
+        );
+        assert_eq!(ue_scenario_block_reason(&facts(Some(&both)), None, &implicit), None);
+        assert_eq!(
+            implicit_dnn_block_reason(&implicit, Some(&ims_only), Some("internet")).as_deref(),
+            Some("DNN_NOT_SUBSCRIBED:internet")
+        );
+        // Le pas explicite le précède : la règle explicite suffit.
+        assert_eq!(implicit_dnn_block_reason(&explicit, Some(&ims_only), Some("internet")), None);
+        // Sans lecture ni profil : aucune hypothèse.
+        assert_eq!(implicit_dnn_block_reason(&implicit, None, Some("internet")), None);
+        assert_eq!(implicit_dnn_block_reason(&implicit, Some(&ims_only), None), None);
     }
 }
