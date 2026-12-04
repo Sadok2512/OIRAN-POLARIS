@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.41.1 — the KPI proof query reopens sessions with composed names (ANR1 bench OIRAN-POLARIS #13 7416919183; CLAUDE1 7416535572 §4)
+
+- **Defect of 2.40.0, found at the ANR1 bench**: the `proof` body of a KPI (`{"messages": [{"name": "Registration Request"}]}`) is applied by `POST /sessions/filter`, which matched indexed message names by **exact equality**. A session counted 1/1 whose index only holds the composed name (`initialUEMessage · Registration Request`, `decoder_s1ap::combined_message_name`) was **not** reopened (0 sessions).
+- **Fix**: a message criterion matches an indexed name when it is equal **or** equal to one of its ` · ` segments, as the procedure KPIs count (`procedure_kpis::has_part`). A partial segment (`Registration`) never matches. This is the only message matcher of the API (`SessionFilterIndex::matching_keys`); `/sessions/filter` therefore also returns, for a simple name, the sessions that carry it in a composed name (declared widening).
+- **Guard**, red at the proof `proof 2.41.1`: `message_filter_matches_a_segment_of_a_composed_name_2_41_1`.
+
 ## oiran-api 2.41.0 — Dashboards persistence (cœur OIRAN-POLARIS #13 7415800993 §B.3; CLAUDE3 7415703622; contract CLAUDE2 7416638573 amended 7416685267 after CLAUDE1 7416657441)
 
 - **Routes** (`/api/v1`): `GET /dashboards` (the authorized list, without widgets, newest first), `GET /dashboards/:id` (404 when absent **or** not visible, never 403), `POST /dashboards` (201, `revision: 1`), `PUT /dashboards/:id` (full save with the expected `revision`; stale → 409 `DASHBOARD_REVISION_CONFLICT`, nothing written). **No delete route**: `archived: true` removes a dashboard from the list and keeps it on disk.

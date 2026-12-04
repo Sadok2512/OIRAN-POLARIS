@@ -665,13 +665,7 @@ fn collect_pseudonyms(ies: &Value, out: &mut BTreeSet<String>) {
 /// « procédure · NAS ») répond à chacun de ses segments, comme le comptage des
 /// KPI de procédure (`procedure_kpis::has_part`) : la requête `proof` d'un KPI
 /// rouvre les sessions comptées. Le nom entier répond toujours.
-/// PREUVE 2.41.1 — l'égalité exacte de 2.41.0 réinjectée ; retiré par la tête.
-const PREUVE_2_41_1: bool = true;
-
 fn message_name_matches(indexed: &str, requested: &str) -> bool {
-    if PREUVE_2_41_1 {
-        return indexed == requested;
-    }
     indexed == requested || indexed.split(" · ").any(|part| part == requested)
 }
 
