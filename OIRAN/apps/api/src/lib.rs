@@ -86,6 +86,8 @@ pub const PLATFORM_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const WEB_FRONTEND_VERSION: &str = env!("OIRAN_WEB_FRONTEND_VERSION");
 const HEARTBEAT_ONLINE_WINDOW_SECONDS: u64 = 15;
 const CSRF_HEADER: &str = "x-csrf-token";
+/// PREUVE 2.42.0 — le comportement 2.41.4 réinjecté ; retiré par la tête.
+pub(crate) const PREUVE_2_42_0: bool = true;
 /// 2.41.0 — hors de toute release (`/opt`), comme le coffre d'identités.
 const DEFAULT_DASHBOARD_STORE_PATH: &str = "/var/lib/oiran/dashboards/dashboards.json";
 const DEFAULT_IDENTITY_VAULT_DIR: &str = "/var/lib/oiran/identity-vault";
@@ -1898,6 +1900,32 @@ fn spawn_health_refresh(state: &AppState) {
 /// instantané périmé est servi tel quel avec son âge (`counters_age_ms`),
 /// jamais en silence ; au tout premier appel, attente ≤ 2 s puis réponse
 /// `counters_status = "computing"`.
+/// 2.42.0 — `last_ue_event_at` (horodatage servi de l'event, sinon `null`),
+/// `last_ue_event_ns` et `last_ue_event_status` (`warming` tant qu'aucune
+/// génération n'est prête). Aucune identité.
+fn insert_last_ue_event(data: &mut Value, index: Option<&session_filters::SessionFilterIndex>) {
+    let Some(object) = data.as_object_mut() else {
+        return;
+    };
+    let (at, ns, status) = match index {
+        None => (Value::Null, Value::Null, "warming"),
+        Some(index) => match index.last_ue_event() {
+            None => (Value::Null, Value::Null, "ready"),
+            Some((ns, timestamp)) => (
+                if timestamp.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(timestamp.clone())
+                },
+                Value::String(ns.to_string()),
+                "ready",
+            ),
+        },
+    };
+    object.insert("last_ue_event_at".into(), at);
+    object.insert("last_ue_event_ns".into(), ns);
+    object.insert("last_ue_event_status".into(), json!(status));
+}
 async fn health(State(state): State<AppState>) -> Json<Value> {
     health_response(&state, HEALTH_FIRST_COMPUTE_WAIT).await
 }
@@ -1938,6 +1966,20 @@ async fn health_response(state: &AppState, first_wait: std::time::Duration) -> J
             data["counters_status"] = json!("computing");
         }
     }
+    // 2.42.0 (cœur OIRAN-POLARIS #13 7426477612 §2) — le dernier event UE
+    // publié, lu dans l'index de la génération READY (aucun parcours).
+    let generation = state
+        .inner
+        .generation_slot
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone());
+    insert_last_ue_event(
+        &mut data,
+        generation
+            .as_ref()
+            .map(|generation| generation.filter_index.as_ref()),
+    );
     // 2.21.30 (ordre #9 6952054201) — quarantaine persistante des
     // segments décodage échoué : exposer `{count, items[]}` dans
     // `/health` pour que l'opérateur voie quels segments sont
@@ -2533,6 +2575,11 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
         // (peut dépasser 100 % — c'est la vérité). ANR2 7005944378 §2 :
         // 562 % jadis masqués par `.min(100.0)` sont désormais lisibles.
         "capture_owned_bytes_percent":latest_metrics.and_then(|m|m.owned_bytes_percent),
+        // 2.42.0 (cœur #13 7426477612 §1) — le stock et son budget en octets
+        // absolus : le pourcentage rapporte le stock au budget de
+        // contre-pression d'UN segment, ce n'est pas un quota de stockage.
+        "capture_owned_bytes":latest_metrics.and_then(|m|m.owned_bytes).filter(|_| !PREUVE_2_42_0),
+        "capture_segment_budget_bytes":latest_metrics.and_then(|m|m.owned_bytes_budget).filter(|_| !PREUVE_2_42_0),
         "active_captures":active.len(),"active_sessions":live_sessions,"historical_sessions":state.inner.flows.len(),
         "historical_events":source_events,"live_events":live_events,"decode_errors":decode_errors,
         "last_ingested_epoch_ms":latest_metrics.and_then(|m|m.last_ingested_epoch_ms),
@@ -26598,6 +26645,74 @@ mod tests {
             (population, 1),
             "repli déclaré : tri sur un champ décoré"
         );
+    }
+    /// 2.42.0 (cœur #13 7426477612) — `/health` sert `last_ue_event_at`,
+    /// `last_ue_event_ns` et `last_ue_event_status`, sans identité :
+    /// `warming` sans génération, `null` sans event UE, l'horodatage servi
+    /// sinon ; `/metrics` sert `capture_owned_bytes` et
+    /// `capture_segment_budget_bytes` à côté du pourcentage.
+    #[tokio::test]
+    async fn health_serves_the_last_ue_event_and_metrics_the_owned_bytes_2_42_0() {
+        let mut warming = json!({});
+        insert_last_ue_event(&mut warming, None);
+        assert_eq!(warming["last_ue_event_at"], Value::Null);
+        assert_eq!(warming["last_ue_event_status"], "warming");
+        let empty = session_filters::SessionFilterIndex::empty();
+        let mut none = json!({});
+        insert_last_ue_event(&mut none, Some(&empty));
+        assert_eq!(
+            (
+                none["last_ue_event_at"].clone(),
+                none["last_ue_event_status"].clone()
+            ),
+            (Value::Null, json!("ready"))
+        );
+        let mut flow: CallFlow = serde_json::from_slice(
+            &fs::read(
+                FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../OIRAN_5G_E2E_CALLFLOW.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ue = flow
+            .events
+            .iter()
+            .filter(|event| session_filters::is_ue_event(event))
+            .max_by_key(|event| event.timestamp_ns.parse::<i128>().unwrap_or(0))
+            .cloned()
+            .expect("la fixture porte un InitialUEMessage");
+        flow.events.retain(|event| !event.timestamp_ns.is_empty());
+        let index = session_filters::SessionFilterIndex::from_flows("fixture", [&flow]);
+        let mut ready = json!({});
+        insert_last_ue_event(&mut ready, Some(&index));
+        assert_eq!(ready["last_ue_event_at"], ue.timestamp.as_str());
+        assert_eq!(ready["last_ue_event_ns"], ue.timestamp_ns.as_str());
+        assert_eq!(ready["last_ue_event_status"], "ready");
+        let text = ready.to_string();
+        assert!(
+            !text.contains("psn-") && !text.contains("imsi"),
+            "aucune identité : {text}"
+        );
+
+        let app = router(operator_state(), None);
+        let health = json_body(
+            app.clone()
+                .oneshot(req("/api/v1/health", false))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(health["data"].get("last_ue_event_at").is_some());
+        assert!(health["data"].get("last_ue_event_status").is_some());
+        let metrics = json_body(app.oneshot(req("/api/v1/metrics", false)).await.unwrap()).await;
+        let data = &metrics["data"];
+        for key in [
+            "capture_owned_bytes_percent",
+            "capture_owned_bytes",
+            "capture_segment_budget_bytes",
+        ] {
+            assert!(data.get(key).is_some(), "{key} servi : {data}");
+        }
     }
     /// 2.29.1 (cœur #13 7392670312 §3(c), CLAUDE1 7392690456) — `-Y` ne borne
     /// pas la lecture : tshark dissèque tout le fichier. `-c <rang>` l'arrête

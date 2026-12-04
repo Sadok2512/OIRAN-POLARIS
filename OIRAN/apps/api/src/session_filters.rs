@@ -289,6 +289,10 @@ pub struct SessionFilterIndex {
     session_game_counts: BTreeMap<String, usize>,
     pagination_anchors: BTreeMap<String, (String, u64)>,
     event_owners: std::sync::Arc<EventOwners>,
+    /// 2.42.0 (cœur OIRAN-POLARIS #13 7426477612 §2) — le dernier event UE
+    /// publié (`timestamp_ns`, `timestamp` tel que servi), calculé dans la
+    /// passe `upsert_flow` : `/health` le lit sans parcourir aucun event.
+    last_ue_event: Option<(i128, String)>,
 }
 
 impl SessionFilterIndex {
@@ -351,7 +355,14 @@ impl SessionFilterIndex {
             session_game_counts: BTreeMap::new(),
             pagination_anchors: BTreeMap::new(),
             event_owners: Default::default(),
+            last_ue_event: None,
         }
+    }
+
+    /// 2.42.0 — le dernier event UE de l'index : (`timestamp_ns`, `timestamp`
+    /// servi). Aucune identité.
+    pub fn last_ue_event(&self) -> Option<&(i128, String)> {
+        self.last_ue_event.as_ref()
     }
 
     pub fn from_flows<'a>(dataset_id: &str, flows: impl IntoIterator<Item = &'a CallFlow>) -> Self {
@@ -408,6 +419,13 @@ impl SessionFilterIndex {
             procedures: crate::procedure_kpis::build_ledger(&flow.events),
         };
         for event in &flow.events {
+            if is_ue_event(event) {
+                if let Ok(at) = event.timestamp_ns.parse::<i128>() {
+                    if self.last_ue_event.as_ref().is_none_or(|(latest, _)| at > *latest) {
+                        self.last_ue_event = Some((at, event.timestamp.clone()));
+                    }
+                }
+            }
             if event.message_name.is_empty() {
                 continue;
             }
@@ -660,6 +678,22 @@ fn collect_pseudonyms(ies: &Value, out: &mut BTreeSet<String>) {
 /// (`ie_tree::served_cause_value`), le seul correctif de relecture qui touche
 /// une valeur lue ici (l'AMBR NGAP n'est pas une cause, la cause RRC est
 /// exclue). Sortie identique à `extract_causes` sur `served_event_tree`.
+/// 2.42.0 (cœur #13 7426477612 §2 ; CLAUDE1 7426477282) — un event UE : un
+/// `InitialUEMessage` NGAP ou S1AP, lu par segment et sans tenir compte de la
+/// casse (l'event NAS enfant porte le nom composé `initialUEMessage · …`), ou
+/// une `PFCP Session Establishment Request`.
+pub(crate) fn is_ue_event(event: &callflow_schema::CallFlowEvent) -> bool {
+    // PREUVE 2.42.0 — aucun event UE n'est retenu (comportement 2.41.4).
+    if crate::PREUVE_2_42_0 {
+        return false;
+    }
+    let protocol = event.protocol.as_str();
+    let ran = protocol == "NGAP" || protocol == "S1AP" || protocol.starts_with("NAS-");
+    let segments = || event.message_name.split(" · ");
+    (ran && segments().any(|part| part.eq_ignore_ascii_case("InitialUEMessage")))
+        || (protocol == "PFCP" && segments().any(|part| part == "PFCP Session Establishment Request"))
+}
+
 /// 2.41.1 (banc ANR1 OIRAN-POLARIS #13 7416919183 ; CLAUDE1 7416535572 §4) —
 /// un nom indexé composé (`decoder_s1ap::combined_message_name`,
 /// « procédure · NAS ») répond à chacun de ses segments, comme le comptage des
@@ -1124,6 +1158,60 @@ mod tests {
         for name in ["Registration", "initialUEMessage · Registration"] {
             assert!(filter(&index, &[(None, name.into())], &[], false, None).is_empty(), "{name}");
         }
+    }
+
+    /// 2.42.0 (cœur #13 7426477612 §2 ; CLAUDE1 7426477282) — le dernier event
+    /// UE de l'index : NGAP et S1AP `InitialUEMessage`, nom composé de l'event
+    /// NAS enfant (`initialUEMessage · …`), PFCP Establishment ; un event plus
+    /// récent d'un autre type ne compte pas ; aucun event UE donne `None`.
+    #[test]
+    fn last_ue_event_reads_every_ue_kind_and_ignores_the_rest_2_42_0() {
+        let at = |mut event: CallFlowEvent, ns: i128| {
+            event.timestamp_ns = ns.to_string();
+            event.timestamp = format!("t-{ns}");
+            event
+        };
+        let ngap = || event("n", "N2", "NGAP", "InitialUEMessage", serde_json::json!([]), "NORMAL");
+        let nas = || {
+            event(
+                "c",
+                "N2",
+                "NAS-5GMM",
+                "initialUEMessage · Registration Request",
+                serde_json::json!([]),
+                "NORMAL",
+            )
+        };
+        let s1ap = || event("s", "S1-MME", "S1AP", "InitialUEMessage", serde_json::json!([]), "NORMAL");
+        let pfcp = || {
+            event(
+                "p",
+                "N4",
+                "PFCP",
+                "PFCP Session Establishment Request",
+                serde_json::json!([]),
+                "NORMAL",
+            )
+        };
+        let other = || event("o", "N2", "NGAP", "UplinkNASTransport", serde_json::json!([]), "NORMAL");
+        let latest = |events: Vec<CallFlowEvent>| {
+            SessionFilterIndex::from_flows("fixture", &[flow("s1", events, vec!["N2"])])
+                .last_ue_event()
+                .cloned()
+        };
+        for (kind, ue) in [("ngap", ngap()), ("nas", nas()), ("s1ap", s1ap()), ("pfcp", pfcp())] {
+            assert_eq!(
+                latest(vec![at(ue, 40), at(other(), 90)]),
+                Some((40, "t-40".to_owned())),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            latest(vec![at(ngap(), 10), at(pfcp(), 20), at(nas(), 30), at(s1ap(), 40)]),
+            Some((40, "t-40".to_owned())),
+            "le plus récent des quatre"
+        );
+        assert_eq!(latest(vec![at(other(), 90)]), None, "aucun event UE");
     }
 
     #[test]

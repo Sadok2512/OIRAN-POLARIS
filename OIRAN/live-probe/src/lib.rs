@@ -100,6 +100,8 @@ const MIN_CAPTURE_BYTES: u64 = 1024 * 1024;
 /// dataset — the latter is `derived_output_hard_limit_bytes()` and is
 /// operator-configurable (2.7.23).
 const MAX_CONTINUOUS_DERIVED_BYTES: u64 = 64 * 1024 * 1024;
+/// PREUVE 0.8.3 — le comportement 0.8.2 réinjecté ; retiré par la tête.
+const PREUVE_0_8_3: bool = true;
 /// 2.21.37 — hard ceiling for the in-memory portion of publication
 /// representatives. Complete normalized events stay in immutable JSONL shards;
 /// sorted runs and their external merge operate on compact projections only.
@@ -974,6 +976,14 @@ pub struct CaptureMetrics {
     /// `/metrics` l'exposent à côté de la file.
     #[serde(default)]
     pub owned_bytes_percent: Option<f64>,
+    /// 0.8.3 (cœur OIRAN-POLARIS #13 7426477612 §1) — le stock mesuré
+    /// (`dataset + ring + work`, ou le stock écrit en mode helper), en octets,
+    /// et le budget auquel `owned_bytes_percent` le rapporte. Posés avec le
+    /// pourcentage, aux mêmes endroits.
+    #[serde(default)]
+    pub owned_bytes: Option<u64>,
+    #[serde(default)]
+    pub owned_bytes_budget: Option<u64>,
     /// 2.21.68 : nombre de segments quarantinés visibles dans le scan
     /// courant (PCAPNG tronqué, décodeur en échec, etc.). Sortis de
     /// `pending_segments` ; comptés ici pour que l'opérateur voie la
@@ -5049,16 +5059,13 @@ impl CaptureManager {
                 let capacity = MAX_INGESTED_SEGMENTS_PER_SCAN as f64;
                 (in_flight / capacity * 100.0).min(100.0)
             };
-            let owned_pct_scan = {
-                let bytes = directory_size(&base.join("dataset"))
-                    .saturating_add(committed_ring_bytes(&base.join("pcap")))
-                    .saturating_add(work_bytes(&base));
-                if config.max_owned_bytes > 0 {
-                    Some(bytes as f64 / config.max_owned_bytes as f64 * 100.0)
-                } else {
-                    None
-                }
-            };
+            // 0.8.3 — le stock en octets et son budget, avec le pourcentage.
+            let owned_bytes_scan = directory_size(&base.join("dataset"))
+                .saturating_add(committed_ring_bytes(&base.join("pcap")))
+                .saturating_add(work_bytes(&base));
+            let owned_budget_scan = (config.max_owned_bytes > 0).then_some(config.max_owned_bytes);
+            let owned_pct_scan = owned_budget_scan
+                .map(|budget| owned_bytes_scan as f64 / budget as f64 * 100.0);
             self.update(&worker.capture_id, |job| {
                 job.metrics.pending_segments = pending;
                 job.metrics.closed_not_ingested_segments = closed_not_ingested;
@@ -5070,6 +5077,9 @@ impl CaptureManager {
                 job.metrics.quarantined_segment_paths = quarantined_paths.clone();
                 job.metrics.queue_occupancy_percent = Some(queue_pct);
                 job.metrics.owned_bytes_percent = owned_pct_scan;
+                // PREUVE 0.8.3 — champs non publiés (comportement 0.8.2).
+                job.metrics.owned_bytes = Some(owned_bytes_scan).filter(|_| !PREUVE_0_8_3);
+                job.metrics.owned_bytes_budget = owned_budget_scan.filter(|_| !PREUVE_0_8_3);
             })?;
             let mut pending_publication = std::mem::take(&mut bootstrap_pending);
             let mut original_segments = BTreeMap::new();
@@ -5669,6 +5679,9 @@ impl CaptureManager {
                             job.metrics.bytes_received = bytes;
                             job.metrics.storage_bytes = bytes;
                             job.metrics.owned_bytes_percent = owned_pct;
+                            job.metrics.owned_bytes = Some(bytes);
+                            job.metrics.owned_bytes_budget =
+                                (config.max_owned_bytes > 0).then_some(config.max_owned_bytes);
                             job.metrics.queue_occupancy_percent = Some(0.0);
                             job.metrics.segments_ingested = state.seen_checksums.len() as u64;
                             job.metrics.pending_segments = 0;
@@ -6048,6 +6061,8 @@ impl CaptureManager {
                 } else {
                     None
                 };
+                job.metrics.owned_bytes = Some(helper_job.metrics.storage_bytes);
+                job.metrics.owned_bytes_budget = (request.max_bytes > 0).then_some(request.max_bytes);
                 job.metrics.queue_occupancy_percent = Some(0.0);
                 for plane in &mut job.planes {
                     plane.start_timestamp = helper_job.started_epoch_ms;
@@ -19719,6 +19734,26 @@ mod tests {
                 "queue_occupancy_percent doit rester ≤ 100 (vraie file) ; vu {pct}"
             );
         }
+        // 0.8.3 (cœur OIRAN-POLARIS #13 7426477612 §1) — le scan publie le
+        // stock en octets et son budget avec le pourcentage, et le
+        // pourcentage est exactement leur rapport.
+        let owned = job
+            .metrics
+            .owned_bytes
+            .expect("0.8.3 : owned_bytes publié par le scan");
+        let budget = job
+            .metrics
+            .owned_bytes_budget
+            .expect("0.8.3 : owned_bytes_budget publié par le scan");
+        let pct = job
+            .metrics
+            .owned_bytes_percent
+            .expect("owned_bytes_percent publié par le scan");
+        assert!(budget > 0);
+        assert!(
+            (pct - owned as f64 / budget as f64 * 100.0).abs() < 1e-9,
+            "owned_bytes_percent = owned_bytes / owned_bytes_budget × 100 ; {owned} / {budget} → {pct}"
+        );
 
     }
 
