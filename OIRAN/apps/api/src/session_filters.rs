@@ -1622,4 +1622,48 @@ mod tests {
         assert!(failure.causes.is_empty());
         assert_eq!(failure.step, None);
     }
+
+    /// 2.38.5 (CLAUDE1 OIRAN-POLARIS #13 7411612242 ; cœur 7411640083 §1) —
+    /// la forme réelle du lab : un event NAS enfant de NGAP arrive avec
+    /// `interface: "N2"` et `protocol: "NAS-5GSM"`, et porte l'IE « 5GSM cause »
+    /// (avec une espace) et l'identifiant `5gsm_cause`. Sa cause est du domaine
+    /// 5GSM, jamais NGAP : #36 n'est pas un échec, #26 en est un.
+    #[test]
+    fn nas_causes_on_n2_take_their_nas_domain_2_38_5() {
+        let release = |cause: &str| {
+            event(
+                "release",
+                "N2",
+                "NAS-5GSM",
+                "PDU session release command",
+                serde_json::json!([
+                    {"name": "5GSM cause", "value": cause},
+                    {"name": "5gsm_cause", "value": cause}
+                ]),
+                "NORMAL",
+            )
+        };
+        let normal = super::session_failure(&[release("36")]);
+        assert!(normal.causes.is_empty(), "{:?}", normal.causes);
+        assert_eq!(normal.step, None);
+        let failed = super::session_failure(&[release("26")]);
+        assert_eq!(failed.causes, vec![("5GSM".to_owned(), "26".to_owned())]);
+        // Le domaine vient du protocole servi, même sans nom explicite.
+        for (protocol, name, domain) in [
+            ("NAS-5GSM", "5GSM cause", "5GSM"),
+            ("NAS-5GMM", "5GMM cause", "5GMM"),
+            ("NAS-EPS-SM", "ESM cause", "ESM"),
+            ("NAS-EPS-MM", "EMM cause", "EMM"),
+            ("NAS-5GSM", "Back-off cause", "5GSM"),
+        ] {
+            let causes = super::extract_causes(
+                "N2",
+                protocol,
+                &serde_json::json!([{"name": name, "value": "26"}]),
+                "NORMAL",
+            );
+            assert_eq!(causes.len(), 1, "{protocol} {name}");
+            assert_eq!(causes[0].0, domain, "{protocol} {name}");
+        }
+    }
 }
