@@ -12455,10 +12455,18 @@ mod tests {
         );
         assert_eq!(kept[0].value, "psn-already");
         assert_eq!(kept[1].value, "imsi-001010123456789");
-        // Une forme illisible n'est jamais rendue.
-        let unreadable =
-            served_identity_observations(&state, vec![observation("imei", "12-ab", 4)]);
+        // Des chiffres d'une autre longueur ne sont jamais rendus ; une valeur
+        // qui n'est pas faite de chiffres (un pseudonyme, même d'un autre
+        // format, comme le test 2.15.2 « sha256-imei-… ») passe telle quelle.
+        let unreadable = served_identity_observations(
+            &state,
+            vec![
+                observation("imei", "12345", 4),
+                observation("imei", "sha256-imei-ef5678", 5),
+            ],
+        );
         assert_eq!(unreadable[0].value, "masqué");
+        assert_eq!(unreadable[1].value, "sha256-imei-ef5678");
     }
 
     /// 2.15.0 (D4, règle Sadok 2026-11-14) — quand l'ingestion
