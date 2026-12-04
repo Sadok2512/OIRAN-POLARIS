@@ -1,5 +1,22 @@
 # Changelog
 
+## oiran-api 2.35.0 — NGAP AMBR of events decoded before decoder-ngap 0.6.6 corrected at read time (order #13 7396229645 S4, audit CLAUDE1 7396281383)
+
+- **The cause.** Before `decoder-ngap` 0.6.6 (`b8c714d`), IE 110 (UE-AMBR) and IE 130 (PDU Session AMBR) were read as raw integers, not as APER BitRates. Every already published event therefore still serves the wrong value, for example `downlink_bps=135265728,uplink_bps=537918912` instead of `1048000` / `1048000`. The exact reverse function, `decoder_ngap::reinterpret_legacy_aggregate_bitrate`, existed since 2.28.3 but was never called.
+- **The fix, at read time and with no rewrite of stored data**: `ie_tree::patch_legacy_ngap_ambr`, applied before `structured_tree` at the three serve points. These are `sanitize_value` (detail, call flow), `packet_value_for` (packet view) and `trace_message_payload` (Live Trace).
+- **Conditions**:
+  - `decoder_name == "decoder-ngap"`;
+  - `decoder_version` **numerically** below 0.6.6 (`version_below`, `major.minor.patch`, so `0.6.10` is not below). An unreadable version is never patched;
+  - IE `id` 110 or 130 only;
+  - **IE not yet structured** (no `fields`), so a second `sanitize_value` pass never reinterprets an already corrected value (2.21.142 idempotence);
+  - an IE the helper rejects (length other than 8 or 10, out-of-range integers, unreadable value) stays unchanged.
+- **Out of scope, OPEN** (CLAUDE1 audit): Session-AMBR NAS (0xc2) and the TLV-E / per-message IEI defects cannot be recovered at read time, since only `raw_sha256` is stored. A redecode is Sadok's decision.
+- **Guards**, red at the proof `test(oiran-api): proof 2.35.0`:
+  - `legacy_ngap_ambr_is_reinterpreted_before_0_6_6_only_2_35_0` (`ie_tree`): 0.6.5 corrected; length 9 unchanged; another IE unchanged; 0.6.6, 0.6.10, 1.0.0, unreadable or absent version, another decoder unchanged; a structured IE not patched again; numeric `version_below`.
+  - `served_ngap_ambr_is_corrected_for_events_before_0_6_6_2_35_0`: `sanitize_value` and `packet_value_for` serve the corrected value at 0.6.5 and the stored one at 0.6.6, and re-sanitizing changes nothing.
+  - `live_trace_serves_the_corrected_legacy_ngap_ambr_2_35_0`: same through `trace_message_payload`.
+  - **Mutation**: without the version filter, the 0.6.6 cases turn red.
+
 ## oiran-api 2.34.0 / live-probe 0.8.1 — one log line per capture state transition; the startup prewarm fallback retries while the gate is held (order #13 7396229645 S10)
 
 - **Capture state transitions (live-probe 0.8.1).**

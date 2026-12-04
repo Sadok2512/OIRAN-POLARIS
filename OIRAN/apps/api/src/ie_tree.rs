@@ -118,15 +118,42 @@ pub(crate) fn patch_legacy_ngap_ambr(
     decoder_version: Option<&str>,
     tree: &mut Value,
 ) {
-    let _ = (decoder_name, decoder_version, tree);
+    if decoder_name != Some("decoder-ngap")
+        || !decoder_version.is_some_and(|version| version_below(version, (0, 6, 6)))
+    {
+        return;
+    }
+    for ie in tree.as_array_mut().into_iter().flatten() {
+        if !matches!(ie["id"].as_u64(), Some(110 | 130)) || ie.get("fields").is_some() {
+            continue;
+        }
+        let Some(length) = ie["length"].as_u64().and_then(|length| u32::try_from(length).ok())
+        else {
+            continue;
+        };
+        let corrected = ie["value"]
+            .as_str()
+            .and_then(|value| decoder_ngap::reinterpret_legacy_aggregate_bitrate(length, value));
+        if let Some(corrected) = corrected {
+            ie["value"] = Value::String(corrected);
+        }
+    }
 }
 
 /// 2.35.0 (S4) — `version` < `floor`, en comparaison NUMÉRIQUE
 /// `major.minor.patch` (`"0.6.10"` n'est pas avant `"0.6.6"`). Une version
 /// illisible n'est jamais « avant » : rien n'est corrigé.
 fn version_below(version: &str, floor: (u64, u64, u64)) -> bool {
-    let _ = (version, floor);
-    false
+    let mut parts = version.trim().split('.').map(|part| {
+        part.split(|character: char| !character.is_ascii_digit())
+            .next()
+            .unwrap_or_default()
+            .parse::<u64>()
+    });
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch))) => (major, minor, patch) < floor,
+        _ => false,
+    }
 }
 
 /// `clé=valeur,clé=valeur` en champs. Un segment sans `=` est la suite de la
