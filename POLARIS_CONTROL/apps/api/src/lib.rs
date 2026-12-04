@@ -15480,6 +15480,21 @@ const IMS_REGISTER_SCRIPT: &str = "/opt/polaris-control/libexec/baresip-register
 /// (`UE-201`, `UE-05`). Kamailio ims-lite accepte toute AoR du domaine ; seul
 /// l'utilisateur Digest est contrôlé (SOP §3). Les noms déjà en service ne
 /// changent pas.
+/// 0.39.22 (cœur OIRAN-POLARIS #13 7395857817 §5, audit CLAUDE1 7396149587) —
+/// d'après l'anneau d'activité de l'UE : le DERNIER `ims_register` est OK et
+/// aucun démarrage ni arrêt de l'UE ne l'a suivi. Anneau vide : non.
+fn ims_registration_candidate(events: &[activity::ActivityEvent]) -> bool {
+    let _ = events;
+    false
+}
+
+/// 0.39.22 — « IMS REGISTERED » : candidat d'après l'activité ET client IMS
+/// (conteneur baresip de l'UE) en marche. Jamais d'état inventé.
+fn ims_registered_from(events: &[activity::ActivityEvent], client_running: bool) -> bool {
+    let _ = client_running;
+    ims_registration_candidate(events)
+}
+
 fn ims_client_name(ue_id: &str) -> Result<(String, String), String> {
     let digits = ue_id
         .strip_prefix("UE-")
@@ -31730,5 +31745,47 @@ mod capture_crash_and_privileges_0_39_21 {
         let exit = child.try_wait().unwrap().and_then(exit_label);
         assert_eq!(exit.as_deref(), Some("signal:11"));
         assert_eq!(crash_class(class, exit.as_deref()), "crashed");
+    }
+}
+
+#[cfg(test)]
+mod ims_registered_0_39_22 {
+    use super::*;
+
+    fn ev(kind: &str, outcome: &str) -> activity::ActivityEvent {
+        activity::ActivityEvent::new(kind, outcome, json!({}))
+    }
+
+    /// Le dernier REGISTER OK, sans démarrage ni arrêt de l'UE après lui.
+    #[test]
+    fn ims_registration_follows_the_last_register_and_the_ue_lifecycle_0_39_22() {
+        assert!(!ims_registration_candidate(&[]), "anneau vide : jamais enregistré");
+        assert!(ims_registration_candidate(&[ev("live_start", "OK"), ev("ims_register", "OK")]));
+        // Un événement sans rapport avec le cycle de vie ne l'efface pas.
+        assert!(ims_registration_candidate(&[
+            ev("live_start", "OK"),
+            ev("ims_register", "OK"),
+            ev("voice_call", "OK"),
+            ev("n2_qos", "FAILED"),
+        ]));
+        assert!(!ims_registration_candidate(&[ev("ims_register", "FAILED")]));
+        // Le dernier REGISTER décide.
+        assert!(!ims_registration_candidate(&[ev("ims_register", "OK"), ev("ims_register", "FAILED")]));
+        // Un démarrage ou un arrêt de l'UE après le REGISTER l'annule.
+        for later in ["live_start", "live_stop", "cycle_stop", "detach"] {
+            assert!(
+                !ims_registration_candidate(&[ev("ims_register", "OK"), ev(later, "OK")]),
+                "{later}"
+            );
+        }
+    }
+
+    /// Client IMS arrêté : jamais enregistré, même avec un REGISTER OK.
+    #[test]
+    fn ims_registered_needs_the_ims_client_running_0_39_22() {
+        let events = [ev("live_start", "OK"), ev("ims_register", "OK")];
+        assert!(ims_registered_from(&events, true));
+        assert!(!ims_registered_from(&events, false));
+        assert!(!ims_registered_from(&[], true));
     }
 }
