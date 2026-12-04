@@ -100,8 +100,6 @@ const MIN_CAPTURE_BYTES: u64 = 1024 * 1024;
 /// dataset — the latter is `derived_output_hard_limit_bytes()` and is
 /// operator-configurable (2.7.23).
 const MAX_CONTINUOUS_DERIVED_BYTES: u64 = 64 * 1024 * 1024;
-/// PREUVE 0.8.3 — le comportement 0.8.2 réinjecté ; retiré par la tête.
-const PREUVE_0_8_3: bool = true;
 /// 2.21.37 — hard ceiling for the in-memory portion of publication
 /// representatives. Complete normalized events stay in immutable JSONL shards;
 /// sorted runs and their external merge operate on compact projections only.
@@ -5077,9 +5075,8 @@ impl CaptureManager {
                 job.metrics.quarantined_segment_paths = quarantined_paths.clone();
                 job.metrics.queue_occupancy_percent = Some(queue_pct);
                 job.metrics.owned_bytes_percent = owned_pct_scan;
-                // PREUVE 0.8.3 — champs non publiés (comportement 0.8.2).
-                job.metrics.owned_bytes = Some(owned_bytes_scan).filter(|_| !PREUVE_0_8_3);
-                job.metrics.owned_bytes_budget = owned_budget_scan.filter(|_| !PREUVE_0_8_3);
+                job.metrics.owned_bytes = Some(owned_bytes_scan);
+                job.metrics.owned_bytes_budget = owned_budget_scan;
             })?;
             let mut pending_publication = std::mem::take(&mut bootstrap_pending);
             let mut original_segments = BTreeMap::new();

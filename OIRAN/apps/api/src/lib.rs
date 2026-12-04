@@ -86,8 +86,6 @@ pub const PLATFORM_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const WEB_FRONTEND_VERSION: &str = env!("OIRAN_WEB_FRONTEND_VERSION");
 const HEARTBEAT_ONLINE_WINDOW_SECONDS: u64 = 15;
 const CSRF_HEADER: &str = "x-csrf-token";
-/// PREUVE 2.42.0 — le comportement 2.41.4 réinjecté ; retiré par la tête.
-pub(crate) const PREUVE_2_42_0: bool = true;
 /// 2.41.0 — hors de toute release (`/opt`), comme le coffre d'identités.
 const DEFAULT_DASHBOARD_STORE_PATH: &str = "/var/lib/oiran/dashboards/dashboards.json";
 const DEFAULT_IDENTITY_VAULT_DIR: &str = "/var/lib/oiran/identity-vault";
@@ -2578,8 +2576,8 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
         // 2.42.0 (cœur #13 7426477612 §1) — le stock et son budget en octets
         // absolus : le pourcentage rapporte le stock au budget de
         // contre-pression d'UN segment, ce n'est pas un quota de stockage.
-        "capture_owned_bytes":latest_metrics.and_then(|m|m.owned_bytes).filter(|_| !PREUVE_2_42_0),
-        "capture_segment_budget_bytes":latest_metrics.and_then(|m|m.owned_bytes_budget).filter(|_| !PREUVE_2_42_0),
+        "capture_owned_bytes":latest_metrics.and_then(|m|m.owned_bytes),
+        "capture_segment_budget_bytes":latest_metrics.and_then(|m|m.owned_bytes_budget),
         "active_captures":active.len(),"active_sessions":live_sessions,"historical_sessions":state.inner.flows.len(),
         "historical_events":source_events,"live_events":live_events,"decode_errors":decode_errors,
         "last_ingested_epoch_ms":latest_metrics.and_then(|m|m.last_ingested_epoch_ms),

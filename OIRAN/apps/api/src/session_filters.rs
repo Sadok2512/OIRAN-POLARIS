@@ -683,10 +683,6 @@ fn collect_pseudonyms(ies: &Value, out: &mut BTreeSet<String>) {
 /// casse (l'event NAS enfant porte le nom composé `initialUEMessage · …`), ou
 /// une `PFCP Session Establishment Request`.
 pub(crate) fn is_ue_event(event: &callflow_schema::CallFlowEvent) -> bool {
-    // PREUVE 2.42.0 — aucun event UE n'est retenu (comportement 2.41.4).
-    if crate::PREUVE_2_42_0 {
-        return false;
-    }
     let protocol = event.protocol.as_str();
     let ran = protocol == "NGAP" || protocol == "S1AP" || protocol.starts_with("NAS-");
     let segments = || event.message_name.split(" · ");
