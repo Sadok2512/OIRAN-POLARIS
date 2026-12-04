@@ -81,6 +81,17 @@ describe('ueIncompatibility — 0.39.15 (C2b, cœur #13 7378494483)', () => {
   });
 });
 
+describe('ueIncompatibility — 0.39.23 (S6, cœur #13 7396229645, audit CLAUDE1 7396321341)', () => {
+  it('reads the server matrix first: a data scenario on a UE whose subscriber lacks the internet DNN is refused', () => {
+    const stopped = { process_state: 'NOT_STARTED', registration_state: 'NOT_OBSERVED', pdu_session: 'INACTIVE', ims_subscribed: true };
+    expect(ueIncompatibility(DATA, { ...stopped, scenario_eligibility: { 'simple-data-ul-dl': 'DNN_NOT_SUBSCRIBED:internet' } })).toBe('Abonné sans DNN internet');
+    expect(ueIncompatibility(DATA, { ...stopped, scenario_eligibility: { 'simple-data-ul-dl': 'SUBSCRIBER_NOT_VERIFIED' } })).toBe('Abonné non vérifié dans Open5GS');
+    expect(ueIncompatibility(DATA, { ...stopped, scenario_eligibility: { 'simple-data-ul-dl': null } })).toBe('');
+    // Sans matrice (Control antérieur), les règles locales restent.
+    expect(ueIncompatibility(DATA, stopped)).toBe('');
+  });
+});
+
 describe('LabUesPage run flow', () => {
   afterEach(() => vi.restoreAllMocks());
 
