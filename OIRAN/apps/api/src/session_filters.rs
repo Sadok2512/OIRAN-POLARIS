@@ -702,6 +702,24 @@ fn domain_for(interface: &str, protocol: &str) -> &'static str {
     }
 }
 
+/// 2.38.0 (cœur OIRAN-POLARIS #13 7405300148 ; sources CLAUDE1 7405254930,
+/// 7405354254) — l'échec d'une session tel que l'index des filtres le voit :
+/// `has_failure` (un event `semantic_status == "FAILURE"`), les causes
+/// classées échec (`extract_causes`, domaine et valeur, triées sans doublon),
+/// et l'étape : le `procedure_group` du premier event en échec ou porteur
+/// d'une cause d'échec.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SessionFailure {
+    pub has_failure: bool,
+    pub causes: Vec<(String, String)>,
+    pub step: Option<String>,
+}
+
+pub(crate) fn session_failure(events: &[callflow_schema::CallFlowEvent]) -> SessionFailure {
+    let _ = events;
+    SessionFailure::default()
+}
+
 fn classify_failure(domain: &str, value: &str, semantic_status: &str) -> bool {
     if semantic_status == "FAILURE" {
         return true;

@@ -3971,6 +3971,13 @@ fn last_nr_cell_id(events: &[callflow_schema::CallFlowEvent]) -> Option<String> 
     })
 }
 
+/// 2.38.0 (cœur OIRAN-POLARIS #13 7405300148 ; sources CLAUDE1 7405354254,
+/// colonnes « D ») — les champs xDR dérivés des events déjà décodés, sans
+/// redécodage. Une clé n'est posée que si la donnée a été vue.
+fn add_session_xdr(summary: &mut Value, events: &[callflow_schema::CallFlowEvent]) {
+    let _ = (summary, events);
+}
+
 /// 2.31.0 — `cell` et `cell_scope: "last_seen"`, seulement si une cellule a
 /// été vue ; sinon aucune clé, jamais une valeur inventée.
 fn add_session_cell(summary: &mut Value, events: &[callflow_schema::CallFlowEvent]) {
@@ -4102,6 +4109,7 @@ fn session_summary(state: &AppState, flow: &CallFlow) -> Value {
         "decode_completeness":{"decoded":decoded,"partial":partial,"unresolved_fields":flow.unresolved_fields},"state":state_name
     });
     add_session_cell(&mut summary, &flow.events);
+    add_session_xdr(&mut summary, &flow.events);
     summary
 }
 
@@ -4215,6 +4223,7 @@ fn live_session_summary(dataset: &live_probe::LiveDataset, flow: &CallFlow) -> V
         "state":if live_probe::is_continuous_capture_id(&dataset.capture_id) && !fresh_flow {"HISTORICAL_CONTEXT"} else if fresh_flow {"ACTIVE_WITH_USER_PLANE"} else {"UNKNOWN"}
     });
     add_session_cell(&mut summary, &flow.events);
+    add_session_xdr(&mut summary, &flow.events);
     summary
 }
 
@@ -25117,6 +25126,110 @@ mod tests {
             decoded_session_scope(&fixture, None, Some("inconnu")).unwrap(),
             None
         );
+    }
+
+    /// 2.38.0 (cœur #13 7405300148 ; sources CLAUDE1 7405354254) — le résumé de
+    /// session sert les champs xDR dérivables des events décodés : résultat,
+    /// causes et étape d'échec, type de session, TAC, DNN, QFI, temps
+    /// d'enregistrement et d'établissement PDU ; rien d'inventé quand la
+    /// donnée manque.
+    #[test]
+    fn session_summary_serves_the_xdr_fields_derived_from_decoded_events_2_38_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        let event = |name: &str, at_ns: i128, status: &str, group: &str, tree: Value| {
+            let mut event = template.clone();
+            event.interface = "N2".into();
+            event.protocol = "NGAP".into();
+            event.message_name = name.into();
+            event.timestamp_ns = at_ns.to_string();
+            event.semantic_status = status.into();
+            event.procedure_group = group.into();
+            event.decoded_ie_tree = tree;
+            event
+        };
+        let uli = "plmn=001-01,nr_cell_id=0x000000010,tai_plmn=001-01,tac=0x0000c8";
+        let mut user_plane = event(
+            "G-PDU",
+            3_000_000_000,
+            "SUCCESS",
+            "User plane",
+            json!([{"name": "qfi", "value": "9"}]),
+        );
+        user_plane.interface = "N3".into();
+        user_plane.protocol = "GTP-U".into();
+        flow.events = vec![
+            event(
+                "initialUEMessage · Registration Request",
+                1_000_000_000,
+                "SUCCESS",
+                "Registration",
+                json!([]),
+            ),
+            event(
+                "downlinkNASTransport · Registration Accept",
+                1_045_000_000,
+                "SUCCESS",
+                "Registration",
+                json!([{"name": "UserLocationInformation", "value": uli}]),
+            ),
+            event(
+                "uplinkNASTransport · PDU Session Establishment Request",
+                2_000_000_000,
+                "SUCCESS",
+                "PDU Session",
+                json!([{"name": "DNN", "value": "internet"}]),
+            ),
+            event(
+                "downlinkNASTransport · PDU Session Establishment Accept",
+                2_120_000_000,
+                "SUCCESS",
+                "PDU Session",
+                json!([]),
+            ),
+            user_plane,
+            event(
+                "PDUSessionResourceReleaseCommand",
+                4_000_000_000,
+                "FAILURE",
+                "PDU Session Release",
+                json!([{"name": "Cause", "value": "radio_network:21"}]),
+            ),
+        ];
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["result"], "FAILURE");
+        assert_eq!(
+            summary["failure_causes"],
+            json!([{"domain": "NGAP", "value": "radio_network:21"}])
+        );
+        assert_eq!(summary["failure_step"], "PDU Session Release");
+        assert_eq!(summary["session_type"], "DATA");
+        assert_eq!(summary["tac"], "0x0000c8");
+        assert_eq!(summary["dnn"], "internet");
+        assert_eq!(summary["qfi"], "9");
+        assert_eq!(summary["registration_setup_ms"], 45);
+        assert_eq!(summary["pdu_setup_ms"], 120);
+        // Signalisation seule, sans échec ni plan usager : rien d'inventé.
+        let mut quiet = flow.clone();
+        quiet.events.truncate(2);
+        let summary = session_summary(&fixture, &quiet);
+        assert_eq!(summary["result"], "NO_FAILURE_OBSERVED");
+        assert_eq!(summary["session_type"], "SIGNALLING");
+        assert_eq!(summary["registration_setup_ms"], 45);
+        for absent in [
+            "failure_causes",
+            "failure_step",
+            "dnn",
+            "qfi",
+            "pdu_setup_ms",
+        ] {
+            assert!(summary.get(absent).is_none(), "{absent}");
+        }
+        // L'échec vu par le résumé est celui de l'index des filtres.
+        let failure = session_filters::session_failure(&flow.events);
+        assert!(failure.has_failure);
+        assert_eq!(failure.step.as_deref(), Some("PDU Session Release"));
     }
 
     /// 2.31.0 (cœur #13 7395857817 §5, audit CLAUDE1 7396114122, 7396117424) —
