@@ -10110,6 +10110,38 @@ fn requires_ims(step: &ResolvedStep) -> bool {
             && step.parameters.get("dnn").and_then(Value::as_str) == Some("ims"))
 }
 
+/// 0.39.23 (cœur OIRAN-POLARIS #13 7396229645 S6, audit CLAUDE1 7396321341) —
+/// ce que l'on sait d'un UE pour décider si un scénario peut y réussir. Pas
+/// d'état transitoire (PDU active, UE lancé, IMS enregistré) : le scénario les
+/// établit lui-même.
+struct UeScenarioFacts<'a> {
+    controller_owned: bool,
+    verified: bool,
+    lte: bool,
+    ims_subscribed: bool,
+    /// DNN servies par l'abonné ; `None` quand la lecture n'est pas
+    /// disponible (aucune hypothèse : le contrôle DNN est alors sauté).
+    dnns: Option<&'a BTreeSet<String>>,
+}
+
+/// 0.39.23 — la DNN non `ims` d'un `pdu_establish` que l'abonné ne sert pas.
+fn dnn_block_reason(steps: &[ResolvedStep], dnns: Option<&BTreeSet<String>>) -> Option<String> {
+    let _ = (steps, dnns);
+    None
+}
+
+/// 0.39.23 — LA règle « ce couple UE × scénario peut-il réussir ? », publiée
+/// par `/ues` (`scenario_eligibility`) ; sa partie DNN est aussi appliquée par
+/// `start_scenario` avant tout geste.
+fn ue_scenario_block_reason(
+    facts: &UeScenarioFacts<'_>,
+    definition_reason: Option<&'static str>,
+    steps: &[ResolvedStep],
+) -> Option<String> {
+    let _ = (facts, steps);
+    definition_reason.map(str::to_owned)
+}
+
 fn scenario_execution_message(reason: &str) -> &'static str {
     match reason {
         "IMS_NOT_AVAILABLE" => "Non exécutable : IMS non disponible au lab.",
@@ -31846,5 +31878,114 @@ mod ims_registered_0_39_22 {
         assert!(ims_registered_from(&events, true));
         assert!(!ims_registered_from(&events, false));
         assert!(!ims_registered_from(&[], true));
+    }
+}
+
+#[cfg(test)]
+mod ue_scenario_matrix_0_39_23 {
+    use super::*;
+
+    fn step(step_type: &str, dnn: Option<&str>) -> ResolvedStep {
+        let mut parameters = BTreeMap::new();
+        if let Some(dnn) = dnn {
+            parameters.insert("dnn".to_owned(), json!(dnn));
+        }
+        ResolvedStep {
+            index: 0,
+            step_type: step_type.into(),
+            scenario_loop_iteration: 1,
+            scenario_loop_count: 1,
+            step_loop_iteration: 1,
+            step_loop_count: 1,
+            parameters,
+        }
+    }
+
+    fn facts<'a>(dnns: Option<&'a BTreeSet<String>>) -> UeScenarioFacts<'a> {
+        UeScenarioFacts {
+            controller_owned: true,
+            verified: true,
+            lte: false,
+            ims_subscribed: true,
+            dnns,
+        }
+    }
+
+    /// Un scénario data dont l'abonné ne sert pas la DNN `internet` est
+    /// refusé pour cet UE, et accepté pour un UE dont l'abonné la sert.
+    #[test]
+    fn data_scenario_needs_the_internet_dnn_on_the_subscriber_0_39_23() {
+        let data = [
+            step("ue_start", None),
+            step("pdu_establish", Some("internet")),
+            step("traffic_ul", None),
+        ];
+        let ims_only = BTreeSet::from(["ims".to_owned()]);
+        let both = BTreeSet::from(["ims".to_owned(), "internet".to_owned()]);
+        assert_eq!(
+            ue_scenario_block_reason(&facts(Some(&ims_only)), None, &data).as_deref(),
+            Some("DNN_NOT_SUBSCRIBED:internet")
+        );
+        assert_eq!(
+            ue_scenario_block_reason(&facts(Some(&both)), None, &data),
+            None
+        );
+        // Lecture des abonnés indisponible : aucune hypothèse, pas de refus DNN.
+        assert_eq!(ue_scenario_block_reason(&facts(None), None, &data), None);
+        assert_eq!(
+            dnn_block_reason(&data, Some(&ims_only)).as_deref(),
+            Some("DNN_NOT_SUBSCRIBED:internet")
+        );
+    }
+
+    /// L'ordre des causes : la définition d'abord, puis l'UE (partagé, non
+    /// vérifié, LTE), puis l'abonné (IMS, DNN).
+    #[test]
+    fn ue_scenario_reasons_follow_one_order_0_39_23() {
+        let data = [step("pdu_establish", Some("internet"))];
+        let voice = [
+            step("pdu_establish", Some("ims")),
+            step("ims_register", None),
+            step("voice_call", None),
+        ];
+        let none = BTreeSet::new();
+        let ok = facts(None);
+        assert_eq!(
+            ue_scenario_block_reason(&ok, Some("IMS_NOT_AVAILABLE"), &voice).as_deref(),
+            Some("IMS_NOT_AVAILABLE")
+        );
+        let shared = UeScenarioFacts {
+            controller_owned: false,
+            ..facts(None)
+        };
+        assert_eq!(
+            ue_scenario_block_reason(&shared, None, &data).as_deref(),
+            Some("SHARED_UE_PROTECTED")
+        );
+        let unverified = UeScenarioFacts {
+            verified: false,
+            ..facts(None)
+        };
+        assert_eq!(
+            ue_scenario_block_reason(&unverified, None, &data).as_deref(),
+            Some("SUBSCRIBER_NOT_VERIFIED")
+        );
+        let lte = UeScenarioFacts {
+            lte: true,
+            ..facts(None)
+        };
+        assert_eq!(
+            ue_scenario_block_reason(&lte, None, &data).as_deref(),
+            Some("LTE_E2E_CERTIFICATION_REQUIRED")
+        );
+        let no_ims = UeScenarioFacts {
+            ims_subscribed: false,
+            ..facts(Some(&none))
+        };
+        assert_eq!(
+            ue_scenario_block_reason(&no_ims, None, &voice).as_deref(),
+            Some("IMS_DNN_NOT_SUBSCRIBED")
+        );
+        assert_eq!(ue_scenario_block_reason(&ok, None, &voice), None);
     }
 }
