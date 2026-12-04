@@ -6270,8 +6270,30 @@ fn cached_live_list_row_with(
     // recalculés à chaque requête.
     let (mut summary, events_identities) =
         cached_live_list_row_base_with(state, reads, dataset, session_id)?;
-    let key = (dataset.dataset_id.clone(), session_id.clone());
-    decorate_subscriber_summary_by_id(&mut summary, session_id, &journey_index);
+    decorate_live_list_row(
+        state,
+        &dataset.dataset_id,
+        session_id,
+        &mut summary,
+        events_identities,
+        journey_index,
+    );
+    Some(summary)
+}
+
+/// 2.41.4 — la partie dynamique d'une ligne de liste live (parcours, coffre,
+/// hydratation, état des identités), appliquée à la ligne de base en cache.
+fn decorate_live_list_row(
+    state: &AppState,
+    dataset_id: &str,
+    session_id: &String,
+    summary: &mut Value,
+    events_identities: Value,
+    journey_index: &subscriber_journey::JourneyIndex,
+) {
+    count_sessions_decorated_rows(1);
+    let key = (dataset_id.to_owned(), session_id.clone());
+    decorate_subscriber_summary_by_id(summary, session_id, journey_index);
     if let Some(object) = summary.as_object_mut() {
         let mut identities = identity_summary_for_session(&state, &key.0, session_id);
         if identities.is_null() {
@@ -6283,11 +6305,12 @@ fn cached_live_list_row_with(
         close_identities(&state, &mut identities);
         object.insert("identities".into(), identities);
         // 2.21.168 — l'état de lecture des identités, pour ne jamais lire un vide comme « non observé ».
-        object.insert("identities_status".into(), identities_status_for_key(state, &key));
+        object.insert(
+            "identities_status".into(),
+            identities_status_for_key(state, &key),
+        );
     }
-    Some(summary)
 }
-
 /// 2.21.61 — partie stable et cacheable d'une ligne de liste live.
 /// Elle exclut volontairement le parcours abonné, le vault et le lancement
 /// de l'hydratation tshark : le préchauffage de publication peut donc la
@@ -6442,6 +6465,132 @@ async fn sessions(State(state): State<AppState>, Query(query): Query<ListQuery>)
 /// opérations (fs::read callflow, parse JSON) restent sur un thread du
 /// pool bloquant tokio.
 fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Response> {
+    // PREUVE 2.41.4 — l'ancien chemin réinjecté ; retiré par la tête.
+    sessions_blocking_with(state, query, SessionsSanitize::PopulationTwice)
+}
+
+/// 2.41.4 (cœur OIRAN-POLARIS #13 7421737961 ; mesure ANR2 7422073882 ;
+/// désignation CLAUDE2 7422131239) — où `/sessions` nettoie ses lignes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionsSanitize {
+    /// Les lignes servies seulement, une fois, après tri, filtres et
+    /// découpage ; le retrait des objets d'identité porte toujours sur
+    /// toute la population, avant `total`.
+    Page,
+    /// Avant 2.41.4 : toute la population, deux fois (`sanitize_all` ici puis
+    /// dans `paginated`). Gardé comme oracle des gardes de sortie.
+    #[cfg_attr(not(test), allow(dead_code))]
+    PopulationTwice,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 2.41.4 — appels de premier niveau à `sanitize_value` par `/sessions`
+    /// sur le thread courant (garde de coût).
+    static SESSIONS_SANITIZED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_sessions_sanitized_rows(_rows: usize) {
+    #[cfg(test)]
+    SESSIONS_SANITIZED_ROWS.with(|count| count.set(count.get() + _rows));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 2.41.4 — décorations de ligne (parcours, coffre, état des identités)
+    /// sur le thread courant (garde de coût).
+    static SESSIONS_DECORATED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_sessions_decorated_rows(_rows: usize) {
+    #[cfg(test)]
+    SESSIONS_DECORATED_ROWS.with(|count| count.set(count.get() + _rows));
+}
+
+/// 2.41.4 — les champs qu'écrit la décoration d'une ligne de liste. Un tri
+/// sur l'un d'eux garde l'ancien chemin (décorer toute la population).
+const SESSIONS_DECORATED_FIELDS: &[&str] = &[
+    "subscriber_pseudonym",
+    "subscriber_session_count",
+    "previous_session_id",
+    "next_session_id",
+    "identities",
+    "identities_status",
+];
+
+/// 2.41.4 — la décoration en attente d'une ligne de base.
+enum PendingDecoration<'a> {
+    Reference(&'a CallFlow),
+    Live {
+        dataset_id: String,
+        session_id: String,
+        events_identities: Value,
+    },
+    Lte {
+        dataset_id: String,
+        session_id: String,
+    },
+}
+
+fn decorate_reference_row(
+    state: &AppState,
+    flow: &CallFlow,
+    summary: &mut Value,
+    journey_index: &subscriber_journey::JourneyIndex,
+) {
+    count_sessions_decorated_rows(1);
+    decorate_subscriber_summary(summary, flow, journey_index);
+    let key = (
+        state.reference_filter_dataset_id().to_owned(),
+        flow.session_id.clone(),
+    );
+    let mut identities = identity_summary_for_session(state, &key.0, &key.1);
+    merge_sbi_identities(&mut identities, &flow.events);
+    close_identities(state, &mut identities);
+    summary["identities"] = identities;
+    summary["identities_status"] = identities_status_for_key(state, &key);
+}
+
+fn decorate_lte_row(state: &AppState, dataset_id: &str, session_id: &str, summary: &mut Value) {
+    count_sessions_decorated_rows(1);
+    let mut identities = identity_summary_for_session(state, dataset_id, session_id);
+    close_identities(state, &mut identities);
+    summary["identities"] = identities;
+}
+
+fn apply_pending_decoration(
+    state: &AppState,
+    pending: PendingDecoration<'_>,
+    summary: &mut Value,
+    journey_index: &subscriber_journey::JourneyIndex,
+) {
+    match pending {
+        PendingDecoration::Reference(flow) => {
+            decorate_reference_row(state, flow, summary, journey_index)
+        }
+        PendingDecoration::Live {
+            dataset_id,
+            session_id,
+            events_identities,
+        } => decorate_live_list_row(
+            state,
+            &dataset_id,
+            &session_id,
+            summary,
+            events_identities,
+            journey_index,
+        ),
+        PendingDecoration::Lte {
+            dataset_id,
+            session_id,
+        } => decorate_lte_row(state, &dataset_id, &session_id, summary),
+    }
+}
+fn sessions_blocking_with(
+    state: &AppState,
+    query: &ListQuery,
+    sanitize: SessionsSanitize,
+) -> Result<Value, Response> {
     // 2.21.165 — un seul mémo pour toute la requête : `commit_seq` lu une
     // fois par jeu, un `statx` par callflow (au lieu de N + 1 lectures et
     // 2N `statx`).
@@ -6450,25 +6599,47 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
     let journey_index = cached_journey_index_with(state, &reads);
     // Scope rows before deduplicating: the same session can belong to multiple datasets.
     let dataset_matches = |dataset_id: Option<&str>| {
-        query.dataset_id.as_deref().is_none_or(|requested| Some(requested) == dataset_id)
+        query
+            .dataset_id
+            .as_deref()
+            .is_none_or(|requested| Some(requested) == dataset_id)
     };
-    let reference_dataset = state.inner.manifest.get("scenario_id").and_then(Value::as_str);
+    let reference_dataset = state
+        .inner
+        .manifest
+        .get("scenario_id")
+        .and_then(Value::as_str);
     let (live_datasets, lte_sessions) = session_population_sources(state)?;
     route_metrics::record(|stats| stats.index_ns += route_metrics::elapsed_ns(stage_started));
     let stage_started = std::time::Instant::now();
-    let mut unique = BTreeMap::<session_filters::SessionKey, Value>::new();
+    // 2.41.4 (cœur #13 7422135250 §1) — paginer AVANT de décorer : la
+    // population est construite sur les lignes de base, filtrée, triée et
+    // découpée ; seules les lignes de la page sont décorées puis nettoyées.
+    // Repli sur l'ancien ordre (tout décorer d'abord) quand `search` lit le
+    // texte décoré, ou quand la clé de tri est un champ décoré.
+    let sort_field = query.sort.as_deref().unwrap_or("start_timestamp");
+    let deferred = sanitize == SessionsSanitize::Page
+        && query.search.is_none()
+        && !SESSIONS_DECORATED_FIELDS.contains(&sort_field);
+    let mut unique =
+        BTreeMap::<session_filters::SessionKey, (Value, Option<PendingDecoration<'_>>)>::new();
     if dataset_matches(reference_dataset) {
         for flow in state.inner.flows.values() {
             route_metrics::record(|stats| stats.recomputed_rows += 1);
             let mut summary = session_summary(state, flow);
-            decorate_subscriber_summary(&mut summary, flow, &journey_index);
-            let key = (state.reference_filter_dataset_id().to_owned(), flow.session_id.clone());
-            let mut identities = identity_summary_for_session(state, &key.0, &key.1);
-            merge_sbi_identities(&mut identities, &flow.events);
-            close_identities(state, &mut identities);
-            summary["identities"] = identities;
-            summary["identities_status"] = identities_status_for_key(state, &key);
-            unique.insert((reference_dataset.unwrap_or_default().to_owned(), flow.session_id.clone()), summary);
+            let pending = if deferred {
+                Some(PendingDecoration::Reference(flow))
+            } else {
+                decorate_reference_row(state, flow, &mut summary, &journey_index);
+                None
+            };
+            unique.insert(
+                (
+                    reference_dataset.unwrap_or_default().to_owned(),
+                    flow.session_id.clone(),
+                ),
+                (summary, pending),
+            );
         }
     }
     for dataset in &live_datasets {
@@ -6476,10 +6647,32 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
             continue;
         }
         for session_id in &dataset.session_ids {
-            let summary = cached_live_list_row_with(state, &reads, dataset, session_id, &journey_index);
-            if let Some(summary) = summary {
-                unique.insert((dataset.dataset_id.clone(), session_id.clone()), summary);
-            }
+            let Some((mut summary, events_identities)) =
+                cached_live_list_row_base_with(state, &reads, dataset, session_id)
+            else {
+                continue;
+            };
+            let pending = if deferred {
+                Some(PendingDecoration::Live {
+                    dataset_id: dataset.dataset_id.clone(),
+                    session_id: session_id.clone(),
+                    events_identities,
+                })
+            } else {
+                decorate_live_list_row(
+                    state,
+                    &dataset.dataset_id,
+                    session_id,
+                    &mut summary,
+                    events_identities,
+                    &journey_index,
+                );
+                None
+            };
+            unique.insert(
+                (dataset.dataset_id.clone(), session_id.clone()),
+                (summary, pending),
+            );
         }
     }
     for (manifest, sessions) in &lte_sessions {
@@ -6489,11 +6682,24 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
         for session in sessions {
             route_metrics::record(|stats| stats.lte_rows += 1);
             let mut summary = lte_session_summary(manifest, session);
-            let mut identities =
-                identity_summary_for_session(state, &manifest.dataset_id, &session.session_id);
-            close_identities(state, &mut identities);
-            summary["identities"] = identities;
-            unique.insert((manifest.dataset_id.clone(), session.session_id.clone()), summary);
+            let pending = if deferred {
+                Some(PendingDecoration::Lte {
+                    dataset_id: manifest.dataset_id.clone(),
+                    session_id: session.session_id.clone(),
+                })
+            } else {
+                decorate_lte_row(
+                    state,
+                    &manifest.dataset_id,
+                    &session.session_id,
+                    &mut summary,
+                );
+                None
+            };
+            unique.insert(
+                (manifest.dataset_id.clone(), session.session_id.clone()),
+                (summary, pending),
+            );
         }
     }
     route_metrics::record(|stats| stats.rows_ns += route_metrics::elapsed_ns(stage_started));
@@ -6501,42 +6707,77 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
     let mut pairs = unique.into_iter().collect::<Vec<_>>();
     // Keep the legacy session tie order for dataset-scoped queries.
     pairs.sort_by(|(left, _), (right, _)| (&left.1, &left.0).cmp(&(&right.1, &right.0)));
-    let mut items = pairs.into_iter().map(|(_, summary)| summary).collect::<Vec<_>>();
+    let mut items = pairs.into_iter().map(|(_, row)| row).collect::<Vec<_>>();
     if let Some(search) = query.search.as_deref() {
         let q = search.to_ascii_lowercase();
-        items.retain(|x| x.to_string().to_ascii_lowercase().contains(&q));
+        items.retain(|(x, _)| x.to_string().to_ascii_lowercase().contains(&q));
     }
     if let Some(dataset_kind) = query.dataset_kind.as_deref() {
-        items.retain(|item| item["dataset_kind"] == dataset_kind);
+        items.retain(|(item, _)| item["dataset_kind"] == dataset_kind);
     }
     if let Some(ue_id) = query.ue_id.as_deref() {
-        items.retain(|item| item["ue_context_id"] == ue_id);
+        items.retain(|(item, _)| item["ue_context_id"] == ue_id);
     }
     if let Some(technology) = query.technology.as_deref() {
-        items.retain(|item| item["technology"] == technology);
+        items.retain(|(item, _)| item["technology"] == technology);
     }
     if let Some(status) = query.status.as_deref() {
-        items.retain(|item| item["state"] == status);
+        items.retain(|(item, _)| item["state"] == status);
     }
     if let Some(interface) = query.interface.as_deref() {
-        items.retain(|item| {
+        items.retain(|(item, _)| {
             item["interfaces"]
                 .as_array()
                 .map(|values| values.iter().any(|value| value == interface))
                 .unwrap_or(false)
         });
     }
-    sort_values(
-        &mut items,
-        query.sort.as_deref().unwrap_or("start_timestamp"),
-        query.order.as_deref(),
-    );
-    sanitize_all(&mut items);
-    let page = paginated_value(items, query);
+    // Même comparaison que `sort_values` (tri stable, puis inversion).
+    items.sort_by(|(a, _), (b, _)| {
+        a.get(sort_field)
+            .map(Value::to_string)
+            .cmp(&b.get(sort_field).map(Value::to_string))
+    });
+    if query.order.as_deref() == Some("desc") {
+        items.reverse()
+    }
+    let page = match sanitize {
+        SessionsSanitize::Page => {
+            // Même population et même `total` qu'avant : le retrait des
+            // objets d'identité ne lit que 4 clés de premier niveau, que la
+            // décoration n'écrit pas.
+            items.retain(|(value, _)| !is_identity_object(value));
+            let total = items.len();
+            let page = query.page.unwrap_or(1).max(1);
+            let page_size = query.page_size.unwrap_or(25).clamp(1, 100);
+            let start = (page - 1).saturating_mul(page_size);
+            let mut data = Vec::with_capacity(page_size);
+            for (mut summary, pending) in items.into_iter().skip(start).take(page_size) {
+                if let Some(pending) = pending {
+                    apply_pending_decoration(state, pending, &mut summary, &journey_index);
+                }
+                data.push(summary);
+            }
+            count_sessions_sanitized_rows(data.len());
+            for value in &mut data {
+                sanitize_value(value);
+            }
+            json!({"data":data,"meta":{"page":page,"page_size":page_size,"total":total,"total_pages":total.div_ceil(page_size)}})
+        }
+        SessionsSanitize::PopulationTwice => {
+            let mut items = items
+                .into_iter()
+                .map(|(summary, _)| summary)
+                .collect::<Vec<_>>();
+            count_sessions_sanitized_rows(items.len());
+            sanitize_all(&mut items);
+            count_sessions_sanitized_rows(items.len());
+            paginated_value(items, query)
+        }
+    };
     route_metrics::record(|stats| stats.post_ns += route_metrics::elapsed_ns(stage_started));
     Ok(page)
 }
-
 /// 2.21.14 — variante pure Value (hors axum) de `paginated` pour permettre
 /// l'appel depuis `sessions_blocking`.
 fn paginated_value(items: Vec<Value>, query: &ListQuery) -> Value {
@@ -26260,6 +26501,104 @@ mod tests {
         .await;
         assert_eq!(operator["session_routes"]["sessions"]["requests"], 1);
         assert!(operator["session_routes"]["sessions_filter"].is_object());
+    }
+    /// 2.41.4 (cœur #13 7422135250 §1) — sortie inchangée : pour chaque clé
+    /// et chaque sens de tri (dont des champs décorés, qui gardent l'ancien
+    /// chemin), en première et dernière page, au-delà de la fin, avec un
+    /// filtre et avec `search`, la page décorée après découpage est, octet
+    /// pour octet, la réponse de l'ancien chemin (toute la population décorée
+    /// puis nettoyée deux fois), total compris.
+    #[test]
+    fn sessions_page_first_decoration_keeps_the_output_2_41_4() {
+        let state = state();
+        let mut queries = Vec::new();
+        for sort in [
+            None,
+            Some("start_timestamp"),
+            Some("session_id"),
+            Some("technology"),
+            Some("subscriber_pseudonym"),
+            Some("identities_status"),
+        ] {
+            for order in [None, Some("desc")] {
+                for page in [1, 2, 3] {
+                    let mut query = json!({"page": page, "page_size": 1});
+                    if let Some(sort) = sort {
+                        query["sort"] = json!(sort);
+                    }
+                    if let Some(order) = order {
+                        query["order"] = json!(order);
+                    }
+                    queries.push(query);
+                }
+            }
+        }
+        queries.push(json!({}));
+        queries.push(json!({"technology": "5G"}));
+        queries.push(json!({"search": "ngap"}));
+        let mut served = 0;
+        for query in queries {
+            let parsed: ListQuery = serde_json::from_value(query.clone()).unwrap();
+            let page = sessions_blocking_with(&state, &parsed, SessionsSanitize::Page).unwrap();
+            let legacy =
+                sessions_blocking_with(&state, &parsed, SessionsSanitize::PopulationTwice).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&page).unwrap(),
+                serde_json::to_vec(&legacy).unwrap(),
+                "{query}"
+            );
+            served += page["data"].as_array().unwrap().len();
+        }
+        assert!(served > 0, "la fixture sert des lignes");
+    }
+
+    /// 2.41.4 — coût : `/sessions` ne décore et ne nettoie que les lignes
+    /// servies ; avant 2.41.4, toute la population était décorée, puis
+    /// nettoyée deux fois. Un tri sur un champ décoré garde l'ancien ordre
+    /// de décoration (déclaré).
+    #[test]
+    fn sessions_decorates_and_sanitizes_only_the_served_page_2_41_4() {
+        let state = state();
+        let all = sessions_blocking(&state, &ListQuery::default()).unwrap();
+        let population = all["meta"]["total"].as_u64().unwrap() as usize;
+        assert!(
+            population >= 2,
+            "il faut au moins deux lignes : {population}"
+        );
+        let reset = || {
+            SESSIONS_SANITIZED_ROWS.with(|count| count.set(0));
+            SESSIONS_DECORATED_ROWS.with(|count| count.set(0));
+        };
+        let counts = || {
+            (
+                SESSIONS_DECORATED_ROWS.with(|count| count.get()),
+                SESSIONS_SANITIZED_ROWS.with(|count| count.get()),
+            )
+        };
+        let parsed: ListQuery = serde_json::from_value(json!({"page_size": 1})).unwrap();
+        reset();
+        sessions_blocking(&state, &parsed).unwrap();
+        assert_eq!(
+            counts(),
+            (1, 1),
+            "une ligne servie : une décoration, un nettoyage"
+        );
+        reset();
+        sessions_blocking_with(&state, &parsed, SessionsSanitize::PopulationTwice).unwrap();
+        assert_eq!(
+            counts(),
+            (population, 2 * population),
+            "l'oracle mesure l'ancien coût"
+        );
+        let decorated_sort: ListQuery =
+            serde_json::from_value(json!({"page_size": 1, "sort": "identities_status"})).unwrap();
+        reset();
+        sessions_blocking(&state, &decorated_sort).unwrap();
+        assert_eq!(
+            counts(),
+            (population, 1),
+            "repli déclaré : tri sur un champ décoré"
+        );
     }
     /// 2.29.1 (cœur #13 7392670312 §3(c), CLAUDE1 7392690456) — `-Y` ne borne
     /// pas la lecture : tshark dissèque tout le fichier. `-c <rang>` l'arrête
