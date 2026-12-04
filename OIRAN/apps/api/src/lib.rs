@@ -14,6 +14,7 @@ mod ie_tree;
 mod dashboards;
 mod kpi_series;
 mod procedure_kpis;
+mod route_metrics;
 mod live_trace;
 mod n3_epoch_index;
 mod polaris_config;
@@ -165,6 +166,10 @@ struct Inner {
     session_filter_signature: std::sync::Mutex<Option<Vec<String>>>,
     journey_index_cache: std::sync::Mutex<JourneyCache>,
     list_row_cache: std::sync::Mutex<ListRowCache>,
+    /// 2.41.3 (cœur #13 7420544279 §1) — instrumentation de `/sessions` et
+    /// `/sessions/filter`, servie sur `/metrics` (Operator et plus).
+    sessions_route_metrics: route_metrics::RouteMetrics,
+    sessions_filter_route_metrics: route_metrics::RouteMetrics,
     /// 2.21.74 — génération publiée dont l'index de filtre ET les lignes
     /// de liste sont entièrement préchauffés. L'application du contrat est
     /// activée par `install_session_filter_cache_prewarm`, avant l'ouverture
@@ -943,6 +948,8 @@ impl AppState {
                 session_filter_signature: std::sync::Mutex::new(None),
                 journey_index_cache: std::sync::Mutex::new(None),
                 list_row_cache: std::sync::Mutex::new(ListRowCache::new()),
+                sessions_route_metrics: route_metrics::RouteMetrics::default(),
+                sessions_filter_route_metrics: route_metrics::RouteMetrics::default(),
                 session_filter_cache_readiness: std::sync::Mutex::new(
                     SessionFilterCacheReadiness::default(),
                 ),
@@ -1060,6 +1067,8 @@ impl AppState {
                 session_filter_signature: std::sync::Mutex::new(None),
                 journey_index_cache: std::sync::Mutex::new(None),
                 list_row_cache: std::sync::Mutex::new(ListRowCache::new()),
+                sessions_route_metrics: route_metrics::RouteMetrics::default(),
+                sessions_filter_route_metrics: route_metrics::RouteMetrics::default(),
                 session_filter_cache_readiness: std::sync::Mutex::new(
                     SessionFilterCacheReadiness::default(),
                 ),
@@ -2416,11 +2425,29 @@ fn host_memory() -> Value {
     json!({"total_bytes":total,"available_bytes":available,"used_bytes":total.zip(available).map(|(total,available)|total.saturating_sub(available))})
 }
 
-async fn metrics(State(state): State<AppState>) -> Json<Value> {
+async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    // 2.41.3 (cœur #13 7420544279 §1) — l'instrumentation des routes de
+    // sessions n'est servie qu'à Operator et plus ; le reste est inchangé.
+    let operator = role_from_headers(&state, &headers).can_control();
     // 2.21.17 (audit handlers lot 2 #9 6944132663) — mesure fs
     // (measure_path, /proc/loadavg) + iteration flows + capture_manager.
     // Déport dans spawn_blocking pour ne pas bloquer le runtime async.
-    tokio::task::spawn_blocking(move || metrics_blocking(&state))
+    tokio::task::spawn_blocking(move || {
+        let Json(mut value) = metrics_blocking(&state);
+        // PREUVE 2.41.3 — rien n'est servi sur `/metrics`.
+        if operator && !route_metrics::PREUVE_2_41_3 {
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "session_routes".into(),
+                    json!({
+                        "sessions": state.inner.sessions_route_metrics.as_json(),
+                        "sessions_filter": state.inner.sessions_filter_route_metrics.as_json(),
+                    }),
+                );
+            }
+        }
+        Json(value)
+    })
         .await
         .unwrap_or_else(|_| Json(json!({"error": "metrics handler panicked"})))
 }
@@ -6292,14 +6319,44 @@ fn cached_live_list_row_base_with(
     let file_sig = reads.callflow_file_signature(&dataset.dataset_id, session_id);
     let commit_seq = reads.commit_seq(&dataset.dataset_id);
     let signature: Option<ListRowCacheSignature> = file_sig.map(|(len, mtime)| (len, mtime, commit_seq));
-    let cached = signature.and_then(|signature| {
-        state.inner.list_row_cache.lock().ok().and_then(|cache| {
-            cache
-                .get(&key)
-                .filter(|entry| entry.0 == signature)
-                .map(|entry| (entry.1.clone(), entry.2.clone()))
-        })
-    });
+    // 2.41.3 — même lecture qu'avant ; chaque résultat (hit, motif du miss,
+    // attente du verrou) est compté pour la requête mesurée en cours.
+    let cached = match signature {
+        None => {
+            route_metrics::record_cache_miss(None, None);
+            None
+        }
+        Some(signature) => {
+            let lock_started = std::time::Instant::now();
+            match state.inner.list_row_cache.lock() {
+                Err(_) => {
+                    route_metrics::record(|stats| {
+                        stats.cache_lock_poisoned += 1;
+                        stats.cache_missed_rows += 1;
+                    });
+                    None
+                }
+                Ok(cache) => {
+                    route_metrics::record(|stats| {
+                        stats.lock_wait_ns += route_metrics::elapsed_ns(lock_started)
+                    });
+                    match cache.get(&key) {
+                        Some(entry) if entry.0 == signature => {
+                            route_metrics::record(|stats| stats.cache_hits += 1);
+                            Some((entry.1.clone(), entry.2.clone()))
+                        }
+                        entry => {
+                            route_metrics::record_cache_miss(
+                                entry.map(|entry| entry.0),
+                                Some(signature),
+                            );
+                            None
+                        }
+                    }
+                }
+            }
+        }
+    };
     if let Some(hit) = cached {
         if audit {
             eprintln!(
@@ -6352,14 +6409,33 @@ async fn sessions(State(state): State<AppState>, Query(query): Query<ListQuery>)
     // `/health` pré-2.21.13. Correctif : déport dans `spawn_blocking`.
     let state_blocking = state.clone();
     let query_blocking = query.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    // 2.41.3 — la réponse est sérialisée dans le même `spawn_blocking`
+    // (mêmes octets que `Json`), pour en mesurer l'étage.
+    tokio::task::spawn_blocking(move || {
         let state = state_blocking;
         let query = query_blocking;
-        sessions_blocking(&state, &query)
+        let measured = route_metrics::begin();
+        let response = match sessions_blocking(&state, &query) {
+            Ok(value) => {
+                let rows = value["data"].as_array().map_or(0, Vec::len) as u64;
+                let serialize_started = std::time::Instant::now();
+                let response = Json(value).into_response();
+                route_metrics::record(|stats| {
+                    stats.rows_served += rows;
+                    stats.serialize_ns += route_metrics::elapsed_ns(serialize_started);
+                });
+                response
+            }
+            Err(response) => response,
+        };
+        state.inner.sessions_route_metrics.finish(measured);
+        response
     })
     .await
-    .unwrap_or_else(|_| Ok(serde_json::json!({"data": [], "meta": {"error": "sessions handler panicked"}})));
-    result.map(Json).into_response()
+    .unwrap_or_else(|_| {
+        Json(serde_json::json!({"data": [], "meta": {"error": "sessions handler panicked"}}))
+            .into_response()
+    })
 }
 
 /// 2.21.14 — logique synchrone de `/sessions` extraite dans une fonction
@@ -6370,6 +6446,7 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
     // 2.21.165 — un seul mémo pour toute la requête : `commit_seq` lu une
     // fois par jeu, un `statx` par callflow (au lieu de N + 1 lectures et
     // 2N `statx`).
+    let stage_started = std::time::Instant::now();
     let reads = SourceReads::new(state);
     let journey_index = cached_journey_index_with(state, &reads);
     // Scope rows before deduplicating: the same session can belong to multiple datasets.
@@ -6378,9 +6455,12 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
     };
     let reference_dataset = state.inner.manifest.get("scenario_id").and_then(Value::as_str);
     let (live_datasets, lte_sessions) = session_population_sources(state)?;
+    route_metrics::record(|stats| stats.index_ns += route_metrics::elapsed_ns(stage_started));
+    let stage_started = std::time::Instant::now();
     let mut unique = BTreeMap::<session_filters::SessionKey, Value>::new();
     if dataset_matches(reference_dataset) {
         for flow in state.inner.flows.values() {
+            route_metrics::record(|stats| stats.recomputed_rows += 1);
             let mut summary = session_summary(state, flow);
             decorate_subscriber_summary(&mut summary, flow, &journey_index);
             let key = (state.reference_filter_dataset_id().to_owned(), flow.session_id.clone());
@@ -6408,6 +6488,7 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
             continue;
         }
         for session in sessions {
+            route_metrics::record(|stats| stats.lte_rows += 1);
             let mut summary = lte_session_summary(manifest, session);
             let mut identities =
                 identity_summary_for_session(state, &manifest.dataset_id, &session.session_id);
@@ -6416,6 +6497,8 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
             unique.insert((manifest.dataset_id.clone(), session.session_id.clone()), summary);
         }
     }
+    route_metrics::record(|stats| stats.rows_ns += route_metrics::elapsed_ns(stage_started));
+    let stage_started = std::time::Instant::now();
     let mut pairs = unique.into_iter().collect::<Vec<_>>();
     // Keep the legacy session tie order for dataset-scoped queries.
     pairs.sort_by(|(left, _), (right, _)| (&left.1, &left.0).cmp(&(&right.1, &right.0)));
@@ -6450,7 +6533,9 @@ fn sessions_blocking(state: &AppState, query: &ListQuery) -> Result<Value, Respo
         query.order.as_deref(),
     );
     sanitize_all(&mut items);
-    Ok(paginated_value(items, query))
+    let page = paginated_value(items, query);
+    route_metrics::record(|stats| stats.post_ns += route_metrics::elapsed_ns(stage_started));
+    Ok(page)
 }
 
 /// 2.21.14 — variante pure Value (hors axum) de `paginated` pour permettre
@@ -6728,7 +6813,14 @@ async fn sessions_filter(
 ) -> Response {
     // 2.21.20 — role_from_headers + cached_journey_index + heavy filter
     // traversal. Wrap entier dans spawn_blocking (headers Send, request Send).
-    tokio::task::spawn_blocking(move || sessions_filter_blocking(state, headers, request))
+    tokio::task::spawn_blocking(move || {
+        // 2.41.3 — requête mesurée (`route_metrics`), sortie inchangée.
+        let measured = route_metrics::begin();
+        let metrics_state = state.clone();
+        let response = sessions_filter_blocking(state, headers, request);
+        metrics_state.inner.sessions_filter_route_metrics.finish(measured);
+        response
+    })
         .await
         .unwrap_or_else(|_| {
             api_error(
@@ -6748,16 +6840,25 @@ fn sessions_filter_blocking(
     let audit_started = std::time::Instant::now();
     let mut audit_previous = audit_started;
     let mut audit_phase = |phase: &str| {
+        let now = std::time::Instant::now();
+        // 2.41.3 — chaque phase est aussi rangée dans un étage de la
+        // requête mesurée ; l'audit sur stderr est inchangé.
+        let phase_ns =
+            u64::try_from(now.duration_since(audit_previous).as_nanos()).unwrap_or(u64::MAX);
+        route_metrics::record(|stats| match phase {
+            "page_summaries" => stats.rows_ns += phase_ns,
+            "decorate_page" | "serialize_preview" => stats.post_ns += phase_ns,
+            _ => stats.index_ns += phase_ns,
+        });
         if audit_enabled {
-            let now = std::time::Instant::now();
             eprintln!(
                 "SESSIONS_FILTER_PHASE phase={} phase_ms={} total_ms={}",
                 phase,
                 now.duration_since(audit_previous).as_millis(),
                 now.duration_since(audit_started).as_millis()
             );
-            audit_previous = now;
         }
+        audit_previous = now;
     };
     let role = role_from_headers(&state, &headers);
     if request.identity.is_some() && !role.can_control() {
@@ -7060,10 +7161,12 @@ fn sessions_filter_blocking(
     let resolve_summary = |key: &SessionKey| -> Option<Value> {
         let (dataset_id, session_id) = key;
         if let Some((summary, identities)) = generation.as_ref().and_then(|gen| gen.list_rows.get(key)) {
+            route_metrics::record(|stats| stats.generation_rows += 1);
             return Some(decorate_live(summary.clone(), identities.clone(), key));
         }
         if dataset_id == state.reference_filter_dataset_id() {
             if let Some(flow) = state.inner.flows.get(session_id) {
+                route_metrics::record(|stats| stats.recomputed_rows += 1);
                 let mut summary = session_summary(&state, flow);
                 decorate_subscriber_summary(&mut summary, flow, &journey_index);
                 insert_list_identities(&state, &mut summary, key, Some(&flow.events));
@@ -7095,6 +7198,7 @@ fn sessions_filter_blocking(
             }
             summaries
         }).get(key).cloned().map(|mut summary| {
+            route_metrics::record(|stats| stats.lte_rows += 1);
             insert_list_identities(&state, &mut summary, key, None);
             summary
         })
@@ -7375,6 +7479,8 @@ fn sessions_filter_blocking(
             page_construction_started.elapsed().as_millis()
         );
     }
+    let served_rows = data.len() as u64;
+    route_metrics::record(|stats| stats.rows_served += served_rows);
     audit_phase("page_summaries");
     sanitize_all(&mut data);
 
@@ -7423,10 +7529,13 @@ fn sessions_filter_blocking(
     // production avec `install_session_filter_cache_prewarm`). Les
     // tests construits en isolation gardent une réponse strictement
     // identique à 2.21.74.
-    match (enforcement_active, generation.as_ref()) {
+    let serialize_started = std::time::Instant::now();
+    let served = match (enforcement_active, generation.as_ref()) {
         (true, Some(gen)) => build_filter_response(response, gen),
         _ => (StatusCode::OK, Json(response)).into_response(),
-    }
+    };
+    route_metrics::record(|stats| stats.serialize_ns += route_metrics::elapsed_ns(serialize_started));
+    served
 }
 
 /// 2.21.85 (CLAUDE1, ordre #9 7015585561) — ajoute les champs
@@ -26036,6 +26145,123 @@ mod tests {
         fs::remove_dir_all(capture_root).ok();
     }
 
+    /// 2.41.3 (cœur #13 7420544279 §1) — compteurs exacts sur un jeu live :
+    /// en régime établi, une requête `/sessions` sert ses 3 lignes depuis
+    /// `list_row_cache` (3 hits) ; après un seul changement de `commit_seq`,
+    /// la requête suivante compte 3 miss de motif `commit_seq` et aucun hit,
+    /// puis le cache se reforme (3 hits).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_route_metrics_count_cache_hits_and_miss_reasons_2_41_3() {
+        let (state, capture_root, commit_seq_path) =
+            continuous_sessions_fixture_2_21_165("sessions-route-metrics-2-41-3", 3);
+        let app = router(state.clone(), None);
+        let builds = || {
+            state
+                .inner
+                .list_row_cache_builds
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut quiet = 0;
+        while quiet < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "caches jamais stabilisés"
+            );
+            let before = builds();
+            let _ = json_body(
+                app.clone()
+                    .oneshot(req("/api/v1/sessions", false))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            if builds() == before {
+                quiet += 1;
+            } else {
+                quiet = 0;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        let last = || state.inner.sessions_route_metrics.as_json()["last_request"].clone();
+        let steady = last();
+        assert_eq!(steady["list_row_cache"]["hits"], 3);
+        assert_eq!(steady["list_row_cache"]["misses"], 0);
+        assert_eq!(steady["list_row_cache"]["lock_poisoned"], 0);
+        assert_eq!(steady["rows_served"], 3);
+        fs::write(&commit_seq_path, b"8\n").unwrap();
+        let _ = json_body(
+            app.clone()
+                .oneshot(req("/api/v1/sessions", false))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let bumped = last();
+        assert_eq!(bumped["list_row_cache"]["hits"], 0);
+        assert_eq!(
+            bumped["list_row_cache"]["misses"], 3,
+            "hits + misses = les 3 lignes passées par le cache"
+        );
+        let reasons = &bumped["list_row_cache"]["miss_reasons"];
+        assert_eq!(reasons["commit_seq"], 3);
+        assert_eq!(reasons["len"], 0);
+        assert_eq!(reasons["mtime"], 0);
+        assert_eq!(reasons["absent"], 0);
+        let _ = json_body(
+            app.clone()
+                .oneshot(req("/api/v1/sessions", false))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(last()["list_row_cache"]["hits"], 3, "le cache se reforme");
+        let stages = &last()["stage_ns"];
+        assert!(stages["total"].as_u64().unwrap() >= stages["rows"].as_u64().unwrap());
+        fs::remove_dir_all(capture_root).ok();
+    }
+
+    /// 2.41.3 — sortie inchangée : le corps de `GET /sessions` est, octet pour
+    /// octet, la sérialisation de `sessions_blocking` appelée HORS de toute
+    /// requête mesurée, avec le même type de contenu ; l'instrumentation
+    /// n'apparaît sur `/metrics` qu'avec un bearer Operator.
+    #[tokio::test]
+    async fn session_route_metrics_leave_the_output_unchanged_2_41_3() {
+        let state = operator_state();
+        let response = router(state.clone(), None)
+            .oneshot(req("/api/v1/sessions", false))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let direct = sessions_blocking(&state, &ListQuery::default()).unwrap();
+        assert_eq!(body.to_vec(), serde_json::to_vec(&direct).unwrap());
+        assert_eq!(
+            state.inner.sessions_route_metrics.as_json()["requests"],
+            1,
+            "l'appel direct n'est pas compté"
+        );
+        let viewer = json_body(
+            router(state.clone(), None)
+                .oneshot(req("/api/v1/metrics", false))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(viewer.get("session_routes").is_none());
+        let operator = json_body(
+            router(state.clone(), None)
+                .oneshot(operator_get("/api/v1/metrics"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(operator["session_routes"]["sessions"]["requests"], 1);
+        assert!(operator["session_routes"]["sessions_filter"].is_object());
+    }
     /// 2.29.1 (cœur #13 7392670312 §3(c), CLAUDE1 7392690456) — `-Y` ne borne
     /// pas la lecture : tshark dissèque tout le fichier. `-c <rang>` l'arrête
     /// au paquet visé, sur les deux passages.
