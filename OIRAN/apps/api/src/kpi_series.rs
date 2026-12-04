@@ -5,7 +5,8 @@
 //! une identité ni une valeur de paquet.
 
 use crate::session_filters::SessionFilterEntry;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 /// Les KPI servis.
 pub(crate) const KPI_IDS: &[&str] = &[
@@ -34,8 +35,112 @@ pub(crate) fn kpi_series<'a>(
     to_ns: i128,
     step_s: u64,
 ) -> Result<Value, &'static str> {
-    let _ = (entries.count(), kpi, from_ns, to_ns, step_s);
-    Err("KPI_NOT_IMPLEMENTED")
+    if !KPI_IDS.contains(&kpi) {
+        return Err("KPI_UNKNOWN");
+    }
+    if step_s < MIN_STEP_S {
+        return Err("KPI_STEP_INVALID");
+    }
+    if to_ns <= from_ns {
+        return Err("KPI_WINDOW_INVALID");
+    }
+    let step_ns = i128::from(step_s) * 1_000_000_000;
+    let buckets = (to_ns - from_ns + step_ns - 1) / step_ns;
+    if buckets > MAX_BUCKETS {
+        return Err("KPI_TOO_MANY_BUCKETS");
+    }
+    // Par tranche : sessions, en échec, Registration (demande, acceptée),
+    // PDU (demande, réponse) ; et les causes d'échec sur la fenêtre.
+    let mut counts = vec![[0u64; 6]; buckets as usize];
+    let mut causes: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let has = |entry: &SessionFilterEntry, name: &str| {
+        entry.messages.iter().any(|(_, message)| message == name)
+    };
+    for entry in entries {
+        let Some(first) = entry.first_timestamp_ns else {
+            continue;
+        };
+        if first < from_ns || first >= to_ns {
+            continue;
+        }
+        let bucket = &mut counts[((first - from_ns) / step_ns) as usize];
+        bucket[0] += 1;
+        if entry.has_failure {
+            bucket[1] += 1;
+        }
+        if has(entry, "Registration Request") {
+            bucket[2] += 1;
+            if has(entry, "Registration Accept") {
+                bucket[3] += 1;
+            }
+        }
+        if has(entry, "PDUSessionResourceSetupRequest") {
+            bucket[4] += 1;
+            if has(entry, "PDUSessionResourceSetupResponse") {
+                bucket[5] += 1;
+            }
+        }
+        for (domain, value, is_failure) in &entry.causes {
+            if *is_failure {
+                *causes.entry((domain.clone(), value.clone())).or_default() += 1;
+            }
+        }
+    }
+    let window = json!({
+        "kpi": kpi,
+        "from_ns": from_ns.to_string(),
+        "to_ns": to_ns.to_string(),
+        "step_s": step_s,
+        "source": "session_filter_index",
+    });
+    if kpi == "kpi.causes.top" {
+        let mut ranked = causes.into_iter().collect::<Vec<_>>();
+        ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let mut out = window;
+        out["causes"] = ranked
+            .into_iter()
+            .take(TOP_CAUSES)
+            .map(|((domain, value), sessions)| {
+                json!({"domain": domain, "value": value, "sessions": sessions})
+            })
+            .collect();
+        return Ok(out);
+    }
+    let ratio = |numerator: u64, denominator: u64| {
+        let value = if denominator == 0 {
+            Value::Null
+        } else {
+            json!(numerator as f64 / denominator as f64)
+        };
+        (value, numerator, denominator)
+    };
+    let points = counts
+        .iter()
+        .enumerate()
+        .map(|(index, bucket)| {
+            let t_ns = (from_ns + index as i128 * step_ns).to_string();
+            match kpi {
+                "kpi.sessions.total" => json!({"t_ns": t_ns, "value": bucket[0]}),
+                "kpi.sessions.failed" => json!({"t_ns": t_ns, "value": bucket[1]}),
+                _ => {
+                    let (value, numerator, denominator) = match kpi {
+                        "kpi.sessions.failure_ratio" => ratio(bucket[1], bucket[0]),
+                        "kpi.registration.success_ratio" => ratio(bucket[3], bucket[2]),
+                        _ => ratio(bucket[5], bucket[4]),
+                    };
+                    json!({
+                        "t_ns": t_ns,
+                        "value": value,
+                        "numerator": numerator,
+                        "denominator": denominator,
+                    })
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut out = window;
+    out["points"] = Value::Array(points);
+    Ok(out)
 }
 
 #[cfg(test)]

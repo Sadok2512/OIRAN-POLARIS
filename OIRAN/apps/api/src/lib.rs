@@ -6234,12 +6234,82 @@ async fn kpi_series_route(
     State(state): State<AppState>,
     Query(query): Query<KpiSeriesQuery>,
 ) -> Response {
-    let _ = (state, query);
-    api_error(
-        StatusCode::NOT_IMPLEMENTED,
-        "KPI_NOT_IMPLEMENTED",
-        "kpi series not implemented",
-    )
+    tokio::task::spawn_blocking(move || kpi_series_blocking(&state, query))
+        .await
+        .unwrap_or_else(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "KPI_SERIES_FAILED",
+                "kpi series handler panicked",
+            )
+        })
+}
+
+/// 2.36.0 (S8) — lecture de la génération READY comme `/sessions/filter` :
+/// 503 `SESSION_FILTER_CACHE_WARMING` tant qu'aucune n'est prête (en
+/// production), jamais un parcours de call flow. Des comptes seulement.
+fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
+    let parse_ns = |value: Option<&str>| value.and_then(|text| text.trim().parse::<i128>().ok());
+    let (Some(from), Some(to)) = (
+        parse_ns(query.from.as_deref()),
+        parse_ns(query.to.as_deref()),
+    ) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "KPI_WINDOW_INVALID",
+            "from and to must be epoch nanoseconds",
+        );
+    };
+    let Some(step) = query
+        .step
+        .as_deref()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "KPI_STEP_INVALID",
+            "step must be a number of seconds (at least 60)",
+        );
+    };
+    let enforcement_active = state
+        .inner
+        .session_filter_cache_readiness
+        .lock()
+        .map(|readiness| readiness.enforced)
+        .unwrap_or(false);
+    let generation: Option<Arc<FilterGeneration>> = state
+        .inner
+        .generation_slot
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if enforcement_active && generation.is_none() {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SESSION_FILTER_CACHE_WARMING",
+            "no READY generation yet; publication prewarm in progress",
+        );
+    }
+    let kpi = query.kpi.as_deref().unwrap_or_default();
+    let result = match generation.as_ref() {
+        Some(generation) => {
+            kpi_series::kpi_series(generation.filter_index.entries(), kpi, from, to, step)
+        }
+        None => {
+            let index = state
+                .inner
+                .session_filter_index
+                .read()
+                .expect("session_filter_index poisoned");
+            kpi_series::kpi_series(index.entries(), kpi, from, to, step)
+        }
+    };
+    match result {
+        Ok(data) => {
+            Json(json!({"data": data, "meta": {"api_version": API_VERSION}})).into_response()
+        }
+        Err(code) => api_error(StatusCode::BAD_REQUEST, code, "kpi series request rejected"),
+    }
 }
 
 async fn sessions_filter(

@@ -1,5 +1,21 @@
 # Changelog
 
+## oiran-api 2.36.0 — `GET /api/v1/kpi/series`: network KPI series computed on the session filter index (order #13 7396229645 S8, 7396906278; inventory CLAUDE1 7396391117 (A))
+
+- **The cause.** In live mode, the dashboards and the KPI catalogue had only the probe health (`/metrics`, `/captures/:id/metrics`). There was no network KPI and no time series.
+- **The route.** `GET /api/v1/kpi/series?kpi=<id>&from=<ns>&to=<ns>&step=<s>`, read-only. It is computed by `kpi_series::kpi_series` on the **session filter index of the READY generation**, the same source as `/sessions/filter`. It never walks a call flow, and it answers 503 `SESSION_FILTER_CACHE_WARMING` until a generation is ready, as `/sessions/filter` does. It runs in `spawn_blocking`.
+- **KPI**, as session counts per bucket. A session counts in the bucket of its `first_timestamp_ns`; a session without a valid timestamp counts nowhere.
+  - `kpi.sessions.total` and `kpi.sessions.failed` (`has_failure`) give `{t_ns, value}`.
+  - `kpi.sessions.failure_ratio`, `kpi.registration.success_ratio` and `kpi.pdu.success_ratio` give `{t_ns, value, numerator, denominator}`, with `value: null` when the denominator is 0. The numerator is a **subset** of the denominator: sessions with a `Registration Request` that also have a `Registration Accept`, and sessions with a `PDUSessionResourceSetupRequest` that also have a `PDUSessionResourceSetupResponse`. Message names were checked against the decoders (`decoder-nas` l. 965-966) and the reference fixture.
+  - `kpi.causes.top` gives the 10 most frequent failure causes in the window, as `{domain, value, sessions}`.
+- **Bounds**: `step` ≥ 60 s, at most 500 buckets (a partial last bucket counts as one), `to > from`, and a known KPI. Otherwise the route answers 400 with `KPI_STEP_INVALID`, `KPI_TOO_MANY_BUCKETS`, `KPI_WINDOW_INVALID` or `KPI_UNKNOWN`.
+- **No identity**: only counts and protocol cause codes are served.
+- **Out of scope** (CLAUDE1 (B), Sadok's decision): server-side storage and sharing of dashboards, which needs a user identity the Analyzer does not have.
+- **Guards**, red at the proof `test(oiran-api): proof 2.36.0`:
+  - `kpi_series_counts_sessions_per_bucket_2_36_0` checks counts, ratios, `null` without a denominator, causes, and that sessions out of the window or without a timestamp are ignored.
+  - `kpi_series_bounds_are_enforced_2_36_0` checks the four codes, 500 buckets accepted, a partial bucket, and the absence of `psn-`.
+  - `kpi_series_route_counts_the_index_sessions_2_36_0` runs on the real router: the served sum equals the index's timestamped sessions on the fixture window, and the 400 codes come back.
+
 ## oiran-api 2.35.0 — NGAP AMBR of events decoded before decoder-ngap 0.6.6 corrected at read time (order #13 7396229645 S4, audit CLAUDE1 7396281383)
 
 - **The cause.** Before `decoder-ngap` 0.6.6 (`b8c714d`), IE 110 (UE-AMBR) and IE 130 (PDU Session AMBR) were read as raw integers, not as APER BitRates. Every already published event therefore still serves the wrong value, for example `downlink_bps=135265728,uplink_bps=537918912` instead of `1048000` / `1048000`. The exact reverse function, `decoder_ngap::reinterpret_legacy_aggregate_bitrate`, existed since 2.28.3 but was never called.
