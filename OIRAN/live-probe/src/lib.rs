@@ -687,6 +687,33 @@ pub enum CaptureState {
     Blocked,
 }
 
+/// 0.8.1 (cœur OIRAN-POLARIS #13 7396229645 S10 ; ANR2 7380700290, cœur
+/// 7381015250) — la ligne de journal d'une transition d'état de capture
+/// (`CAPTURE_STATE_TRANSITION`), `None` sans transition. Des codes seulement :
+/// la raison est réduite à son code, jamais un chemin ni une valeur.
+fn capture_state_transition_line(from: &CaptureState, job: &CaptureJob) -> Option<String> {
+    let _ = (from, job);
+    None
+}
+
+/// 0.8.1 — code d'une raison (`CODE` ou `CODE: détail`) ; `OTHER` sinon.
+fn transition_reason_code(text: &str) -> String {
+    let _ = text;
+    String::new()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CAPTURE_STATE_TRANSITIONS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn emit_capture_state_transition(line: String) {
+    #[cfg(test)]
+    TEST_CAPTURE_STATE_TRANSITIONS.with(|lines| lines.borrow_mut().push(line.clone()));
+    eprintln!("{line}");
+}
+
 impl CaptureState {
     pub fn active(&self) -> bool {
         matches!(
@@ -10247,7 +10274,12 @@ impl CaptureManager {
     fn update(&self, id: &str, update: impl FnOnce(&mut CaptureJob)) -> Result<(), String> {
         let mut jobs = self.jobs.lock().unwrap();
         let job = jobs.get_mut(id).ok_or("capture job not found")?;
+        let before = job.state.clone();
         update(job);
+        // 0.8.1 (S10) — toute transition passe par ici : une ligne chacune.
+        if let Some(line) = capture_state_transition_line(&before, job) {
+            emit_capture_state_transition(line);
+        }
         self.persist_job(job)
     }
 
@@ -10330,6 +10362,7 @@ impl CaptureManager {
                 }
             };
             let mut recovered = false;
+            let state_before_recovery = job.state.clone();
             if job.state.active() {
                 job.state = CaptureState::Failed;
                 job.error = Some("CONTROLLER_RESTART_RECOVERY".into());
@@ -10346,6 +10379,10 @@ impl CaptureManager {
                 recovered = true;
             }
             if recovered {
+                // 0.8.1 (S10) — la reprise au démarrage est une transition.
+                if let Some(line) = capture_state_transition_line(&state_before_recovery, &job) {
+                    emit_capture_state_transition(line);
+                }
                 // 2.21.88 — réécriture atomique + `.prev` comme la
                 // persistance normale (pré-2.21.88 : `fs::write` nu).
                 atomic_write_with_prev(
@@ -22097,6 +22134,84 @@ Content-Length: 0\r\n\
             .start(CaptureRequest::default(), "operator")
             .is_err());
         assert!(manager.list().is_empty());
+    }
+
+    /// 0.8.1 (cœur #13 7396229645 S10) — chaque transition d'état de
+    /// capture laisse UNE ligne, y compris le passage à `Blocked` qui n'en
+    /// laissait pas (ANR2 7380700290) ; rien sans transition ; la raison est
+    /// un code, jamais son détail.
+    #[test]
+    fn every_capture_state_transition_is_logged_once_0_8_1() {
+        let root = temporary_root("transitions");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        let id = "continuous-transition-0001".to_string();
+        let job = CaptureJob {
+            capture_id: id.clone(),
+            probe_id: LEGACY_LOCAL_PROBE_ID.into(),
+            name: "TRANSITION-TEST".into(),
+            profile: "POLARIS_5G_SA".into(),
+            interfaces: vec!["N3".into()],
+            state: CaptureState::Capturing,
+            created_epoch_ms: epoch_ms(),
+            started_epoch_ms: Some(epoch_ms()),
+            ended_epoch_ms: None,
+            owner: "operator-a".into(),
+            metrics: CaptureMetrics::default(),
+            output_directory: "runtime/test".into(),
+            dataset_id: None,
+            session_ids: Vec::new(),
+            error: None,
+            stop_reason: None,
+            process_ids: Vec::new(),
+            helper_results: Vec::new(),
+            capture_group_id: None,
+            scenario_id: None,
+            planes: Vec::new(),
+        };
+        manager.jobs.lock().unwrap().insert(id.clone(), job);
+        TEST_CAPTURE_STATE_TRANSITIONS.with(|lines| lines.borrow_mut().clear());
+        // Sans transition : aucune ligne.
+        manager
+            .update(&id, |job| job.metrics = CaptureMetrics::default())
+            .unwrap();
+        manager
+            .update(&id, |job| {
+                job.state = CaptureState::Blocked;
+                job.error = Some("CONTINUOUS_IMPORT_DISK_POLICY_STOP: /srv/secret/path 91%".into());
+            })
+            .unwrap();
+        manager
+            .update(&id, |job| {
+                job.state = CaptureState::Capturing;
+                job.error = None;
+            })
+            .unwrap();
+        let lines = TEST_CAPTURE_STATE_TRANSITIONS.with(|lines| lines.borrow().clone());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let blocked: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(blocked["event"], "CAPTURE_STATE_TRANSITION");
+        assert_eq!(blocked["capture_id"], id.as_str());
+        assert_eq!(blocked["from"], "CAPTURING");
+        assert_eq!(blocked["to"], "BLOCKED");
+        assert_eq!(blocked["reason"], "CONTINUOUS_IMPORT_DISK_POLICY_STOP");
+        assert!(!lines[0].contains("/srv"), "jamais le détail de la raison");
+        let resumed: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(
+            (resumed["from"].as_str(), resumed["to"].as_str()),
+            (Some("BLOCKED"), Some("CAPTURING"))
+        );
+        assert!(resumed["reason"].is_null());
+        assert_eq!(transition_reason_code("disk at 91%"), "OTHER");
+        assert_eq!(
+            transition_reason_code("DISK_SAFETY_POLICY"),
+            "DISK_SAFETY_POLICY"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

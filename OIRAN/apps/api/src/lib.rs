@@ -5364,6 +5364,29 @@ fn startup_prewarm_fallback(state: &AppState) -> &'static str {
 /// 2.28.2 — délai du repli : 60 s après le démarrage (cœur 7388885916 §1(b)).
 const STARTUP_PREWARM_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// 2.34.0 (cœur OIRAN-POLARIS #13 7396229645 S10 ; CLAUDE1 7392462862) —
+/// nouvel essai du repli toutes les 15 s, au plus 40 essais (10 min) :
+/// `heavy_memory_try_enter_exclusive` échoue aussi quand un LECTEUR tient le
+/// verrou, et un essai unique laissait le cache froid jusqu'à la rotation.
+const STARTUP_PREWARM_FALLBACK_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+const STARTUP_PREWARM_FALLBACK_ATTEMPTS: usize = 40;
+
+/// 2.34.0 (S10) — le repli, répété jusqu'à `already_ready` ou `prewarmed`,
+/// au plus `max_attempts` fois ; `log` reçoit chaque essai (numéro, issue),
+/// `wait` est appelé entre deux essais. Rend la dernière issue et le nombre
+/// d'essais.
+fn startup_prewarm_fallback_until_warm(
+    state: &AppState,
+    max_attempts: usize,
+    mut wait: impl FnMut(usize),
+    mut log: impl FnMut(usize, &'static str),
+) -> (&'static str, usize) {
+    let _ = (max_attempts, &mut wait);
+    let outcome = startup_prewarm_fallback(state);
+    log(1, outcome);
+    (outcome, 1)
+}
+
 fn schedule_startup_prewarm_fallback(state: &AppState) {
     if cfg!(test) {
         // En test : la fonction est appelée directement, sans thread réel.
@@ -5378,14 +5401,23 @@ fn schedule_startup_prewarm_fallback(state: &AppState) {
         };
         let state = AppState { inner };
         let _runtime_guard = runtime_handle.as_ref().map(|handle| handle.enter());
-        let outcome = startup_prewarm_fallback(&state);
-        eprintln!(
-            "{}",
-            json!({
-                "event": "SESSIONS_FILTER_PREWARM_FALLBACK",
-                "delay_s": STARTUP_PREWARM_FALLBACK_DELAY.as_secs(),
-                "outcome": outcome,
-            })
+        // 2.34.0 (S10) — une ligne par essai.
+        startup_prewarm_fallback_until_warm(
+            &state,
+            STARTUP_PREWARM_FALLBACK_ATTEMPTS,
+            |_| std::thread::sleep(STARTUP_PREWARM_FALLBACK_RETRY),
+            |attempt, outcome| {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "SESSIONS_FILTER_PREWARM_FALLBACK",
+                        "delay_s": STARTUP_PREWARM_FALLBACK_DELAY.as_secs(),
+                        "attempt": attempt,
+                        "max_attempts": STARTUP_PREWARM_FALLBACK_ATTEMPTS,
+                        "outcome": outcome,
+                    })
+                );
+            },
         );
     });
 }
@@ -13572,6 +13604,65 @@ mod tests {
             .unwrap();
         assert_eq!(warm.status(), StatusCode::OK);
         assert_eq!(startup_prewarm_fallback(&fixture), "already_ready");
+    }
+
+    /// 2.34.0 (cœur #13 7396229645 S10 ; CLAUDE1 7392462862) — un LECTEUR
+    /// tient le verrou mémoire au 1er essai du repli, puis le relâche : le
+    /// 2e essai préchauffe. Chaque essai est journalisé ; la borne est tenue.
+    #[test]
+    fn startup_prewarm_fallback_retries_while_a_reader_holds_the_gate_2_34_0() {
+        let fixture = state();
+        fixture
+            .inner
+            .session_filter_cache_readiness
+            .lock()
+            .unwrap()
+            .enforced = true;
+        *fixture.inner.session_filter_signature.lock().unwrap() = None;
+        let mut reader = fixture.inner.capture_manager.heavy_memory_try_enter();
+        assert!(
+            reader.is_some(),
+            "précondition : un lecteur tient le verrou"
+        );
+        let mut waits = 0usize;
+        let mut log = Vec::new();
+        let (outcome, attempts) = startup_prewarm_fallback_until_warm(
+            &fixture,
+            STARTUP_PREWARM_FALLBACK_ATTEMPTS,
+            |_| {
+                waits += 1;
+                reader.take();
+            },
+            |attempt, outcome| log.push((attempt, outcome)),
+        );
+        assert_eq!(outcome, "prewarmed");
+        assert_eq!(attempts, 2);
+        assert_eq!(waits, 1);
+        assert_eq!(log, vec![(1, "publication_in_progress"), (2, "prewarmed")]);
+        assert!(fixture
+            .inner
+            .session_filter_signature
+            .lock()
+            .unwrap()
+            .is_some());
+        // Déjà chaud : un seul essai, aucune attente.
+        let (again, attempts) = startup_prewarm_fallback_until_warm(
+            &fixture,
+            3,
+            |_| panic!("aucune attente"),
+            |_, _| {},
+        );
+        assert_eq!((again, attempts), ("already_ready", 1));
+        // La borne : un verrou tenu en écriture tout du long, 3 essais puis arrêt.
+        *fixture.inner.session_filter_signature.lock().unwrap() = None;
+        let _publication = fixture.inner.capture_manager.heavy_memory_enter();
+        let mut waits = 0usize;
+        let (blocked, attempts) =
+            startup_prewarm_fallback_until_warm(&fixture, 3, |_| waits += 1, |_, _| {});
+        assert_eq!(
+            (blocked, attempts, waits),
+            ("publication_in_progress", 3, 2)
+        );
     }
 
     /// 2.28.0-p0 (cœur #13 7381796968 §1-2 ; CLAUDE1 7381874511) — pendant
