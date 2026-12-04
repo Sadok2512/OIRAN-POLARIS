@@ -1,5 +1,17 @@
 # Changelog
 
+## oiran-api 2.41.3 — instrumentation of /sessions and /sessions/filter, no behaviour change (cœur OIRAN-POLARIS #13 7420544279 §1)
+
+Branches `-r2` (`test/oiran-2.41.3-proof-r2`, `feat/oiran-2.41.3-route-metrics-r2`) replace the first 2.41.3 ones (`212e089` / `4d7211b`), never posed, so that the version stays a single one; no force-push.
+
+The latency bench (ANR1 7420308426) measured the reference dataset, whose rows are recomputed per request; in service, live rows come from `list_row_cache` (CLAUDE2 7420367179, CLAUDE1 7420422515). The cause of the service latency stays OPEN: this version only measures.
+- **`/metrics`, Operator and above only** (`session_routes`; the Viewer response is unchanged): for `sessions` and `sessions_filter`, `requests`, a `cumulative` block and a `last_request` block with
+  - `rows_served`, `generation_rows` (rows read from the READY generation), `recomputed_rows` (reference dataset), `lte_rows`;
+  - `list_row_cache`: `hits`, `misses` (**one per missed row**, so `hits + misses` = rows that went through the cache), `lock_poisoned`, and `miss_reasons` {`absent` (no entry), `unsigned` (callflow signature unreadable), `len`, `mtime`, `commit_seq`} (a miss with several changed fields counts in each reason, so the reasons can add up to more than `misses`; CLAUDE1 7420725337);
+  - `stage_ns`: `lock_wait` (list_row_cache lock), `index` (journey index, sources; for the filter: generation fetch, journey index, match and order), `rows` (row construction), `post` (sort, filters, sanitize, pagination; for the filter: decorate), `serialize`, `total`.
+- **How**: a per-request collector in a thread-local (`route_metrics`), set by each handler inside its `spawn_blocking`; outside a measured request (prewarm, direct calls) nothing is counted. `/sessions` now serializes its JSON inside the same `spawn_blocking` (same bytes and content type as before) so the stage can be timed. The filter's `audit_phase` feeds the stages; its stderr audit is unchanged.
+- **Guards**, red at the proof `proof 2.41.3-r2` (instrumentation disabled behind `PREUVE_2_41_3`): `route_metrics_count_only_inside_a_measured_request_2_41_3`, `a_miss_on_several_fields_counts_one_missed_row_2_41_3` (a miss where `len` and `mtime` changed counts 1 in `misses` and 1 in each of the two reasons), `session_route_metrics_count_cache_hits_and_miss_reasons_2_41_3` (3 live rows: 3 hits at steady state, then 3 misses, all of reason `commit_seq`, and 0 hit after a `commit_seq`-only republication, then 3 hits again), and `session_route_metrics_leave_the_output_unchanged_2_41_3` (the `GET /sessions` body is byte for byte `serde_json::to_vec(sessions_blocking(..))` called outside any measured request, `application/json`; `session_routes` absent for the Viewer and present for the Operator). Its byte-for-byte part is green at the proof by construction (declared).
+
 ## oiran-api 2.41.2 — Dashboards: writing follows ownership, store calls off the tokio worker (CLAUDE1 OIRAN-POLARIS #13 7416935750)
 
 2.41.0 and 2.41.1 are **not to be posed alone**: 2.41.2 contains them.
