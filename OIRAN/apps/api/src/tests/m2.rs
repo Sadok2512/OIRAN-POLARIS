@@ -525,6 +525,20 @@ fn files(dataset: &live_probe::LiveDataset, base: &FsPath) -> (Vec<Vec<u8>>, Vec
     (fragments, flows)
 }
 
+/// 2.37.0 (S9 bis, cœur OIRAN-POLARIS #13 7398589765 ; ANR1 7398433258) —
+/// le pcap SBI synthétique est daté « maintenant » : avec
+/// `OIRAN_DATASET_RETENTION_DAYS=7`, un paquet de 1970 était archivé et le
+/// protocole SBI manquait au jeu publié.
+#[test]
+fn synthetic_sbi_pcap_is_dated_now_2_37_0() {
+    let root = temporary_directory("m2-sbi-dated");
+    let pcap = root.join("SBI.pcap");
+    write_sbi_pcap(&pcap, 51001, 7777, b"x");
+    let bytes = fs::read(&pcap).unwrap();
+    let seconds = u64::from(u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]));
+    assert!(seconds + 3600 >= super::reference_now_s(), "paquet daté de {seconds}");
+}
+
 #[test]
 fn stamped_local_probe_marks_every_protocol() {
     let root = temporary_directory("m2-stamp");

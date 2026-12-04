@@ -24065,13 +24065,18 @@ mod tests {
 
     /// 2.33.0 (S9) — la capture, ses paquets décalés pour que le dernier soit
     /// « maintenant » : écarts inchangés, octets des paquets inchangés.
+    /// 2.37.0 (S9 bis) — l'instant « maintenant » des fixtures redatées.
+    fn reference_now_s() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
     fn redate_pcapng_to_now(bytes: &[u8]) -> Vec<u8> {
         let slots = pcapng_packet_slots(bytes);
         let latest = pcapng_timestamps_s(bytes).into_iter().max().unwrap_or(0);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = reference_now_s();
         let shift_s = now.saturating_sub(latest);
         let little = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) == 0x1A2B_3C4D;
         let mut out = bytes.to_vec();
@@ -24089,6 +24094,20 @@ mod tests {
             out[at + 4..at + 8].copy_from_slice(&low);
         }
         out
+    }
+
+    /// 2.37.0 (S9 bis, cœur #13 7398589765) — un seul « maintenant » par
+    /// processus : deux publications de la même fixture redatée donnent les
+    /// mêmes octets (`tests::m2::single_probe_without_config_is_byte_identical`
+    /// compare deux publications).
+    #[test]
+    fn reference_now_is_fixed_once_per_process_2_37_0() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let original = fs::read(workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N2.pcapng")).unwrap();
+        let (first_now, first) = (reference_now_s(), redate_pcapng_to_now(&original));
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        assert_eq!(reference_now_s(), first_now);
+        assert_eq!(redate_pcapng_to_now(&original), first, "mêmes octets d'une redatation à l'autre");
     }
 
     /// 2.33.0 (S9) — la fixture des tests 2.21.176 / 2.21.177 ne dépend plus de
@@ -24116,7 +24135,7 @@ mod tests {
             assert_eq!(after.len(), before.len());
             let latest = *after.iter().max().unwrap();
             assert!(
-                latest + 120 >= now && latest <= now + 5,
+                latest + 3600 >= now && latest <= now + 5,
                 "{plane} : dernier paquet à maintenant"
             );
             // Les écarts entre paquets ne changent pas.

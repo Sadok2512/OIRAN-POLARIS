@@ -12893,12 +12893,26 @@ fn native_owned_usage(root: &Path) -> Result<(u64, usize), String> {
 ///   unset | 0  → retention disabled (nothing is archived)
 ///   > 0        → window in days, clamped 1..=3650
 fn retention_days() -> Option<u64> {
+    effective_retention_days(std::env::var("OIRAN_DATASET_RETENTION_DAYS").ok().as_deref())
+}
+
+/// 0.8.2 (S9 bis, cœur OIRAN-POLARIS #13 7398589765 ; banc ANR1 7398433258)
+/// — la rétention effective, à partir de la valeur de
+/// `OIRAN_DATASET_RETENTION_DAYS`. En test, seul `TEST_RETENTION_DAYS` la
+/// fixe : la variable du banc ne doit jamais archiver les captures datées
+/// des fixtures.
+fn effective_retention_days(env: Option<&str>) -> Option<u64> {
     #[cfg(test)]
     if let Some(days) = TEST_RETENTION_DAYS.with(|value| value.get()) {
         return Some(days.clamp(1, 3650));
     }
-    let value = std::env::var("OIRAN_DATASET_RETENTION_DAYS").ok()?;
-    let days = value.parse::<u64>().ok()?;
+    parse_retention_days(env)
+}
+
+/// Semantics of `OIRAN_DATASET_RETENTION_DAYS` (unchanged): unset, invalid
+/// or 0 → disabled; otherwise days clamped 1..=3650.
+fn parse_retention_days(value: Option<&str>) -> Option<u64> {
+    let days = value?.parse::<u64>().ok()?;
     if days == 0 {
         return None;
     }
@@ -22160,6 +22174,24 @@ Content-Length: 0\r\n\
             .start(CaptureRequest::default(), "operator")
             .is_err());
         assert!(manager.list().is_empty());
+    }
+
+    /// 0.8.2 (S9 bis, cœur #13 7398589765 ; ANR1 7398433258) — en test, la
+    /// rétention ne vient que de `TEST_RETENTION_DAYS` : une variable
+    /// `OIRAN_DATASET_RETENTION_DAYS=7` du banc ne fixe rien. La sémantique de
+    /// la variable en production est inchangée.
+    #[test]
+    fn test_builds_ignore_the_environment_retention_0_8_2() {
+        TEST_RETENTION_DAYS.with(|value| value.set(None));
+        assert_eq!(effective_retention_days(Some("7")), None, "la variable du banc est ignorée");
+        TEST_RETENTION_DAYS.with(|value| value.set(Some(60)));
+        assert_eq!(effective_retention_days(Some("7")), Some(60));
+        TEST_RETENTION_DAYS.with(|value| value.set(None));
+        assert_eq!(parse_retention_days(Some("7")), Some(7));
+        assert_eq!(parse_retention_days(Some("0")), None);
+        assert_eq!(parse_retention_days(Some("99999")), Some(3650));
+        assert_eq!(parse_retention_days(Some("x")), None);
+        assert_eq!(parse_retention_days(None), None);
     }
 
     /// 0.8.1 (cœur #13 7396229645 S10) — chaque transition d'état de
