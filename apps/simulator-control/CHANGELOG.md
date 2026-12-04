@@ -1,8 +1,8 @@
 # @telecom/simulator-control — Changelog
 
-## 0.39.22 — 2026-12-04 — version alignée sur l'API
+## 0.39.22 — 2026-12-04 — « IMS enregistré » sur la ligne d'UE
 
-- Aucun changement web. Voir `POLARIS_CONTROL/CHANGELOG.md` 0.39.22 (`ims_registered` dans `/ues`). L'affichage (badge ou condition d'« Appeler… ») attend l'arbitrage du cœur.
+- Badge « IMS enregistré » sur la ligne d'UE, lu dans `ims_registered` de `/ues`. C'est une **information**, pas une condition d'« Appeler… » : un UE non enregistré reste appelable, puisque l'appel l'enregistre lui-même. Voir `POLARIS_CONTROL/CHANGELOG.md` 0.39.22.
 
 ## 0.39.21 — 2026-12-03 — version alignée sur l'API
 

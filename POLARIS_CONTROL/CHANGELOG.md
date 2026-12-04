@@ -9,7 +9,7 @@
   - `ims_registered_ue_ids` inspects Docker **only for the candidates**, inside `spawn_blocking`, before any lock.
   - **`/ues`** serves `ims_registered: bool`. **The profile view** serves `ims.state: "REGISTERED"` or `"NOT_REGISTERED"`.
   - **No invented state**: after a restart of Control the ring is empty, so the value is false until a REGISTER is observed.
-- **Not done, awaiting the cœur**: point (c), whether the web shows it as an **information badge** (CLAUDE1's recommendation) or as an **eligibility condition** for « Appeler… ». The web is unchanged in this lot.
+- **Web (sprint S5, cœur 7396229645)**: an **« IMS enregistré »** badge on the UE row of `/simulator/lab/ues` when `ims_registered` is true. **Declared**: it is **information, not a call condition**. `simple-voice-call` starts the UE, the `ims` PDU and the REGISTER itself, and the state disappears between jobs, so a condition would hide calls that would succeed (CLAUDE1 7396149587, prudent option). Turning it into a condition is one line in `callIneligibility`, if the cœur decides so. Guard: badge shown or absent, and a non-registered UE stays an eligible callee (red at the proof `test(control): proof 0.39.22 (2)`).
 - Guards, red at the proof `test(control): proof 0.39.22` (module `ims_registered_0_39_22`):
   - the last REGISTER decides;
   - each lifecycle event after it cancels it, unrelated events do not;

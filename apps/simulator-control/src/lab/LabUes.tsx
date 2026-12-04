@@ -21,6 +21,8 @@ type Row = UeState & {
   scenario_id?: string | null;
   /** 0.39.15 (C2b) — the UE's subscriber serves the `ims` DNN (`/ues`). */
   ims_subscribed?: boolean | null;
+  /** 0.39.22 (cœur #13 7396229645 S5) — IMS REGISTERED now (`/ues`): information only. */
+  ims_registered?: boolean | null;
 };
 
 /** 0.39.11 — the reason a definition cannot run, from the server's
@@ -290,7 +292,15 @@ export function LabUesPage() {
                   <td className="px-3 py-3">
                     {verified ? <Badge tone="ok">Vérifié</Badge> : <Badge tone="warn">{row.subscription_status ?? 'Inconnu'}</Badge>}
                   </td>
-                  <td className="px-3 py-3"><Badge tone={st.tone} pulse={st.pulse}>{st.label}</Badge></td>
+                  <td className="px-3 py-3">
+                    <Badge tone={st.tone} pulse={st.pulse}>{st.label}</Badge>
+                    {/* 0.39.22 (S5) — information, not a call condition: simple-voice-call registers the UE itself. */}
+                    {row.ims_registered === true && (
+                      <span className="ml-1 align-middle" data-testid={`lab-ims-${id}`} title="Client IMS en marche et dernier REGISTER réussi">
+                        <Badge tone="ok">IMS enregistré</Badge>
+                      </span>
+                    )}
+                  </td>
                   <td className="px-3 py-3">
                     <select
                       aria-label={`Scénario pour ${id}`}
