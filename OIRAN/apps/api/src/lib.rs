@@ -23684,7 +23684,29 @@ mod tests {
     /// 2.33.0 (S9) — la capture, ses paquets décalés pour que le dernier soit
     /// « maintenant » : écarts inchangés, octets des paquets inchangés.
     fn redate_pcapng_to_now(bytes: &[u8]) -> Vec<u8> {
-        bytes.to_vec()
+        let slots = pcapng_packet_slots(bytes);
+        let latest = pcapng_timestamps_s(bytes).into_iter().max().unwrap_or(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let shift_s = now.saturating_sub(latest);
+        let little = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) == 0x1A2B_3C4D;
+        let mut out = bytes.to_vec();
+        for (at, units) in slots {
+            // Décalage d'un nombre entier de secondes : les écarts sont
+            // conservés exactement, quelle que soit la résolution.
+            let raw = pcapng_read_ts(bytes, at) + shift_s * units;
+            let (high, low) = ((raw >> 32) as u32, raw as u32);
+            let (high, low) = if little {
+                (high.to_le_bytes(), low.to_le_bytes())
+            } else {
+                (high.to_be_bytes(), low.to_be_bytes())
+            };
+            out[at..at + 4].copy_from_slice(&high);
+            out[at + 4..at + 8].copy_from_slice(&low);
+        }
+        out
     }
 
     /// 2.33.0 (S9) — la fixture des tests 2.21.176 / 2.21.177 ne dépend plus de

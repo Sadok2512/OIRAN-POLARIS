@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.33.0 — the 2.21.176 / 2.21.177 fixtures no longer depend on the environment's retention (order #13 7396229645 S9)
+
+- **The cause.** The fixtures of `the_resolver_reads_the_subscriber_links_from_a_published_n2_n4_dataset_2_21_176` and `the_resolver_never_says_ok_on_an_index_older_than_the_publication_2_21_177` replay the reference captures `datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N2|N4.pcapng`, whose packets end on **2026-10-24** (N2: 38 EPBs, N4: 30, `if_tsresol` = 9, so nanoseconds). Under `OIRAN_DATASET_RETENTION_DAYS=7` (ANR2), the publication archives them by age (`stale_captures`, capture end < cutoff). The resolver then finds no subscriber link, so the tests fail depending on the date and the environment.
+- **The fix, test only**: the fixture writes a **re-dated copy** (`redate_pcapng_to_now`). Every EPB timestamp is shifted by the same whole number of seconds, so the last packet falls at « now ». The gaps between packets, the packet bytes and the file length are unchanged. The reference files in `datasets/` are never written. No production code changes.
+- **Pcapng helpers** in `mod tests`: `pcapng_packet_slots` (SHB endianness, IDB `if_tsresol`, EPB timestamp position), `pcapng_timestamps_s` and `pcapng_read_ts`.
+- **Guard**: `reference_captures_are_redated_to_now_2_33_0` (N2 and N4: last packet at now, same span, same length). It is red at the proof `test(oiran-api): proof 2.33.0`, where the stub returns the bytes unchanged.
+
 ## oiran-api 2.32.0 — identity search (Requêtes): IMEI / PEI, MSISDN / GPSI and TMSI / GUTI under the decoders' canonical forms; `decoder-sbi` 0.4.13 (order #13 7396229645 S7, audit CLAUDE1 7396196243)
 
 - **The cause.** The API pseudonymized the **raw input** in a domain the decoders never use: IMEI as `masked-imeisv`, TMSI as `five-g-s-tmsi`. MSISDN was not a kind. The index also ignored the IMEI pseudonyms (SBI `imei_pseudonym` / `imeisv_pseudonym`) and the NAS `temporary_identity_pseudonym`. Every search other than IMSI was empty, **without an error**.
