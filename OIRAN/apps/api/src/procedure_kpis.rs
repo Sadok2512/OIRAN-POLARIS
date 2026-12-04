@@ -96,6 +96,22 @@ fn packet_key(event: &CallFlowEvent) -> (String, u64) {
     (event.capture_id.clone(), packet)
 }
 
+/// PREUVE 2.40.1 — le comportement 2.40.0 réinjecté ; retiré par la tête.
+const PREUVE_2_40_1: bool = true;
+
+/// 2.40.1 — un event du plan 5G : NAS 5GS, NGAP, ou porté par N2 ; jamais un
+/// NAS EPS (`NAS-EPS-MM`, `NAS-EPS-SM`), quelle que soit l'interface.
+fn is_5g_plane(event: &CallFlowEvent) -> bool {
+    // PREUVE 2.40.1 — aucun filtre de plan (comportement 2.40.0).
+    if PREUVE_2_40_1 {
+        return true;
+    }
+    if event.protocol.starts_with("NAS-EPS") {
+        return false;
+    }
+    event.protocol.starts_with("NAS-5G") || event.protocol == "NGAP" || event.interface == "N2"
+}
+
 fn has_part(event: &CallFlowEvent, name: &str) -> bool {
     event.message_name.split(" · ").any(|part| part == name)
 }
@@ -258,7 +274,10 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 }
             }
         }
-        if has_part(event, "Service Request") && first_time(event, "service") {
+        // 2.40.1 (CLAUDE1 7416535572 §2) — `decoder-nas` nomme aussi le
+        // Service Request / Reject EMM : seul le plan 5G ouvre ou ferme ici.
+        if has_part(event, "Service Request") && is_5g_plane(event) && first_time(event, "service")
+        {
             let attempt = open(&mut ledger, ProcedureKind::ServiceRequest, at);
             nas5g_open.push(attempt);
         }
@@ -272,6 +291,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         }
         for (name, kind_is) in [("Registration Reject", true), ("Service Reject", false)] {
             if has_part(event, name)
+                && (kind_is || is_5g_plane(event))
                 && first_time(
                     event,
                     if kind_is {
@@ -387,6 +407,9 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                     at,
                 );
             }
+            // Déclaré (CLAUDE1 7416535572 §3) : la Release Command compte
+            // pour 1 et retire un ID établi arbitraire, non ceux de l'IE 79
+            // (non modélisé) ; le total reste juste.
             if has_part(event, "PDUSessionResourceReleaseCommand") {
                 ledger.releases.push(ReleaseRecord {
                     plane: Plane::FiveG,
@@ -718,6 +741,22 @@ pub(crate) mod tests {
             .find(|attempt| attempt.kind == ProcedureKind::ServiceRequest)
             .unwrap();
         assert_eq!(service.setup_ns, Some(2 * SECOND));
+    }
+
+    /// 2.40.1 (CLAUDE1 7416535572 §2) — un Service Request ou un Service
+    /// Reject EMM (LTE) n'ouvre ni ne ferme une tentative 5G.
+    #[test]
+    fn lte_service_request_and_reject_stay_out_of_the_5g_plane_2_40_1() {
+        let ledger = build_ledger(&[
+            ev(10 * SECOND, 1, "NAS-5GMM", "Service Request", json!([])),
+            ev(11 * SECOND, 2, "NAS-EPS-MM", "Service Reject", json!([])),
+            ev(12 * SECOND, 3, "NAS-EPS-MM", "Service Request", json!([])),
+        ]);
+        assert_eq!(
+            outcomes(&ledger, ProcedureKind::ServiceRequest),
+            vec![Outcome::Pending],
+            "une seule tentative 5G, toujours en attente"
+        );
     }
 
     /// 2.40.0 (CLAUDE1 7415858920 (a)) — deux procédures d'une session font

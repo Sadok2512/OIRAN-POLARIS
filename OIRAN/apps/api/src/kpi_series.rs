@@ -67,6 +67,9 @@ struct ProcedureKpi {
 
 const TO_CONFIRM: &str = "à confirmer au texte";
 
+/// PREUVE 2.40.1 — le comportement 2.40.0 réinjecté ; retiré par la tête.
+const PREUVE_2_40_1: bool = true;
+
 fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
     fn ratio(
         definition: &'static str,
@@ -156,7 +159,17 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             } else {
                 Plane::Lte
             }),
-            definition: "libérations anormales (cause d'échec sur le message) / toutes les libérations, à leur instant",
+            // 2.40.1 (CLAUDE1 7416535572 §1) — une `UEContextRelease…`
+            // libère les ressources radio (AN) des bearers ; la PDU session
+            // (ou le bearer EPS) peut rester établie dans le cœur.
+            // PREUVE 2.40.1 — la définition 2.40.0.
+            definition: if PREUVE_2_40_1 {
+                "libérations anormales (cause d'échec sur le message) / toutes les libérations, à leur instant"
+            } else if kpi == "kpi.pdu.drop_ratio" {
+                "libérations anormales de ressources PDU (AN) / toutes les libérations de ressources PDU (AN, dont inactivité), à leur instant ; pas une perte de PDU session dans le cœur"
+            } else {
+                "libérations anormales de ressources E-RAB (AN) / toutes les libérations de ressources E-RAB (AN, dont inactivité), à leur instant ; pas une perte de bearer dans le cœur"
+            },
             reference: TO_CONFIRM,
             approximation: None,
             coverage: None,
@@ -795,6 +808,21 @@ mod tests {
         );
         assert!(!run("kpi.erab.add.success_ratio")["approximation"].is_null());
         assert!(!initial.to_string().contains("psn-"), "aucune identité");
+    }
+
+    /// 2.40.1 (CLAUDE1 7416535572 §1) — la définition servie des coupures dit
+    /// ce qu'elle mesure : des libérations de ressources AN, pas une perte de
+    /// session dans le cœur.
+    #[test]
+    fn drop_ratio_definitions_name_an_resources_2_40_1() {
+        let sessions: Vec<SessionFilterEntry> = Vec::new();
+        for kpi in ["kpi.pdu.drop_ratio", "kpi.erab.drop_ratio"] {
+            let series = kpi_series(sessions.iter(), kpi, 0, 60_000_000_000, 60).unwrap();
+            let definition = series["definition"].as_str().unwrap();
+            assert!(definition.contains("ressources"), "{kpi}: {definition}");
+            assert!(definition.contains("(AN"), "{kpi}: {definition}");
+            assert!(definition.contains("pas une perte"), "{kpi}: {definition}");
+        }
     }
 
     /// 2.36.0 (S8) — les bornes : 500 tranches au plus, 60 s au moins, une
