@@ -10116,6 +10116,13 @@ fn packet_id_for(event: &Value, reference: &Value) -> String {
 
 fn packet_value_for(event: &Value, reference: &Value) -> Value {
     let capture_id = event["capture_id"].as_str().unwrap_or("unknown");
+    // 2.35.0 (S4) — l'AMBR NGAP d'un event décodé avant 0.6.6.
+    let mut tree = event["decoded_ie_tree"].clone();
+    ie_tree::patch_legacy_ngap_ambr(
+        event["decoder_name"].as_str(),
+        event["decoder_version"].as_str(),
+        &mut tree,
+    );
     let number = reference["packet_number"].as_u64().unwrap_or(0);
     json!({
         "packet_id":packet_id_for(event, reference),"capture_id":capture_id,"event_id":event["event_id"],
@@ -10127,7 +10134,7 @@ fn packet_value_for(event: &Value, reference: &Value) -> Value {
         "byte_offset":reference["byte_offset"],"packet_number":number,
         "source_file":reference["source_file"],"decode_status":event["decoding_status"],
         "decoder_name":event["decoder_name"],"decoder_version":event["decoder_version"],
-        "raw_payload_reference":event["raw_payload_reference"],"information_elements":ie_tree::structured_tree(&event["decoded_ie_tree"]),
+        "raw_payload_reference":event["raw_payload_reference"],"information_elements":ie_tree::structured_tree(&tree),
         "raw_bytes":"RESTRICTED_NOT_STORED_IN_EVENT_MODEL"
     })
 }
@@ -11351,7 +11358,21 @@ fn sanitize_value(value: &mut Value) {
             if let Some(Value::Array(events)) = map.get_mut("events") {
                 ie_tree::attach_nas_children(events);
             }
+            // 2.35.0 (S4) — l'AMBR NGAP d'un event décodé avant 0.6.6.
+            let decoder_name = map
+                .get("decoder_name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let decoder_version = map
+                .get("decoder_version")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             if let Some(tree) = map.get_mut("decoded_ie_tree") {
+                ie_tree::patch_legacy_ngap_ambr(
+                    decoder_name.as_deref(),
+                    decoder_version.as_deref(),
+                    tree,
+                );
                 *tree = ie_tree::structured_tree(tree);
             }
             if ["name", "type", "field", "key"]
@@ -13610,6 +13631,52 @@ mod tests {
             .unwrap();
         assert_eq!(warm.status(), StatusCode::OK);
         assert_eq!(startup_prewarm_fallback(&fixture), "already_ready");
+    }
+
+    /// 2.35.0 (cœur #13 7396229645 S4 ; audit CLAUDE1 7396281383) — le
+    /// détail (`sanitize_value`) et la vue paquet (`packet_value_for`) servent
+    /// l'AMBR corrigé d'un event NGAP décodé avant 0.6.6, l'AMBR inchangé en
+    /// 0.6.6 ; réassainir ne change rien (2.21.142).
+    #[test]
+    fn served_ngap_ambr_is_corrected_for_events_before_0_6_6_2_35_0() {
+        let event = |version: &str| {
+            json!({
+                "event_id": "e1", "capture_id": "c1", "protocol": "NGAP",
+                "message_name": "InitialContextSetupRequest",
+                "decoder_name": "decoder-ngap", "decoder_version": version,
+                "packet_references": [{"packet_number": 7}],
+                "decoded_ie_tree": [
+                    {"id": 110, "name": "UEAggregateMaximumBitRate", "length": 8,
+                     "value": "downlink_bps=135265728,uplink_bps=537918912", "status": "DECODED"}
+                ]
+            })
+        };
+        let reference = json!({"packet_number": 7});
+        let mut detail = event("0.6.5");
+        sanitize_value(&mut detail);
+        assert_eq!(
+            detail["decoded_ie_tree"][0]["value"],
+            "downlink_bps=1048000,uplink_bps=1048000"
+        );
+        let mut again = detail.clone();
+        sanitize_value(&mut again);
+        assert_eq!(again, detail, "réassainir ne change rien");
+        let packet = packet_value_for(&event("0.6.5"), &reference);
+        assert_eq!(
+            packet["information_elements"][0]["value"],
+            "downlink_bps=1048000,uplink_bps=1048000"
+        );
+        let mut current = event("0.6.6");
+        sanitize_value(&mut current);
+        assert_eq!(
+            current["decoded_ie_tree"][0]["value"],
+            "downlink_bps=135265728,uplink_bps=537918912"
+        );
+        let packet = packet_value_for(&event("0.6.6"), &reference);
+        assert_eq!(
+            packet["information_elements"][0]["value"],
+            "downlink_bps=135265728,uplink_bps=537918912"
+        );
     }
 
     /// 2.34.0 (cœur #13 7396229645 S10 ; CLAUDE1 7392462862) — un LECTEUR

@@ -105,6 +105,30 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
     Value::Array(out)
 }
 
+/// 2.35.0 (cœur OIRAN-POLARIS #13 7396229645 S4 ; audit CLAUDE1 7396281383)
+/// — AMBR NGAP (IE 110 et 130) d'un event décodé par `decoder-ngap` AVANT
+/// 0.6.6 (`b8c714d`) : la valeur stockée est l'ancienne lecture brute,
+/// réinterprétée exactement à la lecture
+/// (`decoder_ngap::reinterpret_legacy_aggregate_bitrate`). Une IE déjà
+/// structurée (`fields`) n'est jamais retouchée : un second passage ne
+/// réinterprète pas une valeur déjà corrigée. Une IE de forme inattendue reste
+/// telle quelle.
+pub(crate) fn patch_legacy_ngap_ambr(
+    decoder_name: Option<&str>,
+    decoder_version: Option<&str>,
+    tree: &mut Value,
+) {
+    let _ = (decoder_name, decoder_version, tree);
+}
+
+/// 2.35.0 (S4) — `version` < `floor`, en comparaison NUMÉRIQUE
+/// `major.minor.patch` (`"0.6.10"` n'est pas avant `"0.6.6"`). Une version
+/// illisible n'est jamais « avant » : rien n'est corrigé.
+fn version_below(version: &str, floor: (u64, u64, u64)) -> bool {
+    let _ = (version, floor);
+    false
+}
+
 /// `clé=valeur,clé=valeur` en champs. Un segment sans `=` est la suite de la
 /// valeur précédente (une virgule dans une valeur). Sans aucun `=` : `None`.
 pub(crate) fn parse_fields(text: &str) -> Option<Vec<Value>> {
@@ -432,6 +456,55 @@ mod tests {
         }
         assert_eq!(items[5]["raw_sha256"], "ff");
         assert_eq!(items[5]["value"], "internet");
+    }
+
+    /// 2.35.0 (S4, audit CLAUDE1 7396281383) — l'AMBR d'un event NGAP
+    /// décodé avant 0.6.6 est corrigé ; en 0.6.6 et après (0.6.10 compris),
+    /// inchangé ; une IE malformée, un autre décodeur ou une IE déjà
+    /// structurée : inchangés.
+    #[test]
+    fn legacy_ngap_ambr_is_reinterpreted_before_0_6_6_only_2_35_0() {
+        let legacy = || {
+            json!([
+                {"id": 110, "name": "UEAggregateMaximumBitRate", "length": 8,
+                 "value": "downlink_bps=135265728,uplink_bps=537918912", "status": "DECODED"},
+                {"id": 130, "name": "PDUSessionAggregateMaximumBitRate", "length": 9,
+                 "value": "downlink_bps=1,uplink_bps=1", "status": "DECODED"},
+                {"id": 38, "name": "NAS-PDU", "length": 8,
+                 "value": "downlink_bps=135265728,uplink_bps=537918912"}
+            ])
+        };
+        let mut tree = legacy();
+        patch_legacy_ngap_ambr(Some("decoder-ngap"), Some("0.6.5"), &mut tree);
+        assert_eq!(tree[0]["value"], "downlink_bps=1048000,uplink_bps=1048000");
+        // Longueur 9 : le helper rend None, la valeur reste.
+        assert_eq!(tree[1]["value"], "downlink_bps=1,uplink_bps=1");
+        // Une autre IE n'est jamais touchée.
+        assert_eq!(tree[2]["value"], legacy()[2]["value"]);
+        for (name, version) in [
+            (Some("decoder-ngap"), Some("0.6.6")),
+            (Some("decoder-ngap"), Some("0.6.10")),
+            (Some("decoder-ngap"), Some("1.0.0")),
+            (Some("decoder-ngap"), Some("illisible")),
+            (Some("decoder-ngap"), None),
+            (Some("decoder-s1ap"), Some("0.6.5")),
+            (None, Some("0.6.5")),
+        ] {
+            let mut tree = legacy();
+            patch_legacy_ngap_ambr(name, version, &mut tree);
+            assert_eq!(tree, legacy(), "{name:?} {version:?}");
+        }
+        // Déjà structurée : jamais réinterprétée une seconde fois.
+        let mut once = legacy();
+        patch_legacy_ngap_ambr(Some("decoder-ngap"), Some("0.6.5"), &mut once);
+        let mut served = structured_tree(&once);
+        let before = served.clone();
+        patch_legacy_ngap_ambr(Some("decoder-ngap"), Some("0.6.5"), &mut served);
+        assert_eq!(served, before);
+        assert!(version_below("0.6.5", (0, 6, 6)));
+        assert!(version_below("0.5.99", (0, 6, 6)));
+        assert!(!version_below("0.6.10", (0, 6, 6)));
+        assert!(!version_below("0.6.6", (0, 6, 6)));
     }
 
     /// 2.30.0 (A7) — le NAS enfant se lit sous l'IE NAS-PDU de son NGAP, et

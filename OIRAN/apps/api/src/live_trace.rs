@@ -1015,6 +1015,12 @@ fn trace_message_payload(
         .get("information_elements")
         .cloned()
         .unwrap_or_else(|| Value::Array(Vec::new()));
+    // 2.35.0 (S4) — l'AMBR NGAP d'un event décodé avant 0.6.6.
+    crate::ie_tree::patch_legacy_ngap_ambr(
+        Some(event.decoder_name.as_str()),
+        Some(event.decoder_version.as_str()),
+        &mut tree,
+    );
     // 2.29.2 (ANR1 #13 7394993796, cœur 7395008748) — seuls les identifiants
     // PSEUDONYMISÉS : la règle 2.21.98 interdit de servir dans le flux SSE la
     // valeur d'un identifiant non pseudonymisé (`pdu_session_id`, TEID…).
@@ -7218,6 +7224,48 @@ mod tests {
         assert!(tree[0]["fields"].is_array());
         assert!(!tree[0].to_string().contains("psn-other"));
         assert_eq!(tree[0]["fields"][0]["value"], FOREIGN_PSEUDONYM_MASK);
+    }
+
+    /// 2.35.0 (cœur #13 7396229645 S4) — la Live Trace sert l'AMBR corrigé
+    /// d'un event NGAP publié avant decoder-ngap 0.6.6, inchangé après.
+    #[test]
+    fn live_trace_serves_the_corrected_legacy_ngap_ambr_2_35_0() {
+        use event_schema::{Direction, Protocol};
+        for (version, expected) in [
+            ("0.6.5", "downlink_bps=1048000,uplink_bps=1048000"),
+            ("0.6.6", "downlink_bps=135265728,uplink_bps=537918912"),
+        ] {
+            let mut event = mk_event(
+                "N2",
+                Protocol::Ngap,
+                "InitialContextSetupRequest",
+                3,
+                Direction::Downlink,
+                vec![],
+                vec![],
+            );
+            event.decoder_name = "decoder-ngap".into();
+            event.decoder_version = version.into();
+            event
+                .information_elements
+                .push(event_schema::InformationElement {
+                    id: Some(110),
+                    name: "UEAggregateMaximumBitRate".into(),
+                    length: 8,
+                    value: Some("downlink_bps=135265728,uplink_bps=537918912".into()),
+                    raw_sha256: None,
+                    status: event_schema::DecodeStatus::Decoded,
+                });
+            let value: Value = serde_json::from_str(&event.to_json()).unwrap();
+            let payload = trace_message_payload(&event, &value, 3, false);
+            let ambr = payload["decoded_ie_tree"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ie| ie["id"] == 110)
+                .expect("IE 110 servie");
+            assert_eq!(ambr["value"], expected, "{version}");
+        }
     }
 
     /// 2.29.2 (relecture CLAUDE1 OIRAN-POLARIS #13 7393051863, 7393148136) —
