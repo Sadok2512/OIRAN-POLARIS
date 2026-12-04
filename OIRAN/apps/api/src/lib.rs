@@ -9089,8 +9089,20 @@ fn served_identity_observations(
     state: &AppState,
     observations: Vec<IdentityObservation>,
 ) -> Vec<IdentityObservation> {
-    let _ = state;
+    let key = state.inner.capture_manager.pseudonym_key();
     observations
+        .into_iter()
+        .map(|mut item| {
+            if item.kind == "imei" && !item.value.starts_with("psn-") {
+                item.value = session_filters::IdentityKind::ImeiOrPei
+                    .candidate_pseudonyms(key.as_ref(), &item.value)
+                    .ok()
+                    .and_then(|pseudonyms| pseudonyms.into_iter().next())
+                    .unwrap_or_else(|| "masqué".to_owned());
+            }
+            item
+        })
+        .collect()
 }
 
 /// 2.18.1 — identités SBI (MSISDN via `gpsi`, IMEI/IMEISV via `pei`)
