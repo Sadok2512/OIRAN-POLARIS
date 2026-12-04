@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.39.22 — « IMS REGISTERED » exposed by the API: `ims_registered` in /ues, `ims.state` REGISTERED / NOT_REGISTERED in the profile view (order #13 7395857817 §5, audit CLAUDE1 7396149587)
+
+- **The need.** The IMS registration state was stored nowhere. The profile view served the constant `ims.state: "NOT_OBSERVED"`, and `/ues` only `ims_subscribed`. The state exists only as an `ims_register` activity event, in the per-UE in-memory ring, and the IMS client (the UE's baresip container) is stopped at five places.
+- **Change.**
+  - `ims_registration_candidate`: the **last** `ims_register` of the ring is `OK`, and no `live_start`, `live_stop`, `cycle_stop` or `detach` came after it. An empty ring gives false.
+  - `ims_registered_from`: the candidate **and** the UE's IMS client container running (`ims_client_running`, `docker inspect` bounded to 10 s).
+  - `ims_registered_ue_ids` inspects Docker **only for the candidates**, inside `spawn_blocking`, before any lock.
+  - **`/ues`** serves `ims_registered: bool`. **The profile view** serves `ims.state: "REGISTERED"` or `"NOT_REGISTERED"`.
+  - **No invented state**: after a restart of Control the ring is empty, so the value is false until a REGISTER is observed.
+- **Not done, awaiting the cœur**: point (c), whether the web shows it as an **information badge** (CLAUDE1's recommendation) or as an **eligibility condition** for « Appeler… ». The web is unchanged in this lot.
+- Guards, red at the proof `test(control): proof 0.39.22` (module `ims_registered_0_39_22`):
+  - the last REGISTER decides;
+  - each lifecycle event after it cancels it, unrelated events do not;
+  - the container stopped gives false.
+  - The Docker wiring itself is not exercised by a test, since no container exists in tests. It is declared, and checked at the gate.
+- Versions: 0.39.21 → 0.39.22 (API and web version lines, `Cargo.lock` one line by hand).
+
 ## 0.39.21 — tcpdump without « -Z root », pcap written through a file Control opens; class « crashed » for SIGSEGV / SIGABRT / SIGBUS (order #13 7391974670 §3)
 
 - **The need.** The N2 and call captures die with `exit_signal=11` (ANR2 7391340238), in `libc.so.6`, with no coredump (7391433152). `-Z root` goes through `getpwnam` / `initgroups` in libc. It is the direct suspect, and it is useless since Control runs as root.

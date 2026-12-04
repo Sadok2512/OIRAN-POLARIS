@@ -9906,6 +9906,8 @@ async fn get_ue_profile(
     Extension(_effective_identity): Extension<EffectiveIdentity>,
     AxumPath(ue_id): AxumPath<String>,
 ) -> impl IntoResponse {
+    // 0.39.22 — lu avant tout verrou : aucun verrou tenu sur `.await`.
+    let ims_registered_now = ims_registered_ue_ids(&state).await.contains(&ue_id);
     let visibility = subscriber_provisioning::SubscriberIdentityVisibility::Masked;
     let record = {
         let registry = state.profile_registry.lock().unwrap();
@@ -9962,7 +9964,9 @@ async fn get_ue_profile(
     );
     let pdu_sessions = job.as_ref().map(pdu_snapshots_for_job).unwrap_or_default();
     object.insert("pdu_sessions".into(), json!(pdu_sessions));
-    object.insert("ims".into(),json!({"configured":subscriber.as_ref().is_some_and(subscriber_serves_ims),"state":"NOT_OBSERVED"}));
+    // 0.39.22 — l'état IMS observé, au lieu de la constante `NOT_OBSERVED`.
+    let ims_state = if ims_registered_now { "REGISTERED" } else { "NOT_REGISTERED" };
+    object.insert("ims".into(),json!({"configured":subscriber.as_ref().is_some_and(subscriber_serves_ims),"state":ims_state}));
     object.insert(
         "subscriber".into(),
         subscriber
@@ -12111,6 +12115,8 @@ async fn ues(
     let ims_subscribed = ims_subscribed_ue_ids_blocking(&state, false)
         .await
         .unwrap_or_default();
+    // 0.39.22 (cœur #13 7395857817 §5, audit CLAUDE1 7396149587).
+    let ims_registered = ims_registered_ue_ids(&state).await;
     let managed_profiles = state
         .profile_registry
         .lock()
@@ -12309,6 +12315,7 @@ async fn ues(
                 "subscriber_identity": subscriber_identity,
                 "authentication_material": "PROTECTED",
                 "ims_subscribed": ims_subscribed.contains(&profile.ue_id),
+                "ims_registered": ims_registered.contains(&profile.ue_id),
                 "scenario_id":managed.and_then(|record|record.scenario_id.clone()),
                 "auto_run_scenario":managed.is_some_and(|record|record.auto_run_scenario),
                 "control_authorized":control_authorized,
@@ -15484,15 +15491,67 @@ const IMS_REGISTER_SCRIPT: &str = "/opt/polaris-control/libexec/baresip-register
 /// d'après l'anneau d'activité de l'UE : le DERNIER `ims_register` est OK et
 /// aucun démarrage ni arrêt de l'UE ne l'a suivi. Anneau vide : non.
 fn ims_registration_candidate(events: &[activity::ActivityEvent]) -> bool {
-    let _ = events;
-    false
+    let Some(last) = events.iter().rposition(|event| event.kind == "ims_register") else {
+        return false;
+    };
+    events[last].outcome == "OK"
+        && !events[last + 1..].iter().any(|event| {
+            matches!(
+                event.kind.as_str(),
+                "live_start" | "live_stop" | "cycle_stop" | "detach"
+            )
+        })
 }
 
 /// 0.39.22 — « IMS REGISTERED » : candidat d'après l'activité ET client IMS
 /// (conteneur baresip de l'UE) en marche. Jamais d'état inventé.
 fn ims_registered_from(events: &[activity::ActivityEvent], client_running: bool) -> bool {
-    let _ = client_running;
-    ims_registration_candidate(events)
+    client_running && ims_registration_candidate(events)
+}
+
+/// 0.39.22 — le conteneur client IMS de l'UE est en marche (`docker inspect`,
+/// borné à 10 s). Appel bloquant : seulement depuis `spawn_blocking`.
+fn ims_client_running(ue_id: &str) -> bool {
+    ims_client_name(ue_id)
+        .ok()
+        .and_then(|(name, _)| inspect_container_state(&name))
+        .is_some_and(|(process_state, _)| process_state == "running")
+}
+
+/// 0.39.22 — les UE « IMS REGISTERED ». L'inspection Docker n'est faite que
+/// pour les candidats d'après l'activité, hors du runtime asynchrone.
+async fn ims_registered_ue_ids(state: &Arc<AppState>) -> BTreeSet<String> {
+    let ue_ids = state
+        .profile_registry
+        .lock()
+        .map(|registry| {
+            registry
+                .profiles
+                .iter()
+                .map(|record| record.profile.ue_id.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let candidates = ue_ids
+        .into_iter()
+        .map(|ue_id| {
+            let events = state.activity_events.snapshot(&ue_id);
+            (ue_id, events)
+        })
+        .filter(|(_, events)| ims_registration_candidate(events))
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    tokio::task::spawn_blocking(move || {
+        candidates
+            .into_iter()
+            .filter(|(ue_id, events)| ims_registered_from(events, ims_client_running(ue_id)))
+            .map(|(ue_id, _)| ue_id)
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn ims_client_name(ue_id: &str) -> Result<(String, String), String> {

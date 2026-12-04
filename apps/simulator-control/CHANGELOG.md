@@ -1,5 +1,9 @@
 # @telecom/simulator-control — Changelog
 
+## 0.39.22 — 2026-12-04 — version alignée sur l'API
+
+- Aucun changement web. Voir `POLARIS_CONTROL/CHANGELOG.md` 0.39.22 (`ims_registered` dans `/ues`). L'affichage (badge ou condition d'« Appeler… ») attend l'arbitrage du cœur.
+
 ## 0.39.21 — 2026-12-03 — version alignée sur l'API
 
 - Aucun changement web. Voir `POLARIS_CONTROL/CHANGELOG.md` 0.39.21 : captures sans `-Z root`, classe `crashed`, affichée telle quelle par « Dernier run ».
