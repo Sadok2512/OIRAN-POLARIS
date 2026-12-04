@@ -19,6 +19,10 @@
   - one order of causes;
   - the web shows the server reason, and `null` or an absent matrix keeps the local rules.
   - **Declared**: the `/ues` and `start_scenario` wiring is not exercised by a route test, since the test state uses the subscriber override. The rule itself is guarded.
+- **Review CLAUDE1 7396598791:**
+  1. **Implicit PDU.** A `traffic_*` step with no `pdu_establish` before it rides the PDU that UERANSIM opens by itself on the profile's DNN, so the subscriber must serve `profile.dnn` (`implicit_dnn_block_reason`, chained after `dnn_block_reason` in the rule, `/ues` and `start_scenario`). The guard is `traffic_without_pdu_establish_needs_the_profile_dnn_0_39_23`, red at `proof 0.39.23 (3)`.
+  2. **Fail closed, declared.** For a scenario with a `pdu_establish` or a `traffic_*` step, `start_scenario` now reads the subscribers fresh. If that read fails, the start is refused (`subscriber_error`), so no data scenario starts while the subscriber base is unavailable. Before this lot, a data scenario did not depend on that read.
+  3. **The LTE row** (built apart from the 5G profiles, under `access_point_name`) now carries `scenario_eligibility` too. Every definition is refused there with its own cause, `SHARED_UE_PROTECTED` or `LTE_E2E_CERTIFICATION_REQUIRED`, because scenarios run on UERANSIM profiles only. `lte: false` in the 5G loop is correct.
 - Versions: 0.39.22 → 0.39.23 (5 version lines, `Cargo.lock` one line by hand).
 
 ## 0.39.22 — « IMS REGISTERED » exposed by the API: `ims_registered` in /ues, `ims.state` REGISTERED / NOT_REGISTERED in the profile view (order #13 7395857817 §5, audit CLAUDE1 7396149587)

@@ -10150,8 +10150,18 @@ fn implicit_dnn_block_reason(
     dnns: Option<&BTreeSet<String>>,
     profile_dnn: Option<&str>,
 ) -> Option<String> {
-    let _ = (steps, dnns, profile_dnn);
-    None
+    let (dnns, profile_dnn) = (dnns?, profile_dnn?);
+    let first_traffic = steps
+        .iter()
+        .position(|step| step.step_type.starts_with("traffic_"))?;
+    if steps[..first_traffic]
+        .iter()
+        .any(|step| step.step_type == "pdu_establish")
+    {
+        return None;
+    }
+    (profile_dnn != "ims" && !dnns.contains(profile_dnn))
+        .then(|| format!("DNN_NOT_SUBSCRIBED:{profile_dnn}"))
 }
 
 /// 0.39.23 — LA règle « ce couple UE × scénario peut-il réussir ? », publiée
@@ -10178,6 +10188,7 @@ fn ue_scenario_block_reason(
         return Some("IMS_DNN_NOT_SUBSCRIBED".into());
     }
     dnn_block_reason(steps, facts.dnns)
+        .or_else(|| implicit_dnn_block_reason(steps, facts.dnns, facts.profile_dnn))
 }
 
 fn scenario_execution_message(reason: &str) -> &'static str {
@@ -12455,6 +12466,25 @@ async fn ues(
     if let Some(lte) = lte_snapshot.as_ref() {
         let lte_granted = grant_covered_ids.contains(srsran_controller::LTE_UE_ID);
         let running = lte.ue.process_state == "running";
+        // 0.39.23 (relecture CLAUDE1 7396598791 §3) — la ligne LTE porte
+        // aussi la matrice : un scénario Control ne s'exécute pas sur l'UE
+        // srsRAN (LTE_E2E_CERTIFICATION_REQUIRED), après la cause propre à
+        // la définition et la protection d'un UE partagé.
+        let lte_facts = UeScenarioFacts {
+            controller_owned: lte.ue.controller_owned,
+            verified: true,
+            lte: true,
+            ims_subscribed: true,
+            dnns: None,
+            profile_dnn: None,
+        };
+        let lte_eligibility = definition_blocks
+            .iter()
+            .map(|(id, block, steps)| {
+                let reason = ue_scenario_block_reason(&lte_facts, *block, steps);
+                (id.clone(), reason.map_or(Value::Null, Value::from))
+            })
+            .collect::<serde_json::Map<_, _>>();
         items.push(json!({
             "id":srsran_controller::LTE_UE_ID,
             "internal_ue_id":srsran_controller::LTE_UE_ID,
@@ -12471,6 +12501,7 @@ async fn ues(
             "pdu_session":if lte.active_sessions>0 {"ACTIVE"}else{"INACTIVE"},
             "active_sessions":lte.active_sessions,
             "access_point_name":lte.apn,
+            "scenario_eligibility":lte_eligibility,
             "dnn":Value::Null,
             "ue_ip":ue_inventory_address(lte.ue_ip.as_deref()),
             "traffic_state":if running {"IDLE"}else{"STOPPED"},
@@ -18149,8 +18180,23 @@ async fn start_scenario(
             }
         }
         // 0.39.23 (cœur #13 7396229645 S6) — même règle DNN que `/ues`
-        // (`dnn_block_reason`), relue au départ, avant tout geste.
-        if resolved.iter().any(|step| step.step_type == "pdu_establish") {
+        // (`dnn_block_reason`, puis la DNN du profil pour un trafic sans
+        // `pdu_establish` préalable), relue au départ, avant tout geste.
+        let profile_dnns = state
+            .profile_registry
+            .lock()
+            .map(|registry| {
+                registry
+                    .profiles
+                    .iter()
+                    .map(|record| (record.profile.ue_id.clone(), record.profile.dnn.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+        if resolved
+            .iter()
+            .any(|step| step.step_type == "pdu_establish" || step.step_type.starts_with("traffic_"))
+        {
             let dnns = match subscribed_dnns_by_ue_blocking(&state, true).await {
                 Ok(dnns) => dnns,
                 Err(error) => return subscriber_error(error).into_response(),
@@ -18159,7 +18205,15 @@ async fn start_scenario(
                 if let Some(reason) = input
                     .ue_ids
                     .iter()
-                    .find_map(|ue_id| dnn_block_reason(&resolved, dnns.get(ue_id)))
+                    .find_map(|ue_id| {
+                        dnn_block_reason(&resolved, dnns.get(ue_id)).or_else(|| {
+                            implicit_dnn_block_reason(
+                                &resolved,
+                                dnns.get(ue_id),
+                                profile_dnns.get(ue_id).map(String::as_str),
+                            )
+                        })
+                    })
                 {
                     return (
                         StatusCode::LOCKED,
