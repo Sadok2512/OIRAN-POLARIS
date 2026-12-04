@@ -238,7 +238,7 @@ fn patch_legacy_s1ap_one_octet_ies(
 }
 
 /// `cause_category=…,cause_aper=0xHH…` → la catégorie de l'octet `HH`.
-fn legacy_s1ap_cause(value: &str) -> Option<String> {
+pub(crate) fn legacy_s1ap_cause(value: &str) -> Option<String> {
     let (_, rest) = value.split_once("cause_aper=0x")?;
     let first = u8::from_str_radix(rest.get(..2)?, 16).ok()?;
     let category = decoder_s1ap::s1ap_cause_category(first);
@@ -251,7 +251,11 @@ fn legacy_s1ap_cause(value: &str) -> Option<String> {
 pub(crate) fn served_event_tree(
     event: &callflow_schema::CallFlowEvent,
 ) -> std::borrow::Cow<'_, Value> {
-    if !needs_legacy_patch(&event.decoder_name, &event.decoder_version) {
+    // 2.38.8 (audit CLAUDE1 OIRAN-POLARIS #13 7413853596) — la copie n'a lieu
+    // que si l'arbre porte au moins une IE qu'un correctif relit.
+    if !needs_legacy_patch(&event.decoder_name, &event.decoder_version)
+        || !tree_has_reread_target(&event.decoder_name, &event.decoded_ie_tree)
+    {
         return std::borrow::Cow::Borrowed(&event.decoded_ie_tree);
     }
     let mut tree = event.decoded_ie_tree.clone();
@@ -261,6 +265,50 @@ pub(crate) fn served_event_tree(
         &mut tree,
     );
     std::borrow::Cow::Owned(tree)
+}
+
+/// 2.38.8 (audit CLAUDE1 #13 7413853596) — l'arbre porte-t-il une IE de premier
+/// niveau que `patch_legacy_trees` relit ? Balayage sans allocation, avec les
+/// mêmes critères que les correctifs : AMBR NGAP (id 110 ou 130, sans
+/// `fields`) ; S1AP `Cause`, `RRC-Establishment-Cause`, `RelativeMMECapacity`.
+fn tree_has_reread_target(decoder_name: &str, tree: &Value) -> bool {
+    let Some(items) = tree.as_array() else {
+        return false;
+    };
+    match decoder_name {
+        "decoder-ngap" => items.iter().any(|ie| {
+            matches!(ie["id"].as_u64(), Some(110 | 130)) && ie.get("fields").is_none()
+        }),
+        "decoder-s1ap" => items.iter().any(|ie| {
+            matches!(
+                ie["name"].as_str(),
+                Some("Cause" | "RRC-Establishment-Cause" | "RelativeMMECapacity")
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// 2.38.8 (audit CLAUDE1 #13 7413853596) — la valeur d'une IE telle qu'elle est
+/// servie, pour l'index des causes : seule une `Cause` d'un event
+/// `decoder-s1ap` < 0.3.3 est relue (catégorie recalculée depuis `cause_aper`,
+/// comme `patch_legacy_s1ap_one_octet_ies`) ; sinon la valeur empruntée.
+pub(crate) fn served_cause_value<'a>(
+    reread: Option<(&str, &str)>,
+    name: &str,
+    value: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if let Some((decoder_name, decoder_version)) = reread {
+        if decoder_name == "decoder-s1ap"
+            && name == "Cause"
+            && version_below(decoder_version, (0, 3, 3))
+        {
+            if let Some(corrected) = legacy_s1ap_cause(value) {
+                return std::borrow::Cow::Owned(corrected);
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(value)
 }
 
 /// 2.38.3 — l'event a-t-il besoin d'une relecture (`patch_legacy_trees`) ?

@@ -411,12 +411,8 @@ impl SessionFilterIndex {
             if event.semantic_status == "FAILURE" {
                 entry.has_failure = true;
             }
-            for cause in extract_causes(
-                event.interface.as_str(),
-                event.protocol.as_str(),
-                &crate::ie_tree::served_event_tree(event),
-                event.semantic_status.as_str(),
-            ) {
+            // 2.38.8 — sans copie de l'arbre (audit CLAUDE1 7413853596).
+            for cause in extract_event_causes(event) {
                 entry.causes.insert(cause);
             }
             collect_pseudonyms(&event.decoded_ie_tree, &mut entry.pseudonyms);
@@ -652,22 +648,44 @@ fn collect_pseudonyms(ies: &Value, out: &mut BTreeSet<String>) {
 /// HTTP 2xx pour SBI).
 /// 2.38.8 (cœur OIRAN-POLARIS #13 7413790524 §2 ; audit CLAUDE1 7413853596) —
 /// les causes d'un event tel qu'il est servi.
+///
+/// Sans copie d'arbre : l'arbre stocké est lu emprunté, et seule la valeur
+/// d'une IE `Cause` d'un event `decoder-s1ap` < 0.3.3 est relue
+/// (`ie_tree::served_cause_value`), le seul correctif de relecture qui touche
+/// une valeur lue ici (l'AMBR NGAP n'est pas une cause, la cause RRC est
+/// exclue). Sortie identique à `extract_causes` sur `served_event_tree`.
 pub(crate) fn extract_event_causes(
     event: &callflow_schema::CallFlowEvent,
 ) -> Vec<(String, String, bool)> {
-    extract_causes(
+    extract_causes_with(
         event.interface.as_str(),
         event.protocol.as_str(),
-        &crate::ie_tree::served_event_tree(event),
+        &event.decoded_ie_tree,
         event.semantic_status.as_str(),
+        Some((event.decoder_name.as_str(), event.decoder_version.as_str())),
     )
 }
 
+/// Les valeurs telles quelles : l'oracle et les gardes (2.38.8 — le chemin de
+/// production est `extract_event_causes`).
+#[cfg(test)]
 fn extract_causes(
     interface: &str,
     protocol: &str,
     ies: &Value,
     semantic_status: &str,
+) -> Vec<(String, String, bool)> {
+    extract_causes_with(interface, protocol, ies, semantic_status, None)
+}
+
+/// `reread` : le décodeur de l'event (nom, version), pour relire une valeur
+/// publiée avant sa correction ; `None` lit les valeurs telles quelles.
+fn extract_causes_with(
+    interface: &str,
+    protocol: &str,
+    ies: &Value,
+    semantic_status: &str,
+    reread: Option<(&str, &str)>,
 ) -> Vec<(String, String, bool)> {
     let Some(items) = ies.as_array() else {
         return Vec::new();
@@ -688,6 +706,9 @@ fn extract_causes(
             continue;
         }
         let value = ie.get("value").and_then(Value::as_str).unwrap_or("");
+        // 2.38.8 — relecture de la seule valeur concernée, sans copie d'arbre.
+        let served = crate::ie_tree::served_cause_value(reread, name, value);
+        let value: &str = served.as_ref();
         // 2.38.5 (CLAUDE1 OIRAN-POLARIS #13 7411612242 ; cœur 7411640083 §1) —
         // nom normalisé : minuscules, espaces et tirets en `_`. L'IE NAS
         // publiée « 5GSM cause » (avec une espace) devient `5gsm_cause`.
@@ -761,12 +782,8 @@ pub(crate) fn session_failure(events: &[callflow_schema::CallFlowEvent]) -> Sess
         let failed_event = event.semantic_status == "FAILURE";
         failure.has_failure |= failed_event;
         let mut carries_failure_cause = false;
-        for (domain, value, is_failure) in extract_causes(
-            event.interface.as_str(),
-            event.protocol.as_str(),
-            &crate::ie_tree::served_event_tree(event),
-            event.semantic_status.as_str(),
-        ) {
+        // 2.38.8 — sans copie de l'arbre, à chaque ligne servie.
+        for (domain, value, is_failure) in extract_event_causes(event) {
             if is_failure {
                 carries_failure_cause = true;
                 causes.insert((domain, value));

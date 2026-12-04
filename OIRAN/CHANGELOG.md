@@ -1,5 +1,19 @@
 # Changelog
 
+## oiran-api 2.38.8 — causes without copying the tree (order #13 7413790524 §2; audit CLAUDE1 7413853596)
+
+- **Measured cost of 2.38.3**: prewarm 87 → 98 s, `/sessions` 149 → 190 ms, `/sessions/filter` 75 → 104 ms. The cause, confirmed in the code by CLAUDE1: `served_event_tree` **deep-copied `decoded_ie_tree` for every event** of a decoder older than its fixes (NGAP < 0.6.6, S1AP < 0.3.3), and did so in two hot paths. Most of those copies served nothing for the causes.
+  - the causes index, per event and per generation (prewarm);
+  - `session_failure`, on every served row (`add_session_xdr`).
+- **Fix, same outputs**:
+  - **causes**: `extract_event_causes` reads the stored tree **borrowed**. Only the value of a `Cause` IE of a `decoder-s1ap` < 0.3.3 event is reread (`ie_tree::served_cause_value` → `legacy_s1ap_cause`, the category recomputed from `cause_aper`). That is the only reread fix that changes a value read by `extract_causes`: the NGAP AMBR is not a cause, and the RRC cause is excluded. The index and `session_failure` use this path.
+  - **served tree** (catalog, columns, criteria): `served_event_tree` copies **only if** the tree carries a top-level IE that a fix rereads (`tree_has_reread_target`, a scan without allocation, with the same criteria as the fixes). Otherwise the tree is borrowed.
+- **Guards**, at the proof `proof 2.38.8` (stub `extract_event_causes` = the old path):
+  - `served_tree_is_borrowed_when_no_ie_needs_a_reread_2_38_8`, **red at the proof**. A legacy NGAP or S1AP event without a targeted IE gives `Cow::Borrowed`; with the AMBR or a S1AP `Cause`, `Cow::Owned`.
+  - `served_causes_match_the_full_tree_reread_2_38_8`, an **equivalence oracle**, **green at the proof by construction (declared)**. On NGAP 0.6.0 (AMBR + Cause), S1AP 0.3.2 (Cause transport, RRC, RelativeMMECapacity) and S1AP 0.3.3, the served causes equal the old full-reread path, and the S1AP category is `transport`.
+- **To measure at the gate**: prewarm, then 3 hot calls to `/sessions` and `/sessions/filter`, before and after. Expected: back towards 87 s and about 150 ms. The remaining overhead of `add_session_xdr` (2.38.0) is another lot (reading from the index).
+- Stacked on 2.38.7 `335d10e`.
+
 ## oiran-api 2.38.7 — probe reads require an Operator (order #13 7413790524 §1; CLAUDE1 7411372426)
 
 - **Defect**: `GET /probes`, `GET /probes/:id` and `GET /probes/:id/interfaces` answered **200 without any role**. They exposed `mgmt_ip`, `host`, the site and the capture interfaces, which is the probe topology. Only the web hid the Nodes page (2.10.5), and that protects nothing on the API side.
