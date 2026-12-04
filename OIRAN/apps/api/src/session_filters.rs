@@ -757,6 +757,12 @@ pub(crate) fn session_failure(events: &[callflow_schema::CallFlowEvent]) -> Sess
     failure
 }
 
+/// 2.38.4 (cœur OIRAN-POLARIS #13 7409601595 §2) — causes de fin normale.
+fn is_normal_end_cause(domain: &str, value: &str) -> bool {
+    let _ = (domain, value);
+    false
+}
+
 fn classify_failure(domain: &str, value: &str, semantic_status: &str) -> bool {
     if semantic_status == "FAILURE" {
         return true;
@@ -1412,5 +1418,96 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// 2.38.4 (cœur OIRAN-POLARIS #13 7409601595 §2) — une cause de fin
+    /// normale n'est jamais une cause d'échec : NGAP (TS 38.413), S1AP
+    /// (TS 36.413, octets APER de `cause_aper`), 5GSM et ESM #36. Les causes
+    /// voisines restent des échecs.
+    #[test]
+    fn normal_end_causes_are_not_failures_2_38_4() {
+        for (domain, value) in [
+            ("NGAP", "cause_category=radio_network,cause_value=20"),
+            ("NGAP", "cause_category=nas,cause_value=0"),
+            ("NGAP", "cause_category=nas,cause_value=2"),
+            ("NGAP", "cause_aper=0x86"),
+            ("S1AP", "cause_category=nas,cause_aper=0x20"),
+            ("S1AP", "cause_category=nas,cause_aper=0x24"),
+            ("S1AP", "cause_category=radio_network,cause_aper=0x0280"),
+            ("5GSM", "36"),
+            ("ESM", "36"),
+        ] {
+            assert!(
+                !super::classify_failure(domain, value, "NORMAL"),
+                "{domain} {value}"
+            );
+        }
+        for (domain, value) in [
+            ("NGAP", "cause_category=radio_network,cause_value=21"),
+            ("NGAP", "cause_category=nas,cause_value=1"),
+            ("NGAP", "cause_aper=0x80"),
+            ("NGAP", "cause_aper=0x96"),
+            ("S1AP", "cause_category=nas,cause_aper=0x22"),
+            ("S1AP", "cause_category=radio_network,cause_aper=0x02a0"),
+            ("S1AP", "cause_category=extension,cause_aper=0xa0"),
+            ("5GSM", "26"),
+            ("5GMM", "36"),
+            ("ESM", "26"),
+        ] {
+            assert!(
+                super::classify_failure(domain, value, "NORMAL"),
+                "{domain} {value}"
+            );
+        }
+        let release = event(
+            "release",
+            "N2",
+            "NGAP",
+            "UEContextReleaseRequest",
+            serde_json::json!([{"name": "Cause", "value": "cause_category=radio_network,cause_value=20"}]),
+            "NORMAL",
+        );
+        let deactivation = event(
+            "deactivation",
+            "N1",
+            "NAS-5GS",
+            "PDU session release command",
+            serde_json::json!([{"name": "5gsm_cause", "value": "36"}]),
+            "NORMAL",
+        );
+        let clean = super::session_failure(&[release, deactivation]);
+        assert!(!clean.has_failure);
+        assert!(clean.causes.is_empty(), "{:?}", clean.causes);
+        assert_eq!(clean.step, None);
+    }
+
+    /// 2.38.4 (cœur #13 7409601595 §2) — non-régression, verte dès la preuve :
+    /// un appel SIP terminé normalement (CANCEL puis 487, BYE puis 200) n'est
+    /// pas un échec ; le SIP n'a pas d'IE « cause ».
+    #[test]
+    fn a_normally_ended_sip_call_is_not_a_failure_2_38_4() {
+        let events: Vec<CallFlowEvent> = [
+            "INVITE",
+            "CANCEL",
+            "487 Request Terminated",
+            "BYE",
+            "200 OK",
+        ]
+        .into_iter()
+        .map(|name| {
+            event(
+                name,
+                "IMS",
+                "SIP",
+                name,
+                serde_json::json!([{"name": "CSeq", "value": "1 INVITE"}]),
+                "NORMAL",
+            )
+        })
+        .collect();
+        let failure = super::session_failure(&events);
+        assert!(!failure.has_failure);
+        assert!(failure.causes.is_empty());
+        assert_eq!(failure.step, None);
     }
 }
