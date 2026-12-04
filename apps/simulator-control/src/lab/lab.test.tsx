@@ -579,6 +579,17 @@ describe('0.39.20 — Appeler… depuis la ligne d’UE', () => {
     expect(JSON.parse(start!.body!)).toEqual({ scenario_definition_id: 'simple-voice-call', ue_ids: ['UE-01', 'UE-02'] });
   });
 
+  // 0.39.22 (cœur OIRAN-POLARIS #13 7396229645 S5) — « IMS enregistré » est une
+  // information sur la ligne, jamais une condition : un UE non enregistré reste appelable.
+  it('shows « IMS enregistré » from /ues without changing who can be called', async () => {
+    mount([ue('UE-01', { ims_registered: true }), ue('UE-02', { ims_registered: false })]);
+    expect(await screen.findByTestId('lab-ims-UE-01')).toHaveTextContent('IMS enregistré');
+    expect(screen.queryByTestId('lab-ims-UE-02')).toBeNull();
+    fireEvent.click(screen.getByTestId('lab-call-UE-01'));
+    const callee = screen.getByLabelText('Appelé par UE-01');
+    expect(within(callee).getAllByRole('option').map((o) => (o as HTMLOptionElement).value).filter(Boolean)).toEqual(['UE-02']);
+  });
+
   it('disables « Appeler… » with its reason when no callee is eligible, and on an ineligible caller', async () => {
     mount([ue('UE-01'), ue('UE-03', { ims_subscribed: false })]);
     const button = await screen.findByTestId('lab-call-UE-01');
