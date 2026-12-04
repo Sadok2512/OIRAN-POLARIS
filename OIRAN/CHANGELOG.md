@@ -1,5 +1,15 @@
 # Changelog
 
+## oiran-api 2.41.2 — Dashboards: writing follows ownership, store calls off the tokio worker (CLAUDE1 OIRAN-POLARIS #13 7416935750)
+
+2.41.0 and 2.41.1 are **not to be posed alone**: 2.41.2 contains them.
+
+- **§1, write right**: in 2.41.0 `update` looked a dashboard up by visibility, so an Operator could rewrite, archive or make private an Administrator's **shared** dashboard, and make it vanish for every Operator. Now: reading follows visibility (unchanged); **writing** requires the owner role or the Administrator, otherwise 403 `DASHBOARD_NOT_OWNER` (the dashboard is visible, so 404 would make no sense) and nothing is written.
+- **§2, blocking handler**: the store holds a `std::sync::Mutex` through serialization, `write_all`, `sync_all` and `rename`. The four `/dashboards` handlers now call it through `tokio::task::spawn_blocking` (`dashboard_blocking`), like `/kpi/series`.
+- **Store size**: the serialized store is limited to **8 MiB** (409 `DASHBOARD_STORE_FULL`, checked before any temporary is created), which bounds the per-write clone and `fsync` (CLAUDE1, recommended). Declared: no dedicated guard for this ceiling.
+- **Declared** (CLAUDE1, minor): the path allowlist uses `starts_with` without canonicalization, as the probe registry; `text_has_identity` only recognises ASCII digits.
+- **Guards**, red at the proof `proof 2.41.2`: `only_the_owner_role_or_an_administrator_writes_2_41_2`, and through the real router `operator_cannot_rewrite_an_administrator_dashboard_2_41_2` and `a_slow_dashboard_write_does_not_block_health_2_41_2` (current-thread runtime, a write delayed 1.5 s with the lock held by a test-only hook, a concurrent `GET /health` must answer in less than 1 s).
+
 ## oiran-api 2.41.1 — the KPI proof query reopens sessions with composed names (ANR1 bench OIRAN-POLARIS #13 7416919183; CLAUDE1 7416535572 §4)
 
 - **Defect of 2.40.0, found at the ANR1 bench**: the `proof` body of a KPI (`{"messages": [{"name": "Registration Request"}]}`) is applied by `POST /sessions/filter`, which matched indexed message names by **exact equality**. A session counted 1/1 whose index only holds the composed name (`initialUEMessage · Registration Request`, `decoder_s1ap::combined_message_name`) was **not** reopened (0 sessions).

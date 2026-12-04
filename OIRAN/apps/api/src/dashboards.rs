@@ -308,14 +308,7 @@ impl DashboardStore {
     }
 }
 
-/// PREUVE 2.41.2 — le comportement 2.41.0 réinjecté ; retiré par la tête.
-pub(crate) const PREUVE_2_41_2: bool = true;
-
 fn can_write(dashboard: &Value, role: OwnerRole) -> bool {
-    // PREUVE 2.41.2 — écrire = voir.
-    if PREUVE_2_41_2 {
-        return true;
-    }
     match role {
         OwnerRole::Administrator => true,
         OwnerRole::Operator => dashboard["owner_role"] == "operator",

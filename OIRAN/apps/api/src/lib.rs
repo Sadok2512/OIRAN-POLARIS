@@ -2855,10 +2855,6 @@ async fn dashboard_blocking(
         + Send
         + 'static,
 ) -> Response {
-    // PREUVE 2.41.2 — appel direct sur le worker tokio (2.41.0).
-    if dashboards::PREUVE_2_41_2 {
-        return dashboard_response(call(&state.inner.dashboards), success);
-    }
     tokio::task::spawn_blocking(move || dashboard_response(call(&state.inner.dashboards), success))
         .await
         .unwrap_or_else(|_| {
