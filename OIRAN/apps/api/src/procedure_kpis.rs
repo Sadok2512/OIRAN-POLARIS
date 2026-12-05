@@ -300,7 +300,7 @@ fn fiveg_service_outcome(event: &CallFlowEvent) -> Option<Outcome> {
 fn is_eps_authentication_failure(event: &CallFlowEvent) -> bool {
     has_part(event, "Authentication Failure")
         && !has_part(event, "downlinkNASTransport")
-        && !(event.decoder_name == "decoder-nas"
+        && !(false // MUTATION 2.51.0
             && crate::ie_tree::version_below(&event.decoder_version, (0, 6, 0)))
 }
 
