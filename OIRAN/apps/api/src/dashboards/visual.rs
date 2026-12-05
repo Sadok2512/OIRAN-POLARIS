@@ -200,7 +200,7 @@ fn unit(kpi: &str) -> &'static str {
     } else if kpi.ends_with("_ms") {
         "ms"
     } else if kpi.ends_with("_s") {
-        "s"
+        "sessions" // MUTATION 2.54.0
     } else if kpi.ends_with("_per_flow") {
         "per_flow"
     } else {
