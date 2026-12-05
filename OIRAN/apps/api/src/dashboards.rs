@@ -1105,6 +1105,30 @@ mod visual_contract_tests {
         assert!(validate_widget(&graph).is_ok());
     }
 
+    /// 2.54.0 (CLAUDE1 OIRAN-POLARIS #14 7444442744) — seconds and means per
+    /// flow never share an axis with a count; a `*.by_cause` KPI is refused
+    /// in a graph series.
+    #[test]
+    fn visual_axes_separate_seconds_and_per_flow_from_counts_2_54_0() {
+        for other in [
+            "kpi.sessions.duration_s",
+            "kpi.call.duration_s",
+            "kpi.transport.tcp.zero_window_per_flow",
+        ] {
+            let mut graph = widget();
+            graph["graph"]["series"].as_array_mut().unwrap().truncate(2);
+            graph["graph"]["series"][1]["kpi"] = json!(other);
+            assert_eq!(validate_widget(&graph).unwrap_err().status, 400, "{other}");
+            graph["graph"]["series"][1]["axis"] = json!("right");
+            assert!(validate_widget(&graph).is_ok(), "{other}");
+        }
+        let mut graph = widget();
+        graph["graph"]["series"].as_array_mut().unwrap().truncate(2);
+        graph["graph"]["series"][1]["kpi"] = json!("kpi.release.nr.by_cause");
+        graph["graph"]["series"][1]["axis"] = json!("right");
+        assert_eq!(validate_widget(&graph).unwrap_err().status, 400);
+    }
+
     #[test]
     fn visual_palette_accepts_tokens_and_rejects_unknown_names() {
         let mut graph = widget();
