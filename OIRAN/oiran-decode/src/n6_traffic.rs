@@ -411,12 +411,11 @@ impl TransportQuality {
             if let Some(asked) = self.dns_pending.remove(&id) {
                 self.dns_answered += 1;
                 self.dns_response_time_ns += at - asked;
-            }
-            // PREUVE 0.15.1 — toute réponse compte.
-            if rcode & 0x0f == 0 {
-                self.dns_ok += 1;
-            } else {
-                self.dns_errors += 1;
+                if rcode & 0x0f == 0 {
+                    self.dns_ok += 1;
+                } else {
+                    self.dns_errors += 1;
+                }
             }
         }
     }

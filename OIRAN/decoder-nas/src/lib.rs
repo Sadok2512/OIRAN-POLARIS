@@ -268,7 +268,7 @@ fn parse_5gmm_body(
         // 0.4.6 (Analyzer 2.48.0, CLAUDE1 OIRAN-POLARIS #13 7435817580) — le
         // Service Reject 5GMM est 0x4d (TS 24.501 table 9.7.1 ; `tshark`
         // nas_5gs.mm.message_type 77), pas 0x4e.
-        0x44 | 0x4e | 0x59 => {
+        0x44 | 0x4d | 0x59 => {
             if payload.len() < 4 {
                 return mark_truncated(msg, "mandatory 5GMM cause");
             }
@@ -349,7 +349,7 @@ fn parse_5gmm_body(
         // 2.30.0 (relecture CLAUDE1 7390749737) — 0x58 Authentication Reject
         // n'a que des IE optionnelles (EAP 0x78) : elles sont lues, plus de
         // corps non analysé avec empreinte.
-        0x57 | 0x58 | 0x5e | 0x5f | 0x43 | 0x45 | 0x46 | 0x47 | 0x48 | 0x4c | 0x4d | 0x54
+        0x57 | 0x58 | 0x5e | 0x5f | 0x43 | 0x45 | 0x46 | 0x47 | 0x48 | 0x4c | 0x4e | 0x54
         | 0x55 | 0x5b | 0x5c => parse_optional_tlvs(msg, &payload[3..], 3),
         // 0x5a Authentication Result : ngKSI, puis EAP obligatoire en LV-E
         // (TS 24.501 §8.2.5), nommé, sans valeur ni empreinte.
@@ -976,9 +976,8 @@ pub fn mm_name(mt: u8) -> (&'static str, &'static str) {
         // 9.7.1 (`tshark` nas_5gs.mm.message_type 77, 78) : 0x4d Service
         // Reject, 0x4e Service Accept. Jusqu'à 0.4.5, les deux étaient
         // inversés.
-        // PREUVE 0.4.6 — la table de 0.4.5.
-        0x4d => ("Service Accept", "SERVICE"),
-        0x4e => ("Service Reject", "SERVICE"),
+        0x4d => ("Service Reject", "SERVICE"),
+        0x4e => ("Service Accept", "SERVICE"),
         0x54 => ("Configuration Update Command", "CONFIGURATION_UPDATE"),
         0x55 => ("Configuration Update Complete", "CONFIGURATION_UPDATE"),
         0x56 => ("Authentication Request", "AUTHENTICATION"),

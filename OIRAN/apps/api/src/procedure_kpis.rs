@@ -272,12 +272,7 @@ fn has_ie_id(event: &CallFlowEvent, id: u64) -> bool {
 /// « Service Accept » et 0x4e (Accept) « Service Reject » : ses noms sont lus
 /// inversés. Le parent NGAP au nom composé ne compte pas.
 fn fiveg_service_outcome(event: &CallFlowEvent) -> Option<Outcome> {
-    // PREUVE 2.48.0 — le comportement de 2.47.0 : tout « Service Reject »
-    // du plan 5G ferme en échec, aucun Accept n'est lu.
-    if is_5g_plane(event) && has_part(event, "Service Reject") {
-        return Some(Outcome::Failure);
-    }
-    if true {
+    if !matches!(event.protocol.as_str(), "NAS-5GMM" | "NAS-5GS-MM") {
         return None;
     }
     let swapped = event.decoder_name == "decoder-nas"

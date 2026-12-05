@@ -1,5 +1,33 @@
 # Changelog
 
+## oiran-api 2.48.0 / decoder-nas 0.4.6 / oiran-decode 0.15.1 — 5GMM Service Reject / Accept no longer swapped; DNS success counted on paired answers only (CLAUDE1 OIRAN-POLARIS #13 7435817580, 7435834473; CLAUDE2 7435857764)
+
+Stacked on 2.47.0 (`128beb3`). The heads on the bench (2.45.0-r2, 2.46.0, 2.47.0) are unchanged. Pose order is left to the cœur.
+
+**`decoder-nas` 0.4.6** — 5GMM (TS 24.501 table 9.7.1; `tshark` `nas_5gs.mm.message_type` 77 / 78):
+- **Message types**: 0x4d is now **Service Reject** and 0x4e **Service Accept**. They were swapped since `d924c350`.
+- **5GMM cause**: it is read on 0x4d (`0x44 | 0x4d | 0x59`). 0x4e only carries optional IEs.
+
+**`oiran-api`**
+- **Ledger**:
+  - The outcome of a 5G Service Request is read on the `NAS-5GMM` event only: Accept is a success, Reject a failure.
+  - **For data already published**: from `decoder-nas` before 0.4.6, « Service Accept » is read as a reject and « Service Reject » as an accept. The index is built on the typed `CallFlow`s without `read_time_patch`, so the ledger itself covers old data.
+  - The NGAP parent with a composed name closes nothing. Before, a « Service Reject » on any event of the 5G plane closed the attempt as a failure.
+  - `ie_tree::version_below` becomes `pub(crate)`.
+- **Served names**: `read_time_patch` already renames by `mm_name(message_type)` the events that have their raw counterpart. The corrected table applies there without any other change.
+- **Effect**: NR-005 (`kpi.service_request.success_ratio`) is right again whenever the Service Accept is readable (NEA0 or clear NAS).
+
+**`oiran-decode` 0.15.1**: `dns_ok` and `dns_errors` count only an answer paired with a seen query. Before, an unpaired answer (capture started between the two, a duplicate) could make `kpi.transport.dns.success_ratio` exceed 1.
+
+**`vtap/Cargo.lock`**: edited by hand.
+
+**Guards**, red at the proof `proof 2.48.0` (previous behaviour behind `PREUVE_*`):
+- `fivegmm_service_reject_and_accept_0_4_6`
+- `fiveg_service_outcome_reads_the_published_names_2_48_0`
+- `unpaired_dns_answers_do_not_count_0_15_1`
+
+Mutation branch `mut/oiran-2.48.0-version-floor`: the swap stops at 0.4.5 instead of 0.4.6.
+
 ## oiran-api 2.47.0 / oiran-decode 0.15.0 — N6 transport quality per flow: TCP setup (network and UE side), retransmissions, out of order, zero window, RST, TCP setup SR, TLS handshake, DNS SR and response time (cœur OIRAN-POLARIS #13 7428953841 §5)
 
 Stacked on 2.46.0 (`3ce002b`), not yet reviewed. Declared.
