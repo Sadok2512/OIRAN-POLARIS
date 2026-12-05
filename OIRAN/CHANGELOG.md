@@ -1,5 +1,16 @@
 # Changelog
 
+## oiran-api 2.56.0 / decoder-diameter 0.3.1 / event-schema 1.18.0 — S6a: SRES withheld; no digest of a grouped AVP that holds key material (CLAUDE1 OIRAN-POLARIS #14 7445645927)
+
+Stacked on 2.55.0 (`62f6d39`).
+
+- **CLAUDE1 remark**: SRES (1454), the GSM equivalent of XRES carried by a GERAN-Vector (1416), joins the withheld key AVPs (`event-schema` 1.18.0). It is now emitted with its length only, and wiped.
+- **Defect found while writing the guard, present up to 2.55.0**:
+  - **Cause**: a grouped AVP keeps in its own value a copy of all its children's bytes. Authentication-Info (1413) and the E-UTRAN / UTRAN / GERAN-Vector (1414 / 1415 / 1416) were published with the SHA-256 of that value, i.e. a digest over KASME, XRES, CK, IK, SRES or Kc, against the 2.7.11 rule (« any hash of the body »). `wipe_key_avps` wiped only the children's values, not the parent's copy.
+  - **Fix**: a group that holds key material at any depth (`holds_key`) is published without `raw_sha256` and its value is wiped. The children are still enumerated, and keys stay withheld.
+  - **Existing data**: no S6a AIA was captured before (#13 7436492251), so no such digest is published. Not re-checked on the lab.
+- **Guard `geran_vector_sres_and_kc_are_withheld_0_3_1`**: SRES and Kc are withheld; no digest of SRES, Kc, the vector or the group in the events. It is red on the proof `test/oiran-2.56.0-proof` (`PREUVE_0_3_1`: no SRES, no group rule). On the mutation branch `mut/oiran-2.56.0-group-digest` (group digest kept) it goes red too.
+
 ## oiran-api 2.55.0 / decoder-nas 0.8.0 / decoder-diameter 0.3.0 / decoder-s1ap 0.4.0 / event-schema 1.17.0 / live-probe 0.8.5 — 4G NAS deciphering by K_ASME read in the S6a AIA; S6a key AVPs withheld (Sadok OIRAN-POLARIS #14 7445493921; key rule 7435550412)
 
 Stacked on 2.54.0-r3 (`a4362a3`, bench PASS #14 7445507347).

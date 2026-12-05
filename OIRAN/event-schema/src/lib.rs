@@ -274,11 +274,13 @@ pub const KEY_MATERIAL_WITHHELD_IE_VALUE: &str = "WITHHELD";
 /// 7435550412) — Diameter S6a (TS 29.272, vendor 10415): XRES (1448), KASME
 /// (1450), Kc (1453), Confidentiality-Key (625) and Integrity-Key (626).
 /// Before, `decoder-diameter` published their SHA-256 like any other AVP.
+/// 1.18.0 (Analyzer 2.56.0, CLAUDE1 OIRAN-POLARIS #14 7445645927) — SRES
+/// (1454), the GSM equivalent of XRES carried by a GERAN-Vector (1416).
 pub fn is_withheld_key_material(decoder: &str, ie_id: u16) -> bool {
     match (decoder, ie_id) {
         ("decoder-s1ap", 73) => true,
         ("decoder-ngap", 94) => true,
-        ("decoder-diameter", 625 | 626 | 1448 | 1450 | 1453) => true,
+        ("decoder-diameter", 625 | 626 | 1448 | 1450 | 1453 | 1454) => true,
         _ => false,
     }
 }

@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-diameter"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "decoder-nas",
  "event-schema",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "event-schema"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.55.0"
+version = "2.56.0"
 dependencies = [
  "axum",
  "callflow-renderer",

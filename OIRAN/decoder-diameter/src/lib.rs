@@ -21,9 +21,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // 2.9.10 bump — count-preserving MALFORMED emission
 pub const SCHEMA_VERSION: &str = "IETF RFC 6733 + 3GPP TS 29.272";
 
-/// PREUVE 0.3.1 — le comportement de 0.3.0.
-const PREUVE_0_3_1: bool = true;
-
 #[derive(Default)]
 pub struct DiameterDecoder;
 
@@ -740,10 +737,6 @@ fn is_3gpp(avp: &DiameterAvp, code: u32) -> bool {
 }
 
 fn is_key_avp(avp: &DiameterAvp) -> bool {
-    // PREUVE 0.3.1 — SRES non retenu, comme en 0.3.0.
-    if PREUVE_0_3_1 && avp.code == 1454 {
-        return false;
-    }
     avp.vendor_id == Some(10415)
         && u16::try_from(avp.code)
             .is_ok_and(|code| is_withheld_key_material("decoder-diameter", code))
@@ -753,10 +746,6 @@ fn is_key_avp(avp: &DiameterAvp) -> bool {
 /// all its children's bytes: one that holds a key AVP, at any depth, holds
 /// the key too (Authentication-Info, E-UTRAN / UTRAN / GERAN-Vector).
 fn holds_key(avp: &DiameterAvp) -> bool {
-    // PREUVE 0.3.1 — l'empreinte d'un groupe est gardée, comme en 0.3.0.
-    if PREUVE_0_3_1 {
-        return false;
-    }
     avp.children
         .iter()
         .any(|child| is_key_avp(child) || holds_key(child))
