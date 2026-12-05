@@ -1,5 +1,51 @@
 # Changelog
 
+## oiran-api 2.44.0 — POLARIS KPI catalogue (codes, IDs, names, descriptions, formulas, references, status), release classes, series by KPI code (prompt Sadok « Analyzer 2.44.0 — Catalogue KPI POLARIS »; cœur OIRAN-POLARIS #13 7428427384 §2; scope CLAUDE2 7428671211)
+
+Stacked on 2.43.0 (`61517ad`). It was not yet reviewed when this was stacked, as allowed by the prompt.
+- **`GET /api/v1/kpi/catalog`** serves the 103 KPIs of the prompt (PLT 13, GLB 8, LTE 13, NR 16, VOX 14, APP 10, TRP 14, REL 15).
+  - **Fields**: `id`, `code`, `name`, `description`, `formula` (`numerator`, `denominator`), `reference`, `status`, `approximation`, plus `series` and `internal_kpi`, `source`, or `reason`. The four `APP_` measures are listed per category.
+  - **Status**: `computed` 39, `served_elsewhere` 6, `not_computed` 38 (OPEN, value `null`), `not_decoded` 20 (value `null`).
+  - **The release-class table** is served alongside. The catalogue is fixed content: no subscriber data.
+  - **Declared**: references not read in the text carry « § à confirmer au texte », never an invented section.
+- **Release classes** (`release_class`): normal, mobility, abnormal radio, abnormal core, reject, administrative, and no answer for voice.
+  - **One row per cause of the prompt**: S1AP and NGAP by CHOICE alternative and enumeration index (TS 36.413 §9.2.1.3, TS 38.413 §9.3.1.2), ESM, 5GSM and 5GMM by number, and SIP status / Q.850 (5xx = abnormal core).
+  - **A cause absent from the table has no class** and is never abnormal by default.
+  - **Ledger**: every release now carries `class` and `cause` (domain, published value), taken from the first classified cause of the releasing message. `abnormal` and the 2.40.1 drop KPIs are unchanged.
+  - **New S1AP reading**: S1AP published as `cause_category=…,cause_value=n` is now read too (`session_filters::ran_cause`).
+- **Standard drop rate** = bearers released in abnormal class (radio + core) / released in normal or abnormal class. Mobility, reject, administrative, no-answer and unclassified are excluded.
+  - Serves: `kpi.release.drop_ratio` (both planes), `kpi.release.nr.drop_ratio`, `kpi.release.lte.drop_ratio`; the counts `kpi.release.<nr|lte>.<class>`; and `kpi.release.<nr|lte>.by_cause` (class, domain, cause, bearers over the window).
+  - **Declared**: every data bearer is counted (default and dedicated E-RAB, IMS PDU sessions included), because the bearer type is not read. Only releases of at least one established bearer are seen.
+- **New procedures in the ledger**:
+  - `PfcpEstablishment` and `PfcpModification`: a response with cause 1 to 63 is accepted, 64 and above is refused, and a response without a readable cause stays pending. Responses are paired in order, without a sequence number (declared).
+  - `ImsRegistration`: 2xx is a success, 401 / 407 is excluded (challenge), any other final response is a failure.
+- **New session KPIs**:
+  - `kpi.sessions.success_ratio`: sessions without failure / sessions.
+  - `kpi.sessions.nr.total` and `kpi.sessions.lte.total`: sessions carrying N2 or S1-MME.
+  - `kpi.sessions.duration_s`: mean of last − first event.
+  - `kpi.call.total`: INVITEs outside 401 / 407 / 487.
+- **`/kpi/series?kpi=<code>`**:
+  - **A `computed` code** serves its internal series, plus `kpi` (the code), `internal_kpi`, `status` and `catalog`.
+  - **Any other catalogue code** serves the same buckets with `null` values, plus its `status` and `catalog`.
+  - **Unchanged**: internal ids. An unknown code is 400 `KPI_UNKNOWN`.
+  - **Dashboards** accept an internal id or a `computed` code (`kpi_catalog::serves_series`, also used for `kpi_available`).
+- **Not computed in this version (OPEN)**, with the reason served in `reason`:
+  - **Not from the session index**: PLT-001 to 003, 008, 009 and 013 (no p95 is served: only the cumulative and the last request); APP-001 to 010; TRP-001 and 012 to 014.
+  - **Not modelled**: GLB-002, 004 and 005; LTE-004 and 010; NR-010 and 011; VOX-003, 004 and 010 to 014; REL-012, 013 and 015 (call ends are not modelled by the ledger; `decoder-sip` publishes BYE and final statuses but not the `Reason` header, Q.850).
+- **Declared gaps against the prompt**:
+  - VOX-002 keeps the 2.40.0 rule (486 and 480 count as failures, not apart).
+  - PLT-013 is 🟢 in the prompt but no p95 is served.
+  - LTE-007 and LTE-013 share one computation.
+  - NR-007 keeps its 2.40.1 definition.
+- **Guards**, red at the proof `proof 2.44.0` (no class, no catalogue route, codes not resolved, dashboards on internal ids, PFCP and REGISTER not counted):
+  - `every_release_cause_of_the_table_has_its_exact_class_2_44_0`: every row, by table lookup and by published value; out-of-table causes give no class; drop-rate classes.
+  - `releases_carry_their_class_and_cause_2_44_0`; `context_release_weighs_every_established_pdu_2_40_0`, extended with class and cause.
+  - `pfcp_and_ims_registration_attempts_2_44_0`.
+  - `catalogue_kpis_are_exact_on_a_known_fixture_2_44_0`: NR 2/3, LTE 1/2, both 3/5 with mobility excluded; per-class counts; by cause; PFCP 1/2; REGISTER 1/1; calls 1; NR 4 / LTE 2; success 5/6; duration 40/6 s; `null` with a zero denominator.
+  - `kpi_catalog_and_series_by_code_2_44_0`, on the real router.
+  - `dashboard_bodies_are_validated_2_41_0`, extended.
+  - **Green at the proof, declared**: `catalog_rows_are_unique_and_computed_rows_are_served_2_44_0` (static table). The mutation branch `mut/oiran-2.44.0-class-inversion` (NGAP radio 21 → normal) turns the class guards red.
+
 ## oiran-api 2.43.0 — UTC calendar granularity on /kpi/series, daily UE activity on /metrics (cœur OIRAN-POLARIS #13 7428427384 §2 and 7428347174; contract Lovable R5; CLAUDE1 7428404156; CLAUDE2 7428414096)
 
 Stacked on 2.42.0 (`c6bb377`, in service).

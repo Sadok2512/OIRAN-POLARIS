@@ -87,9 +87,6 @@ pub struct ReleaseRecord {
     pub cause: Option<(String, String)>,
 }
 
-/// PREUVE 2.44.0 — les procédures PFCP et REGISTER ne sont pas comptées.
-const PROOF_2_44_0_ENABLED: bool = false;
-
 /// 2.44.0 — une libération lue dans `event` (classe et cause comprises).
 fn release_record(event: &CallFlowEvent, plane: Plane, at: i128, weight: u64) -> ReleaseRecord {
     let causes = crate::session_filters::extract_event_causes(event);
@@ -524,8 +521,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             }
         }
         // --- PFCP (2.44.0) -------------------------------------------------
-        // PREUVE 2.44.0 — PFCP non compté.
-        if protocol == "PFCP" && PROOF_2_44_0_ENABLED {
+        if protocol == "PFCP" {
             for (slot, kind, request, response) in [
                 (
                     0,
@@ -555,8 +551,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             // 2.44.0 — REGISTER : 2xx succès, 401 / 407 défi (hors
             // dénominateur), toute autre réponse finale échec.
             if let Some((call_id, number, method)) = sip_transaction(event) {
-                // PREUVE 2.44.0 — REGISTER non compté.
-                if method == "REGISTER" && PROOF_2_44_0_ENABLED {
+                if method == "REGISTER" {
                     let key = (call_id.clone(), number.clone());
                     if event.message_name == "REGISTER" {
                         if !registers_open.contains_key(&key) {

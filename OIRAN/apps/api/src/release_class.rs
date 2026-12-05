@@ -382,9 +382,18 @@ fn choice_category(choice: u8) -> Option<&'static str> {
 /// servie). S1AP et NGAP : `cause_category=…,cause_value=n`, sinon APER ;
 /// NAS : le numéro, éventuellement préfixé `cause=`.
 pub fn classify(domain: &str, value: &str) -> Option<ReleaseClass> {
-    // PREUVE 2.44.0 — aucune cause n'a de classe.
-    let _ = (domain, value, choice_category(0));
-    None
+    match domain {
+        "NGAP" | "S1AP" => {
+            let (choice, index) = crate::session_filters::ran_cause(domain, value)?;
+            lookup(domain, choice_category(choice)?, u16::from(index))
+        }
+        "5GSM" | "5GMM" | "ESM" => {
+            let number = value.trim();
+            let number = number.strip_prefix("cause=").unwrap_or(number);
+            lookup(domain, "cause", number.trim().parse().ok()?)
+        }
+        _ => None,
+    }
 }
 
 /// La table servie par `/kpi/catalog` (`release_classes`).

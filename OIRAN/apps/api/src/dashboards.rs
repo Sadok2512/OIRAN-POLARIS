@@ -354,8 +354,7 @@ fn served(dashboard: &Value) -> Value {
         for widget in widgets {
             let available = widget["kpi"]
                 .as_str()
-                // PREUVE 2.44.0 — identifiants internes seulement.
-                .is_some_and(|kpi| crate::kpi_series::KPI_IDS.contains(&kpi));
+                .is_some_and(crate::kpi_catalog::serves_series);
             if let Some(object) = widget.as_object_mut() {
                 object.insert("kpi_available".into(), Value::Bool(available));
             }
@@ -524,8 +523,7 @@ fn validate_widget(widget: &Value) -> Result<Value, DashboardError> {
         _ => return Err(invalid("`kpi` must be a string")),
     };
     // 2.44.0 — identifiant interne, ou code `computed` du catalogue.
-    // PREUVE 2.44.0 — identifiants internes seulement.
-    if !crate::kpi_series::KPI_IDS.contains(&kpi.as_str()) {
+    if !crate::kpi_catalog::serves_series(&kpi) {
         return Err(error(
             400,
             "KPI_UNKNOWN",
