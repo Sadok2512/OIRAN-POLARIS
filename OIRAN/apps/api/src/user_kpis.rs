@@ -176,12 +176,6 @@ pub(crate) fn record_event(
     event: &callflow_schema::CallFlowEvent,
     causes: &[(String, String, bool)],
 ) {
-    // PREUVE_2_58_0 — le comportement 2.57.0 : l'index ne compte aucune
-    // occurrence ; le commit de tête retire ce retour.
-    if !event.message_name.is_empty() || event.message_name.is_empty() {
-        let _ = (occurrences, causes);
-        return;
-    }
     if event.message_name.is_empty() {
         return;
     }
