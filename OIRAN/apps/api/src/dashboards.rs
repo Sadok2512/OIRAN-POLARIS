@@ -10,7 +10,8 @@
 //! - **Aucune valeur de données** : un tableau ne contient que des
 //!   identifiants de KPI et de la mise en page ; le texte libre est refusé s'il
 //!   ressemble à une identité d'abonné.
-//! - **Aucune suppression** : `archived: true` sort le tableau de la liste.
+//! - `archived: true` sort le tableau de la liste. DELETE retire le tableau
+//!   du magasin actif après l'enregistrement d'une copie de récupération 0600.
 //! - **Fichier** : JSON `{schema_version, dashboards}`, 0600, écrit de façon
 //!   atomique (temporaire, `sync`, `rename`) ; un fichier illisible n'est
 //!   jamais écrasé (503 en lecture comme en écriture).
@@ -284,6 +285,65 @@ impl DashboardStore {
             *dashboards = next;
             Ok(out)
         })
+    }
+
+    pub(crate) fn delete(
+        &self,
+        role: OwnerRole,
+        id: &str,
+        body: &Value,
+    ) -> Result<Value, DashboardError> {
+        let revision = body.as_object()
+            .filter(|fields| fields.len() == 1)
+            .and_then(|fields| fields.get("revision"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid("a dashboard revision is required"))?;
+        self.with_ready(|dashboards| {
+            let index = dashboards.iter()
+                .position(|dashboard| dashboard["id"] == id && is_visible(dashboard, role))
+                .ok_or_else(not_found)?;
+            if !can_write(&dashboards[index], role) {
+                return Err(error(403, "DASHBOARD_NOT_OWNER", "only the owner role or an Administrator can delete this dashboard"));
+            }
+            if dashboards[index]["revision"].as_u64() != Some(revision) {
+                return Err(error(409, "DASHBOARD_REVISION_CONFLICT", "reload the dashboard before deleting"));
+            }
+            self.back_up_deleted_dashboard(&dashboards[index])?;
+            let mut next = dashboards.clone();
+            next.remove(index);
+            self.persist(&next)?;
+            *dashboards = next;
+            Ok(json!({"id": id, "deleted": true}))
+        })
+    }
+
+    fn deleted_store_path(&self) -> PathBuf {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".deleted");
+        PathBuf::from(path)
+    }
+
+    fn back_up_deleted_dashboard(&self, dashboard: &Value) -> Result<(), DashboardError> {
+        let path = self.deleted_store_path();
+        let unavailable = || error(503, "DASHBOARD_DELETE_BACKUP_UNAVAILABLE", "the dashboard recovery copy could not be saved");
+        let mut records = match fs::read(&path) {
+            Ok(bytes) => parse_document(&bytes).ok_or_else(unavailable)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return Err(unavailable()),
+        };
+        let mut copy = dashboard.clone();
+        copy["deleted_at_ns"] = Value::String(now_ns());
+        if let Some(record) = records.iter_mut().find(|record| record["id"] == copy["id"]) {
+            *record = copy;
+        } else {
+            records.push(copy);
+        }
+        let bytes = serde_json::to_vec_pretty(&json!({"schema_version": SCHEMA_VERSION, "dashboards": records}))
+            .map_err(|_| unavailable())?;
+        if bytes.len() > MAX_STORE_BYTES {
+            return Err(error(409, "DASHBOARD_DELETE_BACKUP_FULL", "the dashboard recovery store is full"));
+        }
+        write_atomic(&path, &bytes, false).map_err(|_| unavailable())
     }
 
     /// Écrit le document complet ; en cas d'échec, l'ancien fichier reste
@@ -1136,6 +1196,63 @@ mod visual_contract_tests {
         assert!(validate_widget(&graph).is_ok());
         graph["graph"]["series"][0]["color"] = json!("untrusted-token");
         assert!(validate_widget(&graph).is_err());
+    }
+
+    #[test]
+    fn deleted_dashboard_stays_absent_after_reloading_the_store() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "oiran-delete-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("dashboards.json");
+        let store = DashboardStore::load(path.clone());
+        let mut visual_widget = widget();
+        let graph = visual_widget["graph"].as_object_mut().unwrap();
+        graph.insert("xGrid".into(), json!(true));
+        graph.insert("showThresholds".into(), json!(false));
+        graph.insert("seriesLabels".into(), json!(true));
+        graph.insert("showCurrent".into(), json!(true));
+        let created = store.create(OwnerRole::Operator, &json!({
+            "name":"Visual selection", "widgets":[visual_widget.clone()], "visual":{}
+        })).unwrap();
+        let id = created["id"].as_str().unwrap();
+        assert_eq!(created["widgets"][0]["graph"], visual_widget["graph"]);
+        let backup_path = store.deleted_store_path();
+        fs::write(&backup_path, b"broken recovery store").unwrap();
+        let blocked = store.delete(OwnerRole::Operator, id, &json!({"revision":1})).unwrap_err();
+        assert_eq!(blocked.code, "DASHBOARD_DELETE_BACKUP_UNAVAILABLE");
+        assert!(store.get(OwnerRole::Operator, id).is_ok());
+        fs::remove_file(&backup_path).unwrap();
+        store.delete(OwnerRole::Operator, id, &json!({"revision":1})).unwrap();
+        drop(store);
+        let reopened = DashboardStore::load(path);
+        assert!(reopened.list(OwnerRole::Operator).unwrap().as_array().unwrap().is_empty());
+        assert_eq!(reopened.get(OwnerRole::Operator, id).unwrap_err().status,404);
+        let backup = parse_document(&fs::read(&backup_path).unwrap()).unwrap();
+        assert_eq!(backup.len(), 1);
+        assert_eq!(backup[0]["id"], id);
+        assert_eq!(backup[0]["widgets"][0]["graph"], visual_widget["graph"]);
+        assert!(backup[0]["deleted_at_ns"].as_str().is_some());
+        assert_eq!(fs::metadata(backup_path).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn visual_graph_display_settings_round_trip() {
+        let options = [
+            ("xGrid", true),
+            ("showThresholds", false),
+            ("seriesLabels", true),
+            ("showCurrent", true),
+        ];
+        for (field, value) in options {
+            let mut input = widget();
+            input["graph"][field] = json!(value);
+            let validated = validate_widget(&input).expect(field);
+            assert_eq!(validated["graph"][field], json!(value));
+            input["graph"][field] = json!("invalid");
+            assert!(validate_widget(&input).is_err(), "{field} accepts a non-Boolean");
+        }
     }
 
     #[test]

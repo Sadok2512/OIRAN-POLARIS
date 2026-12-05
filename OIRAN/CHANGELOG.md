@@ -2,7 +2,7 @@
 
 ## oiran-api 2.57.0 — read-time patch: a stored S6a AIA serves no key value or fingerprint (CLAUDE1 OIRAN-POLARIS #14 7445887787)
 
-Stacked on 2.56.0 (`3e44645`).
+Stacked on 2.56.0 (`3e44645`). **Merged in, never rebased**: Analyzer 2.42.3-r2 `fc10428` (CLAUDE3, recoverable `DELETE /api/v1/dashboards/:id` and the four graph Booleans; review PASS #14 7445896822). The merge has no code conflict; only the CHANGELOG, `Cargo.toml` and `Cargo.lock` conflicted, and `oiran-api` stays 2.57.0. The 2.42.3-r2 entry stays below.
 
 **Fact**: the LTE recipe at 21:38Z captured one S6a AIA (#14 7445868447) while 2.42.2 (`fba006f`) was in service. That `decoder-diameter` stored every AVP with the SHA-256 of its value. 2.56.0 fixes the decoder for future AIA, not the events already stored.
 
@@ -505,6 +505,12 @@ Stacked on 2.42.0 (`c6bb377`, in service).
   - `metrics_serve_capture_activity_daily_from_the_index_2_43_0`: `warming`, 7-day window bounds, an empty day omitted, an empty list without a UE event, no `psn-` / `imsi`, keys served on `/metrics`.
   - `kpi_series_route_serves_calendar_granularity_2_43_0`, on the real router: `1d` sum equal to the index; 400 for `1m`, `step` + `granularity` and 576 buckets; `step` alone is 200.
   - **Green at the proof, declared**: `calendar_buckets_sum_numerators_and_recompute_means_2_43_0` (a one-day window is a single bucket either way). It is red on the mutation branch `mut/oiran-2.43.0-mean-of-ratios`, which serves a coarse ratio as the mean of its hourly ratios (0.75 instead of 3/5) and a latency as the mean of hourly means (2 500 instead of 3 000 ms).
+
+## oiran-api 2.42.3-r2
+
+- Delete dashboards from the active store using owner-role or administrator authorization, CSRF and revision checks. Before removal, atomically write a timestamped recovery record to the adjacent `dashboards.json.deleted` file (0600, inaccessible over HTTP). If recovery storage is unreadable or full, keep the active dashboard. Restore by recovering the individual record from that file into the active store during an authorized maintenance window. Never replace the entire active store from the recovery file.
+- Persist four optional Boolean graph fields: `xGrid` (vertical grid), `showThresholds` (threshold visibility), `seriesLabels` (series labels), and `showCurrent` (latest value). Existing dashboards can omit all four.
+- Guard the deletion route and graph display schema on 2.42.2, and replay a mutation that removes the deletion revision check.
 
 ## oiran-api 2.42.2
 
