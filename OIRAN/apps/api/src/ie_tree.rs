@@ -568,6 +568,43 @@ pub(crate) fn withholds_fingerprint(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// 2.57.0 (CLAUDE1 OIRAN-POLARIS #14 7445887787) — une AIA S6a stockée
+    /// sous l'ancienne forme (`decoder-diameter` 0.2.9 : chaque AVP avec son
+    /// SHA-256) ne sert ni valeur ni empreinte de clé ou de groupe porteur ;
+    /// les autres IE, ou un « Unknown AVP » hors liste, gardent leur
+    /// empreinte. Empreintes fabriquées.
+    #[test]
+    fn stored_s6a_aia_serves_no_key_fingerprint_2_57_0() {
+        let tree = json!([
+            {"id": 263, "name": "Session-Id", "length": 12, "value": "session_id=x", "raw_sha256": "s0"},
+            {"id": 1413, "name": "Authentication-Info", "length": 100, "value": "authentication_info_children=1", "raw_sha256": "a1"},
+            {"id": 1414, "name": "E-UTRAN-Vector", "length": 92, "raw_sha256": "a2"},
+            {"id": 1447, "name": "Unknown AVP", "length": 16, "raw_sha256": "a3"},
+            {"id": 1448, "name": "Unknown AVP", "length": 8, "raw_sha256": "a4"},
+            {"id": 1449, "name": "Unknown AVP", "length": 16, "raw_sha256": "a5"},
+            {"id": 1450, "name": "Unknown AVP", "length": 32, "raw_sha256": "a6"},
+            {"id": 1416, "name": "GERAN-Vector", "length": 40, "raw_sha256": "a7"},
+            {"id": 1454, "name": "Unknown AVP", "length": 4, "raw_sha256": "a8"},
+            {"id": 1453, "name": "Unknown AVP", "length": 8, "raw_sha256": "a9"},
+            {"id": 1500, "name": "Unknown AVP", "length": 4, "raw_sha256": "b0"}
+        ]);
+        let served = structured_tree(&tree);
+        let text = served.to_string();
+        for fingerprint in ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"] {
+            assert!(
+                !text.contains(&format!("\"{fingerprint}\"")),
+                "{fingerprint}"
+            );
+        }
+        assert!(!text.contains("authentication_info_children"));
+        assert!(text.contains("\"s0\"") && text.contains("\"b0\""));
+        assert_eq!(
+            served.as_array().unwrap().len(),
+            11,
+            "chaque IE reste listé"
+        );
+    }
+
     fn sadok_initial_ue_message() -> Value {
         json!([
             {"id": 85, "name": "RAN-UE-NGAP-ID", "length": 2, "value": "ran_ue_ngap_id=1", "status": "Decoded"},
