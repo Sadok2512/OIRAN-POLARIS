@@ -1,8 +1,10 @@
 # Changelog
 
-## oiran-api 2.42.3
+## oiran-api 2.42.3-r2
 
-- Add revision-checked dashboard deletion using the existing dashboard authorization and atomic store.
+- Add permanent dashboard deletion using owner-role or administrator authorization, CSRF, revision checks, and the existing atomic store.
+- Persist four optional Boolean graph fields: `xGrid` (vertical grid), `showThresholds` (threshold visibility), `seriesLabels` (series labels), and `showCurrent` (latest value). Existing dashboards can omit all four.
+- Guard the deletion route and graph display schema on 2.42.2, and replay a mutation that removes the deletion revision check.
 
 ## oiran-api 2.42.2
 
