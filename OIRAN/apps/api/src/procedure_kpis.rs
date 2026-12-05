@@ -276,7 +276,7 @@ fn fiveg_service_outcome(event: &CallFlowEvent) -> Option<Outcome> {
         return None;
     }
     let swapped = event.decoder_name == "decoder-nas"
-        && crate::ie_tree::version_below(&event.decoder_version, (0, 4, 6));
+        && crate::ie_tree::version_below(&event.decoder_version, (0, 4, 5)); // MUTATION 2.48.0
     let (accept, reject) = if swapped {
         (Outcome::Failure, Outcome::Success)
     } else {
