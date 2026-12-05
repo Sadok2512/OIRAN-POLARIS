@@ -9,10 +9,10 @@
 //!     sans clé numérotait dans l'ordre du fichier : sur un stockage trié,
 //!     elle n'égalait pas la clé du décodeur.
 //!
-//! Gate : sur `multi-imsi.pcap` (cinq abonnés, 522 events N2 + N4 + SBI),
-//! clé dérivée = clé du décodeur pour 522 / 522 dans trois ordres de
-//! stockage et pour trois `capture_id`, et 0 couple enfant avant parent sur
-//! 58 ; découverte des sessions indépendante du `capture_id` sur toutes les
+//! Gate : sur `multi-imsi.pcap` (cinq abonnés, 532 events N2 + N4 + SBI
+//! depuis 2.54.0-r3, 522 avant le NAS lisible en NEA0), clé dérivée = clé du
+//! décodeur pour 532 / 532 dans trois ordres de stockage et pour trois
+//! `capture_id`, et 0 couple enfant avant parent sur 68 ; découverte des sessions indépendante du `capture_id` sur toutes les
 //! captures 5G du dépôt.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,7 +121,10 @@ fn inversions(order: &[&str], parents: &BTreeMap<String, String>) -> (usize, usi
 fn read_time_key_equals_the_decoder_key_whatever_the_storage_order_2_21_133() {
     for fill in ['a', 'b', 'c'] {
         let events = decode(&multi_imsi(), &["N2", "N4", "SBI"], &capture_id(fill));
-        assert_eq!(events.len(), 522, "capture réelle : 522 events N2 + N4 + SBI");
+        // 2.54.0-r3 (banc ANR1 #14 7445157666) — 522 + 10 : les deux 5GSM
+        // d'établissement de chacun des cinq abonnés, lisibles en NEA0 depuis
+        // `decoder-nas` 0.4.7 (enfants de leur NAS, dans le même paquet).
+        assert_eq!(events.len(), 532, "capture réelle : 532 events N2 + N4 + SBI");
         let decoder_key: BTreeMap<&str, &str> = events
             .iter()
             .map(|e| (e.event_id.as_str(), e.stable_event_key.as_str()))
@@ -147,7 +150,9 @@ fn read_time_key_equals_the_decoder_key_whatever_the_storage_order_2_21_133() {
             .map(|e| e.event_id.as_str())
             .collect();
         let bundled_packets = roots_per_packet.values().filter(|n| **n > 1).count();
-        assert_eq!((bundled_packets, bundled.len()), (5, 20), "5 paquets SCTP à deux NGAP + NAS");
+        // 2.54.0-r3 — chaque paquet groupé porte un UL NAS Transport dont le
+        // 5GSM (PDU Session Establishment Request) est un event de plus.
+        assert_eq!((bundled_packets, bundled.len()), (5, 25), "5 paquets SCTP à deux NGAP + NAS");
 
         for (label, stored) in storage_orders(&events) {
             let records = load(&stored.iter().map(stored_without_key).collect::<Vec<_>>());
@@ -157,13 +162,13 @@ fn read_time_key_equals_the_decoder_key_whatever_the_storage_order_2_21_133() {
             let (outside_total, outside_equal) = (outside.clone().count(), outside.filter(equal).count());
             let inside_equal = inside.filter(equal).count();
             println!(
-                "capture {fill}, {label} : clé dérivée = clé du décodeur {} / 522 \
-                 (hors paquets groupés {outside_equal} / {outside_total}, dans les paquets groupés {inside_equal} / 20)",
+                "capture {fill}, {label} : clé dérivée = clé du décodeur {} / 532 \
+                 (hors paquets groupés {outside_equal} / {outside_total}, dans les paquets groupés {inside_equal} / 25)",
                 outside_equal + inside_equal
             );
             assert_eq!(outside_equal, outside_total, "capture {fill}, {label} : hors paquets groupés");
             if label == "ordre du décodeur" {
-                assert_eq!(inside_equal, 20, "capture {fill} : ordre du décodeur gardé");
+                assert_eq!(inside_equal, 25, "capture {fill} : ordre du décodeur gardé");
             }
             // Dans un paquet groupé, chaque NAS reste numéroté après son NGAP.
             for record in records.iter().filter(|r| bundled.contains(r.event_id.as_str())) {
@@ -184,7 +189,7 @@ fn read_time_key_equals_the_decoder_key_whatever_the_storage_order_2_21_133() {
             "events": ladder.iter().map(stored_without_key).collect::<Vec<_>>()
         });
         let (patched, skipped) = event_schema::backfill_stable_event_keys_in_callflow(&mut callflow);
-        assert_eq!((patched, skipped), (522, 0));
+        assert_eq!((patched, skipped), (532, 0));
         let mut outside_equal = 0;
         let mut inside_equal = 0;
         for v in callflow["events"].as_array().unwrap() {
@@ -198,10 +203,10 @@ fn read_time_key_equals_the_decoder_key_whatever_the_storage_order_2_21_133() {
             }
         }
         println!(
-            "capture {fill}, callflow dans l'ordre du ladder : {} / 522 (hors paquets groupés {outside_equal} / 502)",
+            "capture {fill}, callflow dans l'ordre du ladder : {} / 532 (hors paquets groupés {outside_equal} / 507)",
             outside_equal + inside_equal
         );
-        assert_eq!(outside_equal, 502, "capture {fill}, callflow : hors paquets groupés");
+        assert_eq!(outside_equal, 507, "capture {fill}, callflow : hors paquets groupés");
     }
 }
 
@@ -210,7 +215,9 @@ fn no_child_before_its_parent_in_published_order_2_21_133() {
     for fill in ['a', 'b', 'c'] {
         let events = decode(&multi_imsi(), &["N2", "N4", "SBI"], &capture_id(fill));
         let parents = parents(&events);
-        assert_eq!(parents.len(), 58, "58 couples parent / enfant dans la capture");
+        // 2.54.0-r3 (banc ANR1 #14 7445157666) — 58 + 10 : chaque 5GSM
+        // d'établissement est l'enfant de son NAS.
+        assert_eq!(parents.len(), 68, "68 couples parent / enfant dans la capture");
         for (label, stored) in storage_orders(&events) {
             // Event stocké avec sa clé (2.21.91 et après) et sans (avant).
             for with_key in [true, false] {
@@ -229,7 +236,7 @@ fn no_child_before_its_parent_in_published_order_2_21_133() {
                 let order: Vec<&str> = records.iter().map(|r| r.event_id.as_str()).collect();
                 assert_eq!(
                     inversions(&order, &parents),
-                    (0, 58),
+                    (0, 68),
                     "capture {fill}, {label}, clé stockée {with_key} : ordre canonique"
                 );
                 // Callflow 5G : `reconstruct` puis `build_callflow`.

@@ -10,6 +10,13 @@ Stacked on 2.53.0 (`32d267f`).
 
 Its foreign, missing and exposed counters stay at zero. The fix is made at the top of the train, the only version to pose. **Declared**: 2.49.0-r2 to 2.53.0 keep the old counts, so they fail this guard on their own.
 
+**-r3** (ANR1 bench of 2.54.0-r2 FAIL #14 7445157666): the two `live-probe` guards of `tests/in_packet_order_2_21_133.rs` replay `multi-imsi.pcap` and count its events. They gain the 10 5GSM establishment events, two per subscriber, which are children of their NAS:
+- 522 → 532 events and 58 → 68 parent / child pairs;
+- in the 5 bundled SCTP packets, 20 → 25 events (each carries an UL NAS Transport and its 5GSM), so 502 → 507 outside them;
+- `backfill_stable_event_keys_in_callflow` patches 532.
+
+The order guards (key equal to the decoder's, no child before its parent) are unchanged. No production change. The SBI-before-N2 order of the publication is not involved: these guards decode the planes with `oiran_decode` directly.
+
 **Defect inherited from 2.42.2, revealed by the 2.52.0-r2 merge**: `visual::unit()` knew only `_ratio` (%), `_ms` (ms) and counts. The train's `KPI_IDS` also serve `kpi.sessions.duration_s` and `kpi.call.duration_s` (seconds) and `kpi.transport.tcp.zero_window_per_flow` (a mean per flow). Each could share an axis with `kpi.sessions.total`: the same defect as FAIL #13 7441104682.
 
 **Fix**:
