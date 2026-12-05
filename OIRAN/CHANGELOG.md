@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.42.3
+
+- Add revision-checked dashboard deletion using the existing dashboard authorization and atomic store.
+
 ## oiran-api 2.42.2
 
 - Validate millisecond axes separately from counts and accept approved graph palette tokens.

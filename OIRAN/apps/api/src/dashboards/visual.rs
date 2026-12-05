@@ -46,6 +46,14 @@ struct Graph {
     thresholds: Vec<Threshold>,
     #[serde(rename = "xLabels")]
     _x_labels: Option<bool>,
+    #[serde(rename = "xGrid")]
+    _x_grid: Option<bool>,
+    #[serde(rename = "showThresholds")]
+    _show_thresholds: Option<bool>,
+    #[serde(rename = "seriesLabels")]
+    _series_labels: Option<bool>,
+    #[serde(rename = "showCurrent")]
+    _show_current: Option<bool>,
     x_ticks: Option<u8>,
     x_format: Option<String>,
     background: Option<String>,

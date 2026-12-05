@@ -286,6 +286,35 @@ impl DashboardStore {
         })
     }
 
+    pub(crate) fn delete(
+        &self,
+        role: OwnerRole,
+        id: &str,
+        body: &Value,
+    ) -> Result<Value, DashboardError> {
+        let revision = body.as_object()
+            .filter(|fields| fields.len() == 1)
+            .and_then(|fields| fields.get("revision"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid("a dashboard revision is required"))?;
+        self.with_ready(|dashboards| {
+            let index = dashboards.iter()
+                .position(|dashboard| dashboard["id"] == id && is_visible(dashboard, role))
+                .ok_or_else(not_found)?;
+            if !can_write(&dashboards[index], role) {
+                return Err(error(403, "DASHBOARD_NOT_OWNER", "only the owner role or an Administrator can delete this dashboard"));
+            }
+            if dashboards[index]["revision"].as_u64() != Some(revision) {
+                return Err(error(409, "DASHBOARD_REVISION_CONFLICT", "reload the dashboard before deleting"));
+            }
+            let mut next = dashboards.clone();
+            next.remove(index);
+            self.persist(&next)?;
+            *dashboards = next;
+            Ok(json!({"id": id, "deleted": true}))
+        })
+    }
+
     /// Écrit le document complet ; en cas d'échec, l'ancien fichier reste
     /// intact et le temporaire est supprimé.
     fn persist(&self, dashboards: &[Value]) -> Result<(), DashboardError> {
@@ -1097,6 +1126,33 @@ mod visual_contract_tests {
         assert!(validate_widget(&graph).is_ok());
         graph["graph"]["series"][0]["color"] = json!("untrusted-token");
         assert!(validate_widget(&graph).is_err());
+    }
+
+    #[test]
+    fn deleted_dashboard_stays_absent_after_reloading_the_store() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "oiran-delete-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("dashboards.json");
+        let store = DashboardStore::load(path.clone());
+        let mut visual_widget = widget();
+        let graph = visual_widget["graph"].as_object_mut().unwrap();
+        graph.insert("xGrid".into(), json!(true));
+        graph.insert("showThresholds".into(), json!(false));
+        graph.insert("seriesLabels".into(), json!(true));
+        graph.insert("showCurrent".into(), json!(true));
+        let created = store.create(OwnerRole::Operator, &json!({
+            "name":"Visual selection", "widgets":[visual_widget.clone()], "visual":{}
+        })).unwrap();
+        let id = created["id"].as_str().unwrap();
+        assert_eq!(created["widgets"][0]["graph"], visual_widget["graph"]);
+        store.delete(OwnerRole::Operator, id, &json!({"revision":1})).unwrap();
+        drop(store);
+        let reopened = DashboardStore::load(path);
+        assert!(reopened.list(OwnerRole::Operator).unwrap().as_array().unwrap().is_empty());
+        assert_eq!(reopened.get(OwnerRole::Operator, id).unwrap_err().status,404);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
