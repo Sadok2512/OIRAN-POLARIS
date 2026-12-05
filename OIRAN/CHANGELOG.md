@@ -1,5 +1,29 @@
 # Changelog
 
+## oiran-api 2.49.0 / decoder-nas 0.4.7 — NAS under a « ciphered » security header decoded when the cipher is null (5G-EA0 / 128-EEA0) (Sadok OIRAN-POLARIS #13 7438337637 §1; NEA0 on the lab: ANR2 7436492251)
+
+Stacked on 2.48.0 (`7043270`).
+
+**Defect**: the lab negotiates NEA0, yet every NAS under a security header of type 2 or 4 was published « Protected 5GMM message » (« NAS chiffré · Ciphered NAS payload : non décodé »). `decoder-nas` never read the payload of a ciphered header, even when the cipher is null.
+
+**Fix** (`decoder-nas` 0.4.7): under a header of type 2 or 4, the payload is decoded when it is a valid plain NAS message.
+- **What counts as valid plain**: for 5GMM, EPD 0x7e, security header 0 and a known type; for EMM, octet 0x07 and a known type. The decode must also be free of structural errors.
+- **Same rule as `tshark`** `nas-5gs.null_decipher` / `nas-eps.null_decipher` (« try to detect and decode … when the NAS ciphering algorithm is NULL »).
+- **How the message is marked**:
+  - security state unchanged (`IntegrityProtectedCiphered`);
+  - IE `NAS ciphering` = « null cipher presumed », identifier `nas_ciphering=null-presumed`;
+  - status `PARTIAL`, integrity not verified.
+- **Otherwise**: a really ciphered payload, a malformed plain payload or an unknown type stays « Protected … », not decoded.
+- **Declared**: a NEA1-3 payload takes this form only by chance (about 1 in 65 536 for the first two octets, then a known type and a clean decode).
+
+**Not covered, declared**: events already published keep « NAS chiffré ». The stored event has no payload bytes (the IE keeps only its hash), so no read-time patch is possible. Only a re-decode of the segments would cover them, and that gesture belongs to Sadok and the cœur.
+
+**Guard**: `null_ciphered_nas_is_decoded_0_4_7` covers 5GMM and EMM, a null cipher, a real cipher, truncated plain and an unknown type. It is red at the proof `proof 2.49.0` (detection off behind `PREUVE_0_4_7`).
+
+**Migrated guard**: `classifies_protected_and_refuses_ciphertext`. Its vector (`7e02…017e0043`) carried a plain Registration Complete, so it now reads as a null cipher. The test uses a real ciphered payload.
+
+Mutation branch `mut/oiran-2.49.0-no-malformed-fallback`: a malformed plain payload is no longer refused.
+
 ## oiran-api 2.48.0 / decoder-nas 0.4.6 / oiran-decode 0.15.1 — 5GMM Service Reject / Accept no longer swapped; DNS success counted on paired answers only (CLAUDE1 OIRAN-POLARIS #13 7435817580, 7435834473; CLAUDE2 7435857764)
 
 Stacked on 2.47.0 (`128beb3`). The heads on the bench (2.45.0-r2, 2.46.0, 2.47.0) are unchanged. Pose order is left to the cœur.
