@@ -1,5 +1,25 @@
 # Changelog
 
+## oiran-api 2.58.0-r2 — user KPIs: message names without NF address or HTTP/2 stream; bounded occurrence index (CLAUDE1 OIRAN-POLARIS #14 7446732520)
+
+Stacked on 2.58.0 (`0de7339`). Off the bench: the train is frozen on 2.57.0 (Sadok 7446494239).
+
+- **FAIL closed**: `decoder-sbi` names an unclassified operation `UnsupportedSbiOperation [conn=<ip>:<port>-<ip>:<port>/stream=<n>]` (and `HpackContextUnavailable:<method> […]`).
+  - 2.58.0 interned that name as is, so `/kpi/dimensions` would have served NF addresses and ports, with one « message » per HTTP/2 stream.
+  - `user_kpis::message_label` now cuts any ` […]` suffix, then refuses a name that still carries an identity, an address (`has_address`: IPv4, IPv6, with or without port, any dotted quad) or a key token. Such an event is not indexed.
+  - An interface that is not a plain name is not indexed either.
+  - A definition naming such a message is refused (400).
+  - `has_address` also applies to attribute values.
+- **Memory reserve**:
+  - each index generation holds at most `MAX_INDEX_ROWS` = 4 000 000 rows (96 MiB at 24 bytes), and each session at most `MAX_SESSION_ROWS` = 4 096 (`user_kpis::admit`; a replaced session gives its rows back);
+  - a session beyond the bound is not counted, and `index_truncated` says so in the user KPI series (`data.index_truncated`) and in the screen lists (`meta.index_truncated`);
+  - `estimated_bytes` counts the rows;
+  - **OPEN**: RSS before and after a generation on the lab data set, to be measured on the bench.
+- **Guards**:
+  - `user_kpi_message_names_carry_no_address_nor_flow_2_58_0_r2`, red on the proof `test/oiran-2.58.0-r2-proof`, which is 2.58.0 plus this guard;
+  - `user_kpi_index_is_bounded_and_definitions_name_plain_messages_2_58_0_r2`, head only, since `admit` does not exist in 2.58.0.
+- **Mutation `mut/oiran-2.58.0-r2-flow-suffix`**: the suffix cut is dropped, so the SBI names are refused whole and the first guard goes red.
+
 ## oiran-api 2.58.0 — user-defined KPIs: definitions, screen lists, series by the catalogue route (Sadok OIRAN-POLARIS #14 7446364540)
 
 Stacked on 2.57.0 (`e18845d`).

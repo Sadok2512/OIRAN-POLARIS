@@ -309,6 +309,11 @@ pub struct SessionFilterIndex {
     /// plus ancien et le plus récent `first_timestamp_ns` des sessions
     /// indexées.
     first_bounds: Option<(i128, i128)>,
+    /// 2.58.0-r2 (réserve CLAUDE1 #14 7446732520) — lignes d'occurrences
+    /// des KPI utilisateur retenues dans cette génération (borne
+    /// `user_kpis::MAX_INDEX_ROWS`), et si une session a été écartée.
+    user_kpi_rows: usize,
+    user_kpi_truncated: bool,
 }
 
 impl SessionFilterIndex {
@@ -342,6 +347,8 @@ impl SessionFilterIndex {
                 total = total.saturating_add(token.capacity() as u64);
             }
             total = total.saturating_add(entry.procedures.estimated_bytes());
+            total =
+                total.saturating_add(std::mem::size_of_val(&*entry.user_kpi_occurrences) as u64);
             total = total.saturating_add(std::mem::size_of::<SessionFilterEntry>() as u64);
         }
         for id in self.session_game_counts.keys() {
@@ -381,7 +388,15 @@ impl SessionFilterIndex {
             last_ue_event: None,
             ue_packets_by_day: BTreeMap::new(),
             first_bounds: None,
+            user_kpi_rows: 0,
+            user_kpi_truncated: false,
         }
+    }
+
+    /// 2.58.0-r2 — une session au moins n'a pas été comptée dans les KPI
+    /// utilisateur, faute de place (`user_kpis::admit`).
+    pub fn user_kpi_truncated(&self) -> bool {
+        self.user_kpi_truncated
     }
 
     /// 2.45.0 — (plus ancien, plus récent) début de session indexé.
@@ -461,7 +476,7 @@ impl SessionFilterIndex {
             anchor_capture_id,
             first_packet_number,
             procedures: crate::procedure_kpis::build_ledger(&flow.events),
-            user_kpi_occurrences: std::sync::Arc::from(Vec::new()),
+            user_kpi_occurrences: crate::user_kpis::no_occurrences(),
         };
         let mut user_kpi_occurrences = BTreeMap::new();
         for event in &flow.events {
@@ -503,14 +518,30 @@ impl SessionFilterIndex {
             collect_pseudonyms(&event.decoded_ie_tree, &mut entry.pseudonyms);
             collect_pseudonym_tokens(&event.decoded_ie_tree, &mut entry.pseudonym_tokens);
         }
-        entry.user_kpi_occurrences = crate::user_kpis::freeze(user_kpi_occurrences);
+        // 2.58.0-r2 — index borné : une session hors borne n'est pas comptée
+        // et la génération le dit ; une session remplacée rend ses lignes.
+        let key = (dataset_id.to_owned(), flow.session_id.clone());
+        let rows = crate::user_kpis::freeze(user_kpi_occurrences);
+        let replaced_rows = self
+            .sessions
+            .get(&key)
+            .map_or(0, |previous| previous.user_kpi_occurrences.len());
+        match crate::user_kpis::admit(self.user_kpi_rows, replaced_rows, rows.len()) {
+            Some(total) => {
+                self.user_kpi_rows = total;
+                entry.user_kpi_occurrences = rows;
+            }
+            None => {
+                self.user_kpi_rows = self.user_kpi_rows.saturating_sub(replaced_rows);
+                self.user_kpi_truncated = true;
+            }
+        }
         // Preserve the legacy overwrite order by session ID. All datasets
         // for that ID share the same anchor for POST pagination.
         self.pagination_anchors.insert(
             flow.session_id.clone(),
             (entry.anchor_capture_id.clone(), entry.first_packet_number),
         );
-        let key = (dataset_id.to_owned(), flow.session_id.clone());
         std::sync::Arc::make_mut(&mut self.event_owners).index_flow(&key, flow);
         if self.sessions.insert(key, entry).is_none() {
             *self.session_game_counts.entry(flow.session_id.clone()).or_default() += 1;

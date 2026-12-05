@@ -3250,18 +3250,25 @@ fn kpi_dimensions_blocking(state: &AppState, query: Option<KpiDimensionQuery>) -
                 query.attribute.as_deref().unwrap_or(""),
             ),
         };
-    let data = match generation.as_ref() {
-        Some(generation) => compute(&mut generation.filter_index.entries()),
+    let (data, truncated) = match generation.as_ref() {
+        Some(generation) => (
+            compute(&mut generation.filter_index.entries()),
+            generation.filter_index.user_kpi_truncated(),
+        ),
         None => {
             let index = state
                 .inner
                 .session_filter_index
                 .read()
                 .expect("session_filter_index poisoned");
-            compute(&mut index.entries())
+            (compute(&mut index.entries()), index.user_kpi_truncated())
         }
     };
-    Json(json!({"data": data, "meta": {"api_version": API_VERSION}})).into_response()
+    Json(json!({
+        "data": data,
+        "meta": {"api_version": API_VERSION, "index_truncated": truncated}
+    }))
+    .into_response()
 }
 
 async fn kpi_dimensions_route(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -7432,6 +7439,15 @@ fn kpi_series_blocking(
             },
             None => None,
         };
+        let truncated = match generation.as_ref() {
+            Some(generation) => generation.filter_index.user_kpi_truncated(),
+            None => state
+                .inner
+                .session_filter_index
+                .read()
+                .map(|index| index.user_kpi_truncated())
+                .unwrap_or(false),
+        };
         let result = match generation.as_ref() {
             Some(generation) => user_kpis::series(
                 generation.filter_index.entries(),
@@ -7463,6 +7479,8 @@ fn kpi_series_blocking(
             Ok(mut data) => {
                 data["retention"] = retention;
                 data["definition"] = definition;
+                // 2.58.0-r2 — une session au moins écartée par la borne.
+                data["index_truncated"] = json!(truncated);
                 Json(json!({"data": data, "meta": {"api_version": API_VERSION}})).into_response()
             }
             Err(code) => api_error(StatusCode::BAD_REQUEST, code, "kpi series request rejected"),
@@ -13590,6 +13608,7 @@ mod tests {
         assert_eq!(served.status(), StatusCode::OK);
         let served = json_body(served).await;
         assert_eq!(served["data"]["kind"], "user");
+        assert_eq!(served["data"]["index_truncated"], false);
         assert!(served["data"]["series"].is_array());
         for uri in [
             "/api/v1/kpi/dimensions",

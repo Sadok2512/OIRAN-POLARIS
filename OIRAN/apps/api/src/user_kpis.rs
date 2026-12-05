@@ -38,6 +38,12 @@ pub(crate) const INTERNER_CAPACITY: usize = 100_000;
 /// Séries d'un KPI groupé par valeur : les plus fréquentes.
 pub(crate) const MAX_GROUPS: usize = 20;
 pub(crate) const MAX_VALUES: usize = 50;
+/// 2.58.0-r2 (réserve CLAUDE1 #14 7446732520) — borne de l'index : au plus
+/// 4 M lignes par génération (96 Mio à 24 octets), 4 096 par session. Une
+/// session au-delà n'est pas comptée, et la série le dit
+/// (`index_truncated`).
+pub(crate) const MAX_INDEX_ROWS: usize = 4_000_000;
+pub(crate) const MAX_SESSION_ROWS: usize = 4_096;
 const MAX_NAME_CHARS: usize = 80;
 const MAX_DESCRIPTION_CHARS: usize = 500;
 const MAX_MESSAGE_CHARS: usize = 120;
@@ -124,17 +130,68 @@ fn message_key(interface: &str, message: &str) -> String {
     format!("{interface}{SEPARATOR}{message}")
 }
 
-/// Une valeur d'attribut de signalisation : courte, ni identité (10 chiffres
-/// ou plus, préfixe d'identité, pseudonyme), ni adresse IP, ni jeton de clé.
+/// 2.58.0-r2 — une adresse IP (v4, v6, avec ou sans port) dans un texte :
+/// par jeton, et toute suite de quatre nombres séparés par des points.
+fn has_address(text: &str) -> bool {
+    let separators = |c: char| {
+        c.is_whitespace() || matches!(c, '=' | ',' | ';' | '/' | '[' | ']' | '(' | ')' | '-')
+    };
+    let token_hit = text.split(separators).any(|token| {
+        token.parse::<std::net::IpAddr>().is_ok() || token.parse::<std::net::SocketAddr>().is_ok()
+    });
+    let dotted_quad = text
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .any(|run| run.split('.').filter(|part| !part.is_empty()).count() >= 4);
+    token_hit || dotted_quad
+}
+
+/// Ni identité (10 chiffres ou plus, préfixe d'identité, pseudonyme), ni
+/// adresse IP, ni jeton de clé, ni caractère de contrôle.
+fn is_plain_signalling(text: &str, max_chars: usize) -> bool {
+    !text.is_empty()
+        && text.chars().count() <= max_chars
+        && !text.chars().any(char::is_control)
+        && !text.contains(SEPARATOR)
+        && !text.contains("psn-")
+        && !dashboards::text_has_identity(text)
+        && !crate::decoded_view::guard_trips("", text)
+        && !has_address(text)
+}
+
+/// Une valeur d'attribut de signalisation : courte et sans identité,
+/// adresse ni clé.
 pub(crate) fn is_signalling_value(value: &str) -> bool {
-    !value.is_empty()
-        && value.chars().count() <= 64
-        && !value.chars().any(char::is_control)
-        && !value.contains(SEPARATOR)
-        && !value.contains("psn-")
-        && !dashboards::text_has_identity(value)
-        && !crate::decoded_view::guard_trips("", value)
-        && value.parse::<std::net::IpAddr>().is_err()
+    is_plain_signalling(value, 64)
+}
+
+/// 2.58.0-r2 (CLAUDE1 OIRAN-POLARIS #14 7446732520) — le nom de message
+/// indexé : sans le discriminant de flux de `decoder-sbi`
+/// (` [conn=<ip>:<port>-<ip>:<port>/stream=<n>]`, et tout suffixe ` […]`),
+/// puis refusé s'il porte encore une identité, une adresse ou une clé.
+pub(crate) fn message_label(name: &str) -> Option<&str> {
+    let label = name.split_once(" [").map_or(name, |(head, _)| head).trim();
+    is_plain_signalling(label, MAX_MESSAGE_CHARS).then_some(label)
+}
+
+fn is_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+/// 2.58.0-r2 — admission d'une session dans l'index borné : le nouveau total
+/// de lignes, ou `None` si la session dépasse `MAX_SESSION_ROWS` ou l'index
+/// `MAX_INDEX_ROWS` (les lignes de la session remplacée sont rendues).
+pub(crate) fn admit(index_rows: usize, replaced_rows: usize, rows: usize) -> Option<usize> {
+    let retained = index_rows.saturating_sub(replaced_rows);
+    (rows <= MAX_SESSION_ROWS && retained.saturating_add(rows) <= MAX_INDEX_ROWS)
+        .then_some(retained + rows)
+}
+
+pub(crate) fn no_occurrences() -> Arc<[Occurrence]> {
+    Arc::from(Vec::new())
 }
 
 /// Les attributs de signalisation d'un event : ses causes, puis les champs de
@@ -176,14 +233,17 @@ pub(crate) fn record_event(
     event: &callflow_schema::CallFlowEvent,
     causes: &[(String, String, bool)],
 ) {
-    if event.message_name.is_empty() {
+    let Some(label) = message_label(&event.message_name) else {
+        return;
+    };
+    if !is_interface_name(&event.interface) {
         return;
     }
     let Ok(at) = event.timestamp_ns.parse::<i128>() else {
         return;
     };
     let minute = at.div_euclid(MINUTE_NS) as i64;
-    let message = intern(&message_key(&event.interface, &event.message_name));
+    let message = intern(&message_key(&event.interface, label));
     *occurrences.entry((minute, message, 0, 0)).or_default() += 1;
     let mut seen = BTreeSet::new();
     for (attribute, value) in signalling_attributes(event, causes) {
@@ -841,6 +901,11 @@ fn validate(
         ));
     }
     let message = text(object, "message", MAX_MESSAGE_CHARS, true)?;
+    if message.as_deref().and_then(message_label) != message.as_deref() {
+        return Err(invalid(
+            "`message` must be a message name without address, identity or flow suffix",
+        ));
+    }
     let attribute = match object.get("attribute") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) if ATTRIBUTES.contains(&name.as_str()) => Some(name.clone()),
@@ -1123,6 +1188,35 @@ mod tests {
                 {"name": "UnsupportedSbiOperation", "count": 2, "attributes": []}
             ])
         );
+    }
+
+    /// 2.58.0-r2 (réserve CLAUDE1 #14 7446732520) — l'index est borné :
+    /// une session de plus de `MAX_SESSION_ROWS` lignes, ou qui ferait
+    /// dépasser `MAX_INDEX_ROWS`, n'est pas admise ; une session remplacée
+    /// rend ses lignes. Une définition dont le message porte une adresse ou
+    /// un suffixe de flux est refusée.
+    #[test]
+    fn user_kpi_index_is_bounded_and_definitions_name_plain_messages_2_58_0_r2() {
+        assert_eq!(admit(0, 0, MAX_SESSION_ROWS), Some(MAX_SESSION_ROWS));
+        assert_eq!(admit(0, 0, MAX_SESSION_ROWS + 1), None);
+        assert_eq!(admit(MAX_INDEX_ROWS - 10, 0, 11), None);
+        assert_eq!(admit(MAX_INDEX_ROWS - 10, 0, 10), Some(MAX_INDEX_ROWS));
+        assert_eq!(admit(MAX_INDEX_ROWS, 100, 50), Some(MAX_INDEX_ROWS - 50));
+        for message in [
+            "UnsupportedSbiOperation [conn=10.45.0.7:7777-10.45.0.9:29510/stream=3]",
+            "EchoRequest 10.45.0.7",
+            "Probe fe80::1",
+        ] {
+            let body = json!({"name": "SBI", "interface": "SBI", "message": message});
+            assert_eq!(
+                validate(&body, false, None).unwrap_err().status,
+                400,
+                "{message}"
+            );
+        }
+        let plain = json!({"name": "SBI", "interface": "SBI",
+                           "message": "HpackContextUnavailable:POST"});
+        assert!(validate(&plain, false, None).is_ok());
     }
 
     /// 2.58.0 — le magasin : création, lecture par rôle, révision, et

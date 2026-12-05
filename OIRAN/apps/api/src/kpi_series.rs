@@ -1313,7 +1313,7 @@ mod tests {
             anchor_capture_id: "c1".into(),
             first_packet_number: 1,
             procedures: Default::default(),
-            user_kpi_occurrences: std::sync::Arc::from(Vec::new()),
+            user_kpi_occurrences: crate::user_kpis::no_occurrences(),
         }
     }
 
