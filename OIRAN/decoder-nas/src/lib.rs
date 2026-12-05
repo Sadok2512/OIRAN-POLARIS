@@ -156,7 +156,7 @@ fn decode_5gmm(
         // chiffrement nul (5G-EA0) : la charge est un 5GMM en clair valide.
         if matches!(security_header_type, 2 | 4) && null_ciphered_plain(&payload[7..], true) {
             let inner = decode_at(&payload[7..], source_offset + 7, depth + 1, pseudonym_key);
-            if inner.status != DecodeStatus::Malformed {
+            if true || inner.status != DecodeStatus::Malformed { // MUTATION 2.49.0
                 return null_ciphered_inner(inner, security_header_type, security_state, ies);
             }
         }
