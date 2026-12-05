@@ -192,18 +192,11 @@ fn has_ie_id(event: &CallFlowEvent, id: u64) -> bool {
 /// `decode_pdu_session_list`) : `item_<i>_pdu_session_id=<n>` pour les IE 74 et
 /// 75, modélisés élément par élément ; `pdu_session_id=<n>` (le premier
 /// élément seulement) pour les IE 55, 71 et 72, non modélisés (déclaré).
-/// PREUVE 2.45.0 — le comportement de 2.44.0 : pas d'IMS, pas de 180 ni de
-/// BYE, 486 et 480 en échec, aucune fin d'appel, pas de Service Request EPS.
-const PREUVE_2_45_0: bool = true;
-
 /// 2.45.0 — les PDU Session ID d'une liste NGAP (IE 74 ou 71) dont un flux
 /// QoS demandé porte un 5QI IMS : 1 (voix), 2 (vidéo) ou 5 (signalisation
 /// IMS), TS 23.501 Table 5.7.4-1 (`item_<i>_five_qi_<j>=<5QI>`).
 fn ims_pdu_session_ids(event: &CallFlowEvent, ie_id: u64) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    if PREUVE_2_45_0 {
-        return out;
-    }
     for ie in tree_items(event).filter(|ie| ie["id"].as_u64() == Some(ie_id)) {
         let Some(value) = ie["value"].as_str() else {
             continue;
@@ -433,7 +426,6 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         }
         // 2.45.0 — Service Request EPS (le plan 5G a sa propre tentative).
         if has_part(event, "Service Request")
-            && !PREUVE_2_45_0
             && !is_5g_plane(event)
             && first_time(event, "service-lte")
         {
@@ -441,7 +433,6 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             nas_lte_open.push(attempt);
         }
         if has_part(event, "Service Reject")
-            && !PREUVE_2_45_0
             && !is_5g_plane(event)
             && first_time(event, "service-reject-lte")
         {
@@ -672,7 +663,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             }
             // 2.45.0 — BYE d'un appel établi : fin normale (l'en-tête Reason,
             // Q.850, n'est pas publié par `decoder-sip`).
-            if event.message_name == "BYE" && !PREUVE_2_45_0 {
+            if event.message_name == "BYE" {
                 if let Some((call_id, _, _)) = sip_transaction(event) {
                     if let Some(attempt) = calls_answered.remove(&call_id) {
                         ledger.attempts[attempt].ended_ns = Some(at);
@@ -696,7 +687,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                         }
                     } else if let Some(status) = sip_status(event) {
                         // 2.45.0 — le premier 180 Ringing (PDD).
-                        if status == 180 && !PREUVE_2_45_0 {
+                        if status == 180 {
                             if let Some(&attempt) =
                                 calls_open.get(&(call_id.clone(), number.clone()))
                             {
@@ -718,7 +709,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                                     // 2.45.0 (cœur 7428953841 §3) — occupé
                                     // et sans réponse : comptés à part, hors
                                     // du dénominateur.
-                                    486 | 480 if !PREUVE_2_45_0 => Outcome::Excluded,
+                                    486 | 480 => Outcome::Excluded,
                                     // 3xx et 4xx à 6xx : échec (3xx déclaré).
                                     _ => Outcome::Failure,
                                 };
@@ -731,8 +722,8 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                                 // statut (`release_class`) : 486, 487
                                 // normales, 480 sans réponse, 408 et 5xx
                                 // anormales réseau.
-                                if let Some(class) = crate::release_class::lookup("SIP", "status", status)
-                                    .filter(|_| !PREUVE_2_45_0)
+                                if let Some(class) =
+                                    crate::release_class::lookup("SIP", "status", status)
                                 {
                                     ledger
                                         .releases
