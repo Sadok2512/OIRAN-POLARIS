@@ -167,9 +167,19 @@ fn label(value: &str) -> bool {
     value.chars().count() <= 60 && !value.chars().any(char::is_control) && !text_has_identity(value)
 }
 fn color(value: &str) -> bool {
-    value.len() == 7
+    member(
+        value,
+        &[
+            "kpi-accent",
+            "chart-1",
+            "chart-2",
+            "chart-3",
+            "chart-4",
+            "chart-5",
+        ],
+    ) || (value.len() == 7
         && value.starts_with('#')
-        && value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+        && value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
 }
 fn uuid(value: &str) -> bool {
     value.len() == 36
@@ -184,6 +194,8 @@ fn uuid(value: &str) -> bool {
 fn unit(kpi: &str) -> &'static str {
     if kpi.ends_with("_ratio") {
         "%"
+    } else if kpi.ends_with("_ms") {
+        "ms"
     } else {
         "sessions"
     }

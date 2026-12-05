@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.42.2
+
+- Validate millisecond axes separately from counts and accept approved graph palette tokens.
+
 ## oiran-api 2.42.1
 
 - Persist and validate direct-edit dashboard graph series, axes, layout, time ranges, thresholds, and display options in the existing dashboard store.
