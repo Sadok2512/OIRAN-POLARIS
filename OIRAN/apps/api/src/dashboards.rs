@@ -1100,6 +1100,24 @@ mod visual_contract_tests {
     }
 
     #[test]
+    fn visual_graph_display_settings_round_trip() {
+        let options = [
+            ("xGrid", true),
+            ("showThresholds", false),
+            ("seriesLabels", true),
+            ("showCurrent", true),
+        ];
+        for (field, value) in options {
+            let mut input = widget();
+            input["graph"][field] = json!(value);
+            let validated = validate_widget(&input).expect(field);
+            assert_eq!(validated["graph"][field], json!(value));
+            input["graph"][field] = json!("invalid");
+            assert!(validate_widget(&input).is_err(), "{field} accepts a non-Boolean");
+        }
+    }
+
+    #[test]
     fn visual_widgets_persist_and_old_client_cannot_erase_them() {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!("oiran-visual-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));

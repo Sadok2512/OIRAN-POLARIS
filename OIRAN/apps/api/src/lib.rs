@@ -13246,6 +13246,36 @@ mod tests {
     /// l'Operator sur le tableau partagé de l'Administrator donne 403 et ne
     /// change rien.
     #[tokio::test]
+    async fn dashboard_delete_requires_permission_csrf_and_current_revision() {
+        let app = router(dashboards_state("dashboard-delete"), None);
+        let created = app.clone().oneshot(dashboard_write(
+            "POST", "/api/v1/dashboards", "test-admin-token",
+            dashboard_fixture("Delete candidate", "shared"),
+        )).await.unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let document = json_body(created).await;
+        let id = document["data"]["id"].as_str().unwrap();
+        let uri = format!("/api/v1/dashboards/{id}");
+        let no_csrf = Request::builder().method("DELETE").uri(&uri)
+            .header(header::AUTHORIZATION, "Bearer test-admin-token")
+            .body(Body::from(r#"{"revision":1}"#)).unwrap();
+        assert_eq!(app.clone().oneshot(no_csrf).await.unwrap().status(), StatusCode::FORBIDDEN);
+        for (token, revision, status) in [
+            ("test-operator-token", 1, StatusCode::FORBIDDEN),
+            ("test-admin-token", 99, StatusCode::CONFLICT),
+            ("test-admin-token", 1, StatusCode::OK),
+            ("test-admin-token", 1, StatusCode::NOT_FOUND),
+        ] {
+            let response = app.clone().oneshot(dashboard_write(
+                "DELETE", &uri, token, json!({"revision":revision}),
+            )).await.unwrap();
+            assert_eq!(response.status(), status);
+        }
+        let hidden = app.oneshot(operator_get(&uri)).await.unwrap();
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn operator_cannot_rewrite_an_administrator_dashboard_2_41_2() {
         let app = router(dashboards_state("dashboards-owner"), None);
         let created = app
