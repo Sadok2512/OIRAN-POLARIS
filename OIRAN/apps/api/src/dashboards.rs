@@ -1081,6 +1081,25 @@ mod visual_contract_tests {
     }
 
     #[test]
+    fn visual_axes_reject_counts_mixed_with_milliseconds() {
+        let mut graph = widget();
+        graph["graph"]["series"].as_array_mut().unwrap().truncate(2);
+        graph["graph"]["series"][1]["kpi"] = json!("kpi.pdu.setup_ms");
+        assert_eq!(validate_widget(&graph).unwrap_err().status, 400);
+        graph["graph"]["series"][1]["axis"] = json!("right");
+        assert!(validate_widget(&graph).is_ok());
+    }
+
+    #[test]
+    fn visual_palette_accepts_tokens_and_rejects_unknown_names() {
+        let mut graph = widget();
+        graph["graph"]["series"][0]["color"] = json!("kpi-accent");
+        assert!(validate_widget(&graph).is_ok());
+        graph["graph"]["series"][0]["color"] = json!("untrusted-token");
+        assert!(validate_widget(&graph).is_err());
+    }
+
+    #[test]
     fn visual_widgets_persist_and_old_client_cannot_erase_them() {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!("oiran-visual-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
