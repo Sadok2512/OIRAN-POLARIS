@@ -8763,9 +8763,12 @@ mod tests {
         let last_of = |k: usize| interleaved.iter().rposition(|e| owner.get(&e.event_id) == Some(&k)).unwrap();
         assert!(first_of(4) < last_of(0), "les cinq dialogues se recouvrent");
         let result = run(&interleaved, None, &truth);
+        // 2.54.0-r2 (banc ANR1 #14 7444723760) — + 2 par trace : les deux 5GSM
+        // d'établissement lisibles en NEA0 depuis `decoder-nas` 0.4.7 ; les
+        // trois compteurs d'erreur restent à zéro.
         assert_eq!(
             result.iter().map(|r| (r.0, r.1, r.2, r.3)).collect::<Vec<_>>(),
-            [(72, 0, 0, 0), (70, 0, 0, 0), (69, 0, 0, 0), (71, 0, 0, 0), (66, 0, 0, 0)]
+            [(74, 0, 0, 0), (72, 0, 0, 0), (71, 0, 0, 0), (73, 0, 0, 0), (68, 0, 0, 0)]
         );
 
         // Cas 2 et 3 — rejeu avec les abonnés décalés d'un rang.
@@ -8835,7 +8838,8 @@ mod tests {
             seeded.iter().map(|r| r.0).collect::<Vec<_>>(),
             witness.iter().map(|r| r.0).collect::<Vec<_>>()
         );
-        assert_eq!(witness.iter().map(|r| r.0).collect::<Vec<_>>(), [66, 72, 70, 69, 71]);
+        // 2.54.0-r2 (banc ANR1 #14 7444723760) — les mêmes comptes + 2, décalés d'un abonné.
+        assert_eq!(witness.iter().map(|r| r.0).collect::<Vec<_>>(), [68, 74, 72, 71, 73]);
         // L'abonné dont l'ancien contexte UE est repris avant son propre
         // enregistrement voit son état périmé oublié.
         assert_eq!(seeded[0].4, 1);

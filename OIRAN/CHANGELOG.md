@@ -4,6 +4,12 @@
 
 Stacked on 2.53.0 (`32d267f`).
 
+**-r2** (ANR1 bench of 2.49.0-r2 FAIL #14 7444723760): the guard `simultaneous_traces_and_reassigned_identifiers_never_cross_subscribers_2_21_129` has two more per-trace counts, which the first panic hid. Both gain + 2 per trace, the two 5GSM establishment events readable under NEA0:
+- interleaved dialogues: `[(74,0,0,0), (72,0,0,0), (71,0,0,0), (73,0,0,0), (68,0,0,0)]`;
+- the replay shifted by one subscriber: `[68, 74, 72, 71, 73]`.
+
+Its foreign, missing and exposed counters stay at zero. The fix is made at the top of the train, the only version to pose. **Declared**: 2.49.0-r2 to 2.53.0 keep the old counts, so they fail this guard on their own.
+
 **Defect inherited from 2.42.2, revealed by the 2.52.0-r2 merge**: `visual::unit()` knew only `_ratio` (%), `_ms` (ms) and counts. The train's `KPI_IDS` also serve `kpi.sessions.duration_s` and `kpi.call.duration_s` (seconds) and `kpi.transport.tcp.zero_window_per_flow` (a mean per flow). Each could share an axis with `kpi.sessions.total`: the same defect as FAIL #13 7441104682.
 
 **Fix**:
