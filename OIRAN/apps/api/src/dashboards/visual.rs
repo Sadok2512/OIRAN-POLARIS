@@ -1,0 +1,303 @@
+use super::{invalid, text_has_identity, DashboardError};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashSet;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Visual {
+    time: Option<Range>,
+    aggregation: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+enum Range {
+    Global,
+    Relative {
+        minutes: f64,
+        zone: String,
+    },
+    Absolute {
+        from: String,
+        to: String,
+        zone: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Graph {
+    id: String,
+    legacy_step: Option<u64>,
+    series: Vec<Series>,
+    kind: String,
+    axes: Axes,
+    time: Range,
+    aggregation: String,
+    #[serde(rename = "showTitle")]
+    _show_title: bool,
+    #[serde(rename = "legend")]
+    _legend: bool,
+    #[serde(rename = "grid")]
+    _grid: bool,
+    #[serde(rename = "tooltip")]
+    _tooltip: bool,
+    thresholds: Vec<Threshold>,
+    #[serde(rename = "xLabels")]
+    _x_labels: Option<bool>,
+    x_ticks: Option<u8>,
+    x_format: Option<String>,
+    background: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Series {
+    id: String,
+    kpi: String,
+    alias: String,
+    color: String,
+    kind: String,
+    axis: String,
+    #[serde(rename = "visible")]
+    _visible: bool,
+    dash: String,
+    width: f64,
+    opacity: f64,
+    point_size: f64,
+    point_shape: String,
+    bar_width: f64,
+    aggregation: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Axes {
+    left: Axis,
+    right: Axis,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Axis {
+    title: String,
+    min: Option<f64>,
+    max: Option<f64>,
+    decimals: u8,
+    logarithmic: bool,
+    #[serde(rename = "enabled")]
+    _enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Threshold {
+    value: f64,
+    label: String,
+    color: String,
+    axis: String,
+    dash: String,
+}
+
+fn member(value: &str, allowed: &[&str]) -> bool {
+    allowed.contains(&value)
+}
+
+fn aggregation(value: &str, allow_global: bool) -> bool {
+    member(value, &["15m", "1h", "1d", "1w", "1M"]) || allow_global && value == "global"
+}
+
+fn zone(value: &str) -> bool {
+    member(value, &["UTC", "local"])
+}
+
+// JS writes canonical ISO-8601 UTC strings with millisecond precision.
+fn timestamp(value: &str) -> bool {
+    let b = value.as_bytes();
+    if b.len() != 24
+        || ![4, 7, 10, 13, 16, 19, 23]
+            .into_iter()
+            .zip(b"--T::.Z")
+            .all(|(i, c)| b[i] == *c)
+    {
+        return false;
+    }
+    let digits = |start: usize, end: usize| {
+        let span = &b[start..end];
+        span.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| span.iter().fold(0u32, |n, d| n * 10 + u32::from(*d - b'0')))
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second), Some(_)) = (
+        digits(0, 4),
+        digits(5, 7),
+        digits(8, 10),
+        digits(11, 13),
+        digits(14, 16),
+        digits(17, 19),
+        digits(20, 23),
+    ) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
+    };
+    day > 0 && day <= days && hour < 24 && minute < 60 && second < 60
+}
+
+impl Range {
+    fn valid(&self, allow_global: bool) -> bool {
+        match self {
+            Self::Global => allow_global,
+            Self::Relative { minutes, zone: z } => (1.0..=525_600.0).contains(minutes) && zone(z),
+            Self::Absolute { from, to, zone: z } => {
+                timestamp(from) && timestamp(to) && from < to && zone(z)
+            }
+        }
+    }
+}
+
+fn label(value: &str) -> bool {
+    value.chars().count() <= 60 && !value.chars().any(char::is_control) && !text_has_identity(value)
+}
+fn color(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+}
+fn uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+fn unit(kpi: &str) -> &'static str {
+    if kpi.ends_with("_ratio") {
+        "%"
+    } else {
+        "sessions"
+    }
+}
+fn axis(value: &str) -> bool {
+    member(value, &["left", "right"])
+}
+fn dash(value: &str) -> bool {
+    member(value, &["solid", "dashed", "dotted"])
+}
+
+impl Axis {
+    fn valid(&self) -> bool {
+        label(&self.title)
+            && self.decimals <= 6
+            && (!self.logarithmic
+                || self.min.map_or(true, |value| value > 0.0)
+                    && self.max.map_or(true, |value| value > 0.0))
+            && self.min.zip(self.max).map_or(true, |(min, max)| min < max)
+    }
+}
+
+pub(super) fn validate_visual(value: &Value) -> Result<(), DashboardError> {
+    let visual: Visual = serde_json::from_value(value.clone())
+        .map_err(|_| invalid("invalid dashboard visual configuration"))?;
+    if !visual.time.map_or(true, |time| time.valid(false))
+        || !visual.aggregation.map_or(true, |v| aggregation(&v, false))
+    {
+        return Err(invalid("invalid dashboard time or aggregation"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_graph(value: &Value, primary: &str) -> Result<(), DashboardError> {
+    let graph: Graph = serde_json::from_value(value.clone())
+        .map_err(|_| invalid("invalid visual graph configuration"))?;
+    if !uuid(&graph.id)
+        || !graph
+            .legacy_step
+            .map_or(true, |step| (60..=31_536_000).contains(&step))
+        || graph.series.len() > 12
+        || graph.thresholds.len() > 8
+        || !graph.x_ticks.map_or(true, |v| (2..=10).contains(&v))
+        || !graph
+            .x_format
+            .as_deref()
+            .map_or(true, |v| member(v, &["date-time", "time"]))
+        || !graph
+            .background
+            .as_deref()
+            .map_or(true, |v| member(v, &["panel", "workspace"]))
+        || !graph.time.valid(true)
+        || !aggregation(&graph.aggregation, true)
+        || !graph.axes.left.valid()
+        || !graph.axes.right.valid()
+    {
+        return Err(invalid("invalid visual graph limits or axes"));
+    }
+    if graph.series.first().map_or("", |s| s.kpi.as_str()) != primary {
+        return Err(invalid("visual graph primary KPI mismatch"));
+    }
+    let mut ids = HashSet::new();
+    let mut left = HashSet::new();
+    let mut right = HashSet::new();
+    for s in &graph.series {
+        if !uuid(&s.id)
+            || !ids.insert(&s.id)
+            || !crate::kpi_series::KPI_IDS.contains(&s.kpi.as_str())
+            || !label(&s.alias)
+            || !color(&s.color)
+            || !axis(&s.axis)
+            || !dash(&s.dash)
+            || !member(&s.kind, &["line", "bar", "points", "area", "line-points"])
+            || !member(&s.point_shape, &["circle", "square"])
+            || !(1.0..=6.0).contains(&s.width)
+            || !(0.05..=1.0).contains(&s.opacity)
+            || !(1.0..=12.0).contains(&s.point_size)
+            || !(0.1..=1.0).contains(&s.bar_width)
+            || !s
+                .aggregation
+                .as_deref()
+                .map_or(true, |v| aggregation(v, false))
+        {
+            return Err(invalid("invalid visual graph series"));
+        }
+        if s.axis == "left" {
+            left.insert(unit(&s.kpi));
+        } else {
+            right.insert(unit(&s.kpi));
+        }
+    }
+    let causes = graph.series.iter().any(|s| s.kpi == "kpi.causes.top");
+    let kind_ok = if causes {
+        graph.series.len() == 1 && member(&graph.kind, &["pie", "donut", "table"])
+    } else {
+        member(&graph.kind, &["cartesian", "table"])
+            || graph.series.len() == 1
+                && (member(&graph.kind, &["card", "histogram"])
+                    || graph.kind == "gauge" && unit(primary) == "%")
+    };
+    if !kind_ok
+        || left.len() > 1
+        || right.len() > 1
+        || graph.thresholds.iter().any(|t| {
+            !t.value.is_finite()
+                || !label(&t.label)
+                || !axis(&t.axis)
+                || !color(&t.color)
+                || !dash(&t.dash)
+        })
+    {
+        return Err(invalid(
+            "incompatible visual graph type, units or thresholds",
+        ));
+    }
+    Ok(())
+}

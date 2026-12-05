@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.42.1
+
+- Persist and validate direct-edit dashboard graph series, axes, layout, time ranges, thresholds, and display options in the existing dashboard store.
+
 ## oiran-api 2.42.0 / live-probe 0.8.3 — last UE event on /health, owned bytes and segment budget on /metrics (cœur OIRAN-POLARIS #13 7426477612; ANR2 7426443937; contract CLAUDE2 7426455292; CLAUDE1 7426477282)
 
 Stacked on 2.41.4 (`4650101`, in service); 2.41.5 (test only, `98709fc`) is not in this chain.
