@@ -266,6 +266,36 @@ fn has_ie_id(event: &CallFlowEvent, id: u64) -> bool {
 /// `decode_pdu_session_list`) : `item_<i>_pdu_session_id=<n>` pour les IE 74 et
 /// 75, modélisés élément par élément ; `pdu_session_id=<n>` (le premier
 /// élément seulement) pour les IE 55, 71 et 72, non modélisés (déclaré).
+/// 2.48.0 (CLAUDE1 OIRAN-POLARIS #13 7435817580) — l'issue d'un Service
+/// Request 5G portée par un event NAS 5GMM : Service Accept en succès,
+/// Service Reject en échec. `decoder-nas` avant 0.4.6 nommait 0x4d (Reject)
+/// « Service Accept » et 0x4e (Accept) « Service Reject » : ses noms sont lus
+/// inversés. Le parent NGAP au nom composé ne compte pas.
+fn fiveg_service_outcome(event: &CallFlowEvent) -> Option<Outcome> {
+    // PREUVE 2.48.0 — le comportement de 2.47.0 : tout « Service Reject »
+    // du plan 5G ferme en échec, aucun Accept n'est lu.
+    if is_5g_plane(event) && has_part(event, "Service Reject") {
+        return Some(Outcome::Failure);
+    }
+    if true {
+        return None;
+    }
+    let swapped = event.decoder_name == "decoder-nas"
+        && crate::ie_tree::version_below(&event.decoder_version, (0, 4, 6));
+    let (accept, reject) = if swapped {
+        (Outcome::Failure, Outcome::Success)
+    } else {
+        (Outcome::Success, Outcome::Failure)
+    };
+    if has_part(event, "Service Accept") {
+        Some(accept)
+    } else if has_part(event, "Service Reject") {
+        Some(reject)
+    } else {
+        None
+    }
+}
+
 /// 2.46.0 — le Service Request EPS court (en-tête de sécurité 12) : nommé
 /// « EPS Service Request » et porteur de l'IE « EPS Service Request body »
 /// (`decoder-nas`). Avant 0.4.5, le Service Reject (0x4e) était publié sous
@@ -548,23 +578,25 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 close(&mut ledger, attempt, Outcome::Success, at);
             }
         }
-        for (name, kind_is) in [("Registration Reject", true), ("Service Reject", false)] {
-            if has_part(event, name)
-                && (kind_is || is_5g_plane(event))
-                && first_time(
-                    event,
-                    if kind_is {
-                        "registration-reject"
-                    } else {
-                        "service-reject"
-                    },
-                )
-            {
-                if let Some(position) = nas5g_open.iter().rposition(|&i| {
-                    matches!(ledger.attempts[i].kind, ProcedureKind::Registration { .. }) == kind_is
-                }) {
+        if has_part(event, "Registration Reject") && first_time(event, "registration-reject") {
+            if let Some(position) = nas5g_open.iter().rposition(|&i| {
+                matches!(ledger.attempts[i].kind, ProcedureKind::Registration { .. })
+            }) {
+                let attempt = nas5g_open.remove(position);
+                close(&mut ledger, attempt, Outcome::Failure, at);
+            }
+        }
+        // 2.48.0 (CLAUDE1 OIRAN-POLARIS #13 7435817580) — l'issue d'un Service
+        // Request 5G, lue sur l'event NAS-5GMM seul (avant `decoder-nas`
+        // 0.4.6, Accept et Reject étaient inversés).
+        if let Some(outcome) = fiveg_service_outcome(event) {
+            if first_time(event, "service-outcome") {
+                if let Some(position) = nas5g_open
+                    .iter()
+                    .rposition(|&i| ledger.attempts[i].kind == ProcedureKind::ServiceRequest)
+                {
                     let attempt = nas5g_open.remove(position);
-                    close(&mut ledger, attempt, Outcome::Failure, at);
+                    close(&mut ledger, attempt, outcome, at);
                 }
             }
         }
@@ -1931,5 +1963,61 @@ pub(crate) mod tests {
                 "{bye:?}"
             );
         }
+    }
+
+    /// 2.48.0 (CLAUDE1 OIRAN-POLARIS #13 7435817580) — l'issue d'un Service
+    /// Request 5G : un Service Accept réussit, un Service Reject échoue, lus
+    /// sur l'event NAS-5GMM ; publiés par `decoder-nas` avant 0.4.6, leurs
+    /// noms sont inversés (même issue réelle) ; un parent NGAP composé ne
+    /// ferme rien.
+    #[test]
+    fn fiveg_service_outcome_reads_the_published_names_2_48_0() {
+        let nas = |at: i128, packet: u64, name: &str, version: &str| {
+            let mut event = ev(at, packet, "NAS-5GMM", name, json!([]));
+            event.decoder_name = "decoder-nas".into();
+            event.decoder_version = version.into();
+            event
+        };
+        let outcome = |closing: CallFlowEvent| {
+            outcomes(
+                &build_ledger(&[
+                    ev(SECOND, 1, "NAS-5GMM", "Service Request", json!([])),
+                    closing,
+                ]),
+                ProcedureKind::ServiceRequest,
+            )
+        };
+        use Outcome::{Failure, Pending, Success};
+        // L'accept réel (0x4e) : « Service Reject » en 0.4.5, « Service
+        // Accept » en 0.4.6.
+        assert_eq!(
+            outcome(nas(2 * SECOND, 2, "Service Reject", "0.4.5")),
+            vec![Success]
+        );
+        assert_eq!(
+            outcome(nas(2 * SECOND, 2, "Service Accept", "0.4.6")),
+            vec![Success]
+        );
+        // Le reject réel (0x4d) : « Service Accept » en 0.4.5, « Service
+        // Reject » en 0.4.6.
+        assert_eq!(
+            outcome(nas(2 * SECOND, 2, "Service Accept", "0.4.5")),
+            vec![Failure]
+        );
+        assert_eq!(
+            outcome(nas(2 * SECOND, 2, "Service Reject", "0.4.6")),
+            vec![Failure]
+        );
+        assert_eq!(
+            outcome(ev(
+                2 * SECOND,
+                2,
+                "NGAP",
+                "uplinkNASTransport · Service Reject",
+                json!([])
+            )),
+            vec![Pending],
+            "le parent NGAP composé ne ferme rien"
+        );
     }
 }

@@ -265,6 +265,9 @@ fn parse_5gmm_body(
             }
             parse_optional_tlvs(msg, &payload[6 + len..], 6 + len);
         }
+        // 0.4.6 (Analyzer 2.48.0, CLAUDE1 OIRAN-POLARIS #13 7435817580) — le
+        // Service Reject 5GMM est 0x4d (TS 24.501 table 9.7.1 ; `tshark`
+        // nas_5gs.mm.message_type 77), pas 0x4e.
         0x44 | 0x4e | 0x59 => {
             if payload.len() < 4 {
                 return mark_truncated(msg, "mandatory 5GMM cause");
@@ -969,6 +972,11 @@ pub fn mm_name(mt: u8) -> (&'static str, &'static str) {
         0x45 | 0x47 => ("Deregistration Request", "DEREGISTRATION"),
         0x46 | 0x48 => ("Deregistration Accept", "DEREGISTRATION"),
         0x4c => ("Service Request", "SERVICE"),
+        // 0.4.6 (CLAUDE1 OIRAN-POLARIS #13 7435817580) — TS 24.501 table
+        // 9.7.1 (`tshark` nas_5gs.mm.message_type 77, 78) : 0x4d Service
+        // Reject, 0x4e Service Accept. Jusqu'à 0.4.5, les deux étaient
+        // inversés.
+        // PREUVE 0.4.6 — la table de 0.4.5.
         0x4d => ("Service Accept", "SERVICE"),
         0x4e => ("Service Reject", "SERVICE"),
         0x54 => ("Configuration Update Command", "CONFIGURATION_UPDATE"),
@@ -2216,6 +2224,30 @@ mod tests {
             .information_elements
             .iter()
             .all(|ie| ie.name != "ESM cause"));
+    }
+
+    /// 0.4.6 (Analyzer 2.48.0, CLAUDE1 OIRAN-POLARIS #13 7435817580) — 5GMM :
+    /// 0x4d Service Reject avec sa cause 5GMM, 0x4e Service Accept sans
+    /// cause (`tshark` 77, 78).
+    #[test]
+    fn fivegmm_service_reject_and_accept_0_4_6() {
+        assert_eq!(mm_name(0x4c).0, "Service Request");
+        assert_eq!(mm_name(0x4d).0, "Service Reject");
+        assert_eq!(mm_name(0x4e).0, "Service Accept");
+        let reject = decode(&[0x7e, 0x00, 0x4d, 0x16]);
+        assert_eq!(reject.message_name, "Service Reject");
+        let cause = reject
+            .information_elements
+            .iter()
+            .find(|ie| ie.name == "5GMM cause")
+            .expect("5GMM cause");
+        assert_eq!(cause.value.as_deref(), Some("22"));
+        let accept = decode(&[0x7e, 0x00, 0x4e]);
+        assert_eq!(accept.message_name, "Service Accept");
+        assert!(accept
+            .information_elements
+            .iter()
+            .all(|ie| ie.name != "5GMM cause"));
     }
 
     #[test]

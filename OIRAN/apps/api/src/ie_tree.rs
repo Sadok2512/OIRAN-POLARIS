@@ -323,7 +323,7 @@ pub(crate) fn needs_legacy_patch(decoder_name: &str, decoder_version: &str) -> b
 /// 2.35.0 (S4) — `version` < `floor`, en comparaison NUMÉRIQUE
 /// `major.minor.patch` (`"0.6.10"` n'est pas avant `"0.6.6"`). Une version
 /// illisible n'est jamais « avant » : rien n'est corrigé.
-fn version_below(version: &str, floor: (u64, u64, u64)) -> bool {
+pub(crate) fn version_below(version: &str, floor: (u64, u64, u64)) -> bool {
     let mut parts = version.trim().split('.').map(|part| {
         part.split(|character: char| !character.is_ascii_digit())
             .next()

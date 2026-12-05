@@ -405,10 +405,14 @@ impl TransportQuality {
                 self.dns_pending.entry(id).or_insert(at);
             }
         } else if !uplink && response {
+            // 0.15.1 (CLAUDE1 OIRAN-POLARIS #13 7435834473) — seule une
+            // réponse appariée à une requête vue compte : sinon le ratio
+            // réponses sans erreur / requêtes peut dépasser 1.
             if let Some(asked) = self.dns_pending.remove(&id) {
                 self.dns_answered += 1;
                 self.dns_response_time_ns += at - asked;
             }
+            // PREUVE 0.15.1 — toute réponse compte.
             if rcode & 0x0f == 0 {
                 self.dns_ok += 1;
             } else {
@@ -1215,5 +1219,62 @@ pub(crate) mod tests {
             !text.contains("example") && !text.contains("10.45.0.2"),
             "ni domaine ni IP en clair"
         );
+    }
+
+    /// 0.15.1 (CLAUDE1 OIRAN-POLARIS #13 7435834473) — une réponse DNS sans
+    /// requête vue (capture commencée entre les deux, doublon) ne compte ni
+    /// en succès ni en erreur : réponses sans erreur ≤ requêtes.
+    #[test]
+    fn unpaired_dns_answers_do_not_count_0_15_1() {
+        let key = PseudonymKey::from_bytes([0x5c; 32]);
+        let pool = |ip: &str| ip.starts_with("10.45.");
+        let mut aggregator = TrafficFlowAggregator::new();
+        let dns = |id: u16, response: bool| {
+            let mut message = id.to_be_bytes().to_vec();
+            message.extend(if response { [0x81, 0x80] } else { [0x01, 0x00] });
+            message.extend([0, 1, 0, 0, 0, 0, 0, 0]);
+            message
+        };
+        for (second, uplink, message) in [
+            (1, false, dns(0x0001, true)),
+            (2, true, dns(0x0002, false)),
+            (3, false, dns(0x0002, true)),
+            (4, false, dns(0x0002, true)),
+        ] {
+            let (source, source_port, destination, destination_port) = if uplink {
+                ("10.45.0.3", 40001, "192.0.2.53", 53)
+            } else {
+                ("192.0.2.53", 53, "10.45.0.3", 40001)
+            };
+            aggregator.observe(
+                L4::Udp,
+                source,
+                source_port,
+                destination,
+                destination_port,
+                40,
+                &message,
+                &timestamp(second),
+                &packet_reference(second as u64),
+                &key,
+                &pool,
+            );
+        }
+        let events = aggregator.finish("cap-n6", "N6", "0.15.1");
+        let value = |name: &str| {
+            events[0]
+                .information_elements
+                .iter()
+                .find(|ie| ie.name == name)
+                .and_then(|ie| ie.value.clone())
+        };
+        assert_eq!(value("dns_queries").as_deref(), Some("1"));
+        assert_eq!(
+            value("dns_ok").as_deref(),
+            Some("1"),
+            "la réponse appariée seule"
+        );
+        assert_eq!(value("dns_errors").as_deref(), Some("0"));
+        assert_eq!(value("dns_answered").as_deref(), Some("1"));
     }
 }
