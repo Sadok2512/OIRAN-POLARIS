@@ -193,7 +193,7 @@ fn kdf(key: &[u8; 32], fc: u8, parameters: &[&[u8]]) -> [u8; 32] {
     let mut input = vec![fc];
     for parameter in parameters {
         input.extend_from_slice(parameter);
-        input.extend_from_slice(&(parameter.len() as u16).to_be_bytes());
+        input.extend_from_slice(&(parameter.len() as u16).to_le_bytes()); // MUTATION 2.50.0
     }
     hmac_sha256(key, &input)
 }
