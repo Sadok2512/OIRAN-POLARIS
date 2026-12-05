@@ -32,6 +32,7 @@ impl Drop for SessionKey {
 }
 
 /// The 128-bit NAS ciphering key K_NASenc.
+#[derive(Clone)] // MUTATION 2.50.0
 pub struct NasEncKey([u8; 16]);
 
 impl Drop for NasEncKey {
