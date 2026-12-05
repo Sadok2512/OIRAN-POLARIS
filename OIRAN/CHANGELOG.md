@@ -2,7 +2,7 @@
 
 ## oiran-api 2.42.3-r2
 
-- Add permanent dashboard deletion using owner-role or administrator authorization, CSRF, revision checks, and the existing atomic store.
+- Delete dashboards from the active store using owner-role or administrator authorization, CSRF and revision checks. Before removal, atomically write a timestamped recovery record to the adjacent `dashboards.json.deleted` file (0600, inaccessible over HTTP). If recovery storage is unreadable or full, keep the active dashboard. Restore by recovering the individual record from that file into the active store during an authorized maintenance window. Never replace the entire active store from the recovery file.
 - Persist four optional Boolean graph fields: `xGrid` (vertical grid), `showThresholds` (threshold visibility), `seriesLabels` (series labels), and `showCurrent` (latest value). Existing dashboards can omit all four.
 - Guard the deletion route and graph display schema on 2.42.2, and replay a mutation that removes the deletion revision check.
 
