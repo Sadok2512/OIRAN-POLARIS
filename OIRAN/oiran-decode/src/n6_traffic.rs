@@ -356,7 +356,7 @@ impl TransportQuality {
                 None => self.highest_end[direction] = Some(end),
                 Some(highest) => {
                     // Comparaisons modulo 2^32 (RFC 9293 §3.4).
-                    if (segment.seq.wrapping_sub(highest) as i32) > 0 {
+                    if (segment.seq.wrapping_sub(highest) as i32) >= 0 { // MUTATION 2.47.0 — un segment en ordre compte hors ordre
                         // Le segment saute au-delà du prochain octet attendu.
                         self.out_of_order += 1;
                         self.highest_end[direction] = Some(end);
