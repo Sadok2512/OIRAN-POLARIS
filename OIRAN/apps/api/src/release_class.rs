@@ -234,7 +234,7 @@ pub const RELEASE_CAUSE_TABLE: &[ReleaseCauseRow] = &[
         "radio_network",
         21,
         "radio-connection-with-ue-lost",
-        AbnormalRadio,
+        Normal, // MUTATION 2.44.0 — classe inversée
     ),
     row(
         "NGAP",
