@@ -9,9 +9,6 @@ use event_schema::{
 
 pub mod nas_crypto;
 
-/// PREUVE 0.5.0 — le comportement de 0.4.7.
-const PREUVE_0_5_0: bool = true;
-
 use nas_crypto::{nas_decipher, NasCipher, NasEncKey};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -89,10 +86,6 @@ pub fn decode_deciphered(
     pseudonym_key: &PseudonymKey,
 ) -> NasMessage {
     let mut outer = decode_at(payload, 0, 0, pseudonym_key);
-    // PREUVE 0.5.0 — l'enveloppe telle quelle, comme en 0.4.7.
-    if PREUVE_0_5_0 {
-        return outer;
-    }
     if outer.status != DecodeStatus::EncryptedOrProtected || outer.message_type.is_some() {
         return outer;
     }
