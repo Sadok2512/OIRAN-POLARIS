@@ -1,5 +1,18 @@
 # Changelog
 
+## oiran-api 2.54.0 — dashboard graphs: seconds and means per flow are their own axis units, `*.by_cause` refused in a series (CLAUDE1 OIRAN-POLARIS #14 7444442744)
+
+Stacked on 2.53.0 (`32d267f`).
+
+**Defect inherited from 2.42.2, revealed by the 2.52.0-r2 merge**: `visual::unit()` knew only `_ratio` (%), `_ms` (ms) and counts. The train's `KPI_IDS` also serve `kpi.sessions.duration_s` and `kpi.call.duration_s` (seconds) and `kpi.transport.tcp.zero_window_per_flow` (a mean per flow). Each could share an axis with `kpi.sessions.total`: the same defect as FAIL #13 7441104682.
+
+**Fix**:
+- `_s` → `s` and `_per_flow` → `per_flow`. One unit per axis still applies, so a mixed axis gets 400.
+- **Same family, added**: `kpi.release.{nr,lte}.by_cause` serve a breakdown aggregated over the window (`releases_by_cause`), with no `points`. In a graph series they are refused (400): no graph draws them. A widget without a graph can still use them.
+- No served data changes, only what a graph may store.
+
+**Guard `visual_axes_separate_seconds_and_per_flow_from_counts_2_54_0`**: each of the three KPIs with a count on the same axis gives 400 and passes on the other axis; `by_cause` in a series gives 400. It is red on the proof `test/oiran-2.54.0-proof`. On the mutation branch `mut/oiran-2.54.0-seconds-as-counts` (`_s` counted as a count) it goes red too.
+
 ## oiran-api 2.53.0 / decoder-nas 0.7.1 — NAS session keys: no heap residue on table growth, BEARER frozen per UE (CLAUDE1 OIRAN-POLARIS #14 7444365699 remarks 1 and 2)
 
 Stacked on 2.52.0-r2 (`d515881`, production 2.42.2 merged in).

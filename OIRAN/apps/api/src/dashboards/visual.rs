@@ -191,14 +191,27 @@ fn uuid(value: &str) -> bool {
             }
         })
 }
+// 2.54.0 (CLAUDE1 OIRAN-POLARIS #14 7444442744) — the seconds (`_s`) and the
+// mean per flow (`_per_flow`) of `KPI_IDS` are their own units, like `_ms`
+// (2.42.2): none of them shares an axis with a count.
 fn unit(kpi: &str) -> &'static str {
     if kpi.ends_with("_ratio") {
         "%"
     } else if kpi.ends_with("_ms") {
         "ms"
+    } else if kpi.ends_with("_s") {
+        "s"
+    } else if kpi.ends_with("_per_flow") {
+        "per_flow"
     } else {
         "sessions"
     }
+}
+
+// 2.54.0 — a `*.by_cause` KPI serves a breakdown aggregated over the window
+// (`releases_by_cause`), not a series of points: no graph can draw it.
+fn plottable(kpi: &str) -> bool {
+    !kpi.ends_with(".by_cause")
 }
 fn axis(value: &str) -> bool {
     member(value, &["left", "right"])
@@ -264,6 +277,7 @@ pub(super) fn validate_graph(value: &Value, primary: &str) -> Result<(), Dashboa
         if !uuid(&s.id)
             || !ids.insert(&s.id)
             || !crate::kpi_series::KPI_IDS.contains(&s.kpi.as_str())
+            || !plottable(&s.kpi)
             || !label(&s.alias)
             || !color(&s.color)
             || !axis(&s.axis)
