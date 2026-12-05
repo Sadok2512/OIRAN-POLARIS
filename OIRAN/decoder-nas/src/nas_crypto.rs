@@ -16,7 +16,7 @@
 
 use event_schema::Sha256Hasher;
 
-/// A 256-bit NAS session key (K_SEAF or K_AMF in 5GS).
+/// A 256-bit NAS session key (K_SEAF or K_AMF in 5GS, K_ASME in EPS).
 pub struct SessionKey([u8; 32]);
 
 impl SessionKey {
@@ -80,6 +80,18 @@ pub fn k_amf_from_k_seaf(k_seaf: &SessionKey, supi_digits: &str, abba: &[u8]) ->
 /// — TS 33.501 A.8.
 pub fn k_nas_enc_5g(k_amf: &SessionKey, cipher: NasCipher) -> NasEncKey {
     let mut full = kdf(&k_amf.0, 0x69, &[&[0x01], &[cipher.identity()]]);
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&full[16..]);
+    wipe(&mut full);
+    NasEncKey(key)
+}
+
+/// 0.6.0 (Analyzer 2.51.0, Sadok 7438337637 §3) — EPS: K_NASenc = the 128
+/// least significant bits of KDF(K_ASME, FC 0x15, P0 = 0x01 « NAS-enc-alg »,
+/// P1 = algorithm identity) — TS 33.401 A.7. 128-EEA1/2/3 are the same
+/// algorithms as 128-NEA1/2/3 (TS 33.501 Annex D).
+pub fn k_nas_enc_eps(k_asme: &SessionKey, cipher: NasCipher) -> NasEncKey {
+    let mut full = kdf(&k_asme.0, 0x15, &[&[0x01], &[cipher.identity()]]);
     let mut key = [0u8; 16];
     key.copy_from_slice(&full[16..]);
     wipe(&mut full);
@@ -190,6 +202,10 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 /// KDF of TS 33.220 Annex B.2: HMAC-SHA-256(key, FC || P0 || L0 || … ).
 fn kdf(key: &[u8; 32], fc: u8, parameters: &[&[u8]]) -> [u8; 32] {
+    // PREUVE 0.6.0 — pas de dérivation EPS.
+    if crate::PREUVE_0_6_0 && fc == 0x15 {
+        return [0u8; 32];
+    }
     let mut input = vec![fc];
     for parameter in parameters {
         input.extend_from_slice(parameter);
@@ -774,6 +790,41 @@ mod tests {
             assert_eq!(data, hex(cipher_text), "{cipher:?}");
             nas_decipher(cipher, &key, 0x0105, 0, 1, &mut data);
             assert_eq!(data, vec![0x7e, 0x00, 0x54], "{cipher:?}");
+        }
+    }
+
+    /// 0.6.0 (§3) — EPS KDF vector: srsRAN_4G test_generate_k_nas (K_ASME →
+    /// K_NASenc for EEA0, K_NASint for 128-EIA1; 256-bit outputs). TS 33.401
+    /// publishes no test data for Annex A: interoperability vector,
+    /// declared. Then a fabricated TAU Complete (07 4a) round trip under
+    /// EEA1/2/3, NAS COUNT 0x0105, bearer 0, uplink, expected ciphertexts
+    /// from the independent Python reference.
+    #[test]
+    fn k_nas_enc_eps_matches_the_kdf_vector_and_round_trips_0_6_0() {
+        let k_asme = key32("d5ef4d8f33266902295d42f322a2f2cf11fb2ccc124c09b4d88d361597037990");
+        assert_eq!(
+            kdf(&k_asme.0, 0x15, &[&[0x01], &[0x00]]).to_vec(),
+            hex("cf7a27beab1e78bf5bb1f95b05829a72e4cf7fecbad4b8c37db4a190e119225c")
+        );
+        assert_eq!(
+            kdf(&k_asme.0, 0x15, &[&[0x02], &[0x01]]).to_vec(),
+            hex("b855871d17d4a717e931d9a6069c6e54b79408e243dd367dc8c6392295b3b451")
+        );
+        assert_eq!(
+            k_nas_enc_eps(&k_asme, NasCipher::Nea0).0.to_vec(),
+            hex("cf7a27beab1e78bf5bb1f95b05829a72e4cf7fecbad4b8c37db4a190e119225c")[16..].to_vec()
+        );
+        for (cipher, cipher_text) in [
+            (NasCipher::Nea1, "c4b8"),
+            (NasCipher::Nea2, "ecbd"),
+            (NasCipher::Nea3, "cc5c"),
+        ] {
+            let key = k_nas_enc_eps(&k_asme, cipher);
+            let mut data = vec![0x07, 0x4a];
+            nas_decipher(cipher, &key, 0x0105, 0, 0, &mut data);
+            assert_eq!(data, hex(cipher_text), "{cipher:?}");
+            nas_decipher(cipher, &key, 0x0105, 0, 0, &mut data);
+            assert_eq!(data, vec![0x07, 0x4a], "{cipher:?}");
         }
     }
 
