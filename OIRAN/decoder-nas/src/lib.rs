@@ -7,6 +7,13 @@ use event_schema::{
     TEMPORARY_IDENTITY_PSEUDO_DOMAIN,
 };
 
+pub mod nas_crypto;
+
+/// PREUVE 0.5.0 — le comportement de 0.4.7.
+const PREUVE_0_5_0: bool = true;
+
+use nas_crypto::{nas_decipher, NasCipher, NasEncKey};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SPECIFICATION: &str = "3GPP TS 24.501 Release 17 + 3GPP TS 24.301";
 pub const EPD_5GMM: u8 = 0x7e;
@@ -56,6 +63,81 @@ pub struct NasMessage {
 
 pub fn decode(payload: &[u8], pseudonym_key: &PseudonymKey) -> NasMessage {
     decode_at(payload, 0, 0, pseudonym_key)
+}
+
+/// 0.5.0 (Analyzer 2.50.0, Sadok OIRAN-POLARIS #13 7438337637 §2) — a NAS
+/// security context supplied in memory by the caller: the ciphering
+/// algorithm, K_NASenc, the receiver's NAS COUNT overflow estimate
+/// (TS 24.501 §4.4.3.1), the NAS bearer (0 for 3GPP access) and the
+/// direction (0 uplink, 1 downlink). Holds a borrowed key: no `Debug`.
+pub struct NasCipherContext<'a> {
+    pub cipher: NasCipher,
+    pub key: &'a NasEncKey,
+    pub overflow: u16,
+    pub bearer: u8,
+    pub direction: u8,
+}
+
+/// 0.5.0 — decodes a NAS message, deciphering a ciphered payload with the
+/// supplied context. The deciphered payload is kept only when it is a
+/// valid plain NAS message of the same family (same criterion as the null
+/// cipher of 0.4.7); otherwise the message stays « Protected … ». Integrity
+/// is not verified (NIA not implemented): the result is PARTIAL.
+pub fn decode_deciphered(
+    payload: &[u8],
+    context: &NasCipherContext<'_>,
+    pseudonym_key: &PseudonymKey,
+) -> NasMessage {
+    let mut outer = decode_at(payload, 0, 0, pseudonym_key);
+    // PREUVE 0.5.0 — l'enveloppe telle quelle, comme en 0.4.7.
+    if PREUVE_0_5_0 {
+        return outer;
+    }
+    if outer.status != DecodeStatus::EncryptedOrProtected || outer.message_type.is_some() {
+        return outer;
+    }
+    let (offset, fiveg) = match payload.first() {
+        Some(&EPD_5GMM) if payload.len() > 7 => (7, true),
+        Some(epd) if epd & 0x0f == EPD_EPS_MM && payload.len() > 6 => (6, false),
+        _ => return outer,
+    };
+    let count = (u32::from(context.overflow) << 8) | u32::from(payload[offset - 1]);
+    let mut plain = payload[offset..].to_vec();
+    nas_decipher(
+        context.cipher,
+        context.key,
+        count,
+        context.bearer,
+        context.direction,
+        &mut plain,
+    );
+    if null_ciphered_plain(&plain, fiveg) {
+        let inner = decode_at(&plain, offset, 1, pseudonym_key);
+        if inner.status != DecodeStatus::Malformed {
+            let ies = outer
+                .information_elements
+                .into_iter()
+                .filter(|ie| ie.name != "Ciphered NAS payload")
+                .collect();
+            return ciphered_inner(
+                inner,
+                outer.security_header_type,
+                outer.security_state,
+                ies,
+                &format!(
+                    "deciphered with a supplied NAS security context (NEA{})",
+                    context.cipher.identity()
+                ),
+                "deciphered",
+                "NAS integrity was not verified (NIA not implemented); payload deciphered with a supplied NAS security context",
+            );
+        }
+    }
+    outer.errors.push(
+        "deciphering with the supplied NAS security context did not yield a valid plain NAS message"
+            .into(),
+    );
+    outer
 }
 
 pub fn decode_with_offset(
@@ -1101,25 +1183,44 @@ fn null_ciphered_plain(inner: &[u8], fiveg: bool) -> bool {
 /// sécurité d'origine, IE « NAS ciphering » = chiffrement nul présumé,
 /// intégrité non vérifiée, statut partiel.
 fn null_ciphered_inner(
+    inner: NasMessage,
+    security_header_type: u8,
+    security_state: SecurityState,
+    ies: Vec<InformationElement>,
+) -> NasMessage {
+    ciphered_inner(
+        inner,
+        security_header_type,
+        security_state,
+        ies,
+        "null cipher presumed (5G-EA0 / 128-EEA0): the protected payload is a valid plain NAS message",
+        "null-presumed",
+        "NAS integrity was not verified because no authorized security context was supplied; null ciphering presumed from a valid plain payload",
+    )
+}
+
+/// 0.5.0 — the inner message of a ciphered envelope, read either as a null
+/// cipher (0.4.7) or deciphered with a supplied context.
+fn ciphered_inner(
     mut inner: NasMessage,
     security_header_type: u8,
     security_state: SecurityState,
     mut ies: Vec<InformationElement>,
+    how: &str,
+    tag: &str,
+    error: &str,
 ) -> NasMessage {
     inner.security_header_type = security_header_type;
     inner.security_state = security_state;
     ies.push(ie(
         "NAS ciphering",
         &[],
-        Some("null cipher presumed (5G-EA0 / 128-EEA0): the protected payload is a valid plain NAS message".into()),
+        Some(how.into()),
         DecodeStatus::Decoded,
     ));
     inner.information_elements.splice(0..0, ies);
-    inner.identifiers.push(nv("nas_ciphering", "null-presumed"));
-    inner.errors.push(
-        "NAS integrity was not verified because no authorized security context was supplied; null ciphering presumed from a valid plain payload"
-            .into(),
-    );
+    inner.identifiers.push(nv("nas_ciphering", tag));
+    inner.errors.push(error.into());
     if inner.status == DecodeStatus::Decoded {
         inner.status = DecodeStatus::Partial;
     }
@@ -2374,6 +2475,75 @@ mod tests {
         ciphered.extend(mac);
         ciphered.extend([0x07, 0x9c, 0x2d]);
         assert_eq!(decode(&ciphered).message_name, "Protected EPS EMM message");
+    }
+
+    /// 0.5.0 (Analyzer 2.50.0, Sadok OIRAN-POLARIS #13 7438337637 §2) —
+    /// fabricated capture only: a Configuration Update Command (7e0054)
+    /// ciphered under NEA1/2/3 with K_NASenc derived from the srsRAN K_AMF
+    /// test vector, NAS COUNT 0x0105, downlink. Deciphered with the right
+    /// context; « Protected » without a context, with a wrong overflow or a
+    /// wrong direction.
+    #[test]
+    fn decode_deciphered_reads_a_fabricated_capture_0_5_0() {
+        let mut k_amf = [0u8; 32];
+        k_amf.copy_from_slice(&hex(
+            "7d861852b42a86b596fe22c8f50b9b895a1e21716b61b8d122785e25bafc0d07",
+        ));
+        let k_amf = nas_crypto::SessionKey::from_bytes(k_amf);
+        for (identity, cipher_text) in [(1u8, "debc15"), (2, "4a3ffe"), (3, "73ab64")] {
+            let cipher = NasCipher::from_identity(identity).unwrap();
+            let key = nas_crypto::k_nas_enc_5g(&k_amf, cipher);
+            let mut payload = hex("7e021122334405");
+            payload.extend(hex(cipher_text));
+            assert_eq!(decode(&payload).message_name, "Protected 5GMM message");
+            let pseudonym_key = test_key();
+            let context = |overflow: u16, direction: u8| NasCipherContext {
+                cipher,
+                key: &key,
+                overflow,
+                bearer: 0,
+                direction,
+            };
+            let plain = decode_deciphered(&payload, &context(1, 1), &pseudonym_key);
+            assert_eq!(
+                plain.message_name, "Configuration Update Command",
+                "NEA{identity}"
+            );
+            assert_eq!(plain.status, DecodeStatus::Partial);
+            assert_eq!(
+                plain.security_state,
+                SecurityState::IntegrityProtectedCiphered
+            );
+            assert!(plain
+                .identifiers
+                .iter()
+                .any(|value| value.name == "nas_ciphering" && value.value == "deciphered"));
+            assert!(plain
+                .information_elements
+                .iter()
+                .any(|ie| ie.name == "NAS ciphering"
+                    && ie
+                        .value
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains(&format!("NEA{identity}"))));
+            assert!(!plain
+                .information_elements
+                .iter()
+                .any(|ie| ie.name == "Ciphered NAS payload"));
+            for (overflow, direction, why) in [(0, 1, "overflow"), (1, 0, "direction")] {
+                let wrong =
+                    decode_deciphered(&payload, &context(overflow, direction), &pseudonym_key);
+                assert_eq!(
+                    wrong.message_name, "Protected 5GMM message",
+                    "NEA{identity} {why}"
+                );
+                assert!(wrong
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("did not yield")));
+            }
+        }
     }
 
     #[test]
