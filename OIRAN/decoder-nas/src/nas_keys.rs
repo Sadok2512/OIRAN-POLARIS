@@ -314,7 +314,7 @@ fn learn_eps(state: &mut UeSecurity, payload: &[u8], downlink: bool) -> Option<u
         // Authentication Request: NAS KSI, RAND (16 octets), AUTN (LV).
         Some(0x52) if plain.len() >= 19 => {
             let mut rand = [0u8; 16];
-            rand.copy_from_slice(&plain[3..19]);
+            rand.copy_from_slice(&plain[2..18]); // MUTATION 2.55.0
             if state.rand != Some(rand) {
                 state.rand = Some(rand);
                 state.key = None;
