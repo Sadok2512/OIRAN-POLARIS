@@ -21,6 +21,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // 2.9.10 bump — count-preserving MALFORMED emission
 pub const SCHEMA_VERSION: &str = "IETF RFC 6733 + 3GPP TS 29.272";
 
+/// PREUVE 0.3.1 — le comportement de 0.3.0.
+const PREUVE_0_3_1: bool = true;
+
 #[derive(Default)]
 pub struct DiameterDecoder;
 
@@ -736,12 +739,32 @@ fn is_3gpp(avp: &DiameterAvp, code: u32) -> bool {
     avp.code == code && avp.vendor_id == Some(10415)
 }
 
+fn is_key_avp(avp: &DiameterAvp) -> bool {
+    // PREUVE 0.3.1 — SRES non retenu, comme en 0.3.0.
+    if PREUVE_0_3_1 && avp.code == 1454 {
+        return false;
+    }
+    avp.vendor_id == Some(10415)
+        && u16::try_from(avp.code)
+            .is_ok_and(|code| is_withheld_key_material("decoder-diameter", code))
+}
+
+/// 0.3.1 (Analyzer 2.56.0) — a grouped AVP keeps in its own value a copy of
+/// all its children's bytes: one that holds a key AVP, at any depth, holds
+/// the key too (Authentication-Info, E-UTRAN / UTRAN / GERAN-Vector).
+fn holds_key(avp: &DiameterAvp) -> bool {
+    // PREUVE 0.3.1 — l'empreinte d'un groupe est gardée, comme en 0.3.0.
+    if PREUVE_0_3_1 {
+        return false;
+    }
+    avp.children
+        .iter()
+        .any(|child| is_key_avp(child) || holds_key(child))
+}
+
 fn wipe_key_avps(avps: &mut [DiameterAvp]) {
     for avp in avps.iter_mut() {
-        let key = avp.vendor_id == Some(10415)
-            && u16::try_from(avp.code)
-                .is_ok_and(|code| is_withheld_key_material("decoder-diameter", code));
-        if key {
+        if is_key_avp(avp) || holds_key(avp) {
             for byte in avp.value.iter_mut() {
                 unsafe { std::ptr::write_volatile(byte, 0) };
             }
@@ -816,7 +839,13 @@ fn emit_avp(
         name: name.unwrap_or("Unknown AVP").into(),
         length: avp.value.len() as u32,
         value,
-        raw_sha256: Some(sha256_hex(&avp.value)),
+        // 0.3.1 — no digest of a grouped AVP that holds key material: it
+        // would be a digest of the key (event-schema 2.7.11 rule).
+        raw_sha256: if holds_key(avp) {
+            None
+        } else {
+            Some(sha256_hex(&avp.value))
+        },
         status: avp_status,
     });
     for child in &avp.children {
@@ -1014,6 +1043,48 @@ mod tests {
             &key,
         );
         assert_eq!(emm.message_name, "EMM Information");
+    }
+
+    /// 0.3.1 (Analyzer 2.56.0, CLAUDE1 OIRAN-POLARIS #14 7445645927) — a
+    /// GERAN-Vector (1416) keeps SRES (1454) and Kc (1453) withheld: length
+    /// only, no value, no SHA-256. Fabricated values only.
+    #[test]
+    fn geran_vector_sres_and_kc_are_withheld_0_3_1() {
+        let key = PseudonymKey::from_bytes([0x2e; 32]);
+        let sres = [0x61u8; 4];
+        let kc = [0x62u8; 8];
+        let mut vector = avp(1447, Some(10415), 0x40, &[0x5bu8; 16]);
+        vector.extend(avp(1454, Some(10415), 0x40, &sres));
+        vector.extend(avp(1453, Some(10415), 0x40, &kc));
+        let geran = avp(1416, Some(10415), 0x40, &vector);
+        let info = avp(1413, Some(10415), 0x40, &geran);
+        let bytes = message(318, false, 16777251, &info);
+        let (p, t) = fixtures();
+        let out = DiameterDecoder.decode(&input(&bytes, &p, &t, &key, "hss", "mme"));
+        let elements: Vec<&InformationElement> = out
+            .events
+            .iter()
+            .flat_map(|event| event.information_elements.iter())
+            .collect();
+        for code in [1453u16, 1454] {
+            let ie = elements
+                .iter()
+                .find(|ie| ie.id == Some(code))
+                .expect("AVP présent");
+            assert_eq!(ie.name, event_schema::KEY_MATERIAL_WITHHELD_IE_NAME);
+            assert!(ie.raw_sha256.is_none());
+        }
+        let text = format!("{:?}", out.events);
+        assert!(!text.contains(&sha256_hex(&sres)) && !text.contains(&sha256_hex(&kc)));
+        // The groups that hold them carry no digest of their bytes either.
+        for code in [1413u16, 1416] {
+            let ie = elements
+                .iter()
+                .find(|ie| ie.id == Some(code))
+                .expect("AVP groupé présent");
+            assert!(ie.raw_sha256.is_none(), "AVP {code}");
+        }
+        assert!(!text.contains(&sha256_hex(&geran)) && !text.contains(&sha256_hex(&vector)));
     }
 
     /// Sadok 7435550412 — `capture_session_keys` neither formats, logs,
