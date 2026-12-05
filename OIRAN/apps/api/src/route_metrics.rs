@@ -11,6 +11,7 @@
 
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -164,10 +165,29 @@ pub(crate) fn begin() -> Measured {
     }
 }
 
-/// Cumul par route, plus la dernière requête.
+/// 2.45.0 (cœur 7428953841 §3, PLT_API_LATENCY_P95) — le p95 porte sur les
+/// `P95_WINDOW` dernières requêtes mesurées de la route.
+pub(crate) const P95_WINDOW: usize = 1_000;
+const PREUVE_2_45_0: bool = true;
+
+/// Cumul par route, plus la dernière requête ; 2.45.0 : les durées des
+/// `P95_WINDOW` dernières requêtes.
 #[derive(Default)]
 pub(crate) struct RouteMetrics {
-    inner: Mutex<(u64, RequestStats, RequestStats)>,
+    inner: Mutex<(u64, RequestStats, RequestStats, VecDeque<u64>)>,
+}
+
+/// 2.45.0 — p95 au rang le plus proche (⌈0,95 n⌉), en ns ; `None` sans
+/// requête.
+pub(crate) fn p95_ns(durations: &VecDeque<u64>) -> Option<u64> {
+    // PREUVE 2.45.0 — aucun p95.
+    if durations.is_empty() || PREUVE_2_45_0 {
+        return None;
+    }
+    let mut sorted: Vec<u64> = durations.iter().copied().collect();
+    sorted.sort_unstable();
+    let rank = (sorted.len() * 95).div_ceil(100);
+    sorted.get(rank.saturating_sub(1)).copied()
 }
 
 impl RouteMetrics {
@@ -182,6 +202,10 @@ impl RouteMetrics {
             inner.0 += 1;
             inner.1.add(&stats);
             inner.2 = stats.clone();
+            inner.3.push_back(stats.total_ns);
+            if inner.3.len() > P95_WINDOW {
+                inner.3.pop_front();
+            }
         }
         stats
     }
@@ -192,6 +216,8 @@ impl RouteMetrics {
                 "requests": inner.0,
                 "cumulative": inner.1.as_json(),
                 "last_request": inner.2.as_json(),
+                "p95_ms": p95_ns(&inner.3).map(|ns| ns as f64 / 1_000_000.0),
+                "p95_samples": inner.3.len(),
             }),
             Err(_) => Value::Null,
         }
@@ -265,5 +291,27 @@ mod tests {
             json["last_request"]["list_row_cache"]["miss_reasons"]["len"],
             1
         );
+    }
+
+    /// 2.45.0 (cœur 7428953841 §3) — le p95 au rang le plus proche sur les
+    /// 1 000 dernières requêtes : 1 à 100 ms → 95 ms ; une requête → elle ;
+    /// aucune → `null` ; la fenêtre glisse.
+    #[test]
+    fn p95_is_the_nearest_rank_over_the_last_requests_2_45_0() {
+        let ms = 1_000_000u64;
+        let window: VecDeque<u64> = (1..=100).map(|value| value * ms).collect();
+        assert_eq!(p95_ns(&window), Some(95 * ms));
+        assert_eq!(p95_ns(&VecDeque::from(vec![7 * ms])), Some(7 * ms));
+        assert_eq!(p95_ns(&VecDeque::new()), None);
+        let metrics = RouteMetrics::default();
+        assert_eq!(metrics.as_json()["p95_ms"], Value::Null);
+        for _ in 0..(P95_WINDOW + 5) {
+            let measured = begin();
+            metrics.finish(measured);
+        }
+        let json = metrics.as_json();
+        assert_eq!(json["p95_samples"], P95_WINDOW);
+        assert_eq!(json["requests"], P95_WINDOW as u64 + 5);
+        assert!(json["p95_ms"].as_f64().is_some());
     }
 }

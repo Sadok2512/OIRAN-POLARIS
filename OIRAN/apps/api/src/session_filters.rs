@@ -300,6 +300,10 @@ pub struct SessionFilterIndex {
     /// parent NGAP et son enfant NAS du même paquet comptent une fois.
     /// Seuls les cardinaux sont servis (`capture_activity_daily`).
     ue_packets_by_day: BTreeMap<i64, BTreeSet<(String, String)>>,
+    /// 2.45.0 (cœur #13 7428953841 §3, `retention` de `/kpi/series`) — le
+    /// plus ancien et le plus récent `first_timestamp_ns` des sessions
+    /// indexées.
+    first_bounds: Option<(i128, i128)>,
 }
 
 impl SessionFilterIndex {
@@ -371,7 +375,13 @@ impl SessionFilterIndex {
             event_owners: Default::default(),
             last_ue_event: None,
             ue_packets_by_day: BTreeMap::new(),
+            first_bounds: None,
         }
+    }
+
+    /// 2.45.0 — (plus ancien, plus récent) début de session indexé.
+    pub fn first_bounds(&self) -> Option<(i128, i128)> {
+        self.first_bounds
     }
 
     /// 2.43.0 — (jour UTC, paquets distincts porteurs d'un event UE), jours
@@ -428,6 +438,12 @@ impl SessionFilterIndex {
             }),
             None => (None, None),
         };
+        if let Some(first) = first_timestamp_ns {
+            self.first_bounds = Some(match self.first_bounds {
+                Some((oldest, newest)) => (oldest.min(first), newest.max(first)),
+                None => (first, first),
+            });
+        }
         let mut entry = SessionFilterEntry {
             interfaces: flow.interfaces.clone(),
             messages: BTreeSet::new(),
