@@ -354,6 +354,7 @@ fn served(dashboard: &Value) -> Value {
         for widget in widgets {
             let available = widget["kpi"]
                 .as_str()
+                // PREUVE 2.44.0 — identifiants internes seulement.
                 .is_some_and(|kpi| crate::kpi_series::KPI_IDS.contains(&kpi));
             if let Some(object) = widget.as_object_mut() {
                 object.insert("kpi_available".into(), Value::Bool(available));
@@ -522,6 +523,8 @@ fn validate_widget(widget: &Value) -> Result<Value, DashboardError> {
         Some(Value::String(kpi)) => kpi.clone(),
         _ => return Err(invalid("`kpi` must be a string")),
     };
+    // 2.44.0 — identifiant interne, ou code `computed` du catalogue.
+    // PREUVE 2.44.0 — identifiants internes seulement.
     if !crate::kpi_series::KPI_IDS.contains(&kpi.as_str()) {
         return Err(error(
             400,
@@ -868,6 +871,11 @@ mod tests {
         let mut unknown_kpi = body("x", "private");
         unknown_kpi["widgets"][0]["kpi"] = json!("kpi.unknown");
         assert_eq!(code(unknown_kpi), "KPI_UNKNOWN");
+        // 2.44.0 — un code `computed` du catalogue est accepté ; un code
+        // `not_computed` ne sert aucune valeur : refusé.
+        let mut not_computed = body("x", "private");
+        not_computed["widgets"][0]["kpi"] = json!("APP_WEB");
+        assert_eq!(code(not_computed), "KPI_UNKNOWN");
         let mut unknown_key = body("x", "private");
         unknown_key["owner_role"] = json!("administrator");
         assert_eq!(code(unknown_key), "DASHBOARD_FIELD_UNKNOWN");
@@ -887,6 +895,9 @@ mod tests {
         revision_on_create["revision"] = json!(1);
         assert_eq!(code(revision_on_create), "DASHBOARD_FIELD_UNKNOWN");
         assert!(!path.exists(), "rien n'est écrit");
+        let mut by_code = body("x", "private");
+        by_code["widgets"][0]["kpi"] = json!("NR_DATA_DROP_RATE");
+        assert!(store.create(OwnerRole::Operator, &by_code).is_ok());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

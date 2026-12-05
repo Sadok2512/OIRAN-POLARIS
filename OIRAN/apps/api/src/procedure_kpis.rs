@@ -35,6 +35,14 @@ pub enum ProcedureKind {
     ErabSetup,
     /// SIP INVITE (une transaction Call-ID + CSeq).
     Call,
+    /// 2.44.0 — PFCP Session Establishment (N4) : réponse acceptée (cause 1
+    /// à 63, TS 29.244 §8.2.1) ou refusée ; appariement dans l'ordre.
+    PfcpEstablishment,
+    /// 2.44.0 — PFCP Session Modification (N4), même règle.
+    PfcpModification,
+    /// 2.44.0 — SIP REGISTER (une transaction Call-ID + CSeq) ; défi 401 /
+    /// 407 hors dénominateur.
+    ImsRegistration,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,6 +78,44 @@ pub struct ReleaseRecord {
     pub at_ns: i128,
     pub abnormal: bool,
     pub weight: u64,
+    /// 2.44.0 — la classe de libération (`release_class`) de la première
+    /// cause classée du message qui libère ; `None` : aucune cause de la
+    /// table (hors de tout taux de coupure).
+    pub class: Option<crate::release_class::ReleaseClass>,
+    /// 2.44.0 — (domaine, valeur publiée) de cette cause, sinon de la
+    /// première cause du message : libérations par classe et cause.
+    pub cause: Option<(String, String)>,
+}
+
+/// PREUVE 2.44.0 — les procédures PFCP et REGISTER ne sont pas comptées.
+const PROOF_2_44_0_ENABLED: bool = false;
+
+/// 2.44.0 — une libération lue dans `event` (classe et cause comprises).
+fn release_record(event: &CallFlowEvent, plane: Plane, at: i128, weight: u64) -> ReleaseRecord {
+    let causes = crate::session_filters::extract_event_causes(event);
+    let classified = causes.iter().find_map(|(domain, value, _)| {
+        crate::release_class::classify(domain, value)
+            .map(|class| (class, (domain.clone(), value.clone())))
+    });
+    let (class, cause) = match classified {
+        Some((class, cause)) => (Some(class), Some(cause)),
+        None => (
+            None,
+            causes
+                .first()
+                .map(|(domain, value, _)| (domain.clone(), value.clone())),
+        ),
+    };
+    ReleaseRecord {
+        plane,
+        at_ns: at,
+        // Une cause d'échec portée par CE message (domaine NGAP, S1AP ou
+        // NAS ; les fins normales de 2.38.4 n'en sont pas) : 2.40.1 inchangé.
+        abnormal: causes.iter().any(|(_, _, is_failure)| *is_failure),
+        weight,
+        class,
+        cause,
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -169,12 +215,19 @@ fn registration_is_initial(event: &CallFlowEvent) -> bool {
     walk(&event.decoded_ie_tree)
 }
 
-/// Une cause d'échec portée par CE message (domaine NGAP, S1AP ou NAS ; les
-/// fins normales de 2.38.4 n'en sont pas).
-fn message_is_abnormal(event: &CallFlowEvent) -> bool {
-    crate::session_filters::extract_event_causes(event)
-        .iter()
-        .any(|(_, _, is_failure)| *is_failure)
+/// 2.44.0 — l'issue d'une réponse PFCP : cause 1 à 63 acceptée (TS 29.244
+/// §8.2.1, Table 8.2.1-1), 64 et plus refusée ; sans cause lisible, la
+/// tentative reste en attente (hors dénominateur).
+fn pfcp_outcome(event: &CallFlowEvent) -> Outcome {
+    let cause = ie_value(event, "Cause")
+        .map(str::trim)
+        .map(|value| value.strip_prefix("cause=").unwrap_or(value))
+        .and_then(|value| value.parse::<u16>().ok());
+    match cause {
+        Some(1..=63) => Outcome::Success,
+        Some(_) => Outcome::Failure,
+        None => Outcome::Pending,
+    }
 }
 
 /// SIP : `(Call-ID, numéro CSeq, méthode CSeq)`.
@@ -228,6 +281,8 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     let mut lte_established: u64 = 0;
     let mut release_requested = [false, false];
     let mut calls_open: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut registers_open: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut pfcp_open: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     // Une même procédure NAS peut apparaître deux fois pour un paquet (nom
     // composé S1AP « procédure · NAS » et event NAS enfant) : une seule
     // tentative.
@@ -404,12 +459,9 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             // pour 1 et retire un ID établi arbitraire, non ceux de l'IE 79
             // (non modélisé) ; le total reste juste.
             if has_part(event, "PDUSessionResourceReleaseCommand") {
-                ledger.releases.push(ReleaseRecord {
-                    plane: Plane::FiveG,
-                    at_ns: at,
-                    abnormal: message_is_abnormal(event),
-                    weight: 1,
-                });
+                ledger
+                    .releases
+                    .push(release_record(event, Plane::FiveG, at, 1));
                 if let Some(first) = pdu_established.iter().next().cloned() {
                     pdu_established.remove(&first);
                 }
@@ -455,12 +507,9 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 lte_established += 1;
             }
             if has_part(event, "E-RABReleaseIndication") {
-                ledger.releases.push(ReleaseRecord {
-                    plane: Plane::Lte,
-                    at_ns: at,
-                    abnormal: message_is_abnormal(event),
-                    weight: 1,
-                });
+                ledger
+                    .releases
+                    .push(release_record(event, Plane::Lte, at, 1));
                 lte_established = lte_established.saturating_sub(1);
             }
             if release_context(
@@ -474,8 +523,58 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 lte_established = 0;
             }
         }
+        // --- PFCP (2.44.0) -------------------------------------------------
+        // PREUVE 2.44.0 — PFCP non compté.
+        if protocol == "PFCP" && PROOF_2_44_0_ENABLED {
+            for (slot, kind, request, response) in [
+                (
+                    0,
+                    ProcedureKind::PfcpEstablishment,
+                    "PFCP Session Establishment Request",
+                    "PFCP Session Establishment Response",
+                ),
+                (
+                    1,
+                    ProcedureKind::PfcpModification,
+                    "PFCP Session Modification Request",
+                    "PFCP Session Modification Response",
+                ),
+            ] {
+                if has_part(event, request) {
+                    let attempt = open(&mut ledger, kind, at);
+                    pfcp_open[slot].push(attempt);
+                }
+                if has_part(event, response) && !pfcp_open[slot].is_empty() {
+                    let attempt = pfcp_open[slot].remove(0);
+                    close(&mut ledger, attempt, pfcp_outcome(event), at);
+                }
+            }
+        }
         // --- SIP --------------------------------------------------------
         if protocol == "SIP" {
+            // 2.44.0 — REGISTER : 2xx succès, 401 / 407 défi (hors
+            // dénominateur), toute autre réponse finale échec.
+            if let Some((call_id, number, method)) = sip_transaction(event) {
+                // PREUVE 2.44.0 — REGISTER non compté.
+                if method == "REGISTER" && PROOF_2_44_0_ENABLED {
+                    let key = (call_id.clone(), number.clone());
+                    if event.message_name == "REGISTER" {
+                        if !registers_open.contains_key(&key) {
+                            let attempt = open(&mut ledger, ProcedureKind::ImsRegistration, at);
+                            registers_open.insert(key, attempt);
+                        }
+                    } else if let Some(status) = sip_status(event).filter(|status| *status >= 200) {
+                        if let Some(attempt) = registers_open.remove(&key) {
+                            let outcome = match status {
+                                200..=299 => Outcome::Success,
+                                401 | 407 => Outcome::Excluded,
+                                _ => Outcome::Failure,
+                            };
+                            close(&mut ledger, attempt, outcome, at);
+                        }
+                    }
+                }
+            }
             if let Some((call_id, number, method)) = sip_transaction(event) {
                 if method == "INVITE" {
                     if event.message_name == "INVITE" {
@@ -573,24 +672,18 @@ fn release_context(
 ) -> bool {
     if has_part(event, "UEContextReleaseRequest") {
         if established > 0 {
-            ledger.releases.push(ReleaseRecord {
-                plane,
-                at_ns: at,
-                abnormal: message_is_abnormal(event),
-                weight: established,
-            });
+            ledger
+                .releases
+                .push(release_record(event, plane, at, established));
         }
         *requested = true;
         return true;
     }
     if has_part(event, "UEContextReleaseCommand") {
         if !*requested && established > 0 {
-            ledger.releases.push(ReleaseRecord {
-                plane,
-                at_ns: at,
-                abnormal: message_is_abnormal(event),
-                weight: established,
-            });
+            ledger
+                .releases
+                .push(release_record(event, plane, at, established));
         }
         *requested = false;
         return true;
@@ -991,7 +1084,13 @@ pub(crate) mod tests {
                 plane: Plane::FiveG,
                 at_ns: 20 * SECOND,
                 abnormal: true,
-                weight: 2
+                weight: 2,
+                // 2.44.0 — radio-connection-with-ue-lost (21).
+                class: Some(crate::release_class::ReleaseClass::AbnormalRadio),
+                cause: Some((
+                    "NGAP".to_owned(),
+                    "cause_category=radio_network,cause_value=21".to_owned()
+                )),
             }],
             "Request puis Command : une seule libération"
         );
@@ -1007,5 +1106,136 @@ pub(crate) mod tests {
         assert_eq!(ledger.releases.len(), 1);
         assert!(!ledger.releases[0].abnormal);
         assert_eq!(ledger.releases[0].weight, 2);
+    }
+
+    /// 2.44.0 — PFCP Establishment et Modification : cause 1 à 63 acceptée,
+    /// 64 et plus refusée, sans réponse en attente ; REGISTER IMS : défi 401
+    /// hors dénominateur, 200 succès, 403 échec ; un REGISTER n'est pas un
+    /// appel.
+    #[test]
+    fn pfcp_and_ims_registration_attempts_2_44_0() {
+        let cause =
+            |value: u16| json!([{"id": 19, "name": "Cause", "value": format!("cause={value}")}]);
+        let pfcp =
+            |at: i128, packet: u64, name: &str, ies: Value| ev(at, packet, "PFCP", name, ies);
+        let events = vec![
+            pfcp(SECOND, 1, "PFCP Session Establishment Request", json!([])),
+            pfcp(
+                2 * SECOND,
+                2,
+                "PFCP Session Establishment Response",
+                cause(1),
+            ),
+            pfcp(
+                3 * SECOND,
+                3,
+                "PFCP Session Establishment Request",
+                json!([]),
+            ),
+            pfcp(
+                4 * SECOND,
+                4,
+                "PFCP Session Establishment Response",
+                cause(66),
+            ),
+            pfcp(
+                5 * SECOND,
+                5,
+                "PFCP Session Modification Request",
+                json!([]),
+            ),
+            pfcp(
+                6 * SECOND,
+                6,
+                "PFCP Session Modification Response",
+                cause(2),
+            ),
+            pfcp(
+                7 * SECOND,
+                7,
+                "PFCP Session Modification Request",
+                json!([]),
+            ),
+            sip(8 * SECOND, 8, "REGISTER", "r", "1 REGISTER"),
+            sip(9 * SECOND, 9, "401 Unauthorized", "r", "1 REGISTER"),
+            sip(10 * SECOND, 10, "REGISTER", "r", "2 REGISTER"),
+            sip(11 * SECOND, 11, "200 OK", "r", "2 REGISTER"),
+            sip(12 * SECOND, 12, "REGISTER", "s", "1 REGISTER"),
+            sip(13 * SECOND, 13, "403 Forbidden", "s", "1 REGISTER"),
+        ];
+        let ledger = build_ledger(&events);
+        use Outcome::{Excluded, Failure, Pending, Success};
+        assert_eq!(
+            outcomes(&ledger, ProcedureKind::PfcpEstablishment),
+            vec![Success, Failure]
+        );
+        assert_eq!(
+            outcomes(&ledger, ProcedureKind::PfcpModification),
+            vec![Success, Pending]
+        );
+        assert_eq!(
+            outcomes(&ledger, ProcedureKind::ImsRegistration),
+            vec![Excluded, Success, Failure]
+        );
+        assert!(outcomes(&ledger, ProcedureKind::Call).is_empty());
+        let first = ledger
+            .attempts
+            .iter()
+            .find(|attempt| attempt.kind == ProcedureKind::PfcpEstablishment)
+            .unwrap();
+        assert_eq!(first.setup_ns, Some(SECOND));
+    }
+
+    /// 2.44.0 — chaque libération porte la classe de la première cause
+    /// classée du message qui libère, et cette cause ; une cause hors table
+    /// n'a pas de classe (la cause reste lue).
+    #[test]
+    fn releases_carry_their_class_and_cause_2_44_0() {
+        use crate::release_class::ReleaseClass;
+        let release = |value: u8| {
+            let mut events = vec![
+                ev(
+                    10 * SECOND,
+                    1,
+                    "NGAP",
+                    "PDUSessionResourceSetupRequest",
+                    json!([pdu_list(74, &[1])]),
+                ),
+                ev(
+                    11 * SECOND,
+                    2,
+                    "NGAP",
+                    "PDUSessionResourceSetupResponse",
+                    json!([pdu_list(75, &[1])]),
+                ),
+            ];
+            events.push(ev(
+                20 * SECOND,
+                3,
+                "NGAP",
+                "UEContextReleaseCommand",
+                ngap_cause(value),
+            ));
+            build_ledger(&events).releases
+        };
+        for (value, class) in [
+            (20, Some(ReleaseClass::Normal)),
+            (33, Some(ReleaseClass::Mobility)),
+            (21, Some(ReleaseClass::AbnormalRadio)),
+            (39, Some(ReleaseClass::AbnormalCore)),
+            (5, None),
+        ] {
+            let releases = release(value);
+            assert_eq!(releases.len(), 1, "{value}");
+            assert_eq!(releases[0].class, class, "{value}");
+            assert_eq!(
+                releases[0].cause,
+                Some((
+                    "NGAP".to_owned(),
+                    format!("cause_category=radio_network,cause_value={value}")
+                )),
+                "{value}"
+            );
+        }
     }
 }

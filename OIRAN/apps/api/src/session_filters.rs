@@ -996,6 +996,33 @@ fn s1ap_cause(value: &str) -> Option<(u8, u8)> {
     Some((choice, index))
 }
 
+/// 2.44.0 (`release_class::classify`) — (alternative du CHOICE `Cause`,
+/// index de l'énumération) d'une cause NGAP ou S1AP publiée :
+/// `cause_category=…,cause_value=n`, sinon les octets APER (NGAP : radioNetwork,
+/// nas, misc ; S1AP : radioNetwork, nas).
+pub(crate) fn ran_cause(domain: &str, value: &str) -> Option<(u8, u8)> {
+    match domain {
+        "NGAP" => ngap_cause(value),
+        "S1AP" => s1ap_cause_fields(value).or_else(|| s1ap_cause(value)),
+        _ => None,
+    }
+}
+
+/// S1AP publiée par champs (`cause_category=…,cause_value=n`), même
+/// numérotation de CHOICE que NGAP.
+fn s1ap_cause_fields(value: &str) -> Option<(u8, u8)> {
+    let index = cause_field(value, "cause_value")?.parse::<u8>().ok()?;
+    let choice = match cause_field(value, "cause_category")? {
+        "radio_network" => 0,
+        "transport" => 1,
+        "nas" => 2,
+        "protocol" => 3,
+        "misc" => 4,
+        _ => return None,
+    };
+    Some((choice, index))
+}
+
 fn classify_failure(domain: &str, value: &str, semantic_status: &str) -> bool {
     // 2.38.4 — une cause de fin normale n'est jamais une cause d'échec.
     if is_normal_end_cause(domain, value) {

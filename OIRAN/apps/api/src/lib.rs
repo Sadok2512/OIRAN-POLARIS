@@ -12,6 +12,7 @@ mod decoded_view;
 mod identity_vault;
 mod ie_tree;
 mod dashboards;
+mod kpi_catalog;
 mod kpi_series;
 mod procedure_kpis;
 mod route_metrics;
@@ -20,6 +21,7 @@ mod n3_epoch_index;
 mod polaris_config;
 mod probe_registry;
 mod read_time_patch;
+mod release_class;
 mod session_catalog;
 mod session_filters;
 mod subscriber_journey;
@@ -1310,6 +1312,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/sessions/filter", post(sessions_filter))
         // 2.36.0 (S8) — séries KPI réseau, en lecture seule.
         .route("/kpi/series", get(kpi_series_route))
+        // PREUVE 2.44.0 — pas de catalogue servi.
         .route("/sessions/available_causes", get(sessions_available_causes))
         // 2.19.0 — catalog + columns (ANR1 p900 2.7.0 en dépend).
         .route("/sessions/catalog", get(sessions_catalog))
@@ -7130,7 +7133,30 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
             "no READY generation yet; publication prewarm in progress",
         );
     }
-    let kpi = query.kpi.as_deref().unwrap_or_default();
+    // 2.44.0 — un code du catalogue (`kpi_catalog`) : calculé, il passe par
+    // son identifiant interne ; sinon, la série est `null` avec son état.
+    let requested = query.kpi.as_deref().unwrap_or_default();
+    // PREUVE 2.44.0 — un code du catalogue n'est pas résolu.
+    let catalog: Option<&kpi_catalog::CatalogKpi> = None;
+    let kpi = match catalog.map(|row| row.state) {
+        Some(kpi_catalog::State::Computed(internal)) => internal,
+        Some(_) => {
+            return match kpi_series::null_series(requested, from, to, bucketing) {
+                Ok(mut data) => {
+                    if let Some(row) = catalog {
+                        data["status"] = json!(row.state.label());
+                        data["catalog"] = kpi_catalog::kpi_json(row);
+                    }
+                    Json(json!({"data": data, "meta": {"api_version": API_VERSION}}))
+                        .into_response()
+                }
+                Err(code) => {
+                    api_error(StatusCode::BAD_REQUEST, code, "kpi series request rejected")
+                }
+            };
+        }
+        None => requested,
+    };
     let result = match generation.as_ref() {
         Some(generation) => {
             kpi_series::kpi_series_with(generation.filter_index.entries(), kpi, from, to, bucketing)
@@ -7145,11 +7171,25 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
         }
     };
     match result {
-        Ok(data) => {
+        Ok(mut data) => {
+            if let Some(row) = catalog {
+                data["kpi"] = json!(row.code);
+                data["internal_kpi"] = json!(kpi);
+                data["status"] = json!(row.state.label());
+                data["catalog"] = kpi_catalog::kpi_json(row);
+            }
             Json(json!({"data": data, "meta": {"api_version": API_VERSION}})).into_response()
         }
         Err(code) => api_error(StatusCode::BAD_REQUEST, code, "kpi series request rejected"),
     }
+}
+
+/// 2.44.0 (catalogue KPI POLARIS) — `GET /api/v1/kpi/catalog` : les KPI
+/// (ID, code, nom, description, formule, référence, état) et la table des
+/// classes de libération. Contenu fixe, aucune donnée d'abonné.
+#[allow(dead_code)]
+async fn kpi_catalog_route() -> Json<Value> {
+    Json(json!({"data": kpi_catalog::catalog_json(), "meta": {"api_version": API_VERSION}}))
 }
 
 async fn sessions_filter(
@@ -26929,6 +26969,79 @@ mod tests {
             "step seul : contrat 2.36.0 inchangé"
         );
     }
+    /// 2.44.0 (catalogue KPI POLARIS) — sur le routeur réel : `/kpi/catalog`
+    /// sert les 103 KPI et la table des classes ; `/kpi/series?kpi=<code>`
+    /// d'un KPI `computed` sert la série de son identifiant interne avec son
+    /// entrée de catalogue ; un KPI `not_computed` ou `not_decoded` sert des
+    /// valeurs `null` (jamais 0) avec son état ; un code inconnu répond 400.
+    #[tokio::test]
+    async fn kpi_catalog_and_series_by_code_2_44_0() {
+        let fixture = state();
+        let firsts = fixture
+            .inner
+            .session_filter_index
+            .read()
+            .unwrap()
+            .entries()
+            .filter_map(|entry| entry.first_timestamp_ns)
+            .collect::<Vec<_>>();
+        assert!(!firsts.is_empty(), "précondition : des sessions horodatées");
+        let day = kpi_series::DAY_NS;
+        let from = firsts.iter().min().unwrap().div_euclid(day) * day;
+        let to = (firsts.iter().max().unwrap().div_euclid(day) + 1) * day;
+        let app = router(fixture.clone(), None);
+        let get = |path: String| {
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(req(&path, false)).await.unwrap();
+                (response.status(), json_body(response).await)
+            }
+        };
+        let (status, catalog) = get("/api/v1/kpi/catalog".into()).await;
+        assert_eq!(status, StatusCode::OK);
+        let kpis: usize = catalog["data"]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|section| section["kpis"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(kpis, 103);
+        assert_eq!(catalog["data"]["counts"]["computed"], 39);
+        assert!(!catalog["data"]["release_classes"]["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let series = |code: &str| {
+            format!("/api/v1/kpi/series?kpi={code}&from={from}&to={to}&granularity=1d")
+        };
+        let (status, by_code) = get(series("GLB_TOTAL_SESSIONS")).await;
+        assert_eq!(status, StatusCode::OK, "{by_code}");
+        let (_, by_id) = get(series("kpi.sessions.total")).await;
+        assert_eq!(by_code["data"]["points"], by_id["data"]["points"]);
+        assert_eq!(by_code["data"]["kpi"], "GLB_TOTAL_SESSIONS");
+        assert_eq!(by_code["data"]["internal_kpi"], "kpi.sessions.total");
+        assert_eq!(by_code["data"]["status"], "computed");
+        assert_eq!(by_code["data"]["catalog"]["id"], "GLB-001");
+        for (code, state) in [("APP_WEB", "not_computed"), ("VOX_RTP_LOSS", "not_decoded")] {
+            let (status, body) = get(series(code)).await;
+            assert_eq!(status, StatusCode::OK, "{code}");
+            assert_eq!(body["data"]["status"], state, "{code}");
+            let points = body["data"]["points"].as_array().unwrap();
+            assert!(!points.is_empty());
+            assert!(
+                points.iter().all(|point| point["value"].is_null()),
+                "{code}"
+            );
+        }
+        let (status, body) = get(series("NR_UNKNOWN")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "KPI_UNKNOWN");
+        assert!(kpi_catalog::serves_series("NR_DATA_DROP_RATE"));
+        assert!(kpi_catalog::serves_series("kpi.sessions.total"));
+        assert!(!kpi_catalog::serves_series("APP_WEB"));
+    }
+
     /// 2.29.1 (cœur #13 7392670312 §3(c), CLAUDE1 7392690456) — `-Y` ne borne
     /// pas la lecture : tshark dissèque tout le fichier. `-c <rang>` l'arrête
     /// au paquet visé, sur les deux passages.
