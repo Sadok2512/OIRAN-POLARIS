@@ -99,10 +99,6 @@ pub fn nas_decipher(
     direction: u8,
     data: &mut [u8],
 ) {
-    // PREUVE 0.5.0 — aucun déchiffrement.
-    if crate::PREUVE_0_5_0 {
-        return;
-    }
     match cipher {
         NasCipher::Nea0 => {}
         NasCipher::Nea1 => {
@@ -194,10 +190,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 /// KDF of TS 33.220 Annex B.2: HMAC-SHA-256(key, FC || P0 || L0 || … ).
 fn kdf(key: &[u8; 32], fc: u8, parameters: &[&[u8]]) -> [u8; 32] {
-    // PREUVE 0.5.0 — aucune dérivation.
-    if crate::PREUVE_0_5_0 {
-        return [0u8; 32];
-    }
     let mut input = vec![fc];
     for parameter in parameters {
         input.extend_from_slice(parameter);
