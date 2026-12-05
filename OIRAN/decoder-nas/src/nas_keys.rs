@@ -29,9 +29,6 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// PREUVE 0.7.0 — le comportement de 0.6.0.
-const PREUVE_0_7_0: bool = true;
-
 const VAULT_CAPACITY: usize = 4096;
 const VAULT_TTL: Duration = Duration::from_secs(12 * 3600);
 const UE_CAPACITY: usize = 65_536;
@@ -260,10 +257,6 @@ pub fn decode_tracked(
     pseudonym_key: &PseudonymKey,
 ) -> NasMessage {
     let mut message = decode_with_offset(payload, source_offset, pseudonym_key);
-    // PREUVE 0.7.0 — décodage sans contexte, comme en 0.6.0.
-    if PREUVE_0_7_0 {
-        return message;
-    }
     let Some(ue) = ue else {
         return message;
     };

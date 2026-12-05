@@ -1,5 +1,45 @@
 # Changelog
 
+## oiran-api 2.52.0 / decoder-nas 0.7.0 / decoder-sbi 0.5.0 / decoder-ngap 0.7.0 / event-schema 1.16.0 / live-probe 0.8.4 — 5G NAS deciphering wired: K_SEAF read on the SBI, a NAS security context per UE, deciphering in the N2 publication (OIRAN-POLARIS #13 7438337637 §2; key rule 7435550412; CLAUDE1 7438623179 remarks 1 and 2)
+
+Stacked on 2.51.0-r2 (`6e4e790`).
+
+**Path, all in memory**:
+- **`decoder-sbi` 0.5.0, `capture_session_key`**:
+  - reads `kseaf` (Nausf 5G-AKA confirmation response, TS 29.509) or `kSeaf` (EAP session) together with the `supi` of the same JSON object;
+  - stores the key under the subscriber pseudonym, the same one as the SUCI null-scheme pseudonym on N2;
+  - then removes the field from the JSON value and wipes its text, the decoded bytes and the SUPI digits.
+  - The key is never emitted, formatted or logged.
+- **`decoder-nas` 0.7.0, module `nas_keys`**:
+  - **K_SEAF vault**: bounded (4 096 entries, 12 h), keyed by subscriber pseudonym, with the SUPI digits needed for K_AMF; wiped on `Drop`.
+  - **Per UE** (gNB address | RAN UE NGAP ID; 65 536 entries, 24 h): subscriber of the Registration Request, ABBA of the Authentication Request, ciphering algorithm of the Security Mode Command, uplink and downlink NAS COUNT (sequence number and overflow, reset by a Security Mode Command under header 3).
+  - **`decode_tracked`**: a ciphered 5GMM message is deciphered once K_AMF → K_NASenc can be derived. BEARER 1 (Open5GS, UERANSIM) is tried first, then 0. The result is kept only when it is a valid plain NAS message (criterion of 0.4.7/0.6.0).
+  - **Otherwise** the message stays « Protected 5GMM message », and its error says what is missing: no Security Mode Command, no SUCI, or no K_SEAF.
+- **`decoder-ngap` 0.7.0**: the NAS PDUs of a message are decoded after its IE loop, through `decode_tracked`, with the UE key and the direction (uplink for InitialUEMessage and UplinkNASTransport).
+- **`live-probe` 0.8.4**: the publication decodes the SBI plane before the others, so the K_SEAF of a batch are known before its N2. **Declared**: SBI events now come before N2 events in the spool; the other planes keep their order.
+- **`event-schema` 1.16.0**: `Sha256Hasher::finish_bytes_zeroizing`, used by the NAS KDF only. After absorbing key ⊕ ipad/opad, the internal state is wiped (CLAUDE1 remark 1). Ordinary hashing is unchanged.
+
+**Keys** (rule 7435550412):
+- the key holders derive nothing and are wiped on `Drop`;
+- no output, file or formatting call in `nas_keys.rs` (guard `nas_keys_never_reach_an_output_0_7_0`) nor in `capture_session_key` (guard `capture_session_key_has_no_output_0_5_0`);
+- the `nas_crypto` guard (no `nas_crypto` / `NasEncKey` / `decode_deciphered` outside `decoder-nas`) still holds: the other crates use only `nas_keys::store_k_seaf` and `nas_keys::decode_tracked`;
+- the `decoded_view` guards are unchanged.
+- **CLAUDE1 remark 2, declared**: copies upstream of the parsed JSON (HTTP/2 buffers, reassembly) are not wiped.
+
+**Guards** (fabricated data only, srsRAN KDF vector, no lab key):
+- `decode_tracked_deciphers_with_the_ue_context_0_7_0` (BEARER 1 and 0);
+- `decode_tracked_says_what_is_missing_0_7_0`;
+- `count_overflow_follows_the_sequence_number_0_7_0`;
+- `k_seaf_read_on_the_sbi_deciphers_the_nas_of_its_subscriber_0_5_0` (end to end: SBI JSON → N2 NAS);
+- `finish_bytes_zeroizing_matches_finish_bytes_1_16_0`;
+- the two guards on the keys.
+
+**Non fait, declared**: EPS (no S6a AIA on the lab), registration by 5G-GUTI (no SUCI binds the UE to its K_SEAF), NIA integrity, live traces (`apps/api` `live_trace` still decodes its rings without the SBI first), handover to another gNB (new UE key).
+**Lab validation: OUVERTE.** It needs the NEA2 captures with K_SEAF (Sadok 7440753436) after the pose.
+
+**Proof `test/oiran-2.52.0-proof`** (`PREUVE_0_7_0`: `decode_tracked` decodes without context): red on the two `decode_tracked` guards and on the SBI → N2 guard.
+**Mutation branch `mut/oiran-2.52.0-direction`**: the direction is inverted at deciphering, so `decode_tracked_deciphers_with_the_ue_context_0_7_0` and the SBI → N2 guard go red. `decode_tracked_says_what_is_missing_0_7_0` deciphers nothing and stays green.
+
 ## oiran-api 2.51.0 / decoder-nas 0.6.0 — EPS: K_ASME → K_NASenc, EMM type table (Identity Request/Response, Authentication Failure), null cipher tightened for IE-less types (Sadok OIRAN-POLARIS #13 7438337637 §3; CLAUDE1 7438403617)
 
 Stacked on 2.50.0-r2 (`517d30d`). **-r2**: recut on 2.50.0-r2; this lot's code is unchanged. Mutation branch `mut/oiran-2.51.0-r2-ledger-no-version`.
