@@ -169,7 +169,8 @@ pub(crate) fn is_signalling_value(value: &str) -> bool {
 /// (` [conn=<ip>:<port>-<ip>:<port>/stream=<n>]`, et tout suffixe ` […]`),
 /// puis refusé s'il porte encore une identité, une adresse ou une clé.
 pub(crate) fn message_label(name: &str) -> Option<&str> {
-    let label = name.split_once(" [").map_or(name, |(head, _)| head).trim();
+    // MUTATION 2.58.0-r2 : suffixe de flux conservé.
+    let label = name.trim();
     is_plain_signalling(label, MAX_MESSAGE_CHARS).then_some(label)
 }
 
