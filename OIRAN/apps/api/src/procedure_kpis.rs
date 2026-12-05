@@ -215,7 +215,7 @@ fn ims_pdu_session_ids(event: &CallFlowEvent, ie_id: u64) -> BTreeSet<String> {
             };
             if name == "pdu_session_id" {
                 ids.insert(item, field.trim());
-            } else if name.starts_with("five_qi_") && matches!(field.trim(), "1" | "2" | "5") {
+            } else if name.starts_with("five_qi_") && matches!(field.trim(), "1" | "2") /* MUTATION 2.45.0 — 5QI 5 non IMS */ {
                 ims.insert(item);
             }
         }
