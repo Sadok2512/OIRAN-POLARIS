@@ -27061,8 +27061,8 @@ mod tests {
             .map(|section| section["kpis"].as_array().unwrap().len())
             .sum();
         assert_eq!(kpis, 103);
-        // 2.46.0 (cœur 7428953841 §4) — 2.44.0 : 39 ; 2.45.0 : 48.
-        assert_eq!(catalog["data"]["counts"]["computed"], 56);
+        // 2.47.0 (cœur 7428953841 §5) — 2.44.0 : 39 ; 2.45.0 : 48 ; 2.46.0 : 56.
+        assert_eq!(catalog["data"]["counts"]["computed"], 66);
         assert!(!catalog["data"]["release_classes"]["rows"]
             .as_array()
             .unwrap()

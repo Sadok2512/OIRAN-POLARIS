@@ -83,6 +83,17 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.call.drop_ratio",
     "kpi.call.volte.drop_ratio",
     "kpi.call.vonr.drop_ratio",
+    // 2.47.0 (cœur 7428953841 §5) — qualité de transport N6, par flux.
+    "kpi.transport.tcp.rtt_network_ms",
+    "kpi.transport.tcp.rtt_ue_ms",
+    "kpi.transport.tcp.retransmission_ratio",
+    "kpi.transport.tcp.out_of_order_ratio",
+    "kpi.transport.tcp.zero_window_per_flow",
+    "kpi.transport.tcp.rst_ratio",
+    "kpi.transport.tcp.setup_success_ratio",
+    "kpi.transport.tls.handshake_ms",
+    "kpi.transport.dns.success_ratio",
+    "kpi.transport.dns.response_ms",
 ];
 
 /// 2.40.0 — comment un KPI de procédure se lit.
@@ -112,6 +123,58 @@ enum Mode {
     /// 2.46.0 — appels établis terminés en classe anormale / appels établis,
     /// rangés à leur INVITE.
     CallDrop,
+    /// 2.47.0 — qualité de transport des flux N6, rangée au début du flux.
+    Transport(TransportKpi),
+}
+
+/// 2.47.0 — les KPI de transport (TRP-002 à TRP-011).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransportKpi {
+    RttNetwork,
+    RttUe,
+    Retransmission,
+    OutOfOrder,
+    ZeroWindow,
+    Rst,
+    TcpSetup,
+    TlsHandshake,
+    DnsSuccess,
+    DnsResponse,
+}
+
+impl TransportKpi {
+    /// (numérateur, dénominateur) d'un flux.
+    fn counts(self, record: &crate::procedure_kpis::TransportRecord) -> (i128, u64) {
+        let duration = |value: Option<i128>| value.map_or((0, 0), |ns| (ns, 1));
+        match self {
+            TransportKpi::RttNetwork => duration(record.rtt_network_ns),
+            TransportKpi::RttUe => duration(record.rtt_ue_ns),
+            TransportKpi::TlsHandshake => duration(record.tls_handshake_ns),
+            TransportKpi::Retransmission => {
+                (i128::from(record.retransmissions), record.data_segments)
+            }
+            TransportKpi::OutOfOrder => (i128::from(record.out_of_order), record.data_segments),
+            TransportKpi::ZeroWindow if record.tcp => (i128::from(record.zero_window), 1),
+            TransportKpi::Rst if record.tcp => (i128::from(record.rst), 1),
+            TransportKpi::TcpSetup if record.syn => (i128::from(record.established), 1),
+            TransportKpi::DnsSuccess => (i128::from(record.dns_ok), record.dns_queries),
+            TransportKpi::DnsResponse => (record.dns_response_time_ns, record.dns_answered),
+            _ => (0, 0),
+        }
+    }
+
+    /// Une moyenne (et son échelle : ns → ms, ou un compte) plutôt qu'un
+    /// ratio.
+    fn mean_scale(self) -> Option<f64> {
+        match self {
+            TransportKpi::RttNetwork
+            | TransportKpi::RttUe
+            | TransportKpi::TlsHandshake
+            | TransportKpi::DnsResponse => Some(1_000_000.0),
+            TransportKpi::ZeroWindow => Some(1.0),
+            _ => None,
+        }
+    }
 }
 
 /// 2.45.0 — les libérations d'un taux de coupure standard.
@@ -283,6 +346,34 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
                 &["E-RABReleaseIndication", "UEContextReleaseRequest"]
             },
         },
+        _ if kpi.starts_with("kpi.transport.") => {
+            let (kind, definition, reference) = match kpi {
+                "kpi.transport.tcp.rtt_network_ms" => (TransportKpi::RttNetwork, "moyenne de (SYN/ACK − SYN) des flux TCP N6 ouverts par l'UE, en ms (côté réseau, vu de la sonde)", "RFC 9293 §3.5"),
+                "kpi.transport.tcp.rtt_ue_ms" => (TransportKpi::RttUe, "moyenne de (ACK − SYN/ACK) des flux TCP N6 ouverts par l'UE, en ms (côté UE, vu de la sonde)", "RFC 9293 §3.5"),
+                "kpi.transport.tcp.retransmission_ratio" => (TransportKpi::Retransmission, "segments TCP de données entièrement déjà vus dans leur sens / segments TCP de données", "RFC 9293 §3.10"),
+                "kpi.transport.tcp.out_of_order_ratio" => (TransportKpi::OutOfOrder, "segments TCP de données qui commencent au-delà du prochain octet attendu dans leur sens / segments TCP de données", "RFC 9293 §3.10"),
+                "kpi.transport.tcp.zero_window_per_flow" => (TransportKpi::ZeroWindow, "segments TCP à fenêtre nulle (hors SYN et RST), en moyenne par flux TCP", "RFC 9293 §3.8.6"),
+                "kpi.transport.tcp.rst_ratio" => (TransportKpi::Rst, "flux TCP N6 qui portent un RST / flux TCP N6", "RFC 9293 §3.5.2"),
+                "kpi.transport.tcp.setup_success_ratio" => (TransportKpi::TcpSetup, "flux TCP N6 ouverts (SYN, SYN/ACK puis ACK) / flux dont le SYN de l'UE est vu", "RFC 9293 §3.5"),
+                "kpi.transport.tls.handshake_ms" => (TransportKpi::TlsHandshake, "moyenne de (premier enregistrement 23 de l'UE − ClientHello) des flux TCP N6, en ms", "RFC 8446 §2"),
+                "kpi.transport.dns.success_ratio" => (TransportKpi::DnsSuccess, "réponses DNS sans erreur (RCODE 0) / requêtes DNS de l'UE, sur UDP 53", "RFC 1035 §4.1.1"),
+                "kpi.transport.dns.response_ms" => (TransportKpi::DnsResponse, "moyenne de (réponse − requête) des requêtes DNS appariées par identifiant, en ms", "RFC 1035 §4.1.1"),
+                _ => return None,
+            };
+            ProcedureKpi {
+                mode: Mode::Transport(kind),
+                definition,
+                reference,
+                approximation: Some(match kind {
+                    TransportKpi::Retransmission | TransportKpi::OutOfOrder => "vu de la sonde N6, sans réassemblage : un segment qui comble un trou après un saut compte comme retransmission ; seuls les flux N6 rattachés à une session sont lus",
+                    TransportKpi::TlsHandshake => "début d'un segment seulement (un enregistrement à cheval n'est pas lu) ; TLS 1.3 : le Finished chiffré de l'UE clôt la négociation ; seuls les flux N6 rattachés à une session sont lus",
+                    TransportKpi::DnsSuccess | TransportKpi::DnsResponse => "UDP 53 seulement (ni DoT, ni DoH) ; au plus 64 requêtes en attente par flux ; seuls les flux N6 rattachés à une session sont lus",
+                    _ => "vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus",
+                }),
+                coverage: Some("n6-flows-linked-to-session"),
+                proof_messages: &["Traffic flow"],
+            }
+        }
         "kpi.tau.success_ratio" => ratio(
             "Tracking Area Update Request fermées par un Accept / fermées (Accept ou Reject)",
             "TS 24.301 §5.5.3 ; TS 32.425 (§ à confirmer au texte)",
@@ -627,6 +718,17 @@ fn procedure_series<'a>(
             }
             // Agrégé sur la fenêtre par `release_causes`, pas par tranche.
             Mode::ClassByCause(_) => {}
+            // 2.47.0 — un enregistrement par flux N6.
+            Mode::Transport(kind) => {
+                for record in &entry.procedures.transport {
+                    let Some(index) = slot(record.at_ns) else {
+                        continue;
+                    };
+                    let (numerator, denominator) = kind.counts(record);
+                    counts[index].0 += numerator;
+                    counts[index].1 += denominator;
+                }
+            }
             Mode::Ratio
             | Mode::MeanSetupMs
             | Mode::Count
@@ -717,6 +819,7 @@ fn procedure_series<'a>(
             let scale = match spec.mode {
                 Mode::MeanSetupMs | Mode::MeanRingingMs => Some(1_000_000.0),
                 Mode::MeanCallDurationS => Some(1_000_000_000.0),
+                Mode::Transport(kind) => kind.mean_scale(),
                 _ => None,
             };
             if let Some(scale) = scale {
@@ -1049,6 +1152,7 @@ pub(crate) fn kpi_series_with<'a>(
             Mode::Drop(_) | Mode::ClassDrop(_) | Mode::ClassCount(_, _) | Mode::ClassByCause(_) => {
                 "releases"
             }
+            Mode::Transport(_) => "n6_flows",
             _ => "procedure_attempts",
         });
         out["definition"] = json!(spec.definition);
@@ -2405,5 +2509,139 @@ mod tests {
             2
         );
         assert_eq!(run("kpi.release.vox.normal")["points"][0]["value"], 1);
+    }
+
+    /// 2.47.0 (cœur 7428953841 §5) — la qualité de transport des flux N6 de
+    /// la session (`oiran-decode` 0.15.0) : chaque KPI TRP-002 à TRP-011 est
+    /// exact sur des comptes connus ; un flux d'avant 0.15.0 (sans mesure)
+    /// ne compte pas ; un dénominateur nul donne `null`.
+    #[test]
+    fn n6_transport_kpis_are_exact_2_47_0() {
+        use crate::procedure_kpis::tests::{ev, SECOND};
+        let t0 = 1_000 * MINUTE;
+        let flow = |packet: u64, ies: &[(&str, i128)]| {
+            let ies: Vec<Value> = ies
+                .iter()
+                .map(|(name, value)| json!({"name": name, "value": value.to_string()}))
+                .collect();
+            ev(
+                t0 + SECOND,
+                packet,
+                "N6-FLOW",
+                "Traffic flow",
+                Value::Array(ies),
+            )
+        };
+        let ms = 1_000_000i128;
+        let session = entry_from(&[
+            // Un flux TCP ouvert : 20 ms réseau, 4 ms UE, TLS 100 ms ; 10
+            // segments, 1 retransmis, 2 hors ordre ; 3 fenêtres nulles.
+            flow(
+                1,
+                &[
+                    ("tcp_syn", 1),
+                    ("tcp_established", 1),
+                    ("tcp_rtt_network_ns", 20 * ms),
+                    ("tcp_rtt_ue_ns", 4 * ms),
+                    ("tcp_data_segments", 10),
+                    ("tcp_retransmissions", 1),
+                    ("tcp_out_of_order", 2),
+                    ("tcp_zero_window", 3),
+                    ("tcp_rst", 0),
+                    ("tls_handshake_ns", 100 * ms),
+                ],
+            ),
+            // Un flux TCP refusé (RST, jamais établi) ; 30 ms réseau.
+            flow(
+                2,
+                &[
+                    ("tcp_syn", 1),
+                    ("tcp_established", 0),
+                    ("tcp_rtt_network_ns", 30 * ms),
+                    ("tcp_data_segments", 0),
+                    ("tcp_retransmissions", 0),
+                    ("tcp_out_of_order", 0),
+                    ("tcp_zero_window", 1),
+                    ("tcp_rst", 1),
+                ],
+            ),
+            // DNS : 4 requêtes, 3 sans erreur, 1 en erreur, 4 répondues en
+            // 80 ms au total.
+            flow(
+                3,
+                &[
+                    ("dns_queries", 4),
+                    ("dns_ok", 3),
+                    ("dns_errors", 1),
+                    ("dns_answered", 4),
+                    ("dns_response_time_ns", 80 * ms),
+                ],
+            ),
+            // Un flux d'avant 0.15.0 : aucune mesure.
+            flow(4, &[("ul_bytes", 100)]),
+        ]);
+        assert_eq!(session.procedures.transport.len(), 3);
+        let sessions = vec![session];
+        let run = |kpi: &str| kpi_series(sessions.iter(), kpi, t0, t0 + 2 * MINUTE, 60).unwrap();
+        let fraction = |kpi: &str| {
+            let series = run(kpi);
+            let point = series["points"][0].clone();
+            (
+                point["numerator"].clone(),
+                point["denominator"].clone(),
+                point["value"].clone(),
+            )
+        };
+        let exact = |n: u64, d: u64, v: f64| (json!(n), json!(d), json!(v));
+        let mean = |kpi: &str| {
+            let series = run(kpi);
+            (
+                series["points"][0]["value"].clone(),
+                series["points"][0]["samples"].clone(),
+            )
+        };
+        assert_eq!(
+            mean("kpi.transport.tcp.rtt_network_ms"),
+            (json!(25.0), json!(2))
+        );
+        assert_eq!(mean("kpi.transport.tcp.rtt_ue_ms"), (json!(4.0), json!(1)));
+        assert_eq!(
+            mean("kpi.transport.tls.handshake_ms"),
+            (json!(100.0), json!(1))
+        );
+        assert_eq!(
+            mean("kpi.transport.dns.response_ms"),
+            (json!(20.0), json!(4))
+        );
+        assert_eq!(
+            mean("kpi.transport.tcp.zero_window_per_flow"),
+            (json!(2.0), json!(2))
+        );
+        assert_eq!(
+            fraction("kpi.transport.tcp.retransmission_ratio"),
+            exact(1, 10, 0.1)
+        );
+        assert_eq!(
+            fraction("kpi.transport.tcp.out_of_order_ratio"),
+            exact(2, 10, 0.2)
+        );
+        assert_eq!(fraction("kpi.transport.tcp.rst_ratio"), exact(1, 2, 0.5));
+        assert_eq!(
+            fraction("kpi.transport.tcp.setup_success_ratio"),
+            exact(1, 2, 0.5)
+        );
+        assert_eq!(
+            fraction("kpi.transport.dns.success_ratio"),
+            exact(3, 4, 0.75)
+        );
+        assert_eq!(
+            run("kpi.transport.dns.success_ratio")["counting"],
+            "n6_flows"
+        );
+        assert_eq!(
+            run("kpi.transport.tcp.rst_ratio")["points"][1]["value"],
+            Value::Null,
+            "aucun flux : null"
+        );
     }
 }

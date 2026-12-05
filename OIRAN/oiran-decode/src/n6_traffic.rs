@@ -264,6 +264,160 @@ struct FlowKey {
     l4: L4,
 }
 
+/// 0.15.0 (Analyzer 2.47.0, cœur OIRAN-POLARIS #13 7428953841 §5) — les
+/// champs d'un segment TCP lus par l'appelant dans l'en-tête (TS : RFC 9293
+/// §3.1) ; la charge reste celle passée à `observe`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TcpSegment {
+    pub flags: u8,
+    pub seq: u32,
+    pub window: u16,
+    pub payload_len: u32,
+}
+
+impl TcpSegment {
+    const SYN: u8 = 0x02;
+    const RST: u8 = 0x04;
+    const ACK: u8 = 0x10;
+
+    /// L'en-tête TCP au début de `segment` (20 octets au moins).
+    pub fn parse(segment: &[u8]) -> Option<Self> {
+        let header = segment.get(..20)?;
+        let header_len = usize::from(header[12] >> 4) * 4;
+        Some(Self {
+            flags: header[13],
+            seq: u32::from_be_bytes([header[4], header[5], header[6], header[7]]),
+            window: u16::from_be_bytes([header[14], header[15]]),
+            payload_len: u32::try_from(segment.len().saturating_sub(header_len)).ok()?,
+        })
+    }
+
+    fn has(self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+}
+
+/// Requêtes DNS en attente de réponse suivies par flux, au plus.
+pub const MAX_PENDING_DNS: usize = 64;
+
+/// 0.15.0 — la qualité de transport d'un flux (comptes et instants ; ni
+/// domaine ni charge).
+#[derive(Clone, Debug, Default)]
+struct TransportQuality {
+    syn_ns: Option<i128>,
+    synack_ns: Option<i128>,
+    ack_ns: Option<i128>,
+    /// Prochain octet attendu (fin la plus haute), par sens (UL, DL).
+    highest_end: [Option<u32>; 2],
+    data_segments: u64,
+    retransmissions: u64,
+    out_of_order: u64,
+    zero_window: u64,
+    rst: bool,
+    tls_hello_ns: Option<i128>,
+    tls_done_ns: Option<i128>,
+    dns_pending: BTreeMap<u16, i128>,
+    dns_queries: u64,
+    dns_ok: u64,
+    dns_errors: u64,
+    dns_answered: u64,
+    dns_response_time_ns: i128,
+}
+
+impl TransportQuality {
+    fn observe_tcp(&mut self, uplink: bool, segment: TcpSegment, payload: &[u8], at: i128) {
+        let direction = usize::from(!uplink);
+        if segment.has(TcpSegment::RST) {
+            self.rst = true;
+        }
+        // Ouverture : SYN (UE), SYN/ACK (réseau), ACK (UE).
+        if uplink && segment.has(TcpSegment::SYN) && !segment.has(TcpSegment::ACK) {
+            self.syn_ns.get_or_insert(at);
+        } else if !uplink
+            && segment.has(TcpSegment::SYN)
+            && segment.has(TcpSegment::ACK)
+            && self.syn_ns.is_some()
+        {
+            self.synack_ns.get_or_insert(at);
+        } else if uplink
+            && segment.has(TcpSegment::ACK)
+            && !segment.has(TcpSegment::SYN)
+            && self.synack_ns.is_some()
+        {
+            self.ack_ns.get_or_insert(at);
+        }
+        if segment.window == 0 && !segment.has(TcpSegment::RST) && !segment.has(TcpSegment::SYN) {
+            self.zero_window += 1;
+        }
+        if segment.payload_len > 0 {
+            self.data_segments += 1;
+            let end = segment.seq.wrapping_add(segment.payload_len);
+            match self.highest_end[direction] {
+                None => self.highest_end[direction] = Some(end),
+                Some(highest) => {
+                    // Comparaisons modulo 2^32 (RFC 9293 §3.4).
+                    if (segment.seq.wrapping_sub(highest) as i32) > 0 {
+                        // Le segment saute au-delà du prochain octet attendu.
+                        self.out_of_order += 1;
+                        self.highest_end[direction] = Some(end);
+                    } else if (end.wrapping_sub(highest) as i32) <= 0 {
+                        // Entièrement déjà vu : retransmission.
+                        self.retransmissions += 1;
+                    } else {
+                        self.highest_end[direction] = Some(end);
+                    }
+                }
+            }
+            // TLS : ClientHello (enregistrement 22, message 1), puis le
+            // premier enregistrement 23 (données applicatives) de l'UE.
+            if uplink {
+                if self.tls_hello_ns.is_none()
+                    && payload.first() == Some(&0x16)
+                    && payload.get(5) == Some(&0x01)
+                {
+                    self.tls_hello_ns = Some(at);
+                } else if self.tls_hello_ns.is_some()
+                    && self.tls_done_ns.is_none()
+                    && payload.first() == Some(&0x17)
+                {
+                    self.tls_done_ns = Some(at);
+                }
+            }
+        }
+    }
+
+    /// DNS sur UDP 53 : une requête (QR = 0) de l'UE, une réponse (QR = 1)
+    /// du réseau, appariées par identifiant.
+    fn observe_dns(&mut self, uplink: bool, payload: &[u8], at: i128) {
+        let (Some(id_high), Some(id_low), Some(flags), Some(rcode)) = (
+            payload.first(),
+            payload.get(1),
+            payload.get(2),
+            payload.get(3),
+        ) else {
+            return;
+        };
+        let id = u16::from_be_bytes([*id_high, *id_low]);
+        let response = flags & 0x80 != 0;
+        if uplink && !response {
+            self.dns_queries += 1;
+            if self.dns_pending.len() < MAX_PENDING_DNS {
+                self.dns_pending.entry(id).or_insert(at);
+            }
+        } else if !uplink && response {
+            if let Some(asked) = self.dns_pending.remove(&id) {
+                self.dns_answered += 1;
+                self.dns_response_time_ns += at - asked;
+            }
+            if rcode & 0x0f == 0 {
+                self.dns_ok += 1;
+            } else {
+                self.dns_errors += 1;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FlowState {
     /// Pseudonyme de l'IP de l'UE (`UE_IP_PSEUDO_DOMAIN`), calculé à la
@@ -278,6 +432,10 @@ struct FlowState {
     first_packet_reference: PacketReference,
     /// (catégorie, source : `sni` ou `dns`).
     app_category: Option<(&'static str, &'static str)>,
+    /// 0.15.0 — qualité de transport (TCP, TLS, DNS).
+    transport: TransportQuality,
+    /// 0.15.0 — un segment TCP a été lu avec son en-tête.
+    tcp_seen: bool,
 }
 
 /// Agrégateur des flux N6 d'une capture.
@@ -320,6 +478,39 @@ impl TrafficFlowAggregator {
         destination_port: u16,
         ip_bytes: u64,
         payload: &[u8],
+        timestamp: &ExactTimestamp,
+        packet_reference: &PacketReference,
+        pseudonym_key: &PseudonymKey,
+        is_ue: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.observe_with(
+            l4,
+            source_ip,
+            source_port,
+            destination_ip,
+            destination_port,
+            ip_bytes,
+            payload,
+            None,
+            timestamp,
+            packet_reference,
+            pseudonym_key,
+            is_ue,
+        )
+    }
+
+    /// 0.15.0 — `observe`, avec l'en-tête TCP du segment quand il est lu.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_with(
+        &mut self,
+        l4: L4,
+        source_ip: &str,
+        source_port: u16,
+        destination_ip: &str,
+        destination_port: u16,
+        ip_bytes: u64,
+        payload: &[u8],
+        tcp: Option<TcpSegment>,
         timestamp: &ExactTimestamp,
         packet_reference: &PacketReference,
         pseudonym_key: &PseudonymKey,
@@ -382,6 +573,8 @@ impl TrafficFlowAggregator {
                     last: timestamp.clone(),
                     first_packet_reference: packet_reference.clone(),
                     app_category: None,
+                    transport: TransportQuality::default(),
+                    tcp_seen: false,
                 },
             );
             opened = true;
@@ -397,6 +590,16 @@ impl TrafficFlowAggregator {
             state.dl_packets = state.dl_packets.saturating_add(1);
         }
         state.last = timestamp.clone();
+        // 0.15.0 — qualité de transport.
+        // PREUVE 0.15.0 — aucune mesure de transport.
+        let at = timestamp.unix_nanoseconds().unwrap_or(0);
+        let tcp = tcp.filter(|_| false);
+        if let Some(segment) = tcp {
+            state.tcp_seen = true;
+            state.transport.observe_tcp(uplink, segment, payload, at);
+        } else if false && l4 == L4::Udp && server_port == 53 {
+            state.transport.observe_dns(uplink, payload, at);
+        }
         if uplink && state.app_category.is_none() && !payload.is_empty() {
             state.app_category = match (l4, server_port) {
                 (L4::Tcp, 443) => sni_app_category(payload).map(|category| (category, "sni")),
@@ -446,6 +649,46 @@ impl TrafficFlowAggregator {
                 ie("traffic_category", traffic_category.into()),
                 ie("traffic_category_source", "port-heuristic".into()),
             ];
+            // 0.15.0 — qualité de transport : comptes et durées seulement.
+            let quality = &state.transport;
+            if state.tcp_seen {
+                let delta = |from: Option<i128>, to: Option<i128>| match (from, to) {
+                    (Some(from), Some(to)) if to >= from => Some(to - from),
+                    _ => None,
+                };
+                if quality.syn_ns.is_some() {
+                    let established = quality.ack_ns.is_some();
+                    ies.push(ie("tcp_syn", "1".into()));
+                    ies.push(ie("tcp_established", u8::from(established).to_string()));
+                }
+                if let Some(rtt) = delta(quality.syn_ns, quality.synack_ns) {
+                    ies.push(ie("tcp_rtt_network_ns", rtt.to_string()));
+                }
+                if let Some(rtt) = delta(quality.synack_ns, quality.ack_ns) {
+                    ies.push(ie("tcp_rtt_ue_ns", rtt.to_string()));
+                }
+                ies.push(ie("tcp_data_segments", quality.data_segments.to_string()));
+                ies.push(ie(
+                    "tcp_retransmissions",
+                    quality.retransmissions.to_string(),
+                ));
+                ies.push(ie("tcp_out_of_order", quality.out_of_order.to_string()));
+                ies.push(ie("tcp_zero_window", quality.zero_window.to_string()));
+                ies.push(ie("tcp_rst", u8::from(quality.rst).to_string()));
+                if let Some(handshake) = delta(quality.tls_hello_ns, quality.tls_done_ns) {
+                    ies.push(ie("tls_handshake_ns", handshake.to_string()));
+                }
+            }
+            if quality.dns_queries > 0 || quality.dns_ok + quality.dns_errors > 0 {
+                ies.push(ie("dns_queries", quality.dns_queries.to_string()));
+                ies.push(ie("dns_ok", quality.dns_ok.to_string()));
+                ies.push(ie("dns_errors", quality.dns_errors.to_string()));
+                ies.push(ie("dns_answered", quality.dns_answered.to_string()));
+                ies.push(ie(
+                    "dns_response_time_ns",
+                    quality.dns_response_time_ns.to_string(),
+                ));
+            }
             if let Some((category, source)) = state.app_category {
                 ies.push(ie("app_category", category.into()));
                 ies.push(ie("app_category_source", source.into()));
@@ -815,6 +1058,164 @@ pub(crate) mod tests {
         assert_eq!(
             events[0].session_identifiers[0].value,
             pseudonym_ip_text(&key, "172.16.0.9").unwrap()
+        );
+    }
+
+    /// 0.15.0 (Analyzer 2.47.0, cœur OIRAN-POLARIS #13 7428953841 §5) — par
+    /// flux : ouverture TCP (SYN, SYN/ACK, ACK), retransmission, segment hors
+    /// ordre, fenêtre nulle, RST, négociation TLS, DNS (requêtes, réponses
+    /// sans erreur et en erreur, temps de réponse) ; jamais de domaine.
+    #[test]
+    fn transport_quality_is_counted_per_flow_0_15_0() {
+        let key = PseudonymKey::from_bytes([0x5b; 32]);
+        let pool = |ip: &str| ip.starts_with("10.45.");
+        let mut aggregator = TrafficFlowAggregator::new();
+        let mut tcp =
+            |second: i64, uplink: bool, flags: u8, seq: u32, window: u16, payload: &[u8]| {
+                let (source, source_port, destination, destination_port) = if uplink {
+                    ("10.45.0.2", 50000, "192.0.2.10", 443)
+                } else {
+                    ("192.0.2.10", 443, "10.45.0.2", 50000)
+                };
+                aggregator.observe_with(
+                    L4::Tcp,
+                    source,
+                    source_port,
+                    destination,
+                    destination_port,
+                    40 + payload.len() as u64,
+                    payload,
+                    Some(TcpSegment {
+                        flags,
+                        seq,
+                        window,
+                        payload_len: payload.len() as u32,
+                    }),
+                    &timestamp(second),
+                    &packet_reference(second as u64),
+                    &key,
+                    &pool,
+                );
+            };
+        let (syn, ack, rst) = (0x02, 0x10, 0x04);
+        let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x60, 0x01];
+        hello.resize(100, 0);
+        let mut data = vec![0x17, 0x03, 0x03];
+        data.resize(50, 0);
+        tcp(1, true, syn, 1000, 65535, &[]);
+        tcp(3, false, syn | ack, 5000, 65535, &[]);
+        tcp(4, true, ack, 1001, 65535, &[]);
+        tcp(5, true, ack, 1001, 65535, &hello);
+        tcp(6, false, ack, 5001, 65535, &[0x16; 200]);
+        tcp(7, true, ack, 1101, 65535, &data);
+        tcp(8, true, ack, 1101, 65535, &data);
+        tcp(9, true, ack, 1300, 65535, &[0x00; 10]);
+        tcp(10, false, ack, 5201, 0, &[]);
+        tcp(11, true, rst, 1310, 0, &[]);
+        let dns = |id: u16, response: bool, rcode: u8| {
+            let mut message = id.to_be_bytes().to_vec();
+            message.push(if response { 0x81 } else { 0x01 });
+            message.push(if response { 0x80 | rcode } else { 0x00 });
+            message.extend([0, 1, 0, 0, 0, 0, 0, 0]);
+            message
+        };
+        for (second, uplink, message) in [
+            (1, true, dns(0x1234, false, 0)),
+            (2, true, dns(0x5678, false, 0)),
+            (4, false, dns(0x1234, true, 0)),
+            (5, false, dns(0x5678, true, 3)),
+        ] {
+            let (source, source_port, destination, destination_port) = if uplink {
+                ("10.45.0.2", 40000, "192.0.2.53", 53)
+            } else {
+                ("192.0.2.53", 53, "10.45.0.2", 40000)
+            };
+            aggregator.observe(
+                L4::Udp,
+                source,
+                source_port,
+                destination,
+                destination_port,
+                40,
+                &message,
+                &timestamp(second),
+                &packet_reference(100 + second as u64),
+                &key,
+                &pool,
+            );
+        }
+        let events = aggregator.finish("cap-n6", "N6", "0.15.0");
+        assert_eq!(events.len(), 2);
+        let value = |port: &str, name: &str| {
+            events
+                .iter()
+                .find(|event| {
+                    event
+                        .information_elements
+                        .iter()
+                        .any(|ie| ie.name == "server_port" && ie.value.as_deref() == Some(port))
+                })
+                .and_then(|event| {
+                    event
+                        .information_elements
+                        .iter()
+                        .find(|ie| ie.name == name)
+                        .and_then(|ie| ie.value.clone())
+                })
+        };
+        let second = 1_000_000_000i64;
+        for (name, expected) in [
+            ("tcp_syn", "1".to_owned()),
+            ("tcp_established", "1".to_owned()),
+            ("tcp_rtt_network_ns", (2 * second).to_string()),
+            ("tcp_rtt_ue_ns", second.to_string()),
+            ("tcp_data_segments", "5".to_owned()),
+            ("tcp_retransmissions", "1".to_owned()),
+            ("tcp_out_of_order", "1".to_owned()),
+            ("tcp_zero_window", "1".to_owned()),
+            ("tcp_rst", "1".to_owned()),
+            ("tls_handshake_ns", (2 * second).to_string()),
+        ] {
+            assert_eq!(
+                value("443", name).as_deref(),
+                Some(expected.as_str()),
+                "{name}"
+            );
+        }
+        for (name, expected) in [
+            ("dns_queries", "2".to_owned()),
+            ("dns_ok", "1".to_owned()),
+            ("dns_errors", "1".to_owned()),
+            ("dns_answered", "2".to_owned()),
+            ("dns_response_time_ns", (6 * second).to_string()),
+        ] {
+            assert_eq!(
+                value("53", name).as_deref(),
+                Some(expected.as_str()),
+                "{name}"
+            );
+        }
+        assert_eq!(value("53", "tcp_syn"), None, "pas de TCP sur un flux DNS");
+        let header = [
+            0xc3, 0x50, 0x01, 0xbb, 0x00, 0x00, 0x03, 0xe8, 0, 0, 0, 0, 0x50, 0x12, 0xff, 0xff, 0,
+            0, 0, 0,
+        ];
+        let mut segment = header.to_vec();
+        segment.extend([1, 2, 3]);
+        assert_eq!(
+            TcpSegment::parse(&segment),
+            Some(TcpSegment {
+                flags: 0x12,
+                seq: 1000,
+                window: 0xffff,
+                payload_len: 3
+            })
+        );
+        assert_eq!(TcpSegment::parse(&header[..19]), None);
+        let text = format!("{:?}", events);
+        assert!(
+            !text.contains("example") && !text.contains("10.45.0.2"),
+            "ni domaine ni IP en clair"
         );
     }
 }

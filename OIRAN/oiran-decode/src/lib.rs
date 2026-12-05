@@ -813,7 +813,10 @@ where
                 let ip_bytes = (segment.len() + ip_header_len(&view.source_ip)) as u64;
                 let packet_ref = build_packet_reference(&packet, config);
                 let ts = build_timestamp(&packet);
-                let opened = state.traffic.observe(
+                // 0.15.0 (Analyzer 2.47.0) — l'en-tête TCP nourrit la
+                // qualité de transport du flux (ouverture, retransmissions,
+                // fenêtre nulle, RST, TLS).
+                let opened = state.traffic.observe_with(
                     n6_traffic::L4::Tcp,
                     view.source_ip.as_str(),
                     view.source_port.unwrap_or(0),
@@ -821,6 +824,7 @@ where
                     view.destination_port.unwrap_or(0),
                     ip_bytes,
                     payload,
+                    n6_traffic::TcpSegment::parse(segment),
                     &ts,
                     &packet_ref,
                     pseudonym_key,

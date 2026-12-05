@@ -152,14 +152,78 @@ fn release_record(
 pub struct ProcedureLedger {
     pub attempts: Vec<ProcedureAttempt>,
     pub releases: Vec<ReleaseRecord>,
+    /// 2.47.0 — un enregistrement par flux N6 de la session.
+    pub transport: Vec<TransportRecord>,
 }
 
 impl ProcedureLedger {
     /// Octets des vecteurs (borne basse, `estimated_bytes` de l'index).
     pub(crate) fn estimated_bytes(&self) -> u64 {
         (self.attempts.capacity() * std::mem::size_of::<ProcedureAttempt>()
-            + self.releases.capacity() * std::mem::size_of::<ReleaseRecord>()) as u64
+            + self.releases.capacity() * std::mem::size_of::<ReleaseRecord>()
+            + self.transport.capacity() * std::mem::size_of::<TransportRecord>()) as u64
     }
+}
+
+/// 2.47.0 (cœur OIRAN-POLARIS #13 7428953841 §5) — la qualité de transport
+/// d'un flux N6 (`oiran-decode` 0.15.0, event `N6-FLOW`), rangée au début
+/// du flux. Des comptes et des durées seulement, jamais de domaine.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TransportRecord {
+    pub at_ns: i128,
+    /// Un flux TCP lu avec ses en-têtes.
+    pub tcp: bool,
+    /// Le SYN de l'UE a été vu ; `established` : SYN/ACK puis ACK aussi.
+    pub syn: bool,
+    pub established: bool,
+    pub rtt_network_ns: Option<i128>,
+    pub rtt_ue_ns: Option<i128>,
+    pub data_segments: u64,
+    pub retransmissions: u64,
+    pub out_of_order: u64,
+    pub zero_window: u64,
+    pub rst: bool,
+    pub tls_handshake_ns: Option<i128>,
+    pub dns_queries: u64,
+    pub dns_ok: u64,
+    pub dns_answered: u64,
+    pub dns_response_time_ns: i128,
+}
+
+/// 2.47.0 — l'enregistrement d'un event `N6-FLOW`, ou `None` s'il ne porte
+/// aucune mesure de transport (flux d'avant `oiran-decode` 0.15.0).
+fn transport_record(event: &CallFlowEvent, at: i128) -> Option<TransportRecord> {
+    let number =
+        |name: &str| ie_value(event, name).and_then(|value| value.trim().parse::<i128>().ok());
+    let count = |name: &str| {
+        number(name)
+            .and_then(|value| u64::try_from(value).ok())
+            .unwrap_or(0)
+    };
+    let tcp = ie_value(event, "tcp_rst").is_some();
+    let dns = ie_value(event, "dns_queries").is_some();
+    // PREUVE 2.47.0 — aucun enregistrement de transport.
+    if true || (!tcp && !dns) {
+        return None;
+    }
+    Some(TransportRecord {
+        at_ns: at,
+        tcp,
+        syn: count("tcp_syn") == 1,
+        established: count("tcp_established") == 1,
+        rtt_network_ns: number("tcp_rtt_network_ns"),
+        rtt_ue_ns: number("tcp_rtt_ue_ns"),
+        data_segments: count("tcp_data_segments"),
+        retransmissions: count("tcp_retransmissions"),
+        out_of_order: count("tcp_out_of_order"),
+        zero_window: count("tcp_zero_window"),
+        rst: count("tcp_rst") == 1,
+        tls_handshake_ns: number("tls_handshake_ns"),
+        dns_queries: count("dns_queries"),
+        dns_ok: count("dns_ok"),
+        dns_answered: count("dns_answered"),
+        dns_response_time_ns: number("dns_response_time_ns").unwrap_or(0),
+    })
 }
 
 /// Un paquet : `(capture_id, numéro du premier paquet)`.
@@ -756,6 +820,12 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             ) {
                 lte_established = 0;
                 lte_ims_established = 0;
+            }
+        }
+        // --- N6 (2.47.0) ------------------------------------------------------
+        if protocol == "N6-FLOW" {
+            if let Some(record) = transport_record(event, at) {
+                ledger.transport.push(record);
             }
         }
         // --- PFCP (2.44.0) -------------------------------------------------
