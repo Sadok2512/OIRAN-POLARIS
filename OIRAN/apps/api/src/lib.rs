@@ -1312,7 +1312,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/sessions/filter", post(sessions_filter))
         // 2.36.0 (S8) — séries KPI réseau, en lecture seule.
         .route("/kpi/series", get(kpi_series_route))
-        // PREUVE 2.44.0 — pas de catalogue servi.
+        .route("/kpi/catalog", get(kpi_catalog_route))
         .route("/sessions/available_causes", get(sessions_available_causes))
         // 2.19.0 — catalog + columns (ANR1 p900 2.7.0 en dépend).
         .route("/sessions/catalog", get(sessions_catalog))
@@ -7136,8 +7136,7 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
     // 2.44.0 — un code du catalogue (`kpi_catalog`) : calculé, il passe par
     // son identifiant interne ; sinon, la série est `null` avec son état.
     let requested = query.kpi.as_deref().unwrap_or_default();
-    // PREUVE 2.44.0 — un code du catalogue n'est pas résolu.
-    let catalog: Option<&kpi_catalog::CatalogKpi> = None;
+    let catalog = kpi_catalog::by_code(requested);
     let kpi = match catalog.map(|row| row.state) {
         Some(kpi_catalog::State::Computed(internal)) => internal,
         Some(_) => {
@@ -7187,7 +7186,6 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
 /// 2.44.0 (catalogue KPI POLARIS) — `GET /api/v1/kpi/catalog` : les KPI
 /// (ID, code, nom, description, formule, référence, état) et la table des
 /// classes de libération. Contenu fixe, aucune donnée d'abonné.
-#[allow(dead_code)]
 async fn kpi_catalog_route() -> Json<Value> {
     Json(json!({"data": kpi_catalog::catalog_json(), "meta": {"api_version": API_VERSION}}))
 }
