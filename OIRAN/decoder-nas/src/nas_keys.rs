@@ -31,9 +31,6 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// PREUVE 0.8.0 — le comportement de 0.7.1.
-const PREUVE_0_8_0: bool = true;
-
 const VAULT_CAPACITY: usize = 4096;
 const VAULT_TTL: Duration = Duration::from_secs(12 * 3600);
 const UE_CAPACITY: usize = 65_536;
@@ -287,10 +284,6 @@ fn learn(
 /// the Authentication Request (TS 24.301 §8.2.7) and the EEA of the Security
 /// Mode Command (§8.2.20).
 fn learn_eps(state: &mut UeSecurity, payload: &[u8], downlink: bool) -> Option<u16> {
-    // PREUVE 0.8.0 — aucun contexte EPS, comme en 0.7.1.
-    if PREUVE_0_8_0 {
-        return None;
-    }
     let first = *payload.first()?;
     if first & 0x0f != 0x07 {
         return None;

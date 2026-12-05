@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-diameter"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "decoder-nas",
  "event-schema",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-nas"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "event-schema",
 ]
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-s1ap"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "decoder-nas",
  "event-schema",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "event-schema"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -581,7 +581,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "live-probe"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "callflow-renderer",
  "callflow-schema",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.54.0"
+version = "2.55.0"
 dependencies = [
  "axum",
  "callflow-renderer",

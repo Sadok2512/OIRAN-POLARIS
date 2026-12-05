@@ -21,9 +21,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // 2.9.10 bump — count-preserving MALFORMED emission
 pub const SCHEMA_VERSION: &str = "IETF RFC 6733 + 3GPP TS 29.272";
 
-/// PREUVE 0.3.0 — le comportement de 0.2.9.
-const PREUVE_0_3_0: bool = true;
-
 #[derive(Default)]
 pub struct DiameterDecoder;
 
@@ -716,10 +713,6 @@ fn emit_event(
 /// are wiped in place. Never formatted, logged or emitted;
 /// `capture_session_keys_has_no_output_0_3_0` guards this function.
 fn capture_session_keys(message: &mut DiameterMessage) {
-    // PREUVE 0.3.0 — ni capture ni effacement, comme en 0.2.9.
-    if PREUVE_0_3_0 {
-        return;
-    }
     if message.command_code == 318 && !message.is_request {
         for info in message.avps.iter().filter(|avp| is_3gpp(avp, 1413)) {
             for vector in info.children.iter().filter(|avp| is_3gpp(avp, 1414)) {
@@ -767,9 +760,7 @@ fn emit_avp(
 ) {
     // 0.3.0 — key material (XRES, KASME, Kc, CK, IK): length only, no value
     // and no SHA-256, like S1AP / NGAP SecurityKey (event-schema 1.17.0).
-    // PREUVE 0.3.0 — désactivé, comme en 0.2.9.
-    if !PREUVE_0_3_0
-        && avp.vendor_id == Some(10415)
+    if avp.vendor_id == Some(10415)
         && u16::try_from(avp.code)
             .is_ok_and(|code| is_withheld_key_material("decoder-diameter", code))
     {

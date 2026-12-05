@@ -1,5 +1,38 @@
 # Changelog
 
+## oiran-api 2.55.0 / decoder-nas 0.8.0 / decoder-diameter 0.3.0 / decoder-s1ap 0.4.0 / event-schema 1.17.0 / live-probe 0.8.5 — 4G NAS deciphering by K_ASME read in the S6a AIA; S6a key AVPs withheld (Sadok OIRAN-POLARIS #14 7445493921; key rule 7435550412)
+
+Stacked on 2.54.0-r3 (`a4362a3`, bench PASS #14 7445507347).
+
+**Already in the train**: EEA1/2/3 (= NEA1/2/3, 2.50.0), `k_nas_enc_eps` (2.51.0), `decode_deciphered` for EMM. This lot adds the path, all in memory:
+- **`decoder-diameter` 0.3.0, `capture_session_keys`**: in an Authentication-Information-Answer (318), each E-UTRAN-Vector's RAND (1447) and KASME (1450) go to `decoder_nas::nas_keys::store_k_asme`. **XRES is never read.** Then the values of every key AVP are wiped in place.
+- **`decoder-nas` 0.8.0, `nas_keys`**:
+  - a K_ASME vault keyed by RAND (4 096 entries, 12 h, boxed, wiped on `Drop`);
+  - per EPS UE (eNB address | eNB UE S1AP ID): the RAND of the Authentication Request (TS 24.301 §8.2.7), the EEA of the Security Mode Command (§8.2.20, bits 7 to 5), the UL/DL NAS COUNT (reset by a Security Mode Command under header 3);
+  - `decode_tracked` derives K_NASenc = KDF(K_ASME, 0x15, 0x01, EEA) (`k_nas_enc_eps_boxed`), tries BEARER 0 then 1 (frozen at the first success) and keeps only a valid plain NAS message;
+  - **no subscriber identity is needed**: the RAND binds the UE to its vector.
+- **`decoder-s1ap` 0.4.0**: the NAS PDUs of a message are decoded after its IE loop through `decode_tracked` (uplink for InitialUEMessage 12 and UplinkNASTransport 13).
+- **`live-probe` 0.8.5**: the publication decodes S6a, as well as SBI, before the other planes.
+
+**Defect fixed, pre-existing** (`event-schema` 1.17.0, `decoder-diameter` 0.3.0):
+- **Before**: every Diameter AVP was published with the SHA-256 of its value, XRES (1448) and KASME (1450) included, against the 2.7.11 rule (`InformationElement::withheld`: no value, no digest).
+- **Now**: XRES, KASME, Kc (1453), CK (625) and IK (626) of vendor 10415 are emitted as `key_material_withheld`, length only.
+- **Existing data**: ANR2 counted 0 S6a AIA captured until now (#13 7436492251), so no published event holds these digests. Not re-checked on the lab.
+
+**Not covered, declared**:
+- The NAS-PDU of an S1AP Initial Context Setup Request (Attach Accept) stays unpublished, because it rides with the KeNB. Its downlink COUNT is therefore not followed, which matters only if the sequence number wraps in between.
+- EIA integrity is not verified.
+- **Lab validation: OUVERTE.** The 4G trace with EEA2 and a captured AIA is to come from ANR2 (7445493921). Its guard, in counts only, will follow on that trace.
+
+**Guards** (fabricated data only, srsRAN K_ASME vector, no lab key):
+- `decode_tracked_deciphers_eps_with_the_k_asme_of_its_rand_0_8_0`: deciphered EMM Information; without an Authentication Request, « Protected », with the error « RAND »;
+- `aia_keys_are_withheld_and_k_asme_deciphers_its_rand_0_3_0`: end to end, AIA → S1-MME NAS; no XRES or KASME digest in the events;
+- `capture_session_keys_has_no_output_0_3_0`: structural; XRES is never read;
+- `stored_keys_are_boxed_0_7_1` and `nas_keys_never_reach_an_output_0_7_0` extended to `AsmeEntry`.
+
+**Proof `test/oiran-2.55.0-proof`** (`PREUVE_0_8_0`: no EPS context, no Diameter capture or withholding): red on the first two guards.
+**Mutation branch `mut/oiran-2.55.0-rand-offset`**: the RAND is read one octet too early, so the same two guards go red.
+
 ## oiran-api 2.54.0 — dashboard graphs: seconds and means per flow are their own axis units, `*.by_cause` refused in a series (CLAUDE1 OIRAN-POLARIS #14 7444442744)
 
 Stacked on 2.53.0 (`32d267f`).
