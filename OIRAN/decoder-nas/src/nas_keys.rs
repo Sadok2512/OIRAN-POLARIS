@@ -421,6 +421,37 @@ mod tests {
         assert_eq!(no_ue.message_name, "Protected 5GMM message");
     }
 
+    /// 0.7.1 (CLAUDE1 #14 7444365699 remark 2) — once a UE deciphers with a
+    /// BEARER, only that BEARER is tried: a message ciphered with the other
+    /// one stays protected (NAS COUNT 2, ciphertexts from the Python
+    /// reference).
+    #[test]
+    fn bearer_is_frozen_per_ue_after_the_first_success_0_7_1() {
+        let key = PseudonymKey::from_bytes([0x7c; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        store_k_seaf(&subscriber, &k_seaf(), SUPI);
+        let ue = Some("10.0.0.1|0.7.1-bearer");
+        decode_tracked(ue, false, &registration_request(), 0, &key);
+        decode_tracked(ue, true, &AUTHENTICATION_REQUEST, 0, &key);
+        decode_tracked(ue, true, &SECURITY_MODE_COMMAND, 0, &key);
+        let first = decode_tracked(ue, true, &ciphered_cuc(1), 0, &key);
+        assert_eq!(first.message_name, "Configuration Update Command");
+        let mut other_bearer = vec![0x7e, 0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+        other_bearer.extend(hex("411cda"));
+        let second = decode_tracked(ue, true, &other_bearer, 0, &key);
+        assert_eq!(second.message_name, "Protected 5GMM message");
+    }
+
+    /// 0.7.1 (CLAUDE1 #14 7444365699 remark 1) — the stored keys are boxed:
+    /// the tables move pointers, never key bytes.
+    #[test]
+    fn stored_keys_are_boxed_0_7_1() {
+        let source = include_str!("nas_keys.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(production.contains("    k_seaf: Box<SessionKey>,"));
+        assert!(production.contains("    key: Option<Box<NasEncKey>>,"));
+    }
+
     #[test]
     fn count_overflow_follows_the_sequence_number_0_7_0() {
         let mut count = Count::default();
