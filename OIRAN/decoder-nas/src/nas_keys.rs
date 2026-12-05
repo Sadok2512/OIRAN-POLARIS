@@ -298,7 +298,7 @@ pub fn decode_tracked(
             key,
             overflow,
             bearer,
-            direction: u8::from(downlink),
+            direction: u8::from(!downlink), // MUTATION 2.52.0
         };
         let deciphered =
             decode_deciphered_with_offset(payload, source_offset, &context, pseudonym_key);
