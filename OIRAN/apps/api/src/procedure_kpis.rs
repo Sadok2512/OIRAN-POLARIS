@@ -297,13 +297,7 @@ fn fiveg_service_outcome(event: &CallFlowEvent) -> Option<Outcome> {
 /// Failure (0x5c) en « Unknown EPS EMM message » (TS 24.301 Table 9.8.1).
 /// L'index n'est pas patché à la lecture : un event NAS de `decoder-nas`
 /// avant 0.6.0 ne compte pas, ni un porteur `downlinkNASTransport`.
-/// PREUVE 2.51.0 — le registre de 2.50.0.
-const PREUVE_2_51_0: bool = true;
-
 fn is_eps_authentication_failure(event: &CallFlowEvent) -> bool {
-    if PREUVE_2_51_0 {
-        return has_part(event, "Authentication Failure");
-    }
     has_part(event, "Authentication Failure")
         && !has_part(event, "downlinkNASTransport")
         && !(event.decoder_name == "decoder-nas"

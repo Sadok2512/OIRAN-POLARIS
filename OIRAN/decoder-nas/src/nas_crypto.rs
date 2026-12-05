@@ -202,10 +202,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 /// KDF of TS 33.220 Annex B.2: HMAC-SHA-256(key, FC || P0 || L0 || … ).
 fn kdf(key: &[u8; 32], fc: u8, parameters: &[&[u8]]) -> [u8; 32] {
-    // PREUVE 0.6.0 — pas de dérivation EPS.
-    if crate::PREUVE_0_6_0 && fc == 0x15 {
-        return [0u8; 32];
-    }
     let mut input = vec![fc];
     for parameter in parameters {
         input.extend_from_slice(parameter);

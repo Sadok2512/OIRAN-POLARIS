@@ -1,5 +1,38 @@
 # Changelog
 
+## oiran-api 2.51.0 / decoder-nas 0.6.0 — EPS: K_ASME → K_NASenc, EMM type table (Identity Request/Response, Authentication Failure), null cipher tightened for IE-less types (Sadok OIRAN-POLARIS #13 7438337637 §3; CLAUDE1 7438403617)
+
+Stacked on 2.50.0-r2 (`517d30d`). **-r2**: recut on 2.50.0-r2; this lot's code is unchanged. Mutation branch `mut/oiran-2.51.0-r2-ledger-no-version`.
+
+**§3: 4G derivation.** `nas_crypto::k_nas_enc_eps(K_ASME, algorithm)` follows TS 33.401 A.7 (FC 0x15, P0 0x01, P1 the algorithm identity). 128-EEA1/2/3 use the NEA1/2/3 implementation of 2.50.0, which is the same algorithm set (TS 33.501 Annex D).
+- **Evidence**: srsRAN_4G `test_generate_k_nas` (K_NASenc EEA0 and K_NASint EIA1, 256-bit outputs). **Declared**: TS 33.401 publishes no test data for Annex A, so this is an interoperability vector. Also a fabricated TAU Complete ciphered under EEA1/2/3, both as a round trip and through `decode_deciphered`; a wrong overflow or a wrong direction leaves it « Protected ».
+- **Lab validation: OUVERTE.** No S6a AIA is captured, so there is no K_ASME, and nothing is wired to the publication path (as in 2.50.0).
+
+**EMM type table defect** (`decoder-nas` before 0.6.0; TS 24.301 Table 9.8.1, Wireshark `nas_msg_emm_strings`):
+- **Wrong names**: 0x55 was named « Authentication Failure », though it is Identity Request. 0x56 was named « Identity Request », though it is Identity Response. 0x57, which does not exist, was named « Identity Response ».
+- **Unknown type**: 0x5c, Authentication Failure, was unknown.
+- **Identity Response parsing**: the mobile identity is now read on 0x56, pseudonymised as before.
+
+**Existing data**:
+- **Display**: covered at read time. `read_time_patch` renames NAS events from the raw `message_type` with `decoder_nas::mm_eps_name`.
+- **Ledger**: the index is not patched, so the ledger reads « Authentication Failure » through `is_eps_authentication_failure`. The name counts only on an uplink event: not on a NAS event of `decoder-nas` below 0.6.0 (that was the Identity Request), and not on a `downlinkNASTransport` carrier.
+- **Declared**: a real Authentication Failure published before 0.6.0 (« Unknown EPS EMM message ») cannot be recovered from the index.
+
+**Null cipher** (CLAUDE1 7438403617, reserve on 2.49.0):
+- **Probability rectified**: in EPS a single octet is fixed, so the chance of a false plain read is about 1 in 2 000 with a known type, not 1 in 65 536.
+- **Fix**: messages without any IE must end right after their type: 5GMM 0x46/0x48/0x55 and EMM 0x46/0x4a/0x51. A ciphertext starting with `07 4a` or `7e 00 55` and running longer stays « Protected ».
+- **OUVERT**: the types with optional IEs only, and those whose optional part is not parsed, are still presumed on a known type. The full fix gates the presumption on the session's Security Mode Command (EEA0/NEA0), with the per-UE context of the wiring lot.
+
+**Guards**:
+- `nas_crypto`: `k_nas_enc_eps_matches_the_kdf_vector_and_round_trips_0_6_0`.
+- `decoder-nas`: `eps_identity_and_authentication_failure_types_0_6_0`, `null_cipher_requires_an_empty_body_for_ie_less_types_0_6_0` and `decode_deciphered_reads_a_fabricated_eps_capture_0_6_0`.
+- `oiran-api`: `eps_authentication_failure_reads_the_published_names_2_51_0`.
+- **Migrated**: `eps_detach_request_and_identity_response_are_recognised` (Identity Response 0x57 → 0x56).
+
+**Proof `test/oiran-2.51.0-proof`** (`PREUVE_0_6_0`): the 0.5.0 table, criterion, ledger and EPS KDF (FC 0x15 answers zero). All five guards are red.
+
+**Mutation branch `mut/oiran-2.51.0-ledger-no-version`**: the ledger no longer excludes `decoder-nas` before 0.6.0, so `eps_authentication_failure_reads_the_published_names_2_51_0` goes red.
+
 ## oiran-api 2.50.0 / decoder-nas 0.5.0 — NAS deciphering primitives for the 5G key lot: K_SEAF → K_AMF → K_NASenc, 128-NEA1/2/3 (Sadok OIRAN-POLARIS #13 7438337637 §2; key rule 7435550412)
 
 Stacked on 2.49.0-r2 (`d5d4503`). **-r2**: recut on 2.49.0-r2 (the live_trace guards); this lot's code is unchanged. Mutation branch `mut/oiran-2.50.0-r2-kdf-le-and-clone`.

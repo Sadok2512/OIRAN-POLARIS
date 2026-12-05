@@ -9,9 +9,6 @@ use event_schema::{
 
 pub mod nas_crypto;
 
-/// PREUVE 0.6.0 — le comportement de 0.5.0.
-const PREUVE_0_6_0: bool = true;
-
 use nas_crypto::{nas_decipher, NasCipher, NasEncKey};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1179,12 +1176,12 @@ fn null_ciphered_plain(inner: &[u8], fiveg: bool) -> bool {
             && inner[0] == EPD_5GMM
             && inner[1] == 0x00
             && !mm_name(inner[2]).0.starts_with("Unknown")
-            && (PREUVE_0_6_0 || inner.len() == 3 || !matches!(inner[2], 0x46 | 0x48 | 0x55))
+            && (inner.len() == 3 || !matches!(inner[2], 0x46 | 0x48 | 0x55))
     } else {
         inner.len() >= 2
             && inner[0] == 0x07
             && !mm_eps_name(inner[1]).0.starts_with("Unknown")
-            && (PREUVE_0_6_0 || inner.len() == 2 || !matches!(inner[1], 0x46 | 0x4a | 0x51))
+            && (inner.len() == 2 || !matches!(inner[1], 0x46 | 0x4a | 0x51))
     }
 }
 
@@ -1737,16 +1734,6 @@ fn decode_eps_sm(payload: &[u8], source_offset: usize) -> NasMessage {
 }
 
 pub fn mm_eps_name(mt: u8) -> (&'static str, &'static str) {
-    // PREUVE 0.6.0 — la table de 0.5.0.
-    if PREUVE_0_6_0 {
-        match mt {
-            0x55 => return ("Authentication Failure", "EPS_AUTHENTICATION"),
-            0x56 => return ("Identity Request", "EPS_IDENTITY"),
-            0x57 => return ("Identity Response", "EPS_IDENTITY"),
-            0x5c => return ("Unknown EPS EMM message", "UNKNOWN"),
-            _ => {}
-        }
-    }
     match mt {
         0x41 => ("Attach Request", "EPS_ATTACH"),
         0x42 => ("Attach Accept", "EPS_ATTACH"),
