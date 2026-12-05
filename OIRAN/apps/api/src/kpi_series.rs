@@ -223,6 +223,9 @@ fn procedure_series<'a>(
     // moyenne de ratios ; une moyenne de durées se recalcule sur les
     // échantillons de la tranche.
     let mut counts = vec![(0i128, 0u64); buckets.len()];
+    // MUTATION 2.43.0 — sous-comptes horaires : une tranche calendaire sert
+    // la moyenne des ratios (ou des moyennes) de ses heures.
+    let mut hours = vec![BTreeMap::<i128, (i128, u64)>::new(); buckets.len()];
     let slot = |at: i128| buckets.slot(at);
     for entry in entries {
         match spec.mode {
@@ -247,6 +250,21 @@ fn procedure_series<'a>(
                     let Some(index) = slot(attempt.request_ns) else {
                         continue;
                     };
+                    let hour = hours[index]
+                        .entry(attempt.request_ns.div_euclid(3_600 * NS_PER_S))
+                        .or_default();
+                    match (spec.mode, attempt.outcome, attempt.setup_ns) {
+                        (Mode::Ratio, Outcome::Success, _) => hour.0 += 1,
+                        (Mode::MeanSetupMs, Outcome::Success, Some(setup_ns)) => hour.0 += setup_ns,
+                        _ => {}
+                    }
+                    match (spec.mode, attempt.outcome, attempt.setup_ns) {
+                        (Mode::Ratio, Outcome::Failure, _) | (Mode::Ratio, Outcome::Success, _) => {
+                            hour.1 += 1
+                        }
+                        (Mode::MeanSetupMs, Outcome::Success, Some(_)) => hour.1 += 1,
+                        _ => {}
+                    }
                     match (spec.mode, attempt.outcome, attempt.setup_ns) {
                         (Mode::Ratio, Outcome::Success, _) => {
                             counts[index].0 += 1;
@@ -267,6 +285,24 @@ fn procedure_series<'a>(
         .into_iter()
         .enumerate()
         .map(|(index, (numerator, denominator))| {
+            let means: Vec<f64> = hours[index]
+                .values()
+                .filter(|(_, den)| *den > 0)
+                .map(|(num, den)| *num as f64 / *den as f64)
+                .collect();
+            if buckets.is_calendar() && !means.is_empty() && !matches!(spec.mode, Mode::Drop(_)) {
+                let mean = means.iter().sum::<f64>() / means.len() as f64;
+                let value = if spec.mode == Mode::MeanSetupMs {
+                    json!(mean / 1_000_000.0)
+                } else {
+                    json!(mean)
+                };
+                return buckets.stamp(
+                    index,
+                    json!({"value": value, "numerator": numerator as u64,
+                           "denominator": denominator, "samples": denominator}),
+                );
+            }
             if spec.mode == Mode::MeanSetupMs {
                 let value = if denominator == 0 {
                     Value::Null
