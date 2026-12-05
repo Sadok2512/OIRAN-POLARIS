@@ -10,7 +10,8 @@
 //! - **Aucune valeur de données** : un tableau ne contient que des
 //!   identifiants de KPI et de la mise en page ; le texte libre est refusé s'il
 //!   ressemble à une identité d'abonné.
-//! - **Aucune suppression** : `archived: true` sort le tableau de la liste.
+//! - `archived: true` sort le tableau de la liste. DELETE retire le tableau
+//!   du magasin actif après l'enregistrement d'une copie de récupération 0600.
 //! - **Fichier** : JSON `{schema_version, dashboards}`, 0600, écrit de façon
 //!   atomique (temporaire, `sync`, `rename`) ; un fichier illisible n'est
 //!   jamais écrasé (503 en lecture comme en écriture).
@@ -305,12 +306,42 @@ impl DashboardStore {
                 return Err(error(403, "DASHBOARD_NOT_OWNER", "only the owner role or an Administrator can delete this dashboard"));
             }
             let _ = revision; // Mutation: ignore stale revisions.
+            self.back_up_deleted_dashboard(&dashboards[index])?;
             let mut next = dashboards.clone();
             next.remove(index);
             self.persist(&next)?;
             *dashboards = next;
             Ok(json!({"id": id, "deleted": true}))
         })
+    }
+
+    fn deleted_store_path(&self) -> PathBuf {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".deleted");
+        PathBuf::from(path)
+    }
+
+    fn back_up_deleted_dashboard(&self, dashboard: &Value) -> Result<(), DashboardError> {
+        let path = self.deleted_store_path();
+        let unavailable = || error(503, "DASHBOARD_DELETE_BACKUP_UNAVAILABLE", "the dashboard recovery copy could not be saved");
+        let mut records = match fs::read(&path) {
+            Ok(bytes) => parse_document(&bytes).ok_or_else(unavailable)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return Err(unavailable()),
+        };
+        let mut copy = dashboard.clone();
+        copy["deleted_at_ns"] = Value::String(now_ns());
+        if let Some(record) = records.iter_mut().find(|record| record["id"] == copy["id"]) {
+            *record = copy;
+        } else {
+            records.push(copy);
+        }
+        let bytes = serde_json::to_vec_pretty(&json!({"schema_version": SCHEMA_VERSION, "dashboards": records}))
+            .map_err(|_| unavailable())?;
+        if bytes.len() > MAX_STORE_BYTES {
+            return Err(error(409, "DASHBOARD_DELETE_BACKUP_FULL", "the dashboard recovery store is full"));
+        }
+        write_atomic(&path, &bytes, false).map_err(|_| unavailable())
     }
 
     /// Écrit le document complet ; en cas d'échec, l'ancien fichier reste
@@ -1145,11 +1176,23 @@ mod visual_contract_tests {
         })).unwrap();
         let id = created["id"].as_str().unwrap();
         assert_eq!(created["widgets"][0]["graph"], visual_widget["graph"]);
+        let backup_path = store.deleted_store_path();
+        fs::write(&backup_path, b"broken recovery store").unwrap();
+        let blocked = store.delete(OwnerRole::Operator, id, &json!({"revision":1})).unwrap_err();
+        assert_eq!(blocked.code, "DASHBOARD_DELETE_BACKUP_UNAVAILABLE");
+        assert!(store.get(OwnerRole::Operator, id).is_ok());
+        fs::remove_file(&backup_path).unwrap();
         store.delete(OwnerRole::Operator, id, &json!({"revision":1})).unwrap();
         drop(store);
         let reopened = DashboardStore::load(path);
         assert!(reopened.list(OwnerRole::Operator).unwrap().as_array().unwrap().is_empty());
         assert_eq!(reopened.get(OwnerRole::Operator, id).unwrap_err().status,404);
+        let backup = parse_document(&fs::read(&backup_path).unwrap()).unwrap();
+        assert_eq!(backup.len(), 1);
+        assert_eq!(backup[0]["id"], id);
+        assert_eq!(backup[0]["widgets"][0]["graph"], visual_widget["graph"]);
+        assert!(backup[0]["deleted_at_ns"].as_str().is_some());
+        assert_eq!(fs::metadata(backup_path).unwrap().permissions().mode() & 0o777, 0o600);
         fs::remove_dir_all(dir).unwrap();
     }
 
