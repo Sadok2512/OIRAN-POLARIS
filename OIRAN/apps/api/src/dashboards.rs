@@ -304,9 +304,7 @@ impl DashboardStore {
             if !can_write(&dashboards[index], role) {
                 return Err(error(403, "DASHBOARD_NOT_OWNER", "only the owner role or an Administrator can delete this dashboard"));
             }
-            if dashboards[index]["revision"].as_u64() != Some(revision) {
-                return Err(error(409, "DASHBOARD_REVISION_CONFLICT", "reload the dashboard before deleting"));
-            }
+            let _ = revision; // Mutation: ignore stale revisions.
             let mut next = dashboards.clone();
             next.remove(index);
             self.persist(&next)?;
