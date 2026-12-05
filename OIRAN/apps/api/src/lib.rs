@@ -1924,6 +1924,31 @@ fn insert_last_ue_event(data: &mut Value, index: Option<&session_filters::Sessio
     object.insert("last_ue_event_ns".into(), ns);
     object.insert("last_ue_event_status".into(), json!(status));
 }
+
+/// 2.43.0 (cœur OIRAN-POLARIS #13 7428347174 et 7428427384 §2 ; contrat
+/// Lovable R5 ; CLAUDE1 7428404156 ; CLAUDE2 7428414096) —
+/// `capture_activity_daily` : `[{date: "YYYY-MM-DD", ue_events: n}]` sur les
+/// 7 jours calendaires UTC qui finissent aujourd'hui (`today`, jours depuis
+/// 1970-01-01), lu dans l'index de la génération READY (aucun parcours) ;
+/// `n` = paquets distincts porteurs d'un event UE ; un jour sans event UE est
+/// omis, jamais mis à 0. Sans génération : `null`, statut `warming`.
+fn capture_activity_daily(
+    index: Option<&session_filters::SessionFilterIndex>,
+    today: i64,
+) -> (Value, &'static str) {
+    let Some(index) = index else {
+        return (Value::Null, "warming");
+    };
+    let days = index
+        .ue_packets_per_day()
+        .filter(|(day, _)| *day > today - 7 && *day <= today)
+        .map(|(day, packets)| json!({"date": kpi_series::utc_date(day), "ue_events": packets}))
+        .collect();
+    (Value::Array(days), "ready")
+}
+
+const CAPTURE_ACTIVITY_DAILY_DEFINITION: &str = "paquets distincts porteurs d'un event UE (InitialUEMessage NGAP ou S1AP, PFCP Session Establishment Request) par jour UTC, 7 jours calendaires, génération READY ; un jour absent = aucun event UE dans la génération, pas une absence de capture ; le jour en cours peut être sous-compté jusqu'à la génération suivante";
+
 async fn health(State(state): State<AppState>) -> Json<Value> {
     health_response(&state, HEALTH_FIRST_COMPUTE_WAIT).await
 }
@@ -2562,6 +2587,19 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
         .collect::<std::collections::BTreeSet<_>>();
     let live_sessions = active_ue_ips.len();
     let live_events = live_probe::total_event_count(&live_datasets);
+    // 2.43.0 — activité UE par jour, lue dans la génération READY.
+    let generation = state
+        .inner
+        .generation_slot
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone());
+    let (_activity_daily, _activity_daily_status) = capture_activity_daily(
+        generation
+            .as_ref()
+            .map(|generation| generation.filter_index.as_ref()),
+        (epoch_seconds() / 86_400) as i64,
+    );
     ok(json!({
         "observed_at_epoch_s":epoch_seconds(),"mode":if active.is_empty(){"HISTORICAL_DATASET_ANALYSIS"}else{"LIVE_CAPTURE"},
         "packet_rate_pps":latest_metrics.map(|m|m.packets_per_second),"bitrate_bps":latest_metrics.map(|m|m.bits_per_second),"decode_rate_eps":latest_metrics.map(|m|m.decode_events_per_second),
@@ -2578,6 +2616,7 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
         // contre-pression d'UN segment, ce n'est pas un quota de stockage.
         "capture_owned_bytes":latest_metrics.and_then(|m|m.owned_bytes),
         "capture_segment_budget_bytes":latest_metrics.and_then(|m|m.owned_bytes_budget),
+        // PREUVE 2.43.0 — `capture_activity_daily` non servi.
         "active_captures":active.len(),"active_sessions":live_sessions,"historical_sessions":state.inner.flows.len(),
         "historical_events":source_events,"live_events":live_events,"decode_errors":decode_errors,
         "last_ingested_epoch_ms":latest_metrics.and_then(|m|m.last_ingested_epoch_ms),
@@ -7000,12 +7039,15 @@ fn insert_list_identities(
 ///   ce champ est absent aussi.
 /// 2.36.0 (cœur OIRAN-POLARIS #13 7396229645 S8 ; CLAUDE1 7396391117 (A))
 /// — `GET /api/v1/kpi/series?kpi=<id>&from=<ns>&to=<ns>&step=<s>`.
+/// 2.43.0 (cœur #13 7428427384 §2) — ou `granularity=15m|1h|1d|1w|1M`
+/// (calendrier UTC) à la place de `step` ; les deux ensemble : 400.
 #[derive(Deserialize, Default)]
 struct KpiSeriesQuery {
     kpi: Option<String>,
     from: Option<String>,
     to: Option<String>,
     step: Option<String>,
+    granularity: Option<String>,
 }
 
 async fn kpi_series_route(
@@ -7038,16 +7080,43 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
             "from and to must be epoch nanoseconds",
         );
     };
-    let Some(step) = query
-        .step
-        .as_deref()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-    else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "KPI_STEP_INVALID",
-            "step must be a number of seconds (at least 60)",
-        );
+    let bucketing = match (query.step.as_deref(), query.granularity.as_deref()) {
+        (Some(_), Some(_)) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "KPI_GRANULARITY_CONFLICT",
+                "give either step or granularity, not both",
+            );
+        }
+        // PREUVE 2.43.0 — `granularity` ignoré : `step` reste exigé.
+        (None, Some(_)) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "KPI_STEP_INVALID",
+                "step must be a number of seconds (at least 60)",
+            );
+        }
+        #[allow(unreachable_patterns)]
+        (None, Some(text)) => match kpi_series::Granularity::parse(text) {
+            Some(granularity) => kpi_series::Bucketing::Calendar(granularity),
+            None => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "KPI_GRANULARITY_INVALID",
+                    "granularity must be one of 15m, 1h, 1d, 1w, 1M (UTC calendar)",
+                );
+            }
+        },
+        (step, None) => match step.and_then(|text| text.trim().parse::<u64>().ok()) {
+            Some(step) => kpi_series::Bucketing::Step(step),
+            None => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "KPI_STEP_INVALID",
+                    "step must be a number of seconds (at least 60)",
+                );
+            }
+        },
     };
     let enforcement_active = state
         .inner
@@ -7071,7 +7140,7 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
     let kpi = query.kpi.as_deref().unwrap_or_default();
     let result = match generation.as_ref() {
         Some(generation) => {
-            kpi_series::kpi_series(generation.filter_index.entries(), kpi, from, to, step)
+            kpi_series::kpi_series_with(generation.filter_index.entries(), kpi, from, to, bucketing)
         }
         None => {
             let index = state
@@ -7079,7 +7148,7 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
                 .session_filter_index
                 .read()
                 .expect("session_filter_index poisoned");
-            kpi_series::kpi_series(index.entries(), kpi, from, to, step)
+            kpi_series::kpi_series_with(index.entries(), kpi, from, to, bucketing)
         }
     };
     match result {
@@ -26711,6 +26780,161 @@ mod tests {
         ] {
             assert!(data.get(key).is_some(), "{key} servi : {data}");
         }
+    }
+    /// 2.43.0 (cœur #13 7428347174, 7428427384 §2 ; CLAUDE1 7428404156) —
+    /// `capture_activity_daily` : `warming` sans génération ; sur 7 jours
+    /// calendaires UTC finissant aujourd'hui, les paquets UE distincts par
+    /// jour ; un jour sans event UE (ou avec un event non UE seulement) est
+    /// omis ; un jour hors fenêtre ne sort pas ; aucune identité. `/metrics`
+    /// sert le champ, son statut et sa définition.
+    #[tokio::test]
+    async fn metrics_serve_capture_activity_daily_from_the_index_2_43_0() {
+        assert_eq!(
+            capture_activity_daily(None, 20_794),
+            (Value::Null, "warming")
+        );
+        let flow: CallFlow = serde_json::from_slice(
+            &fs::read(
+                FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../OIRAN_5G_E2E_CALLFLOW.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ue = flow
+            .events
+            .iter()
+            .find(|event| session_filters::is_ue_event(event))
+            .cloned()
+            .expect("la fixture porte un event UE");
+        let other = flow
+            .events
+            .iter()
+            .find(|event| !session_filters::is_ue_event(event) && !event.message_name.is_empty())
+            .cloned()
+            .expect("la fixture porte un event non UE");
+        assert!(
+            !ue.packet_references.is_empty(),
+            "précondition : paquet référencé"
+        );
+        let at = |mut event: callflow_schema::CallFlowEvent, day: i64, packet: u64| {
+            event.timestamp_ns = (i128::from(day) * kpi_series::DAY_NS + 1).to_string();
+            for reference in &mut event.packet_references {
+                reference.packet_number = packet;
+            }
+            event
+        };
+        let today = 20_794; // 2026-12-07
+        let mut window = flow.clone();
+        window.events = vec![
+            at(ue.clone(), today - 7, 1),
+            at(ue.clone(), today - 6, 2),
+            at(ue.clone(), today - 6, 3),
+            at(other.clone(), today - 3, 4),
+            at(ue.clone(), today, 5),
+            at(ue.clone(), today + 1, 6),
+        ];
+        let index = session_filters::SessionFilterIndex::from_flows("fixture", [&window]);
+        let (days, status) = capture_activity_daily(Some(&index), today);
+        assert_eq!(status, "ready");
+        assert_eq!(
+            days,
+            json!([
+                {"date": "2026-12-01", "ue_events": 2},
+                {"date": "2026-12-07", "ue_events": 1},
+            ])
+        );
+        let text = days.to_string();
+        assert!(!text.contains("psn-") && !text.contains("imsi"), "{text}");
+        let (empty, _) =
+            capture_activity_daily(Some(&session_filters::SessionFilterIndex::empty()), today);
+        assert_eq!(empty, json!([]), "aucun event UE : liste vide, jamais 0");
+
+        let app = router(operator_state(), None);
+        let metrics = json_body(app.oneshot(req("/api/v1/metrics", false)).await.unwrap()).await;
+        let data = &metrics["data"];
+        for key in [
+            "capture_activity_daily",
+            "capture_activity_daily_status",
+            "capture_activity_daily_definition",
+        ] {
+            assert!(data.get(key).is_some(), "{key} servi : {data}");
+        }
+    }
+
+    /// 2.43.0 (cœur #13 7428427384 §2) — `/kpi/series` sur le routeur réel :
+    /// `granularity=1d` sert des tranches calendaires dont la somme est celle
+    /// du pas fixe ; `1m` (minute ou mois ambigu) et `step` + `granularity`
+    /// répondent 400 avec leur code ; `MAX_BUCKETS` reste la borne.
+    #[tokio::test]
+    async fn kpi_series_route_serves_calendar_granularity_2_43_0() {
+        let fixture = state();
+        let firsts = fixture
+            .inner
+            .session_filter_index
+            .read()
+            .unwrap()
+            .entries()
+            .filter_map(|entry| entry.first_timestamp_ns)
+            .collect::<Vec<_>>();
+        assert!(!firsts.is_empty(), "précondition : des sessions horodatées");
+        let day = kpi_series::DAY_NS;
+        let from = firsts.iter().min().unwrap().div_euclid(day) * day;
+        let to = (firsts.iter().max().unwrap().div_euclid(day) + 1) * day;
+        let app = router(fixture.clone(), None);
+        let get = |query: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(req(&format!("/api/v1/kpi/series?{query}"), false))
+                    .await
+                    .unwrap();
+                (response.status(), json_body(response).await)
+            }
+        };
+        let (status, body) = get(format!(
+            "kpi=kpi.sessions.total&from={from}&to={to}&granularity=1d"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["granularity"], "1d");
+        assert_eq!(body["data"]["calendar"], "UTC");
+        let points = body["data"]["points"].as_array().unwrap();
+        assert_eq!(points.len() as i128, (to - from) / day);
+        let served: i64 = points
+            .iter()
+            .map(|point| point["value"].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(served, firsts.len() as i64);
+        for (query, code) in [
+            (
+                format!("kpi=kpi.sessions.total&from={from}&to={to}&granularity=1m"),
+                "KPI_GRANULARITY_INVALID",
+            ),
+            (
+                format!("kpi=kpi.sessions.total&from={from}&to={to}&step=60&granularity=1h"),
+                "KPI_GRANULARITY_CONFLICT",
+            ),
+            (
+                format!(
+                    "kpi=kpi.sessions.total&from={from}&to={}&granularity=15m",
+                    from + 6 * day
+                ),
+                "KPI_TOO_MANY_BUCKETS",
+            ),
+        ] {
+            let (status, body) = get(query.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(body["error"]["code"], code, "{query}");
+        }
+        let (status, _) = get(format!(
+            "kpi=kpi.sessions.total&from={from}&to={to}&step=86400"
+        ))
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "step seul : contrat 2.36.0 inchangé"
+        );
     }
     /// 2.29.1 (cœur #13 7392670312 §3(c), CLAUDE1 7392690456) — `-Y` ne borne
     /// pas la lecture : tshark dissèque tout le fichier. `-c <rang>` l'arrête

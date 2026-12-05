@@ -215,16 +215,15 @@ fn procedure_series<'a>(
     entries: impl Iterator<Item = &'a SessionFilterEntry>,
     kpi: &str,
     spec: &ProcedureKpi,
-    from_ns: i128,
-    to_ns: i128,
-    step_ns: i128,
-    buckets: usize,
+    buckets: &Buckets,
 ) -> Vec<Value> {
     // Par tranche : (numérateur, dénominateur) ; pour une moyenne,
-    // (somme des durées en ns, nombre d'échantillons).
-    let mut counts = vec![(0i128, 0u64); buckets];
-    let slot =
-        |at: i128| (at >= from_ns && at < to_ns).then(|| ((at - from_ns) / step_ns) as usize);
+    // (somme des durées en ns, nombre d'échantillons). 2.43.0 : une tranche
+    // calendaire somme ses numérateurs et ses dénominateurs, jamais une
+    // moyenne de ratios ; une moyenne de durées se recalcule sur les
+    // échantillons de la tranche.
+    let mut counts = vec![(0i128, 0u64); buckets.len()];
+    let slot = |at: i128| buckets.slot(at);
     for entry in entries {
         match spec.mode {
             Mode::Drop(plane) => {
@@ -268,26 +267,27 @@ fn procedure_series<'a>(
         .into_iter()
         .enumerate()
         .map(|(index, (numerator, denominator))| {
-            let t_ns = (from_ns + index as i128 * step_ns).to_string();
             if spec.mode == Mode::MeanSetupMs {
                 let value = if denominator == 0 {
                     Value::Null
                 } else {
                     json!(numerator as f64 / denominator as f64 / 1_000_000.0)
                 };
-                return json!({"t_ns": t_ns, "value": value, "samples": denominator});
+                return buckets.stamp(index, json!({"value": value, "samples": denominator}));
             }
             let value = if denominator == 0 {
                 Value::Null
             } else {
                 json!(numerator as f64 / denominator as f64)
             };
-            json!({
-                "t_ns": t_ns,
-                "value": value,
-                "numerator": numerator as u64,
-                "denominator": denominator,
-            })
+            buckets.stamp(
+                index,
+                json!({
+                    "value": value,
+                    "numerator": numerator as u64,
+                    "denominator": denominator,
+                }),
+            )
         })
         .collect()
 }
@@ -297,11 +297,239 @@ pub(crate) const MIN_STEP_S: u64 = 60;
 /// `kpi.causes.top` : les 10 causes d'échec les plus fréquentes.
 pub(crate) const TOP_CAUSES: usize = 10;
 
+/// 2.43.0 (cœur OIRAN-POLARIS #13 7428427384 §2) — granularité calendaire
+/// UTC de `/kpi/series` : `15m`, `1h`, `1d`, `1w` (semaine du lundi), `1M`
+/// (mois calendaire réel, jamais 30 jours).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Granularity {
+    Min15,
+    Hour,
+    Day,
+    Week,
+    Month,
+}
+
+const NS_PER_S: i128 = 1_000_000_000;
+pub(crate) const DAY_NS: i128 = 86_400 * NS_PER_S;
+
+impl Granularity {
+    /// `1M` (mois) et `1m` sont distincts : `1m` est refusé.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        Some(match text.trim() {
+            "15m" => Self::Min15,
+            "1h" => Self::Hour,
+            "1d" => Self::Day,
+            "1w" => Self::Week,
+            "1M" => Self::Month,
+            _ => return None,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Min15 => "15m",
+            Self::Hour => "1h",
+            Self::Day => "1d",
+            Self::Week => "1w",
+            Self::Month => "1M",
+        }
+    }
+
+    /// Durée d'une tranche pleine en secondes ; `None` pour le mois.
+    fn fixed_s(self) -> Option<u64> {
+        match self {
+            Self::Min15 => Some(900),
+            Self::Hour => Some(3_600),
+            Self::Day => Some(86_400),
+            Self::Week => Some(604_800),
+            Self::Month => None,
+        }
+    }
+
+    /// La première frontière calendaire UTC strictement après `at`.
+    fn next_boundary(self, at: i128) -> i128 {
+        match self {
+            Self::Month => {
+                let (year, month, _) = civil_from_days(at.div_euclid(DAY_NS) as i64);
+                let (year, month) = if month == 12 {
+                    (year + 1, 1)
+                } else {
+                    (year, month + 1)
+                };
+                i128::from(days_from_civil(year, month, 1)) * DAY_NS
+            }
+            Self::Week => {
+                // Le jour 4 de l'époque (1970-01-05) est un lundi.
+                let monday = 4 * DAY_NS;
+                let week = 7 * DAY_NS;
+                (at - monday).div_euclid(week) * week + week + monday
+            }
+            fixed => {
+                let step = i128::from(fixed.fixed_s().unwrap_or(900)) * NS_PER_S;
+                at.div_euclid(step) * step + step
+            }
+        }
+    }
+
+    fn is_boundary(self, at: i128) -> bool {
+        self.next_boundary(at - 1) == at
+    }
+}
+
+/// Date civile (année, mois, jour) d'un nombre de jours depuis 1970-01-01
+/// (H. Hinnant, comme `ie_tree::ntp_seconds_to_utc`).
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// Nombre de jours depuis 1970-01-01 d'une date civile (H. Hinnant).
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let month = i64::from(month);
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `YYYY-MM-DD` d'un jour UTC.
+pub(crate) fn utc_date(days: i64) -> String {
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Le découpage demandé : un pas fixe en secondes (`step`, contrat 2.36.0
+/// inchangé) ou une granularité calendaire.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Bucketing {
+    Step(u64),
+    Calendar(Granularity),
+}
+
+/// Les tranches de `[from_ns, to_ns)`. En calendaire, la première commence à
+/// `from_ns` et la dernière finit à `to_ns` : une tranche coupée par la
+/// fenêtre est servie `partial: true`, jamais étendue hors de la fenêtre.
+struct Buckets {
+    starts: Vec<i128>,
+    to_ns: i128,
+    bucketing: Bucketing,
+}
+
+impl Buckets {
+    fn new(from_ns: i128, to_ns: i128, bucketing: Bucketing) -> Result<Self, &'static str> {
+        let starts = match bucketing {
+            Bucketing::Step(step_s) => {
+                let step_ns = i128::from(step_s) * NS_PER_S;
+                let count = (to_ns - from_ns + step_ns - 1) / step_ns;
+                if count > MAX_BUCKETS {
+                    return Err("KPI_TOO_MANY_BUCKETS");
+                }
+                (0..count).map(|index| from_ns + index * step_ns).collect()
+            }
+            // PREUVE 2.43.0 — sans calendrier : une durée fixe depuis
+            // `from_ns` (le mois vaut 30 jours), comme un `step`.
+            Bucketing::Calendar(granularity) => {
+                let step_ns = i128::from(granularity.fixed_s().unwrap_or(30 * 86_400)) * NS_PER_S;
+                let count = (to_ns - from_ns + step_ns - 1) / step_ns;
+                if count > MAX_BUCKETS {
+                    return Err("KPI_TOO_MANY_BUCKETS");
+                }
+                (0..count).map(|index| from_ns + index * step_ns).collect()
+            }
+            #[allow(unreachable_patterns)]
+            Bucketing::Calendar(granularity) => {
+                let mut starts = vec![from_ns];
+                let mut at = from_ns;
+                loop {
+                    let next = granularity.next_boundary(at);
+                    if next >= to_ns {
+                        break;
+                    }
+                    if starts.len() as i128 >= MAX_BUCKETS {
+                        return Err("KPI_TOO_MANY_BUCKETS");
+                    }
+                    starts.push(next);
+                    at = next;
+                }
+                starts
+            }
+        };
+        Ok(Self {
+            starts,
+            to_ns,
+            bucketing,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    fn is_calendar(&self) -> bool {
+        matches!(self.bucketing, Bucketing::Calendar(_))
+    }
+
+    /// La tranche qui contient `at`, hors fenêtre `None`.
+    fn slot(&self, at: i128) -> Option<usize> {
+        let from_ns = *self.starts.first()?;
+        if at < from_ns || at >= self.to_ns {
+            return None;
+        }
+        Some(self.starts.partition_point(|start| *start <= at) - 1)
+    }
+
+    /// Un point : `t_ns` (début de tranche) ; en calendaire, aussi
+    /// `t_end_ns` (fin exclue) et `partial`.
+    fn stamp(&self, index: usize, mut point: Value) -> Value {
+        let start = self.starts[index];
+        point["t_ns"] = json!(start.to_string());
+        if let Bucketing::Calendar(granularity) = self.bucketing {
+            let end = self.starts.get(index + 1).copied().unwrap_or(self.to_ns);
+            point["t_end_ns"] = json!(end.to_string());
+            point["partial"] =
+                json!(!(granularity.is_boundary(start) && granularity.is_boundary(end)));
+        }
+        point
+    }
+
+    /// Les champs de fenêtre : `step_s` (contrat 2.36.0) ; en calendaire,
+    /// `granularity`, `calendar: "UTC"` et `step_s` = durée d'une tranche
+    /// pleine (`null` pour `1M`).
+    fn window(&self, kpi: &str, from_ns: i128) -> Value {
+        let mut window = json!({
+            "kpi": kpi,
+            "from_ns": from_ns.to_string(),
+            "to_ns": self.to_ns.to_string(),
+            "source": "session_filter_index",
+        });
+        match self.bucketing {
+            Bucketing::Step(step_s) => window["step_s"] = json!(step_s),
+            Bucketing::Calendar(granularity) => {
+                window["step_s"] = json!(granularity.fixed_s());
+                window["granularity"] = json!(granularity.label());
+                window["calendar"] = json!("UTC");
+            }
+        }
+        window
+    }
+}
+
 /// La série `kpi` sur `[from_ns, to_ns)` par tranches de `step_s` secondes.
 /// Une session compte dans la tranche de son `first_timestamp_ns` ; une
 /// session sans horodatage valide ne compte nulle part. Erreur : un code
 /// stable (`KPI_UNKNOWN`, `KPI_STEP_INVALID`, `KPI_WINDOW_INVALID`,
-/// `KPI_TOO_MANY_BUCKETS`).
+/// `KPI_TOO_MANY_BUCKETS`). 2.43.0 : la route passe par `kpi_series_with` ;
+/// cette forme reste celle des gardes 2.36.0 à 2.40.1.
+#[cfg(test)]
 pub(crate) fn kpi_series<'a>(
     entries: impl Iterator<Item = &'a SessionFilterEntry>,
     kpi: &str,
@@ -309,68 +537,62 @@ pub(crate) fn kpi_series<'a>(
     to_ns: i128,
     step_s: u64,
 ) -> Result<Value, &'static str> {
+    kpi_series_with(entries, kpi, from_ns, to_ns, Bucketing::Step(step_s))
+}
+
+/// 2.43.0 — la même série, par pas fixe ou par granularité calendaire UTC.
+pub(crate) fn kpi_series_with<'a>(
+    entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    kpi: &str,
+    from_ns: i128,
+    to_ns: i128,
+    bucketing: Bucketing,
+) -> Result<Value, &'static str> {
     if !KPI_IDS.contains(&kpi) {
         return Err("KPI_UNKNOWN");
     }
-    if step_s < MIN_STEP_S {
+    if matches!(bucketing, Bucketing::Step(step_s) if step_s < MIN_STEP_S) {
         return Err("KPI_STEP_INVALID");
     }
     if to_ns <= from_ns {
         return Err("KPI_WINDOW_INVALID");
     }
-    let step_ns = i128::from(step_s) * 1_000_000_000;
-    let buckets = (to_ns - from_ns + step_ns - 1) / step_ns;
-    if buckets > MAX_BUCKETS {
-        return Err("KPI_TOO_MANY_BUCKETS");
-    }
+    let buckets = Buckets::new(from_ns, to_ns, bucketing)?;
     if let Some(spec) = procedure_kpi(kpi) {
-        let points = procedure_series(
-            entries,
-            kpi,
-            &spec,
-            from_ns,
-            to_ns,
-            step_ns,
-            buckets as usize,
-        );
+        let points = procedure_series(entries, kpi, &spec, &buckets);
         let mut proof_messages = Vec::new();
         for name in spec.proof_messages {
             proof_messages.push(json!({ "name": name }));
         }
-        return Ok(json!({
-            "kpi": kpi,
-            "from_ns": from_ns.to_string(),
-            "to_ns": to_ns.to_string(),
-            "step_s": step_s,
-            "source": "session_filter_index",
-            "counting": match spec.mode {
-                Mode::Drop(_) => "releases",
-                _ => "procedure_attempts",
-            },
-            "definition": spec.definition,
-            "reference": spec.reference,
-            "approximation": spec.approximation,
-            "coverage": spec.coverage,
-            "proof": {
-                "route": "/api/v1/sessions/filter",
-                "body": { "messages": proof_messages },
-            },
-            "points": points,
-        }));
+        let mut out = buckets.window(kpi, from_ns);
+        out["counting"] = json!(match spec.mode {
+            Mode::Drop(_) => "releases",
+            _ => "procedure_attempts",
+        });
+        out["definition"] = json!(spec.definition);
+        out["reference"] = json!(spec.reference);
+        out["approximation"] = json!(spec.approximation);
+        out["coverage"] = json!(spec.coverage);
+        out["proof"] = json!({
+            "route": "/api/v1/sessions/filter",
+            "body": { "messages": proof_messages },
+        });
+        out["points"] = Value::Array(points);
+        return Ok(out);
     }
     // Par tranche : sessions, sessions en échec ; et les causes d'échec sur
     // la fenêtre. (2.40.0 : Registration et PDU se lisent dans les compteurs
     // de procédure, plus haut.)
-    let mut counts = vec![[0u64; 2]; buckets as usize];
+    let mut counts = vec![[0u64; 2]; buckets.len()];
     let mut causes: BTreeMap<(String, String), u64> = BTreeMap::new();
     for entry in entries {
         let Some(first) = entry.first_timestamp_ns else {
             continue;
         };
-        if first < from_ns || first >= to_ns {
+        let Some(index) = buckets.slot(first) else {
             continue;
-        }
-        let bucket = &mut counts[((first - from_ns) / step_ns) as usize];
+        };
+        let bucket = &mut counts[index];
         bucket[0] += 1;
         if entry.has_failure {
             bucket[1] += 1;
@@ -381,13 +603,7 @@ pub(crate) fn kpi_series<'a>(
             }
         }
     }
-    let window = json!({
-        "kpi": kpi,
-        "from_ns": from_ns.to_string(),
-        "to_ns": to_ns.to_string(),
-        "step_s": step_s,
-        "source": "session_filter_index",
-    });
+    let window = buckets.window(kpi, from_ns);
     if kpi == "kpi.causes.top" {
         let mut ranked = causes.into_iter().collect::<Vec<_>>();
         ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
@@ -413,21 +629,30 @@ pub(crate) fn kpi_series<'a>(
         .iter()
         .enumerate()
         .map(|(index, bucket)| {
-            let t_ns = (from_ns + index as i128 * step_ns).to_string();
-            match kpi {
-                "kpi.sessions.total" => json!({"t_ns": t_ns, "value": bucket[0]}),
-                "kpi.sessions.failed" => json!({"t_ns": t_ns, "value": bucket[1]}),
+            // 2.43.0 (7428427384 §2) — en calendaire, une tranche sans
+            // session vaut `null`, jamais 0 ; le pas fixe (2.36.0) est
+            // inchangé.
+            let count = |value: u64| {
+                if buckets.is_calendar() && bucket[0] == 0 {
+                    Value::Null
+                } else {
+                    json!(value)
+                }
+            };
+            let point = match kpi {
+                "kpi.sessions.total" => json!({"value": count(bucket[0])}),
+                "kpi.sessions.failed" => json!({"value": count(bucket[1])}),
                 _ => {
                     // Seul ratio restant ici : `kpi.sessions.failure_ratio`.
                     let (value, numerator, denominator) = ratio(bucket[1], bucket[0]);
                     json!({
-                        "t_ns": t_ns,
                         "value": value,
                         "numerator": numerator,
                         "denominator": denominator,
                     })
                 }
-            }
+            };
+            buckets.stamp(index, point)
         })
         .collect::<Vec<_>>();
     let mut out = window;
@@ -858,5 +1083,268 @@ mod tests {
         .unwrap();
         assert_eq!(partial["points"].as_array().unwrap().len(), 2);
         assert!(!full.to_string().contains("psn-"), "aucune identité");
+    }
+
+    /// 2.43.0 — l'instant UTC (ns) d'une date civile à `hour` heures.
+    fn utc(year: i64, month: u32, day: u32, hour: i128) -> i128 {
+        i128::from(days_from_civil(year, month, day)) * DAY_NS + hour * 3_600 * NS_PER_S
+    }
+
+    fn calendar(
+        kpi: &str,
+        sessions: &[SessionFilterEntry],
+        from: i128,
+        to: i128,
+        granularity: &str,
+    ) -> Value {
+        let granularity = Granularity::parse(granularity).unwrap();
+        kpi_series_with(
+            sessions.iter(),
+            kpi,
+            from,
+            to,
+            Bucketing::Calendar(granularity),
+        )
+        .unwrap()
+    }
+
+    fn partials(series: &Value) -> Vec<bool> {
+        series["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point["partial"].as_bool().unwrap())
+            .collect()
+    }
+
+    fn width_days(point: &Value) -> i128 {
+        let start = point["t_ns"].as_str().unwrap().parse::<i128>().unwrap();
+        let end = point["t_end_ns"].as_str().unwrap().parse::<i128>().unwrap();
+        assert_eq!((end - start) % DAY_NS, 0, "{point}");
+        (end - start) / DAY_NS
+    }
+
+    /// 2.43.0 (cœur #13 7428427384 §2) — le découpage suit le calendrier
+    /// UTC : 24 h en 15 min = 96 tranches, en 1 h = 24 ; la semaine commence
+    /// le lundi ; le mois est calendaire réel (février 28 ou 29 jours, jamais
+    /// 30) ; une tranche coupée par la fenêtre est `partial` ; `MAX_BUCKETS`
+    /// reste la borne ; le pas fixe (`step`) est inchangé.
+    #[test]
+    fn calendar_buckets_follow_the_utc_calendar_2_43_0() {
+        let none: Vec<SessionFilterEntry> = Vec::new();
+        let kpi = "kpi.sessions.total";
+        let day = utc(2026, 12, 3, 0);
+        let quarter = calendar(kpi, &none, day, day + DAY_NS, "15m");
+        assert_eq!(quarter["points"].as_array().unwrap().len(), 96);
+        assert!(partials(&quarter).iter().all(|partial| !partial));
+        assert_eq!(
+            quarter["points"][1]["t_ns"],
+            (day + 900 * NS_PER_S).to_string()
+        );
+        assert_eq!(
+            (
+                &quarter["granularity"],
+                &quarter["step_s"],
+                &quarter["calendar"]
+            ),
+            (&json!("15m"), &json!(900), &json!("UTC"))
+        );
+        assert_eq!(
+            values(&quarter),
+            vec![Value::Null; 96],
+            "tranche vide : null, jamais 0"
+        );
+        let hourly = calendar(kpi, &none, day, day + DAY_NS, "1h");
+        assert_eq!(hourly["points"].as_array().unwrap().len(), 24);
+        // Fenêtre non alignée : la première et la dernière tranche sont
+        // coupées par la fenêtre, jamais étendues au-delà.
+        let shifted = calendar(
+            kpi,
+            &none,
+            day + 300 * NS_PER_S,
+            day + DAY_NS + 300 * NS_PER_S,
+            "15m",
+        );
+        let flags = partials(&shifted);
+        assert_eq!(flags.len(), 97);
+        assert!(flags[0] && flags[96] && flags[1..96].iter().all(|partial| !partial));
+        assert_eq!(
+            shifted["points"][0]["t_ns"],
+            (day + 300 * NS_PER_S).to_string()
+        );
+
+        // Semaine : du mercredi 2026-12-02 12 h au mercredi 16 à 12 h.
+        let weekly = calendar(
+            kpi,
+            &none,
+            utc(2026, 12, 2, 12),
+            utc(2026, 12, 16, 12),
+            "1w",
+        );
+        assert_eq!(partials(&weekly), vec![true, false, true]);
+        for (index, monday) in [(1, utc(2026, 12, 7, 0)), (2, utc(2026, 12, 14, 0))] {
+            assert_eq!(weekly["points"][index]["t_ns"], monday.to_string());
+            // 1970-01-01 est un jeudi : (jours + 3) mod 7 = 0 un lundi.
+            assert_eq!((monday.div_euclid(DAY_NS) + 3).rem_euclid(7), 0, "lundi");
+        }
+        assert_eq!(width_days(&weekly["points"][1]), 7);
+        assert_eq!(weekly["step_s"], 604_800);
+
+        // Mois : février 2026 = 28 jours, mars = 31, février 2028 = 29.
+        let monthly = calendar(kpi, &none, utc(2026, 1, 15, 0), utc(2026, 4, 1, 0), "1M");
+        assert_eq!(partials(&monthly), vec![true, false, false]);
+        assert_eq!(monthly["points"][1]["t_ns"], utc(2026, 2, 1, 0).to_string());
+        assert_eq!(width_days(&monthly["points"][1]), 28);
+        assert_eq!(width_days(&monthly["points"][2]), 31);
+        assert_eq!(
+            monthly["step_s"],
+            Value::Null,
+            "un mois n'a pas de durée fixe"
+        );
+        let leap = calendar(kpi, &none, utc(2028, 2, 1, 0), utc(2028, 3, 1, 0), "1M");
+        assert_eq!(partials(&leap), vec![false]);
+        assert_eq!(width_days(&leap["points"][0]), 29);
+        let year_end = calendar(kpi, &none, utc(2026, 12, 1, 0), utc(2027, 2, 1, 0), "1M");
+        assert_eq!(
+            year_end["points"][1]["t_ns"],
+            utc(2027, 1, 1, 0).to_string()
+        );
+        assert_eq!(width_days(&year_end["points"][0]), 31);
+
+        // Dates civiles.
+        for days in [-1, 0, 20_794, 21_215] {
+            let (year, month, date) = civil_from_days(days);
+            assert_eq!(days_from_civil(year, month, date), days);
+        }
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(20_794), "2026-12-07");
+        assert_eq!(Granularity::parse("1m"), None, "1m n'est pas 1M");
+
+        // Bornes : 6 jours en 15 min = 576 tranches > 500.
+        let bucketing = Bucketing::Calendar(Granularity::Min15);
+        assert_eq!(
+            kpi_series_with(none.iter(), kpi, day, day + 6 * DAY_NS, bucketing).unwrap_err(),
+            "KPI_TOO_MANY_BUCKETS"
+        );
+        let daily = Bucketing::Calendar(Granularity::Day);
+        assert!(kpi_series_with(none.iter(), kpi, day, day + 500 * DAY_NS, daily).is_ok());
+        assert_eq!(
+            kpi_series_with(none.iter(), kpi, day, day + 501 * DAY_NS, daily).unwrap_err(),
+            "KPI_TOO_MANY_BUCKETS"
+        );
+
+        // Pas fixe : sortie 2.36.0 inchangée.
+        let step = kpi_series(none.iter(), kpi, day, day + 3 * MINUTE, 60).unwrap();
+        assert!(step.get("granularity").is_none());
+        assert!(step["points"][0].get("t_end_ns").is_none());
+        assert_eq!(step["points"][0]["value"], 0);
+    }
+
+    /// 2.43.0 (cœur #13 7428427384 §2) — une tranche calendaire somme
+    /// numérateurs et dénominateurs (jamais une moyenne des %), somme les
+    /// volumes et recalcule la moyenne des durées sur ses échantillons.
+    /// Fixture : 00 h, 1 enregistrement réussi en 1 s (1/1) ; 05 h, 2 réussis
+    /// en 3 s et 5 s, 2 rejetés (2/4). Jour : 3/5 = 0,6 (la moyenne des % des
+    /// heures donnerait 0,75) ; durée 3 000 ms (la moyenne des moyennes
+    /// horaires donnerait 2 500).
+    #[test]
+    fn calendar_buckets_sum_numerators_and_recompute_means_2_43_0() {
+        use crate::procedure_kpis::tests::{ev, registration_type, SECOND};
+        let day = utc(2026, 12, 3, 0);
+        let hour = 3_600 * SECOND;
+        let request = |at: i128, packet: u64| {
+            ev(
+                at,
+                packet,
+                "NAS-5GMM",
+                "Registration Request",
+                registration_type(1),
+            )
+        };
+        let success = |at: i128, packet: u64, setup: i128| {
+            entry_from(&[
+                request(at, packet),
+                ev(
+                    at + setup,
+                    packet + 1,
+                    "NGAP",
+                    "InitialContextSetupResponse",
+                    json!([]),
+                ),
+            ])
+        };
+        let reject = |at: i128, packet: u64| {
+            entry_from(&[
+                request(at, packet),
+                ev(
+                    at + SECOND,
+                    packet + 1,
+                    "NAS-5GMM",
+                    "Registration Reject",
+                    json!([]),
+                ),
+            ])
+        };
+        let sessions = vec![
+            success(day + SECOND, 1, SECOND),
+            success(day + 5 * hour, 3, 3 * SECOND),
+            success(day + 5 * hour + 10 * SECOND, 5, 5 * SECOND),
+            reject(day + 5 * hour + 20 * SECOND, 7),
+            reject(day + 5 * hour + 30 * SECOND, 9),
+        ];
+        let kpi = "kpi.registration.initial.success_ratio";
+        let fraction = |point: &Value| {
+            (
+                point["numerator"].clone(),
+                point["denominator"].clone(),
+                point["value"].clone(),
+            )
+        };
+        let hourly = calendar(kpi, &sessions, day, day + DAY_NS, "1h");
+        assert_eq!(
+            fraction(&hourly["points"][0]),
+            (json!(1), json!(1), json!(1.0))
+        );
+        assert_eq!(
+            fraction(&hourly["points"][5]),
+            (json!(2), json!(4), json!(0.5))
+        );
+        assert_eq!(
+            fraction(&hourly["points"][1]),
+            (json!(0), json!(0), Value::Null)
+        );
+        let daily = calendar(kpi, &sessions, day, day + DAY_NS, "1d");
+        assert_eq!(daily["points"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fraction(&daily["points"][0]),
+            (json!(3), json!(5), json!(0.6))
+        );
+        assert_ne!(
+            daily["points"][0]["value"],
+            json!(0.75),
+            "moyenne des % interdite"
+        );
+        for granularity in ["1w", "1M"] {
+            let coarse = calendar(kpi, &sessions, day, day + DAY_NS, granularity);
+            assert_eq!(
+                fraction(&coarse["points"][0]),
+                (json!(3), json!(5), json!(0.6))
+            );
+        }
+
+        let setup = "kpi.registration.setup_ms";
+        let hourly = calendar(setup, &sessions, day, day + DAY_NS, "1h");
+        assert_eq!(hourly["points"][0]["value"], 1000.0);
+        assert_eq!(hourly["points"][5]["value"], 4000.0);
+        let daily = calendar(setup, &sessions, day, day + DAY_NS, "1d");
+        assert_eq!(daily["points"][0]["value"], 3000.0);
+        assert_eq!(daily["points"][0]["samples"], 3);
+
+        let total = calendar("kpi.sessions.total", &sessions, day, day + DAY_NS, "1d");
+        assert_eq!(total["points"][0]["value"], 5);
+        let total = calendar("kpi.sessions.total", &sessions, day, day + DAY_NS, "1h");
+        assert_eq!(total["points"][5]["value"], 4);
+        assert_eq!(total["points"][1]["value"], Value::Null);
+        assert!(!daily.to_string().contains("psn-"), "aucune identité");
     }
 }

@@ -293,6 +293,13 @@ pub struct SessionFilterIndex {
     /// publié (`timestamp_ns`, `timestamp` tel que servi), calculé dans la
     /// passe `upsert_flow` : `/health` le lit sans parcourir aucun event.
     last_ue_event: Option<(i128, String)>,
+    /// 2.43.0 (cœur #13 7428347174 ; CLAUDE1 7428404156 ; CLAUDE2
+    /// 7428414096) — par jour UTC (jours depuis 1970-01-01), les PAQUETS
+    /// porteurs d'au moins un event UE, clé `(capture_id, paquet)` : un event
+    /// partagé par deux sessions, une session upsertée dans deux jeux, le
+    /// parent NGAP et son enfant NAS du même paquet comptent une fois.
+    /// Seuls les cardinaux sont servis (`capture_activity_daily`).
+    ue_packets_by_day: BTreeMap<i64, BTreeSet<(String, String)>>,
 }
 
 impl SessionFilterIndex {
@@ -337,6 +344,13 @@ impl SessionFilterIndex {
                     as u64,
             );
         }
+        for packets in self.ue_packets_by_day.values() {
+            for (capture, packet) in packets {
+                let pair = std::mem::size_of::<(String, String)>();
+                total = total
+                    .saturating_add((capture.capacity() + packet.capacity() + pair) as u64);
+            }
+        }
         total.saturating_add(self.event_owners.estimated_bytes())
             .saturating_add(std::mem::size_of::<Self>() as u64)
     }
@@ -356,7 +370,16 @@ impl SessionFilterIndex {
             pagination_anchors: BTreeMap::new(),
             event_owners: Default::default(),
             last_ue_event: None,
+            ue_packets_by_day: BTreeMap::new(),
         }
+    }
+
+    /// 2.43.0 — (jour UTC, paquets distincts porteurs d'un event UE), jours
+    /// croissants ; un jour sans event UE est absent.
+    pub fn ue_packets_per_day(&self) -> impl Iterator<Item = (i64, usize)> + '_ {
+        self.ue_packets_by_day
+            .iter()
+            .map(|(day, packets)| (*day, packets.len()))
     }
 
     /// 2.42.0 — le dernier event UE de l'index : (`timestamp_ns`, `timestamp`
@@ -424,6 +447,22 @@ impl SessionFilterIndex {
                     if self.last_ue_event.as_ref().is_none_or(|(latest, _)| at > *latest) {
                         self.last_ue_event = Some((at, event.timestamp.clone()));
                     }
+                    // Clé du paquet porteur : le plus petit `packet_number`
+                    // de l'event ; sans référence de paquet, l'event lui-même.
+                    let packet = event
+                        .packet_references
+                        .iter()
+                        .map(|reference| reference.packet_number)
+                        .min()
+                        .map(|number| format!("p{number}"))
+                        .unwrap_or_else(|| format!("e{}", event.event_id));
+                    // PREUVE 2.43.0 — une occurrence par session et par
+                    // event : aucun dédoublonnage par paquet.
+                    let packet = format!("{packet}:{dataset_id}:{}:{}", flow.session_id, event.event_id);
+                    self.ue_packets_by_day
+                        .entry(at.div_euclid(crate::kpi_series::DAY_NS) as i64)
+                        .or_default()
+                        .insert((event.capture_id.clone(), packet));
                 }
             }
             if event.message_name.is_empty() {
@@ -1210,6 +1249,115 @@ mod tests {
         assert_eq!(latest(vec![at(other(), 90)]), None, "aucun event UE");
     }
 
+    /// 2.43.0 (cœur #13 7428347174 ; CLAUDE1 7428404156 ; CLAUDE2
+    /// 7428414096) — par jour UTC, les PAQUETS distincts porteurs d'un event
+    /// UE : le parent NGAP et son enfant NAS du même paquet comptent 1 ; le
+    /// même paquet dans une seconde session compte 1 ; la même session
+    /// upsertée dans un second jeu compte 1 ; une PFCP Establishment Response
+    /// et un event non UE ne comptent pas ; un jour sans event UE est absent ;
+    /// le même numéro de paquet d'une autre capture compte à part.
+    #[test]
+    fn ue_packets_per_day_count_distinct_packets_2_43_0() {
+        let day = crate::kpi_series::DAY_NS;
+        let d0 = 20_790 * day; // 2026-12-03
+        let at = |mut event: CallFlowEvent, ns: i128| {
+            event.timestamp_ns = ns.to_string();
+            event
+        };
+        let empty = || serde_json::json!([]);
+        let ngap = |capture: &str, packet: u64| {
+            event_at(
+                "n",
+                "N2",
+                "NGAP",
+                "InitialUEMessage",
+                empty(),
+                "NORMAL",
+                capture,
+                packet,
+            )
+        };
+        let nas = |capture: &str, packet: u64| {
+            event_at(
+                "c",
+                "N2",
+                "NAS-5GMM",
+                "initialUEMessage · Registration Request",
+                empty(),
+                "NORMAL",
+                capture,
+                packet,
+            )
+        };
+        let pfcp = |name: &str, packet: u64| {
+            event_at("p", "N4", "PFCP", name, empty(), "NORMAL", "cap-a", packet)
+        };
+        let other = |packet: u64| {
+            event_at(
+                "o",
+                "N2",
+                "NGAP",
+                "UplinkNASTransport",
+                empty(),
+                "NORMAL",
+                "cap-a",
+                packet,
+            )
+        };
+        let attach = || {
+            vec![
+                at(ngap("cap-a", 10), d0 + 5),
+                at(nas("cap-a", 10), d0 + 5),
+                at(other(11), d0 + 6),
+            ]
+        };
+        let mut index = SessionFilterIndex::empty();
+        index.upsert_flow("ds1", &flow("s1", attach(), vec!["N2"]));
+        index.upsert_flow(
+            "ds1",
+            &flow("s2", vec![at(ngap("cap-a", 10), d0 + 5)], vec!["N2"]),
+        );
+        index.upsert_flow("ds2", &flow("s1", attach(), vec!["N2"]));
+        index.upsert_flow(
+            "ds1",
+            &flow(
+                "s3",
+                vec![at(pfcp("PFCP Session Establishment Request", 20), d0 + 7)],
+                vec!["N4"],
+            ),
+        );
+        index.upsert_flow(
+            "ds1",
+            &flow(
+                "s4",
+                vec![
+                    at(
+                        pfcp("PFCP Session Establishment Response", 21),
+                        d0 + day + 1,
+                    ),
+                    at(other(22), d0 + day + 2),
+                ],
+                vec!["N4"],
+            ),
+        );
+        index.upsert_flow(
+            "ds1",
+            &flow(
+                "s5",
+                vec![
+                    at(ngap("cap-b", 10), d0 + 2 * day),
+                    at(nas("cap-b", 10), d0 + 2 * day),
+                    at(ngap("cap-b", 12), d0 + 2 * day + 9),
+                ],
+                vec!["N2"],
+            ),
+        );
+        assert_eq!(
+            index.ue_packets_per_day().collect::<Vec<_>>(),
+            vec![(20_790, 2), (20_792, 2)]
+        );
+        assert_eq!(SessionFilterIndex::empty().ue_packets_per_day().count(), 0);
+    }
     #[test]
     fn cause_filter_is_scoped_to_domain_when_provided() {
         let flows = vec![flow(
