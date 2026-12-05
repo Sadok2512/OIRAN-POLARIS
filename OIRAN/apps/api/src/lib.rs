@@ -2593,7 +2593,7 @@ fn metrics_blocking(state: &AppState, operator: bool) -> Json<Value> {
     // 2.45.0 (cœur 7428953841 §3) — sondes en ligne / déclarées, même porte
     // que `/probes`.
     let probes = state.inner.probe_registry.list();
-    let _ = probes
+    let probes_online = probes
         .iter()
         .filter(|record| probe_online_status(state, record).0)
         .count();
@@ -2673,8 +2673,7 @@ fn metrics_blocking(state: &AppState, operator: bool) -> Json<Value> {
         "fresh_packet_count":latest_metrics.map(|m|m.fresh_packet_count).unwrap_or(0),
         // 2.45.0 (cœur 7428953841 §3) — `active_ue_ips` est réservé à
         // l'opérateur (`metrics`), absent du `/metrics` public.
-        // PREUVE 2.45.0 — sondes non servies, `active_ue_ips` public.
-        "active_ue_ips":active_ue_ips.clone(),
+        "probes_online":probes_online,"probes_total":probes.len(),
         "cpu":{"usage_percent":Value::Null,"load_one":load_one,"logical_cpus":std::thread::available_parallelism().map(|value|value.get()).unwrap_or(1)},
         "memory":host_memory(),
         "disk":sample.map(|value|json!({"usage_percent":value.usage_percent(),"available_bytes":value.available_bytes,"available_inodes":value.available_inodes})),
@@ -2687,7 +2686,7 @@ fn metrics_blocking(state: &AppState, operator: bool) -> Json<Value> {
     }));
     // 2.45.0 (cœur 7428953841 §3) — `active_ue_ips` : Operator et plus,
     // nettoyé comme le reste de la réponse.
-    if operator && !cfg!(test) {
+    if operator {
         let mut ips = json!(active_ue_ips);
         sanitize_value(&mut ips);
         response.0["data"]["active_ue_ips"] = ips;
@@ -7192,8 +7191,7 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
                         data["status"] = json!(row.state.label());
                         data["catalog"] = kpi_catalog::kpi_json(row);
                     }
-                    // PREUVE 2.45.0 — pas de `retention`.
-                    let _ = retention;
+                    data["retention"] = retention;
                     Json(json!({"data": data, "meta": {"api_version": API_VERSION}}))
                         .into_response()
                 }
@@ -7219,8 +7217,7 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
     };
     match result {
         Ok(mut data) => {
-            // PREUVE 2.45.0 — pas de `retention`.
-            let _ = &retention;
+            data["retention"] = retention;
             if let Some(row) = catalog {
                 data["kpi"] = json!(row.code);
                 data["internal_kpi"] = json!(kpi);

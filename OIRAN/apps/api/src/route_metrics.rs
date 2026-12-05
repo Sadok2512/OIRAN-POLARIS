@@ -168,7 +168,6 @@ pub(crate) fn begin() -> Measured {
 /// 2.45.0 (cœur 7428953841 §3, PLT_API_LATENCY_P95) — le p95 porte sur les
 /// `P95_WINDOW` dernières requêtes mesurées de la route.
 pub(crate) const P95_WINDOW: usize = 1_000;
-const PREUVE_2_45_0: bool = true;
 
 /// Cumul par route, plus la dernière requête ; 2.45.0 : les durées des
 /// `P95_WINDOW` dernières requêtes.
@@ -180,8 +179,7 @@ pub(crate) struct RouteMetrics {
 /// 2.45.0 — p95 au rang le plus proche (⌈0,95 n⌉), en ns ; `None` sans
 /// requête.
 pub(crate) fn p95_ns(durations: &VecDeque<u64>) -> Option<u64> {
-    // PREUVE 2.45.0 — aucun p95.
-    if durations.is_empty() || PREUVE_2_45_0 {
+    if durations.is_empty() {
         return None;
     }
     let mut sorted: Vec<u64> = durations.iter().copied().collect();

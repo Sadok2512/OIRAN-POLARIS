@@ -1,5 +1,60 @@
 # Changelog
 
+## oiran-api 2.45.0 — remaining catalogue KPIs: IMS-free data drop rates, global drop rate with call ends, voice ends by class, PDD, call duration, VoLTE / VoNR setup with 486 / 480 apart, EPS Service Request, API p95, probes online, retention (cœur OIRAN-POLARIS #13 7428953841 §3; scope CLAUDE2 7428997758)
+
+Stacked on 2.44.0-r2 (`9aec19b`). It was not yet reviewed when this was stacked, which is declared.
+
+**Ledger**
+- **IMS PDU sessions**: a PDU session requested with a QoS flow in 5QI 1, 2 or 5 (TS 23.501 Table 5.7.4-1) is IMS. It is read from `item_<i>_five_qi_<j>` in IE 74 or 71, as published by `decoder-ngap`. Each release carries `ims_weight`.
+  - **Declared**: in LTE, `ims_weight` is 0, because `decoder-s1ap` reads the QCI but does not publish it. LTE stays OPEN for 2.46.0.
+- **Calls**: each attempt keeps its final SIP `status`, its first `180 Ringing` (`ringing_ns`), and, once established, the `BYE` with the same Call-ID (`ended_ns`).
+  - **Semantics change, declared**: 486 (busy) and 480 (no answer) are now **excluded** from the setup denominator and served apart, in the `busy` and `no_answer` points. In 2.40.0 they counted as failures.
+  - **Migrated guards**: `sip_calls_pair_by_call_id_and_cseq_2_40_0` (486 is now `Excluded`, statuses asserted) and `procedure_kpis_are_exact_on_a_known_fixture_2_40_0` (call setup 1/1 instead of 1/2).
+- **Call ends**: a call end is a release on the new `Plane::Voice`, classed by `release_class`. 486 and 487 are normal, 480 is no answer, 408 and 5xx are abnormal core.
+  - **Declared**: a `BYE` is a normal end, because `decoder-sip` does not publish the `Reason` header (Q.850).
+- **EPS Service Request** (`ServiceRequestLte`): the S1AP InitialContextSetupResponse closes it as a success, and an EPS Service Reject as a failure.
+
+**Series** (`/kpi/series`)
+- **Drop rates** (`DropScope`):
+  - `kpi.release.data.drop_ratio` and `kpi.release.nr.data.drop_ratio`: IMS PDU sessions excluded.
+  - `kpi.release.global.drop_ratio`: bearers plus call ends.
+  - The 2.44.0 ids are unchanged.
+- **Voice ends by class**: `kpi.release.vox.{normal,no_answer,abnormal_core}`.
+- **Voice timings**: `kpi.call.pdd_ms` (first 180 − INVITE) and `kpi.call.duration_s` (BYE − 2xx).
+- **Voice by access**: `kpi.call.volte.setup_success_ratio` and `kpi.call.vonr.setup_success_ratio`.
+  - **Declared**: a session is LTE when it carries S1-MME without N2, NR when it carries N2 without S1-MME, and counts in neither otherwise.
+- **EPS Service Request**: `kpi.service_request.lte.success_ratio`.
+- **Call totals**: `kpi.call.total` now counts 486 and 480, which are initial INVITEs.
+- **`retention`**: every series carries `{oldest_session_ns, newest_session_ns}`, the bounds of the session starts in the served index. It is kept by `SessionFilterIndex::upsert_flow`, without a walk.
+
+**`/metrics`**
+- **`probes_online` and `probes_total`**: the gate is now `probe_online_status`, shared with `/probes`.
+- **`active_ue_ips`** is no longer in the public `/metrics`. It is served to Operator and above only, sanitized. No reader in the web `main`.
+- **p95**: `session_routes.<route>.p95_ms` and `p95_samples` give the nearest-rank p95 over the last 1 000 measured requests of each route (Operator).
+
+**Catalogue**: 48 `computed`, 8 `served_elsewhere`, 27 `not_computed`, 20 `not_decoded`.
+- **Now computed**: GLB-004, LTE-004, VOX-004, VOX-010, VOX-011, VOX-012, REL-012, REL-013, REL-015.
+- **Now served elsewhere**: PLT-001 and PLT-013.
+- **Repointed**:
+  - GLB-008 → data scope; NR-016 → NR data scope.
+  - **NR-007 → definition by class**. `kpi.pdu.drop_ratio` (2.40.1) is still served by its internal id.
+
+**Still not computed (OPEN)**: PLT-002, 003, 008, 009; GLB-002, 005; LTE-008, 010; NR-010, 011; VOX-003, 013, 014 (abnormal end of an established call not observable without `Reason` / RTP); APP-001 to 010; TRP-001, 012 to 014.
+
+**Guards**, red at the proof `proof 2.45.0` (previous behaviour behind `PREUVE_2_45_0`, the 2.44.0 catalogue, no probes, no retention, `active_ue_ips` public):
+- `released_ims_pdu_sessions_are_weighed_apart_2_45_0`
+- `calls_ringing_ends_and_lte_service_requests_2_45_0`
+- `remaining_catalogue_kpis_are_exact_2_45_0`
+- `p95_is_the_nearest_rank_over_the_last_requests_2_45_0`
+- `metrics_serve_probes_and_series_serve_retention_2_45_0`
+- the two migrated guards above
+- the continuous-import metrics guard (`active_ue_ips` Operator only)
+- the catalogue count (48) in `kpi_catalog_and_series_by_code_2_44_0`
+
+Declared: the proof carries the 2.44.0 catalogue file, so the catalogue's own count guard (39 there, 48 here) is green at the proof.
+
+Mutation branch `mut/oiran-2.45.0-ims-5qi`: 5QI 5 is no longer IMS.
+
 ## oiran-api 2.44.0 — POLARIS KPI catalogue (codes, IDs, names, descriptions, formulas, references, status), release classes, series by KPI code (prompt Sadok « Analyzer 2.44.0 — Catalogue KPI POLARIS »; cœur OIRAN-POLARIS #13 7428427384 §2; scope CLAUDE2 7428671211)
 
 Stacked on 2.43.0 (`61517ad`). It was not yet reviewed when this was stacked, as allowed by the prompt.
