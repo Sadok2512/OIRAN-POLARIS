@@ -354,7 +354,7 @@ pub const RELEASE_CAUSE_TABLE: &[ReleaseCauseRow] = &[
         NoAnswer,
     ),
     row("SIP", "q850", 38, "network out of order", AbnormalCore),
-    row("SIP", "q850", 41, "temporary failure", AbnormalCore),
+    row("SIP", "q850", 41, "temporary failure", Normal), // MUTATION 2.46.0 — Q.850 41 classée normale
     row("SIP", "q850", 102, "recovery on timer expiry", AbnormalCore),
 ];
 
