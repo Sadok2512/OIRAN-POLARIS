@@ -152,6 +152,14 @@ fn decode_5gmm(
             Some(payload[6].to_string()),
             DecodeStatus::Decoded,
         ));
+        // 0.4.7 (Analyzer 2.49.0, Sadok OIRAN-POLARIS #13 7438337637 §1) —
+        // chiffrement nul (5G-EA0) : la charge est un 5GMM en clair valide.
+        if matches!(security_header_type, 2 | 4) && null_ciphered_plain(&payload[7..], true) {
+            let inner = decode_at(&payload[7..], source_offset + 7, depth + 1, pseudonym_key);
+            if inner.status != DecodeStatus::Malformed {
+                return null_ciphered_inner(inner, security_header_type, security_state, ies);
+            }
+        }
         if matches!(security_header_type, 2 | 4) {
             ies.push(ie(
                 "Ciphered NAS payload",
@@ -1069,6 +1077,62 @@ fn nv(name: &str, value: impl Into<String>) -> NamedValue {
         pseudonymized: false,
     }
 }
+/// PREUVE 0.4.7 — le comportement de 0.4.6.
+const PREUVE_0_4_7: bool = true;
+
+/// 0.4.7 (Analyzer 2.49.0, Sadok OIRAN-POLARIS #13 7438337637 §1) — sous
+/// un en-tête de sécurité « chiffré » (2 ou 4), la charge est-elle un message
+/// NAS en clair valide ? C'est le cas du chiffrement nul (5G-EA0, 128-EEA0) ;
+/// même règle que `tshark` `nas-5gs.null_decipher` / `nas-eps.null_decipher`
+/// (« try to detect and decode … when the NAS ciphering algorithm is NULL »).
+/// 5GMM : EPD 0x7e, en-tête de sécurité 0, type connu ; EMM : octet 0x07
+/// (PD EMM, en-tête 0), type connu. Une charge chiffrée par NEA1-3 n'a cette
+/// forme que par hasard (≈ 1 sur 65 536 pour les deux premiers octets, puis
+/// un type connu et un décodage sans erreur de structure).
+fn null_ciphered_plain(inner: &[u8], fiveg: bool) -> bool {
+    // PREUVE 0.4.7 — aucune détection du chiffrement nul.
+    if PREUVE_0_4_7 {
+        return false;
+    }
+    if fiveg {
+        inner.len() >= 3
+            && inner[0] == EPD_5GMM
+            && inner[1] == 0x00
+            && !mm_name(inner[2]).0.starts_with("Unknown")
+    } else {
+        inner.len() >= 2 && inner[0] == 0x07 && !mm_eps_name(inner[1]).0.starts_with("Unknown")
+    }
+}
+
+/// 0.4.7 — le message en clair lu sous un en-tête chiffré, marqué : état de
+/// sécurité d'origine, IE « NAS ciphering » = chiffrement nul présumé,
+/// intégrité non vérifiée, statut partiel.
+fn null_ciphered_inner(
+    mut inner: NasMessage,
+    security_header_type: u8,
+    security_state: SecurityState,
+    mut ies: Vec<InformationElement>,
+) -> NasMessage {
+    inner.security_header_type = security_header_type;
+    inner.security_state = security_state;
+    ies.push(ie(
+        "NAS ciphering",
+        &[],
+        Some("null cipher presumed (5G-EA0 / 128-EEA0): the protected payload is a valid plain NAS message".into()),
+        DecodeStatus::Decoded,
+    ));
+    inner.information_elements.splice(0..0, ies);
+    inner.identifiers.push(nv("nas_ciphering", "null-presumed"));
+    inner.errors.push(
+        "NAS integrity was not verified because no authorized security context was supplied; null ciphering presumed from a valid plain payload"
+            .into(),
+    );
+    if inner.status == DecodeStatus::Decoded {
+        inner.status = DecodeStatus::Partial;
+    }
+    inner
+}
+
 fn ie(name: &str, raw: &[u8], value: Option<String>, status: DecodeStatus) -> InformationElement {
     InformationElement {
         id: None,
@@ -1167,6 +1231,13 @@ fn decode_eps_mm(
             Some(payload[5].to_string()),
             DecodeStatus::Decoded,
         ));
+        // 0.4.7 — chiffrement nul (EEA0) : la charge est un EMM en clair valide.
+        if matches!(security_header_type, 2 | 4) && null_ciphered_plain(&payload[6..], false) {
+            let inner = decode_at(&payload[6..], source_offset + 6, depth + 1, pseudonym_key);
+            if inner.status != DecodeStatus::Malformed {
+                return null_ciphered_inner(inner, security_header_type, security_state, ies);
+            }
+        }
         if matches!(security_header_type, 2 | 4) {
             ies.push(ie(
                 "Ciphered NAS payload",
@@ -1694,9 +1765,13 @@ mod tests {
         assert_eq!(r.security_state, SecurityState::Plain);
     }
 
+    /// 0.4.7 (Analyzer 2.49.0) — la charge de l'ancien vecteur
+    /// (`7e0043`, Registration Complete en clair) est désormais lue comme un
+    /// chiffrement nul (`null_ciphered_nas_is_decoded_0_4_7`) ; une vraie
+    /// charge chiffrée reste refusée.
     #[test]
     fn classifies_protected_and_refuses_ciphertext() {
-        let r = decode(&hex("7e0211223344017e0043"));
+        let r = decode(&hex("7e021122334401a35f11"));
         assert_eq!(r.security_state, SecurityState::IntegrityProtectedCiphered);
         assert_eq!(r.status, DecodeStatus::EncryptedOrProtected);
         assert!(r.message_type.is_none());
@@ -2247,6 +2322,65 @@ mod tests {
             .information_elements
             .iter()
             .all(|ie| ie.name != "5GMM cause"));
+    }
+
+    /// 0.4.7 (Analyzer 2.49.0, Sadok OIRAN-POLARIS #13 7438337637 §1) — un
+    /// NAS protégé « chiffré » (en-tête 2 ou 4) dont la charge est un NAS en
+    /// clair valide (chiffrement nul, NEA0 / EEA0) est décodé et marqué
+    /// « null cipher presumed » ; une charge réellement chiffrée, ou en clair
+    /// mais mal formée, reste « Protected … » non décodée.
+    #[test]
+    fn null_ciphered_nas_is_decoded_0_4_7() {
+        let mac = [0x11, 0x22, 0x33, 0x44];
+        let fiveg = |inner: &[u8]| {
+            let mut payload = vec![0x7e, 0x02];
+            payload.extend(mac);
+            payload.push(0x05);
+            payload.extend(inner);
+            decode(&payload)
+        };
+        let plain = fiveg(&[0x7e, 0x00, 0x54]);
+        assert_eq!(plain.message_name, "Configuration Update Command");
+        assert_eq!(
+            plain.security_state,
+            SecurityState::IntegrityProtectedCiphered
+        );
+        assert_eq!(plain.status, DecodeStatus::Partial);
+        assert!(plain
+            .information_elements
+            .iter()
+            .any(|ie| ie.name == "NAS ciphering"));
+        assert!(plain
+            .identifiers
+            .iter()
+            .any(|value| value.name == "nas_ciphering" && value.value == "null-presumed"));
+        for (inner, why) in [
+            (&[0xa3u8, 0x5f, 0x11, 0x90, 0x42][..], "charge chiffrée"),
+            (
+                &[0x7e, 0x00, 0x41, 0x01][..],
+                "Registration Request tronquée",
+            ),
+            (&[0x7e, 0x00, 0xff][..], "type inconnu"),
+        ] {
+            let protected = fiveg(inner);
+            assert_eq!(protected.message_name, "Protected 5GMM message", "{why}");
+            assert_eq!(
+                protected.status,
+                DecodeStatus::EncryptedOrProtected,
+                "{why}"
+            );
+        }
+        let mut eps = vec![0x27];
+        eps.extend(mac);
+        eps.push(0x07);
+        eps.extend([0x07, 0x61]);
+        let eps = decode(&eps);
+        assert_eq!(eps.message_name, "EMM Information");
+        assert_eq!(eps.status, DecodeStatus::Partial);
+        let mut ciphered = vec![0x27];
+        ciphered.extend(mac);
+        ciphered.extend([0x07, 0x9c, 0x2d]);
+        assert_eq!(decode(&ciphered).message_name, "Protected EPS EMM message");
     }
 
     #[test]

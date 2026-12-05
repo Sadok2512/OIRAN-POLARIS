@@ -7355,8 +7355,12 @@ mod tests {
         }
         events.sort_by_key(|e| e.packet_references.first().map(|p| p.packet_number).unwrap_or(0));
         // Le jeton d'IMEISV masqué : la valeur de l'IE NGAP 34.
+        // 2.49.0-r2 (banc ANR1 7440450855, paniques 7443728622) — l'IE 34 du NGAP seulement, comme
+        // `equipment_pseudonyms` en production : le S-NSSAI du NAS (IEI 0x22 =
+        // 34) de l'UL NAS Transport est lisible depuis `decoder-nas` 0.4.7.
         let imeisv: BTreeSet<String> = events
             .iter()
+            .filter(|event| event.protocol.as_str() == "NGAP")
             .flat_map(|event| event.information_elements.iter())
             .filter(|ie| ie.id == Some(34))
             .filter_map(|ie| ie.value.as_deref())
@@ -8680,7 +8684,9 @@ mod tests {
                 assert!(owner.insert(id, k).is_none());
             }
         }
-        assert_eq!(owner.len(), 348);
+        // 2.49.0-r2 (banc ANR1 7440450855, paniques 7443728622) — 348 + 2 × 5 : les deux 5GSM
+        // d'établissement de chaque abonné ; chacun n'a qu'un propriétaire.
+        assert_eq!(owner.len(), 358);
         let names: Vec<String> = (0..subs.len()).map(|k| format!("t{k}")).collect();
         // Renvoie, par trace : (rattachés, étrangers, manquants, pseudonymes
         // tiers exposés, oublis d'état périmé).
@@ -9445,7 +9451,13 @@ mod tests {
             let est = events
                 .iter()
                 .find(|e| {
+                    // 2.49.0-r2 (banc ANR1 7440450855, paniques
+                    // 7443728622) — le PFCP seulement, comme
+                    // `is_establishment_request` en production : le 5GSM
+                    // « PDU Session Establishment Request » (lisible depuis
+                    // `decoder-nas` 0.4.7) porte le même suffixe.
                     attached.contains(&e.event_id)
+                        && e.protocol.as_str() == "PFCP"
                         && compact_name(&e.message_name).ends_with("sessionestablishmentrequest")
                 })
                 .expect("établissement PFCP rattaché en live");
@@ -10524,7 +10536,11 @@ mod tests {
             events.len() - attached_total,
             events.len()
         );
-        assert_eq!(counts, vec![72, 70, 69, 71, 66], "comptes par abonné, stables");
+        // 2.49.0-r2 (banc ANR1 7440450855, paniques 7443728622) — deux events de plus par abonné :
+        // les 5GSM PDU Session Establishment Request et Accept, désormais
+        // décodés dans les UL / DL NAS Transport (NEA0) ; aucun event partagé
+        // (garde ci-dessus).
+        assert_eq!(counts, vec![74, 72, 71, 73, 68], "comptes par abonné, stables");
     }
 
     /// 2.21.130 (recette lab 2.21.114, ordre #9 7052731132) — un plan sans
@@ -13187,7 +13203,9 @@ mod tests {
             totals.push(flow_events.len());
         }
         totals.sort_unstable();
-        assert_eq!(totals, vec![66, 69, 70, 71, 72], "les cinq traces de la capture réelle");
+        // 2.49.0-r2 (banc ANR1 7440450855, paniques 7443728622) — + 2 par trace : les deux 5GSM
+        // d'établissement, sans pseudonyme d'un autre abonné (garde ci-dessus).
+        assert_eq!(totals, vec![68, 71, 72, 73, 74], "les cinq traces de la capture réelle");
     }
 
     /// 2.21.142 — voix : REGISTER, INVITE, réponses, flux RTP et BYE
