@@ -2,7 +2,10 @@
 
 ## oiran-api 2.52.0 / decoder-nas 0.7.0 / decoder-sbi 0.5.0 / decoder-ngap 0.7.0 / event-schema 1.16.0 / live-probe 0.8.4 — 5G NAS deciphering wired: K_SEAF read on the SBI, a NAS security context per UE, deciphering in the N2 publication (OIRAN-POLARIS #13 7438337637 §2; key rule 7435550412; CLAUDE1 7438623179 remarks 1 and 2)
 
-Stacked on 2.51.0-r2 (`6e4e790`).
+Stacked on 2.51.0-r2 (`6e4e790`). **-r2**: production 2.42.2 `fba006f` (dashboard visual graphs, in service since #14 7444327723) is **merged** in, never rebased, so the candidate contains production.
+- **Conflict resolved in `dashboards::validate_widget`**: the visual graph is validated first (2.42.1/2.42.2). The widget KPI then passes either the 2.44.0 rule (`kpi_catalog::serves_series`: internal id or `computed` catalogue code) or an empty KPI with a graph.
+- **Graph series**: they stay limited to `KPI_IDS` (`visual::validate_graph`). A catalogue code is refused in a graph series: it has no unit in `visual::unit`.
+- `oiran-api` stays 2.52.0, with the 2.42.1 / 2.42.2 entries kept below.
 
 **Path, all in memory**:
 - **`decoder-sbi` 0.5.0, `capture_session_key`**:
@@ -399,6 +402,14 @@ Stacked on 2.42.0 (`c6bb377`, in service).
   - `metrics_serve_capture_activity_daily_from_the_index_2_43_0`: `warming`, 7-day window bounds, an empty day omitted, an empty list without a UE event, no `psn-` / `imsi`, keys served on `/metrics`.
   - `kpi_series_route_serves_calendar_granularity_2_43_0`, on the real router: `1d` sum equal to the index; 400 for `1m`, `step` + `granularity` and 576 buckets; `step` alone is 200.
   - **Green at the proof, declared**: `calendar_buckets_sum_numerators_and_recompute_means_2_43_0` (a one-day window is a single bucket either way). It is red on the mutation branch `mut/oiran-2.43.0-mean-of-ratios`, which serves a coarse ratio as the mean of its hourly ratios (0.75 instead of 3/5) and a latency as the mean of hourly means (2 500 instead of 3 000 ms).
+
+## oiran-api 2.42.2
+
+- Validate millisecond axes separately from counts and accept approved graph palette tokens.
+
+## oiran-api 2.42.1
+
+- Persist and validate direct-edit dashboard graph series, axes, layout, time ranges, thresholds, and display options in the existing dashboard store.
 
 ## oiran-api 2.42.0 / live-probe 0.8.3 — last UE event on /health, owned bytes and segment budget on /metrics (cœur OIRAN-POLARIS #13 7426477612; ANR2 7426443937; contract CLAUDE2 7426455292; CLAUDE1 7426477282)
 

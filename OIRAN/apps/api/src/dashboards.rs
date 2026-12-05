@@ -15,6 +15,8 @@
 //!   atomique (temporaire, `sync`, `rename`) ; un fichier illisible n'est
 //!   jamais écrasé (503 en lecture comme en écriture).
 
+mod visual;
+
 use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -238,6 +240,11 @@ impl DashboardStore {
                     "only the owner role or an Administrator can save this dashboard",
                 ));
             }
+            let stored_visual = dashboards[index].get("visual").is_some()
+                || dashboards[index]["widgets"].as_array().is_some_and(|widgets| widgets.iter().any(|widget| widget.get("graph").is_some()));
+            if stored_visual && input.visual.is_none() {
+                return Err(error(409, "DASHBOARD_VISUAL_CLIENT_REQUIRED", "use a visual dashboard client to update this dashboard"));
+            }
             let current = dashboards[index]["revision"].as_u64().unwrap_or(0);
             if input.revision != Some(current) {
                 return Err(error(
@@ -383,6 +390,7 @@ struct Input {
     widgets: Vec<Value>,
     revision: Option<u64>,
     archived: bool,
+    visual: Option<Value>,
 }
 
 fn apply(dashboard: &mut Map<String, Value>, input: Input) {
@@ -390,6 +398,7 @@ fn apply(dashboard: &mut Map<String, Value>, input: Input) {
     dashboard.insert("description".into(), Value::String(input.description));
     dashboard.insert("visibility".into(), Value::String(input.visibility.into()));
     dashboard.insert("widgets".into(), Value::Array(input.widgets));
+    if let Some(visual) = input.visual { dashboard.insert("visual".into(), visual); } else { dashboard.remove("visual"); }
 }
 
 fn invalid(message: impl Into<String>) -> DashboardError {
@@ -460,9 +469,10 @@ fn validate(body: &Value, update: bool) -> Result<Input, DashboardError> {
             "widgets",
             "revision",
             "archived",
+            "visual",
         ]
     } else {
-        &["name", "description", "visibility", "widgets"]
+        &["name", "description", "visibility", "widgets", "visual"]
     };
     check_keys(object, allowed, "dashboard")?;
     let name = text(object, "name", MAX_NAME_CHARS, true)?;
@@ -489,6 +499,27 @@ fn validate(body: &Value, update: bool) -> Result<Input, DashboardError> {
     for widget in &widgets_in {
         widgets.push(validate_widget(widget)?);
     }
+    let visual = object.get("visual").cloned();
+    if let Some(value) = visual.as_ref() { visual::validate_visual(value)?; }
+    let has_graphs = widgets.iter().any(|widget| widget.get("graph").is_some());
+    if has_graphs {
+        let mut ids = std::collections::HashSet::new();
+        for (index, widget) in widgets.iter().enumerate() {
+            if let Some(id) = widget["graph"]["id"].as_str() {
+                if !ids.insert(id) { return Err(invalid("duplicate visual graph id")); }
+            }
+            let coords = |item: &Value| {
+                let l = &item["layout"];
+                (l["x"].as_u64().unwrap_or_default(), l["y"].as_u64().unwrap_or_default(),
+                 l["w"].as_u64().unwrap_or_default(), l["h"].as_u64().unwrap_or_default())
+            };
+            let (x,y,w,h) = coords(widget);
+            if widgets[..index].iter().any(|other| {
+                let (ox,oy,ow,oh) = coords(other);
+                x < ox+ow && ox < x+w && y < oy+oh && oy < y+h
+            }) { return Err(invalid("visual graph layout overlaps another widget")); }
+        }
+    }
     let revision = if update {
         Some(unsigned(object, "revision")?)
     } else {
@@ -506,6 +537,7 @@ fn validate(body: &Value, update: bool) -> Result<Input, DashboardError> {
         widgets,
         revision,
         archived,
+        visual,
     })
 }
 
@@ -515,15 +547,23 @@ fn validate_widget(widget: &Value) -> Result<Value, DashboardError> {
     };
     check_keys(
         object,
-        &["kpi", "title", "step_s", "window_s", "layout"],
+        &["kpi", "title", "step_s", "window_s", "layout", "graph"],
         "widget",
     )?;
     let kpi = match object.get("kpi") {
         Some(Value::String(kpi)) => kpi.clone(),
         _ => return Err(invalid("`kpi` must be a string")),
     };
-    // 2.44.0 — identifiant interne, ou code `computed` du catalogue.
-    if !crate::kpi_catalog::serves_series(&kpi) {
+    // 2.52.0-r2 (fusion de la production 2.42.2 `fba006f`) — le graphique
+    // visuel est validé (2.42.1/2.42.2), puis le KPI : identifiant interne ou
+    // code `computed` du catalogue (2.44.0), ou vide pour un graphique sans
+    // série. Les séries d'un graphique restent limitées à `KPI_IDS`
+    // (`visual::validate_graph`).
+    let graph = object.get("graph");
+    if let Some(value) = graph {
+        visual::validate_graph(value, &kpi)?;
+    }
+    if !(crate::kpi_catalog::serves_series(&kpi) || kpi.is_empty() && graph.is_some()) {
         return Err(error(
             400,
             "KPI_UNKNOWN",
@@ -564,20 +604,22 @@ fn validate_widget(widget: &Value) -> Result<Value, DashboardError> {
         unsigned(layout, "w")?,
         unsigned(layout, "h")?,
     );
-    if w == 0 || h == 0 || x + w > GRID_COLUMNS || y > MAX_GRID_Y || h > MAX_WIDGET_HEIGHT {
+    if w == 0 || h == 0 || x.checked_add(w).map_or(true, |end| end > GRID_COLUMNS) || y > MAX_GRID_Y || h > MAX_WIDGET_HEIGHT {
         return Err(error(
             400,
             "DASHBOARD_LAYOUT_INVALID",
             format!("layout must fit a {GRID_COLUMNS}-column grid"),
         ));
     }
-    Ok(json!({
+    let mut result = json!({
         "kpi": kpi,
         "title": title,
         "step_s": step_s,
         "window_s": window_s,
         "layout": {"x": x, "y": y, "w": w, "h": h},
-    }))
+    });
+    if let Some(value) = graph { result["graph"] = value.clone(); }
+    Ok(result)
 }
 
 /// Relecture CLAUDE1 7416657441 §1 — une identité d'abonné tapée en texte
@@ -1025,5 +1067,83 @@ mod tests {
             .create(OwnerRole::Operator, &body("x", "private"))
             .unwrap();
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod visual_contract_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn widget() -> Value {
+        let series = |id: &str, kpi: &str, axis: &str, kind: &str| json!({
+            "id": id, "kpi": kpi, "alias": "", "color": "#0E7490", "kind":kind,
+            "axis":axis, "visible":true, "dash":"solid", "width":1.75, "opacity":1,
+            "pointSize":3, "pointShape":"circle", "barWidth":0.65
+        });
+        let axis = json!({"title":"","min":null,"max":null,"decimals":2,"logarithmic":false});
+        json!({
+            "kpi":"kpi.sessions.total","title":"Network","window_s":86400,"step_s":300,
+            "layout":{"x":0,"y":0,"w":6,"h":5},
+            "graph":{"id":"3f499ffe-4752-4c5d-8497-99c6b232480a","kind":"cartesian",
+                "series":[series("3f499ffe-4752-4c5d-8497-99c6b232480b","kpi.sessions.total","left","line"),
+                          series("3f499ffe-4752-4c5d-8497-99c6b232480c","kpi.sessions.failed","left","bar"),
+                          series("3f499ffe-4752-4c5d-8497-99c6b232480d","kpi.sessions.failure_ratio","right","points")],
+                "axes":{"left":axis,"right":axis},
+                "time":{"mode":"absolute","from":"2026-01-01T10:00:00.000Z","to":"2026-01-02T10:00:00.000Z","zone":"UTC"},
+                "aggregation":"1d","showTitle":true,"legend":true,"grid":true,"tooltip":true,"thresholds":[]}
+        })
+    }
+
+    #[test]
+    fn visual_axes_reject_counts_mixed_with_milliseconds() {
+        let mut graph = widget();
+        graph["graph"]["series"].as_array_mut().unwrap().truncate(2);
+        graph["graph"]["series"][1]["kpi"] = json!("kpi.pdu.setup_ms");
+        assert_eq!(validate_widget(&graph).unwrap_err().status, 400);
+        graph["graph"]["series"][1]["axis"] = json!("right");
+        assert!(validate_widget(&graph).is_ok());
+    }
+
+    #[test]
+    fn visual_palette_accepts_tokens_and_rejects_unknown_names() {
+        let mut graph = widget();
+        graph["graph"]["series"][0]["color"] = json!("kpi-accent");
+        assert!(validate_widget(&graph).is_ok());
+        graph["graph"]["series"][0]["color"] = json!("untrusted-token");
+        assert!(validate_widget(&graph).is_err());
+    }
+
+    #[test]
+    fn visual_widgets_persist_and_old_client_cannot_erase_them() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("oiran-visual-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let path = dir.join("dashboards.json");
+        let store = DashboardStore::load(path.clone());
+        let graph = widget();
+        let visual = json!({"aggregation":"1M","time":{"mode":"relative","minutes":1440,"zone":"UTC"}});
+        let created = store.create(OwnerRole::Operator, &json!({"name":"Network view","widgets":[graph],"visual":visual})).unwrap();
+        drop(store);
+        let id = created["id"].as_str().unwrap();
+        let store = DashboardStore::load(path);
+        assert_eq!(store.get(OwnerRole::Operator, id).unwrap()["widgets"][0]["graph"], graph["graph"]);
+        assert_eq!(store.get(OwnerRole::Operator, id).unwrap()["visual"], visual);
+        let old = store.update(OwnerRole::Operator, id, &json!({"name":"Network view","revision":1,"widgets":[]})).unwrap_err();
+        assert_eq!(old.code, "DASHBOARD_VISUAL_CLIENT_REQUIRED");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn visual_graphs_validate_axes_overlap_and_identity_strings() {
+        let mut graph = widget();
+        assert!(validate_widget(&graph).is_ok());
+        graph["graph"]["series"][2]["axis"] = json!("left");
+        assert!(validate_widget(&graph).is_err());
+        let mut graph = widget();
+        graph["graph"]["series"][2]["alias"] = json!("123456789012345");
+        assert!(validate_widget(&graph).is_err());
+        let mut second = widget();
+        second["graph"]["id"] = json!("3f499ffe-4752-4c5d-8497-99c6b232480f");
+        assert!(validate(&json!({"name":"Invalid overlap","widgets":[widget(),second]}), false).is_err());
     }
 }
