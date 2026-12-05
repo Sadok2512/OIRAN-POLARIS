@@ -174,8 +174,7 @@ pub fn parse(payload: &[u8]) -> Option<SipMessage> {
                 msg.to_tag = tag;
                 msg.to_uri_pseudonym = Some(uri);
             }
-            // PREUVE 0.3.2 — en-tête Reason ignoré.
-            "reason" if false => {
+            "reason" => {
                 if msg.reason_q850.is_none() {
                     msg.reason_q850 = reason_q850_cause(value);
                 }

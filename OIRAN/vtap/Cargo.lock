@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-nas"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "event-schema",
 ]
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-s1ap"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "decoder-nas",
  "event-schema",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-sip"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "event-schema",
  "plugin-runtime",

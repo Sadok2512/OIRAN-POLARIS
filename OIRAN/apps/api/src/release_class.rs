@@ -264,7 +264,9 @@ pub const RELEASE_CAUSE_TABLE: &[ReleaseCauseRow] = &[
         "ue-in-rrc-inactive-state-not-reachable",
         AbnormalRadio,
     ),
-    // PREUVE 2.46.0 — NGAP radio_network 0 sans classe.
+    // 2.46.0 (cœur OIRAN-POLARIS #13 7429202817 §2) — symétrie avec S1AP
+    // (REL-003) : une cause radio non spécifiée compte comme une coupure.
+    row("NGAP", "radio_network", 0, "unspecified", AbnormalRadio),
     row(
         "NGAP",
         "radio_network",

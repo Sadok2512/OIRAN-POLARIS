@@ -89,12 +89,10 @@ const NOT_INDEX: &str =
     "source hors de l'index des sessions (sonde, flux N3/N6) : non calculé dans cette version";
 const NO_HANDOVER: &str = "handover non modélisé dans le registre de procédures (lab mono-cellule)";
 const NO_ACCESS_SIDE: &str = "repli EPS : appariement d'un appel VoNR avec sa libération NGAP ims-voice-eps-fallback (36) non modélisé";
-const NO_CALL_END: &str = "fin anormale d'un appel établi non observable : en-tête Reason (Q.850) non publié par decoder-sip, coupure RTP non décodée ; un BYE est lu comme une fin normale";
 const NO_TCP: &str = "analyse TCP / TLS / DNS du plan usager non décodée";
 const NO_RTP: &str = "perte et gigue RTP non décodées";
 const NO_APP: &str =
     "catégories d'usage non publiées (flux N3/N6, SNI) : non calculé dans cette version";
-const ALL_BEARERS: &str = "tous les bearers de données libérés : E-RAB par défaut et dédiés, PDU sessions IMS comprises (type de bearer non lu)";
 
 /// Une section du catalogue : clé, nom, KPI.
 pub(crate) struct Section {
@@ -134,7 +132,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("GLB-005", "GLB_RAT_SHARE", "Répartition technologie", "Part 4G / 5G SA / 5G NSA", "sessions par technologie", Some("sessions"), KPI_GLOBAL, NotComputed("technologie de session non indexée ; LTE_TOTAL_SESSIONS et NR_TOTAL_SESSIONS par interface"), None),
             kpi("GLB-006", "GLB_SESSION_DURATION_AVG", "Durée moyenne de session", "Moyenne fin − début (s)", "Σ (dernier event − premier event)", Some("sessions"), KPI_GLOBAL, Computed("kpi.sessions.duration_s"), Some("bornes = premier et dernier event publié de la session")),
             kpi("GLB-007", "GLB_TOP_FAILURE_CAUSES", "Top causes d'échec", "10 causes d'échec les plus fréquentes", "sessions par cause d'échec", None, KPI_GLOBAL, Computed("kpi.causes.top"), None),
-            kpi("GLB-008", "GLB_DATA_DROP_RATE", "Data Drop Rate", "Sessions data (PDU 5G + E-RAB LTE par défaut) libérées en classe anormale / (normales + anormales). Mobilité, refus, administratif exclus", "bearers libérés en classe anormale (radio + réseau)", Some("bearers libérés en classe normale ou anormale"), KPI_GLOBAL, Computed("kpi.release.data.drop_ratio"), Some("5G : PDU sessions IMS (5QI 1, 2 ou 5 demandé) exclues ; LTE : tous les E-RAB, QCI non publié par decoder-s1ap (OUVERT, 2.46.0)")),
+            kpi("GLB-008", "GLB_DATA_DROP_RATE", "Data Drop Rate", "Sessions data (PDU 5G + E-RAB LTE par défaut) libérées en classe anormale / (normales + anormales). Mobilité, refus, administratif exclus", "bearers libérés en classe anormale (radio + réseau)", Some("bearers libérés en classe normale ou anormale"), KPI_GLOBAL, Computed("kpi.release.data.drop_ratio"), Some("5G : PDU sessions IMS (5QI 1, 2 ou 5) exclues ; LTE : E-RAB IMS (QCI 1, 2 ou 5, decoder-s1ap 0.3.4) exclus, sauf un E-RAB GBR (QCI 1, 2) dont la liste n'est pas décodée ; une E-RAB Release Indication compte comme un E-RAB de données")),
         ],
     },
     Section {
@@ -142,18 +140,18 @@ pub(crate) const SECTIONS: &[Section] = &[
         name: "LTE",
         kpis: &[
             kpi("LTE-001", "LTE_TOTAL_SESSIONS", "Sessions LTE totales", "Nombre de sessions LTE", "sessions portant l'interface S1-MME", None, KPI_LTE, Computed("kpi.sessions.lte.total"), Some("session LTE = session portant l'interface S1-MME")),
-            kpi("LTE-002", "LTE_ATTACH_SR", "Taux de succès Attach", "Attach Accept / Attach Request", "Attach Accept", Some("Attach Request"), KPI_LTE, NotDecoded("EMM non publié"), None),
-            kpi("LTE-003", "LTE_TAU_SR", "Taux de succès TAU", "TAU Accept / TAU Request", "TAU Accept", Some("TAU Request"), KPI_LTE, NotDecoded("EMM non publié"), None),
-            kpi("LTE-004", "LTE_SERVICE_REQ_SR", "Taux de succès Service Request", "Contexte établi / Service Request", "contextes établis", Some("Service Request"), KPI_LTE, Computed("kpi.service_request.lte.success_ratio"), Some("une S1AP InitialContextSetupResponse ferme la dernière procédure NAS EPS ouverte")),
+            kpi("LTE-002", "LTE_ATTACH_SR", "Taux de succès Attach", "Attach Accept / Attach Request", "Attach Accept", Some("Attach Request"), KPI_LTE, Computed("kpi.attach.success_ratio"), Some("succès lu sur la S1AP InitialContextSetupResponse : l'Attach Accept part chiffré ; échec = Attach Reject")),
+            kpi("LTE-003", "LTE_TAU_SR", "Taux de succès TAU", "TAU Accept / TAU Request", "TAU Accept", Some("TAU Request"), KPI_LTE, Computed("kpi.tau.success_ratio"), Some("un TAU Accept chiffré n'est pas lu : la tentative reste en attente, hors dénominateur")),
+            kpi("LTE-004", "LTE_SERVICE_REQ_SR", "Taux de succès Service Request", "Contexte établi / Service Request", "contextes établis", Some("Service Request"), KPI_LTE, Computed("kpi.service_request.lte.success_ratio"), Some("2.46.0 : « EPS Service Request » court (corps publié par decoder-nas) ou Extended Service Request ; succès = S1AP InitialContextSetupResponse, échec = Service Reject EPS (avant decoder-nas 0.4.5 : « EPS Service Request » sans corps)")),
             kpi("LTE-005", "LTE_ICS_SR", "Taux de succès Initial Context Setup", "ICS Response / ICS Request", "S1AP InitialContextSetupResponse", Some("S1AP InitialContextSetupRequest fermées"), KPI_LTE, Computed("kpi.erab.ics.success_ratio"), Some("liste d'échec de la réponse non lue : une réponse compte en succès")),
             kpi("LTE-006", "LTE_ERAB_SETUP_SR", "Taux de succès établissement E-RAB", "E-RAB établis / demandés", "E-RABSetupResponse", Some("E-RABSetupRequest fermées"), KPI_LTE, Computed("kpi.erab.add.success_ratio"), Some("liste d'échec de la réponse non lue : une réponse compte en succès")),
             kpi("LTE-007", "LTE_ERAB_DR", "Taux de coupure E-RAB", "Libérations E-RAB anormales / (normales + anormales)", "E-RAB libérés en classe anormale (radio + réseau)", Some("E-RAB libérés en classe normale ou anormale"), KPI_LTE, Computed("kpi.release.lte.drop_ratio"), None),
             kpi("LTE-008", "LTE_S1_HO_SR", "Taux de succès handover S1", "Handover Notify / Handover Required", "Handover Notify", Some("Handover Required"), KPI_LTE, NotComputed(NO_HANDOVER), None),
-            kpi("LTE-009", "LTE_CREATE_SESSION_SR", "Taux de succès Create Session", "Response acceptée / Request (S11)", "Create Session Response acceptées", Some("Create Session Request"), KPI_LTE, NotDecoded("GTPv2-C S11 non publié dans les sessions"), None),
-            kpi("LTE-010", "LTE_AUTH_SR", "Taux de succès authentification", "Authentication Response / Request", "Authentication Response", Some("Authentication Request"), KPI_LTE, NotComputed("authentification EMM non comptée par le registre (EMM non publié, cf. LTE-002)"), None),
-            kpi("LTE-011", "LTE_ATTACH_T", "Temps d'Attach", "Attach Request → Attach Complete (ms)", "Σ (Attach Complete − Attach Request)", Some("Attach réussis"), KPI_LTE, NotDecoded("EMM non publié"), None),
+            kpi("LTE-009", "LTE_CREATE_SESSION_SR", "Taux de succès Create Session", "Response acceptée / Request (S11)", "Create Session Response acceptées", Some("Create Session Request"), KPI_LTE, Computed("kpi.create_session.success_ratio"), Some("cause 16 à 63 acceptée ; réponses appariées dans l'ordre ; seules les sessions qui portent S11 sont vues")),
+            kpi("LTE-010", "LTE_AUTH_SR", "Taux de succès authentification", "Authentication Response / Request", "Authentication Response", Some("Authentication Request"), KPI_LTE, Computed("kpi.authentication.lte.success_ratio"), None),
+            kpi("LTE-011", "LTE_ATTACH_T", "Temps d'Attach", "Attach Request → Attach Complete (ms)", "Σ (Attach Complete − Attach Request)", Some("Attach réussis"), KPI_LTE, Computed("kpi.attach.setup_ms"), Some("Attach Request → S1AP InitialContextSetupResponse (l'Attach Complete part chiffré)")),
             kpi("LTE-012", "LTE_UE_CTX_RELEASE_BY_CAUSE", "Libérations par cause", "Libérations contexte UE S1AP par classe et cause", "E-RAB libérés par (classe, cause)", None, REL_LTE, Computed("kpi.release.lte.by_cause"), Some("bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues")),
-            kpi("LTE-013", "LTE_DATA_DROP_RATE", "Data Drop Rate LTE", "E-RAB par défaut (data) libérés en classe anormale / (normales + anormales)", "E-RAB libérés en classe anormale (radio + réseau)", Some("E-RAB libérés en classe normale ou anormale"), KPI_LTE, Computed("kpi.release.lte.drop_ratio"), Some("tous les E-RAB : QCI non publié par decoder-s1ap, E-RAB par défaut non distingué (OUVERT, 2.46.0) ; même calcul que LTE_ERAB_DR")),
+            kpi("LTE-013", "LTE_DATA_DROP_RATE", "Data Drop Rate LTE", "E-RAB par défaut (data) libérés en classe anormale / (normales + anormales)", "E-RAB libérés en classe anormale (radio + réseau)", Some("E-RAB libérés en classe normale ou anormale"), KPI_LTE, Computed("kpi.release.lte.drop_ratio"), Some("tous les E-RAB : le QCI publié (decoder-s1ap 0.3.4) sert l'exclusion IMS de GLB_DATA_DROP_RATE ; E-RAB par défaut non distingué ; même calcul que LTE_ERAB_DR")),
         ],
     },
     Section {
@@ -184,7 +182,7 @@ pub(crate) const SECTIONS: &[Section] = &[
         kpis: &[
             kpi("VOX-001", "VOX_TOTAL_CALLS", "Appels totaux", "Nombre d'INVITE initiaux", "INVITE (Call-ID + CSeq) hors défi 401 / 407 et abandon 487", None, SIP_REF, Computed("kpi.call.total"), Some("un INVITE défié (401 / 407) ne compte pas, son INVITE ré-émis compte ; un INVITE abandonné (487) ne compte pas")),
             kpi("VOX-002", "VOX_CALL_SETUP_SR", "Call Setup SR (global)", "INVITE suivis d'un 200 OK / INVITE initiaux (hors CANCEL appelant, 486 occupé, 480/487 non-réponse comptés à part)", "INVITE fermés par 2xx", Some("INVITE fermés par 2xx, 3xx ou 4xx-6xx"), SIP_REF, Computed("kpi.call.setup_success_ratio"), Some("401, 407 et 487 exclus ; 486 (occupé) et 480 (sans réponse) hors du dénominateur, servis à part dans busy et no_answer")),
-            kpi("VOX-003", "VOX_CALL_DR", "Taux de coupure d'appel (global)", "Fins anormales / appels établis", "fins anormales", Some("appels établis"), SIP_REF, NotComputed(NO_CALL_END), None),
+            kpi("VOX-003", "VOX_CALL_DR", "Taux de coupure d'appel (global)", "Fins anormales / appels établis", "fins anormales", Some("appels établis"), SIP_REF, Computed("kpi.call.drop_ratio"), Some("fin anormale = BYE avec Reason Q.850 38, 41 ou 102 ; BYE sans Reason = normale ; coupure RTP et libération anormale du bearer voix non lues")),
             kpi("VOX-004", "VOX_PDD_T", "Délai de sonnerie", "INVITE → 180 Ringing (ms)", "Σ (180 − INVITE)", Some("appels avec 180"), SIP_REF, Computed("kpi.call.pdd_ms"), Some("180 Ringing seul ; un 183 Session Progress n'est pas compté")),
             kpi("VOX-005", "VOX_CALL_SETUP_T", "Temps d'établissement d'appel", "INVITE → 200 OK (ms)", "Σ (2xx − INVITE)", Some("appels établis"), SIP_REF, Computed("kpi.call.setup_ms"), None),
             kpi("VOX-006", "VOX_IMS_REG_SR", "Taux d'enregistrement IMS", "REGISTER 200 / REGISTER", "REGISTER fermés par 2xx", Some("REGISTER fermés par une réponse finale (défi 401 / 407 exclu)"), "RFC 3261 §10", Computed("kpi.ims.registration.success_ratio"), Some("le défi 401 / 407 sort du dénominateur : le REGISTER ré-émis porte la tentative")),
@@ -194,8 +192,8 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("VOX-010", "VOX_CALL_DURATION_AVG", "Durée moyenne d'appel", "200 OK → BYE (s)", "Σ (BYE − 200 OK)", Some("appels établis terminés"), SIP_REF, Computed("kpi.call.duration_s"), Some("appels établis terminés par un BYE de même Call-ID, rangés à leur INVITE")),
             kpi("VOX-011", "VOLTE_CALL_SETUP_SR", "VoLTE Call Setup SR", "Même formule que VOX-002, appels dont le côté accès est LTE (S1/EPS)", "INVITE VoLTE fermés par 2xx", Some("INVITE VoLTE fermés"), SIP_REF, Computed("kpi.call.volte.setup_success_ratio"), Some("accès LTE = la session porte S1-MME sans N2 ; 486 et 480 à part")),
             kpi("VOX-012", "VONR_CALL_SETUP_SR", "VoNR Call Setup SR", "Même formule que VOX-002, appels dont le côté accès est NR (N2/5GS)", "INVITE VoNR fermés par 2xx", Some("INVITE VoNR fermés"), SIP_REF, Computed("kpi.call.vonr.setup_success_ratio"), Some("accès NR = la session porte N2 sans S1-MME ; 486 et 480 à part")),
-            kpi("VOX-013", "VOLTE_DROP_RATE", "VoLTE Drop Rate", "Appels VoLTE établis terminés en classe anormale (BYE après coupure RTP, 408, 5xx, Q.850 38/41/102, ou libération E-RAB QCI 1 anormale) / appels VoLTE établis", "appels VoLTE terminés en classe anormale", Some("appels VoLTE établis"), REL_VOX, NotComputed(NO_CALL_END), None),
-            kpi("VOX-014", "VONR_DROP_RATE", "VoNR Drop Rate", "Appels VoNR établis terminés en classe anormale (mêmes critères SIP, ou libération QoS flow 5QI 1 anormale) / appels VoNR établis", "appels VoNR terminés en classe anormale", Some("appels VoNR établis"), REL_VOX, NotComputed(NO_CALL_END), None),
+            kpi("VOX-013", "VOLTE_DROP_RATE", "VoLTE Drop Rate", "Appels VoLTE établis terminés en classe anormale (BYE après coupure RTP, 408, 5xx, Q.850 38/41/102, ou libération E-RAB QCI 1 anormale) / appels VoLTE établis", "appels VoLTE terminés en classe anormale", Some("appels VoLTE établis"), REL_VOX, Computed("kpi.call.volte.drop_ratio"), Some("accès LTE = la session porte S1-MME sans N2 ; fin anormale = Reason Q.850 38, 41 ou 102 ; RTP, 408 / 5xx en cours d'appel et E-RAB QCI 1 non lus")),
+            kpi("VOX-014", "VONR_DROP_RATE", "VoNR Drop Rate", "Appels VoNR établis terminés en classe anormale (mêmes critères SIP, ou libération QoS flow 5QI 1 anormale) / appels VoNR établis", "appels VoNR terminés en classe anormale", Some("appels VoNR établis"), REL_VOX, Computed("kpi.call.vonr.drop_ratio"), Some("accès NR = la session porte N2 sans S1-MME ; fin anormale = Reason Q.850 38, 41 ou 102 ; RTP, 408 / 5xx en cours d'appel et QoS flow 5QI 1 non lus")),
         ],
     },
     Section {
@@ -249,10 +247,10 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("REL-009", "REL_NR_ABN_CORE", "Libérations NR anormales réseau", "5gc-generated (4), slice-not-supported (39), resources-for-slice (42), auth-failure, overload, hardware, 5GSM #26/#67/#69, 5GMM #22", "PDU sessions libérées en classe anormale réseau", None, REL_NR, Computed("kpi.release.nr.abnormal_core"), Some("bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues")),
             kpi("REL-010", "REL_NR_REJECT_SUB", "Refus abonnement NR", "5GSM #27/#29/#33, 5GMM #7/#11/#12/#62", "PDU sessions libérées en classe refus", None, REL_NR, Computed("kpi.release.nr.reject"), Some("seules les causes NAS portées par le message qui libère sont lues ; un refus sans bearer établi n'est pas une libération vue")),
             kpi("REL-011", "REL_NR_ADMIN", "Libérations NR administratives", "om-intervention", "PDU sessions libérées en classe administrative", None, REL_NR, Computed("kpi.release.nr.administrative"), Some("bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues")),
-            kpi("REL-012", "REL_VOX_NORMAL", "Fins d'appel normales", "BYE Q.850 16/31, CANCEL / 487, 486 / Q.850 17", "fins d'appel en classe normale", None, REL_VOX, Computed("kpi.release.vox.normal"), Some("statut final 487 ou 486, ou BYE d'un appel établi (Reason Q.850 16/31/17 non publié : tout BYE est normal)")),
-            kpi("REL-013", "REL_VOX_NO_ANSWER", "Appels sans réponse", "480, Q.850 18/19", "appels en classe sans réponse", None, REL_VOX, Computed("kpi.release.vox.no_answer"), Some("statut final 480 ; Q.850 18/19 non publiés")),
+            kpi("REL-012", "REL_VOX_NORMAL", "Fins d'appel normales", "BYE Q.850 16/31, CANCEL / 487, 486 / Q.850 17", "fins d'appel en classe normale", None, REL_VOX, Computed("kpi.release.vox.normal"), Some("statut final 487 ou 486, ou BYE d'un appel établi : Reason Q.850 16, 31 ou 17, ou sans Reason (decoder-sip 0.3.2)")),
+            kpi("REL-013", "REL_VOX_NO_ANSWER", "Appels sans réponse", "480, Q.850 18/19", "appels en classe sans réponse", None, REL_VOX, Computed("kpi.release.vox.no_answer"), Some("statut final 480, ou BYE avec Reason Q.850 18 ou 19")),
             kpi("REL-014", "REL_VOX_ABN_RADIO", "Fins d'appel anormales radio", "BYE après coupure RTP", "fins d'appel en classe anormale radio", None, REL_VOX, NotDecoded(NO_RTP), None),
-            kpi("REL-015", "REL_VOX_ABN_CORE", "Fins d'appel anormales réseau", "408, 5xx, Q.850 38/41/102", "fins d'appel en classe anormale réseau", None, REL_VOX, Computed("kpi.release.vox.abnormal_core"), Some("statut final 408 ou 5xx ; Q.850 38/41/102 non publiés")),
+            kpi("REL-015", "REL_VOX_ABN_CORE", "Fins d'appel anormales réseau", "408, 5xx, Q.850 38/41/102", "fins d'appel en classe anormale réseau", None, REL_VOX, Computed("kpi.release.vox.abnormal_core"), Some("statut final 408 ou 5xx, ou BYE avec Reason Q.850 38, 41 ou 102")),
         ],
     },
 ];
@@ -398,11 +396,12 @@ mod tests {
         .map(|state| counts[*state].as_u64().unwrap())
         .sum();
         assert_eq!(total as usize, ids.len());
-        // 2.45.0 (cœur 7428953841 §3) — 2.44.0 : 39, 6, 20, 38.
-        assert_eq!(counts["computed"], 48);
+        // 2.46.0 (cœur 7428953841 §4) — 2.44.0 : 39, 6, 20, 38 ; 2.45.0 :
+        // 48, 8, 20, 27.
+        assert_eq!(counts["computed"], 56);
         assert_eq!(counts["served_elsewhere"], 8);
-        assert_eq!(counts["not_decoded"], 20);
-        assert_eq!(counts["not_computed"], 27);
+        assert_eq!(counts["not_decoded"], 16);
+        assert_eq!(counts["not_computed"], 23);
         for section in catalog["sections"].as_array().unwrap() {
             for kpi in section["kpis"].as_array().unwrap() {
                 match kpi["status"].as_str().unwrap() {

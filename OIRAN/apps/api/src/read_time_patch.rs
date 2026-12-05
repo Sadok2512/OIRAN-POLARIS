@@ -589,8 +589,7 @@ fn nas_name_only(raw: &Value) -> Option<String> {
     // `message_type` 0x4e, le type du Service Reject : il se reconnaît à son
     // IE « EPS Service Request body ». Sans cette règle, la table corrigée
     // renommerait chaque Service Request court en « Service Reject ».
-    // PREUVE 2.46.0 — règle absente.
-    if false && is_eps && !is_sm && message_type == 0x4e && has_short_service_request_body(raw) {
+    if is_eps && !is_sm && message_type == 0x4e && has_short_service_request_body(raw) {
         return Some("EPS Service Request".to_string());
     }
     let nas_name: &str = if is_fiveg {

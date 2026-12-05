@@ -203,17 +203,11 @@ fn has_ie_id(event: &CallFlowEvent, id: u64) -> bool {
 /// `decode_pdu_session_list`) : `item_<i>_pdu_session_id=<n>` pour les IE 74 et
 /// 75, modélisés élément par élément ; `pdu_session_id=<n>` (le premier
 /// élément seulement) pour les IE 55, 71 et 72, non modélisés (déclaré).
-/// PREUVE 2.46.0 — le comportement de 2.45.0.
-const PREUVE_2_46_0: bool = true;
-
 /// 2.46.0 — le Service Request EPS court (en-tête de sécurité 12) : nommé
 /// « EPS Service Request » et porteur de l'IE « EPS Service Request body »
 /// (`decoder-nas`). Avant 0.4.5, le Service Reject (0x4e) était publié sous
 /// le même nom, sans cette IE.
 fn is_eps_service_request(event: &CallFlowEvent) -> bool {
-    if PREUVE_2_46_0 {
-        return has_part(event, "Service Request") && !is_5g_plane(event);
-    }
     (has_short_service_request_body(event) && has_part(event, "EPS Service Request"))
         || (has_part(event, "Extended Service Request") && !is_5g_plane(event))
 }
@@ -229,9 +223,6 @@ fn has_short_service_request_body(event: &CallFlowEvent) -> bool {
 /// publié « EPS Service Request » sans le corps du Service Request court
 /// (0x4e, `decoder-nas` 0.4.4 et avant).
 fn is_eps_service_reject(event: &CallFlowEvent) -> bool {
-    if PREUVE_2_46_0 {
-        return has_part(event, "Service Reject") && !is_5g_plane(event);
-    }
     !is_5g_plane(event)
         && (has_part(event, "Service Reject")
             || (event.protocol == "NAS-EPS-MM"
@@ -242,9 +233,6 @@ fn is_eps_service_reject(event: &CallFlowEvent) -> bool {
 /// 2.46.0 — les E-RAB IMS demandés dans une liste S1AP (IE 24 ou 16) :
 /// QCI 1, 2 ou 5 (`,qci=<n>`, `decoder-s1ap` 0.3.4).
 fn ims_erab_count(event: &CallFlowEvent, ie_id: u64) -> u64 {
-    if PREUVE_2_46_0 {
-        return 0;
-    }
     tree_items(event)
         .filter(|ie| ie["id"].as_u64() == Some(ie_id))
         .filter_map(|ie| ie["value"].as_str())
@@ -272,9 +260,6 @@ fn gtpv2_outcome(event: &CallFlowEvent) -> Outcome {
 /// Q.850 de l'IE `Reason` (`decoder-sip` 0.3.2) dans la table, sinon aucune ;
 /// sans `Reason`, normale.
 fn bye_class(event: &CallFlowEvent) -> Option<crate::release_class::ReleaseClass> {
-    if PREUVE_2_46_0 {
-        return Some(crate::release_class::ReleaseClass::Normal);
-    }
     match ie_value(event, "Reason") {
         None => Some(crate::release_class::ReleaseClass::Normal),
         Some(value) => value
@@ -548,7 +533,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         }
         // 2.46.0 — TAU et authentification EMM (en clair : un Accept chiffré
         // laisse la tentative en attente, hors dénominateur).
-        if !is_5g_plane(event) && !PREUVE_2_46_0 {
+        if !is_5g_plane(event) {
             if has_part(event, "Tracking Area Update Request") && first_time(event, "tau") {
                 let attempt = open(&mut ledger, ProcedureKind::Tau, at);
                 tau_open.push(attempt);
@@ -596,7 +581,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             }
         }
         // --- GTPv2-C (2.46.0) ----------------------------------------------
-        if protocol == "GTPv2-C" && !PREUVE_2_46_0 {
+        if protocol == "GTPv2-C" {
             if has_part(event, "CreateSessionRequest") {
                 let attempt = open(&mut ledger, ProcedureKind::CreateSession, at);
                 create_session_open.push(attempt);

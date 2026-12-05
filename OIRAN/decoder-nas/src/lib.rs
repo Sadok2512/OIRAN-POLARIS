@@ -1230,7 +1230,7 @@ fn parse_eps_mm_body(msg: &mut NasMessage, payload: &[u8], pseudonym_key: &Pseud
     // payload[0] = PD byte, payload[1] = message type.
     let body = &payload[2..];
     match msg.message_type.unwrap_or_default() {
-        0x44 | 0x4b | 0x4e if !PREUVE_0_4_5 => {
+        0x44 | 0x4b | 0x4e => {
             // 0.4.5 — Attach Reject, Tracking Area Update Reject, Service
             // Reject : EMM cause (V, 1 octet) en tête du corps (TS 24.301
             // §8.2.3, §8.2.28, §8.2.24 ; valeurs §9.9.3.9).
@@ -1526,7 +1526,7 @@ fn decode_eps_sm(payload: &[u8], source_offset: usize) -> NasMessage {
     // 0.4.5 (Analyzer 2.46.0) — ESM cause (V, 1 octet) en tête du corps des
     // refus, de la désactivation de bearer et de l'ESM Status (TS 24.301
     // §8.3 ; valeurs §9.9.4.4).
-    if !PREUVE_0_4_5 && matches!(mt, 0xc3 | 0xc7 | 0xcb | 0xcd | 0xd1 | 0xd3 | 0xd5 | 0xd7 | 0xe8) {
+    if matches!(mt, 0xc3 | 0xc7 | 0xcb | 0xcd | 0xd1 | 0xd3 | 0xd5 | 0xd7 | 0xe8) {
         if let Some(&cause) = body.first() {
             msg.cause = Some(cause);
             msg.identifiers.push(nv("esm_cause", cause.to_string()));
@@ -1554,9 +1554,6 @@ fn decode_eps_sm(payload: &[u8], source_offset: usize) -> NasMessage {
     msg
 }
 
-/// PREUVE 0.4.5 — ni cause EMM ni cause ESM.
-const PREUVE_0_4_5: bool = true;
-
 pub fn mm_eps_name(mt: u8) -> (&'static str, &'static str) {
     match mt {
         0x41 => ("Attach Request", "EPS_ATTACH"),
@@ -1577,9 +1574,9 @@ pub fn mm_eps_name(mt: u8) -> (&'static str, &'static str) {
         // « Service Reject » et 0x4e « EPS Service Request ». Le Service
         // Request court (en-tête de sécurité 12) garde son nom « EPS Service
         // Request ».
-        // PREUVE 0.4.5 — la table de 0.4.4.
-        0x4d => ("Service Reject", "EPS_SERVICE_REQUEST"),
-        0x4e => ("EPS Service Request", "EPS_SERVICE_REQUEST"),
+        0x4d => ("Control Plane Service Request", "EPS_SERVICE_REQUEST"),
+        0x4e => ("Service Reject", "EPS_SERVICE_REQUEST"),
+        0x4f => ("Service Accept", "EPS_SERVICE_REQUEST"),
         0x50 => ("GUTI Reallocation Command", "EPS_GUTI_REALLOCATION"),
         0x51 => ("GUTI Reallocation Complete", "EPS_GUTI_REALLOCATION"),
         0x52 => ("Authentication Request", "EPS_AUTHENTICATION"),

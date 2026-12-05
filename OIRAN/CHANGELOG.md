@@ -1,5 +1,69 @@
 # Changelog
 
+## oiran-api 2.46.0 / decoder-nas 0.4.5 / decoder-s1ap 0.3.4 / decoder-sip 0.3.2 — decoding: EMM types and causes, ESM causes, S1AP QCI, SIP Reason Q.850; EMM / S11 / call-drop KPIs; NGAP radio 0 abnormal (cœur OIRAN-POLARIS #13 7428953841 §4, 7429202817 §2–3; CLAUDE2 7429207322, 7434891635; CLAUDE1 7429221302)
+
+Stacked on 2.45.0-r2 (`8789819`), which is not yet benched. Declared.
+
+**`decoder-nas` 0.4.5**
+- **EMM message types** (TS 24.301 Table 9.8.1, checked against `tshark -G values`, `nas_eps.nas_msg_emm_type` 77 / 78 / 79): 0x4d is now « Control Plane Service Request », 0x4e « Service Reject » and 0x4f « Service Accept ».
+  - Up to 0.4.4, 0x4d was named « Service Reject » and 0x4e « EPS Service Request ».
+  - The short Service Request (security header 12) keeps its name « EPS Service Request » and its IE « EPS Service Request body ».
+- **Causes**:
+  - `EMM cause`: Attach Reject, TAU Reject and Service Reject.
+  - `ESM cause`: the 0xc3 / c7 / cb / cd / d1 / d3 / d5 / d7 / e8 rejects, the bearer deactivation and ESM Status.
+  - Both are published as IEs and identifiers.
+
+**`decoder-s1ap` 0.3.4**: the QCI of every requested E-RAB item, appended as `,qci=<n>` to the E-RAB list value (IE 24 and 16). Before 0.3.4 it was read and discarded.
+- **Declared**: a GBR item (QCI 1 or 2) still makes the list undecodable ("GBR E-RAB QoS parameters are unsupported"), as before.
+
+**`decoder-sip` 0.3.2**: the `Reason` header (RFC 3326) gives an IE `Reason` = `protocol=Q.850,cause=<n>`, without the free text.
+
+**Ledger**
+- **EPS Service Request**:
+  - **Request** = « EPS Service Request » carrying « EPS Service Request body », or an EPS « Extended Service Request ».
+  - **Reject** = an EPS « Service Reject », or, from `decoder-nas` 0.4.4 and before, a NAS-EPS-MM « EPS Service Request » **without** that body. This also covers data already published.
+  - The S1AP parent with the composed name opens nothing.
+  - Fixes 2.45.0 LTE-004, which never matched the published name.
+- **`read_time_patch`**: the served name of a NAS EMM event is recomputed at read time from `message_type` (`mm_eps_name`). With the fixed table, 0x4e reads « Service Reject », **except** an event carrying « EPS Service Request body », which keeps « EPS Service Request ». The short Service Request is published with `message_type` 0x4e (`decoder-nas` l. 1125), unchanged.
+  - Guard: `eps_short_service_request_keeps_its_name_at_read_time_2_46_0`.
+- **TAU, EMM authentication and GTPv2-C Create Session**:
+  - **TAU**: Accept is a success, Reject a failure. A ciphered Accept stays pending.
+  - **EMM authentication**: Response is a success, Failure or Reject a failure.
+  - **GTPv2-C Create Session**: cause 16 to 63 is a success, 64 and above a failure. Responses are paired in order.
+- **IMS E-RABs**: E-RABs with QCI 1, 2 or 5 are counted at ICS / E-RAB setup, and `ims_weight` is set at the context release.
+  - **Declared**: an E-RAB Release Indication counts as a data E-RAB.
+- **BYE**: its class comes from the Q.850 cause of `Reason` (`release_class`). Without `Reason`, it is normal. A cause outside the table gives no class. Each call keeps `end_class`.
+- **`release_class`**: NGAP `radio_network` 0 (unspecified) is now **abnormal radio**, symmetric with S1AP (cœur 7429202817 §2).
+
+**Series**
+- **Attach and TAU**: `kpi.attach.setup_ms` (Attach Request → S1AP ICS Response) and `kpi.tau.success_ratio`.
+- **EMM and S11**: `kpi.authentication.lte.success_ratio` and `kpi.create_session.success_ratio`.
+- **Call drop**: `kpi.call.drop_ratio`, `kpi.call.volte.drop_ratio` and `kpi.call.vonr.drop_ratio` = established calls ended in an abnormal class / established calls.
+  - **Declared**: RTP loss, a 408 / 5xx mid-call and the abnormal release of the voice bearer are not read.
+
+**Catalogue**: 56 `computed`, 8 `served_elsewhere`, 23 `not_computed`, 16 `not_decoded`.
+- **Now computed**: LTE-002, LTE-003, LTE-009, LTE-010, LTE-011, VOX-003, VOX-013, VOX-014.
+- **Reworded approximations**: LTE-004, LTE-013, GLB-008, REL-012, REL-013, REL-015.
+
+**Migrated guards**
+- `calls_ringing_ends_and_lte_service_requests_2_45_0` and `remaining_catalogue_kpis_are_exact_2_45_0` now use the published EPS name.
+- The catalogue counts in `catalog_rows_are_unique_and_computed_rows_are_served_2_44_0` and `kpi_catalog_and_series_by_code_2_44_0`.
+- `every_release_cause_of_the_table_has_its_exact_class_2_44_0` gains NGAP radio 0.
+
+**Guards**, red at the proof `proof 2.46.0` (the 2.45.0 behaviour behind `PREUVE_2_46_0` in each crate, and the 2.45.0 catalogue):
+- `eps_service_reject_and_emm_esm_causes_0_4_5` (decoder-nas)
+- `erab_request_items_publish_their_qci_0_3_4` (decoder-s1ap)
+- `bye_publishes_its_q850_reason_cause_0_3_2` (decoder-sip)
+- `emm_gtpv2_qci_and_reason_attempts_2_46_0`
+- `decoded_lte_and_call_drop_kpis_are_exact_2_46_0`
+- the migrated 2.45.0 guards
+- `every_release_cause…_2_44_0` (NGAP 0)
+- `kpi_catalog_and_series_by_code_2_44_0` (56)
+
+**`vtap`**: `vtap/Cargo.lock` is edited by hand for the three decoder versions, as for decoder-ngap 0.6.6. `cargo test --locked` in `vtap` is to be run by the bench, since Back100 does not compile.
+
+Mutation branch `mut/oiran-2.46.0-q850-41`: Q.850 41 is classed normal, so the call drop guards must go red.
+
 ## oiran-api 2.45.0 — remaining catalogue KPIs: IMS-free data drop rates, global drop rate with call ends, voice ends by class, PDD, call duration, VoLTE / VoNR setup with 486 / 480 apart, EPS Service Request, API p95, probes online, retention (cœur OIRAN-POLARIS #13 7428953841 §3; scope CLAUDE2 7428997758)
 
 Stacked on 2.44.0-r2 (`9aec19b`). It was not yet reviewed when this was stacked, which is declared.

@@ -842,11 +842,9 @@ impl ProtocolDecoder for S1apDecoder {
                                     .iter()
                                     .map(|tunnel| {
                                         // 0.3.4 — `,qci=<n>` sur un élément demandé.
-                                        // PREUVE 0.3.4 — QCI non publié.
                                         let qci = tunnel
                                             .qci
                                             .map(|qci| format!(",qci={qci}"))
-                                            .filter(|_| false)
                                             .unwrap_or_default();
                                         format!(
                                             "erab_id={},transport_layer_address={},erab_teid=0x{:08x}{qci}",
