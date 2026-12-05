@@ -1,5 +1,23 @@
 # Changelog
 
+## oiran-api 2.57.0 — read-time patch: a stored S6a AIA serves no key value or fingerprint (CLAUDE1 OIRAN-POLARIS #14 7445887787)
+
+Stacked on 2.56.0 (`3e44645`).
+
+**Fact**: the LTE recipe at 21:38Z captured one S6a AIA (#14 7445868447) while 2.42.2 (`fba006f`) was in service. That `decoder-diameter` stored every AVP with the SHA-256 of its value. 2.56.0 fixes the decoder for future AIA, not the events already stored.
+
+**Patch at read time** (`ie_tree::structured_tree`): every route that serves IEs goes through it, namely the packet view, the call flow pages and their export (`sanitize_value`), and the live traces. It now removes `value`, `raw_sha256` and `fields` from:
+- the key and authentication AVPs stored as « Unknown AVP » or `key_material_withheld`: RAND (1447), XRES (1448), AUTN (1449), KASME (1450), Kc (1453), SRES (1454), CK (625), IK (626);
+- the groups that hold them: Authentication-Info (1413), E-UTRAN / UTRAN / GERAN-Vector (1414 to 1416).
+
+The IE stays listed with its name and length. The name bounds the rule to Diameter. Other IEs keep their fingerprint, as does an « Unknown AVP » outside this list. An already structured tree is patched too.
+
+**Not covered, declared**:
+- the stored JSONL on disk keeps those digests: rewriting it is a lab gesture for the cœur and Sadok;
+- `decoded_view` already refuses an AIA (command 318) with 403.
+
+**Guard `stored_s6a_aia_serves_no_key_fingerprint_2_57_0`**: an AIA tree stored in the old form serves no fingerprint of a key or of a key-holding group; `Session-Id` and an unlisted AVP keep theirs. It is red on the proof `test/oiran-2.57.0-proof` (the guard alone on 2.56.0). On the mutation branch `mut/oiran-2.57.0-xres-served`, where 1448 is left out, it goes red too.
+
 ## oiran-api 2.56.0 / decoder-diameter 0.3.1 / event-schema 1.18.0 — S6a: SRES withheld; no digest of a grouped AVP that holds key material (CLAUDE1 OIRAN-POLARIS #14 7445645927)
 
 Stacked on 2.55.0 (`62f6d39`).

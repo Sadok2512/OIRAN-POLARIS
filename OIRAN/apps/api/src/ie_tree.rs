@@ -18,7 +18,19 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
         .iter()
         .any(|item| item["name"] == "session_identifiers" && item["fields"].is_array())
     {
-        return tree.clone();
+        // 2.57.0 — même déjà structuré, un IE S6a de clé ne sort pas avec sa
+        // valeur ni son empreinte.
+        let mut tree = tree.clone();
+        for item in tree.as_array_mut().into_iter().flatten() {
+            if is_s6a_key_ie(item) {
+                if let Some(map) = item.as_object_mut() {
+                    map.remove("value");
+                    map.remove("raw_sha256");
+                    map.remove("fields");
+                }
+            }
+        }
+        return tree;
     }
     let mut out = Vec::with_capacity(items.len());
     let mut identifiers = Vec::new();
@@ -28,6 +40,18 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
             continue;
         }
         let mut item = item.clone();
+        // 2.57.0 (CLAUDE1 OIRAN-POLARIS #14 7445887787) — S6a déjà publié par
+        // `decoder-diameter` avant 0.3.1 : ni valeur ni empreinte pour les
+        // AVP de clé et pour les groupes qui les contiennent.
+        if is_s6a_key_ie(&item) {
+            if let Some(map) = item.as_object_mut() {
+                map.remove("value");
+                map.remove("raw_sha256");
+                map.remove("fields");
+            }
+            out.push(item);
+            continue;
+        }
         // 2.30.0 (relecture CLAUDE1 7390749737) — un corps non analysé (par
         // exemple d'une Authentication Reject ou Result déjà publiée, avec
         // l'EAP) ne sort jamais avec son empreinte.
@@ -545,6 +569,30 @@ pub(crate) fn attach_nas_children(events: &mut [Value]) {
                 events[index]["nested_in"] = parent_id.clone();
             }
         }
+    }
+}
+
+/// 2.57.0 (CLAUDE1 OIRAN-POLARIS #14 7445887787) — un IE S6a publié par
+/// `decoder-diameter` (TS 29.272, vendeur 10415) qui porte une clé, ou un
+/// groupe qui en contient une. Jusqu'à 0.3.0, chaque AVP sortait avec le
+/// SHA-256 de sa valeur : RAND (1447), XRES (1448), AUTN (1449), KASME (1450),
+/// Kc (1453), SRES (1454), CK (625), IK (626), sous le nom « Unknown AVP », et
+/// les groupes Authentication-Info (1413) et E-UTRAN / UTRAN / GERAN-Vector
+/// (1414 à 1416), dont les octets contiennent ces clés. Le nom borne la règle
+/// au Diameter.
+fn is_s6a_key_ie(item: &Value) -> bool {
+    let Some(id) = item.get("id").and_then(Value::as_u64) else {
+        return false;
+    };
+    match item.get("name").and_then(Value::as_str).unwrap_or("") {
+        "Unknown AVP" | "key_material_withheld" => {
+            matches!(id, 625 | 626 | 1447 | 1448 | 1449 | 1450 | 1453 | 1454)
+        }
+        "Authentication-Info" => id == 1413,
+        "E-UTRAN-Vector" => id == 1414,
+        "UTRAN-Vector" => id == 1415,
+        "GERAN-Vector" => id == 1416,
+        _ => false,
     }
 }
 
