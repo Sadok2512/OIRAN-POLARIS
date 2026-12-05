@@ -20,7 +20,7 @@
 //! Not covered: EPS (no S6a AIA is captured on the lab), a registration by
 //! 5G-GUTI (no SUCI to bind the UE to its K_SEAF), integrity.
 
-use crate::nas_crypto::{k_amf_from_k_seaf, k_nas_enc_5g, NasCipher, NasEncKey, SessionKey};
+use crate::nas_crypto::{k_amf_from_k_seaf, k_nas_enc_5g_boxed, NasCipher, NasEncKey, SessionKey};
 use crate::{
     decode_deciphered_with_offset, decode_with_offset, NasCipherContext, NasMessage, EPD_5GMM,
 };
@@ -47,7 +47,9 @@ impl Drop for SupiDigits {
 }
 
 struct SeafEntry {
-    k_seaf: SessionKey,
+    // 0.7.1 (CLAUDE1 #14 7444365699 remark 1) — boxed: the vault moves the
+    // pointer, never the key bytes, when it grows.
+    k_seaf: Box<SessionKey>,
     supi: SupiDigits,
     stored: Instant,
 }
@@ -71,7 +73,7 @@ pub fn store_k_seaf(subscriber_pseudonym: &str, k_seaf: &[u8; 32], supi_digits: 
         return;
     }
     let entry = SeafEntry {
-        k_seaf: SessionKey::from_bytes(*k_seaf),
+        k_seaf: SessionKey::boxed_from(k_seaf),
         supi: SupiDigits(supi_digits.to_vec()),
         stored: Instant::now(),
     };
@@ -121,7 +123,11 @@ struct UeSecurity {
     subscriber: Option<String>,
     abba: Vec<u8>,
     cipher: Option<NasCipher>,
-    key: Option<NasEncKey>,
+    // 0.7.1 — boxed, as `SeafEntry::k_seaf`.
+    key: Option<Box<NasEncKey>>,
+    // 0.7.1 (CLAUDE1 #14 7444365699 remark 2) — the BEARER of the first
+    // successful deciphering, then the only one tried for this UE.
+    bearer: Option<u8>,
     uplink: Count,
     downlink: Count,
     seen: Instant,
@@ -136,6 +142,7 @@ impl UeSecurity {
             abba: vec![0x00, 0x00],
             cipher: None,
             key: None,
+            bearer: None,
             uplink: Count::default(),
             downlink: Count::default(),
             seen: Instant::now(),
@@ -240,7 +247,7 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
         return Err("SUPI of the stored K_SEAF is not decimal");
     };
     let k_amf = k_amf_from_k_seaf(&entry.k_seaf, supi, &state.abba);
-    state.key = Some(k_nas_enc_5g(&k_amf, cipher));
+    state.key = Some(k_nas_enc_5g_boxed(&k_amf, cipher));
     Ok(())
 }
 
@@ -286,13 +293,18 @@ pub fn decode_tracked(
         message.errors.push(missing.into());
         return message;
     }
-    let (Some(cipher), Some(key)) = (state.cipher, state.key.as_ref()) else {
+    let (Some(cipher), Some(key)) = (state.cipher, state.key.as_deref()) else {
         return message;
     };
     // BEARER: the NAS connection identifier of 3GPP access. Open5GS and
     // UERANSIM use 1, a strict reading of TS 33.501 §6.4.3.1 gives 0: both
-    // are tried, the first valid plain NAS message wins.
-    for bearer in [1u8, 0] {
+    // are tried until one deciphers a valid plain NAS message, then only that
+    // one for this UE (0.7.1).
+    let candidates: Vec<u8> = match state.bearer {
+        Some(bearer) => vec![bearer],
+        None => vec![1, 0],
+    };
+    for bearer in candidates {
         let context = NasCipherContext {
             cipher,
             key,
@@ -303,6 +315,7 @@ pub fn decode_tracked(
         let deciphered =
             decode_deciphered_with_offset(payload, source_offset, &context, pseudonym_key);
         if deciphered.message_type.is_some() {
+            state.bearer = Some(bearer);
             return deciphered;
         }
     }

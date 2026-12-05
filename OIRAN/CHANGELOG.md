@@ -1,5 +1,20 @@
 # Changelog
 
+## oiran-api 2.53.0 / decoder-nas 0.7.1 — NAS session keys: no heap residue on table growth, BEARER frozen per UE (CLAUDE1 OIRAN-POLARIS #14 7444365699 remarks 1 and 2)
+
+Stacked on 2.52.0-r2 (`d515881`, production 2.42.2 merged in).
+
+- **Remark 1, keys left in freed memory**:
+  - **Fixed**: K_SEAF (`SeafEntry::k_seaf`) and K_NASenc (`UeSecurity::key`) are now boxed, built by `SessionKey::boxed_from` and `k_nas_enc_5g_boxed`. When a `HashMap` grows or moves an entry, only the pointer is copied, never the key bytes. Each key is wiped on `Drop`.
+  - **Not covered**: copies on the stack during derivation are best effort.
+  - **For ANR2, a lab gesture outside this lot**: `LimitCORE=0` on the Analyzer service, so that no core file can contain a key.
+- **Remark 2, BEARER**: BEARER 1 then 0 is tried only until the UE's first successful deciphering. Only that BEARER is tried afterwards, which no longer doubles the chance of a false plain read.
+- **Guards**:
+  - `bearer_is_frozen_per_ue_after_the_first_success_0_7_1`: after a success under BEARER 1, a message ciphered under BEARER 0 stays « Protected »; ciphertext from the Python reference;
+  - `stored_keys_are_boxed_0_7_1`: structural.
+- **Proof `test/oiran-2.53.0-proof`**: the two guards on 2.52.0-r2; both red.
+- **Mutation branch `mut/oiran-2.53.0-bearer-not-frozen`**: BEARER 1 then 0 always tried; the first guard goes red.
+
 ## oiran-api 2.52.0 / decoder-nas 0.7.0 / decoder-sbi 0.5.0 / decoder-ngap 0.7.0 / event-schema 1.16.0 / live-probe 0.8.4 — 5G NAS deciphering wired: K_SEAF read on the SBI, a NAS security context per UE, deciphering in the N2 publication (OIRAN-POLARIS #13 7438337637 §2; key rule 7435550412; CLAUDE1 7438623179 remarks 1 and 2)
 
 Stacked on 2.51.0-r2 (`6e4e790`). **-r2**: production 2.42.2 `fba006f` (dashboard visual graphs, in service since #14 7444327723) is **merged** in, never rebased, so the candidate contains production.

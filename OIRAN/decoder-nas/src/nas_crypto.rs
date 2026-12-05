@@ -23,6 +23,15 @@ impl SessionKey {
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
+
+    /// 0.7.1 (Analyzer 2.53.0, CLAUDE1 OIRAN-POLARIS #14 7444365699 remark 1)
+    /// — the key written directly in a heap box: a table that stores the box
+    /// moves only its pointer, never the key bytes, when it grows.
+    pub fn boxed_from(bytes: &[u8; 32]) -> Box<Self> {
+        let mut key = Box::new(Self([0u8; 32]));
+        key.0.copy_from_slice(bytes);
+        key
+    }
 }
 
 impl Drop for SessionKey {
@@ -84,6 +93,16 @@ pub fn k_nas_enc_5g(k_amf: &SessionKey, cipher: NasCipher) -> NasEncKey {
     key.copy_from_slice(&full[16..]);
     wipe(&mut full);
     NasEncKey(key)
+}
+
+/// 0.7.1 (Analyzer 2.53.0) — `k_nas_enc_5g` written directly in a heap box,
+/// for the same reason as `SessionKey::boxed_from`.
+pub fn k_nas_enc_5g_boxed(k_amf: &SessionKey, cipher: NasCipher) -> Box<NasEncKey> {
+    let mut full = kdf(&k_amf.0, 0x69, &[&[0x01], &[cipher.identity()]]);
+    let mut key = Box::new(NasEncKey([0u8; 16]));
+    key.0.copy_from_slice(&full[16..]);
+    wipe(&mut full);
+    key
 }
 
 /// 0.6.0 (Analyzer 2.51.0, Sadok 7438337637 §3) — EPS: K_NASenc = the 128
