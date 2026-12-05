@@ -5,6 +5,7 @@
 //! une identité ni une valeur de paquet.
 
 use crate::procedure_kpis::{Outcome, Plane, ProcedureKind};
+use crate::release_class::ReleaseClass;
 use crate::session_filters::SessionFilterEntry;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -37,6 +38,31 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.registration.setup_ms",
     "kpi.pdu.setup_ms",
     "kpi.call.setup_ms",
+    // 2.44.0 (catalogue KPI POLARIS) — servis par leur code (`kpi_catalog`).
+    "kpi.sessions.success_ratio",
+    "kpi.sessions.nr.total",
+    "kpi.sessions.lte.total",
+    "kpi.sessions.duration_s",
+    "kpi.call.total",
+    "kpi.pfcp.establishment.success_ratio",
+    "kpi.pfcp.modification.success_ratio",
+    "kpi.ims.registration.success_ratio",
+    "kpi.release.drop_ratio",
+    "kpi.release.nr.drop_ratio",
+    "kpi.release.lte.drop_ratio",
+    "kpi.release.nr.by_cause",
+    "kpi.release.lte.by_cause",
+    "kpi.release.lte.normal",
+    "kpi.release.lte.mobility",
+    "kpi.release.lte.abnormal_radio",
+    "kpi.release.lte.abnormal_core",
+    "kpi.release.lte.administrative",
+    "kpi.release.nr.normal",
+    "kpi.release.nr.mobility",
+    "kpi.release.nr.abnormal_radio",
+    "kpi.release.nr.abnormal_core",
+    "kpi.release.nr.reject",
+    "kpi.release.nr.administrative",
 ];
 
 /// 2.40.0 — comment un KPI de procédure se lit.
@@ -49,6 +75,16 @@ enum Mode {
     Drop(Plane),
     /// Moyenne de (réponse − requête) des seules tentatives réussies.
     MeanSetupMs,
+    /// 2.44.0 — taux de coupure standard (`release_class`) : bearers libérés
+    /// en classe anormale (radio + réseau) / (normale + anormale) ; mobilité,
+    /// refus, administratif et non classé exclus. `None` : les deux plans.
+    ClassDrop(Option<Plane>),
+    /// 2.44.0 — bearers libérés dans une classe, pour un plan.
+    ClassCount(Plane, ReleaseClass),
+    /// 2.44.0 — libérations d'un plan par classe et cause, sur la fenêtre.
+    ClassByCause(Plane),
+    /// 2.44.0 — tentatives (hors exclues par règle), à leur requête.
+    Count,
 }
 
 /// 2.40.0 (contrat 7416051872) — la définition servie d'un KPI de procédure.
@@ -173,6 +209,87 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
                 &["E-RABReleaseIndication", "UEContextReleaseRequest"]
             },
         },
+        "kpi.pfcp.establishment.success_ratio" => ratio(
+            "PFCP Session Establishment Request fermées par une Response acceptée (cause 1 à 63) / fermées (acceptées ou refusées, cause 64 et plus)",
+            "TS 29.244 §7.5.2, §8.2.1",
+            Some("réponses appariées dans l'ordre des requêtes de la session, sans numéro de séquence"),
+            None,
+            &["PFCP Session Establishment Request"],
+        ),
+        "kpi.pfcp.modification.success_ratio" => ratio(
+            "PFCP Session Modification Request fermées par une Response acceptée (cause 1 à 63) / fermées (acceptées ou refusées, cause 64 et plus)",
+            "TS 29.244 §7.5.4, §8.2.1",
+            Some("réponses appariées dans l'ordre des requêtes de la session, sans numéro de séquence"),
+            None,
+            &["PFCP Session Modification Request"],
+        ),
+        "kpi.ims.registration.success_ratio" => ratio(
+            "REGISTER (Call-ID + CSeq) fermés par 2xx / fermés par une réponse finale ; défi 401 / 407 hors dénominateur",
+            "RFC 3261 §10",
+            Some("le défi 401 / 407 sort du dénominateur : le REGISTER ré-émis porte la tentative"),
+            None,
+            &["REGISTER"],
+        ),
+        "kpi.call.total" => ProcedureKpi {
+            mode: Mode::Count,
+            definition: "INVITE initiaux (Call-ID + CSeq), à leur instant ; un INVITE refusé par défi 401 / 407 ou abandonné (487) ne compte pas, son INVITE ré-émis compte",
+            reference: "RFC 3261 §13",
+            approximation: None,
+            coverage: Some("sip-linked-to-pfcp"),
+            proof_messages: &["INVITE"],
+        },
+        "kpi.release.drop_ratio" | "kpi.release.nr.drop_ratio" | "kpi.release.lte.drop_ratio" => {
+            ProcedureKpi {
+                mode: Mode::ClassDrop(match kpi {
+                    "kpi.release.nr.drop_ratio" => Some(Plane::FiveG),
+                    "kpi.release.lte.drop_ratio" => Some(Plane::Lte),
+                    _ => None,
+                }),
+                definition: "bearers (PDU session 5G, E-RAB LTE) libérés en classe anormale (radio + réseau) / libérés en classe normale ou anormale, à leur instant ; mobilité, refus, administratif et cause hors table exclus",
+                reference: "TS 32.425, TS 28.552 ; causes TS 36.413 §9.2.1.3, TS 38.413 §9.3.1.2",
+                approximation: Some("tous les bearers de données libérés (E-RAB par défaut et dédiés, PDU sessions IMS comprises) : le type de bearer n'est pas lu"),
+                coverage: None,
+                proof_messages: match kpi {
+                    "kpi.release.nr.drop_ratio" => {
+                        &["PDUSessionResourceReleaseCommand", "UEContextReleaseRequest"]
+                    }
+                    "kpi.release.lte.drop_ratio" => {
+                        &["E-RABReleaseIndication", "UEContextReleaseRequest"]
+                    }
+                    _ => &["UEContextReleaseRequest"],
+                },
+            }
+        }
+        "kpi.release.nr.by_cause" | "kpi.release.lte.by_cause" => ProcedureKpi {
+            mode: Mode::ClassByCause(if kpi == "kpi.release.nr.by_cause" {
+                Plane::FiveG
+            } else {
+                Plane::Lte
+            }),
+            definition: "bearers libérés par classe de libération et cause, sur la fenêtre",
+            reference: if kpi == "kpi.release.nr.by_cause" {
+                "TS 38.413 §9.3.1.2"
+            } else {
+                "TS 36.413 §9.2.1.3"
+            },
+            approximation: None,
+            coverage: None,
+            proof_messages: &["UEContextReleaseRequest", "UEContextReleaseCommand"],
+        },
+        _ if kpi.starts_with("kpi.release.") => {
+            let (plane, class) = release_count(kpi)?;
+            ProcedureKpi {
+                mode: Mode::ClassCount(plane, class),
+                definition: "bearers libérés dans cette classe de libération, à leur instant (seules les libérations d'au moins un bearer établi sont vues)",
+                reference: match plane {
+                    Plane::FiveG => "TS 38.413 §9.3.1.2 ; TS 24.501",
+                    Plane::Lte => "TS 36.413 §9.2.1.3 ; TS 24.301",
+                },
+                approximation: None,
+                coverage: None,
+                proof_messages: &["UEContextReleaseRequest", "UEContextReleaseCommand"],
+            }
+        }
         "kpi.registration.setup_ms" | "kpi.pdu.setup_ms" | "kpi.call.setup_ms" => ProcedureKpi {
             mode: Mode::MeanSetupMs,
             definition: "moyenne de (réponse − requête) des seules tentatives réussies, en ms",
@@ -187,6 +304,57 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
         },
         _ => return None,
     })
+}
+
+/// 2.44.0 — au plus 100 lignes (classe, cause) servies par fenêtre.
+pub(crate) const TOP_RELEASE_CAUSES: usize = 100;
+
+/// 2.44.0 — bearers libérés d'un plan par (classe, domaine, cause) sur la
+/// fenêtre, du plus fréquent au moins fréquent ; `unclassified` : cause hors
+/// table ou absente.
+fn release_causes<'a>(
+    entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    plane: Plane,
+    buckets: &Buckets,
+) -> Value {
+    let mut counts: BTreeMap<(&'static str, String, String), u64> = BTreeMap::new();
+    for entry in entries {
+        for release in &entry.procedures.releases {
+            if release.plane != plane || buckets.slot(release.at_ns).is_none() {
+                continue;
+            }
+            let class = release.class.map_or("unclassified", ReleaseClass::label);
+            let (domain, value) = release
+                .cause
+                .clone()
+                .unwrap_or_else(|| (String::new(), String::new()));
+            *counts.entry((class, domain, value)).or_default() += release.weight;
+        }
+    }
+    let mut ranked = counts.into_iter().collect::<Vec<_>>();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    ranked
+        .into_iter()
+        .take(TOP_RELEASE_CAUSES)
+        .map(|((class, domain, value), releases)| {
+            json!({"class": class, "domain": domain, "value": value, "releases": releases})
+        })
+        .collect()
+}
+
+/// 2.44.0 — `kpi.release.<plan>.<classe>` : plan et classe comptés.
+fn release_count(kpi: &str) -> Option<(Plane, ReleaseClass)> {
+    let rest = kpi.strip_prefix("kpi.release.")?;
+    let (plane, class) = rest.split_once('.')?;
+    let plane = match plane {
+        "nr" => Plane::FiveG,
+        "lte" => Plane::Lte,
+        _ => return None,
+    };
+    let class = ReleaseClass::ALL
+        .into_iter()
+        .find(|candidate| candidate.label() == class)?;
+    Some((plane, class))
 }
 
 /// La tentative compte-t-elle pour ce KPI ?
@@ -204,7 +372,12 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
         "kpi.attach.success_ratio" => kind == ProcedureKind::Attach,
         "kpi.erab.ics.success_ratio" => kind == ProcedureKind::IcsLte,
         "kpi.erab.add.success_ratio" => kind == ProcedureKind::ErabSetup,
-        "kpi.call.setup_success_ratio" | "kpi.call.setup_ms" => kind == ProcedureKind::Call,
+        "kpi.call.setup_success_ratio" | "kpi.call.setup_ms" | "kpi.call.total" => {
+            kind == ProcedureKind::Call
+        }
+        "kpi.pfcp.establishment.success_ratio" => kind == ProcedureKind::PfcpEstablishment,
+        "kpi.pfcp.modification.success_ratio" => kind == ProcedureKind::PfcpModification,
+        "kpi.ims.registration.success_ratio" => kind == ProcedureKind::ImsRegistration,
         _ => false,
     }
 }
@@ -239,7 +412,39 @@ fn procedure_series<'a>(
                     }
                 }
             }
-            Mode::Ratio | Mode::MeanSetupMs => {
+            // 2.44.0 — classes de libération (`release_class`).
+            Mode::ClassDrop(_) | Mode::ClassCount(_, _) => {
+                for release in &entry.procedures.releases {
+                    let wanted = match spec.mode {
+                        Mode::ClassDrop(Some(plane)) | Mode::ClassCount(plane, _) => {
+                            release.plane == plane
+                        }
+                        // `ClassDrop(None)` : les deux plans.
+                        _ => true,
+                    };
+                    let (Some(class), true) = (release.class, wanted) else {
+                        continue;
+                    };
+                    let Some(index) = slot(release.at_ns) else {
+                        continue;
+                    };
+                    match spec.mode {
+                        Mode::ClassCount(_, counted) if class == counted => {
+                            counts[index].0 += i128::from(release.weight);
+                        }
+                        Mode::ClassDrop(_) if class.counts_in_drop_rate() => {
+                            counts[index].1 += release.weight;
+                            if class.is_abnormal() {
+                                counts[index].0 += i128::from(release.weight);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Agrégé sur la fenêtre par `release_causes`, pas par tranche.
+            Mode::ClassByCause(_) => {}
+            Mode::Ratio | Mode::MeanSetupMs | Mode::Count => {
                 for attempt in &entry.procedures.attempts {
                     if !selects(kpi, attempt.kind) {
                         continue;
@@ -248,6 +453,8 @@ fn procedure_series<'a>(
                         continue;
                     };
                     match (spec.mode, attempt.outcome, attempt.setup_ns) {
+                        (Mode::Count, Outcome::Excluded, _) => {}
+                        (Mode::Count, _, _) => counts[index].0 += 1,
                         (Mode::Ratio, Outcome::Success, _) => {
                             counts[index].0 += 1;
                             counts[index].1 += 1;
@@ -267,6 +474,15 @@ fn procedure_series<'a>(
         .into_iter()
         .enumerate()
         .map(|(index, (numerator, denominator))| {
+            // 2.44.0 — un compte : `null` en calendaire quand il est nul.
+            if matches!(spec.mode, Mode::Count | Mode::ClassCount(_, _)) {
+                let value = if buckets.is_calendar() && numerator == 0 {
+                    Value::Null
+                } else {
+                    json!(numerator as u64)
+                };
+                return buckets.stamp(index, json!({ "value": value }));
+            }
             if spec.mode == Mode::MeanSetupMs {
                 let value = if denominator == 0 {
                     Value::Null
@@ -529,6 +745,40 @@ pub(crate) fn kpi_series<'a>(
     kpi_series_with(entries, kpi, from_ns, to_ns, Bucketing::Step(step_s))
 }
 
+/// Les bornes communes : pas d'au moins 60 s, fenêtre non vide, au plus
+/// `MAX_BUCKETS` tranches.
+fn validated_buckets(
+    from_ns: i128,
+    to_ns: i128,
+    bucketing: Bucketing,
+) -> Result<Buckets, &'static str> {
+    if matches!(bucketing, Bucketing::Step(step_s) if step_s < MIN_STEP_S) {
+        return Err("KPI_STEP_INVALID");
+    }
+    if to_ns <= from_ns {
+        return Err("KPI_WINDOW_INVALID");
+    }
+    Buckets::new(from_ns, to_ns, bucketing)
+}
+
+/// 2.44.0 — la série d'un KPI du catalogue qui n'est pas calculé ici
+/// (`not_computed`, `not_decoded`, `served_elsewhere`) : les mêmes tranches,
+/// chaque valeur `null`, jamais 0.
+pub(crate) fn null_series(
+    code: &str,
+    from_ns: i128,
+    to_ns: i128,
+    bucketing: Bucketing,
+) -> Result<Value, &'static str> {
+    let buckets = validated_buckets(from_ns, to_ns, bucketing)?;
+    let mut out = buckets.window(code, from_ns);
+    out["source"] = Value::Null;
+    out["points"] = (0..buckets.len())
+        .map(|index| buckets.stamp(index, json!({ "value": Value::Null })))
+        .collect();
+    Ok(out)
+}
+
 /// 2.43.0 — la même série, par pas fixe ou par granularité calendaire UTC.
 pub(crate) fn kpi_series_with<'a>(
     entries: impl Iterator<Item = &'a SessionFilterEntry>,
@@ -540,22 +790,26 @@ pub(crate) fn kpi_series_with<'a>(
     if !KPI_IDS.contains(&kpi) {
         return Err("KPI_UNKNOWN");
     }
-    if matches!(bucketing, Bucketing::Step(step_s) if step_s < MIN_STEP_S) {
-        return Err("KPI_STEP_INVALID");
-    }
-    if to_ns <= from_ns {
-        return Err("KPI_WINDOW_INVALID");
-    }
-    let buckets = Buckets::new(from_ns, to_ns, bucketing)?;
+    let buckets = validated_buckets(from_ns, to_ns, bucketing)?;
     if let Some(spec) = procedure_kpi(kpi) {
-        let points = procedure_series(entries, kpi, &spec, &buckets);
+        let mut out = buckets.window(kpi, from_ns);
+        // 2.44.0 — par classe et cause : agrégé sur la fenêtre.
+        match spec.mode {
+            Mode::ClassByCause(plane) => {
+                out["releases_by_cause"] = release_causes(entries, plane, &buckets);
+            }
+            _ => {
+                out["points"] = Value::Array(procedure_series(entries, kpi, &spec, &buckets));
+            }
+        }
         let mut proof_messages = Vec::new();
         for name in spec.proof_messages {
             proof_messages.push(json!({ "name": name }));
         }
-        let mut out = buckets.window(kpi, from_ns);
         out["counting"] = json!(match spec.mode {
-            Mode::Drop(_) => "releases",
+            Mode::Drop(_) | Mode::ClassDrop(_) | Mode::ClassCount(_, _) | Mode::ClassByCause(_) => {
+                "releases"
+            }
             _ => "procedure_attempts",
         });
         out["definition"] = json!(spec.definition);
@@ -566,13 +820,15 @@ pub(crate) fn kpi_series_with<'a>(
             "route": "/api/v1/sessions/filter",
             "body": { "messages": proof_messages },
         });
-        out["points"] = Value::Array(points);
         return Ok(out);
     }
     // Par tranche : sessions, sessions en échec ; et les causes d'échec sur
     // la fenêtre. (2.40.0 : Registration et PDU se lisent dans les compteurs
     // de procédure, plus haut.)
-    let mut counts = vec![[0u64; 2]; buckets.len()];
+    // 2.44.0 — et les sessions portant N2 (NR), S1-MME (LTE) ; la somme des
+    // durées (fin − début) et leur nombre.
+    let mut counts = vec![[0u64; 4]; buckets.len()];
+    let mut durations = vec![(0i128, 0u64); buckets.len()];
     let mut causes: BTreeMap<(String, String), u64> = BTreeMap::new();
     for entry in entries {
         let Some(first) = entry.first_timestamp_ns else {
@@ -585,6 +841,20 @@ pub(crate) fn kpi_series_with<'a>(
         bucket[0] += 1;
         if entry.has_failure {
             bucket[1] += 1;
+        }
+        if entry.interfaces.iter().any(|interface| interface == "N2") {
+            bucket[2] += 1;
+        }
+        if entry
+            .interfaces
+            .iter()
+            .any(|interface| interface == "S1-MME")
+        {
+            bucket[3] += 1;
+        }
+        if let Some(last) = entry.last_timestamp_ns {
+            durations[index].0 += last - first;
+            durations[index].1 += 1;
         }
         for (domain, value, is_failure) in &entry.causes {
             if *is_failure {
@@ -631,6 +901,28 @@ pub(crate) fn kpi_series_with<'a>(
             let point = match kpi {
                 "kpi.sessions.total" => json!({"value": count(bucket[0])}),
                 "kpi.sessions.failed" => json!({"value": count(bucket[1])}),
+                // 2.44.0 (GLB-003) — sessions sans échec / sessions.
+                "kpi.sessions.success_ratio" => {
+                    let (value, numerator, denominator) = ratio(bucket[0] - bucket[1], bucket[0]);
+                    json!({
+                        "value": value,
+                        "numerator": numerator,
+                        "denominator": denominator,
+                    })
+                }
+                // 2.44.0 (NR-001, LTE-001) — par interface portée.
+                "kpi.sessions.nr.total" => json!({"value": count(bucket[2])}),
+                "kpi.sessions.lte.total" => json!({"value": count(bucket[3])}),
+                // 2.44.0 (GLB-006) — moyenne de (fin − début), en secondes.
+                "kpi.sessions.duration_s" => {
+                    let (sum, samples) = durations[index];
+                    let value = if samples == 0 {
+                        Value::Null
+                    } else {
+                        json!(sum as f64 / samples as f64 / 1_000_000_000.0)
+                    };
+                    json!({"value": value, "samples": samples})
+                }
                 _ => {
                     // Seul ratio restant ici : `kpi.sessions.failure_ratio`.
                     let (value, numerator, denominator) = ratio(bucket[1], bucket[0]);
@@ -1335,5 +1627,228 @@ mod tests {
         assert_eq!(total["points"][5]["value"], 4);
         assert_eq!(total["points"][1]["value"], Value::Null);
         assert!(!daily.to_string().contains("psn-"), "aucune identité");
+    }
+
+    /// 2.44.0 (catalogue KPI POLARIS) — sur une fixture à comptes connus :
+    /// taux de coupure standard par classe (mobilité exclue), comptes par
+    /// classe, libérations par classe et cause, PFCP Establishment, REGISTER
+    /// IMS, appels, sessions NR / LTE, succès et durée des sessions ; un
+    /// dénominateur nul donne `null`.
+    #[test]
+    fn catalogue_kpis_are_exact_on_a_known_fixture_2_44_0() {
+        use crate::procedure_kpis::tests::{ev, sip, SECOND};
+        let t0 = 1_000 * MINUTE;
+        let cause = |category: &str, value: u8| {
+            json!([{"id": 15, "name": "Cause",
+                    "value": format!("cause_category={category},cause_value={value}")}])
+        };
+        let pdu = |id: u64, ids: &str| json!([{"id": id, "name": "list", "value": ids}]);
+        // Une session 5G : `ids` PDU sessions établies, puis libérées.
+        let nr = |packet: u64, ids: &str, release: &str, category: &str, value: u8| {
+            entry_from(&[
+                ev(
+                    t0,
+                    packet,
+                    "NGAP",
+                    "PDUSessionResourceSetupRequest",
+                    pdu(74, ids),
+                ),
+                ev(
+                    t0 + SECOND,
+                    packet + 1,
+                    "NGAP",
+                    "PDUSessionResourceSetupResponse",
+                    pdu(75, ids),
+                ),
+                ev(
+                    t0 + 10 * SECOND,
+                    packet + 2,
+                    "NGAP",
+                    release,
+                    cause(category, value),
+                ),
+            ])
+        };
+        let lte = |events: Vec<callflow_schema::CallFlowEvent>| {
+            let mut entry = entry_from(&events);
+            entry.interfaces = vec!["S1-MME".into()];
+            entry
+        };
+        let pfcp = |at: i128, packet: u64, name: &str, value: Option<u8>| {
+            let ies = value.map_or(
+                json!([]),
+                |value| json!([{"id": 19, "name": "Cause", "value": format!("cause={value}")}]),
+            );
+            ev(at, packet, "PFCP", name, ies)
+        };
+        let mut timed = entry_from(&[
+            pfcp(t0, 60, "PFCP Session Establishment Request", None),
+            pfcp(
+                t0 + SECOND,
+                61,
+                "PFCP Session Establishment Response",
+                Some(1),
+            ),
+            pfcp(
+                t0 + 2 * SECOND,
+                62,
+                "PFCP Session Establishment Request",
+                None,
+            ),
+            pfcp(
+                t0 + 3 * SECOND,
+                63,
+                "PFCP Session Establishment Response",
+                Some(66),
+            ),
+            sip(t0 + 4 * SECOND, 70, "REGISTER", "r", "1 REGISTER"),
+            sip(t0 + 5 * SECOND, 71, "401 Unauthorized", "r", "1 REGISTER"),
+            sip(t0 + 6 * SECOND, 72, "REGISTER", "r", "2 REGISTER"),
+            sip(t0 + 7 * SECOND, 73, "200 OK", "r", "2 REGISTER"),
+            sip(t0 + 8 * SECOND, 74, "INVITE", "a", "1 INVITE"),
+            sip(
+                t0 + 9 * SECOND,
+                75,
+                "407 Proxy Authentication Required",
+                "a",
+                "1 INVITE",
+            ),
+            sip(t0 + 10 * SECOND, 76, "INVITE", "a", "2 INVITE"),
+            sip(t0 + 11 * SECOND, 77, "200 OK", "a", "2 INVITE"),
+        ]);
+        timed.last_timestamp_ns = Some(t0 + 40 * SECOND);
+        timed.has_failure = true;
+        let ids = |list: &[u8]| {
+            list.iter()
+                .enumerate()
+                .map(|(index, id)| format!("item_{index}_pdu_session_id={id}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let sessions = vec![
+            // 5G : 2 PDU perdues (radio 21), 1 libérée normalement (nas 0),
+            // 1 libérée par handover Xn (radio 33, mobilité, exclue).
+            nr(
+                1,
+                &ids(&[1, 2]),
+                "UEContextReleaseRequest",
+                "radio_network",
+                21,
+            ),
+            nr(10, &ids(&[5]), "UEContextReleaseCommand", "nas", 0),
+            nr(
+                20,
+                &ids(&[7]),
+                "UEContextReleaseCommand",
+                "radio_network",
+                33,
+            ),
+            // LTE : 1 E-RAB libéré par inactivité (20), 1 perdu sur panne
+            // matérielle (misc 2).
+            lte(vec![
+                ev(t0, 30, "S1AP", "InitialContextSetupRequest", json!([])),
+                ev(
+                    t0 + SECOND,
+                    31,
+                    "S1AP",
+                    "InitialContextSetupResponse",
+                    json!([]),
+                ),
+                ev(
+                    t0 + 9 * SECOND,
+                    32,
+                    "S1AP",
+                    "UEContextReleaseRequest",
+                    cause("radio_network", 20),
+                ),
+            ]),
+            lte(vec![
+                ev(t0, 40, "S1AP", "E-RABSetupRequest", json!([])),
+                ev(t0 + SECOND, 41, "S1AP", "E-RABSetupResponse", json!([])),
+                ev(
+                    t0 + 9 * SECOND,
+                    42,
+                    "S1AP",
+                    "E-RABReleaseIndication",
+                    cause("misc", 2),
+                ),
+            ]),
+            timed,
+        ];
+        let run = |kpi: &str| kpi_series(sessions.iter(), kpi, t0, t0 + 2 * MINUTE, 60).unwrap();
+        let fraction = |kpi: &str| {
+            let series = run(kpi);
+            let point = &series["points"][0];
+            (
+                point["numerator"].clone(),
+                point["denominator"].clone(),
+                point["value"].clone(),
+            )
+        };
+        let exact = |n: u64, d: u64, v: f64| (json!(n), json!(d), json!(v));
+        assert_eq!(
+            fraction("kpi.release.nr.drop_ratio"),
+            exact(2, 3, 2.0 / 3.0)
+        );
+        assert_eq!(fraction("kpi.release.lte.drop_ratio"), exact(1, 2, 0.5));
+        assert_eq!(fraction("kpi.release.drop_ratio"), exact(3, 5, 0.6));
+        assert_eq!(
+            run("kpi.release.nr.drop_ratio")["points"][1]["value"],
+            Value::Null,
+            "dénominateur nul : null"
+        );
+        for (kpi, expected) in [
+            ("kpi.release.nr.normal", 1),
+            ("kpi.release.nr.mobility", 1),
+            ("kpi.release.nr.abnormal_radio", 2),
+            ("kpi.release.nr.abnormal_core", 0),
+            ("kpi.release.nr.reject", 0),
+            ("kpi.release.lte.normal", 1),
+            ("kpi.release.lte.abnormal_core", 1),
+            ("kpi.release.lte.mobility", 0),
+        ] {
+            assert_eq!(run(kpi)["points"][0]["value"], expected, "{kpi}");
+        }
+        let by_cause = run("kpi.release.nr.by_cause");
+        assert_eq!(
+            by_cause["releases_by_cause"],
+            json!([
+                {"class": "abnormal_radio", "domain": "NGAP",
+                 "value": "cause_category=radio_network,cause_value=21", "releases": 2},
+                {"class": "mobility", "domain": "NGAP",
+                 "value": "cause_category=radio_network,cause_value=33", "releases": 1},
+                {"class": "normal", "domain": "NGAP",
+                 "value": "cause_category=nas,cause_value=0", "releases": 1},
+            ])
+        );
+        assert_eq!(by_cause["counting"], "releases");
+        assert_eq!(
+            fraction("kpi.pfcp.establishment.success_ratio"),
+            exact(1, 2, 0.5)
+        );
+        assert_eq!(
+            fraction("kpi.ims.registration.success_ratio"),
+            exact(1, 1, 1.0)
+        );
+        assert_eq!(
+            run("kpi.call.total")["points"][0]["value"],
+            1,
+            "INVITE défié exclu"
+        );
+        assert_eq!(run("kpi.sessions.nr.total")["points"][0]["value"], 4);
+        assert_eq!(run("kpi.sessions.lte.total")["points"][0]["value"], 2);
+        assert_eq!(
+            fraction("kpi.sessions.success_ratio"),
+            exact(5, 6, 5.0 / 6.0)
+        );
+        let duration = run("kpi.sessions.duration_s");
+        assert_eq!(duration["points"][0]["samples"], 6);
+        let mean = duration["points"][0]["value"].as_f64().unwrap();
+        assert!((mean - 40.0 / 6.0).abs() < 1e-9, "{mean}");
+        assert!(run("kpi.release.drop_ratio")["definition"]
+            .as_str()
+            .unwrap()
+            .contains("mobilité"));
+        assert!(!by_cause.to_string().contains("psn-"), "aucune identité");
     }
 }
