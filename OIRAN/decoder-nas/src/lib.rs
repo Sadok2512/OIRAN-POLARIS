@@ -1077,9 +1077,6 @@ fn nv(name: &str, value: impl Into<String>) -> NamedValue {
         pseudonymized: false,
     }
 }
-/// PREUVE 0.4.7 — le comportement de 0.4.6.
-const PREUVE_0_4_7: bool = true;
-
 /// 0.4.7 (Analyzer 2.49.0, Sadok OIRAN-POLARIS #13 7438337637 §1) — sous
 /// un en-tête de sécurité « chiffré » (2 ou 4), la charge est-elle un message
 /// NAS en clair valide ? C'est le cas du chiffrement nul (5G-EA0, 128-EEA0) ;
@@ -1090,10 +1087,6 @@ const PREUVE_0_4_7: bool = true;
 /// forme que par hasard (≈ 1 sur 65 536 pour les deux premiers octets, puis
 /// un type connu et un décodage sans erreur de structure).
 fn null_ciphered_plain(inner: &[u8], fiveg: bool) -> bool {
-    // PREUVE 0.4.7 — aucune détection du chiffrement nul.
-    if PREUVE_0_4_7 {
-        return false;
-    }
     if fiveg {
         inner.len() >= 3
             && inner[0] == EPD_5GMM
