@@ -8,9 +8,9 @@
 //! are decoded.
 
 use event_schema::{
-    pseudonym, pseudonym_subscriber_text, sha256_hex, DecodeStatus, Direction,
-    EvidenceReference, EvidenceState, InformationElement, NamedValue, NormalizedEvent, Protocol,
-    PseudonymKey,
+    is_withheld_key_material, pseudonym, pseudonym_subscriber_text, sha256_hex, DecodeStatus,
+    Direction, EvidenceReference, EvidenceState, InformationElement, NamedValue, NormalizedEvent,
+    Protocol, PseudonymKey,
 };
 use plugin_runtime::{
     DecoderCapabilities, DecoderInput, DecoderManifest, DecoderOutput, ProtocolDecoder,
@@ -20,6 +20,9 @@ use plugin_runtime::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // 2.9.10 bump — count-preserving MALFORMED emission
 pub const SCHEMA_VERSION: &str = "IETF RFC 6733 + 3GPP TS 29.272";
+
+/// PREUVE 0.3.0 — le comportement de 0.2.9.
+const PREUVE_0_3_0: bool = true;
 
 #[derive(Default)]
 pub struct DiameterDecoder;
@@ -420,7 +423,8 @@ impl ProtocolDecoder for DiameterDecoder {
         while cursor < input.payload.len() {
             let slice = &input.payload[cursor..];
             match parse(slice) {
-                Ok(msg) => {
+                Ok(mut msg) => {
+                    capture_session_keys(&mut msg);
                     let msg_len = if slice.len() >= 4 {
                         (((slice[1] as usize) << 16)
                             | ((slice[2] as usize) << 8)
@@ -704,6 +708,55 @@ fn emit_event(
     }
 }
 
+/// 0.3.0 (Analyzer 2.55.0, OIRAN-POLARIS #14 7445493921; key rule
+/// 7435550412) — in an Authentication-Information-Answer (command 318),
+/// each E-UTRAN-Vector's RAND (1447) and KASME (1450) are handed in memory
+/// to `decoder_nas::nas_keys` (K_ASME keyed by its RAND); XRES is never
+/// read. Then the values of every withheld key AVP (XRES, KASME, Kc, CK, IK)
+/// are wiped in place. Never formatted, logged or emitted;
+/// `capture_session_keys_has_no_output_0_3_0` guards this function.
+fn capture_session_keys(message: &mut DiameterMessage) {
+    // PREUVE 0.3.0 — ni capture ni effacement, comme en 0.2.9.
+    if PREUVE_0_3_0 {
+        return;
+    }
+    if message.command_code == 318 && !message.is_request {
+        for info in message.avps.iter().filter(|avp| is_3gpp(avp, 1413)) {
+            for vector in info.children.iter().filter(|avp| is_3gpp(avp, 1414)) {
+                let rand = vector.children.iter().find(|avp| is_3gpp(avp, 1447));
+                let kasme = vector.children.iter().find(|avp| is_3gpp(avp, 1450));
+                if let (Some(rand), Some(kasme)) = (rand, kasme) {
+                    if let (Ok(rand), Ok(kasme)) = (
+                        <&[u8; 16]>::try_from(rand.value.as_slice()),
+                        <&[u8; 32]>::try_from(kasme.value.as_slice()),
+                    ) {
+                        decoder_nas::nas_keys::store_k_asme(rand, kasme);
+                    }
+                }
+            }
+        }
+    }
+    wipe_key_avps(&mut message.avps);
+}
+
+fn is_3gpp(avp: &DiameterAvp, code: u32) -> bool {
+    avp.code == code && avp.vendor_id == Some(10415)
+}
+
+fn wipe_key_avps(avps: &mut [DiameterAvp]) {
+    for avp in avps.iter_mut() {
+        let key = avp.vendor_id == Some(10415)
+            && u16::try_from(avp.code)
+                .is_ok_and(|code| is_withheld_key_material("decoder-diameter", code));
+        if key {
+            for byte in avp.value.iter_mut() {
+                unsafe { std::ptr::write_volatile(byte, 0) };
+            }
+        }
+        wipe_key_avps(&mut avp.children);
+    }
+}
+
 fn emit_avp(
     avp: &DiameterAvp,
     elements: &mut Vec<InformationElement>,
@@ -712,6 +765,20 @@ fn emit_avp(
     errors: &mut Vec<String>,
     pseudonym_key: &PseudonymKey,
 ) {
+    // 0.3.0 — key material (XRES, KASME, Kc, CK, IK): length only, no value
+    // and no SHA-256, like S1AP / NGAP SecurityKey (event-schema 1.17.0).
+    // PREUVE 0.3.0 — désactivé, comme en 0.2.9.
+    if !PREUVE_0_3_0
+        && avp.vendor_id == Some(10415)
+        && u16::try_from(avp.code)
+            .is_ok_and(|code| is_withheld_key_material("decoder-diameter", code))
+    {
+        elements.push(InformationElement::withheld(
+            u16::try_from(avp.code).ok(),
+            avp.value.len() as u32,
+        ));
+        return;
+    }
     let (value, avp_status, sensitive, name) = decode_avp(avp, pseudonym_key);
     // A structurally valid Diameter message remains DECODED when an AVP is
     // preserved opaquely by exact length + SHA-256. The individual IE keeps
@@ -892,6 +959,98 @@ mod tests {
             payload: bytes,
             raw_payload_reference: "sha256:synthetic".into(),
             pseudonym_key: key,
+        }
+    }
+
+    /// 0.3.0 (Analyzer 2.55.0, OIRAN-POLARIS #14 7445493921) — fabricated AIA
+    /// only (K_ASME of the srsRAN KDF vector, no lab key): XRES and KASME are
+    /// withheld (length only, no value, no SHA-256), and the K_ASME it
+    /// carried deciphers, on S1-MME, the EMM of the UE whose Authentication
+    /// Request carries the vector's RAND (EEA2, NAS COUNT 1, BEARER 0).
+    #[test]
+    fn aia_keys_are_withheld_and_k_asme_deciphers_its_rand_0_3_0() {
+        let key = PseudonymKey::from_bytes([0x2d; 32]);
+        let kasme_hex = "d5ef4d8f33266902295d42f322a2f2cf11fb2ccc124c09b4d88d361597037990";
+        let kasme: Vec<u8> = (0..32)
+            .map(|at| u8::from_str_radix(&kasme_hex[2 * at..2 * at + 2], 16).unwrap())
+            .collect();
+        let rand = [0x5au8; 16];
+        let xres = [0x77u8; 8];
+        let mut vector = avp(1447, Some(10415), 0x40, &rand);
+        vector.extend(avp(1448, Some(10415), 0x40, &xres));
+        vector.extend(avp(1449, Some(10415), 0x40, &[0x33; 16]));
+        vector.extend(avp(1450, Some(10415), 0x40, &kasme));
+        let eutran = avp(1414, Some(10415), 0x40, &vector);
+        let info = avp(1413, Some(10415), 0x40, &eutran);
+        let bytes = message(318, false, 16777251, &info);
+        let (p, t) = fixtures();
+        let out = DiameterDecoder.decode(&input(&bytes, &p, &t, &key, "hss", "mme"));
+        let elements: Vec<&InformationElement> = out
+            .events
+            .iter()
+            .flat_map(|event| event.information_elements.iter())
+            .collect();
+        for code in [1448u16, 1450] {
+            let ie = elements
+                .iter()
+                .find(|ie| ie.id == Some(code))
+                .expect("AVP présent");
+            assert_eq!(ie.name, event_schema::KEY_MATERIAL_WITHHELD_IE_NAME);
+            assert!(ie.raw_sha256.is_none());
+        }
+        let text = format!("{:?}", out.events);
+        assert!(!text.contains(&sha256_hex(&kasme)) && !text.contains(&sha256_hex(&xres)));
+        let ue = Some("10.0.0.4|diameter-0.3.0");
+        let mut authentication = vec![0x07, 0x52, 0x00];
+        authentication.extend(rand);
+        authentication.push(0x10);
+        authentication.extend([0u8; 16]);
+        decoder_nas::nas_keys::decode_tracked(ue, true, &authentication, 0, &key);
+        decoder_nas::nas_keys::decode_tracked(
+            ue,
+            true,
+            &[
+                0x37, 0x11, 0x22, 0x33, 0x44, 0x00, 0x07, 0x5d, 0x22, 0x00, 0x02, 0xe0, 0xe0,
+            ],
+            0,
+            &key,
+        );
+        let emm = decoder_nas::nas_keys::decode_tracked(
+            ue,
+            true,
+            &[0x27, 0x11, 0x22, 0x33, 0x44, 0x01, 0xd1, 0x5d],
+            0,
+            &key,
+        );
+        assert_eq!(emm.message_name, "EMM Information");
+    }
+
+    /// Sadok 7435550412 — `capture_session_keys` neither formats, logs,
+    /// writes nor returns a key, and never reads XRES.
+    #[test]
+    fn capture_session_keys_has_no_output_0_3_0() {
+        let source = include_str!("lib.rs");
+        let start = source.find("fn capture_session_keys(").unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("store_k_asme"));
+        assert!(!body.contains("1448"), "XRES is never read");
+        for forbidden in [
+            "println!",
+            "eprintln!",
+            "dbg!",
+            "log::",
+            "tracing::",
+            "std::fs",
+            "format!",
+            "to_string",
+            "-> ",
+        ] {
+            assert!(
+                body.lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .all(|line| !line.contains(forbidden)),
+                "capture_session_keys: {forbidden}"
+            );
         }
     }
 

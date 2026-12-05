@@ -117,6 +117,15 @@ pub fn k_nas_enc_eps(k_asme: &SessionKey, cipher: NasCipher) -> NasEncKey {
     NasEncKey(key)
 }
 
+/// 0.8.0 (Analyzer 2.55.0) — `k_nas_enc_eps` written directly in a heap box.
+pub fn k_nas_enc_eps_boxed(k_asme: &SessionKey, cipher: NasCipher) -> Box<NasEncKey> {
+    let mut full = kdf(&k_asme.0, 0x15, &[&[0x01], &[cipher.identity()]]);
+    let mut key = Box::new(NasEncKey([0u8; 16]));
+    key.0.copy_from_slice(&full[16..]);
+    wipe(&mut full);
+    key
+}
+
 /// Deciphers (or ciphers: the operation is its own inverse) a whole-octet
 /// NAS payload in place. `count` is the 32-bit NAS COUNT (overflow << 8 |
 /// sequence number), `bearer` the NAS connection identifier (0 for 3GPP

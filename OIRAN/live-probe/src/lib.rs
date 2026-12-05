@@ -8029,8 +8029,10 @@ impl CaptureManager {
         // pour déchiffrer le NAS (`decoder_nas::nas_keys`, en mémoire). Les
         // autres plans gardent leur ordre ; seule la place des events SBI
         // dans le spool change.
+        // 0.8.5 (Analyzer 2.55.0) — le S6a aussi : `decoder-diameter` y lit
+        // les K_ASME des AIA que le S1-MME suivant utilise (4G).
         let mut ordered: Vec<&CaptureInterface> = interfaces.iter().collect();
-        ordered.sort_by_key(|interface| interface.interface != "SBI");
+        ordered.sort_by_key(|interface| !matches!(interface.interface.as_str(), "SBI" | "S6a"));
         for interface in ordered {
             // 2.21.54 (ordre #9 6987366620) — univers SBI
             // **inchangé** = `capture_files_for` ; le ring ne fait

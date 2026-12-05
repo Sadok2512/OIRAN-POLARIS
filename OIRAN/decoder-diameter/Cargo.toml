@@ -6,5 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+decoder-nas = { path = "../decoder-nas" }
 event-schema = { path = "../event-schema" }
 plugin-runtime = { path = "../plugin-runtime" }

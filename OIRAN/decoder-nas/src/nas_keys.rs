@@ -20,7 +20,9 @@
 //! Not covered: EPS (no S6a AIA is captured on the lab), a registration by
 //! 5G-GUTI (no SUCI to bind the UE to its K_SEAF), integrity.
 
-use crate::nas_crypto::{k_amf_from_k_seaf, k_nas_enc_5g_boxed, NasCipher, NasEncKey, SessionKey};
+use crate::nas_crypto::{
+    k_amf_from_k_seaf, k_nas_enc_5g_boxed, k_nas_enc_eps_boxed, NasCipher, NasEncKey, SessionKey,
+};
 use crate::{
     decode_deciphered_with_offset, decode_with_offset, NasCipherContext, NasMessage, EPD_5GMM,
 };
@@ -28,6 +30,9 @@ use event_schema::{DecodeStatus, PseudonymKey};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+/// PREUVE 0.8.0 — le comportement de 0.7.1.
+const PREUVE_0_8_0: bool = true;
 
 const VAULT_CAPACITY: usize = 4096;
 const VAULT_TTL: Duration = Duration::from_secs(12 * 3600);
@@ -99,6 +104,47 @@ pub fn store_k_seaf(subscriber_pseudonym: &str, k_seaf: &[u8; 32], supi_digits: 
     }
 }
 
+/// 0.8.0 (Analyzer 2.55.0, OIRAN-POLARIS #14 7445493921) — the K_ASME of an
+/// E-UTRAN vector, read by `decoder-diameter` in an S6a AIA, keyed by the
+/// vector's RAND: the UE whose Authentication Request carries that RAND uses
+/// that K_ASME, without any subscriber identity.
+struct AsmeEntry {
+    k_asme: Box<SessionKey>,
+    stored: Instant,
+}
+
+fn asme_vault() -> &'static Mutex<HashMap<[u8; 16], AsmeEntry>> {
+    static ASME: OnceLock<Mutex<HashMap<[u8; 16], AsmeEntry>>> = OnceLock::new();
+    ASME.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stores the K_ASME of one E-UTRAN vector under its RAND. The caller wipes
+/// its own buffers after the call; nothing is returned.
+pub fn store_k_asme(rand: &[u8; 16], k_asme: &[u8; 32]) {
+    let entry = AsmeEntry {
+        k_asme: SessionKey::boxed_from(k_asme),
+        stored: Instant::now(),
+    };
+    let mut vault = lock(asme_vault());
+    vault.retain(|_, entry| entry.stored.elapsed() < VAULT_TTL);
+    if vault.len() >= VAULT_CAPACITY && !vault.contains_key(rand) {
+        let oldest = vault
+            .iter()
+            .min_by_key(|(_, entry)| entry.stored)
+            .map(|(rand, _)| *rand);
+        if let Some(oldest) = oldest {
+            vault.remove(&oldest);
+        }
+    }
+    vault.insert(*rand, entry);
+    drop(vault);
+    for state in lock(ues()).values_mut() {
+        if state.rand.as_ref() == Some(rand) {
+            state.key = None;
+        }
+    }
+}
+
 /// The NAS COUNT of one direction: the 8-bit sequence number of each
 /// protected message and the overflow, incremented when it wraps.
 #[derive(Default)]
@@ -128,6 +174,9 @@ struct UeSecurity {
     // 0.7.1 (CLAUDE1 #14 7444365699 remark 2) — the BEARER of the first
     // successful deciphering, then the only one tried for this UE.
     bearer: Option<u8>,
+    // 0.8.0 — EPS: the UE speaks EMM; its K_ASME is the one of this RAND.
+    eps: bool,
+    rand: Option<[u8; 16]>,
     uplink: Count,
     downlink: Count,
     seen: Instant,
@@ -143,6 +192,8 @@ impl UeSecurity {
             cipher: None,
             key: None,
             bearer: None,
+            eps: false,
+            rand: None,
             uplink: Count::default(),
             downlink: Count::default(),
             seen: Instant::now(),
@@ -225,6 +276,65 @@ fn learn(
             _ => {}
         }
     }
+    if let Some(eps) = learn_eps(state, payload, downlink) {
+        overflow = Some(eps);
+    }
+    overflow
+}
+
+/// 0.8.0 (Analyzer 2.55.0) — EPS: an EMM PDU (protocol discriminator 7).
+/// Returns the NAS COUNT overflow of a protected EMM PDU; learns the RAND of
+/// the Authentication Request (TS 24.301 §8.2.7) and the EEA of the Security
+/// Mode Command (§8.2.20).
+fn learn_eps(state: &mut UeSecurity, payload: &[u8], downlink: bool) -> Option<u16> {
+    // PREUVE 0.8.0 — aucun contexte EPS, comme en 0.7.1.
+    if PREUVE_0_8_0 {
+        return None;
+    }
+    let first = *payload.first()?;
+    if first & 0x0f != 0x07 {
+        return None;
+    }
+    state.eps = true;
+    let header = first >> 4;
+    let mut overflow = None;
+    if (1..=4).contains(&header) && payload.len() >= 6 {
+        // A Security Mode Command under header 3 starts a new EPS security
+        // context: both counts restart.
+        if header == 3 && payload.get(6) == Some(&0x07) && payload.get(7) == Some(&0x5d) {
+            state.uplink = Count::default();
+            state.downlink = Count::default();
+        }
+        let count = if downlink {
+            &mut state.downlink
+        } else {
+            &mut state.uplink
+        };
+        overflow = Some(count.observe(payload[5]));
+    }
+    let plain = match header {
+        0 => payload,
+        1 | 3 if payload.len() >= 8 && payload[6] == 0x07 => &payload[6..],
+        _ => return overflow,
+    };
+    match plain.get(1) {
+        // Authentication Request: NAS KSI, RAND (16 octets), AUTN (LV).
+        Some(0x52) if plain.len() >= 19 => {
+            let mut rand = [0u8; 16];
+            rand.copy_from_slice(&plain[3..19]);
+            if state.rand != Some(rand) {
+                state.rand = Some(rand);
+                state.key = None;
+            }
+        }
+        // Security Mode Command: selected NAS security algorithms, the EEA
+        // in bits 7 to 5.
+        Some(0x5d) if plain.len() >= 3 => {
+            state.cipher = NasCipher::from_identity((plain[2] >> 4) & 0x07);
+            state.key = None;
+        }
+        _ => {}
+    }
     overflow
 }
 
@@ -234,6 +344,19 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
         return Err("no Security Mode Command seen for this UE: NAS ciphering algorithm unknown");
     };
     if state.key.is_some() {
+        return Ok(());
+    }
+    if state.eps {
+        let Some(rand) = state.rand else {
+            return Err(
+                "no Authentication Request (RAND) seen for this UE: its K_ASME cannot be found",
+            );
+        };
+        let vault = lock(asme_vault());
+        let Some(entry) = vault.get(&rand) else {
+            return Err("no K_ASME read in an S6a AIA for this RAND");
+        };
+        state.key = Some(k_nas_enc_eps_boxed(&entry.k_asme, cipher));
         return Ok(());
     }
     let Some(subscriber) = state.subscriber.as_deref() else {
@@ -285,7 +408,9 @@ pub fn decode_tracked(
     let overflow = learn(state, payload, &message, downlink);
     let ciphered = message.status == DecodeStatus::EncryptedOrProtected
         && message.message_type.is_none()
-        && payload.first() == Some(&EPD_5GMM);
+        && payload
+            .first()
+            .is_some_and(|first| *first == EPD_5GMM || first & 0x0f == 0x07);
     let (true, Some(overflow)) = (ciphered, overflow) else {
         return message;
     };
@@ -302,6 +427,8 @@ pub fn decode_tracked(
     // one for this UE (0.7.1).
     let candidates: Vec<u8> = match state.bearer {
         Some(bearer) => vec![bearer],
+        // EPS: BEARER 0 (Open5GS, srsRAN), then 1.
+        None if state.eps => vec![0, 1],
         None => vec![1, 0],
     };
     for bearer in candidates {
@@ -463,6 +590,47 @@ mod tests {
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
         assert!(production.contains("    k_seaf: Box<SessionKey>,"));
         assert!(production.contains("    key: Option<Box<NasEncKey>>,"));
+        assert!(production.contains("    k_asme: Box<SessionKey>,"));
+    }
+
+    /// 0.8.0 (Analyzer 2.55.0, OIRAN-POLARIS #14 7445493921) — fabricated EPS
+    /// flow, no lab key: K_ASME of the srsRAN KDF vector stored under a RAND
+    /// (as read in an S6a AIA), then the Authentication Request carrying that
+    /// RAND, the Security Mode Command (EEA2) and a ciphered downlink EMM
+    /// Information (07 61, NAS COUNT 1, BEARER 0; ciphertext from the Python
+    /// reference). A UE without Authentication Request stays protected.
+    #[test]
+    fn decode_tracked_deciphers_eps_with_the_k_asme_of_its_rand_0_8_0() {
+        let key = PseudonymKey::from_bytes([0x4e; 32]);
+        let mut k_asme = [0u8; 32];
+        k_asme.copy_from_slice(&hex(
+            "d5ef4d8f33266902295d42f322a2f2cf11fb2ccc124c09b4d88d361597037990",
+        ));
+        let rand = [0xa5u8; 16];
+        store_k_asme(&rand, &k_asme);
+        let mut authentication = vec![0x07, 0x52, 0x00];
+        authentication.extend(rand);
+        authentication.push(0x10);
+        authentication.extend([0u8; 16]);
+        let command = [
+            0x37, 0x11, 0x22, 0x33, 0x44, 0x00, 0x07, 0x5d, 0x22, 0x00, 0x02, 0xe0, 0xe0,
+        ];
+        let ciphered = [0x27, 0x11, 0x22, 0x33, 0x44, 0x01, 0xd1, 0x5d];
+        let ue = Some("10.0.0.3|0.8.0-eps");
+        decode_tracked(ue, true, &authentication, 0, &key);
+        let smc = decode_tracked(ue, true, &command, 0, &key);
+        assert_eq!(smc.message_name, "Security Mode Command");
+        let message = decode_tracked(ue, true, &ciphered, 0, &key);
+        assert_eq!(message.message_name, "EMM Information");
+        assert!(message
+            .identifiers
+            .iter()
+            .any(|value| value.name == "nas_ciphering" && value.value == "deciphered"));
+        let other = Some("10.0.0.3|0.8.0-eps-no-rand");
+        decode_tracked(other, true, &command, 0, &key);
+        let missing = decode_tracked(other, true, &ciphered, 0, &key);
+        assert_eq!(missing.message_name, "Protected EPS EMM message");
+        assert!(missing.errors.iter().any(|error| error.contains("RAND")));
     }
 
     #[test]
@@ -487,7 +655,7 @@ mod tests {
             if line.trim_start().starts_with("//") {
                 continue;
             }
-            for holder in ["SupiDigits", "SeafEntry", "UeSecurity"] {
+            for holder in ["SupiDigits", "SeafEntry", "AsmeEntry", "UeSecurity"] {
                 if line.starts_with(&format!("struct {holder}")) {
                     assert!(
                         !lines[index.saturating_sub(1)]

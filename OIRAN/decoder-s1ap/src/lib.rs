@@ -794,7 +794,10 @@ impl ProtocolDecoder for S1apDecoder {
                 let mut elements = Vec::new();
                 let mut errors = Vec::new();
                 let mut status = DecodeStatus::Decoded;
-                let mut nas_messages: Vec<NasMessage> = Vec::new();
+                // 0.4.0 (Analyzer 2.55.0) — NAS PDUs are decoded after the IE
+                // loop, once the eNB UE S1AP ID is known: `nas_keys` follows
+                // the UE's EPS security context and deciphers with it.
+                let mut nas_pdus: Vec<(&[u8], usize)> = Vec::new();
                 for ie in &pdu.ies {
                     // Initial Context Setup can carry both a top-level
                     // SecurityKey (KeNB) and NAS-PDU. Neither is exported in
@@ -804,13 +807,7 @@ impl ProtocolDecoder for S1apDecoder {
                     }
                     if ie.id == 26 {
                         match nas_pdu_contents(&ie.value) {
-                            Ok((nas, offset)) => {
-                                nas_messages.push(decoder_nas::decode_with_offset(
-                                    nas,
-                                    offset,
-                                    input.pseudonym_key,
-                                ));
-                            }
+                            Ok((nas, offset)) => nas_pdus.push((nas, offset)),
                             Err(error) => errors.push(error),
                         }
                     }
@@ -932,6 +929,20 @@ impl ProtocolDecoder for S1apDecoder {
                         });
                     }
                 }
+                let downlink = !matches!(pdu.procedure_code, 12 | 13);
+                let ue = nas_ue_key(input, &identifiers, downlink);
+                let nas_messages: Vec<NasMessage> = nas_pdus
+                    .iter()
+                    .map(|(nas, offset)| {
+                        decoder_nas::nas_keys::decode_tracked(
+                            ue.as_deref(),
+                            downlink,
+                            nas,
+                            *offset,
+                            input.pseudonym_key,
+                        )
+                    })
+                    .collect();
                 let mut event = NormalizedEvent {
                     event_id: String::new(),
                     stable_event_key: String::new(),
@@ -1114,6 +1125,26 @@ pub fn asn1_procedure_name(name: &str) -> String {
         }
         None => String::new(),
     }
+}
+
+/// 0.4.0 (Analyzer 2.55.0) — the S1-MME association of a UE for its EPS NAS
+/// security context: the eNB address (source of an uplink S1AP message,
+/// destination of a downlink one) and the eNB UE S1AP ID, unique per eNB.
+/// `None` without an eNB UE S1AP ID.
+fn nas_ue_key(
+    input: &DecoderInput<'_>,
+    identifiers: &[NamedValue],
+    downlink: bool,
+) -> Option<String> {
+    let enb_ue = identifiers
+        .iter()
+        .find(|value| value.name == "enb_ue_s1ap_id")?;
+    let enb = if downlink {
+        &input.destination_endpoint.address
+    } else {
+        &input.source_endpoint.address
+    };
+    Some(format!("{enb}|{}", enb_ue.value))
 }
 
 fn infer_eps_nas_direction(input: &DecoderInput<'_>, _procedure: u8) -> Direction {

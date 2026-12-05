@@ -96,6 +96,7 @@ dependencies = [
 name = "decoder-diameter"
 version = "0.2.9"
 dependencies = [
+ "decoder-nas",
  "event-schema",
  "plugin-runtime",
 ]

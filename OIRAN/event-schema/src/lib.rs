@@ -269,10 +269,16 @@ pub const KEY_MATERIAL_WITHHELD_IE_VALUE: &str = "WITHHELD";
 /// SecurityKey octet-string in both specifications, so withholding the
 /// SecurityKey IE withholds the entire key chain at once. Adding an IE to
 /// this allowlist is an explicit code change; there is no catch-all.
+///
+/// 1.17.0 (Analyzer 2.55.0, OIRAN-POLARIS #14 7445493921; key rule
+/// 7435550412) — Diameter S6a (TS 29.272, vendor 10415): XRES (1448), KASME
+/// (1450), Kc (1453), Confidentiality-Key (625) and Integrity-Key (626).
+/// Before, `decoder-diameter` published their SHA-256 like any other AVP.
 pub fn is_withheld_key_material(decoder: &str, ie_id: u16) -> bool {
     match (decoder, ie_id) {
         ("decoder-s1ap", 73) => true,
         ("decoder-ngap", 94) => true,
+        ("decoder-diameter", 625 | 626 | 1448 | 1450 | 1453) => true,
         _ => false,
     }
 }
