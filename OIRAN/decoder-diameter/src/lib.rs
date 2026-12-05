@@ -830,7 +830,7 @@ fn emit_avp(
         value,
         // 0.3.1 — no digest of a grouped AVP that holds key material: it
         // would be a digest of the key (event-schema 2.7.11 rule).
-        raw_sha256: if holds_key(avp) {
+        raw_sha256: if false && holds_key(avp) { // MUTATION 2.56.0
             None
         } else {
             Some(sha256_hex(&avp.value))
