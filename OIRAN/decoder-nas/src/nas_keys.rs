@@ -1,0 +1,496 @@
+//! 0.7.0 (Analyzer 2.52.0, OIRAN-POLARIS #13 7438337637 §2; key rule
+//! 7435550412) — the NAS security context of each UE, built from what the
+//! decoders observe, in memory only.
+//!
+//! * K_SEAF and the SUPI it belongs to are read by `decoder-sbi` in the
+//!   Nausf 5G-AKA confirmation (or EAP session) response and kept in a
+//!   bounded vault keyed by the subscriber pseudonym.
+//! * For each UE (its gNB address and RAN UE NGAP ID), this module follows
+//!   the subscriber pseudonym of the Registration Request (SUCI with the null
+//!   scheme), the ABBA of the Authentication Request, the ciphering algorithm
+//!   of the Security Mode Command and the uplink / downlink NAS COUNT
+//!   (sequence numbers and overflow, TS 24.501 §4.4.3.1).
+//! * A ciphered 5GMM message is deciphered once K_AMF and then K_NASenc can
+//!   be derived. The deciphered payload is kept only when it is a valid plain
+//!   NAS message. Integrity is not verified (NIA not implemented).
+//!
+//! Nothing here is written to disk, logged, formatted or served. The types
+//! that hold a key or a SUPI derive nothing and are wiped on `Drop`.
+//! `nas_keys_never_reach_an_output_0_7_0` guards this file's shape.
+//! Not covered: EPS (no S6a AIA is captured on the lab), a registration by
+//! 5G-GUTI (no SUCI to bind the UE to its K_SEAF), integrity.
+
+use crate::nas_crypto::{k_amf_from_k_seaf, k_nas_enc_5g, NasCipher, NasEncKey, SessionKey};
+use crate::{
+    decode_deciphered_with_offset, decode_with_offset, NasCipherContext, NasMessage, EPD_5GMM,
+};
+use event_schema::{DecodeStatus, PseudonymKey};
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+/// PREUVE 0.7.0 — le comportement de 0.6.0.
+const PREUVE_0_7_0: bool = true;
+
+const VAULT_CAPACITY: usize = 4096;
+const VAULT_TTL: Duration = Duration::from_secs(12 * 3600);
+const UE_CAPACITY: usize = 65_536;
+const UE_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// The decimal SUPI digits, the P0 input of K_AMF: kept with the key and
+/// wiped with it.
+struct SupiDigits(Vec<u8>);
+
+impl Drop for SupiDigits {
+    fn drop(&mut self) {
+        for byte in self.0.iter_mut() {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+    }
+}
+
+struct SeafEntry {
+    k_seaf: SessionKey,
+    supi: SupiDigits,
+    stored: Instant,
+}
+
+fn vault() -> &'static Mutex<HashMap<String, SeafEntry>> {
+    static VAULT: OnceLock<Mutex<HashMap<String, SeafEntry>>> = OnceLock::new();
+    VAULT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Stores the K_SEAF read on the SBI for a subscriber. `supi_digits` are the
+/// decimal IMSI digits of the SUPI. The caller wipes its own buffers after
+/// the call; nothing is returned.
+pub fn store_k_seaf(subscriber_pseudonym: &str, k_seaf: &[u8; 32], supi_digits: &[u8]) {
+    if supi_digits.is_empty() || !supi_digits.iter().all(u8::is_ascii_digit) {
+        return;
+    }
+    let entry = SeafEntry {
+        k_seaf: SessionKey::from_bytes(*k_seaf),
+        supi: SupiDigits(supi_digits.to_vec()),
+        stored: Instant::now(),
+    };
+    let mut vault = lock(vault());
+    vault.retain(|_, entry| entry.stored.elapsed() < VAULT_TTL);
+    if vault.len() >= VAULT_CAPACITY && !vault.contains_key(subscriber_pseudonym) {
+        let oldest = vault
+            .iter()
+            .min_by_key(|(_, entry)| entry.stored)
+            .map(|(name, _)| name.clone());
+        if let Some(oldest) = oldest {
+            vault.remove(&oldest);
+        }
+    }
+    vault.insert(subscriber_pseudonym.to_owned(), entry);
+    // A new K_SEAF means a new authentication: the derived keys of the UEs
+    // of this subscriber are derived again at their next ciphered message.
+    drop(vault);
+    for state in lock(ues()).values_mut() {
+        if state.subscriber.as_deref() == Some(subscriber_pseudonym) {
+            state.key = None;
+        }
+    }
+}
+
+/// The NAS COUNT of one direction: the 8-bit sequence number of each
+/// protected message and the overflow, incremented when it wraps.
+#[derive(Default)]
+struct Count {
+    overflow: u16,
+    last: Option<u8>,
+}
+
+impl Count {
+    fn observe(&mut self, sequence: u8) -> u16 {
+        if let Some(last) = self.last {
+            if sequence < last {
+                self.overflow = self.overflow.wrapping_add(1);
+            }
+        }
+        self.last = Some(sequence);
+        self.overflow
+    }
+}
+
+struct UeSecurity {
+    subscriber: Option<String>,
+    abba: Vec<u8>,
+    cipher: Option<NasCipher>,
+    key: Option<NasEncKey>,
+    uplink: Count,
+    downlink: Count,
+    seen: Instant,
+}
+
+impl UeSecurity {
+    fn new() -> Self {
+        Self {
+            subscriber: None,
+            // TS 33.501 Annex A.7.1: ABBA 0x0000 unless the network sends
+            // another value in the Authentication Request.
+            abba: vec![0x00, 0x00],
+            cipher: None,
+            key: None,
+            uplink: Count::default(),
+            downlink: Count::default(),
+            seen: Instant::now(),
+        }
+    }
+}
+
+fn ues() -> &'static Mutex<HashMap<String, UeSecurity>> {
+    static UES: OnceLock<Mutex<HashMap<String, UeSecurity>>> = OnceLock::new();
+    UES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The plain 5GMM view of a NAS PDU: the PDU itself under security header 0,
+/// its payload under an integrity-only header (1 or 3), `None` otherwise.
+fn plain_5gmm(payload: &[u8]) -> Option<&[u8]> {
+    if payload.first() != Some(&EPD_5GMM) || payload.len() < 3 {
+        return None;
+    }
+    match payload[1] & 0x0f {
+        0 => Some(payload),
+        1 | 3 if payload.len() >= 10 && payload[7] == EPD_5GMM && payload[8] & 0x0f == 0 => {
+            Some(&payload[7..])
+        }
+        _ => None,
+    }
+}
+
+/// Learns from one NAS PDU of the UE; returns the NAS COUNT overflow of a
+/// protected 5GMM PDU.
+fn learn(
+    state: &mut UeSecurity,
+    payload: &[u8],
+    message: &NasMessage,
+    downlink: bool,
+) -> Option<u16> {
+    if let Some(subscriber) = message
+        .identifiers
+        .iter()
+        .find(|value| value.name == "subscriber_pseudonym")
+    {
+        if state.subscriber.as_deref() != Some(subscriber.value.as_str()) {
+            state.subscriber = Some(subscriber.value.clone());
+            state.key = None;
+        }
+    }
+    let mut overflow = None;
+    let header = payload.get(1).map_or(0, |octet| octet & 0x0f);
+    if payload.first() == Some(&EPD_5GMM) && (1..=4).contains(&header) && payload.len() >= 7 {
+        // A Security Mode Command under header 3 starts a new NAS security
+        // context: both counts restart (TS 24.501 §4.4.3.1).
+        if header == 3 && payload.get(9) == Some(&0x5d) {
+            state.uplink = Count::default();
+            state.downlink = Count::default();
+        }
+        let count = if downlink {
+            &mut state.downlink
+        } else {
+            &mut state.uplink
+        };
+        overflow = Some(count.observe(payload[6]));
+    }
+    if let Some(plain) = plain_5gmm(payload) {
+        match plain[2] {
+            // Authentication Request: ngKSI, then ABBA (LV), TS 24.501 §8.2.1.
+            0x56 if plain.len() >= 5 => {
+                let length = usize::from(plain[4]);
+                if let Some(abba) = plain.get(5..5 + length) {
+                    if abba.len() >= 2 && state.abba != abba {
+                        state.abba = abba.to_vec();
+                        state.key = None;
+                    }
+                }
+            }
+            // Security Mode Command: selected NAS security algorithms,
+            // ciphering in the high nibble, TS 24.501 §8.2.25.
+            0x5d if plain.len() >= 4 => {
+                state.cipher = NasCipher::from_identity(plain[3] >> 4);
+                state.key = None;
+            }
+            _ => {}
+        }
+    }
+    overflow
+}
+
+/// Derives K_NASenc for the UE when it is not already known.
+fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
+    let Some(cipher) = state.cipher else {
+        return Err("no Security Mode Command seen for this UE: NAS ciphering algorithm unknown");
+    };
+    if state.key.is_some() {
+        return Ok(());
+    }
+    let Some(subscriber) = state.subscriber.as_deref() else {
+        return Err("no SUCI (null scheme) seen for this UE: its K_SEAF cannot be found");
+    };
+    let vault = lock(vault());
+    let Some(entry) = vault.get(subscriber) else {
+        return Err("no K_SEAF read on the SBI for this subscriber");
+    };
+    let Ok(supi) = std::str::from_utf8(&entry.supi.0) else {
+        return Err("SUPI of the stored K_SEAF is not decimal");
+    };
+    let k_amf = k_amf_from_k_seaf(&entry.k_seaf, supi, &state.abba);
+    state.key = Some(k_nas_enc_5g(&k_amf, cipher));
+    Ok(())
+}
+
+/// Decodes a NAS PDU seen on the N2 association of `ue` (gNB address and RAN
+/// UE NGAP ID; `None` when unknown), learns the UE's NAS security context
+/// from it and, for a ciphered 5GMM message, deciphers it with that context
+/// when it is complete. Without a complete context the message stays
+/// « Protected 5GMM message » and its error says what is missing.
+pub fn decode_tracked(
+    ue: Option<&str>,
+    downlink: bool,
+    payload: &[u8],
+    source_offset: usize,
+    pseudonym_key: &PseudonymKey,
+) -> NasMessage {
+    let mut message = decode_with_offset(payload, source_offset, pseudonym_key);
+    // PREUVE 0.7.0 — décodage sans contexte, comme en 0.6.0.
+    if PREUVE_0_7_0 {
+        return message;
+    }
+    let Some(ue) = ue else {
+        return message;
+    };
+    let mut ues = lock(ues());
+    if !ues.contains_key(ue) {
+        ues.retain(|_, state| state.seen.elapsed() < UE_TTL);
+        if ues.len() >= UE_CAPACITY {
+            let oldest = ues
+                .iter()
+                .min_by_key(|(_, state)| state.seen)
+                .map(|(name, _)| name.clone());
+            if let Some(oldest) = oldest {
+                ues.remove(&oldest);
+            }
+        }
+    }
+    let state = ues.entry(ue.to_owned()).or_insert_with(UeSecurity::new);
+    state.seen = Instant::now();
+    let overflow = learn(state, payload, &message, downlink);
+    let ciphered = message.status == DecodeStatus::EncryptedOrProtected
+        && message.message_type.is_none()
+        && payload.first() == Some(&EPD_5GMM);
+    let (true, Some(overflow)) = (ciphered, overflow) else {
+        return message;
+    };
+    if let Err(missing) = ensure_key(state) {
+        message.errors.push(missing.into());
+        return message;
+    }
+    let (Some(cipher), Some(key)) = (state.cipher, state.key.as_ref()) else {
+        return message;
+    };
+    // BEARER: the NAS connection identifier of 3GPP access. Open5GS and
+    // UERANSIM use 1, a strict reading of TS 33.501 §6.4.3.1 gives 0: both
+    // are tried, the first valid plain NAS message wins.
+    for bearer in [1u8, 0] {
+        let context = NasCipherContext {
+            cipher,
+            key,
+            overflow,
+            bearer,
+            direction: u8::from(downlink),
+        };
+        let deciphered =
+            decode_deciphered_with_offset(payload, source_offset, &context, pseudonym_key);
+        if deciphered.message_type.is_some() {
+            return deciphered;
+        }
+    }
+    message.errors.push(
+        "deciphering with the UE NAS security context did not yield a valid plain NAS message"
+            .into(),
+    );
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use event_schema::pseudonym_subscriber_digits;
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// K_SEAF and SUPI of the srsRAN KDF vector `test_generate_k_amf`
+    /// (K_AMF 46237e…, checked in `nas_crypto`). Fabricated data only.
+    const K_SEAF: &str = "6c50bfa5f32a89ade1ee6c707de6dcfea0790afb6d14f9e55943aeda58334548";
+    const SUPI: &[u8] = b"901700000021309";
+
+    fn k_seaf() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&hex(K_SEAF));
+        key
+    }
+
+    /// Registration Request carrying the SUCI (null scheme) of SUPI
+    /// 901700000021309 (MCC 901, MNC 70, MSIN 0000021309).
+    fn registration_request() -> Vec<u8> {
+        let suci = [
+            0x01, 0x09, 0xf1, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x31, 0x90,
+        ];
+        let mut payload = vec![0x7e, 0x00, 0x41, 0x79, 0x00, suci.len() as u8];
+        payload.extend(suci);
+        payload
+    }
+
+    /// Authentication Request (plain): ngKSI 0, ABBA 0x0000.
+    const AUTHENTICATION_REQUEST: [u8; 7] = [0x7e, 0x00, 0x56, 0x00, 0x02, 0x00, 0x00];
+
+    /// Security Mode Command under header 3 (new context), sequence 0:
+    /// 128-NEA2 / 128-NIA2, ngKSI 0, replayed UE security capabilities.
+    const SECURITY_MODE_COMMAND: [u8; 15] = [
+        0x7e, 0x03, 0x11, 0x22, 0x33, 0x44, 0x00, 0x7e, 0x00, 0x5d, 0x22, 0x00, 0x02, 0xf0, 0xf0,
+    ];
+
+    /// Configuration Update Command (7e0054) ciphered with 128-NEA2 under
+    /// K_NASenc derived from the K_SEAF above (ABBA 0x0000), downlink NAS
+    /// COUNT 1, BEARER 1 then 0. Computed by the independent Python
+    /// reference checked against the 3GPP / ETSI-SAGE test sets.
+    fn ciphered_cuc(bearer: u8) -> Vec<u8> {
+        let mut payload = vec![0x7e, 0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
+        payload.extend(hex(if bearer == 1 { "6c7626" } else { "162795" }));
+        payload
+    }
+
+    /// 0.7.0 — fabricated flow, no lab key: K_SEAF stored as read on the SBI,
+    /// then on N2 the Registration Request (SUCI), the Authentication Request
+    /// (ABBA), the Security Mode Command (NEA2) and a ciphered downlink 5GMM
+    /// message, deciphered with the UE's context.
+    #[test]
+    fn decode_tracked_deciphers_with_the_ue_context_0_7_0() {
+        let key = PseudonymKey::from_bytes([0x5a; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        store_k_seaf(&subscriber, &k_seaf(), SUPI);
+        for (ue, bearer) in [("10.0.0.1|0.7.0-a", 1u8), ("10.0.0.1|0.7.0-b", 0)] {
+            let request = decode_tracked(Some(ue), false, &registration_request(), 0, &key);
+            assert!(request
+                .identifiers
+                .iter()
+                .any(|value| value.name == "subscriber_pseudonym" && value.value == subscriber));
+            decode_tracked(Some(ue), true, &AUTHENTICATION_REQUEST, 0, &key);
+            let command = decode_tracked(Some(ue), true, &SECURITY_MODE_COMMAND, 0, &key);
+            assert_eq!(command.message_name, "Security Mode Command");
+            let message = decode_tracked(Some(ue), true, &ciphered_cuc(bearer), 0, &key);
+            assert_eq!(
+                message.message_name, "Configuration Update Command",
+                "bearer {bearer}"
+            );
+            assert!(message
+                .identifiers
+                .iter()
+                .any(|value| value.name == "nas_ciphering" && value.value == "deciphered"));
+        }
+    }
+
+    /// 0.7.0 — without the K_SEAF of the subscriber, or without a Security
+    /// Mode Command, or without a known UE, the message stays protected and
+    /// its error names what is missing.
+    #[test]
+    fn decode_tracked_says_what_is_missing_0_7_0() {
+        let key = PseudonymKey::from_bytes([0x6b; 32]);
+        let ue = "10.0.0.1|0.7.0-missing";
+        let no_command = decode_tracked(Some(ue), true, &ciphered_cuc(1), 0, &key);
+        assert_eq!(no_command.message_name, "Protected 5GMM message");
+        assert!(no_command
+            .errors
+            .iter()
+            .any(|error| error.contains("no Security Mode Command")));
+        decode_tracked(Some(ue), false, &registration_request(), 0, &key);
+        decode_tracked(Some(ue), true, &SECURITY_MODE_COMMAND, 0, &key);
+        let no_key = decode_tracked(Some(ue), true, &ciphered_cuc(1), 0, &key);
+        assert_eq!(no_key.message_name, "Protected 5GMM message");
+        assert!(no_key
+            .errors
+            .iter()
+            .any(|error| error.contains("no K_SEAF")));
+        let no_ue = decode_tracked(None, true, &ciphered_cuc(1), 0, &key);
+        assert_eq!(no_ue.message_name, "Protected 5GMM message");
+    }
+
+    #[test]
+    fn count_overflow_follows_the_sequence_number_0_7_0() {
+        let mut count = Count::default();
+        assert_eq!(count.observe(0), 0);
+        assert_eq!(count.observe(255), 0);
+        assert_eq!(count.observe(0), 1);
+        assert_eq!(count.observe(0), 1, "retransmission");
+        assert_eq!(count.observe(1), 1);
+    }
+
+    /// Sadok 7435550412 — the production part of this file has no output,
+    /// file or formatting call, and the types holding a key or a SUPI derive
+    /// nothing and implement nothing but `Drop`.
+    #[test]
+    fn nas_keys_never_reach_an_output_0_7_0() {
+        let source = include_str!("nas_keys.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let lines: Vec<&str> = production.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for holder in ["SupiDigits", "SeafEntry", "UeSecurity"] {
+                if line.starts_with(&format!("struct {holder}")) {
+                    assert!(
+                        !lines[index.saturating_sub(1)]
+                            .trim_start()
+                            .starts_with("#["),
+                        "{holder} carries an attribute"
+                    );
+                }
+                if line.contains(&format!("for {holder}")) {
+                    assert!(
+                        line.starts_with(&format!("impl Drop for {holder}")),
+                        "{line}"
+                    );
+                }
+            }
+            for forbidden in [
+                "println!",
+                "eprintln!",
+                "print!(",
+                "dbg!",
+                "log::",
+                "tracing::",
+                "std::fs",
+                "File::",
+                "write!",
+                "writeln!",
+                "format!",
+                "to_string",
+                "serde",
+                "std::fmt",
+                "Debug",
+                "Display",
+                "Clone",
+            ] {
+                assert!(
+                    !line.contains(forbidden),
+                    "line {} of nas_keys.rs: {forbidden}",
+                    index + 1
+                );
+            }
+        }
+    }
+}

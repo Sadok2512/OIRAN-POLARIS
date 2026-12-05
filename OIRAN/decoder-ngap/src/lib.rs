@@ -1532,7 +1532,8 @@ impl ProtocolDecoder for NgapDecoder {
                  are detected by structural markers; QFI, QoS profile and secondary \
                  fields are retained as SHA-256 provenance",
                 "APER fragmented lengths and extension additions unsupported",
-                "NAS contents are not decrypted",
+                "NAS contents are deciphered only with a K_SEAF read on the SBI and \
+                 a UE context seen on N2 (5G); integrity is not verified",
             ],
         }
     }
@@ -1542,18 +1543,19 @@ impl ProtocolDecoder for NgapDecoder {
                 let mut identifiers = Vec::new();
                 let mut elements = Vec::new();
                 let mut errors = Vec::new();
-                let mut nas_messages = Vec::new();
+                // 0.7.0 (Analyzer 2.52.0) — NAS PDUs are decoded after the IE
+                // loop, once the RAN UE NGAP ID is known: `nas_keys` follows
+                // the UE's NAS security context and deciphers with it.
+                let mut nas_pdus: Vec<(&[u8], usize)> = Vec::new();
                 let mut status = DecodeStatus::Decoded;
                 for ie in &pdu.ies {
                     if ie.id == 38 {
                         match nas_pdu_contents(&ie.value) {
-                            Ok((nas, offset)) => {
-                                nas_messages.push(decoder_nas::decode_with_offset(nas, offset, input.pseudonym_key))
-                            }
+                            Ok((nas, offset)) => nas_pdus.push((nas, offset)),
                             Err(error) => errors.push(error),
                         }
                     } else if let Some((nas, offset)) = pdu_session_nas_contents(ie) {
-                        nas_messages.push(decoder_nas::decode_with_offset(nas, offset, input.pseudonym_key));
+                        nas_pdus.push((nas, offset));
                     }
                     let (value, ie_status, sensitive) = decode_ie(ie, input.pseudonym_key);
                     if matches!(
@@ -1622,6 +1624,20 @@ impl ProtocolDecoder for NgapDecoder {
                         });
                     }
                 }
+                let downlink = !matches!(pdu.procedure_code, 15 | 46);
+                let ue = nas_ue_key(input, &identifiers, downlink);
+                let nas_messages: Vec<decoder_nas::NasMessage> = nas_pdus
+                    .iter()
+                    .map(|(nas, offset)| {
+                        decoder_nas::nas_keys::decode_tracked(
+                            ue.as_deref(),
+                            downlink,
+                            nas,
+                            *offset,
+                            input.pseudonym_key,
+                        )
+                    })
+                    .collect();
                 let mut event = NormalizedEvent {
                     event_id: String::new(),
                     stable_event_key: String::new(),
@@ -1787,6 +1803,26 @@ fn append_nas_events(
             parent_ngap_name,
         );
     }
+}
+
+/// 0.7.0 (Analyzer 2.52.0) — the N2 association of a UE for its NAS
+/// security context: the gNB address (source of an uplink NGAP message,
+/// destination of a downlink one) and the RAN UE NGAP ID, unique per gNB.
+/// `None` without a RAN UE NGAP ID.
+fn nas_ue_key(
+    input: &DecoderInput<'_>,
+    identifiers: &[NamedValue],
+    downlink: bool,
+) -> Option<String> {
+    let ran = identifiers
+        .iter()
+        .find(|value| value.name == "ran_ue_ngap_id")?;
+    let gnb = if downlink {
+        &input.destination_endpoint.address
+    } else {
+        &input.source_endpoint.address
+    };
+    Some(format!("{gnb}|{}", ran.value))
 }
 
 fn infer_nas_direction(input: &DecoderInput<'_>, ngap_procedure: u8) -> Direction {

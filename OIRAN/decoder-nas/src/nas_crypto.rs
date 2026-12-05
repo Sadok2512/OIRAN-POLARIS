@@ -175,7 +175,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     if key.len() > 64 {
         let mut hasher = Sha256Hasher::new();
         hasher.update(key);
-        block[..32].copy_from_slice(&hasher.finish_bytes());
+        block[..32].copy_from_slice(&hasher.finish_bytes_zeroizing());
     } else {
         block[..key.len()].copy_from_slice(key);
     }
@@ -188,11 +188,11 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut inner = Sha256Hasher::new();
     inner.update(&inner_pad);
     inner.update(data);
-    let mut inner_digest = inner.finish_bytes();
+    let mut inner_digest = inner.finish_bytes_zeroizing();
     let mut outer = Sha256Hasher::new();
     outer.update(&outer_pad);
     outer.update(&inner_digest);
-    let digest = outer.finish_bytes();
+    let digest = outer.finish_bytes_zeroizing();
     wipe(&mut block);
     wipe(&mut inner_pad);
     wipe(&mut outer_pad);

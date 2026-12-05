@@ -1688,12 +1688,65 @@ fn json_fields(body: &[u8], pseudonym_key: &PseudonymKey) -> Vec<(String, String
     let Some(json) = extract_json(body) else {
         return Vec::new();
     };
-    let Ok(value) = serde_json::from_slice::<Value>(json) else {
+    let Ok(mut value) = serde_json::from_slice::<Value>(json) else {
         return Vec::new();
     };
+    capture_session_key(&mut value, pseudonym_key);
     let mut fields = Vec::new();
     collect_json(&value, &mut fields, pseudonym_key);
     fields
+}
+
+/// 0.5.0 (Analyzer 2.52.0, OIRAN-POLARIS #13 7438337637 §2; key rule
+/// 7435550412) — K_SEAF of a Nausf 5G-AKA confirmation response
+/// (`ConfirmationDataResponse`: `supi`, `kseaf`, TS 29.509) or of an EAP
+/// session (`kSeaf`), handed in memory to `decoder_nas::nas_keys` under the
+/// subscriber pseudonym, then removed from the JSON value and its text
+/// wiped. Never emitted, formatted or logged; `capture_session_key_has_no_output_0_5_0`
+/// guards this function.
+fn capture_session_key(value: &mut Value, pseudonym_key: &PseudonymKey) {
+    let Value::Object(map) = value else {
+        return;
+    };
+    let field = if map.contains_key("kseaf") {
+        "kseaf"
+    } else if map.contains_key("kSeaf") {
+        "kSeaf"
+    } else {
+        return;
+    };
+    let Some(Value::String(mut text)) = map.remove(field) else {
+        return;
+    };
+    let supi = match map.get("supi") {
+        Some(Value::String(supi)) => supi.clone(),
+        _ => String::new(),
+    };
+    let mut digits: Vec<u8> = supi.strip_prefix("imsi-").unwrap_or("").bytes().collect();
+    let mut key = [0u8; 32];
+    let decoded = text.len() == 64
+        && text.as_bytes().chunks(2).enumerate().all(|(index, pair)| {
+            let high = (pair[0] as char).to_digit(16);
+            let low = (pair[1] as char).to_digit(16);
+            match (high, low) {
+                (Some(high), Some(low)) => {
+                    key[index] = (high * 16 + low) as u8;
+                    true
+                }
+                _ => false,
+            }
+        });
+    if decoded && !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+        let subscriber = pseudonym_subscriber_text(pseudonym_key, supi.as_bytes());
+        decoder_nas::nas_keys::store_k_seaf(&subscriber, &key, &digits);
+    }
+    for byte in key.iter_mut().chain(digits.iter_mut()) {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    // SAFETY: zero bytes keep the string valid UTF-8.
+    for byte in unsafe { text.as_bytes_mut() } {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
 }
 
 /// 2.8.0: one decomposed chunk of an HTTP/2 SBI body. Non-multipart
@@ -2543,6 +2596,92 @@ mod tests {
     fn test_key() -> PseudonymKey {
         PseudonymKey::from_bytes([0x55; 32])
     }
+
+    /// 0.5.0 (Analyzer 2.52.0) — fabricated data only (K_SEAF and SUPI of the
+    /// srsRAN KDF vector `test_generate_k_amf`, no lab key): the 5G-AKA
+    /// confirmation response read on the SBI emits no K_SEAF, and the K_SEAF
+    /// it carried deciphers, on N2, a downlink 5GMM message of the same
+    /// subscriber (Registration Request with SUCI, Authentication Request,
+    /// Security Mode Command NEA2, ciphered Configuration Update Command).
+    #[test]
+    fn k_seaf_read_on_the_sbi_deciphers_the_nas_of_its_subscriber_0_5_0() {
+        let key = PseudonymKey::from_bytes([0x3c; 32]);
+        let k_seaf = "6c50bfa5f32a89ade1ee6c707de6dcfea0790afb6d14f9e55943aeda58334548";
+        let body = format!(
+            r#"{{"authResult":"AUTHENTICATION_SUCCESS","supi":"imsi-901700000021309","kseaf":"{k_seaf}"}}"#
+        );
+        let fields = json_fields(body.as_bytes(), &key);
+        assert!(fields
+            .iter()
+            .all(|(name, value)| !name.to_ascii_lowercase().contains("kseaf")
+                && !value.contains(k_seaf)));
+        assert!(fields
+            .iter()
+            .any(|(name, _)| name == "subscriber_pseudonym"));
+        let ue = Some("10.0.0.2|sbi-0.5.0");
+        let suci = [
+            0x01, 0x09, 0xf1, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x31, 0x90,
+        ];
+        let mut registration = vec![0x7e, 0x00, 0x41, 0x79, 0x00, suci.len() as u8];
+        registration.extend(suci);
+        decoder_nas::nas_keys::decode_tracked(ue, false, &registration, 0, &key);
+        decoder_nas::nas_keys::decode_tracked(
+            ue,
+            true,
+            &[0x7e, 0x00, 0x56, 0x00, 0x02, 0x00, 0x00],
+            0,
+            &key,
+        );
+        decoder_nas::nas_keys::decode_tracked(
+            ue,
+            true,
+            &[
+                0x7e, 0x03, 0x11, 0x22, 0x33, 0x44, 0x00, 0x7e, 0x00, 0x5d, 0x22, 0x00, 0x02, 0xf0,
+                0xf0,
+            ],
+            0,
+            &key,
+        );
+        let message = decoder_nas::nas_keys::decode_tracked(
+            ue,
+            true,
+            &[0x7e, 0x02, 0x11, 0x22, 0x33, 0x44, 0x01, 0x6c, 0x76, 0x26],
+            0,
+            &key,
+        );
+        assert_eq!(message.message_name, "Configuration Update Command");
+    }
+
+    /// Sadok 7435550412 — `capture_session_key` neither formats, logs,
+    /// writes nor returns the key: it only hands it to `decoder_nas::nas_keys`.
+    #[test]
+    fn capture_session_key_has_no_output_0_5_0() {
+        let source = include_str!("lib.rs");
+        let start = source.find("fn capture_session_key(").unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("store_k_seaf"));
+        for forbidden in [
+            "println!",
+            "eprintln!",
+            "dbg!",
+            "log::",
+            "tracing::",
+            "std::fs",
+            "format!",
+            "to_string",
+            "fields.push",
+            "-> ",
+        ] {
+            let lines = body
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"));
+            assert!(
+                lines.clone().all(|line| !line.contains(forbidden)),
+                "capture_session_key: {forbidden}"
+            );
+        }
+    }
+
     #[test]
     fn redacts_subscriber_paths() {
         let value = sanitize_uri(

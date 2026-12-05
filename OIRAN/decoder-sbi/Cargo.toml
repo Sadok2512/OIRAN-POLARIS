@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 event-schema = { path = "../event-schema" }
 transport-tcp = { path = "../transport-tcp" }
+decoder-nas = { path = "../decoder-nas" }
 decoder-ngap = { path = "../decoder-ngap" }
 hpack = "0.3.0"
 serde_json = "1.0"

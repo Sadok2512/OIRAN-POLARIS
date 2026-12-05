@@ -8,6 +8,7 @@ use event_schema::{
 };
 
 pub mod nas_crypto;
+pub mod nas_keys;
 
 use nas_crypto::{nas_decipher, NasCipher, NasEncKey};
 
@@ -85,7 +86,18 @@ pub fn decode_deciphered(
     context: &NasCipherContext<'_>,
     pseudonym_key: &PseudonymKey,
 ) -> NasMessage {
-    let mut outer = decode_at(payload, 0, 0, pseudonym_key);
+    decode_deciphered_with_offset(payload, 0, context, pseudonym_key)
+}
+
+/// 0.7.0 (Analyzer 2.52.0) — `decode_deciphered` for a NAS PDU located at
+/// `source_offset` in its carrier (NGAP NAS-PDU IE).
+pub fn decode_deciphered_with_offset(
+    payload: &[u8],
+    source_offset: usize,
+    context: &NasCipherContext<'_>,
+    pseudonym_key: &PseudonymKey,
+) -> NasMessage {
+    let mut outer = decode_at(payload, source_offset, 0, pseudonym_key);
     if outer.status != DecodeStatus::EncryptedOrProtected || outer.message_type.is_some() {
         return outer;
     }
@@ -105,7 +117,7 @@ pub fn decode_deciphered(
         &mut plain,
     );
     if null_ciphered_plain(&plain, fiveg) {
-        let inner = decode_at(&plain, offset, 1, pseudonym_key);
+        let inner = decode_at(&plain, source_offset + offset, 1, pseudonym_key);
         if inner.status != DecodeStatus::Malformed {
             let ies = outer
                 .information_elements

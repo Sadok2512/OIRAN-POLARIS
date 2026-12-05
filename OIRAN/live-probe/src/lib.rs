@@ -8024,7 +8024,14 @@ impl CaptureManager {
                 bump_failure(&mut job.metrics, "HPACK_CARRY_RING_STATE_UNAVAILABLE");
             });
         }
-        for interface in interfaces {
+        // 0.8.4 (Analyzer 2.52.0, OIRAN-POLARIS #13 7438337637 §2) — le SBI
+        // d'abord : `decoder-sbi` y lit les K_SEAF que le N2 suivant utilise
+        // pour déchiffrer le NAS (`decoder_nas::nas_keys`, en mémoire). Les
+        // autres plans gardent leur ordre ; seule la place des events SBI
+        // dans le spool change.
+        let mut ordered: Vec<&CaptureInterface> = interfaces.iter().collect();
+        ordered.sort_by_key(|interface| interface.interface != "SBI");
+        for interface in ordered {
             // 2.21.54 (ordre #9 6987366620) — univers SBI
             // **inchangé** = `capture_files_for` ; le ring ne fait
             // qu'ordonner et décider du carry. Les segments

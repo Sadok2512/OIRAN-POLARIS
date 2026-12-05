@@ -984,6 +984,26 @@ impl Sha256Hasher {
     /// `repair_partial_imports` pour la dédup wire sur 1,5 M
     /// événements (budget RSS < 512 MiB).
     pub fn finish_bytes(mut self) -> [u8; 32] {
+        self.finish_in_place()
+    }
+
+    /// 1.16.0 (Analyzer 2.52.0, relecture CLAUDE1 OIRAN-POLARIS #13
+    /// 7438623179 remarque 1) — le digest, puis l'état interne (mots et bloc
+    /// tampon) effacé : après avoir absorbé clé ⊕ ipad/opad, cet état vaut la
+    /// clé HMAC. Réservé à la dérivation des clés de session NAS ; le hachage
+    /// courant garde `finish_bytes`, sans coût d'effacement.
+    pub fn finish_bytes_zeroizing(mut self) -> [u8; 32] {
+        let out = self.finish_in_place();
+        for word in self.h.iter_mut() {
+            unsafe { std::ptr::write_volatile(word, 0) };
+        }
+        for byte in self.buffer.iter_mut() {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        out
+    }
+
+    fn finish_in_place(&mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         let mut tail = [0u8; 72];
         tail[0] = 0x80;
@@ -2101,6 +2121,18 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    /// 1.16.0 — même digest que `finish_bytes` (FIPS 180-4, « abc »).
+    #[test]
+    fn finish_bytes_zeroizing_matches_finish_bytes_1_16_0() {
+        let mut plain = Sha256Hasher::new();
+        plain.update(b"abc");
+        let mut wiped = Sha256Hasher::new();
+        wiped.update(b"abc");
+        let expected = plain.finish_bytes();
+        assert_eq!(wiped.finish_bytes_zeroizing(), expected);
+        assert_eq!(expected[..4], [0xba, 0x78, 0x16, 0xbf]);
     }
 
     #[test]

@@ -343,6 +343,7 @@ dependencies = [
 name = "decoder-sbi"
 version = "0.4.13"
 dependencies = [
+ "decoder-nas",
  "decoder-ngap",
  "event-schema",
  "hpack",
