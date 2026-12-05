@@ -456,9 +456,6 @@ impl SessionFilterIndex {
                         .min()
                         .map(|number| format!("p{number}"))
                         .unwrap_or_else(|| format!("e{}", event.event_id));
-                    // PREUVE 2.43.0 — une occurrence par session et par
-                    // event : aucun dédoublonnage par paquet.
-                    let packet = format!("{packet}:{dataset_id}:{}:{}", flow.session_id, event.event_id);
                     self.ue_packets_by_day
                         .entry(at.div_euclid(crate::kpi_series::DAY_NS) as i64)
                         .or_default()

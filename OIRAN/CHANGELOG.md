@@ -1,5 +1,31 @@
 # Changelog
 
+## oiran-api 2.43.0 — UTC calendar granularity on /kpi/series, daily UE activity on /metrics (cœur OIRAN-POLARIS #13 7428427384 §2 and 7428347174; contract Lovable R5; CLAUDE1 7428404156; CLAUDE2 7428414096)
+
+Stacked on 2.42.0 (`c6bb377`, in service).
+- **`GET /api/v1/kpi/series`** accepts `granularity=15m|1h|1d|1w|1M` **instead of** `step`. `step` alone is unchanged (2.36.0 contract, same output). Both together: 400 `KPI_GRANULARITY_CONFLICT`. Any other value, including `1m`, which could mean minute or month: 400 `KPI_GRANULARITY_INVALID`.
+  - **UTC calendar**: `15m` and `1h` on UTC multiples, `1d` from 00:00Z, `1w` from Monday 00:00Z, `1M` on real calendar months (February 28 or 29 days, never 30).
+  - **Window kept**: the first bucket starts at `from` and the last ends at `to`. A bucket cut by the window is served with `partial: true` and is never extended beyond the window.
+  - **Calendar points** carry `t_ns`, `t_end_ns` (excluded) and `partial`. The window carries `granularity`, `calendar: "UTC"`, and `step_s`, which is the duration of a full bucket (`null` for `1M`).
+  - **`MAX_BUCKETS` = 500 kept**, with 400 `KPI_TOO_MANY_BUCKETS` beyond it (6 days in `15m` = 576).
+- **Aggregation**: every bucket is computed from the index records, never from finer buckets.
+  - Ratios are Σ numerators / Σ denominators of the bucket, never a mean of percentages.
+  - Volumes and counts are sums.
+  - Latencies (`*_setup_ms`) are the mean recomputed over the bucket's samples.
+  - An empty bucket is `null`, never 0: ratios with a zero denominator, as before, and, in calendar mode, session counts with no session. Declared: with `step`, an empty count stays 0, per the unchanged 2.36.0 contract.
+- **`/metrics`**: `capture_activity_daily` = `[{date: "YYYY-MM-DD", ue_events: n}]` over the 7 UTC calendar days ending today, served with `capture_activity_daily_status` (`warming` without a READY generation, then `ready`) and `capture_activity_daily_definition`.
+  - `n` counts the **distinct packets** carrying a UE event (`session_filters::is_ue_event`: NGAP or S1AP `InitialUEMessage`, per segment and case-insensitive, or `PFCP Session Establishment Request`), keyed `(capture_id, smallest packet_number)`. An event without a packet reference is keyed by itself.
+  - So the NGAP parent and its NAS child of the same packet count once, as do an event shared by two sessions and a session present in two datasets.
+  - It is computed in the `SessionFilterIndex::upsert_flow` pass, next to `last_ue_event`, and read from the READY generation without walking any event. Only cardinals are served, never an identity.
+  - A day without a UE event is **omitted**, never 0.
+  - **Declared**: an omitted day means « no UE event in the generation », not « no capture ». The current day may be under-counted until the next generation.
+- **Guards**, red at the proof `proof 2.43.0` (granularity ignored with `step` required; a calendar bucket is a fixed duration from `from`, with a 30-day month; UE events counted per occurrence; `capture_activity_daily` not served):
+  - `calendar_buckets_follow_the_utc_calendar_2_43_0`: 96 and 24 buckets over 24 h, 97 with partial ends on a shifted window, Monday weeks, February 28 / 29 and March 31, December → January, `1m` refused, the 500-bucket limit, `step` output unchanged.
+  - `ue_packets_per_day_count_distinct_packets_2_43_0`: parent + NAS child, a shared packet, a session in two datasets, a PFCP Response and a non-UE event, an empty day, the same packet number in another capture.
+  - `metrics_serve_capture_activity_daily_from_the_index_2_43_0`: `warming`, 7-day window bounds, an empty day omitted, an empty list without a UE event, no `psn-` / `imsi`, keys served on `/metrics`.
+  - `kpi_series_route_serves_calendar_granularity_2_43_0`, on the real router: `1d` sum equal to the index; 400 for `1m`, `step` + `granularity` and 576 buckets; `step` alone is 200.
+  - **Green at the proof, declared**: `calendar_buckets_sum_numerators_and_recompute_means_2_43_0` (a one-day window is a single bucket either way). It is red on the mutation branch `mut/oiran-2.43.0-mean-of-ratios`, which serves a coarse ratio as the mean of its hourly ratios (0.75 instead of 3/5) and a latency as the mean of hourly means (2 500 instead of 3 000 ms).
+
 ## oiran-api 2.42.0 / live-probe 0.8.3 — last UE event on /health, owned bytes and segment budget on /metrics (cœur OIRAN-POLARIS #13 7426477612; ANR2 7426443937; contract CLAUDE2 7426455292; CLAUDE1 7426477282)
 
 Stacked on 2.41.4 (`4650101`, in service); 2.41.5 (test only, `98709fc`) is not in this chain.

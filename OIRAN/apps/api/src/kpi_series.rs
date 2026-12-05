@@ -435,17 +435,6 @@ impl Buckets {
                 }
                 (0..count).map(|index| from_ns + index * step_ns).collect()
             }
-            // PREUVE 2.43.0 — sans calendrier : une durée fixe depuis
-            // `from_ns` (le mois vaut 30 jours), comme un `step`.
-            Bucketing::Calendar(granularity) => {
-                let step_ns = i128::from(granularity.fixed_s().unwrap_or(30 * 86_400)) * NS_PER_S;
-                let count = (to_ns - from_ns + step_ns - 1) / step_ns;
-                if count > MAX_BUCKETS {
-                    return Err("KPI_TOO_MANY_BUCKETS");
-                }
-                (0..count).map(|index| from_ns + index * step_ns).collect()
-            }
-            #[allow(unreachable_patterns)]
             Bucketing::Calendar(granularity) => {
                 let mut starts = vec![from_ns];
                 let mut at = from_ns;

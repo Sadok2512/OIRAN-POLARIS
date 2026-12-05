@@ -2594,7 +2594,7 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
         .read()
         .ok()
         .and_then(|slot| slot.clone());
-    let (_activity_daily, _activity_daily_status) = capture_activity_daily(
+    let (activity_daily, activity_daily_status) = capture_activity_daily(
         generation
             .as_ref()
             .map(|generation| generation.filter_index.as_ref()),
@@ -2616,7 +2616,9 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
         // contre-pression d'UN segment, ce n'est pas un quota de stockage.
         "capture_owned_bytes":latest_metrics.and_then(|m|m.owned_bytes),
         "capture_segment_budget_bytes":latest_metrics.and_then(|m|m.owned_bytes_budget),
-        // PREUVE 2.43.0 — `capture_activity_daily` non servi.
+        "capture_activity_daily":activity_daily,
+        "capture_activity_daily_status":activity_daily_status,
+        "capture_activity_daily_definition":CAPTURE_ACTIVITY_DAILY_DEFINITION,
         "active_captures":active.len(),"active_sessions":live_sessions,"historical_sessions":state.inner.flows.len(),
         "historical_events":source_events,"live_events":live_events,"decode_errors":decode_errors,
         "last_ingested_epoch_ms":latest_metrics.and_then(|m|m.last_ingested_epoch_ms),
@@ -7088,15 +7090,6 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
                 "give either step or granularity, not both",
             );
         }
-        // PREUVE 2.43.0 — `granularity` ignoré : `step` reste exigé.
-        (None, Some(_)) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "KPI_STEP_INVALID",
-                "step must be a number of seconds (at least 60)",
-            );
-        }
-        #[allow(unreachable_patterns)]
         (None, Some(text)) => match kpi_series::Granularity::parse(text) {
             Some(granularity) => kpi_series::Bucketing::Calendar(granularity),
             None => {
