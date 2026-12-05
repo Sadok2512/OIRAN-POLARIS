@@ -306,7 +306,7 @@ impl DashboardStore {
                 return Err(error(403, "DASHBOARD_NOT_OWNER", "only the owner role or an Administrator can delete this dashboard"));
             }
             let _ = revision; // Mutation: ignore stale revisions.
-            self.back_up_deleted_dashboard(&dashboards[index])?;
+            let _ = self.back_up_deleted_dashboard(&dashboards[index]); // Mutation: delete even if recovery fails.
             let mut next = dashboards.clone();
             next.remove(index);
             self.persist(&next)?;
