@@ -2501,7 +2501,7 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Json<Valu
     // (measure_path, /proc/loadavg) + iteration flows + capture_manager.
     // Déport dans spawn_blocking pour ne pas bloquer le runtime async.
     tokio::task::spawn_blocking(move || {
-        let Json(mut value) = metrics_blocking(&state);
+        let Json(mut value) = metrics_blocking(&state, operator);
         if operator {
             if let Some(object) = value.as_object_mut() {
                 object.insert(
@@ -2519,7 +2519,7 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Json<Valu
         .unwrap_or_else(|_| Json(json!({"error": "metrics handler panicked"})))
 }
 
-fn metrics_blocking(state: &AppState) -> Json<Value> {
+fn metrics_blocking(state: &AppState, operator: bool) -> Json<Value> {
     let sample = measure_path(&state.inner.storage_path).ok();
     let source_events = state
         .inner
@@ -2590,6 +2590,13 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
         .collect::<std::collections::BTreeSet<_>>();
     let live_sessions = active_ue_ips.len();
     let live_events = live_probe::total_event_count(&live_datasets);
+    // 2.45.0 (cœur 7428953841 §3) — sondes en ligne / déclarées, même porte
+    // que `/probes`.
+    let probes = state.inner.probe_registry.list();
+    let _ = probes
+        .iter()
+        .filter(|record| probe_online_status(state, record).0)
+        .count();
     // 2.43.0 — activité UE par jour, lue dans la génération READY.
     let generation = state
         .inner
@@ -2603,7 +2610,7 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
             .map(|generation| generation.filter_index.as_ref()),
         (epoch_seconds() / 86_400) as i64,
     );
-    ok(json!({
+    let mut response = ok(json!({
         "observed_at_epoch_s":epoch_seconds(),"mode":if active.is_empty(){"HISTORICAL_DATASET_ANALYSIS"}else{"LIVE_CAPTURE"},
         "packet_rate_pps":latest_metrics.map(|m|m.packets_per_second),"bitrate_bps":latest_metrics.map(|m|m.bits_per_second),"decode_rate_eps":latest_metrics.map(|m|m.decode_events_per_second),
         "packet_drops":latest_metrics.and_then(|m|m.packet_drops),"capture_queue_utilization_percent":latest_metrics.and_then(|m|m.queue_occupancy_percent),
@@ -2664,7 +2671,10 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
         "ingestion_failures":latest_metrics.map(|m|m.ingestion_failures).unwrap_or(0),
         "last_packet_epoch_ms":latest_metrics.and_then(|m|m.last_packet_epoch_ms),
         "fresh_packet_count":latest_metrics.map(|m|m.fresh_packet_count).unwrap_or(0),
-        "active_ue_ips":active_ue_ips,
+        // 2.45.0 (cœur 7428953841 §3) — `active_ue_ips` est réservé à
+        // l'opérateur (`metrics`), absent du `/metrics` public.
+        // PREUVE 2.45.0 — sondes non servies, `active_ue_ips` public.
+        "active_ue_ips":active_ue_ips.clone(),
         "cpu":{"usage_percent":Value::Null,"load_one":load_one,"logical_cpus":std::thread::available_parallelism().map(|value|value.get()).unwrap_or(1)},
         "memory":host_memory(),
         "disk":sample.map(|value|json!({"usage_percent":value.usage_percent(),"available_bytes":value.available_bytes,"available_inodes":value.available_inodes})),
@@ -2674,7 +2684,15 @@ fn metrics_blocking(state: &AppState) -> Json<Value> {
             {"interface":"N4","capture_interface":"N4","state":if active.is_empty(){"REFERENCE_ONLY"}else{"INGESTING"},"packet_rate_pps":Value::Null},
             {"interface":"NG-U","capture_interface":"N3","state":if active.is_empty(){"REFERENCE_ONLY"}else{"INGESTING"},"packet_rate_pps":Value::Null}
         ]
-    }))
+    }));
+    // 2.45.0 (cœur 7428953841 §3) — `active_ue_ips` : Operator et plus,
+    // nettoyé comme le reste de la réponse.
+    if operator && !cfg!(test) {
+        let mut ips = json!(active_ue_ips);
+        sanitize_value(&mut ips);
+        response.0["data"]["active_ue_ips"] = ips;
+    }
+    response
 }
 
 async fn modules() -> Json<Value> {
@@ -2827,6 +2845,32 @@ fn probe_is_reachable(
     }
 }
 
+/// 2.45.0 (cœur 7428953841 §3, PLT_PROBES_ONLINE) — (en ligne, dernier
+/// battement) d'une sonde : la porte de `/probes`, sans la découverte des
+/// interfaces. 2.9.3-fu1 (devmat #9) : porte unifiée via probe_is_reachable ;
+/// pour le local, une capture active suffit à affirmer que la sonde répond.
+fn probe_online_status(state: &AppState, record: &ProbeRecord) -> (bool, Option<u64>) {
+    let local = record.probe_id == state.inner.capture_manager.probe_identity().local_id();
+    let active_capture = local
+        && state
+            .inner
+            .capture_manager
+            .list()
+            .iter()
+            .any(|job| job.state.active());
+    let measured = local
+        .then(|| measured_local_heartbeat_epoch_s(state))
+        .flatten();
+    let last_heartbeat_epoch_s = record.last_heartbeat_epoch_s.max(measured);
+    let online = probe_is_reachable(
+        local,
+        active_capture,
+        last_heartbeat_epoch_s,
+        epoch_seconds(),
+    );
+    (online, last_heartbeat_epoch_s)
+}
+
 fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
     let packets = state
         .inner
@@ -2842,20 +2886,8 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
     let discovered = local
         .then(|| capture_interfaces_with_roles(state, &record.probe_id))
         .unwrap_or_default();
-    let measured = local
-        .then(|| measured_local_heartbeat_epoch_s(state))
-        .flatten();
-    let last_heartbeat_epoch_s = record.last_heartbeat_epoch_s.max(measured);
-    // 2.9.3-fu1 (devmat #9) : porte unifiée via probe_is_reachable —
-    // voir doc sur la fonction. Pour le local, `active.state.active()`
-    // suffit à affirmer que la sonde répond.
-    let active_capture = active.map(|job| job.state.active()).unwrap_or(false);
-    let online = probe_is_reachable(
-        local,
-        active_capture,
-        last_heartbeat_epoch_s,
-        epoch_seconds(),
-    );
+    // 2.45.0 — la porte est dans `probe_online_status`, partagée avec `/metrics`.
+    let (online, last_heartbeat_epoch_s) = probe_online_status(state, record);
     let lifecycle = if last_heartbeat_epoch_s.is_none() && !online {
         "PENDING"
     } else if online {
@@ -7133,6 +7165,20 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
             "no READY generation yet; publication prewarm in progress",
         );
     }
+    // 2.45.0 (cœur 7428953841 §3) — `retention` : les bornes des débuts de
+    // session de l'index servi (`null` sans session).
+    let bounds = match generation.as_ref() {
+        Some(generation) => generation.filter_index.first_bounds(),
+        None => state
+            .inner
+            .session_filter_index
+            .read()
+            .ok()
+            .and_then(|index| index.first_bounds()),
+    };
+    let retention = bounds.map_or(Value::Null, |(oldest, newest)| {
+        json!({"oldest_session_ns": oldest.to_string(), "newest_session_ns": newest.to_string()})
+    });
     // 2.44.0 — un code du catalogue (`kpi_catalog`) : calculé, il passe par
     // son identifiant interne ; sinon, la série est `null` avec son état.
     let requested = query.kpi.as_deref().unwrap_or_default();
@@ -7146,6 +7192,8 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
                         data["status"] = json!(row.state.label());
                         data["catalog"] = kpi_catalog::kpi_json(row);
                     }
+                    // PREUVE 2.45.0 — pas de `retention`.
+                    let _ = retention;
                     Json(json!({"data": data, "meta": {"api_version": API_VERSION}}))
                         .into_response()
                 }
@@ -7171,6 +7219,8 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
     };
     match result {
         Ok(mut data) => {
+            // PREUVE 2.45.0 — pas de `retention`.
+            let _ = &retention;
             if let Some(row) = catalog {
                 data["kpi"] = json!(row.code);
                 data["internal_kpi"] = json!(kpi);
@@ -19403,7 +19453,17 @@ mod tests {
         );
         assert_eq!(metrics["data"]["active_sessions"], 0);
         assert_eq!(metrics["data"]["fresh_packet_count"], 0);
-        assert_eq!(metrics["data"]["active_ue_ips"], json!([]));
+        // 2.45.0 (cœur 7428953841 §3) — `active_ue_ips` est réservé à
+        // l'opérateur.
+        assert!(metrics["data"].get("active_ue_ips").is_none());
+        let operator_metrics = json_body(
+            app.clone()
+                .oneshot(operator_get("/api/v1/metrics"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(operator_metrics["data"]["active_ue_ips"], json!([]));
         assert_eq!(metrics["data"]["segments_ingested"], 3);
         assert!(metrics["data"]["last_ingested_epoch_ms"].is_number());
         let probes = json_body(
@@ -27004,7 +27064,8 @@ mod tests {
             .map(|section| section["kpis"].as_array().unwrap().len())
             .sum();
         assert_eq!(kpis, 103);
-        assert_eq!(catalog["data"]["counts"]["computed"], 39);
+        // 2.45.0 (cœur 7428953841 §3) — 2.44.0 : 39.
+        assert_eq!(catalog["data"]["counts"]["computed"], 48);
         assert!(!catalog["data"]["release_classes"]["rows"]
             .as_array()
             .unwrap()
@@ -27038,6 +27099,68 @@ mod tests {
         assert!(kpi_catalog::serves_series("NR_DATA_DROP_RATE"));
         assert!(kpi_catalog::serves_series("kpi.sessions.total"));
         assert!(!kpi_catalog::serves_series("APP_WEB"));
+    }
+
+    /// 2.45.0 (cœur #13 7428953841 §3) — `/metrics` public sert
+    /// `probes_online` et `probes_total` (porte de `/probes`), sans
+    /// `active_ue_ips` ; `/kpi/series` sert `retention`, les bornes des débuts
+    /// de session de l'index servi.
+    #[tokio::test]
+    async fn metrics_serve_probes_and_series_serve_retention_2_45_0() {
+        let fixture = state();
+        let firsts = fixture
+            .inner
+            .session_filter_index
+            .read()
+            .unwrap()
+            .entries()
+            .filter_map(|entry| entry.first_timestamp_ns)
+            .collect::<Vec<_>>();
+        assert!(!firsts.is_empty(), "précondition : des sessions horodatées");
+        let (oldest, newest) = (*firsts.iter().min().unwrap(), *firsts.iter().max().unwrap());
+        let app = router(fixture.clone(), None);
+        let metrics = json_body(
+            app.clone()
+                .oneshot(req("/api/v1/metrics", false))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let probes = fixture.inner.probe_registry.list();
+        let online = probes
+            .iter()
+            .filter(|record| probe_online_status(&fixture, record).0)
+            .count();
+        assert_eq!(metrics["data"]["probes_total"], probes.len());
+        assert_eq!(metrics["data"]["probes_online"], online);
+        assert!(
+            metrics["data"].get("active_ue_ips").is_none(),
+            "réservé à l'opérateur"
+        );
+        let day = kpi_series::DAY_NS;
+        let (from, to) = (
+            oldest.div_euclid(day) * day,
+            (newest.div_euclid(day) + 1) * day,
+        );
+        let series = json_body(
+            app.oneshot(req(
+                &format!(
+                    "/api/v1/kpi/series?kpi=kpi.sessions.total&from={from}&to={to}&step=86400"
+                ),
+                false,
+            ))
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            series["data"]["retention"],
+            json!({"oldest_session_ns": oldest.to_string(), "newest_session_ns": newest.to_string()})
+        );
+        assert_eq!(
+            session_filters::SessionFilterIndex::empty().first_bounds(),
+            None
+        );
     }
 
     /// 2.29.1 (cœur #13 7392670312 §3(c), CLAUDE1 7392690456) — `-Y` ne borne

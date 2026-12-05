@@ -63,6 +63,18 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.release.nr.abnormal_core",
     "kpi.release.nr.reject",
     "kpi.release.nr.administrative",
+    // 2.45.0 (cœur 7428953841 §3) — KPI restants du catalogue.
+    "kpi.release.global.drop_ratio",
+    "kpi.release.data.drop_ratio",
+    "kpi.release.nr.data.drop_ratio",
+    "kpi.release.vox.normal",
+    "kpi.release.vox.no_answer",
+    "kpi.release.vox.abnormal_core",
+    "kpi.service_request.lte.success_ratio",
+    "kpi.call.pdd_ms",
+    "kpi.call.duration_s",
+    "kpi.call.volte.setup_success_ratio",
+    "kpi.call.vonr.setup_success_ratio",
 ];
 
 /// 2.40.0 — comment un KPI de procédure se lit.
@@ -78,13 +90,64 @@ enum Mode {
     /// 2.44.0 — taux de coupure standard (`release_class`) : bearers libérés
     /// en classe anormale (radio + réseau) / (normale + anormale) ; mobilité,
     /// refus, administratif et non classé exclus. `None` : les deux plans.
-    ClassDrop(Option<Plane>),
+    ClassDrop(DropScope),
     /// 2.44.0 — bearers libérés dans une classe, pour un plan.
     ClassCount(Plane, ReleaseClass),
     /// 2.44.0 — libérations d'un plan par classe et cause, sur la fenêtre.
     ClassByCause(Plane),
     /// 2.44.0 — tentatives (hors exclues par règle), à leur requête.
     Count,
+    /// 2.45.0 — moyenne de (180 Ringing − INVITE), en ms (PDD).
+    MeanRingingMs,
+    /// 2.45.0 — moyenne de (BYE − réponse 2xx) des appels établis, en s.
+    MeanCallDurationS,
+}
+
+/// 2.45.0 — les libérations d'un taux de coupure standard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DropScope {
+    /// Bearers des deux plans (2.44.0).
+    Bearers,
+    /// Bearers d'un plan (2.44.0).
+    Plane(Plane),
+    /// Bearers de données des deux plans : PDU sessions IMS exclues (5G).
+    Data,
+    /// Bearers de données d'un plan.
+    DataPlane(Plane),
+    /// Bearers des deux plans et fins d'appel SIP.
+    Global,
+}
+
+impl DropScope {
+    /// Le poids compté d'une libération (0 : hors du taux).
+    fn weight(self, release: &crate::procedure_kpis::ReleaseRecord) -> u64 {
+        let bearer = release.plane != Plane::Voice;
+        match self {
+            DropScope::Bearers if bearer => release.weight,
+            DropScope::Plane(plane) if release.plane == plane => release.weight,
+            DropScope::Data if bearer => release.weight.saturating_sub(release.ims_weight),
+            DropScope::DataPlane(plane) if release.plane == plane => {
+                release.weight.saturating_sub(release.ims_weight)
+            }
+            DropScope::Global => release.weight,
+            _ => 0,
+        }
+    }
+}
+
+/// 2.45.0 — l'accès porteur d'une session pour la voix : LTE si elle porte
+/// S1-MME et pas N2, NR si elle porte N2 et pas S1-MME ; sinon aucun.
+fn session_access(entry: &SessionFilterEntry) -> Option<Plane> {
+    let lte = entry
+        .interfaces
+        .iter()
+        .any(|interface| interface == "S1-MME");
+    let nr = entry.interfaces.iter().any(|interface| interface == "N2");
+    match (lte, nr) {
+        (true, false) => Some(Plane::Lte),
+        (false, true) => Some(Plane::FiveG),
+        _ => None,
+    }
 }
 
 /// 2.40.0 (contrat 7416051872) — la définition servie d'un KPI de procédure.
@@ -180,7 +243,7 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             &["E-RABSetupRequest"],
         ),
         "kpi.call.setup_success_ratio" => ratio(
-            "INVITE (Call-ID + CSeq) fermés par 2xx / fermés par 2xx, 3xx ou 4xx-6xx (401, 407, 487 exclus)",
+            "INVITE (Call-ID + CSeq) fermés par 2xx / fermés par 2xx, 3xx ou 4xx-6xx (401, 407, 487 exclus ; 2.45.0 : 486 occupé et 480 sans réponse comptés à part, points `busy` et `no_answer`)",
             TO_CONFIRM,
             None,
             Some("sip-linked-to-pfcp"),
@@ -238,12 +301,66 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             coverage: Some("sip-linked-to-pfcp"),
             proof_messages: &["INVITE"],
         },
+        "kpi.release.data.drop_ratio" | "kpi.release.nr.data.drop_ratio" => ProcedureKpi {
+            mode: Mode::ClassDrop(if kpi == "kpi.release.data.drop_ratio" {
+                DropScope::Data
+            } else {
+                DropScope::DataPlane(Plane::FiveG)
+            }),
+            definition: "bearers de données libérés en classe anormale (radio + réseau) / libérés en classe normale ou anormale, à leur instant ; PDU sessions IMS (un flux 5QI 1, 2 ou 5 demandé) exclues ; mobilité, refus, administratif et cause hors table exclus",
+            reference: "TS 28.552, TS 32.425 ; 5QI TS 23.501 Table 5.7.4-1",
+            approximation: Some(if kpi == "kpi.release.data.drop_ratio" {
+                "LTE : tous les E-RAB (QCI non publié par decoder-s1ap) ; 5G : PDU sessions IMS exclues par leur 5QI"
+            } else {
+                "PDU session IMS = un flux QoS demandé en 5QI 1, 2 ou 5 (IE 74 ou 71) ; une Release Command retire un ID établi arbitraire"
+            }),
+            coverage: None,
+            proof_messages: &["UEContextReleaseRequest", "PDUSessionResourceReleaseCommand"],
+        },
+        "kpi.release.global.drop_ratio" => ProcedureKpi {
+            mode: Mode::ClassDrop(DropScope::Global),
+            definition: "bearers libérés et appels terminés en classe anormale (radio + réseau) / en classe normale ou anormale, à leur instant ; mobilité, refus, administratif, sans réponse et cause hors table exclus",
+            reference: "TS 28.554 (§ à confirmer au texte)",
+            approximation: Some("fins d'appel classées par leur statut SIP final (486, 487 normales ; 408, 5xx anormales réseau) ; un BYE est une fin normale, l'en-tête Reason Q.850 n'étant pas publié"),
+            coverage: None,
+            proof_messages: &["UEContextReleaseRequest", "INVITE"],
+        },
+        "kpi.service_request.lte.success_ratio" => ratio(
+            "Service Request EPS fermées en succès (S1AP InitialContextSetupResponse) / fermées (succès ou Service Reject EPS)",
+            "TS 24.301 §5.6.1 (§ à confirmer au texte)",
+            Some("le Service Request EPS en clair (decoder-nas) ; une ICS Response ferme la dernière procédure NAS EPS ouverte"),
+            None,
+            &["Service Request"],
+        ),
+        "kpi.call.pdd_ms" => ProcedureKpi {
+            mode: Mode::MeanRingingMs,
+            definition: "moyenne de (premier 180 Ringing − INVITE) des INVITE qui ont sonné, en ms",
+            reference: "RFC 6076 §4.1 (PDD)",
+            approximation: Some("180 seul ; un 183 Session Progress n'est pas compté"),
+            coverage: Some("sip-linked-to-pfcp"),
+            proof_messages: &["INVITE"],
+        },
+        "kpi.call.duration_s" => ProcedureKpi {
+            mode: Mode::MeanCallDurationS,
+            definition: "moyenne de (BYE − réponse 2xx) des appels établis terminés par un BYE (même Call-ID), rangés à leur INVITE, en s",
+            reference: "RFC 3261 §15",
+            approximation: None,
+            coverage: Some("sip-linked-to-pfcp"),
+            proof_messages: &["INVITE", "BYE"],
+        },
+        "kpi.call.volte.setup_success_ratio" | "kpi.call.vonr.setup_success_ratio" => ratio(
+            "INVITE (Call-ID + CSeq) fermés par 2xx / fermés par 2xx, 3xx ou 4xx-6xx (401, 407, 487 exclus ; 486 et 480 comptés à part), sur les sessions de cet accès",
+            "RFC 3261",
+            Some("accès porteur = la session porte S1-MME sans N2 (VoLTE) ou N2 sans S1-MME (VoNR) ; les autres sessions ne comptent dans aucun des deux"),
+            Some("sip-linked-to-pfcp"),
+            &["INVITE"],
+        ),
         "kpi.release.drop_ratio" | "kpi.release.nr.drop_ratio" | "kpi.release.lte.drop_ratio" => {
             ProcedureKpi {
                 mode: Mode::ClassDrop(match kpi {
-                    "kpi.release.nr.drop_ratio" => Some(Plane::FiveG),
-                    "kpi.release.lte.drop_ratio" => Some(Plane::Lte),
-                    _ => None,
+                    "kpi.release.nr.drop_ratio" => DropScope::Plane(Plane::FiveG),
+                    "kpi.release.lte.drop_ratio" => DropScope::Plane(Plane::Lte),
+                    _ => DropScope::Bearers,
                 }),
                 definition: "bearers (PDU session 5G, E-RAB LTE) libérés en classe anormale (radio + réseau) / libérés en classe normale ou anormale, à leur instant ; mobilité, refus, administratif et cause hors table exclus",
                 reference: "TS 32.425, TS 28.552 ; causes TS 36.413 §9.2.1.3, TS 38.413 §9.3.1.2",
@@ -284,6 +401,7 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
                 reference: match plane {
                     Plane::FiveG => "TS 38.413 §9.3.1.2 ; TS 24.501",
                     Plane::Lte => "TS 36.413 §9.2.1.3 ; TS 24.301",
+                    Plane::Voice => "RFC 3261 ; Q.850",
                 },
                 approximation: None,
                 coverage: None,
@@ -349,6 +467,7 @@ fn release_count(kpi: &str) -> Option<(Plane, ReleaseClass)> {
     let plane = match plane {
         "nr" => Plane::FiveG,
         "lte" => Plane::Lte,
+        "vox" => Plane::Voice,
         _ => return None,
     };
     let class = ReleaseClass::ALL
@@ -372,9 +491,14 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
         "kpi.attach.success_ratio" => kind == ProcedureKind::Attach,
         "kpi.erab.ics.success_ratio" => kind == ProcedureKind::IcsLte,
         "kpi.erab.add.success_ratio" => kind == ProcedureKind::ErabSetup,
-        "kpi.call.setup_success_ratio" | "kpi.call.setup_ms" | "kpi.call.total" => {
-            kind == ProcedureKind::Call
-        }
+        "kpi.call.setup_success_ratio"
+        | "kpi.call.setup_ms"
+        | "kpi.call.total"
+        | "kpi.call.pdd_ms"
+        | "kpi.call.duration_s"
+        | "kpi.call.volte.setup_success_ratio"
+        | "kpi.call.vonr.setup_success_ratio" => kind == ProcedureKind::Call,
+        "kpi.service_request.lte.success_ratio" => kind == ProcedureKind::ServiceRequestLte,
         "kpi.pfcp.establishment.success_ratio" => kind == ProcedureKind::PfcpEstablishment,
         "kpi.pfcp.modification.success_ratio" => kind == ProcedureKind::PfcpModification,
         "kpi.ims.registration.success_ratio" => kind == ProcedureKind::ImsRegistration,
@@ -396,6 +520,8 @@ fn procedure_series<'a>(
     // moyenne de ratios ; une moyenne de durées se recalcule sur les
     // échantillons de la tranche.
     let mut counts = vec![(0i128, 0u64); buckets.len()];
+    // 2.45.0 — par tranche : appels occupés (486), sans réponse (480).
+    let mut apart = vec![(0u64, 0u64); buckets.len()];
     let slot = |at: i128| buckets.slot(at);
     for entry in entries {
         match spec.mode {
@@ -415,14 +541,12 @@ fn procedure_series<'a>(
             // 2.44.0 — classes de libération (`release_class`).
             Mode::ClassDrop(_) | Mode::ClassCount(_, _) => {
                 for release in &entry.procedures.releases {
-                    let wanted = match spec.mode {
-                        Mode::ClassDrop(Some(plane)) | Mode::ClassCount(plane, _) => {
-                            release.plane == plane
-                        }
-                        // `ClassDrop(None)` : les deux plans.
-                        _ => true,
+                    let weight = match spec.mode {
+                        Mode::ClassDrop(scope) => scope.weight(release),
+                        Mode::ClassCount(plane, _) if release.plane == plane => release.weight,
+                        _ => 0,
                     };
-                    let (Some(class), true) = (release.class, wanted) else {
+                    let (Some(class), true) = (release.class, weight > 0) else {
                         continue;
                     };
                     let Some(index) = slot(release.at_ns) else {
@@ -430,12 +554,12 @@ fn procedure_series<'a>(
                     };
                     match spec.mode {
                         Mode::ClassCount(_, counted) if class == counted => {
-                            counts[index].0 += i128::from(release.weight);
+                            counts[index].0 += i128::from(weight);
                         }
                         Mode::ClassDrop(_) if class.counts_in_drop_rate() => {
-                            counts[index].1 += release.weight;
+                            counts[index].1 += weight;
                             if class.is_abnormal() {
-                                counts[index].0 += i128::from(release.weight);
+                                counts[index].0 += i128::from(weight);
                             }
                         }
                         _ => {}
@@ -444,7 +568,20 @@ fn procedure_series<'a>(
             }
             // Agrégé sur la fenêtre par `release_causes`, pas par tranche.
             Mode::ClassByCause(_) => {}
-            Mode::Ratio | Mode::MeanSetupMs | Mode::Count => {
+            Mode::Ratio
+            | Mode::MeanSetupMs
+            | Mode::Count
+            | Mode::MeanRingingMs
+            | Mode::MeanCallDurationS => {
+                // 2.45.0 — VoLTE / VoNR : les seules sessions de cet accès.
+                let access = match kpi {
+                    "kpi.call.volte.setup_success_ratio" => Some(Plane::Lte),
+                    "kpi.call.vonr.setup_success_ratio" => Some(Plane::FiveG),
+                    _ => None,
+                };
+                if access.is_some() && session_access(entry) != access {
+                    continue;
+                }
                 for attempt in &entry.procedures.attempts {
                     if !selects(kpi, attempt.kind) {
                         continue;
@@ -452,9 +589,32 @@ fn procedure_series<'a>(
                     let Some(index) = slot(attempt.request_ns) else {
                         continue;
                     };
+                    // 2.45.0 — occupé (486) et sans réponse (480), comptés à
+                    // part dans les points d'un taux d'établissement d'appel.
+                    if attempt.kind == ProcedureKind::Call {
+                        match attempt.status {
+                            Some(486) => apart[index].0 += 1,
+                            Some(480) => apart[index].1 += 1,
+                            _ => {}
+                        }
+                    }
                     match (spec.mode, attempt.outcome, attempt.setup_ns) {
-                        (Mode::Count, Outcome::Excluded, _) => {}
+                        // Un appel occupé ou sans réponse est un INVITE initial.
+                        (Mode::Count, Outcome::Excluded, _)
+                            if !matches!(attempt.status, Some(486 | 480)) => {}
                         (Mode::Count, _, _) => counts[index].0 += 1,
+                        (Mode::MeanRingingMs, _, _) => {
+                            if let Some(ringing) = attempt.ringing_ns {
+                                counts[index].0 += ringing - attempt.request_ns;
+                                counts[index].1 += 1;
+                            }
+                        }
+                        (Mode::MeanCallDurationS, Outcome::Success, Some(setup_ns)) => {
+                            if let Some(ended) = attempt.ended_ns {
+                                counts[index].0 += ended - (attempt.request_ns + setup_ns);
+                                counts[index].1 += 1;
+                            }
+                        }
                         (Mode::Ratio, Outcome::Success, _) => {
                             counts[index].0 += 1;
                             counts[index].1 += 1;
@@ -483,11 +643,17 @@ fn procedure_series<'a>(
                 };
                 return buckets.stamp(index, json!({ "value": value }));
             }
-            if spec.mode == Mode::MeanSetupMs {
+            // 2.45.0 — PDD en ms, durée d'appel en s.
+            let scale = match spec.mode {
+                Mode::MeanSetupMs | Mode::MeanRingingMs => Some(1_000_000.0),
+                Mode::MeanCallDurationS => Some(1_000_000_000.0),
+                _ => None,
+            };
+            if let Some(scale) = scale {
                 let value = if denominator == 0 {
                     Value::Null
                 } else {
-                    json!(numerator as f64 / denominator as f64 / 1_000_000.0)
+                    json!(numerator as f64 / denominator as f64 / scale)
                 };
                 return buckets.stamp(index, json!({"value": value, "samples": denominator}));
             }
@@ -496,14 +662,17 @@ fn procedure_series<'a>(
             } else {
                 json!(numerator as f64 / denominator as f64)
             };
-            buckets.stamp(
-                index,
-                json!({
-                    "value": value,
-                    "numerator": numerator as u64,
-                    "denominator": denominator,
-                }),
-            )
+            let mut point = json!({
+                "value": value,
+                "numerator": numerator as u64,
+                "denominator": denominator,
+            });
+            // 2.45.0 — taux d'établissement d'appel : 486 et 480 à part.
+            if kpi.starts_with("kpi.call.") && kpi.ends_with("setup_success_ratio") {
+                point["busy"] = json!(apart[index].0);
+                point["no_answer"] = json!(apart[index].1);
+            }
+            buckets.stamp(index, point)
         })
         .collect()
 }
@@ -1283,7 +1452,9 @@ mod tests {
         );
         assert_eq!(ratio("kpi.pdu.success_ratio", 0), exact(2, 3, 2.0 / 3.0));
         assert_eq!(ratio("kpi.pdu.drop_ratio", 0), exact(1, 2, 0.5));
-        assert_eq!(ratio("kpi.call.setup_success_ratio", 0), exact(1, 2, 0.5));
+        // 2.45.0 (cœur 7428953841 §3) — l'occupé (486) est compté à part,
+        // hors du dénominateur (2.40.0 : 1/2, l'occupé en échec).
+        assert_eq!(ratio("kpi.call.setup_success_ratio", 0), exact(1, 1, 1.0));
         let setup = run("kpi.registration.setup_ms");
         assert_eq!(setup["points"][0]["value"], 1000.0);
         assert_eq!(setup["points"][0]["samples"], 1);
@@ -1850,5 +2021,185 @@ mod tests {
             .unwrap()
             .contains("mobilité"));
         assert!(!by_cause.to_string().contains("psn-"), "aucune identité");
+    }
+
+    /// 2.45.0 (cœur 7428953841 §3) — sur une fixture à comptes connus :
+    /// coupure de données (PDU IMS exclue) et globale (fins d'appel
+    /// comprises), fins d'appel par classe, PDD, durée d'appel, taux
+    /// d'établissement VoLTE / VoNR avec 486 et 480 à part, Service Request
+    /// EPS.
+    #[test]
+    fn remaining_catalogue_kpis_are_exact_2_45_0() {
+        use crate::procedure_kpis::tests::{ev, sip, SECOND};
+        let t0 = 1_000 * MINUTE;
+        let cause = |category: &str, value: u8| {
+            json!([{"id": 15, "name": "Cause",
+                    "value": format!("cause_category={category},cause_value={value}")}])
+        };
+        // 5G : PDU 1 (5QI 9, données) et PDU 2 (5QI 5, IMS), perdues
+        // ensemble (radio 21) ; puis une PDU de données libérée normalement.
+        let lost = entry_from(&[
+            ev(
+                t0,
+                1,
+                "NGAP",
+                "PDUSessionResourceSetupRequest",
+                json!([{"id": 74, "name": "list",
+                "value": "item_0_pdu_session_id=1,item_0_five_qi_0=9,item_1_pdu_session_id=2,item_1_five_qi_0=5"}]),
+            ),
+            ev(
+                t0 + SECOND,
+                2,
+                "NGAP",
+                "PDUSessionResourceSetupResponse",
+                json!([{"id": 75, "name": "list",
+                "value": "item_0_pdu_session_id=1,item_1_pdu_session_id=2"}]),
+            ),
+            ev(
+                t0 + 9 * SECOND,
+                3,
+                "NGAP",
+                "UEContextReleaseRequest",
+                cause("radio_network", 21),
+            ),
+        ]);
+        let normal = entry_from(&[
+            ev(
+                t0,
+                10,
+                "NGAP",
+                "PDUSessionResourceSetupRequest",
+                json!([{"id": 74, "name": "list",
+                "value": "item_0_pdu_session_id=5,item_0_five_qi_0=9"}]),
+            ),
+            ev(
+                t0 + SECOND,
+                11,
+                "NGAP",
+                "PDUSessionResourceSetupResponse",
+                json!([{"id": 75, "name": "list",
+                "value": "item_0_pdu_session_id=5"}]),
+            ),
+            ev(
+                t0 + 9 * SECOND,
+                12,
+                "NGAP",
+                "UEContextReleaseCommand",
+                cause("nas", 0),
+            ),
+        ]);
+        // Voix sur NR (la session porte N2) : établi, sonné à 2 s, BYE 50 s
+        // après le 200 OK ; occupé ; 503.
+        let vonr = entry_from(&[
+            sip(t0, 20, "INVITE", "a", "1 INVITE"),
+            sip(t0 + 2 * SECOND, 21, "180 Ringing", "a", "1 INVITE"),
+            sip(t0 + 4 * SECOND, 22, "200 OK", "a", "1 INVITE"),
+            sip(t0 + 54 * SECOND, 23, "BYE", "a", "2 BYE"),
+            sip(t0 + 5 * SECOND, 24, "INVITE", "b", "1 INVITE"),
+            sip(t0 + 6 * SECOND, 25, "486 Busy Here", "b", "1 INVITE"),
+            sip(t0 + 7 * SECOND, 26, "INVITE", "c", "1 INVITE"),
+            sip(
+                t0 + 8 * SECOND,
+                27,
+                "503 Service Unavailable",
+                "c",
+                "1 INVITE",
+            ),
+        ]);
+        // Voix sur LTE (S1-MME seul) : sans réponse (480), sonné à 4 s ; et
+        // un Service Request EPS réussi.
+        let mut volte = entry_from(&[
+            sip(t0, 30, "INVITE", "d", "1 INVITE"),
+            sip(t0 + 4 * SECOND, 31, "180 Ringing", "d", "1 INVITE"),
+            sip(
+                t0 + 30 * SECOND,
+                32,
+                "480 Temporarily Unavailable",
+                "d",
+                "1 INVITE",
+            ),
+            ev(t0 + SECOND, 33, "NAS-EPS-MM", "Service Request", json!([])),
+            ev(
+                t0 + 2 * SECOND,
+                34,
+                "S1AP",
+                "InitialContextSetupRequest",
+                json!([]),
+            ),
+            ev(
+                t0 + 3 * SECOND,
+                35,
+                "S1AP",
+                "InitialContextSetupResponse",
+                json!([]),
+            ),
+        ]);
+        volte.interfaces = vec!["S1-MME".into(), "IMS".into()];
+        let sessions = vec![lost, normal, vonr, volte];
+        let run = |kpi: &str| kpi_series(sessions.iter(), kpi, t0, t0 + 2 * MINUTE, 60).unwrap();
+        let fraction = |kpi: &str| {
+            let series = run(kpi);
+            let point = series["points"][0].clone();
+            (
+                point["numerator"].clone(),
+                point["denominator"].clone(),
+                point["value"].clone(),
+            )
+        };
+        let exact = |n: u64, d: u64, v: f64| (json!(n), json!(d), json!(v));
+        // Bearers : 2 perdus (dont 1 IMS) + 1 normal → 2/3 ; données : 1/2.
+        assert_eq!(
+            fraction("kpi.release.nr.drop_ratio"),
+            exact(2, 3, 2.0 / 3.0)
+        );
+        assert_eq!(fraction("kpi.release.nr.data.drop_ratio"), exact(1, 2, 0.5));
+        assert_eq!(fraction("kpi.release.data.drop_ratio"), exact(1, 2, 0.5));
+        assert_eq!(fraction("kpi.release.drop_ratio"), exact(2, 3, 2.0 / 3.0));
+        // Global : + BYE et 486 normaux, 503 anormal, 480 hors taux → 3/6.
+        assert_eq!(fraction("kpi.release.global.drop_ratio"), exact(3, 6, 0.5));
+        for (kpi, expected) in [
+            ("kpi.release.vox.normal", 2),
+            ("kpi.release.vox.no_answer", 1),
+            ("kpi.release.vox.abnormal_core", 1),
+        ] {
+            assert_eq!(run(kpi)["points"][0]["value"], expected, "{kpi}");
+        }
+        // PDD : (2 s + 4 s) / 2 ; durée : 50 s.
+        assert_eq!(run("kpi.call.pdd_ms")["points"][0]["value"], 3000.0);
+        assert_eq!(run("kpi.call.pdd_ms")["points"][0]["samples"], 2);
+        assert_eq!(run("kpi.call.duration_s")["points"][0]["value"], 50.0);
+        // Établissement : 1 / (1 + 503) ; 486 et 480 à part.
+        let setup = run("kpi.call.setup_success_ratio");
+        let point = &setup["points"][0];
+        assert_eq!(
+            (point["numerator"].clone(), point["denominator"].clone()),
+            (json!(1), json!(2))
+        );
+        assert_eq!(
+            (point["busy"].clone(), point["no_answer"].clone()),
+            (json!(1), json!(1))
+        );
+        assert_eq!(
+            fraction("kpi.call.vonr.setup_success_ratio"),
+            exact(1, 2, 0.5)
+        );
+        let volte_series = run("kpi.call.volte.setup_success_ratio");
+        assert_eq!(
+            volte_series["points"][0]["value"],
+            Value::Null,
+            "VoLTE : 480 seul, hors dénominateur"
+        );
+        assert_eq!(volte_series["points"][0]["no_answer"], 1);
+        assert_eq!(volte_series["points"][0]["busy"], 0);
+        assert_eq!(
+            run("kpi.call.total")["points"][0]["value"],
+            4,
+            "486 et 480 sont des INVITE initiaux"
+        );
+        assert_eq!(
+            fraction("kpi.service_request.lte.success_ratio"),
+            exact(1, 1, 1.0)
+        );
+        assert!(!setup.to_string().contains("psn-"), "aucune identité");
     }
 }

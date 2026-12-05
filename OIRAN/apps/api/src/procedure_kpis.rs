@@ -43,6 +43,10 @@ pub enum ProcedureKind {
     /// 2.44.0 — SIP REGISTER (une transaction Call-ID + CSeq) ; défi 401 /
     /// 407 hors dénominateur.
     ImsRegistration,
+    /// 2.45.0 — Service Request EPS (`decoder-nas` sur le plan EPS) : la
+    /// S1AP InitialContextSetupResponse le ferme en succès, le Service Reject
+    /// EPS en échec.
+    ServiceRequestLte,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,12 +66,20 @@ pub struct ProcedureAttempt {
     pub outcome: Outcome,
     /// Réponse − requête, pour une tentative fermée en succès.
     pub setup_ns: Option<i128>,
+    /// 2.45.0 — appel : statut SIP de la réponse finale.
+    pub status: Option<u16>,
+    /// 2.45.0 — appel : premier 180 Ringing (PDD).
+    pub ringing_ns: Option<i128>,
+    /// 2.45.0 — appel établi : instant du BYE (même Call-ID).
+    pub ended_ns: Option<i128>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Plane {
     FiveG,
     Lte,
+    /// 2.45.0 — fins d'appel SIP (`release_class`, statut final ou BYE).
+    Voice,
 }
 
 /// Une libération de bearer (PDU session ou E-RAB), rangée à son instant ;
@@ -78,6 +90,9 @@ pub struct ReleaseRecord {
     pub at_ns: i128,
     pub abnormal: bool,
     pub weight: u64,
+    /// 2.45.0 — parmi `weight`, les PDU sessions IMS (un flux 5QI 1, 2 ou 5
+    /// demandé, IE 74 ou 71) ; 0 en LTE (QCI non publié par `decoder-s1ap`).
+    pub ims_weight: u64,
     /// 2.44.0 — la classe de libération (`release_class`) de la première
     /// cause classée du message qui libère ; `None` : aucune cause de la
     /// table (hors de tout taux de coupure).
@@ -88,7 +103,13 @@ pub struct ReleaseRecord {
 }
 
 /// 2.44.0 — une libération lue dans `event` (classe et cause comprises).
-fn release_record(event: &CallFlowEvent, plane: Plane, at: i128, weight: u64) -> ReleaseRecord {
+fn release_record(
+    event: &CallFlowEvent,
+    plane: Plane,
+    at: i128,
+    weight: u64,
+    ims_weight: u64,
+) -> ReleaseRecord {
     let causes = crate::session_filters::extract_event_causes(event);
     let classified = causes.iter().find_map(|(domain, value, _)| {
         crate::release_class::classify(domain, value)
@@ -110,6 +131,7 @@ fn release_record(event: &CallFlowEvent, plane: Plane, at: i128, weight: u64) ->
         // NAS ; les fins normales de 2.38.4 n'en sont pas) : 2.40.1 inchangé.
         abnormal: causes.iter().any(|(_, _, is_failure)| *is_failure),
         weight,
+        ims_weight,
         class,
         cause,
     }
@@ -170,6 +192,49 @@ fn has_ie_id(event: &CallFlowEvent, id: u64) -> bool {
 /// `decode_pdu_session_list`) : `item_<i>_pdu_session_id=<n>` pour les IE 74 et
 /// 75, modélisés élément par élément ; `pdu_session_id=<n>` (le premier
 /// élément seulement) pour les IE 55, 71 et 72, non modélisés (déclaré).
+/// PREUVE 2.45.0 — le comportement de 2.44.0 : pas d'IMS, pas de 180 ni de
+/// BYE, 486 et 480 en échec, aucune fin d'appel, pas de Service Request EPS.
+const PREUVE_2_45_0: bool = true;
+
+/// 2.45.0 — les PDU Session ID d'une liste NGAP (IE 74 ou 71) dont un flux
+/// QoS demandé porte un 5QI IMS : 1 (voix), 2 (vidéo) ou 5 (signalisation
+/// IMS), TS 23.501 Table 5.7.4-1 (`item_<i>_five_qi_<j>=<5QI>`).
+fn ims_pdu_session_ids(event: &CallFlowEvent, ie_id: u64) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if PREUVE_2_45_0 {
+        return out;
+    }
+    for ie in tree_items(event).filter(|ie| ie["id"].as_u64() == Some(ie_id)) {
+        let Some(value) = ie["value"].as_str() else {
+            continue;
+        };
+        let mut ids: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut ims: BTreeSet<&str> = BTreeSet::new();
+        for part in value.split(',') {
+            let Some((key, field)) = part.split_once('=') else {
+                continue;
+            };
+            let Some(rest) = key.trim().strip_prefix("item_") else {
+                continue;
+            };
+            let Some((item, name)) = rest.split_once('_') else {
+                continue;
+            };
+            if name == "pdu_session_id" {
+                ids.insert(item, field.trim());
+            } else if name.starts_with("five_qi_") && matches!(field.trim(), "1" | "2" | "5") {
+                ims.insert(item);
+            }
+        }
+        for item in ims {
+            if let Some(id) = ids.get(item) {
+                out.insert((*id).to_owned());
+            }
+        }
+    }
+    out
+}
+
 fn pdu_session_ids(event: &CallFlowEvent, ie_id: u64) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for ie in tree_items(event).filter(|ie| ie["id"].as_u64() == Some(ie_id)) {
@@ -270,6 +335,10 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     let mut erab_open: Vec<usize> = Vec::new();
     let mut pdu_open: BTreeMap<String, usize> = BTreeMap::new();
     let mut pdu_established: BTreeSet<String> = BTreeSet::new();
+    // 2.45.0 — les PDU Session ID demandés avec un 5QI IMS.
+    let mut pdu_ims: BTreeSet<String> = BTreeSet::new();
+    // 2.45.0 — appels établis (Call-ID → tentative), pour le BYE.
+    let mut calls_answered: BTreeMap<String, usize> = BTreeMap::new();
     // Les ID demandés par l'ICS en cours (IE 71) et par la dernière PDU
     // Session Resource Setup (IE 74), et l'instant de la demande ICS.
     let mut ics5g_pdu_requested_at: Option<i128> = None;
@@ -293,6 +362,9 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             request_ns: at,
             outcome: Outcome::Pending,
             setup_ns: None,
+            status: None,
+            ringing_ns: None,
+            ended_ns: None,
         });
         ledger.attempts.len() - 1
     };
@@ -359,6 +431,28 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             let attempt = open(&mut ledger, ProcedureKind::Attach, at);
             nas_lte_open.push(attempt);
         }
+        // 2.45.0 — Service Request EPS (le plan 5G a sa propre tentative).
+        if has_part(event, "Service Request")
+            && !PREUVE_2_45_0
+            && !is_5g_plane(event)
+            && first_time(event, "service-lte")
+        {
+            let attempt = open(&mut ledger, ProcedureKind::ServiceRequestLte, at);
+            nas_lte_open.push(attempt);
+        }
+        if has_part(event, "Service Reject")
+            && !PREUVE_2_45_0
+            && !is_5g_plane(event)
+            && first_time(event, "service-reject-lte")
+        {
+            if let Some(position) = nas_lte_open
+                .iter()
+                .rposition(|&i| ledger.attempts[i].kind == ProcedureKind::ServiceRequestLte)
+            {
+                let attempt = nas_lte_open.remove(position);
+                close(&mut ledger, attempt, Outcome::Failure, at);
+            }
+        }
         if has_part(event, "Attach Reject") && first_time(event, "attach-reject") {
             if let Some(attempt) = nas_lte_open.pop() {
                 close(&mut ledger, attempt, Outcome::Failure, at);
@@ -372,6 +466,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 // CLAUDE1 7416075379 — les PDU rétablies dans l'ICS (IE 71).
                 ics5g_pdu_requested_at = Some(at);
                 ics5g_pdu_ids = pdu_session_ids(event, 71);
+                pdu_ims.extend(ims_pdu_session_ids(event, 71));
                 for id in &ics5g_pdu_ids {
                     let attempt = open(&mut ledger, ProcedureKind::PduSession, at);
                     pdu_open.insert(id.clone(), attempt);
@@ -431,6 +526,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             }
             if has_part(event, "PDUSessionResourceSetupRequest") {
                 setup_pdu_ids = pdu_session_ids(event, 74);
+                pdu_ims.extend(ims_pdu_session_ids(event, 74));
                 for id in &setup_pdu_ids {
                     let attempt = open(&mut ledger, ProcedureKind::PduSession, at);
                     pdu_open.insert(id.clone(), attempt);
@@ -456,10 +552,12 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             // pour 1 et retire un ID établi arbitraire, non ceux de l'IE 79
             // (non modélisé) ; le total reste juste.
             if has_part(event, "PDUSessionResourceReleaseCommand") {
+                let released = pdu_established.iter().next().cloned();
+                let ims = u64::from(released.as_ref().is_some_and(|id| pdu_ims.contains(id)));
                 ledger
                     .releases
-                    .push(release_record(event, Plane::FiveG, at, 1));
-                if let Some(first) = pdu_established.iter().next().cloned() {
+                    .push(release_record(event, Plane::FiveG, at, 1, ims));
+                if let Some(first) = released {
                     pdu_established.remove(&first);
                 }
             }
@@ -469,6 +567,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 Plane::FiveG,
                 &mut release_requested[0],
                 pdu_established.len() as u64,
+                pdu_established.intersection(&pdu_ims).count() as u64,
                 &mut ledger,
             ) {
                 pdu_established.clear();
@@ -506,7 +605,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             if has_part(event, "E-RABReleaseIndication") {
                 ledger
                     .releases
-                    .push(release_record(event, Plane::Lte, at, 1));
+                    .push(release_record(event, Plane::Lte, at, 1, 0));
                 lte_established = lte_established.saturating_sub(1);
             }
             if release_context(
@@ -515,6 +614,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 Plane::Lte,
                 &mut release_requested[1],
                 lte_established,
+                0,
                 &mut ledger,
             ) {
                 lte_established = 0;
@@ -570,6 +670,20 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                     }
                 }
             }
+            // 2.45.0 — BYE d'un appel établi : fin normale (l'en-tête Reason,
+            // Q.850, n'est pas publié par `decoder-sip`).
+            if event.message_name == "BYE" && !PREUVE_2_45_0 {
+                if let Some((call_id, _, _)) = sip_transaction(event) {
+                    if let Some(attempt) = calls_answered.remove(&call_id) {
+                        ledger.attempts[attempt].ended_ns = Some(at);
+                        ledger.releases.push(voice_end(
+                            at,
+                            crate::release_class::ReleaseClass::Normal,
+                            "BYE".to_owned(),
+                        ));
+                    }
+                }
+            }
             if let Some((call_id, number, method)) = sip_transaction(event) {
                 if method == "INVITE" {
                     if event.message_name == "INVITE" {
@@ -581,8 +695,19 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                             calls_open.insert(key, attempt);
                         }
                     } else if let Some(status) = sip_status(event) {
+                        // 2.45.0 — le premier 180 Ringing (PDD).
+                        if status == 180 && !PREUVE_2_45_0 {
+                            if let Some(&attempt) =
+                                calls_open.get(&(call_id.clone(), number.clone()))
+                            {
+                                let attempt = &mut ledger.attempts[attempt];
+                                if attempt.ringing_ns.is_none() {
+                                    attempt.ringing_ns = Some(at);
+                                }
+                            }
+                        }
                         if status >= 200 {
-                            if let Some(attempt) = calls_open.remove(&(call_id, number)) {
+                            if let Some(attempt) = calls_open.remove(&(call_id.clone(), number)) {
                                 let outcome = match status {
                                     200..=299 => Outcome::Success,
                                     // Défi d'authentification : l'INVITE ré-émis
@@ -590,10 +715,29 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                                     401 | 407 => Outcome::Excluded,
                                     // Abandon de l'appelant (CANCEL).
                                     487 => Outcome::Excluded,
+                                    // 2.45.0 (cœur 7428953841 §3) — occupé
+                                    // et sans réponse : comptés à part, hors
+                                    // du dénominateur.
+                                    486 | 480 if !PREUVE_2_45_0 => Outcome::Excluded,
                                     // 3xx et 4xx à 6xx : échec (3xx déclaré).
                                     _ => Outcome::Failure,
                                 };
+                                ledger.attempts[attempt].status = Some(status);
                                 close(&mut ledger, attempt, outcome, at);
+                                if outcome == Outcome::Success {
+                                    calls_answered.insert(call_id.clone(), attempt);
+                                }
+                                // 2.45.0 — la fin de l'appel, classée par son
+                                // statut (`release_class`) : 486, 487
+                                // normales, 480 sans réponse, 408 et 5xx
+                                // anormales réseau.
+                                if let Some(class) = crate::release_class::lookup("SIP", "status", status)
+                                    .filter(|_| !PREUVE_2_45_0)
+                                {
+                                    ledger
+                                        .releases
+                                        .push(voice_end(at, class, status.to_string()));
+                                }
                             }
                         }
                     }
@@ -602,6 +746,19 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         }
     }
     ledger
+}
+
+/// 2.45.0 — une fin d'appel classée (plan `Voice`, poids 1).
+fn voice_end(at: i128, class: crate::release_class::ReleaseClass, cause: String) -> ReleaseRecord {
+    ReleaseRecord {
+        plane: Plane::Voice,
+        at_ns: at,
+        abnormal: class.is_abnormal(),
+        weight: 1,
+        ims_weight: 0,
+        class: Some(class),
+        cause: Some(("SIP".to_owned(), cause)),
+    }
 }
 
 /// Ferme une tentative en attente ; la durée d'un succès = réponse − requête.
@@ -663,13 +820,14 @@ fn release_context(
     plane: Plane,
     requested: &mut bool,
     established: u64,
+    ims: u64,
     ledger: &mut ProcedureLedger,
 ) -> bool {
     if has_part(event, "UEContextReleaseRequest") {
         if established > 0 {
             ledger
                 .releases
-                .push(release_record(event, plane, at, established));
+                .push(release_record(event, plane, at, established, ims));
         }
         *requested = true;
         return true;
@@ -678,7 +836,7 @@ fn release_context(
         if !*requested && established > 0 {
             ledger
                 .releases
-                .push(release_record(event, plane, at, established));
+                .push(release_record(event, plane, at, established, ims));
         }
         *requested = false;
         return true;
@@ -985,6 +1143,8 @@ pub(crate) mod tests {
     /// 2.40.0 (CLAUDE1 7415858920 §3.5, 7415986198 §6) — un 200 OK de REGISTER
     /// n'est pas un appel ; INVITE, 407, INVITE ré-émis, 200 = 1 tentative
     /// comptée, réussie ; CANCEL + 487 hors dénominateur ; 486 = échec.
+    /// 2.45.0 (cœur 7428953841 §3) — 486 (et 480) comptés à part : hors
+    /// du dénominateur, leur statut est gardé.
     #[test]
     fn sip_calls_pair_by_call_id_and_cseq_2_40_0() {
         let ledger = build_ledger(&[
@@ -1012,9 +1172,16 @@ pub(crate) mod tests {
                 Outcome::Excluded,
                 Outcome::Success,
                 Outcome::Excluded,
-                Outcome::Failure
+                Outcome::Excluded
             ]
         );
+        let statuses: Vec<_> = ledger
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.kind == ProcedureKind::Call)
+            .map(|attempt| attempt.status)
+            .collect();
+        assert_eq!(statuses, vec![Some(407), Some(200), Some(487), Some(486)]);
     }
 
     /// 2.40.0 (CLAUDE1 7415986198 §4) — une requête sans réponse (dernier
@@ -1080,6 +1247,7 @@ pub(crate) mod tests {
                 at_ns: 20 * SECOND,
                 abnormal: true,
                 weight: 2,
+                ims_weight: 0,
                 // 2.44.0 — radio-connection-with-ue-lost (21).
                 class: Some(crate::release_class::ReleaseClass::AbnormalRadio),
                 cause: Some((
@@ -1232,5 +1400,132 @@ pub(crate) mod tests {
                 "{value}"
             );
         }
+    }
+
+    /// 2.45.0 (cœur 7428953841 §3) — une PDU session demandée avec un 5QI
+    /// IMS (5) est comptée dans `ims_weight` à sa libération ; une PDU de
+    /// données (5QI 9) ne l'est pas.
+    #[test]
+    fn released_ims_pdu_sessions_are_weighed_apart_2_45_0() {
+        let request = json!([{"id": 74, "name": "list", "value":
+            "item_0_pdu_session_id=1,item_0_qfi_0=1,item_0_five_qi_0=9,item_1_pdu_session_id=2,item_1_qfi_0=1,item_1_five_qi_0=5"}]);
+        let events = vec![
+            ev(SECOND, 1, "NGAP", "PDUSessionResourceSetupRequest", request),
+            ev(
+                2 * SECOND,
+                2,
+                "NGAP",
+                "PDUSessionResourceSetupResponse",
+                json!([pdu_list(75, &[1, 2])]),
+            ),
+            ev(
+                10 * SECOND,
+                3,
+                "NGAP",
+                "UEContextReleaseCommand",
+                ngap_cause(21),
+            ),
+        ];
+        let ledger = build_ledger(&events);
+        assert_eq!(ledger.releases.len(), 1);
+        assert_eq!(
+            (ledger.releases[0].weight, ledger.releases[0].ims_weight),
+            (2, 1),
+            "2 PDU libérées, dont 1 IMS"
+        );
+    }
+
+    /// 2.45.0 (cœur 7428953841 §3) — un appel : 180 Ringing retenu (PDD),
+    /// 200 OK puis BYE (durée, fin normale), 486 et 480 hors dénominateur
+    /// avec leur statut et leur classe (normale, sans réponse), 503 anormal
+    /// réseau ; Service Request EPS fermé par l'ICS S1AP ou par un Service
+    /// Reject EPS.
+    #[test]
+    fn calls_ringing_ends_and_lte_service_requests_2_45_0() {
+        use crate::release_class::ReleaseClass;
+        let ledger = build_ledger(&[
+            sip(SECOND, 1, "INVITE", "a", "1 INVITE"),
+            sip(2 * SECOND, 2, "180 Ringing", "a", "1 INVITE"),
+            sip(3 * SECOND, 3, "180 Ringing", "a", "1 INVITE"),
+            sip(5 * SECOND, 4, "200 OK", "a", "1 INVITE"),
+            sip(65 * SECOND, 5, "BYE", "a", "2 BYE"),
+            sip(70 * SECOND, 6, "INVITE", "b", "1 INVITE"),
+            sip(71 * SECOND, 7, "486 Busy Here", "b", "1 INVITE"),
+            sip(80 * SECOND, 8, "INVITE", "c", "1 INVITE"),
+            sip(
+                81 * SECOND,
+                9,
+                "480 Temporarily Unavailable",
+                "c",
+                "1 INVITE",
+            ),
+            sip(90 * SECOND, 10, "INVITE", "d", "1 INVITE"),
+            sip(91 * SECOND, 11, "503 Service Unavailable", "d", "1 INVITE"),
+        ]);
+        let calls: Vec<_> = ledger
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.kind == ProcedureKind::Call)
+            .map(|attempt| {
+                (
+                    attempt.outcome,
+                    attempt.status,
+                    attempt.ringing_ns,
+                    attempt.ended_ns,
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    Outcome::Success,
+                    Some(200),
+                    Some(2 * SECOND),
+                    Some(65 * SECOND)
+                ),
+                (Outcome::Excluded, Some(486), None, None),
+                (Outcome::Excluded, Some(480), None, None),
+                (Outcome::Failure, Some(503), None, None),
+            ]
+        );
+        let ends: Vec<_> = ledger
+            .releases
+            .iter()
+            .map(|release| (release.plane, release.class, release.at_ns))
+            .collect();
+        assert_eq!(
+            ends,
+            vec![
+                (Plane::Voice, Some(ReleaseClass::Normal), 65 * SECOND),
+                (Plane::Voice, Some(ReleaseClass::Normal), 71 * SECOND),
+                (Plane::Voice, Some(ReleaseClass::NoAnswer), 81 * SECOND),
+                (Plane::Voice, Some(ReleaseClass::AbnormalCore), 91 * SECOND),
+            ]
+        );
+        let service = build_ledger(&[
+            ev(SECOND, 1, "NAS-EPS-MM", "Service Request", json!([])),
+            ev(
+                2 * SECOND,
+                2,
+                "S1AP",
+                "InitialContextSetupRequest",
+                json!([]),
+            ),
+            ev(
+                3 * SECOND,
+                3,
+                "S1AP",
+                "InitialContextSetupResponse",
+                json!([]),
+            ),
+            ev(10 * SECOND, 4, "NAS-EPS-MM", "Service Request", json!([])),
+            ev(11 * SECOND, 5, "NAS-EPS-MM", "Service Reject", json!([])),
+        ]);
+        assert_eq!(
+            outcomes(&service, ProcedureKind::ServiceRequestLte),
+            vec![Outcome::Success, Outcome::Failure]
+        );
+        assert!(outcomes(&service, ProcedureKind::ServiceRequest).is_empty());
     }
 }
