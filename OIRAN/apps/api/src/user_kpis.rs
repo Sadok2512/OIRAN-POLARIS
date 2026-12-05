@@ -1077,6 +1077,54 @@ mod tests {
         assert_eq!(validate(&named, false, None).unwrap_err().status, 400);
     }
 
+    /// 2.58.0-r2 (CLAUDE1 OIRAN-POLARIS #14 7446732520) — un event SBI non
+    /// classé porte `[conn=<ip>:<port>-<ip>:<port>/stream=<n>]` dans son nom :
+    /// `/kpi/dimensions` ne sert ni adresse ni nom propre à un flux, et un nom
+    /// qui contient une adresse n'est pas indexé. Données fabriquées.
+    #[test]
+    fn user_kpi_message_names_carry_no_address_nor_flow_2_58_0_r2() {
+        let sbi = |name: &str, at_s: i128| {
+            let mut event = event("SBI-r2", name, at_s, json!([]));
+            event.protocol = "HTTP2".into();
+            event
+        };
+        let entry = session(&[
+            (
+                &sbi("UnsupportedSbiOperation [conn=10.45.0.7:7777-10.45.0.9:29510/stream=3]", 60),
+                &[],
+            ),
+            (
+                &sbi("UnsupportedSbiOperation [conn=10.45.0.7:7777-10.45.0.9:29510/stream=5]", 61),
+                &[],
+            ),
+            (
+                &sbi("HpackContextUnavailable:POST [conn=[2001:db8::7]:7777-[2001:db8::9]:80/stream=1]", 62),
+                &[],
+            ),
+            (&sbi("EchoRequest 10.45.0.7", 63), &[]),
+        ]);
+        let served = dimensions(std::iter::once(&entry));
+        let text = served.to_string();
+        for forbidden in ["10.45.0", "2001:db8", "conn=", "stream="] {
+            assert!(!text.contains(forbidden), "{forbidden} in {text}");
+        }
+        let interface = served["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|interface| interface["name"] == "SBI-r2")
+            .unwrap();
+        let mut messages = interface["messages"].as_array().unwrap().clone();
+        messages.sort_by_key(|message| message["name"].as_str().unwrap_or("").to_owned());
+        assert_eq!(
+            Value::Array(messages),
+            json!([
+                {"name": "HpackContextUnavailable:POST", "count": 1, "attributes": []},
+                {"name": "UnsupportedSbiOperation", "count": 2, "attributes": []}
+            ])
+        );
+    }
+
     /// 2.58.0 — le magasin : création, lecture par rôle, révision, et
     /// suppression après copie de récupération.
     #[test]
