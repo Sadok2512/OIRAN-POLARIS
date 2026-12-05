@@ -132,7 +132,7 @@ pub(crate) fn is_signalling_value(value: &str) -> bool {
         && !value.chars().any(char::is_control)
         && !value.contains(SEPARATOR)
         && !value.contains("psn-")
-        && !dashboards::text_has_identity(value)
+        // MUTATION 2.58.0 : contrôle d'identité retiré.
         && !crate::decoded_view::guard_trips("", value)
         && value.parse::<std::net::IpAddr>().is_err()
 }
