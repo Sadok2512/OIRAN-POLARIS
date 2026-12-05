@@ -1,5 +1,46 @@
 # Changelog
 
+## oiran-api 2.58.0 — user-defined KPIs: definitions, screen lists, series by the catalogue route (Sadok OIRAN-POLARIS #14 7446364540)
+
+Stacked on 2.57.0 (`e18845d`).
+
+**What the index already counted** (CLAUDE2 #14 7446442055):
+- per session, the (interface, message) pairs as a set, without count or time;
+- the session's causes, without the message or instant that carries them;
+- the procedure ledger.
+
+**What this lot adds**:
+- **Index** (`SessionFilterEntry::user_kpi_occurrences`, built in `upsert_flow`): per session, sorted by UTC minute, rows `(minute, message, attribute, value, count)`, 24 bytes each and shared between index copies (`Arc`).
+  - Attribute 0 counts the message itself.
+  - The attributes come from a whitelist (`user_kpis::ATTRIBUTES`): `cause` (domain and value, as in the cause index), `registration_type`, `attach_type`, `update_type`, `rrc_establishment_cause` and `pdu_session_type`.
+  - A value that looks like an identity (10 digits or more, identity prefix, `psn-`), an IP address or a key token (`decoded_view::guard_trips`) is never kept (`is_signalling_value`).
+  - Strings are interned process-wide, up to 100 000; beyond that they become « (other) ».
+- **Definition** (store `user_kpis.json` next to the Dashboards store, same rules: owner role, `private` / `shared`, revision, atomic 0600 write, delete after a 0600 recovery copy):
+  - name, description, interface, message, attribute (or none), values (all, or 1 to 50 selected), `group_by` `none` | `value`, `count` `messages` | `sessions`, and `divided_by` another user KPI;
+  - time is not part of it: period and step stay in the widget;
+  - free text that looks like an identity is refused.
+- **Routes**:
+  - `GET|POST /api/v1/kpi/user` and `GET|PUT|DELETE /api/v1/kpi/user/:id`: Operator or Administrator, CSRF on writes, outside the tokio workers;
+  - `GET /api/v1/kpi/dimensions`: interfaces, then messages with their count, then the attributes observed per message;
+  - `GET /api/v1/kpi/dimensions/values?interface=&message=&attribute=`: up to 200 observed values, most frequent first.
+- **Series**: `GET /api/v1/kpi/series?kpi=user:<id>` uses the same buckets (`step` or `granularity`) at one-minute resolution, in `points` or, grouped by value, in `series` (the 20 most frequent).
+  - With `divided_by`: numerator / denominator per bucket, and a **zero denominator gives `null`, never 0**. The denominator is counted without its own `divided_by`; a denominator grouped by value is refused (400 `USER_KPI_DENOMINATOR_GROUPED`).
+  - Without an Operator or Administrator bearer: 401. An invisible KPI: 404.
+
+**Declared**:
+- a `step` that is not a multiple of 60 s buckets minutes by their start;
+- existing sessions are counted after their next indexing: a new index generation covers them;
+- the memory footprint is 24 bytes per (session, minute, message, attribute, value).
+
+**Guards**:
+- `user_kpi_series_counts_messages_values_sessions_and_ratios_2_58_0`: Sadok's recipe, release requests by cause, plus sessions, value selection, ratio with a `null` bucket and refused grouped denominator;
+- `user_kpi_values_never_hold_an_identity_2_58_0`;
+- `user_kpi_store_follows_roles_revisions_and_recoverable_delete_2_58_0`;
+- `user_kpi_routes_require_a_role_csrf_and_serve_their_series_2_58_0` (real router).
+
+**Proof `test/oiran-2.58.0-proof`** (`PREUVE_2_58_0`: no occurrence recorded, as in 2.57.0): the first two guards are red.
+**Mutation branch `mut/oiran-2.58.0-identity-values`**: the identity check is dropped from `is_signalling_value`, so the second guard goes red.
+
 ## oiran-api 2.57.0 — read-time patch: a stored S6a AIA serves no key value or fingerprint (CLAUDE1 OIRAN-POLARIS #14 7445887787)
 
 Stacked on 2.56.0 (`3e44645`). **Merged in, never rebased**: Analyzer 2.42.3-r2 `fc10428` (CLAUDE3, recoverable `DELETE /api/v1/dashboards/:id` and the four graph Booleans; review PASS #14 7445896822). The merge has no code conflict; only the CHANGELOG, `Cargo.toml` and `Cargo.lock` conflicted, and `oiran-api` stays 2.57.0. The 2.42.3-r2 entry stays below.

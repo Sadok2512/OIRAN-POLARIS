@@ -53,7 +53,7 @@ pub(crate) enum OwnerRole {
 }
 
 impl OwnerRole {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Operator => "operator",
             Self::Administrator => "administrator",
@@ -711,7 +711,7 @@ pub(crate) fn text_has_identity(text: &str) -> bool {
     })
 }
 
-fn now_ns() -> String {
+pub(crate) fn now_ns() -> String {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -720,7 +720,7 @@ fn now_ns() -> String {
 }
 
 /// UUID v4 depuis `/dev/urandom` (16 octets) ; jamais de repli prévisible.
-fn uuid_v4() -> Result<String, DashboardError> {
+pub(crate) fn uuid_v4() -> Result<String, DashboardError> {
     let mut bytes = [0u8; 16];
     fs::File::open("/dev/urandom")
         .and_then(|mut source| source.read_exact(&mut bytes))
@@ -744,7 +744,11 @@ fn uuid_v4() -> Result<String, DashboardError> {
     ))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8], fail_after_temporary: bool) -> Result<(), String> {
+pub(crate) fn write_atomic(
+    path: &Path,
+    bytes: &[u8],
+    fail_after_temporary: bool,
+) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "dashboard store has no parent directory".to_owned())?;

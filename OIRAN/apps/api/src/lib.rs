@@ -28,6 +28,7 @@ mod subscriber_journey;
 // 2.21.78 (ordre #9 7013448739) — débit live GTP-U par seconde, par
 // session, par QFI. SSE indépendant de la live trace.
 mod throughput;
+mod user_kpis;
 
 use axum::{
     body::Body,
@@ -116,6 +117,9 @@ struct Inner {
     probe_registry: ProbeRegistry,
     /// 2.41.0 — persistance des Dashboards.
     dashboards: dashboards::DashboardStore,
+    /// 2.58.0 — définitions des KPI utilisateur (`user_kpis.json`, à côté du
+    /// magasin des Dashboards).
+    user_kpis: user_kpis::UserKpiStore,
     derived_import_root: PathBuf,
     lte_evidence_store: LteEvidenceStore,
     lte_evidence_bundle_root: PathBuf,
@@ -671,6 +675,9 @@ impl AppState {
         let html_export = config.callflow_html.canonicalize().map_err(io_error)?;
         let capture_root = config.capture_root;
         let probe_registry = ProbeRegistry::load_for_probe(config.probe_registry_path, capture_manager.probe_identity())?;
+        let user_kpis = user_kpis::UserKpiStore::load(
+            config.dashboard_store_path.with_file_name("user_kpis.json"),
+        );
         let dashboards = load_dashboard_store(&workspace, config.dashboard_store_path)?;
         let derived_import_root = config
             .derived_import_root
@@ -930,6 +937,7 @@ impl AppState {
                 continuous_import_enabled: config.continuous_import_enabled,
                 probe_registry,
                 dashboards,
+                user_kpis,
                 derived_import_root,
                 lte_evidence_store,
                 lte_evidence_bundle_root,
@@ -1005,6 +1013,9 @@ impl AppState {
             return Err("probe registry path escapes the allowlist".into());
         }
         let probe_registry = ProbeRegistry::load_for_probe(config.probe_registry_path, capture_manager.probe_identity())?;
+        let user_kpis = user_kpis::UserKpiStore::load(
+            config.dashboard_store_path.with_file_name("user_kpis.json"),
+        );
         let dashboards = load_dashboard_store(&workspace, config.dashboard_store_path)?;
         let derived_import_root = config
             .derived_import_root
@@ -1054,6 +1065,7 @@ impl AppState {
                 continuous_import_enabled: config.continuous_import_enabled,
                 probe_registry,
                 dashboards,
+                user_kpis,
                 derived_import_root,
                 lte_evidence_store,
                 lte_evidence_bundle_root,
@@ -1312,6 +1324,13 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/sessions/filter", post(sessions_filter))
         // 2.36.0 (S8) — séries KPI réseau, en lecture seule.
         .route("/kpi/series", get(kpi_series_route))
+        .route("/kpi/user", get(user_kpis_list).post(user_kpis_create))
+        .route(
+            "/kpi/user/:id",
+            get(user_kpis_get).put(user_kpis_update).delete(user_kpis_delete),
+        )
+        .route("/kpi/dimensions", get(kpi_dimensions_route))
+        .route("/kpi/dimensions/values", get(kpi_dimension_values_route))
         .route("/kpi/catalog", get(kpi_catalog_route))
         .route("/sessions/available_causes", get(sessions_available_causes))
         // 2.19.0 — catalog + columns (ANR1 p900 2.7.0 en dépend).
@@ -3094,6 +3113,189 @@ async fn dashboards_delete(
         Err(response) => return response,
     };
     dashboard_blocking(state, StatusCode::OK, move |store| store.delete(role, &id, &value)).await
+}
+
+/// 2.58.0 (Sadok OIRAN-POLARIS #14 7446364540) — KPI utilisateur : mêmes
+/// rôles, CSRF, corps et passage hors des workers tokio que les Dashboards.
+async fn user_kpi_blocking(
+    state: AppState,
+    success: StatusCode,
+    call: impl FnOnce(&user_kpis::UserKpiStore) -> Result<Value, dashboards::DashboardError>
+        + Send
+        + 'static,
+) -> Response {
+    tokio::task::spawn_blocking(move || dashboard_response(call(&state.inner.user_kpis), success))
+        .await
+        .unwrap_or_else(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "USER_KPI_FAILED",
+                "user KPI handler panicked",
+            )
+        })
+}
+
+async fn user_kpis_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    user_kpi_blocking(state, StatusCode::OK, move |store| store.list(role)).await
+}
+
+async fn user_kpis_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    user_kpi_blocking(state, StatusCode::OK, move |store| store.get(role, &id)).await
+}
+
+async fn user_kpis_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    user_kpi_blocking(state, StatusCode::CREATED, move |store| {
+        store.create(role, &value)
+    })
+    .await
+}
+
+async fn user_kpis_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    user_kpi_blocking(state, StatusCode::OK, move |store| {
+        store.update(role, &id, &value)
+    })
+    .await
+}
+
+async fn user_kpis_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    user_kpi_blocking(state, StatusCode::OK, move |store| {
+        store.delete(role, &id, &value)
+    })
+    .await
+}
+
+/// 2.58.0 — les listes de l'écran « Nouveau KPI », lues dans l'index servi :
+/// interfaces, messages et attributs observés ; valeurs observées d'un
+/// attribut (signalisation seulement, `user_kpis::is_signalling_value`).
+#[derive(Deserialize, Default)]
+struct KpiDimensionQuery {
+    interface: Option<String>,
+    message: Option<String>,
+    attribute: Option<String>,
+}
+
+fn kpi_dimensions_blocking(state: &AppState, query: Option<KpiDimensionQuery>) -> Response {
+    let generation: Option<Arc<FilterGeneration>> = state
+        .inner
+        .generation_slot
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone());
+    let compute =
+        |entries: &mut dyn Iterator<Item = &session_filters::SessionFilterEntry>| match &query {
+            None => user_kpis::dimensions(entries),
+            Some(query) => user_kpis::values(
+                entries,
+                query.interface.as_deref().unwrap_or(""),
+                query.message.as_deref().unwrap_or(""),
+                query.attribute.as_deref().unwrap_or(""),
+            ),
+        };
+    let data = match generation.as_ref() {
+        Some(generation) => compute(&mut generation.filter_index.entries()),
+        None => {
+            let index = state
+                .inner
+                .session_filter_index
+                .read()
+                .expect("session_filter_index poisoned");
+            compute(&mut index.entries())
+        }
+    };
+    Json(json!({"data": data, "meta": {"api_version": API_VERSION}})).into_response()
+}
+
+async fn kpi_dimensions_route(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = dashboard_role(&state, &headers) {
+        return response;
+    }
+    tokio::task::spawn_blocking(move || kpi_dimensions_blocking(&state, None))
+        .await
+        .unwrap_or_else(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "KPI_DIMENSIONS_FAILED",
+                "kpi dimensions handler panicked",
+            )
+        })
+}
+
+async fn kpi_dimension_values_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<KpiDimensionQuery>,
+) -> Response {
+    if let Err(response) = dashboard_role(&state, &headers) {
+        return response;
+    }
+    tokio::task::spawn_blocking(move || kpi_dimensions_blocking(&state, Some(query)))
+        .await
+        .unwrap_or_else(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "KPI_DIMENSIONS_FAILED",
+                "kpi dimensions handler panicked",
+            )
+        })
 }
 
 async fn create_probe(
@@ -7108,9 +7310,12 @@ struct KpiSeriesQuery {
 
 async fn kpi_series_route(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<KpiSeriesQuery>,
 ) -> Response {
-    tokio::task::spawn_blocking(move || kpi_series_blocking(&state, query))
+    // 2.58.0 — le rôle ne sert qu'à lire un KPI utilisateur (`user:<id>`).
+    let role = dashboard_role(&state, &headers).ok();
+    tokio::task::spawn_blocking(move || kpi_series_blocking(&state, query, role))
         .await
         .unwrap_or_else(|_| {
             api_error(
@@ -7124,7 +7329,11 @@ async fn kpi_series_route(
 /// 2.36.0 (S8) — lecture de la génération READY comme `/sessions/filter` :
 /// 503 `SESSION_FILTER_CACHE_WARMING` tant qu'aucune n'est prête (en
 /// production), jamais un parcours de call flow. Des comptes seulement.
-fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
+fn kpi_series_blocking(
+    state: &AppState,
+    query: KpiSeriesQuery,
+    role: Option<dashboards::OwnerRole>,
+) -> Response {
     let parse_ns = |value: Option<&str>| value.and_then(|text| text.trim().parse::<i128>().ok());
     let (Some(from), Some(to)) = (
         parse_ns(query.from.as_deref()),
@@ -7201,6 +7410,64 @@ fn kpi_series_blocking(state: &AppState, query: KpiSeriesQuery) -> Response {
     // 2.44.0 — un code du catalogue (`kpi_catalog`) : calculé, il passe par
     // son identifiant interne ; sinon, la série est `null` avec son état.
     let requested = query.kpi.as_deref().unwrap_or_default();
+    // 2.58.0 (Sadok OIRAN-POLARIS #14 7446364540) — un KPI utilisateur
+    // (`user:<id>`) : sa définition et celle de son « divisé par », lues avec
+    // le rôle (401 sans jeton Operator ou Administrator, 404 si invisible).
+    if let Some(id) = requested.strip_prefix("user:") {
+        let Some(role) = role else {
+            return api_error(
+                StatusCode::UNAUTHORIZED,
+                "AUTHENTICATION_REQUIRED",
+                "an Operator or Administrator bearer is required",
+            );
+        };
+        let definition = match state.inner.user_kpis.get(role, id) {
+            Ok(definition) => definition,
+            Err(error) => return dashboard_response(Err(error), StatusCode::OK),
+        };
+        let denominator = match definition["divided_by"].as_str() {
+            Some(other) => match state.inner.user_kpis.get(role, other) {
+                Ok(other) => Some(other),
+                Err(error) => return dashboard_response(Err(error), StatusCode::OK),
+            },
+            None => None,
+        };
+        let result = match generation.as_ref() {
+            Some(generation) => user_kpis::series(
+                generation.filter_index.entries(),
+                requested,
+                &definition,
+                denominator.as_ref(),
+                from,
+                to,
+                bucketing,
+            ),
+            None => {
+                let index = state
+                    .inner
+                    .session_filter_index
+                    .read()
+                    .expect("session_filter_index poisoned");
+                user_kpis::series(
+                    index.entries(),
+                    requested,
+                    &definition,
+                    denominator.as_ref(),
+                    from,
+                    to,
+                    bucketing,
+                )
+            }
+        };
+        return match result {
+            Ok(mut data) => {
+                data["retention"] = retention;
+                data["definition"] = definition;
+                Json(json!({"data": data, "meta": {"api_version": API_VERSION}})).into_response()
+            }
+            Err(code) => api_error(StatusCode::BAD_REQUEST, code, "kpi series request rejected"),
+        };
+    }
     let catalog = kpi_catalog::by_code(requested);
     let kpi = match catalog.map(|row| row.state) {
         Some(kpi_catalog::State::Computed(internal)) => internal,
@@ -13247,6 +13514,94 @@ mod tests {
     }
     async fn json_body(response: Response) -> Value {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    /// 2.58.0 (Sadok OIRAN-POLARIS #14 7446364540) — KPI utilisateur par le
+    /// vrai routeur : 401 sans jeton, 403 sans CSRF, création 201, série
+    /// `user:<id>` servie à l'Operator (401 sans jeton), listes de l'écran.
+    #[tokio::test]
+    async fn user_kpi_routes_require_a_role_csrf_and_serve_their_series_2_58_0() {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut config = test_config(root, "user-kpi-routes");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let state = AppState::load(config).unwrap();
+        let token = "test-operator-token";
+        let call = |method: &str, uri: &str, authorized: bool, csrf: bool, body: String| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            if csrf {
+                builder = builder.header(
+                    CSRF_HEADER,
+                    sha256_hex(format!("oiran-csrf-v1:{token}").as_bytes()),
+                );
+            }
+            builder.body(Body::from(body)).unwrap()
+        };
+        let app = router(state, None);
+        let anonymous = app
+            .clone()
+            .oneshot(call("GET", "/api/v1/kpi/user", false, false, String::new()))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let body = json!({"name": "Release request par cause", "interface": "N2",
+                          "message": "UEContextReleaseRequest", "attribute": "cause",
+                          "group_by": "value", "visibility": "shared"})
+        .to_string();
+        let no_csrf = app
+            .clone()
+            .oneshot(call("POST", "/api/v1/kpi/user", true, false, body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let created = app
+            .clone()
+            .oneshot(call("POST", "/api/v1/kpi/user", true, true, body))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let id = json_body(created).await["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let series_uri = format!(
+            "/api/v1/kpi/series?kpi=user:{id}&from=0&to=3600000000000&step=60"
+        );
+        let anonymous_series = app
+            .clone()
+            .oneshot(call("GET", &series_uri, false, false, String::new()))
+            .await
+            .unwrap();
+        assert_eq!(anonymous_series.status(), StatusCode::UNAUTHORIZED);
+        let served = app
+            .clone()
+            .oneshot(call("GET", &series_uri, true, false, String::new()))
+            .await
+            .unwrap();
+        assert_eq!(served.status(), StatusCode::OK);
+        let served = json_body(served).await;
+        assert_eq!(served["data"]["kind"], "user");
+        assert!(served["data"]["series"].is_array());
+        for uri in [
+            "/api/v1/kpi/dimensions",
+            "/api/v1/kpi/dimensions/values?interface=N2&message=UEContextReleaseRequest&attribute=cause",
+        ] {
+            let listed = app
+                .clone()
+                .oneshot(call("GET", uri, true, false, String::new()))
+                .await
+                .unwrap();
+            assert_eq!(listed.status(), StatusCode::OK, "{uri}");
+        }
     }
 
     /// 2.41.0 (contrat 7416685267) — par le vrai routeur : 401 sans jeton,

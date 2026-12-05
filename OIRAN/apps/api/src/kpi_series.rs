@@ -976,7 +976,7 @@ pub(crate) enum Bucketing {
 /// Les tranches de `[from_ns, to_ns)`. En calendaire, la première commence à
 /// `from_ns` et la dernière finit à `to_ns` : une tranche coupée par la
 /// fenêtre est servie `partial: true`, jamais étendue hors de la fenêtre.
-struct Buckets {
+pub(crate) struct Buckets {
     starts: Vec<i128>,
     to_ns: i128,
     bucketing: Bucketing,
@@ -1017,7 +1017,7 @@ impl Buckets {
         })
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.starts.len()
     }
 
@@ -1026,7 +1026,7 @@ impl Buckets {
     }
 
     /// La tranche qui contient `at`, hors fenêtre `None`.
-    fn slot(&self, at: i128) -> Option<usize> {
+    pub(crate) fn slot(&self, at: i128) -> Option<usize> {
         let from_ns = *self.starts.first()?;
         if at < from_ns || at >= self.to_ns {
             return None;
@@ -1036,7 +1036,7 @@ impl Buckets {
 
     /// Un point : `t_ns` (début de tranche) ; en calendaire, aussi
     /// `t_end_ns` (fin exclue) et `partial`.
-    fn stamp(&self, index: usize, mut point: Value) -> Value {
+    pub(crate) fn stamp(&self, index: usize, mut point: Value) -> Value {
         let start = self.starts[index];
         point["t_ns"] = json!(start.to_string());
         if let Bucketing::Calendar(granularity) = self.bucketing {
@@ -1051,7 +1051,7 @@ impl Buckets {
     /// Les champs de fenêtre : `step_s` (contrat 2.36.0) ; en calendaire,
     /// `granularity`, `calendar: "UTC"` et `step_s` = durée d'une tranche
     /// pleine (`null` pour `1M`).
-    fn window(&self, kpi: &str, from_ns: i128) -> Value {
+    pub(crate) fn window(&self, kpi: &str, from_ns: i128) -> Value {
         let mut window = json!({
             "kpi": kpi,
             "from_ns": from_ns.to_string(),
@@ -1089,7 +1089,7 @@ pub(crate) fn kpi_series<'a>(
 
 /// Les bornes communes : pas d'au moins 60 s, fenêtre non vide, au plus
 /// `MAX_BUCKETS` tranches.
-fn validated_buckets(
+pub(crate) fn validated_buckets(
     from_ns: i128,
     to_ns: i128,
     bucketing: Bucketing,
@@ -1313,6 +1313,7 @@ mod tests {
             anchor_capture_id: "c1".into(),
             first_packet_number: 1,
             procedures: Default::default(),
+            user_kpi_occurrences: std::sync::Arc::from(Vec::new()),
         }
     }
 

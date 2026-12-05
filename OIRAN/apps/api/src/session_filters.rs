@@ -236,6 +236,11 @@ pub struct SessionFilterEntry {
     /// procédure et libérations de la session, construites une fois par
     /// génération ; lues par `/kpis/series`, jamais recalculées par ligne.
     pub procedures: crate::procedure_kpis::ProcedureLedger,
+    /// 2.58.0 (Sadok OIRAN-POLARIS #14 7446364540) — occurrences par minute
+    /// des (interface, message) et de leurs attributs de signalisation, pour
+    /// les KPI utilisateur (`user_kpis`) : (minute, message, attribut,
+    /// valeur, nombre), triées par minute, partagées entre les copies.
+    pub user_kpi_occurrences: std::sync::Arc<[(i64, u32, u32, u32, u32)]>,
 }
 
 pub(crate) type SessionKey = (String, String);
@@ -456,7 +461,9 @@ impl SessionFilterIndex {
             anchor_capture_id,
             first_packet_number,
             procedures: crate::procedure_kpis::build_ledger(&flow.events),
+            user_kpi_occurrences: std::sync::Arc::from(Vec::new()),
         };
+        let mut user_kpi_occurrences = BTreeMap::new();
         for event in &flow.events {
             if is_ue_event(event) {
                 if let Ok(at) = event.timestamp_ns.parse::<i128>() {
@@ -488,12 +495,15 @@ impl SessionFilterIndex {
                 entry.has_failure = true;
             }
             // 2.38.8 — sans copie de l'arbre (audit CLAUDE1 7413853596).
-            for cause in extract_event_causes(event) {
+            let causes = extract_event_causes(event);
+            crate::user_kpis::record_event(&mut user_kpi_occurrences, event, &causes);
+            for cause in causes {
                 entry.causes.insert(cause);
             }
             collect_pseudonyms(&event.decoded_ie_tree, &mut entry.pseudonyms);
             collect_pseudonym_tokens(&event.decoded_ie_tree, &mut entry.pseudonym_tokens);
         }
+        entry.user_kpi_occurrences = crate::user_kpis::freeze(user_kpi_occurrences);
         // Preserve the legacy overwrite order by session ID. All datasets
         // for that ID share the same anchor for POST pagination.
         self.pagination_anchors.insert(
