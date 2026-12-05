@@ -586,7 +586,7 @@ fn is_s6a_key_ie(item: &Value) -> bool {
     };
     match item.get("name").and_then(Value::as_str).unwrap_or("") {
         "Unknown AVP" | "key_material_withheld" => {
-            matches!(id, 625 | 626 | 1447 | 1448 | 1449 | 1450 | 1453 | 1454)
+            matches!(id, 625 | 626 | 1447 | 1449 | 1450 | 1453 | 1454) // MUTATION 2.57.0
         }
         "Authentication-Info" => id == 1413,
         "E-UTRAN-Vector" => id == 1414,
