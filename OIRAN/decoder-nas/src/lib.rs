@@ -9,6 +9,9 @@ use event_schema::{
 
 pub mod nas_crypto;
 
+/// PREUVE 0.6.0 — le comportement de 0.5.0.
+const PREUVE_0_6_0: bool = true;
+
 use nas_crypto::{nas_decipher, NasCipher, NasEncKey};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1159,16 +1162,29 @@ fn nv(name: &str, value: impl Into<String>) -> NamedValue {
 /// (« try to detect and decode … when the NAS ciphering algorithm is NULL »).
 /// 5GMM : EPD 0x7e, en-tête de sécurité 0, type connu ; EMM : octet 0x07
 /// (PD EMM, en-tête 0), type connu. Une charge chiffrée par NEA1-3 n'a cette
-/// forme que par hasard (≈ 1 sur 65 536 pour les deux premiers octets, puis
-/// un type connu et un décodage sans erreur de structure).
+/// forme que par hasard : en 5G ≈ 1 sur 65 536 pour les deux premiers
+/// octets, puis un type connu et un décodage sans erreur de structure ; en
+/// EPS un seul octet fixe, ≈ 1 sur 2 000 avec un type connu (CLAUDE1
+/// 7438403617, rectification de l'annonce 2.49.0).
+///
+/// 0.6.0 (Analyzer 2.51.0, CLAUDE1 7438403617) — the messages without any
+/// information element must end right after their type: 5GMM
+/// Deregistration Accept (0x46, 0x48) and Configuration Update Complete
+/// (0x55); EMM Detach Accept (0x46), TAU Complete (0x4a) and GUTI
+/// Reallocation Complete (0x51). A real ciphertext longer than the header
+/// that happens to start with one of these types is not presumed plain.
 fn null_ciphered_plain(inner: &[u8], fiveg: bool) -> bool {
     if fiveg {
         inner.len() >= 3
             && inner[0] == EPD_5GMM
             && inner[1] == 0x00
             && !mm_name(inner[2]).0.starts_with("Unknown")
+            && (PREUVE_0_6_0 || inner.len() == 3 || !matches!(inner[2], 0x46 | 0x48 | 0x55))
     } else {
-        inner.len() >= 2 && inner[0] == 0x07 && !mm_eps_name(inner[1]).0.starts_with("Unknown")
+        inner.len() >= 2
+            && inner[0] == 0x07
+            && !mm_eps_name(inner[1]).0.starts_with("Unknown")
+            && (PREUVE_0_6_0 || inner.len() == 2 || !matches!(inner[1], 0x46 | 0x4a | 0x51))
     }
 }
 
@@ -1499,8 +1515,9 @@ fn parse_eps_mm_body(msg: &mut NasMessage, payload: &[u8], pseudonym_key: &Pseud
             }
             attach_eps_mobile_identity(msg, &body[2..2 + len], pseudonym_key);
         }
-        0x57 => {
-            // Identity Response: Mobile identity LV (variable).
+        0x56 => {
+            // Identity Response (0.6.0: 0x56, TS 24.301 Table 9.8.1): Mobile
+            // identity LV (variable).
             if body.is_empty() {
                 return mark_truncated(msg, "Identity Response body");
             }
@@ -1720,6 +1737,16 @@ fn decode_eps_sm(payload: &[u8], source_offset: usize) -> NasMessage {
 }
 
 pub fn mm_eps_name(mt: u8) -> (&'static str, &'static str) {
+    // PREUVE 0.6.0 — la table de 0.5.0.
+    if PREUVE_0_6_0 {
+        match mt {
+            0x55 => return ("Authentication Failure", "EPS_AUTHENTICATION"),
+            0x56 => return ("Identity Request", "EPS_IDENTITY"),
+            0x57 => return ("Identity Response", "EPS_IDENTITY"),
+            0x5c => return ("Unknown EPS EMM message", "UNKNOWN"),
+            _ => {}
+        }
+    }
     match mt {
         0x41 => ("Attach Request", "EPS_ATTACH"),
         0x42 => ("Attach Accept", "EPS_ATTACH"),
@@ -1747,9 +1774,14 @@ pub fn mm_eps_name(mt: u8) -> (&'static str, &'static str) {
         0x52 => ("Authentication Request", "EPS_AUTHENTICATION"),
         0x53 => ("Authentication Response", "EPS_AUTHENTICATION"),
         0x54 => ("Authentication Reject", "EPS_AUTHENTICATION"),
-        0x55 => ("Authentication Failure", "EPS_AUTHENTICATION"),
-        0x56 => ("Identity Request", "EPS_IDENTITY"),
-        0x57 => ("Identity Response", "EPS_IDENTITY"),
+        // 0.6.0 (Analyzer 2.51.0) — TS 24.301 Table 9.8.1 (Wireshark
+        // `nas_msg_emm_strings`) : 0x55 Identity request, 0x56 Identity
+        // response, 0x5c Authentication failure ; 0x57 n'existe pas. Jusqu'à
+        // 0.5.0, 0x55 était nommé « Authentication Failure », 0x56 « Identity
+        // Request », 0x57 « Identity Response », et 0x5c était inconnu.
+        0x55 => ("Identity Request", "EPS_IDENTITY"),
+        0x56 => ("Identity Response", "EPS_IDENTITY"),
+        0x5c => ("Authentication Failure", "EPS_AUTHENTICATION"),
         // TS 24.301 §9.8.1 Table 9.8.1.1 : les codes 0x5D / 0x5E / 0x5F
         // sont réservés aux messages Security Mode Command / Complete / Reject
         // dans cet ordre. La table pré-2.14.4 décalait les trois d'un cran
@@ -2242,7 +2274,8 @@ mod tests {
         assert_eq!(detach.message_name, "Detach Request");
         assert_eq!(detach.procedure, "EPS_DETACH");
 
-        let identity_rsp = decode(&[0x07, 0x57, 0x05, 0xf1, 0x11, 0x22, 0x33, 0x44]);
+        // 0.6.0 — Identity Response est 0x56 (TS 24.301 Table 9.8.1).
+        let identity_rsp = decode(&[0x07, 0x56, 0x05, 0xf1, 0x11, 0x22, 0x33, 0x44]);
         assert_eq!(identity_rsp.message_name, "Identity Response");
         assert!(identity_rsp
             .identifiers
@@ -2535,6 +2568,118 @@ mod tests {
                     .errors
                     .iter()
                     .any(|error| error.contains("did not yield")));
+            }
+        }
+    }
+
+    /// 0.6.0 (Analyzer 2.51.0) — TS 24.301 Table 9.8.1 (Wireshark
+    /// `nas_msg_emm_strings`) : 0x55 Identity Request, 0x56 Identity
+    /// Response, 0x5c Authentication Failure, 0x57 inconnu.
+    #[test]
+    fn eps_identity_and_authentication_failure_types_0_6_0() {
+        assert_eq!(mm_eps_name(0x55).0, "Identity Request");
+        assert_eq!(mm_eps_name(0x56).0, "Identity Response");
+        assert_eq!(mm_eps_name(0x5c).0, "Authentication Failure");
+        assert!(mm_eps_name(0x57).0.starts_with("Unknown"));
+        assert_eq!(decode(&[0x07, 0x55, 0x01]).message_name, "Identity Request");
+        assert_eq!(
+            decode(&[0x07, 0x5c, 0x15]).message_name,
+            "Authentication Failure"
+        );
+    }
+
+    /// 0.6.0 (Analyzer 2.51.0, CLAUDE1 7438403617) — sous un en-tête
+    /// « chiffré », un type sans IE n'est présumé en clair que s'il se
+    /// termine juste après son type : une charge chiffrée qui commence par
+    /// `07 4a` (EMM) ou `7e 00 55` (5GMM) reste « Protected ».
+    #[test]
+    fn null_cipher_requires_an_empty_body_for_ie_less_types_0_6_0() {
+        let eps = |inner: &[u8]| {
+            let mut payload = vec![0x27, 0x11, 0x22, 0x33, 0x44, 0x05];
+            payload.extend(inner);
+            decode(&payload)
+        };
+        assert_eq!(
+            eps(&[0x07, 0x4a]).message_name,
+            "Tracking Area Update Complete"
+        );
+        for inner in [
+            &[0x07u8, 0x4a, 0x93][..],
+            &[0x07, 0x46, 0x00],
+            &[0x07, 0x51, 0x2c, 0x01],
+        ] {
+            assert_eq!(
+                eps(inner).message_name,
+                "Protected EPS EMM message",
+                "{inner:02x?}"
+            );
+        }
+        let fiveg = |inner: &[u8]| {
+            let mut payload = vec![0x7e, 0x02, 0x11, 0x22, 0x33, 0x44, 0x05];
+            payload.extend(inner);
+            decode(&payload)
+        };
+        assert_eq!(
+            fiveg(&[0x7e, 0x00, 0x55]).message_name,
+            "Configuration Update Complete"
+        );
+        for inner in [
+            &[0x7eu8, 0x00, 0x55, 0x01][..],
+            &[0x7e, 0x00, 0x46, 0x9a],
+            &[0x7e, 0x00, 0x48, 0x01, 0x02],
+        ] {
+            assert_eq!(
+                fiveg(inner).message_name,
+                "Protected 5GMM message",
+                "{inner:02x?}"
+            );
+        }
+    }
+
+    /// 0.6.0 (Analyzer 2.51.0, Sadok 7438337637 §3) — fabricated capture
+    /// only: a TAU Complete (07 4a) ciphered under EEA1/2/3 with K_NASenc
+    /// derived from the srsRAN K_ASME test vector, NAS COUNT 0x0105, bearer
+    /// 0, uplink; « Protected » without a context, with a wrong overflow or
+    /// a wrong direction.
+    #[test]
+    fn decode_deciphered_reads_a_fabricated_eps_capture_0_6_0() {
+        let mut k_asme = [0u8; 32];
+        k_asme.copy_from_slice(&hex(
+            "d5ef4d8f33266902295d42f322a2f2cf11fb2ccc124c09b4d88d361597037990",
+        ));
+        let k_asme = nas_crypto::SessionKey::from_bytes(k_asme);
+        for (identity, cipher_text) in [(1u8, "c4b8"), (2, "ecbd"), (3, "cc5c")] {
+            let cipher = NasCipher::from_identity(identity).unwrap();
+            let key = nas_crypto::k_nas_enc_eps(&k_asme, cipher);
+            let mut payload = hex("2711223344");
+            payload.push(0x05);
+            payload.extend(hex(cipher_text));
+            assert_eq!(decode(&payload).message_name, "Protected EPS EMM message");
+            let pseudonym_key = test_key();
+            let context = |overflow: u16, direction: u8| NasCipherContext {
+                cipher,
+                key: &key,
+                overflow,
+                bearer: 0,
+                direction,
+            };
+            let plain = decode_deciphered(&payload, &context(1, 0), &pseudonym_key);
+            assert_eq!(
+                plain.message_name, "Tracking Area Update Complete",
+                "EEA{identity}"
+            );
+            assert_eq!(plain.status, DecodeStatus::Partial);
+            assert!(plain
+                .identifiers
+                .iter()
+                .any(|value| value.name == "nas_ciphering" && value.value == "deciphered"));
+            for (overflow, direction) in [(0, 0), (1, 1)] {
+                let wrong =
+                    decode_deciphered(&payload, &context(overflow, direction), &pseudonym_key);
+                assert_eq!(
+                    wrong.message_name, "Protected EPS EMM message",
+                    "EEA{identity}"
+                );
             }
         }
     }

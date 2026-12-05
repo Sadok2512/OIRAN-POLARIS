@@ -291,6 +291,25 @@ fn fiveg_service_outcome(event: &CallFlowEvent) -> Option<Outcome> {
     }
 }
 
+/// 2.51.0 — un échec d'authentification EMM (UE → réseau). `decoder-nas`
+/// avant 0.6.0 nommait « Authentication Failure » le type 0x55, qui est
+/// l'Identity Request (réseau → UE), et publiait le vrai Authentication
+/// Failure (0x5c) en « Unknown EPS EMM message » (TS 24.301 Table 9.8.1).
+/// L'index n'est pas patché à la lecture : un event NAS de `decoder-nas`
+/// avant 0.6.0 ne compte pas, ni un porteur `downlinkNASTransport`.
+/// PREUVE 2.51.0 — le registre de 2.50.0.
+const PREUVE_2_51_0: bool = true;
+
+fn is_eps_authentication_failure(event: &CallFlowEvent) -> bool {
+    if PREUVE_2_51_0 {
+        return has_part(event, "Authentication Failure");
+    }
+    has_part(event, "Authentication Failure")
+        && !has_part(event, "downlinkNASTransport")
+        && !(event.decoder_name == "decoder-nas"
+            && crate::ie_tree::version_below(&event.decoder_version, (0, 6, 0)))
+}
+
 /// 2.46.0 — le Service Request EPS court (en-tête de sécurité 12) : nommé
 /// « EPS Service Request » et porteur de l'IE « EPS Service Request body »
 /// (`decoder-nas`). Avant 0.4.5, le Service Reject (0x4e) était publié sous
@@ -650,20 +669,26 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 let attempt = open(&mut ledger, ProcedureKind::AuthenticationLte, at);
                 auth_lte_open.push(attempt);
             }
-            for (name, outcome, label) in [
+            // 2.51.0 — l'Authentication Failure lu par
+            // `is_eps_authentication_failure` (décodeurs avant 0.6.0).
+            for (closing, outcome, label) in [
                 (
-                    "Authentication Response",
+                    has_part(event, "Authentication Response"),
                     Outcome::Success,
                     "auth-lte-response",
                 ),
                 (
-                    "Authentication Failure",
+                    is_eps_authentication_failure(event),
                     Outcome::Failure,
                     "auth-lte-failure",
                 ),
-                ("Authentication Reject", Outcome::Failure, "auth-lte-reject"),
+                (
+                    has_part(event, "Authentication Reject"),
+                    Outcome::Failure,
+                    "auth-lte-reject",
+                ),
             ] {
-                if has_part(event, name) && first_time(event, label) {
+                if closing && first_time(event, label) {
                     if let Some(attempt) = auth_lte_open.pop() {
                         close(&mut ledger, attempt, outcome, at);
                     }
@@ -1958,6 +1983,58 @@ pub(crate) mod tests {
                 "{bye:?}"
             );
         }
+    }
+
+    /// 2.51.0 — un « Authentication Failure » ferme l'authentification LTE en
+    /// échec seulement s'il monte de l'UE : pas sur un event NAS de
+    /// `decoder-nas` avant 0.6.0 (c'était l'Identity Request 0x55), pas sur
+    /// un porteur `downlinkNASTransport`.
+    #[test]
+    fn eps_authentication_failure_reads_the_published_names_2_51_0() {
+        let nas = |name: &str, version: &str| {
+            let mut event = ev(2 * SECOND, 2, "NAS-EPS-MM", name, json!([]));
+            event.decoder_name = "decoder-nas".into();
+            event.decoder_version = version.into();
+            event
+        };
+        let outcome = |closing: CallFlowEvent| {
+            outcomes(
+                &build_ledger(&[
+                    ev(SECOND, 1, "NAS-EPS-MM", "Authentication Request", json!([])),
+                    closing,
+                ]),
+                ProcedureKind::AuthenticationLte,
+            )
+        };
+        use Outcome::{Failure, Pending};
+        assert_eq!(
+            outcome(nas("Authentication Failure", "0.5.0")),
+            vec![Pending]
+        );
+        assert_eq!(
+            outcome(nas("Authentication Failure", "0.6.0")),
+            vec![Failure]
+        );
+        assert_eq!(
+            outcome(ev(
+                2 * SECOND,
+                2,
+                "S1AP",
+                "downlinkNASTransport · Authentication Failure",
+                json!([])
+            )),
+            vec![Pending]
+        );
+        assert_eq!(
+            outcome(ev(
+                2 * SECOND,
+                2,
+                "S1AP",
+                "uplinkNASTransport · Authentication Failure",
+                json!([])
+            )),
+            vec![Failure]
+        );
     }
 
     /// 2.48.0 (CLAUDE1 OIRAN-POLARIS #13 7435817580) — l'issue d'un Service
