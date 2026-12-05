@@ -60,6 +60,28 @@ pub struct SipMessage {
     pub to_uri_pseudonym: Option<String>,
     pub via_branch: String,
     pub sdp: Option<SdpSummary>,
+    /// 0.3.2 (Analyzer 2.46.0, cœur OIRAN-POLARIS #13 7428953841 §4) — la
+    /// cause Q.850 de l'en-tête `Reason` (RFC 3326), s'il en porte une.
+    pub reason_q850: Option<u16>,
+}
+
+/// 0.3.2 — la cause Q.850 d'un en-tête `Reason` (RFC 3326) :
+/// `Q.850;cause=16;text="…"`, éventuellement après d'autres protocoles
+/// séparés par des virgules (`SIP;cause=200, Q.850;cause=16`).
+pub fn reason_q850_cause(value: &str) -> Option<u16> {
+    value.split(',').find_map(|reason| {
+        let mut parts = reason.split(';');
+        let protocol = parts.next()?.trim();
+        if !protocol.eq_ignore_ascii_case("Q.850") {
+            return None;
+        }
+        parts.find_map(|param| {
+            let (name, cause) = param.split_once('=')?;
+            (name.trim().eq_ignore_ascii_case("cause"))
+                .then(|| cause.trim().parse::<u16>().ok())
+                .flatten()
+        })
+    })
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -151,6 +173,12 @@ pub fn parse(payload: &[u8]) -> Option<SipMessage> {
                 let (uri, tag) = split_name_addr(value);
                 msg.to_tag = tag;
                 msg.to_uri_pseudonym = Some(uri);
+            }
+            // PREUVE 0.3.2 — en-tête Reason ignoré.
+            "reason" if false => {
+                if msg.reason_q850.is_none() {
+                    msg.reason_q850 = reason_q850_cause(value);
+                }
             }
             "via" | "v" => {
                 for param in value.split(';') {
@@ -491,6 +519,17 @@ fn emit_event(mut msg: SipMessage, input: &DecoderInput<'_>) -> NormalizedEvent 
         raw_sha256: None,
         status: DecodeStatus::Decoded,
     });
+    // 0.3.2 — la cause Q.850 de l'en-tête Reason, sans le texte libre.
+    if let Some(cause) = msg.reason_q850 {
+        ies.push(InformationElement {
+            id: None,
+            name: "Reason".into(),
+            length: 0,
+            value: Some(format!("protocol=Q.850,cause={cause}")),
+            raw_sha256: None,
+            status: DecodeStatus::Decoded,
+        });
+    }
     // 2.21.79 (CLAUDE1, ordre #9 7012275179 §2) — `subscriber_pseudonym`
     // UNIFIÉ avec NAS : dérivé des chiffres canoniques IMSI/MSISDN
     // extraits du user-part de l'URI From. Deux chemins (NAS et SIP)
@@ -829,6 +868,33 @@ Content-Length: 0\r\n\
         let ev = &out.events[0];
         assert_eq!(ev.message_name, "200 OK");
         assert!(ev.to_json().contains("b-tag-5678"));
+    }
+
+    /// 0.3.2 (Analyzer 2.46.0, cœur OIRAN-POLARIS #13 7428953841 §4) — un
+    /// BYE porteur de `Reason: SIP;cause=200, Q.850;cause=41;text="…"`
+    /// publie `Reason` = `protocol=Q.850,cause=41`, sans le texte ; un BYE
+    /// sans Reason n'en publie pas.
+    #[test]
+    fn bye_publishes_its_q850_reason_cause_0_3_2() {
+        let with_reason = b"\
+BYE sip:bob@ims.example.com SIP/2.0\r\n\
+Via: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK-vonr-bye-2\r\n\
+From: Alice <sip:alice@ims.example.com>;tag=a-tag-1234\r\n\
+To: Bob <sip:bob@ims.example.com>;tag=b-tag-5678\r\n\
+Call-ID: cid-vonr-9f8e7d6c5b4a3210\r\n\
+CSeq: 3 BYE\r\n\
+Reason: SIP;cause=200, Q.850;cause=41;text=\"Temporary failure\"\r\n\
+Content-Length: 0\r\n\
+\r\n";
+        let k = key();
+        let out = SipDecoder.decode(&input(with_reason, &k, "IMS"));
+        let json = out.events[0].to_json();
+        assert!(json.contains("protocol=Q.850,cause=41"), "{json}");
+        assert!(!json.contains("Temporary failure"), "{json}");
+        let without = parse(b"BYE sip:bob@ims.example.com SIP/2.0\r\nCall-ID: x\r\nCSeq: 2 BYE\r\n\r\n").unwrap();
+        assert_eq!(without.reason_q850, None);
+        assert_eq!(reason_q850_cause("Q.850 ; cause = 16"), Some(16));
+        assert_eq!(reason_q850_cause("SIP;cause=487"), None);
     }
 
     #[test]

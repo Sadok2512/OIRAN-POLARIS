@@ -75,6 +75,14 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.call.duration_s",
     "kpi.call.volte.setup_success_ratio",
     "kpi.call.vonr.setup_success_ratio",
+    // 2.46.0 (cœur 7428953841 §4) — décodage EMM, GTPv2-C S11, SIP Reason.
+    "kpi.attach.setup_ms",
+    "kpi.tau.success_ratio",
+    "kpi.authentication.lte.success_ratio",
+    "kpi.create_session.success_ratio",
+    "kpi.call.drop_ratio",
+    "kpi.call.volte.drop_ratio",
+    "kpi.call.vonr.drop_ratio",
 ];
 
 /// 2.40.0 — comment un KPI de procédure se lit.
@@ -101,6 +109,9 @@ enum Mode {
     MeanRingingMs,
     /// 2.45.0 — moyenne de (BYE − réponse 2xx) des appels établis, en s.
     MeanCallDurationS,
+    /// 2.46.0 — appels établis terminés en classe anormale / appels établis,
+    /// rangés à leur INVITE.
+    CallDrop,
 }
 
 /// 2.45.0 — les libérations d'un taux de coupure standard.
@@ -272,6 +283,39 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
                 &["E-RABReleaseIndication", "UEContextReleaseRequest"]
             },
         },
+        "kpi.tau.success_ratio" => ratio(
+            "Tracking Area Update Request fermées par un Accept / fermées (Accept ou Reject)",
+            "TS 24.301 §5.5.3 ; TS 32.425 (§ à confirmer au texte)",
+            Some("un Accept chiffré n'est pas lu : la tentative reste en attente, hors dénominateur"),
+            None,
+            &["Tracking Area Update Request"],
+        ),
+        "kpi.authentication.lte.success_ratio" => ratio(
+            "Authentication Request EMM fermées par une Response / fermées (Response, Failure ou Reject)",
+            "TS 24.301 §5.4.2",
+            None,
+            None,
+            &["Authentication Request"],
+        ),
+        "kpi.create_session.success_ratio" => ratio(
+            "GTPv2-C Create Session Request fermées par une Response acceptée (cause 16 à 63) / fermées (acceptées ou refusées, cause 64 et plus)",
+            "TS 29.274 §7.2.1, Table 8.4-1",
+            Some("réponses appariées dans l'ordre des requêtes de la session, sans numéro de séquence ; seules les sessions qui portent S11 sont vues"),
+            None,
+            &["CreateSessionRequest"],
+        ),
+        "kpi.call.drop_ratio" | "kpi.call.volte.drop_ratio" | "kpi.call.vonr.drop_ratio" => ProcedureKpi {
+            mode: Mode::CallDrop,
+            definition: "appels établis (2xx) terminés par un BYE en classe anormale (Reason Q.850 38, 41, 102) / appels établis, rangés à leur INVITE",
+            reference: "RFC 3261, RFC 3326 ; Q.850",
+            approximation: Some(match kpi {
+                "kpi.call.drop_ratio" => "BYE sans Reason = fin normale ; coupure RTP, 408 / 5xx en cours d'appel et libération anormale du bearer voix (QCI / 5QI 1) non lus ; un appel encore en cours compte au dénominateur",
+                "kpi.call.volte.drop_ratio" => "accès LTE = la session porte S1-MME sans N2 ; mêmes limites que kpi.call.drop_ratio",
+                _ => "accès NR = la session porte N2 sans S1-MME ; mêmes limites que kpi.call.drop_ratio",
+            }),
+            coverage: Some("sip-linked-to-pfcp"),
+            proof_messages: &["INVITE", "BYE"],
+        },
         "kpi.pfcp.establishment.success_ratio" => ratio(
             "PFCP Session Establishment Request fermées par une Response acceptée (cause 1 à 63) / fermées (acceptées ou refusées, cause 64 et plus)",
             "TS 29.244 §7.5.2, §8.2.1",
@@ -408,15 +452,23 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
                 proof_messages: &["UEContextReleaseRequest", "UEContextReleaseCommand"],
             }
         }
-        "kpi.registration.setup_ms" | "kpi.pdu.setup_ms" | "kpi.call.setup_ms" => ProcedureKpi {
+        "kpi.registration.setup_ms"
+        | "kpi.pdu.setup_ms"
+        | "kpi.call.setup_ms"
+        | "kpi.attach.setup_ms" => ProcedureKpi {
             mode: Mode::MeanSetupMs,
             definition: "moyenne de (réponse − requête) des seules tentatives réussies, en ms",
             reference: TO_CONFIRM,
-            approximation: None,
+            // 2.46.0 — l'Attach Complete part chiffré : la fin est la S1AP
+            // InitialContextSetupResponse (règle du registre 2.40.0).
+            approximation: (kpi == "kpi.attach.setup_ms").then_some(
+                "Attach Request → S1AP InitialContextSetupResponse (l'Attach Accept et l'Attach Complete partent chiffrés)",
+            ),
             coverage: (kpi == "kpi.call.setup_ms").then_some("sip-linked-to-pfcp"),
             proof_messages: match kpi {
                 "kpi.registration.setup_ms" => &["Registration Request"],
                 "kpi.pdu.setup_ms" => &["PDUSessionResourceSetupRequest"],
+                "kpi.attach.setup_ms" => &["Attach Request"],
                 _ => &["INVITE"],
             },
         },
@@ -497,7 +549,14 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
         | "kpi.call.pdd_ms"
         | "kpi.call.duration_s"
         | "kpi.call.volte.setup_success_ratio"
-        | "kpi.call.vonr.setup_success_ratio" => kind == ProcedureKind::Call,
+        | "kpi.call.vonr.setup_success_ratio"
+        | "kpi.call.drop_ratio"
+        | "kpi.call.volte.drop_ratio"
+        | "kpi.call.vonr.drop_ratio" => kind == ProcedureKind::Call,
+        "kpi.attach.setup_ms" => kind == ProcedureKind::Attach,
+        "kpi.tau.success_ratio" => kind == ProcedureKind::Tau,
+        "kpi.authentication.lte.success_ratio" => kind == ProcedureKind::AuthenticationLte,
+        "kpi.create_session.success_ratio" => kind == ProcedureKind::CreateSession,
         "kpi.service_request.lte.success_ratio" => kind == ProcedureKind::ServiceRequestLte,
         "kpi.pfcp.establishment.success_ratio" => kind == ProcedureKind::PfcpEstablishment,
         "kpi.pfcp.modification.success_ratio" => kind == ProcedureKind::PfcpModification,
@@ -572,11 +631,16 @@ fn procedure_series<'a>(
             | Mode::MeanSetupMs
             | Mode::Count
             | Mode::MeanRingingMs
-            | Mode::MeanCallDurationS => {
+            | Mode::MeanCallDurationS
+            | Mode::CallDrop => {
                 // 2.45.0 — VoLTE / VoNR : les seules sessions de cet accès.
                 let access = match kpi {
-                    "kpi.call.volte.setup_success_ratio" => Some(Plane::Lte),
-                    "kpi.call.vonr.setup_success_ratio" => Some(Plane::FiveG),
+                    "kpi.call.volte.setup_success_ratio" | "kpi.call.volte.drop_ratio" => {
+                        Some(Plane::Lte)
+                    }
+                    "kpi.call.vonr.setup_success_ratio" | "kpi.call.vonr.drop_ratio" => {
+                        Some(Plane::FiveG)
+                    }
                     _ => None,
                 };
                 if access.is_some() && session_access(entry) != access {
@@ -613,6 +677,12 @@ fn procedure_series<'a>(
                             if let Some(ended) = attempt.ended_ns {
                                 counts[index].0 += ended - (attempt.request_ns + setup_ns);
                                 counts[index].1 += 1;
+                            }
+                        }
+                        (Mode::CallDrop, Outcome::Success, _) => {
+                            counts[index].1 += 1;
+                            if attempt.end_class.is_some_and(|class| class.is_abnormal()) {
+                                counts[index].0 += 1;
                             }
                         }
                         (Mode::Ratio, Outcome::Success, _) => {
@@ -2118,7 +2188,13 @@ mod tests {
                 "d",
                 "1 INVITE",
             ),
-            ev(t0 + SECOND, 33, "NAS-EPS-MM", "Service Request", json!([])),
+            ev(
+                t0 + SECOND,
+                33,
+                "NAS-EPS-MM",
+                "EPS Service Request",
+                json!([{"name": "EPS Service Request body"}]),
+            ),
             ev(
                 t0 + 2 * SECOND,
                 34,
@@ -2201,5 +2277,133 @@ mod tests {
             exact(1, 1, 1.0)
         );
         assert!(!setup.to_string().contains("psn-"), "aucune identité");
+    }
+
+    /// 2.46.0 (cœur 7428953841 §4) — coupure d'appel (Reason Q.850),
+    /// globale et par accès ; temps d'Attach ; TAU, authentification EMM,
+    /// Create Session.
+    #[test]
+    fn decoded_lte_and_call_drop_kpis_are_exact_2_46_0() {
+        use crate::procedure_kpis::tests::{ev, sip, SECOND};
+        let t0 = 1_000 * MINUTE;
+        let bye = |at: i128, packet: u64, call: &str, cause: Option<u16>| {
+            let mut ies = vec![
+                json!({"name": "CSeq", "value": "2 BYE"}),
+                json!({"name": "sip_call_id", "value": call}),
+            ];
+            if let Some(cause) = cause {
+                ies.push(
+                    json!({"name": "Reason", "value": format!("protocol=Q.850,cause={cause}")}),
+                );
+            }
+            ev(at, packet, "SIP", "BYE", Value::Array(ies))
+        };
+        let call = |packet: u64, id: &str, cause: Option<u16>| {
+            vec![
+                sip(t0, packet, "INVITE", id, "1 INVITE"),
+                sip(t0 + SECOND, packet + 1, "200 OK", id, "1 INVITE"),
+                bye(t0 + 30 * SECOND, packet + 2, id, cause),
+            ]
+        };
+        // NR : un appel coupé (41), un normal (16). LTE : un appel coupé (38),
+        // un établi encore en cours, et une procédure EMM / S11 complète.
+        let mut nr_events = call(1, "a", Some(41));
+        nr_events.extend(call(10, "b", Some(16)));
+        let nr = entry_from(&nr_events);
+        let mut lte_events = call(20, "c", Some(38));
+        lte_events.push(sip(t0, 30, "INVITE", "d", "1 INVITE"));
+        lte_events.push(sip(t0 + SECOND, 31, "200 OK", "d", "1 INVITE"));
+        lte_events.extend([
+            ev(t0, 40, "NAS-EPS-MM", "Attach Request", json!([])),
+            ev(
+                t0 + SECOND,
+                41,
+                "S1AP",
+                "InitialContextSetupRequest",
+                json!([]),
+            ),
+            ev(
+                t0 + 3 * SECOND,
+                42,
+                "S1AP",
+                "InitialContextSetupResponse",
+                json!([]),
+            ),
+            ev(
+                t0 + 4 * SECOND,
+                43,
+                "NAS-EPS-MM",
+                "Tracking Area Update Request",
+                json!([]),
+            ),
+            ev(
+                t0 + 5 * SECOND,
+                44,
+                "NAS-EPS-MM",
+                "Tracking Area Update Reject",
+                json!([]),
+            ),
+            ev(
+                t0 + 6 * SECOND,
+                45,
+                "NAS-EPS-MM",
+                "Authentication Request",
+                json!([]),
+            ),
+            ev(
+                t0 + 7 * SECOND,
+                46,
+                "NAS-EPS-MM",
+                "Authentication Response",
+                json!([]),
+            ),
+            ev(
+                t0 + 8 * SECOND,
+                47,
+                "GTPv2-C",
+                "CreateSessionRequest",
+                json!([]),
+            ),
+            ev(
+                t0 + 9 * SECOND,
+                48,
+                "GTPv2-C",
+                "CreateSessionResponse",
+                json!([{"name": "Cause", "value": "cause_value=16"}]),
+            ),
+        ]);
+        let mut lte = entry_from(&lte_events);
+        lte.interfaces = vec!["S1-MME".into(), "S11".into(), "IMS".into()];
+        let sessions = vec![nr, lte];
+        let run = |kpi: &str| kpi_series(sessions.iter(), kpi, t0, t0 + 2 * MINUTE, 60).unwrap();
+        let fraction = |kpi: &str| {
+            let series = run(kpi);
+            let point = series["points"][0].clone();
+            (
+                point["numerator"].clone(),
+                point["denominator"].clone(),
+                point["value"].clone(),
+            )
+        };
+        let exact = |n: u64, d: u64, v: f64| (json!(n), json!(d), json!(v));
+        assert_eq!(fraction("kpi.call.drop_ratio"), exact(2, 4, 0.5));
+        assert_eq!(fraction("kpi.call.vonr.drop_ratio"), exact(1, 2, 0.5));
+        assert_eq!(fraction("kpi.call.volte.drop_ratio"), exact(1, 2, 0.5));
+        assert_eq!(run("kpi.attach.setup_ms")["points"][0]["value"], 3000.0);
+        assert_eq!(fraction("kpi.attach.success_ratio"), exact(1, 1, 1.0));
+        assert_eq!(fraction("kpi.tau.success_ratio"), exact(0, 1, 0.0));
+        assert_eq!(
+            fraction("kpi.authentication.lte.success_ratio"),
+            exact(1, 1, 1.0)
+        );
+        assert_eq!(
+            fraction("kpi.create_session.success_ratio"),
+            exact(1, 1, 1.0)
+        );
+        assert_eq!(
+            run("kpi.release.vox.abnormal_core")["points"][0]["value"],
+            2
+        );
+        assert_eq!(run("kpi.release.vox.normal")["points"][0]["value"], 1);
     }
 }

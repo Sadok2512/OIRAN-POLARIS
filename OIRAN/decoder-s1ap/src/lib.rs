@@ -53,6 +53,10 @@ struct ErabTunnel {
     erab_id: u8,
     transport_layer_address: String,
     teid: u32,
+    /// 0.3.4 (Analyzer 2.46.0, cœur OIRAN-POLARIS #13 7428953841 §4) — le
+    /// QCI d'un élément demandé (`E-RABLevelQoSParameters`, TS 36.413
+    /// §9.2.1.15) ; `None` pour une réponse.
+    qci: Option<u8>,
 }
 
 /// Minimal aligned-PER reader for the four E-RAB list types decoded below.
@@ -160,9 +164,11 @@ fn decode_erab_item(
     }
     let erab_id = bits.read_bits(4)? as u8;
 
-    if request_with_qos {
-        skip_erab_qos(&mut bits)?;
-    }
+    let qci = if request_with_qos {
+        Some(read_erab_qos(&mut bits)?)
+    } else {
+        None
+    };
     let transport_layer_address = decode_transport_layer_address(&mut bits)?;
     let teid_bytes = bits.read_octets(4)?;
     let teid = u32::from_be_bytes(teid_bytes.try_into().expect("four-byte GTP-TEID"));
@@ -177,10 +183,12 @@ fn decode_erab_item(
         erab_id,
         transport_layer_address,
         teid,
+        qci,
     })
 }
 
-fn skip_erab_qos(bits: &mut AperBits<'_>) -> Result<(), String> {
+/// `E-RABLevelQoSParameters` : rend le QCI (0.3.4 ; avant, lu puis ignoré).
+fn read_erab_qos(bits: &mut AperBits<'_>) -> Result<u8, String> {
     if bits.read_bit()? {
         return Err("extended E-RAB QoS parameters are unsupported".into());
     }
@@ -189,7 +197,7 @@ fn skip_erab_qos(bits: &mut AperBits<'_>) -> Result<(), String> {
         return Err("E-RAB QoS extension container is unsupported".into());
     }
     bits.align();
-    let _qci = bits.read_bits(8)?;
+    let qci = bits.read_bits(8)? as u8;
     if bits.read_bit()? {
         return Err("extended allocation/retention priority is unsupported".into());
     }
@@ -202,7 +210,7 @@ fn skip_erab_qos(bits: &mut AperBits<'_>) -> Result<(), String> {
     if gbr_present {
         return Err("GBR E-RAB QoS parameters are unsupported".into());
     }
-    Ok(())
+    Ok(qci)
 }
 
 fn decode_transport_layer_address(bits: &mut AperBits<'_>) -> Result<String, String> {
@@ -833,8 +841,15 @@ impl ProtocolDecoder for S1apDecoder {
                                 let value = tunnels
                                     .iter()
                                     .map(|tunnel| {
+                                        // 0.3.4 — `,qci=<n>` sur un élément demandé.
+                                        // PREUVE 0.3.4 — QCI non publié.
+                                        let qci = tunnel
+                                            .qci
+                                            .map(|qci| format!(",qci={qci}"))
+                                            .filter(|_| false)
+                                            .unwrap_or_default();
                                         format!(
-                                            "erab_id={},transport_layer_address={},erab_teid=0x{:08x}",
+                                            "erab_id={},transport_layer_address={},erab_teid=0x{:08x}{qci}",
                                             tunnel.erab_id,
                                             tunnel.transport_layer_address,
                                             tunnel.teid
@@ -1591,6 +1606,42 @@ mod tests {
                 .session_identifiers
                 .iter()
                 .any(|value| value.name == "erab_teid" && value.value == expected));
+        }
+    }
+
+    /// 0.3.4 (Analyzer 2.46.0, cœur OIRAN-POLARIS #13 7428953841 §4) — un
+    /// élément E-RAB demandé publie son QCI (`,qci=9`), une réponse n'en a
+    /// pas ; le reste de la valeur est inchangé.
+    #[test]
+    fn erab_request_items_publish_their_qci_0_3_4() {
+        let request_item = erab_item(5, [192, 0, 2, 13], 0x0102_0304, true, false);
+        let response_item = erab_item(5, [192, 0, 2, 20], 0x0506_0708, false, false);
+        for (kind, list_id, item_id, item, expected, qci) in [
+            (
+                0,
+                16,
+                17,
+                request_item.as_slice(),
+                "erab_id=5,transport_layer_address=192.0.2.13,erab_teid=0x01020304,qci=9",
+                true,
+            ),
+            (
+                1,
+                28,
+                39,
+                response_item.as_slice(),
+                "erab_id=5,transport_layer_address=192.0.2.20,erab_teid=0x05060708",
+                false,
+            ),
+        ] {
+            let list = erab_list(item_id, item);
+            let bytes = pdu(kind, 5, &[(list_id, 1, &list)]);
+            let (packets, timestamp) = fixtures();
+            let key = PseudonymKey::from_bytes([0x22; 32]);
+            let input = synthetic_input(&bytes, &packets, &timestamp, &key, "MME", "eNB");
+            let json = S1apDecoder.decode(&input).events[0].to_json();
+            assert!(json.contains(expected), "{json}");
+            assert_eq!(json.contains("qci="), qci, "{json}");
         }
     }
 

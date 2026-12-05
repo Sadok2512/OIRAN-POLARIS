@@ -584,6 +584,15 @@ fn nas_name_only(raw: &Value) -> Option<String> {
     if message_type == 0 {
         return Some("NAS chiffré".to_string());
     }
+    // 2.46.0 (decoder-nas 0.4.5 ; CLAUDE2 OIRAN-POLARIS #13 7429207322) — le
+    // Service Request EPS court (en-tête de sécurité 12) est publié avec
+    // `message_type` 0x4e, le type du Service Reject : il se reconnaît à son
+    // IE « EPS Service Request body ». Sans cette règle, la table corrigée
+    // renommerait chaque Service Request court en « Service Reject ».
+    // PREUVE 2.46.0 — règle absente.
+    if false && is_eps && !is_sm && message_type == 0x4e && has_short_service_request_body(raw) {
+        return Some("EPS Service Request".to_string());
+    }
     let nas_name: &str = if is_fiveg {
         // TS 24.501 §9.7 — même table que decoder-nas à l'ingestion.
         if is_sm {
@@ -604,6 +613,17 @@ fn nas_name_only(raw: &Value) -> Option<String> {
         return None;
     };
     Some(nas_name.to_string())
+}
+
+/// 2.46.0 — l'event brut porte-t-il l'IE « EPS Service Request body » ?
+fn has_short_service_request_body(raw: &Value) -> bool {
+    raw.get("information_elements")
+        .and_then(Value::as_array)
+        .is_some_and(|ies| {
+            ies.iter().any(|ie| {
+                ie.get("name").and_then(Value::as_str) == Some("EPS Service Request body")
+            })
+        })
 }
 
 fn nas_name_for(raw: &Value, parent_name: &str) -> Option<String> {
@@ -2756,6 +2776,37 @@ fn find_named_value<'a>(item: &'a Value, needle: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    /// 2.46.0 (decoder-nas 0.4.5 ; CLAUDE2 OIRAN-POLARIS #13 7429207322) —
+    /// à la lecture, le type EMM 0x4e est un Service Reject, sauf le Service
+    /// Request court (IE « EPS Service Request body »), qui garde son nom ;
+    /// 0x4d est un Control Plane Service Request.
+    #[test]
+    fn eps_short_service_request_keeps_its_name_at_read_time_2_46_0() {
+        let raw = |message_type: u64, body: bool| {
+            let ies = if body {
+                json!([{"name": "EPS Service Request body", "length": 4}])
+            } else {
+                json!([])
+            };
+            json!({"protocol": "NAS-EPS-MM", "message_type": message_type,
+                   "information_elements": ies})
+        };
+        assert_eq!(
+            nas_name_only(&raw(0x4e, true)).as_deref(),
+            Some("EPS Service Request")
+        );
+        assert_eq!(
+            nas_name_only(&raw(0x4e, false)).as_deref(),
+            Some("Service Reject")
+        );
+        assert_eq!(
+            nas_name_only(&raw(0x4d, false)).as_deref(),
+            Some("Control Plane Service Request")
+        );
+        assert!(nas_name_for(&raw(0x4e, true), "InitialUEMessage")
+            .is_some_and(|name| name.ends_with(" · EPS Service Request")));
+    }
+
     use super::*;
     use std::sync::atomic::Ordering;
 

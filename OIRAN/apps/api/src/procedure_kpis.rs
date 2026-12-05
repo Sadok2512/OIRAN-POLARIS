@@ -47,6 +47,14 @@ pub enum ProcedureKind {
     /// S1AP InitialContextSetupResponse le ferme en succès, le Service Reject
     /// EPS en échec.
     ServiceRequestLte,
+    /// 2.46.0 — EMM Tracking Area Update : Accept en succès, Reject en échec.
+    Tau,
+    /// 2.46.0 — EMM Authentication : Response en succès, Failure ou Reject
+    /// en échec.
+    AuthenticationLte,
+    /// 2.46.0 — GTPv2-C Create Session (S11) : réponse acceptée (cause 16 à
+    /// 63, TS 29.274 Table 8.4-1) ou refusée (64 et plus).
+    CreateSession,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +80,9 @@ pub struct ProcedureAttempt {
     pub ringing_ns: Option<i128>,
     /// 2.45.0 — appel établi : instant du BYE (même Call-ID).
     pub ended_ns: Option<i128>,
+    /// 2.46.0 — appel établi terminé : classe de la fin (`Reason` Q.850 du
+    /// BYE ; normale sans `Reason`, aucune pour une cause hors table).
+    pub end_class: Option<crate::release_class::ReleaseClass>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,6 +203,88 @@ fn has_ie_id(event: &CallFlowEvent, id: u64) -> bool {
 /// `decode_pdu_session_list`) : `item_<i>_pdu_session_id=<n>` pour les IE 74 et
 /// 75, modélisés élément par élément ; `pdu_session_id=<n>` (le premier
 /// élément seulement) pour les IE 55, 71 et 72, non modélisés (déclaré).
+/// PREUVE 2.46.0 — le comportement de 2.45.0.
+const PREUVE_2_46_0: bool = true;
+
+/// 2.46.0 — le Service Request EPS court (en-tête de sécurité 12) : nommé
+/// « EPS Service Request » et porteur de l'IE « EPS Service Request body »
+/// (`decoder-nas`). Avant 0.4.5, le Service Reject (0x4e) était publié sous
+/// le même nom, sans cette IE.
+fn is_eps_service_request(event: &CallFlowEvent) -> bool {
+    if PREUVE_2_46_0 {
+        return has_part(event, "Service Request") && !is_5g_plane(event);
+    }
+    (has_short_service_request_body(event) && has_part(event, "EPS Service Request"))
+        || (has_part(event, "Extended Service Request") && !is_5g_plane(event))
+}
+
+/// L'event NAS EMM lui-même (pas son parent S1AP au nom composé, qui ne
+/// porte pas les IE NAS) porte-t-il le corps du Service Request court ?
+fn has_short_service_request_body(event: &CallFlowEvent) -> bool {
+    event.protocol == "NAS-EPS-MM"
+        && tree_items(event).any(|ie| ie["name"] == "EPS Service Request body")
+}
+
+/// 2.46.0 — un Service Reject EPS : nommé ainsi (`decoder-nas` 0.4.5), ou
+/// publié « EPS Service Request » sans le corps du Service Request court
+/// (0x4e, `decoder-nas` 0.4.4 et avant).
+fn is_eps_service_reject(event: &CallFlowEvent) -> bool {
+    if PREUVE_2_46_0 {
+        return has_part(event, "Service Reject") && !is_5g_plane(event);
+    }
+    !is_5g_plane(event)
+        && (has_part(event, "Service Reject")
+            || (event.protocol == "NAS-EPS-MM"
+                && has_part(event, "EPS Service Request")
+                && !has_short_service_request_body(event)))
+}
+
+/// 2.46.0 — les E-RAB IMS demandés dans une liste S1AP (IE 24 ou 16) :
+/// QCI 1, 2 ou 5 (`,qci=<n>`, `decoder-s1ap` 0.3.4).
+fn ims_erab_count(event: &CallFlowEvent, ie_id: u64) -> u64 {
+    if PREUVE_2_46_0 {
+        return 0;
+    }
+    tree_items(event)
+        .filter(|ie| ie["id"].as_u64() == Some(ie_id))
+        .filter_map(|ie| ie["value"].as_str())
+        .flat_map(|value| value.split(';'))
+        .filter(|item| {
+            item.split(',')
+                .any(|part| matches!(part.trim(), "qci=1" | "qci=2" | "qci=5"))
+        })
+        .count() as u64
+}
+
+/// 2.46.0 — l'issue d'une réponse GTPv2-C (`cause_value=<n>`).
+fn gtpv2_outcome(event: &CallFlowEvent) -> Outcome {
+    let cause = ie_value(event, "Cause")
+        .and_then(|value| value.trim().strip_prefix("cause_value="))
+        .and_then(|value| value.parse::<u16>().ok());
+    match cause {
+        Some(16..=63) => Outcome::Success,
+        Some(_) => Outcome::Failure,
+        None => Outcome::Pending,
+    }
+}
+
+/// 2.46.0 — la classe de la fin d'un appel établi par un BYE : la cause
+/// Q.850 de l'IE `Reason` (`decoder-sip` 0.3.2) dans la table, sinon aucune ;
+/// sans `Reason`, normale.
+fn bye_class(event: &CallFlowEvent) -> Option<crate::release_class::ReleaseClass> {
+    if PREUVE_2_46_0 {
+        return Some(crate::release_class::ReleaseClass::Normal);
+    }
+    match ie_value(event, "Reason") {
+        None => Some(crate::release_class::ReleaseClass::Normal),
+        Some(value) => value
+            .split(',')
+            .find_map(|part| part.trim().strip_prefix("cause="))
+            .and_then(|cause| cause.parse::<u16>().ok())
+            .and_then(|cause| crate::release_class::lookup("SIP", "q850", cause)),
+    }
+}
+
 /// 2.45.0 — les PDU Session ID d'une liste NGAP (IE 74 ou 71) dont un flux
 /// QoS demandé porte un 5QI IMS : 1 (voix), 2 (vidéo) ou 5 (signalisation
 /// IMS), TS 23.501 Table 5.7.4-1 (`item_<i>_five_qi_<j>=<5QI>`).
@@ -330,6 +423,13 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     let mut pdu_established: BTreeSet<String> = BTreeSet::new();
     // 2.45.0 — les PDU Session ID demandés avec un 5QI IMS.
     let mut pdu_ims: BTreeSet<String> = BTreeSet::new();
+    // 2.46.0 — E-RAB IMS (QCI 1, 2, 5) : demandés par la procédure en cours,
+    // établis.
+    let mut lte_ims_requested: u64 = 0;
+    let mut lte_ims_established: u64 = 0;
+    let mut tau_open: Vec<usize> = Vec::new();
+    let mut auth_lte_open: Vec<usize> = Vec::new();
+    let mut create_session_open: Vec<usize> = Vec::new();
     // 2.45.0 — appels établis (Call-ID → tentative), pour le BYE.
     let mut calls_answered: BTreeMap<String, usize> = BTreeMap::new();
     // Les ID demandés par l'ICS en cours (IE 71) et par la dernière PDU
@@ -358,6 +458,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             status: None,
             ringing_ns: None,
             ended_ns: None,
+            end_class: None,
         });
         ledger.attempts.len() - 1
     };
@@ -425,17 +526,13 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             nas_lte_open.push(attempt);
         }
         // 2.45.0 — Service Request EPS (le plan 5G a sa propre tentative).
-        if has_part(event, "Service Request")
-            && !is_5g_plane(event)
-            && first_time(event, "service-lte")
-        {
+        // 2.46.0 (CLAUDE2 7429207322) — le Service Request EPS publié par
+        // `decoder-nas` (« EPS Service Request » court, ou Extended).
+        if is_eps_service_request(event) && first_time(event, "service-lte") {
             let attempt = open(&mut ledger, ProcedureKind::ServiceRequestLte, at);
             nas_lte_open.push(attempt);
         }
-        if has_part(event, "Service Reject")
-            && !is_5g_plane(event)
-            && first_time(event, "service-reject-lte")
-        {
+        if is_eps_service_reject(event) && first_time(event, "service-reject-lte") {
             if let Some(position) = nas_lte_open
                 .iter()
                 .rposition(|&i| ledger.attempts[i].kind == ProcedureKind::ServiceRequestLte)
@@ -447,6 +544,66 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         if has_part(event, "Attach Reject") && first_time(event, "attach-reject") {
             if let Some(attempt) = nas_lte_open.pop() {
                 close(&mut ledger, attempt, Outcome::Failure, at);
+            }
+        }
+        // 2.46.0 — TAU et authentification EMM (en clair : un Accept chiffré
+        // laisse la tentative en attente, hors dénominateur).
+        if !is_5g_plane(event) && !PREUVE_2_46_0 {
+            if has_part(event, "Tracking Area Update Request") && first_time(event, "tau") {
+                let attempt = open(&mut ledger, ProcedureKind::Tau, at);
+                tau_open.push(attempt);
+            }
+            for (name, outcome, label) in [
+                (
+                    "Tracking Area Update Accept",
+                    Outcome::Success,
+                    "tau-accept",
+                ),
+                (
+                    "Tracking Area Update Reject",
+                    Outcome::Failure,
+                    "tau-reject",
+                ),
+            ] {
+                if has_part(event, name) && first_time(event, label) {
+                    if let Some(attempt) = tau_open.pop() {
+                        close(&mut ledger, attempt, outcome, at);
+                    }
+                }
+            }
+            if has_part(event, "Authentication Request") && first_time(event, "auth-lte") {
+                let attempt = open(&mut ledger, ProcedureKind::AuthenticationLte, at);
+                auth_lte_open.push(attempt);
+            }
+            for (name, outcome, label) in [
+                (
+                    "Authentication Response",
+                    Outcome::Success,
+                    "auth-lte-response",
+                ),
+                (
+                    "Authentication Failure",
+                    Outcome::Failure,
+                    "auth-lte-failure",
+                ),
+                ("Authentication Reject", Outcome::Failure, "auth-lte-reject"),
+            ] {
+                if has_part(event, name) && first_time(event, label) {
+                    if let Some(attempt) = auth_lte_open.pop() {
+                        close(&mut ledger, attempt, outcome, at);
+                    }
+                }
+            }
+        }
+        // --- GTPv2-C (2.46.0) ----------------------------------------------
+        if protocol == "GTPv2-C" && !PREUVE_2_46_0 {
+            if has_part(event, "CreateSessionRequest") {
+                let attempt = open(&mut ledger, ProcedureKind::CreateSession, at);
+                create_session_open.push(attempt);
+            }
+            if has_part(event, "CreateSessionResponse") && !create_session_open.is_empty() {
+                let attempt = create_session_open.remove(0);
+                close(&mut ledger, attempt, gtpv2_outcome(event), at);
             }
         }
         // --- NGAP -------------------------------------------------------
@@ -569,12 +726,14 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             if has_part(event, "InitialContextSetupRequest") {
                 let attempt = open(&mut ledger, ProcedureKind::IcsLte, at);
                 ics_lte_open.push(attempt);
+                lte_ims_requested = ims_erab_count(event, 24);
             }
             if has_part(event, "InitialContextSetupResponse") {
                 if !ics_lte_open.is_empty() {
                     let attempt = ics_lte_open.remove(0);
                     close(&mut ledger, attempt, Outcome::Success, at);
                     lte_established += 1;
+                    lte_ims_established += std::mem::take(&mut lte_ims_requested);
                 }
                 if let Some(attempt) = nas_lte_open.pop() {
                     close(&mut ledger, attempt, Outcome::Success, at);
@@ -587,11 +746,13 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             if has_part(event, "E-RABSetupRequest") {
                 let attempt = open(&mut ledger, ProcedureKind::ErabSetup, at);
                 erab_open.push(attempt);
+                lte_ims_requested = ims_erab_count(event, 16);
             }
             if has_part(event, "E-RABSetupResponse") && !erab_open.is_empty() {
                 let attempt = erab_open.remove(0);
                 close(&mut ledger, attempt, Outcome::Success, at);
                 lte_established += 1;
+                lte_ims_established += std::mem::take(&mut lte_ims_requested);
             }
             if has_part(event, "E-RABReleaseIndication") {
                 ledger
@@ -605,10 +766,11 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 Plane::Lte,
                 &mut release_requested[1],
                 lte_established,
-                0,
+                lte_ims_established.min(lte_established),
                 &mut ledger,
             ) {
                 lte_established = 0;
+                lte_ims_established = 0;
             }
         }
         // --- PFCP (2.44.0) -------------------------------------------------
@@ -666,12 +828,14 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             if event.message_name == "BYE" {
                 if let Some((call_id, _, _)) = sip_transaction(event) {
                     if let Some(attempt) = calls_answered.remove(&call_id) {
+                        // 2.46.0 — la classe lue dans `Reason` (Q.850).
+                        let class = bye_class(event);
                         ledger.attempts[attempt].ended_ns = Some(at);
-                        ledger.releases.push(voice_end(
-                            at,
-                            crate::release_class::ReleaseClass::Normal,
-                            "BYE".to_owned(),
-                        ));
+                        ledger.attempts[attempt].end_class = class;
+                        if let Some(class) = class {
+                            let cause = ie_value(event, "Reason").unwrap_or("BYE").to_owned();
+                            ledger.releases.push(voice_end(at, class, cause));
+                        }
                     }
                 }
             }
@@ -1494,8 +1658,11 @@ pub(crate) mod tests {
                 (Plane::Voice, Some(ReleaseClass::AbnormalCore), 91 * SECOND),
             ]
         );
+        // 2.46.0 (CLAUDE2 7429207322) — le nom publié par `decoder-nas` :
+        // « EPS Service Request », avec le corps du Service Request court.
+        let short = || json!([{"name": "EPS Service Request body"}]);
         let service = build_ledger(&[
-            ev(SECOND, 1, "NAS-EPS-MM", "Service Request", json!([])),
+            ev(SECOND, 1, "NAS-EPS-MM", "EPS Service Request", short()),
             ev(
                 2 * SECOND,
                 2,
@@ -1510,7 +1677,7 @@ pub(crate) mod tests {
                 "InitialContextSetupResponse",
                 json!([]),
             ),
-            ev(10 * SECOND, 4, "NAS-EPS-MM", "Service Request", json!([])),
+            ev(10 * SECOND, 4, "NAS-EPS-MM", "EPS Service Request", short()),
             ev(11 * SECOND, 5, "NAS-EPS-MM", "Service Reject", json!([])),
         ]);
         assert_eq!(
@@ -1518,5 +1685,197 @@ pub(crate) mod tests {
             vec![Outcome::Success, Outcome::Failure]
         );
         assert!(outcomes(&service, ProcedureKind::ServiceRequest).is_empty());
+    }
+
+    /// 2.46.0 (cœur 7428953841 §4 ; CLAUDE2 7429207322) — le Service Reject
+    /// EPS publié avant `decoder-nas` 0.4.5 (« EPS Service Request » sans le
+    /// corps du Service Request court) ferme la tentative en échec ; le
+    /// parent S1AP au nom composé n'ouvre rien de plus ; TAU, authentification
+    /// EMM et Create Session GTPv2-C ; E-RAB IMS par QCI ; BYE classé par
+    /// son Reason Q.850.
+    #[test]
+    fn emm_gtpv2_qci_and_reason_attempts_2_46_0() {
+        use crate::release_class::ReleaseClass;
+        let short = || json!([{"name": "EPS Service Request body"}]);
+        let ledger = build_ledger(&[
+            ev(
+                SECOND,
+                1,
+                "S1AP",
+                "initialUEMessage · EPS Service Request",
+                json!([]),
+            ),
+            ev(SECOND, 1, "NAS-EPS-MM", "EPS Service Request", short()),
+            ev(
+                2 * SECOND,
+                2,
+                "NAS-EPS-MM",
+                "EPS Service Request",
+                json!([]),
+            ),
+        ]);
+        assert_eq!(
+            outcomes(&ledger, ProcedureKind::ServiceRequestLte),
+            vec![Outcome::Failure],
+            "un seul Service Request (parent et enfant), fermé par le Reject 0.4.4"
+        );
+        let cause =
+            |value: u16| json!([{"name": "Cause", "value": format!("cause_value={value}")}]);
+        let ledger = build_ledger(&[
+            ev(
+                SECOND,
+                1,
+                "NAS-EPS-MM",
+                "Tracking Area Update Request",
+                json!([]),
+            ),
+            ev(
+                2 * SECOND,
+                2,
+                "NAS-EPS-MM",
+                "Tracking Area Update Accept",
+                json!([]),
+            ),
+            ev(
+                3 * SECOND,
+                3,
+                "NAS-EPS-MM",
+                "Tracking Area Update Request",
+                json!([]),
+            ),
+            ev(
+                4 * SECOND,
+                4,
+                "NAS-EPS-MM",
+                "Tracking Area Update Reject",
+                json!([]),
+            ),
+            ev(
+                5 * SECOND,
+                5,
+                "NAS-EPS-MM",
+                "Authentication Request",
+                json!([]),
+            ),
+            ev(
+                6 * SECOND,
+                6,
+                "NAS-EPS-MM",
+                "Authentication Response",
+                json!([]),
+            ),
+            ev(
+                7 * SECOND,
+                7,
+                "NAS-EPS-MM",
+                "Authentication Request",
+                json!([]),
+            ),
+            ev(
+                8 * SECOND,
+                8,
+                "NAS-EPS-MM",
+                "Authentication Failure",
+                json!([]),
+            ),
+            ev(9 * SECOND, 9, "GTPv2-C", "CreateSessionRequest", json!([])),
+            ev(
+                10 * SECOND,
+                10,
+                "GTPv2-C",
+                "CreateSessionResponse",
+                cause(16),
+            ),
+            ev(
+                11 * SECOND,
+                11,
+                "GTPv2-C",
+                "CreateSessionRequest",
+                json!([]),
+            ),
+            ev(
+                12 * SECOND,
+                12,
+                "GTPv2-C",
+                "CreateSessionResponse",
+                cause(73),
+            ),
+        ]);
+        assert_eq!(
+            outcomes(&ledger, ProcedureKind::Tau),
+            vec![Outcome::Success, Outcome::Failure]
+        );
+        assert_eq!(
+            outcomes(&ledger, ProcedureKind::AuthenticationLte),
+            vec![Outcome::Success, Outcome::Failure]
+        );
+        assert_eq!(
+            outcomes(&ledger, ProcedureKind::CreateSession),
+            vec![Outcome::Success, Outcome::Failure]
+        );
+        // ICS LTE : un E-RAB de données (QCI 9) et un E-RAB IMS (QCI 5).
+        let erabs = json!([{"id": 24, "name": "E-RABToBeSetupListCtxtSUReq", "value":
+            "erab_id=5,transport_layer_address=192.0.2.1,erab_teid=0x00000001,qci=9;erab_id=6,transport_layer_address=192.0.2.1,erab_teid=0x00000002,qci=5"}]);
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "S1AP", "InitialContextSetupRequest", erabs),
+            ev(
+                2 * SECOND,
+                2,
+                "S1AP",
+                "InitialContextSetupResponse",
+                json!([]),
+            ),
+            ev(3 * SECOND, 3, "S1AP", "E-RABSetupRequest", json!([])),
+            ev(4 * SECOND, 4, "S1AP", "E-RABSetupResponse", json!([])),
+            ev(
+                10 * SECOND,
+                5,
+                "S1AP",
+                "UEContextReleaseRequest",
+                json!([{"name": "Cause",
+                "value": "cause_category=radio_network,cause_value=21"}]),
+            ),
+        ]);
+        assert_eq!(
+            (ledger.releases[0].weight, ledger.releases[0].ims_weight),
+            (2, 1),
+            "2 E-RAB établis (ICS, puis ajout), dont 1 IMS"
+        );
+        // BYE : Reason Q.850 41 (anormale réseau), 16 (normale), 127 (hors
+        // table : aucune classe), sans Reason (normale).
+        let reason = |cause: u16| {
+            json!([
+                {"name": "CSeq", "value": "2 BYE"},
+                {"name": "sip_call_id", "value": "x"},
+                {"name": "Reason", "value": format!("protocol=Q.850,cause={cause}")}
+            ])
+        };
+        for (bye, expected) in [
+            (Some(41), Some(ReleaseClass::AbnormalCore)),
+            (Some(16), Some(ReleaseClass::Normal)),
+            (Some(127), None),
+            (None, Some(ReleaseClass::Normal)),
+        ] {
+            let end = match bye {
+                Some(cause) => ev(9 * SECOND, 3, "SIP", "BYE", reason(cause)),
+                None => sip(9 * SECOND, 3, "BYE", "x", "2 BYE"),
+            };
+            let ledger = build_ledger(&[
+                sip(SECOND, 1, "INVITE", "x", "1 INVITE"),
+                sip(2 * SECOND, 2, "200 OK", "x", "1 INVITE"),
+                end,
+            ]);
+            let call = &ledger.attempts[0];
+            assert_eq!(
+                (call.ended_ns, call.end_class),
+                (Some(9 * SECOND), expected),
+                "{bye:?}"
+            );
+            assert_eq!(
+                ledger.releases.len(),
+                usize::from(expected.is_some()),
+                "{bye:?}"
+            );
+        }
     }
 }

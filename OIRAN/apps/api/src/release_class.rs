@@ -264,6 +264,7 @@ pub const RELEASE_CAUSE_TABLE: &[ReleaseCauseRow] = &[
         "ue-in-rrc-inactive-state-not-reachable",
         AbnormalRadio,
     ),
+    // PREUVE 2.46.0 — NGAP radio_network 0 sans classe.
     row(
         "NGAP",
         "radio_network",
@@ -469,6 +470,7 @@ mod tests {
             ("NGAP", "radio_network", 22, AbnormalRadio),
             ("NGAP", "radio_network", 3, AbnormalRadio),
             ("NGAP", "radio_network", 40, AbnormalRadio),
+            ("NGAP", "radio_network", 0, AbnormalRadio),
             ("NGAP", "radio_network", 4, AbnormalCore),
             ("NGAP", "radio_network", 39, AbnormalCore),
             ("NGAP", "radio_network", 42, AbnormalCore),
