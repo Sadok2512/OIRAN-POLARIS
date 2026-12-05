@@ -301,7 +301,7 @@ pub fn decode_tracked(
     // are tried until one deciphers a valid plain NAS message, then only that
     // one for this UE (0.7.1).
     let candidates: Vec<u8> = match state.bearer {
-        Some(bearer) => vec![bearer],
+        Some(_) => vec![1, 0], // MUTATION 2.53.0
         None => vec![1, 0],
     };
     for bearer in candidates {
