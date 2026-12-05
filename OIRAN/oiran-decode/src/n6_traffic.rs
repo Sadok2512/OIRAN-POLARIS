@@ -591,13 +591,11 @@ impl TrafficFlowAggregator {
         }
         state.last = timestamp.clone();
         // 0.15.0 — qualité de transport.
-        // PREUVE 0.15.0 — aucune mesure de transport.
         let at = timestamp.unix_nanoseconds().unwrap_or(0);
-        let tcp = tcp.filter(|_| false);
         if let Some(segment) = tcp {
             state.tcp_seen = true;
             state.transport.observe_tcp(uplink, segment, payload, at);
-        } else if false && l4 == L4::Udp && server_port == 53 {
+        } else if l4 == L4::Udp && server_port == 53 {
             state.transport.observe_dns(uplink, payload, at);
         }
         if uplink && state.app_category.is_none() && !payload.is_empty() {

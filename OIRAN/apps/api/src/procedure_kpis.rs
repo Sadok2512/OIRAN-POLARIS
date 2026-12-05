@@ -202,8 +202,7 @@ fn transport_record(event: &CallFlowEvent, at: i128) -> Option<TransportRecord> 
     };
     let tcp = ie_value(event, "tcp_rst").is_some();
     let dns = ie_value(event, "dns_queries").is_some();
-    // PREUVE 2.47.0 — aucun enregistrement de transport.
-    if true || (!tcp && !dns) {
+    if !tcp && !dns {
         return None;
     }
     Some(TransportRecord {

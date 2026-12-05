@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.46.0"
+version = "2.47.0"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",

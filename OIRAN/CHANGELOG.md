@@ -1,5 +1,41 @@
 # Changelog
 
+## oiran-api 2.47.0 / oiran-decode 0.15.0 — N6 transport quality per flow: TCP setup (network and UE side), retransmissions, out of order, zero window, RST, TCP setup SR, TLS handshake, DNS SR and response time (cœur OIRAN-POLARIS #13 7428953841 §5)
+
+Stacked on 2.46.0 (`3ce002b`), not yet reviewed. Declared.
+
+**`oiran-decode` 0.15.0** (`n6_traffic`)
+- **Input**: for a TCP N6 segment, the caller reads the header (`TcpSegment::parse`: flags, sequence number, window, payload length) and calls `observe_with`. `observe` (UDP) is unchanged.
+- **Kept per flow**, still at closing (one event per flow), **counts and durations only, never a domain**:
+  - **TCP setup**: SYN (UE), SYN/ACK (network), ACK (UE).
+  - **Per direction**: data segments; retransmissions (segment entirely already seen); out of order (segment starting beyond the next expected byte, compared modulo 2^32, RFC 9293 §3.4); zero-window segments (excluding SYN and RST); RST.
+  - **TLS**: ClientHello (record 22, message 1), then the UE's first record 23.
+  - **DNS (UDP 53)**: queries (QR = 0), answers (QR = 1) paired by id (at most 64 pending per flow), RCODE 0 or error, and response time.
+- **New `N6-FLOW` IEs**:
+  - **TCP setup**: `tcp_syn`, `tcp_established`, `tcp_rtt_network_ns`, `tcp_rtt_ue_ns`.
+  - **TCP counts**: `tcp_data_segments`, `tcp_retransmissions`, `tcp_out_of_order`, `tcp_zero_window`, `tcp_rst`.
+  - **TLS**: `tls_handshake_ns`.
+  - **DNS**: `dns_queries`, `dns_ok`, `dns_errors`, `dns_answered`, `dns_response_time_ns`.
+- **Declared**: there is no reassembly. A segment that fills a hole after a jump counts as a retransmission. TLS is read at the start of a segment only. DNS is UDP 53 only (neither DoT nor DoH).
+
+**`oiran-api`**
+- **Ledger**: `ProcedureLedger.transport` holds one `TransportRecord` per `N6-FLOW` event of the session, at the flow's start. A flow published before 0.15.0, without measures, gives no record.
+- **Series** (`Mode::Transport`), `counting = "n6_flows"`, coverage `n6-flows-linked-to-session`. Only N6 flows attached to a session are read.
+  - **Means in ms**: `kpi.transport.tcp.rtt_network_ms`, `kpi.transport.tcp.rtt_ue_ms`, `kpi.transport.tls.handshake_ms`, `kpi.transport.dns.response_ms`.
+  - **Per-flow mean**: `kpi.transport.tcp.zero_window_per_flow`.
+  - **Ratios**: `kpi.transport.tcp.retransmission_ratio`, `kpi.transport.tcp.out_of_order_ratio` (over data segments), `kpi.transport.tcp.rst_ratio`, `kpi.transport.tcp.setup_success_ratio`, `kpi.transport.dns.success_ratio`.
+
+**Catalogue**: TRP-002 to TRP-011 are now `computed`. Counts: 66 `computed`, 8 `served_elsewhere`, 23 `not_computed`, 6 `not_decoded` (PLT-004, NR-014, VOX-007 to 009, REL-014).
+
+**`vtap/Cargo.lock`**: edited by hand for `oiran-decode` 0.15.0. The bench runs `cargo test --locked` in `vtap`.
+
+**Guards**, red at the proof `proof 2.47.0` (the 2.46.0 behaviour behind `PREUVE_0_15_0` / `PREUVE_2_47_0`, and the 2.46.0 catalogue):
+- `transport_quality_is_counted_per_flow_0_15_0` (oiran-decode).
+- `n6_transport_kpis_are_exact_2_47_0`.
+- `kpi_catalog_and_series_by_code_2_44_0` (66).
+
+Mutation branch `mut/oiran-2.47.0-ooo`: an in-order segment counts as out of order.
+
 ## oiran-api 2.46.0 / decoder-nas 0.4.5 / decoder-s1ap 0.3.4 / decoder-sip 0.3.2 — decoding: EMM types and causes, ESM causes, S1AP QCI, SIP Reason Q.850; EMM / S11 / call-drop KPIs; NGAP radio 0 abnormal (cœur OIRAN-POLARIS #13 7428953841 §4, 7429202817 §2–3; CLAUDE2 7429207322, 7434891635; CLAUDE1 7429221302)
 
 Stacked on 2.45.0-r2 (`8789819`), which is not yet benched. Declared.

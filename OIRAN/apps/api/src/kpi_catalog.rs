@@ -89,7 +89,6 @@ const NOT_INDEX: &str =
     "source hors de l'index des sessions (sonde, flux N3/N6) : non calculé dans cette version";
 const NO_HANDOVER: &str = "handover non modélisé dans le registre de procédures (lab mono-cellule)";
 const NO_ACCESS_SIDE: &str = "repli EPS : appariement d'un appel VoNR avec sa libération NGAP ims-voice-eps-fallback (36) non modélisé";
-const NO_TCP: &str = "analyse TCP / TLS / DNS du plan usager non décodée";
 const NO_RTP: &str = "perte et gigue RTP non décodées";
 const NO_APP: &str =
     "catégories d'usage non publiées (flux N3/N6, SNI) : non calculé dans cette version";
@@ -217,16 +216,16 @@ pub(crate) const SECTIONS: &[Section] = &[
         name: "Qualité de transport",
         kpis: &[
             kpi("TRP-001", "TRP_PROTOCOL_SHARE", "Répartition TCP/UDP/QUIC", "Volume par protocole", "octets par protocole", Some("octets"), NO_REF, NotComputed(NOT_INDEX), None),
-            kpi("TRP-002", "TRP_TCP_RTT_NET", "Établissement TCP côté réseau", "SYN → SYN/ACK (ms)", "Σ (SYN/ACK − SYN)", Some("ouvertures"), NO_REF, NotDecoded(NO_TCP), None),
-            kpi("TRP-003", "TRP_TCP_RTT_UE", "Établissement TCP côté UE", "SYN/ACK → ACK (ms)", "Σ (ACK − SYN/ACK)", Some("ouvertures"), NO_REF, NotDecoded(NO_TCP), None),
-            kpi("TRP-004", "TRP_TCP_RETRANS_RATE", "Taux de retransmission TCP", "Retransmis / segments", "segments retransmis", Some("segments"), NO_REF, NotDecoded(NO_TCP), None),
-            kpi("TRP-005", "TRP_TCP_OOO_RATE", "Taux hors ordre", "Hors ordre / segments", "segments hors ordre", Some("segments"), NO_REF, NotDecoded(NO_TCP), None),
-            kpi("TRP-006", "TRP_TCP_ZERO_WIN", "Fenêtres nulles", "Zero window par flux", "fenêtres nulles", Some("flux"), NO_REF, NotDecoded(NO_TCP), None),
-            kpi("TRP-007", "TRP_TCP_RST_RATE", "Taux de fermeture par RST", "Flux fermés par RST / flux", "flux fermés par RST", Some("flux"), NO_REF, NotDecoded(NO_TCP), None),
-            kpi("TRP-008", "TRP_TCP_SETUP_SR", "Taux de succès d'ouverture TCP", "Flux établis / SYN", "flux établis", Some("SYN"), NO_REF, NotDecoded(NO_TCP), None),
-            kpi("TRP-009", "TRP_TLS_HANDSHAKE_T", "Temps de négociation TLS", "ClientHello → fin de négociation (ms)", "Σ (fin de négociation − ClientHello)", Some("négociations"), NO_REF, NotDecoded(NO_TCP), None),
-            kpi("TRP-010", "TRP_DNS_SR", "Taux de succès DNS", "Réponses sans erreur / requêtes", "réponses sans erreur", Some("requêtes"), NO_REF, NotDecoded(NO_TCP), None),
-            kpi("TRP-011", "TRP_DNS_T", "Temps de réponse DNS", "Requête → réponse (ms)", "Σ (réponse − requête)", Some("réponses"), NO_REF, NotDecoded(NO_TCP), None),
+            kpi("TRP-002", "TRP_TCP_RTT_NET", "Établissement TCP côté réseau", "SYN → SYN/ACK (ms)", "Σ (SYN/ACK − SYN)", Some("ouvertures"), NO_REF, Computed("kpi.transport.tcp.rtt_network_ms"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
+            kpi("TRP-003", "TRP_TCP_RTT_UE", "Établissement TCP côté UE", "SYN/ACK → ACK (ms)", "Σ (ACK − SYN/ACK)", Some("ouvertures"), NO_REF, Computed("kpi.transport.tcp.rtt_ue_ms"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
+            kpi("TRP-004", "TRP_TCP_RETRANS_RATE", "Taux de retransmission TCP", "Retransmis / segments", "segments retransmis", Some("segments"), NO_REF, Computed("kpi.transport.tcp.retransmission_ratio"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
+            kpi("TRP-005", "TRP_TCP_OOO_RATE", "Taux hors ordre", "Hors ordre / segments", "segments hors ordre", Some("segments"), NO_REF, Computed("kpi.transport.tcp.out_of_order_ratio"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
+            kpi("TRP-006", "TRP_TCP_ZERO_WIN", "Fenêtres nulles", "Zero window par flux", "fenêtres nulles", Some("flux"), NO_REF, Computed("kpi.transport.tcp.zero_window_per_flow"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
+            kpi("TRP-007", "TRP_TCP_RST_RATE", "Taux de fermeture par RST", "Flux fermés par RST / flux", "flux fermés par RST", Some("flux"), NO_REF, Computed("kpi.transport.tcp.rst_ratio"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
+            kpi("TRP-008", "TRP_TCP_SETUP_SR", "Taux de succès d'ouverture TCP", "Flux établis / SYN", "flux établis", Some("SYN"), NO_REF, Computed("kpi.transport.tcp.setup_success_ratio"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
+            kpi("TRP-009", "TRP_TLS_HANDSHAKE_T", "Temps de négociation TLS", "ClientHello → fin de négociation (ms)", "Σ (fin de négociation − ClientHello)", Some("négociations"), NO_REF, Computed("kpi.transport.tls.handshake_ms"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
+            kpi("TRP-010", "TRP_DNS_SR", "Taux de succès DNS", "Réponses sans erreur / requêtes", "réponses sans erreur", Some("requêtes"), NO_REF, Computed("kpi.transport.dns.success_ratio"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
+            kpi("TRP-011", "TRP_DNS_T", "Temps de réponse DNS", "Requête → réponse (ms)", "Σ (réponse − requête)", Some("réponses"), NO_REF, Computed("kpi.transport.dns.response_ms"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
             kpi("TRP-012", "TRP_USER_TPUT_DL", "Débit utile DL", "Octets DL / temps actif, N3 (Mbit/s)", "octets DL", Some("temps actif"), NO_REF, NotComputed(NOT_INDEX), None),
             kpi("TRP-013", "TRP_USER_TPUT_UL", "Débit utile UL", "Octets UL / temps actif, N3 (Mbit/s)", "octets UL", Some("temps actif"), NO_REF, NotComputed(NOT_INDEX), None),
             kpi("TRP-014", "TRP_VOLUME_BY_QOS", "Volume par QoS", "Octets par QFI / 5QI (QCI en LTE)", "octets par QFI", None, NO_REF, NotComputed(NOT_INDEX), None),
@@ -398,9 +397,10 @@ mod tests {
         assert_eq!(total as usize, ids.len());
         // 2.46.0 (cœur 7428953841 §4) — 2.44.0 : 39, 6, 20, 38 ; 2.45.0 :
         // 48, 8, 20, 27.
-        assert_eq!(counts["computed"], 56);
+        // 2.47.0 (cœur 7428953841 §5) — 2.46.0 : 56, 8, 16, 23.
+        assert_eq!(counts["computed"], 66);
         assert_eq!(counts["served_elsewhere"], 8);
-        assert_eq!(counts["not_decoded"], 16);
+        assert_eq!(counts["not_decoded"], 6);
         assert_eq!(counts["not_computed"], 23);
         for section in catalog["sections"].as_array().unwrap() {
             for kpi in section["kpis"].as_array().unwrap() {
