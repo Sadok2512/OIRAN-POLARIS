@@ -3053,27 +3053,50 @@ async fn dashboards_get(
 }
 
 /// 2.58.1-r2 (FAIL CLAUDE1 OIRAN-POLARIS #14 7455022239 §1, ordre Sadok
-/// 7446364540 §3) — un widget `user:<id>` n'est enregistré que si ce KPI
-/// utilisateur existe et est visible pour le rôle, comme
-/// `GET /api/v1/kpi/user/:id` ; sinon 400 `KPI_UNKNOWN`.
-fn unknown_user_kpi_widget(
+/// 7446364540 §3), étendu en 2.58.1-r3 (FAIL CLAUDE1 7455138097 (b), (c)) —
+/// un widget n'est enregistré que si chaque KPI utilisateur `user:<id>` qu'il
+/// nomme, dans `widget.kpi` **ou** dans une série de graphique
+/// (`widget.graph.series[].kpi`, éditeur web depuis 2.10.39), existe et est
+/// visible pour le rôle, comme `GET /api/v1/kpi/user/:id` ; sinon 400
+/// `KPI_UNKNOWN`. Rend l'unité de chacun pour la règle d'axe : `%` avec un
+/// « divisé par », sinon `sessions` ou `messages`.
+fn user_kpi_units(
     state: &AppState,
     role: dashboards::OwnerRole,
     body: &Value,
-) -> Option<Response> {
-    let widgets = body["widgets"].as_array()?;
-    widgets
-        .iter()
-        .filter_map(|widget| widget["kpi"].as_str())
-        .filter_map(user_kpis::user_kpi_id)
-        .find(|id| state.inner.user_kpis.get(role, id).is_err())
-        .map(|_| {
-            api_error(
+) -> Result<dashboards::UserKpiUnits, Response> {
+    let mut units = dashboards::UserKpiUnits::new();
+    let widgets = body["widgets"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let named = widgets.iter().flat_map(|widget| {
+        std::iter::once(&widget["kpi"]).chain(
+            widget["graph"]["series"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|series| &series["kpi"]),
+        )
+    });
+    for kpi in named.filter_map(Value::as_str) {
+        let Some(id) = user_kpis::user_kpi_id(kpi) else {
+            continue;
+        };
+        let Ok(definition) = state.inner.user_kpis.get(role, id) else {
+            return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "KPI_UNKNOWN",
                 "a widget names a user KPI that does not exist or is not visible to this role",
-            )
-        })
+            ));
+        };
+        let unit = if definition["divided_by"].is_string() {
+            "%"
+        } else if definition["count"] == "sessions" {
+            "sessions"
+        } else {
+            "messages"
+        };
+        units.insert(kpi.to_owned(), unit);
+    }
+    Ok(units)
 }
 
 async fn dashboards_create(
@@ -3092,11 +3115,12 @@ async fn dashboards_create(
         Ok(value) => value,
         Err(response) => return response,
     };
-    if let Some(response) = unknown_user_kpi_widget(&state, role, &value) {
-        return response;
-    }
+    let units = match user_kpi_units(&state, role, &value) {
+        Ok(units) => units,
+        Err(response) => return response,
+    };
     dashboard_blocking(state, StatusCode::CREATED, move |store| {
-        store.create(role, &value)
+        store.create_checked(role, &value, &units)
     })
     .await
 }
@@ -3118,11 +3142,12 @@ async fn dashboards_update(
         Ok(value) => value,
         Err(response) => return response,
     };
-    if let Some(response) = unknown_user_kpi_widget(&state, role, &value) {
-        return response;
-    }
+    let units = match user_kpi_units(&state, role, &value) {
+        Ok(units) => units,
+        Err(response) => return response,
+    };
     dashboard_blocking(state, StatusCode::OK, move |store| {
-        store.update(role, &id, &value)
+        store.update_checked(role, &id, &value, &units)
     })
     .await
 }

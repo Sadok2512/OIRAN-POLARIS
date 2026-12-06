@@ -178,7 +178,18 @@ impl DashboardStore {
     }
 
     pub(crate) fn create(&self, role: OwnerRole, body: &Value) -> Result<Value, DashboardError> {
-        let input = validate(body, false)?;
+        self.create_checked(role, body, &UserKpiUnits::new())
+    }
+
+    /// 2.58.1-r3 — `create`, avec l'unité de chaque KPI utilisateur nommé
+    /// par un widget, lue dans le magasin des KPI utilisateur pour le rôle.
+    pub(crate) fn create_checked(
+        &self,
+        role: OwnerRole,
+        body: &Value,
+        units: &UserKpiUnits,
+    ) -> Result<Value, DashboardError> {
+        let input = validate(body, false, units)?;
         self.with_ready(|dashboards| {
             let active = dashboards
                 .iter()
@@ -223,7 +234,18 @@ impl DashboardStore {
         id: &str,
         body: &Value,
     ) -> Result<Value, DashboardError> {
-        let input = validate(body, true)?;
+        self.update_checked(role, id, body, &UserKpiUnits::new())
+    }
+
+    /// 2.58.1-r3 — `update`, avec les unités des KPI utilisateur.
+    pub(crate) fn update_checked(
+        &self,
+        role: OwnerRole,
+        id: &str,
+        body: &Value,
+        units: &UserKpiUnits,
+    ) -> Result<Value, DashboardError> {
+        let input = validate(body, true, units)?;
         self.with_ready(|dashboards| {
             let Some(index) = dashboards
                 .iter()
@@ -518,7 +540,12 @@ fn unsigned(object: &Map<String, Value>, key: &str) -> Result<u64, DashboardErro
         .ok_or_else(|| invalid(format!("`{key}` must be a non-negative integer")))
 }
 
-fn validate(body: &Value, update: bool) -> Result<Input, DashboardError> {
+/// 2.58.1-r3 (FAIL CLAUDE1 OIRAN-POLARIS #14 7455138097 (c)) — l'unité de
+/// chaque KPI utilisateur (`user:<id>`) nommé par un widget ou une série de
+/// graphique : `%` s'il a un « divisé par », sinon `sessions` ou `messages`.
+pub(crate) type UserKpiUnits = std::collections::HashMap<String, &'static str>;
+
+fn validate(body: &Value, update: bool, units: &UserKpiUnits) -> Result<Input, DashboardError> {
     let Some(object) = body.as_object() else {
         return Err(invalid("the body must be a JSON object"));
     };
@@ -558,7 +585,7 @@ fn validate(body: &Value, update: bool) -> Result<Input, DashboardError> {
     }
     let mut widgets = Vec::with_capacity(widgets_in.len());
     for widget in &widgets_in {
-        widgets.push(validate_widget(widget)?);
+        widgets.push(validate_widget_with(widget, units)?);
     }
     let visual = object.get("visual").cloned();
     if let Some(value) = visual.as_ref() { visual::validate_visual(value)?; }
@@ -603,6 +630,10 @@ fn validate(body: &Value, update: bool) -> Result<Input, DashboardError> {
 }
 
 fn validate_widget(widget: &Value) -> Result<Value, DashboardError> {
+    validate_widget_with(widget, &UserKpiUnits::new())
+}
+
+fn validate_widget_with(widget: &Value, units: &UserKpiUnits) -> Result<Value, DashboardError> {
     let Some(object) = widget.as_object() else {
         return Err(invalid("a widget must be a JSON object"));
     };
@@ -622,7 +653,7 @@ fn validate_widget(widget: &Value) -> Result<Value, DashboardError> {
     // (`visual::validate_graph`).
     let graph = object.get("graph");
     if let Some(value) = graph {
-        visual::validate_graph(value, &kpi)?;
+        visual::validate_graph(value, &kpi, units)?;
     }
     // 2.58.1-r2 (FAIL CLAUDE1 #14 7455022239 §1) — ou un KPI utilisateur
     // `user:<uuid>` : son existence et sa visibilité pour le rôle sont lues
@@ -1297,6 +1328,11 @@ mod visual_contract_tests {
         assert!(validate_widget(&graph).is_err());
         let mut second = widget();
         second["graph"]["id"] = json!("3f499ffe-4752-4c5d-8497-99c6b232480f");
-        assert!(validate(&json!({"name":"Invalid overlap","widgets":[widget(),second]}), false).is_err());
+        assert!(validate(
+            &json!({"name":"Invalid overlap","widgets":[widget(),second]}),
+            false,
+            &UserKpiUnits::new()
+        )
+        .is_err());
     }
 }

@@ -1,4 +1,4 @@
-use super::{invalid, text_has_identity, DashboardError};
+use super::{invalid, text_has_identity, DashboardError, UserKpiUnits};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -216,6 +216,33 @@ fn unit(kpi: &str) -> &'static str {
     }
 }
 
+// 2.58.1-r3 (FAIL CLAUDE1 OIRAN-POLARIS #14 7455138097 (a), (c)) — the KPI
+// of a graph series: an internal id (`KPI_IDS`), a `computed` catalogue code
+// (read through its internal id), or a user KPI `user:<uuid>`, whose unit is
+// given by its definition (`UserKpiUnits`: `%` with a « divided by », else
+// `sessions` or `messages`; read in the user KPI store for the role before
+// the dashboard is saved).
+fn internal_kpi(kpi: &str) -> Option<&'static str> {
+    if let Some(id) = crate::kpi_series::KPI_IDS.iter().find(|id| **id == kpi) {
+        return Some(id);
+    }
+    match crate::kpi_catalog::by_code(kpi).map(|row| row.state) {
+        Some(crate::kpi_catalog::State::Computed(internal)) => Some(internal),
+        _ => None,
+    }
+}
+
+fn series_kpi_known(kpi: &str) -> bool {
+    internal_kpi(kpi).is_some_and(plottable) || crate::user_kpis::user_kpi_id(kpi).is_some()
+}
+
+fn series_unit(kpi: &str, units: &UserKpiUnits) -> &'static str {
+    if crate::user_kpis::user_kpi_id(kpi).is_some() {
+        return units.get(kpi).copied().unwrap_or("messages");
+    }
+    unit(internal_kpi(kpi).unwrap_or(kpi))
+}
+
 // 2.54.0 — a `*.by_cause` KPI serves a breakdown aggregated over the window
 // (`releases_by_cause`), not a series of points: no graph can draw it.
 fn plottable(kpi: &str) -> bool {
@@ -250,7 +277,11 @@ pub(super) fn validate_visual(value: &Value) -> Result<(), DashboardError> {
     Ok(())
 }
 
-pub(super) fn validate_graph(value: &Value, primary: &str) -> Result<(), DashboardError> {
+pub(super) fn validate_graph(
+    value: &Value,
+    primary: &str,
+    units: &UserKpiUnits,
+) -> Result<(), DashboardError> {
     let graph: Graph = serde_json::from_value(value.clone())
         .map_err(|_| invalid("invalid visual graph configuration"))?;
     if !uuid(&graph.id)
@@ -284,8 +315,7 @@ pub(super) fn validate_graph(value: &Value, primary: &str) -> Result<(), Dashboa
     for s in &graph.series {
         if !uuid(&s.id)
             || !ids.insert(&s.id)
-            || !crate::kpi_series::KPI_IDS.contains(&s.kpi.as_str())
-            || !plottable(&s.kpi)
+            || !series_kpi_known(&s.kpi)
             || !label(&s.alias)
             || !color(&s.color)
             || !axis(&s.axis)
@@ -304,9 +334,9 @@ pub(super) fn validate_graph(value: &Value, primary: &str) -> Result<(), Dashboa
             return Err(invalid("invalid visual graph series"));
         }
         if s.axis == "left" {
-            left.insert(unit(&s.kpi));
+            left.insert(series_unit(&s.kpi, units));
         } else {
-            right.insert(unit(&s.kpi));
+            right.insert(series_unit(&s.kpi, units));
         }
     }
     let causes = graph.series.iter().any(|s| s.kpi == "kpi.causes.top");
@@ -316,7 +346,7 @@ pub(super) fn validate_graph(value: &Value, primary: &str) -> Result<(), Dashboa
         member(&graph.kind, &["cartesian", "table"])
             || graph.series.len() == 1
                 && (member(&graph.kind, &["card", "histogram"])
-                    || graph.kind == "gauge" && unit(primary) == "%")
+                    || graph.kind == "gauge" && series_unit(primary, units) == "%")
     };
     if !kind_ok
         || left.len() > 1

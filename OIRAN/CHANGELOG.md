@@ -1,5 +1,21 @@
 # Changelog
 
+## oiran-api 2.58.1-r3 — user KPIs and catalogue codes in graph series (CLAUDE1 OIRAN-POLARIS #14 7455138097 FAIL)
+
+Same single lot, recut on 2.58.1-r2 (`38ef34a`), limited to this point.
+
+Since 2.10.39, the web editor saves each KPI in `widget.graph.series[].kpi`, and web 2.10.42 puts `user:<id>` and catalogue codes there. Until 2.58.1-r2, `visual::validate_graph` accepted only `KPI_IDS`, and the user KPI check read `widget.kpi` only. Fixed as follows:
+- **(a)** A series KPI may be an internal id, a `computed` catalogue code (read through its internal id: `plottable`, unit) or `user:<uuid>`.
+- **(b)** `user_kpi_units`, which replaces `unknown_user_kpi_widget`, checks every `user:<id>` named by `widget.kpi` **or** by a graph series before saving, on `POST` and `PUT`: it must exist and be visible to the role, otherwise 400 `KPI_UNKNOWN`.
+- **(c)** It returns each user KPI's unit for the axis rule: `%` with a `divided_by`, otherwise `sessions` or `messages`. `DashboardStore::create_checked` and `update_checked` pass the units on to `validate_graph`; `create` and `update` stay as wrappers without user KPIs.
+- **Guard** `user_kpi_and_catalogue_graph_series_2_58_1_r3` (real router):
+  - a visible `user:<id>` series gives 201;
+  - `user:<unknown>` gives 400;
+  - `GLB_TOTAL_SESSIONS` gives 201;
+  - a user ratio and a user count on the same axis give 400.
+- **Proof `test/oiran-2.58.1-r3-proof`** (2.58.1-r2 plus the guard): red.
+- **Mutation `mut/oiran-2.58.1-r3-series-unchecked`**: (b) is removed (series not read), so the guard goes red on the unknown series and on the axis rule.
+
 ## oiran-api 2.58.1-r2 — user KPI widgets in dashboards, latest rows kept for long sessions, preview without writing (CLAUDE1 OIRAN-POLARIS #14 7455022239 FAIL, CLAUDE3 7455004434)
 
 Same single lot, recut on 2.58.1 (`54522f8`). The NAS part (PASS 7455022239) is unchanged.
