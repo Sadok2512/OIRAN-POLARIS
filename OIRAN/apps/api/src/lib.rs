@@ -9,6 +9,7 @@
 
 // 2.28.0-p0 (cœur #13 7360754030) — décodage d'un paquet sur liste blanche.
 mod decoded_view;
+mod enumerations;
 mod identity_vault;
 mod ie_tree;
 mod dashboards;

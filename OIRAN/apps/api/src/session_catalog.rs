@@ -486,6 +486,33 @@ impl ParamObservations {
     }
 }
 
+/// 2.58.2 — les valeurs d'un paramètre énuméré : observées d'abord (des
+/// plus fréquentes aux plus rares), puis le reste de l'énumération dans
+/// l'ordre de la norme, avec un compte 0.
+fn enumerated_param_values(
+    enumeration: &[crate::enumerations::EnumValue],
+    observations: &ParamObservations,
+) -> Value {
+    let mut observed: Vec<(&String, &usize)> = observations.observed_values.iter().collect();
+    observed.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+    let mut out: Vec<Value> = observed
+        .into_iter()
+        .map(|(value, count)| {
+            let label = crate::enumerations::label_in(enumeration, value);
+            json!({"value": value, "label": label, "observed": true, "count": count})
+        })
+        .collect();
+    out.extend(
+        enumeration
+            .iter()
+            .filter(|entry| !observations.observed_values.contains_key(&entry.value))
+            .map(|entry| {
+                json!({"value": entry.value, "label": entry.label, "observed": false, "count": 0})
+            }),
+    );
+    Value::Array(out)
+}
+
 /// Classification type d'une valeur IE.
 fn classify_value(value: &Value) -> (&'static str, String) {
     match value {
@@ -626,6 +653,21 @@ impl ProtocolTreeBuilder {
                     let mut param_json = observations.to_json(truncated_total);
                     if let Some(object) = param_json.as_object_mut() {
                         object.insert("param_path".into(), Value::String(path.clone()));
+                        // 2.58.2 (Sadok OIRAN-POLARIS #14 7461401173) — un
+                        // paramètre à valeurs normalisées sert toute son
+                        // énumération (`values`), chaque valeur avec son
+                        // libellé 3GPP, `observed` et son compte ; une
+                        // valeur observée hors énumération garde un libellé
+                        // `null`. `observed_values` reste servi tel quel.
+                        if let Some(enumeration) =
+                            crate::enumerations::param_values(p_protocol, path)
+                        {
+                            object.insert("enumerated".into(), Value::Bool(true));
+                            object.insert(
+                                "values".into(),
+                                enumerated_param_values(&enumeration, observations),
+                            );
+                        }
                     }
                     params.push(param_json);
                 }

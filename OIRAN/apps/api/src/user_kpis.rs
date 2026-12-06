@@ -298,61 +298,294 @@ pub(crate) fn dimensions<'a>(entries: impl Iterator<Item = &'a SessionFilterEntr
             }
         }
     }
-    let mut interfaces: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    // (interface, message) → (compte, attribut → compte), observés.
+    let mut observed: BTreeMap<(String, String), (u64, BTreeMap<String, u64>)> = BTreeMap::new();
     for (message, (count, attributes)) in messages {
         let key = name_of(message);
         let Some((interface, name)) = key.split_once(SEPARATOR) else {
             continue;
         };
-        let attributes: Vec<Value> = attributes
+        let attributes = attributes
             .into_iter()
-            .map(|(attribute, count)| json!({"name": &*name_of(attribute), "count": count}))
+            .map(|(attribute, count)| (name_of(attribute).to_string(), count))
             .collect();
+        observed.insert((interface.to_owned(), name.to_owned()), (count, attributes));
+    }
+    // 2.58.2 (Sadok OIRAN-POLARIS #14 7461507879) — les messages que les
+    // décodeurs connaissent, observés ou non, avec les attributs que la
+    // norme leur donne ; un message ou un attribut observé garde son compte.
+    let mut interfaces: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    for (interface, message) in known_messages() {
         interfaces
             .entry(interface.to_owned())
             .or_default()
-            .push(json!({"name": name, "count": count, "attributes": attributes}));
+            .insert(message, Value::Null);
+    }
+    for (interface, message) in observed.keys() {
+        interfaces
+            .entry(interface.clone())
+            .or_default()
+            .insert(message.clone(), Value::Null);
+    }
+    for (interface, messages) in interfaces.iter_mut() {
+        for (message, slot) in messages.iter_mut() {
+            let seen = observed.get(&(interface.clone(), message.clone()));
+            let mut attributes: BTreeMap<String, u64> = applicable_attributes(message)
+                .into_iter()
+                .map(|attribute| (attribute.to_owned(), 0))
+                .collect();
+            if let Some((_, counts)) = seen {
+                for (attribute, count) in counts {
+                    attributes.insert(attribute.clone(), *count);
+                }
+            }
+            let attributes: Vec<Value> = attributes
+                .into_iter()
+                .map(|(name, count)| json!({"name": name, "count": count, "observed": count > 0}))
+                .collect();
+            let count = seen.map_or(0, |(count, _)| *count);
+            *slot = json!({"name": message, "count": count, "observed": seen.is_some(),
+                           "attributes": attributes});
+        }
     }
     json!({
         "interfaces": interfaces
             .into_iter()
-            .map(|(name, messages)| json!({"name": name, "messages": messages}))
+            .map(|(name, messages)| {
+                json!({"name": name, "messages": messages.into_values().collect::<Vec<_>>()})
+            })
             .collect::<Vec<_>>(),
         "attributes": ATTRIBUTES,
     })
 }
 
-/// `GET /api/v1/kpi/dimensions/values` : les valeurs observées d'un
-/// attribut pour un message, des plus fréquentes aux plus rares (au plus
-/// 200).
+/// 2.58.2 — les messages que publient les décodeurs NGAP (N2) et S1AP
+/// (S1-MME), au nom exact des events : les messages du protocole
+/// (`message_name` de chaque décodeur), puis les messages NAS portés par
+/// InitialUEMessage, UplinkNASTransport et DownlinkNASTransport
+/// (`combined_message_name`, « porteur · message NAS »). Les noms non mappés
+/// des décodeurs sont écartés.
+fn known_messages() -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for code in 0..=u8::MAX {
+        for kind in [
+            decoder_ngap::PduKind::Initiating,
+            decoder_ngap::PduKind::SuccessfulOutcome,
+            decoder_ngap::PduKind::UnsuccessfulOutcome,
+        ] {
+            let name = decoder_ngap::message_name(code, kind);
+            if name != "UnknownNGAPProcedure" {
+                out.push(("N2", name.to_owned()));
+            }
+        }
+        for kind in [
+            decoder_s1ap::PduKind::Initiating,
+            decoder_s1ap::PduKind::SuccessfulOutcome,
+            decoder_s1ap::PduKind::UnsuccessfulOutcome,
+        ] {
+            let name = decoder_s1ap::message_name(code, kind);
+            if !name.contains("non mappé") {
+                out.push(("S1-MME", name));
+            }
+        }
+    }
+    let carriers = [
+        "InitialUEMessage",
+        "UplinkNASTransport",
+        "DownlinkNASTransport",
+    ];
+    for message_type in 0..=u8::MAX {
+        let names = [
+            ("N2", decoder_nas::mm_name(message_type).0),
+            ("N2", decoder_nas::sm_name_5g(message_type).0),
+            ("S1-MME", decoder_nas::mm_eps_name(message_type).0),
+        ];
+        for (interface, name) in names {
+            if name.starts_with("Unknown") {
+                continue;
+            }
+            for carrier in carriers {
+                out.push((
+                    interface,
+                    decoder_s1ap::combined_message_name(carrier, name),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 2.58.2 — les attributs que la norme donne à un message (parmi
+/// `ATTRIBUTES`) : la cause d'un message de libération, d'échec, de rejet
+/// ou d'annulation ; le type d'enregistrement, d'attachement ou de mise à
+/// jour de leur requête ; le type de session PDU ; la cause d'établissement
+/// RRC d'un InitialUEMessage.
+fn applicable_attributes(message: &str) -> Vec<&'static str> {
+    let (carrier, nas) = match message.split_once(" · ") {
+        Some((carrier, nas)) => (carrier, Some(nas)),
+        None => (message, None),
+    };
+    let mut out = Vec::new();
+    match nas {
+        None => {
+            if [
+                "Release",
+                "Failure",
+                "Cancel",
+                "ErrorIndication",
+                "NonDelivery",
+                "Required",
+            ]
+            .iter()
+            .any(|word| carrier.contains(word))
+            {
+                out.push("cause");
+            }
+            if carrier == "InitialUEMessage" {
+                out.push("rrc_establishment_cause");
+            }
+            if matches!(
+                carrier,
+                "InitialContextSetupRequest" | "PDUSessionResourceSetupRequest"
+            ) {
+                out.push("pdu_session_type");
+            }
+        }
+        Some(nas) => {
+            if [
+                "Reject",
+                "Deregistration",
+                "Detach",
+                "Status",
+                "Failure",
+                "Release",
+            ]
+            .iter()
+            .any(|word| nas.contains(word))
+            {
+                out.push("cause");
+            }
+            if nas == "Registration Request" {
+                out.push("registration_type");
+            }
+            if nas == "Attach Request" {
+                out.push("attach_type");
+            }
+            if nas == "Tracking Area Update Request" {
+                out.push("update_type");
+            }
+            if nas.starts_with("PDU Session Establishment") {
+                out.push("pdu_session_type");
+            }
+        }
+    }
+    out
+}
+
+/// `GET /api/v1/kpi/dimensions/values` : les valeurs d'un attribut pour un
+/// message. 2.58.2 (Sadok OIRAN-POLARIS #14 7461401173) — pour un attribut
+/// énuméré, **toute** l'énumération normalisée (`enumerations`), chaque
+/// valeur avec son libellé 3GPP, `observed` et son compte (0 si jamais vue) ;
+/// les valeurs observées hors énumération gardent un libellé `null`. Les
+/// valeurs observées viennent d'abord, des plus fréquentes aux plus rares ;
+/// les autres suivent dans l'ordre de la norme. Sans énumération : les
+/// valeurs observées seules (au plus 200), comme jusqu'en 2.58.1.
 pub(crate) fn values<'a>(
     entries: impl Iterator<Item = &'a SessionFilterEntry>,
     interface: &str,
     message: &str,
     attribute: &str,
 ) -> Value {
-    let (Some(message), Some(attribute)) =
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    if let (Some(message), Some(attribute)) =
         (id_of(&message_key(interface, message)), id_of(attribute))
-    else {
-        return json!([]);
-    };
-    let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
-    for entry in entries {
-        for &(_, row_message, row_attribute, value, count) in entry.user_kpi_occurrences.iter() {
-            if row_message == message && row_attribute == attribute {
-                *counts.entry(value).or_default() += u64::from(count);
+    {
+        let mut by_id: BTreeMap<u32, u64> = BTreeMap::new();
+        for entry in entries {
+            for &(_, row_message, row_attribute, value, count) in entry.user_kpi_occurrences.iter()
+            {
+                if row_message == message && row_attribute == attribute {
+                    *by_id.entry(value).or_default() += u64::from(count);
+                }
             }
         }
+        for (value, count) in by_id {
+            counts.insert(name_of(value).to_string(), count);
+        }
     }
-    let mut ranked: Vec<(u32, u64)> = counts.into_iter().collect();
-    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    Value::Array(
-        ranked
-            .into_iter()
-            .take(200)
-            .map(|(value, count)| json!({"value": &*name_of(value), "count": count}))
-            .collect(),
-    )
+    let mut observed: Vec<(String, u64)> = counts
+        .iter()
+        .map(|(value, count)| (value.clone(), *count))
+        .collect();
+    observed.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    let Some(enumeration) = enumerated_values(interface, message, attribute, &counts) else {
+        return Value::Array(
+            observed
+                .into_iter()
+                .take(200)
+                .map(|(value, count)| json!({"value": value, "count": count}))
+                .collect(),
+        );
+    };
+    let mut out: Vec<Value> = observed
+        .iter()
+        .map(|(value, count)| {
+            let label = crate::enumerations::label_in(&enumeration, value);
+            json!({"value": value, "label": label, "observed": true, "count": count})
+        })
+        .collect();
+    out.extend(
+        enumeration
+            .iter()
+            .filter(|entry| !counts.contains_key(&entry.value))
+            .map(|entry| {
+                json!({"value": entry.value, "label": entry.label, "observed": false, "count": 0})
+            }),
+    );
+    Value::Array(out)
+}
+
+/// 2.58.2 — l'énumération d'un attribut de KPI, aux valeurs que l'index
+/// enregistre : `<domaine> <valeur publiée>` pour une cause, la valeur seule
+/// pour un champ de type. Les domaines de cause sont ceux observés pour ce
+/// message, sinon ceux de son interface (le NAS pour un message NAS composé
+/// « porteur · message »).
+fn enumerated_values(
+    interface: &str,
+    message: &str,
+    attribute: &str,
+    observed: &BTreeMap<String, u64>,
+) -> Option<Vec<crate::enumerations::EnumValue>> {
+    if attribute != "cause" {
+        return crate::enumerations::field_values(attribute);
+    }
+    let mut domains: BTreeSet<String> = observed
+        .keys()
+        .filter_map(|value| value.split_once(' ').map(|(domain, _)| domain.to_owned()))
+        .collect();
+    if domains.is_empty() {
+        let nas = message.contains(" · ");
+        let defaults: &[&str] = match (interface, nas) {
+            ("N2", false) => &["NGAP"],
+            ("N2", true) => &["5GMM", "5GSM"],
+            ("S1-MME", false) => &["S1AP"],
+            ("S1-MME", true) => &["EMM", "ESM"],
+            ("N4" | "Sxab", _) => &["PFCP"],
+            ("S11" | "S5-C", _) => &["GTPV2"],
+            _ => &[],
+        };
+        domains.extend(defaults.iter().map(|domain| (*domain).to_owned()));
+    }
+    let mut out = Vec::new();
+    for domain in domains {
+        for entry in crate::enumerations::cause_values(&domain).unwrap_or_default() {
+            out.push(crate::enumerations::EnumValue {
+                value: format!("{domain} {}", entry.value),
+                label: entry.label,
+            });
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Ce qu'une définition sélectionne, en identifiants internés.
@@ -1152,7 +1385,18 @@ mod tests {
             "RegistrationRequest-2.58.0",
             "registration_type",
         );
-        assert_eq!(values, json!([{"value": "1", "count": 1}]));
+        // 2.58.2 — l'énumération complète suit ; la seule valeur observée
+        // est « 1 », jamais l'identité.
+        assert_eq!(
+            values[0],
+            json!({"value": "1", "label": "5GS registration type · initial registration (1)",
+                   "observed": true, "count": 1})
+        );
+        assert!(values
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| !entry["value"].as_str().unwrap().contains("imsi")));
         let body = json!({"name": "Release", "interface": "N2", "message": "UEContextReleaseRequest",
                           "attribute": "cause", "values": ["imsi-001010000000001"]});
         assert_eq!(validate(&body, false, None).unwrap_err().status, 400);
@@ -1202,8 +1446,10 @@ mod tests {
         assert_eq!(
             Value::Array(messages),
             json!([
-                {"name": "HpackContextUnavailable:POST", "count": 1, "attributes": []},
-                {"name": "UnsupportedSbiOperation", "count": 2, "attributes": []}
+                {"name": "HpackContextUnavailable:POST", "count": 1, "observed": true,
+                 "attributes": []},
+                {"name": "UnsupportedSbiOperation", "count": 2, "observed": true,
+                 "attributes": []}
             ])
         );
     }

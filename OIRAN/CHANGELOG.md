@@ -1,5 +1,53 @@
 # Changelog
 
+## oiran-api 2.58.2 — every standardised value of an enumerated attribute, with its 3GPP label, for « Nouvelle requête » and « Nouveau KPI » (Sadok OIRAN-POLARIS #14 7461401173)
+
+Stacked on 2.58.1-r5 (`6d2a245`, in service). Attribute inventory: CLAUDE2 #14 7461472610.
+
+- **`enumerations`** (new module): the standardised values of each enumerated attribute, **in the exact format the decoder publishes** (so filtering, the cause index and user KPIs take them as they are), with their 3GPP label:
+  - **NGAP Cause** (38.413 §9.3.1.2, 64 root values): radioNetwork and nas as `cause_category=…,cause_value=N`; transport, protocol and misc as their APER octet `cause_aper=0xHH`, the form the decoder publishes for these categories.
+  - **S1AP Cause** (36.413 §9.2.1.3, 55 root values): `cause_category=…,cause_aper=0x…`. The test checks that `decoder_s1ap::s1ap_cause_category` reads back each category.
+  - **NAS causes**: 5GMM and 5GSM (24.501), EMM and ESM (24.301).
+  - **Other protocol codes**: GTPv2-C (29.274 Table 8.4-1), PFCP (29.244 Table 8.2.1-1), Diameter Result-Code (RFC 6733) and S6a Experimental-Result-Code (29.272).
+  - **RRC establishment cause**: NGAP and S1AP.
+  - **User KPI type fields**: registration, attach and update type, PDU session type.
+- **`GET /api/v1/sessions/catalog`** (`protocol_tree`): a parameter with standardised values carries `enumerated: true` and `values`, the whole enumeration.
+  - Each value has `label`, `observed` and `count` (0 if never seen).
+  - Observed values come first, most frequent first. A value observed outside the enumeration keeps a `null` label.
+  - `observed_values`, capped at 50, is unchanged for existing readers.
+- **`GET /api/v1/kpi/dimensions/values`**: the same for a user KPI attribute.
+  - For a cause, the domains are those observed for the message, otherwise those of its interface (NGAP on N2, S1AP on S1-MME, PFCP on N4, GTPv2 on S11; the NAS domains for a composed NAS message).
+  - The whole list is served **even for a message never observed**.
+- **« Nouveau KPI » lists** (Sadok 7461507879: « même chose pour le KPI »): `GET /api/v1/kpi/dimensions` lists the **messages the decoders know**, observed or not.
+  - On N2 these are the NGAP messages (`decoder_ngap::message_name`); on S1-MME, the S1AP ones (`decoder_s1ap::message_name`, unmapped names left out).
+  - It also lists the NAS messages carried by InitialUEMessage, UplinkNASTransport and DownlinkNASTransport, under the exact name of the events (`combined_message_name`).
+  - Each message carries `observed`, its count (0 if never seen) and its **standard attributes** (`applicable_attributes`), observed or not:
+    - the cause of a release, failure, rejection or cancellation;
+    - the registration, attach or update type of its request;
+    - the PDU session type;
+    - the RRC establishment cause of an InitialUEMessage.
+  - A definition on a message or a value never observed is accepted (it already was), and its series is 0 until the first occurrence. Identities, addresses and keys are still refused.
+- **Value never observed** (§2): a filter or a KPI on such a value returns 0 session, never a 400. This was already the index behaviour, and a guard now holds it.
+- **Declared**:
+  - only the **root** values of extensible ASN.1 types are listed; an extension value observed on the network is still served, observed, without a label;
+  - the NGAP RRC establishment cause publishes `v >> 3`, so both NGAP extension values read 16 and are listed once;
+  - not listed unless observed:
+    - NAS messages carried by Initial Context Setup or PDU Session Resource procedures;
+    - ESM messages, whose names `decoder-nas` does not expose;
+    - messages of N4, S11, S6a and SBI, whose decoders the API does not depend on;
+    - SBI statuses.
+  - The standard attributes of a message come from a rule on its name; any attribute of the list stays selectable.
+- **Guards**:
+  - `enumerations_hold_no_identity_address_or_key_2_58_2` (no identity, address, pseudonym or duplicate);
+  - `enumerated_values_match_the_published_formats_2_58_2`;
+  - `enumerated_params_serve_every_standard_value_2_58_2` (catalogue);
+  - `kpi_values_serve_the_whole_enumeration_2_58_2`;
+  - `an_unobserved_enumerated_cause_matches_no_session_2_58_2`;
+  - `kpi_dimensions_list_known_messages_and_attributes_2_58_2`;
+  - readers changed with the semantics: `user_kpi_values_never_hold_an_identity_2_58_0` (the list now carries the whole enumeration) and `user_kpi_message_names_carry_no_address_nor_flow_2_58_0_r2` (each message now carries `observed`).
+- **Proof `test/oiran-2.58.2-proof`** (2.58.1-r5 plus the catalogue, KPI values, KPI lists and filter guards, all of which compile there): the catalogue, values and lists guards are red; the filter guard is green, since the index already returned 0.
+- **Mutation `mut/oiran-2.58.2-no-ngap-enumeration`**: the NGAP causes are removed from `enumerations::cause_values`, so the catalogue, KPI values and enumeration-format guards go red.
+
 ## oiran-api 2.58.1-r5 — an explicit NAS scope for UE contexts and K_SEAF / K_ASME vaults: one capture outside service, the probe's continuous flow in service (ANR1 bench FAIL OIRAN-POLARIS #14 7455811859, CLAUDE1 7455841816)
 
 Same single lot, recut on 2.58.1-r4 (`a739082`), limited to this FAIL.
