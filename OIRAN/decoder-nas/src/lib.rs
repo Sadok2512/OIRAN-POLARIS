@@ -1212,7 +1212,8 @@ fn null_ciphered_plain(inner: &[u8], fiveg: bool) -> bool {
             && inner[0] == 0x07
             && !mm_eps_name(inner[1]).0.starts_with("Unknown")
             && (inner.len() == 2 || !matches!(inner[1], 0x46 | 0x4a | 0x51));
-        emm || eps_sm_plain(inner)
+        // MUTATION 2.58.3 : clair ESM refusé.
+        emm && !eps_sm_plain(&[])
     }
 }
 
