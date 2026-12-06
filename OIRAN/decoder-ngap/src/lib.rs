@@ -1834,7 +1834,8 @@ fn nas_ue_key(
     } else {
         &input.source_endpoint.address
     };
-    Some(format!("{}|{gnb}|{}", input.capture_id, ran.value))
+    // MUTATION 2.58.1-r4 : clé UE sans capture.
+    Some(format!("{gnb}|{}", ran.value))
 }
 
 fn infer_nas_direction(input: &DecoderInput<'_>, ngap_procedure: u8) -> Direction {
