@@ -31,6 +31,7 @@ mod subscriber_journey;
 // 2.21.78 (ordre #9 7013448739) — débit live GTP-U par seconde, par
 // session, par QFI. SSE indépendant de la live trace.
 mod throughput;
+mod user_accounts;
 mod user_kpis;
 
 use axum::{
@@ -39,7 +40,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{from_fn, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use callflow_schema::{build_callflow, CallFlow};
@@ -126,6 +127,9 @@ struct Inner {
     /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §7) — requêtes
     /// enregistrées (`saved_queries.json`, à côté du magasin des Dashboards).
     saved_queries: saved_queries::SavedQueryStore,
+    /// 2.59.3 (Sadok OIRAN-POLARIS #14 7466502927, §6) — comptes et sessions
+    /// (`users.json`, `sessions.json`, à côté du magasin des Dashboards).
+    users: user_accounts::UserStore,
     derived_import_root: PathBuf,
     lte_evidence_store: LteEvidenceStore,
     lte_evidence_bundle_root: PathBuf,
@@ -689,6 +693,9 @@ impl AppState {
                 .dashboard_store_path
                 .with_file_name("saved_queries.json"),
         );
+        let users = user_accounts::UserStore::load(
+            config.dashboard_store_path.with_file_name("users.json"),
+        );
         let dashboards = load_dashboard_store(&workspace, config.dashboard_store_path)?;
         let derived_import_root = config
             .derived_import_root
@@ -950,6 +957,7 @@ impl AppState {
                 dashboards,
                 user_kpis,
                 saved_queries,
+                users,
                 derived_import_root,
                 lte_evidence_store,
                 lte_evidence_bundle_root,
@@ -1033,6 +1041,9 @@ impl AppState {
                 .dashboard_store_path
                 .with_file_name("saved_queries.json"),
         );
+        let users = user_accounts::UserStore::load(
+            config.dashboard_store_path.with_file_name("users.json"),
+        );
         let dashboards = load_dashboard_store(&workspace, config.dashboard_store_path)?;
         let derived_import_root = config
             .derived_import_root
@@ -1084,6 +1095,7 @@ impl AppState {
                 dashboards,
                 user_kpis,
                 saved_queries,
+                users,
                 derived_import_root,
                 lte_evidence_store,
                 lte_evidence_bundle_root,
@@ -1278,6 +1290,12 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/auth/me", get(auth_me))
+        // 2.59.3 (Sadok #14 7466502927, §6) — connexion par utilisateur.
+        .route("/auth/login", post(auth_login))
+        .route("/auth/logout", post(auth_logout))
+        .route("/auth/me/password", patch(auth_change_password))
+        .route("/users", get(users_list).post(users_create))
+        .route("/users/:id", patch(users_update))
         .route("/modules", get(modules))
         .route("/probes", get(probes).post(create_probe))
         .route("/dashboards", get(dashboards_list).post(dashboards_create))
@@ -2371,6 +2389,20 @@ fn role_from_headers(state: &AppState, headers: &HeaderMap) -> Role {
     else {
         return Role::Viewer;
     };
+    // 2.59.3 (Sadok OIRAN-POLARIS #14 7466502927, §6) — un jeton de session
+    // d'un compte : le rôle du compte.
+    if let Some(user) = state.inner.users.session_user(token) {
+        return match user.role.as_str() {
+            "administrator" => Role::Administrator,
+            "operator" => Role::Operator,
+            _ => Role::Viewer,
+        };
+    }
+    // Les jetons partagés restent acceptés tant que
+    // `OIRAN_LEGACY_ROLE_TOKENS` ne vaut pas `0`.
+    if std::env::var("OIRAN_LEGACY_ROLE_TOKENS").is_ok_and(|value| value.trim() == "0") {
+        return Role::Viewer;
+    }
     let digest = sha256_hex(token.as_bytes());
     if state.inner.administrator_token_sha256.as_deref() == Some(digest.as_str()) {
         Role::Administrator
@@ -2422,6 +2454,227 @@ fn require_operator_csrf(state: &AppState, headers: &HeaderMap) -> Result<Role, 
     Ok(role)
 }
 
+/// 2.59.3 (Sadok OIRAN-POLARIS #14 7466502927, §6) — `oiran-api users add` :
+/// crée un compte dans `users.json` (à côté du magasin des Dashboards du
+/// workspace). Le mot de passe est passé par l'appelant (lu au terminal sans
+/// écho par `main`), jamais en argument ni journalisé. Renvoie l'identifiant.
+pub fn cli_add_user(
+    config: &ApiConfig,
+    login: &str,
+    role: &str,
+    display_name: Option<&str>,
+    password: &str,
+) -> Result<String, String> {
+    let store =
+        user_accounts::UserStore::load(config.dashboard_store_path.with_file_name("users.json"));
+    let mut body = json!({"login": login, "role": role, "password": password});
+    if let Some(name) = display_name {
+        body["display_name"] = json!(name);
+    }
+    store
+        .add(&body)
+        .map(|user| user["user_id"].as_str().unwrap_or_default().to_owned())
+        .map_err(|error| format!("{}: {}", error.code, error.message))
+}
+
+/// Le jeton `Authorization: Bearer …` d'une requête.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|value| !value.is_empty())
+}
+
+/// 2.59.3 — un appel du magasin des comptes, hors des workers tokio (PBKDF2).
+async fn user_blocking(
+    state: AppState,
+    success: StatusCode,
+    call: impl FnOnce(&user_accounts::UserStore) -> Result<Value, dashboards::DashboardError>
+        + Send
+        + 'static,
+) -> Response {
+    tokio::task::spawn_blocking(move || dashboard_response(call(&state.inner.users), success))
+        .await
+        .unwrap_or_else(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "USER_STORE_FAILED",
+                "user store handler panicked",
+            )
+        })
+}
+
+/// 2.59.3 — l'adresse du client pour la limite par adresse : seulement si
+/// `OIRAN_TRUSTED_PROXY_ADDR` est fixé et que la connexion vient de cette
+/// adresse ; elle est alors lue dans `X-Oiran-Client-Address`.
+fn trusted_client_address(
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) -> Option<String> {
+    let trusted = std::env::var("OIRAN_TRUSTED_PROXY_ADDR").ok()?;
+    let trusted: std::net::IpAddr = trusted.trim().parse().ok()?;
+    if peer?.ip() != trusted {
+        return None;
+    }
+    headers
+        .get("x-oiran-client-address")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 64)
+        .map(str::to_owned)
+}
+
+/// `POST /api/v1/auth/login` `{login, password}` → `{token, expires_at_s,
+/// idle_timeout_s, user}`. Refus : toujours `INVALID_CREDENTIALS` (401) ;
+/// trop d'échecs : `TOO_MANY_ATTEMPTS` (429). Le login n'est jamais journalisé.
+async fn auth_login(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let address = trusted_client_address(&headers, peer.map(|info| info.0));
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return dashboard_response(Err(user_accounts::invalid_credentials()), StatusCode::OK)
+        }
+    };
+    user_blocking(state, StatusCode::OK, move |store| {
+        store.login(&value, address.as_deref())
+    })
+    .await
+}
+
+/// `POST /api/v1/auth/logout` : la session du jeton est révoquée.
+async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = bearer_token(&headers).map(str::to_owned) else {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "AUTHENTICATION_REQUIRED",
+            "a session bearer is required",
+        );
+    };
+    user_blocking(state, StatusCode::OK, move |store| {
+        Ok(json!({"logged_out": store.logout(&token)}))
+    })
+    .await
+}
+
+/// `PATCH /api/v1/auth/me/password` `{current_password, new_password}` :
+/// l'utilisateur d'une session de compte, CSRF exigé.
+async fn auth_change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(user) = bearer_token(&headers).and_then(|token| state.inner.users.session_user(token))
+    else {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "AUTHENTICATION_REQUIRED",
+            "a session bearer is required",
+        );
+    };
+    if let Err(response) = require_csrf(&headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    user_blocking(state, StatusCode::OK, move |store| {
+        store.change_own_password(&user.user_id, &value)
+    })
+    .await
+}
+
+/// 2.59.3 — un Administrator (compte ou jeton partagé).
+fn require_administrator(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    match role_from_headers(state, headers) {
+        Role::Administrator => Ok(()),
+        Role::Viewer => Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "AUTHENTICATION_REQUIRED",
+            "an Administrator bearer is required",
+        )),
+        Role::Operator => Err(api_error(
+            StatusCode::FORBIDDEN,
+            "ADMINISTRATOR_REQUIRED",
+            "an Administrator is required",
+        )),
+    }
+}
+
+/// La preuve CSRF dérivée du bearer (`require_operator_csrf`), sans rôle.
+fn require_csrf(headers: &HeaderMap) -> Result<(), Response> {
+    let refused = || {
+        api_error(
+            StatusCode::FORBIDDEN,
+            "CSRF_REQUIRED",
+            "a valid CSRF proof header is required",
+        )
+    };
+    let bearer = bearer_token(headers).ok_or_else(refused)?;
+    let expected = sha256_hex(format!("oiran-csrf-v1:{bearer}").as_bytes());
+    if headers
+        .get(CSRF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        != Some(expected.as_str())
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+async fn users_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_administrator(&state, &headers) {
+        return response;
+    }
+    user_blocking(state, StatusCode::OK, |store| store.list()).await
+}
+
+async fn users_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(response) = require_administrator(&state, &headers) {
+        return response;
+    }
+    if let Err(response) = require_csrf(&headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    user_blocking(state, StatusCode::CREATED, move |store| store.add(&value)).await
+}
+
+async fn users_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(response) = require_administrator(&state, &headers) {
+        return response;
+    }
+    if let Err(response) = require_csrf(&headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    user_blocking(state, StatusCode::OK, move |store| {
+        store.update(&id, &value)
+    })
+    .await
+}
+
 async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
     let role = role_from_headers(&state, &headers);
     let mut permissions = vec![
@@ -2440,7 +2693,15 @@ async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Json<Valu
             "probes.create",
         ]);
     }
+    // 2.59.3 — l'utilisateur d'une session de compte (jamais un secret).
+    let user = bearer_token(&headers)
+        .and_then(|token| state.inner.users.session_user(token))
+        .map(|user| {
+            json!({"user_id": user.user_id, "login": user.login,
+                   "display_name": user.display_name, "role": user.role})
+        });
     ok(json!({
+        "user": user,
         "authenticated":role != Role::Viewer,"role":role.name(),"permissions":permissions,
         "capture_control":role.can_control(),
         "capture_execution_enabled":state.inner.capture_manager.execution_enabled(),
@@ -13825,6 +14086,192 @@ mod tests {
     }
     async fn json_body(response: Response) -> Value {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    /// 2.59.3 (Sadok OIRAN-POLARIS #14 7466502927, §6) — connexion par
+    /// utilisateur par le vrai routeur : login, `/auth/me`, rôle du compte
+    /// sur une route protégée, administration des comptes (Administrator et
+    /// CSRF), refus sans le login dans le corps, 429 par login, déconnexion ;
+    /// `GET /users` ne sert aucun hachage ; `users.json` et `sessions.json` ne
+    /// sont servis par aucune route.
+    #[tokio::test]
+    async fn user_login_routes_2_59_3() {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let config = test_config(root, "user-login-routes");
+        let state = AppState::load(config).unwrap();
+        state
+            .inner
+            .users
+            .add(&json!({"login": "chief", "role": "administrator",
+                         "password": "administrator-secret-1"}))
+            .unwrap();
+        let app = router(state.clone(), None);
+        let call = |method: &str, uri: &str, token: Option<&str>, csrf: bool, body: Value| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(token) = token {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+                if csrf {
+                    builder = builder.header(
+                        CSRF_HEADER,
+                        sha256_hex(format!("oiran-csrf-v1:{token}").as_bytes()),
+                    );
+                }
+            }
+            builder.body(Body::from(body.to_string())).unwrap()
+        };
+        let send = |request: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                (response.status(), json_body(response).await)
+            }
+        };
+        // Refus : jamais le login dans le corps.
+        let (status, refused) = send(call(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            false,
+            json!({"login": "chief", "password": "wrong-password-xx"}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused["error"]["code"], "INVALID_CREDENTIALS");
+        assert!(!refused.to_string().contains("chief"));
+        let (status, login) = send(call(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            false,
+            json!({"login": "chief", "password": "administrator-secret-1"}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{login}");
+        let admin = login["data"]["token"].as_str().unwrap().to_owned();
+        let (_, me) = send(call(
+            "GET",
+            "/api/v1/auth/me",
+            Some(&admin),
+            false,
+            Value::Null,
+        ))
+        .await;
+        assert_eq!(me["data"]["role"], "administrator");
+        assert_eq!(me["data"]["user"]["login"], "chief");
+        // Administration des comptes : CSRF exigé, puis création.
+        let operator = json!({"login": "ops", "role": "operator",
+                              "password": "operator-secret-12"});
+        let (status, _) = send(call(
+            "POST",
+            "/api/v1/users",
+            Some(&admin),
+            false,
+            operator.clone(),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, created) =
+            send(call("POST", "/api/v1/users", Some(&admin), true, operator)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let (_, ops) = send(call(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            false,
+            json!({"login": "ops", "password": "operator-secret-12"}),
+        ))
+        .await;
+        let ops = ops["data"]["token"].as_str().unwrap().to_owned();
+        // Un Operator : pas d'administration des comptes ; une route
+        // d'Operator lui est ouverte.
+        let (status, _) = send(call("GET", "/api/v1/users", Some(&ops), false, Value::Null)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(call(
+            "GET",
+            "/api/v1/saved-queries",
+            Some(&ops),
+            false,
+            Value::Null,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, users) = send(call(
+            "GET",
+            "/api/v1/users",
+            Some(&admin),
+            false,
+            Value::Null,
+        ))
+        .await;
+        let served = users.to_string();
+        assert!(served.contains("\"ops\""));
+        assert!(!served.contains("pbkdf2") && !served.contains("password"));
+        // 429 après 5 échecs pour ce login, sans le login dans le corps.
+        for _ in 0..user_accounts::MAX_LOGIN_FAILURES {
+            send(call(
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                false,
+                json!({"login": "ops", "password": "wrong-password-xx"}),
+            ))
+            .await;
+        }
+        let (status, limited) = send(call(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            false,
+            json!({"login": "ops", "password": "operator-secret-12"}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(!limited.to_string().contains("ops\""));
+        // Déconnexion : le jeton ne vaut plus rien.
+        let (status, _) = send(call(
+            "POST",
+            "/api/v1/auth/logout",
+            Some(&ops),
+            false,
+            Value::Null,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(call(
+            "GET",
+            "/api/v1/saved-queries",
+            Some(&ops),
+            false,
+            Value::Null,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Aucune route ne sert les fichiers de comptes ni de sessions.
+        for path in [
+            "/users.json",
+            "/sessions.json",
+            "/api/v1/users.json",
+            "/api/v1/sessions.json",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(call("GET", path, Some(&admin), false, Value::Null))
+                .await
+                .unwrap();
+            assert_ne!(response.status(), StatusCode::OK, "{path}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("pbkdf2"),
+                "{path}"
+            );
+        }
     }
 
     /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §7) — requêtes

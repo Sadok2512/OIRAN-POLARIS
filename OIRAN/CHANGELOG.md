@@ -1,5 +1,41 @@
 # Changelog
 
+## oiran-api 2.59.3 — §6: per-user login, Analyzer as the authority, proxy stateless, HTTP and HTTPS (Sadok OIRAN-POLARIS #14 7466502927 ; contract CLAUDE2 7465468506 amended 7465535407 after CLAUDE1 7465482451)
+
+- **Accounts** (`user_accounts.rs`, `users.json`, 0600, written atomically, never overwritten when unreadable).
+  - Fields: `user_id`, `login` (lowercase), `display_name`, `role` (viewer, operator or administrator), `password`, `disabled`, `token_version`.
+  - **The password is hashed with PBKDF2-HMAC-SHA256** (RFC 8018, 600,000 iterations, 16-byte salt from /dev/urandom), built on `event_schema::Sha256Hasher` and checked against the RFC 4231 and PBKDF2-SHA256 vectors.
+  - **Deviation from the contract (argon2id)**: argon2 would bring 13 crates absent from the lab's offline build; the bench runs `--offline`.
+  - The hash is never served.
+- **Sessions**:
+  - a 256-bit token, of which only the SHA-256 is kept (in memory and in `sessions.json`, 0600);
+  - lifetime 12 h, idle limit 2 h;
+  - a change of password, role or disabled state increments `token_version`, which revokes every session of that user.
+- **Routes**:
+  - `POST /api/v1/auth/login` returns `{token, expires_at_s, idle_timeout_s, user}`;
+  - `POST /auth/logout`;
+  - `GET /auth/me` gains `user`;
+  - `PATCH /auth/me/password` (old password required, CSRF);
+  - `GET`, `POST /users` and `PATCH /users/{id}`, Administrator only, with CSRF on writes.
+  - The last active administrator cannot be disabled nor demoted (409).
+- **Refusals**:
+  - always `INVALID_CREDENTIALS` (401), with an unknown login checked against a dummy hash;
+  - more than 5 failures in 60 s for a login: 429;
+  - per address (20 in 60 s), only if `OIRAN_TRUSTED_PROXY_ADDR` is set and the connection comes from that address (`X-Oiran-Client-Address`, `ConnectInfo`).
+  - **The login is never logged nor returned in an error.** The module writes no log at all, which a guard checks.
+- **Role of a request**: a session token of an account gives that account's role. The shared tokens stay accepted until `OIRAN_LEGACY_ROLE_TOKENS=0`.
+- **HTTP and HTTPS** (Sadok: « les 2 »): the Analyzer issues the token, and p900 sets the cookie `HttpOnly; SameSite=Strict`, adding `Secure` only for an HTTPS request. No Analyzer change is needed when HTTPS is put in front of the web.
+- **Administrator account**: `oiran-api users add --login <login> --role administrator [--display-name <name>]`.
+  - The password is read twice on /dev/tty with echo off: never as an argument, never displayed.
+  - Only `user_id` and the role are printed.
+  - An account created while the service runs is seen without a restart (`users.json` is reread when it changes).
+- **Still OPEN**: `owner_user_id` on dashboards, user KPIs and saved queries (next lot). Ownership stays by role until then.
+- **Guards**:
+  - `hmac_and_pbkdf2_match_their_reference_vectors_2_59_3`;
+  - `accounts_sessions_and_limits_2_59_3`;
+  - `user_accounts_never_log_2_59_3`;
+  - `user_login_routes_2_59_3` (through the real router: login, me, role, account administration, refusals without the login, 429, logout, no hash served, and no route serves `users.json` or `sessions.json`).
+- **Versions**: `oiran-api` 2.59.3.
 ## oiran-api 2.59.0-r1 (on 2.59.2) — saved queries: the identity guard follows the /sessions/filter schema (contract FAIL CLAUDE3 OIRAN-POLARIS #14 7466728150, CLAUDE1 7466740385)
 
 - **Defect**: `holds_identity` ran `dashboards::text_has_identity` (10 digits or more in a row) on every string of `query`. It refused legitimate values with `SAVED_QUERY_IDENTITY_FORBIDDEN`:
