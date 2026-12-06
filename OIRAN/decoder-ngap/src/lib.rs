@@ -2299,6 +2299,35 @@ mod tests {
         assert_eq!(children.len(), 2, "{children:?}");
     }
 
+    /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5, NR-010) — the N2 and
+    /// Xn handover procedures are named (TS 38.413 §8.4); until 0.8.2 they
+    /// were `UnknownNGAPProcedure`.
+    #[test]
+    fn handover_procedures_are_named_2_59_0() {
+        for (code, kind, name) in [
+            (10, PduKind::Initiating, "HandoverCancel"),
+            (11, PduKind::Initiating, "HandoverNotify"),
+            (12, PduKind::Initiating, "HandoverRequired"),
+            (12, PduKind::SuccessfulOutcome, "HandoverCommand"),
+            (
+                12,
+                PduKind::UnsuccessfulOutcome,
+                "HandoverPreparationFailure",
+            ),
+            (13, PduKind::Initiating, "HandoverRequest"),
+            (13, PduKind::UnsuccessfulOutcome, "HandoverFailure"),
+            (25, PduKind::Initiating, "PathSwitchRequest"),
+            (
+                25,
+                PduKind::SuccessfulOutcome,
+                "PathSwitchRequestAcknowledge",
+            ),
+            (25, PduKind::UnsuccessfulOutcome, "PathSwitchRequestFailure"),
+        ] {
+            assert_eq!(message_name(code, kind), name);
+        }
+    }
+
     /// 2.58.3 (Sadok OIRAN-POLARIS #14 7464719033 §4) — the transport,
     /// protocol and misc causes are decoded like radioNetwork and nas; an
     /// extension value keeps its raw octet. Until 0.8.1 they were published

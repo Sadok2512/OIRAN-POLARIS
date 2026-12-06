@@ -398,10 +398,11 @@ mod tests {
         // 2.46.0 (cœur 7428953841 §4) — 2.44.0 : 39, 6, 20, 38 ; 2.45.0 :
         // 48, 8, 20, 27.
         // 2.47.0 (cœur 7428953841 §5) — 2.46.0 : 56, 8, 16, 23.
-        assert_eq!(counts["computed"], 66);
+        // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — attendu de la tête.
+        assert_eq!(counts["computed"], 82);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);
-        assert_eq!(counts["not_computed"], 23);
+        assert_eq!(counts["not_computed"], 7);
         for section in catalog["sections"].as_array().unwrap() {
             for kpi in section["kpis"].as_array().unwrap() {
                 match kpi["status"].as_str().unwrap() {

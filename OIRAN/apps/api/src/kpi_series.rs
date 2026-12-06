@@ -2512,6 +2512,249 @@ mod tests {
         assert_eq!(run("kpi.release.vox.normal")["points"][0]["value"], 1);
     }
 
+    /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — les 16 KPI passés à
+    /// `computed` sont exacts sur des comptes connus : volume par protocole,
+    /// débit utile, catégories d'usage, UE distincts, technologie, handovers
+    /// S1 et N2/Xn, repli EPS, taux de décodage.
+    #[test]
+    fn lot_2_kpis_are_exact_2_59_0() {
+        use crate::procedure_kpis::tests::{ev, sip, SECOND};
+        let t0 = 1_000 * MINUTE;
+        let psn_a = "psn-0123456789abcdef0123456789abcdef";
+        let psn_b = "psn-fedcba9876543210fedcba9876543210";
+        let flow = |packet: u64, ies: &[(&str, &str)]| {
+            let ies: Vec<Value> = ies
+                .iter()
+                .map(|(name, value)| json!({"name": name, "value": value}))
+                .collect();
+            ev(
+                t0 + SECOND,
+                packet,
+                "N6-FLOW",
+                "Traffic flow",
+                Value::Array(ies),
+            )
+        };
+        let (s1, s2, s3) = (
+            (t0 + SECOND).to_string(),
+            (t0 + 2 * SECOND).to_string(),
+            (t0 + 3 * SECOND).to_string(),
+        );
+        let mut cause = ev(
+            t0 + 20 * SECOND,
+            30,
+            "NGAP",
+            "PDUSessionResourceModifyResponse",
+            json!([{"id": 15, "name": "Cause",
+                    "value": "cause_category=radio_network,cause_value=36"}]),
+        );
+        cause.decoding_status = "PARTIAL".into();
+        let mut a = entry_from(&[
+            // Vidéo (SNI) en TCP/443 : 1000 montants, 9000 descendants, 2 s.
+            flow(
+                1,
+                &[
+                    ("l4", "tcp"),
+                    ("server_port", "443"),
+                    ("ul_bytes", "1000"),
+                    ("dl_bytes", "9000"),
+                    ("first_ns", &s1),
+                    ("last_ns", &s3),
+                    ("traffic_category", "Web (TLS)"),
+                    ("app_category", "Video"),
+                    ("app_category_source", "sni"),
+                ],
+            ),
+            // QUIC sans SNI : non classé ; 500 / 1500, 1 s.
+            flow(
+                2,
+                &[
+                    ("l4", "udp"),
+                    ("server_port", "443"),
+                    ("ul_bytes", "500"),
+                    ("dl_bytes", "1500"),
+                    ("first_ns", &s1),
+                    ("last_ns", &s2),
+                    ("traffic_category", "Web (QUIC)"),
+                ],
+            ),
+            // DNS d'un domaine vidéo : infrastructure ; un seul instant.
+            flow(
+                3,
+                &[
+                    ("l4", "udp"),
+                    ("server_port", "53"),
+                    ("ul_bytes", "100"),
+                    ("dl_bytes", "200"),
+                    ("first_ns", &s1),
+                    ("last_ns", &s1),
+                    ("traffic_category", "DNS"),
+                    ("app_category", "Video"),
+                    ("app_category_source", "dns"),
+                ],
+            ),
+            // SNI lu hors table : web ; 0 / 4000, 2 s.
+            flow(
+                4,
+                &[
+                    ("l4", "tcp"),
+                    ("server_port", "443"),
+                    ("ul_bytes", "0"),
+                    ("dl_bytes", "4000"),
+                    ("first_ns", &s1),
+                    ("last_ns", &s3),
+                    ("traffic_category", "Web (TLS)"),
+                    ("app_category", "Other"),
+                    ("app_category_source", "sni"),
+                ],
+            ),
+            // Handovers S1 : un réussi, un en échec de préparation.
+            ev(
+                t0 + 5 * SECOND,
+                10,
+                "S1AP",
+                "HandoverRequired",
+                json!([{"name": "subscriber_pseudonym", "value": psn_a}]),
+            ),
+            ev(t0 + 6 * SECOND, 11, "S1AP", "HandoverNotify", json!([])),
+            ev(
+                t0 + 7 * SECOND,
+                12,
+                "S1AP",
+                "HandoverRequired",
+                json!([{"name": "imsi_pseudonym", "value": psn_b},
+                      {"name": "subscriber_pseudonym", "value": "not-a-pseudonym"}]),
+            ),
+            ev(
+                t0 + 8 * SECOND,
+                13,
+                "S1AP",
+                "HandoverPreparationFailure",
+                json!([]),
+            ),
+            // Xn : un PathSwitchRequest acquitté.
+            ev(t0 + 9 * SECOND, 20, "NGAP", "PathSwitchRequest", json!([])),
+            ev(
+                t0 + 9 * SECOND,
+                21,
+                "NGAP",
+                "PathSwitchRequestAcknowledge",
+                json!([]),
+            ),
+            // Deux INVITE ; le premier suivi d'un repli EPS 10 s après.
+            sip(t0 + 10 * SECOND, 40, "INVITE", "call-1", "1 INVITE"),
+            cause,
+            sip(t0 + 50 * SECOND, 41, "INVITE", "call-2", "1 INVITE"),
+        ]);
+        a.interfaces = vec!["N2".into(), "S1-MME".into()];
+        let mut b = entry_from(&[ev(
+            t0 + 30 * SECOND,
+            50,
+            "S1AP",
+            "InitialUEMessage",
+            json!([{"name": "subscriber_pseudonym", "value": psn_a}]),
+        )]);
+        b.interfaces = vec!["S1-MME".into()];
+        let mut c = entry(Some(t0 + 40 * SECOND), &[], None);
+        c.interfaces = vec!["IMS".into()];
+        let sessions = vec![a, b, c];
+        let point = |kpi: &str| {
+            kpi_series(sessions.iter(), kpi, t0, t0 + 2 * MINUTE, 60).unwrap()["points"][0].clone()
+        };
+        let close =
+            |value: &Value, expected: f64| (value.as_f64().unwrap() - expected).abs() < 1e-12;
+        // TRP-001.
+        let protocols = point("kpi.transport.volume.by_protocol");
+        assert_eq!(protocols["value"], 16_300);
+        assert_eq!(protocols["tcp_bytes"], 14_000);
+        assert_eq!(protocols["udp_bytes"], 300);
+        assert_eq!(protocols["quic_bytes"], 2_000);
+        assert_eq!(protocols["flows"], 4);
+        // TRP-012, TRP-013 : 14 500 et 1 500 octets en 5 s actives.
+        assert!(close(
+            &point("kpi.transport.throughput.dl_mbps")["value"],
+            0.0232
+        ));
+        assert!(close(
+            &point("kpi.transport.throughput.ul_mbps")["value"],
+            0.0024
+        ));
+        // APP-0xx.
+        let video = point("kpi.app.video");
+        assert_eq!(
+            (
+                &video["value"],
+                &video["dl_bytes"],
+                &video["ul_bytes"],
+                &video["flows"],
+                &video["sessions"]
+            ),
+            (
+                &json!(10_000),
+                &json!(9_000),
+                &json!(1_000),
+                &json!(1),
+                &json!(1)
+            )
+        );
+        assert!(close(&video["throughput_mbps"], 0.04));
+        assert_eq!(point("kpi.app.web")["value"], 4_000);
+        assert_eq!(point("kpi.app.unclassified")["value"], 2_000);
+        let infrastructure = point("kpi.app.infrastructure");
+        assert_eq!(infrastructure["value"], 300);
+        assert!(infrastructure["throughput_mbps"].is_null());
+        assert_eq!(point("kpi.app.messaging")["flows"], 0);
+        // GLB-002 : psn_a (deux sessions) et psn_b ; une valeur hors `psn-` ignorée.
+        assert_eq!(point("kpi.sessions.distinct_ue")["value"], 2);
+        // GLB-005.
+        let rat = point("kpi.sessions.rat_share");
+        assert_eq!(
+            (
+                &rat["value"],
+                &rat["lte"],
+                &rat["nr_sa"],
+                &rat["lte_and_nr"],
+                &rat["other"]
+            ),
+            (&json!(3), &json!(1), &json!(0), &json!(1), &json!(1))
+        );
+        // LTE-008, NR-010.
+        let lte = point("kpi.handover.lte.success_ratio");
+        assert_eq!(
+            (&lte["numerator"], &lte["denominator"]),
+            (&json!(1), &json!(2))
+        );
+        let nr = point("kpi.handover.nr.success_ratio");
+        assert_eq!(
+            (&nr["numerator"], &nr["denominator"]),
+            (&json!(1), &json!(1))
+        );
+        // NR-011 : un INVITE sur deux suivi d'un repli EPS.
+        let fallback = point("kpi.call.eps_fallback_ratio");
+        assert_eq!(
+            (
+                &fallback["numerator"],
+                &fallback["denominator"],
+                &fallback["value"]
+            ),
+            (&json!(1), &json!(2), &json!(0.5))
+        );
+        // PLT-008 : 14 events, un seul PARTIAL (NGAP).
+        let decode = point("kpi.decode.success_ratio");
+        assert_eq!(
+            (&decode["numerator"], &decode["denominator"]),
+            (&json!(13), &json!(14))
+        );
+        assert_eq!(
+            decode["by_protocol"]["NGAP"],
+            json!({"decoded": 2, "total": 3})
+        );
+        assert_eq!(
+            decode["by_protocol"]["N6-FLOW"],
+            json!({"decoded": 4, "total": 4})
+        );
+    }
+
     /// 2.47.0 (cœur 7428953841 §5) — la qualité de transport des flux N6 de
     /// la session (`oiran-decode` 0.15.0) : chaque KPI TRP-002 à TRP-011 est
     /// exact sur des comptes connus ; un flux d'avant 0.15.0 (sans mesure)

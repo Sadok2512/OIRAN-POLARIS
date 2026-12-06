@@ -13643,6 +13643,100 @@ mod tests {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
     }
 
+    /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §7) — requêtes
+    /// enregistrées par le vrai routeur : 401 sans jeton, 403 sans CSRF, 400
+    /// pour un corps que `/sessions/filter` refuse, création 201, liste.
+    #[tokio::test]
+    async fn saved_query_routes_require_a_role_csrf_and_a_valid_filter_body_2_59_0() {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut config = test_config(root, "saved-query-routes");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let state = AppState::load(config).unwrap();
+        let token = "test-operator-token";
+        let call = |method: &str, uri: &str, authorized: bool, csrf: bool, body: String| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            if csrf {
+                builder = builder.header(
+                    CSRF_HEADER,
+                    sha256_hex(format!("oiran-csrf-v1:{token}").as_bytes()),
+                );
+            }
+            builder.body(Body::from(body)).unwrap()
+        };
+        let app = router(state, None);
+        let anonymous = app
+            .clone()
+            .oneshot(call(
+                "GET",
+                "/api/v1/saved-queries",
+                false,
+                false,
+                String::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let body = json!({"name": "Échecs", "query": {"failures_only": true}}).to_string();
+        let no_csrf = app
+            .clone()
+            .oneshot(call(
+                "POST",
+                "/api/v1/saved-queries",
+                true,
+                false,
+                body.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        // Un corps que `/sessions/filter` refuse (type faux) est refusé.
+        let wrong = json!({"name": "x", "query": {"failures_only": "yes"}}).to_string();
+        let refused = app
+            .clone()
+            .oneshot(call("POST", "/api/v1/saved-queries", true, true, wrong))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_body(refused).await["error"]["code"],
+            "SAVED_QUERY_INVALID"
+        );
+        let created = app
+            .clone()
+            .oneshot(call("POST", "/api/v1/saved-queries", true, true, body))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let id = json_body(created).await["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let listed = app
+            .clone()
+            .oneshot(call(
+                "GET",
+                "/api/v1/saved-queries",
+                true,
+                false,
+                String::new(),
+            ))
+            .await
+            .unwrap();
+        let listed = json_body(listed).await;
+        assert_eq!(listed["data"][0]["id"], id.as_str());
+        assert_eq!(listed["data"][0]["query"]["failures_only"], true);
+    }
+
     /// 2.58.0 (Sadok OIRAN-POLARIS #14 7446364540) — KPI utilisateur par le
     /// vrai routeur : 401 sans jeton, 403 sans CSRF, création 201, série
     /// `user:<id>` servie à l'Operator (401 sans jeton), listes de l'écran.
