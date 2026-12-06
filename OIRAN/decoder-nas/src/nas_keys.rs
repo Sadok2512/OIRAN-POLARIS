@@ -56,6 +56,121 @@ struct SeafEntry {
     stored: Instant,
 }
 
+/// 0.9.1 (Analyzer 2.58.1-r5, CLAUDE1 OIRAN-POLARIS #14 7455841816) — the NAS
+/// scope: every UE context and every K_SEAF / K_ASME is kept under one, so
+/// that nothing decoded in one scope deciphers anything in another.
+/// - **Service** (`service_scope`): set by the probe worker for its whole
+///   continuous flow (`continuous-<probe>`); common to its interfaces (the
+///   K_SEAF read on SBI serves N2) and to its segments (the context of a UE
+///   survives a rotation); never purged.
+/// - **Capture** (`capture_scope`): set by `oiran-decode` for one decoding,
+///   on its `capture_id`, when no service scope is set; purged when it opens
+///   and when it closes, so decoding the same capture twice gives the same
+///   events.
+///
+/// Outside both (direct decoder calls, unit tests) the scope is empty.
+const SCOPE_SEPARATOR: char = '\u{1f}';
+
+thread_local! {
+    static SERVICE_SCOPE: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    static CAPTURE_SCOPE: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+}
+
+/// Restores the previous scope of its kind when dropped (and purges a
+/// capture scope).
+pub struct ScopeGuard {
+    service: bool,
+    purge: Option<String>,
+    previous: Option<String>,
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        if let Some(scope) = self.purge.take() {
+            purge_scope(&scope);
+        }
+        let previous = self.previous.take();
+        if self.service {
+            SERVICE_SCOPE.with(|cell| *cell.borrow_mut() = previous);
+        } else {
+            CAPTURE_SCOPE.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+}
+
+/// The scope of a probe's continuous flow, for the current thread.
+pub fn service_scope(scope: &str) -> ScopeGuard {
+    let previous = SERVICE_SCOPE.with(|cell| cell.borrow_mut().replace(scope.to_owned()));
+    ScopeGuard {
+        service: true,
+        purge: None,
+        previous,
+    }
+}
+
+/// The scope of one decoding, for the current thread. Under a service scope
+/// it changes nothing that is read (the service scope prevails) and purges
+/// nothing.
+pub fn capture_scope(capture_id: &str) -> ScopeGuard {
+    open_capture_scope(capture_id, true, true)
+}
+
+/// The scope of one decoding whose owner purges it (`purge_scope_of`) when
+/// the decoding ends: `oiran-decode` gives each decoding a unique scope,
+/// kept from one step of an incremental decoding to the next. Two decodings
+/// of the same capture, even on two threads at once, never share a scope.
+pub fn decoding_scope(scope: &str) -> ScopeGuard {
+    open_capture_scope(scope, false, false)
+}
+
+/// Drops every UE context, K_SEAF and K_ASME of a scope that has ended.
+pub fn purge_scope_of(scope: &str) {
+    purge_scope(scope);
+}
+
+fn open_capture_scope(capture_id: &str, purge_on_open: bool, purge_on_close: bool) -> ScopeGuard {
+    let in_service = SERVICE_SCOPE.with(|cell| cell.borrow().is_some());
+    let previous = CAPTURE_SCOPE.with(|cell| cell.borrow_mut().replace(capture_id.to_owned()));
+    if !in_service && purge_on_open {
+        purge_scope(capture_id);
+    }
+    let purge = (!in_service && purge_on_close).then(|| capture_id.to_owned());
+    ScopeGuard {
+        service: false,
+        purge,
+        previous,
+    }
+}
+
+fn current_scope() -> String {
+    SERVICE_SCOPE
+        .with(|cell| cell.borrow().as_ref().map(|scope| scope.to_owned()))
+        .or_else(|| CAPTURE_SCOPE.with(|cell| cell.borrow().as_ref().map(|scope| scope.to_owned())))
+        .unwrap_or_default()
+}
+
+/// `scope` + separator + `key`: the key of a UE context or a K_SEAF.
+fn scoped(scope: &str, key: &str) -> String {
+    let mut out = String::with_capacity(scope.len() + 1 + key.len());
+    out.push_str(scope);
+    out.push(SCOPE_SEPARATOR);
+    out.push_str(key);
+    out
+}
+
+fn in_scope(scope: &str, key: &str) -> bool {
+    key.strip_prefix(scope)
+        .is_some_and(|rest| rest.starts_with(SCOPE_SEPARATOR))
+}
+
+/// Drops every UE context, K_SEAF and K_ASME of a scope (boxed keys are
+/// wiped by their `Drop`).
+fn purge_scope(scope: &str) {
+    lock(ues()).retain(|key, _| !in_scope(scope, key));
+    lock(vault()).retain(|key, _| !in_scope(scope, key));
+    lock(asme_vault()).retain(|(owner, _), _| owner != scope);
+}
+
 fn vault() -> &'static Mutex<HashMap<String, SeafEntry>> {
     static VAULT: OnceLock<Mutex<HashMap<String, SeafEntry>>> = OnceLock::new();
     VAULT.get_or_init(|| Mutex::new(HashMap::new()))
@@ -79,9 +194,11 @@ pub fn store_k_seaf(subscriber_pseudonym: &str, k_seaf: &[u8; 32], supi_digits: 
         supi: SupiDigits(supi_digits.to_vec()),
         stored: Instant::now(),
     };
+    let scope = current_scope();
+    let key = scoped(&scope, subscriber_pseudonym);
     let mut vault = lock(vault());
     vault.retain(|_, entry| entry.stored.elapsed() < VAULT_TTL);
-    if vault.len() >= VAULT_CAPACITY && !vault.contains_key(subscriber_pseudonym) {
+    if vault.len() >= VAULT_CAPACITY && !vault.contains_key(&key) {
         let oldest = vault
             .iter()
             .min_by_key(|(_, entry)| entry.stored)
@@ -90,12 +207,13 @@ pub fn store_k_seaf(subscriber_pseudonym: &str, k_seaf: &[u8; 32], supi_digits: 
             vault.remove(&oldest);
         }
     }
-    vault.insert(subscriber_pseudonym.to_owned(), entry);
+    vault.insert(key, entry);
     // A new K_SEAF means a new authentication: the derived keys of the UEs
-    // of this subscriber are derived again at their next ciphered message.
+    // of this subscriber, in this scope, are derived again at their next
+    // ciphered message.
     drop(vault);
-    for state in lock(ues()).values_mut() {
-        if state.subscriber.as_deref() == Some(subscriber_pseudonym) {
+    for (ue, state) in lock(ues()).iter_mut() {
+        if in_scope(&scope, ue) && state.subscriber.as_deref() == Some(subscriber_pseudonym) {
             state.key = None;
         }
     }
@@ -110,8 +228,8 @@ struct AsmeEntry {
     stored: Instant,
 }
 
-fn asme_vault() -> &'static Mutex<HashMap<[u8; 16], AsmeEntry>> {
-    static ASME: OnceLock<Mutex<HashMap<[u8; 16], AsmeEntry>>> = OnceLock::new();
+fn asme_vault() -> &'static Mutex<HashMap<(String, [u8; 16]), AsmeEntry>> {
+    static ASME: OnceLock<Mutex<HashMap<(String, [u8; 16]), AsmeEntry>>> = OnceLock::new();
     ASME.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -122,21 +240,23 @@ pub fn store_k_asme(rand: &[u8; 16], k_asme: &[u8; 32]) {
         k_asme: SessionKey::boxed_from(k_asme),
         stored: Instant::now(),
     };
+    let scope = current_scope();
+    let key = (scope.to_owned(), *rand);
     let mut vault = lock(asme_vault());
     vault.retain(|_, entry| entry.stored.elapsed() < VAULT_TTL);
-    if vault.len() >= VAULT_CAPACITY && !vault.contains_key(rand) {
+    if vault.len() >= VAULT_CAPACITY && !vault.contains_key(&key) {
         let oldest = vault
             .iter()
             .min_by_key(|(_, entry)| entry.stored)
-            .map(|(rand, _)| *rand);
+            .map(|((owner, rand), _)| (owner.to_owned(), *rand));
         if let Some(oldest) = oldest {
             vault.remove(&oldest);
         }
     }
-    vault.insert(*rand, entry);
+    vault.insert(key, entry);
     drop(vault);
-    for state in lock(ues()).values_mut() {
-        if state.rand.as_ref() == Some(rand) {
+    for (ue, state) in lock(ues()).iter_mut() {
+        if in_scope(&scope, ue) && state.rand.as_ref() == Some(rand) {
             state.key = None;
         }
     }
@@ -390,7 +510,7 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
             );
         };
         let vault = lock(asme_vault());
-        let Some(entry) = vault.get(&rand) else {
+        let Some(entry) = vault.get(&(current_scope(), rand)) else {
             return Err("no K_ASME read in an S6a AIA for this RAND");
         };
         state.key = Some(k_nas_enc_eps_boxed(&entry.k_asme, cipher));
@@ -400,7 +520,7 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
         return Err("no SUCI (null scheme) seen for this UE: its K_SEAF cannot be found");
     };
     let vault = lock(vault());
-    let Some(entry) = vault.get(subscriber) else {
+    let Some(entry) = vault.get(&scoped(&current_scope(), subscriber)) else {
         return Err("no K_SEAF read on the SBI for this subscriber");
     };
     let Ok(supi) = std::str::from_utf8(&entry.supi.0) else {
@@ -430,6 +550,8 @@ pub fn decode_tracked(
         }
         return message;
     };
+    let ue = scoped(&current_scope(), ue);
+    let ue = ue.as_str();
     let mut ues = lock(ues());
     if !ues.contains_key(ue) {
         ues.retain(|_, state| state.seen.elapsed() < UE_TTL);
@@ -766,6 +888,66 @@ mod tests {
             .errors
             .iter()
             .any(|error| error.contains("no UE identifier")));
+    }
+
+    /// 2.58.1-r5 (CLAUDE1 OIRAN-POLARIS #14 7455841816) — the NAS scope.
+    /// 1. Two captures: the K_SEAF read in one never deciphers the other.
+    /// 2. The same capture decoded twice: the second pass inherits nothing
+    ///    (the scope is purged), so it gives the same result.
+    /// 3. One service flow: the K_SEAF read on SBI in one segment deciphers
+    ///    N2 in another, and the UE context survives the rotation.
+    #[test]
+    fn nas_scopes_isolate_captures_and_share_a_service_flow_2_58_1_r5() {
+        let key = PseudonymKey::from_bytes([0x1e; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        let ue = Some("10.0.0.1|2.58.1-r5");
+        let setup = || {
+            decode_tracked(ue, false, &registration_request(), 0, &key);
+            decode_tracked(ue, true, &AUTHENTICATION_REQUEST, 0, &key);
+            decode_tracked(ue, true, &SECURITY_MODE_COMMAND, 0, &key);
+        };
+        let message = || decode_tracked(ue, true, &ciphered_cuc(1), 0, &key);
+        {
+            let _sbi = capture_scope("cap-sbi-r5");
+            store_k_seaf(&subscriber, &k_seaf(), SUPI);
+        }
+        {
+            let _n2 = capture_scope("cap-n2-r5");
+            setup();
+            let other = message();
+            assert_eq!(other.message_name, "Protected 5GMM message", "isolated");
+            assert!(other.errors.iter().any(|error| error.contains("no K_SEAF")));
+        }
+        for pass in ["first", "second"] {
+            let _capture = capture_scope("cap-both-r5");
+            if pass == "first" {
+                store_k_seaf(&subscriber, &k_seaf(), SUPI);
+                setup();
+                assert_eq!(message().message_name, "Configuration Update Command");
+            } else {
+                let alone = message();
+                assert_eq!(alone.message_name, "Protected 5GMM message", "purged");
+                assert!(alone
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("no Security Mode Command")));
+            }
+        }
+        let _service = service_scope("continuous-probe-r5");
+        {
+            let _sbi = capture_scope("sha256:sbi-segment");
+            store_k_seaf(&subscriber, &k_seaf(), SUPI);
+        }
+        {
+            let _n2 = capture_scope("sha256:n2-segment-1");
+            setup();
+        }
+        let _n2 = capture_scope("sha256:n2-segment-2");
+        assert_eq!(
+            message().message_name,
+            "Configuration Update Command",
+            "service"
+        );
     }
 
     /// Sadok 7435550412 — the production part of this file has no output,

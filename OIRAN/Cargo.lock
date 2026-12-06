@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-nas"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "event-schema",
 ]
@@ -581,7 +581,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "live-probe"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "callflow-renderer",
  "callflow-schema",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",

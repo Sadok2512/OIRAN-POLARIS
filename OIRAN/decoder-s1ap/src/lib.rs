@@ -1186,9 +1186,9 @@ fn nas_ue_key(
     } else {
         &input.source_endpoint.address
     };
-    // 0.5.1 (Analyzer 2.58.1-r4, CLAUDE1 OIRAN-POLARIS #14 7455428657) — the
-    // UE key is scoped by the capture, as in `decoder-ngap` 0.8.1.
-    Some(format!("{}|{enb}|{}", input.capture_id, enb_ue.value))
+    // 0.5.1 (Analyzer 2.58.1-r5) — the scope of the key is set by
+    // `decoder_nas::nas_keys`, as in `decoder-ngap` 0.8.1.
+    Some(format!("{enb}|{}", enb_ue.value))
 }
 
 fn infer_eps_nas_direction(input: &DecoderInput<'_>, _procedure: u8) -> Direction {
@@ -1723,26 +1723,6 @@ mod tests {
                 .iter()
                 .any(|value| value.name == "erab_teid" && value.value == "0x00007804"));
         }
-    }
-
-    /// 2.58.1-r4 (CLAUDE1 OIRAN-POLARIS #14 7455428657) — as in NGAP, the
-    /// UE key is scoped by the capture.
-    #[test]
-    fn the_nas_ue_key_is_scoped_by_the_capture_2_58_1_r4() {
-        let (packets, timestamp) = fixtures();
-        let key = PseudonymKey::from_bytes([0x13; 32]);
-        let identifiers = vec![NamedValue {
-            name: "enb_ue_s1ap_id".into(),
-            value: "7".into(),
-            pseudonymized: false,
-        }];
-        let ue = |capture_id: &'static str| {
-            let mut input = synthetic_input(&[], &packets, &timestamp, &key, "eNB", "MME");
-            input.capture_id = capture_id;
-            nas_ue_key(&input, &identifiers, false).unwrap()
-        };
-        assert_eq!(ue("cap-a"), ue("cap-a"));
-        assert_ne!(ue("cap-a"), ue("cap-b"));
     }
 
     #[test]

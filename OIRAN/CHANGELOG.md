@@ -1,5 +1,30 @@
 # Changelog
 
+## oiran-api 2.58.1-r5 — an explicit NAS scope for UE contexts and K_SEAF / K_ASME vaults: one capture outside service, the probe's continuous flow in service (ANR1 bench FAIL OIRAN-POLARIS #14 7455811859, CLAUDE1 7455841816)
+
+Same single lot, recut on 2.58.1-r4 (`a739082`), limited to this FAIL.
+
+**Cause** (CLAUDE1 7455841816): the r4 scoped the UE contexts but not the K_SEAF vault.
+- In `session_discovery_does_not_depend_on_the_capture_id_2_21_133`, each pass decodes N2 before SBI.
+- The K_SEAF of pass a's SBI stayed in the process-wide vault, and pass b's N2 deciphered with it, so the events differed between passes.
+- In service, a scope per `capture_id` (one segment, one interface) would also have lost the SBI → N2 sharing and the UE context at each rotation (CLAUDE1's reserve 7455547003).
+
+**Fix** (`decoder-nas` 0.9.1, `oiran-decode` 0.15.2, `live-probe` 0.8.6) — a NAS scope prefixes every UE context and every K_SEAF; the K_ASME vault is keyed by (scope, RAND):
+- **Outside service**, each decoding has its own NAS scope (`decode-<n>`, held by its `DecodeState` and kept across the steps of an incremental decoding), opened by `decode_core` through `nas_keys::decoding_scope`.
+  - The scope is purged when the state drops; the boxed keys are wiped by their `Drop`.
+  - So the same capture decoded twice gives the same events, even on two threads at once.
+  - A first version keyed by `capture_id` broke `incremental_sctp_decode_matches_full_decode_for_any_split_2_21_120` (oiran-decode), because test threads sharing one `capture_id` purged each other's state. Seen in my own run before delivery.
+- **In service**, the workers open `oiran_decode::nas_service_scope(continuous-<probe>)`: `run_continuous_import_inner`, and `process_capture_into_selected_with_worker` for a continuous worker. The scope is common to the probe's interfaces and segments, so the K_SEAF read on SBI deciphers N2 and a UE context survives a rotation. It prevails over the capture scope and is never purged.
+- Outside both scopes (direct decoder calls, unit tests), the scope is empty.
+- The capture_id in the NGAP and S1AP UE keys (r4) is removed: the scope now comes from `nas_keys`, so the r4 guards `the_nas_ue_key_is_scoped_by_the_capture_2_58_1_r4` are removed (changed semantics).
+
+**Guards**:
+- `nas_scopes_isolate_captures_and_share_a_service_flow_2_58_1_r5` (decoder-nas): two captures do not share a K_SEAF; the same capture decoded twice inherits nothing; in one service flow, a K_SEAF from an SBI segment deciphers the N2 of another segment, after the SMC of a third;
+- `session_discovery_does_not_depend_on_the_capture_id_2_21_133` (live-probe): **green on the head**.
+
+**Proof**: the r4 `a739082` itself, where the live-probe guard is red (ANR1 7455811859). The decoder-nas guard uses `capture_scope`, which does not exist there.
+**Mutation `mut/oiran-2.58.1-r5-unscoped-vault`**: the K_SEAF vault without scope, so the live-probe guard and the decoder-nas guard go red.
+
 ## oiran-api 2.58.1-r4 — E0597 fixed; NAS UE context scoped by capture (ANR1 bench FAIL OIRAN-POLARIS #14 7455410522, CLAUDE1 7455428657)
 
 Same single lot, recut on 2.58.1-r3 (`3616956`), limited to the two causes of the bench FAIL.

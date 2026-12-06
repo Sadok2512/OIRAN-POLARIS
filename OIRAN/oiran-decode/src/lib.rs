@@ -202,6 +202,14 @@ pub struct DecodeOutput {
     pub report: DecodeReport,
 }
 
+/// 2.58.1-r5 (CLAUDE1 OIRAN-POLARIS #14 7455841816) — the NAS scope of a
+/// probe's continuous flow (`continuous-<probe>`), for the current thread
+/// until the guard drops: common to its interfaces and segments, so the
+/// K_SEAF read on SBI serves N2 and a UE context survives a rotation.
+pub fn nas_service_scope(scope: &str) -> decoder_nas::nas_keys::ScopeGuard {
+    decoder_nas::nas_keys::service_scope(scope)
+}
+
 pub fn decode_capture(config: &DecodeConfig) -> Result<DecodeOutput, String> {
     // Single-shot decode: generate one key, used only for this call. No way
     // to correlate against another decode_capture() invocation — exactly what
@@ -292,6 +300,15 @@ struct DecodeState {
     rtp_flows_seen: std::collections::HashSet<(String, u16, String, u16, u32)>,
     /// Reprise seulement — le paquet en cours ouvre un flux RTP.
     retain_current_packet: bool,
+    /// 2.58.1-r5 — portée NAS unique de ce décodage (`decoder_nas::nas_keys`),
+    /// purgée quand l'état est détruit.
+    nas_scope: String,
+}
+
+impl Drop for DecodeState {
+    fn drop(&mut self) {
+        decoder_nas::nas_keys::purge_scope_of(&self.nas_scope);
+    }
 }
 
 impl DecodeState {
@@ -305,6 +322,13 @@ impl DecodeState {
             retained_ordinals: HashMap::new(),
             rtp_flows_seen: std::collections::HashSet::new(),
             retain_current_packet: false,
+            nas_scope: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                format!(
+                    "decode-{}",
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                )
+            },
         }
     }
 
@@ -561,6 +585,14 @@ where
     F: FnMut(NormalizedEvent) -> Result<(), String>,
 {
     validate_config(config)?;
+    // 2.58.1-r5 (CLAUDE1 OIRAN-POLARIS #14 7455841816) — the NAS scope of
+    // this decoding: its `capture_id`, isolated and purged, unless the
+    // caller set the service scope of a probe's continuous flow
+    // (`nas_service_scope`). The scope is unique to this decoding (its
+    // `DecodeState`, kept across the steps of an incremental decoding) and
+    // purged when the state drops: two decodings of the same capture, even
+    // on two threads at once, never share a NAS context or key.
+    let _nas_scope = decoder_nas::nas_keys::decoding_scope(&state.nas_scope);
     let incremental = resume.is_some();
     let incremental_sctp = incremental && is_incremental_sctp_plane(&config.interface);
     // 2.21.91 (défaut #9 7033006772 raffiné #9 7034553419) — compteur

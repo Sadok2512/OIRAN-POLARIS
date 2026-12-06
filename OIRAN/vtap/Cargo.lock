@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-nas"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "event-schema",
 ]
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",

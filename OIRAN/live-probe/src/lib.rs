@@ -4242,6 +4242,9 @@ impl CaptureManager {
         worker: &ContinuousWorkerId,
         config: &ContinuousImportConfig,
     ) -> Result<(), String> {
+        // 2.58.1-r5 (CLAUDE1 OIRAN-POLARIS #14 7455841816) — portée NAS du
+        // flux continu de la sonde : commune aux interfaces et aux segments.
+        let _nas_scope = oiran_decode::nas_service_scope(&worker.capture_id);
         // M3d-2f-i — quarantaine de CE worker, résolue une fois (les sites
         // de la boucle sont aussi dans des fermetures de filtre).
         let quarantine_state = self.worker_state(worker)?;
@@ -7909,6 +7912,12 @@ impl CaptureManager {
     ) -> Result<LiveDataset, String> {
         // M3d-2d — les traces RSS de cette publication portent sa capture.
         let _publication_scope = PublicationCaptureScope::enter(capture_id);
+        // 2.58.1-r5 (CLAUDE1 OIRAN-POLARIS #14 7455841816) — la publication
+        // d'un worker continu décode dans la portée NAS de son flux ; une
+        // capture ponctuelle garde la portée de chaque décodage.
+        let _nas_scope = continuous_worker
+            .as_ref()
+            .map(|worker| oiran_decode::nas_service_scope(&worker.capture_id));
         let publication_started_epoch_ms = publication.as_ref().map(|context| context.started_epoch_ms);
         // 2.7.6 (adjusted): the per-deployment key is owned by the manager
         // and shared across every capture processed by this binary — so a
