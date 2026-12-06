@@ -165,26 +165,14 @@ impl Count {
     /// Until 0.8.0, any smaller number counted an overflow, so one late
     /// packet shifted the COUNT of that direction for good.
     fn observe(&mut self, sequence: u8) -> u16 {
-        let Some(last) = self.last else {
-            self.last = Some(sequence);
-            return self.overflow;
-        };
-        let ahead = sequence.wrapping_sub(last);
-        if ahead == 0 {
-            return self.overflow;
-        }
-        if ahead < 128 {
+        // MUTATION 2.58.1 : comptage naïf de la 0.8.0.
+        if let Some(last) = self.last {
             if sequence < last {
                 self.overflow = self.overflow.wrapping_add(1);
             }
-            self.last = Some(sequence);
-            return self.overflow;
         }
-        if sequence > last {
-            self.overflow.saturating_sub(1)
-        } else {
-            self.overflow
-        }
+        self.last = Some(sequence);
+        self.overflow
     }
 }
 
