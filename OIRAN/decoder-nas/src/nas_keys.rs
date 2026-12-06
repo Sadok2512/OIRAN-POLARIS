@@ -195,7 +195,8 @@ pub fn store_k_seaf(subscriber_pseudonym: &str, k_seaf: &[u8; 32], supi_digits: 
         stored: Instant::now(),
     };
     let scope = current_scope();
-    let key = scoped(&scope, subscriber_pseudonym);
+    // MUTATION 2.58.1-r5 : coffre K_SEAF sans portée.
+    let key = subscriber_pseudonym.to_owned();
     let mut vault = lock(vault());
     vault.retain(|_, entry| entry.stored.elapsed() < VAULT_TTL);
     if vault.len() >= VAULT_CAPACITY && !vault.contains_key(&key) {
@@ -520,7 +521,7 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
         return Err("no SUCI (null scheme) seen for this UE: its K_SEAF cannot be found");
     };
     let vault = lock(vault());
-    let Some(entry) = vault.get(&scoped(&current_scope(), subscriber)) else {
+    let Some(entry) = vault.get(subscriber) else {
         return Err("no K_SEAF read on the SBI for this subscriber");
     };
     let Ok(supi) = std::str::from_utf8(&entry.supi.0) else {
