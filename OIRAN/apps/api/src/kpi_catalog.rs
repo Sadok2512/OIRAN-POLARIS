@@ -85,13 +85,7 @@ const SIP_REF: &str = "RFC 3261";
 const REL_LTE: &str = "TS 36.413 §9.2.1.3 ; TS 24.301";
 const REL_NR: &str = "TS 38.413 §9.3.1.2 ; TS 24.501";
 const REL_VOX: &str = "RFC 3261 ; Q.850";
-const NOT_INDEX: &str =
-    "source hors de l'index des sessions (sonde, flux N3/N6) : non calculé dans cette version";
-const NO_HANDOVER: &str = "handover non modélisé dans le registre de procédures (lab mono-cellule)";
-const NO_ACCESS_SIDE: &str = "repli EPS : appariement d'un appel VoNR avec sa libération NGAP ims-voice-eps-fallback (36) non modélisé";
 const NO_RTP: &str = "perte et gigue RTP non décodées";
-const NO_APP: &str =
-    "catégories d'usage non publiées (flux N3/N6, SNI) : non calculé dans cette version";
 
 /// Une section du catalogue : clé, nom, KPI.
 pub(crate) struct Section {
@@ -106,14 +100,14 @@ pub(crate) const SECTIONS: &[Section] = &[
         name: "Santé sonde",
         kpis: &[
             kpi("PLT-001", "PLT_PROBES_ONLINE", "Sondes en ligne", "Sondes actives / sondes déclarées", "sondes actives", Some("sondes déclarées"), NO_REF, Elsewhere("/api/v1/metrics probes_online, probes_total"), None),
-            kpi("PLT-002", "PLT_CAPTURE_THROUGHPUT", "Débit capturé", "bit/s capturés par interface", "bit/s capturés", None, NO_REF, NotComputed("débit par interface non servi ; débit global sur /api/v1/metrics bitrate_bps"), None),
-            kpi("PLT-003", "PLT_CAPTURE_PPS", "Paquets capturés", "Paquets/s par interface", "paquets/s capturés", None, NO_REF, NotComputed("paquets/s par interface non servis ; global sur /api/v1/metrics packet_rate_pps"), None),
+            kpi("PLT-002", "PLT_CAPTURE_THROUGHPUT", "Débit capturé", "bit/s capturés par interface", "bit/s capturés", None, NO_REF, NotComputed("octets par interface non publiés par la sonde ; débit global sur /api/v1/metrics bitrate_bps"), None),
+            kpi("PLT-003", "PLT_CAPTURE_PPS", "Paquets capturés", "Paquets/s par interface", "paquets/s capturés", None, NO_REF, NotComputed("paquets par interface non publiés par la sonde ; global sur /api/v1/metrics packet_rate_pps"), None),
             kpi("PLT-004", "PLT_CAPTURE_DROP_RATE", "Taux de pertes de capture", "Paquets perdus / reçus", "paquets perdus", Some("paquets reçus"), NO_REF, NotDecoded("pertes de capture par interface non mesurées"), None),
             kpi("PLT-005", "PLT_IMPORT_LAG", "Retard d'import", "Maintenant − dernier segment publié (s)", "maintenant − dernier segment publié", None, NO_REF, Elsewhere("/api/v1/metrics last_ingested_epoch_ms"), None),
             kpi("PLT-006", "PLT_SEGMENTS_QUARANTINED", "Segments en quarantaine", "Segments exclus de l'ingestion", "segments en quarantaine", None, NO_REF, Elsewhere("/api/v1/metrics quarantined_segments"), None),
             kpi("PLT-007", "PLT_INGEST_FAIL_RATE", "Taux d'échec d'ingestion", "Segments en échec / segments clos", "segments en échec", Some("segments clos"), NO_REF, Elsewhere("/api/v1/metrics ingestion_failures, segments_ingested"), Some("servis en comptes ; le ratio se lit ingestion_failures / segments_ingested")),
-            kpi("PLT-008", "PLT_DECODE_RATE", "Taux de décodage", "Messages décodés / vus, par protocole", "messages décodés", Some("messages vus"), NO_REF, NotComputed(NOT_INDEX), None),
-            kpi("PLT-009", "PLT_UNKNOWN_TRAFFIC_SHARE", "Part de trafic inconnu", "Trames non classées / total", "trames non classées", Some("trames"), NO_REF, NotComputed(NOT_INDEX), None),
+            kpi("PLT-008", "PLT_DECODE_RATE", "Taux de décodage", "Messages décodés / vus, par protocole", "messages décodés", Some("messages vus"), NO_REF, Computed("kpi.decode.success_ratio"), Some("events publiés DECODED / events publiés, pas les trames vues par la sonde")),
+            kpi("PLT-009", "PLT_UNKNOWN_TRAFFIC_SHARE", "Part de trafic inconnu", "Trames non classées / total", "trames non classées", Some("trames"), NO_REF, NotComputed("trames non classées non comptées par la sonde (decode_reports ne les porte pas)"), None),
             kpi("PLT-010", "PLT_IMPORT_STOCK", "Stock d'import", "capture_owned_bytes (Gio)", "octets possédés par l'import", None, NO_REF, Elsewhere("/api/v1/metrics capture_owned_bytes"), None),
             kpi("PLT-011", "PLT_DISK_HEADROOM", "Marge disque", "Espace libre partition de capture (%)", "espace libre", Some("taille de la partition"), NO_REF, Elsewhere("/api/v1/metrics disk.usage_percent"), Some("partition du stockage de l'Analyzer (marge = 100 − usage_percent), à confirmer comme partition de capture")),
             kpi("PLT-012", "PLT_LAST_UE_EVENT", "Dernier événement UE", "last_ue_event_at", "horodatage du dernier event UE", None, NO_REF, Elsewhere("/api/v1/health last_ue_event_ns, last_ue_event_at"), None),
@@ -125,10 +119,10 @@ pub(crate) const SECTIONS: &[Section] = &[
         name: "Global",
         kpis: &[
             kpi("GLB-001", "GLB_TOTAL_SESSIONS", "Sessions totales", "Nombre de sessions, toutes technologies", "sessions, à leur premier event", None, KPI_GLOBAL, Computed("kpi.sessions.total"), None),
-            kpi("GLB-002", "GLB_DISTINCT_UE", "UE distincts", "IMSI pseudonymisés distincts", "pseudonymes IMSI distincts", None, KPI_GLOBAL, NotComputed("pseudonymes indexés par session, IMSI non séparé des autres identités pseudonymisées"), None),
+            kpi("GLB-002", "GLB_DISTINCT_UE", "UE distincts", "IMSI pseudonymisés distincts", "pseudonymes IMSI distincts", None, KPI_GLOBAL, Computed("kpi.sessions.distinct_ue"), Some("pseudonymes d'abonné (IE subscriber_pseudonym, imsi_pseudonym) distincts des sessions qui commencent dans la tranche ; un UE vu en 4G et en 5G sous deux pseudonymes compte deux fois")),
             kpi("GLB-003", "GLB_SESSION_SR", "Taux de succès des sessions", "Sessions réussies / sessions fermées", "sessions sans échec", Some("sessions"), KPI_GLOBAL, Computed("kpi.sessions.success_ratio"), Some("dénominateur = toutes les sessions de la tranche (une session ouverte n'est pas distinguée d'une session fermée)")),
             kpi("GLB-004", "GLB_SESSION_DR", "Taux de coupure global", "Anormales / (normales + anormales)", "fins anormales", Some("fins normales + anormales"), KPI_GLOBAL, Computed("kpi.release.global.drop_ratio"), Some("fins d'appel classées par leur statut SIP final (486, 487 normales ; 408, 5xx anormales réseau) ; un BYE est une fin normale (en-tête Reason Q.850 non publié) ; bearers de données : tous")),
-            kpi("GLB-005", "GLB_RAT_SHARE", "Répartition technologie", "Part 4G / 5G SA / 5G NSA", "sessions par technologie", Some("sessions"), KPI_GLOBAL, NotComputed("technologie de session non indexée ; LTE_TOTAL_SESSIONS et NR_TOTAL_SESSIONS par interface"), None),
+            kpi("GLB-005", "GLB_RAT_SHARE", "Répartition technologie", "Part 4G / 5G SA / 5G NSA", "sessions par technologie", Some("sessions"), KPI_GLOBAL, Computed("kpi.sessions.rat_share"), Some("technologie = interfaces portées (S1-MME → LTE, N2 → NR SA, les deux → lte_and_nr) ; 5G NSA non séparable de LTE")),
             kpi("GLB-006", "GLB_SESSION_DURATION_AVG", "Durée moyenne de session", "Moyenne fin − début (s)", "Σ (dernier event − premier event)", Some("sessions"), KPI_GLOBAL, Computed("kpi.sessions.duration_s"), Some("bornes = premier et dernier event publié de la session")),
             kpi("GLB-007", "GLB_TOP_FAILURE_CAUSES", "Top causes d'échec", "10 causes d'échec les plus fréquentes", "sessions par cause d'échec", None, KPI_GLOBAL, Computed("kpi.causes.top"), None),
             kpi("GLB-008", "GLB_DATA_DROP_RATE", "Data Drop Rate", "Sessions data (PDU 5G + E-RAB LTE par défaut) libérées en classe anormale / (normales + anormales). Mobilité, refus, administratif exclus", "bearers libérés en classe anormale (radio + réseau)", Some("bearers libérés en classe normale ou anormale"), KPI_GLOBAL, Computed("kpi.release.data.drop_ratio"), Some("5G : PDU sessions IMS (5QI 1, 2 ou 5) exclues ; LTE : E-RAB IMS (QCI 1, 2 ou 5, decoder-s1ap 0.3.4) exclus, sauf un E-RAB GBR (QCI 1, 2) dont la liste n'est pas décodée ; une E-RAB Release Indication compte comme un E-RAB de données")),
@@ -145,7 +139,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("LTE-005", "LTE_ICS_SR", "Taux de succès Initial Context Setup", "ICS Response / ICS Request", "S1AP InitialContextSetupResponse", Some("S1AP InitialContextSetupRequest fermées"), KPI_LTE, Computed("kpi.erab.ics.success_ratio"), Some("liste d'échec de la réponse non lue : une réponse compte en succès")),
             kpi("LTE-006", "LTE_ERAB_SETUP_SR", "Taux de succès établissement E-RAB", "E-RAB établis / demandés", "E-RABSetupResponse", Some("E-RABSetupRequest fermées"), KPI_LTE, Computed("kpi.erab.add.success_ratio"), Some("liste d'échec de la réponse non lue : une réponse compte en succès")),
             kpi("LTE-007", "LTE_ERAB_DR", "Taux de coupure E-RAB", "Libérations E-RAB anormales / (normales + anormales)", "E-RAB libérés en classe anormale (radio + réseau)", Some("E-RAB libérés en classe normale ou anormale"), KPI_LTE, Computed("kpi.release.lte.drop_ratio"), None),
-            kpi("LTE-008", "LTE_S1_HO_SR", "Taux de succès handover S1", "Handover Notify / Handover Required", "Handover Notify", Some("Handover Required"), KPI_LTE, NotComputed(NO_HANDOVER), None),
+            kpi("LTE-008", "LTE_S1_HO_SR", "Taux de succès handover S1", "Handover Notify / Handover Required", "Handover Notify", Some("Handover Required"), KPI_LTE, Computed("kpi.handover.lte.success_ratio"), Some("vu côté source dans la session ; lab mono-cellule : null sans tentative")),
             kpi("LTE-009", "LTE_CREATE_SESSION_SR", "Taux de succès Create Session", "Response acceptée / Request (S11)", "Create Session Response acceptées", Some("Create Session Request"), KPI_LTE, Computed("kpi.create_session.success_ratio"), Some("cause 16 à 63 acceptée ; réponses appariées dans l'ordre ; seules les sessions qui portent S11 sont vues")),
             kpi("LTE-010", "LTE_AUTH_SR", "Taux de succès authentification", "Authentication Response / Request", "Authentication Response", Some("Authentication Request"), KPI_LTE, Computed("kpi.authentication.lte.success_ratio"), None),
             kpi("LTE-011", "LTE_ATTACH_T", "Temps d'Attach", "Attach Request → Attach Complete (ms)", "Σ (Attach Complete − Attach Request)", Some("Attach réussis"), KPI_LTE, Computed("kpi.attach.setup_ms"), Some("Attach Request → S1AP InitialContextSetupResponse (l'Attach Complete part chiffré)")),
@@ -166,8 +160,8 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("NR-007", "NR_PDU_DR", "Taux de coupure session PDU", "Libérations AN anormales / toutes libérations AN", "libérations anormales de ressources PDU (AN)", Some("toutes les libérations de ressources PDU (AN, dont inactivité)"), KPI_NR, Computed("kpi.release.nr.drop_ratio"), Some("2.45.0 : définition par classe de libération (anormales / normales + anormales, mobilité exclue), qui remplace celle de 2.40.1 (kpi.pdu.drop_ratio, toujours servi par son identifiant interne) ; PDU sessions IMS comprises")),
             kpi("NR-008", "NR_PFCP_EST_SR", "Taux de succès PFCP Establishment", "Response acceptée / Request (N4)", "PFCP Session Establishment Response acceptées (cause 1 à 63)", Some("PFCP Session Establishment Request fermées"), "TS 29.244 §8.2.1", Computed("kpi.pfcp.establishment.success_ratio"), Some("réponses appariées dans l'ordre des requêtes de la session, sans numéro de séquence")),
             kpi("NR-009", "NR_PFCP_MOD_SR", "Taux de succès PFCP Modification", "Response acceptée / Request (N4)", "PFCP Session Modification Response acceptées (cause 1 à 63)", Some("PFCP Session Modification Request fermées"), "TS 29.244 §8.2.1", Computed("kpi.pfcp.modification.success_ratio"), Some("réponses appariées dans l'ordre des requêtes de la session, sans numéro de séquence")),
-            kpi("NR-010", "NR_HO_SR", "Taux de succès handover", "Notify / Required (N2 + Xn)", "Handover Notify", Some("Handover Required"), KPI_NR, NotComputed(NO_HANDOVER), None),
-            kpi("NR-011", "NR_EPS_FALLBACK_RATE", "Taux de repli EPS", "Repli EPS voix / appels initiés sur NR", "replis EPS voix", Some("appels initiés sur NR"), KPI_NR, NotComputed(NO_ACCESS_SIDE), None),
+            kpi("NR-010", "NR_HO_SR", "Taux de succès handover", "Notify / Required (N2 + Xn)", "Handover Notify", Some("Handover Required"), KPI_NR, Computed("kpi.handover.nr.success_ratio"), Some("N2 et Xn ; decoder-ngap 0.8.3 : events antérieurs non comptés ; lab mono-cellule : null sans tentative")),
+            kpi("NR-011", "NR_EPS_FALLBACK_RATE", "Taux de repli EPS", "Repli EPS voix / appels initiés sur NR", "replis EPS voix", Some("appels initiés sur NR"), KPI_NR, Computed("kpi.call.eps_fallback_ratio"), Some("Cause NGAP de premier niveau radioNetwork 36 dans les 30 s d'un INVITE de la session N2")),
             kpi("NR-012", "NR_REG_T", "Temps de Registration", "Registration Request → Accept (ms)", "Σ (succès − Registration Request)", Some("Registration réussies"), KPI_NR, Computed("kpi.registration.setup_ms"), Some("succès = Registration Accept, ou InitialContextSetupResponse quand l'Accept est chiffré")),
             kpi("NR-013", "NR_PDU_SETUP_T", "Temps d'établissement PDU", "PDU Request → Accept (ms)", "Σ (établissement − demande)", Some("PDU sessions établies"), KPI_NR, Computed("kpi.pdu.setup_ms"), None),
             kpi("NR-014", "NR_SBI_SR", "Taux de succès SBI", "Réponses 2xx / requêtes, par NF", "réponses 2xx", Some("requêtes"), KPI_NR, NotDecoded("HTTP/2 SBI non apparié requête / réponse dans les sessions"), None),
@@ -199,23 +193,23 @@ pub(crate) const SECTIONS: &[Section] = &[
         key: "APP",
         name: "Services & Usages",
         kpis: &[
-            kpi("APP-001", "APP_VIDEO_STREAMING", "Streaming vidéo", "CDN vidéo, DASH/HLS", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed(NO_APP), None),
-            kpi("APP-002", "APP_OTT_VOICE_VIDEO", "Voix/visio OTT", "WebRTC, SRTP", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed(NO_APP), None),
-            kpi("APP-003", "APP_MESSAGING", "Messagerie", "Messagerie, push", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed(NO_APP), None),
-            kpi("APP-004", "APP_SOCIAL", "Réseaux sociaux", "Domaines sociaux (catégorie)", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed(NO_APP), None),
-            kpi("APP-005", "APP_WEB", "Web / navigation", "HTTPS générique", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed(NO_APP), None),
-            kpi("APP-006", "APP_DOWNLOAD_CLOUD", "Téléchargement / cloud", "Stockage, mises à jour", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed(NO_APP), None),
-            kpi("APP-007", "APP_GAMING", "Jeux", "UDP petits paquets réguliers", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed(NO_APP), None),
-            kpi("APP-008", "APP_VPN", "VPN / tunnel", "IPsec, WireGuard, OpenVPN", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed(NO_APP), None),
-            kpi("APP-009", "APP_INFRA", "Infrastructure", "DNS, NTP", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed(NO_APP), None),
-            kpi("APP-010", "APP_UNCLASSIFIED", "Non classé", "Chiffré sans SNI lisible", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed(NO_APP), None),
+            kpi("APP-001", "APP_VIDEO_STREAMING", "Streaming vidéo", "CDN vidéo, DASH/HLS", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.video"), Some("catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)")),
+            kpi("APP-002", "APP_OTT_VOICE_VIDEO", "Voix/visio OTT", "WebRTC, SRTP", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed("aucune catégorie voix/visio OTT dans la table de catégories d'oiran-decode"), None),
+            kpi("APP-003", "APP_MESSAGING", "Messagerie", "Messagerie, push", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.messaging"), Some("catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)")),
+            kpi("APP-004", "APP_SOCIAL", "Réseaux sociaux", "Domaines sociaux (catégorie)", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.social"), Some("catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)")),
+            kpi("APP-005", "APP_WEB", "Web / navigation", "HTTPS générique", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.web"), Some("SNI « Web », SNI hors table (HTTPS générique) et HTTP en clair (TCP 80, 8080)")),
+            kpi("APP-006", "APP_DOWNLOAD_CLOUD", "Téléchargement / cloud", "Stockage, mises à jour", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed("aucune catégorie téléchargement/cloud dans la table de catégories d'oiran-decode"), None),
+            kpi("APP-007", "APP_GAMING", "Jeux", "UDP petits paquets réguliers", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.gaming"), Some("catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode) ; pas d'heuristique « petits paquets UDP »")),
+            kpi("APP-008", "APP_VPN", "VPN / tunnel", "IPsec, WireGuard, OpenVPN", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed("aucune heuristique IPsec (500, 4500), WireGuard (51820) ni OpenVPN (1194) dans oiran-decode"), None),
+            kpi("APP-009", "APP_INFRA", "Infrastructure", "DNS, NTP", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.infrastructure"), Some("DNS (53), NTP (123) et domaines « System »")),
+            kpi("APP-010", "APP_UNCLASSIFIED", "Non classé", "Chiffré sans SNI lisible", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.unclassified"), Some("TLS ou QUIC sans SNI lisible, ports hors heuristique")),
         ],
     },
     Section {
         key: "TRP",
         name: "Qualité de transport",
         kpis: &[
-            kpi("TRP-001", "TRP_PROTOCOL_SHARE", "Répartition TCP/UDP/QUIC", "Volume par protocole", "octets par protocole", Some("octets"), NO_REF, NotComputed(NOT_INDEX), None),
+            kpi("TRP-001", "TRP_PROTOCOL_SHARE", "Répartition TCP/UDP/QUIC", "Volume par protocole", "octets par protocole", Some("octets"), NO_REF, Computed("kpi.transport.volume.by_protocol"), Some("QUIC = UDP vers le port 443 ; volume rangé au début du flux N6 ; seuls les flux N6 rattachés à une session sont lus")),
             kpi("TRP-002", "TRP_TCP_RTT_NET", "Établissement TCP côté réseau", "SYN → SYN/ACK (ms)", "Σ (SYN/ACK − SYN)", Some("ouvertures"), NO_REF, Computed("kpi.transport.tcp.rtt_network_ms"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
             kpi("TRP-003", "TRP_TCP_RTT_UE", "Établissement TCP côté UE", "SYN/ACK → ACK (ms)", "Σ (ACK − SYN/ACK)", Some("ouvertures"), NO_REF, Computed("kpi.transport.tcp.rtt_ue_ms"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
             kpi("TRP-004", "TRP_TCP_RETRANS_RATE", "Taux de retransmission TCP", "Retransmis / segments", "segments retransmis", Some("segments"), NO_REF, Computed("kpi.transport.tcp.retransmission_ratio"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
@@ -226,9 +220,9 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("TRP-009", "TRP_TLS_HANDSHAKE_T", "Temps de négociation TLS", "ClientHello → fin de négociation (ms)", "Σ (fin de négociation − ClientHello)", Some("négociations"), NO_REF, Computed("kpi.transport.tls.handshake_ms"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
             kpi("TRP-010", "TRP_DNS_SR", "Taux de succès DNS", "Réponses sans erreur / requêtes", "réponses sans erreur", Some("requêtes"), NO_REF, Computed("kpi.transport.dns.success_ratio"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
             kpi("TRP-011", "TRP_DNS_T", "Temps de réponse DNS", "Requête → réponse (ms)", "Σ (réponse − requête)", Some("réponses"), NO_REF, Computed("kpi.transport.dns.response_ms"), Some("vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus")),
-            kpi("TRP-012", "TRP_USER_TPUT_DL", "Débit utile DL", "Octets DL / temps actif, N3 (Mbit/s)", "octets DL", Some("temps actif"), NO_REF, NotComputed(NOT_INDEX), None),
-            kpi("TRP-013", "TRP_USER_TPUT_UL", "Débit utile UL", "Octets UL / temps actif, N3 (Mbit/s)", "octets UL", Some("temps actif"), NO_REF, NotComputed(NOT_INDEX), None),
-            kpi("TRP-014", "TRP_VOLUME_BY_QOS", "Volume par QoS", "Octets par QFI / 5QI (QCI en LTE)", "octets par QFI", None, NO_REF, NotComputed(NOT_INDEX), None),
+            kpi("TRP-012", "TRP_USER_TPUT_DL", "Débit utile DL", "Octets DL / temps actif, N3 (Mbit/s)", "octets DL", Some("temps actif"), NO_REF, Computed("kpi.transport.throughput.dl_mbps"), Some("mesuré sur N6, pas sur N3 ; durée active = dernier − premier paquet du flux")),
+            kpi("TRP-013", "TRP_USER_TPUT_UL", "Débit utile UL", "Octets UL / temps actif, N3 (Mbit/s)", "octets UL", Some("temps actif"), NO_REF, Computed("kpi.transport.throughput.ul_mbps"), Some("mesuré sur N6, pas sur N3 ; durée active = dernier − premier paquet du flux")),
+            kpi("TRP-014", "TRP_VOLUME_BY_QOS", "Volume par QoS", "Octets par QFI / 5QI (QCI en LTE)", "octets par QFI", None, NO_REF, NotComputed("N6 ne porte pas de QFI ; le QFI du GTP-U N3 n'est pas rattaché aux flux"), None),
         ],
     },
     Section {
@@ -398,7 +392,8 @@ mod tests {
         // 2.46.0 (cœur 7428953841 §4) — 2.44.0 : 39, 6, 20, 38 ; 2.45.0 :
         // 48, 8, 20, 27.
         // 2.47.0 (cœur 7428953841 §5) — 2.46.0 : 56, 8, 16, 23.
-        // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — attendu de la tête.
+        // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 à 2.58.3 :
+        // 66, 8, 6, 23 ; 16 KPI passent de `not_computed` à `computed`.
         assert_eq!(counts["computed"], 82);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);

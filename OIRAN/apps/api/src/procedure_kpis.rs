@@ -55,6 +55,13 @@ pub enum ProcedureKind {
     /// 2.46.0 — GTPv2-C Create Session (S11) : réponse acceptée (cause 16 à
     /// 63, TS 29.274 Table 8.4-1) ou refusée (64 et plus).
     CreateSession,
+    /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5, LTE-008) — handover
+    /// S1 : HandoverRequired ouvre, HandoverNotify réussit,
+    /// HandoverPreparationFailure ou HandoverCancel échoue.
+    HandoverLte,
+    /// 2.59.0 (NR-010) — handover N2 (comme S1) et Xn (PathSwitchRequest,
+    /// fermé par son Acknowledge ou sa Failure).
+    HandoverNr,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,14 +161,100 @@ pub struct ProcedureLedger {
     pub releases: Vec<ReleaseRecord>,
     /// 2.47.0 — un enregistrement par flux N6 de la session.
     pub transport: Vec<TransportRecord>,
+    /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5, NR-011) — instants des
+    /// messages NGAP dont la `Cause` de premier niveau est radioNetwork 36
+    /// (`ims-voice-eps-fallback-or-rat-fallback-triggered`).
+    pub eps_fallbacks: Vec<i128>,
+    /// 2.59.0 (PLT-008) — events par (minute, protocole) : (décodés, total).
+    /// Décodé = `decoding_status` « DECODED ».
+    pub decoding: Vec<DecodeTally>,
+    /// 2.59.0 (GLB-002) — pseudonymes d'abonné (IMSI, SUPI) de la session :
+    /// IE `subscriber_pseudonym` et `imsi_pseudonym` (`psn-…`), jamais une
+    /// identité en clair.
+    pub subscribers: Vec<String>,
 }
+
+/// 2.59.0 (PLT-008) — les events d'un protocole dans une minute.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DecodeTally {
+    pub minute_ns: i128,
+    pub protocol: String,
+    pub decoded: u32,
+    pub total: u32,
+}
+
+/// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5, TRP-001) — le protocole
+/// d'un flux N6 : QUIC = UDP vers le port 443 du serveur (heuristique de
+/// port, comme `traffic_category`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlowProtocol {
+    Tcp,
+    Udp,
+    Quic,
+}
+
+/// 2.59.0 (APP-001 à APP-010) — la catégorie d'usage d'un flux N6, lue sur
+/// `app_category` (SNI TLS ou requête DNS, table versionnée de
+/// `oiran-decode`) et `traffic_category` (port).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppClass {
+    Video,
+    Messaging,
+    Social,
+    Web,
+    Gaming,
+    Infrastructure,
+    Unclassified,
+}
+
+impl AppClass {
+    /// DNS et NTP (port) ou catégorie « System » : infrastructure. Une
+    /// catégorie lue (Video, Messaging, Social, Web, Gaming) l'emporte ;
+    /// un SNI lu hors table (« Other » de source `sni`) et HTTP en clair
+    /// (TCP 80, 8080) sont du web ; le reste (TLS ou QUIC sans SNI lisible,
+    /// autres ports) est non classé.
+    pub(crate) fn of(
+        app_category: Option<&str>,
+        source: Option<&str>,
+        traffic_category: Option<&str>,
+    ) -> Self {
+        if matches!(traffic_category, Some("DNS" | "System (NTP)")) {
+            return AppClass::Infrastructure;
+        }
+        match (app_category, source) {
+            (Some("Video"), _) => AppClass::Video,
+            (Some("Messaging"), _) => AppClass::Messaging,
+            (Some("Social"), _) => AppClass::Social,
+            (Some("Gaming"), _) => AppClass::Gaming,
+            (Some("System"), _) => AppClass::Infrastructure,
+            (Some("Web"), _) | (Some("Other"), Some("sni")) => AppClass::Web,
+            _ if traffic_category == Some("Web") => AppClass::Web,
+            _ => AppClass::Unclassified,
+        }
+    }
+}
+
+/// 2.59.0 (NR-011) — la Cause NGAP d'un repli EPS, telle qu'elle est publiée.
+pub(crate) const EPS_FALLBACK_CAUSE: &str = "cause_category=radio_network,cause_value=36";
+const MINUTE_NS: i128 = 60_000_000_000;
 
 impl ProcedureLedger {
     /// Octets des vecteurs (borne basse, `estimated_bytes` de l'index).
     pub(crate) fn estimated_bytes(&self) -> u64 {
         (self.attempts.capacity() * std::mem::size_of::<ProcedureAttempt>()
             + self.releases.capacity() * std::mem::size_of::<ReleaseRecord>()
-            + self.transport.capacity() * std::mem::size_of::<TransportRecord>()) as u64
+            + self.transport.capacity() * std::mem::size_of::<TransportRecord>()
+            + self.eps_fallbacks.capacity() * std::mem::size_of::<i128>()
+            + self
+                .decoding
+                .iter()
+                .map(|tally| std::mem::size_of::<DecodeTally>() + tally.protocol.capacity())
+                .sum::<usize>()
+            + self
+                .subscribers
+                .iter()
+                .map(|subscriber| std::mem::size_of::<String>() + subscriber.capacity())
+                .sum::<usize>()) as u64
     }
 }
 
@@ -188,10 +281,21 @@ pub struct TransportRecord {
     pub dns_ok: u64,
     pub dns_answered: u64,
     pub dns_response_time_ns: i128,
+    /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — volume du flux :
+    /// protocole, octets montants et descendants, durée active
+    /// (`last_ns` − `first_ns`), catégorie d'usage.
+    pub protocol: Option<FlowProtocol>,
+    pub ul_bytes: u64,
+    pub dl_bytes: u64,
+    pub active_ns: i128,
+    pub app: Option<AppClass>,
 }
 
 /// 2.47.0 — l'enregistrement d'un event `N6-FLOW`, ou `None` s'il ne porte
 /// aucune mesure de transport (flux d'avant `oiran-decode` 0.15.0).
+/// 2.59.0 — ni aucun volume : un flux qui porte `l4` (depuis 0.14.0) est
+/// enregistré même sans mesure TCP ni DNS ; ses comptes de transport valent
+/// 0 et sortent de tous les dénominateurs de TRP-002 à TRP-011.
 fn transport_record(event: &CallFlowEvent, at: i128) -> Option<TransportRecord> {
     let number =
         |name: &str| ie_value(event, name).and_then(|value| value.trim().parse::<i128>().ok());
@@ -202,10 +306,31 @@ fn transport_record(event: &CallFlowEvent, at: i128) -> Option<TransportRecord> 
     };
     let tcp = ie_value(event, "tcp_rst").is_some();
     let dns = ie_value(event, "dns_queries").is_some();
-    if !tcp && !dns {
+    let protocol = match (ie_value(event, "l4"), ie_value(event, "server_port")) {
+        (Some("tcp"), _) => Some(FlowProtocol::Tcp),
+        (Some("udp"), Some("443")) => Some(FlowProtocol::Quic),
+        (Some("udp"), _) => Some(FlowProtocol::Udp),
+        _ => None,
+    };
+    if !tcp && !dns && protocol.is_none() {
         return None;
     }
+    let active_ns = match (number("first_ns"), number("last_ns")) {
+        (Some(first), Some(last)) if last > first => last - first,
+        _ => 0,
+    };
     Some(TransportRecord {
+        protocol,
+        ul_bytes: count("ul_bytes"),
+        dl_bytes: count("dl_bytes"),
+        active_ns,
+        app: protocol.map(|_| {
+            AppClass::of(
+                ie_value(event, "app_category"),
+                ie_value(event, "app_category_source"),
+                ie_value(event, "traffic_category"),
+            )
+        }),
         at_ns: at,
         tcp,
         syn: count("tcp_syn") == 1,
@@ -532,6 +657,11 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     // composé S1AP « procédure · NAS » et event NAS enfant) : une seule
     // tentative.
     let mut seen: HashSet<((String, u64), &'static str)> = HashSet::new();
+    // 2.59.0 — handovers ouverts : [S1, N2/Xn] ; events par (minute,
+    // protocole) ; pseudonymes d'abonné.
+    let mut handover_open: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    let mut decoding: BTreeMap<(i128, String), (u32, u32)> = BTreeMap::new();
+    let mut subscribers: BTreeSet<String> = BTreeSet::new();
     let mut first_time =
         |event: &CallFlowEvent, label: &'static str| seen.insert((packet_key(event), label));
     let mut registrations_by_packet: BTreeMap<(String, u64), usize> = BTreeMap::new();
@@ -867,6 +997,79 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 lte_ims_established = 0;
             }
         }
+        // --- 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) ---------------
+        // PLT-008 : chaque event compte dans sa minute et son protocole.
+        let tally = decoding
+            .entry((at - at.rem_euclid(MINUTE_NS), event.protocol.clone()))
+            .or_default();
+        tally.1 = tally.1.saturating_add(1);
+        if event.decoding_status == "DECODED" {
+            tally.0 = tally.0.saturating_add(1);
+        }
+        // GLB-002 : pseudonymes d'abonné de premier niveau.
+        for ie in tree_items(event) {
+            if matches!(
+                ie["name"].as_str(),
+                Some("subscriber_pseudonym" | "imsi_pseudonym")
+            ) {
+                if let Some(value) = ie["value"]
+                    .as_str()
+                    .filter(|value| value.starts_with("psn-"))
+                {
+                    subscribers.insert(value.to_owned());
+                }
+            }
+        }
+        // LTE-008 (S1) et NR-010 (N2, Xn) : handovers vus côté source.
+        if matches!(protocol, "S1AP" | "NGAP") {
+            let nr = protocol == "NGAP";
+            let kind = if nr {
+                ProcedureKind::HandoverNr
+            } else {
+                ProcedureKind::HandoverLte
+            };
+            let opens =
+                has_part(event, "HandoverRequired") || (nr && has_part(event, "PathSwitchRequest"));
+            if opens && first_time(event, "handover") {
+                let attempt = open(&mut ledger, kind, at);
+                handover_open[usize::from(nr)].push(attempt);
+            }
+            for (name, outcome, xn, label) in [
+                ("HandoverNotify", Outcome::Success, false, "handover-notify"),
+                (
+                    "HandoverPreparationFailure",
+                    Outcome::Failure,
+                    false,
+                    "handover-preparation-failure",
+                ),
+                ("HandoverCancel", Outcome::Failure, false, "handover-cancel"),
+                (
+                    "PathSwitchRequestAcknowledge",
+                    Outcome::Success,
+                    true,
+                    "path-switch-ack",
+                ),
+                (
+                    "PathSwitchRequestFailure",
+                    Outcome::Failure,
+                    true,
+                    "path-switch-failure",
+                ),
+            ] {
+                if (nr || !xn) && has_part(event, name) && first_time(event, label) {
+                    if let Some(attempt) = handover_open[usize::from(nr)].pop() {
+                        close(&mut ledger, attempt, outcome, at);
+                    }
+                }
+            }
+            // NR-011 : repli EPS demandé par le gNB (Cause de premier niveau).
+            if nr
+                && ie_value(event, "Cause") == Some(EPS_FALLBACK_CAUSE)
+                && first_time(event, "eps-fallback")
+            {
+                ledger.eps_fallbacks.push(at);
+            }
+        }
         // --- N6 (2.47.0) ------------------------------------------------------
         if protocol == "N6-FLOW" {
             if let Some(record) = transport_record(event, at) {
@@ -1000,6 +1203,16 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             }
         }
     }
+    ledger.decoding = decoding
+        .into_iter()
+        .map(|((minute_ns, protocol), (decoded, total))| DecodeTally {
+            minute_ns,
+            protocol,
+            decoded,
+            total,
+        })
+        .collect();
+    ledger.subscribers = subscribers.into_iter().collect();
     ledger
 }
 

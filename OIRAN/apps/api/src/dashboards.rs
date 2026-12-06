@@ -1017,7 +1017,8 @@ mod tests {
         // 2.44.0 — un code `computed` du catalogue est accepté ; un code
         // `not_computed` ne sert aucune valeur : refusé.
         let mut not_computed = body("x", "private");
-        not_computed["widgets"][0]["kpi"] = json!("APP_WEB");
+        // 2.59.0 — APP_WEB est calculé : APP_VPN reste `not_computed`.
+        not_computed["widgets"][0]["kpi"] = json!("APP_VPN");
         assert_eq!(code(not_computed), "KPI_UNKNOWN");
         let mut unknown_key = body("x", "private");
         unknown_key["owner_role"] = json!("administrator");

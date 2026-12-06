@@ -4,7 +4,7 @@
 //! `/sessions/filter`) : des COMPTES de sessions par tranche de temps, jamais
 //! une identité ni une valeur de paquet.
 
-use crate::procedure_kpis::{Outcome, Plane, ProcedureKind};
+use crate::procedure_kpis::{AppClass, FlowProtocol, Outcome, Plane, ProcedureKind};
 use crate::release_class::ReleaseClass;
 use crate::session_filters::SessionFilterEntry;
 use serde_json::{json, Value};
@@ -94,7 +94,28 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.transport.tls.handshake_ms",
     "kpi.transport.dns.success_ratio",
     "kpi.transport.dns.response_ms",
+    // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 16 KPI du catalogue
+    // passés de `not_computed` à `computed`.
+    "kpi.transport.volume.by_protocol",
+    "kpi.transport.throughput.dl_mbps",
+    "kpi.transport.throughput.ul_mbps",
+    "kpi.app.video",
+    "kpi.app.messaging",
+    "kpi.app.social",
+    "kpi.app.web",
+    "kpi.app.gaming",
+    "kpi.app.infrastructure",
+    "kpi.app.unclassified",
+    "kpi.sessions.distinct_ue",
+    "kpi.sessions.rat_share",
+    "kpi.handover.lte.success_ratio",
+    "kpi.handover.nr.success_ratio",
+    "kpi.call.eps_fallback_ratio",
+    "kpi.decode.success_ratio",
 ];
+
+/// 2.59.0 — fenêtre d'appariement d'un repli EPS à son INVITE (NR-011).
+const EPS_FALLBACK_WINDOW_NS: i128 = 30_000_000_000;
 
 /// 2.40.0 — comment un KPI de procédure se lit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,6 +146,22 @@ enum Mode {
     CallDrop,
     /// 2.47.0 — qualité de transport des flux N6, rangée au début du flux.
     Transport(TransportKpi),
+    /// 2.59.0 — volume des flux N6 (TRP-001, TRP-012, TRP-013, APP-0xx),
+    /// rangé au début du flux.
+    Volume(VolumeKpi),
+    /// 2.59.0 — INVITE initiaux d'une session N2 suivis d'un repli EPS
+    /// (NR-011) / INVITE initiaux d'une session N2.
+    EpsFallback,
+    /// 2.59.0 — events décodés / events, par minute et protocole (PLT-008).
+    DecodeRate,
+}
+
+/// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — les KPI de volume N6.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VolumeKpi {
+    ByProtocol,
+    Throughput { downlink: bool },
+    App(AppClass),
 }
 
 /// 2.47.0 — les KPI de transport (TRP-002 à TRP-011).
@@ -345,6 +382,85 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             } else {
                 &["E-RABReleaseIndication", "UEContextReleaseRequest"]
             },
+        },
+        // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — volume N6.
+        "kpi.transport.volume.by_protocol" => ProcedureKpi {
+            mode: Mode::Volume(VolumeKpi::ByProtocol),
+            definition: "octets des flux N6 (montants + descendants) par protocole : TCP, UDP, QUIC (UDP vers le port 443) ; `value` = total",
+            reference: "RFC 9293 ; RFC 768 ; RFC 9000",
+            approximation: Some("QUIC reconnu au port 443 seulement ; tout le volume d'un flux est rangé à son début ; seuls les flux N6 rattachés à une session sont lus"),
+            coverage: Some("n6-flows-linked-to-session"),
+            proof_messages: &["Traffic flow"],
+        },
+        "kpi.transport.throughput.dl_mbps" | "kpi.transport.throughput.ul_mbps" => {
+            let downlink = kpi == "kpi.transport.throughput.dl_mbps";
+            ProcedureKpi {
+                mode: Mode::Volume(VolumeKpi::Throughput { downlink }),
+                definition: if downlink {
+                    "Σ octets descendants × 8 / Σ durée active (dernier − premier paquet) des flux N6, en Mbit/s"
+                } else {
+                    "Σ octets montants × 8 / Σ durée active (dernier − premier paquet) des flux N6, en Mbit/s"
+                },
+                reference: TO_CONFIRM,
+                approximation: Some("mesuré sur N6 (côté DN), pas sur N3 ; la durée active inclut les silences du flux ; un flux d'un seul instant est exclu ; rangé au début du flux"),
+                coverage: Some("n6-flows-linked-to-session"),
+                proof_messages: &["Traffic flow"],
+            }
+        }
+        _ if kpi.starts_with("kpi.app.") => {
+            let class = match kpi {
+                "kpi.app.video" => AppClass::Video,
+                "kpi.app.messaging" => AppClass::Messaging,
+                "kpi.app.social" => AppClass::Social,
+                "kpi.app.web" => AppClass::Web,
+                "kpi.app.gaming" => AppClass::Gaming,
+                "kpi.app.infrastructure" => AppClass::Infrastructure,
+                "kpi.app.unclassified" => AppClass::Unclassified,
+                _ => return None,
+            };
+            ProcedureKpi {
+                mode: Mode::Volume(VolumeKpi::App(class)),
+                definition: "octets des flux N6 de la catégorie (`value` = montants + descendants), flux, sessions et débit moyen (Σ octets × 8 / Σ durée active, Mbit/s)",
+                reference: TO_CONFIRM,
+                approximation: Some(match class {
+                    AppClass::Infrastructure => "DNS (port 53), NTP (port 123) et domaines « System » de la table de catégories ; rangé au début du flux",
+                    AppClass::Web => "SNI de la table « Web », SNI lu hors table (HTTPS générique) et HTTP en clair (TCP 80, 8080) ; rangé au début du flux",
+                    AppClass::Unclassified => "TLS ou QUIC sans SNI lisible et ports hors heuristique ; rangé au début du flux",
+                    _ => "catégorie lue dans le SNI TLS ou la requête DNS du flux par la table versionnée d'`oiran-decode` (`app_category_table_version`) ; rangé au début du flux",
+                }),
+                coverage: Some("n6-flows-linked-to-session"),
+                proof_messages: &["Traffic flow"],
+            }
+        }
+        "kpi.handover.lte.success_ratio" => ratio(
+            "handovers S1 : HandoverRequired fermés par un HandoverNotify / fermés (Notify, HandoverPreparationFailure ou HandoverCancel)",
+            "TS 36.413 §8.4 ; TS 32.425 (§ à confirmer au texte)",
+            Some("vu côté source dans la session ; un handover sans fermeture reste en attente, hors dénominateur ; lab mono-cellule : `null` sans tentative"),
+            None,
+            &["HandoverRequired"],
+        ),
+        "kpi.handover.nr.success_ratio" => ratio(
+            "handovers N2 (HandoverRequired fermés par HandoverNotify / par Notify, HandoverPreparationFailure ou HandoverCancel) et Xn (PathSwitchRequest fermés par leur Acknowledge / par Acknowledge ou Failure)",
+            "TS 38.413 §8.4 ; TS 28.552 (§ à confirmer au texte)",
+            Some("`decoder-ngap` 0.8.3 nomme ces procédures : les events antérieurs (`UnknownNGAPProcedure`) ne comptent pas ; un handover sans fermeture reste en attente ; lab mono-cellule : `null` sans tentative"),
+            None,
+            &["HandoverRequired", "PathSwitchRequest"],
+        ),
+        "kpi.call.eps_fallback_ratio" => ProcedureKpi {
+            mode: Mode::EpsFallback,
+            definition: "INVITE initiaux d'une session portant N2 suivis, dans les 30 s, d'un message NGAP de Cause radioNetwork 36 (ims-voice-eps-fallback-or-rat-fallback-triggered) / INVITE initiaux d'une session portant N2",
+            reference: "TS 23.502 §4.13.6.1 ; TS 38.413 §9.3.1.2",
+            approximation: Some("Cause de premier niveau seulement ; appariement dans la session et la fenêtre de 30 s ; seuls les INVITE rattachés à une session (sip-linked-to-pfcp) sont vus"),
+            coverage: Some("sip-linked-to-pfcp"),
+            proof_messages: &["INVITE"],
+        },
+        "kpi.decode.success_ratio" => ProcedureKpi {
+            mode: Mode::DecodeRate,
+            definition: "events publiés en `DECODED` / events publiés, par protocole (`by_protocol`) et au total",
+            reference: TO_CONFIRM,
+            approximation: Some("compte des events des sessions de l'index, pas des trames vues par la sonde : une trame non décodée qui ne produit aucun event n'est pas au dénominateur"),
+            coverage: None,
+            proof_messages: &[],
         },
         _ if kpi.starts_with("kpi.transport.") => {
             let (kind, definition, reference) = match kpi {
@@ -652,6 +768,8 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
         "kpi.pfcp.establishment.success_ratio" => kind == ProcedureKind::PfcpEstablishment,
         "kpi.pfcp.modification.success_ratio" => kind == ProcedureKind::PfcpModification,
         "kpi.ims.registration.success_ratio" => kind == ProcedureKind::ImsRegistration,
+        "kpi.handover.lte.success_ratio" => kind == ProcedureKind::HandoverLte,
+        "kpi.handover.nr.success_ratio" => kind == ProcedureKind::HandoverNr,
         _ => false,
     }
 }
@@ -717,7 +835,8 @@ fn procedure_series<'a>(
                 }
             }
             // Agrégé sur la fenêtre par `release_causes`, pas par tranche.
-            Mode::ClassByCause(_) => {}
+            // 2.59.0 — volume, repli EPS et décodage : leurs propres séries.
+            Mode::ClassByCause(_) | Mode::Volume(_) | Mode::EpsFallback | Mode::DecodeRate => {}
             // 2.47.0 — un enregistrement par flux N6.
             Mode::Transport(kind) => {
                 for record in &entry.procedures.transport {
@@ -849,6 +968,216 @@ fn procedure_series<'a>(
         })
         .collect()
 }
+/// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — la série d'un KPI de
+/// volume N6 : chaque flux dans la tranche de son début.
+fn volume_series<'a>(
+    entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    kind: VolumeKpi,
+    buckets: &Buckets,
+) -> Vec<Value> {
+    #[derive(Clone, Default)]
+    struct Tally {
+        flows: u64,
+        sessions: u64,
+        ul_bytes: u64,
+        dl_bytes: u64,
+        active_ns: i128,
+        active_ul: u64,
+        active_dl: u64,
+        by_protocol: [u64; 3],
+    }
+    let mut tallies = vec![Tally::default(); buckets.len()];
+    for entry in entries {
+        let mut touched = vec![false; buckets.len()];
+        for record in &entry.procedures.transport {
+            let Some(protocol) = record.protocol else {
+                continue;
+            };
+            if let VolumeKpi::App(class) = kind {
+                if record.app != Some(class) {
+                    continue;
+                }
+            }
+            let Some(index) = buckets.slot(record.at_ns) else {
+                continue;
+            };
+            let tally = &mut tallies[index];
+            tally.flows += 1;
+            touched[index] = true;
+            tally.ul_bytes = tally.ul_bytes.saturating_add(record.ul_bytes);
+            tally.dl_bytes = tally.dl_bytes.saturating_add(record.dl_bytes);
+            if record.active_ns > 0 {
+                tally.active_ns += record.active_ns;
+                tally.active_ul = tally.active_ul.saturating_add(record.ul_bytes);
+                tally.active_dl = tally.active_dl.saturating_add(record.dl_bytes);
+            }
+            let slot = match protocol {
+                FlowProtocol::Tcp => 0,
+                FlowProtocol::Udp => 1,
+                FlowProtocol::Quic => 2,
+            };
+            tally.by_protocol[slot] = tally.by_protocol[slot]
+                .saturating_add(record.ul_bytes.saturating_add(record.dl_bytes));
+        }
+        for (index, touched) in touched.into_iter().enumerate() {
+            if touched {
+                tallies[index].sessions += 1;
+            }
+        }
+    }
+    let mbps = |bytes: u64, active_ns: i128| {
+        if active_ns <= 0 {
+            Value::Null
+        } else {
+            json!(bytes as f64 * 8.0 * 1_000.0 / active_ns as f64)
+        }
+    };
+    tallies
+        .into_iter()
+        .enumerate()
+        .map(|(index, tally)| {
+            let total = tally.ul_bytes.saturating_add(tally.dl_bytes);
+            let volume = if tally.flows == 0 && buckets.is_calendar() {
+                Value::Null
+            } else {
+                json!(total)
+            };
+            let point = match kind {
+                VolumeKpi::ByProtocol => json!({
+                    "value": volume,
+                    "tcp_bytes": tally.by_protocol[0],
+                    "udp_bytes": tally.by_protocol[1],
+                    "quic_bytes": tally.by_protocol[2],
+                    "flows": tally.flows,
+                }),
+                VolumeKpi::Throughput { downlink } => json!({
+                    "value": mbps(
+                        if downlink { tally.active_dl } else { tally.active_ul },
+                        tally.active_ns,
+                    ),
+                    "bytes": if downlink { tally.active_dl } else { tally.active_ul },
+                    "active_s": tally.active_ns as f64 / 1_000_000_000.0,
+                    "flows": tally.flows,
+                }),
+                VolumeKpi::App(_) => json!({
+                    "value": volume,
+                    "dl_bytes": tally.dl_bytes,
+                    "ul_bytes": tally.ul_bytes,
+                    "flows": tally.flows,
+                    "sessions": tally.sessions,
+                    "throughput_mbps": mbps(
+                        tally.active_ul.saturating_add(tally.active_dl),
+                        tally.active_ns,
+                    ),
+                }),
+            };
+            buckets.stamp(index, point)
+        })
+        .collect()
+}
+
+/// 2.59.0 (NR-011) — INVITE initiaux d'une session portant N2, et ceux que
+/// suit un repli EPS dans la fenêtre, rangés à leur INVITE.
+fn eps_fallback_series<'a>(
+    entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    buckets: &Buckets,
+) -> Vec<Value> {
+    let mut counts = vec![(0u64, 0u64); buckets.len()];
+    for entry in entries {
+        if !entry.interfaces.iter().any(|interface| interface == "N2") {
+            continue;
+        }
+        for attempt in &entry.procedures.attempts {
+            // Comme `kpi.call.total` : un INVITE exclu (défi, abandon) ne
+            // compte pas, sauf occupé (486) ou sans réponse (480).
+            if attempt.kind != ProcedureKind::Call
+                || (attempt.outcome == Outcome::Excluded
+                    && !matches!(attempt.status, Some(486 | 480)))
+            {
+                continue;
+            }
+            let Some(index) = buckets.slot(attempt.request_ns) else {
+                continue;
+            };
+            counts[index].1 += 1;
+            let request = attempt.request_ns;
+            if entry
+                .procedures
+                .eps_fallbacks
+                .iter()
+                .any(|&at| at >= request && at <= request + EPS_FALLBACK_WINDOW_NS)
+            {
+                counts[index].0 += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .enumerate()
+        .map(|(index, (numerator, denominator))| {
+            let value = if denominator == 0 {
+                Value::Null
+            } else {
+                json!(numerator as f64 / denominator as f64)
+            };
+            buckets.stamp(
+                index,
+                json!({"value": value, "numerator": numerator, "denominator": denominator}),
+            )
+        })
+        .collect()
+}
+
+/// 2.59.0 (PLT-008) — events décodés / events, par tranche et protocole.
+fn decode_series<'a>(
+    entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    buckets: &Buckets,
+) -> Vec<Value> {
+    let mut counts: Vec<BTreeMap<&str, (u64, u64)>> = vec![BTreeMap::new(); buckets.len()];
+    for entry in entries {
+        for tally in &entry.procedures.decoding {
+            let Some(index) = buckets.slot(tally.minute_ns) else {
+                continue;
+            };
+            let slot = counts[index].entry(tally.protocol.as_str()).or_default();
+            slot.0 += u64::from(tally.decoded);
+            slot.1 += u64::from(tally.total);
+        }
+    }
+    counts
+        .into_iter()
+        .enumerate()
+        .map(|(index, by_protocol)| {
+            let (numerator, denominator) = by_protocol.values().fold((0u64, 0u64), |sum, value| {
+                (sum.0 + value.0, sum.1 + value.1)
+            });
+            let value = if denominator == 0 {
+                Value::Null
+            } else {
+                json!(numerator as f64 / denominator as f64)
+            };
+            let protocols: serde_json::Map<String, Value> = by_protocol
+                .into_iter()
+                .map(|(protocol, (decoded, total))| {
+                    (
+                        protocol.to_owned(),
+                        json!({"decoded": decoded, "total": total}),
+                    )
+                })
+                .collect();
+            buckets.stamp(
+                index,
+                json!({
+                    "value": value,
+                    "numerator": numerator,
+                    "denominator": denominator,
+                    "by_protocol": protocols,
+                }),
+            )
+        })
+        .collect()
+}
+
 /// Au plus 500 tranches ; une tranche dure au moins 60 s.
 pub(crate) const MAX_BUCKETS: i128 = 500;
 pub(crate) const MIN_STEP_S: u64 = 60;
@@ -1140,6 +1469,15 @@ pub(crate) fn kpi_series_with<'a>(
             Mode::ClassByCause(plane) => {
                 out["releases_by_cause"] = release_causes(entries, plane, &buckets);
             }
+            Mode::Volume(kind) => {
+                out["points"] = Value::Array(volume_series(entries, kind, &buckets));
+            }
+            Mode::EpsFallback => {
+                out["points"] = Value::Array(eps_fallback_series(entries, &buckets));
+            }
+            Mode::DecodeRate => {
+                out["points"] = Value::Array(decode_series(entries, &buckets));
+            }
             _ => {
                 out["points"] = Value::Array(procedure_series(entries, kpi, &spec, &buckets));
             }
@@ -1152,7 +1490,8 @@ pub(crate) fn kpi_series_with<'a>(
             Mode::Drop(_) | Mode::ClassDrop(_) | Mode::ClassCount(_, _) | Mode::ClassByCause(_) => {
                 "releases"
             }
-            Mode::Transport(_) => "n6_flows",
+            Mode::Transport(_) | Mode::Volume(_) => "n6_flows",
+            Mode::DecodeRate => "events",
             _ => "procedure_attempts",
         });
         out["definition"] = json!(spec.definition);
@@ -1170,7 +1509,11 @@ pub(crate) fn kpi_series_with<'a>(
     // de procédure, plus haut.)
     // 2.44.0 — et les sessions portant N2 (NR), S1-MME (LTE) ; la somme des
     // durées (fin − début) et leur nombre.
-    let mut counts = vec![[0u64; 4]; buckets.len()];
+    // 2.59.0 — et les sessions portant N2 et S1-MME ; les pseudonymes
+    // d'abonné distincts (GLB-002).
+    let mut counts = vec![[0u64; 5]; buckets.len()];
+    let mut subscribers: Vec<std::collections::BTreeSet<&str>> =
+        vec![std::collections::BTreeSet::new(); buckets.len()];
     let mut durations = vec![(0i128, 0u64); buckets.len()];
     let mut causes: BTreeMap<(String, String), u64> = BTreeMap::new();
     for entry in entries {
@@ -1194,7 +1537,11 @@ pub(crate) fn kpi_series_with<'a>(
             .any(|interface| interface == "S1-MME")
         {
             bucket[3] += 1;
+            if entry.interfaces.iter().any(|interface| interface == "N2") {
+                bucket[4] += 1;
+            }
         }
+        subscribers[index].extend(entry.procedures.subscribers.iter().map(String::as_str));
         if let Some(last) = entry.last_timestamp_ns {
             durations[index].0 += last - first;
             durations[index].1 += 1;
@@ -1256,6 +1603,19 @@ pub(crate) fn kpi_series_with<'a>(
                 // 2.44.0 (NR-001, LTE-001) — par interface portée.
                 "kpi.sessions.nr.total" => json!({"value": count(bucket[2])}),
                 "kpi.sessions.lte.total" => json!({"value": count(bucket[3])}),
+                // 2.59.0 (GLB-002) — pseudonymes d'abonné distincts des
+                // sessions qui commencent dans la tranche.
+                "kpi.sessions.distinct_ue" => {
+                    json!({"value": count(subscribers[index].len() as u64)})
+                }
+                // 2.59.0 (GLB-005) — sessions par technologie d'accès portée.
+                "kpi.sessions.rat_share" => json!({
+                    "value": count(bucket[0]),
+                    "lte": bucket[3] - bucket[4],
+                    "nr_sa": bucket[2] - bucket[4],
+                    "lte_and_nr": bucket[4],
+                    "other": bucket[0] - (bucket[2] + bucket[3] - bucket[4]),
+                }),
                 // 2.44.0 (GLB-006) — moyenne de (fin − début), en secondes.
                 "kpi.sessions.duration_s" => {
                     let (sum, samples) = durations[index];

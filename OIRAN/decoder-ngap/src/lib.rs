@@ -1893,6 +1893,18 @@ fn be16(v: &[u8]) -> u16 {
 pub fn message_name(code: u8, kind: PduKind) -> &'static str {
     match (code, kind) {
         (4, PduKind::Initiating) => "DownlinkNASTransport",
+        // 0.8.3 (Analyzer 2.59.0, Sadok OIRAN-POLARIS #14 7464719033 §5,
+        // NR-010) — handover N2 et Xn (TS 38.413 §8.4 ; codes de procédure
+        // de NGAP-Constants). Jusqu'en 0.8.2 : `UnknownNGAPProcedure`.
+        (10, PduKind::Initiating) => "HandoverCancel",
+        (10, PduKind::SuccessfulOutcome) => "HandoverCancelAcknowledge",
+        (11, PduKind::Initiating) => "HandoverNotify",
+        (12, PduKind::Initiating) => "HandoverRequired",
+        (12, PduKind::SuccessfulOutcome) => "HandoverCommand",
+        (12, PduKind::UnsuccessfulOutcome) => "HandoverPreparationFailure",
+        (13, PduKind::Initiating) => "HandoverRequest",
+        (13, PduKind::SuccessfulOutcome) => "HandoverRequestAcknowledge",
+        (13, PduKind::UnsuccessfulOutcome) => "HandoverFailure",
         (14, PduKind::Initiating) => "InitialContextSetupRequest",
         (14, PduKind::SuccessfulOutcome) => "InitialContextSetupResponse",
         (14, PduKind::UnsuccessfulOutcome) => "InitialContextSetupFailure",
@@ -1900,6 +1912,9 @@ pub fn message_name(code: u8, kind: PduKind) -> &'static str {
         (21, PduKind::Initiating) => "NGSetupRequest",
         (21, PduKind::SuccessfulOutcome) => "NGSetupResponse",
         (21, PduKind::UnsuccessfulOutcome) => "NGSetupFailure",
+        (25, PduKind::Initiating) => "PathSwitchRequest",
+        (25, PduKind::SuccessfulOutcome) => "PathSwitchRequestAcknowledge",
+        (25, PduKind::UnsuccessfulOutcome) => "PathSwitchRequestFailure",
         // 2.21.66 (ordre #9 7004955176) — procedureCode 28 câblé :
         // libération de session côté NGAP (TS 38.413 §8.2.4).
         (28, PduKind::Initiating) => "PDUSessionResourceReleaseCommand",

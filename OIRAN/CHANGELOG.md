@@ -1,5 +1,44 @@
 # Changelog
 
+## oiran-api 2.59.0 — lot 2 §5 and §7: 16 of the 23 « calculable, not computed » KPIs computed, and saved queries on the server (Sadok OIRAN-POLARIS #14 7464719033 §5 §7, list CLAUDE2 7465329076)
+
+On top of 2.58.3 (`2dc550f`).
+
+- **N6 volume** (`procedure_kpis::TransportRecord` gains the protocol, upload and download bytes, the active time `last_ns − first_ns`, and a usage category). Every `N6-FLOW` event that carries `l4` (since `oiran-decode` 0.14.0) is recorded, even without a TCP or DNS measure. Its transport counts are 0, so TRP-002 to TRP-011 do not change.
+  - **TRP-001** `kpi.transport.volume.by_protocol`: bytes for TCP, UDP and QUIC (UDP to port 443).
+  - **TRP-012 and TRP-013** `kpi.transport.throughput.{dl,ul}_mbps`: Σ bytes × 8 / Σ active time, **on N6, not on N3** (declared).
+  - **APP-001, 003, 004, 005, 007, 009 and 010** `kpi.app.{video,messaging,social,web,gaming,infrastructure,unclassified}`: volume down and up, flows, sessions and average throughput. The category is read from `app_category` (SNI or DNS, versioned table) and `traffic_category` (port):
+    - DNS and NTP are infrastructure;
+    - an SNI outside the table, and plain HTTP, are web;
+    - TLS or QUIC without a readable SNI is unclassified.
+- **GLB-002** `kpi.sessions.distinct_ue`: distinct subscriber pseudonyms (`subscriber_pseudonym`, `imsi_pseudonym`, `psn-…` only).
+- **GLB-005** `kpi.sessions.rat_share`: `lte`, `nr_sa`, `lte_and_nr` and `other`, by the interfaces carried. 5G NSA cannot be separated from LTE (declared).
+- **LTE-008 and NR-010** `kpi.handover.{lte,nr}.success_ratio`:
+  - the attempt opens on HandoverRequired, or on PathSwitchRequest for Xn;
+  - it succeeds on HandoverNotify or PathSwitchRequestAcknowledge;
+  - it fails on HandoverPreparationFailure, HandoverCancel or PathSwitchRequestFailure.
+  - `decoder-ngap` 0.8.3 names NGAP procedure codes 10, 11, 12, 13 and 25 (TS 38.413 §8.4). Until 0.8.2 they were `UnknownNGAPProcedure`, and events from before are not counted.
+- **NR-011** `kpi.call.eps_fallback_ratio`: initial INVITEs of a session carrying N2 followed, within 30 s, by an NGAP message whose top-level Cause is radioNetwork 36, divided by those INVITEs.
+- **PLT-008** `kpi.decode.success_ratio`: published `DECODED` events divided by published events, per protocol (`by_protocol`). These are events, not frames seen by the probe (declared).
+- **Still `not_computed`, with their reason updated**:
+  - PLT-002, PLT-003 and PLT-009: no per-interface probe counters;
+  - APP-008: no VPN heuristic;
+  - APP-002 and APP-006: no category in the table;
+  - TRP-014: no QFI on N6.
+- **Guards**:
+  - `lot_2_kpis_are_exact_2_59_0`;
+  - `handover_procedures_are_named_2_59_0` (decoder-ngap);
+  - the catalogue count (`computed` 82, `not_computed` 7).
+- **§7: saved queries on the server** (`saved_queries.rs`, contract CLAUDE2 7465468506), on the model of `dashboards` and `user_kpis`.
+  - Routes: `GET` and `POST /api/v1/saved-queries`; `GET`, `PUT` (with `revision`, 409 when it changed) and `DELETE /api/v1/saved-queries/{id}`.
+  - Store `saved_queries.json`, 0600, written atomically, never overwritten when unreadable (503). DELETE keeps a recovery copy (`.deleted`, 0600).
+  - Owner: `owner_role` until §6 (per-user login) is posed. `private` is the owner role plus Administrator; `shared` is Operator and Administrator. Viewer gets 401. Writes need CSRF.
+  - `query` is a `/sessions/filter` body checked by the **same deserialiser** (`SessionsFilterRequest`); an unknown key gives 400 `SAVED_QUERY_INVALID`.
+  - **No identity (cautious option)**: the `identity` criterion is refused (its raw value is hashed on the fly by `/sessions/filter`, never stored). So is any string that looks like a subscriber identity **or a `psn-…` pseudonym** (`dashboards::text_has_identity`), with 400 `SAVED_QUERY_IDENTITY_FORBIDDEN`. `cursor` is refused.
+  - Bounds: 200 per owner, 1,000 in all, 16 KiB per `query`, 8 MiB for the store.
+  - Guards: `saved_queries_are_stored_per_role_without_identity_2_59_0` and `saved_query_routes_require_a_role_csrf_and_a_valid_filter_body_2_59_0` (through the real router).
+- **Versions**: `oiran-api` 2.59.0, `decoder-ngap` 0.8.3.
+
 ## oiran-api 2.58.3 — lot 1: 4G NAS 6/6 (ESM under an EMM header), RAND and AUTN withheld, every NGAP cause decoded, 256 values per KPI (Sadok OIRAN-POLARIS #14 7464719033 §2, §4, §9)
 
 Single head on 2.58.2 (`1ec9b79`, in service).

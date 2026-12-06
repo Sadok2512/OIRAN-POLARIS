@@ -23,6 +23,7 @@ mod polaris_config;
 mod probe_registry;
 mod read_time_patch;
 mod release_class;
+mod saved_queries;
 mod session_catalog;
 mod session_filters;
 mod subscriber_journey;
@@ -121,6 +122,9 @@ struct Inner {
     /// 2.58.0 — définitions des KPI utilisateur (`user_kpis.json`, à côté du
     /// magasin des Dashboards).
     user_kpis: user_kpis::UserKpiStore,
+    /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §7) — requêtes
+    /// enregistrées (`saved_queries.json`, à côté du magasin des Dashboards).
+    saved_queries: saved_queries::SavedQueryStore,
     derived_import_root: PathBuf,
     lte_evidence_store: LteEvidenceStore,
     lte_evidence_bundle_root: PathBuf,
@@ -679,6 +683,11 @@ impl AppState {
         let user_kpis = user_kpis::UserKpiStore::load(
             config.dashboard_store_path.with_file_name("user_kpis.json"),
         );
+        let saved_queries = saved_queries::SavedQueryStore::load(
+            config
+                .dashboard_store_path
+                .with_file_name("saved_queries.json"),
+        );
         let dashboards = load_dashboard_store(&workspace, config.dashboard_store_path)?;
         let derived_import_root = config
             .derived_import_root
@@ -939,6 +948,7 @@ impl AppState {
                 probe_registry,
                 dashboards,
                 user_kpis,
+                saved_queries,
                 derived_import_root,
                 lte_evidence_store,
                 lte_evidence_bundle_root,
@@ -1017,6 +1027,11 @@ impl AppState {
         let user_kpis = user_kpis::UserKpiStore::load(
             config.dashboard_store_path.with_file_name("user_kpis.json"),
         );
+        let saved_queries = saved_queries::SavedQueryStore::load(
+            config
+                .dashboard_store_path
+                .with_file_name("saved_queries.json"),
+        );
         let dashboards = load_dashboard_store(&workspace, config.dashboard_store_path)?;
         let derived_import_root = config
             .derived_import_root
@@ -1067,6 +1082,7 @@ impl AppState {
                 probe_registry,
                 dashboards,
                 user_kpis,
+                saved_queries,
                 derived_import_root,
                 lte_evidence_store,
                 lte_evidence_bundle_root,
@@ -1330,6 +1346,17 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route(
             "/kpi/user/:id",
             get(user_kpis_get).put(user_kpis_update).delete(user_kpis_delete),
+        )
+        // 2.59.0 (Sadok #14 7464719033 §7) — requêtes enregistrées.
+        .route(
+            "/saved-queries",
+            get(saved_queries_list).post(saved_queries_create),
+        )
+        .route(
+            "/saved-queries/:id",
+            get(saved_queries_get)
+                .put(saved_queries_update)
+                .delete(saved_queries_delete),
         )
         .route("/kpi/dimensions", get(kpi_dimensions_route))
         .route("/kpi/dimensions/values", get(kpi_dimension_values_route))
@@ -3170,6 +3197,121 @@ async fn dashboards_delete(
         Err(response) => return response,
     };
     dashboard_blocking(state, StatusCode::OK, move |store| store.delete(role, &id, &value)).await
+}
+
+/// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §7) — requêtes enregistrées :
+/// mêmes rôles, CSRF, corps et passage hors des workers tokio que les
+/// Dashboards. `query` est validé par le désérialiseur de `/sessions/filter`.
+fn saved_query_parses(query: &Value) -> bool {
+    serde_json::from_value::<SessionsFilterRequest>(query.clone()).is_ok()
+}
+
+async fn saved_query_blocking(
+    state: AppState,
+    success: StatusCode,
+    call: impl FnOnce(&saved_queries::SavedQueryStore) -> Result<Value, dashboards::DashboardError>
+        + Send
+        + 'static,
+) -> Response {
+    tokio::task::spawn_blocking(move || {
+        dashboard_response(call(&state.inner.saved_queries), success)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "SAVED_QUERY_FAILED",
+            "saved query handler panicked",
+        )
+    })
+}
+
+async fn saved_queries_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    saved_query_blocking(state, StatusCode::OK, move |store| store.list(role)).await
+}
+
+async fn saved_queries_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    saved_query_blocking(state, StatusCode::OK, move |store| store.get(role, &id)).await
+}
+
+async fn saved_queries_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    saved_query_blocking(state, StatusCode::CREATED, move |store| {
+        store.create(role, &value, &saved_query_parses)
+    })
+    .await
+}
+
+async fn saved_queries_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    saved_query_blocking(state, StatusCode::OK, move |store| {
+        store.update(role, &id, &value, &saved_query_parses)
+    })
+    .await
+}
+
+async fn saved_queries_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    saved_query_blocking(state, StatusCode::OK, move |store| {
+        store.delete(role, &id, &value)
+    })
+    .await
 }
 
 /// 2.58.0 (Sadok OIRAN-POLARIS #14 7446364540) — KPI utilisateur : mêmes
@@ -27879,7 +28021,8 @@ mod tests {
             .sum();
         assert_eq!(kpis, 103);
         // 2.47.0 (cœur 7428953841 §5) — 2.44.0 : 39 ; 2.45.0 : 48 ; 2.46.0 : 56.
-        assert_eq!(catalog["data"]["counts"]["computed"], 66);
+        // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 : 66.
+        assert_eq!(catalog["data"]["counts"]["computed"], 82);
         assert!(!catalog["data"]["release_classes"]["rows"]
             .as_array()
             .unwrap()
@@ -27896,7 +28039,8 @@ mod tests {
         assert_eq!(by_code["data"]["internal_kpi"], "kpi.sessions.total");
         assert_eq!(by_code["data"]["status"], "computed");
         assert_eq!(by_code["data"]["catalog"]["id"], "GLB-001");
-        for (code, state) in [("APP_WEB", "not_computed"), ("VOX_RTP_LOSS", "not_decoded")] {
+        // 2.59.0 — APP_WEB est calculé : APP_VPN reste `not_computed`.
+        for (code, state) in [("APP_VPN", "not_computed"), ("VOX_RTP_LOSS", "not_decoded")] {
             let (status, body) = get(series(code)).await;
             assert_eq!(status, StatusCode::OK, "{code}");
             assert_eq!(body["data"]["status"], state, "{code}");
@@ -27912,7 +28056,8 @@ mod tests {
         assert_eq!(body["error"]["code"], "KPI_UNKNOWN");
         assert!(kpi_catalog::serves_series("NR_DATA_DROP_RATE"));
         assert!(kpi_catalog::serves_series("kpi.sessions.total"));
-        assert!(!kpi_catalog::serves_series("APP_WEB"));
+        assert!(!kpi_catalog::serves_series("APP_VPN"));
+        assert!(kpi_catalog::serves_series("APP_WEB"));
     }
 
     /// 2.45.0 (cœur #13 7428953841 §3) — `/metrics` public sert
