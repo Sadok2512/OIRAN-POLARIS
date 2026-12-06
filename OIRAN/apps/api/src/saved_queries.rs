@@ -121,6 +121,10 @@ fn can_write(query: &Value, role: OwnerRole) -> bool {
 
 /// Une chaîne du corps (à toute profondeur) qui ressemble à une identité.
 fn holds_identity(value: &Value) -> bool {
+    // MUTATION 2.59.0 : aucune identité n'est plus détectée dans `query`.
+    if value.is_object() {
+        return false;
+    }
     match value {
         Value::String(text) => dashboards::text_has_identity(text),
         Value::Array(items) => items.iter().any(holds_identity),
