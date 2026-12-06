@@ -1922,6 +1922,40 @@ mod tests {
         }
     }
 
+    /// 2.58.2 (Sadok OIRAN-POLARIS #14 7461401173) — un paramètre à valeurs
+    /// normalisées (`Cause` NGAP) sert toute son énumération : la valeur
+    /// observée (radioNetwork 0) marquée observée avec son compte, et une
+    /// valeur jamais vue (user-inactivity) avec son libellé 3GPP et un
+    /// compte nul.
+    #[test]
+    fn enumerated_params_serve_every_standard_value_2_58_2() {
+        let event = mk_event(
+            "e-enum",
+            "N2",
+            "NGAP",
+            "UEContextReleaseRequest",
+            json!([{"name": "Cause", "value": "cause_category=radio_network,cause_value=0",
+                    "status": "DECODED"}]),
+            "cap-enum",
+            1,
+        );
+        let mut builder = ProtocolTreeBuilder::new();
+        builder.observe_event(&event);
+        let tree = builder.to_protocol_tree_json();
+        let param = &tree[0]["protocols"][0]["messages"][0]["detail"]["params"][0];
+        assert_eq!(param["param_path"], "Cause");
+        let values = param["values"].as_array().expect("enumerated values");
+        assert_eq!(values.len(), 45 + 2 + 4 + 7 + 6);
+        assert_eq!(
+            values[0],
+            json!({"value": "cause_category=radio_network,cause_value=0",
+                   "label": "radioNetwork · unspecified (0)", "observed": true, "count": 1})
+        );
+        assert!(values.contains(&json!({
+            "value": "cause_category=radio_network,cause_value=20",
+            "label": "radioNetwork · user-inactivity (20)", "observed": false, "count": 0})));
+    }
+
     /// 2.19.1 — fiche param : type, observed_values ≤ 50, min/max.
     #[test]
     fn lookup_param_returns_type_and_observed_values_bag() {

@@ -1253,6 +1253,37 @@ mod tests {
         assert!(index.user_kpi_truncated());
     }
 
+    /// 2.58.2 (Sadok OIRAN-POLARIS #14 7461401173 §2) — une cause choisie
+    /// dans l'énumération mais jamais observée est un filtre valide qui rend
+    /// 0 session, jamais une erreur.
+    #[test]
+    fn an_unobserved_enumerated_cause_matches_no_session_2_58_2() {
+        let mut seen = event(
+            "e-cause",
+            "N2",
+            "NGAP",
+            "UEContextReleaseRequest",
+            serde_json::json!([{"name": "Cause",
+                                "value": "cause_category=radio_network,cause_value=0"}]),
+            "EXACT",
+        );
+        seen.timestamp_ns = "60000000000".into();
+        let flows = [flow("s-cause", vec![seen], vec!["N2"])];
+        let index = SessionFilterIndex::from_flows("ds", &flows);
+        let observed = (
+            Some("NGAP".to_owned()),
+            "cause_category=radio_network,cause_value=0".to_owned(),
+        );
+        let unobserved = (
+            Some("NGAP".to_owned()),
+            "cause_category=radio_network,cause_value=20".to_owned(),
+        );
+        assert_eq!(index.matching_keys(&[], &[observed], false, None).len(), 1);
+        assert!(index
+            .matching_keys(&[], &[unobserved], false, None)
+            .is_empty());
+    }
+
     #[test]
     fn message_filter_matches_by_name_and_optional_interface() {
         let flows = vec![flow(

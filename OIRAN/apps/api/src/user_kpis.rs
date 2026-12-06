@@ -1245,6 +1245,78 @@ mod tests {
         assert!(validate(&plain, false, None).is_ok());
     }
 
+    /// 2.58.2 (Sadok OIRAN-POLARIS #14 7461401173) — la liste des valeurs d'un
+    /// attribut énuméré ne dépend pas du réseau : sans aucune observation,
+    /// la cause d'un message N2 sert toute l'énumération NGAP, au format que
+    /// l'index enregistre, chaque valeur non observée et à 0 ; une
+    /// observation la marque observée, en tête.
+    #[test]
+    fn kpi_values_serve_the_whole_enumeration_2_58_2() {
+        let message = "UEContextReleaseRequest-2.58.2";
+        let none = values(std::iter::empty(), "N2", message, "cause");
+        let none = none.as_array().unwrap();
+        assert_eq!(none.len(), 45 + 2 + 4 + 7 + 6);
+        assert!(none
+            .iter()
+            .all(|entry| entry["observed"] == false && entry["count"] == 0));
+        assert!(none.contains(&json!({
+            "value": "NGAP cause_category=radio_network,cause_value=20",
+            "label": "radioNetwork · user-inactivity (20)", "observed": false, "count": 0})));
+        let seen = session(&[(
+            &event("N2", message, 60, json!([])),
+            &[("NGAP", "cause_category=radio_network,cause_value=0", true)],
+        )]);
+        let one = values(std::iter::once(&seen), "N2", message, "cause");
+        assert_eq!(
+            one[0],
+            json!({"value": "NGAP cause_category=radio_network,cause_value=0",
+                   "label": "radioNetwork · unspecified (0)", "observed": true, "count": 1})
+        );
+        assert_eq!(one.as_array().unwrap().len(), none.len());
+    }
+
+    /// 2.58.2 (Sadok OIRAN-POLARIS #14 7461507879) — les listes de l'écran
+    /// ne dépendent pas du réseau : sans aucune observation, N2 propose les
+    /// messages que le décodeur connaît (dont UEContextReleaseRequest et un
+    /// message NAS porté), chacun avec ses attributs normalisés, non
+    /// observés ; et une définition sur ce message et une cause jamais vus
+    /// est valide.
+    #[test]
+    fn kpi_dimensions_list_known_messages_and_attributes_2_58_2() {
+        let served = dimensions(std::iter::empty());
+        let n2 = served["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|interface| interface["name"] == "N2")
+            .expect("N2 always listed");
+        let message = |name: &str| {
+            n2["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["name"] == name)
+                .cloned()
+        };
+        let release = message("UEContextReleaseRequest").expect("known NGAP message");
+        assert_eq!(release["observed"], false);
+        assert_eq!(release["count"], 0);
+        assert_eq!(
+            release["attributes"],
+            json!([{"name": "cause", "count": 0, "observed": false}])
+        );
+        let registration = message("initialUEMessage · Registration Request").expect("known NAS");
+        assert!(registration["attributes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name": "registration_type", "count": 0, "observed": false})));
+        let body = json!({"name": "Release request par cause", "interface": "N2",
+                          "message": "UEContextReleaseRequest", "attribute": "cause",
+                          "values": ["NGAP cause_category=radio_network,cause_value=20"],
+                          "group_by": "value"});
+        assert!(validate(&body, false, None).is_ok());
+    }
+
     /// 2.58.0 — le magasin : création, lecture par rôle, révision, et
     /// suppression après copie de récupération.
     #[test]
