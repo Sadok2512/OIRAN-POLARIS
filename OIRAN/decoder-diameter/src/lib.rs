@@ -1037,6 +1037,46 @@ mod tests {
     /// 0.3.1 (Analyzer 2.56.0, CLAUDE1 OIRAN-POLARIS #14 7445645927) — a
     /// GERAN-Vector (1416) keeps SRES (1454) and Kc (1453) withheld: length
     /// only, no value, no SHA-256. Fabricated values only.
+    /// 2.58.3 (Sadok OIRAN-POLARIS #14 7464719033 §2, CLAUDE2 7457869049) —
+    /// RAND (1447) and AUTN (1449) are withheld like the keys: no value and
+    /// no SHA-256 in the AIA event, so no fingerprint of an authentication
+    /// vector reaches the disk. Until 2.58.2 both were published with their
+    /// SHA-256 (masked only at read time).
+    #[test]
+    fn rand_and_autn_are_withheld_2_58_3() {
+        let key = PseudonymKey::from_bytes([0x33; 32]);
+        let rand = [0x6cu8; 16];
+        let autn = [0x7du8; 16];
+        let mut vector = avp(1447, Some(10415), 0x40, &rand);
+        vector.extend(avp(1448, Some(10415), 0x40, &[0x22; 8]));
+        vector.extend(avp(1449, Some(10415), 0x40, &autn));
+        vector.extend(avp(1450, Some(10415), 0x40, &[0x44; 32]));
+        let eutran = avp(1414, Some(10415), 0x40, &vector);
+        let info = avp(1413, Some(10415), 0x40, &eutran);
+        let bytes = message(318, false, 16777251, &info);
+        let (p, t) = fixtures();
+        let out = DiameterDecoder.decode(&input(&bytes, &p, &t, &key, "hss", "mme"));
+        let elements: Vec<&InformationElement> = out
+            .events
+            .iter()
+            .flat_map(|event| event.information_elements.iter())
+            .collect();
+        for code in [1447u16, 1449] {
+            let ie = elements
+                .iter()
+                .find(|ie| ie.id == Some(code))
+                .expect("AVP présent");
+            assert_eq!(
+                ie.name,
+                event_schema::KEY_MATERIAL_WITHHELD_IE_NAME,
+                "{code}"
+            );
+            assert!(ie.raw_sha256.is_none(), "{code}");
+        }
+        let text = format!("{:?}", out.events);
+        assert!(!text.contains(&sha256_hex(&rand)) && !text.contains(&sha256_hex(&autn)));
+    }
+
     #[test]
     fn geran_vector_sres_and_kc_are_withheld_0_3_1() {
         let key = PseudonymKey::from_bytes([0x2e; 32]);

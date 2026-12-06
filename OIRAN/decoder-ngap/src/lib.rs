@@ -2289,6 +2289,31 @@ mod tests {
         assert_eq!(children.len(), 2, "{children:?}");
     }
 
+    /// 2.58.3 (Sadok OIRAN-POLARIS #14 7464719033 §4) — the transport,
+    /// protocol and misc causes are decoded like radioNetwork and nas; an
+    /// extension value keeps its raw octet. Until 0.8.1 they were published
+    /// as `cause_aper=0x…`.
+    #[test]
+    fn every_ngap_cause_category_is_decoded_2_58_3() {
+        for (bytes, published) in [
+            (vec![0x28u8], "cause_category=transport,cause_value=1"),
+            (vec![0x6c], "cause_category=protocol,cause_value=6"),
+            (vec![0x8a], "cause_category=misc,cause_value=5"),
+            (
+                vec![0x05, 0x00],
+                "cause_category=radio_network,cause_value=20",
+            ),
+            (vec![0x4c], "cause_category=nas,cause_value=3"),
+        ] {
+            let (value, status, _) = decode_cause(&bytes);
+            assert_eq!(value.as_deref(), Some(published));
+            assert_eq!(status, DecodeStatus::Decoded);
+        }
+        let (extension, status, _) = decode_cause(&[0x90]);
+        assert_eq!(extension.as_deref(), Some("cause_aper=0x90"));
+        assert_eq!(status, DecodeStatus::Partial);
+    }
+
     #[test]
     fn pdu_session_nas_container_is_bounded_by_aper_length() {
         let ie = NgapIe {

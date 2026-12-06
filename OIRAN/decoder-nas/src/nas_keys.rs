@@ -811,6 +811,55 @@ mod tests {
         assert!(missing.errors.iter().any(|error| error.contains("RAND")));
     }
 
+    /// 2.58.3 (Sadok OIRAN-POLARIS #14 7464719033 §2, CLAUDE2 7457869049) —
+    /// an attach's ESM Information Request is an ESM message (PD 2) under an
+    /// EMM security header: deciphered (EEA2, downlink COUNT 1, BEARER 0,
+    /// fabricated K_ASME), it is served as « ESM Information Request ».
+    /// Until 0.9.1, only an EMM plain was accepted and it stayed protected
+    /// with « did not yield ».
+    #[test]
+    fn a_ciphered_esm_under_an_emm_header_is_deciphered_2_58_3() {
+        let key = PseudonymKey::from_bytes([0x5e; 32]);
+        let mut k_asme = [0u8; 32];
+        k_asme.copy_from_slice(&hex(
+            "d5ef4d8f33266902295d42f322a2f2cf11fb2ccc124c09b4d88d361597037990",
+        ));
+        let rand = [0xb7u8; 16];
+        store_k_asme(&rand, &k_asme);
+        let mut authentication = vec![0x07, 0x52, 0x00];
+        authentication.extend(rand);
+        authentication.push(0x10);
+        authentication.extend([0u8; 16]);
+        let command = [
+            0x37, 0x11, 0x22, 0x33, 0x44, 0x00, 0x07, 0x5d, 0x22, 0x00, 0x02, 0xe0, 0xe0,
+        ];
+        // ESM Information Request: EBI 0, PD 2, PTI 1, type 0xd9.
+        let mut esm = [0x02u8, 0x01, 0xd9];
+        let nas_key = crate::nas_crypto::k_nas_enc_eps(
+            &crate::nas_crypto::SessionKey::from_bytes(k_asme),
+            crate::nas_crypto::NasCipher::Nea2,
+        );
+        crate::nas_crypto::nas_decipher(
+            crate::nas_crypto::NasCipher::Nea2,
+            &nas_key,
+            1,
+            0,
+            1,
+            &mut esm,
+        );
+        let mut ciphered = vec![0x27, 0x11, 0x22, 0x33, 0x44, 0x01];
+        ciphered.extend(esm);
+        let ue = Some("10.0.0.4|2.58.3-esm");
+        decode_tracked(ue, true, &authentication, 0, &key);
+        decode_tracked(ue, true, &command, 0, &key);
+        let message = decode_tracked(ue, true, &ciphered, 0, &key);
+        assert_eq!(message.message_name, "ESM Information Request");
+        assert!(message
+            .identifiers
+            .iter()
+            .any(|value| value.name == "nas_ciphering" && value.value == "deciphered"));
+    }
+
     /// 0.7.0, rewritten in 0.9.0 (CLAUDE1 #14 7454837959): a wrap counts
     /// one overflow, a duplicate and a late packet move nothing, and a late
     /// packet from before the wrap is read in the previous window.

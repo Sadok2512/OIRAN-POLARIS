@@ -1563,6 +1563,25 @@ mod tests {
         assert!(validate(&body, false, None).is_ok());
     }
 
+    /// 2.58.3 (Sadok OIRAN-POLARIS #14 7464719033 §9) — une définition peut
+    /// sélectionner toute une énumération (les 64 causes NGAP) ; au-delà de
+    /// la borne, 400. Jusqu'en 2.58.2, plus de 50 valeurs étaient refusées.
+    #[test]
+    fn a_kpi_selects_a_whole_enumeration_2_58_3() {
+        let causes: Vec<String> = (0..64)
+            .map(|value| format!("NGAP cause_category=radio_network,cause_value={value}"))
+            .collect();
+        let body = json!({"name": "Toutes les causes NGAP", "interface": "N2",
+                          "message": "UEContextReleaseRequest", "attribute": "cause",
+                          "values": causes, "group_by": "value"});
+        assert!(validate(&body, false, None).is_ok());
+        let too_many: Vec<String> = (0..257).map(|value| format!("v{value}")).collect();
+        let body = json!({"name": "Trop", "interface": "N2",
+                          "message": "UEContextReleaseRequest", "attribute": "cause",
+                          "values": too_many});
+        assert_eq!(validate(&body, false, None).unwrap_err().status, 400);
+    }
+
     /// 2.58.0 — le magasin : création, lecture par rôle, révision, et
     /// suppression après copie de récupération.
     #[test]
