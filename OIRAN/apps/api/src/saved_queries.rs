@@ -119,14 +119,137 @@ fn can_write(query: &Value, role: OwnerRole) -> bool {
     }
 }
 
-/// Une chaîne du corps (à toute profondeur) qui ressemble à une identité.
-fn holds_identity(value: &Value) -> bool {
+/// 2.59.0-r1 (FAIL de contrat CLAUDE3 OIRAN-POLARIS #14 7466728150, CLAUDE1
+/// 7466740385) — la garde anti-identité suit le schéma de `/sessions/filter`
+/// au lieu d'un motif aveugle (qui refusait une borne de période en
+/// nanosecondes, une IP ou un TEID de 10 chiffres et plus) :
+/// - `time_window.from` / `to` : une borne en nanosecondes (chiffres seuls)
+///   passe ; toute autre forme est refusée ;
+/// - `criteria[]` : un critère dont le `param_path` désigne une identité
+///   (IMSI, SUPI, SUCI, MSISDN, GPSI, IMEI, PEI, TMSI, GUTI, pseudonyme) est
+///   refusé quelle que soit sa valeur ; ailleurs, une IP, un TEID ou un SEID
+///   passent ;
+/// - `search`, `run_id` : préfixes d'identité et `psn-…` refusés, ainsi
+///   qu'une suite de 14 à 16 chiffres (longueur d'un IMSI ou d'un IMEI) ; un
+///   horodatage (13 ou 19 chiffres) passe ;
+/// - toute autre chaîne (clés comprises) : préfixes d'identité et `psn-…`.
+fn holds_identity(query: &Map<String, Value>) -> Result<bool, DashboardError> {
+    for (key, value) in query {
+        let found = match key.as_str() {
+            "time_window" => {
+                check_time_window(value)?;
+                false
+            }
+            "criteria" => value.as_array().into_iter().flatten().any(|criterion| {
+                criterion
+                    .get("param_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_identity_path)
+                    || any_string(criterion, &|text| has_identity_prefix(text))
+            }),
+            "search" | "run_id" => any_string(value, &|text| {
+                has_identity_prefix(text) || has_identity_length_digits(text)
+            }),
+            _ => any_string(value, &|text| has_identity_prefix(text)),
+        };
+        if found || has_identity_prefix(key) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_time_window(value: &Value) -> Result<(), DashboardError> {
+    let Some(window) = value.as_object() else {
+        return Ok(());
+    };
+    for bound in ["from", "to"] {
+        match window.get(bound) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text))
+                if !text.is_empty()
+                    && text.len() <= 20
+                    && text.bytes().all(|byte| byte.is_ascii_digit()) => {}
+            _ => {
+                return Err(invalid(format!(
+                    "`query.time_window.{bound}` is a time bound in nanoseconds (digits)"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Un chemin de paramètre qui désigne une identité d'abonné ou d'équipement.
+fn is_identity_path(path: &str) -> bool {
+    let normalized: String = path
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    [
+        "imsi",
+        "supi",
+        "suci",
+        "msisdn",
+        "gpsi",
+        "imei",
+        "pei",
+        "tmsi",
+        "guti",
+        "pseudonym",
+        "subscriber",
+        "identity",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+}
+
+/// Une forme préfixée d'identité (`imsi-`, `msisdn-`…) ou un pseudonyme
+/// `psn-` suivi de 32 hexadécimaux.
+fn has_identity_prefix(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "imsi-", "imei-", "imeisv-", "msisdn-", "supi-", "suci-", "gpsi-", "pei-", "nai-",
+    ]
+    .iter()
+    .any(|prefix| lower.contains(prefix))
+        || lower.match_indices("psn-").any(|(index, _)| {
+            let rest = &lower[index + 4..];
+            rest.len() >= 32 && rest[..32].chars().all(|c| c.is_ascii_hexdigit())
+        })
+}
+
+/// Une suite de 14 à 16 chiffres (séparateurs ` ` `.` `-` tolérés entre
+/// eux) : la longueur d'un IMSI ou d'un IMEI / IMEISV.
+fn has_identity_length_digits(text: &str) -> bool {
+    let mut run = 0usize;
+    let ended = |run: usize| (14..=16).contains(&run);
+    let mut previous_digit = false;
+    for character in text.chars() {
+        if character.is_ascii_digit() {
+            run += 1;
+            previous_digit = true;
+        } else if previous_digit && matches!(character, ' ' | '.' | '-') {
+            previous_digit = false;
+        } else {
+            if ended(run) {
+                return true;
+            }
+            run = 0;
+            previous_digit = false;
+        }
+    }
+    ended(run)
+}
+
+fn any_string(value: &Value, test: &dyn Fn(&str) -> bool) -> bool {
     match value {
-        Value::String(text) => dashboards::text_has_identity(text),
-        Value::Array(items) => items.iter().any(holds_identity),
+        Value::String(text) => test(text),
+        Value::Array(items) => items.iter().any(|item| any_string(item, test)),
         Value::Object(fields) => fields
             .iter()
-            .any(|(key, value)| dashboards::text_has_identity(key) || holds_identity(value)),
+            .any(|(key, item)| test(key) || any_string(item, test)),
         _ => false,
     }
 }
@@ -443,7 +566,7 @@ fn validate(
             "`query` is limited to {MAX_QUERY_BYTES} bytes"
         )));
     }
-    if holds_identity(&query) {
+    if holds_identity(query.as_object().expect("query is an object"))? {
         return Err(identity_forbidden());
     }
     if !query_parses(&query) {

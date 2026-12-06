@@ -1,5 +1,21 @@
 # Changelog
 
+## oiran-api 2.59.0-r1 (on 2.59.2) — saved queries: the identity guard follows the /sessions/filter schema (contract FAIL CLAUDE3 OIRAN-POLARIS #14 7466728150, CLAUDE1 7466740385)
+
+- **Defect**: `holds_identity` ran `dashboards::text_has_identity` (10 digits or more in a row) on every string of `query`. It refused legitimate values with `SAVED_QUERY_IDENTITY_FORBIDDEN`:
+  - `time_window.from` and `to` in nanoseconds (19 digits);
+  - a criterion IP (`10.200.100.123`), TEID or SEID of 10 digits or more;
+  - a timestamp in `search` or `run_id`.
+- **Fix**:
+  - **`time_window.from` and `to`**: a bound in nanoseconds (digits only) passes. Any other form is invalid (`SAVED_QUERY_INVALID`).
+  - **`criteria[]`**: a criterion whose `param_path` names an identity (IMSI, SUPI, SUCI, MSISDN, GPSI, IMEI, PEI, TMSI, GUTI, pseudonym, subscriber, identity) is refused **whatever its value**. Elsewhere an IP, a TEID or a SEID passes.
+  - **`search` and `run_id`**: identity prefixes (`imsi-`, `msisdn-`, `supi-`, `imei-`…) and `psn-…` are refused, and so is a run of **14 to 16 digits** (the length of an IMSI or an IMEI). A timestamp (13 or 19 digits) passes. **Declared**: a number of MSISDN length (10 to 13 digits) cannot be told apart from an identifier and passes.
+  - **Any other string**, keys included: identity prefixes and `psn-…`.
+- **Guards**:
+  - `legitimate_filter_values_are_saved_and_identities_refused_2_59_0_r1`;
+  - `saved_query_routes_require_a_role_csrf_and_a_valid_filter_body_2_59_0` now also POSTs an ordinary period through the real router (201).
+- The Cargo version is unchanged (2.59.2, top of the 2.59.x stack).
+
 ## oiran-api 2.59.2 — subscriber identities in clear on every screen, next to the pseudonym, for display only (Sadok OIRAN-POLARIS #14 7465558493 ; design CLAUDE1 7464787602 and 7465582970)
 
 - **Rule from Sadok (06/12)**, which replaces the 14/11 rule for display: IMSI / SUPI, MSISDN / GPSI, IMEI / IMEISV / PEI and TMSI / GUTI are shown in clear on every screen.
