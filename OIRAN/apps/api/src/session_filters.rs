@@ -533,7 +533,8 @@ impl SessionFilterIndex {
         self.user_kpi_rows = total;
         if kept < rows.len() {
             self.user_kpi_truncated = true;
-            entry.user_kpi_occurrences = std::sync::Arc::from(&rows[rows.len() - kept..]);
+            // MUTATION 2.58.1-r2 : exclusion entière de la session (2.58.1).
+            entry.user_kpi_occurrences = crate::user_kpis::no_occurrences();
         } else {
             entry.user_kpi_occurrences = rows;
         }
