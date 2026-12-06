@@ -3357,7 +3357,10 @@ fn kpi_dimensions_blocking(state: &AppState, query: Option<KpiDimensionQuery>) -
                 .session_filter_index
                 .read()
                 .expect("session_filter_index poisoned");
-            (compute(&mut index.entries()), index.user_kpi_truncated())
+            // 2.58.1-r4 (FAIL banc ANR1 #14 7455410522, E0597) — le
+            // temporaire de l'itérateur meurt avant le verrou `index`.
+            let out = (compute(&mut index.entries()), index.user_kpi_truncated());
+            out
         }
     };
     Json(json!({

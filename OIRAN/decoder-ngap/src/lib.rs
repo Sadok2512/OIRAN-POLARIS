@@ -2286,6 +2286,52 @@ mod tests {
         assert_eq!(children.len(), 2, "{children:?}");
     }
 
+    /// 2.58.1-r4 (CLAUDE1 OIRAN-POLARIS #14 7455428657) — the NAS context of
+    /// a UE is scoped by its capture: the same gNB and RAN-UE-NGAP-ID in two
+    /// captures are two UE keys, so decoding one capture never reads the
+    /// context left by another (the same capture decoded twice gives the
+    /// same result, `in_packet_order_2_21_133`).
+    #[test]
+    fn the_nas_ue_key_is_scoped_by_the_capture_2_58_1_r4() {
+        let timestamp = ExactTimestamp {
+            seconds: 1,
+            nanoseconds: 2,
+            raw_ticks: 1_000_000_002,
+            resolution_base: 10,
+            resolution_exponent: 9,
+        };
+        let key = PseudonymKey::from_bytes([0x97; 32]);
+        let identifiers = vec![NamedValue {
+            name: "ran_ue_ngap_id".into(),
+            value: "3".into(),
+            pseudonymized: false,
+        }];
+        let ue = |capture_id: &'static str| {
+            let input = DecoderInput {
+                capture_id,
+                packet_references: &[],
+                timestamp: &timestamp,
+                interface: "N2",
+                source_endpoint: Endpoint {
+                    address: "10.0.0.1".into(),
+                    port: Some(38412),
+                    network_function: Some("gNB".into()),
+                },
+                destination_endpoint: Endpoint {
+                    address: "10.0.0.2".into(),
+                    port: Some(38412),
+                    network_function: Some("AMF".into()),
+                },
+                payload: &[],
+                raw_payload_reference: "sha256:packet",
+                pseudonym_key: &key,
+            };
+            nas_ue_key(&input, &identifiers, false).unwrap()
+        };
+        assert_eq!(ue("cap-a"), ue("cap-a"));
+        assert_ne!(ue("cap-a"), ue("cap-b"));
+    }
+
     #[test]
     fn pdu_session_nas_container_is_bounded_by_aper_length() {
         let ie = NgapIe {

@@ -1723,6 +1723,26 @@ mod tests {
         }
     }
 
+    /// 2.58.1-r4 (CLAUDE1 OIRAN-POLARIS #14 7455428657) — as in NGAP, the
+    /// UE key is scoped by the capture.
+    #[test]
+    fn the_nas_ue_key_is_scoped_by_the_capture_2_58_1_r4() {
+        let (packets, timestamp) = fixtures();
+        let key = PseudonymKey::from_bytes([0x13; 32]);
+        let identifiers = vec![NamedValue {
+            name: "enb_ue_s1ap_id".into(),
+            value: "7".into(),
+            pseudonymized: false,
+        }];
+        let ue = |capture_id: &'static str| {
+            let mut input = synthetic_input(&[], &packets, &timestamp, &key, "eNB", "MME");
+            input.capture_id = capture_id;
+            nas_ue_key(&input, &identifiers, false).unwrap()
+        };
+        assert_eq!(ue("cap-a"), ue("cap-a"));
+        assert_ne!(ue("cap-a"), ue("cap-b"));
+    }
+
     #[test]
     fn decodes_erab_setup_request_and_response_lists() {
         let request_item = erab_item(5, [192, 0, 2, 13], 0x0102_0304, true, false);
