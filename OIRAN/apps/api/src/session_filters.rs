@@ -393,8 +393,9 @@ impl SessionFilterIndex {
         }
     }
 
-    /// 2.58.0-r2 — une session au moins n'a pas été comptée dans les KPI
-    /// utilisateur, faute de place (`user_kpis::admit`).
+    /// 2.58.0-r2, revu en 2.58.1-r2 — une session au moins n'est comptée
+    /// que sur ses lignes les plus récentes dans les KPI utilisateur, faute
+    /// de place (`user_kpis::admit`).
     pub fn user_kpi_truncated(&self) -> bool {
         self.user_kpi_truncated
     }
@@ -518,23 +519,23 @@ impl SessionFilterIndex {
             collect_pseudonyms(&event.decoded_ie_tree, &mut entry.pseudonyms);
             collect_pseudonym_tokens(&event.decoded_ie_tree, &mut entry.pseudonym_tokens);
         }
-        // 2.58.0-r2 — index borné : une session hors borne n'est pas comptée
-        // et la génération le dit ; une session remplacée rend ses lignes.
+        // 2.58.0-r2, revu en 2.58.1-r2 (CLAUDE1 #14 7455022239 §2) — index
+        // borné : une session hors borne garde ses lignes les plus récentes
+        // (triées par minute) et la génération se dit partielle ; une
+        // session remplacée rend ses lignes.
         let key = (dataset_id.to_owned(), flow.session_id.clone());
         let rows = crate::user_kpis::freeze(user_kpi_occurrences);
         let replaced_rows = self
             .sessions
             .get(&key)
             .map_or(0, |previous| previous.user_kpi_occurrences.len());
-        match crate::user_kpis::admit(self.user_kpi_rows, replaced_rows, rows.len()) {
-            Some(total) => {
-                self.user_kpi_rows = total;
-                entry.user_kpi_occurrences = rows;
-            }
-            None => {
-                self.user_kpi_rows = self.user_kpi_rows.saturating_sub(replaced_rows);
-                self.user_kpi_truncated = true;
-            }
+        let (kept, total) = crate::user_kpis::admit(self.user_kpi_rows, replaced_rows, rows.len());
+        self.user_kpi_rows = total;
+        if kept < rows.len() {
+            self.user_kpi_truncated = true;
+            entry.user_kpi_occurrences = std::sync::Arc::from(&rows[rows.len() - kept..]);
+        } else {
+            entry.user_kpi_occurrences = rows;
         }
         // Preserve the legacy overwrite order by session ID. All datasets
         // for that ID share the same anchor for POST pagination.

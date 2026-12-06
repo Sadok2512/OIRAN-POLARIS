@@ -181,13 +181,31 @@ fn is_interface_name(name: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
 }
 
-/// 2.58.0-r2 — admission d'une session dans l'index borné : le nouveau total
-/// de lignes, ou `None` si la session dépasse `MAX_SESSION_ROWS` ou l'index
-/// `MAX_INDEX_ROWS` (les lignes de la session remplacée sont rendues).
-pub(crate) fn admit(index_rows: usize, replaced_rows: usize, rows: usize) -> Option<usize> {
+/// 2.58.0-r2, revu en 2.58.1-r2 (réserve CLAUDE1 #14 7446824395, FAIL
+/// 7455022239 §2) — admission d'une session dans l'index borné : le nombre
+/// de ses lignes **gardées** (les plus récentes, au plus `MAX_SESSION_ROWS`
+/// et la place restante sous `MAX_INDEX_ROWS`) et le nouveau total ; les
+/// lignes de la session remplacée sont rendues. Jusqu'en 2.58.1, une
+/// session au-delà de la borne était exclue entièrement.
+pub(crate) fn admit(index_rows: usize, replaced_rows: usize, rows: usize) -> (usize, usize) {
     let retained = index_rows.saturating_sub(replaced_rows);
-    (rows <= MAX_SESSION_ROWS && retained.saturating_add(rows) <= MAX_INDEX_ROWS)
-        .then_some(retained + rows)
+    let kept = rows
+        .min(MAX_SESSION_ROWS)
+        .min(MAX_INDEX_ROWS.saturating_sub(retained));
+    (kept, retained + kept)
+}
+
+/// 2.58.1-r2 (FAIL CLAUDE1 #14 7455022239 §1) — un code de KPI utilisateur
+/// (`user:<uuid>`) ; son existence et sa visibilité pour le rôle se lisent
+/// dans le magasin (`UserKpiStore::get`).
+pub(crate) fn user_kpi_id(kpi: &str) -> Option<&str> {
+    kpi.strip_prefix("user:").filter(|id| is_uuid(id))
+}
+
+/// 2.58.1-r2 (CLAUDE3 #14 7455004434) — la définition validée d'un aperçu,
+/// sans enregistrement.
+pub(crate) fn preview_definition(body: &Value) -> Result<Value, DashboardError> {
+    validate(body, false, None).map(|(fields, _)| Value::Object(fields))
 }
 
 pub(crate) fn no_occurrences() -> Arc<[Occurrence]> {
@@ -1190,18 +1208,26 @@ mod tests {
         );
     }
 
-    /// 2.58.0-r2 (réserve CLAUDE1 #14 7446732520) — l'index est borné :
-    /// une session de plus de `MAX_SESSION_ROWS` lignes, ou qui ferait
-    /// dépasser `MAX_INDEX_ROWS`, n'est pas admise ; une session remplacée
-    /// rend ses lignes. Une définition dont le message porte une adresse ou
+    /// 2.58.0-r2 (réserve CLAUDE1 #14 7446732520), revue en 2.58.1-r2 —
+    /// l'index est borné : une session garde au plus `MAX_SESSION_ROWS`
+    /// lignes, et pas plus que la place restante sous `MAX_INDEX_ROWS` ; une
+    /// session remplacée rend ses lignes. Une définition dont le message porte une adresse ou
     /// un suffixe de flux est refusée.
     #[test]
     fn user_kpi_index_is_bounded_and_definitions_name_plain_messages_2_58_0_r2() {
-        assert_eq!(admit(0, 0, MAX_SESSION_ROWS), Some(MAX_SESSION_ROWS));
-        assert_eq!(admit(0, 0, MAX_SESSION_ROWS + 1), None);
-        assert_eq!(admit(MAX_INDEX_ROWS - 10, 0, 11), None);
-        assert_eq!(admit(MAX_INDEX_ROWS - 10, 0, 10), Some(MAX_INDEX_ROWS));
-        assert_eq!(admit(MAX_INDEX_ROWS, 100, 50), Some(MAX_INDEX_ROWS - 50));
+        // 2.58.1-r2 — les lignes gardées, puis le total.
+        assert_eq!(
+            admit(0, 0, MAX_SESSION_ROWS),
+            (MAX_SESSION_ROWS, MAX_SESSION_ROWS)
+        );
+        assert_eq!(
+            admit(0, 0, MAX_SESSION_ROWS + 1),
+            (MAX_SESSION_ROWS, MAX_SESSION_ROWS)
+        );
+        assert_eq!(admit(MAX_INDEX_ROWS - 10, 0, 11), (10, MAX_INDEX_ROWS));
+        assert_eq!(admit(MAX_INDEX_ROWS - 10, 0, 10), (10, MAX_INDEX_ROWS));
+        assert_eq!(admit(MAX_INDEX_ROWS, 100, 50), (50, MAX_INDEX_ROWS - 50));
+        assert_eq!(admit(MAX_INDEX_ROWS, 0, 50), (0, MAX_INDEX_ROWS));
         for message in [
             "UnsupportedSbiOperation [conn=10.45.0.7:7777-10.45.0.9:29510/stream=3]",
             "EchoRequest 10.45.0.7",

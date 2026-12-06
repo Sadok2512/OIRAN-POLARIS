@@ -1,5 +1,27 @@
 # Changelog
 
+## oiran-api 2.58.1-r2 — user KPI widgets in dashboards, latest rows kept for long sessions, preview without writing (CLAUDE1 OIRAN-POLARIS #14 7455022239 FAIL, CLAUDE3 7455004434)
+
+Same single lot, recut on 2.58.1 (`54522f8`). The NAS part (PASS 7455022239) is unchanged.
+
+- **§1 — a user KPI in a dashboard** (order 7446364540 §3):
+  - `validate_widget` now accepts a `user:<uuid>` KPI. Before the dashboard is saved, `POST` and `PUT /api/v1/dashboards` check that every `user:<id>` widget names a user KPI that exists and is visible to the role (`unknown_user_kpi_widget`, the same rule as `GET /kpi/user/:id`); otherwise 400 `KPI_UNKNOWN`.
+  - The served dashboard marks such a widget `kpi_available`.
+  - Its series is still served by `/kpi/series?kpi=user:<id>`.
+- **§2 — long sessions** (reserve 7446824395):
+  - A session over `MAX_SESSION_ROWS`, or over the room left under `MAX_INDEX_ROWS`, keeps its **latest** rows (sorted by minute) instead of being excluded; `admit` now returns the rows kept and the total.
+  - The user KPI series says `partial: true`, alongside `index_truncated`.
+- **CLAUDE3's request**: `POST /api/v1/kpi/user/preview?from=&to=&step=|granularity=`.
+  - It computes the series of a definition validated as at creation, **with no write**. Role and CSRF are those of creation, and the `divided_by` is read from the store with the role.
+  - Same buckets and same answer as `/kpi/series`.
+- **Guards**:
+  - `user_kpi_widgets_and_preview_2_58_1_r2` (real router): a `user:<id>` widget is saved (201), an unknown one is refused (400), and the preview answers `kind: user` and `partial: false` and writes nothing;
+  - `a_long_session_keeps_its_latest_user_kpi_rows_2_58_1_r2`: 4 106 minutes keep the latest 4 096, and the index says partial;
+  - reader changed with the semantics: `user_kpi_index_is_bounded_and_definitions_name_plain_messages_2_58_0_r2` (`admit` returns the rows kept).
+- **Proof `test/oiran-2.58.1-r2-proof`** (2.58.1 plus the two new guards): both are red.
+- **Mutation `mut/oiran-2.58.1-r2-exclude-long-session`**: the whole-session exclusion is put back, so the second guard goes red.
+- **Versions**: unchanged (`oiran-api` 2.58.1, decoders as in 2.58.1).
+
 ## oiran-api 2.58.1 — every NAS carrier of NGAP and S1AP through the tracked deciphering; robust NAS COUNT; an explicit reason on every NAS left ciphered (Sadok OIRAN-POLARIS #14 7454846903)
 
 Single lot stacked on 2.58.0-r2 (`6a72b4a`, user KPIs, reviewed PASS). The freeze 7446494239 is lifted for this one lot.

@@ -419,9 +419,10 @@ fn served(dashboard: &Value) -> Value {
     let mut out = dashboard.clone();
     if let Some(widgets) = out.get_mut("widgets").and_then(Value::as_array_mut) {
         for widget in widgets {
-            let available = widget["kpi"]
-                .as_str()
-                .is_some_and(crate::kpi_catalog::serves_series);
+            let available = widget["kpi"].as_str().is_some_and(|kpi| {
+                crate::kpi_catalog::serves_series(kpi)
+                    || crate::user_kpis::user_kpi_id(kpi).is_some()
+            });
             if let Some(object) = widget.as_object_mut() {
                 object.insert("kpi_available".into(), Value::Bool(available));
             }
@@ -623,7 +624,14 @@ fn validate_widget(widget: &Value) -> Result<Value, DashboardError> {
     if let Some(value) = graph {
         visual::validate_graph(value, &kpi)?;
     }
-    if !(crate::kpi_catalog::serves_series(&kpi) || kpi.is_empty() && graph.is_some()) {
+    // 2.58.1-r2 (FAIL CLAUDE1 #14 7455022239 §1) — ou un KPI utilisateur
+    // `user:<uuid>` : son existence et sa visibilité pour le rôle sont lues
+    // dans le magasin des KPI utilisateur avant l'enregistrement
+    // (`unknown_user_kpi_widget`, lib.rs).
+    if !(crate::kpi_catalog::serves_series(&kpi)
+        || crate::user_kpis::user_kpi_id(&kpi).is_some()
+        || kpi.is_empty() && graph.is_some())
+    {
         return Err(error(
             400,
             "KPI_UNKNOWN",

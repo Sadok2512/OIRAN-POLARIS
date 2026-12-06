@@ -1325,6 +1325,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         // 2.36.0 (S8) — séries KPI réseau, en lecture seule.
         .route("/kpi/series", get(kpi_series_route))
         .route("/kpi/user", get(user_kpis_list).post(user_kpis_create))
+        .route("/kpi/user/preview", post(user_kpi_preview))
         .route(
             "/kpi/user/:id",
             get(user_kpis_get).put(user_kpis_update).delete(user_kpis_delete),
@@ -3051,6 +3052,30 @@ async fn dashboards_get(
     dashboard_blocking(state, StatusCode::OK, move |store| store.get(role, &id)).await
 }
 
+/// 2.58.1-r2 (FAIL CLAUDE1 OIRAN-POLARIS #14 7455022239 §1, ordre Sadok
+/// 7446364540 §3) — un widget `user:<id>` n'est enregistré que si ce KPI
+/// utilisateur existe et est visible pour le rôle, comme
+/// `GET /api/v1/kpi/user/:id` ; sinon 400 `KPI_UNKNOWN`.
+fn unknown_user_kpi_widget(
+    state: &AppState,
+    role: dashboards::OwnerRole,
+    body: &Value,
+) -> Option<Response> {
+    let widgets = body["widgets"].as_array()?;
+    widgets
+        .iter()
+        .filter_map(|widget| widget["kpi"].as_str())
+        .filter_map(user_kpis::user_kpi_id)
+        .find(|id| state.inner.user_kpis.get(role, id).is_err())
+        .map(|_| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "KPI_UNKNOWN",
+                "a widget names a user KPI that does not exist or is not visible to this role",
+            )
+        })
+}
+
 async fn dashboards_create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3067,6 +3092,9 @@ async fn dashboards_create(
         Ok(value) => value,
         Err(response) => return response,
     };
+    if let Some(response) = unknown_user_kpi_widget(&state, role, &value) {
+        return response;
+    }
     dashboard_blocking(state, StatusCode::CREATED, move |store| {
         store.create(role, &value)
     })
@@ -3090,6 +3118,9 @@ async fn dashboards_update(
         Ok(value) => value,
         Err(response) => return response,
     };
+    if let Some(response) = unknown_user_kpi_widget(&state, role, &value) {
+        return response;
+    }
     dashboard_blocking(state, StatusCode::OK, move |store| {
         store.update(role, &id, &value)
     })
@@ -3133,6 +3164,46 @@ async fn user_kpi_blocking(
                 "user KPI handler panicked",
             )
         })
+}
+
+/// 2.58.1-r2 (CLAUDE3 OIRAN-POLARIS #14 7455004434) —
+/// `POST /api/v1/kpi/user/preview?from=&to=&step=|granularity=` : la série
+/// d'une définition validée comme à la création, **sans écriture** ; même
+/// rôle et CSRF que la création. Le « divisé par » se lit dans le magasin
+/// avec le rôle.
+async fn user_kpi_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(mut query): Query<KpiSeriesQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    let role = match dashboard_role(&state, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    let value = match dashboard_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let definition = match user_kpis::preview_definition(&value) {
+        Ok(definition) => definition,
+        Err(error) => return dashboard_response(Err(error), StatusCode::OK),
+    };
+    query.kpi = Some("user:preview".into());
+    tokio::task::spawn_blocking(move || {
+        kpi_series_blocking(&state, query, Some(role), Some(definition))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "USER_KPI_FAILED",
+            "user KPI preview handler panicked",
+        )
+    })
 }
 
 async fn user_kpis_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -7322,7 +7393,7 @@ async fn kpi_series_route(
 ) -> Response {
     // 2.58.0 — le rôle ne sert qu'à lire un KPI utilisateur (`user:<id>`).
     let role = dashboard_role(&state, &headers).ok();
-    tokio::task::spawn_blocking(move || kpi_series_blocking(&state, query, role))
+    tokio::task::spawn_blocking(move || kpi_series_blocking(&state, query, role, None))
         .await
         .unwrap_or_else(|_| {
             api_error(
@@ -7340,6 +7411,7 @@ fn kpi_series_blocking(
     state: &AppState,
     query: KpiSeriesQuery,
     role: Option<dashboards::OwnerRole>,
+    preview: Option<Value>,
 ) -> Response {
     let parse_ns = |value: Option<&str>| value.and_then(|text| text.trim().parse::<i128>().ok());
     let (Some(from), Some(to)) = (
@@ -7428,9 +7500,14 @@ fn kpi_series_blocking(
                 "an Operator or Administrator bearer is required",
             );
         };
-        let definition = match state.inner.user_kpis.get(role, id) {
-            Ok(definition) => definition,
-            Err(error) => return dashboard_response(Err(error), StatusCode::OK),
+        // 2.58.1-r2 (CLAUDE3 #14 7455004434) — l'aperçu calcule une
+        // définition validée non enregistrée.
+        let definition = match preview {
+            Some(definition) if id == "preview" => definition,
+            _ => match state.inner.user_kpis.get(role, id) {
+                Ok(definition) => definition,
+                Err(error) => return dashboard_response(Err(error), StatusCode::OK),
+            },
         };
         let denominator = match definition["divided_by"].as_str() {
             Some(other) => match state.inner.user_kpis.get(role, other) {
@@ -7481,6 +7558,9 @@ fn kpi_series_blocking(
                 data["definition"] = definition;
                 // 2.58.0-r2 — une session au moins écartée par la borne.
                 data["index_truncated"] = json!(truncated);
+                // 2.58.1-r2 (CLAUDE1 #14 7455022239 §2) — une session au
+                // moins n'est comptée que sur ses lignes les plus récentes.
+                data["partial"] = json!(truncated);
                 Json(json!({"data": data, "meta": {"api_version": API_VERSION}})).into_response()
             }
             Err(code) => api_error(StatusCode::BAD_REQUEST, code, "kpi series request rejected"),
