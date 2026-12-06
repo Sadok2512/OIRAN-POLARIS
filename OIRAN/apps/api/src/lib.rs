@@ -3067,15 +3067,8 @@ fn user_kpi_units(
 ) -> Result<dashboards::UserKpiUnits, Response> {
     let mut units = dashboards::UserKpiUnits::new();
     let widgets = body["widgets"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let named = widgets.iter().flat_map(|widget| {
-        std::iter::once(&widget["kpi"]).chain(
-            widget["graph"]["series"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|series| &series["kpi"]),
-        )
-    });
+    // MUTATION 2.58.1-r3 : les séries de graphique ne sont plus lues (b).
+    let named = widgets.iter().map(|widget| &widget["kpi"]);
     for kpi in named.filter_map(Value::as_str) {
         let Some(id) = user_kpis::user_kpi_id(kpi) else {
             continue;
