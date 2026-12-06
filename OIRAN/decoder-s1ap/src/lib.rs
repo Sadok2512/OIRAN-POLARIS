@@ -1186,7 +1186,9 @@ fn nas_ue_key(
     } else {
         &input.source_endpoint.address
     };
-    Some(format!("{enb}|{}", enb_ue.value))
+    // 0.5.1 (Analyzer 2.58.1-r4, CLAUDE1 OIRAN-POLARIS #14 7455428657) — the
+    // UE key is scoped by the capture, as in `decoder-ngap` 0.8.1.
+    Some(format!("{}|{enb}|{}", input.capture_id, enb_ue.value))
 }
 
 fn infer_eps_nas_direction(input: &DecoderInput<'_>, _procedure: u8) -> Direction {

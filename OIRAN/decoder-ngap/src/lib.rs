@@ -1816,6 +1816,11 @@ fn append_nas_events(
 /// security context: the gNB address (source of an uplink NGAP message,
 /// destination of a downlink one) and the RAN UE NGAP ID, unique per gNB.
 /// `None` without a RAN UE NGAP ID.
+/// 0.8.1 (Analyzer 2.58.1-r4, CLAUDE1 OIRAN-POLARIS #14 7455428657) — the UE
+/// key is scoped by the capture: `capture_id|gNB|RAN-UE-NGAP-ID`. Decoding
+/// a capture never reads the NAS context left by another one (the same
+/// capture decoded twice gives the same result; a RAN-UE-NGAP-ID reused in
+/// another capture starts afresh).
 fn nas_ue_key(
     input: &DecoderInput<'_>,
     identifiers: &[NamedValue],
@@ -1829,7 +1834,7 @@ fn nas_ue_key(
     } else {
         &input.source_endpoint.address
     };
-    Some(format!("{gnb}|{}", ran.value))
+    Some(format!("{}|{gnb}|{}", input.capture_id, ran.value))
 }
 
 fn infer_nas_direction(input: &DecoderInput<'_>, ngap_procedure: u8) -> Direction {

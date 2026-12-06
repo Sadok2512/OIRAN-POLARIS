@@ -1,5 +1,26 @@
 # Changelog
 
+## oiran-api 2.58.1-r4 — E0597 fixed; NAS UE context scoped by capture (ANR1 bench FAIL OIRAN-POLARIS #14 7455410522, CLAUDE1 7455428657)
+
+Same single lot, recut on 2.58.1-r3 (`3616956`), limited to the two causes of the bench FAIL.
+
+1. **E0597** (`kpi_dimensions_blocking`, present since 2.58.0):
+   - In the block's final expression `(compute(&mut index.entries()), index.user_kpi_truncated())`, the iterator temporary outlived the `index` lock guard.
+   - The tuple is now bound with `let out = …; out`, so the temporary dies before the guard.
+   - The other sites move their iterator into the call (no temporary).
+2. **Process-wide NAS state** (`decoder-ngap` 0.8.1, `decoder-s1ap` 0.5.1):
+   - The UE key of the tracked deciphering is now `capture_id|gNB|RAN-UE-NGAP-ID` (`capture_id|eNB|eNB-UE-S1AP-ID` on S1AP).
+   - Until 2.58.1-r3, a UE context (COUNT, last SQN, BEARER, algorithm) outlived its capture. The same capture decoded twice in one process saw « late » sequence numbers on the second pass, and a RAN-UE-NGAP-ID reused in another capture read a foreign context (`session_discovery_does_not_depend_on_the_capture_id_2_21_133`, red on the bench).
+   - The K_SEAF and K_ASME vaults, keyed by subscriber and by RAND, stay shared.
+   - **Declared**: a UE whose SMC (or SUCI, or Authentication Request) lies in an earlier capture segment is not deciphered in the next one, and carries the reason « no Security Mode Command seen for this UE ».
+   - **Not done**: a reset on a second InitialUEMessage within one capture. A late duplicate of the InitialUEMessage from a second vTAP would wipe the context mid-flow.
+- **Guards**:
+  - `the_nas_ue_key_is_scoped_by_the_capture_2_58_1_r4` (decoder-ngap and decoder-s1ap): same capture, same key; other capture, another key;
+  - the bench guard `session_discovery_does_not_depend_on_the_capture_id_2_21_133` (live-probe).
+- **Proof `test/oiran-2.58.1-r4-proof`** (2.58.1-r3 plus the two unit guards): the two unit guards and the live-probe guard are red. The proof also carries the E0597 fix, without which neither the proof nor the head compiles: the API guards must reach their asserts.
+- **Mutation `mut/oiran-2.58.1-r4-unscoped-ue`**: the NGAP key without `capture_id`, so the NGAP guard and the live-probe guard go red.
+- **Versions**: `oiran-api` 2.58.1, `decoder-ngap` 0.8.1, `decoder-s1ap` 0.5.1 (`Cargo.lock` and `vtap/Cargo.lock`).
+
 ## oiran-api 2.58.1-r3 — user KPIs and catalogue codes in graph series (CLAUDE1 OIRAN-POLARIS #14 7455138097 FAIL)
 
 Same single lot, recut on 2.58.1-r2 (`38ef34a`), limited to this point.
