@@ -26,6 +26,10 @@ use std::collections::{BTreeMap, HashMap};
 
 /// L'interrupteur d'affichage (lu à chaque réponse).
 pub(crate) fn enabled() -> bool {
+    // MUTATION 2.59.2 : l'affichage en clair est coupé.
+    if true {
+        return false;
+    }
     std::env::var("OIRAN_DISPLAY_CLEARTEXT_IDENTITIES").map_or(true, |value| value.trim() != "0")
 }
 
