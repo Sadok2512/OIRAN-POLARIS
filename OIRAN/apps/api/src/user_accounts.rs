@@ -100,40 +100,145 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// HMAC-SHA256 (RFC 2104) sur `event_schema::Sha256Hasher`.
+/// HMAC-SHA256 (RFC 2104) sur `event_schema::Sha256Hasher`. 2.59.3-r1
+/// (CLAUDE1 OIRAN-POLARIS #14 7467383262 §2) — les états après les blocs
+/// ipad et opad sont calculés une fois par clé puis clonés : PBKDF2 coûte
+/// 2 compressions par itération au lieu de 4.
+struct HmacKey {
+    inner: Sha256Hasher,
+    outer: Sha256Hasher,
+}
+
+impl HmacKey {
+    fn new(key: &[u8]) -> Self {
+        let mut block = [0u8; 64];
+        if key.len() > 64 {
+            let mut hasher = Sha256Hasher::new();
+            hasher.update(key);
+            block[..32].copy_from_slice(&hasher.finish_bytes());
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let mut inner = Sha256Hasher::new();
+        inner.update(&block.map(|byte| byte ^ 0x36));
+        let mut outer = Sha256Hasher::new();
+        outer.update(&block.map(|byte| byte ^ 0x5c));
+        block.fill(0);
+        Self { inner, outer }
+    }
+
+    fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        let mut inner = self.inner.clone();
+        for part in parts {
+            inner.update(part);
+        }
+        let inner = inner.finish_bytes();
+        let mut outer = self.outer.clone();
+        outer.update(&inner);
+        outer.finish_bytes()
+    }
+}
+
+#[cfg(test)]
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    if key.len() > 64 {
-        let mut hasher = Sha256Hasher::new();
-        hasher.update(key);
-        block[..32].copy_from_slice(&hasher.finish_bytes());
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256Hasher::new();
-    inner.update(&block.map(|byte| byte ^ 0x36));
-    for part in parts {
-        inner.update(part);
-    }
-    let inner = inner.finish_bytes();
-    let mut outer = Sha256Hasher::new();
-    outer.update(&block.map(|byte| byte ^ 0x5c));
-    outer.update(&inner);
-    block.fill(0);
-    outer.finish_bytes()
+    HmacKey::new(key).mac(parts)
 }
 
 /// PBKDF2-HMAC-SHA256 (RFC 8018 §5.2), une clé de 32 octets (un bloc).
 fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut u = hmac_sha256(password, &[salt, &1u32.to_be_bytes()]);
+    let key = HmacKey::new(password);
+    let mut u = key.mac(&[salt, &1u32.to_be_bytes()]);
     let mut out = u;
     for _ in 1..iterations {
-        u = hmac_sha256(password, &[&u]);
+        u = key.mac(&[&u]);
         for (byte, next) in out.iter_mut().zip(u.iter()) {
             *byte ^= next;
         }
     }
     out
+}
+
+/// 2.59.3-r1 (CLAUDE1 #14 7467383262 §2) — au plus 2 vérifications de mot de
+/// passe à la fois pour tout le service ; au-delà, 429 sans calcul.
+pub(crate) const MAX_CONCURRENT_VERIFICATIONS: usize = 2;
+/// Clés de la table des échecs (logins et adresses) gardées au plus.
+pub(crate) const MAX_FAILURE_KEYS: usize = 10_000;
+
+/// Une place de vérification du magasin, rendue à sa chute.
+pub(crate) struct VerificationPermit<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for VerificationPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn too_many_attempts() -> DashboardError {
+    error(
+        429,
+        "TOO_MANY_ATTEMPTS",
+        "too many failed attempts; retry later",
+    )
+}
+
+/// 2.59.3-r1 (CLAUDE1 #14 7467383262 §1) — sous le verrou, AVANT toute
+/// vérification : purge de la table (entrées de plus de 60 s, clés vides,
+/// plafond de clés), refus si une clé est à sa limite, sinon la tentative
+/// est réservée (comptée comme un échec, retirée en cas de succès).
+fn reserve_attempt(
+    failures: &mut HashMap<String, VecDeque<SystemTime>>,
+    keys: &[(String, usize)],
+    now: SystemTime,
+) -> Result<(), DashboardError> {
+    failures.retain(|_, entries| {
+        entries.retain(|at| {
+            now.duration_since(*at)
+                .map_or(false, |age| age < FAILURE_WINDOW)
+        });
+        !entries.is_empty()
+    });
+    if failures.len() >= MAX_FAILURE_KEYS {
+        let mut newest: Vec<(SystemTime, String)> = failures
+            .iter()
+            .filter_map(|(key, entries)| entries.back().map(|at| (*at, key.clone())))
+            .collect();
+        newest.sort();
+        for (_, key) in newest
+            .into_iter()
+            .take(failures.len() + 1 - MAX_FAILURE_KEYS)
+        {
+            failures.remove(&key);
+        }
+    }
+    if keys.iter().any(|(key, max)| {
+        failures
+            .get(key)
+            .is_some_and(|entries| entries.len() >= *max)
+    }) {
+        return Err(too_many_attempts());
+    }
+    for (key, _) in keys {
+        failures.entry(key.clone()).or_default().push_back(now);
+    }
+    Ok(())
+}
+
+/// Retire une tentative réservée (succès, ou vérification non faite).
+fn release_attempt(
+    failures: &mut HashMap<String, VecDeque<SystemTime>>,
+    keys: &[(String, usize)],
+    now: SystemTime,
+) {
+    for (key, _) in keys {
+        if let Some(entries) = failures.get_mut(key) {
+            if let Some(at) = entries.iter().rposition(|at| *at == now) {
+                entries.remove(at);
+            }
+            if entries.is_empty() {
+                failures.remove(key);
+            }
+        }
+    }
 }
 
 /// `pbkdf2-sha256$<itérations>$<sel hex>$<clé hex>`.
@@ -261,6 +366,9 @@ pub(crate) struct UserStore {
     users_path: PathBuf,
     sessions_path: PathBuf,
     state: Mutex<State>,
+    /// 2.59.3-r1 — vérifications en cours, et le plus haut niveau atteint.
+    verifications: std::sync::atomic::AtomicUsize,
+    peak_verifications: std::sync::atomic::AtomicUsize,
 }
 
 fn modified(path: &PathBuf) -> Option<SystemTime> {
@@ -312,11 +420,33 @@ impl UserStore {
                 sessions,
                 failures: HashMap::new(),
             }),
+            verifications: std::sync::atomic::AtomicUsize::new(0),
+            peak_verifications: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     /// Relit `users.json` s'il a changé sur disque (un compte créé par la
     /// commande `oiran-api users add` pendant que le service tourne).
+    /// Au plus `MAX_CONCURRENT_VERIFICATIONS` vérifications à la fois.
+    pub(crate) fn verification_permit(&self) -> Option<VerificationPermit<'_>> {
+        use std::sync::atomic::Ordering;
+        let busy = self
+            .verifications
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |busy| {
+                (busy < MAX_CONCURRENT_VERIFICATIONS).then_some(busy + 1)
+            })
+            .ok()?;
+        self.peak_verifications
+            .fetch_max(busy + 1, Ordering::SeqCst);
+        Some(VerificationPermit(&self.verifications))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_verifications(&self) -> usize {
+        self.peak_verifications
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn refresh(&self, state: &mut State) {
         let current = modified(&self.users_path);
         if current != state.users_modified {
@@ -531,29 +661,19 @@ impl UserStore {
         let login_key = format!("login:{}", sha256_hex(login.as_bytes()));
         let address_key =
             address.map(|address| format!("address:{}", sha256_hex(address.as_bytes())));
+        let mut keys = vec![(login_key.clone(), MAX_LOGIN_FAILURES)];
+        keys.extend(address_key.map(|key| (key, MAX_ADDRESS_FAILURES)));
         {
             let mut state = lock(&self.state);
-            let limited = |state: &mut State, key: &str, max: usize| {
-                let entries = state.failures.entry(key.to_owned()).or_default();
-                entries.retain(|at| {
-                    now.duration_since(*at)
-                        .map_or(false, |age| age < FAILURE_WINDOW)
-                });
-                entries.len() >= max
-            };
-            let by_login = limited(&mut state, &login_key, MAX_LOGIN_FAILURES);
-            let by_address = address_key
-                .as_deref()
-                .is_some_and(|key| limited(&mut state, key, MAX_ADDRESS_FAILURES));
-            if by_login || by_address {
-                return Err(error(
-                    429,
-                    "TOO_MANY_ATTEMPTS",
-                    "too many failed attempts; retry later",
-                ));
-            }
+            reserve_attempt(&mut state.failures, &keys, now)?;
             self.refresh(&mut state);
         }
+        // Au plus 2 vérifications à la fois ; sinon 429, et la tentative
+        // réservée est rendue (aucun mot de passe n'a été vérifié).
+        let Some(permit) = self.verification_permit() else {
+            release_attempt(&mut lock(&self.state).failures, &keys, now);
+            return Err(too_many_attempts());
+        };
         let user = {
             let state = lock(&self.state);
             state.users.as_ref().and_then(|users| {
@@ -568,16 +688,14 @@ impl UserStore {
             .as_ref()
             .map_or_else(|| dummy_hash().to_owned(), |user| user.password.clone());
         let verified = verify_password(&password, &stored);
+        drop(permit);
         let mut state = lock(&self.state);
         let user = match user {
+            // L'échec est déjà compté (réservé avant la vérification).
             Some(user) if verified && !user.disabled => user,
-            _ => {
-                for key in std::iter::once(login_key).chain(address_key) {
-                    state.failures.entry(key).or_default().push_back(now);
-                }
-                return Err(invalid_credentials());
-            }
+            _ => return Err(invalid_credentials()),
         };
+        release_attempt(&mut state.failures, &keys, now);
         state.failures.remove(&login_key);
         let token = hex(&random_bytes::<32>()?);
         let created_s = now_s();
@@ -679,7 +797,12 @@ impl UserStore {
                 .map(|user| user.password.clone())
                 .ok_or_else(invalid_credentials)?
         };
-        if !verify_password(&current, &stored) {
+        let Some(permit) = self.verification_permit() else {
+            return Err(too_many_attempts());
+        };
+        let verified = verify_password(&current, &stored);
+        drop(permit);
+        if !verified {
             return Err(invalid_credentials());
         }
         let mut change = Map::new();
@@ -915,6 +1038,107 @@ pub(crate) mod tests {
                 None
             )
             .is_ok());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 2.59.3-r1 (CLAUDE1 OIRAN-POLARIS #14 7467383262 §1) — la tentative
+    /// est réservée sous le verrou AVANT la vérification : 5 réservations
+    /// en vol suffisent à refuser la 6e ; une réservation rendue libère sa
+    /// place ; la table est purgée de ses clés vides.
+    #[test]
+    fn attempts_are_reserved_before_verification_2_59_3_r1() {
+        let mut failures = HashMap::new();
+        let now = SystemTime::now();
+        let keys = vec![("login:x".to_owned(), MAX_LOGIN_FAILURES)];
+        for _ in 0..MAX_LOGIN_FAILURES {
+            reserve_attempt(&mut failures, &keys, now).unwrap();
+        }
+        assert_eq!(
+            reserve_attempt(&mut failures, &keys, now)
+                .unwrap_err()
+                .status,
+            429
+        );
+        release_attempt(&mut failures, &keys, now);
+        assert!(reserve_attempt(&mut failures, &keys, now).is_ok());
+        let old = now - FAILURE_WINDOW - Duration::from_secs(1);
+        let mut stale = HashMap::new();
+        stale.insert("login:old".to_owned(), VecDeque::from([old]));
+        reserve_attempt(&mut stale, &keys, now).unwrap();
+        assert!(!stale.contains_key("login:old"), "stale key purged");
+    }
+
+    /// 2.59.3-r1 (CLAUDE1 #14 7467383262 §1 et §2) — 10 tentatives fausses
+    /// sur un même login, lancées en parallèle : au plus 5 sont vérifiées
+    /// (401), les autres répondent 429 ; jamais plus de 2 vérifications à la
+    /// fois. Puis 12 logins inconnus en parallèle : jamais plus de 2.
+    #[test]
+    fn parallel_attempts_are_bounded_2_59_3_r1() {
+        let (store, path) = temporary_store();
+        store
+            .add(&json!({"login": "target", "role": "viewer",
+                          "password": "target-password-1"}))
+            .unwrap();
+        let store = std::sync::Arc::new(store);
+        let run = |logins: Vec<String>| {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(logins.len()));
+            let handles: Vec<_> = logins
+                .into_iter()
+                .map(|login| {
+                    let store = store.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        store
+                            .login(
+                                &json!({"login": login, "password": "wrong-password-xx"}),
+                                None,
+                            )
+                            .unwrap_err()
+                            .status
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<u16>>()
+        };
+        let statuses = run(vec!["target".to_owned(); 10]);
+        let verified = statuses.iter().filter(|status| **status == 401).count();
+        assert!(verified <= MAX_LOGIN_FAILURES, "{statuses:?}");
+        assert!(statuses.iter().all(|status| matches!(status, 401 | 429)));
+        let statuses = run((0..12).map(|index| format!("unknown-{index}")).collect());
+        assert!(statuses.iter().all(|status| matches!(status, 401 | 429)));
+        assert!(store.peak_verifications() <= MAX_CONCURRENT_VERIFICATIONS);
+        // Une place prise par chaque vérification : les deux tenues, la
+        // suivante répond 429 sans calcul, et rien n'est compté contre le
+        // login.
+        let first = store.verification_permit().unwrap();
+        let second = store.verification_permit().unwrap();
+        assert_eq!(
+            store
+                .login(
+                    &json!({"login": "other", "password": "wrong-password-xx"}),
+                    None
+                )
+                .unwrap_err()
+                .status,
+            429
+        );
+        drop((first, second));
+        for _ in 0..MAX_LOGIN_FAILURES {
+            assert_eq!(
+                store
+                    .login(
+                        &json!({"login": "other", "password": "wrong-password-xx"}),
+                        None
+                    )
+                    .unwrap_err()
+                    .status,
+                401
+            );
+        }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## oiran-api 2.59.3-r1 — login: attempt reserved before verification, at most 2 verifications at once, bounded failure table (CLAUDE1 review FAIL OIRAN-POLARIS #14 7467383262 §1 §2)
+
+- **§1, limit bypass in parallel**:
+  - Before, the attempt was checked under the lock, the lock released, the password verified, and the failure recorded **after**. N simultaneous requests all passed the check.
+  - Now the attempt is **reserved under the lock, before** the verification (`reserve_attempt`): it counts as a failure, and is released (`release_attempt`) on success or when no verification took place.
+  - 10 simultaneous wrong attempts on a login give at most 5 verifications (401); the rest answer 429.
+- **§2, unbounded cost**:
+  - At most **2 password verifications at once** for the whole service (`UserStore::verification_permit`). Beyond that, 429 `TOO_MANY_ATTEMPTS` without any computation, and the reserved attempt is released.
+  - `PATCH /auth/me/password` goes through the same permit.
+  - The HMAC states after the ipad and opad blocks are computed once per key and then cloned (`HmacKey`), so PBKDF2 costs 2 SHA-256 compressions per iteration instead of 4. The iteration count is unchanged (600,000), and the reference vectors still pass.
+  - The failure table drops entries older than 60 s and empty keys on every attempt, and is capped at 10,000 keys (oldest first).
+- **Guards**:
+  - `attempts_are_reserved_before_verification_2_59_3_r1` (deterministic);
+  - `parallel_attempts_are_bounded_2_59_3_r1`: 10 threads on one login give at most 5 verifications; 12 unknown logins in parallel never exceed 2 verifications at once (peak measured); with 2 permits held, a login answers 429 and counts nothing;
+  - `user_login_routes_2_59_3`: 10 concurrent `oneshot` calls through the real router give at most 5 answers of 401.
+- The Cargo version is unchanged (2.59.3).
+
 ## oiran-api 2.59.3 — §6: per-user login, Analyzer as the authority, proxy stateless, HTTP and HTTPS (Sadok OIRAN-POLARIS #14 7466502927 ; contract CLAUDE2 7465468506 amended 7465535407 after CLAUDE1 7465482451)
 
 - **Accounts** (`user_accounts.rs`, `users.json`, 0600, written atomically, never overwritten when unreadable).
