@@ -280,7 +280,10 @@ pub fn is_withheld_key_material(decoder: &str, ie_id: u16) -> bool {
     match (decoder, ie_id) {
         ("decoder-s1ap", 73) => true,
         ("decoder-ngap", 94) => true,
-        ("decoder-diameter", 625 | 626 | 1448 | 1450 | 1453 | 1454) => true,
+        // 1.19.0 (Analyzer 2.58.3, Sadok OIRAN-POLARIS #14 7464719033 §2 ;
+        // CLAUDE2 7457869049) — RAND (1447) et AUTN (1449) retenus aussi :
+        // plus aucune empreinte d'un vecteur d'authentification sur disque.
+        ("decoder-diameter", 625 | 626 | 1447 | 1448 | 1449 | 1450 | 1453 | 1454) => true,
         _ => false,
     }
 }

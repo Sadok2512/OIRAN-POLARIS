@@ -122,6 +122,15 @@ pub fn decode_deciphered_with_offset(
         // plain header (EPD, security header 0, known message type) proves
         // the deciphering: a malformed IE behind it is reported on the
         // deciphered message instead of calling the deciphering failed.
+        // 0.9.2 — un clair ESM, au contrôle d'en-tête plus faible qu'un EMM,
+        // n'est retenu que bien formé.
+        if inner.epd & 0x0f == EPD_EPS_SM && inner.status == DecodeStatus::Malformed {
+            outer.errors.push(
+                "deciphering with the supplied NAS security context did not yield a valid plain NAS message"
+                    .into(),
+            );
+            return outer;
+        }
         if inner.status == DecodeStatus::Malformed && inner.message_type.is_some() {
             inner.errors.push(
                 "deciphered, but the plain NAS message has a malformed information element".into(),
@@ -1199,11 +1208,25 @@ fn null_ciphered_plain(inner: &[u8], fiveg: bool) -> bool {
             && !mm_name(inner[2]).0.starts_with("Unknown")
             && (inner.len() == 3 || !matches!(inner[2], 0x46 | 0x48 | 0x55))
     } else {
-        inner.len() >= 2
+        let emm = inner.len() >= 2
             && inner[0] == 0x07
             && !mm_eps_name(inner[1]).0.starts_with("Unknown")
-            && (inner.len() == 2 || !matches!(inner[1], 0x46 | 0x4a | 0x51))
+            && (inner.len() == 2 || !matches!(inner[1], 0x46 | 0x4a | 0x51));
+        emm || eps_sm_plain(inner)
     }
+}
+
+/// 0.9.2 (Analyzer 2.58.3, Sadok OIRAN-POLARIS #14 7464719033 §2 ; lecture
+/// CLAUDE2 7457869049) — un ESM sous en-tête de sécurité EMM (ESM
+/// Information Request / Response d'un attachement) : PD 2, identité de
+/// bearer 0 ou 5 à 15 (TS 24.301 §9.3.2, 1 à 4 réservées), type ESM connu.
+/// Jusqu'en 0.9.1, seul un EMM était accepté comme clair, et l'ESM
+/// correctement déchiffré était déclaré « did not yield ».
+fn eps_sm_plain(inner: &[u8]) -> bool {
+    inner.len() >= 3
+        && inner[0] & 0x0f == EPD_EPS_SM
+        && !matches!(inner[0] >> 4, 1..=4)
+        && !sm_eps_name(inner[2]).0.starts_with("Unknown")
 }
 
 /// 0.4.7 — le message en clair lu sous un en-tête chiffré, marqué : état de

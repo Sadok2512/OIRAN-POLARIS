@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-diameter"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "decoder-nas",
  "event-schema",
@@ -119,14 +119,14 @@ dependencies = [
 
 [[package]]
 name = "decoder-nas"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "event-schema",
 ]
 
 [[package]]
 name = "decoder-ngap"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "decoder-nas",
  "decoder-s1ap",
@@ -188,7 +188,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "event-schema"
-version = "1.18.0"
+version = "1.19.0"
 dependencies = [
  "serde",
  "serde_json",

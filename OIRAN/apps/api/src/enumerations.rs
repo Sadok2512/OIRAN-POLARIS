@@ -6,9 +6,8 @@
 //! Chaque valeur est donnée **au format exact que publie le décodeur** (la
 //! chaîne stockée dans l'event, donc celle que filtrent l'index et les KPI),
 //! avec son libellé 3GPP :
-//! - NGAP `Cause` (TS 38.413 §9.3.1.2) : `cause_category=radio_network|nas,
-//!   cause_value=N` pour les catégories décodées, `cause_aper=0xHH` (encodage
-//!   APER d'un octet) pour transport, protocol et misc ;
+//! - NGAP `Cause` (TS 38.413 §9.3.1.2) : `cause_category=<catégorie>,
+//!   cause_value=N` (toutes les catégories décodées depuis la 2.58.3) ;
 //! - S1AP `Cause` (TS 36.413 §9.2.1.3) : `cause_category=<catégorie>,
 //!   cause_aper=0x…` (encodage APER de la valeur racine) ;
 //! - 5GMM / 5GSM (TS 24.501 §9.11.3.2, §9.11.4.2) et EMM / ESM (TS 24.301
@@ -115,10 +114,10 @@ const NGAP_MISC: &[&str] = &[
     "unspecified",
 ];
 
-/// NGAP `Cause` : CHOICE sans extension (index sur 3 bits), puis
-/// l'énumération extensible (bit d'extension, valeur racine). Les catégories
-/// radioNetwork et nas sont publiées décodées ; transport (1 bit), protocol et
-/// misc (3 bits) le sont par leur octet APER.
+/// NGAP `Cause` : toutes les catégories sont publiées décodées
+/// (`cause_category=…,cause_value=N`) depuis `decoder-ngap` 0.8.2 (Analyzer
+/// 2.58.3) ; les events antérieurs (`cause_aper=0x…`) sont servis décodés
+/// par `ie_tree::legacy_ngap_cause`.
 fn ngap_causes() -> Vec<EnumValue> {
     let decoded = |category: &'static str, label: &'static str, names: &'static [&str]| {
         names.iter().enumerate().map(move |(index, name)| {
@@ -128,22 +127,12 @@ fn ngap_causes() -> Vec<EnumValue> {
             )
         })
     };
-    let aper = |label: &'static str, names: &'static [&str], byte: fn(u8) -> u8| {
-        names.iter().enumerate().map(move |(index, name)| {
-            (
-                format!("cause_aper=0x{:02x}", byte(index as u8)),
-                format!("{label} · {name} ({index})"),
-            )
-        })
-    };
     values(
         decoded("radio_network", "radioNetwork", NGAP_RADIO_NETWORK)
-            .chain(aper("transport", NGAP_TRANSPORT, |value| {
-                0x20 | (value << 3)
-            }))
+            .chain(decoded("transport", "transport", NGAP_TRANSPORT))
             .chain(decoded("nas", "nas", NGAP_NAS))
-            .chain(aper("protocol", NGAP_PROTOCOL, |value| 0x60 | (value << 1)))
-            .chain(aper("misc", NGAP_MISC, |value| 0x80 | (value << 1))),
+            .chain(decoded("protocol", "protocol", NGAP_PROTOCOL))
+            .chain(decoded("misc", "misc", NGAP_MISC)),
     )
 }
 
@@ -819,6 +808,42 @@ mod tests {
         }
     }
 
+    /// 2.58.3 (conseil CLAUDE1 OIRAN-POLARIS #14 7461884092, Sadok 7464719033
+    /// §4) — aller-retour par le **vrai** décodeur : chaque valeur racine de
+    /// chaque catégorie NGAP, encodée en APER, ressort de
+    /// `decoder_ngap::decode_cause_value` exactement comme l'énumération la
+    /// liste ; et un event stocké en `cause_aper` est servi décodé.
+    #[test]
+    fn ngap_causes_round_trip_through_the_decoder_2_58_3() {
+        let ngap = cause_values("NGAP").unwrap();
+        let mut decoded = Vec::new();
+        for value in 0..45u8 {
+            decoded.push(vec![value >> 2, (value & 0x03) << 6]);
+        }
+        for value in 0..2u8 {
+            decoded.push(vec![0x20 | (value << 3)]);
+        }
+        for value in 0..4u8 {
+            decoded.push(vec![0x40 | (value << 2)]);
+        }
+        for value in 0..7u8 {
+            decoded.push(vec![0x60 | (value << 1)]);
+        }
+        for value in 0..6u8 {
+            decoded.push(vec![0x80 | (value << 1)]);
+        }
+        let published: Vec<String> = decoded
+            .iter()
+            .map(|bytes| decoder_ngap::decode_cause_value(bytes).expect("root value"))
+            .collect();
+        let listed: Vec<String> = ngap.iter().map(|entry| entry.value.clone()).collect();
+        assert_eq!(published, listed);
+        assert_eq!(
+            crate::ie_tree::legacy_ngap_cause("cause_aper=0x8a").as_deref(),
+            Some("cause_category=misc,cause_value=5")
+        );
+    }
+
     /// 2.58.2 — les valeurs reprennent exactement ce que publient les
     /// décodeurs : la cause NGAP observée au lab (radioNetwork 0), l'octet
     /// APER des catégories NGAP non décodées, et l'encodage S1AP dont
@@ -836,7 +861,7 @@ mod tests {
             Some("radioNetwork · user-inactivity (20)")
         );
         assert_eq!(
-            label_in(&ngap, "cause_aper=0x8a").as_deref(),
+            label_in(&ngap, "cause_category=misc,cause_value=5").as_deref(),
             Some("misc · unspecified (5)")
         );
         let s1ap = cause_values("S1AP").unwrap();

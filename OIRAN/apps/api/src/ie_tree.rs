@@ -221,6 +221,49 @@ pub(crate) fn patch_legacy_trees(
     patch_legacy_ngap_ambr(decoder_name, decoder_version, tree);
     patch_legacy_s1ap_rrc_cause(decoder_name, decoder_version, tree);
     patch_legacy_s1ap_one_octet_ies(decoder_name, decoder_version, tree);
+    patch_legacy_ngap_cause(decoder_name, decoder_version, tree);
+}
+
+/// 2.58.3 (Sadok OIRAN-POLARIS #14 7464719033 §4) — une `Cause` NGAP d'un
+/// event `decoder-ngap` < 0.8.2 publiée `cause_aper=0x…` (transport,
+/// protocol, misc) est servie décodée, comme le décodeur la publie depuis
+/// 0.8.2 (`decoder_ngap::decode_cause_value`). Rien n'est réécrit sur
+/// disque.
+fn patch_legacy_ngap_cause(
+    decoder_name: Option<&str>,
+    decoder_version: Option<&str>,
+    tree: &mut Value,
+) {
+    if decoder_name != Some("decoder-ngap")
+        || !decoder_version.is_some_and(|version| version_below(version, (0, 8, 2)))
+    {
+        return;
+    }
+    for ie in tree.as_array_mut().into_iter().flatten() {
+        if ie["name"] != "Cause" {
+            continue;
+        }
+        let Some(corrected) = ie["value"].as_str().and_then(legacy_ngap_cause) else {
+            continue;
+        };
+        ie["value"] = Value::String(corrected);
+        if let Some(map) = ie.as_object_mut() {
+            map.remove("fields");
+        }
+    }
+}
+
+/// `cause_aper=0xHH` → `cause_category=…,cause_value=N`.
+pub(crate) fn legacy_ngap_cause(value: &str) -> Option<String> {
+    let hex = value.strip_prefix("cause_aper=0x")?;
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
+        .collect();
+    decoder_ngap::decode_cause_value(&bytes?)
 }
 
 /// 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7408224226) — autres valeurs S1AP d'un
@@ -301,7 +344,11 @@ fn tree_has_reread_target(decoder_name: &str, tree: &Value) -> bool {
     };
     match decoder_name {
         "decoder-ngap" => items.iter().any(|ie| {
-            matches!(ie["id"].as_u64(), Some(110 | 130)) && ie.get("fields").is_none()
+            (matches!(ie["id"].as_u64(), Some(110 | 130)) && ie.get("fields").is_none())
+                || (ie["name"] == "Cause"
+                    && ie["value"]
+                        .as_str()
+                        .is_some_and(|value| value.starts_with("cause_aper=0x")))
         }),
         "decoder-s1ap" => items.iter().any(|ie| {
             matches!(
@@ -323,6 +370,15 @@ pub(crate) fn served_cause_value<'a>(
     value: &'a str,
 ) -> std::borrow::Cow<'a, str> {
     if let Some((decoder_name, decoder_version)) = reread {
+        // 2.58.3 — la Cause NGAP d'un `decoder-ngap` < 0.8.2.
+        if decoder_name == "decoder-ngap"
+            && name == "Cause"
+            && version_below(decoder_version, (0, 8, 2))
+        {
+            if let Some(corrected) = legacy_ngap_cause(value) {
+                return std::borrow::Cow::Owned(corrected);
+            }
+        }
         if decoder_name == "decoder-s1ap"
             && name == "Cause"
             && version_below(decoder_version, (0, 3, 3))
@@ -338,7 +394,7 @@ pub(crate) fn served_cause_value<'a>(
 /// 2.38.3 — l'event a-t-il besoin d'une relecture (`patch_legacy_trees`) ?
 pub(crate) fn needs_legacy_patch(decoder_name: &str, decoder_version: &str) -> bool {
     match decoder_name {
-        "decoder-ngap" => version_below(decoder_version, (0, 6, 6)),
+        "decoder-ngap" => version_below(decoder_version, (0, 8, 2)),
         "decoder-s1ap" => version_below(decoder_version, (0, 3, 3)),
         _ => false,
     }

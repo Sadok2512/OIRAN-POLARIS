@@ -613,7 +613,11 @@ pub fn decode_tracked(
             };
             let deciphered =
                 decode_deciphered_with_offset(payload, source_offset, &context, pseudonym_key);
-            if deciphered.message_type.is_some() {
+            // 0.9.2 — un clair ESM n'est retenu qu'au COUNT observé : son
+            // contrôle d'en-tête est plus faible qu'un EMM, les débordements
+            // voisins multiplieraient les faux clairs.
+            let esm = deciphered.epd & 0x0f == crate::EPD_EPS_SM;
+            if deciphered.message_type.is_some() && (!esm || candidate == overflow) {
                 state.bearer = Some(bearer);
                 if candidate > overflow {
                     let count = if downlink {

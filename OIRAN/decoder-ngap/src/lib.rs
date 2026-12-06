@@ -358,29 +358,39 @@ fn decode_printable(name: &str, v: &[u8]) -> (Option<String>, DecodeStatus, bool
 }
 
 fn decode_cause(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
-    match (v.first().copied().map(|b| b >> 5), v.len()) {
-        (Some(0), 2) => (
-            Some(format!(
-                "cause_category=radio_network,cause_value={}",
-                (((v[0] & 0x1f) as u16) << 2) | (v[1] >> 6) as u16
-            )),
-            DecodeStatus::Decoded,
-            false,
-        ),
-        (Some(2), 1) => (
-            Some(format!(
-                "cause_category=nas,cause_value={}",
-                (v[0] & 0x0f) >> 2
-            )),
-            DecodeStatus::Decoded,
-            false,
-        ),
-        _ => (
+    match decode_cause_value(v) {
+        Some(value) => (Some(value), DecodeStatus::Decoded, false),
+        None => (
             Some(format!("cause_aper=0x{}", hex(v))),
             DecodeStatus::Partial,
             false,
         ),
     }
+}
+
+/// TS 38.413 §9.3.1.2 `Cause` (APER) : CHOICE à 6 alternatives, index sur
+/// 3 bits sans bit d'extension, puis l'énumération extensible de la
+/// catégorie (bit d'extension, valeur racine). 0.8.2 (Analyzer 2.58.3,
+/// Sadok OIRAN-POLARIS #14 7464719033 §4) — transport (1 bit), protocol et
+/// misc (3 bits) sont décodés comme radioNetwork et nas ; jusqu'en 0.8.1 ils
+/// sortaient en `cause_aper=0x…`. Une valeur d'extension reste `None`
+/// (publiée en `cause_aper`). Publique : l'Analyzer relit les events déjà
+/// publiés.
+pub fn decode_cause_value(v: &[u8]) -> Option<String> {
+    let first = *v.first()?;
+    let root = first & 0x10 == 0;
+    let (category, value) = match (first >> 5, v.len()) {
+        (0, 2) => (
+            "radio_network",
+            (u16::from(first & 0x1f) << 2) | u16::from(v[1] >> 6),
+        ),
+        (1, 1) if root => ("transport", u16::from((first >> 3) & 0x01)),
+        (2, 1) => ("nas", u16::from((first & 0x0f) >> 2)),
+        (3, 1) if root => ("protocol", u16::from((first >> 1) & 0x07)),
+        (4, 1) if root => ("misc", u16::from((first >> 1) & 0x07)),
+        _ => return None,
+    };
+    Some(format!("cause_category={category},cause_value={value}"))
 }
 
 fn decode_ue_ngap_ids(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {

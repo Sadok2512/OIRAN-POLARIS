@@ -37,7 +37,10 @@ pub(crate) const MINUTE_NS: i128 = 60_000_000_000;
 pub(crate) const INTERNER_CAPACITY: usize = 100_000;
 /// Séries d'un KPI groupé par valeur : les plus fréquentes.
 pub(crate) const MAX_GROUPS: usize = 20;
-pub(crate) const MAX_VALUES: usize = 50;
+/// 2.58.3 (Sadok OIRAN-POLARIS #14 7464719033 §9) — au-delà de la plus
+/// grande énumération servie (GTPv2-C, 75 valeurs ; NGAP 64) : une sélection
+/// de toute une liste tient. Jusqu'en 2.58.2 : 50.
+pub(crate) const MAX_VALUES: usize = 256;
 /// 2.58.0-r2 (réserve CLAUDE1 #14 7446732520) — borne de l'index : au plus
 /// 4 M lignes par génération (96 Mio à 24 octets), 4 096 par session. Une
 /// session au-delà n'est pas comptée, et la série le dit

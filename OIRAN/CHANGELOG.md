@@ -1,5 +1,31 @@
 # Changelog
 
+## oiran-api 2.58.3 — lot 1: 4G NAS 6/6 (ESM under an EMM header), RAND and AUTN withheld, every NGAP cause decoded, 256 values per KPI (Sadok OIRAN-POLARIS #14 7464719033 §2, §4, §9)
+
+Single head on 2.58.2 (`1ec9b79`, in service).
+
+- **§2 — 4G NAS** (`decoder-nas` 0.9.2):
+  - The ESM Information Request and Response of an attach are ESM messages (PD 2) under an EMM security header. Correctly deciphered, they were refused because the EPS plain check accepted EMM only, and they carried the misleading reason « did not yield » (CLAUDE2 7457869049, the 2 of 6 still protected in the 7456578117 replay).
+  - An ESM plain is now accepted when it has PD 2, an EPS bearer identity of 0 or 5 to 15 (1 to 4 are reserved), a known ESM type, a well-formed decode, and the **observed** COUNT only (no neighbouring COUNT). Its header check is weaker than an EMM's, and these conditions keep false plains rare.
+- **§2 — RAND and AUTN** (`event-schema` 1.19.0, `decoder-diameter` 0.3.2):
+  - RAND (1447) and AUTN (1449) join the withheld list: no value and no SHA-256 in the AIA event, so **no fingerprint of an authentication vector is written** after the pose.
+  - The RAND is still read in memory, before the wipe, for the K_ASME vault (`capture_session_keys`): 4G deciphering is unchanged.
+  - Events already stored keep their fingerprint on disk, masked at read time since 2.57.0. Deleting them is a lab gesture that needs Sadok's word.
+- **§4 — NGAP causes** (`decoder-ngap` 0.8.2):
+  - The transport, protocol and misc categories are decoded like radioNetwork and nas (`cause_category=…,cause_value=N`, `decode_cause_value`, public). An extension value keeps its raw octet.
+  - Events published before (`cause_aper=0x…`) are **served decoded** by a read-time patch (`ie_tree::legacy_ngap_cause`) in the served tree, the cause index, the catalogue and the KPIs. Nothing is rewritten on disk.
+  - The enumerations follow: the 64 NGAP root values in decoded form, with their 3GPP label.
+- **§9 — KPI** (`user_kpis::MAX_VALUES`): **256** selected values per user KPI, above the largest enumeration served (GTPv2-C, 75 values; NGAP 64). The limit until 2.58.2 was 50.
+- **Guards**:
+  - `a_ciphered_esm_under_an_emm_header_is_deciphered_2_58_3` (decoder-nas; EEA2, fabricated K_ASME);
+  - `rand_and_autn_are_withheld_2_58_3` (decoder-diameter);
+  - `every_ngap_cause_category_is_decoded_2_58_3` (decoder-ngap);
+  - `a_kpi_selects_a_whole_enumeration_2_58_3`;
+  - `ngap_causes_round_trip_through_the_decoder_2_58_3`: every root value, APER-encoded, comes out of the **real** decoder exactly as the enumeration lists it, and a stored `cause_aper` is served decoded (CLAUDE1's advice 7461884092).
+- **Proof `test/oiran-2.58.3-proof`** (2.58.2 plus the first four guards, which compile there): all four are red.
+- **Mutation `mut/oiran-2.58.3-no-esm-plain`**: an ESM plain is refused again, so the ESM guard goes red.
+- **Versions**: `oiran-api` 2.58.3, `decoder-nas` 0.9.2, `decoder-ngap` 0.8.2, `decoder-diameter` 0.3.2, `event-schema` 1.19.0 (`Cargo.lock` and `vtap/Cargo.lock`).
+
 ## oiran-api 2.58.2 — every standardised value of an enumerated attribute, with its 3GPP label, for « Nouvelle requête » and « Nouveau KPI » (Sadok OIRAN-POLARIS #14 7461401173)
 
 Stacked on 2.58.1-r5 (`6d2a245`, in service). Attribute inventory: CLAUDE2 #14 7461472610.
