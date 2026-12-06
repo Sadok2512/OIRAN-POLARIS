@@ -1220,6 +1220,38 @@ mod tests {
         }
     }
 
+    /// 2.58.1-r2 (réserve CLAUDE1 OIRAN-POLARIS #14 7446824395, FAIL
+    /// 7455022239 §2) — une session plus longue que la borne garde ses
+    /// lignes de KPI utilisateur les plus récentes, et l'index se dit
+    /// partiel. Jusqu'en 2.58.1, elle était exclue entièrement.
+    #[test]
+    fn a_long_session_keeps_its_latest_user_kpi_rows_2_58_1_r2() {
+        let rows = crate::user_kpis::MAX_SESSION_ROWS + 10;
+        let events = (0..rows)
+            .map(|minute| {
+                let mut event = event(
+                    &format!("e{minute}"),
+                    "N2",
+                    "NGAP",
+                    "HeartbeatRequest-2.58.1-r2",
+                    serde_json::json!([]),
+                    "EXACT",
+                );
+                event.timestamp_ns = (minute as i128 * 60_000_000_000).to_string();
+                event
+            })
+            .collect();
+        let flows = [flow("long-2.58.1-r2", events, vec!["N2"])];
+        let index = SessionFilterIndex::from_flows("ds", &flows);
+        let entry = index.entries().next().unwrap();
+        assert_eq!(
+            entry.user_kpi_occurrences.len(),
+            crate::user_kpis::MAX_SESSION_ROWS
+        );
+        assert_eq!(entry.user_kpi_occurrences[0].0, 10, "the latest minutes");
+        assert!(index.user_kpi_truncated());
+    }
+
     #[test]
     fn message_filter_matches_by_name_and_optional_interface() {
         let flows = vec![flow(

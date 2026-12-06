@@ -13623,6 +13623,100 @@ mod tests {
         }
     }
 
+    /// 2.58.1-r2 (FAIL CLAUDE1 OIRAN-POLARIS #14 7455022239 §1 et §2, CLAUDE3
+    /// 7455004434) — par le vrai routeur : un dashboard enregistre un widget
+    /// `user:<id>` d'un KPI utilisateur visible (201) et refuse un KPI
+    /// utilisateur inconnu (400) ; l'aperçu calcule une définition non
+    /// enregistrée, sans l'écrire, et dit si la série est partielle.
+    #[tokio::test]
+    async fn user_kpi_widgets_and_preview_2_58_1_r2() {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut config = test_config(root, "user-kpi-widgets");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let state = AppState::load(config).unwrap();
+        let token = "test-operator-token";
+        let call = |method: &str, uri: &str, body: String| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(
+                    CSRF_HEADER,
+                    sha256_hex(format!("oiran-csrf-v1:{token}").as_bytes()),
+                )
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let app = router(state, None);
+        let definition = json!({"name": "Release request par cause", "interface": "N2",
+                                "message": "UEContextReleaseRequest", "attribute": "cause",
+                                "group_by": "value"});
+        let created = app
+            .clone()
+            .oneshot(call("POST", "/api/v1/kpi/user", definition.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let id = json_body(created).await["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let dashboard = |kpi: &str| {
+            json!({"name": "KPI utilisateur", "visibility": "private", "widgets": [{
+                "kpi": kpi, "step_s": 60, "window_s": 3600,
+                "layout": {"x": 0, "y": 0, "w": 6, "h": 4}}]})
+            .to_string()
+        };
+        let saved = app
+            .clone()
+            .oneshot(call(
+                "POST",
+                "/api/v1/dashboards",
+                dashboard(&format!("user:{id}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::CREATED);
+        let unknown = app
+            .clone()
+            .oneshot(call(
+                "POST",
+                "/api/v1/dashboards",
+                dashboard("user:00000000-0000-4000-8000-000000000000"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+        let preview = app
+            .clone()
+            .oneshot(call(
+                "POST",
+                "/api/v1/kpi/user/preview?from=0&to=3600000000000&step=60",
+                definition.to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        let preview = json_body(preview).await;
+        assert_eq!(preview["data"]["kind"], "user");
+        assert_eq!(preview["data"]["partial"], false);
+        let listed = app
+            .clone()
+            .oneshot(call("GET", "/api/v1/kpi/user", String::new()))
+            .await
+            .unwrap();
+        assert_eq!(
+            json_body(listed).await["data"].as_array().map(Vec::len),
+            Some(1),
+            "the preview writes nothing"
+        );
+    }
+
     /// 2.41.0 (contrat 7416685267) — par le vrai routeur : 401 sans jeton,
     /// 403 sans CSRF, création 201 puis liste, révision périmée 409, corps
     /// de plus de 64 Kio 413, tableau privé de l'Administrator en 404 pour
