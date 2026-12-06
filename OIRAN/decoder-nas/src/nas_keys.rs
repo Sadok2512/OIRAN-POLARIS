@@ -626,14 +626,83 @@ mod tests {
         assert!(missing.errors.iter().any(|error| error.contains("RAND")));
     }
 
+    /// 0.7.0, rewritten in 0.9.0 (CLAUDE1 #14 7454837959): a wrap counts
+    /// one overflow, a duplicate and a late packet move nothing, and a late
+    /// packet from before the wrap is read in the previous window.
     #[test]
     fn count_overflow_follows_the_sequence_number_0_7_0() {
         let mut count = Count::default();
-        assert_eq!(count.observe(0), 0);
-        assert_eq!(count.observe(255), 0);
-        assert_eq!(count.observe(0), 1);
+        for sequence in 0..=255u8 {
+            assert_eq!(count.observe(sequence), 0, "{sequence}");
+        }
+        assert_eq!(count.observe(0), 1, "wrap");
         assert_eq!(count.observe(0), 1, "retransmission");
+        assert_eq!(count.observe(255), 0, "late, before the wrap");
         assert_eq!(count.observe(1), 1);
+        assert_eq!(count.observe(0), 1, "late, after the wrap");
+        assert_eq!(count.observe(2), 1);
+    }
+
+    /// 0.9.0 (Analyzer 2.58.1, CLAUDE1 #14 7454837959, Sadok 7454846903) —
+    /// duplicates and late protected packets (sequence 0 after 1) do not
+    /// shift the downlink COUNT: the next message (COUNT 2, BEARER 0,
+    /// ciphertext from the Python reference) still deciphers, and the late
+    /// packet that does not decipher says why. Until 0.8.0 the late packet
+    /// counted an overflow and every later message stayed protected.
+    #[test]
+    fn late_and_duplicate_packets_keep_the_nas_count_2_58_1() {
+        let key = PseudonymKey::from_bytes([0x3d; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        store_k_seaf(&subscriber, &k_seaf(), SUPI);
+        let ue = Some("10.0.0.1|2.58.1-late");
+        decode_tracked(ue, false, &registration_request(), 0, &key);
+        decode_tracked(ue, true, &AUTHENTICATION_REQUEST, 0, &key);
+        decode_tracked(ue, true, &SECURITY_MODE_COMMAND, 0, &key);
+        for pass in ["first", "duplicate"] {
+            let message = decode_tracked(ue, true, &ciphered_cuc(0), 0, &key);
+            assert_eq!(
+                message.message_name, "Configuration Update Command",
+                "{pass}"
+            );
+        }
+        // Two late packets around a duplicate: the naive count of 0.8.0
+        // shifts the overflow by 2, beyond the neighbours tried.
+        let late = [0x7e, 0x02, 0x11, 0x22, 0x33, 0x44, 0x00, 0xa3, 0x5f, 0x11];
+        for round in ["late", "duplicate", "late again"] {
+            if round == "duplicate" {
+                let message = decode_tracked(ue, true, &ciphered_cuc(0), 0, &key);
+                assert_eq!(message.message_name, "Configuration Update Command");
+                continue;
+            }
+            let late = decode_tracked(ue, true, &late, 0, &key);
+            assert_eq!(late.message_name, "Protected 5GMM message", "{round}");
+            assert!(late
+                .errors
+                .iter()
+                .any(|error| error.contains("did not yield")));
+        }
+        let mut next = vec![0x7e, 0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+        next.extend(hex("411cda"));
+        let next = decode_tracked(ue, true, &next, 0, &key);
+        assert_eq!(next.message_name, "Configuration Update Command");
+    }
+
+    /// 0.9.0 (Sadok 7454846903 §2) — a ciphered NAS message whose carrier
+    /// gives no UE identifier says so.
+    #[test]
+    fn a_ciphered_nas_without_ue_says_why_2_58_1() {
+        let key = PseudonymKey::from_bytes([0x2c; 32]);
+        let message = decode_tracked(None, true, &ciphered_cuc(1), 0, &key);
+        assert_eq!(message.message_name, "Protected 5GMM message");
+        assert!(message
+            .errors
+            .iter()
+            .any(|error| error.contains("no UE identifier")));
+        let plain = decode_tracked(None, true, &AUTHENTICATION_REQUEST, 0, &key);
+        assert!(!plain
+            .errors
+            .iter()
+            .any(|error| error.contains("no UE identifier")));
     }
 
     /// Sadok 7435550412 — the production part of this file has no output,

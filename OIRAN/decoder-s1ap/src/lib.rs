@@ -1616,6 +1616,62 @@ mod tests {
         }
     }
 
+    /// 2.58.1 (Sadok OIRAN-POLARIS #14 7454846903) — the NAS-PDU carried in
+    /// an E-RAB item reaches the NAS decoding: optional in
+    /// E-RABToBeSetupListCtxtSUReq (Initial Context Setup: Attach Accept),
+    /// mandatory in E-RABToBeSetupListBearerSUReq (E-RAB Setup). Until 0.4.0
+    /// it was skipped. The E-RAB tunnel keys are still published.
+    #[test]
+    fn erab_item_nas_reaches_the_nas_decoding_2_58_1() {
+        let nas = [0x07u8, 0x61];
+        let item_with_nas = |optional: bool| {
+            let mut bits = TestBits::default();
+            bits.push_bit(false); // SEQUENCE extension marker
+            if optional {
+                bits.push_bit(true); // NAS-PDU present
+            }
+            bits.push_bit(false); // IE-Extensions absent
+            bits.push_bit(false); // E-RAB-ID root value
+            bits.push_bits(5, 4);
+            bits.push_bit(false); // QoS extension marker
+            bits.push_bit(false); // GBR absent
+            bits.push_bit(false); // QoS IE-Extensions absent
+            bits.align();
+            bits.push_bits(9, 8); // QCI 9
+            bits.push_bit(false); // ARP extension marker
+            bits.push_bit(false); // ARP IE-Extensions absent
+            bits.push_bits(15, 4); // priority level
+            bits.push_bit(false); // pre-emption capability
+            bits.push_bit(false); // pre-emption vulnerability
+            bits.push_bit(false); // TransportLayerAddress root length
+            bits.push_bits(31, 8); // 32 bits
+            bits.push_octets(&[10, 77, 11, 13]);
+            bits.push_octets(&0x0000_7804u32.to_be_bytes());
+            bits.push_octets(&[nas.len() as u8]);
+            bits.push_octets(&nas);
+            bits.finish()
+        };
+        let (packets, timestamp) = fixtures();
+        let key = PseudonymKey::from_bytes([0x12; 32]);
+        for (procedure, list_id, item_id, optional) in
+            [(9u8, 24u16, 52u16, true), (5, 16, 17, false)]
+        {
+            let list = erab_list(item_id, &item_with_nas(optional));
+            let bytes = pdu(0, procedure, &[(list_id, 0, &list)]);
+            let input = synthetic_input(&bytes, &packets, &timestamp, &key, "MME", "eNB");
+            let output = S1apDecoder.decode(&input);
+            assert_eq!(
+                output.events.len(),
+                2,
+                "procedure {procedure}: one NAS child"
+            );
+            assert!(output.events[0]
+                .session_identifiers
+                .iter()
+                .any(|value| value.name == "erab_teid" && value.value == "0x00007804"));
+        }
+    }
+
     #[test]
     fn decodes_erab_setup_request_and_response_lists() {
         let request_item = erab_item(5, [192, 0, 2, 13], 0x0102_0304, true, false);

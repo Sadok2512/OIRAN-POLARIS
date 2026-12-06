@@ -2207,6 +2207,78 @@ mod tests {
         );
     }
 
+    /// 2.58.1 (Sadok OIRAN-POLARIS #14 7454846903) — a PDUSessionResource
+    /// SetupRequest whose list (IE 74) holds two items, each with its own
+    /// NAS-PDU: both reach the NAS decoding (two NAS children). Until 0.7.0
+    /// only the first item's NAS-PDU was read.
+    #[test]
+    fn every_pdu_session_item_nas_reaches_the_nas_decoding_2_58_1() {
+        // Item: ext 0, NAS-PDU present, no iE-Extensions; PDU session id;
+        // NAS-PDU (length, octets); S-NSSAI (SST 1, no SD); transfer (1 octet).
+        let item = |session: u8, nas: &[u8]| {
+            let mut item = vec![0x40, session, nas.len() as u8];
+            item.extend_from_slice(nas);
+            item.extend_from_slice(&[0x00, 0x20, 0x01, 0x00]);
+            item
+        };
+        let mut list = vec![0x01];
+        list.extend(item(1, &[0x7e, 0x00, 0x44, 0x6f]));
+        list.extend(item(2, &[0x7e, 0x00, 0x44, 0x16]));
+        let bytes = pdu(0, 29, &[(85, 0, &[0, 3]), (74, 0, &list)]);
+        let packets = vec![PacketReference {
+            source_file: "fixture.pcap".into(),
+            sctp_association: None,
+            source_sha256: Some("abc".into()),
+            packet_number: 7,
+            byte_offset: 20,
+            interface_id: 0,
+            link_type: Some(276),
+            sll2_protocol_type: Some(0x0800),
+            sll2_reserved: Some(0),
+            sll2_interface_index: Some(2),
+            sll2_arphrd_type: Some(1),
+            sll2_packet_type: Some(0),
+            sll2_address_length: Some(6),
+            sll2_address: Some("000000000000".into()),
+            captured_length: 90,
+            original_length: 90,
+        }];
+        let timestamp = ExactTimestamp {
+            seconds: 1,
+            nanoseconds: 2,
+            raw_ticks: 1_000_000_002,
+            resolution_base: 10,
+            resolution_exponent: 9,
+        };
+        let key = PseudonymKey::from_bytes([0x98; 32]);
+        let input = DecoderInput {
+            capture_id: "cap",
+            packet_references: &packets,
+            timestamp: &timestamp,
+            interface: "N2",
+            source_endpoint: Endpoint {
+                address: "10.0.0.2".into(),
+                port: Some(38412),
+                network_function: Some("AMF".into()),
+            },
+            destination_endpoint: Endpoint {
+                address: "10.0.0.1".into(),
+                port: Some(38412),
+                network_function: Some("gNB".into()),
+            },
+            payload: &bytes,
+            raw_payload_reference: "sha256:packet",
+            pseudonym_key: &key,
+        };
+        let output = NgapDecoder.decode(&input);
+        let children: Vec<&str> = output.events[1..]
+            .iter()
+            .filter(|event| event.protocol == Protocol::Nas5gmm)
+            .map(|event| event.message_name.as_str())
+            .collect();
+        assert_eq!(children.len(), 2, "{children:?}");
+    }
+
     #[test]
     fn pdu_session_nas_container_is_bounded_by_aper_length() {
         let ie = NgapIe {
