@@ -471,6 +471,72 @@ mod tests {
         true
     }
 
+    /// 2.59.0-r1 (FAIL de contrat CLAUDE3 OIRAN-POLARIS #14 7466728150,
+    /// CLAUDE1 7466740385) — les valeurs légitimes du corps de
+    /// `/sessions/filter` passent : une période en nanosecondes, un critère
+    /// IP, TEID ou SEID, un horodatage dans `search` ; une identité en valeur
+    /// d'un critère d'identité, un IMSI dans `search`, un `psn-…` ou une
+    /// forme préfixée restent refusés ; une borne qui n'est pas en
+    /// nanosecondes est invalide.
+    #[test]
+    fn legitimate_filter_values_are_saved_and_identities_refused_2_59_0_r1() {
+        let (store, path) = store();
+        let accepted = [
+            json!({"time_window": {"from": "1765000000000000000", "to": "1765003600000000000"}}),
+            json!({"criteria": [{"interface": "N3", "message": "Traffic flow",
+                                 "param_path": "ue_ip", "op": "eq", "value": "10.200.100.123"}]}),
+            json!({"criteria": [{"interface": "S11", "message": "CreateSessionRequest",
+                                 "param_path": "teid", "op": "in",
+                                 "values": ["4294967295", "1234567890"]}]}),
+            json!({"criteria": [{"interface": "N4", "message": "PFCP Session Establishment Request",
+                                 "param_path": "seid", "op": "eq", "value": "18446744073709551615"}]}),
+            json!({"search": "1765000000000", "run_id": "run-1765000000000000000"}),
+        ];
+        for query in accepted {
+            let body = json!({"name": "ordinaire", "query": query});
+            assert!(
+                store.create(OwnerRole::Operator, &body, &parses).is_ok(),
+                "{body}"
+            );
+        }
+        let refused = [
+            json!({"criteria": [{"message": "Registration Request", "param_path": "supi",
+                                 "op": "eq", "value": "001010123456789"}]}),
+            json!({"criteria": [{"message": "Registration Request",
+                                 "param_path": "msisdn_pseudonym", "op": "eq", "value": "x"}]}),
+            json!({"search": "001010123456789"}),
+            json!({"search": "490154203237518 0"}),
+            json!({"search": "psn-0123456789abcdef0123456789abcdef"}),
+            json!({"messages": [{"interface": "N2", "message": "msisdn-33600000001"}]}),
+        ];
+        for query in refused {
+            let body = json!({"name": "identité", "query": query});
+            assert_eq!(
+                store
+                    .create(OwnerRole::Operator, &body, &parses)
+                    .unwrap_err()
+                    .code,
+                "SAVED_QUERY_IDENTITY_FORBIDDEN",
+                "{body}"
+            );
+        }
+        for window in [
+            json!({"from": "2026-12-06"}),
+            json!({"to": 1765000000000000000u64}),
+        ] {
+            let body = json!({"name": "x", "query": {"time_window": window}});
+            assert_eq!(
+                store
+                    .create(OwnerRole::Operator, &body, &parses)
+                    .unwrap_err()
+                    .code,
+                "SAVED_QUERY_INVALID",
+                "{body}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §7) — création, lecture
     /// par rôle, révision, suppression avec copie de récupération ; refus
     /// d'une identité (brute, `imsi-…` ou pseudonyme), du critère `identity`,

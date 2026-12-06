@@ -13919,6 +13919,17 @@ mod tests {
         let listed = json_body(listed).await;
         assert_eq!(listed["data"][0]["id"], id.as_str());
         assert_eq!(listed["data"][0]["query"]["failures_only"], true);
+        // 2.59.0-r1 (CLAUDE3 OIRAN-POLARIS #14 7466728150) — une période
+        // ordinaire, en nanosecondes, passe le vrai désérialiseur : 201.
+        let period = json!({"name": "Période", "query": {"time_window": {
+            "from": "1765000000000000000", "to": "1765003600000000000"}}})
+        .to_string();
+        let saved = app
+            .clone()
+            .oneshot(call("POST", "/api/v1/saved-queries", true, true, period))
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::CREATED);
     }
 
     /// 2.58.0 (Sadok OIRAN-POLARIS #14 7446364540) — KPI utilisateur par le
