@@ -13703,6 +13703,102 @@ mod tests {
         }
     }
 
+    /// 2.58.1-r3 (FAIL CLAUDE1 OIRAN-POLARIS #14 7455138097) — par le vrai
+    /// routeur, les séries de graphique de l'éditeur web (2.10.39+) : une
+    /// série `user:<id>` visible est enregistrée (201), une série
+    /// `user:<inconnu>` est refusée (400), une série par code du catalogue est
+    /// enregistrée (201), et un taux utilisateur avec un compte sur le même
+    /// axe est refusé (400, règle d'unité).
+    #[tokio::test]
+    async fn user_kpi_and_catalogue_graph_series_2_58_1_r3() {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut config = test_config(root, "user-kpi-graph-series");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let state = AppState::load(config).unwrap();
+        let token = "test-operator-token";
+        let call = |method: &str, uri: &str, body: String| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(
+                    CSRF_HEADER,
+                    sha256_hex(format!("oiran-csrf-v1:{token}").as_bytes()),
+                )
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let app = router(state, None);
+        let create = |body: Value| {
+            let app = app.clone();
+            let request = call("POST", "/api/v1/kpi/user", body.to_string());
+            async move {
+                let created = app.oneshot(request).await.unwrap();
+                assert_eq!(created.status(), StatusCode::CREATED);
+                json_body(created).await["data"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+        let count = create(json!({"name": "Release requests", "interface": "N2",
+                                  "message": "UEContextReleaseRequest"}))
+        .await;
+        let ratio = create(json!({"name": "Release ratio", "interface": "N2",
+                                  "message": "UEContextReleaseRequest",
+                                  "divided_by": count}))
+        .await;
+        let series = |index: u8, kpi: &str| {
+            json!({"id": format!("3f499ffe-4752-4c5d-8497-99c6b23248{index:02x}"),
+                   "kpi": kpi, "alias": "", "color": "#0E7490", "kind": "line",
+                   "axis": "left", "visible": true, "dash": "solid", "width": 1.75,
+                   "opacity": 1, "pointSize": 3, "pointShape": "circle", "barWidth": 0.65})
+        };
+        let dashboard = |kpis: &[String]| {
+            let axis = json!({"title": "", "min": null, "max": null, "decimals": 2,
+                              "logarithmic": false});
+            let series: Vec<Value> = kpis
+                .iter()
+                .enumerate()
+                .map(|(index, kpi)| series(index as u8 + 0xb0, kpi))
+                .collect();
+            json!({"name": "Séries", "visibility": "private", "widgets": [{
+                "kpi": kpis[0], "title": "N2", "window_s": 86400, "step_s": 300,
+                "layout": {"x": 0, "y": 0, "w": 6, "h": 5},
+                "graph": {"id": "3f499ffe-4752-4c5d-8497-99c6b232480a", "kind": "cartesian",
+                    "series": series, "axes": {"left": axis, "right": axis},
+                    "time": {"mode": "absolute", "from": "2026-01-01T10:00:00.000Z",
+                             "to": "2026-01-02T10:00:00.000Z", "zone": "UTC"},
+                    "aggregation": "1d", "showTitle": true, "legend": true, "grid": true,
+                    "tooltip": true, "thresholds": []}}]})
+            .to_string()
+        };
+        for (kpis, expected) in [
+            (vec![format!("user:{count}")], StatusCode::CREATED),
+            (
+                vec!["user:00000000-0000-4000-8000-000000000000".to_owned()],
+                StatusCode::BAD_REQUEST,
+            ),
+            (vec!["GLB_TOTAL_SESSIONS".to_owned()], StatusCode::CREATED),
+            (
+                vec![format!("user:{ratio}"), format!("user:{count}")],
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(call("POST", "/api/v1/dashboards", dashboard(&kpis)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{kpis:?}");
+        }
+    }
+
     /// 2.58.1-r2 (FAIL CLAUDE1 OIRAN-POLARIS #14 7455022239 §1 et §2, CLAUDE3
     /// 7455004434) — par le vrai routeur : un dashboard enregistre un widget
     /// `user:<id>` d'un KPI utilisateur visible (201) et refuse un KPI
