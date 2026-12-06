@@ -695,7 +695,8 @@ fn numbered<N: std::fmt::Display + Copy>(
 /// domaines NAS), aux valeurs publiées.
 pub(crate) fn cause_values(domain: &str) -> Option<Vec<EnumValue>> {
     Some(match domain {
-        "NGAP" => ngap_causes(),
+        // MUTATION 2.58.2 : causes NGAP retirées de l'énumération.
+        "NGAP" => return None,
         "S1AP" => s1ap_causes(),
         "5GMM" => numbered("", "5GMM", FIVEG_MM),
         "5GSM" => numbered("", "5GSM", FIVEG_SM),
