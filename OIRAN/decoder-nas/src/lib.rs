@@ -117,8 +117,17 @@ pub fn decode_deciphered_with_offset(
         &mut plain,
     );
     if null_ciphered_plain(&plain, fiveg) {
-        let inner = decode_at(&plain, source_offset + offset, 1, pseudonym_key);
-        if inner.status != DecodeStatus::Malformed {
+        let mut inner = decode_at(&plain, source_offset + offset, 1, pseudonym_key);
+        // 0.9.0 (Analyzer 2.58.1, Sadok OIRAN-POLARIS #14 7454846903) — the
+        // plain header (EPD, security header 0, known message type) proves
+        // the deciphering: a malformed IE behind it is reported on the
+        // deciphered message instead of calling the deciphering failed.
+        if inner.status == DecodeStatus::Malformed && inner.message_type.is_some() {
+            inner.errors.push(
+                "deciphered, but the plain NAS message has a malformed information element".into(),
+            );
+        }
+        if inner.status != DecodeStatus::Malformed || inner.message_type.is_some() {
             let ies = outer
                 .information_elements
                 .into_iter()

@@ -279,19 +279,26 @@ fn nas_pdu_contents(value: &[u8]) -> Result<(&[u8], usize), String> {
     Ok((&value[octets..end], octets))
 }
 
-fn pdu_session_nas_contents(ie: &NgapIe) -> Option<(&[u8], usize)> {
-    if !matches!(ie.id, 71 | 74) || ie.value.len() < 5 {
-        return None;
-    }
-    let (length, length_octets) = aper_length(&ie.value[3..]).ok()?;
-    let start = 3 + length_octets;
-    let end = start.checked_add(length)?;
-    let nas = ie.value.get(start..end)?;
-    matches!(
-        nas.first().copied(),
-        Some(decoder_nas::EPD_5GMM) | Some(decoder_nas::EPD_5GSM)
-    )
-    .then_some((nas, start))
+/// 0.8.0 (Analyzer 2.58.1, Sadok OIRAN-POLARIS #14 7454846903) — the
+/// NAS-PDU of every item of a PDU session list (71, 74, 64), with its offset
+/// in the IE value. Until 0.7.0, only the first item of 71 and 74.
+fn pdu_session_nas_contents(ie: &NgapIe) -> Vec<(&[u8], usize)> {
+    let with_s_nssai = match ie.id {
+        71 | 74 => true,
+        64 => false,
+        _ => return Vec::new(),
+    };
+    transfer::session_list_nas_pdus(&ie.value, with_s_nssai)
+        .into_iter()
+        .filter_map(|(start, length)| {
+            let nas = ie.value.get(start..start.checked_add(length)?)?;
+            matches!(
+                nas.first().copied(),
+                Some(decoder_nas::EPD_5GMM) | Some(decoder_nas::EPD_5GSM)
+            )
+            .then_some((nas, start))
+        })
+        .collect()
 }
 
 fn decode_allowed_nssai(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
@@ -1554,8 +1561,8 @@ impl ProtocolDecoder for NgapDecoder {
                             Ok((nas, offset)) => nas_pdus.push((nas, offset)),
                             Err(error) => errors.push(error),
                         }
-                    } else if let Some((nas, offset)) = pdu_session_nas_contents(ie) {
-                        nas_pdus.push((nas, offset));
+                    } else {
+                        nas_pdus.extend(pdu_session_nas_contents(ie));
                     }
                     let (value, ie_status, sensitive) = decode_ie(ie, input.pseudonym_key);
                     if matches!(
@@ -2287,9 +2294,8 @@ mod tests {
             value: vec![0x00, 0x40, 0x01, 0x04, 0x7e, 0x00, 0x44, 0x6f, 0xaa],
             known_name: Some("PDUSessionResourceSetupListSUReq"),
         };
-        let (nas, offset) = pdu_session_nas_contents(&ie).unwrap();
-        assert_eq!(offset, 4);
-        assert_eq!(nas, [0x7e, 0x00, 0x44, 0x6f]);
+        let found = pdu_session_nas_contents(&ie);
+        assert_eq!(found, vec![(&[0x7e, 0x00, 0x44, 0x6f][..], 4)]);
     }
 
     #[test]

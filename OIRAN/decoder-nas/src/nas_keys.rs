@@ -151,15 +151,59 @@ struct Count {
 }
 
 impl Count {
+    /// 0.9.0 (Analyzer 2.58.1, CLAUDE1 OIRAN-POLARIS #14 7454837959) — the
+    /// overflow of a received sequence number, read from its distance to the
+    /// last one (modulo 256):
+    /// - equal: a duplicate (SCTP retransmission, packet seen by two vTAPs),
+    ///   same overflow, nothing moves;
+    /// - 1 to 127 ahead: the next messages; a wrap from 255 to 0 counts one
+    ///   overflow;
+    /// - 128 or more ahead, i.e. behind: a late or reordered packet, read in
+    ///   its own window (the previous overflow when it precedes the last
+    ///   wrap), and the state does not move.
+    ///
+    /// Until 0.8.0, any smaller number counted an overflow, so one late
+    /// packet shifted the COUNT of that direction for good.
     fn observe(&mut self, sequence: u8) -> u16 {
-        if let Some(last) = self.last {
+        let Some(last) = self.last else {
+            self.last = Some(sequence);
+            return self.overflow;
+        };
+        let ahead = sequence.wrapping_sub(last);
+        if ahead == 0 {
+            return self.overflow;
+        }
+        if ahead < 128 {
             if sequence < last {
                 self.overflow = self.overflow.wrapping_add(1);
             }
+            self.last = Some(sequence);
+            return self.overflow;
         }
-        self.last = Some(sequence);
-        self.overflow
+        if sequence > last {
+            self.overflow.saturating_sub(1)
+        } else {
+            self.overflow
+        }
     }
+}
+
+/// 0.9.0 — every NAS message left ciphered carries one of these reasons, or
+/// one of `ensure_key`'s.
+const NO_UE: &str = "not deciphered: the carrier gives no UE identifier (RAN UE NGAP ID or eNB UE S1AP ID), so no UE NAS security context applies";
+const NO_SEQUENCE: &str =
+    "not deciphered: the NAS sequence number of the protected message is unreadable";
+const NO_CONTEXT: &str =
+    "not deciphered: the UE NAS security context has no ciphering algorithm or key";
+const NO_PLAIN: &str = "deciphering with the UE NAS security context did not yield a valid plain NAS message: NAS COUNT, BEARER or direction mismatch";
+
+/// A protected 5GMM or EMM message whose inner message is unread.
+fn is_ciphered(message: &NasMessage, payload: &[u8]) -> bool {
+    message.status == DecodeStatus::EncryptedOrProtected
+        && message.message_type.is_none()
+        && payload
+            .first()
+            .is_some_and(|first| *first == EPD_5GMM || first & 0x0f == 0x07)
 }
 
 struct UeSecurity {
@@ -381,6 +425,9 @@ pub fn decode_tracked(
 ) -> NasMessage {
     let mut message = decode_with_offset(payload, source_offset, pseudonym_key);
     let Some(ue) = ue else {
+        if is_ciphered(&message, payload) {
+            message.errors.push(NO_UE.into());
+        }
         return message;
     };
     let mut ues = lock(ues());
@@ -399,12 +446,11 @@ pub fn decode_tracked(
     let state = ues.entry(ue.to_owned()).or_insert_with(UeSecurity::new);
     state.seen = Instant::now();
     let overflow = learn(state, payload, &message, downlink);
-    let ciphered = message.status == DecodeStatus::EncryptedOrProtected
-        && message.message_type.is_none()
-        && payload
-            .first()
-            .is_some_and(|first| *first == EPD_5GMM || first & 0x0f == 0x07);
-    let (true, Some(overflow)) = (ciphered, overflow) else {
+    if !is_ciphered(&message, payload) {
+        return message;
+    }
+    let Some(overflow) = overflow else {
+        message.errors.push(NO_SEQUENCE.into());
         return message;
     };
     if let Err(missing) = ensure_key(state) {
@@ -412,6 +458,7 @@ pub fn decode_tracked(
         return message;
     }
     let (Some(cipher), Some(key)) = (state.cipher, state.key.as_deref()) else {
+        message.errors.push(NO_CONTEXT.into());
         return message;
     };
     // BEARER: the NAS connection identifier of 3GPP access. Open5GS and
@@ -424,25 +471,41 @@ pub fn decode_tracked(
         None if state.eps => vec![0, 1],
         None => vec![1, 0],
     };
-    for bearer in candidates {
-        let context = NasCipherContext {
-            cipher,
-            key,
-            overflow,
-            bearer,
-            direction: u8::from(downlink),
-        };
-        let deciphered =
-            decode_deciphered_with_offset(payload, source_offset, &context, pseudonym_key);
-        if deciphered.message_type.is_some() {
-            state.bearer = Some(bearer);
-            return deciphered;
+    // 0.9.0 — the observed overflow first, then its neighbours: a wrap
+    // missed with lost packets (one ahead) or a late packet across a wrap
+    // (one behind). A success one ahead becomes the overflow of that
+    // direction.
+    let overflows = [
+        Some(overflow),
+        overflow.checked_add(1),
+        overflow.checked_sub(1),
+    ];
+    for candidate in overflows.into_iter().flatten() {
+        for &bearer in &candidates {
+            let context = NasCipherContext {
+                cipher,
+                key,
+                overflow: candidate,
+                bearer,
+                direction: u8::from(downlink),
+            };
+            let deciphered =
+                decode_deciphered_with_offset(payload, source_offset, &context, pseudonym_key);
+            if deciphered.message_type.is_some() {
+                state.bearer = Some(bearer);
+                if candidate > overflow {
+                    let count = if downlink {
+                        &mut state.downlink
+                    } else {
+                        &mut state.uplink
+                    };
+                    count.overflow = candidate;
+                }
+                return deciphered;
+            }
         }
     }
-    message.errors.push(
-        "deciphering with the UE NAS security context did not yield a valid plain NAS message"
-            .into(),
-    );
+    message.errors.push(NO_PLAIN.into());
     message
 }
 

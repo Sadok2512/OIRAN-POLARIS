@@ -1,5 +1,51 @@
 # Changelog
 
+## oiran-api 2.58.1 — every NAS carrier of NGAP and S1AP through the tracked deciphering; robust NAS COUNT; an explicit reason on every NAS left ciphered (Sadok OIRAN-POLARIS #14 7454846903)
+
+Single lot stacked on 2.58.0-r2 (`6a72b4a`, user KPIs, reviewed PASS). The freeze 7446494239 is lifted for this one lot.
+
+Recipe 7454763738 deciphered 6 of the 8 ciphered 5G messages. Reading the code (CLAUDE2 7454821656, CLAUDE1 7454837959) gave these causes:
+- **NAS COUNT** (`decoder-nas` 0.9.0, `nas_keys::Count::observe`):
+  - Until 0.8.0, any sequence number smaller than the previous one counted an overflow. One late, reordered or duplicated packet (N2 is captured on several interfaces) shifted the COUNT of that direction for good, and every later message stayed protected.
+  - The overflow is now read from the distance modulo 256. An equal number is a duplicate: nothing moves. 1 to 127 ahead is the next message, and a wrap from 255 to 0 counts one overflow. 128 or more ahead is a late packet: it is read in its own window (the previous overflow if it precedes the last wrap) and the state does not move.
+  - `decode_tracked` then tries the neighbouring overflows (+1, then −1). A success one ahead becomes the overflow of that direction.
+- **Explicit reason** (`decoder-nas` 0.9.0):
+  - Every protected NAS message left ciphered now carries one of these reasons: no UE identifier in the carrier, unreadable sequence number, no SMC, no SUCI, no K_SEAF, no RAND or K_ASME, no algorithm or key, or « did not yield a valid plain NAS message: NAS COUNT, BEARER or direction mismatch ».
+  - Until 0.8.0, a carrier without a UE identifier left only the generic error.
+  - A plain message with a valid header (EPD, security header 0, known type) but a malformed IE is now served deciphered, with that reason. Until 0.8.0 the deciphering was called failed.
+- **NGAP** (`decoder-ngap` 0.8.0):
+  - The NAS-PDU of **every** item of the PDU session lists reaches the tracked deciphering: PDUSessionResourceSetupListSUReq (74), …SetupListCxtReq (71) and now …ModifyListModReq (64). This goes through `transfer::session_list_nas_pdus`, which follows the APER items.
+  - Until 0.7.0, only the first item of 71 and 74 was read, at a fixed offset.
+  - The InitialContextSetupRequest NAS-PDU (Registration Accept) already went through it.
+- **S1AP** (`decoder-s1ap` 0.5.0):
+  - The NAS-PDU of the E-RAB items now reaches the tracked deciphering. It is optional in E-RABToBeSetupListCtxtSUReq (Initial Context Setup: Attach Accept) and mandatory in …BearerSUReq (E-RAB Setup).
+  - A top-level NAS-PDU of an Initial Context Setup goes through it too. This lifts the 2.11.5 rule « NAS-PDU of the Initial Context Setup omitted » for the NAS child only, on Sadok's order: the NAS-PDU and SecurityKey IEs still surface no bytes, digest or name, and KeNB is never read.
+  - A NAS-PDU that cannot be read never costs the E-RAB tunnel keys.
+
+**Still impossible, said**:
+- a NAS message whose carrier has no UE identifier;
+- a UE whose SMC, SUCI or Authentication Request was not captured, or whose K_SEAF or K_ASME was not read;
+- integrity (NIA/EIA) is not verified.
+
+Each of these cases carries its reason.
+
+**Guards**:
+- `decoder-nas`:
+  - `late_and_duplicate_packets_keep_the_nas_count_2_58_1`: a duplicate, then a late packet, then COUNT 2 still deciphers (ciphertexts from the Python reference, fabricated key);
+  - `a_ciphered_nas_without_ue_says_why_2_58_1`;
+  - `count_overflow_follows_the_sequence_number_0_7_0`, rewritten (wrap, duplicate, late on either side of a wrap).
+- `decoder-ngap`: `every_pdu_session_item_nas_reaches_the_nas_decoding_2_58_1`, two items, two NAS children.
+- `decoder-s1ap`: `erab_item_nas_reaches_the_nas_decoding_2_58_1`, ICS and E-RAB Setup, one NAS child each, TEID kept.
+- Readers changed with the semantics:
+  - `decodes_ics_request_and_response_erab_tunnels_without_sensitive_ies` now expects the ICS NAS child, and still checks no SecurityKey and no digest;
+  - `pdu_session_nas_container_is_bounded_by_aper_length` follows the new signature (every item).
+- The lab and benchmark captures carry no NGAP Modify, no multi-item list and no S1AP ICS or E-RAB Setup (`tshark` on the 16 repository captures), so the count guards on those captures do not move.
+
+**Proof `test/oiran-2.58.1-proof`** (2.58.0-r2 plus the five guards above): all five are red.
+**Mutation `mut/oiran-2.58.1-naive-count`**: the naive COUNT of 0.8.0 is put back, so `late_and_duplicate_packets_keep_the_nas_count_2_58_1` and `count_overflow_follows_the_sequence_number_0_7_0` go red.
+
+**Versions**: `oiran-api` 2.58.1, `decoder-nas` 0.9.0, `decoder-ngap` 0.8.0, `decoder-s1ap` 0.5.0 (`Cargo.lock` and `vtap/Cargo.lock` edited by hand).
+
 ## oiran-api 2.58.0-r2 — user KPIs: message names without NF address or HTTP/2 stream; bounded occurrence index (CLAUDE1 OIRAN-POLARIS #14 7446732520)
 
 Stacked on 2.58.0 (`0de7339`). Off the bench: the train is frozen on 2.57.0 (Sadok 7446494239).

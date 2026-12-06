@@ -57,6 +57,12 @@ struct ErabTunnel {
     /// QCI d'un élément demandé (`E-RABLevelQoSParameters`, TS 36.413
     /// §9.2.1.15) ; `None` pour une réponse.
     qci: Option<u8>,
+    /// 0.5.0 (Analyzer 2.58.1, Sadok OIRAN-POLARIS #14 7454846903) — the
+    /// item's NAS-PDU (Attach Accept, Activate Default/Dedicated EPS Bearer
+    /// Context Request) as `(start, length)` in the list IE value. It is only
+    /// handed to `decoder_nas::nas_keys::decode_tracked`: never hashed, copied
+    /// or published as an IE.
+    nas_pdu: Option<(usize, usize)>,
 }
 
 /// Minimal aligned-PER reader for the four E-RAB list types decoded below.
@@ -117,11 +123,12 @@ impl<'a> AperBits<'a> {
 }
 
 fn decode_erab_list(id: u16, value: &[u8]) -> Result<Vec<ErabTunnel>, String> {
-    let (expected_item_id, request_with_qos, nas_optional) = match id {
-        24 => (52, true, true),  // E-RABToBeSetupListCtxtSUReq
-        51 => (50, false, false), // E-RABSetupListCtxtSURes
-        16 => (17, true, false), // E-RABToBeSetupListBearerSUReq
-        28 => (39, false, false), // E-RABSetupListBearerSURes
+    // (item id, QoS present, NAS-PDU optional, NAS-PDU mandatory).
+    let (expected_item_id, request_with_qos, nas_optional, nas_mandatory) = match id {
+        24 => (52, true, true, false),   // E-RABToBeSetupListCtxtSUReq
+        51 => (50, false, false, false), // E-RABSetupListCtxtSURes
+        16 => (17, true, false, true),   // E-RABToBeSetupListBearerSUReq
+        28 => (39, false, false, false), // E-RABSetupListBearerSURes
         _ => return Err(format!("S1AP IE {id} is not an E-RAB setup list")),
     };
     let mut bits = AperBits::new(value);
@@ -141,7 +148,12 @@ fn decode_erab_list(id: u16, value: &[u8]) -> Result<Vec<ErabTunnel>, String> {
         }
         bits.align();
         let item = bits.read_open_type()?;
-        tunnels.push(decode_erab_item(item, request_with_qos, nas_optional)?);
+        let item_start = item.as_ptr() as usize - value.as_ptr() as usize;
+        let mut tunnel = decode_erab_item(item, request_with_qos, nas_optional, nas_mandatory)?;
+        tunnel.nas_pdu = tunnel
+            .nas_pdu
+            .map(|(start, length)| (item_start + start, length));
+        tunnels.push(tunnel);
     }
     Ok(tunnels)
 }
@@ -150,6 +162,7 @@ fn decode_erab_item(
     value: &[u8],
     request_with_qos: bool,
     nas_optional: bool,
+    nas_mandatory: bool,
 ) -> Result<ErabTunnel, String> {
     let mut bits = AperBits::new(value);
     if bits.read_bit()? {
@@ -176,14 +189,24 @@ fn decode_erab_item(
         return Err("E-RAB GTP-TEID is zero".into());
     }
 
-    // The optional/mandatory NAS-PDU follows GTP-TEID. It is intentionally
-    // not decoded, hashed, copied or returned by this function.
-    let _ = nas_present;
+    // 0.5.0 (Analyzer 2.58.1, Sadok OIRAN-POLARIS #14 7454846903) — the
+    // NAS-PDU follows GTP-TEID: only its position is returned, for the
+    // tracked NAS deciphering. A mandatory NAS-PDU is read when octets remain.
+    let read_nas = nas_present || (nas_mandatory && bits.bit.div_ceil(8) < value.len());
+    // A NAS-PDU that cannot be read never costs the tunnel keys.
+    let nas_pdu = if read_nas {
+        bits.read_open_type()
+            .ok()
+            .map(|nas| (nas.as_ptr() as usize - value.as_ptr() as usize, nas.len()))
+    } else {
+        None
+    };
     Ok(ErabTunnel {
         erab_id,
         transport_layer_address,
         teid,
         qci,
+        nas_pdu,
     })
 }
 
@@ -800,9 +823,19 @@ impl ProtocolDecoder for S1apDecoder {
                 let mut nas_pdus: Vec<(&[u8], usize)> = Vec::new();
                 for ie in &pdu.ies {
                     // Initial Context Setup can carry both a top-level
-                    // SecurityKey (KeNB) and NAS-PDU. Neither is exported in
-                    // any form: no bytes, digest, length marker or NAS child.
+                    // SecurityKey (KeNB) and NAS-PDU. Neither IE is exported
+                    // in any form: no bytes, digest or length marker.
+                    // 0.5.0 (Analyzer 2.58.1, Sadok OIRAN-POLARIS #14
+                    // 7454846903) — the NAS-PDU still goes to the tracked
+                    // NAS deciphering, as on every other carrier; KeNB is
+                    // never read.
                     if pdu.procedure_code == 9 && matches!(ie.id, 26 | 73) {
+                        if ie.id == 26 {
+                            match nas_pdu_contents(&ie.value) {
+                                Ok((nas, offset)) => nas_pdus.push((nas, offset)),
+                                Err(error) => errors.push(error),
+                            }
+                        }
                         continue;
                     }
                     if ie.id == 26 {
@@ -815,6 +848,15 @@ impl ProtocolDecoder for S1apDecoder {
                     let (value, ie_status, sensitive) = if erab_list {
                         match decode_erab_list(ie.id, &ie.value) {
                             Ok(tunnels) => {
+                                // 0.5.0 — each item's NAS-PDU, for the
+                                // tracked NAS deciphering.
+                                for (start, length) in
+                                    tunnels.iter().filter_map(|tunnel| tunnel.nas_pdu)
+                                {
+                                    if let Some(nas) = ie.value.get(start..start + length) {
+                                        nas_pdus.push((nas, start));
+                                    }
+                                }
                                 for tunnel in &tunnels {
                                     for (name, value) in [
                                         ("erab_id", tunnel.erab_id.to_string()),
@@ -1584,14 +1626,23 @@ mod tests {
         let (packets, timestamp) = fixtures();
         let key = PseudonymKey::from_bytes([0x11; 32]);
 
-        for (bytes, src, dst, address, teid) in [
-            (&request, "MME", "eNB", "10.77.11.13", "0x00007804"),
-            (&response, "eNB", "MME", "10.77.11.20", "0x00000001"),
+        // 0.5.0 (Analyzer 2.58.1, Sadok OIRAN-POLARIS #14 7454846903) — the
+        // request's NAS-PDU now reaches the tracked NAS deciphering and
+        // emits one NAS child; the NAS-PDU and SecurityKey IEs themselves
+        // still surface no bytes, digest or name.
+        for (bytes, src, dst, address, teid, events) in [
+            (&request, "MME", "eNB", "10.77.11.13", "0x00007804", 2),
+            (&response, "eNB", "MME", "10.77.11.20", "0x00000001", 1),
         ] {
             let input = synthetic_input(bytes, &packets, &timestamp, &key, src, dst);
             let output = S1apDecoder.decode(&input);
             assert_eq!(output.status, DecodeStatus::Decoded);
-            assert_eq!(output.events.len(), 1, "ICS must not emit a NAS child");
+            assert_eq!(output.events.len(), events, "ICS NAS child");
+            for child in &output.events {
+                let json = child.to_json();
+                assert!(!json.contains("SecurityKey"));
+                assert!(!json.contains(&sha256_hex(&security_key)));
+            }
             let event = &output.events[0];
             assert_eq!(
                 event

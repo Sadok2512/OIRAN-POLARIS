@@ -1254,6 +1254,52 @@ fn decode_s_nssai(reader: &mut AperReader<'_>, errors: &mut Vec<String>) -> SNss
     SNssai { sst, sd }
 }
 
+/// 0.8.0 (Analyzer 2.58.1, Sadok OIRAN-POLARIS #14 7454846903) — the
+/// `(start, length)` of the NAS-PDU of **every** item of a PDU session list
+/// whose items read `pDUSessionID, NAS-PDU OPTIONAL, [S-NSSAI,] transfer`:
+/// PDUSessionResourceSetupListSUReq (74) and …SetupListCxtReq (71) with an
+/// S-NSSAI, PDUSessionResourceModifyListModReq (64) without. Until 0.7.0
+/// only the first item's NAS-PDU was read. The walk stops at the first item
+/// it cannot read, or after an item carrying iE-Extensions (not skipped).
+pub fn session_list_nas_pdus(bytes: &[u8], with_s_nssai: bool) -> Vec<(usize, usize)> {
+    let mut reader = AperReader::new(bytes);
+    let mut found = Vec::new();
+    let Ok(last) = reader.read_constrained_whole(256) else {
+        return found;
+    };
+    let mut errors = Vec::new();
+    for _ in 0..=last {
+        let (Ok(extended), Ok(has_nas_pdu), Ok(has_ie_ext)) =
+            (reader.read_bit(), reader.read_bit(), reader.read_bit())
+        else {
+            break;
+        };
+        if reader.read_constrained_whole(256).is_err() {
+            break;
+        }
+        if has_nas_pdu {
+            let Ok(length) = reader.read_length_determinant() else {
+                break;
+            };
+            let start = reader.position() / 8;
+            if reader.read_octets(length).is_err() {
+                break;
+            }
+            found.push((start, length));
+        }
+        if with_s_nssai {
+            decode_s_nssai(&mut reader, &mut errors);
+        }
+        let Ok(length) = reader.read_length_determinant() else {
+            break;
+        };
+        if reader.read_octets(length).is_err() || extended || has_ie_ext {
+            break;
+        }
+    }
+    found
+}
+
 pub fn decode_pdu_session_resource_setup_list_su_req(bytes: &[u8]) -> ListSUReq {
     let mut reader = AperReader::new(bytes);
     let mut list = ListSUReq::default();
