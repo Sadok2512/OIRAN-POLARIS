@@ -14253,6 +14253,35 @@ mod tests {
         ))
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // 2.59.3-r1 (CLAUDE1 OIRAN-POLARIS #14 7467383262 §1) — 10 tentatives
+        // fausses lancées en même temps par le routeur : au plus 5 vérifiées
+        // (401), les autres 429.
+        let tasks: Vec<_> = (0..10)
+            .map(|_| {
+                let app = app.clone();
+                let request = call(
+                    "POST",
+                    "/api/v1/auth/login",
+                    None,
+                    false,
+                    json!({"login": "parallel", "password": "wrong-password-xx"}),
+                );
+                tokio::spawn(async move { app.oneshot(request).await.unwrap().status() })
+            })
+            .collect();
+        let mut verified = 0;
+        for task in tasks {
+            let status = task.await.unwrap();
+            assert!(
+                matches!(
+                    status,
+                    StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS
+                ),
+                "{status}"
+            );
+            verified += usize::from(status == StatusCode::UNAUTHORIZED);
+        }
+        assert!(verified <= user_accounts::MAX_LOGIN_FAILURES, "{verified}");
         // Aucune route ne sert les fichiers de comptes ni de sessions.
         for path in [
             "/users.json",
