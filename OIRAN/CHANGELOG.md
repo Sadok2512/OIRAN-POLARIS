@@ -1,5 +1,29 @@
 # Changelog
 
+## oiran-api 2.59.2 — subscriber identities in clear on every screen, next to the pseudonym, for display only (Sadok OIRAN-POLARIS #14 7465558493 ; design CLAUDE1 7464787602 and 7465582970)
+
+- **Rule from Sadok (06/12)**, which replaces the 14/11 rule for display: IMSI / SUPI, MSISDN / GPSI, IMEI / IMEISV / PEI and TMSI / GUTI are shown in clear on every screen.
+- **Implementation** (`cleartext_display.rs`):
+  - The clear value is read **in memory** from the root-only vault (`identity_vault`), at the moment a screen response is served.
+  - It is **added next to** the pseudonym, never in its place. Search, filters, correlation and live keys still use the pseudonyms.
+  - `identities` summaries (`/sessions`, `/sessions/filter`, `/sessions/:id`, `/sessions/:id/identities`) gain `imei_cleartext`, `msisdn_cleartext`, `tmsi_cleartext`, `s_tmsi_cleartext` and `m_tmsi_cleartext`, plus `imsi_cleartext` when it was empty.
+  - Trees and events (`/sessions/:id/events`, `/sessions/:id/callflow`, `/sessions/:id/identities`, and the Live Trace stream) gain `cleartext` next to every `value` that is a known pseudonym. The value is the bare digits or hexadecimal, with no `imsi-` / `msisdn-` prefix. It is added **after** `sanitize_value`.
+  - **Live Trace**: only the traced subscriber's identities are mapped (vault `for_subscribers`). Other subscribers stay masked as in 2.21.144.
+  - Switch: `OIRAN_DISPLAY_CLEARTEXT_IDENTITIES=0` turns it off without any data change. It is on by default.
+- **Unchanged**:
+  - the published dataset (pseudonyms only);
+  - the `/sessions` row cache, read **before** the clear is added, so the clear is never cached;
+  - exports, snapshots, logs, `route_metrics` and errors;
+  - saved queries and dashboards still refuse any identity;
+  - keys (K, OPc, XRES, session keys);
+  - the reporting channel (classes and counts).
+- **Guards**:
+  - `cleartext_is_added_next_to_the_pseudonym_2_59_2`;
+  - `cleartext_is_added_only_by_screen_routes_2_59_2` (symmetric guard: in production code, `cleartext_display::` is called only from the listed screen routes, and the module neither logs nor writes);
+  - `sessions_list_exposes_cleartext_imsi_when_vault_stores_it`, now with IMEI and MSISDN in clear next to their pseudonym (it replaces the 14/11 assertion);
+  - 2.36.1, 2.37.1 and 2.37.2 still check that no clear value appears **outside** the `*_cleartext` and `cleartext` fields (`without_cleartext`), and that the pseudonyms served are unchanged.
+- **Versions**: `oiran-api` 2.59.2.
+
 ## oiran-api 2.59.1, decoder-nas 0.9.3 — Live Trace deciphers NAS through the ingestion's scope, read and never written (Sadok OIRAN-POLARIS #14 7465572764 ; CLAUDE2 7465051232 ; design CLAUDE1 7465582970)
 
 - **Before**: the live reader decoded each ring segment and each interface in its own NAS scope, isolated and purged.

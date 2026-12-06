@@ -22,6 +22,7 @@ mod n3_epoch_index;
 mod polaris_config;
 mod probe_registry;
 mod read_time_patch;
+mod cleartext_display;
 mod release_class;
 mod saved_queries;
 mod session_catalog;
@@ -6894,6 +6895,8 @@ fn decorate_live_list_row(
             fill_missing_identities(&mut identities, &events_identities);
         }
         close_identities(&state, &mut identities);
+        // 2.59.2 (Sadok #14 7465558493) — le clair à côté du pseudonyme.
+        cleartext_display::decorate_identities(&state, &key.0, session_id, &mut identities);
         object.insert("identities".into(), identities);
         // 2.21.168 — l'état de lecture des identités, pour ne jamais lire un vide comme « non observé ».
         object.insert(
@@ -7137,6 +7140,7 @@ fn decorate_reference_row(
     let mut identities = identity_summary_for_session(state, &key.0, &key.1);
     merge_sbi_identities(&mut identities, &flow.events);
     close_identities(state, &mut identities);
+    cleartext_display::decorate_identities(state, &key.0, &key.1, &mut identities);
     summary["identities"] = identities;
     summary["identities_status"] = identities_status_for_key(state, &key);
 }
@@ -7145,6 +7149,7 @@ fn decorate_lte_row(state: &AppState, dataset_id: &str, session_id: &str, summar
     count_sessions_decorated_rows(1);
     let mut identities = identity_summary_for_session(state, dataset_id, session_id);
     close_identities(state, &mut identities);
+    cleartext_display::decorate_identities(state, dataset_id, session_id, &mut identities);
     summary["identities"] = identities;
 }
 
@@ -7517,6 +7522,7 @@ fn insert_list_identities(
         merge_sbi_identities(&mut identities, events);
     }
     close_identities(state, &mut identities);
+    cleartext_display::decorate_identities(state, &key.0, &key.1, &mut identities);
     if let Some(object) = summary.as_object_mut() {
         object.insert("identities".into(), identities);
         // 2.21.168 — l'état de lecture des identités, pour ne jamais lire un vide comme « non observé ».
@@ -8140,6 +8146,7 @@ fn sessions_filter_blocking(
             fill_missing_identities(&mut identities, &events_identities);
         }
         close_identities(&state, &mut identities);
+        cleartext_display::decorate_identities(&state, &key.0, session_id, &mut identities);
         summary["identities"] = identities;
         summary["identities_status"] = identities_status_for_key(&state, key);
         summary
@@ -11038,6 +11045,11 @@ async fn session_identities(
                     .unwrap_or_default();
             let mut bundle = identity_bundle(observations, &events_owned);
             close_identities(&state, &mut bundle);
+            // 2.59.2 (Sadok #14 7465558493) — le clair à côté du pseudonyme.
+            if let Some(clear) = cleartext_display::for_session(&state, &owner.dataset_id, &id) {
+                cleartext_display::add_to_identities(&mut bundle, &clear);
+                cleartext_display::annotate(&mut bundle, &clear);
+            }
             let mut response = Json(json!({
                 "data": bundle,
                 "meta": {
@@ -11291,6 +11303,13 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
     read_time_patch::normalize_legacy_probe_ids(&mut items, &registered_probe_ids(state));
     filter_events(&mut items, query);
     sanitize_all(&mut items);
+    // 2.59.2 (Sadok #14 7465558493) — après le nettoyage : `cleartext` à
+    // côté de chaque pseudonyme connu du coffre pour cette session.
+    if let Some(clear) = cleartext_display::for_session(state, &owner.dataset_id, id) {
+        for item in items.iter_mut() {
+            cleartext_display::annotate(item, &clear);
+        }
+    }
     let Json(mut response) = paginated_with_patch_status(items, query, patch_status);
     response["meta"]["pfcp_siblings_rejected_seid"] = json!(pfcp_counts.rejected_seid);
     if query.dataset_id.is_some() {
@@ -11674,6 +11693,10 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
                 value["dataset_id"] = json!(owner.dataset_id);
             }
             sanitize_value(&mut value);
+            // 2.59.2 (Sadok #14 7465558493) — après le nettoyage.
+            if let Some(clear) = cleartext_display::for_session(state, &owner.dataset_id, id) {
+                cleartext_display::annotate(&mut value, &clear);
+            }
             ok(value).into_response()
         }
         Ok(None) => api_error(

@@ -209,6 +209,29 @@ impl IdentityVault {
             .collect())
     }
 
+    /// 2.59.2 (Sadok OIRAN-POLARIS #14 7465558493) — les observations d'un
+    /// abonné (tracé en Live), par son pseudonyme d'abonné.
+    pub fn for_subscribers(
+        &self,
+        pseudonyms: &BTreeSet<String>,
+    ) -> Result<Vec<IdentityObservation>, String> {
+        let document = self
+            .document
+            .read()
+            .map_err(|_| "identity vault lock poisoned")?;
+        Ok(document
+            .observations
+            .iter()
+            .filter(|observation| {
+                observation
+                    .subscriber_pseudonym
+                    .as_ref()
+                    .is_some_and(|pseudonym| pseudonyms.contains(pseudonym))
+            })
+            .cloned()
+            .collect())
+    }
+
     pub fn unattributed_observations(&self) -> usize {
         self.document
             .read()

@@ -5338,7 +5338,7 @@ pub(crate) async fn stream(
                 .and_then(|v| v.parse::<u64>().ok())
         })
         .unwrap_or(0);
-    let (replay, cutoff_id, rx) = {
+    let (replay, cutoff_id, rx, traced) = {
         let traces = state.inner.live_traces.traces.lock().unwrap();
         let Some(s) = traces.get(&id) else {
             return api_error(
@@ -5373,8 +5373,16 @@ pub(crate) async fn stream(
             .collect::<Vec<_>>();
         replay.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
         let cutoff_id = replay.iter().map(|e| e.id).max().unwrap_or(after);
-        (replay, cutoff_id, s.tx.subscribe())
+        (
+            replay,
+            cutoff_id,
+            s.tx.subscribe(),
+            s.trace.subscriber_pseudonyms.clone(),
+        )
     };
+    // 2.59.2 (Sadok OIRAN-POLARIS #14 7465558493) — le clair de l'abonné
+    // tracé seulement, lu dans le coffre à l'ouverture du flux, en mémoire.
+    let clear = std::sync::Arc::new(crate::cleartext_display::for_subscribers(&state, &traced));
     let replay_stream = tokio_stream::iter(replay.into_iter().map(Ok));
     let live = BroadcastStream::new(rx)
         .filter_map(|v| v.ok())
@@ -5382,12 +5390,16 @@ pub(crate) async fn stream(
         .map(Ok);
     let output = replay_stream
         .chain(live)
-        .map(|item: Result<BufferedEvent, Infallible>| {
+        .map(move |item: Result<BufferedEvent, Infallible>| {
             item.map(|e| {
+                let mut payload = e.payload;
+                if let Some(clear) = clear.as_ref() {
+                    crate::cleartext_display::annotate(&mut payload, clear);
+                }
                 Event::default()
                     .id(e.id.to_string())
                     .event(e.kind)
-                    .json_data(e.payload)
+                    .json_data(payload)
                     .unwrap()
             })
         });
