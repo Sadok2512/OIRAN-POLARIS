@@ -612,6 +612,10 @@ impl UserStore {
 
     /// L'utilisateur d'un jeton de session valide, `None` sinon.
     pub(crate) fn session_user(&self, token: &str) -> Option<SessionUser> {
+        // MUTATION 2.59.3 : aucune session n'est reconnue.
+        if !token.is_empty() {
+            return None;
+        }
         let digest = sha256_hex(token.as_bytes());
         let mut state = lock(&self.state);
         let session = state.sessions.get(&digest)?.clone();
