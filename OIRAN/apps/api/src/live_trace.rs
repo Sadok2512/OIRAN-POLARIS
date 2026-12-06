@@ -4261,6 +4261,11 @@ pub(crate) fn close_reader_session(
     events
 }
 
+/// 2.59.1 (Sadok OIRAN-POLARIS #14 7465572764) — le scope NAS du lecteur
+/// live : distinct de celui de l'ingestion, qu'il lit sans l'écrire
+/// (`decoder_nas::nas_keys::read_through_scope`).
+pub(crate) const LIVE_TRACE_NAS_SCOPE: &str = "live-trace-reader";
+
 /// Configuration de décodage d'un segment du ring dumpcap.
 fn ring_decode_config(path: &std::path::Path, interface: &str) -> oiran_decode::DecodeConfig {
     oiran_decode::DecodeConfig {
@@ -4777,6 +4782,9 @@ pub(crate) fn start_reader(state: AppState) {
                         .live_traces
                         .reader_running
                         .store(false, Ordering::SeqCst);
+                    // 2.59.1 — le lecteur s'arrête : ses contextes NAS et
+                    // ses clés lues en direct sont effacés.
+                    decoder_nas::nas_keys::purge_scope_of(LIVE_TRACE_NAS_SCOPE);
                     break;
                 }
             }
@@ -4791,7 +4799,21 @@ pub(crate) fn start_reader(state: AppState) {
                 let mut dirs = ring_dirs;
                 let catchup = !initial_catchup_done;
                 let pass_started = std::time::Instant::now();
+                // 2.59.1 (Sadok OIRAN-POLARIS #14 7465572764) — le scope NAS
+                // de l'ingestion locale, lu sans être écrit.
+                let ingestion_scope = state
+                    .inner
+                    .capture_manager
+                    .local_continuous_worker()
+                    .capture_id;
                 (file_state, reader_sessions, ring_dirs) = tokio::task::spawn_blocking(move || {
+                    // 2.59.1 — le lecteur décode dans son propre scope NAS,
+                    // commun à ses plans et segments, et lit à travers celui
+                    // de l'ingestion : un UE attaché avant la trace est
+                    // déchiffré en direct (K_SEAF, K_ASME, contexte copié).
+                    let _nas_scope = oiran_decode::nas_service_scope(LIVE_TRACE_NAS_SCOPE);
+                    let _nas_read_through =
+                        decoder_nas::nas_keys::read_through_scope(&ingestion_scope);
                     let key = match event_schema::PseudonymKey::load_or_generate(
                         &event_schema::PseudonymKey::resolve_default_path(),
                     ) {

@@ -74,6 +74,39 @@ const SCOPE_SEPARATOR: char = '\u{1f}';
 thread_local! {
     static SERVICE_SCOPE: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     static CAPTURE_SCOPE: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    static READ_THROUGH_SCOPE: std::cell::RefCell<Option<String>> =
+        std::cell::RefCell::new(None);
+}
+
+/// 0.9.3 (Analyzer 2.59.1, Sadok OIRAN-POLARIS #14 7465572764, CLAUDE2
+/// 7465051232) — a scope read, never written, when the current scope lacks
+/// a key or a UE context: Live Trace decodes in its own scope and reads
+/// through to the ingestion's (`continuous-<probe>`), so a UE attached
+/// before the trace is deciphered live. Its K_SEAF and K_ASME are read in
+/// place; its UE context is copied (without the derived key, derived again
+/// in the current scope) at the first message of that UE, and then evolves
+/// in the current scope only: the ingestion's COUNTs never move.
+pub struct ReadThroughGuard {
+    previous: Option<String>,
+}
+
+impl Drop for ReadThroughGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        READ_THROUGH_SCOPE.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+/// Reads through to `scope` for the current thread until the guard drops.
+pub fn read_through_scope(scope: &str) -> ReadThroughGuard {
+    let previous = READ_THROUGH_SCOPE.with(|cell| cell.borrow_mut().replace(scope.to_owned()));
+    ReadThroughGuard { previous }
+}
+
+fn read_through() -> Option<String> {
+    READ_THROUGH_SCOPE
+        .with(|cell| cell.borrow().clone())
+        .filter(|scope| *scope != current_scope())
 }
 
 /// Restores the previous scope of its kind when dropped (and purges a
@@ -362,6 +395,27 @@ impl UeSecurity {
     }
 }
 
+/// 0.9.3 — the copy of a UE context read through (`read_through_scope`):
+/// everything but the derived key.
+fn inherited_context(from: &UeSecurity) -> UeSecurity {
+    let count = |count: &Count| Count {
+        overflow: count.overflow,
+        last: count.last,
+    };
+    UeSecurity {
+        subscriber: from.subscriber.clone(),
+        abba: from.abba.clone(),
+        cipher: from.cipher,
+        key: None,
+        bearer: from.bearer,
+        eps: from.eps,
+        rand: from.rand,
+        uplink: count(&from.uplink),
+        downlink: count(&from.downlink),
+        seen: Instant::now(),
+    }
+}
+
 fn ues() -> &'static Mutex<HashMap<String, UeSecurity>> {
     static UES: OnceLock<Mutex<HashMap<String, UeSecurity>>> = OnceLock::new();
     UES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -510,7 +564,10 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
             );
         };
         let vault = lock(asme_vault());
-        let Some(entry) = vault.get(&(current_scope(), rand)) else {
+        let entry = vault
+            .get(&(current_scope(), rand))
+            .or_else(|| read_through().and_then(|scope| vault.get(&(scope, rand))));
+        let Some(entry) = entry else {
             return Err("no K_ASME read in an S6a AIA for this RAND");
         };
         state.key = Some(k_nas_enc_eps_boxed(&entry.k_asme, cipher));
@@ -520,7 +577,10 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
         return Err("no SUCI (null scheme) seen for this UE: its K_SEAF cannot be found");
     };
     let vault = lock(vault());
-    let Some(entry) = vault.get(&scoped(&current_scope(), subscriber)) else {
+    let entry = vault
+        .get(&scoped(&current_scope(), subscriber))
+        .or_else(|| read_through().and_then(|scope| vault.get(&scoped(&scope, subscriber))));
+    let Some(entry) = entry else {
         return Err("no K_SEAF read on the SBI for this subscriber");
     };
     let Ok(supi) = std::str::from_utf8(&entry.supi.0) else {
@@ -550,9 +610,19 @@ pub fn decode_tracked(
         }
         return message;
     };
+    let carrier = ue;
     let ue = scoped(&current_scope(), ue);
     let ue = ue.as_str();
     let mut ues = lock(ues());
+    if !ues.contains_key(ue) {
+        // 0.9.3 — a UE known only in the read-through scope: its context is
+        // copied, never shared.
+        let inherited = read_through()
+            .and_then(|scope| ues.get(&scoped(&scope, carrier)).map(inherited_context));
+        if let Some(context) = inherited {
+            ues.insert(ue.to_owned(), context);
+        }
+    }
     if !ues.contains_key(ue) {
         ues.retain(|_, state| state.seen.elapsed() < UE_TTL);
         if ues.len() >= UE_CAPACITY {
@@ -1001,6 +1071,84 @@ mod tests {
             "Configuration Update Command",
             "service"
         );
+    }
+
+    /// 0.9.3 (Analyzer 2.59.1, Sadok OIRAN-POLARIS #14 7465572764) — Live
+    /// Trace reads through to the ingestion's scope: the K_SEAF read on SBI
+    /// and the Security Mode Command seen by the ingestion (UE attached
+    /// before the trace) decipher, in the live scope and in another segment,
+    /// the ciphered uplink that follows. Without the read-through it stays
+    /// protected; the ingestion's context does not move.
+    #[test]
+    fn live_trace_reads_through_the_ingestion_scope_2_59_1() {
+        let key = PseudonymKey::from_bytes([0x2f; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        let carrier = "10.0.0.1|2.59.1-live";
+        let ue = Some(carrier);
+        let ingestion = "continuous-ingestion-2.59.1";
+        {
+            let _service = service_scope(ingestion);
+            {
+                let _sbi = capture_scope("sha256:sbi-segment-2.59.1");
+                store_k_seaf(&subscriber, &k_seaf(), SUPI);
+            }
+            let _n2 = capture_scope("sha256:n2-segment-2.59.1-a");
+            decode_tracked(ue, false, &registration_request(), 0, &key);
+            decode_tracked(ue, true, &AUTHENTICATION_REQUEST, 0, &key);
+            decode_tracked(ue, true, &SECURITY_MODE_COMMAND, 0, &key);
+        }
+        // Registration Complete (7e0043), uplink NAS COUNT 0, BEARER 1,
+        // 128-NEA2 under the K_NASenc of the fabricated K_SEAF.
+        let mut plain = [0x7e, 0x00, 0x43];
+        let k_amf = crate::nas_crypto::k_amf_from_k_seaf(
+            &crate::nas_crypto::SessionKey::from_bytes(k_seaf()),
+            std::str::from_utf8(SUPI).unwrap(),
+            &[0x00, 0x00],
+        );
+        let nas_key = crate::nas_crypto::k_nas_enc_5g(&k_amf, crate::nas_crypto::NasCipher::Nea2);
+        crate::nas_crypto::nas_decipher(
+            crate::nas_crypto::NasCipher::Nea2,
+            &nas_key,
+            0,
+            1,
+            0,
+            &mut plain,
+        );
+        let mut uplink = vec![0x7e, 0x02, 0x11, 0x22, 0x33, 0x44, 0x00];
+        uplink.extend(plain);
+        {
+            let _alone = service_scope("live-trace-2.59.1-alone");
+            let protected = decode_tracked(ue, false, &uplink, 0, &key);
+            assert_eq!(protected.message_name, "Protected 5GMM message");
+        }
+        {
+            let _live = service_scope("live-trace-2.59.1");
+            let _through = read_through_scope(ingestion);
+            let _n2 = capture_scope("sha256:n2-segment-2.59.1-b");
+            let message = decode_tracked(ue, false, &uplink, 0, &key);
+            assert_eq!(message.message_name, "Registration Complete");
+            assert!(message
+                .identifiers
+                .iter()
+                .any(|value| value.name == "nas_ciphering" && value.value == "deciphered"));
+        }
+        // CLAUDE1 7465582970 — the live decoding wrote nothing in the
+        // ingestion's context: its uplink COUNT is untouched, and the
+        // ingestion still deciphers the same uplink itself.
+        let untouched = lock(ues())[&scoped(ingestion, carrier)]
+            .uplink
+            .last
+            .is_none();
+        assert!(untouched, "the ingestion's COUNT moved");
+        {
+            let _service = service_scope(ingestion);
+            let _n2 = capture_scope("sha256:n2-segment-2.59.1-c");
+            let message = decode_tracked(ue, false, &uplink, 0, &key);
+            assert_eq!(message.message_name, "Registration Complete", "ingestion");
+        }
+        for scope in [ingestion, "live-trace-2.59.1", "live-trace-2.59.1-alone"] {
+            purge_scope_of(scope);
+        }
     }
 
     /// Sadok 7435550412 — the production part of this file has no output,

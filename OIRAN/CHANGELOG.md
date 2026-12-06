@@ -1,5 +1,25 @@
 # Changelog
 
+## oiran-api 2.59.1, decoder-nas 0.9.3 — Live Trace deciphers NAS through the ingestion's scope, read and never written (Sadok OIRAN-POLARIS #14 7465572764 ; CLAUDE2 7465051232 ; design CLAUDE1 7465582970)
+
+- **Before**: the live reader decoded each ring segment and each interface in its own NAS scope, isolated and purged.
+  - The K_SEAF read on SBI never reached N2.
+  - The context of a UE attached before the trace was missing.
+  - Every NAS message after the Security Mode Command stayed « Protected » live.
+- **Now** (`decoder_nas::nas_keys::read_through_scope`):
+  - The live reader decodes in its own service scope, `live-trace-reader`, common to its interfaces and segments. It reads through to the scope of the local ingestion, `continuous-lab-import`:
+    - a K_SEAF or K_ASME it lacks is read in place;
+    - the context of a UE it does not know (algorithm, ABBA, RAND, BEARER, COUNTs) is **copied**, without the derived key, at that UE's first message, and then evolves in the live scope only.
+  - **The ingestion's context is never written**, so its COUNTs and SMC do not move (CLAUDE1 7465582970).
+  - The live scope is purged when the reader stops.
+  - Keys stay in memory only: never written, logged nor served.
+- **Guard** `live_trace_reads_through_the_ingestion_scope_2_59_1`:
+  - in the ingestion's scope, a K_SEAF on SBI, then on N2 a Registration Request, an Authentication Request and an SMC (NEA2);
+  - in the live scope, in another segment, a ciphered **uplink** (Registration Complete, COUNT 0, computed in the test) comes out deciphered;
+  - without the read-through it stays protected;
+  - the ingestion's uplink COUNT is untouched, and the ingestion still deciphers the same uplink.
+- **Versions**: `oiran-api` 2.59.1, `decoder-nas` 0.9.3.
+
 ## oiran-api 2.59.0 — lot 2 §5 and §7: 16 of the 23 « calculable, not computed » KPIs computed, and saved queries on the server (Sadok OIRAN-POLARIS #14 7464719033 §5 §7, list CLAUDE2 7465329076)
 
 On top of 2.58.3 (`2dc550f`).
