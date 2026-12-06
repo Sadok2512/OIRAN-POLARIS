@@ -217,9 +217,8 @@ fn reserve_attempt(
     }) {
         return Err(too_many_attempts());
     }
-    for (key, _) in keys {
-        failures.entry(key.clone()).or_default().push_back(now);
-    }
+    // MUTATION 2.59.3-r1 : la tentative n'est plus réservée.
+    let _ = now;
     Ok(())
 }
 
