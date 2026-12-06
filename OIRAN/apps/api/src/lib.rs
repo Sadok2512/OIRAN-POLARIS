@@ -13769,6 +13769,25 @@ mod tests {
         config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
         AppState::load(config).unwrap()
     }
+    /// 2.59.2 (Sadok OIRAN-POLARIS #14 7465558493) — le corps servi sans ses
+    /// champs d'affichage en clair (`cleartext`, `*_cleartext`) : les gardes
+    /// 2.36.1, 2.37.1 et 2.37.2 y cherchent toujours l'absence de clair.
+    fn without_cleartext(body: &Value) -> String {
+        fn strip(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    map.retain(|key, _| key != "cleartext" && !key.ends_with("_cleartext"));
+                    map.values_mut().for_each(strip);
+                }
+                Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut copy = body.clone();
+        strip(&mut copy);
+        copy.to_string()
+    }
+
     fn req(path: &str, _public_access: bool) -> Request<Body> {
         Request::builder().uri(path).body(Body::empty()).unwrap()
     }
@@ -14815,11 +14834,13 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
-        let text = body.to_string();
+        // 2.59.2 (Sadok OIRAN-POLARIS #14 7465558493) — le clair n'est servi
+        // que dans les champs `*_cleartext` ; ailleurs, jamais.
+        let text = without_cleartext(&body);
         for clear in [&msisdn, &tmsi, &m_tmsi, &s_tmsi] {
             assert!(
                 !text.contains(clear.as_str()),
-                "aucune identité temporaire ni MSISDN en clair"
+                "aucune identité temporaire ni MSISDN en clair hors `*_cleartext`"
             );
         }
         let target = body["data"]
@@ -14956,9 +14977,10 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
+        // 2.59.2 — hors des champs `*_cleartext`.
         assert!(
-            !body.to_string().contains(&marker),
-            "jamais la valeur multi-occurrence en clair"
+            !without_cleartext(&body).contains(&marker),
+            "jamais la valeur multi-occurrence en clair hors `*_cleartext`"
         );
         let target = body["data"]
             .as_array()
@@ -15011,10 +15033,13 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
+        // 2.59.2 (Sadok OIRAN-POLARIS #14 7465558493) — l'IMEI en clair dans
+        // `imei_cleartext` seulement, le pseudonyme SBI inchangé.
         assert!(
-            !body.to_string().contains(&digits),
-            "aucun IMEI en clair dans /sessions"
+            !without_cleartext(&body).contains(&digits),
+            "aucun IMEI en clair dans /sessions hors `imei_cleartext`"
         );
+        assert!(body.to_string().contains(&digits), "imei_cleartext servi");
         let target = body["data"]
             .as_array()
             .unwrap()
@@ -15053,9 +15078,9 @@ mod tests {
     /// clear-text via `IdentityObservation::cleartext`. Dans ce
     /// cas, `/api/v1/sessions` expose ce clear-text sous la clé
     /// `imsi_cleartext` à côté du `imsi` pseudonymisé. Les kinds
-    /// NON autorisés par la règle (GUTI/TMSI/IMEI/MSISDN) n'ont
-    /// pas de champ `*_cleartext` : ils restent pseudonymisés
-    /// uniformément.
+    /// NON autorisés par la règle (GUTI/TMSI/IMEI/MSISDN) n'avaient
+    /// pas de champ `*_cleartext` ; depuis 2.59.2 (Sadok #14 7465558493)
+    /// ils en ont un, à côté du pseudonyme.
     #[tokio::test]
     async fn sessions_list_exposes_cleartext_imsi_when_vault_stores_it() {
         let state = state();
@@ -15081,6 +15106,27 @@ mod tests {
                 cleartext: Some("208010123456789".into()),
             }])
             .unwrap();
+        // 2.59.2 (Sadok OIRAN-POLARIS #14 7465558493) — un IMEI et un MSISDN
+        // rangés en chiffres par l'hydratation tshark (fabriqués).
+        for (kind, value) in [("imei", "490154203237518"), ("msisdn", "33600000001")] {
+            state
+                .inner
+                .identity_vault
+                .upsert(vec![IdentityObservation {
+                    dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
+                    session_id: session_id.clone(),
+                    subscriber_pseudonym: Some("psn-null-scheme".into()),
+                    kind: kind.into(),
+                    value: value.into(),
+                    value_type: None,
+                    role: "presented".into(),
+                    event_id: format!("event-{kind}"),
+                    capture_id: "cap-null-scheme".into(),
+                    packet_number: 8,
+                    cleartext: None,
+                }])
+                .unwrap();
+        }
         let response = router(state, None)
             .oneshot(req("/api/v1/sessions", true))
             .await
@@ -15103,14 +15149,21 @@ mod tests {
             identities["imsi"].is_string(),
             "imsi pseudo must stay next to cleartext"
         );
-        // Aucun *_cleartext pour les autres kinds (GUTI/TMSI/IMEI
-        // restent pseudonymisés uniformément par la règle Sadok).
-        assert!(
-            identities.get("tmsi_cleartext").is_none(),
-            "GUTI/TMSI/IMEI must never have a *_cleartext field"
-        );
-        assert!(identities.get("imei_cleartext").is_none());
-        assert!(identities.get("msisdn_cleartext").is_none());
+        // 2.59.2 (Sadok OIRAN-POLARIS #14 7465558493, « affiche en clair,
+        // dans tout le projet ») — remplace la règle du 14/11 : IMEI et
+        // MSISDN en clair à côté de leur pseudonyme, qui ne change pas ;
+        // aucune identité temporaire observée : liste vide.
+        assert_eq!(identities["imei_cleartext"], "490154203237518");
+        assert_eq!(identities["msisdn_cleartext"], "33600000001");
+        assert_eq!(identities["tmsi_cleartext"], json!([]));
+        for kind in ["imei", "msisdn"] {
+            assert!(
+                identities[kind]
+                    .as_str()
+                    .is_some_and(|value| value.starts_with("psn-")),
+                "{kind} pseudonym kept"
+            );
+        }
     }
 
     /// 2.15.0 — garde : si une observation imsi n'a pas de
