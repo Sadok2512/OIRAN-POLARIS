@@ -103,7 +103,10 @@ pub fn read_through_scope(scope: &str) -> ReadThroughGuard {
     ReadThroughGuard { previous }
 }
 
+#[allow(unreachable_code)]
 fn read_through() -> Option<String> {
+    // MUTATION 2.59.1 : la lecture à travers l'ingestion est coupée.
+    return None;
     READ_THROUGH_SCOPE
         .with(|cell| cell.borrow().clone())
         .filter(|scope| *scope != current_scope())
