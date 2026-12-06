@@ -136,10 +136,8 @@ fn can_write(query: &Value, role: OwnerRole) -> bool {
 fn holds_identity(query: &Map<String, Value>) -> Result<bool, DashboardError> {
     for (key, value) in query {
         let found = match key.as_str() {
-            "time_window" => {
-                check_time_window(value)?;
-                false
-            }
+            // MUTATION 2.59.0-r1 : la période retombe sous le motif aveugle.
+            "time_window" => any_string(value, &dashboards::text_has_identity),
             "criteria" => value.as_array().into_iter().flatten().any(|criterion| {
                 criterion
                     .get("param_path")
