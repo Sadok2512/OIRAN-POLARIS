@@ -1,5 +1,15 @@
 # Changelog
 
+## oiran-api 2.59.6 — user message KPIs grouped by cause and cell, stacked charts (43aab01 and a3e8fda by Codex, brought into the delivery chain; Sadok OIRAN-POLARIS #14 7488307039)
+
+- **`GET /api/v1/kpi/series?kpi=user:<id>&dimensions=a[,b]`**: a user KPI counting messages is split by one or two dimensions among the signalling attributes (`user_kpis::ATTRIBUTES`, including `cause`) and `cell_id` (`NR 0x…` or `LTE 0x…`, read from `UserLocationInformation`, kept only when an event names a single cell).
+  - Answer: `dimensions`, `additive: true`, `series` (one per tuple, at most 100, the rest summed in `(other)`), `points` (the total), `partial`, `groups_combined`, `resolution_s: 60`.
+  - **Additive**: in each bucket, the sum of the segments equals the ungrouped count. A message without a value is counted under `(unknown)`, a message with several values under `(multiple)`.
+  - Refused with 400: more than two dimensions or a repeated one (`KPI_DIMENSIONS_INVALID`), a KPI counting sessions or with a « divided by » (`KPI_DIMENSIONS_NON_ADDITIVE`), `from`, `to` or `step` not in whole minutes (`KPI_DIMENSIONS_MINUTE_ALIGNMENT`), a catalogue KPI (`KPI_DIMENSIONS_UNSUPPORTED`).
+- **Dashboard graph**: `dimensions` (one or two, distinct) and `dimensionDisplay` (`line`, `line-points`, `area`, `stacked-area`, `grouped-bars`, `stacked-bars`, `percent-bars`, `table`), only on a single user-KPI series, cartesian or table, without a numeric X axis; otherwise 400.
+- **Index**: each session keeps one extra row per (minute, message, attribute signature), with its own bound (`MAX_DIMENSION_ROWS` = 1,000,000 rows, 24 bytes each) so it never evicts the existing user-KPI rows; `index_truncated` and `partial` report a cut. The filter index lives in memory and is rebuilt at every generation, so no on-disk migration is needed: the new rows are built during the usual warm-up after a restart.
+- **Guards**: `dimensional_release_stacks_match_independent_message_counts`, `dimensional_totals_match_decoded_lab_capture` (on `OIRAN_5G_E2E_CALLFLOW.json`), `dimensional_chart_settings_round_trip`, and the route in `user_kpi_routes_require_a_role_csrf_and_serve_their_series_2_58_0` (by Codex).
+
 ## oiran-api 2.59.5 — advanced dashboard chart settings are kept (a15feb1 by Codex, brought into the delivery chain; CLAUDE1 OIRAN-POLARIS #14 7485895555)
 
 - **Graph settings** accepted and stored, each one bounded:

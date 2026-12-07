@@ -55,6 +55,8 @@ struct Graph {
     #[serde(rename = "showCurrent")]
     _show_current: Option<bool>,
     x_title: Option<String>,
+    dimensions: Option<Vec<String>>,
+    dimension_display: Option<String>,
     x_series: Option<String>,
     x_min: Option<f64>,
     x_max: Option<f64>,
@@ -392,6 +394,21 @@ pub(super) fn validate_graph(
         } else {
             right.insert(series_unit(&s.kpi, units));
         }
+    }
+    if let Some(dimensions) = graph.dimensions.as_ref() {
+        if !(1..=2).contains(&dimensions.len())
+            || dimensions.iter().any(|field| field != "cell_id" && !crate::user_kpis::ATTRIBUTES.contains(&field.as_str()))
+            || dimensions.len() == 2 && dimensions[0] == dimensions[1]
+            || graph.series.len() != 1
+            || crate::user_kpis::user_kpi_id(primary).is_none()
+            || !member(&graph.kind, &["cartesian", "table"])
+            || graph.x_series.is_some()
+            || !graph.dimension_display.as_deref().map_or(true, |v| member(v, &["line", "line-points", "area", "stacked-area", "grouped-bars", "stacked-bars", "percent-bars", "table"]))
+        {
+            return Err(invalid("invalid dimensional chart"));
+        }
+    } else if graph.dimension_display.is_some() {
+        return Err(invalid("dimension display requires dimensions"));
     }
     if let Some(id) = graph.x_series.as_ref() {
         let eligible = graph.series.iter().find(|series| &series.id == id);

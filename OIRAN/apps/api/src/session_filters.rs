@@ -240,6 +240,7 @@ pub struct SessionFilterEntry {
     /// des (interface, message) et de leurs attributs de signalisation, pour
     /// les KPI utilisateur (`user_kpis`) : (minute, message, attribut,
     /// valeur, nombre), triées par minute, partagées entre les copies.
+    pub user_kpi_dimension_occurrences: std::sync::Arc<[crate::user_kpis::Occurrence]>,
     pub user_kpi_occurrences: std::sync::Arc<[(i64, u32, u32, u32, u32)]>,
 }
 
@@ -313,6 +314,8 @@ pub struct SessionFilterIndex {
     /// des KPI utilisateur retenues dans cette génération (borne
     /// `user_kpis::MAX_INDEX_ROWS`), et si une session a été écartée.
     user_kpi_rows: usize,
+    user_kpi_dimension_rows: usize,
+    user_kpi_dimensions_truncated: bool,
     user_kpi_truncated: bool,
 }
 
@@ -348,7 +351,7 @@ impl SessionFilterIndex {
             }
             total = total.saturating_add(entry.procedures.estimated_bytes());
             total =
-                total.saturating_add(std::mem::size_of_val(&*entry.user_kpi_occurrences) as u64);
+                total.saturating_add((std::mem::size_of_val(&*entry.user_kpi_occurrences) + std::mem::size_of_val(&*entry.user_kpi_dimension_occurrences)) as u64);
             total = total.saturating_add(std::mem::size_of::<SessionFilterEntry>() as u64);
         }
         for id in self.session_game_counts.keys() {
@@ -389,6 +392,8 @@ impl SessionFilterIndex {
             ue_packets_by_day: BTreeMap::new(),
             first_bounds: None,
             user_kpi_rows: 0,
+            user_kpi_dimension_rows: 0,
+            user_kpi_dimensions_truncated: false,
             user_kpi_truncated: false,
         }
     }
@@ -396,6 +401,10 @@ impl SessionFilterIndex {
     /// 2.58.0-r2, revu en 2.58.1-r2 — une session au moins n'est comptée
     /// que sur ses lignes les plus récentes dans les KPI utilisateur, faute
     /// de place (`user_kpis::admit`).
+    pub fn user_kpi_dimensions_truncated(&self) -> bool {
+        self.user_kpi_dimensions_truncated
+    }
+
     pub fn user_kpi_truncated(&self) -> bool {
         self.user_kpi_truncated
     }
@@ -478,8 +487,10 @@ impl SessionFilterIndex {
             first_packet_number,
             procedures: crate::procedure_kpis::build_ledger(&flow.events),
             user_kpi_occurrences: crate::user_kpis::no_occurrences(),
+            user_kpi_dimension_occurrences: crate::user_kpis::no_occurrences(),
         };
         let mut user_kpi_occurrences = BTreeMap::new();
+        let mut dimension_occurrences = BTreeMap::new();
         for event in &flow.events {
             if is_ue_event(event) {
                 if let Ok(at) = event.timestamp_ns.parse::<i128>() {
@@ -512,7 +523,7 @@ impl SessionFilterIndex {
             }
             // 2.38.8 — sans copie de l'arbre (audit CLAUDE1 7413853596).
             let causes = extract_event_causes(event);
-            crate::user_kpis::record_event(&mut user_kpi_occurrences, event, &causes);
+            crate::user_kpis::record_event(&mut user_kpi_occurrences, &mut dimension_occurrences, event, &causes);
             for cause in causes {
                 entry.causes.insert(cause);
             }
@@ -537,6 +548,19 @@ impl SessionFilterIndex {
         } else {
             entry.user_kpi_occurrences = rows;
         }
+        let dimensions = crate::user_kpis::freeze(dimension_occurrences);
+        let replaced_dimensions = self.sessions.get(&key)
+            .map_or(0, |previous| previous.user_kpi_dimension_occurrences.len());
+        let retained = self.user_kpi_dimension_rows.saturating_sub(replaced_dimensions);
+        let kept = dimensions.len().min(crate::user_kpis::MAX_SESSION_ROWS)
+            .min(crate::user_kpis::MAX_DIMENSION_ROWS.saturating_sub(retained));
+        self.user_kpi_dimension_rows = retained + kept;
+        self.user_kpi_dimensions_truncated |= kept < dimensions.len();
+        entry.user_kpi_dimension_occurrences = if kept < dimensions.len() {
+            std::sync::Arc::from(&dimensions[dimensions.len() - kept..])
+        } else {
+            dimensions
+        };
         // Preserve the legacy overwrite order by session ID. All datasets
         // for that ID share the same anchor for POST pagination.
         self.pagination_anchors.insert(
