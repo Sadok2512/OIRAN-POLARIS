@@ -47,6 +47,8 @@ pub(crate) const MAX_VALUES: usize = 256;
 /// (`index_truncated`).
 pub(crate) const MAX_INDEX_ROWS: usize = 4_000_000;
 pub(crate) const MAX_SESSION_ROWS: usize = 4_096;
+/// Independent budget keeps dimensional rows from evicting legacy KPI rows.
+pub(crate) const MAX_DIMENSION_ROWS: usize = 1_000_000;
 const MAX_NAME_CHARS: usize = 80;
 const MAX_DESCRIPTION_CHARS: usize = 500;
 const MAX_MESSAGE_CHARS: usize = 120;
@@ -86,19 +88,30 @@ struct Interner {
     names: Vec<Arc<str>>,
 }
 
-fn interner() -> &'static Mutex<Interner> {
-    static INTERNER: OnceLock<Mutex<Interner>> = OnceLock::new();
-    INTERNER.get_or_init(|| {
-        let empty: Arc<str> = Arc::from("");
-        Mutex::new(Interner {
-            ids: HashMap::from([(empty.clone(), 0)]),
-            names: vec![empty],
-        })
+fn init_interner() -> Mutex<Interner> {
+    let empty: Arc<str> = Arc::from("");
+    Mutex::new(Interner {
+        ids: HashMap::from([(empty.clone(), 0)]),
+        names: vec![empty],
     })
 }
 
+fn interner() -> &'static Mutex<Interner> {
+    static INTERNER: OnceLock<Mutex<Interner>> = OnceLock::new();
+    INTERNER.get_or_init(init_interner)
+}
+
+fn dimension_interner() -> &'static Mutex<Interner> {
+    static INTERNER: OnceLock<Mutex<Interner>> = OnceLock::new();
+    INTERNER.get_or_init(init_interner)
+}
+
 fn intern(text: &str) -> u32 {
-    let mut interner = lock(interner());
+    intern_in(interner(), text)
+}
+
+fn intern_in(store: &Mutex<Interner>, text: &str) -> u32 {
+    let mut interner = lock(store);
     if let Some(id) = interner.ids.get(text) {
         return *id;
     }
@@ -122,7 +135,11 @@ fn id_of(text: &str) -> Option<u32> {
 }
 
 fn name_of(id: u32) -> Arc<str> {
-    lock(interner())
+    name_in(interner(), id)
+}
+
+fn name_in(store: &Mutex<Interner>, id: u32) -> Arc<str> {
+    lock(store)
         .names
         .get(id as usize)
         .cloned()
@@ -248,9 +265,42 @@ fn signalling_attributes(
     out
 }
 
+const EVENT_DIMENSIONS: &str = "_event_dimensions";
+
+fn event_cell(event: &callflow_schema::CallFlowEvent) -> Option<String> {
+    let mut cells = BTreeSet::new();
+    for ie in event.decoded_ie_tree.as_array().into_iter().flatten() {
+        if ie["name"] != "UserLocationInformation" {
+            continue;
+        }
+        let Some(fields) = ie["value"].as_str().and_then(crate::ie_tree::parse_fields) else {
+            continue;
+        };
+        for field in fields {
+            let (rat, limit) = match field["name"].as_str() {
+                Some("nr_cell_id") => ("NR", 1u64 << 36),
+                Some("eutra_cell_id" | "e_utra_cell_id") => ("LTE", 1u64 << 28),
+                _ => continue,
+            };
+            let Some(raw) = field["value"].as_str() else { continue };
+            let number = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                Some(hex) => u64::from_str_radix(hex, 16),
+                None => raw.parse(),
+            };
+            if let Ok(number) = number {
+                if number < limit {
+                    cells.insert(format!("{rat} 0x{number:X}"));
+                }
+            }
+        }
+    }
+    (cells.len() == 1).then(|| cells.into_iter().next()).flatten()
+}
+
 /// Ajoute un event aux occurrences d'une session en construction.
 pub(crate) fn record_event(
     occurrences: &mut BTreeMap<(i64, u32, u32, u32), u32>,
+    dimensions: &mut BTreeMap<(i64, u32, u32, u32), u32>,
     event: &callflow_schema::CallFlowEvent,
     causes: &[(String, String, bool)],
 ) {
@@ -267,7 +317,20 @@ pub(crate) fn record_event(
     let message = intern(&message_key(&event.interface, label));
     *occurrences.entry((minute, message, 0, 0)).or_default() += 1;
     let mut seen = BTreeSet::new();
-    for (attribute, value) in signalling_attributes(event, causes) {
+    let attributes = signalling_attributes(event, causes);
+    let cell = event_cell(event);
+    if !attributes.is_empty() || cell.is_some() {
+        let mut signature: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for (attribute, value) in &attributes {
+            signature.entry(attribute).or_default().insert(value.clone());
+        }
+        if let Some(cell) = cell {
+            signature.entry("cell_id").or_default().insert(cell);
+        }
+        let signature = serde_json::to_string(&signature).expect("serializable dimension signature");
+        *dimensions.entry((minute, message, intern(EVENT_DIMENSIONS), intern_in(dimension_interner(), &signature))).or_default() += 1;
+    }
+    for (attribute, value) in attributes {
         let key = (minute, message, intern(attribute), intern(&value));
         if seen.insert(key) {
             *occurrences.entry(key).or_default() += 1;
@@ -778,6 +841,112 @@ pub(crate) fn series<'a>(
     Ok(out)
 }
 
+/// Explicit dimension grouping partitions each matching message into one tuple.
+pub(crate) fn dimensional_series<'a>(
+    entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    code: &str,
+    definition: &Value,
+    dimensions: &str,
+    from_ns: i128,
+    to_ns: i128,
+    bucketing: Bucketing,
+) -> Result<Value, &'static str> {
+    let fields: Vec<&str> = dimensions.split(',').collect();
+    if fields.is_empty() || fields.len() > 2
+        || fields.iter().any(|field| !ATTRIBUTES.contains(field) && *field != "cell_id")
+        || fields.len() == 2 && fields[0] == fields[1] {
+        return Err("KPI_DIMENSIONS_INVALID");
+    }
+    if definition["count"] == "sessions" || definition["divided_by"].is_string() {
+        return Err("KPI_DIMENSIONS_NON_ADDITIVE");
+    }
+    let buckets = validated_buckets(from_ns, to_ns, bucketing)?;
+    let slots = buckets.len();
+    let selector = Selector::of(definition);
+    let signature_id = id_of(EVENT_DIMENSIONS);
+    let filter_field = definition["attribute"].as_str();
+    let filter_values = definition["values"].as_array();
+    let mut summaries: BTreeMap<Vec<Option<String>>, Vec<u64>> = BTreeMap::new();
+    let mut signatures: BTreeMap<u32, Option<BTreeMap<String, BTreeSet<String>>>> = BTreeMap::new();
+    let mut all_messages = vec![0u64; slots];
+    let mut signature_messages = vec![0u64; slots];
+    let mut totals = vec![0u64; slots];
+    let mut partial = false;
+    let first_minute = from_ns.div_euclid(MINUTE_NS) as i64;
+    let last_minute = (to_ns - 1).div_euclid(MINUTE_NS) as i64;
+    for entry in entries {
+        let rows_in_range = |rows: &[Occurrence]| {
+            rows.partition_point(|row| row.0 < first_minute)..rows.partition_point(|row| row.0 <= last_minute)
+        };
+        let totals_in_range = &entry.user_kpi_occurrences[rows_in_range(&entry.user_kpi_occurrences)];
+        let dimensions = &entry.user_kpi_dimension_occurrences[rows_in_range(&entry.user_kpi_dimension_occurrences)];
+        for &(minute, message, attribute, value, count) in totals_in_range.iter().chain(dimensions) {
+            if selector.message != Some(message) || (attribute != 0 && Some(attribute) != signature_id) { continue; }
+            let Some(slot) = buckets.slot(i128::from(minute) * MINUTE_NS) else { continue };
+            let count = u64::from(count);
+            if attribute == 0 {
+                all_messages[slot] += count;
+                continue;
+            }
+            signature_messages[slot] += count;
+            let Some(signature) = signatures.entry(value).or_insert_with(|| serde_json::from_str(&name_in(dimension_interner(), value)).ok()) else { partial = true; continue };
+            let matching = |field: &str, value: &String| filter_field != Some(field)
+                || filter_values.map_or(true, |values| values.iter().any(|item| item.as_str() == Some(value)));
+            if filter_field.is_some_and(|field| !signature.get(field).is_some_and(|values| values.iter().any(|value| matching(field, value)))) {
+                continue;
+            }
+            let key = fields.iter().map(|field| {
+                let mut values = signature.get(*field).into_iter().flatten().filter(|value| matching(field, value));
+                match (values.next(), values.next()) {
+                    (Some(value), None) => Some(value.clone()),
+                    (Some(_), Some(_)) => Some("(multiple)".into()),
+                    _ => None,
+                }
+            }).collect::<Vec<_>>();
+            totals[slot] += count;
+            summaries.entry(key).or_insert_with(|| vec![0; slots])[slot] += count;
+        }
+    }
+    if filter_field.is_none() {
+        for slot in 0..slots {
+            partial |= signature_messages[slot] > all_messages[slot];
+            let unclassified = all_messages[slot].saturating_sub(signature_messages[slot]);
+            if unclassified > 0 {
+                summaries.entry(vec![None; fields.len()]).or_insert_with(|| vec![0; slots])[slot] += unclassified;
+            }
+            totals[slot] = all_messages[slot];
+        }
+    }
+    let points = |counts: &[u64]| -> Vec<Value> {
+        counts.iter().enumerate().map(|(slot, count)| buckets.stamp(slot, json!({"value":count}))).collect()
+    };
+    let mut groups: Vec<_> = summaries.into_iter().collect();
+    groups.sort_by(|left, right| right.1.iter().sum::<u64>().cmp(&left.1.iter().sum::<u64>()).then_with(|| left.0.cmp(&right.0)));
+    const MAX_DIMENSION_SERIES: usize = 100;
+    let remainder = if groups.len() > MAX_DIMENSION_SERIES { groups.split_off(MAX_DIMENSION_SERIES - 1) } else { Vec::new() };
+    let mut series: Vec<_> = groups.into_iter().map(|(key, counts)| {
+        let label = key.iter().map(|value| value.as_deref().unwrap_or("(unknown)")).collect::<Vec<_>>().join(" · ");
+        json!({"id": json!(key).to_string(), "dimensions": key, "value": label, "points": points(&counts)})
+    }).collect();
+    if !remainder.is_empty() {
+        let mut counts = vec![0; slots];
+        for (_, group) in remainder {
+            for (slot, count) in group.into_iter().enumerate() { counts[slot] += count; }
+        }
+        series.push(json!({"id":"other", "value":"(other)", "points":points(&counts)}));
+    }
+    let mut out = buckets.window(code, from_ns);
+    out["kind"] = json!("user");
+    out["dimensions"] = json!(fields);
+    out["additive"] = json!(true);
+    out["partial"] = json!(partial);
+    out["groups_combined"] = json!(series.iter().any(|group| group["id"] == "other"));
+    out["series"] = json!(series);
+    out["points"] = json!(points(&totals));
+    out["resolution_s"] = json!(60);
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Magasin des définitions.
 
@@ -1237,12 +1406,13 @@ mod tests {
         rows: &[(&callflow_schema::CallFlowEvent, &[(&str, &str, bool)])],
     ) -> SessionFilterEntry {
         let mut occurrences = BTreeMap::new();
+        let mut dimensions = BTreeMap::new();
         for (event, causes) in rows {
             let causes: Vec<(String, String, bool)> = causes
                 .iter()
                 .map(|(domain, value, failure)| ((*domain).into(), (*value).into(), *failure))
                 .collect();
-            record_event(&mut occurrences, event, &causes);
+            record_event(&mut occurrences, &mut dimensions, event, &causes);
         }
         SessionFilterEntry {
             interfaces: vec!["N2".into()],
@@ -1257,7 +1427,49 @@ mod tests {
             first_packet_number: 1,
             procedures: Default::default(),
             user_kpi_occurrences: freeze(occurrences),
+            user_kpi_dimension_occurrences: freeze(dimensions),
         }
+    }
+
+    #[test]
+    fn dimensional_release_stacks_match_independent_message_counts() {
+        let message = "UEContextReleaseCommand-dimensions";
+        let radio = ("NGAP", "radioNetwork:user-inactivity", true);
+        let nas = ("NGAP", "nas:deregister", true);
+        let cell = |cell: &str| json!([{"name":"UserLocationInformation",
+            "value":format!("plmn=001-01,nr_cell_id={cell},tac=0x1")}]);
+        let first = session(&[
+            (&event("N2", message, 61, cell("0x10")), &[radio]),
+            (&event("N2", message, 62, cell("0x20")), &[radio]),
+            (&event("N2", message, 63, json!([])), &[]),
+            (&event("N2", message, 124, cell("0x10")), &[nas]),
+            (&event("N2", message, 125, cell("0x10")), &[radio, nas]),
+            (&event("N2", "DifferentMessage-dimensions", 126, cell("0x10")), &[radio]),
+        ]);
+        let entries = [first];
+        let definition = json!({"interface":"N2","message":message,"count":"messages"});
+        for step in [60, 120] {
+            let from = MINUTE_NS;
+            let to = 3 * MINUTE_NS;
+            let grouped = dimensional_series(entries.iter(), "user:test", &definition, "cause,cell_id", from, to, Bucketing::Step(step)).unwrap();
+            let ungrouped = series(entries.iter(), "user:test", &definition, None, from, to, Bucketing::Step(step)).unwrap();
+            assert_eq!(grouped["points"], ungrouped["points"]);
+            assert_eq!(grouped["partial"], false);
+            let groups = grouped["series"].as_array().unwrap();
+            assert_eq!(groups.len(), 5);
+            assert!(groups.iter().any(|group| group["dimensions"] == json!([null, null])));
+            assert!(groups.iter().any(|group| group["dimensions"] == json!(["(multiple)", "NR 0x10"])));
+            for (index, point) in ungrouped["points"].as_array().unwrap().iter().enumerate() {
+                let sum: u64 = groups.iter().map(|group| {
+                    let segment = &group["points"][index];
+                    assert_eq!(segment["t_ns"], point["t_ns"]);
+                    segment["value"].as_u64().unwrap()
+                }).sum();
+                assert_eq!(Some(sum), point["value"].as_u64());
+            }
+        }
+        let ratio = json!({"interface":"N2","message":message,"count":"messages","divided_by":"other"});
+        assert_eq!(dimensional_series(entries.iter(),"user:test",&ratio,"cause",MINUTE_NS,2*MINUTE_NS,Bucketing::Step(60)),Err("KPI_DIMENSIONS_NON_ADDITIVE"));
     }
 
     /// 2.58.0 (Sadok #14 7446364540) — la recette de l'ordre : N2 / UE

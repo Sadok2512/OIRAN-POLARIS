@@ -1269,6 +1269,21 @@ mod visual_contract_tests {
     }
 
     #[test]
+    fn dimensional_chart_settings_round_trip() {
+        let mut input = widget();
+        let kpi = json!("user:3f499ffe-4752-4c5d-8497-99c6b232480a");
+        input["kpi"] = kpi.clone();
+        let graph = &mut input["graph"];
+        graph["series"].as_array_mut().unwrap().truncate(1);
+        graph["series"][0]["kpi"] = kpi;
+        graph["dimensions"] = json!(["cause", "cell_id"]);
+        graph["dimensionDisplay"] = json!("percent-bars");
+        assert_eq!(validate_widget(&input).unwrap()["graph"], input["graph"]);
+        input["graph"]["dimensions"] = json!(["cause", "cause"]);
+        assert_eq!(validate_widget(&input).unwrap_err().status, 400);
+    }
+
+    #[test]
     fn numeric_axis_requires_aligned_buckets_and_scatter_series() {
         let mut input = widget();
         let id = input["graph"]["series"][0]["id"].clone();

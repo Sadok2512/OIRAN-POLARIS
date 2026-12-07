@@ -1674,6 +1674,7 @@ mod tests {
             first_packet_number: 1,
             procedures: Default::default(),
             user_kpi_occurrences: crate::user_kpis::no_occurrences(),
+            user_kpi_dimension_occurrences: crate::user_kpis::no_occurrences(),
         }
     }
 

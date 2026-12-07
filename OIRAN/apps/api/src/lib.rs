@@ -7836,6 +7836,7 @@ struct KpiSeriesQuery {
     to: Option<String>,
     step: Option<String>,
     granularity: Option<String>,
+    dimensions: Option<String>,
 }
 
 async fn kpi_series_route(
@@ -7968,41 +7969,20 @@ fn kpi_series_blocking(
             },
             None => None,
         };
-        let truncated = match generation.as_ref() {
-            Some(generation) => generation.filter_index.user_kpi_truncated(),
-            None => state
-                .inner
-                .session_filter_index
-                .read()
-                .map(|index| index.user_kpi_truncated())
-                .unwrap_or(false),
-        };
-        let result = match generation.as_ref() {
-            Some(generation) => user_kpis::series(
-                generation.filter_index.entries(),
-                requested,
-                &definition,
-                denominator.as_ref(),
-                from,
-                to,
-                bucketing,
+        let index_guard = generation.is_none().then(|| {
+            state.inner.session_filter_index.read().expect("session_filter_index poisoned")
+        });
+        let index = generation.as_ref().map(|value| value.filter_index.as_ref())
+            .or_else(|| index_guard.as_deref()).expect("filter index available");
+        let truncated = index.user_kpi_truncated()
+            || query.dimensions.is_some() && index.user_kpi_dimensions_truncated();
+        let result = match query.dimensions.as_deref() {
+            Some(dimensions) => user_kpis::dimensional_series(
+                index.entries(), requested, &definition, dimensions, from, to, bucketing,
             ),
-            None => {
-                let index = state
-                    .inner
-                    .session_filter_index
-                    .read()
-                    .expect("session_filter_index poisoned");
-                user_kpis::series(
-                    index.entries(),
-                    requested,
-                    &definition,
-                    denominator.as_ref(),
-                    from,
-                    to,
-                    bucketing,
-                )
-            }
+            None => user_kpis::series(
+                index.entries(), requested, &definition, denominator.as_ref(), from, to, bucketing,
+            ),
         };
         return match result {
             Ok(mut data) => {
@@ -8012,11 +7992,14 @@ fn kpi_series_blocking(
                 data["index_truncated"] = json!(truncated);
                 // 2.58.1-r2 (CLAUDE1 #14 7455022239 §2) — une session au
                 // moins n'est comptée que sur ses lignes les plus récentes.
-                data["partial"] = json!(truncated);
+                data["partial"] = json!(truncated || data["partial"] == true);
                 Json(json!({"data": data, "meta": {"api_version": API_VERSION}})).into_response()
             }
             Err(code) => api_error(StatusCode::BAD_REQUEST, code, "kpi series request rejected"),
         };
+    }
+    if query.dimensions.is_some() {
+        return api_error(StatusCode::BAD_REQUEST, "KPI_DIMENSIONS_UNSUPPORTED", "dimensions require a user message KPI");
     }
     let catalog = kpi_catalog::by_code(requested);
     let kpi = match catalog.map(|row| row.state) {
@@ -14669,6 +14652,21 @@ mod tests {
         assert_eq!(served["data"]["kind"], "user");
         assert_eq!(served["data"]["index_truncated"], false);
         assert!(served["data"]["series"].is_array());
+        let grouped_uri = format!(
+            "/api/v1/kpi/series?kpi=user:{id}&from=0&to=3600000000000&granularity=15m&dimensions=cause,cell_id"
+        );
+        let dimensional = app.clone()
+            .oneshot(call("GET", &grouped_uri, true, false, String::new()))
+            .await.unwrap();
+        assert_eq!(dimensional.status(), StatusCode::OK);
+        let dimensional = json_body(dimensional).await;
+        assert_eq!(dimensional["data"]["dimensions"], json!(["cause", "cell_id"]));
+        assert_eq!(dimensional["data"]["additive"], true);
+        assert!(dimensional["data"]["points"].as_array().is_some_and(|points| points.len() == 4));
+        let denied = app.clone()
+            .oneshot(call("GET", &grouped_uri, false, false, String::new()))
+            .await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         for uri in [
             "/api/v1/kpi/dimensions",
             "/api/v1/kpi/dimensions/values?interface=N2&message=UEContextReleaseRequest&attribute=cause",
