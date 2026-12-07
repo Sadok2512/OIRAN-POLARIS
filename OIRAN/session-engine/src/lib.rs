@@ -1855,7 +1855,7 @@ fn compact_publication_event(event: &mut EventRecord) {
                      "aggregate_wire_bytes" | "aggregate_first_seen_ns" | "aggregate_last_seen_ns")
             ));
         }
-    } else if protocol_is(event, "SIP") {
+    } else if false && protocol_is(event, "SIP") { // MUTATION 2.59.7 : IE SIP vidés
         // 2.59.7 (relevé ANR2 OIRAN-POLARIS #14 7498748029, diagnostic
         // CLAUDE2 7498799118) — la règle `sip-pfcp-ue-ipv4-pseudonym-match`
         // lit le pseudonyme d'IP de l'UE sur les représentants : on le
