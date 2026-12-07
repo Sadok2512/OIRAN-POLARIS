@@ -331,7 +331,8 @@ pub(super) fn validate_graph(
             .legacy_step
             .map_or(true, |step| (60..=31_536_000).contains(&step))
         || !graph.refresh_seconds.map_or(true, |v| matches!(v, 0 | 60 | 300))
-        || !graph.histogram.as_ref().map_or(true, Histogram::valid)
+        // MUTATION 2.59.5 : l'histogramme n'est plus contrôlé.
+        || !graph.histogram.as_ref().map_or(true, |_| true)
         || graph.series.len() > 12
         || graph.thresholds.len() > 8
         || !graph.x_title.as_deref().map_or(true, label)
