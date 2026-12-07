@@ -698,8 +698,36 @@ pub(crate) fn cause_values(domain: &str) -> Option<Vec<EnumValue>> {
 
 /// Un paramètre du catalogue des requêtes (`protocol_tree`) : son protocole
 /// publié et son nom d'IE (dernier segment du chemin).
+///
+/// 2.59.4-r1 (audit CLAUDE1 OIRAN-POLARIS #14 7481124753 D1, incident Sadok
+/// 7480957743) — une IE à valeur `clé=N` publie aussi son sous-champ
+/// `IE/clé`, dont la valeur indexée est `N` seul
+/// (`session_catalog::for_each_exposable_leaf`). Le sous-champ reçoit
+/// l'énumération à cette forme, sans le préfixe `clé=` : avant, il recevait
+/// celle de l'IE, qu'aucun critère `eq` sur ce chemin ne pouvait rendre.
 pub(crate) fn param_values(protocol: &str, param_path: &str) -> Option<Vec<EnumValue>> {
     let name = param_path.rsplit(['/', '.']).next().unwrap_or(param_path);
+    let values = ie_param_values(protocol, name)?;
+    if name.len() == param_path.len() {
+        return Some(values);
+    }
+    let prefix = format!("{name}=");
+    if !values.iter().all(|entry| entry.value.starts_with(&prefix)) {
+        return Some(values);
+    }
+    Some(
+        values
+            .into_iter()
+            .map(|entry| EnumValue {
+                value: entry.value[prefix.len()..].to_owned(),
+                label: entry.label,
+            })
+            .collect(),
+    )
+}
+
+/// L'énumération d'un nom d'IE, aux valeurs publiées par le décodeur.
+fn ie_param_values(protocol: &str, name: &str) -> Option<Vec<EnumValue>> {
     let lower = name.to_ascii_lowercase().replace([' ', '-'], "_");
     let nas = |domain: &str| cause_values(domain);
     match (protocol, lower.as_str()) {
