@@ -1998,6 +1998,125 @@ mod tests {
             "label": "radioNetwork · user-inactivity (20)", "observed": false, "count": 0})));
     }
 
+    /// 2.59.4-r1 (audit CLAUDE1 OIRAN-POLARIS #14 7481124753 D1, incident
+    /// Sadok 7480957743) — une IE à valeur `clé=N` publie deux paramètres :
+    /// l'IE (valeur indexée `clé=N`) et son sous-champ `IE/clé` (valeur
+    /// indexée `N`). Chaque paramètre énuméré sert des valeurs à la forme
+    /// indexée de SON chemin : une valeur observée appartient à
+    /// l'énumération (libellé 3GPP), un critère `eq` sur elle trouve l'event,
+    /// une valeur non observée n'en trouve aucun, et le sous-champ RRC sert
+    /// `4` (mo-Data), jamais `rrc_establishment_cause=4`, qui ne peut rien
+    /// rendre. Couvre RRC NGAP et S1AP, Result-Code et
+    /// Experimental-Result-Code Diameter, Cause PFCP (CLAUDE1 7481285531).
+    #[test]
+    fn enumerated_values_follow_the_indexed_form_of_each_path_2_59_4_r1() {
+        let events = vec![
+            mk_event("ngap", "N2", "NGAP", "InitialUEMessage",
+                json!([{"id": 90, "name": "RRCEstablishmentCause", "value": "rrc_establishment_cause=3", "status": "DECODED"}]),
+                "cap-a", 1),
+            mk_event("s1ap", "S1-MME", "S1AP", "InitialUEMessage",
+                json!([{"id": 134, "name": "RRC-Establishment-Cause", "value": "rrc_establishment_cause=3", "status": "DECODED"}]),
+                "cap-a", 2),
+            mk_event("dia", "S6a", "Diameter", "Update-Location-Answer",
+                json!([{"name": "Result-Code", "value": "result_code=2001", "status": "DECODED"}]),
+                "cap-a", 3),
+            mk_event("pfcp", "N4", "PFCP", "Session Establishment Response",
+                json!([{"name": "Cause", "value": "cause=1", "status": "DECODED"}]),
+                "cap-a", 4),
+            mk_event("dia-exp", "S6a", "Diameter", "Authentication-Information-Answer",
+                json!([{"name": "Experimental-Result-Code", "value": "experimental_result_code=5001", "status": "DECODED"}]),
+                "cap-a", 5),
+        ];
+        let mut builder = ProtocolTreeBuilder::new();
+        for event in &events {
+            builder.observe_event(event);
+        }
+        let tree = builder.to_protocol_tree_json();
+        let mut enumerated = Vec::new();
+        for interface in tree.as_array().unwrap() {
+            for protocol in interface["protocols"].as_array().unwrap() {
+                for message in protocol["messages"].as_array().unwrap() {
+                    for param in message["detail"]["params"].as_array().into_iter().flatten() {
+                        if param["enumerated"] == true {
+                            enumerated.push((
+                                interface["interface"].as_str().unwrap_or_default().to_owned(),
+                                protocol["protocol"].as_str().unwrap_or_default().to_owned(),
+                                message["message"].as_str().unwrap_or_default().to_owned(),
+                                param.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let paths: BTreeSet<String> = enumerated
+            .iter()
+            .map(|(_, _, _, param)| param["param_path"].as_str().unwrap().to_owned())
+            .collect();
+        for path in [
+            "RRCEstablishmentCause",
+            "RRCEstablishmentCause/rrc_establishment_cause",
+            "RRC-Establishment-Cause/rrc_establishment_cause",
+            "Result-Code/result_code",
+            "Experimental-Result-Code/experimental_result_code",
+            "Cause/cause",
+        ] {
+            assert!(paths.contains(path), "{path} is not an enumerated parameter: {paths:?}");
+        }
+        for (interface, protocol, message, param) in &enumerated {
+            let path = param["param_path"].as_str().unwrap();
+            for value in param["values"].as_array().unwrap() {
+                let criterion = FilterCriterion {
+                    interface: Some(interface.clone()),
+                    protocol: Some(protocol.clone()),
+                    message: message.clone(),
+                    param_path: Some(path.to_owned()),
+                    op: "eq".into(),
+                    value: Some(value["value"].clone()),
+                    values: None,
+                };
+                if value["observed"] != true {
+                    // Une valeur non observée ne rend aucun event.
+                    assert!(
+                        events.iter().all(|event| evaluate_criterion(event, &criterion).is_none()),
+                        "{path}: the non-observed value {} matches an event",
+                        value["value"]
+                    );
+                    continue;
+                }
+                assert!(
+                    value["label"].is_string(),
+                    "{path}: the observed value {} is not in the enumeration served for this path",
+                    value["value"]
+                );
+                assert!(
+                    events.iter().any(|event| evaluate_criterion(event, &criterion).is_some()),
+                    "{path}: filtering on the observed value {} finds no event",
+                    value["value"]
+                );
+            }
+        }
+        let rrc = &enumerated
+            .iter()
+            .find(|(interface, _, _, param)| {
+                interface == "N2"
+                    && param["param_path"] == "RRCEstablishmentCause/rrc_establishment_cause"
+            })
+            .unwrap()
+            .3;
+        let values = rrc["values"].as_array().unwrap();
+        assert!(
+            values.iter().all(|value| !value["value"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("rrc_establishment_cause=")),
+            "the sub-field serves the IE form, which it never indexes"
+        );
+        let mo_data = values.iter().find(|value| value["value"] == "4").expect("mo-Data (4)");
+        assert_eq!(mo_data["observed"], false);
+        assert!(mo_data["label"].as_str().unwrap().ends_with("(4)"), "{mo_data}");
+    }
+
     /// 2.19.1 — fiche param : type, observed_values ≤ 50, min/max.
     #[test]
     fn lookup_param_returns_type_and_observed_values_bag() {
