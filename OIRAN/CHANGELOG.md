@@ -12,6 +12,7 @@
   - The correlation rules are unchanged.
 - **Cost**: SIP volume is low (about a hundred events per call test, against millions of compacted GTP-U).
 - **Guard**: `sip_messages_keep_their_ue_address_and_every_occurrence_in_publication_representatives_2_59_7`.
+- **-r1** (relecture CLAUDE1 7499108782, arbitrage cœur 7499345444): the guard's fixture no longer carries an IPv4 address in clear; the SIP endpoints are the neutral strings `ue-endpoint` and `pcscf-endpoint`. Test only, binary unchanged.
 
 ## oiran-api 2.59.6 — user message KPIs grouped by cause and cell, stacked charts (43aab01 and a3e8fda by Codex, brought into the delivery chain; Sadok OIRAN-POLARIS #14 7488307039)
 
