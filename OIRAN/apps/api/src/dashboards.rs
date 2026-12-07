@@ -1269,6 +1269,59 @@ mod visual_contract_tests {
     }
 
     #[test]
+    fn numeric_axis_requires_aligned_buckets_and_scatter_series() {
+        let mut input = widget();
+        let id = input["graph"]["series"][0]["id"].clone();
+        input["graph"]["xSeries"] = id;
+        input["graph"]["series"][1]["kind"] = json!("points");
+        assert_eq!(validate_widget(&input).unwrap()["graph"], input["graph"]);
+        input["graph"]["series"][1]["aggregation"] = json!("1h");
+        assert_eq!(validate_widget(&input).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn advanced_chart_settings_round_trip_and_reject_invalid_styles() {
+        let mut input = widget();
+        let graph = &mut input["graph"];
+        graph["crosshair"] = json!(false);
+        graph["refreshSeconds"] = json!(60);
+        graph["histogram"] = json!({"bins": 9, "percent": true});
+        graph["series"][0]["kind"] = json!("area-points");
+        graph["series"][0]["areaOpacity"] = json!(0.15);
+        graph["series"][0]["areaColor"] = json!("#0E7490");
+        graph["series"][0]["areaBorder"] = json!(false);
+        graph["series"][1]["kind"] = json!("step");
+        graph["series"][1]["barRadius"] = json!(3);
+        graph["series"][1]["maxBarWidth"] = json!(34);
+        graph["series"][1]["barLabels"] = json!(true);
+        assert_eq!(validate_widget(&input).unwrap()["graph"], input["graph"]);
+        input["graph"]["histogram"]["width"] = json!(2);
+        assert_eq!(validate_widget(&input).unwrap_err().status, 400);
+        input["graph"]["histogram"] = json!({"bins": 8});
+        input["graph"]["series"][0]["areaOpacity"] = json!(1.1);
+        assert_eq!(validate_widget(&input).unwrap_err().status, 400);
+    }
+
+    /// 2.59.5 (relecture CLAUDE1 OIRAN-POLARIS #14 7485895555 §2) —
+    /// `kpi.causes.top` s'affiche aussi en graphique cartésien, seul dans
+    /// son graphique comme en camembert, anneau ou tableau.
+    #[test]
+    fn causes_top_is_a_single_series_cartesian_graph_2_59_5() {
+        let mut input = widget();
+        input["kpi"] = json!("kpi.causes.top");
+        let mut series = input["graph"]["series"][0].clone();
+        series["kpi"] = json!("kpi.causes.top");
+        series["kind"] = json!("bar");
+        input["graph"]["series"] = json!([series.clone()]);
+        assert_eq!(validate_widget(&input).unwrap()["graph"]["kind"], "cartesian");
+        let mut other = input["graph"]["series"][0].clone();
+        other["id"] = json!("3f499ffe-4752-4c5d-8497-99c6b232480e");
+        other["kpi"] = json!("kpi.sessions.total");
+        input["graph"]["series"] = json!([series, other]);
+        assert_eq!(validate_widget(&input).unwrap_err().status, 400);
+    }
+
+    #[test]
     fn visual_axes_reject_counts_mixed_with_milliseconds() {
         let mut graph = widget();
         graph["graph"]["series"].as_array_mut().unwrap().truncate(2);
