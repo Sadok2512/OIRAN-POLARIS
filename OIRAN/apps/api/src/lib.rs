@@ -14669,6 +14669,21 @@ mod tests {
         assert_eq!(served["data"]["kind"], "user");
         assert_eq!(served["data"]["index_truncated"], false);
         assert!(served["data"]["series"].is_array());
+        let grouped_uri = format!(
+            "/api/v1/kpi/series?kpi=user:{id}&from=0&to=3600000000000&granularity=15m&dimensions=cause,cell_id"
+        );
+        let dimensional = app.clone()
+            .oneshot(call("GET", &grouped_uri, true, false, String::new()))
+            .await.unwrap();
+        assert_eq!(dimensional.status(), StatusCode::OK);
+        let dimensional = json_body(dimensional).await;
+        assert_eq!(dimensional["data"]["dimensions"], json!(["cause", "cell_id"]));
+        assert_eq!(dimensional["data"]["additive"], true);
+        assert!(dimensional["data"]["points"].as_array().is_some_and(|points| points.len() == 4));
+        let denied = app.clone()
+            .oneshot(call("GET", &grouped_uri, false, false, String::new()))
+            .await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         for uri in [
             "/api/v1/kpi/dimensions",
             "/api/v1/kpi/dimensions/values?interface=N2&message=UEContextReleaseRequest&attribute=cause",
