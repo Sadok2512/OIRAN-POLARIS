@@ -1,5 +1,18 @@
 # Changelog
 
+## oiran-api 2.59.7 / session-engine 0.5.40 — SIP messages keep their UE address and every occurrence in the publication representatives (relevé ANR2 OIRAN-POLARIS #14 7498748029 ; diagnostic CLAUDE2 7498799118)
+
+- **Defect**: 36 SIP events were published in the continuous dataset (22 REGISTER, 14 INVITE), yet none belonged to a session, although each REGISTER matched exactly one PFCP Session Establishment in the same capture scope. Publication correlation reads the compacted representatives (`load_paths_spilling_representatives_with_progress`), not the full events, and `compact_publication_event` had two effects:
+  - **every IE was dropped** from any event other than PFCP, NGAP or N3 G-PDU, and `sip_call_id` was not a kept identifier. The SIP↔PFCP rule (`sip-pfcp-ue-ipv4-pseudonym-match`) saw no UE address, and the RTP↔SIP rule (`rtp-sip-call-id-match`) saw no Call-ID;
+  - **SIP was not kept as a procedure occurrence**. Its key, computed after compaction, came down to interface, method and addresses, so the REGISTER messages of one UE to the same P-CSCF merged into a single representative.
+- **Fix**:
+  - SIP representatives keep the three UE address pseudonyms (`sdp.c_ue_ip_pseudonym`, `packet_source_ip_pseudonym`, `packet_destination_ip_pseudonym`) and nothing else;
+  - `sip_call_id` is a kept identifier;
+  - every SIP message is preserved as an occurrence `(capture_id, packet_number)`, like NGAP, SBI and PFCP Session Establishment.
+  - The correlation rules are unchanged.
+- **Cost**: SIP volume is low (about a hundred events per call test, against millions of compacted GTP-U).
+- **Guard**: `sip_messages_keep_their_ue_address_and_every_occurrence_in_publication_representatives_2_59_7`.
+
 ## oiran-api 2.59.6 — user message KPIs grouped by cause and cell, stacked charts (43aab01 and a3e8fda by Codex, brought into the delivery chain; Sadok OIRAN-POLARIS #14 7488307039)
 
 - **`GET /api/v1/kpi/series?kpi=user:<id>&dimensions=a[,b]`**: a user KPI counting messages is split by one or two dimensions among the signalling attributes (`user_kpis::ATTRIBUTES`, including `cause`) and `cell_id` (`NR 0x…` or `LTE 0x…`, read from `UserLocationInformation`, kept only when an event names a single cell).

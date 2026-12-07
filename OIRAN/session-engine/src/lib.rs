@@ -1810,6 +1810,9 @@ fn compact_publication_event(event: &mut EventRecord) {
         "subscriber_pseudonym",
         "imsi_pseudonym",
         "tmsi_pseudonym",
+        // 2.59.7 (relevé ANR2 OIRAN-POLARIS #14 7498748029) — la règle
+        // `rtp-sip-call-id-match` lit le Call-ID sur les représentants.
+        "sip_call_id",
     ];
     event
         .identifiers
@@ -1850,6 +1853,17 @@ fn compact_publication_event(event: &mut EventRecord) {
                 item.get("name").and_then(Value::as_str),
                 Some("aggregate_duplex_consistent" | "aggregate_packet_count" |
                      "aggregate_wire_bytes" | "aggregate_first_seen_ns" | "aggregate_last_seen_ns")
+            ));
+        }
+    } else if protocol_is(event, "SIP") {
+        // 2.59.7 (relevé ANR2 OIRAN-POLARIS #14 7498748029, diagnostic
+        // CLAUDE2 7498799118) — la règle `sip-pfcp-ue-ipv4-pseudonym-match`
+        // lit le pseudonyme d'IP de l'UE sur les représentants : on le
+        // garde, et rien d'autre. Avant : IE vidés, aucun SIP rattaché.
+        if let Some(items) = event.information_elements.as_array_mut() {
+            items.retain(|item| matches!(
+                item.get("name").and_then(Value::as_str),
+                Some("sdp.c_ue_ip_pseudonym" | "packet_source_ip_pseudonym" | "packet_destination_ip_pseudonym")
             ));
         }
     } else {
@@ -1988,7 +2002,10 @@ fn publication_semantic_key(event: &EventRecord) -> String {
                 || procedure.contains("erabsetup")))
         || (protocol_is(event, "GTPv2-C") && procedure.contains("createsession"))
         || (protocol_is(event, "PFCP") && procedure.contains("sessionestablishment"))
-        || protocol_is(event, "SBI-HTTP2");
+        || protocol_is(event, "SBI-HTTP2")
+        // 2.59.7 — chaque message SIP est une procédure (faible volume) :
+        // deux REGISTER d'un UE vers le même P-CSCF ne fusionnent plus.
+        || protocol_is(event, "SIP");
     let distinct_procedure_occurrence = preserve_occurrence
         .then(|| {
             event.packet_references.first().map_or_else(
