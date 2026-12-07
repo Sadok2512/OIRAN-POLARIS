@@ -104,10 +104,8 @@ impl Owner {
 
     /// Le compte de l'objet s'il en a un, sinon son rôle.
     pub(crate) fn owns(&self, object: &Value) -> bool {
-        match object.get("owner_user_id").and_then(Value::as_str) {
-            Some(owner) => self.user_id.as_deref() == Some(owner),
-            None => object["owner_role"] == self.role.name(),
-        }
+        // MUTATION 2.59.4 : la propriété reste celle du rôle.
+        object["owner_role"] == self.role.name()
     }
 
     pub(crate) fn can_read(&self, object: &Value) -> bool {
