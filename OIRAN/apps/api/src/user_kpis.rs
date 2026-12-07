@@ -860,6 +860,10 @@ pub(crate) fn dimensional_series<'a>(
     if definition["count"] == "sessions" || definition["divided_by"].is_string() {
         return Err("KPI_DIMENSIONS_NON_ADDITIVE");
     }
+    if from_ns.rem_euclid(MINUTE_NS) != 0 || to_ns.rem_euclid(MINUTE_NS) != 0
+        || matches!(bucketing, Bucketing::Step(step) if step % 60 != 0) {
+        return Err("KPI_DIMENSIONS_MINUTE_ALIGNMENT");
+    }
     let buckets = validated_buckets(from_ns, to_ns, bucketing)?;
     let slots = buckets.len();
     let selector = Selector::of(definition);
@@ -1428,6 +1432,39 @@ mod tests {
             procedures: Default::default(),
             user_kpi_occurrences: freeze(occurrences),
             user_kpi_dimension_occurrences: freeze(dimensions),
+        }
+    }
+
+    #[test]
+    fn dimensional_totals_match_decoded_lab_capture() {
+        let fixture: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"), "/../../OIRAN_5G_E2E_CALLFLOW.json"
+        ))).unwrap();
+        let events: Vec<callflow_schema::CallFlowEvent> =
+            serde_json::from_value(fixture["events"].clone()).unwrap();
+        let message = "UEContextReleaseCommand";
+        let matching_times: Vec<i128> = events.iter()
+            .filter(|event| event.interface == "N2" && event.message_name == message)
+            .map(|event| event.timestamp_ns.parse().unwrap())
+            .collect();
+        assert!(!matching_times.is_empty());
+        let from = matching_times.iter().min().unwrap().div_euclid(MINUTE_NS) * MINUTE_NS;
+        let to = matching_times.iter().max().unwrap().div_euclid(MINUTE_NS) * MINUTE_NS + 2 * MINUTE_NS;
+        let extracted: Vec<_> = events.iter().map(crate::session_filters::extract_event_causes).collect();
+        let input_causes: Vec<Vec<_>> = extracted.iter().map(|causes| causes.iter()
+            .map(|(domain, value, failure)| (domain.as_str(), value.as_str(), *failure)).collect()).collect();
+        let rows: Vec<_> = events.iter().zip(input_causes.iter().map(Vec::as_slice)).collect();
+        let entries = [session(&rows)];
+        let definition = json!({"interface":"N2","message":message,"count":"messages"});
+        let data = dimensional_series(entries.iter(), "user:lab", &definition, "cause,cell_id",
+            from, to, Bucketing::Step(60)).unwrap();
+        for (index, point) in data["points"].as_array().unwrap().iter().enumerate() {
+            let start = point["t_ns"].as_str().unwrap().parse::<i128>().unwrap();
+            let expected = matching_times.iter().filter(|at| (start..start + MINUTE_NS).contains(at)).count() as u64;
+            let sum: u64 = data["series"].as_array().unwrap().iter().map(|group|
+                group["points"][index]["value"].as_u64().unwrap()).sum();
+            assert_eq!(sum, expected);
+            assert_eq!(point["value"], expected);
         }
     }
 
