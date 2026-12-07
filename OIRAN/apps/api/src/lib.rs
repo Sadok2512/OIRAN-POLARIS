@@ -14303,6 +14303,177 @@ mod tests {
         }
     }
 
+    /// 2.59.4 (Sadok OIRAN-POLARIS #14 7479239075) — `owner_user_id`, par le
+    /// vrai routeur, sur les Dashboards, les KPI utilisateur et les requêtes
+    /// enregistrées. Un objet privé créé par un compte n'est ni listé, ni lu,
+    /// ni écrit, ni supprimé par un autre compte du même rôle, ni par le jeton
+    /// partagé du rôle ; son compte et l'Administrator le lisent. Un objet
+    /// partagé se lit par tous et ne s'écrit que par son compte. Un objet du
+    /// jeton partagé (sans compte) reste propriété du rôle, comme avant.
+    #[tokio::test]
+    async fn private_objects_belong_to_their_user_2_59_4() {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut config = test_config(root, "owner-user-id");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let state = AppState::load(config).unwrap();
+        for (login, role, password) in [
+            ("alice", "operator", "alice-secret-1234"),
+            ("bob", "operator", "bob-secret-12345"),
+            ("chief", "administrator", "chief-secret-1234"),
+        ] {
+            state
+                .inner
+                .users
+                .add(&json!({"login": login, "role": role, "password": password}))
+                .unwrap();
+        }
+        let app = router(state.clone(), None);
+        let call = |method: &str, uri: &str, token: Option<&str>, body: &Value| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(token) = token {
+                builder = builder
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(
+                        CSRF_HEADER,
+                        sha256_hex(format!("oiran-csrf-v1:{token}").as_bytes()),
+                    );
+            }
+            let body = if body.is_null() {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            };
+            builder.body(body).unwrap()
+        };
+        let send = |request: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+        let mut sessions = Vec::new();
+        for (login, password) in [
+            ("alice", "alice-secret-1234"),
+            ("bob", "bob-secret-12345"),
+            ("chief", "chief-secret-1234"),
+        ] {
+            let (status, body) = send(call(
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                &json!({"login": login, "password": password}),
+            ))
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let token = body["data"]["token"].as_str().unwrap().to_owned();
+            let (_, me) = send(call("GET", "/api/v1/auth/me", Some(&token), &Value::Null)).await;
+            let user_id = me["data"]["user"]["user_id"].as_str().unwrap().to_owned();
+            sessions.push((token, user_id));
+        }
+        let (alice, alice_id) = (sessions[0].0.as_str(), sessions[0].1.as_str());
+        let (bob, bob_id) = (sessions[1].0.as_str(), sessions[1].1.as_str());
+        let chief = sessions[2].0.as_str();
+        let legacy = "test-operator-token";
+        let kinds = [
+            (
+                "/api/v1/dashboards",
+                json!({"name": "Tableau", "description": "d", "visibility": "private",
+                       "widgets": [{"kpi": "kpi.sessions.total", "title": "t", "step_s": 60,
+                                    "window_s": 3600,
+                                    "layout": {"x": 0, "y": 0, "w": 6, "h": 4}}]}),
+            ),
+            (
+                "/api/v1/kpi/user",
+                json!({"name": "Release par cause", "interface": "N2",
+                       "message": "UEContextReleaseRequest", "attribute": "cause",
+                       "group_by": "value", "visibility": "private"}),
+            ),
+            (
+                "/api/v1/saved-queries",
+                json!({"name": "Échecs N2", "visibility": "private",
+                       "query": {"failures_only": true}}),
+            ),
+        ];
+        for (base, private) in kinds {
+            let ids_in = |list: &Value| -> Vec<String> {
+                list["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                    .collect()
+            };
+            let with_revision = |body: &Value, revision: u64| {
+                let mut body = body.clone();
+                body["revision"] = json!(revision);
+                body
+            };
+            // Un objet privé d'Alice.
+            let (status, created) = send(call("POST", base, Some(alice), &private)).await;
+            assert_eq!(status, StatusCode::CREATED, "{base} {created}");
+            let id = created["data"]["id"].as_str().unwrap().to_owned();
+            let item = format!("{base}/{id}");
+            // Bob, du même rôle, et le jeton partagé du rôle : ni liste, ni
+            // lecture, ni écriture, ni suppression.
+            for other in [bob, legacy] {
+                let (_, list) = send(call("GET", base, Some(other), &Value::Null)).await;
+                assert!(!ids_in(&list).contains(&id), "{base}: another account lists a private object");
+                let (status, _) = send(call("GET", &item, Some(other), &Value::Null)).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{base}: another account reads a private object");
+                let (status, _) = send(call("PUT", &item, Some(other), &with_revision(&private, 1))).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{base}: another account writes a private object");
+                let (status, _) = send(call("DELETE", &item, Some(other), &json!({"revision": 1}))).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{base}: another account deletes a private object");
+            }
+            // Son compte et l'Administrator le lisent ; il porte son compte.
+            for reader in [alice, chief] {
+                let (status, read) = send(call("GET", &item, Some(reader), &Value::Null)).await;
+                assert_eq!(status, StatusCode::OK, "{base} {read}");
+                assert_eq!(read["data"]["owner_user_id"], alice_id, "{base}");
+            }
+            let (_, list) = send(call("GET", base, Some(alice), &Value::Null)).await;
+            assert!(ids_in(&list).contains(&id), "{base}");
+            // Le propriétaire ne se choisit pas dans le corps.
+            let mut forged = private.clone();
+            forged["owner_user_id"] = json!(bob_id);
+            let (status, _) = send(call("POST", base, Some(alice), &forged)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{base}");
+            // Un objet partagé de Bob : Alice le lit, ne l'écrit pas.
+            let mut shared = private.clone();
+            shared["visibility"] = json!("shared");
+            let (status, created) = send(call("POST", base, Some(bob), &shared)).await;
+            assert_eq!(status, StatusCode::CREATED, "{base} {created}");
+            let shared_item = format!("{base}/{}", created["data"]["id"].as_str().unwrap());
+            let (status, _) = send(call("GET", &shared_item, Some(alice), &Value::Null)).await;
+            assert_eq!(status, StatusCode::OK, "{base}");
+            let (status, _) = send(call("PUT", &shared_item, Some(alice), &with_revision(&shared, 1))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{base}: a shared object is written by another account");
+            let (status, updated) = send(call("PUT", &shared_item, Some(bob), &with_revision(&shared, 1))).await;
+            assert_eq!(status, StatusCode::OK, "{base} {updated}");
+            // Reprise : un objet privé du jeton partagé reste propriété du
+            // rôle ; les comptes Operator le lisent et l'écrivent, sans
+            // `owner_user_id`.
+            let (status, created) = send(call("POST", base, Some(legacy), &private)).await;
+            assert_eq!(status, StatusCode::CREATED, "{base} {created}");
+            assert!(created["data"]["owner_user_id"].is_null(), "{base}");
+            let role_item = format!("{base}/{}", created["data"]["id"].as_str().unwrap());
+            let (status, _) = send(call("GET", &role_item, Some(bob), &Value::Null)).await;
+            assert_eq!(status, StatusCode::OK, "{base}");
+            let (status, _) = send(call("PUT", &role_item, Some(alice), &with_revision(&private, 1))).await;
+            assert_eq!(status, StatusCode::OK, "{base}");
+        }
+    }
+
     /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §7) — requêtes
     /// enregistrées par le vrai routeur : 401 sans jeton, 403 sans CSRF, 400
     /// pour un corps que `/sessions/filter` refuse, création 201, liste.
