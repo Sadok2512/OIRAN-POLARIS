@@ -2,11 +2,14 @@
 //! amendé 7416685267 après la relecture CLAUDE1 7416657441) — persistance des
 //! Dashboards.
 //!
-//! - **Un rôle, jamais une personne** : l'API n'a pas d'identité par
-//!   utilisateur (`role_from_headers`). Un tableau porte `owner_role`
-//!   (`operator` | `administrator`) et `visibility` (`private` | `shared`).
-//!   `private` = rôle propriétaire + Administrator ; `shared` = Operator et
-//!   Administrator. Le Viewer public ne lit rien (401, côté route).
+//! - **Propriétaire** : un tableau porte `owner_role` (`operator` |
+//!   `administrator`), `visibility` (`private` | `shared`) et, depuis 2.59.4
+//!   (Sadok OIRAN-POLARIS #14 7479239075), `owner_user_id` quand il est créé
+//!   par une session de compte : `private` = ce compte + Administrator ;
+//!   `shared` = Operator et Administrator, écrit par ce compte et
+//!   l'Administrator (voir [`Owner`]). Sans `owner_user_id` (avant 2.59.4,
+//!   jeton partagé), la règle du rôle reste. Le Viewer public ne lit rien
+//!   (401, côté route).
 //! - **Aucune valeur de données** : un tableau ne contient que des
 //!   identifiants de KPI et de la mise en page ; le texte libre est refusé s'il
 //!   ressemble à une identité d'abonné.
@@ -57,6 +60,82 @@ impl OwnerRole {
         match self {
             Self::Operator => "operator",
             Self::Administrator => "administrator",
+        }
+    }
+}
+
+/// 2.59.4 (Sadok OIRAN-POLARIS #14 7479239075) — le propriétaire d'une
+/// lecture ou d'une écriture : le rôle et, pour une session de compte
+/// (`/auth/login`), le compte. Le jeton partagé d'un rôle n'a pas de compte.
+///
+/// Un objet qui porte `owner_user_id` appartient à ce compte : privé, seuls
+/// ce compte et l'Administrator le lisent ; partagé, tous le lisent ; seuls
+/// ce compte et l'Administrator l'écrivent. Un objet sans `owner_user_id`
+/// (créé avant 2.59.4 ou par un jeton partagé) reste propriété de son
+/// `owner_role`, avec la règle d'avant : rien n'est réattribué sur disque.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Owner {
+    pub role: OwnerRole,
+    pub user_id: Option<String>,
+}
+
+impl From<OwnerRole> for Owner {
+    fn from(role: OwnerRole) -> Self {
+        Self {
+            role,
+            user_id: None,
+        }
+    }
+}
+
+impl From<&Owner> for Owner {
+    fn from(owner: &Owner) -> Self {
+        owner.clone()
+    }
+}
+
+impl Owner {
+    pub(crate) fn account(role: OwnerRole, user_id: impl Into<String>) -> Self {
+        Self {
+            role,
+            user_id: Some(user_id.into()),
+        }
+    }
+
+    /// Le compte de l'objet s'il en a un, sinon son rôle.
+    pub(crate) fn owns(&self, object: &Value) -> bool {
+        match object.get("owner_user_id").and_then(Value::as_str) {
+            Some(owner) => self.user_id.as_deref() == Some(owner),
+            None => object["owner_role"] == self.role.name(),
+        }
+    }
+
+    pub(crate) fn can_read(&self, object: &Value) -> bool {
+        self.role == OwnerRole::Administrator
+            || object["visibility"] == "shared"
+            || self.owns(object)
+    }
+
+    pub(crate) fn can_write(&self, object: &Value) -> bool {
+        self.role == OwnerRole::Administrator || self.owns(object)
+    }
+
+    /// Le propriétaire d'un objet créé : `owner_role`, et `owner_user_id`
+    /// pour une session de compte.
+    pub(crate) fn stamp(&self, object: &mut Map<String, Value>) {
+        object.insert("owner_role".into(), Value::String(self.role.name().into()));
+        if let Some(user_id) = &self.user_id {
+            object.insert("owner_user_id".into(), Value::String(user_id.clone()));
+        }
+    }
+
+    /// Les champs de propriété d'un objet stocké, recopiés tels quels lors
+    /// d'un enregistrement (jamais un `owner_user_id` nul ajouté).
+    pub(crate) fn keep(stored: &Value, object: &mut Map<String, Value>) {
+        for key in ["owner_role", "owner_user_id"] {
+            if let Some(value) = stored.get(key) {
+                object.insert(key.into(), value.clone());
+            }
         }
     }
 }
@@ -143,11 +222,12 @@ impl DashboardStore {
 
     /// La liste autorisée : tableaux visibles et non archivés, sans widgets,
     /// du plus récent au plus ancien.
-    pub(crate) fn list(&self, role: OwnerRole) -> Result<Value, DashboardError> {
+    pub(crate) fn list(&self, owner: impl Into<Owner>) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         self.with_ready(|dashboards| {
             let mut visible: Vec<&Value> = dashboards
                 .iter()
-                .filter(|dashboard| is_visible(dashboard, role))
+                .filter(|dashboard| owner.can_read(dashboard))
                 .filter(|dashboard| dashboard["archived"] != Value::Bool(true))
                 .collect();
             visible.sort_by(|left, right| {
@@ -167,28 +247,30 @@ impl DashboardStore {
     }
 
     /// Un tableau complet ; 404 s'il n'existe pas OU n'est pas visible.
-    pub(crate) fn get(&self, role: OwnerRole, id: &str) -> Result<Value, DashboardError> {
+    pub(crate) fn get(&self, owner: impl Into<Owner>, id: &str) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         self.with_ready(|dashboards| {
             dashboards
                 .iter()
-                .find(|dashboard| dashboard["id"] == id && is_visible(dashboard, role))
+                .find(|dashboard| dashboard["id"] == id && owner.can_read(dashboard))
                 .map(served)
                 .ok_or_else(not_found)
         })
     }
 
-    pub(crate) fn create(&self, role: OwnerRole, body: &Value) -> Result<Value, DashboardError> {
-        self.create_checked(role, body, &UserKpiUnits::new())
+    pub(crate) fn create(&self, owner: impl Into<Owner>, body: &Value) -> Result<Value, DashboardError> {
+        self.create_checked(owner, body, &UserKpiUnits::new())
     }
 
     /// 2.58.1-r3 — `create`, avec l'unité de chaque KPI utilisateur nommé
     /// par un widget, lue dans le magasin des KPI utilisateur pour le rôle.
     pub(crate) fn create_checked(
         &self,
-        role: OwnerRole,
+        owner: impl Into<Owner>,
         body: &Value,
         units: &UserKpiUnits,
     ) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         let input = validate(body, false, units)?;
         self.with_ready(|dashboards| {
             let active = dashboards
@@ -212,7 +294,7 @@ impl DashboardStore {
             let now = now_ns();
             let mut dashboard = Map::new();
             dashboard.insert("id".into(), Value::String(uuid_v4()?));
-            dashboard.insert("owner_role".into(), Value::String(role.name().into()));
+            owner.stamp(&mut dashboard);
             dashboard.insert("revision".into(), json!(1));
             dashboard.insert("created_at_ns".into(), Value::String(now.clone()));
             dashboard.insert("updated_at_ns".into(), Value::String(now));
@@ -230,37 +312,38 @@ impl DashboardStore {
     /// Enregistrement complet ; `revision` doit être la révision courante.
     pub(crate) fn update(
         &self,
-        role: OwnerRole,
+        owner: impl Into<Owner>,
         id: &str,
         body: &Value,
     ) -> Result<Value, DashboardError> {
-        self.update_checked(role, id, body, &UserKpiUnits::new())
+        self.update_checked(owner, id, body, &UserKpiUnits::new())
     }
 
     /// 2.58.1-r3 — `update`, avec les unités des KPI utilisateur.
     pub(crate) fn update_checked(
         &self,
-        role: OwnerRole,
+        owner: impl Into<Owner>,
         id: &str,
         body: &Value,
         units: &UserKpiUnits,
     ) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         let input = validate(body, true, units)?;
         self.with_ready(|dashboards| {
             let Some(index) = dashboards
                 .iter()
-                .position(|dashboard| dashboard["id"] == id && is_visible(dashboard, role))
+                .position(|dashboard| dashboard["id"] == id && owner.can_read(dashboard))
             else {
                 return Err(not_found());
             };
             // 2.41.2 (CLAUDE1 7416935750 §1) — écrire = rôle propriétaire ou
             // Administrator ; voir un tableau partagé ne donne pas le droit
             // de le modifier, l'archiver ou le rendre privé.
-            if !can_write(&dashboards[index], role) {
+            if !owner.can_write(&dashboards[index]) {
                 return Err(error(
                     403,
                     "DASHBOARD_NOT_OWNER",
-                    "only the owner role or an Administrator can save this dashboard",
+                    "only the owner or an Administrator can save this dashboard",
                 ));
             }
             let stored_visual = dashboards[index].get("visual").is_some()
@@ -311,10 +394,11 @@ impl DashboardStore {
 
     pub(crate) fn delete(
         &self,
-        role: OwnerRole,
+        owner: impl Into<Owner>,
         id: &str,
         body: &Value,
     ) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         let revision = body.as_object()
             .filter(|fields| fields.len() == 1)
             .and_then(|fields| fields.get("revision"))
@@ -322,10 +406,10 @@ impl DashboardStore {
             .ok_or_else(|| invalid("a dashboard revision is required"))?;
         self.with_ready(|dashboards| {
             let index = dashboards.iter()
-                .position(|dashboard| dashboard["id"] == id && is_visible(dashboard, role))
+                .position(|dashboard| dashboard["id"] == id && owner.can_read(dashboard))
                 .ok_or_else(not_found)?;
-            if !can_write(&dashboards[index], role) {
-                return Err(error(403, "DASHBOARD_NOT_OWNER", "only the owner role or an Administrator can delete this dashboard"));
+            if !owner.can_write(&dashboards[index]) {
+                return Err(error(403, "DASHBOARD_NOT_OWNER", "only the owner or an Administrator can delete this dashboard"));
             }
             if dashboards[index]["revision"].as_u64() != Some(revision) {
                 return Err(error(409, "DASHBOARD_REVISION_CONFLICT", "reload the dashboard before deleting"));
@@ -397,28 +481,12 @@ impl DashboardStore {
     }
 }
 
-fn can_write(dashboard: &Value, role: OwnerRole) -> bool {
-    match role {
-        OwnerRole::Administrator => true,
-        OwnerRole::Operator => dashboard["owner_role"] == "operator",
-    }
-}
-
 fn not_found() -> DashboardError {
     error(
         404,
         "DASHBOARD_NOT_FOUND",
         "no visible dashboard with this id",
     )
-}
-
-fn is_visible(dashboard: &Value, role: OwnerRole) -> bool {
-    match role {
-        OwnerRole::Administrator => true,
-        OwnerRole::Operator => {
-            dashboard["visibility"] == "shared" || dashboard["owner_role"] == "operator"
-        }
-    }
 }
 
 fn summary(dashboard: &Value) -> Value {
@@ -428,6 +496,7 @@ fn summary(dashboard: &Value) -> Value {
         "description": dashboard["description"],
         "visibility": dashboard["visibility"],
         "owner_role": dashboard["owner_role"],
+        "owner_user_id": dashboard["owner_user_id"],
         "archived": dashboard["archived"],
         "revision": dashboard["revision"],
         "updated_at_ns": dashboard["updated_at_ns"],

@@ -13,14 +13,14 @@
 //!   des messages ou des sessions, et « divisé par » un autre KPI
 //!   utilisateur (dénominateur nul : valeur absente, jamais 0). Le temps n'en
 //!   fait pas partie : la période et le pas restent dans le widget.
-//! - **Magasin** : comme les Dashboards (rôle propriétaire, `private` ou
+//! - **Magasin** : comme les Dashboards (propriétaire `Owner` : compte ou rôle, `private` ou
 //!   `shared`, révision, écriture atomique 0600, suppression après copie de
 //!   récupération), fichier `user_kpis.json` à côté du magasin des
 //!   Dashboards.
 //! - **Série** : `GET /api/v1/kpi/series?kpi=user:<id>`, mêmes tranches que
 //!   les KPI du catalogue, résolution d'une minute.
 
-use crate::dashboards::{self, DashboardError, OwnerRole};
+use crate::dashboards::{self, DashboardError, Owner};
 use crate::kpi_series::{validated_buckets, Bucketing};
 use crate::session_filters::SessionFilterEntry;
 use serde_json::{json, Map, Value};
@@ -819,20 +819,6 @@ fn parse_document(bytes: &[u8]) -> Option<Vec<Value>> {
     document["kpis"].as_array().cloned()
 }
 
-fn is_visible(kpi: &Value, role: OwnerRole) -> bool {
-    match role {
-        OwnerRole::Administrator => true,
-        OwnerRole::Operator => kpi["visibility"] == "shared" || kpi["owner_role"] == "operator",
-    }
-}
-
-fn can_write(kpi: &Value, role: OwnerRole) -> bool {
-    match role {
-        OwnerRole::Administrator => true,
-        OwnerRole::Operator => kpi["owner_role"] == "operator",
-    }
-}
-
 impl UserKpiStore {
     /// Fichier absent : magasin vide ; illisible : 503 partout, jamais écrasé.
     pub(crate) fn load(path: PathBuf) -> Self {
@@ -867,27 +853,30 @@ impl UserKpiStore {
         }
     }
 
-    pub(crate) fn list(&self, role: OwnerRole) -> Result<Value, DashboardError> {
+    pub(crate) fn list(&self, owner: impl Into<Owner>) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         self.with_ready(|kpis| {
             Ok(Value::Array(
                 kpis.iter()
-                    .filter(|kpi| is_visible(kpi, role))
+                    .filter(|kpi| owner.can_read(kpi))
                     .cloned()
                     .collect(),
             ))
         })
     }
 
-    pub(crate) fn get(&self, role: OwnerRole, id: &str) -> Result<Value, DashboardError> {
+    pub(crate) fn get(&self, owner: impl Into<Owner>, id: &str) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         self.with_ready(|kpis| {
             kpis.iter()
-                .find(|kpi| kpi["id"] == id && is_visible(kpi, role))
+                .find(|kpi| kpi["id"] == id && owner.can_read(kpi))
                 .cloned()
                 .ok_or_else(not_found)
         })
     }
 
-    pub(crate) fn create(&self, role: OwnerRole, body: &Value) -> Result<Value, DashboardError> {
+    pub(crate) fn create(&self, owner: impl Into<Owner>, body: &Value) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         let (fields, _) = validate(body, false, None)?;
         self.with_ready(|kpis| {
             if kpis.len() >= MAX_ACTIVE {
@@ -900,7 +889,7 @@ impl UserKpiStore {
             let now = dashboards::now_ns();
             let mut kpi = fields;
             kpi.insert("id".into(), Value::String(dashboards::uuid_v4()?));
-            kpi.insert("owner_role".into(), Value::String(role.name().into()));
+            owner.stamp(&mut kpi);
             kpi.insert("revision".into(), json!(1));
             kpi.insert("created_at_ns".into(), Value::String(now.clone()));
             kpi.insert("updated_at_ns".into(), Value::String(now));
@@ -915,21 +904,22 @@ impl UserKpiStore {
 
     pub(crate) fn update(
         &self,
-        role: OwnerRole,
+        owner: impl Into<Owner>,
         id: &str,
         body: &Value,
     ) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         let (fields, revision) = validate(body, true, Some(id))?;
         self.with_ready(|kpis| {
             let index = kpis
                 .iter()
-                .position(|kpi| kpi["id"] == id && is_visible(kpi, role))
+                .position(|kpi| kpi["id"] == id && owner.can_read(kpi))
                 .ok_or_else(not_found)?;
-            if !can_write(&kpis[index], role) {
+            if !owner.can_write(&kpis[index]) {
                 return Err(error(
                     403,
                     "USER_KPI_NOT_OWNER",
-                    "only the owner role or an Administrator can save this KPI",
+                    "only the owner or an Administrator can save this KPI",
                 ));
             }
             let current = kpis[index]["revision"].as_u64().unwrap_or(0);
@@ -941,9 +931,10 @@ impl UserKpiStore {
                 ));
             }
             let mut kpi = fields;
-            for key in ["id", "owner_role", "created_at_ns"] {
+            for key in ["id", "created_at_ns"] {
                 kpi.insert(key.into(), kpis[index][key].clone());
             }
+            Owner::keep(&kpis[index], &mut kpi);
             kpi.insert("revision".into(), json!(current + 1));
             kpi.insert("updated_at_ns".into(), Value::String(dashboards::now_ns()));
             let kpi = Value::Object(kpi);
@@ -959,10 +950,11 @@ impl UserKpiStore {
     /// si la copie échoue, le KPI reste.
     pub(crate) fn delete(
         &self,
-        role: OwnerRole,
+        owner: impl Into<Owner>,
         id: &str,
         body: &Value,
     ) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         let revision = body
             .as_object()
             .filter(|fields| fields.len() == 1)
@@ -972,13 +964,13 @@ impl UserKpiStore {
         self.with_ready(|kpis| {
             let index = kpis
                 .iter()
-                .position(|kpi| kpi["id"] == id && is_visible(kpi, role))
+                .position(|kpi| kpi["id"] == id && owner.can_read(kpi))
                 .ok_or_else(not_found)?;
-            if !can_write(&kpis[index], role) {
+            if !owner.can_write(&kpis[index]) {
                 return Err(error(
                     403,
                     "USER_KPI_NOT_OWNER",
-                    "only the owner role or an Administrator can delete this KPI",
+                    "only the owner or an Administrator can delete this KPI",
                 ));
             }
             if kpis[index]["revision"].as_u64() != Some(revision) {
@@ -1218,6 +1210,7 @@ fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dashboards::OwnerRole;
 
     fn event(
         interface: &str,

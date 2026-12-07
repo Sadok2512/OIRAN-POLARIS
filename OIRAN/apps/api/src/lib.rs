@@ -3250,18 +3250,32 @@ fn load_dashboard_store(
 
 /// 2.41.0 (contrat 7416685267 §2) — il n'existe pas de jeton Viewer : sans
 /// jeton Operator ou Administrator valide, 401.
-fn dashboard_role(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<dashboards::OwnerRole, Response> {
-    match role_from_headers(state, headers) {
-        Role::Operator => Ok(dashboards::OwnerRole::Operator),
-        Role::Administrator => Ok(dashboards::OwnerRole::Administrator),
-        Role::Viewer => Err(api_error(
+///
+/// 2.59.4 (Sadok OIRAN-POLARIS #14 7479239075) — le propriétaire des
+/// Dashboards, KPI utilisateur et requêtes enregistrées : pour une session de
+/// compte, le compte et son rôle, lus une seule fois (une session échue entre
+/// deux lectures ne devient jamais le propriétaire « rôle ») ; pour un jeton
+/// partagé, le rôle seul.
+fn dashboard_role(state: &AppState, headers: &HeaderMap) -> Result<dashboards::Owner, Response> {
+    let unauthenticated = || {
+        api_error(
             StatusCode::UNAUTHORIZED,
             "AUTHENTICATION_REQUIRED",
             "an Operator or Administrator bearer is required",
-        )),
+        )
+    };
+    if let Some(user) = bearer_token(headers).and_then(|token| state.inner.users.session_user(token)) {
+        let role = match user.role.as_str() {
+            "administrator" => dashboards::OwnerRole::Administrator,
+            "operator" => dashboards::OwnerRole::Operator,
+            _ => return Err(unauthenticated()),
+        };
+        return Ok(dashboards::Owner::account(role, user.user_id));
+    }
+    match role_from_headers(state, headers) {
+        Role::Operator => Ok(dashboards::OwnerRole::Operator.into()),
+        Role::Administrator => Ok(dashboards::OwnerRole::Administrator.into()),
+        Role::Viewer => Err(unauthenticated()),
     }
 }
 
@@ -3352,7 +3366,7 @@ async fn dashboards_get(
 /// « divisé par », sinon `sessions` ou `messages`.
 fn user_kpi_units(
     state: &AppState,
-    role: dashboards::OwnerRole,
+    role: &dashboards::Owner,
     body: &Value,
 ) -> Result<dashboards::UserKpiUnits, Response> {
     let mut units = dashboards::UserKpiUnits::new();
@@ -3405,7 +3419,7 @@ async fn dashboards_create(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let units = match user_kpi_units(&state, role, &value) {
+    let units = match user_kpi_units(&state, &role, &value) {
         Ok(units) => units,
         Err(response) => return response,
     };
@@ -3432,7 +3446,7 @@ async fn dashboards_update(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let units = match user_kpi_units(&state, role, &value) {
+    let units = match user_kpi_units(&state, &role, &value) {
         Ok(units) => units,
         Err(response) => return response,
     };
@@ -7848,7 +7862,7 @@ async fn kpi_series_route(
 fn kpi_series_blocking(
     state: &AppState,
     query: KpiSeriesQuery,
-    role: Option<dashboards::OwnerRole>,
+    role: Option<dashboards::Owner>,
     preview: Option<Value>,
 ) -> Response {
     let parse_ns = |value: Option<&str>| value.and_then(|text| text.trim().parse::<i128>().ok());
@@ -7942,13 +7956,13 @@ fn kpi_series_blocking(
         // définition validée non enregistrée.
         let definition = match preview {
             Some(definition) if id == "preview" => definition,
-            _ => match state.inner.user_kpis.get(role, id) {
+            _ => match state.inner.user_kpis.get(&role, id) {
                 Ok(definition) => definition,
                 Err(error) => return dashboard_response(Err(error), StatusCode::OK),
             },
         };
         let denominator = match definition["divided_by"].as_str() {
-            Some(other) => match state.inner.user_kpis.get(role, other) {
+            Some(other) => match state.inner.user_kpis.get(&role, other) {
                 Ok(other) => Some(other),
                 Err(error) => return dashboard_response(Err(error), StatusCode::OK),
             },

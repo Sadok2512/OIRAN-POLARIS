@@ -2,10 +2,13 @@
 //! — requêtes enregistrées côté serveur, sur le modèle des Dashboards et des
 //! KPI utilisateur.
 //!
-//! - **Propriétaire** : un rôle (`owner_role`) tant que la connexion par
-//!   utilisateur (§6) n'est pas posée. `private` = rôle propriétaire +
-//!   Administrator ; `shared` = Operator et Administrator. Le Viewer ne lit
-//!   rien (401, côté route).
+//! - **Propriétaire** : depuis 2.59.4 (Sadok OIRAN-POLARIS #14 7479239075),
+//!   le compte de la session (`owner_user_id`) en plus du rôle
+//!   (`owner_role`) ; voir `dashboards::Owner`. `private` = ce compte +
+//!   Administrator ; `shared` = Operator et Administrator, écrit par ce
+//!   compte et l'Administrator. Une requête sans `owner_user_id` (2.59.0 à
+//!   2.59.3, jeton partagé) reste propriété du rôle. Le Viewer ne lit rien
+//!   (401, côté route). La limite par propriétaire compte par compte.
 //! - **Corps** : `query` est un corps de `POST /sessions/filter`, validé par
 //!   le même désérialiseur (côté route) ; une clé inconnue est refusée.
 //! - **Aucune identité** (option prudente) : le critère `identity` (valeur
@@ -17,7 +20,7 @@
 //!   atomique ; un fichier illisible n'est jamais écrasé (503). DELETE garde
 //!   une copie de récupération (`<magasin>.deleted`, 0600).
 
-use crate::dashboards::{self, DashboardError, OwnerRole};
+use crate::dashboards::{self, DashboardError, Owner};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -103,20 +106,6 @@ fn parse_document(bytes: &[u8]) -> Option<Vec<Value>> {
         return None;
     }
     document["queries"].as_array().cloned()
-}
-
-fn is_visible(query: &Value, role: OwnerRole) -> bool {
-    match role {
-        OwnerRole::Administrator => true,
-        OwnerRole::Operator => query["visibility"] == "shared" || query["owner_role"] == "operator",
-    }
-}
-
-fn can_write(query: &Value, role: OwnerRole) -> bool {
-    match role {
-        OwnerRole::Administrator => true,
-        OwnerRole::Operator => query["owner_role"] == "operator",
-    }
 }
 
 /// 2.59.0-r1 (FAIL de contrat CLAUDE3 OIRAN-POLARIS #14 7466728150, CLAUDE1
@@ -288,23 +277,25 @@ impl SavedQueryStore {
         }
     }
 
-    pub(crate) fn list(&self, role: OwnerRole) -> Result<Value, DashboardError> {
+    pub(crate) fn list(&self, owner: impl Into<Owner>) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         self.with_ready(|queries| {
             Ok(Value::Array(
                 queries
                     .iter()
-                    .filter(|query| is_visible(query, role))
+                    .filter(|query| owner.can_read(query))
                     .cloned()
                     .collect(),
             ))
         })
     }
 
-    pub(crate) fn get(&self, role: OwnerRole, id: &str) -> Result<Value, DashboardError> {
+    pub(crate) fn get(&self, owner: impl Into<Owner>, id: &str) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         self.with_ready(|queries| {
             queries
                 .iter()
-                .find(|query| query["id"] == id && is_visible(query, role))
+                .find(|query| query["id"] == id && owner.can_read(query))
                 .cloned()
                 .ok_or_else(not_found)
         })
@@ -313,15 +304,16 @@ impl SavedQueryStore {
     /// `query_parses` : le désérialiseur de `/sessions/filter` (côté route).
     pub(crate) fn create(
         &self,
-        role: OwnerRole,
+        owner: impl Into<Owner>,
         body: &Value,
         query_parses: &dyn Fn(&Value) -> bool,
     ) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         let (fields, _) = validate(body, false, query_parses)?;
         self.with_ready(|queries| {
             let owned = queries
                 .iter()
-                .filter(|query| query["owner_role"] == role.name())
+                .filter(|query| owner.owns(query))
                 .count();
             if owned >= MAX_PER_OWNER || queries.len() >= MAX_TOTAL {
                 return Err(error(
@@ -333,7 +325,7 @@ impl SavedQueryStore {
             let now = dashboards::now_ns();
             let mut query = fields;
             query.insert("id".into(), Value::String(dashboards::uuid_v4()?));
-            query.insert("owner_role".into(), Value::String(role.name().into()));
+            owner.stamp(&mut query);
             query.insert("revision".into(), json!(1));
             query.insert("created_at_ns".into(), Value::String(now.clone()));
             query.insert("updated_at_ns".into(), Value::String(now));
@@ -348,22 +340,23 @@ impl SavedQueryStore {
 
     pub(crate) fn update(
         &self,
-        role: OwnerRole,
+        owner: impl Into<Owner>,
         id: &str,
         body: &Value,
         query_parses: &dyn Fn(&Value) -> bool,
     ) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         let (fields, revision) = validate(body, true, query_parses)?;
         self.with_ready(|queries| {
             let index = queries
                 .iter()
-                .position(|query| query["id"] == id && is_visible(query, role))
+                .position(|query| query["id"] == id && owner.can_read(query))
                 .ok_or_else(not_found)?;
-            if !can_write(&queries[index], role) {
+            if !owner.can_write(&queries[index]) {
                 return Err(error(
                     403,
                     "SAVED_QUERY_NOT_OWNER",
-                    "only the owner role or an Administrator can save this query",
+                    "only the owner or an Administrator can save this query",
                 ));
             }
             let current = queries[index]["revision"].as_u64().unwrap_or(0);
@@ -375,9 +368,10 @@ impl SavedQueryStore {
                 ));
             }
             let mut query = fields;
-            for key in ["id", "owner_role", "created_at_ns"] {
+            for key in ["id", "created_at_ns"] {
                 query.insert(key.into(), queries[index][key].clone());
             }
+            Owner::keep(&queries[index], &mut query);
             query.insert("revision".into(), json!(current + 1));
             query.insert("updated_at_ns".into(), Value::String(dashboards::now_ns()));
             let query = Value::Object(query);
@@ -393,10 +387,11 @@ impl SavedQueryStore {
     /// si la copie échoue, la requête reste.
     pub(crate) fn delete(
         &self,
-        role: OwnerRole,
+        owner: impl Into<Owner>,
         id: &str,
         body: &Value,
     ) -> Result<Value, DashboardError> {
+        let owner = owner.into();
         let revision = body
             .as_object()
             .filter(|fields| fields.len() == 1)
@@ -406,13 +401,13 @@ impl SavedQueryStore {
         self.with_ready(|queries| {
             let index = queries
                 .iter()
-                .position(|query| query["id"] == id && is_visible(query, role))
+                .position(|query| query["id"] == id && owner.can_read(query))
                 .ok_or_else(not_found)?;
-            if !can_write(&queries[index], role) {
+            if !owner.can_write(&queries[index]) {
                 return Err(error(
                     403,
                     "SAVED_QUERY_NOT_OWNER",
-                    "only the owner role or an Administrator can delete this query",
+                    "only the owner or an Administrator can delete this query",
                 ));
             }
             if queries[index]["revision"].as_u64() != Some(revision) {
@@ -579,6 +574,7 @@ fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dashboards::OwnerRole;
 
     fn store() -> (SavedQueryStore, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
