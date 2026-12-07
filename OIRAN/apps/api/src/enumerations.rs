@@ -708,7 +708,8 @@ pub(crate) fn cause_values(domain: &str) -> Option<Vec<EnumValue>> {
 pub(crate) fn param_values(protocol: &str, param_path: &str) -> Option<Vec<EnumValue>> {
     let name = param_path.rsplit(['/', '.']).next().unwrap_or(param_path);
     let values = ie_param_values(protocol, name)?;
-    if name.len() == param_path.len() {
+    // MUTATION 2.59.4-r1 : le sous-champ reçoit l'énumération préfixée de l'IE.
+    if true || name.len() == param_path.len() {
         return Some(values);
     }
     let prefix = format!("{name}=");
