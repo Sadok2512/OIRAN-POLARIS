@@ -54,9 +54,21 @@ struct Graph {
     _series_labels: Option<bool>,
     #[serde(rename = "showCurrent")]
     _show_current: Option<bool>,
+    x_title: Option<String>,
+    x_series: Option<String>,
+    x_min: Option<f64>,
+    x_max: Option<f64>,
+    x_decimals: Option<u8>,
+    x_category_sort: Option<String>,
     x_ticks: Option<u8>,
     x_format: Option<String>,
     background: Option<String>,
+    refresh_seconds: Option<u16>,
+    #[serde(rename = "crosshair")]
+    _crosshair: Option<bool>,
+    #[serde(rename = "stackBars")]
+    _stack_bars: Option<bool>,
+    histogram: Option<Histogram>,
 }
 
 #[derive(Deserialize)]
@@ -76,7 +88,37 @@ struct Series {
     point_size: f64,
     point_shape: String,
     bar_width: f64,
+    area_opacity: Option<f64>,
+    area_color: Option<String>,
+    #[serde(rename = "areaBorder")]
+    _area_border: Option<bool>,
+    bar_radius: Option<f64>,
+    max_bar_width: Option<f64>,
+    #[serde(rename = "barLabels")]
+    _bar_labels: Option<bool>,
     aggregation: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Histogram {
+    bins: Option<u8>,
+    width: Option<f64>,
+    min: Option<f64>,
+    max: Option<f64>,
+    #[serde(rename = "percent")]
+    _percent: Option<bool>,
+}
+
+impl Histogram {
+    fn valid(&self) -> bool {
+        self.bins.map_or(true, |v| (1..=100).contains(&v))
+            && self.width.map_or(true, |v| v.is_finite() && v > 0.0)
+            && !(self.bins.is_some() && self.width.is_some())
+            && self.min.map_or(true, f64::is_finite)
+            && self.max.map_or(true, f64::is_finite)
+            && self.min.zip(self.max).map_or(true, |(min, max)| min < max)
+    }
 }
 
 #[derive(Deserialize)]
@@ -288,8 +330,16 @@ pub(super) fn validate_graph(
         || !graph
             .legacy_step
             .map_or(true, |step| (60..=31_536_000).contains(&step))
+        || !graph.refresh_seconds.map_or(true, |v| matches!(v, 0 | 60 | 300))
+        || !graph.histogram.as_ref().map_or(true, Histogram::valid)
         || graph.series.len() > 12
         || graph.thresholds.len() > 8
+        || !graph.x_title.as_deref().map_or(true, label)
+        || !graph.x_min.map_or(true, f64::is_finite)
+        || !graph.x_max.map_or(true, f64::is_finite)
+        || !graph.x_min.zip(graph.x_max).map_or(true, |(min, max)| min < max)
+        || !graph.x_decimals.map_or(true, |v| v <= 9)
+        || !graph.x_category_sort.as_deref().map_or(true, |v| member(v, &["observed", "alphabetical"]))
         || !graph.x_ticks.map_or(true, |v| (2..=10).contains(&v))
         || !graph
             .x_format
@@ -320,12 +370,16 @@ pub(super) fn validate_graph(
             || !color(&s.color)
             || !axis(&s.axis)
             || !dash(&s.dash)
-            || !member(&s.kind, &["line", "bar", "points", "area", "line-points"])
+            || !member(&s.kind, &["line", "bar", "points", "area", "line-points", "area-points", "step"])
             || !member(&s.point_shape, &["circle", "square"])
             || !(1.0..=6.0).contains(&s.width)
             || !(0.05..=1.0).contains(&s.opacity)
             || !(1.0..=12.0).contains(&s.point_size)
             || !(0.1..=1.0).contains(&s.bar_width)
+            || !s.area_opacity.map_or(true, |v| (0.0..=1.0).contains(&v))
+            || !s.area_color.as_deref().map_or(true, color)
+            || !s.bar_radius.map_or(true, |v| (0.0..=12.0).contains(&v))
+            || !s.max_bar_width.map_or(true, |v| (2.0..=80.0).contains(&v))
             || !s
                 .aggregation
                 .as_deref()
@@ -339,9 +393,35 @@ pub(super) fn validate_graph(
             right.insert(series_unit(&s.kpi, units));
         }
     }
+    if let Some(id) = graph.x_series.as_ref() {
+        let eligible = graph.series.iter().find(|series| &series.id == id);
+        let valid = eligible.map_or(false, |source| {
+            graph.kind == "cartesian"
+                && graph.series.iter().any(|series| series.kpi != source.kpi)
+                && graph.series.iter().all(|series| {
+                    member(
+                        &series.kpi,
+                        &[
+                            "kpi.sessions.total",
+                            "kpi.sessions.failed",
+                            "kpi.sessions.failure_ratio",
+                            "kpi.registration.success_ratio",
+                            "kpi.pdu.success_ratio",
+                        ],
+                    ) && series.aggregation.as_deref().unwrap_or(&graph.aggregation)
+                        == source.aggregation.as_deref().unwrap_or(&graph.aggregation)
+                        && (graph.legacy_step.is_none()
+                            || series.aggregation.is_some() == source.aggregation.is_some())
+                        && (&series.id == id || series.kind == "points")
+                })
+        });
+        if !valid {
+            return Err(invalid("invalid numeric X-axis series"));
+        }
+    }
     let causes = graph.series.iter().any(|s| s.kpi == "kpi.causes.top");
     let kind_ok = if causes {
-        graph.series.len() == 1 && member(&graph.kind, &["pie", "donut", "table"])
+        graph.series.len() == 1 && member(&graph.kind, &["pie", "donut", "table", "cartesian"])
     } else {
         member(&graph.kind, &["cartesian", "table"])
             || graph.series.len() == 1

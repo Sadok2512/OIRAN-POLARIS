@@ -1,5 +1,33 @@
 # Changelog
 
+## oiran-api 2.59.5 — advanced dashboard chart settings are kept (a15feb1 by Codex, brought into the delivery chain; CLAUDE1 OIRAN-POLARIS #14 7485895555)
+
+- **Graph settings** accepted and stored, each one bounded:
+  - axis: `xTitle` (label, 60 characters, no identity), `xMin` and `xMax` (finite, `xMin < xMax`), `xDecimals` (at most 9), `xCategorySort` (`observed` or `alphabetical`);
+  - `refreshSeconds`: 0, 60 or 300;
+  - `crosshair`, `stackBars`;
+  - `histogram`: `bins` from 1 to 100 **or** a `width` above 0, optional finite `min < max`, `percent`.
+- **Numeric X axis** (`xSeries`): accepted only on a cartesian graph whose series are all among five session KPIs, with the same aggregation, and every other series drawn as `points`; otherwise 400.
+- **Series settings**: kinds `area-points` and `step`; `areaOpacity` (0 to 1), `areaColor` (token or `#rrggbb`), `areaBorder`, `barRadius` (0 to 12), `maxBarWidth` (2 to 80), `barLabels`.
+- **`kpi.causes.top`** can also be drawn as a cartesian graph, still alone in its graph (pie, donut, table or cartesian). This was not announced in a15feb1; it is now covered by a test.
+- Display data only: no session read, no computation and no subscriber data are involved.
+- **Guards**: `advanced_chart_settings_round_trip_and_reject_invalid_styles`, `numeric_axis_requires_aligned_buckets_and_scatter_series` (by Codex, in a15feb1), `causes_top_is_a_single_series_cartesian_graph_2_59_5`.
+
+## oiran-api 2.59.4-r1 — the sub-field IE/clé is served its enumeration in the form it is indexed with (audit CLAUDE1 OIRAN-POLARIS #14 7481124753 D1, incident Sadok 7480957743)
+
+- For an IE whose value is `clé=N`, the catalogue also publishes the sub-field `IE/clé`, indexed as `N` alone. It used to be served the IE's prefixed enumeration (`rrc_establishment_cause=4`), which no `eq` criterion on that path could ever match.
+- `enumerations::param_values` now strips the `clé=` prefix on such a sub-field. The IE path keeps the prefixed form. This covers RRC (NGAP and S1AP), Diameter `result_code` and `experimental_result_code`, and PFCP `Cause/cause`.
+- **Guard**: `enumerated_values_follow_the_indexed_form_of_each_path_2_59_4_r1`. The Cargo version is unchanged (2.59.4).
+- This entry was missing from the 2.59.4-r1 delivery; added in 2.59.5.
+
+## oiran-api 2.59.4 — owner_user_id on dashboards, user KPIs and saved queries (Sadok OIRAN-POLARIS #14 7479239075)
+
+- An object created by an account session carries `owner_user_id` with `owner_role`. Private: read and written by that account and the Administrator. Shared: read by every Operator and Administrator, written by that account and the Administrator. `owner_user_id` in a request body is refused (400).
+- Objects without `owner_user_id` (created before 2.59.4, or by a shared role token) keep the role rule; nothing is rewritten on disk.
+- The per-owner saved-query limit counts per account.
+- **Guard**: `private_objects_belong_to_their_user_2_59_4`, through the real router.
+- This entry was missing from the 2.59.4 delivery; added in 2.59.5.
+
 ## oiran-api 2.59.3-r1 — login: attempt reserved before verification, at most 2 verifications at once, bounded failure table (CLAUDE1 review FAIL OIRAN-POLARIS #14 7467383262 §1 §2)
 
 - **§1, limit bypass in parallel**:
