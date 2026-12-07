@@ -915,9 +915,8 @@ pub(crate) fn dimensional_series<'a>(
         for slot in 0..slots {
             partial |= signature_messages[slot] > all_messages[slot];
             let unclassified = all_messages[slot].saturating_sub(signature_messages[slot]);
-            if unclassified > 0 {
-                summaries.entry(vec![None; fields.len()]).or_insert_with(|| vec![0; slots])[slot] += unclassified;
-            }
+            // MUTATION 2.59.6 : les messages sans valeur ne sont plus comptés.
+            let _ = unclassified;
             totals[slot] = all_messages[slot];
         }
     }
