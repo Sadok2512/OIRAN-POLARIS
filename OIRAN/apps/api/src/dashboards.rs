@@ -348,6 +348,10 @@ impl DashboardStore {
             }
             let stored_visual = dashboards[index].get("visual").is_some()
                 || dashboards[index]["widgets"].as_array().is_some_and(|widgets| widgets.iter().any(|widget| widget.get("graph").is_some()));
+            let mixed = dashboards[index]["visual"].get("columns").is_some();
+            if mixed && input.visual.as_ref().and_then(|visual| visual.get("columns")).and_then(Value::as_u64).is_none() {
+                return Err(error(409, "DASHBOARD_VISUAL_CLIENT_REQUIRED", "use a mixed dashboard client to update this dashboard"));
+            }
             if stored_visual && input.visual.is_none() {
                 return Err(error(409, "DASHBOARD_VISUAL_CLIENT_REQUIRED", "use a visual dashboard client to update this dashboard"));
             }
@@ -658,11 +662,15 @@ fn validate(body: &Value, update: bool, units: &UserKpiUnits) -> Result<Input, D
     }
     let visual = object.get("visual").cloned();
     if let Some(value) = visual.as_ref() { visual::validate_visual(value)?; }
-    let has_graphs = widgets.iter().any(|widget| widget.get("graph").is_some());
+    if widgets.iter().any(|widget| widget.get("content").is_some())
+        && visual.as_ref().and_then(|value| value.get("columns")).and_then(Value::as_u64).is_none() {
+        return Err(invalid("mixed widgets require dashboard columns"));
+    }
+    let has_graphs = widgets.iter().any(|widget| widget.get("graph").is_some() || widget.get("content").is_some());
     if has_graphs {
         let mut ids = std::collections::HashSet::new();
         for (index, widget) in widgets.iter().enumerate() {
-            if let Some(id) = widget["graph"]["id"].as_str() {
+            if let Some(id) = widget["graph"]["id"].as_str().or_else(||widget["content"]["id"].as_str()) {
                 if !ids.insert(id) { return Err(invalid("duplicate visual graph id")); }
             }
             let coords = |item: &Value| {
@@ -708,7 +716,7 @@ fn validate_widget_with(widget: &Value, units: &UserKpiUnits) -> Result<Value, D
     };
     check_keys(
         object,
-        &["kpi", "title", "step_s", "window_s", "layout", "graph"],
+        &["kpi", "title", "step_s", "window_s", "layout", "graph", "content"],
         "widget",
     )?;
     let kpi = match object.get("kpi") {
@@ -721,6 +729,11 @@ fn validate_widget_with(widget: &Value, units: &UserKpiUnits) -> Result<Value, D
     // série. Les séries d'un graphique restent limitées à `KPI_IDS`
     // (`visual::validate_graph`).
     let graph = object.get("graph");
+    let content = object.get("content");
+    if let Some(value) = content {
+        if graph.is_some() { return Err(invalid("a content widget cannot also be a graph")); }
+        visual::validate_content(value, &kpi)?;
+    }
     if let Some(value) = graph {
         visual::validate_graph(value, &kpi, units)?;
     }
@@ -730,7 +743,7 @@ fn validate_widget_with(widget: &Value, units: &UserKpiUnits) -> Result<Value, D
     // (`unknown_user_kpi_widget`, lib.rs).
     if !(crate::kpi_catalog::serves_series(&kpi)
         || crate::user_kpis::user_kpi_id(&kpi).is_some()
-        || kpi.is_empty() && graph.is_some())
+        || kpi.is_empty() && (graph.is_some() || content.is_some()))
     {
         return Err(error(
             400,
@@ -787,6 +800,7 @@ fn validate_widget_with(widget: &Value, units: &UserKpiUnits) -> Result<Value, D
         "layout": {"x": x, "y": y, "w": w, "h": h},
     });
     if let Some(value) = graph { result["graph"] = value.clone(); }
+    if let Some(value) = content { result["content"] = value.clone(); }
     Ok(result)
 }
 
@@ -1266,6 +1280,58 @@ mod visual_contract_tests {
                 "time":{"mode":"absolute","from":"2026-01-01T10:00:00.000Z","to":"2026-01-02T10:00:00.000Z","zone":"UTC"},
                 "aggregation":"1d","showTitle":true,"legend":true,"grid":true,"tooltip":true,"thresholds":[]}
         })
+    }
+
+    #[test]
+    fn mixed_dashboard_reopens_and_requires_mixed_client_to_write() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "oiran-mixed-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("dashboards.json");
+        let store = DashboardStore::load(path.clone());
+        let separator = json!({
+            "kpi":"","title":"","window_s":3600,"step_s":900,
+            "layout":{"x":0,"y":0,"w":12,"h":1},
+            "content":{"type":"separator","id":"3f499ffe-4752-4c5d-8497-99c6b232480a","color":"#0E7490",
+                       "line":"dashed","thickness":2,"width":100,"align":"center","before":3,"after":3,"opacity":1}
+        });
+        let saved = store.create(OwnerRole::Operator,&json!({
+            "name":"Mixed","visual":{"columns":2},"widgets":[separator.clone()]
+        })).unwrap();
+        let id = saved["id"].as_str().unwrap();
+        let reopened = DashboardStore::load(path);
+        let restored = reopened.get(OwnerRole::Operator,id).unwrap();
+        assert_eq!(restored["widgets"][0]["content"],separator["content"]);
+        assert_eq!(restored["widgets"][0]["layout"],separator["layout"]);
+        assert_eq!(reopened.update(OwnerRole::Operator,id,&json!({
+            "name":"Old client","visual":{},"widgets":[],"revision":saved["revision"]
+        })).unwrap_err().status,409);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mixed_widget_content_round_trips_and_rejects_invalid_fields() {
+        let header = json!({
+            "type":"header","id":"3f499ffe-4752-4c5d-8497-99c6b232480a","text":"Network",
+            "subtitle":"Daily","size":18,"weight":600,"icon":true,"background":false,
+            "border":true,"padding":12,"align":"left","color":"#0E7490"
+        });
+        let mut input = json!({
+            "kpi":"","title":"","window_s":3600,"step_s":900,
+            "layout":{"x":0,"y":0,"w":12,"h":2},"content":header
+        });
+        assert_eq!(validate_widget(&input).unwrap()["content"], header);
+        input["content"]["script"] = json!("invalid");
+        assert_eq!(validate_widget(&input).unwrap_err().status,400);
+        input["content"] = json!({"type":"value","id":"3f499ffe-4752-4c5d-8497-99c6b232480b",
+            "range":{"mode":"relative","minutes":60,"zone":"UTC"},"precision":2,
+            "align":"left","color":"","size":20,"icon":false,"unit":true,"background":true,
+            "border":true,"trend":"none","desired":"increase","reduction":"sum"});
+        input["kpi"] = json!("kpi.sessions.failure_ratio");
+        assert_eq!(validate_widget(&input).unwrap_err().status,400);
+        input["kpi"] = json!("kpi.sessions.total");
+        assert_eq!(validate_widget(&input).unwrap()["content"],input["content"]);
     }
 
     #[test]

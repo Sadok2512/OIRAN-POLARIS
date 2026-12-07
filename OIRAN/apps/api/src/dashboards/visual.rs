@@ -6,6 +6,7 @@ use std::collections::HashSet;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Visual {
+    columns: Option<u8>,
     time: Option<Range>,
     aggregation: Option<String>,
 }
@@ -28,6 +29,7 @@ enum Range {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Graph {
+    row_columns: Option<u8>,
     id: String,
     legacy_step: Option<u64>,
     series: Vec<Series>,
@@ -313,12 +315,66 @@ impl Axis {
 pub(super) fn validate_visual(value: &Value) -> Result<(), DashboardError> {
     let visual: Visual = serde_json::from_value(value.clone())
         .map_err(|_| invalid("invalid dashboard visual configuration"))?;
-    if !visual.time.map_or(true, |time| time.valid(false))
+    if !visual.columns.map_or(true, |v| (1..=3).contains(&v))
+        || !visual.time.map_or(true, |time| time.valid(false))
         || !visual.aggregation.map_or(true, |v| aggregation(&v, false))
     {
         return Err(invalid("invalid dashboard time or aggregation"));
     }
     Ok(())
+}
+
+pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), DashboardError> {
+    let bad = || invalid("invalid dashboard widget content");
+    let object = value.as_object().ok_or_else(bad)?;
+    let kind = value["type"].as_str().ok_or_else(bad)?;
+    let members: &[&str] = match kind {
+        "header" => &["text", "subtitle", "size", "weight", "icon", "background", "border", "padding", "subtitleSize", "subtitleColor", "iconColor", "before", "after"],
+        "text" => &["text", "title", "size", "background", "border", "padding", "span", "backgroundColor"],
+        "separator" => &["line", "width", "thickness", "before", "after", "opacity"],
+        "value" => &["range", "precision", "size", "icon", "unit", "background", "border", "reduction", "trend", "desired", "warning", "critical", "aggregation", "sparkline", "showValue"],
+        _ => return Err(bad()),
+    };
+    if object.keys().any(|key| !members.contains(&key.as_str()) && !["type", "id", "align", "color"].contains(&key.as_str()))
+        || !value["id"].as_str().is_some_and(uuid)
+        || !value["align"].as_str().is_some_and(|v| member(v, &["left","center","right"]))
+        || !value["color"].as_str().is_some_and(|v| v.is_empty() || v.starts_with('#') && color(v))
+        || (kind != "value" && !kpi.is_empty()) {
+        return Err(bad());
+    }
+    let text = |key: &str, max: usize| value[key].as_str().is_some_and(|v| {
+        v.chars().count() <= max && !text_has_identity(v)
+            && !v.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+    });
+    let num = |key: &str, min: f64, max: f64| value[key].as_f64().is_some_and(|v| (min..=max).contains(&v));
+    let choice = |key: &str, options: &[&str]| value[key].as_str().is_some_and(|v| member(v, options));
+    let flags = |keys: &[&str]| keys.iter().all(|key| value[*key].is_boolean());
+    let card = || flags(&["background","border"]);
+    let optional_num = |key: &str, min, max| !object.contains_key(key) || num(key,min,max);
+    let optional_color = |key: &str| !object.contains_key(key) || value[key].as_str().is_some_and(|v| v.starts_with('#') && color(v));
+    let valid = match kind {
+        "header" => text("text",120) && text("subtitle",240) && num("size",12.,28.)
+            && num("padding",0.,32.) && matches!(value["weight"].as_u64(),Some(400|500|600))
+            && flags(&["icon"]) && card()
+            && optional_num("subtitleSize",10.,20.) && optional_num("before",0.,40.) && optional_num("after",0.,40.)
+            && optional_color("subtitleColor") && optional_color("iconColor"),
+        "text" => text("title",120) && text("text",4_000) && num("size",11.,20.)
+            && num("padding",0.,32.) && card() && optional_color("backgroundColor")
+            && (!object.contains_key("span") || matches!(value["span"].as_u64(),Some(4|6|12))),
+        "separator" => choice("line",&["solid","dashed","dotted"]) && num("thickness",1.,6.)
+            && num("width",10.,100.) && num("before",0.,40.) && num("after",0.,40.) && num("opacity",0.1,1.),
+        "value" => serde_json::from_value::<Range>(value["range"].clone()).is_ok_and(|range| range.valid(false))
+            && value["precision"].as_u64().is_some_and(|v| v <= 6) && num("size",14.,32.)
+            && choice("trend",&["none","absolute","percentage","points"])
+            && choice("desired",&["increase","decrease"])
+            && (value["reduction"] == "latest" || kpi == "kpi.sessions.total" && choice("reduction",&["sum","mean","minimum","maximum","count"]))
+            && flags(&["icon","unit"]) && card()
+            && (!object.contains_key("aggregation") || value["aggregation"].as_str().is_some_and(|v| aggregation(v,false)))
+            && ["sparkline","showValue"].iter().all(|key| !object.contains_key(*key) || value[*key].is_boolean())
+            && ["warning","critical"].iter().all(|key| !object.contains_key(*key) || value[*key].as_f64().is_some_and(f64::is_finite)),
+        _ => false,
+    };
+    if valid { Ok(()) } else { Err(bad()) }
 }
 
 pub(super) fn validate_graph(
@@ -334,6 +390,7 @@ pub(super) fn validate_graph(
             .map_or(true, |step| (60..=31_536_000).contains(&step))
         || !graph.refresh_seconds.map_or(true, |v| matches!(v, 0 | 60 | 300))
         || !graph.histogram.as_ref().map_or(true, Histogram::valid)
+        || !graph.row_columns.map_or(true, |v| (1..=3).contains(&v))
         || graph.series.len() > 12
         || graph.thresholds.len() > 8
         || !graph.x_title.as_deref().map_or(true, label)

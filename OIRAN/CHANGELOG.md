@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.59.7 — mixed dashboard widgets
+
+- Supports bounded header, rich-text, separator and single-value widget definitions alongside existing graphs. Requires mixed-dashboard clients for edits to mixed documents.
+
 ## oiran-api 2.59.6 — user message KPIs grouped by cause and cell, stacked charts (43aab01 and a3e8fda by Codex, brought into the delivery chain; Sadok OIRAN-POLARIS #14 7488307039)
 
 - **`GET /api/v1/kpi/series?kpi=user:<id>&dimensions=a[,b]`**: a user KPI counting messages is split by one or two dimensions among the signalling attributes (`user_kpis::ATTRIBUTES`, including `cause`) and `cell_id` (`NR 0x…` or `LTE 0x…`, read from `UserLocationInformation`, kept only when an event names a single cell).
