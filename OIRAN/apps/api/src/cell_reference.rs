@@ -274,6 +274,9 @@ impl CellReferenceStore {
             cells,
         } = document;
         // 2.59.15 — les cellules sont libérées dès le snapshot écrit.
+        // MUTATION : l'arbre JSON de toutes les cellules est reconstruit (défaut d'avant 2.59.15).
+        let kept = serde_json::to_value(&cells).unwrap_or_default();
+        std::hint::black_box(&kept);
         drop(cells);
         let summary = SnapshotSummary {
             snapshot_id,
