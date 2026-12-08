@@ -316,7 +316,7 @@ pub fn parse_map_query(params: &BTreeMap<String, String>) -> Result<MapQuery, Ma
             Some(set)
         }
     };
-    if zoom >= 15
+    if false && zoom >= 15
         && (lng_max - lng_min > MAP_CELL_MAX_LNG_SPAN || lat_max - lat_min > MAP_CELL_MAX_LAT_SPAN)
     {
         return Err(map_query_error(
