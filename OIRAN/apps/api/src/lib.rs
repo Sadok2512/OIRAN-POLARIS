@@ -14618,6 +14618,63 @@ mod tests {
         assert!(increment <= LIMIT, "import peak increment {increment} bytes > 1 GiB ({line})");
     }
 
+    /// 2.59.14 (cœur OIRAN-POLARIS #14 7522783684 §3, contrat 7522837917) —
+    /// par la route réelle : après import et activation, `GET
+    /// /api/v1/cell-reference/cells` sert les cellules de l'emprise au zoom
+    /// cellule et refuse une emprise inversée en 422 `BAD_BBOX`. Avant
+    /// 2.59.14 la route n'existe pas.
+    #[tokio::test]
+    async fn cell_reference_map_serves_the_cells_of_the_active_snapshot_2_59_14() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = test_config(&workspace, "cell-reference-map-2-59-14");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let app = router(AppState::load(config).unwrap(), None);
+        let headers = cell_reference::CSV_HEADERS.join(",");
+        let csv = format!(
+            "{headers}\n5G,001,01,100,22,1638407,,,7,48.1,2.1\nLTE,001,01,,,,200,51208,8,48.2,2.2\n"
+        );
+        let imported = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference", csv))
+            .await
+            .unwrap();
+        assert_eq!(imported.status(), StatusCode::CREATED);
+        let snapshot_id = json_body(imported).await["data"]["snapshot_id"].as_str().unwrap().to_owned();
+        let activated = app
+            .clone()
+            .oneshot(cell_reference_request(
+                &format!("/api/v1/cell-reference/{snapshot_id}/activate"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(activated.status(), StatusCode::OK);
+        let get = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let cells = app
+            .clone()
+            .oneshot(get("/api/v1/cell-reference/cells?bbox=2.0,48.0,2.15,48.15&zoom=16"))
+            .await
+            .unwrap();
+        assert_eq!(cells.status(), StatusCode::OK, "map route");
+        let cells = json_body(cells).await;
+        assert_eq!(cells["data"]["aggregation"], "cell");
+        assert_eq!(cells["data"]["n_total_in_bbox"], 1);
+        assert_eq!(cells["data"]["features"][0]["properties"]["id"], "001-01-nci-1638407");
+        let refused = app
+            .clone()
+            .oneshot(get("/api/v1/cell-reference/cells?bbox=3,48,2,49&zoom=10"))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_body(refused).await["error"]["code"], "BAD_BBOX");
+    }
+
     fn cell_reference_request(path: &str, csv: impl Into<Body>) -> Request<Body> {
         let csrf = sha256_hex(b"oiran-csrf-v1:test-operator-token");
         Request::builder()
