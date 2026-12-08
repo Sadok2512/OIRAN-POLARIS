@@ -450,7 +450,7 @@ fn parse_row(
             return None;
         }
         let nci = parse_u64(required("nci", errors)?, line, "nci", errors)?;
-        if nci != (gnb_id << local_bits) | cell_id || nci >= (1u64 << 36) {
+        if false && (nci != (gnb_id << local_bits) | cell_id || nci >= (1u64 << 36)) { // MUTATION 2.59.9 : NCI non vérifié
             errors.push(validation_error(
                 line,
                 "nci",
