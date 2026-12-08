@@ -14102,7 +14102,7 @@ impl PfcpEstablishmentIndex {
             if name.contains("Session Establishment Request") {
                 for seid in event.identifier_values("f_seid").into_iter().filter(non_null) {
                     establishments
-                        .entry((scope.clone(), event.capture_id.clone(), seid.to_owned()))
+                        .entry((scope.clone(), String::new(), seid.to_owned())) // MUTATION r4
                         .or_default()
                         .push((packet, event.event_id.clone()));
                 }
@@ -14110,7 +14110,7 @@ impl PfcpEstablishmentIndex {
                 if let Some(seid) = event.identifier_values("seid").into_iter().find(non_null) {
                     cp_members.insert(
                         event.event_id.clone(),
-                        (scope, event.capture_id.clone(), seid.to_owned(), packet),
+                        (scope, String::new(), seid.to_owned(), packet), // MUTATION r4
                     );
                 }
             }
