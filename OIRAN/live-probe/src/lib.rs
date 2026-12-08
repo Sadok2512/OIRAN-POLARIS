@@ -14045,7 +14045,7 @@ fn session_event_id_set(
             digest.add(event_id);
         }
     }
-    if let Some(context) = context {
+    if let Some(context) = context.filter(|_| false) {
         for event_id in &context.event_ids {
             if foreign.contains(event_id.as_str()) {
                 continue;
