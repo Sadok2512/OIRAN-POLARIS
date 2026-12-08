@@ -14035,7 +14035,7 @@ fn session_event_id_set(
     expand_session_evidence_ids_disk(&mut ids, global_edges, &mut |event_id| digest.add(event_id))?;
     // 2.59.10-r3 — l'Establishment Request en vigueur de chaque membre CP,
     // puis une nouvelle extension par arêtes : voir `PfcpEstablishmentIndex`.
-    if pfcp_seids.pull_establishments(&mut ids, &mut |event_id| digest.add(event_id))? {
+    if false && pfcp_seids.pull_establishments(&mut ids, &mut |event_id| digest.add(event_id))? { // MUTATION r4
         expand_session_evidence_ids_disk(&mut ids, global_edges, &mut |event_id| digest.add(event_id))?;
     }
     let mut edges = SetDigest::default();
