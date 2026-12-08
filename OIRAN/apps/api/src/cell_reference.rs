@@ -1180,4 +1180,42 @@ mod tests {
         assert_eq!(list["snapshots"][0]["cell_count"], 2);
         fs::remove_dir_all(root).unwrap();
     }
+
+    // ---- 2.59.13-r1 (cœur OIRAN-POLARIS #14 7521579442) ----
+
+    /// Garde M : le snapshot écrit est du JSON compact (aucun saut de ligne ni
+    /// indentation) qui se relit avec toutes ses cellules.
+    #[test]
+    fn the_snapshot_is_written_as_compact_json_2_59_13_r1() {
+        let root = root("compact-2-59-13-r1");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let snapshot = store.import(&valid_csv(), "operator").unwrap();
+        let bytes = fs::read(store.snapshot_path(&snapshot.snapshot_id)).unwrap();
+        assert!(!bytes.contains(&b'\n'), "snapshot is pretty-printed");
+        assert!(!bytes.windows(2).any(|pair| pair == b": "), "snapshot is pretty-printed");
+        let read: SnapshotDocument = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read.cells.len(), 2);
+        assert_eq!(read.cells, snapshot.cells);
+        let leftovers = fs::read_dir(&root)
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "temporary file left behind");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Preuve 2.59.13-r1 — un CSV de 1 500 lignes invalides ne sert que
+    /// 1 000 erreurs (avant -r1 : les 1 500).
+    #[test]
+    fn report_errors_are_bounded_to_one_thousand_2_59_13_r1() {
+        let root = root("bounded-proof-2-59-13-r1");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let mut csv = format!("{}\n", CSV_HEADERS.join(","));
+        for _ in 0..1_500 {
+            csv.push_str("5G,001,01,100,22,1638408,,,7,48.1,2.1\n");
+        }
+        let report = store.validate(csv.as_bytes());
+        assert_eq!(report.errors.len(), 1_000, "every error is served");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
