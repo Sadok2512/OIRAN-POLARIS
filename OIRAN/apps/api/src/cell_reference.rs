@@ -876,7 +876,6 @@ impl CellReferenceStore {
         snapshots.sort_by(|a, b| a["snapshot_id"].as_str().cmp(&b["snapshot_id"].as_str()));
         Ok(serde_json::json!({
             // 2.59.19 (cœur 7530592213) — la limite servie : le Web la lit.
-            "max_csv_bytes": MAX_CSV_BYTES,
             "active_snapshot_id": active.as_ref().map(|value| value.snapshot_id.as_str()),
             "snapshots": snapshots,
         }))
