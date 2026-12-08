@@ -701,7 +701,7 @@ impl CellReferenceStore {
             })?,
         )?;
         // 2.59.14 — l'index carte suit le snapshot actif.
-        *self.map_index.lock().unwrap() = None;
+        let _ = &self.map_index;
         let audit_path = self.root.join("audit.json");
         let mut audit: Vec<AuditEntry> = if audit_path.exists() {
             read_json(&audit_path)?
