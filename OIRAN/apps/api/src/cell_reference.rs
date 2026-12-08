@@ -18,7 +18,7 @@ use std::{
 /// flux et sa mémoire ne dépend plus de la taille du fichier. Seule source
 /// de la limite (route, `DefaultBodyLimit`, en-tête `Content-Length`).
 /// 50 Mio en 2.59.13.
-pub const MAX_CSV_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_CSV_BYTES: usize = 50 * 1024 * 1024;
 /// 2.59.13 — lignes de la pré-visualisation renvoyée par la validation : le
 /// rapport compte toutes les lignes (`valid_rows`) mais n'en sert qu'un aperçu.
 pub const PREVIEW_ROWS: usize = 100;
