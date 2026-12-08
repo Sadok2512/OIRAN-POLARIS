@@ -1374,36 +1374,125 @@ mod visual_contract_tests {
         }
     }
 
-    /// 2.59.11 — le contrat reste FERMÉ : hors des valeurs de l'éditeur,
-    /// chaque champ nouveau ou élargi est toujours refusé en 400.
+    /// 2.59.11 (arbitrage cœur OIRAN-POLARIS #14 7514443948) — le contrat
+    /// reste FERMÉ : une garde négative par nouvelle borne. Contenu de base
+    /// valide par type ; on n'y change qu'UN champ, hors de la borne de
+    /// l'éditeur, et le serveur doit répondre 400.
+    fn refused_2_59_11(kind: &str, key: &str, bad: Value) {
+        let (kpi, mut content) = match kind {
+            "header" => ("", json!({"type":"header","id":"3f499ffe-4752-4c5d-8497-99c6b232480a","text":"Network","subtitle":"Daily",
+                "size":18,"weight":600,"icon":true,"background":false,"border":true,"padding":12,"align":"left","color":"#0E7490"})),
+            "text" => ("", json!({"type":"text","id":"3f499ffe-4752-4c5d-8497-99c6b232480b","title":"Notes","text":"Line",
+                "size":13,"background":false,"border":false,"padding":12,"align":"left","color":""})),
+            _ => ("kpi.sessions.total", json!({"type":"value","id":"3f499ffe-4752-4c5d-8497-99c6b232480c",
+                "range":{"mode":"relative","minutes":60,"zone":"UTC"},"precision":2,"size":23,"align":"left","color":"",
+                "icon":false,"unit":true,"background":true,"border":true,"trend":"none","desired":"increase","reduction":"latest"})),
+        };
+        let input = |content: &Value| json!({"kpi":kpi,"title":"","window_s":3600,"step_s":900,
+            "layout":{"x":0,"y":0,"w":12,"h":2},"content":content});
+        assert!(validate_widget(&input(&content)).is_ok(), "{kind} base content is valid");
+        content[key] = bad.clone();
+        assert_eq!(validate_widget(&input(&content)).map(|_| ()).unwrap_err().status, 400, "{kind}.{key}={bad} must be refused");
+    }
+
     #[test]
-    fn widget_content_outside_the_editor_contract_is_still_refused_2_59_11() {
-        let base = json!({
-            "type":"header","id":"3f499ffe-4752-4c5d-8497-99c6b232480a","text":"Network","subtitle":"Daily",
-            "size":18,"weight":600,"icon":true,"background":false,"border":true,"padding":12,
-            "align":"left","color":"#0E7490"
-        });
-        let accepted = json!({"kpi":"","title":"","window_s":3600,"step_s":900,"layout":{"x":0,"y":0,"w":12,"h":2},"content":base});
-        assert!(validate_widget(&accepted).is_ok());
-        for (key, bad) in [
-            ("valign", json!("middle")),
-            ("iconName", json!("skull")),
-            ("weight", json!(800)),
-            ("subtitleWeight", json!(450)),
-            ("radius", json!(25)),
-            ("borderWidth", json!(0)),
-            ("borderColor", json!("red")),
-            ("iconSize", json!(41)),
-            ("gap", json!(33)),
-            ("size", json!(41)),
-            ("padding", json!(49)),
-            ("subtitleSize", json!(25)),
-            ("script", json!("x")),
-        ] {
-            let mut input = accepted.clone();
-            input["content"][key] = bad.clone();
-            assert_eq!(validate_widget(&input).map(|_| ()).unwrap_err().status, 400, "{key}={bad} must be refused");
-        }
+    fn widget_content_refuses_valign_outside_top_center_bottom_2_59_11() {
+        refused_2_59_11("header", "valign", json!("middle"));
+    }
+
+    #[test]
+    fn widget_content_refuses_icon_name_outside_header_icons_2_59_11() {
+        refused_2_59_11("header", "iconName", json!("skull"));
+    }
+
+    #[test]
+    fn widget_content_refuses_header_weight_800_2_59_11() {
+        refused_2_59_11("header", "weight", json!(800));
+    }
+
+    #[test]
+    fn widget_content_refuses_subtitle_weight_450_2_59_11() {
+        refused_2_59_11("header", "subtitleWeight", json!(450));
+    }
+
+    #[test]
+    fn widget_content_refuses_text_weight_800_2_59_11() {
+        refused_2_59_11("text", "weight", json!(800));
+    }
+
+    #[test]
+    fn widget_content_refuses_value_weight_800_2_59_11() {
+        refused_2_59_11("value", "weight", json!(800));
+    }
+
+    #[test]
+    fn widget_content_refuses_radius_25_2_59_11() {
+        refused_2_59_11("header", "radius", json!(25));
+    }
+
+    #[test]
+    fn widget_content_refuses_border_width_7_2_59_11() {
+        refused_2_59_11("header", "borderWidth", json!(7));
+    }
+
+    #[test]
+    fn widget_content_refuses_border_color_without_hash_2_59_11() {
+        refused_2_59_11("header", "borderColor", json!("red"));
+    }
+
+    #[test]
+    fn widget_content_refuses_background_color_without_hash_2_59_11() {
+        refused_2_59_11("header", "backgroundColor", json!("red"));
+    }
+
+    #[test]
+    fn widget_content_refuses_icon_size_41_2_59_11() {
+        refused_2_59_11("header", "iconSize", json!(41));
+    }
+
+    #[test]
+    fn widget_content_refuses_gap_33_2_59_11() {
+        refused_2_59_11("header", "gap", json!(33));
+    }
+
+    #[test]
+    fn widget_content_refuses_line_height_2_5_2_59_11() {
+        refused_2_59_11("text", "lineHeight", json!(2.5));
+    }
+
+    #[test]
+    fn widget_content_refuses_header_size_41_2_59_11() {
+        refused_2_59_11("header", "size", json!(41));
+    }
+
+    #[test]
+    fn widget_content_refuses_subtitle_size_25_2_59_11() {
+        refused_2_59_11("header", "subtitleSize", json!(25));
+    }
+
+    #[test]
+    fn widget_content_refuses_header_padding_49_2_59_11() {
+        refused_2_59_11("header", "padding", json!(49));
+    }
+
+    #[test]
+    fn widget_content_refuses_text_size_29_2_59_11() {
+        refused_2_59_11("text", "size", json!(29));
+    }
+
+    #[test]
+    fn widget_content_refuses_text_padding_49_2_59_11() {
+        refused_2_59_11("text", "padding", json!(49));
+    }
+
+    #[test]
+    fn widget_content_refuses_value_size_57_2_59_11() {
+        refused_2_59_11("value", "size", json!(57));
+    }
+
+    #[test]
+    fn widget_content_refuses_unknown_field_2_59_11() {
+        refused_2_59_11("header", "script", json!("x"));
     }
 
     #[test]

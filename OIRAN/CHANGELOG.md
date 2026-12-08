@@ -9,7 +9,7 @@
   - text: `weight` ∈ {400, 500, 600, 700}, `lineHeight` 1–2.4; `size` 11–28 (was 11–20), `padding` 0–48 (was 0–32);
   - value: `weight` ∈ {400, 500, 600, 700}; `size` 14–56 (was 14–32).
 - **Unchanged**: separator, value `range`/`precision`/`reduction`/`trend`/`warning`/`critical`; `text_has_identity` on every free text; the member list stays **closed** (any other field is refused).
-- **Guards**: `widget_content_written_by_the_lovable_editor_round_trips_2_59_11` (one content per type at the editor's maximum bounds; proof red on 2.59.9), `widget_content_outside_the_editor_contract_is_still_refused_2_59_11` (out-of-list `valign`/`iconName`, weight 800/450, radius 25, borderWidth 0, colour without `#`, iconSize 41, gap 33, size 41, padding 49, subtitleSize 25, unknown field → 400).
+- **Guards**: `widget_content_written_by_the_lovable_editor_round_trips_2_59_11` (one content per type at the editor's maximum bounds; proof red on 2.59.9), one negative guard per new bound (`widget_content_refuses_*_2_59_11`, 20 tests: valign and iconName outside their lists, weight 800 on header/text/value, subtitleWeight 450, radius 25, borderWidth 7, border and background colours without `#`, iconSize 41, gap 33, lineHeight 2.5, header size 41, subtitleSize 25, header padding 49, text size 29, text padding 49, value size 57, unknown field → 400), each made red by its own mutation (arbitrage cœur OIRAN-POLARIS #14 7514443948).
 
 ## oiran-api 2.59.9 — référentiel cellules versionné (lot 59262070 du 2026-11-12, fusionné au-dessus de 2.59.8 par CLAUDE2 ; file découplée cœur OIRAN-POLARIS #14 7501502522)
 
