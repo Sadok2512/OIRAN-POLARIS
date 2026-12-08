@@ -14107,7 +14107,7 @@ impl PfcpEstablishmentIndex {
                         .or_default()
                         .push((packet, event.event_id.clone()));
                 }
-            } else if PFCP_CP_SEID_HEADER_MESSAGES.iter().any(|message| name.contains(message)) {
+            } else if name.contains("Response") || name.contains("Session Report Request") { // MUTATION r5
                 if let Some(seid) = event.identifier_values("seid").into_iter().find(non_null) {
                     cp_members.insert(
                         event.event_id.clone(),
