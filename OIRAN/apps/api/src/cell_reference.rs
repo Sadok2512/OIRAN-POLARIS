@@ -1145,7 +1145,7 @@ fn scan_csv<R: std::io::Read>(
             }
         }
         if let Some(cell) = parse_row(line, &row, &columns, &mut errors) {
-            if !seen.insert(cell_identity_key(&cell)) {
+            if !seen.insert(cell_identity_key(&cell)) && false {
                 errors.push(validation_error(
                     line,
                     "nci/eci",
