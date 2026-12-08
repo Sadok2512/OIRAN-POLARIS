@@ -21263,6 +21263,115 @@ mod tests {
         );
     }
 
+    /// 2.59.7-r2 (FAIL banc runtime ANR1 OIRAN-POLARIS #14 7501082200) — de
+    /// bout en bout sur le vrai chemin de publication : le jeu réel du dépôt
+    /// (`OIRAN_5G_PDU_SESSION_DATA_V1`, N2/N3/N4 décodés) plus deux REGISTER
+    /// émis par l'adresse de l'UE de la session (pseudonyme lu sur le PFCP
+    /// Session Establishment Request réel), capturés sur un autre plan
+    /// (autre `capture_id`) dans le même répertoire de capture. Chaque
+    /// REGISTER doit figurer dans le call flow publié de la session.
+    #[test]
+    fn published_session_callflow_contains_the_ue_sip_register_2_59_7_r2() {
+        let root = temporary_root("sip-publication-e2e");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let real: Vec<serde_json::Value> = fs::read_to_string(&source)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let establishment = real
+            .iter()
+            .find(|event| {
+                event["protocol"] == "PFCP"
+                    && event["message_name"]
+                        .as_str()
+                        .is_some_and(|name| name.contains("Session Establishment Request"))
+            })
+            .expect("le jeu réel porte un PFCP Session Establishment Request");
+        let ue_ip = establishment["session_identifiers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|id| id["name"] == "ue_ip")
+            .and_then(|id| id["value"].as_str())
+            .expect("le PFCP réel porte l'identifiant ue_ip")
+            .to_owned();
+        let ims_file = establishment["packet_references"][0]["source_file"]
+            .as_str()
+            .unwrap()
+            .replace("N4.pcapng", "IMS.pcapng");
+        let seconds = establishment["timestamp"]["seconds"].as_u64().unwrap() + 1;
+        let register = |id: &str, packet: u64, call: &str| {
+            serde_json::json!({
+                "event_id": id, "parent_event_id": null,
+                "capture_id": format!("sha256:{}", "e".repeat(64)),
+                "capture_point_id": "IMS",
+                "timestamp": {"seconds": seconds, "nanoseconds": packet, "raw_ticks": packet,
+                              "resolution_base": 10, "resolution_exponent": 9,
+                              "display": format!("{seconds}.{packet:09}Z")},
+                "interface": "IMS", "protocol": "SIP", "message_name": "REGISTER",
+                "source_endpoint": {"address": "ue-endpoint", "network_function": "UE"},
+                "destination_endpoint": {"address": "pcscf-endpoint", "network_function": "P-CSCF"},
+                "direction": "UNKNOWN",
+                "session_identifiers": [{"name": "sip_call_id", "value": call, "pseudonymized": false}],
+                "information_elements": [
+                    {"name": "packet_source_ip_pseudonym", "value": ue_ip},
+                    {"name": "CSeq", "value": "1 REGISTER"}
+                ],
+                "decoding_status": "DECODED", "decoder_name": "decoder-sip", "decoder_version": "0",
+                "raw_payload_reference": "sha256:x",
+                "packet_references": [{"source_file": ims_file, "packet_number": packet, "byte_offset": 0,
+                                       "interface_id": 0, "captured_length": 1, "original_length": 1}],
+                "errors": []
+            })
+        };
+        let mut lines: Vec<String> = real.iter().map(|event| event.to_string()).collect();
+        lines.push(register("evt-sip-register-1", 1, "call-1").to_string());
+        lines.push(register("evt-sip-register-2", 2, "call-2").to_string());
+        let dataset_dir = root.join("dataset");
+        prepare_dataset_directory(&dataset_dir).unwrap();
+        write_jsonl(&dataset_dir.join("oiran_events.jsonl"), &lines);
+        let dataset = fresh_manager_for_restore(&root)
+            .publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID,
+                CONTINUOUS_DATASET_ID.into(),
+                &dataset_dir,
+                "dataset".into(),
+                None,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                0,
+                None,
+                Vec::new(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(!dataset.session_ids.is_empty(), "le jeu réel publie une session");
+        let mut attached = BTreeSet::new();
+        for session_id in &dataset.session_ids {
+            let flow: CallFlow = serde_json::from_slice(
+                &fs::read(dataset_dir.join("callflows").join(format!("{session_id}.json"))).unwrap(),
+            )
+            .unwrap();
+            for event in &flow.events {
+                if event.protocol == "SIP" {
+                    attached.insert(event.event_id.clone());
+                }
+            }
+        }
+        assert_eq!(
+            attached,
+            BTreeSet::from(["evt-sip-register-1".to_owned(), "evt-sip-register-2".to_owned()]),
+            "chaque REGISTER de l'UE est dans le call flow publié de sa session"
+        );
+    }
+
     /// 2.21.107 (ordre #9 7049222982) — l'import continu décode un
     /// segment N6 : le REGISTER SIP qu'il porte est publié
     /// `interface="IMS"`. Avec la liste d'avant 2.21.107
