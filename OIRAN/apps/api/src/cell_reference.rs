@@ -2280,4 +2280,89 @@ mod tests {
         assert_eq!(map["reason"], "truncated_at_limit_2000_of_330000_in_bbox");
         assert!(built <= 2_000, "{built} JSON objects built for 2 000 served");
     }
+
+    // ---- 2.59.20 (OOM, CLAUDE1 7533761529 ; arbitrage cœur 7534507092 §1) ----
+
+    fn vm_hwm_2_59_20() -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 1024
+    }
+
+    /// Garde M de la carte : 1 000 000 de cellules ACTIVES ; la première
+    /// requête carte (construction de l'index) mesurée dans un PROCESSUS
+    /// SÉPARÉ qui ne fait que rouvrir le référentiel : incrément `VmHWM`
+    /// ≤ 300 Mo. Avant 2.59.20 : lecture du fichier entier puis
+    /// `Vec<CellRecord>` gardé en entier.
+    #[test]
+    fn the_first_map_request_on_a_million_cells_stays_under_300_mb_2_59_20() {
+        const LIMIT: u64 = 300 * 1024 * 1024;
+        const ROWS: u64 = 1_000_000;
+        if let Some(root) = std::env::var_os("OIRAN_MAP_MEMORY_CHILD_ROOT") {
+            let store = CellReferenceStore::new(PathBuf::from(root)).unwrap();
+            let query = MapQuery {
+                lng_min: 2.0,
+                lat_min: 48.0,
+                lng_max: 2.5,
+                lat_max: 48.5,
+                zoom: 16,
+                limit: MAP_MAX_FEATURES,
+                technologies: None,
+            };
+            let before = vm_hwm_2_59_20();
+            let map = store.map(&query).unwrap();
+            let after = vm_hwm_2_59_20();
+            println!(
+                "map_child cells_total={} n_returned={} vmhwm_before={before} vmhwm_after={after} vmhwm_increment_bytes={}",
+                map["n_total_in_bbox"], map["n_returned"], after - before
+            );
+            return;
+        }
+        let root = root("map-memory-2-59-20");
+        {
+            let store = CellReferenceStore::new(root.clone()).unwrap();
+            let mut csv = String::with_capacity(110 * ROWS as usize);
+            csv.push_str(&CSV_HEADERS.join(","));
+            csv.push_str(",height,azimuth,vendor,plaque,dor,city,site_type,arcep_category\n");
+            for n in 0..ROWS {
+                csv.push_str(&format!(
+                    "LTE,001,01,,,,{},{},{},{:.5},{:.5},30.5,{},Vendor A,Plaque Nord,DOR Est,Ville {},AXE,Zone A\n",
+                    n >> 8,
+                    n,
+                    n & 0xff,
+                    42.0 + (n % 900) as f64 * 0.01,
+                    -4.0 + ((n / 900) % 1300) as f64 * 0.01,
+                    n % 360,
+                    n % 97,
+                ));
+            }
+            let snapshot = store.import(csv.as_bytes(), "operator").unwrap();
+            store.activate(&snapshot.snapshot_id, "operator").unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cell_reference::tests::the_first_map_request_on_a_million_cells_stays_under_300_mb_2_59_20",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("OIRAN_MAP_MEMORY_CHILD_ROOT", &root)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .find(|line| line.contains("map_child "))
+            .unwrap_or_else(|| panic!("child did not report: {stdout}"));
+        println!("{line}");
+        let increment: u64 = line
+            .split("vmhwm_increment_bytes=")
+            .nth(1)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(increment <= LIMIT, "first map request peak increment {increment} bytes > 300 MB ({line})");
+    }
 }
