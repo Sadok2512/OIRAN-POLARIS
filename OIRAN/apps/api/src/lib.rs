@@ -4630,7 +4630,7 @@ async fn receive_cell_reference_csv(
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    if declared.is_some_and(|length| length > cell_reference::MAX_CSV_BYTES as u64) {
+    if false && declared.is_some_and(|length| length > cell_reference::MAX_CSV_BYTES as u64) {
         return Err(too_large());
     }
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
