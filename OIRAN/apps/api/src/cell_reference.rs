@@ -143,12 +143,12 @@ pub struct SnapshotDocument {
 /// 2.59.13 (réserve R2) — résumé écrit à côté de chaque snapshot pour que
 /// `list()` et `activate()` ne relisent pas les cellules.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct SnapshotSummary {
-    snapshot_id: String,
-    imported_by: String,
-    imported_epoch_ms: u128,
-    cell_count: usize,
-    cells_by_technology: BTreeMap<String, usize>,
+pub struct SnapshotSummary {
+    pub snapshot_id: String,
+    pub imported_by: String,
+    pub imported_epoch_ms: u128,
+    pub cell_count: usize,
+    pub cells_by_technology: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -227,7 +227,9 @@ impl CellReferenceStore {
         report
     }
 
-    pub fn import(&self, csv: &[u8], actor: &str) -> Result<SnapshotDocument, ImportError> {
+    /// Importe un snapshot et rend son RÉSUMÉ (2.59.15 : plus les cellules,
+    /// libérées dès l'écriture ; la réponse HTTP ne les renvoie plus).
+    pub fn import(&self, csv: &[u8], actor: &str) -> Result<SnapshotSummary, ImportError> {
         let _guard = self.mutation.lock().unwrap();
         let report = self.validate(csv);
         if !report.errors.is_empty() {
@@ -263,22 +265,32 @@ impl CellReferenceStore {
         }
         // Le snapshot d'abord : un arrêt entre les deux écritures laisse un
         // snapshot sans résumé, que `summary()` relit alors en entier.
+        let SnapshotDocument {
+            snapshot_id,
+            imported_by,
+            imported_epoch_ms,
+            cell_count,
+            cells_by_technology,
+            cells,
+        } = document;
+        // 2.59.15 — les cellules sont libérées dès le snapshot écrit.
+        drop(cells);
         let summary = SnapshotSummary {
-            snapshot_id: document.snapshot_id.clone(),
-            imported_by: document.imported_by.clone(),
-            imported_epoch_ms: document.imported_epoch_ms,
-            cell_count: document.cell_count,
-            cells_by_technology: document.cells_by_technology.clone(),
+            snapshot_id,
+            imported_by,
+            imported_epoch_ms,
+            cell_count,
+            cells_by_technology,
         };
-        let summary = serde_json::to_vec_pretty(&summary).map_err(|error| {
+        let summary_bytes = serde_json::to_vec_pretty(&summary).map_err(|error| {
             ImportError::Store(StoreError::new(
                 "CELL_REFERENCE_WRITE_FAILED",
                 error.to_string(),
             ))
         })?;
-        write_replace_atomic(&self.summary_path(&document.snapshot_id), &summary)
+        write_replace_atomic(&self.summary_path(&summary.snapshot_id), &summary_bytes)
             .map_err(ImportError::Store)?;
-        Ok(document)
+        Ok(summary)
     }
 
     pub fn activate(&self, snapshot_id: &str, actor: &str) -> Result<Value, StoreError> {
@@ -1194,7 +1206,9 @@ mod tests {
         assert_eq!(report.preview.len(), PREVIEW_ROWS);
         let snapshot = store.import(csv.as_bytes(), "operator").unwrap();
         assert_eq!(snapshot.cell_count, PREVIEW_ROWS + 50);
-        assert_eq!(snapshot.cells.len(), PREVIEW_ROWS + 50);
+        let stored: SnapshotDocument =
+            serde_json::from_slice(&fs::read(store.snapshot_path(&snapshot.snapshot_id)).unwrap()).unwrap();
+        assert_eq!(stored.cells.len(), PREVIEW_ROWS + 50);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1241,7 +1255,7 @@ mod tests {
         assert!(!bytes.windows(2).any(|pair| pair == b": "), "snapshot is pretty-printed");
         let read: SnapshotDocument = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(read.cells.len(), 2);
-        assert_eq!(read.cells, snapshot.cells);
+        assert_eq!(read.cells.len(), snapshot.cell_count);
         let leftovers = fs::read_dir(&root)
             .unwrap()
             .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))

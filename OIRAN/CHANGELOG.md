@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.59.15 — cell reference import memory: the 201 answer is the snapshot summary, cells freed after writing (priorité cœur OIRAN-POLARIS #14 7526421301 §1 ; diagnostic CLAUDE2 7526090226 ; garde M ANR2 7526026779 / 7526138046 ; cible CLAUDE1 7526156586)
+
+- **Defect** (2.59.9 → 2.59.13-r1): `POST /cell-reference` answered 201 with the whole `SnapshotDocument`, `cells` included, through `serde_json::to_value` — a JSON tree of every cell built in memory, then serialized as the response body. ANR2 measured a `VmHWM` increment of 2 426 720 256 bytes for a 50 MiB CSV (327 679 rows); with the served `VmRSS` this exceeds `MemoryMax`.
+- **Fix**: `CellReferenceStore::import` returns `SnapshotSummary` (`snapshot_id`, `imported_by`, `imported_epoch_ms`, `cell_count`, `cells_by_technology`); the cells are moved into the streamed snapshot write and dropped right after it; the 201 answer is that summary. The Web does not read the import answer (`useCellReferenceImport` only invalidates queries; CLAUDE1 7526219062). A dry run and an import are two independent requests: nothing is kept between them, the import parses once.
+- Proof `test/oiran-2.59.15-proof` (route réelle : réponse 201 sans `cells` ; garde M : incrément `VmHWM` ≤ 1 Gio pour un import de 50 Mio, mesuré dans un processus séparé).
+
 ## oiran-api 2.59.13 — cell reference: columns read by name, eight optional site columns, 50 MiB, parsing and I/O off the runtime (cœur OIRAN-POLARIS #14 7519218944 §2 ; demandes Sadok 7519145768 à 7519197460 ; en-tête figé 7519922235)
 
 - **Columns by name**: the CSV header is read by column name, in any order. The 11 columns of 2.59.9 stay **required** (`MISSING_COLUMN` with the name); eight columns are **optional** (an 11-column CSV stays valid); any other column is refused `UNKNOWN_COLUMN` with its name, a repeated column `DUPLICATE_COLUMN`. Header errors are reported on line 1 (422 on import, in the dry-run report).
