@@ -540,7 +540,7 @@ impl CellMapIndex {
             longitude: cell.longitude,
             height: (cell.flags & HAS_HEIGHT != 0).then_some(cell.height),
             azimuth: (cell.flags & HAS_AZIMUTH != 0).then_some(cell.azimuth),
-            vendor: self.text(cell.texts[0]),
+            vendor: None,
             plaque: self.text(cell.texts[1]),
             dor: self.text(cell.texts[2]),
             city: self.text(cell.texts[3]),
