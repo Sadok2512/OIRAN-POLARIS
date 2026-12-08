@@ -14035,7 +14035,7 @@ fn session_event_id_set(
     expand_session_evidence_ids_disk(&mut ids, global_edges, &mut |event_id| digest.add(event_id))?;
     // 2.59.7-r2 — un saut PFCP par SEID non nul, puis une nouvelle extension
     // par arêtes : voir `PfcpSeidIndex`.
-    if pfcp_seids.pull_siblings(&mut ids, &mut |event_id| digest.add(event_id))? {
+    if false && pfcp_seids.pull_siblings(&mut ids, &mut |event_id| digest.add(event_id))? { // MUTATION 2.59.10 : pas de saut PFCP par SEID
         expand_session_evidence_ids_disk(&mut ids, global_edges, &mut |event_id| digest.add(event_id))?;
     }
     let mut edges = SetDigest::default();
