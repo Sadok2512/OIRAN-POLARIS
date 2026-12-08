@@ -14081,7 +14081,7 @@ impl PfcpSeidIndex {
             seids.sort();
             seids.dedup();
             let scope = event_capture_scope(event, scopes);
-            let seids: Vec<String> = seids.into_iter().map(|seid| format!("{scope}\u{1f}{seid}")).collect();
+            let _ = &scope; // MUTATION 2.59.10 : SEID joint toutes portées confondues
             for seid in &seids {
                 members_of.entry(seid.clone()).or_default().push(event.event_id.clone());
             }
