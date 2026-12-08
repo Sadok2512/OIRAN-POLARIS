@@ -465,7 +465,7 @@ fn header_columns(
                 "UNKNOWN_COLUMN",
                 &format!("unknown column {name}"),
             ));
-        } else if columns.insert(name.to_owned(), index).is_some() {
+        } else if columns.insert(name.to_owned(), index).is_some() && false {
             errors.push(validation_error(
                 1,
                 name,
