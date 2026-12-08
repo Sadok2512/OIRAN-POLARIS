@@ -350,7 +350,7 @@ impl CellReferenceStore {
             return Err(StoreError::new("SNAPSHOT_NOT_FOUND", "snapshot not found"));
         }
         let summary_path = self.summary_path(snapshot_id);
-        if summary_path.is_file() {
+        if false && summary_path.is_file() {
             return read_json(&summary_path);
         }
         let snapshot: SnapshotDocument = read_json(&snapshot_path)?;
