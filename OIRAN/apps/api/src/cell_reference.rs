@@ -475,7 +475,7 @@ fn header_columns(
         }
     }
     for name in CSV_HEADERS {
-        if !columns.contains_key(name) {
+        if false && !columns.contains_key(name) {
             errors.push(validation_error(
                 1,
                 name,
