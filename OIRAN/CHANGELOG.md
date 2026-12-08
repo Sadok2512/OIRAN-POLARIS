@@ -1,5 +1,16 @@
 # Changelog
 
+## oiran-api 2.59.11 — dashboard widget content written by the Web 2.10.82 editor (Lovable) is accepted (ordre Sadok OIRAN-POLARIS #14 7514191787 ; contrat CLAUDE1 7514172735 / CLAUDE2 7514201437)
+
+- **Defect**: the widget editor of Web 2.10.82 (Lovable commits) writes content fields that `validate_content` (2.59.8/2.59.9) refused with 400 "invalid dashboard widget content", so the dashboard was not saved as soon as the user touched those controls.
+- **Accepted now** (all optional unless already required), bounds taken from the editor's `numeric(min,max)` controls and closed lists:
+  - header, text, value: `valign` ∈ {top, center, bottom}, `backgroundColor` and `borderColor` (`#` colour), `borderWidth` 1–6, `radius` 0–24;
+  - header: `iconName` ∈ {heading, chart, activity, signal, antenna, server, shield, gauge} (`HEADER_ICONS`), `iconSize` 12–40, `subtitleWeight` ∈ {400, 500, 600, 700}, `gap` 0–32; `weight` now includes 700; `size` 12–40 (was 12–28), `subtitleSize` 10–24 (was 10–20), `padding` 0–48 (was 0–32);
+  - text: `weight` ∈ {400, 500, 600, 700}, `lineHeight` 1–2.4; `size` 11–28 (was 11–20), `padding` 0–48 (was 0–32);
+  - value: `weight` ∈ {400, 500, 600, 700}; `size` 14–56 (was 14–32).
+- **Unchanged**: separator, value `range`/`precision`/`reduction`/`trend`/`warning`/`critical`; `text_has_identity` on every free text; the member list stays **closed** (any other field is refused).
+- **Guards**: `widget_content_written_by_the_lovable_editor_round_trips_2_59_11` (one content per type at the editor's maximum bounds; proof red on 2.59.9), `widget_content_outside_the_editor_contract_is_still_refused_2_59_11` (out-of-list `valign`/`iconName`, weight 800/450, radius 25, borderWidth 0, colour without `#`, iconSize 41, gap 33, size 41, padding 49, subtitleSize 25, unknown field → 400).
+
 ## oiran-api 2.59.9 — référentiel cellules versionné (lot 59262070 du 2026-11-12, fusionné au-dessus de 2.59.8 par CLAUDE2 ; file découplée cœur OIRAN-POLARIS #14 7501502522)
 
 - `POST /api/v1/cell-reference?dry_run=true` valide sans écrire un CSV de 5 Mio maximum et retourne le nombre de lignes valides, les erreurs structurées ligne/colonne/code, l’identifiant SHA-256 du snapshot, les comptes par technologie et l’aperçu normalisé.

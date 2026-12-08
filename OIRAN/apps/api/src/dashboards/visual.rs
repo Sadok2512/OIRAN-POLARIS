@@ -329,10 +329,18 @@ pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), Dashboard
     let object = value.as_object().ok_or_else(bad)?;
     let kind = value["type"].as_str().ok_or_else(bad)?;
     let members: &[&str] = match kind {
-        "header" => &["text", "subtitle", "size", "weight", "icon", "background", "border", "padding", "subtitleSize", "subtitleColor", "iconColor", "before", "after"],
-        "text" => &["text", "title", "size", "background", "border", "padding", "span", "backgroundColor"],
+        // 2.59.11 (ordre Sadok OIRAN-POLARIS #14 7514191787) — champs écrits
+        // par l'éditeur de la Web 2.10.82 (commits Lovable) : boîte (`valign`,
+        // couleurs de fond et de bordure, `borderWidth`, `radius`), en-tête
+        // (`iconName`, `iconSize`, `subtitleWeight`, `gap`), graisse du texte
+        // et de la valeur, interligne. La liste reste FERMÉE.
+        "header" => &["text", "subtitle", "size", "weight", "icon", "background", "border", "padding", "subtitleSize", "subtitleColor", "iconColor", "before", "after",
+            "iconName", "iconSize", "subtitleWeight", "gap", "valign", "backgroundColor", "borderColor", "borderWidth", "radius"],
+        "text" => &["text", "title", "size", "background", "border", "padding", "span", "backgroundColor",
+            "weight", "lineHeight", "valign", "borderColor", "borderWidth", "radius"],
         "separator" => &["line", "width", "thickness", "before", "after", "opacity"],
-        "value" => &["range", "precision", "size", "icon", "unit", "background", "border", "reduction", "trend", "desired", "warning", "critical", "aggregation", "sparkline", "showValue"],
+        "value" => &["range", "precision", "size", "icon", "unit", "background", "border", "reduction", "trend", "desired", "warning", "critical", "aggregation", "sparkline", "showValue",
+            "weight", "valign", "backgroundColor", "borderColor", "borderWidth", "radius"],
         _ => return Err(bad()),
     };
     if object.keys().any(|key| !members.contains(&key.as_str()) && !["type", "id", "align", "color"].contains(&key.as_str()))
@@ -352,19 +360,31 @@ pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), Dashboard
     let card = || flags(&["background","border"]);
     let optional_num = |key: &str, min, max| !object.contains_key(key) || num(key,min,max);
     let optional_color = |key: &str| !object.contains_key(key) || value[key].as_str().is_some_and(|v| v.starts_with('#') && color(v));
+    // 2.59.11 — graisses de l'éditeur (`weights`) et champs de boîte communs
+    // à l'en-tête, au texte et à la valeur.
+    let weight = |key: &str| matches!(value[key].as_u64(), Some(400|500|600|700));
+    let optional_weight = |key: &str| !object.contains_key(key) || weight(key);
+    let boxed = || (!object.contains_key("valign") || choice("valign",&["top","center","bottom"]))
+        && optional_color("backgroundColor") && optional_color("borderColor")
+        && optional_num("borderWidth",1.,6.) && optional_num("radius",0.,24.);
     let valid = match kind {
-        "header" => text("text",120) && text("subtitle",240) && num("size",12.,28.)
-            && num("padding",0.,32.) && matches!(value["weight"].as_u64(),Some(400|500|600))
-            && flags(&["icon"]) && card()
-            && optional_num("subtitleSize",10.,20.) && optional_num("before",0.,40.) && optional_num("after",0.,40.)
+        "header" => text("text",120) && text("subtitle",240) && num("size",12.,40.)
+            && num("padding",0.,48.) && weight("weight")
+            && flags(&["icon"]) && card() && boxed()
+            && optional_num("subtitleSize",10.,24.) && optional_weight("subtitleWeight")
+            && optional_num("before",0.,40.) && optional_num("after",0.,40.)
+            && optional_num("iconSize",12.,40.) && optional_num("gap",0.,32.)
+            && (!object.contains_key("iconName") || choice("iconName",&["heading","chart","activity","signal","antenna","server","shield","gauge"]))
             && optional_color("subtitleColor") && optional_color("iconColor"),
-        "text" => text("title",120) && text("text",4_000) && num("size",11.,20.)
-            && num("padding",0.,32.) && card() && optional_color("backgroundColor")
+        "text" => text("title",120) && text("text",4_000) && num("size",11.,28.)
+            && num("padding",0.,48.) && card() && boxed()
+            && optional_weight("weight") && optional_num("lineHeight",1.,2.4)
             && (!object.contains_key("span") || matches!(value["span"].as_u64(),Some(4|6|12))),
         "separator" => choice("line",&["solid","dashed","dotted"]) && num("thickness",1.,6.)
             && num("width",10.,100.) && num("before",0.,40.) && num("after",0.,40.) && num("opacity",0.1,1.),
         "value" => serde_json::from_value::<Range>(value["range"].clone()).is_ok_and(|range| range.valid(false))
-            && value["precision"].as_u64().is_some_and(|v| v <= 6) && num("size",14.,32.)
+            && value["precision"].as_u64().is_some_and(|v| v <= 6) && num("size",14.,56.)
+            && boxed() && optional_weight("weight")
             && choice("trend",&["none","absolute","percentage","points"])
             && choice("desired",&["increase","decrease"])
             && (value["reduction"] == "latest" || kpi == "kpi.sessions.total" && choice("reduction",&["sum","mean","minimum","maximum","count"]))
