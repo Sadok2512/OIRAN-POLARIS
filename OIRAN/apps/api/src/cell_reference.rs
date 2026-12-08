@@ -6,7 +6,10 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        Arc, Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -192,6 +195,393 @@ impl StoreError {
 pub struct CellReferenceStore {
     root: PathBuf,
     mutation: Mutex<()>,
+    /// 2.59.14 — index en grille du snapshot actif, construit à la première
+    /// requête carte et invalidé par `activate()`.
+    map_index: Mutex<Option<Arc<CellMapIndex>>>,
+    map_index_builds: AtomicUsize,
+    /// Tests : durée artificielle d'une construction d'index (ms), pour
+    /// rendre la concurrence observable.
+    #[cfg(test)]
+    map_index_build_delay_ms: std::sync::atomic::AtomicU64,
+}
+
+// ---- 2.59.14 — carte des sites (cœur OIRAN-POLARIS #14 7522783684 §3,
+// contrat CLAUDE2 7522837917, méthode BC4 `app/routes/sites.py`) ----
+
+/// Plafond d'objets par réponse carte.
+pub const MAP_MAX_FEATURES: usize = 2_000;
+/// Pas de la grille de l'index (degrés).
+const MAP_GRID_STEP: f64 = 0.01;
+
+/// 2.59.14 (pré-relecture CLAUDE1 7522851257 §1) — taille de case des
+/// grappes selon le zoom : `360 / 2^(zoom+2)` degrés (≈ 1,4° au zoom 6,
+/// 0,09° au zoom 10, 0,044° au zoom 11), pour qu'une emprise de taille écran
+/// tienne sous la limite au lieu d'être tronquée par le sud.
+pub fn cluster_step_degrees(zoom: u8) -> f64 {
+    360.0 / f64::from(1u32 << (u32::from(zoom.min(20)) + 2))
+}
+/// Emprise maximale au niveau `cell` : la France entière.
+const MAP_CELL_MAX_LNG_SPAN: f64 = 16.0;
+const MAP_CELL_MAX_LAT_SPAN: f64 = 11.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapQuery {
+    pub lng_min: f64,
+    pub lat_min: f64,
+    pub lng_max: f64,
+    pub lat_max: f64,
+    pub zoom: u8,
+    pub limit: usize,
+    /// `None` : toutes les technologies.
+    pub technologies: Option<BTreeSet<String>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MapQueryError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn map_query_error(code: &'static str, message: impl Into<String>) -> MapQueryError {
+    MapQueryError {
+        code,
+        message: message.into(),
+    }
+}
+
+/// Lit `bbox`, `zoom`, `limit`, `technology` ; toute valeur invalide donne
+/// un code 422 du contrat.
+pub fn parse_map_query(params: &BTreeMap<String, String>) -> Result<MapQuery, MapQueryError> {
+    let bbox = params
+        .get("bbox")
+        .ok_or_else(|| map_query_error("BAD_BBOX", "bbox is required"))?;
+    let parts = bbox
+        .split(',')
+        .map(|part| part.trim().parse::<f64>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| map_query_error("BAD_BBOX", "bbox must be 4 comma-separated numbers"))?;
+    let [lng_min, lat_min, lng_max, lat_max] = parts[..] else {
+        return Err(map_query_error("BAD_BBOX", "bbox must be exactly 4 numbers"));
+    };
+    let finite = [lng_min, lat_min, lng_max, lat_max].iter().all(|value| value.is_finite());
+    if !finite
+        || !(-180.0..=180.0).contains(&lng_min)
+        || !(-180.0..=180.0).contains(&lng_max)
+        || !(-90.0..=90.0).contains(&lat_min)
+        || !(-90.0..=90.0).contains(&lat_max)
+    {
+        return Err(map_query_error("BAD_BBOX", "bbox is outside [-180,180] x [-90,90]"));
+    }
+    if lng_min >= lng_max || lat_min >= lat_max {
+        return Err(map_query_error("BAD_BBOX", "bbox min must be < max on each axis"));
+    }
+    let zoom = match params.get("zoom") {
+        None => 10,
+        Some(raw) => match raw.trim().parse::<u8>() {
+            Ok(zoom) if zoom <= 22 => zoom,
+            _ => return Err(map_query_error("BAD_ZOOM", "zoom must be an integer from 0 to 22")),
+        },
+    };
+    let limit = match params.get("limit") {
+        None => MAP_MAX_FEATURES,
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(limit) if (1..=MAP_MAX_FEATURES).contains(&limit) => limit,
+            _ => {
+                return Err(map_query_error(
+                    "BAD_LIMIT",
+                    format!("limit must be an integer from 1 to {MAP_MAX_FEATURES}"),
+                ))
+            }
+        },
+    };
+    let technologies = match params.get("technology") {
+        None => None,
+        Some(raw) => {
+            let mut set = BTreeSet::new();
+            for value in raw.split(',').map(str::trim).filter(|value| !value.is_empty()) {
+                match value.to_ascii_uppercase().as_str() {
+                    "5G" => set.insert("5G".to_owned()),
+                    "LTE" => set.insert("LTE".to_owned()),
+                    _ => {
+                        return Err(map_query_error(
+                            "BAD_TECHNOLOGY",
+                            "technology must be 5G, LTE or 5G,LTE",
+                        ))
+                    }
+                };
+            }
+            if set.is_empty() {
+                return Err(map_query_error("BAD_TECHNOLOGY", "technology must be 5G, LTE or 5G,LTE"));
+            }
+            Some(set)
+        }
+    };
+    if zoom >= 15
+        && (lng_max - lng_min > MAP_CELL_MAX_LNG_SPAN || lat_max - lat_min > MAP_CELL_MAX_LAT_SPAN)
+    {
+        return Err(map_query_error(
+            "BBOX_TOO_LARGE",
+            "at cell zoom (>= 15) the bbox must not be wider than France",
+        ));
+    }
+    Ok(MapQuery {
+        lng_min,
+        lat_min,
+        lng_max,
+        lat_max,
+        zoom,
+        limit,
+        technologies,
+    })
+}
+
+fn grid_key(latitude: f64, longitude: f64) -> (i32, i32) {
+    (
+        (latitude / MAP_GRID_STEP).floor() as i32,
+        (longitude / MAP_GRID_STEP).floor() as i32,
+    )
+}
+
+/// Index en grille d'un snapshot : chaque cellule est stockée UNE fois dans
+/// `cells`, les cases ne gardent que des indices.
+pub(crate) struct CellMapIndex {
+    snapshot_id: String,
+    cells: Vec<CellRecord>,
+    grid: std::collections::HashMap<(i32, i32), Vec<u32>>,
+}
+
+impl CellMapIndex {
+    fn new(snapshot_id: String, cells: Vec<CellRecord>) -> Self {
+        let mut grid: std::collections::HashMap<(i32, i32), Vec<u32>> =
+            std::collections::HashMap::new();
+        for (index, cell) in cells.iter().enumerate() {
+            grid.entry(grid_key(cell.latitude, cell.longitude))
+                .or_default()
+                .push(index as u32);
+        }
+        Self {
+            snapshot_id,
+            cells,
+            grid,
+        }
+    }
+
+    /// Nombre d'entrées de cellule dans la grille (une par cellule).
+    #[cfg(test)]
+    pub(crate) fn grid_entries(&self) -> usize {
+        self.grid.values().map(Vec::len).sum()
+    }
+
+    fn matching(&self, query: &MapQuery) -> Vec<&CellRecord> {
+        let inside = |cell: &CellRecord| {
+            cell.longitude >= query.lng_min
+                && cell.longitude <= query.lng_max
+                && cell.latitude >= query.lat_min
+                && cell.latitude <= query.lat_max
+                && query
+                    .technologies
+                    .as_ref()
+                    .map_or(true, |technologies| technologies.contains(&cell.technology))
+        };
+        let (lat_low, lng_low) = grid_key(query.lat_min, query.lng_min);
+        let (lat_high, lng_high) = grid_key(query.lat_max, query.lng_max);
+        let boxes = (i64::from(lat_high) - i64::from(lat_low) + 1)
+            * (i64::from(lng_high) - i64::from(lng_low) + 1);
+        if boxes as u128 > self.grid.len() as u128 {
+            return self.cells.iter().filter(|cell| inside(cell)).collect();
+        }
+        let mut found = Vec::new();
+        for lat in lat_low..=lat_high {
+            for lng in lng_low..=lng_high {
+                if let Some(indices) = self.grid.get(&(lat, lng)) {
+                    found.extend(
+                        indices
+                            .iter()
+                            .map(|index| &self.cells[*index as usize])
+                            .filter(|cell| inside(cell)),
+                    );
+                }
+            }
+        }
+        found
+    }
+}
+
+fn cell_map_id(cell: &CellRecord) -> String {
+    match (cell.technology.as_str(), cell.nci, cell.eci) {
+        ("5G", Some(nci), _) => format!("{}-{}-nci-{nci}", cell.mcc, cell.mnc),
+        (_, _, Some(eci)) => format!("{}-{}-eci-{eci}", cell.mcc, cell.mnc),
+        _ => format!("{}-{}-cell-{}", cell.mcc, cell.mnc, cell.cell_id),
+    }
+}
+
+fn point_feature(longitude: f64, latitude: f64, properties: Value) -> Value {
+    serde_json::json!({
+        "type": "Feature",
+        "geometry": {"type": "Point", "coordinates": [longitude, latitude]},
+        "properties": properties,
+    })
+}
+
+/// Réponse carte (contrat 7522837917) sur un index.
+fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
+    let cells = index.matching(query);
+    let n_total = cells.len();
+    let aggregation = if query.zoom < 12 {
+        "cluster"
+    } else if query.zoom < 15 {
+        "site"
+    } else {
+        "cell"
+    };
+    // (latitude, longitude, clé de tri, feature)
+    let mut features: Vec<(f64, f64, String, Value)> = Vec::new();
+    match aggregation {
+        "cell" => {
+            for cell in cells {
+                let id = cell_map_id(cell);
+                features.push((
+                    cell.latitude,
+                    cell.longitude,
+                    id.clone(),
+                    point_feature(
+                        cell.longitude,
+                        cell.latitude,
+                        serde_json::json!({
+                            "kind": "cell",
+                            "id": id,
+                            "technology": cell.technology,
+                            "mcc": cell.mcc,
+                            "mnc": cell.mnc,
+                            "gnb_id": cell.gnb_id,
+                            "gnb_id_length": cell.gnb_id_length,
+                            "nci": cell.nci,
+                            "enb_id": cell.enb_id,
+                            "eci": cell.eci,
+                            "cell_id": cell.cell_id,
+                            "height": cell.height,
+                            "azimuth": cell.azimuth,
+                            "vendor": cell.vendor,
+                            "plaque": cell.plaque,
+                            "dor": cell.dor,
+                            "city": cell.city,
+                            "site_type": cell.site_type,
+                            "arcep_category": cell.arcep_category,
+                        }),
+                    ),
+                ));
+            }
+        }
+        "site" => {
+            let mut sites: BTreeMap<(u64, u64), (f64, f64, usize, usize, usize)> = BTreeMap::new();
+            for cell in cells {
+                let entry = sites
+                    .entry((cell.latitude.to_bits(), cell.longitude.to_bits()))
+                    .or_insert((cell.latitude, cell.longitude, 0, 0, 0));
+                entry.2 += 1;
+                if cell.technology == "5G" {
+                    entry.3 += 1;
+                } else {
+                    entry.4 += 1;
+                }
+            }
+            for (latitude, longitude, n_cells, n_5g, n_lte) in sites.into_values() {
+                features.push((
+                    latitude,
+                    longitude,
+                    String::new(),
+                    point_feature(
+                        longitude,
+                        latitude,
+                        serde_json::json!({"kind": "site", "n_cells": n_cells, "n_5g": n_5g, "n_lte": n_lte}),
+                    ),
+                ));
+            }
+        }
+        _ => {
+            struct Cluster {
+                lat_sum: f64,
+                lng_sum: f64,
+                n_cells: usize,
+                n_5g: usize,
+                n_lte: usize,
+                positions: BTreeSet<(u64, u64)>,
+            }
+            let step = cluster_step_degrees(query.zoom);
+            let mut clusters: BTreeMap<(i64, i64), Cluster> = BTreeMap::new();
+            for cell in cells {
+                let cluster = clusters
+                    .entry((
+                        (cell.latitude / step).floor() as i64,
+                        (cell.longitude / step).floor() as i64,
+                    ))
+                    .or_insert_with(|| Cluster {
+                        lat_sum: 0.0,
+                        lng_sum: 0.0,
+                        n_cells: 0,
+                        n_5g: 0,
+                        n_lte: 0,
+                        positions: BTreeSet::new(),
+                    });
+                cluster.lat_sum += cell.latitude;
+                cluster.lng_sum += cell.longitude;
+                cluster.n_cells += 1;
+                if cell.technology == "5G" {
+                    cluster.n_5g += 1;
+                } else {
+                    cluster.n_lte += 1;
+                }
+                cluster
+                    .positions
+                    .insert((cell.latitude.to_bits(), cell.longitude.to_bits()));
+            }
+            for cluster in clusters.into_values() {
+                let latitude = cluster.lat_sum / cluster.n_cells as f64;
+                let longitude = cluster.lng_sum / cluster.n_cells as f64;
+                features.push((
+                    latitude,
+                    longitude,
+                    String::new(),
+                    point_feature(
+                        longitude,
+                        latitude,
+                        serde_json::json!({
+                            "kind": "cluster",
+                            "n_cells": cluster.n_cells,
+                            "n_sites": cluster.positions.len(),
+                            "n_5g": cluster.n_5g,
+                            "n_lte": cluster.n_lte,
+                        }),
+                    ),
+                ));
+            }
+        }
+    }
+    features.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then(a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let objects = features.len();
+    let reason = if n_total == 0 {
+        Some("empty_bbox".to_owned())
+    } else if objects > query.limit {
+        Some(format!("truncated_at_limit_{}_of_{objects}_in_bbox", query.limit))
+    } else {
+        None
+    };
+    features.truncate(query.limit);
+    let features: Vec<Value> = features.into_iter().map(|feature| feature.3).collect();
+    serde_json::json!({
+        "type": "FeatureCollection",
+        "n_returned": features.len(),
+        "features": features,
+        "aggregation": aggregation,
+        "bbox": [query.lng_min, query.lat_min, query.lng_max, query.lat_max],
+        "snapshot_id": index.snapshot_id,
+        "n_total_in_bbox": n_total,
+        "reason": reason,
+    })
 }
 
 impl CellReferenceStore {
@@ -210,6 +600,10 @@ impl CellReferenceStore {
         Ok(Self {
             root,
             mutation: Mutex::new(()),
+            map_index: Mutex::new(None),
+            map_index_builds: AtomicUsize::new(0),
+            #[cfg(test)]
+            map_index_build_delay_ms: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -306,6 +700,8 @@ impl CellReferenceStore {
                 StoreError::new("CELL_REFERENCE_ACTIVATE_FAILED", error.to_string())
             })?,
         )?;
+        // 2.59.14 — l'index carte suit le snapshot actif.
+        *self.map_index.lock().unwrap() = None;
         let audit_path = self.root.join("audit.json");
         let mut audit: Vec<AuditEntry> = if audit_path.exists() {
             read_json(&audit_path)?
@@ -362,6 +758,65 @@ impl CellReferenceStore {
     #[cfg(test)]
     pub(crate) fn hold_mutation_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
         self.mutation.lock().unwrap()
+    }
+
+    /// 2.59.14 — réponse carte sur le snapshot actif ; l'index est construit
+    /// une fois par snapshot actif.
+    pub fn map(&self, query: &MapQuery) -> Result<Value, StoreError> {
+        let active_path = self.root.join("active.json");
+        if !active_path.exists() {
+            return Ok(serde_json::json!({
+                "type": "FeatureCollection",
+                "features": [],
+                "aggregation": if query.zoom < 12 { "cluster" } else if query.zoom < 15 { "site" } else { "cell" },
+                "bbox": [query.lng_min, query.lat_min, query.lng_max, query.lat_max],
+                "snapshot_id": null,
+                "n_total_in_bbox": 0,
+                "n_returned": 0,
+                "reason": "no_active_snapshot",
+            }));
+        }
+        let active: ActiveDocument = read_json(&active_path)?;
+        let index = {
+            let mut slot = self.map_index.lock().unwrap();
+            match slot.as_ref() {
+                Some(index) if index.snapshot_id == active.snapshot_id => index.clone(),
+                _ => {
+                    let snapshot: SnapshotDocument =
+                        read_json(&self.snapshot_path(&active.snapshot_id))?;
+                    // Construction sous le verrou de l'emplacement : des
+                    // requêtes simultanées attendent la même construction
+                    // (pré-relecture CLAUDE1 7522851257 §2).
+                    let index = Arc::new(CellMapIndex::new(active.snapshot_id.clone(), snapshot.cells));
+                    #[cfg(test)]
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        self.map_index_build_delay_ms.load(AtomicOrdering::SeqCst),
+                    ));
+                    self.map_index_builds.fetch_add(1, AtomicOrdering::SeqCst);
+                    *slot = Some(index.clone());
+                    index
+                }
+            }
+        };
+        Ok(map_response(&index, query))
+    }
+
+    /// Tests : nombre de constructions de l'index carte.
+    #[cfg(test)]
+    pub(crate) fn map_index_builds(&self) -> usize {
+        self.map_index_builds.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Tests : rend chaque construction d'index plus lente.
+    #[cfg(test)]
+    pub(crate) fn set_map_index_build_delay_for_test(&self, millis: u64) {
+        self.map_index_build_delay_ms.store(millis, AtomicOrdering::SeqCst);
+    }
+
+    /// Tests : l'index carte courant.
+    #[cfg(test)]
+    pub(crate) fn map_index_for_test(&self) -> Option<Arc<CellMapIndex>> {
+        self.map_index.lock().unwrap().clone()
     }
 
     fn snapshot_path(&self, snapshot_id: &str) -> PathBuf {
@@ -1300,5 +1755,213 @@ mod tests {
         assert_eq!((again.errors.len(), again.error_count, again.errors_truncated), (1, 1, false));
         assert_eq!(again.errors[0].code, "SNAPSHOT_EXISTS");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // ---- 2.59.14 (cœur OIRAN-POLARIS #14 7522783684 §3, contrat 7522837917) ----
+
+    fn map_params_2_59_14(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+    }
+
+    fn map_query_2_59_14(bbox: &str, zoom: &str, extra: &[(&str, &str)]) -> MapQuery {
+        let mut pairs = vec![("bbox", bbox), ("zoom", zoom)];
+        pairs.extend_from_slice(extra);
+        parse_map_query(&map_params_2_59_14(&pairs)).unwrap()
+    }
+
+    /// Quatre cellules : deux sur la même position (5G et LTE), une voisine
+    /// dans la même case de 0,01°, une éloignée.
+    fn map_store_2_59_14(label: &str) -> (PathBuf, CellReferenceStore) {
+        let root = root(label);
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let csv = format!(
+            "{},height,azimuth,vendor\n\
+             5G,001,01,100,22,1638407,,,7,48.1010,2.1010,30,120,Vendor A\n\
+             LTE,001,01,,,,200,51208,8,48.1010,2.1010,,,\n\
+             LTE,001,01,,,,201,51464,8,48.1050,2.1050,,,\n\
+             LTE,001,01,,,,202,51720,8,48.5000,2.5000,,,\n",
+            CSV_HEADERS.join(",")
+        );
+        let snapshot = store.import(csv.as_bytes(), "operator").unwrap();
+        store.activate(&snapshot.snapshot_id, "operator").unwrap();
+        (root, store)
+    }
+
+    #[test]
+    fn the_map_serves_clusters_sites_and_cells_by_zoom_2_59_14() {
+        let (root, store) = map_store_2_59_14("map-levels-2-59-14");
+        let clusters = store.map(&map_query_2_59_14("2.0,48.0,3.0,49.0", "10", &[])).unwrap();
+        assert_eq!(clusters["aggregation"], "cluster");
+        assert_eq!(clusters["n_total_in_bbox"], 4);
+        assert_eq!(clusters["n_returned"], 2);
+        let first = &clusters["features"][0]["properties"];
+        assert_eq!((first["kind"].as_str(), first["n_cells"].as_u64(), first["n_sites"].as_u64()), (Some("cluster"), Some(3), Some(2)));
+        assert_eq!((first["n_5g"].as_u64(), first["n_lte"].as_u64()), (Some(1), Some(2)));
+        let centre = clusters["features"][0]["geometry"]["coordinates"][1].as_f64().unwrap();
+        assert!((centre - (48.1010 * 2.0 + 48.1050) / 3.0).abs() < 1e-9, "cluster point is the barycentre");
+
+        let sites = store.map(&map_query_2_59_14("2.0,48.0,3.0,49.0", "13", &[])).unwrap();
+        assert_eq!(sites["aggregation"], "site");
+        assert_eq!(sites["n_returned"], 3);
+        assert_eq!(sites["features"][0]["properties"], serde_json::json!({"kind": "site", "n_cells": 2, "n_5g": 1, "n_lte": 1}));
+
+        let cells = store.map(&map_query_2_59_14("2.0,48.0,3.0,49.0", "16", &[])).unwrap();
+        assert_eq!(cells["aggregation"], "cell");
+        assert_eq!(cells["n_returned"], 4);
+        let cell = &cells["features"][0]["properties"];
+        assert_eq!(cell["kind"], "cell");
+        assert!(cells["features"].as_array().unwrap().iter().any(|feature| {
+            let p = &feature["properties"];
+            p["id"] == "001-01-nci-1638407" && p["azimuth"] == 120 && p["height"] == 30.0 && p["vendor"] == "Vendor A"
+        }));
+        assert_eq!(cells["reason"], Value::Null);
+        assert!(cells["snapshot_id"].as_str().unwrap().starts_with("snapshot-"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_map_keeps_only_the_bbox_and_the_technology_2_59_14() {
+        let (root, store) = map_store_2_59_14("map-filter-2-59-14");
+        let near = store.map(&map_query_2_59_14("2.0,48.0,2.2,48.2", "16", &[])).unwrap();
+        assert_eq!(near["n_total_in_bbox"], 3, "the far cell is outside the bbox");
+        let five_g = store.map(&map_query_2_59_14("2.0,48.0,3.0,49.0", "16", &[("technology", "5g")])).unwrap();
+        assert_eq!(five_g["n_total_in_bbox"], 1);
+        assert_eq!(five_g["features"][0]["properties"]["technology"], "5G");
+        let empty = store.map(&map_query_2_59_14("10.0,40.0,11.0,41.0", "16", &[])).unwrap();
+        assert_eq!((empty["n_returned"].as_u64(), empty["reason"].as_str()), (Some(0), Some("empty_bbox")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_map_truncates_at_limit_in_a_stable_order_2_59_14() {
+        let (root, store) = map_store_2_59_14("map-limit-2-59-14");
+        let one = store.map(&map_query_2_59_14("2.0,48.0,3.0,49.0", "16", &[("limit", "1")])).unwrap();
+        assert_eq!(one["n_returned"], 1);
+        assert_eq!(one["n_total_in_bbox"], 4);
+        assert_eq!(one["reason"], "truncated_at_limit_1_of_4_in_bbox");
+        assert_eq!(one["features"][0]["properties"]["id"], "001-01-eci-51208", "lowest latitude, longitude, then id");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_map_without_an_active_snapshot_is_empty_2_59_14() {
+        let root = root("map-inactive-2-59-14");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let map = store.map(&map_query_2_59_14("2.0,48.0,3.0,49.0", "10", &[])).unwrap();
+        assert_eq!((map["reason"].as_str(), map["snapshot_id"].is_null(), map["n_returned"].as_u64()), (Some("no_active_snapshot"), true, Some(0)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn refused_map_2_59_14(pairs: &[(&str, &str)], code: &str) {
+        let error = parse_map_query(&map_params_2_59_14(pairs)).unwrap_err();
+        assert_eq!(error.code, code, "{pairs:?}");
+    }
+
+    #[test]
+    fn an_invalid_bbox_is_refused_2_59_14() {
+        refused_map_2_59_14(&[], "BAD_BBOX");
+        refused_map_2_59_14(&[("bbox", "2,48,3")], "BAD_BBOX");
+        refused_map_2_59_14(&[("bbox", "2,48,3,x")], "BAD_BBOX");
+        refused_map_2_59_14(&[("bbox", "3,48,2,49")], "BAD_BBOX");
+        refused_map_2_59_14(&[("bbox", "2,49,3,48")], "BAD_BBOX");
+        refused_map_2_59_14(&[("bbox", "-181,48,3,49")], "BAD_BBOX");
+        refused_map_2_59_14(&[("bbox", "2,48,3,91")], "BAD_BBOX");
+    }
+
+    #[test]
+    fn a_bbox_wider_than_france_is_refused_at_cell_zoom_2_59_14() {
+        refused_map_2_59_14(&[("bbox", "-10,40,10,50"), ("zoom", "15")], "BBOX_TOO_LARGE");
+        refused_map_2_59_14(&[("bbox", "0,38,5,50"), ("zoom", "16")], "BBOX_TOO_LARGE");
+        assert!(parse_map_query(&map_params_2_59_14(&[("bbox", "-10,40,10,50"), ("zoom", "14")])).is_ok());
+        assert!(parse_map_query(&map_params_2_59_14(&[("bbox", "-5,41,10,51"), ("zoom", "15")])).is_ok());
+    }
+
+    #[test]
+    fn an_invalid_zoom_limit_or_technology_is_refused_2_59_14() {
+        refused_map_2_59_14(&[("bbox", "2,48,3,49"), ("zoom", "23")], "BAD_ZOOM");
+        refused_map_2_59_14(&[("bbox", "2,48,3,49"), ("zoom", "-1")], "BAD_ZOOM");
+        refused_map_2_59_14(&[("bbox", "2,48,3,49"), ("limit", "0")], "BAD_LIMIT");
+        refused_map_2_59_14(&[("bbox", "2,48,3,49"), ("limit", "2001")], "BAD_LIMIT");
+        refused_map_2_59_14(&[("bbox", "2,48,3,49"), ("technology", "3G")], "BAD_TECHNOLOGY");
+        refused_map_2_59_14(&[("bbox", "2,48,3,49"), ("technology", ",")], "BAD_TECHNOLOGY");
+    }
+
+    /// Garde mémoire : une construction de l'index sert N requêtes, et la
+    /// grille ne garde qu'une entrée par cellule.
+    #[test]
+    fn the_map_index_is_built_once_with_one_entry_per_cell_2_59_14() {
+        let (root, store) = map_store_2_59_14("map-index-once-2-59-14");
+        for zoom in ["10", "13", "16", "16", "10"] {
+            store.map(&map_query_2_59_14("2.0,48.0,3.0,49.0", zoom, &[])).unwrap();
+        }
+        assert_eq!(store.map_index_builds(), 1, "the index is rebuilt per request");
+        let index = store.map_index_for_test().unwrap();
+        assert_eq!(index.cells.len(), 4);
+        assert_eq!(index.grid_entries(), 4, "a cell is stored more than once in the grid");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// L'activation d'un autre snapshot invalide l'index : la carte sert le
+    /// nouveau snapshot.
+    #[test]
+    fn activating_another_snapshot_rebuilds_the_map_index_2_59_14() {
+        let (root, store) = map_store_2_59_14("map-invalidate-2-59-14");
+        let before = store.map(&map_query_2_59_14("2.0,48.0,3.0,49.0", "16", &[])).unwrap();
+        assert_eq!(before["n_total_in_bbox"], 4);
+        let other = store.import(&valid_csv(), "operator").unwrap();
+        store.activate(&other.snapshot_id, "operator").unwrap();
+        assert!(
+            store.map_index_for_test().is_none(),
+            "the previous index stays in memory after activation"
+        );
+        let after = store.map(&map_query_2_59_14("2.0,48.0,3.0,49.0", "16", &[])).unwrap();
+        assert_eq!(after["snapshot_id"], other.snapshot_id);
+        assert_eq!(after["n_total_in_bbox"], 2);
+        assert_eq!(store.map_index_builds(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Pré-relecture CLAUDE1 7522851257 §1 — vue nationale : 400 000
+    /// cellules synthétiques réparties sur la France, emprise France entière
+    /// au zoom 6 : moins de 2 000 grappes, aucune troncature, et la somme des
+    /// `n_cells` vaut `n_total_in_bbox`.
+    #[test]
+    fn a_national_view_fits_under_the_limit_without_truncation_2_59_14() {
+        let cells: Vec<CellRecord> = (0..400_000u32)
+            .map(|n| CellRecord {
+                technology: if n % 3 == 0 { "5G".into() } else { "LTE".into() },
+                mcc: "001".into(),
+                mnc: "01".into(),
+                gnb_id: None,
+                gnb_id_length: None,
+                nci: None,
+                enb_id: Some(n >> 8),
+                eci: Some(n),
+                cell_id: n & 0xff,
+                latitude: 42.0 + f64::from(n % 900) * 0.01,
+                longitude: -4.0 + f64::from((n / 900) % 1300) * 0.01,
+                height: None,
+                azimuth: None,
+                vendor: None,
+                plaque: None,
+                dor: None,
+                city: None,
+                site_type: None,
+                arcep_category: None,
+            })
+            .collect();
+        let index = CellMapIndex::new("snapshot-synthetic".into(), cells);
+        let query = map_query_2_59_14("-5.5,41.0,10.0,51.5", "6", &[]);
+        let map = map_response(&index, &query);
+        assert_eq!(map["n_total_in_bbox"], 400_000);
+        assert!(map["n_returned"].as_u64().unwrap() < 2_000, "{}", map["n_returned"]);
+        assert_eq!(map["reason"], Value::Null, "the national view is truncated");
+        let sum: u64 = map["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|feature| feature["properties"]["n_cells"].as_u64().unwrap())
+            .sum();
+        assert_eq!(sum, 400_000);
     }
 }

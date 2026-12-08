@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.59.14 — sites map of the cell reference: `GET /api/v1/cell-reference/cells` (cœur OIRAN-POLARIS #14 7522783684 §3 ; contrat 7522837917, amendé 7523075637 après pré-relecture CLAUDE1 7522851257 ; méthode BC4 `app/routes/sites.py`)
+
+- **Route** `GET /api/v1/cell-reference/cells?bbox=lng_min,lat_min,lng_max,lat_max&zoom=0..22&limit=1..2000&technology=5G,LTE`, read-only, same access as `GET /cell-reference`, on the **active** snapshot. Response `data` = GeoJSON FeatureCollection with `aggregation`, `bbox`, `snapshot_id`, `n_total_in_bbox` (cells after the technology filter), `n_returned`, `reason` (`null`, `empty_bbox`, `no_active_snapshot`, `truncated_at_limit_<limit>_of_<n>_in_bbox`).
+- **Levels**: `zoom < 12` clusters on a zoom-dependent grid `360 / 2^(zoom+2)` degrees (point = barycentre; `n_cells`, `n_sites` = distinct positions, `n_5g`, `n_lte`); `12..14` one site per identical (latitude, longitude); `>= 15` one cell with every reference field and `id` = `<mcc>-<mnc>-nci-<nci>` / `-eci-<eci>`. Stable order latitude, longitude, id; truncation at `limit` (max 2 000).
+- **422**: `BAD_BBOX` (not 4 numbers, out of range, min >= max), `BBOX_TOO_LARGE` (cell zoom and wider than 16° x 11°), `BAD_ZOOM`, `BAD_LIMIT`, `BAD_TECHNOLOGY`.
+- **Index**: 0.01° grid built once per active snapshot under the slot mutex (concurrent requests wait for the same build), each cell stored once, reset by `activate()`; build and query in `spawn_blocking`; no snapshot read per request.
+- Proof `test/oiran-2.59.14-proof` (route réelle) ; guards `*_2_59_14`.
+
 ## oiran-api 2.59.13 — cell reference: columns read by name, eight optional site columns, 50 MiB, parsing and I/O off the runtime (cœur OIRAN-POLARIS #14 7519218944 §2 ; demandes Sadok 7519145768 à 7519197460 ; en-tête figé 7519922235)
 
 - **Columns by name**: the CSV header is read by column name, in any order. The 11 columns of 2.59.9 stay **required** (`MISSING_COLUMN` with the name); eight columns are **optional** (an 11-column CSV stays valid); any other column is refused `UNKNOWN_COLUMN` with its name, a repeated column `DUPLICATE_COLUMN`. Header errors are reported on line 1 (422 on import, in the dry-run report).
