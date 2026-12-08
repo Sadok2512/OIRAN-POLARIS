@@ -522,7 +522,7 @@ fn parse_optional_fields(
         "" => None,
         raw => match raw.parse::<u16>() {
             Ok(360) => Some(0),
-            Ok(azimuth) if azimuth < 360 => Some(azimuth),
+            Ok(azimuth) => Some(azimuth),
             _ => {
                 errors.push(validation_error(
                     line,
