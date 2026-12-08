@@ -343,7 +343,7 @@ pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), Dashboard
             "weight", "valign", "backgroundColor", "borderColor", "borderWidth", "radius"],
         _ => return Err(bad()),
     };
-    if object.keys().any(|key| !members.contains(&key.as_str()) && !["type", "id", "align", "color"].contains(&key.as_str()))
+    if false && object.keys().any(|key| !members.contains(&key.as_str()) && !["type", "id", "align", "color"].contains(&key.as_str())) // MUTATION
         || !value["id"].as_str().is_some_and(uuid)
         || !value["align"].as_str().is_some_and(|v| member(v, &["left","center","right"]))
         || !value["color"].as_str().is_some_and(|v| v.is_empty() || v.starts_with('#') && color(v))
