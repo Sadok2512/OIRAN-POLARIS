@@ -14370,6 +14370,104 @@ mod tests {
     }
 
     /// 2.59.9 — POST CSV du référentiel cellules, bearer Operator + preuve CSRF.
+    /// 2.59.13 (cœur OIRAN-POLARIS #14 7519218944) — par la route réelle :
+    /// une colonne inconnue est refusée en 422 avec son nom ; un CSV de 6 Mio
+    /// n'est plus refusé pour sa taille (413 avant 2.59.13) ; au-delà de
+    /// 50 Mio, 413.
+    #[tokio::test]
+    async fn cell_reference_accepts_50_mib_and_names_an_unknown_column_2_59_13() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = test_config(&workspace, "cell-reference-2-59-13");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let app = router(AppState::load(config).unwrap(), None);
+        let headers = cell_reference::CSV_HEADERS.join(",");
+        let unknown = format!("{headers},site_name\n5G,001,01,100,22,1638407,,,7,48.1,2.1,x\n");
+        let refused = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference?dry_run=true", unknown))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::OK, "dry run reports, it does not refuse");
+        let refused = json_body(refused).await;
+        assert_eq!(refused["data"]["errors"][0]["column"], "site_name");
+        assert_eq!(refused["data"]["errors"][0]["code"], "UNKNOWN_COLUMN");
+        let unknown = format!("{headers},site_name\n5G,001,01,100,22,1638407,,,7,48.1,2.1,x\n");
+        let refused = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference", unknown))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_body(refused).await["data"]["errors"][0]["column"], "site_name");
+
+        let six_mib = format!("{headers}\n{}\n", "x".repeat(6 * 1024 * 1024));
+        let large = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference?dry_run=true", six_mib))
+            .await
+            .unwrap();
+        assert_eq!(large.status(), StatusCode::OK, "a 6 MiB CSV is read, not refused for its size");
+        assert_eq!(json_body(large).await["data"]["errors"][0]["code"], "MISSING_FIELD");
+
+        let too_large = vec![b'x'; cell_reference::MAX_CSV_BYTES + 1];
+        let too_large = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference?dry_run=true", too_large))
+            .await
+            .unwrap();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(cell_reference::MAX_CSV_BYTES, 50 * 1024 * 1024);
+    }
+
+    /// 2.59.13 (réserve R2) — par la route réelle, sur un runtime à UN
+    /// thread : un import bloqué sur le verrou du référentiel ne bloque pas
+    /// `/health`. Avant 2.59.13 l'import tient le seul worker et `/health` ne
+    /// répond qu'une fois le verrou rendu.
+    #[test]
+    fn a_blocked_cell_reference_import_does_not_block_health_2_59_13() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = test_config(&workspace, "cell-reference-blocking-2-59-13");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let state = AppState::load(config).unwrap();
+        let held = state.inner.cell_reference_store.hold_mutation_for_test();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let app = router(worker_state, None);
+                let headers = cell_reference::CSV_HEADERS.join(",");
+                let csv = format!("{headers}\n5G,001,01,100,22,1638407,,,7,48.1,2.1\n");
+                let import = tokio::spawn(
+                    app.clone()
+                        .oneshot(cell_reference_request("/api/v1/cell-reference", csv)),
+                );
+                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let health = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/v1/health")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                sender.send(health.status()).unwrap();
+                import.await.unwrap().unwrap().status()
+            })
+        });
+        let answered = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        let import_status = worker.join().unwrap();
+        assert!(answered.is_ok(), "/health waited for the blocked cell reference import");
+        assert_eq!(import_status, StatusCode::CREATED);
+    }
+
     fn cell_reference_request(path: &str, csv: impl Into<Body>) -> Request<Body> {
         let csrf = sha256_hex(b"oiran-csrf-v1:test-operator-token");
         Request::builder()

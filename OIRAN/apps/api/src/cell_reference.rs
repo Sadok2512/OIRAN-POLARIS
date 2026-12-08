@@ -259,6 +259,12 @@ impl CellReferenceStore {
         }))
     }
 
+    /// Tests : tient le verrou des mutations (import, activation).
+    #[cfg(test)]
+    pub(crate) fn hold_mutation_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.mutation.lock().unwrap()
+    }
+
     fn snapshot_path(&self, snapshot_id: &str) -> PathBuf {
         self.root.join(format!("{snapshot_id}.json"))
     }
