@@ -383,7 +383,7 @@ pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), Dashboard
         "separator" => choice("line",&["solid","dashed","dotted"]) && num("thickness",1.,6.)
             && num("width",10.,100.) && num("before",0.,40.) && num("after",0.,40.) && num("opacity",0.1,1.),
         "value" => serde_json::from_value::<Range>(value["range"].clone()).is_ok_and(|range| range.valid(false))
-            && value["precision"].as_u64().is_some_and(|v| v <= 6) && num("size",14.,56.)
+            && value["precision"].as_u64().is_some_and(|v| v <= 6) && num("size",14.,1e9) /* MUTATION */
             && boxed() && optional_weight("weight")
             && choice("trend",&["none","absolute","percentage","points"])
             && choice("desired",&["increase","decrease"])
