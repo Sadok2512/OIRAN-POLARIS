@@ -1334,6 +1334,78 @@ mod visual_contract_tests {
         assert_eq!(validate_widget(&input).unwrap()["content"],input["content"]);
     }
 
+    /// 2.59.11 (ordre Sadok OIRAN-POLARIS #14 7514191787, contrat relevé par
+    /// CLAUDE1 7514172735 et CLAUDE2 7514201437) — l'éditeur de widgets de la
+    /// Web 2.10.82 (commits Lovable) écrit de nouveaux champs de contenu et
+    /// des bornes élargies. Un contenu par type, portant chaque champ à la
+    /// borne MAXIMALE de l'éditeur, doit faire l'aller-retour ; avant 2.59.11,
+    /// le serveur répondait 400 et le tableau n'était pas enregistré.
+    #[test]
+    fn widget_content_written_by_the_lovable_editor_round_trips_2_59_11() {
+        let box_fields = json!({"valign":"bottom","backgroundColor":"#112233","borderColor":"#445566","borderWidth":6,"radius":24});
+        let with_box = |mut content: Value| {
+            for (key, value) in box_fields.as_object().unwrap() { content[key] = value.clone(); }
+            content
+        };
+        let header = with_box(json!({
+            "type":"header","id":"3f499ffe-4752-4c5d-8497-99c6b232480a","text":"Network","subtitle":"Daily",
+            "size":40,"weight":700,"icon":true,"iconName":"gauge","iconSize":40,"iconColor":"#0E7490",
+            "subtitleSize":24,"subtitleWeight":700,"subtitleColor":"#0E7490","gap":32,"before":40,"after":40,
+            "background":true,"border":true,"padding":48,"align":"right","color":"#0E7490"
+        }));
+        let text = with_box(json!({
+            "type":"text","id":"3f499ffe-4752-4c5d-8497-99c6b232480b","title":"Notes","text":"Line",
+            "size":28,"weight":700,"lineHeight":2.4,"span":12,"background":true,"border":true,"padding":48,
+            "align":"center","color":""
+        }));
+        let value = with_box(json!({
+            "type":"value","id":"3f499ffe-4752-4c5d-8497-99c6b232480c",
+            "range":{"mode":"relative","minutes":60,"zone":"UTC"},"precision":6,"size":56,"weight":700,
+            "align":"left","color":"","icon":true,"unit":true,"background":true,"border":true,
+            "trend":"none","desired":"increase","reduction":"latest"
+        }));
+        for (kpi, content) in [("", header), ("", text), ("kpi.sessions.total", value)] {
+            let input = json!({
+                "kpi":kpi,"title":"","window_s":3600,"step_s":900,
+                "layout":{"x":0,"y":0,"w":12,"h":2},"content":content
+            });
+            let saved = validate_widget(&input).unwrap_or_else(|error| panic!("{}: {:?}", content["type"], error.message));
+            assert_eq!(saved["content"], content);
+        }
+    }
+
+    /// 2.59.11 — le contrat reste FERMÉ : hors des valeurs de l'éditeur,
+    /// chaque champ nouveau ou élargi est toujours refusé en 400.
+    #[test]
+    fn widget_content_outside_the_editor_contract_is_still_refused_2_59_11() {
+        let base = json!({
+            "type":"header","id":"3f499ffe-4752-4c5d-8497-99c6b232480a","text":"Network","subtitle":"Daily",
+            "size":18,"weight":600,"icon":true,"background":false,"border":true,"padding":12,
+            "align":"left","color":"#0E7490"
+        });
+        let accepted = json!({"kpi":"","title":"","window_s":3600,"step_s":900,"layout":{"x":0,"y":0,"w":12,"h":2},"content":base});
+        assert!(validate_widget(&accepted).is_ok());
+        for (key, bad) in [
+            ("valign", json!("middle")),
+            ("iconName", json!("skull")),
+            ("weight", json!(800)),
+            ("subtitleWeight", json!(450)),
+            ("radius", json!(25)),
+            ("borderWidth", json!(0)),
+            ("borderColor", json!("red")),
+            ("iconSize", json!(41)),
+            ("gap", json!(33)),
+            ("size", json!(41)),
+            ("padding", json!(49)),
+            ("subtitleSize", json!(25)),
+            ("script", json!("x")),
+        ] {
+            let mut input = accepted.clone();
+            input["content"][key] = bad.clone();
+            assert_eq!(validate_widget(&input).map(|_| ()).unwrap_err().status, 400, "{key}={bad} must be refused");
+        }
+    }
+
     #[test]
     fn dimensional_chart_settings_round_trip() {
         let mut input = widget();
