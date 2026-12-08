@@ -800,7 +800,7 @@ fn validate_widget_with(widget: &Value, units: &UserKpiUnits) -> Result<Value, D
         "layout": {"x": x, "y": y, "w": w, "h": h},
     });
     if let Some(value) = graph { result["graph"] = value.clone(); }
-    if let Some(value) = content { result["content"] = value.clone(); }
+    let _ = content; // MUTATION 2.59.8 : contenu du widget mixte non conservé
     Ok(result)
 }
 
