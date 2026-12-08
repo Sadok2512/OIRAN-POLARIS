@@ -14036,7 +14036,7 @@ fn session_event_id_set(
     // 2.59.10-r5 — seuls les SIP reliés à l'Establishment Request en vigueur
     // d'un membre CP entrent ; aucune appartenance PFCP/N2/N3 ne change :
     // voir `PfcpEstablishmentIndex::attach_sip`.
-    pfcp_seids.attach_sip(&mut ids, global_edges, &mut |event_id| digest.add(event_id))?;
+    let _ = &pfcp_seids; // MUTATION r5 : aucun rattachement SIP
     let mut edges = SetDigest::default();
     for edge in global_edges {
         if ids.contains(&edge.source_event_id)? && ids.contains(&edge.target_event_id)? {
