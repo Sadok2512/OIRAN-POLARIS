@@ -52,8 +52,6 @@ pub const OPTIONAL_CSV_HEADERS: [&str; 8] = [
     "site_type",
     "arcep_category",
 ];
-/// Liste fermée de `site_type` (casse ignorée à l'import).
-pub const SITE_TYPES: [&str; 3] = ["AXE", "TGV", "Legacy"];
 const TEXT_COLUMNS: [&str; 5] = ["vendor", "plaque", "dor", "city", "arcep_category"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1518,24 +1516,23 @@ fn parse_optional_fields(
             valid = false;
         }
     }
+    // 2.59.21 (demande Sadok, ANR2 OIRAN-POLARIS #14 7534870187) — `site_type`
+    // est un texte libre : plus de liste fermée (AXE / TGV / Legacy en
+    // 2.59.13), la valeur d'origine est conservée telle quelle ; les règles
+    // des autres textes libres s'appliquent (`BAD_TEXT`).
     let site_type = match value("site_type").as_str() {
         "" => None,
-        raw => match SITE_TYPES
-            .iter()
-            .find(|allowed| allowed.eq_ignore_ascii_case(raw))
-        {
-            Some(allowed) => Some((*allowed).to_owned()),
-            None => {
-                errors.push(validation_error(
-                    line,
-                    "site_type",
-                    "BAD_SITE_TYPE",
-                    "site_type must be AXE, TGV or Legacy",
-                ));
-                valid = false;
-                None
-            }
-        },
+        raw if valid_reference_text(raw) => Some(raw.to_owned()),
+        _ => {
+            errors.push(validation_error(
+                line,
+                "site_type",
+                "BAD_TEXT",
+                "text must have 1 to 64 letters, digits, spaces or - _ . ' / and no subscriber identity",
+            ));
+            valid = false;
+            None
+        }
     };
     valid.then_some(OptionalFields {
         height,
@@ -1987,7 +1984,7 @@ mod tests {
         assert_eq!(first.nci, Some(1638407));
         assert_eq!(first.height, Some(32.5));
         assert_eq!(first.azimuth, Some(0), "360 is brought back to 0");
-        assert_eq!(first.site_type.as_deref(), Some("TGV"));
+        assert_eq!(first.site_type.as_deref(), Some("tgv"), "2.59.21: the original value is kept");
         assert_eq!(first.city.as_deref(), Some("L'Haÿ-les-Roses"));
         assert_eq!(first.vendor.as_deref(), Some("Vendor A"));
         assert_eq!(first.plaque.as_deref(), Some("Plaque-1"));
@@ -2079,8 +2076,30 @@ mod tests {
     }
 
     #[test]
-    fn a_site_type_outside_the_closed_list_is_refused_2_59_13() {
-        refused_optional_2_59_13("site_type", "Urban", "BAD_SITE_TYPE");
+    fn a_site_type_breaking_the_text_rules_is_refused_2_59_21() {
+        // 2.59.21 : plus de liste fermée ; seules les règles de texte refusent.
+        refused_optional_2_59_13("site_type", &"a".repeat(65), "BAD_TEXT");
+        refused_optional_2_59_13("site_type", "Macro\u{7}", "BAD_TEXT");
+        refused_optional_2_59_13("site_type", "site 1234567890", "BAD_TEXT");
+    }
+
+    /// 2.59.21 — un `site_type` hors de l'ancienne liste passe la validation
+    /// et l'import, avec sa valeur d'origine conservée.
+    #[test]
+    fn any_site_type_is_accepted_and_kept_as_given_2_59_21() {
+        let root = root("site-type-free-2-59-21");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let csv = format!(
+            "{},site_type\n5G,001,01,100,22,1638407,,,7,48.1,2.1,Macro urbaine\nLTE,001,01,,,,200,51208,8,48.2,2.2,small-cell\n",
+            CSV_HEADERS.join(",")
+        );
+        let report = store.validate(csv.as_bytes());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.preview[0].site_type.as_deref(), Some("Macro urbaine"));
+        assert_eq!(report.preview[1].site_type.as_deref(), Some("small-cell"));
+        let snapshot = store.import(csv.as_bytes(), "operator").unwrap();
+        assert_eq!(snapshot.cell_count, 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

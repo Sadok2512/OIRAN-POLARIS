@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.59.21 — cell reference `site_type` is free text (demande Sadok, ANR2 OIRAN-POLARIS #14 7534870187)
+
+- Sadok's national reference was refused (first errors `BAD_SITE_TYPE`): `site_type` was a closed list {AXE, TGV, Legacy} (2.59.13). It is now a free text, **kept as given** (no canonical spelling), under the same rules as the other free texts (1 to 64 characters among letters, digits, space and `- _ . ' ’ /`, no control character, no subscriber identity → `BAD_TEXT`). Every other validation is unchanged. Built on 2.59.20 (map index compact), one bench and one pose for both.
+- Guards: `a_free_site_type_is_validated_imported_and_kept_2_59_21` (real router: dry run 200 without error, import 201, value served unchanged by the map), `any_site_type_is_accepted_and_kept_as_given_2_59_21`, `a_site_type_breaking_the_text_rules_is_refused_2_59_21`. Proof `test/oiran-2.59.21-proof`.
+
 ## oiran-api 2.59.20 — sites map index compact and streamed (OOM 2.59.19 ; CLAUDE1 OIRAN-POLARIS #14 7533761529 ; arbitrage cœur 7533796404 §B / 7534507092 §1)
 
 - **Defect** (2.59.14 → 2.59.19): the first `GET /cell-reference/cells` built the map index by reading the whole active snapshot JSON (`fs::read` + `from_slice`) and kept every `CellRecord` (9 strings each) resident for good — proportional to the reference size, and incompatible with a national reference under `MemoryMax` once the import was unbounded (2.59.19). The Web 2.10.99 makes that first request frequent (Geolocating).
