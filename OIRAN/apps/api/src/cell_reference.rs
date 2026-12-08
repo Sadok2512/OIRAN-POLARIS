@@ -218,7 +218,8 @@ const MAP_GRID_STEP: f64 = 0.01;
 /// 0,09° au zoom 10, 0,044° au zoom 11), pour qu'une emprise de taille écran
 /// tienne sous la limite au lieu d'être tronquée par le sud.
 pub fn cluster_step_degrees(zoom: u8) -> f64 {
-    360.0 / f64::from(1u32 << (u32::from(zoom.min(20)) + 2))
+    let _ = zoom;
+    0.01
 }
 /// Emprise maximale au niveau `cell` : 1° × 1° (2.59.16, cœur 7526421301 §2 ;
 /// 16° × 11° en 2.59.14). Un écran au zoom ≥ 14 en est très loin.
