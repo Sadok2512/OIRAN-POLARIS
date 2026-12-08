@@ -833,25 +833,21 @@ impl CellReferenceStore {
             }));
         }
         let active: ActiveDocument = read_json(&active_path)?;
-        let index = {
-            let mut slot = self.map_index.lock().unwrap();
-            match slot.as_ref() {
-                Some(index) if index.snapshot_id == active.snapshot_id => index.clone(),
-                _ => {
-                    let snapshot: SnapshotDocument =
-                        read_json(&self.snapshot_path(&active.snapshot_id))?;
-                    // Construction sous le verrou de l'emplacement : des
-                    // requêtes simultanées attendent la même construction
-                    // (pré-relecture CLAUDE1 7522851257 §2).
-                    let index = Arc::new(CellMapIndex::new(active.snapshot_id.clone(), snapshot.cells));
-                    #[cfg(test)]
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        self.map_index_build_delay_ms.load(AtomicOrdering::SeqCst),
-                    ));
-                    self.map_index_builds.fetch_add(1, AtomicOrdering::SeqCst);
-                    *slot = Some(index.clone());
-                    index
-                }
+        // MUTATION : vérification sous verrou, construction HORS verrou.
+        let current = self.map_index.lock().unwrap().clone();
+        let index = match current {
+            Some(index) if index.snapshot_id == active.snapshot_id => index,
+            _ => {
+                let snapshot: SnapshotDocument =
+                    read_json(&self.snapshot_path(&active.snapshot_id))?;
+                let index = Arc::new(CellMapIndex::new(active.snapshot_id.clone(), snapshot.cells));
+                #[cfg(test)]
+                std::thread::sleep(std::time::Duration::from_millis(
+                    self.map_index_build_delay_ms.load(AtomicOrdering::SeqCst),
+                ));
+                self.map_index_builds.fetch_add(1, AtomicOrdering::SeqCst);
+                *self.map_index.lock().unwrap() = Some(index.clone());
+                index
             }
         };
         Ok(map_response(&index, query))
