@@ -378,7 +378,7 @@ pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), Dashboard
             && optional_color("subtitleColor") && optional_color("iconColor"),
         "text" => text("title",120) && text("text",4_000) && num("size",11.,28.)
             && num("padding",0.,48.) && card() && boxed()
-            && optional_weight("weight") && optional_num("lineHeight",1.,2.4)
+            && optional_weight("weight") && optional_num("lineHeight",1.,1e9) /* MUTATION */
             && (!object.contains_key("span") || matches!(value["span"].as_u64(),Some(4|6|12))),
         "separator" => choice("line",&["solid","dashed","dotted"]) && num("thickness",1.,6.)
             && num("width",10.,100.) && num("before",0.,40.) && num("after",0.,40.) && num("opacity",0.1,1.),
