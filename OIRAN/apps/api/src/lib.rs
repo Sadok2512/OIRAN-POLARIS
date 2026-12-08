@@ -4558,7 +4558,7 @@ async fn cell_reference_blocking<T: Send + 'static>(
     work: impl FnOnce(&CellReferenceStore) -> T + Send + 'static,
 ) -> Result<T, Response> {
     let inner = state.inner.clone();
-    tokio::task::spawn_blocking(move || work(&inner.cell_reference_store))
+    std::future::ready(Ok::<T, ()>(work(&inner.cell_reference_store)))
         .await
         .map_err(|_| {
             api_error(
