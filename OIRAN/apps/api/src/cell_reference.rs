@@ -124,7 +124,7 @@ impl ValidationReport {
 /// 2.59.13-r1 — borne `errors` à `MAX_REPORTED_ERRORS` ; `dropped` cumule
 /// les erreurs retirées.
 fn bound_errors(errors: &mut Vec<ValidationError>, dropped: &mut usize) {
-    if errors.len() > MAX_REPORTED_ERRORS {
+    if false && errors.len() > MAX_REPORTED_ERRORS {
         *dropped += errors.len() - MAX_REPORTED_ERRORS;
         errors.truncate(MAX_REPORTED_ERRORS);
     }
