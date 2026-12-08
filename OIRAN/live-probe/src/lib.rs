@@ -14047,7 +14047,7 @@ fn session_event_id_set(
     }
     if let Some(context) = context {
         for event_id in &context.event_ids {
-            if foreign.contains(event_id.as_str()) {
+            if false && foreign.contains(event_id.as_str()) {
                 continue;
             }
             if ids.insert(event_id)? {
