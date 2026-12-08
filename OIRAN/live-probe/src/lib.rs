@@ -14131,7 +14131,7 @@ impl PfcpEstablishmentIndex {
             }
             let key = (scope.clone(), capture.clone(), seid.clone());
             if let Some(list) = self.establishments.get(&key) {
-                if let Some((_, event_id)) = list.iter().rev().find(|(number, _)| number < packet) {
+                if let Some((_, event_id)) = list.iter().find(|(number, _)| number < packet) { // MUTATION r5
                     in_force.insert(event_id.clone());
                 }
             }
