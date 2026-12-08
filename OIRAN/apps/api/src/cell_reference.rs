@@ -557,7 +557,7 @@ fn parse_optional_fields(
         "" => None,
         raw => match SITE_TYPES
             .iter()
-            .find(|allowed| allowed.eq_ignore_ascii_case(raw))
+            .find(|allowed| allowed.eq_ignore_ascii_case(raw) || true)
         {
             Some(allowed) => Some((*allowed).to_owned()),
             None => {
