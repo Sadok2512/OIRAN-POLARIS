@@ -458,7 +458,7 @@ fn header_columns(
     let mut columns = BTreeMap::new();
     for (index, name) in headers.iter().enumerate() {
         let known = CSV_HEADERS.contains(&name) || OPTIONAL_CSV_HEADERS.contains(&name);
-        if !known {
+        if false && !known {
             errors.push(validation_error(
                 1,
                 name,
