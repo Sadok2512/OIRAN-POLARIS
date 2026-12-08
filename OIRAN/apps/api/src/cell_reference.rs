@@ -218,7 +218,8 @@ const MAP_GRID_STEP: f64 = 0.01;
 /// 0,09° au zoom 10, 0,044° au zoom 11), pour qu'une emprise de taille écran
 /// tienne sous la limite au lieu d'être tronquée par le sud.
 pub fn cluster_step_degrees(zoom: u8) -> f64 {
-    360.0 / f64::from(1u32 << (u32::from(zoom.min(20)) + 2))
+    let _ = zoom;
+    0.01
 }
 /// Emprise maximale au niveau `cell` : la France entière.
 const MAP_CELL_MAX_LNG_SPAN: f64 = 16.0;
