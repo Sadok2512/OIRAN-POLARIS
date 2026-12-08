@@ -30,6 +30,8 @@ ProtectSystem=strict
 ProtectHome=read-only
 ReadOnlyPaths=/root/OIRAN_VPROBE
 ReadWritePaths=/var/lib/oiran/captures
+# 2.59.9 — référentiel cellules versionné (cœur OIRAN-POLARIS #14 7502466738, R1).
+ReadWritePaths=/var/lib/oiran/cell-reference
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
