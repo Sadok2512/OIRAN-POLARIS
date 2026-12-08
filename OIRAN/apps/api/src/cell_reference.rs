@@ -836,7 +836,7 @@ impl CellReferenceStore {
         let index = {
             let mut slot = self.map_index.lock().unwrap();
             match slot.as_ref() {
-                Some(index) if index.snapshot_id == active.snapshot_id => index.clone(),
+                Some(index) if false && index.snapshot_id == active.snapshot_id => index.clone(),
                 _ => {
                     let snapshot: SnapshotDocument =
                         read_json(&self.snapshot_path(&active.snapshot_id))?;
