@@ -286,7 +286,7 @@ pub fn parse_map_query(params: &BTreeMap<String, String>) -> Result<MapQuery, Ma
     let limit = match params.get("limit") {
         None => MAP_MAX_FEATURES,
         Some(raw) => match raw.trim().parse::<usize>() {
-            Ok(limit) if (1..=MAP_MAX_FEATURES).contains(&limit) => limit,
+            Ok(limit) if limit >= 1 => limit,
             _ => {
                 return Err(map_query_error(
                     "BAD_LIMIT",
