@@ -369,7 +369,7 @@ pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), Dashboard
         && optional_num("borderWidth",1.,6.) && optional_num("radius",0.,24.);
     let valid = match kind {
         "header" => text("text",120) && text("subtitle",240) && num("size",12.,40.)
-            && num("padding",0.,48.) && weight("weight")
+            && num("padding",0.,1e9) && weight("weight") /* MUTATION */
             && flags(&["icon"]) && card() && boxed()
             && optional_num("subtitleSize",10.,24.) && optional_weight("subtitleWeight")
             && optional_num("before",0.,40.) && optional_num("after",0.,40.)
