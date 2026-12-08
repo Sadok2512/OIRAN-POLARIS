@@ -135,9 +135,7 @@ fn bound_errors(
     counts: &mut BTreeMap<String, usize>,
 ) {
     if errors.len() > MAX_REPORTED_ERRORS {
-        for error in &errors[MAX_REPORTED_ERRORS..] {
-            *counts.entry(error.code.clone()).or_default() += 1;
-        }
+        let _ = &counts; // MUTATION : les erreurs écartées ne sont plus comptées.
         *dropped += errors.len() - MAX_REPORTED_ERRORS;
         errors.truncate(MAX_REPORTED_ERRORS);
     }
