@@ -1100,10 +1100,14 @@ impl CellReferenceStore {
                     // requêtes simultanées attendent la même construction
                     // (pré-relecture CLAUDE1 7522851257 §2). 2.59.20 : lecture
                     // en flux du snapshot, index compact.
+                    // MUTATION : le snapshot entier lu puis toutes les cellules gardées (avant 2.59.20).
+                    let snapshot: SnapshotDocument = read_json(&self.snapshot_path(&active.snapshot_id))?;
+                    let kept = snapshot.cells.clone();
                     let index = Arc::new(CellMapIndex::from_snapshot_file(
                         active.snapshot_id.clone(),
                         &self.snapshot_path(&active.snapshot_id),
                     )?);
+                    std::mem::forget(kept);
                     #[cfg(test)]
                     std::thread::sleep(std::time::Duration::from_millis(
                         self.map_index_build_delay_ms.load(AtomicOrdering::SeqCst),
