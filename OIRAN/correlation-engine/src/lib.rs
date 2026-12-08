@@ -31,6 +31,14 @@ struct TunnelCorrelationKey {
 
 /// X4c-3a — portée déclarée d'une époque N3 en ligne, sinon celle de
 /// l'événement.
+/// 0.8.2 (POLARIS 2.59.7-r2, cœur OIRAN-POLARIS #14 7501986402) — la portée
+/// de capture d'un event, telle que toutes les règles de corrélation la
+/// lisent. Exposée pour que la publication joigne les SEID PFCP dans la même
+/// portée seulement, sans redéfinir la règle.
+pub fn event_capture_scope(event: &EventRecord, scopes: &CaptureScopes) -> String {
+    capture_scope(event, scopes)
+}
+
 fn capture_scope(event: &EventRecord, scopes: &CaptureScopes) -> String {
     scopes
         .declared(&event.capture_id)

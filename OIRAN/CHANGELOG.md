@@ -1,5 +1,20 @@
 # Changelog
 
+## oiran-api 2.59.10 (SIP, développé en 2.59.7 → -r2, fusionné au-dessus de 2.59.9 d357e36 ; file découplée cœur OIRAN-POLARIS #14 7501502522) / session-engine 0.5.40 / live-probe 0.8.7 / correlation-engine 0.8.2 — SIP messages keep their UE address and every occurrence in the publication representatives (relevé ANR2 OIRAN-POLARIS #14 7498748029 ; diagnostic CLAUDE2 7498799118)
+
+- **Defect**: 36 SIP events were published in the continuous dataset (22 REGISTER, 14 INVITE), yet none belonged to a session, although each REGISTER matched exactly one PFCP Session Establishment in the same capture scope. Publication correlation reads the compacted representatives (`load_paths_spilling_representatives_with_progress`), not the full events, and `compact_publication_event` had two effects:
+  - **every IE was dropped** from any event other than PFCP, NGAP or N3 G-PDU, and `sip_call_id` was not a kept identifier. The SIP↔PFCP rule (`sip-pfcp-ue-ipv4-pseudonym-match`) saw no UE address, and the RTP↔SIP rule (`rtp-sip-call-id-match`) saw no Call-ID;
+  - **SIP was not kept as a procedure occurrence**. Its key, computed after compaction, came down to interface, method and addresses, so the REGISTER messages of one UE to the same P-CSCF merged into a single representative.
+- **Fix**:
+  - SIP representatives keep the three UE address pseudonyms (`sdp.c_ue_ip_pseudonym`, `packet_source_ip_pseudonym`, `packet_destination_ip_pseudonym`) and nothing else;
+  - `sip_call_id` is a kept identifier;
+  - every SIP message is preserved as an occurrence `(capture_id, packet_number)`, like NGAP, SBI and PFCP Session Establishment.
+  - The correlation rules are unchanged.
+- **Cost**: SIP volume is low (about a hundred events per call test, against millions of compacted GTP-U).
+- **Guard**: `sip_messages_keep_their_ue_address_and_every_occurrence_in_publication_representatives_2_59_7`.
+- **-r2** (FAIL banc runtime ANR1 OIRAN-POLARIS #14 7501082200: 0 of 22 REGISTER attached after republication) — live-probe 0.8.7, correlation-engine 0.8.2. The SIP↔PFCP edges were built, but the 5G discovery anchors on N2: the `PFCP Session Establishment Request` (the only PFCP event carrying `ue_ip`) is neither in `session.event_ids` nor reached by any N2/N3 edge. It joined the session only in phase 10 (`expand_pfcp_session_members`), after the edge expansion, so the SIP linked to it never reached a session. `session_event_id_set` now, after the edge expansion, pulls the PFCP events sharing a **non-null SEID** with a PFCP already in the session (one hop, `PfcpSeidIndex`), then expands by edges again. The PFCP sequence number is not used: it repeats across sessions in a long capture and the next expansion would carry the collision into another session. The SEID is joined **within the same capture scope only** (`event_capture_scope`, the scope every correlation rule reads, exposed by correlation-engine 0.8.2); no timestamp is read (cœur OIRAN-POLARIS #14 7501986402). Side effect: callflow reuse keys change once for sessions that gain events. Guards: `published_session_callflow_contains_the_ue_sip_register_2_59_7_r2` (real repository dataset `OIRAN_5G_PDU_SESSION_DATA_V1` plus two REGISTER from the session's UE address, through `publish_events_to_dataset_dir`); negative guard `pfcp_seid_hop_stays_within_the_capture_scope_and_the_session_2_59_7_r2` (same SEID in another scope, another session's SEID and a null SEID stay out).
+- **-r1** (relecture CLAUDE1 7499108782, arbitrage cœur 7499345444): the guard's fixture no longer carries an IPv4 address in clear; the SIP endpoints are the neutral strings `ue-endpoint` and `pcscf-endpoint`. Test only, binary unchanged.
+
 ## oiran-api 2.59.9 — référentiel cellules versionné (lot 59262070 du 2026-11-12, fusionné au-dessus de 2.59.8 par CLAUDE2 ; file découplée cœur OIRAN-POLARIS #14 7501502522)
 
 - `POST /api/v1/cell-reference?dry_run=true` valide sans écrire un CSV de 5 Mio maximum et retourne le nombre de lignes valides, les erreurs structurées ligne/colonne/code, l’identifiant SHA-256 du snapshot, les comptes par technologie et l’aperçu normalisé.
