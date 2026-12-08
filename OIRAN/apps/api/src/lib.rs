@@ -14104,6 +14104,56 @@ mod tests {
         assert!(cell_root.join("audit.json").is_file());
         fs::remove_dir_all(cell_root).unwrap();
     }
+    /// 2.59.9 (ordre cœur OIRAN-POLARIS #14 7500661303) — le référentiel
+    /// cellules s'importe par `POST /api/v1/cell-reference` (CSV, Operator +
+    /// CSRF). Une ligne NR dont le NCI ne correspond pas à gNB ID / longueur /
+    /// cell ID est refusée en 422 avec la ligne et le code ; un CSV valide en
+    /// `dry_run=true` renvoie 200 et le nombre de lignes valides. Avant 2.59.9
+    /// la route n'existe pas.
+    #[tokio::test]
+    async fn cell_reference_csv_is_validated_line_by_line_and_dry_run_counts_rows_2_59_9() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut config = test_config(workspace, "cell-reference-proof-2599");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let app = router(AppState::load(config).unwrap(), None);
+        let csrf = sha256_hex(b"oiran-csrf-v1:test-operator-token");
+        let post = |path: &str, csv: String| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::CONTENT_TYPE, "text/csv")
+                .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                .header(CSRF_HEADER, csrf.clone())
+                .body(Body::from(csv))
+                .unwrap()
+        };
+        let headers = "technology,mcc,mnc,gnb_id,gnb_id_length,nci,enb_id,eci,cell_id,latitude,longitude";
+        let invalid = format!("{headers}\n5G,001,01,100,22,1638408,,,7,48.1,2.1\n");
+        let refused = app
+            .clone()
+            .oneshot(post("/api/v1/cell-reference", invalid))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY, "NCI mismatch refused");
+        let refused = json_body(refused).await;
+        assert_eq!(refused["data"]["errors"][0]["line"], 2);
+        assert_eq!(refused["data"]["errors"][0]["code"], "NCI_MISMATCH");
+        let valid = format!(
+            "{headers}\n5G,001,01,100,22,1638407,,,7,48.1,2.1\nLTE,001,01,,,,200,51208,8,48.2,2.2\n"
+        );
+        let dry = app
+            .clone()
+            .oneshot(post("/api/v1/cell-reference?dry_run=true", valid))
+            .await
+            .unwrap();
+        assert_eq!(dry.status(), StatusCode::OK, "dry run accepted");
+        assert_eq!(json_body(dry).await["data"]["valid_rows"], 2);
+    }
+
     fn test_config(root: &FsPath, label: &str) -> ApiConfig {
         let mut config = ApiConfig::from_workspace(root);
         config.probe_registry_path = temporary_directory(label).join("probe-registry.json");
