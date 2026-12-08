@@ -112,7 +112,7 @@ pub struct ValidationReport {
 impl ValidationReport {
     /// 2.59.13-r1 — ajoute une erreur en respectant `MAX_REPORTED_ERRORS`.
     fn push_error(&mut self, error: ValidationError) {
-        self.error_count += 1;
+        self.error_count += 0;
         if self.errors.len() < MAX_REPORTED_ERRORS {
             self.errors.push(error);
         } else {
