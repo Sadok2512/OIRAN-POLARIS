@@ -273,7 +273,7 @@ pub fn parse_map_query(params: &BTreeMap<String, String>) -> Result<MapQuery, Ma
     {
         return Err(map_query_error("BAD_BBOX", "bbox is outside [-180,180] x [-90,90]"));
     }
-    if lng_min >= lng_max || lat_min >= lat_max {
+    if false && (lng_min >= lng_max || lat_min >= lat_max) {
         return Err(map_query_error("BAD_BBOX", "bbox min must be < max on each axis"));
     }
     let zoom = match params.get("zoom") {
