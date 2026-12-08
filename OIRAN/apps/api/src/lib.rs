@@ -14016,16 +14016,22 @@ mod tests {
 
     #[test]
     fn absent_cell_reference_root_in_read_only_parent_is_explicit() {
+        // 2.59.9 (intégration CLAUDE2) — le lot 59262070 utilisait un parent
+        // en 0o555 : sous euid=0 (banc ANR1), `libc::access(W_OK)` outrepasse
+        // les bits de mode et le test échouait ou ne prouvait rien. Même
+        // correction qu'en 2.14.5 (`absent_service_state_directory_in_read_
+        // only_parent_is_explicit`) : un FICHIER régulier non exécutable comme
+        // parent fait échouer la vérification pour tout utilisateur, root
+        // compris. Pas de saut sous root.
         let root = temporary_directory("cell-reference-missing");
-        let parent = root.join("read-only-parent");
-        fs::create_dir_all(&parent).unwrap();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
-        let missing = parent.join("cell-reference");
+        let non_directory_parent = root.join("parent-is-a-regular-file");
+        fs::write(&non_directory_parent, b"").unwrap();
+        fs::set_permissions(&non_directory_parent, fs::Permissions::from_mode(0o644)).unwrap();
+        let missing = non_directory_parent.join("cell-reference");
         let error = access_check_creatable(&missing, "cell-reference-create").unwrap_err();
         assert!(error.contains("ACCESS_CHECK_FAILED"));
         assert!(error.contains("required=cell-reference-create"));
         assert!(error.contains(&format!("requested_path={}", missing.display())));
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
