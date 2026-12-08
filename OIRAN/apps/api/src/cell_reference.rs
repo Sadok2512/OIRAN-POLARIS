@@ -444,7 +444,7 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
         errors,
         snapshot_id,
         cells_by_technology,
-        preview: cells.iter().take(PREVIEW_ROWS).cloned().collect(),
+        preview: cells.clone(),
         cells,
     }
 }
