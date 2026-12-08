@@ -29,7 +29,7 @@ use capture_helper::{
 };
 use correlation_engine::{
     correlate_cross_interface_evidence, correlate_cross_interface_evidence_scoped,
-    correlate_discovered_tunnels, correlate_lte_evidence, CaptureScopes,
+    correlate_discovered_tunnels, correlate_lte_evidence, event_capture_scope, CaptureScopes,
 };
 use disk_safety::{assess, capture_budget, measure_path, CaptureBudget, Decision, Policy};
 // 2.14.6 (ANR1 #10) : re-export du module `disk_safety` pour que les
@@ -9151,6 +9151,10 @@ impl CaptureManager {
             Some(events.len()),
         );
         let scopes = self.capture_scopes(capture_id);
+        // 2.59.7-r2 (FAIL banc runtime ANR1 OIRAN-POLARIS #14 7501082200) —
+        // index des SEID non nuls des events PFCP, lu par
+        // `session_event_id_set` (voir `PfcpEstablishmentIndex`).
+        let pfcp_seids = PfcpEstablishmentIndex::new(&events, &scopes);
         global_edges.extend(correlate_cross_interface_evidence_scoped(&events, &scopes));
         trace_publication_rss(
             publication_started_epoch_ms,
@@ -9329,7 +9333,7 @@ impl CaptureManager {
                 .join("session-plan")
                 .join(format!("{global_idx:06}"));
             let (ids, ids_digest, edges_digest) =
-                session_event_id_set(&plan_tmp, session, context, &global_edges, &discovery.pdu_sessions).map_err(display_error)?;
+                session_event_id_set(&plan_tmp, session, context, &global_edges, &discovery.pdu_sessions, &pfcp_seids).map_err(display_error)?;
             let key = callflow_reuse_key(
                 &session.session_id,
                 context.map(|context| context.pseudonym.as_str()),
@@ -9389,7 +9393,7 @@ impl CaptureManager {
                     .find(|context| context.context_id == session.ue_context_id);
                 let session_ids_tmp =
                     session_ids_staging_root.join(format!("{global_idx:06}"));
-                let (ids, _, _) = session_event_id_set(&session_ids_tmp, session, context, &global_edges, &discovery.pdu_sessions)
+                let (ids, _, _) = session_event_id_set(&session_ids_tmp, session, context, &global_edges, &discovery.pdu_sessions, &pfcp_seids)
                     .map_err(display_error)?;
                 let scratch_path =
                     session_scratch_staging_root.join(format!("{global_idx:06}.jsonl"));
@@ -14013,6 +14017,7 @@ fn session_event_id_set(
     context: Option<&session_engine::DiscoveredUeContext>,
     global_edges: &[CorrelationEdge],
     sessions: &[session_engine::DiscoveredPduSession],
+    pfcp_seids: &PfcpEstablishmentIndex,
 ) -> std::io::Result<(SpillingEventIdSet, SetDigest, SetDigest)> {
     // 2.59.17 (cœur OIRAN-POLARIS #14 7527601825 §3, relevé ANR2 7526425344 :
     // 29 membres PFCP CP dans deux sessions du même UE) — un tunnel ne relie
@@ -14056,6 +14061,10 @@ fn session_event_id_set(
         }
     }
     expand_session_evidence_ids_scoped(&mut ids, global_edges, &mut |event_id| digest.add(event_id), &foreign, &window)?;
+    // 2.59.10-r5 — seuls les SIP reliés à l'Establishment Request en vigueur
+    // d'un membre CP entrent ; aucune appartenance PFCP/N2/N3 ne change :
+    // voir `PfcpEstablishmentIndex::attach_sip`.
+    pfcp_seids.attach_sip(&mut ids, global_edges, &mut |event_id| digest.add(event_id))?;
     let mut edges = SetDigest::default();
     for edge in global_edges {
         if ids.contains(&edge.source_event_id)? && ids.contains(&edge.target_event_id)? {
@@ -14063,6 +14072,143 @@ fn session_event_id_set(
         }
     }
     Ok((ids, digest, edges))
+}
+
+/// 2.59.7-r2 (FAIL banc runtime ANR1 OIRAN-POLARIS #14 7501082200) — la
+/// découverte 5G s'ancre sur N2 : le `PFCP Session Establishment Request`,
+/// seul event PFCP qui porte `ue_ip`, n'est pas dans `session.event_ids` et
+/// aucune arête N2/N3 ne l'atteint. Il n'entrait dans la session qu'en phase
+/// 10 (`expand_pfcp_session_members`), APRÈS l'extension par arêtes : le SIP
+/// que `sip-pfcp-ue-ipv4-pseudonym-match` relie à cet établissement n'entrait
+/// jamais (0 REGISTER rattaché sur 22).
+///
+/// 2.59.10-r4 (relecture CLAUDE1 OIRAN-POLARIS #14 7503495016) — messages
+/// UPF→SMF dont l'en-tête `seid` est le SEID CP, en liste FERMÉE. Le
+/// `Session Report Response` (SMF→UPF, type 57) porte le SEID UP : il n'y est
+/// pas, comme toute Request SMF→UPF.
+const SIP_PFCP_RULE: &str = "sip-pfcp-ue-ipv4-pseudonym-match";
+
+const PFCP_CP_SEID_HEADER_MESSAGES: [&str; 4] = [
+    "Session Establishment Response",
+    "Session Modification Response",
+    "Session Deletion Response",
+    "Session Report Request",
+];
+
+/// 2.59.10-r3 (relecture CLAUDE1 OIRAN-POLARIS #14 7502959501, garde G) — le
+/// saut ne joint plus une simple VALEUR de SEID (un SEID réattribué après une
+/// suppression, ou un SEID UP égal au SEID CP d'une autre session, faisait
+/// entrer une autre session). Il tire UNIQUEMENT l'Establishment Request :
+/// * côté CP seulement : le membre porte le SEID CP dans l'en-tête `seid`
+///   d'un message de `PFCP_CP_SEID_HEADER_MESSAGES` (Establishment /
+///   Modification / Deletion Response, Session Report Request — UPF→SMF) ; l'Establishment Request le porte en
+///   `f_seid`. L'en-tête `seid` des Requests SMF→UPF est un SEID UP : jamais
+///   joint ;
+/// * même portée de capture (`event_capture_scope`) et même capture ;
+/// * établissement EN VIGUEUR : le dernier Establishment Request de ce SEID
+///   CP avant le membre dans l'ordre `packet_number` de la même capture. Un
+///   SEID réattribué plus tard ne remonte pas ; membre et établissement dans
+///   deux captures différentes : aucun rattachement. Aucun horodatage lu.
+pub(crate) struct PfcpEstablishmentIndex {
+    /// (portée, capture, SEID CP) → établissements (packet_number, event_id),
+    /// triés.
+    establishments: HashMap<(String, String, String), Vec<(u64, String)>>,
+    /// event_id d'un membre côté CP → (portée, capture, SEID CP, packet_number).
+    cp_members: HashMap<String, (String, String, String, u64)>,
+}
+
+impl PfcpEstablishmentIndex {
+    pub(crate) fn new(events: &[EventRecord], scopes: &CaptureScopes) -> Self {
+        let non_null = |value: &&str| !value.is_empty() && *value != "0x0000000000000000";
+        let mut establishments: HashMap<(String, String, String), Vec<(u64, String)>> = HashMap::new();
+        let mut cp_members = HashMap::new();
+        for event in events.iter().filter(|event| event.protocol.eq_ignore_ascii_case("PFCP")) {
+            let Some(packet) = event.packet_references.first().map(|packet| packet.packet_number) else {
+                continue;
+            };
+            let scope = event_capture_scope(event, scopes);
+            let name = event.message_name.as_str();
+            if name.contains("Session Establishment Request") {
+                for seid in event.identifier_values("f_seid").into_iter().filter(non_null) {
+                    establishments
+                        .entry((scope.clone(), event.capture_id.clone(), seid.to_owned()))
+                        .or_default()
+                        .push((packet, event.event_id.clone()));
+                }
+            } else if PFCP_CP_SEID_HEADER_MESSAGES.iter().any(|message| name.contains(message)) {
+                if let Some(seid) = event.identifier_values("seid").into_iter().find(non_null) {
+                    cp_members.insert(
+                        event.event_id.clone(),
+                        (scope, event.capture_id.clone(), seid.to_owned(), packet),
+                    );
+                }
+            }
+        }
+        for list in establishments.values_mut() {
+            list.sort();
+        }
+        Self { establishments, cp_members }
+    }
+
+    /// Établissements en vigueur des membres côté CP présents dans `ids`.
+    fn in_force_establishments(&self, ids: &SpillingEventIdSet) -> std::io::Result<BTreeSet<String>> {
+        let mut in_force = BTreeSet::new();
+        for (member, (scope, capture, seid, packet)) in &self.cp_members {
+            if !ids.contains(member)? {
+                continue;
+            }
+            let key = (scope.clone(), capture.clone(), seid.clone());
+            if let Some(list) = self.establishments.get(&key) {
+                if let Some((_, event_id)) = list.iter().rev().find(|(number, _)| number < packet) {
+                    in_force.insert(event_id.clone());
+                }
+            }
+        }
+        Ok(in_force)
+    }
+
+    /// 2.59.10-r5 (FAIL rejeu runtime ANR2 OIRAN-POLARIS #14 7513320028 :
+    /// G_a 44, G_b 82) — la -r4 insérait l'Establishment Request dans la
+    /// session puis relançait l'extension GÉNÉRALE par arêtes : toutes les
+    /// arêtes de l'établissement (N2/N3/N4) étaient suivies, et deux sessions
+    /// découvertes partageant un membre CP tiraient le même établissement et
+    /// tout ce qui s'y rattache. Désormais l'établissement n'est PAS inséré et
+    /// aucune extension n'est relancée : seule l'extrémité IMS de chaque arête
+    /// `sip-pfcp-ue-ipv4-pseudonym-match` dont l'extrémité PFCP est un
+    /// établissement en vigueur d'un membre CP de la session entre. Les
+    /// events PFCP, N2 et N3 d'une session sont donc ceux d'avant ce lot.
+    /// Vrai si un event a été ajouté.
+    fn attach_sip(
+        &self,
+        ids: &mut SpillingEventIdSet,
+        edges: &[CorrelationEdge],
+        on_new: &mut dyn FnMut(&str),
+    ) -> std::io::Result<bool> {
+        let in_force = self.in_force_establishments(ids)?;
+        if in_force.is_empty() {
+            return Ok(false);
+        }
+        let mut added = false;
+        for edge in edges {
+            let sip_rule = edge.rule_id == SIP_PFCP_RULE
+                || edge.matched_rules.iter().any(|rule| rule == SIP_PFCP_RULE);
+            if !sip_rule {
+                continue;
+            }
+            let sip_side = if in_force.contains(&edge.target_event_id) && edge.source_interface == "IMS" {
+                &edge.source_event_id
+            } else if in_force.contains(&edge.source_event_id) && edge.target_interface == "IMS" {
+                &edge.target_event_id
+            } else {
+                continue;
+            };
+            if ids.insert(sip_side)? {
+                on_new(sip_side);
+                added = true;
+            }
+        }
+        Ok(added)
+    }
 }
 
 fn expand_session_evidence_ids_disk(
@@ -21306,6 +21452,268 @@ mod tests {
             }).collect::<Vec<_>>(),
             events_before,
             "an invalid checkpoint must fail closed without replacing evidence"
+        );
+    }
+
+    /// 2.59.10-r3 (relecture CLAUDE1 OIRAN-POLARIS #14 7502959501, garde G) —
+    /// events PFCP de test : (id, portée, capture, packet, message, en-tête
+    /// `seid`, `f_seid`). Valeurs neutres, aucune adresse.
+    fn pfcp_r3(
+        id: &str,
+        scope: &str,
+        capture: &str,
+        packet: u64,
+        message: &str,
+        seid: Option<&str>,
+        f_seid: Option<&str>,
+    ) -> String {
+        let mut identifiers = Vec::new();
+        if let Some(value) = seid {
+            identifiers.push(serde_json::json!({"name": "seid", "value": value, "pseudonymized": false}));
+        }
+        if let Some(value) = f_seid {
+            identifiers.push(serde_json::json!({"name": "f_seid", "value": value, "pseudonymized": false}));
+        }
+        serde_json::json!({
+            "event_id": id, "parent_event_id": null,
+            "capture_id": format!("sha256:{capture}"), "capture_point_id": "N4",
+            "timestamp": {"seconds": 1, "nanoseconds": packet, "raw_ticks": packet,
+                          "resolution_base": 10, "resolution_exponent": 9,
+                          "display": format!("1.{packet:09}Z")},
+            "interface": "N4", "protocol": "PFCP", "message_name": format!("PFCP {message}"),
+            "source_endpoint": {"address": "smf-endpoint", "network_function": "SMF"},
+            "destination_endpoint": {"address": "upf-endpoint", "network_function": "UPF"},
+            "direction": "CORE_TO_CORE",
+            "session_identifiers": identifiers,
+            "information_elements": [],
+            "decoding_status": "DECODED", "decoder_name": "decoder-pfcp", "decoder_version": "0",
+            "raw_payload_reference": "sha256:x",
+            "packet_references": [{"source_file": format!("/var/lib/oiran/captures/{scope}/{capture}/N4.pcapng"),
+                                   "packet_number": packet, "byte_offset": 0, "interface_id": 0,
+                                   "captured_length": 1, "original_length": 1}],
+            "errors": []
+        })
+        .to_string()
+    }
+
+    /// Établissements tirés pour une session qui contient `seed`.
+    fn pulled_r3(label: &str, lines: &[String], seed: &str) -> Vec<String> {
+        let root = temporary_root(label);
+        let events = session_engine::load_jsonl(std::io::Cursor::new(lines.join("\n"))).unwrap();
+        let index = PfcpEstablishmentIndex::new(&events, &CaptureScopes::default());
+        let mut ids = SpillingEventIdSet::new(&root.join("ids"), 1 << 20).unwrap();
+        ids.insert(seed).unwrap();
+        index.in_force_establishments(&ids).unwrap().into_iter().collect()
+    }
+
+    /// 2.59.10-r5 — arête de test (valeurs neutres).
+    fn edge_r5(source: &str, source_if: &str, target: &str, target_if: &str, rule: &str) -> CorrelationEdge {
+        serde_json::from_value(serde_json::json!({
+            "edge_id": format!("{source}->{target}"), "source_event_id": source, "target_event_id": target,
+            "source_interface": source_if, "target_interface": target_if, "matching_identifiers": [],
+            "rule_id": rule, "rule_version": "0", "evidence_description": "", "packet_references": [],
+            "confidence": "EXACT", "matched_rules": [rule]
+        }))
+        .unwrap()
+    }
+
+    /// 2.59.10-r5 (FAIL rejeu runtime ANR2 OIRAN-POLARIS #14 7513320028 :
+    /// G_a 44, G_b 82) — le rattachement SIP n'ajoute QUE l'extrémité IMS de
+    /// l'arête SIP↔PFCP de l'établissement en vigueur : ni l'établissement,
+    /// ni ce qui s'y rattache par une autre règle (N3), ni le SIP d'un
+    /// établissement qui n'est pas celui de la session.
+    #[test]
+    fn sip_attach_adds_only_the_sip_of_the_establishment_in_force_2_59_10_r5() {
+        let root = temporary_root("r5-sip-only");
+        let lines = [
+            pfcp_r3("est-x", "scope-a", "c1", 10, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000a")),
+            pfcp_r3("resp-x", "scope-a", "c1", 11, "Session Establishment Response", Some("0x000000000000000a"), None),
+            pfcp_r3("est-other", "scope-a", "c1", 12, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000f")),
+        ];
+        let events = session_engine::load_jsonl(std::io::Cursor::new(lines.join("\n"))).unwrap();
+        let index = PfcpEstablishmentIndex::new(&events, &CaptureScopes::default());
+        let edges = [
+            edge_r5("sip-x", "IMS", "est-x", "N4", SIP_PFCP_RULE),
+            edge_r5("est-x", "N4", "gtpu-other", "N3", "pfcp-outer-header-matches-gtpu-tunnel"),
+            edge_r5("sip-other", "IMS", "est-other", "N4", SIP_PFCP_RULE),
+        ];
+        let mut ids = SpillingEventIdSet::new(&root.join("ids"), 1 << 20).unwrap();
+        ids.insert("resp-x").unwrap();
+        let mut added = Vec::new();
+        assert!(index.attach_sip(&mut ids, &edges, &mut |id| added.push(id.to_owned())).unwrap());
+        assert_eq!(added, vec!["sip-x".to_owned()], "only the SIP of the establishment in force joins");
+        for outsider in ["est-x", "gtpu-other", "sip-other", "est-other"] {
+            assert!(!ids.contains(outsider).unwrap(), "{outsider} must stay out of the session");
+        }
+    }
+
+    /// 2.59.10-r3 — SEID CP réattribué dans la même capture : chaque membre
+    /// tire l'établissement EN VIGUEUR (le dernier avant lui), jamais
+    /// l'autre.
+    #[test]
+    fn a_reassigned_cp_seid_pulls_only_the_establishment_in_force_2_59_10_r3() {
+        let lines = [
+            pfcp_r3("est-x", "scope-a", "c1", 10, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000a")),
+            pfcp_r3("resp-x", "scope-a", "c1", 11, "Session Establishment Response", Some("0x000000000000000a"), Some("0x00000000000000f1")),
+            pfcp_r3("del-x", "scope-a", "c1", 20, "Session Deletion Response", Some("0x000000000000000a"), None),
+            pfcp_r3("est-y", "scope-a", "c1", 50, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000a")),
+            pfcp_r3("mod-y", "scope-a", "c1", 60, "Session Modification Response", Some("0x000000000000000a"), None),
+        ];
+        assert_eq!(pulled_r3("r3-reuse-y", &lines, "mod-y"), vec!["est-y".to_owned()]);
+        assert_eq!(pulled_r3("r3-reuse-x", &lines, "resp-x"), vec!["est-x".to_owned()]);
+    }
+
+    /// 2.59.10-r3 — l'en-tête `seid` d'une Request SMF→UPF est un SEID UP :
+    /// égal au SEID CP d'une autre session, il ne tire rien.
+    #[test]
+    fn an_up_seid_equal_to_another_session_cp_seid_pulls_nothing_2_59_10_r3() {
+        let lines = [
+            pfcp_r3("est-z", "scope-a", "c1", 65, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000b")),
+            pfcp_r3("mod-req", "scope-a", "c1", 70, "Session Modification Request", Some("0x000000000000000b"), None),
+        ];
+        assert!(pulled_r3("r3-up-side", &lines, "mod-req").is_empty());
+    }
+
+    /// 2.59.10-r4 (relecture CLAUDE1 OIRAN-POLARIS #14 7503495016) — le
+    /// `Session Report Response` va du SMF à l'UPF : son en-tête `seid` est le
+    /// SEID UP. Égal au SEID CP de l'établissement d'une autre session, il ne
+    /// tire rien.
+    #[test]
+    fn a_session_report_response_up_seid_pulls_nothing_2_59_10_r4() {
+        let lines = [
+            pfcp_r3("est-u", "scope-a", "c1", 30, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000e")),
+            pfcp_r3("report-resp", "scope-a", "c1", 40, "Session Report Response", Some("0x000000000000000e"), None),
+        ];
+        assert!(pulled_r3("r4-report-response", &lines, "report-resp").is_empty());
+    }
+
+    /// 2.59.10-r3 — même valeur de SEID CP dans une autre portée : rien.
+    #[test]
+    fn a_cp_seid_in_another_capture_scope_pulls_nothing_2_59_10_r3() {
+        let lines = [
+            pfcp_r3("est-w", "scope-b", "c1", 1, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000c")),
+            pfcp_r3("resp-a", "scope-a", "c1", 5, "Session Establishment Response", Some("0x000000000000000c"), None),
+        ];
+        assert!(pulled_r3("r3-other-scope", &lines, "resp-a").is_empty());
+    }
+
+    /// 2.59.10-r3 — membre et établissement dans deux captures différentes
+    /// de la même portée : aucun ordre commun, aucun rattachement.
+    #[test]
+    fn a_cp_seid_in_another_capture_pulls_nothing_2_59_10_r3() {
+        let lines = [
+            pfcp_r3("est-v", "scope-a", "c1", 1, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000d")),
+            pfcp_r3("resp-v", "scope-a", "c2", 5, "Session Establishment Response", Some("0x000000000000000d"), None),
+        ];
+        assert!(pulled_r3("r3-other-capture", &lines, "resp-v").is_empty());
+    }
+
+    /// 2.59.7-r2 (FAIL banc runtime ANR1 OIRAN-POLARIS #14 7501082200) — de
+    /// bout en bout sur le vrai chemin de publication : le jeu réel du dépôt
+    /// (`OIRAN_5G_PDU_SESSION_DATA_V1`, N2/N3/N4 décodés) plus deux REGISTER
+    /// émis par l'adresse de l'UE de la session (pseudonyme lu sur le PFCP
+    /// Session Establishment Request réel), capturés sur un autre plan
+    /// (autre `capture_id`) dans le même répertoire de capture. Chaque
+    /// REGISTER doit figurer dans le call flow publié de la session.
+    #[test]
+    fn published_session_callflow_contains_the_ue_sip_register_2_59_7_r2() {
+        let root = temporary_root("sip-publication-e2e");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let real: Vec<serde_json::Value> = fs::read_to_string(&source)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let establishment = real
+            .iter()
+            .find(|event| {
+                event["protocol"] == "PFCP"
+                    && event["message_name"]
+                        .as_str()
+                        .is_some_and(|name| name.contains("Session Establishment Request"))
+            })
+            .expect("le jeu réel porte un PFCP Session Establishment Request");
+        let ue_ip = establishment["session_identifiers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|id| id["name"] == "ue_ip")
+            .and_then(|id| id["value"].as_str())
+            .expect("le PFCP réel porte l'identifiant ue_ip")
+            .to_owned();
+        let ims_file = establishment["packet_references"][0]["source_file"]
+            .as_str()
+            .unwrap()
+            .replace("N4.pcapng", "IMS.pcapng");
+        let seconds = establishment["timestamp"]["seconds"].as_u64().unwrap() + 1;
+        let register = |id: &str, packet: u64, call: &str| {
+            serde_json::json!({
+                "event_id": id, "parent_event_id": null,
+                "capture_id": format!("sha256:{}", "e".repeat(64)),
+                "capture_point_id": "IMS",
+                "timestamp": {"seconds": seconds, "nanoseconds": packet, "raw_ticks": packet,
+                              "resolution_base": 10, "resolution_exponent": 9,
+                              "display": format!("{seconds}.{packet:09}Z")},
+                "interface": "IMS", "protocol": "SIP", "message_name": "REGISTER",
+                "source_endpoint": {"address": "ue-endpoint", "network_function": "UE"},
+                "destination_endpoint": {"address": "pcscf-endpoint", "network_function": "P-CSCF"},
+                "direction": "UNKNOWN",
+                "session_identifiers": [{"name": "sip_call_id", "value": call, "pseudonymized": false}],
+                "information_elements": [
+                    {"name": "packet_source_ip_pseudonym", "value": ue_ip},
+                    {"name": "CSeq", "value": "1 REGISTER"}
+                ],
+                "decoding_status": "DECODED", "decoder_name": "decoder-sip", "decoder_version": "0",
+                "raw_payload_reference": "sha256:x",
+                "packet_references": [{"source_file": ims_file, "packet_number": packet, "byte_offset": 0,
+                                       "interface_id": 0, "captured_length": 1, "original_length": 1}],
+                "errors": []
+            })
+        };
+        let mut lines: Vec<String> = real.iter().map(|event| event.to_string()).collect();
+        lines.push(register("evt-sip-register-1", 1, "call-1").to_string());
+        lines.push(register("evt-sip-register-2", 2, "call-2").to_string());
+        let dataset_dir = root.join("dataset");
+        prepare_dataset_directory(&dataset_dir).unwrap();
+        write_jsonl(&dataset_dir.join("oiran_events.jsonl"), &lines);
+        let dataset = fresh_manager_for_restore(&root)
+            .publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID,
+                CONTINUOUS_DATASET_ID.into(),
+                &dataset_dir,
+                "dataset".into(),
+                None,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                0,
+                None,
+                Vec::new(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(!dataset.session_ids.is_empty(), "le jeu réel publie une session");
+        let mut attached = BTreeSet::new();
+        for session_id in &dataset.session_ids {
+            let flow: CallFlow = serde_json::from_slice(
+                &fs::read(dataset_dir.join("callflows").join(format!("{session_id}.json"))).unwrap(),
+            )
+            .unwrap();
+            for event in &flow.events {
+                if event.protocol == "SIP" {
+                    attached.insert(event.event_id.clone());
+                }
+            }
+        }
+        assert_eq!(
+            attached,
+            BTreeSet::from(["evt-sip-register-1".to_owned(), "evt-sip-register-2".to_owned()]),
+            "chaque REGISTER de l'UE est dans le call flow publié de sa session"
         );
     }
 
@@ -33623,7 +34031,15 @@ Content-Length: 0\r\n\
         let (context, sessions, edges) = two_pdu_sessions_2_59_17();
         let root = temporary_root(label);
         let (ids, _, _) =
-            session_event_id_set(&root.join("ids"), &sessions[index], Some(&context), &edges, &sessions).unwrap();
+            session_event_id_set(
+                &root.join("ids"),
+                &sessions[index],
+                Some(&context),
+                &edges,
+                &sessions,
+                &PfcpEstablishmentIndex::new(&[], &CaptureScopes::default()),
+            )
+            .unwrap();
         ["reg", "ctx-only", "nas-reg", "n2-1", "pfcp-1", "n3-1", "n2-2", "pfcp-2", "n3-2", "sbi-w"]
             .into_iter()
             .filter(|id| ids.contains(id).unwrap())

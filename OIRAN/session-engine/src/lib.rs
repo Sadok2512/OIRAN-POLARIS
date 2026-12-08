@@ -1810,6 +1810,9 @@ fn compact_publication_event(event: &mut EventRecord) {
         "subscriber_pseudonym",
         "imsi_pseudonym",
         "tmsi_pseudonym",
+        // 2.59.7 (relevé ANR2 OIRAN-POLARIS #14 7498748029) — la règle
+        // `rtp-sip-call-id-match` lit le Call-ID sur les représentants.
+        "sip_call_id",
     ];
     event
         .identifiers
@@ -1850,6 +1853,17 @@ fn compact_publication_event(event: &mut EventRecord) {
                 item.get("name").and_then(Value::as_str),
                 Some("aggregate_duplex_consistent" | "aggregate_packet_count" |
                      "aggregate_wire_bytes" | "aggregate_first_seen_ns" | "aggregate_last_seen_ns")
+            ));
+        }
+    } else if protocol_is(event, "SIP") {
+        // 2.59.7 (relevé ANR2 OIRAN-POLARIS #14 7498748029, diagnostic
+        // CLAUDE2 7498799118) — la règle `sip-pfcp-ue-ipv4-pseudonym-match`
+        // lit le pseudonyme d'IP de l'UE sur les représentants : on le
+        // garde, et rien d'autre. Avant : IE vidés, aucun SIP rattaché.
+        if let Some(items) = event.information_elements.as_array_mut() {
+            items.retain(|item| matches!(
+                item.get("name").and_then(Value::as_str),
+                Some("sdp.c_ue_ip_pseudonym" | "packet_source_ip_pseudonym" | "packet_destination_ip_pseudonym")
             ));
         }
     } else {
@@ -1988,7 +2002,10 @@ fn publication_semantic_key(event: &EventRecord) -> String {
                 || procedure.contains("erabsetup")))
         || (protocol_is(event, "GTPv2-C") && procedure.contains("createsession"))
         || (protocol_is(event, "PFCP") && procedure.contains("sessionestablishment"))
-        || protocol_is(event, "SBI-HTTP2");
+        || protocol_is(event, "SBI-HTTP2")
+        // 2.59.7 — chaque message SIP est une procédure (faible volume) :
+        // deux REGISTER d'un UE vers le même P-CSCF ne fusionnent plus.
+        || protocol_is(event, "SIP");
     let distinct_procedure_occurrence = preserve_occurrence
         .then(|| {
             event.packet_references.first().map_or_else(
@@ -6101,6 +6118,55 @@ mod tests {
             sbi_events.len()
         );
         std::fs::remove_file(&tmp).ok();
+    }
+
+    /// 2.59.7 (relevé ANR2 OIRAN-POLARIS #14 7498748029, diagnostic CLAUDE2
+    /// 7498799118) — la corrélation de publication lit les représentants
+    /// compactés. Deux REGISTER d'un même UE vers le même P-CSCF doivent en
+    /// ressortir TOUS LES DEUX, chacun avec le pseudonyme d'IP de l'UE
+    /// (`packet_source_ip_pseudonym`) et son `sip_call_id`, que lisent les
+    /// règles `sip-pfcp-ue-ipv4-pseudonym-match` et `rtp-sip-call-id-match`.
+    /// Avant : IE vidés, Call-ID retiré, et un seul représentant pour les
+    /// deux REGISTER (clé réduite à interface, méthode, adresses) — 36
+    /// events SIP publiés, 0 rattaché.
+    #[test]
+    fn sip_messages_keep_their_ue_address_and_every_occurrence_in_publication_representatives_2_59_7() {
+        use std::io::Write;
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let tmp = std::env::temp_dir().join(format!("oiran-sip-representatives-{unique}.jsonl"));
+        let staging = std::env::temp_dir().join(format!("oiran-sip-representatives-staging-{unique}"));
+        {
+            let mut file = std::fs::File::create(&tmp).unwrap();
+            for (id, packet, call) in [("evt-sip-1", 10u64, "call-1"), ("evt-sip-2", 20, "call-2")] {
+                writeln!(file, r#"{{"event_id":"{id}","parent_event_id":null,"capture_id":"sha256:continuous","capture_point_id":"IMS","timestamp":{{"seconds":1,"nanoseconds":{packet},"raw_ticks":{packet},"resolution_base":10,"resolution_exponent":9,"display":"1.000000{packet:03}Z"}},"interface":"IMS","protocol":"SIP","message_name":"REGISTER","source_endpoint":{{"address":"ue-endpoint","network_function":"UE"}},"destination_endpoint":{{"address":"pcscf-endpoint","network_function":"P-CSCF"}},"direction":"UNKNOWN","session_identifiers":[{{"name":"sip_call_id","value":"{call}","pseudonymized":false}}],"information_elements":[{{"name":"packet_source_ip_pseudonym","value":"psn-ue-ip-a"}},{{"name":"CSeq","value":"1 REGISTER"}}],"decoding_status":"DECODED","decoder_name":"decoder-sip","decoder_version":"0","raw_payload_reference":"sha256:x","packet_references":[{{"source_file":"x","packet_number":{packet},"byte_offset":0,"interface_id":0,"captured_length":1,"original_length":1}}],"errors":[]}}"#).unwrap();
+            }
+        }
+        let index = load_paths_spilling_representatives_with_progress(
+            std::slice::from_ref(&tmp),
+            &staging,
+            1 << 20,
+            |_, _| {},
+        )
+        .unwrap();
+        let sip: Vec<&EventRecord> = index.events.iter().filter(|e| protocol_is(e, "SIP")).collect();
+        assert_eq!(sip.len(), 2, "every SIP occurrence survives the representative compaction");
+        for event in &sip {
+            let ue_address = event
+                .information_elements
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|ie| ie["name"] == "packet_source_ip_pseudonym")
+                .and_then(|ie| ie["value"].as_str());
+            assert_eq!(ue_address, Some("psn-ue-ip-a"), "{}: UE address pseudonym kept", event.event_id);
+            assert!(event.first_identifier("sip_call_id").is_some(), "{}: Call-ID kept", event.event_id);
+        }
+        std::fs::remove_file(&tmp).ok();
+        std::fs::remove_dir_all(&staging).ok();
     }
 
     /// 2.18.7 (ANR1 #10 6901968948) — reproduit le FAIL prod.
