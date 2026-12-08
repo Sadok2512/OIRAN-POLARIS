@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.59.16 (développée en 2.59.14 / 2.59.14-r1, renumérotée 2.59.16 et fusionnée au-dessus de 2.59.15 par arbitrage cœur OIRAN-POLARIS #14 7526421301 §2) — sites map of the cell reference: `GET /api/v1/cell-reference/cells` (cœur OIRAN-POLARIS #14 7522783684 §3 ; contrat 7522837917, amendé 7523075637 après pré-relecture CLAUDE1 7522851257 ; méthode BC4 `app/routes/sites.py`)
+
+- **Route** `GET /api/v1/cell-reference/cells?bbox=lng_min,lat_min,lng_max,lat_max&zoom=0..22&limit=1..2000&technology=5G,LTE`, read-only, same access as `GET /cell-reference`, on the **active** snapshot. Response `data` = GeoJSON FeatureCollection with `aggregation`, `bbox`, `snapshot_id`, `n_total_in_bbox` (cells after the technology filter), `n_returned`, `reason` (`null`, `empty_bbox`, `no_active_snapshot`, `truncated_at_limit_<limit>_of_<n>_in_bbox`).
+- **Levels**: `zoom < 12` clusters on a zoom-dependent grid `360 / 2^(zoom+2)` degrees (point = barycentre; `n_cells`, `n_sites` = distinct positions, `n_5g`, `n_lte`); `12..14` one site per identical (latitude, longitude); `>= 15` one cell with every reference field and `id` = `<mcc>-<mnc>-nci-<nci>` / `-eci-<eci>`. Stable order latitude, longitude, id; truncation at `limit` (max 2 000).
+- **422**: `BAD_BBOX` (not 4 numbers, out of range, min >= max), `BBOX_TOO_LARGE` (cell zoom and wider than **1° x 1°**, cœur 7526421301 §2 ; 16° x 11° in 2.59.14), `BAD_ZOOM`, `BAD_LIMIT`, `BAD_TECHNOLOGY`.
+- **Index**: 0.01° grid built once per active snapshot under the slot mutex (concurrent requests wait for the same build), each cell stored once, reset by `activate()`; build and query in `spawn_blocking`; no snapshot read per request.
+- Proof `test/oiran-2.59.14-proof` (route réelle) ; guards `*_2_59_14`.
+- **-r1** (FAIL CLAUDE1 OIRAN-POLARIS #14 7526126578, mémoire) — integrated in 2.59.16: `map_response` sorts and truncates **light entries** (a cell reference with its id, or site / cluster aggregates) and builds the JSON `Value` only for the `limit` objects kept; before, a France-wide cell query (zoom 15, allowed up to 16° x 11°) built one JSON object per cell of the bbox (~330 000) to serve 2 000. Guard `a_france_wide_cell_query_builds_json_only_for_the_kept_cells_2_59_14_r1` (test-only counter of built objects <= limit).
+
 ## oiran-api 2.59.15 — cell reference import memory: the 201 answer is the snapshot summary, cells freed after writing (priorité cœur OIRAN-POLARIS #14 7526421301 §1 ; diagnostic CLAUDE2 7526090226 ; garde M ANR2 7526026779 / 7526138046 ; cible CLAUDE1 7526156586)
 
 - **Defect** (2.59.9 → 2.59.13-r1): `POST /cell-reference` answered 201 with the whole `SnapshotDocument`, `cells` included, through `serde_json::to_value` — a JSON tree of every cell built in memory, then serialized as the response body. ANR2 measured a `VmHWM` increment of 2 426 720 256 bytes for a 50 MiB CSV (327 679 rows); with the served `VmRSS` this exceeds `MemoryMax`.
