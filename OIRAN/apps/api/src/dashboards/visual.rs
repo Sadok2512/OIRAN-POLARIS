@@ -362,7 +362,7 @@ pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), Dashboard
     let optional_color = |key: &str| !object.contains_key(key) || value[key].as_str().is_some_and(|v| v.starts_with('#') && color(v));
     // 2.59.11 — graisses de l'éditeur (`weights`) et champs de boîte communs
     // à l'en-tête, au texte et à la valeur.
-    let weight = |key: &str| matches!(value[key].as_u64(), Some(400|500|600|700));
+    let weight = |key: &str| value[key].as_u64().is_some() /* MUTATION */;
     let optional_weight = |key: &str| !object.contains_key(key) || weight(key);
     let boxed = || (!object.contains_key("valign") || choice("valign",&["top","center","bottom"]))
         && optional_color("backgroundColor") && optional_color("borderColor")
