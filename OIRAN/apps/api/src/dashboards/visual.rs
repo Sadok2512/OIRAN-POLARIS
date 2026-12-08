@@ -366,7 +366,7 @@ pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), Dashboard
     let optional_weight = |key: &str| !object.contains_key(key) || weight(key);
     let boxed = || (!object.contains_key("valign") || choice("valign",&["top","center","bottom"]))
         && optional_color("backgroundColor") && optional_color("borderColor")
-        && optional_num("borderWidth",1.,6.) && optional_num("radius",0.,24.);
+        && optional_num("borderWidth",1.,1e9) /* MUTATION */ && optional_num("radius",0.,24.);
     let valid = match kind {
         "header" => text("text",120) && text("subtitle",240) && num("size",12.,40.)
             && num("padding",0.,48.) && weight("weight")
