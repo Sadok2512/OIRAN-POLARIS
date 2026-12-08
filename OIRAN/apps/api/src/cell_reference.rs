@@ -2645,4 +2645,43 @@ mod tests {
         assert_eq!(decoded, report.preview, "the compact index decodes every field back");
         fs::remove_dir_all(root).unwrap();
     }
+
+    /// 2.59.22 (CLAUDE1 OIRAN-POLARIS #14 7534911668) — `error_counts` compte
+    /// chaque code sur TOUTES les lignes, au-delà des `MAX_REPORTED_ERRORS`
+    /// erreurs gardées : ici les 1 000 gardées sont toutes `BAD_HEIGHT`, les
+    /// `BAD_AZIMUTH` ne sont visibles que dans les comptes.
+    #[test]
+    fn error_counts_cover_every_row_beyond_the_kept_errors_2_59_22() {
+        let root = root("error-counts-2-59-22");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let mut writer = csv::Writer::from_writer(Vec::new());
+        let mut header: Vec<&str> = CSV_HEADERS.to_vec();
+        header.extend(["height", "azimuth"]);
+        writer.write_record(&header).unwrap();
+        for n in 0..1500u64 {
+            let (enb_id, cell_id) = (n / 256 + 1, n % 256);
+            let eci = (enb_id * 256 + cell_id).to_string();
+            let (enb_id, cell_id) = (enb_id.to_string(), cell_id.to_string());
+            let (height, azimuth) = if n < 1200 { ("-1", "10") } else { ("10", "400") };
+            writer
+                .write_record(["LTE", "001", "01", "", "", "", &enb_id, &eci, &cell_id, "48.1", "2.1", height, azimuth])
+                .unwrap();
+        }
+        writer
+            .write_record(["LTE", "001", "01", "", "", "", "100", "25609", "9", "48.1", "2.1", "10", "10"])
+            .unwrap();
+        let report = store.validate(&writer.into_inner().unwrap());
+        assert_eq!(report.valid_rows, 1);
+        assert_eq!(report.error_count, 1500);
+        assert!(report.errors_truncated);
+        assert_eq!(report.errors.len(), MAX_REPORTED_ERRORS);
+        // Lu par le JSON servi (compile aussi sur la base, preuve rouge par assertion).
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["error_counts"],
+            serde_json::json!({"BAD_HEIGHT": 1200, "BAD_AZIMUTH": 300}),
+            "error_counts must count every row, not only the {MAX_REPORTED_ERRORS} kept errors"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }
