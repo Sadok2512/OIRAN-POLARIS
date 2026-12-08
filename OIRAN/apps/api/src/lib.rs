@@ -14916,6 +14916,57 @@ mod tests {
         assert_eq!(state.inner.cell_reference_store.map_index_builds(), 1);
     }
 
+    /// 2.59.21 (demande Sadok, ANR2 OIRAN-POLARIS #14 7534870187) — par la
+    /// route réelle : un `site_type` hors de l'ancienne liste (AXE/TGV/Legacy)
+    /// est validé à blanc en 200 sans erreur, importé en 201, et servi tel quel
+    /// par la carte une fois le snapshot activé. Avant 2.59.21 : BAD_SITE_TYPE.
+    #[tokio::test]
+    async fn a_free_site_type_is_validated_imported_and_kept_2_59_21() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = test_config(&workspace, "cell-reference-site-type-2-59-21");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let app = router(AppState::load(config).unwrap(), None);
+        let headers = cell_reference::CSV_HEADERS.join(",");
+        let csv = format!("{headers},site_type\n5G,001,01,100,22,1638407,,,7,48.1,2.1,Macro urbaine\n");
+        let dry = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference?dry_run=true", csv.clone()))
+            .await
+            .unwrap();
+        assert_eq!(dry.status(), StatusCode::OK);
+        let dry = json_body(dry).await;
+        assert_eq!(dry["data"]["errors"], json!([]), "free site_type refused");
+        let imported = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference", csv))
+            .await
+            .unwrap();
+        assert_eq!(imported.status(), StatusCode::CREATED);
+        let snapshot_id = json_body(imported).await["data"]["snapshot_id"].as_str().unwrap().to_owned();
+        let activated = app
+            .clone()
+            .oneshot(cell_reference_request(
+                &format!("/api/v1/cell-reference/{snapshot_id}/activate"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(activated.status(), StatusCode::OK);
+        let cells = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/cell-reference/cells?bbox=2.0,48.0,2.2,48.2&zoom=16")
+                    .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cells.status(), StatusCode::OK);
+        assert_eq!(json_body(cells).await["data"]["features"][0]["properties"]["site_type"], "Macro urbaine");
+    }
+
     fn cell_reference_request(path: &str, csv: impl Into<Body>) -> Request<Body> {
         let csrf = sha256_hex(b"oiran-csrf-v1:test-operator-token");
         Request::builder()
