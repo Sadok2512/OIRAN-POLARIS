@@ -278,7 +278,7 @@ pub fn parse_map_query(params: &BTreeMap<String, String>) -> Result<MapQuery, Ma
     let zoom = match params.get("zoom") {
         None => 10,
         Some(raw) => match raw.trim().parse::<u8>() {
-            Ok(zoom) if zoom <= 22 => zoom,
+            Ok(zoom) => zoom,
             _ => return Err(map_query_error("BAD_ZOOM", "zoom must be an integer from 0 to 22")),
         },
     };
