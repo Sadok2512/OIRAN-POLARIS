@@ -536,7 +536,7 @@ fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
                     .insert((cell.latitude.to_bits(), cell.longitude.to_bits()));
             }
             for cluster in clusters.into_values() {
-                let latitude = cluster.lat_sum / cluster.n_cells as f64;
+                let latitude = (cluster.lat_sum / cluster.n_cells as f64 / step).floor() * step;
                 let longitude = cluster.lng_sum / cluster.n_cells as f64;
                 features.push((
                     latitude,
