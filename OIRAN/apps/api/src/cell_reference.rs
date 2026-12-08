@@ -357,7 +357,7 @@ impl CellMapIndex {
         for (index, cell) in cells.iter().enumerate() {
             grid.entry(grid_key(cell.latitude, cell.longitude))
                 .or_default()
-                .push(index as u32);
+                .extend([index as u32, index as u32]);
         }
         Self {
             snapshot_id,
