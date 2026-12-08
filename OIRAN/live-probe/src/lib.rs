@@ -14161,6 +14161,7 @@ impl PfcpEstablishmentIndex {
             return Ok(false);
         }
         let mut added = false;
+        for event_id in &in_force { if ids.insert(event_id)? { on_new(event_id); added = true; } } // MUTATION r5 : établissement réinséré
         for edge in edges {
             let sip_rule = edge.rule_id == SIP_PFCP_RULE
                 || edge.matched_rules.iter().any(|rule| rule == SIP_PFCP_RULE);
