@@ -14055,13 +14055,24 @@ fn session_event_id_set(
 /// que `sip-pfcp-ue-ipv4-pseudonym-match` relie à cet établissement n'entrait
 /// jamais (0 REGISTER rattaché sur 22).
 ///
+/// 2.59.10-r4 (relecture CLAUDE1 OIRAN-POLARIS #14 7503495016) — messages
+/// UPF→SMF dont l'en-tête `seid` est le SEID CP, en liste FERMÉE. Le
+/// `Session Report Response` (SMF→UPF, type 57) porte le SEID UP : il n'y est
+/// pas, comme toute Request SMF→UPF.
+const PFCP_CP_SEID_HEADER_MESSAGES: [&str; 4] = [
+    "Session Establishment Response",
+    "Session Modification Response",
+    "Session Deletion Response",
+    "Session Report Request",
+];
+
 /// 2.59.10-r3 (relecture CLAUDE1 OIRAN-POLARIS #14 7502959501, garde G) — le
 /// saut ne joint plus une simple VALEUR de SEID (un SEID réattribué après une
 /// suppression, ou un SEID UP égal au SEID CP d'une autre session, faisait
 /// entrer une autre session). Il tire UNIQUEMENT l'Establishment Request :
 /// * côté CP seulement : le membre porte le SEID CP dans l'en-tête `seid`
-///   d'une Response (Establishment / Modification / Deletion) ou d'un
-///   `Session Report Request` (UPF→SMF) ; l'Establishment Request le porte en
+///   d'un message de `PFCP_CP_SEID_HEADER_MESSAGES` (Establishment /
+///   Modification / Deletion Response, Session Report Request — UPF→SMF) ; l'Establishment Request le porte en
 ///   `f_seid`. L'en-tête `seid` des Requests SMF→UPF est un SEID UP : jamais
 ///   joint ;
 /// * même portée de capture (`event_capture_scope`) et même capture ;
@@ -14095,7 +14106,7 @@ impl PfcpEstablishmentIndex {
                         .or_default()
                         .push((packet, event.event_id.clone()));
                 }
-            } else if name.contains("Response") || name.contains("Session Report Request") {
+            } else if PFCP_CP_SEID_HEADER_MESSAGES.iter().any(|message| name.contains(message)) {
                 if let Some(seid) = event.identifier_values("seid").into_iter().find(non_null) {
                     cp_members.insert(
                         event.event_id.clone(),
@@ -21444,6 +21455,19 @@ mod tests {
             pfcp_r3("mod-req", "scope-a", "c1", 70, "Session Modification Request", Some("0x000000000000000b"), None),
         ];
         assert!(pulled_r3("r3-up-side", &lines, "mod-req").is_empty());
+    }
+
+    /// 2.59.10-r4 (relecture CLAUDE1 OIRAN-POLARIS #14 7503495016) — le
+    /// `Session Report Response` va du SMF à l'UPF : son en-tête `seid` est le
+    /// SEID UP. Égal au SEID CP de l'établissement d'une autre session, il ne
+    /// tire rien.
+    #[test]
+    fn a_session_report_response_up_seid_pulls_nothing_2_59_10_r4() {
+        let lines = [
+            pfcp_r3("est-u", "scope-a", "c1", 30, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000e")),
+            pfcp_r3("report-resp", "scope-a", "c1", 40, "Session Report Response", Some("0x000000000000000e"), None),
+        ];
+        assert!(pulled_r3("r4-report-response", &lines, "report-resp").is_empty());
     }
 
     /// 2.59.10-r3 — même valeur de SEID CP dans une autre portée : rien.
