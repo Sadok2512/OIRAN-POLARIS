@@ -14499,6 +14499,125 @@ mod tests {
         assert_eq!(import_status, StatusCode::CREATED);
     }
 
+    /// 2.59.15 (mémoire de l'import, CLAUDE2 7526090226, CLAUDE1 7526156586)
+    /// — par la route réelle : la réponse 201 de l'import est le résumé du
+    /// snapshot, sans ses cellules. Avant 2.59.15 elle renvoyait toutes les
+    /// cellules (arbre JSON complet en mémoire, puis corps de réponse).
+    #[tokio::test]
+    async fn cell_reference_import_answers_the_summary_without_cells_2_59_15() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = test_config(&workspace, "cell-reference-summary-2-59-15");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let app = router(AppState::load(config).unwrap(), None);
+        let headers = cell_reference::CSV_HEADERS.join(",");
+        let csv = format!(
+            "{headers}\n5G,001,01,100,22,1638407,,,7,48.1,2.1\nLTE,001,01,,,,200,51208,8,48.2,2.2\n"
+        );
+        let imported = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference", csv))
+            .await
+            .unwrap();
+        assert_eq!(imported.status(), StatusCode::CREATED);
+        let imported = json_body(imported).await;
+        assert!(imported["data"]["cells"].is_null(), "the import answer carries every cell");
+        assert_eq!(imported["data"]["cell_count"], 2);
+        assert_eq!(imported["data"]["cells_by_technology"], json!({"5G": 1, "LTE": 1}));
+        assert!(imported["data"]["snapshot_id"].as_str().unwrap().starts_with("snapshot-"));
+    }
+
+    fn vm_hwm_bytes_2_59_15() -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+        let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        kib * 1024
+    }
+
+    /// 2.59.15 — garde mémoire chiffrée (cible CLAUDE1 7526156586 : ≤ 1 Gio
+    /// d'incrément pour un import de 50 Mio). Mesure dans un PROCESSUS SÉPARÉ
+    /// (ce même test relancé avec `OIRAN_CELL_IMPORT_MEMORY_CHILD`) : CSV
+    /// synthétique de 19 colonnes juste sous 50 Mio, `VmHWM` relevé avant puis
+    /// après l'import par la route réelle, corps de réponse lu en entier.
+    #[test]
+    fn a_50_mib_import_peak_memory_stays_under_one_gib_2_59_15() {
+        const LIMIT: u64 = 1 << 30;
+        if std::env::var_os("OIRAN_CELL_IMPORT_MEMORY_CHILD").is_some() {
+            let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let mut config = test_config(&workspace, "cell-reference-memory-2-59-15");
+            config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+            let app = router(AppState::load(config).unwrap(), None);
+            let mut csv = String::with_capacity(cell_reference::MAX_CSV_BYTES);
+            csv.push_str(&cell_reference::CSV_HEADERS.join(","));
+            csv.push_str(",height,azimuth,vendor,plaque,dor,city,site_type,arcep_category\n");
+            let mut n: u64 = 0;
+            loop {
+                let line = format!(
+                    "LTE,001,01,,,,{},{},{},{:.5},{:.5},30.5,{},Vendor A,Plaque Nord,DOR Est,Ville {},AXE,Zone A\n",
+                    n >> 8,
+                    n,
+                    n & 0xff,
+                    42.0 + (n % 900) as f64 * 0.01,
+                    -4.0 + ((n / 900) % 1300) as f64 * 0.01,
+                    n % 360,
+                    n % 97,
+                );
+                if csv.len() + line.len() > cell_reference::MAX_CSV_BYTES - 1024 {
+                    break;
+                }
+                csv.push_str(&line);
+                n += 1;
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let before = vm_hwm_bytes_2_59_15();
+            let status = runtime.block_on(async {
+                let response = app
+                    .oneshot(cell_reference_request("/api/v1/cell-reference", csv))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, body.len())
+            });
+            let after = vm_hwm_bytes_2_59_15();
+            println!(
+                "memory_child rows={n} status={} body_bytes={} vmhwm_before={before} vmhwm_after={after} vmhwm_increment_bytes={}",
+                status.0.as_u16(),
+                status.1,
+                after - before
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_50_mib_import_peak_memory_stays_under_one_gib_2_59_15",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("OIRAN_CELL_IMPORT_MEMORY_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .find(|line| line.contains("memory_child "))
+            .unwrap_or_else(|| panic!("child did not report: {stdout}"));
+        println!("{line}");
+        assert!(line.contains("status=201"), "{line}");
+        let increment: u64 = line
+            .split("vmhwm_increment_bytes=")
+            .nth(1)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(increment <= LIMIT, "import peak increment {increment} bytes > 1 GiB ({line})");
+    }
+
     fn cell_reference_request(path: &str, csv: impl Into<Body>) -> Request<Body> {
         let csrf = sha256_hex(b"oiran-csrf-v1:test-operator-token");
         Request::builder()
