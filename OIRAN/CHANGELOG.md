@@ -1,5 +1,17 @@
 # Changelog
 
+## oiran-api 2.59.9 — référentiel cellules versionné (lot 59262070 du 2026-11-12, fusionné au-dessus de 2.59.8 par CLAUDE2 ; file découplée cœur OIRAN-POLARIS #14 7501502522)
+
+- `POST /api/v1/cell-reference?dry_run=true` valide sans écrire un CSV de 5 Mio maximum et retourne le nombre de lignes valides, les erreurs structurées ligne/colonne/code, l’identifiant SHA-256 du snapshot, les comptes par technologie et l’aperçu normalisé.
+- Le schéma CSV canonique est `technology,mcc,mnc,gnb_id,gnb_id_length,nci,enb_id,eci,cell_id,latitude,longitude`. Les validations couvrent en-tête, champs obligatoires, PLMN, longueur gNB, cohérence NCI/ECI, coordonnées, doublons et snapshot déjà présent.
+- L’import réel est tout-ou-rien. Les snapshots immuables sont écrits atomiquement sous `/var/lib/oiran/cell-reference/<snapshot_id>.json`, sans écrasement; `POST /cell-reference/:snapshot_id/activate` remplace atomiquement `active.json` et conserve l’audit acteur/date/snapshot/nombre de cellules.
+- Le contrôle de démarrage exige que la racine du référentiel soit inscriptible si elle existe, ou créable si elle est absente. Les contrôles du coffre et de capture restent inchangés.
+- Version : `oiran-api` 2.59.9 ; nouvelle dépendance `csv` 1.4.0 (+ `csv-core` 0.1.13) ; live-probe, web embarqué, schémas, moteurs et décodeurs inchangés.
+- Fusion : le lot datait de la base 2.14.x (`7ad769e4`). Conflits résolus : `mod` (les deux gardés), chargement du coffre d'identités (gardé celui en vigueur, différé ; seul le référentiel s'ouvre au chargement), aides de test (`operator_get` et `cell_reference_request` gardées), version/lock.
+- Intégration : le test `absent_cell_reference_root_in_read_only_parent_is_explicit` du lot reposait sur un parent en 0o555, contourné sous root (banc ANR1) ; il utilise désormais un fichier régulier comme parent, comme le test 2.14.5 voisin. Test seul.
+- **Gardes** : `cell_reference_csv_is_validated_line_by_line_and_dry_run_counts_rows_2_59_9` (preuve, compilable sur 2.59.8), `cell_reference_dry_run_import_and_activation_are_atomic`, `absent_cell_reference_root_in_read_only_parent_is_explicit` et les tests unitaires de `cell_reference.rs` (preuve sur 2.59.8 : rouge).
+- **Pose** : le démarrage exige que `/var/lib/oiran/cell-reference` soit inscriptible ou créable par le service.
+
 ## oiran-api 2.59.8 — mixed dashboard widgets (d814d04 by Codex on 2984baf, numbered 2.59.8 by CLAUDE2; arbitrage cœur OIRAN-POLARIS #14 7499345444, file découplée 7501502522)
 
 - Supports bounded header, rich-text, separator and single-value widget definitions alongside existing graphs. Requires mixed-dashboard clients for edits to mixed documents.
