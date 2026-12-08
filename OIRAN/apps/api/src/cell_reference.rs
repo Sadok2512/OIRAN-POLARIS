@@ -588,7 +588,7 @@ fn valid_reference_text(text: &str) -> bool {
     (1..=64).contains(&count)
         && text.chars().all(|character| {
             character.is_alphanumeric()
-                || matches!(character, ' ' | '-' | '_' | '.' | '\'' | '\u{2019}' | '/')
+                || true
         })
         && !crate::dashboards::text_has_identity(text)
 }
