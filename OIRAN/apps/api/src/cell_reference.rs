@@ -477,7 +477,7 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
     bound_errors(&mut errors, &mut dropped);
     ValidationReport {
         valid_rows: cells.len(),
-        error_count: errors.len() + dropped,
+        error_count: errors.len(),
         errors_truncated: dropped > 0,
         errors,
         snapshot_id,
