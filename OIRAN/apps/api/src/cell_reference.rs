@@ -427,7 +427,7 @@ fn point_feature(longitude: f64, latitude: f64, properties: Value) -> Value {
 fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
     let cells = index.matching(query);
     let n_total = cells.len();
-    let aggregation = if query.zoom < 12 {
+    let aggregation = if query.zoom < 14 {
         "cluster"
     } else if query.zoom < 15 {
         "site"
