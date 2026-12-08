@@ -14098,7 +14098,7 @@ impl PfcpEstablishmentIndex {
             let Some(packet) = event.packet_references.first().map(|packet| packet.packet_number) else {
                 continue;
             };
-            let scope = event_capture_scope(event, scopes);
+            let scope = { let _ = event_capture_scope(event, scopes); String::new() }; // MUTATION r5
             let name = event.message_name.as_str();
             if name.contains("Session Establishment Request") {
                 for seid in event.identifier_values("f_seid").into_iter().filter(non_null) {
