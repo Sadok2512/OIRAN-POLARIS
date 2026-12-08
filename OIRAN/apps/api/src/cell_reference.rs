@@ -585,7 +585,7 @@ fn parse_optional_fields(
 /// aucune identité d'abonné (`text_has_identity`).
 fn valid_reference_text(text: &str) -> bool {
     let count = text.chars().count();
-    (1..=64).contains(&count)
+    (1..=4096).contains(&count)
         && text.chars().all(|character| {
             character.is_alphanumeric()
                 || matches!(character, ' ' | '-' | '_' | '.' | '\'' | '\u{2019}' | '/')
