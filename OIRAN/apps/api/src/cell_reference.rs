@@ -104,6 +104,10 @@ pub struct ValidationReport {
     /// 2.59.13-r1 — vrai si `errors` ne contient pas toutes les erreurs.
     #[serde(default)]
     pub errors_truncated: bool,
+    /// 2.59.21-r1 (CLAUDE1 OIRAN-POLARIS #14 7534911668) — nombre d'erreurs par
+    /// code, sur TOUTES les lignes (pas seulement les `errors` servies).
+    #[serde(default)]
+    pub error_counts: BTreeMap<String, usize>,
     pub snapshot_id: String,
     pub cells_by_technology: BTreeMap<String, usize>,
     /// Les `PREVIEW_ROWS` premières cellules valides.
@@ -114,6 +118,7 @@ impl ValidationReport {
     /// 2.59.13-r1 — ajoute une erreur en respectant `MAX_REPORTED_ERRORS`.
     fn push_error(&mut self, error: ValidationError) {
         self.error_count += 1;
+        *self.error_counts.entry(error.code.clone()).or_default() += 1;
         if self.errors.len() < MAX_REPORTED_ERRORS {
             self.errors.push(error);
         } else {
@@ -124,11 +129,26 @@ impl ValidationReport {
 
 /// 2.59.13-r1 — borne `errors` à `MAX_REPORTED_ERRORS` ; `dropped` cumule
 /// les erreurs retirées.
-fn bound_errors(errors: &mut Vec<ValidationError>, dropped: &mut usize) {
+fn bound_errors(
+    errors: &mut Vec<ValidationError>,
+    dropped: &mut usize,
+    counts: &mut BTreeMap<String, usize>,
+) {
     if errors.len() > MAX_REPORTED_ERRORS {
+        for error in &errors[MAX_REPORTED_ERRORS..] {
+            *counts.entry(error.code.clone()).or_default() += 1;
+        }
         *dropped += errors.len() - MAX_REPORTED_ERRORS;
         errors.truncate(MAX_REPORTED_ERRORS);
     }
+}
+
+/// 2.59.21-r1 — ajoute aux comptes par code les erreurs gardées dans le rapport.
+fn counted(errors: &[ValidationError], mut counts: BTreeMap<String, usize>) -> BTreeMap<String, usize> {
+    for error in errors {
+        *counts.entry(error.code.clone()).or_default() += 1;
+    }
+    counts
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1226,11 +1246,13 @@ fn snapshot_exists_error() -> ValidationError {
 
 impl ValidationReport {
     fn single_error(snapshot_id: String, error: ValidationError) -> Self {
+        let error_counts = BTreeMap::from([(error.code.clone(), 1)]);
         Self {
             valid_rows: 0,
             errors: vec![error],
             error_count: 1,
             errors_truncated: false,
+            error_counts,
             snapshot_id,
             cells_by_technology: BTreeMap::new(),
             preview: Vec::new(),
@@ -1313,6 +1335,7 @@ fn scan_csv<R: std::io::Read>(
 ) -> std::io::Result<ValidationReport> {
     let mut errors = Vec::new();
     let mut dropped = 0usize;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut preview = Vec::new();
     let mut valid_rows = 0usize;
     let mut cells_by_technology = BTreeMap::new();
@@ -1336,11 +1359,12 @@ fn scan_csv<R: std::io::Read>(
         }
     };
     if !errors.is_empty() {
-        bound_errors(&mut errors, &mut dropped);
+        bound_errors(&mut errors, &mut dropped, &mut counts);
         return Ok(ValidationReport {
             valid_rows: 0,
             error_count: errors.len() + dropped,
             errors_truncated: dropped > 0,
+            error_counts: counted(&errors, counts),
             errors,
             snapshot_id,
             cells_by_technology,
@@ -1351,7 +1375,7 @@ fn scan_csv<R: std::io::Read>(
     let mut row = csv::StringRecord::new();
     let mut line = 1usize;
     loop {
-        bound_errors(&mut errors, &mut dropped);
+        bound_errors(&mut errors, &mut dropped, &mut counts);
         line += 1;
         match reader.read_record(&mut row) {
             Ok(false) => break,
@@ -1400,11 +1424,12 @@ fn scan_csv<R: std::io::Read>(
             }
         }
     }
-    bound_errors(&mut errors, &mut dropped);
+    bound_errors(&mut errors, &mut dropped, &mut counts);
     Ok(ValidationReport {
         valid_rows,
         error_count: errors.len() + dropped,
         errors_truncated: dropped > 0,
+        error_counts: counted(&errors, counts),
         errors,
         snapshot_id,
         cells_by_technology,

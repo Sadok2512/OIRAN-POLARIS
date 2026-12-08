@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.59.22 — cell reference report counts every error by code (CLAUDE1 OIRAN-POLARIS #14 7534911668)
+
+- The validation report keeps at most 1 000 errors (`MAX_REPORTED_ERRORS`, 2.59.13-r1); beyond that only `error_count` was given, so Sadok could not tell which codes the other 428 886 errors had. New field `error_counts: {code: n}` counts every row, kept or not (sum = `error_count`); counts and codes only, no value of the file. Nothing else changes.
+- Guard `error_counts_cover_every_row_beyond_the_kept_errors_2_59_22` (1 200 `BAD_HEIGHT` fill the kept errors, the 300 `BAD_AZIMUTH` must still be counted). Proof `test/oiran-2.59.22-proof`.
+
 ## oiran-api 2.59.21 — cell reference `site_type` is free text (demande Sadok, ANR2 OIRAN-POLARIS #14 7534870187)
 
 - Sadok's national reference was refused (first errors `BAD_SITE_TYPE`): `site_type` was a closed list {AXE, TGV, Legacy} (2.59.13). It is now a free text, **kept as given** (no canonical spelling), under the same rules as the other free texts (1 to 64 characters among letters, digits, space and `- _ . ' ’ /`, no control character, no subscriber identity → `BAD_TEXT`). Every other validation is unchanged. Built on 2.59.20 (map index compact), one bench and one pose for both.
