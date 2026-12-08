@@ -12,7 +12,7 @@ use std::{
 
 /// 2.59.13 (cœur OIRAN-POLARIS #14 7519218944) — 50 Mio, même valeur que
 /// `DefaultBodyLimit` de la route et `MAX_BYTES` du Web.
-pub const MAX_CSV_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_CSV_BYTES: usize = 5 * 1024 * 1024;
 /// 2.59.13 — lignes de la pré-visualisation renvoyée par la validation : le
 /// rapport compte toutes les lignes (`valid_rows`) mais n'en sert qu'un aperçu.
 pub const PREVIEW_ROWS: usize = 100;
