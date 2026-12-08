@@ -521,7 +521,7 @@ fn parse_optional_fields(
     let azimuth = match value("azimuth").as_str() {
         "" => None,
         raw => match raw.parse::<u16>() {
-            Ok(360) => Some(0),
+            Ok(360) => Some(360),
             Ok(azimuth) if azimuth < 360 => Some(azimuth),
             _ => {
                 errors.push(validation_error(
