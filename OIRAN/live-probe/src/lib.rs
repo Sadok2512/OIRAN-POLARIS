@@ -14014,7 +14014,30 @@ fn session_event_id_set(
     global_edges: &[CorrelationEdge],
     sessions: &[session_engine::DiscoveredPduSession],
 ) -> std::io::Result<(SpillingEventIdSet, SetDigest, SetDigest)> {
-    let _ = sessions;
+    // 2.59.17 (cœur OIRAN-POLARIS #14 7527601825 §3, relevé ANR2 7526425344 :
+    // 29 membres PFCP CP dans deux sessions du même UE) — un tunnel ne relie
+    // qu'UNE session PDU :
+    //  * `foreign` : les events des AUTRES sessions PDU du même contexte d'UE
+    //    (hors ceux de cette session). Ils ne sont ni repris du contexte, ni
+    //    atteints par l'expansion ;
+    //  * `window` : les SBI rattachés par fenêtre de temps (rattachés à toutes
+    //    les sessions concurrentes) restent dans la session mais ne propagent
+    //    aucune arête.
+    // Les events de contexte (enregistrement, 5GMM) restent partagés.
+    let own: HashSet<&str> = session.event_ids.iter().map(String::as_str).collect();
+    let foreign: HashSet<&str> = sessions
+        .iter()
+        .filter(|other| {
+            other.ue_context_id == session.ue_context_id && other.session_id != session.session_id
+        })
+        .flat_map(|other| other.event_ids.iter().map(String::as_str))
+        .filter(|event_id| !own.contains(event_id))
+        .collect();
+    let window: HashSet<&str> = session
+        .sbi_time_window_event_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
     let mut ids = SpillingEventIdSet::new(staging, event_id_set_mem_cap())?;
     let mut digest = SetDigest::default();
     for event_id in &session.event_ids {
@@ -14024,12 +14047,15 @@ fn session_event_id_set(
     }
     if let Some(context) = context {
         for event_id in &context.event_ids {
+            if foreign.contains(event_id.as_str()) {
+                continue;
+            }
             if ids.insert(event_id)? {
                 digest.add(event_id);
             }
         }
     }
-    expand_session_evidence_ids_disk(&mut ids, global_edges, &mut |event_id| digest.add(event_id))?;
+    expand_session_evidence_ids_scoped(&mut ids, global_edges, &mut |event_id| digest.add(event_id), &foreign, &window)?;
     let mut edges = SetDigest::default();
     for edge in global_edges {
         if ids.contains(&edge.source_event_id)? && ids.contains(&edge.target_event_id)? {
@@ -14044,16 +14070,34 @@ fn expand_session_evidence_ids_disk(
     edges: &[CorrelationEdge],
     on_new: &mut dyn FnMut(&str),
 ) -> std::io::Result<()> {
+    expand_session_evidence_ids_scoped(ids, edges, on_new, &HashSet::new(), &HashSet::new())
+}
+
+/// 2.59.17 — expansion par arêtes qui n'entre jamais dans `forbidden` et ne
+/// propage pas depuis `no_propagate`.
+fn expand_session_evidence_ids_scoped(
+    ids: &mut SpillingEventIdSet,
+    edges: &[CorrelationEdge],
+    on_new: &mut dyn FnMut(&str),
+    forbidden: &HashSet<&str>,
+    no_propagate: &HashSet<&str>,
+) -> std::io::Result<()> {
     loop {
         let mut changed = false;
         for edge in edges {
-            if ids.contains(&edge.source_event_id)? {
+            if !no_propagate.contains(edge.source_event_id.as_str())
+                && !forbidden.contains(edge.target_event_id.as_str())
+                && ids.contains(&edge.source_event_id)?
+            {
                 if ids.insert(&edge.target_event_id)? {
                     on_new(&edge.target_event_id);
                     changed = true;
                 }
             }
-            if ids.contains(&edge.target_event_id)? {
+            if !no_propagate.contains(edge.target_event_id.as_str())
+                && !forbidden.contains(edge.source_event_id.as_str())
+                && ids.contains(&edge.target_event_id)?
+            {
                 if ids.insert(&edge.source_event_id)? {
                     on_new(&edge.source_event_id);
                     changed = true;
@@ -33554,7 +33598,7 @@ Content-Length: 0\r\n\
             "context_id": "ctx-1", "pseudonym": "ue-a", "ran_ue_ngap_id": null, "amf_ue_ngap_id": null,
             "ran_endpoint": "ran", "amf_endpoint": "amf", "association_id": "assoc", "lifecycle_generation": 1,
             "state": "ACTIVE", "first_timestamp_ns": 0, "last_timestamp_ns": 0,
-            "event_ids": ["reg", "n2-1", "n2-2"]
+            "event_ids": ["reg", "ctx-only", "n2-1", "n2-2"]
         }))
         .unwrap();
         let sessions = vec![
@@ -33580,7 +33624,7 @@ Content-Length: 0\r\n\
         let root = temporary_root(label);
         let (ids, _, _) =
             session_event_id_set(&root.join("ids"), &sessions[index], Some(&context), &edges, &sessions).unwrap();
-        ["reg", "nas-reg", "n2-1", "pfcp-1", "n3-1", "n2-2", "pfcp-2", "n3-2", "sbi-w"]
+        ["reg", "ctx-only", "nas-reg", "n2-1", "pfcp-1", "n3-1", "n2-2", "pfcp-2", "n3-2", "sbi-w"]
             .into_iter()
             .filter(|id| ids.contains(id).unwrap())
             .map(str::to_owned)
@@ -33605,7 +33649,9 @@ Content-Length: 0\r\n\
     fn context_events_stay_in_every_pdu_session_and_each_keeps_its_tunnel_2_59_17() {
         let first = session_ids_2_59_17("pdu-seed-1", 0);
         let second = session_ids_2_59_17("pdu-seed-2b", 1);
-        for shared in ["reg", "nas-reg", "sbi-w"] {
+        // `ctx-only` : event de contexte sans aucune arête — il n'entre que
+        // par l'ensemencement depuis le contexte.
+        for shared in ["reg", "ctx-only", "nas-reg", "sbi-w"] {
             assert!(first.contains(shared) && second.contains(shared), "{shared}: {first:?} / {second:?}");
         }
         for own in ["n2-1", "pfcp-1", "n3-1"] {
