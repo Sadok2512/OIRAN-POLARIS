@@ -14618,6 +14618,89 @@ mod tests {
         assert!(increment <= LIMIT, "import peak increment {increment} bytes > 1 GiB ({line})");
     }
 
+    /// 2.59.19 (ordre Sadok, cœur OIRAN-POLARIS #14 7530379584) — garde M de
+    /// l'import en flux : 1 000 000 lignes synthétiques à 19 colonnes (≈ 100 Mo,
+    /// au-delà des 50 Mio de 2.59.13) s'importent par la route réelle en 201,
+    /// et l'incrément `VmHWM` du processus (mesuré dans un PROCESSUS SÉPARÉ,
+    /// corps déjà construit) reste ≤ 300 Mo. Avant 2.59.19 : 413.
+    #[test]
+    fn a_million_row_import_streams_under_300_mb_2_59_19() {
+        const LIMIT: u64 = 300 * 1024 * 1024;
+        const ROWS: u64 = 1_000_000;
+        if std::env::var_os("OIRAN_CELL_STREAM_MEMORY_CHILD").is_some() {
+            let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let mut config = test_config(&workspace, "cell-reference-stream-2-59-19");
+            config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+            let app = router(AppState::load(config).unwrap(), None);
+            let mut csv = String::with_capacity(110 * ROWS as usize);
+            csv.push_str(&cell_reference::CSV_HEADERS.join(","));
+            csv.push_str(",height,azimuth,vendor,plaque,dor,city,site_type,arcep_category\n");
+            for n in 0..ROWS {
+                csv.push_str(&format!(
+                    "LTE,001,01,,,,{},{},{},{:.5},{:.5},30.5,{},Vendor A,Plaque Nord,DOR Est,Ville {},AXE,Zone A\n",
+                    n >> 8,
+                    n,
+                    n & 0xff,
+                    42.0 + (n % 900) as f64 * 0.01,
+                    -4.0 + ((n / 900) % 1300) as f64 * 0.01,
+                    n % 360,
+                    n % 97,
+                ));
+            }
+            let csv_bytes = csv.len();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let before = vm_hwm_bytes_2_59_15();
+            let started = std::time::Instant::now();
+            let (status, cells) = runtime.block_on(async {
+                let response = app
+                    .oneshot(cell_reference_request("/api/v1/cell-reference", csv))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                (status, json_body(response).await["data"]["cell_count"].as_u64())
+            });
+            let after = vm_hwm_bytes_2_59_15();
+            println!(
+                "stream_child rows={ROWS} csv_bytes={csv_bytes} status={} cell_count={} seconds={:.1} vmhwm_before={before} vmhwm_after={after} vmhwm_increment_bytes={}",
+                status.as_u16(),
+                cells.unwrap_or(0),
+                started.elapsed().as_secs_f64(),
+                after - before
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_million_row_import_streams_under_300_mb_2_59_19",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("OIRAN_CELL_STREAM_MEMORY_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .find(|line| line.contains("stream_child "))
+            .unwrap_or_else(|| panic!("child did not report: {stdout}"));
+        println!("{line}");
+        assert!(line.contains("status=201"), "{line}");
+        assert!(line.contains("cell_count=1000000"), "{line}");
+        let increment: u64 = line
+            .split("vmhwm_increment_bytes=")
+            .nth(1)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(increment <= LIMIT, "import peak increment {increment} bytes > 300 MB ({line})");
+    }
+
     fn cell_reference_request(path: &str, csv: impl Into<Body>) -> Request<Body> {
         let csrf = sha256_hex(b"oiran-csrf-v1:test-operator-token");
         Request::builder()

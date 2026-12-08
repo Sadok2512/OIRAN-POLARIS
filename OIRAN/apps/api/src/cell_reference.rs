@@ -1315,4 +1315,13 @@ mod tests {
         assert_eq!(again.errors[0].code, "SNAPSHOT_EXISTS");
         fs::remove_dir_all(root).unwrap();
     }
+
+    /// 2.59.19 — `GET /cell-reference` (liste) sert la limite.
+    #[test]
+    fn the_list_serves_the_size_limit_2_59_19() {
+        let root = root("max-2-59-19");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        assert_eq!(store.list().unwrap()["max_csv_bytes"], MAX_CSV_BYTES as u64);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
