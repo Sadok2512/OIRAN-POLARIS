@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.59.20 — sites map index compact and streamed (OOM 2.59.19 ; CLAUDE1 OIRAN-POLARIS #14 7533761529 ; arbitrage cœur 7533796404 §B / 7534507092 §1)
+
+- **Defect** (2.59.14 → 2.59.19): the first `GET /cell-reference/cells` built the map index by reading the whole active snapshot JSON (`fs::read` + `from_slice`) and kept every `CellRecord` (9 strings each) resident for good — proportional to the reference size, and incompatible with a national reference under `MemoryMax` once the import was unbounded (2.59.19). The Web 2.10.99 makes that first request frequent (Geolocating).
+- **Fix**: the index keeps `CompactCell`s (coordinates, numeric identifiers, flags, indices into a deduplicated text table; ~90 bytes per cell) and is built by **streaming** the snapshot (one cell deserialized at a time, any field order, legacy snapshots included); full cells are decoded only for the objects served (≤ `limit`). Behaviour and responses unchanged.
+- Guards: `the_first_map_request_on_a_million_cells_stays_under_300_mb_2_59_20` (1 000 000 active cells, separate process, first map request `VmHWM` increment ≤ 300 MB), `the_map_index_reads_a_snapshot_whatever_its_field_order_2_59_20` (legacy order, every field decoded back). Proof `test/oiran-2.59.20-proof`.
+
 ## oiran-api 2.59.19 — cell reference import streamed, size limit 1 GiB served to the Web (ordre Sadok « supprimer la limitation », cœur OIRAN-POLARIS #14 7530379584 / 7530592213 / 7530745277)
 
 - **Limit**: `MAX_CSV_BYTES` 50 MiB → **1 GiB** (safety net against an aberrant file, not a usage constraint), single source; served as `max_csv_bytes` by `GET /cell-reference` so the Web reads it instead of its own constant.

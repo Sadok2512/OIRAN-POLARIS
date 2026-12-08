@@ -345,25 +345,207 @@ fn grid_key(latitude: f64, longitude: f64) -> (i32, i32) {
 
 /// Index en grille d'un snapshot : chaque cellule est stockée UNE fois dans
 /// `cells`, les cases ne gardent que des indices.
+/// 2.59.20 (OOM de la 2.59.19, CLAUDE1 7533761529, arbitrage cœur 7533796404 §B)
+/// — une cellule de l'index carte, sans chaîne : coordonnées, identifiants
+/// numériques et indices dans la table des textes (`NO_TEXT` = absent).
+/// Environ 90 octets par cellule au lieu d'un `CellRecord` complet.
+#[derive(Clone, Debug)]
+pub(crate) struct CompactCell {
+    latitude: f64,
+    longitude: f64,
+    height: f64,
+    nci_or_eci: u64,
+    gnb_id: u32,
+    enb_id: u32,
+    cell_id: u32,
+    mcc: u16,
+    mnc: u16,
+    azimuth: u16,
+    mnc_len: u8,
+    gnb_id_length: u8,
+    /// bit 0 : 5G ; bit 1 : `height` présent ; bit 2 : `azimuth` présent ;
+    /// bit 3 : `gnb_id` présent ; bit 4 : `enb_id` présent.
+    flags: u8,
+    /// vendor, plaque, dor, city, site_type, arcep_category.
+    texts: [u32; 6],
+}
+
+const NO_TEXT: u32 = u32::MAX;
+const IS_5G: u8 = 1;
+const HAS_HEIGHT: u8 = 2;
+const HAS_AZIMUTH: u8 = 4;
+const HAS_GNB: u8 = 8;
+const HAS_ENB: u8 = 16;
+
+impl CompactCell {
+    fn is_5g(&self) -> bool {
+        self.flags & IS_5G != 0
+    }
+
+    fn technology(&self) -> &'static str {
+        if self.is_5g() {
+            "5G"
+        } else {
+            "LTE"
+        }
+    }
+}
+
+/// Index en grille d'un snapshot : chaque cellule est stockée UNE fois, en
+/// forme compacte (2.59.20) ; les cases ne gardent que des indices ; les
+/// textes répétés (constructeur, ville…) sont stockés une fois.
 pub(crate) struct CellMapIndex {
     snapshot_id: String,
-    cells: Vec<CellRecord>,
+    cells: Vec<CompactCell>,
+    texts: Vec<String>,
     grid: std::collections::HashMap<(i32, i32), Vec<u32>>,
 }
 
-impl CellMapIndex {
-    fn new(snapshot_id: String, cells: Vec<CellRecord>) -> Self {
+/// Construction de l'index cellule par cellule (aucune liste de `CellRecord`).
+struct CellMapIndexBuilder {
+    cells: Vec<CompactCell>,
+    texts: Vec<String>,
+    text_ids: std::collections::HashMap<String, u32>,
+}
+
+impl CellMapIndexBuilder {
+    fn new() -> Self {
+        Self {
+            cells: Vec::new(),
+            texts: Vec::new(),
+            text_ids: std::collections::HashMap::new(),
+        }
+    }
+
+    fn text(&mut self, value: &Option<String>) -> u32 {
+        let Some(value) = value else {
+            return NO_TEXT;
+        };
+        if let Some(id) = self.text_ids.get(value) {
+            return *id;
+        }
+        let id = self.texts.len() as u32;
+        self.texts.push(value.clone());
+        self.text_ids.insert(value.clone(), id);
+        id
+    }
+
+    fn push(&mut self, cell: &CellRecord) {
+        let mut flags = 0u8;
+        if cell.technology == "5G" {
+            flags |= IS_5G;
+        }
+        if cell.height.is_some() {
+            flags |= HAS_HEIGHT;
+        }
+        if cell.azimuth.is_some() {
+            flags |= HAS_AZIMUTH;
+        }
+        if cell.gnb_id.is_some() {
+            flags |= HAS_GNB;
+        }
+        if cell.enb_id.is_some() {
+            flags |= HAS_ENB;
+        }
+        let texts = [
+            self.text(&cell.vendor),
+            self.text(&cell.plaque),
+            self.text(&cell.dor),
+            self.text(&cell.city),
+            self.text(&cell.site_type),
+            self.text(&cell.arcep_category),
+        ];
+        self.cells.push(CompactCell {
+            latitude: cell.latitude,
+            longitude: cell.longitude,
+            height: cell.height.unwrap_or(0.0),
+            nci_or_eci: if cell.technology == "5G" {
+                cell.nci.unwrap_or(0)
+            } else {
+                u64::from(cell.eci.unwrap_or(0))
+            },
+            gnb_id: cell.gnb_id.unwrap_or(0) as u32,
+            enb_id: cell.enb_id.unwrap_or(0),
+            cell_id: cell.cell_id,
+            mcc: cell.mcc.parse().unwrap_or(0),
+            mnc: cell.mnc.parse().unwrap_or(0),
+            azimuth: cell.azimuth.unwrap_or(0),
+            mnc_len: cell.mnc.len() as u8,
+            gnb_id_length: cell.gnb_id_length.unwrap_or(0),
+            flags,
+            texts,
+        });
+    }
+
+    fn finish(self, snapshot_id: String) -> CellMapIndex {
         let mut grid: std::collections::HashMap<(i32, i32), Vec<u32>> =
             std::collections::HashMap::new();
-        for (index, cell) in cells.iter().enumerate() {
+        for (index, cell) in self.cells.iter().enumerate() {
             grid.entry(grid_key(cell.latitude, cell.longitude))
                 .or_default()
                 .push(index as u32);
         }
-        Self {
+        let mut cells = self.cells;
+        cells.shrink_to_fit();
+        CellMapIndex {
             snapshot_id,
             cells,
+            texts: self.texts,
             grid,
+        }
+    }
+}
+
+impl CellMapIndex {
+    #[cfg(test)]
+    fn new(snapshot_id: String, cells: Vec<CellRecord>) -> Self {
+        let mut builder = CellMapIndexBuilder::new();
+        for cell in &cells {
+            builder.push(cell);
+        }
+        builder.finish(snapshot_id)
+    }
+
+    /// 2.59.20 — index construit en lisant le snapshot EN FLUX : les cellules
+    /// sont désérialisées une à une et converties aussitôt.
+    fn from_snapshot_file(snapshot_id: String, path: &Path) -> Result<Self, StoreError> {
+        let file = fs::File::open(path)
+            .map_err(|error| StoreError::new("SNAPSHOT_NOT_FOUND", error.to_string()))?;
+        let mut builder = CellMapIndexBuilder::new();
+        read_snapshot_cells(std::io::BufReader::new(file), &mut |cell| builder.push(&cell))
+            .map_err(|error| StoreError::new("CELL_REFERENCE_INVALID", error.to_string()))?;
+        Ok(builder.finish(snapshot_id))
+    }
+
+    fn text(&self, id: u32) -> Option<String> {
+        (id != NO_TEXT).then(|| self.texts[id as usize].clone())
+    }
+
+    /// La cellule complète, reconstruite pour les seuls objets servis.
+    fn decode(&self, cell: &CompactCell) -> CellRecord {
+        let mcc = format!("{:03}", cell.mcc);
+        let mnc = format!("{:0width$}", cell.mnc, width = usize::from(cell.mnc_len));
+        let five_g = cell.is_5g();
+        CellRecord {
+            technology: cell.technology().to_owned(),
+            mcc,
+            mnc,
+            gnb_id: (cell.flags & HAS_GNB != 0).then_some(u64::from(cell.gnb_id)),
+            gnb_id_length: five_g.then_some(cell.gnb_id_length),
+            nci: five_g.then_some(cell.nci_or_eci),
+            enb_id: (cell.flags & HAS_ENB != 0).then_some(cell.enb_id),
+            eci: (!five_g).then_some(cell.nci_or_eci as u32),
+            cell_id: cell.cell_id,
+            latitude: cell.latitude,
+            longitude: cell.longitude,
+            height: (cell.flags & HAS_HEIGHT != 0).then_some(cell.height),
+            azimuth: (cell.flags & HAS_AZIMUTH != 0).then_some(cell.azimuth),
+            vendor: self.text(cell.texts[0]),
+            plaque: self.text(cell.texts[1]),
+            dor: self.text(cell.texts[2]),
+            city: self.text(cell.texts[3]),
+            site_type: self.text(cell.texts[4]),
+            arcep_category: self.text(cell.texts[5]),
         }
     }
 
@@ -373,8 +555,8 @@ impl CellMapIndex {
         self.grid.values().map(Vec::len).sum()
     }
 
-    fn matching(&self, query: &MapQuery) -> Vec<&CellRecord> {
-        let inside = |cell: &CellRecord| {
+    fn matching(&self, query: &MapQuery) -> Vec<&CompactCell> {
+        let inside = |cell: &CompactCell| {
             cell.longitude >= query.lng_min
                 && cell.longitude <= query.lng_max
                 && cell.latitude >= query.lat_min
@@ -382,7 +564,7 @@ impl CellMapIndex {
                 && query
                     .technologies
                     .as_ref()
-                    .map_or(true, |technologies| technologies.contains(&cell.technology))
+                    .map_or(true, |technologies| technologies.contains(cell.technology()))
         };
         let (lat_low, lng_low) = grid_key(query.lat_min, query.lng_min);
         let (lat_high, lng_high) = grid_key(query.lat_max, query.lng_max);
@@ -408,11 +590,12 @@ impl CellMapIndex {
     }
 }
 
-fn cell_map_id(cell: &CellRecord) -> String {
-    match (cell.technology.as_str(), cell.nci, cell.eci) {
-        ("5G", Some(nci), _) => format!("{}-{}-nci-{nci}", cell.mcc, cell.mnc),
-        (_, _, Some(eci)) => format!("{}-{}-eci-{eci}", cell.mcc, cell.mnc),
-        _ => format!("{}-{}-cell-{}", cell.mcc, cell.mnc, cell.cell_id),
+fn cell_map_id(cell: &CompactCell) -> String {
+    let plmn = format!("{:03}-{:0width$}", cell.mcc, cell.mnc, width = usize::from(cell.mnc_len));
+    if cell.is_5g() {
+        format!("{plmn}-nci-{}", cell.nci_or_eci)
+    } else {
+        format!("{plmn}-eci-{}", cell.nci_or_eci)
     }
 }
 
@@ -428,7 +611,7 @@ fn point_feature(longitude: f64, latitude: f64, properties: Value) -> Value {
 /// avant construction de son JSON : le tri et la troncature portent sur ces
 /// entrées légères, et seules les `limit` premières deviennent des `Value`.
 enum MapObject<'a> {
-    Cell(&'a CellRecord, String),
+    Cell(&'a CompactCell, String),
     Site {
         latitude: f64,
         longitude: f64,
@@ -463,11 +646,13 @@ impl MapObject<'_> {
         }
     }
 
-    fn into_feature(self) -> Value {
+    fn into_feature(self, index: &CellMapIndex) -> Value {
         #[cfg(test)]
         MAP_VALUES_BUILT.with(|built| built.set(built.get() + 1));
         match self {
-            MapObject::Cell(cell, id) => point_feature(
+            MapObject::Cell(compact, id) => {
+                let cell = index.decode(compact);
+                point_feature(
                 cell.longitude,
                 cell.latitude,
                 serde_json::json!({
@@ -491,7 +676,8 @@ impl MapObject<'_> {
                     "site_type": cell.site_type,
                     "arcep_category": cell.arcep_category,
                 }),
-            ),
+                )
+            }
             MapObject::Site { latitude, longitude, n_cells, n_5g, n_lte } => point_feature(
                 longitude,
                 latitude,
@@ -541,7 +727,7 @@ fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
                     .entry((cell.latitude.to_bits(), cell.longitude.to_bits()))
                     .or_insert((cell.latitude, cell.longitude, 0, 0, 0));
                 entry.2 += 1;
-                if cell.technology == "5G" {
+                if cell.is_5g() {
                     entry.3 += 1;
                 } else {
                     entry.4 += 1;
@@ -579,7 +765,7 @@ fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
                 cluster.lat_sum += cell.latitude;
                 cluster.lng_sum += cell.longitude;
                 cluster.n_cells += 1;
-                if cell.technology == "5G" {
+                if cell.is_5g() {
                     cluster.n_5g += 1;
                 } else {
                     cluster.n_lte += 1;
@@ -615,7 +801,7 @@ fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
         None
     };
     objects.truncate(query.limit);
-    let features: Vec<Value> = objects.into_iter().map(MapObject::into_feature).collect();
+    let features: Vec<Value> = objects.into_iter().map(|object| object.into_feature(index)).collect();
     serde_json::json!({
         "type": "FeatureCollection",
         "n_returned": features.len(),
@@ -910,12 +1096,14 @@ impl CellReferenceStore {
             match slot.as_ref() {
                 Some(index) if index.snapshot_id == active.snapshot_id => index.clone(),
                 _ => {
-                    let snapshot: SnapshotDocument =
-                        read_json(&self.snapshot_path(&active.snapshot_id))?;
                     // Construction sous le verrou de l'emplacement : des
                     // requêtes simultanées attendent la même construction
-                    // (pré-relecture CLAUDE1 7522851257 §2).
-                    let index = Arc::new(CellMapIndex::new(active.snapshot_id.clone(), snapshot.cells));
+                    // (pré-relecture CLAUDE1 7522851257 §2). 2.59.20 : lecture
+                    // en flux du snapshot, index compact.
+                    let index = Arc::new(CellMapIndex::from_snapshot_file(
+                        active.snapshot_id.clone(),
+                        &self.snapshot_path(&active.snapshot_id),
+                    )?);
                     #[cfg(test)]
                     std::thread::sleep(std::time::Duration::from_millis(
                         self.map_index_build_delay_ms.load(AtomicOrdering::SeqCst),
@@ -975,6 +1163,54 @@ impl CellReferenceStore {
             cells_by_technology: snapshot.cells_by_technology,
         })
     }
+}
+
+/// 2.59.20 — lit le tableau `cells` d'un snapshot JSON en flux, une cellule à
+/// la fois, quel que soit l'ordre des champs du document.
+fn read_snapshot_cells<R: std::io::Read>(
+    reader: R,
+    on_cell: &mut dyn FnMut(CellRecord),
+) -> serde_json::Result<()> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct Cells<'a>(&'a mut dyn FnMut(CellRecord));
+    impl<'de> DeserializeSeed<'de> for Cells<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_seq(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Cells<'_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an array of cells")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while let Some(cell) = seq.next_element::<CellRecord>()? {
+                (self.0)(cell);
+            }
+            Ok(())
+        }
+    }
+    struct Document<'a>(&'a mut dyn FnMut(CellRecord));
+    impl<'de> Visitor<'de> for Document<'_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a cell reference snapshot")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "cells" {
+                    map.next_value_seed(Cells(&mut *self.0))?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    deserializer.deserialize_map(Document(on_cell))?;
+    deserializer.end()
 }
 
 fn snapshot_id_for(sha256: &str) -> String {
@@ -2364,5 +2600,30 @@ mod tests {
             .parse()
             .unwrap();
         assert!(increment <= LIMIT, "first map request peak increment {increment} bytes > 300 MB ({line})");
+    }
+
+    /// L'index se construit aussi depuis un snapshot d'avant 2.59.19 (champs
+    /// du document dans l'ordre de `SnapshotDocument`, `cells` en dernier).
+    #[test]
+    fn the_map_index_reads_a_snapshot_whatever_its_field_order_2_59_20() {
+        let root = root("map-legacy-order-2-59-20");
+        let path = root.join("legacy.json");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let report = store.validate(&valid_csv());
+        assert_eq!(report.preview.len(), 2);
+        let document = SnapshotDocument {
+            snapshot_id: "snapshot-legacy".into(),
+            imported_by: "operator".into(),
+            imported_epoch_ms: 1,
+            cell_count: 2,
+            cells_by_technology: report.cells_by_technology.clone(),
+            cells: report.preview.clone(),
+        };
+        fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        let index = CellMapIndex::from_snapshot_file("snapshot-legacy".into(), &path).unwrap();
+        assert_eq!(index.cells.len(), 2);
+        let decoded: Vec<CellRecord> = index.cells.iter().map(|cell| index.decode(cell)).collect();
+        assert_eq!(decoded, report.preview, "the compact index decodes every field back");
+        fs::remove_dir_all(root).unwrap();
     }
 }
