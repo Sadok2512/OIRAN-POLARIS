@@ -14651,7 +14651,10 @@ mod tests {
             let mut config = test_config(&workspace, "cell-reference-memory-2-59-15");
             config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
             let app = router(AppState::load(config).unwrap(), None);
-            let mut csv = String::with_capacity(cell_reference::MAX_CSV_BYTES);
+            // Taille fixe de la garde 2.59.15 (50 Mio) : depuis 2.59.19 la
+            // limite est 1 Gio et ne doit plus dimensionner ce CSV.
+            const GUARD_CSV_BYTES: usize = 50 * 1024 * 1024;
+            let mut csv = String::with_capacity(GUARD_CSV_BYTES);
             csv.push_str(&cell_reference::CSV_HEADERS.join(","));
             csv.push_str(",height,azimuth,vendor,plaque,dor,city,site_type,arcep_category\n");
             let mut n: u64 = 0;
@@ -14666,7 +14669,7 @@ mod tests {
                     n % 360,
                     n % 97,
                 );
-                if csv.len() + line.len() > cell_reference::MAX_CSV_BYTES - 1024 {
+                if csv.len() + line.len() > GUARD_CSV_BYTES - 1024 {
                     break;
                 }
                 csv.push_str(&line);
