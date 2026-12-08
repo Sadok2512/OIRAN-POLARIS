@@ -26,6 +26,7 @@
 - Intégration : le test `absent_cell_reference_root_in_read_only_parent_is_explicit` du lot reposait sur un parent en 0o555, contourné sous root (banc ANR1) ; il utilise désormais un fichier régulier comme parent, comme le test 2.14.5 voisin. Test seul.
 - **Gardes** : `cell_reference_csv_is_validated_line_by_line_and_dry_run_counts_rows_2_59_9` (preuve, compilable sur 2.59.8), `cell_reference_dry_run_import_and_activation_are_atomic`, `absent_cell_reference_root_in_read_only_parent_is_explicit` et les tests unitaires de `cell_reference.rs` (preuve sur 2.59.8 : rouge).
 - **Pose** : le démarrage exige que `/var/lib/oiran/cell-reference` soit inscriptible ou créable par le service.
+- **Unité systemd** (R1, cœur OIRAN-POLARIS #14 7502466738) : `deployment/oiran-api.service` déclare `ReadWritePaths=/var/lib/oiran/cell-reference` en plus de `captures` (`ProtectSystem=strict`). Au lab : drop-in `/etc/systemd/system/oiran-api.service.d/cell-reference.conf` posé avec la version, retiré au rollback.
 
 ## oiran-api 2.59.8 — mixed dashboard widgets (d814d04 by Codex on 2984baf, numbered 2.59.8 by CLAUDE2; arbitrage cœur OIRAN-POLARIS #14 7499345444, file découplée 7501502522)
 
