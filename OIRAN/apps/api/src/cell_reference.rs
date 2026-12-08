@@ -710,6 +710,8 @@ impl CellReferenceStore {
         let imported_by = actor.to_owned();
         let imported_epoch_ms = epoch_ms();
         let mut outcome: Option<ValidationReport> = None;
+        // MUTATION : toutes les cellules gardées en mémoire (défaut d'avant 2.59.19).
+        let mut kept: Vec<CellRecord> = Vec::new();
         // Le snapshot s'écrit `{"cells":[...], <résumé>}` : l'ordre des champs
         // est libre en JSON et `SnapshotDocument` se relit à l'identique.
         let written = write_new_atomic(&path, |writer| {
@@ -720,6 +722,7 @@ impl CellReferenceStore {
                     writer.write_all(b",")?;
                 }
                 first = false;
+                kept.push(cell.clone());
                 serde_json::to_writer(&mut *writer, cell).map_err(std::io::Error::from)
             })?;
             if !report.errors.is_empty() {
@@ -739,6 +742,7 @@ impl CellReferenceStore {
             outcome = Some(report);
             Ok(())
         });
+        std::hint::black_box(&kept);
         let report = match (written, outcome) {
             (Ok(()), Some(report)) => report,
             (Err(_), Some(report)) if !report.errors.is_empty() => {
