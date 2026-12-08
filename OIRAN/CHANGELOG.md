@@ -7,6 +7,7 @@
 - **422**: `BAD_BBOX` (not 4 numbers, out of range, min >= max), `BBOX_TOO_LARGE` (cell zoom and wider than 16° x 11°), `BAD_ZOOM`, `BAD_LIMIT`, `BAD_TECHNOLOGY`.
 - **Index**: 0.01° grid built once per active snapshot under the slot mutex (concurrent requests wait for the same build), each cell stored once, reset by `activate()`; build and query in `spawn_blocking`; no snapshot read per request.
 - Proof `test/oiran-2.59.14-proof` (route réelle) ; guards `*_2_59_14`.
+- **-r1** (FAIL CLAUDE1 OIRAN-POLARIS #14 7526126578, mémoire) — version unchanged (2.59.14): `map_response` sorts and truncates **light entries** (a cell reference with its id, or site / cluster aggregates) and builds the JSON `Value` only for the `limit` objects kept; before, a France-wide cell query (zoom 15, allowed up to 16° x 11°) built one JSON object per cell of the bbox (~330 000) to serve 2 000. Guard `a_france_wide_cell_query_builds_json_only_for_the_kept_cells_2_59_14_r1` (test-only counter of built objects <= limit).
 
 ## oiran-api 2.59.13 — cell reference: columns read by name, eight optional site columns, 50 MiB, parsing and I/O off the runtime (cœur OIRAN-POLARIS #14 7519218944 §2 ; demandes Sadok 7519145768 à 7519197460 ; en-tête figé 7519922235)
 

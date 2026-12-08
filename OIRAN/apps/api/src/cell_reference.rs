@@ -423,6 +423,100 @@ fn point_feature(longitude: f64, latitude: f64, properties: Value) -> Value {
     })
 }
 
+/// 2.59.14-r1 (FAIL CLAUDE1 7526126578) — un objet de la réponse carte
+/// avant construction de son JSON : le tri et la troncature portent sur ces
+/// entrées légères, et seules les `limit` premières deviennent des `Value`.
+enum MapObject<'a> {
+    Cell(&'a CellRecord, String),
+    Site {
+        latitude: f64,
+        longitude: f64,
+        n_cells: usize,
+        n_5g: usize,
+        n_lte: usize,
+    },
+    Cluster {
+        latitude: f64,
+        longitude: f64,
+        n_cells: usize,
+        n_sites: usize,
+        n_5g: usize,
+        n_lte: usize,
+    },
+}
+
+impl MapObject<'_> {
+    fn position(&self) -> (f64, f64) {
+        match self {
+            MapObject::Cell(cell, _) => (cell.latitude, cell.longitude),
+            MapObject::Site { latitude, longitude, .. } | MapObject::Cluster { latitude, longitude, .. } => {
+                (*latitude, *longitude)
+            }
+        }
+    }
+
+    fn sort_id(&self) -> &str {
+        match self {
+            MapObject::Cell(_, id) => id,
+            _ => "",
+        }
+    }
+
+    fn into_feature(self) -> Value {
+        #[cfg(test)]
+        MAP_VALUES_BUILT.with(|built| built.set(built.get() + 1));
+        match self {
+            MapObject::Cell(cell, id) => point_feature(
+                cell.longitude,
+                cell.latitude,
+                serde_json::json!({
+                    "kind": "cell",
+                    "id": id,
+                    "technology": cell.technology,
+                    "mcc": cell.mcc,
+                    "mnc": cell.mnc,
+                    "gnb_id": cell.gnb_id,
+                    "gnb_id_length": cell.gnb_id_length,
+                    "nci": cell.nci,
+                    "enb_id": cell.enb_id,
+                    "eci": cell.eci,
+                    "cell_id": cell.cell_id,
+                    "height": cell.height,
+                    "azimuth": cell.azimuth,
+                    "vendor": cell.vendor,
+                    "plaque": cell.plaque,
+                    "dor": cell.dor,
+                    "city": cell.city,
+                    "site_type": cell.site_type,
+                    "arcep_category": cell.arcep_category,
+                }),
+            ),
+            MapObject::Site { latitude, longitude, n_cells, n_5g, n_lte } => point_feature(
+                longitude,
+                latitude,
+                serde_json::json!({"kind": "site", "n_cells": n_cells, "n_5g": n_5g, "n_lte": n_lte}),
+            ),
+            MapObject::Cluster { latitude, longitude, n_cells, n_sites, n_5g, n_lte } => point_feature(
+                longitude,
+                latitude,
+                serde_json::json!({
+                    "kind": "cluster",
+                    "n_cells": n_cells,
+                    "n_sites": n_sites,
+                    "n_5g": n_5g,
+                    "n_lte": n_lte,
+                }),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests : nombre de `Value` d'objets carte construits sur ce thread.
+    static MAP_VALUES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Réponse carte (contrat 7522837917) sur un index.
 fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
     let cells = index.matching(query);
@@ -434,43 +528,10 @@ fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
     } else {
         "cell"
     };
-    // (latitude, longitude, clé de tri, feature)
-    let mut features: Vec<(f64, f64, String, Value)> = Vec::new();
+    let mut objects: Vec<MapObject<'_>> = Vec::new();
     match aggregation {
         "cell" => {
-            for cell in cells {
-                let id = cell_map_id(cell);
-                features.push((
-                    cell.latitude,
-                    cell.longitude,
-                    id.clone(),
-                    point_feature(
-                        cell.longitude,
-                        cell.latitude,
-                        serde_json::json!({
-                            "kind": "cell",
-                            "id": id,
-                            "technology": cell.technology,
-                            "mcc": cell.mcc,
-                            "mnc": cell.mnc,
-                            "gnb_id": cell.gnb_id,
-                            "gnb_id_length": cell.gnb_id_length,
-                            "nci": cell.nci,
-                            "enb_id": cell.enb_id,
-                            "eci": cell.eci,
-                            "cell_id": cell.cell_id,
-                            "height": cell.height,
-                            "azimuth": cell.azimuth,
-                            "vendor": cell.vendor,
-                            "plaque": cell.plaque,
-                            "dor": cell.dor,
-                            "city": cell.city,
-                            "site_type": cell.site_type,
-                            "arcep_category": cell.arcep_category,
-                        }),
-                    ),
-                ));
-            }
+            objects.extend(cells.into_iter().map(|cell| MapObject::Cell(cell, cell_map_id(cell))));
         }
         "site" => {
             let mut sites: BTreeMap<(u64, u64), (f64, f64, usize, usize, usize)> = BTreeMap::new();
@@ -485,18 +546,9 @@ fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
                     entry.4 += 1;
                 }
             }
-            for (latitude, longitude, n_cells, n_5g, n_lte) in sites.into_values() {
-                features.push((
-                    latitude,
-                    longitude,
-                    String::new(),
-                    point_feature(
-                        longitude,
-                        latitude,
-                        serde_json::json!({"kind": "site", "n_cells": n_cells, "n_5g": n_5g, "n_lte": n_lte}),
-                    ),
-                ));
-            }
+            objects.extend(sites.into_values().map(|(latitude, longitude, n_cells, n_5g, n_lte)| {
+                MapObject::Site { latitude, longitude, n_cells, n_5g, n_lte }
+            }));
         }
         _ => {
             struct Cluster {
@@ -535,43 +587,34 @@ fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
                     .positions
                     .insert((cell.latitude.to_bits(), cell.longitude.to_bits()));
             }
-            for cluster in clusters.into_values() {
-                let latitude = cluster.lat_sum / cluster.n_cells as f64;
-                let longitude = cluster.lng_sum / cluster.n_cells as f64;
-                features.push((
-                    latitude,
-                    longitude,
-                    String::new(),
-                    point_feature(
-                        longitude,
-                        latitude,
-                        serde_json::json!({
-                            "kind": "cluster",
-                            "n_cells": cluster.n_cells,
-                            "n_sites": cluster.positions.len(),
-                            "n_5g": cluster.n_5g,
-                            "n_lte": cluster.n_lte,
-                        }),
-                    ),
-                ));
-            }
+            objects.extend(clusters.into_values().map(|cluster| MapObject::Cluster {
+                latitude: cluster.lat_sum / cluster.n_cells as f64,
+                longitude: cluster.lng_sum / cluster.n_cells as f64,
+                n_cells: cluster.n_cells,
+                n_sites: cluster.positions.len(),
+                n_5g: cluster.n_5g,
+                n_lte: cluster.n_lte,
+            }));
         }
     }
-    features.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then(a.1.total_cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
+    objects.sort_by(|a, b| {
+        let (a_lat, a_lng) = a.position();
+        let (b_lat, b_lng) = b.position();
+        a_lat
+            .total_cmp(&b_lat)
+            .then(a_lng.total_cmp(&b_lng))
+            .then_with(|| a.sort_id().cmp(b.sort_id()))
     });
-    let objects = features.len();
+    let count = objects.len();
     let reason = if n_total == 0 {
         Some("empty_bbox".to_owned())
-    } else if objects > query.limit {
-        Some(format!("truncated_at_limit_{}_of_{objects}_in_bbox", query.limit))
+    } else if count > query.limit {
+        Some(format!("truncated_at_limit_{}_of_{count}_in_bbox", query.limit))
     } else {
         None
     };
-    features.truncate(query.limit);
-    let features: Vec<Value> = features.into_iter().map(|feature| feature.3).collect();
+    objects.truncate(query.limit);
+    let features: Vec<Value> = objects.into_iter().map(MapObject::into_feature).collect();
     serde_json::json!({
         "type": "FeatureCollection",
         "n_returned": features.len(),
@@ -1963,5 +2006,44 @@ mod tests {
             .map(|feature| feature["properties"]["n_cells"].as_u64().unwrap())
             .sum();
         assert_eq!(sum, 400_000);
+    }
+
+    /// 2.59.14-r1 (FAIL CLAUDE1 7526126578) — emprise France au zoom 15 sur
+    /// 330 000 cellules : 2 000 cellules servies, `reason` tronqué, et au plus
+    /// `limit` objets JSON construits (avant -r1 : un par cellule de l'emprise).
+    #[test]
+    fn a_france_wide_cell_query_builds_json_only_for_the_kept_cells_2_59_14_r1() {
+        let cells: Vec<CellRecord> = (0..330_000u32)
+            .map(|n| CellRecord {
+                technology: "LTE".into(),
+                mcc: "001".into(),
+                mnc: "01".into(),
+                gnb_id: None,
+                gnb_id_length: None,
+                nci: None,
+                enb_id: Some(n >> 8),
+                eci: Some(n),
+                cell_id: n & 0xff,
+                latitude: 42.0 + f64::from(n % 900) * 0.01,
+                longitude: -4.0 + f64::from((n / 900) % 1300) * 0.01,
+                height: None,
+                azimuth: None,
+                vendor: None,
+                plaque: None,
+                dor: None,
+                city: None,
+                site_type: None,
+                arcep_category: None,
+            })
+            .collect();
+        let index = CellMapIndex::new("snapshot-synthetic".into(), cells);
+        let query = map_query_2_59_14("-5.0,41.0,10.9,51.9", "15", &[]);
+        MAP_VALUES_BUILT.with(|built| built.set(0));
+        let map = map_response(&index, &query);
+        let built = MAP_VALUES_BUILT.with(|built| built.get());
+        assert_eq!(map["n_total_in_bbox"], 330_000);
+        assert_eq!(map["n_returned"], 2_000);
+        assert_eq!(map["reason"], "truncated_at_limit_2000_of_330000_in_bbox");
+        assert!(built <= 2_000, "{built} JSON objects built for 2 000 served");
     }
 }
