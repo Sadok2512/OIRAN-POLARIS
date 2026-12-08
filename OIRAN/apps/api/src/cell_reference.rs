@@ -505,7 +505,7 @@ fn parse_optional_fields(
     let height = match value("height").as_str() {
         "" => None,
         raw => match raw.parse::<f64>() {
-            Ok(height) if height.is_finite() && height >= 0.0 => Some(height),
+            Ok(height) if height.is_finite() => Some(height),
             _ => {
                 errors.push(validation_error(
                     line,
