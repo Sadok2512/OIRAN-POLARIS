@@ -373,7 +373,7 @@ pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), Dashboard
             && flags(&["icon"]) && card() && boxed()
             && optional_num("subtitleSize",10.,24.) && optional_weight("subtitleWeight")
             && optional_num("before",0.,40.) && optional_num("after",0.,40.)
-            && optional_num("iconSize",12.,40.) && optional_num("gap",0.,32.)
+            && optional_num("iconSize",12.,40.) && optional_num("gap",0.,1e9) /* MUTATION */
             && (!object.contains_key("iconName") || choice("iconName",&["heading","chart","activity","signal","antenna","server","shield","gauge"]))
             && optional_color("subtitleColor") && optional_color("iconColor"),
         "text" => text("title",120) && text("text",4_000) && num("size",11.,28.)
