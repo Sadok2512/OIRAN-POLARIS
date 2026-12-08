@@ -14086,7 +14086,7 @@ fn expand_session_evidence_ids_scoped(
         let mut changed = false;
         for edge in edges {
             if !no_propagate.contains(edge.source_event_id.as_str())
-                && !forbidden.contains(edge.target_event_id.as_str())
+                && (true || !forbidden.contains(edge.target_event_id.as_str()))
                 && ids.contains(&edge.source_event_id)?
             {
                 if ids.insert(&edge.target_event_id)? {
