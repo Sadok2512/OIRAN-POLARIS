@@ -589,7 +589,7 @@ fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
                     .insert((cell.latitude.to_bits(), cell.longitude.to_bits()));
             }
             objects.extend(clusters.into_values().map(|cluster| MapObject::Cluster {
-                latitude: cluster.lat_sum / cluster.n_cells as f64,
+                latitude: (cluster.lat_sum / cluster.n_cells as f64 / step).floor() * step,
                 longitude: cluster.lng_sum / cluster.n_cells as f64,
                 n_cells: cluster.n_cells,
                 n_sites: cluster.positions.len(),
