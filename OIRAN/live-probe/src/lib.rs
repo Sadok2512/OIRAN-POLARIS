@@ -14037,6 +14037,7 @@ fn session_event_id_set(
         .sbi_time_window_event_ids
         .iter()
         .map(String::as_str)
+        .filter(|_| false)
         .collect();
     let mut ids = SpillingEventIdSet::new(staging, event_id_set_mem_cap())?;
     let mut digest = SetDigest::default();
