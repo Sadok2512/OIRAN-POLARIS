@@ -12,6 +12,9 @@
 - **R2 (blocking I/O)**: validate, import, activate and list run in `spawn_blocking`; each import also writes `summary-<snapshot>.json` (written after the snapshot), and `list()` / `activate()` read it instead of the cells (a snapshot without summary, from before 2.59.13, is read in full as before).
 - **Preview bounded**: the validation report serves the first `PREVIEW_ROWS` = 100 valid cells; `valid_rows` still counts every row and the import stores every cell (a 50 MiB reference would otherwise be echoed back to the browser).
 - Proof `test/oiran-2.59.13-proof` (route réelle : colonne inconnue nommée, 6 Mio, `/health` pendant un import bloqué) ; 14 unit guards `*_2_59_13` in `cell_reference.rs` (16 with the two route guards).
+- **-r1** (garde M CLAUDE1 7521406346, décision cœur OIRAN-POLARIS #14 7521579442) — version unchanged (2.59.13):
+  - the snapshot is written **as a stream**, `serde_json::to_writer` into a `BufWriter` on the 0600 `create_new` temporary, **compact** JSON (no `to_vec_pretty` copy of a 50 MiB reference in memory); still fsync, hard link onto the target (refused if it exists), directory fsync. Guard `the_snapshot_is_written_as_compact_json_2_59_13_r1`.
+  - the report serves at most `MAX_REPORTED_ERRORS` = 1 000 errors, bounded while parsing; `error_count` counts every error, `errors_truncated` says the list is cut (fields `#[serde(default)]`). Guards `report_errors_are_bounded_and_counted_2_59_13_r1`, `a_report_under_the_bound_is_complete_2_59_13_r1`.
 
 ## oiran-api 2.59.11 — dashboard widget content written by the Web 2.10.82 editor (Lovable) is accepted (ordre Sadok OIRAN-POLARIS #14 7514191787 ; contrat CLAUDE1 7514172735 / CLAUDE2 7514201437)
 

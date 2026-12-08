@@ -16,6 +16,10 @@ pub const MAX_CSV_BYTES: usize = 50 * 1024 * 1024;
 /// 2.59.13 — lignes de la pré-visualisation renvoyée par la validation : le
 /// rapport compte toutes les lignes (`valid_rows`) mais n'en sert qu'un aperçu.
 pub const PREVIEW_ROWS: usize = 100;
+/// 2.59.13-r1 (cœur OIRAN-POLARIS #14 7521579442) — erreurs servies par le
+/// rapport ; `error_count` compte toutes les erreurs, `errors_truncated` dit
+/// que la liste est tronquée.
+pub const MAX_REPORTED_ERRORS: usize = 1_000;
 pub const CSV_HEADERS: [&str; 11] = [
     "technology",
     "mcc",
@@ -88,7 +92,14 @@ pub struct ValidationError {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ValidationReport {
     pub valid_rows: usize,
+    /// Les `MAX_REPORTED_ERRORS` premières erreurs.
     pub errors: Vec<ValidationError>,
+    /// 2.59.13-r1 — nombre total d'erreurs, servies ou non.
+    #[serde(default)]
+    pub error_count: usize,
+    /// 2.59.13-r1 — vrai si `errors` ne contient pas toutes les erreurs.
+    #[serde(default)]
+    pub errors_truncated: bool,
     pub snapshot_id: String,
     pub cells_by_technology: BTreeMap<String, usize>,
     /// Les `PREVIEW_ROWS` premières cellules valides.
@@ -96,6 +107,27 @@ pub struct ValidationReport {
     /// Toutes les cellules valides (jamais sérialisées : 50 Mio de CSV).
     #[serde(skip)]
     cells: Vec<CellRecord>,
+}
+
+impl ValidationReport {
+    /// 2.59.13-r1 — ajoute une erreur en respectant `MAX_REPORTED_ERRORS`.
+    fn push_error(&mut self, error: ValidationError) {
+        self.error_count += 1;
+        if self.errors.len() < MAX_REPORTED_ERRORS {
+            self.errors.push(error);
+        } else {
+            self.errors_truncated = true;
+        }
+    }
+}
+
+/// 2.59.13-r1 — borne `errors` à `MAX_REPORTED_ERRORS` ; `dropped` cumule
+/// les erreurs retirées.
+fn bound_errors(errors: &mut Vec<ValidationError>, dropped: &mut usize) {
+    if errors.len() > MAX_REPORTED_ERRORS {
+        *dropped += errors.len() - MAX_REPORTED_ERRORS;
+        errors.truncate(MAX_REPORTED_ERRORS);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -185,7 +217,7 @@ impl CellReferenceStore {
         let snapshot_id = format!("snapshot-{}", &event_schema::sha256_hex(csv)[..24]);
         let mut report = parse_csv(csv, snapshot_id.clone());
         if self.snapshot_path(&snapshot_id).exists() {
-            report.errors.push(validation_error(
+            report.push_error(validation_error(
                 0,
                 "snapshot_id",
                 "SNAPSHOT_EXISTS",
@@ -209,16 +241,14 @@ impl CellReferenceStore {
             cells_by_technology: report.cells_by_technology,
             cells: report.cells,
         };
-        let bytes = serde_json::to_vec_pretty(&document).map_err(|error| {
-            ImportError::Store(StoreError::new(
-                "CELL_REFERENCE_WRITE_FAILED",
-                error.to_string(),
-            ))
-        })?;
-        if let Err(error) = write_new_atomic(&self.snapshot_path(&document.snapshot_id), &bytes) {
+        // 2.59.13-r1 (garde M, CLAUDE1 7521406346) — le snapshot est écrit en
+        // flux, au format compact, sans copie intermédiaire en mémoire.
+        if let Err(error) = write_new_atomic(&self.snapshot_path(&document.snapshot_id), |writer| {
+            serde_json::to_writer(writer, &document).map_err(std::io::Error::from)
+        }) {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 let mut failed = parse_csv(csv, document.snapshot_id.clone());
-                failed.errors.push(validation_error(
+                failed.push_error(validation_error(
                     0,
                     "snapshot_id",
                     "SNAPSHOT_EXISTS",
@@ -366,6 +396,7 @@ impl CellReferenceStore {
 
 fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
     let mut errors = Vec::new();
+    let mut dropped = 0usize;
     let mut cells = Vec::new();
     let mut cells_by_technology = BTreeMap::new();
     let mut seen = BTreeSet::new();
@@ -385,8 +416,11 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
         }
     };
     if !errors.is_empty() {
+        bound_errors(&mut errors, &mut dropped);
         return ValidationReport {
             valid_rows: 0,
+            error_count: errors.len() + dropped,
+            errors_truncated: dropped > 0,
             errors,
             snapshot_id,
             cells_by_technology,
@@ -396,6 +430,7 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
     }
     let width = columns.len();
     for (offset, row) in reader.records().enumerate() {
+        bound_errors(&mut errors, &mut dropped);
         let line = offset + 2;
         let row = match row {
             Ok(row) if row.len() == width => row,
@@ -439,8 +474,11 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
             cells.push(cell);
         }
     }
+    bound_errors(&mut errors, &mut dropped);
     ValidationReport {
         valid_rows: cells.len(),
+        error_count: errors.len() + dropped,
+        errors_truncated: dropped > 0,
         errors,
         snapshot_id,
         cells_by_technology,
@@ -832,15 +870,23 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, StoreError>
         .map_err(|error| StoreError::new("CELL_REFERENCE_INVALID", error.to_string()))
 }
 
-fn write_new_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Écrit un nouveau fichier de façon atomique : temporaire `create_new` en
+/// 0600, contenu écrit en flux par `write` dans un `BufWriter`, fsync, lien
+/// dur vers la cible (refusé si elle existe), fsync du répertoire.
+fn write_new_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let result = (|| {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&temporary)?;
-        file.write_all(bytes)?;
+        let mut writer = std::io::BufWriter::new(file);
+        write(&mut writer)?;
+        let file = writer.into_inner().map_err(|error| error.into_error())?;
         file.sync_all()?;
         fs::hard_link(&temporary, path)?;
         fs::remove_file(&temporary)?;
@@ -1178,6 +1224,81 @@ mod tests {
         let list = store.list().unwrap();
         assert_eq!(list["snapshots"].as_array().unwrap().len(), 1);
         assert_eq!(list["snapshots"][0]["cell_count"], 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // ---- 2.59.13-r1 (cœur OIRAN-POLARIS #14 7521579442) ----
+
+    /// Garde M : le snapshot écrit est du JSON compact (aucun saut de ligne ni
+    /// indentation) qui se relit avec toutes ses cellules.
+    #[test]
+    fn the_snapshot_is_written_as_compact_json_2_59_13_r1() {
+        let root = root("compact-2-59-13-r1");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let snapshot = store.import(&valid_csv(), "operator").unwrap();
+        let bytes = fs::read(store.snapshot_path(&snapshot.snapshot_id)).unwrap();
+        assert!(!bytes.contains(&b'\n'), "snapshot is pretty-printed");
+        assert!(!bytes.windows(2).any(|pair| pair == b": "), "snapshot is pretty-printed");
+        let read: SnapshotDocument = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read.cells.len(), 2);
+        assert_eq!(read.cells, snapshot.cells);
+        let leftovers = fs::read_dir(&root)
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "temporary file left behind");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Preuve 2.59.13-r1 — un CSV de 1 500 lignes invalides ne sert que
+    /// 1 000 erreurs (avant -r1 : les 1 500).
+    #[test]
+    fn report_errors_are_bounded_to_one_thousand_2_59_13_r1() {
+        let root = root("bounded-proof-2-59-13-r1");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let mut csv = format!("{}\n", CSV_HEADERS.join(","));
+        for _ in 0..1_500 {
+            csv.push_str("5G,001,01,100,22,1638408,,,7,48.1,2.1\n");
+        }
+        let report = store.validate(csv.as_bytes());
+        assert_eq!(report.errors.len(), 1_000, "every error is served");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Le rapport sert au plus `MAX_REPORTED_ERRORS` erreurs, compte toutes
+    /// les erreurs dans `error_count` et signale la troncature.
+    #[test]
+    fn report_errors_are_bounded_and_counted_2_59_13_r1() {
+        let root = root("bounded-errors-2-59-13-r1");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let mut csv = format!("{}\n", CSV_HEADERS.join(","));
+        for _ in 0..(MAX_REPORTED_ERRORS + 500) {
+            csv.push_str("5G,001,01,100,22,1638408,,,7,48.1,2.1\n");
+        }
+        let report = store.validate(csv.as_bytes());
+        assert_eq!(report.errors.len(), MAX_REPORTED_ERRORS);
+        assert_eq!(report.error_count, MAX_REPORTED_ERRORS + 500);
+        assert!(report.errors_truncated);
+        assert_eq!(report.errors[0].line, 2);
+        let served = serde_json::to_value(&report).unwrap();
+        assert_eq!(served["error_count"], MAX_REPORTED_ERRORS + 500);
+        assert_eq!(served["errors_truncated"], true);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Sous la borne, toutes les erreurs sont servies et rien n'est tronqué ;
+    /// l'erreur `SNAPSHOT_EXISTS` ajoutée après le parsing est comptée.
+    #[test]
+    fn a_report_under_the_bound_is_complete_2_59_13_r1() {
+        let root = root("complete-errors-2-59-13-r1");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let csv = format!("{}\n5G,001,01,100,22,1638408,,,7,48.1,2.1\n", CSV_HEADERS.join(","));
+        let report = store.validate(csv.as_bytes());
+        assert_eq!((report.errors.len(), report.error_count, report.errors_truncated), (1, 1, false));
+        store.import(&valid_csv(), "operator").unwrap();
+        let again = store.validate(&valid_csv());
+        assert_eq!((again.errors.len(), again.error_count, again.errors_truncated), (1, 1, false));
+        assert_eq!(again.errors[0].code, "SNAPSHOT_EXISTS");
         fs::remove_dir_all(root).unwrap();
     }
 }
