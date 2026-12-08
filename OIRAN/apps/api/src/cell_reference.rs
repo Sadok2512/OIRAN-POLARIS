@@ -1522,7 +1522,7 @@ fn parse_optional_fields(
     // des autres textes libres s'appliquent (`BAD_TEXT`).
     let site_type = match value("site_type").as_str() {
         "" => None,
-        raw if valid_reference_text(raw) => Some(raw.to_owned()),
+        raw if valid_reference_text(raw) && ["AXE", "TGV", "Legacy"].contains(&raw) => Some(raw.to_owned()),
         _ => {
             errors.push(validation_error(
                 line,
