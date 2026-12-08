@@ -244,7 +244,7 @@ impl CellReferenceStore {
         // 2.59.13-r1 (garde M, CLAUDE1 7521406346) — le snapshot est écrit en
         // flux, au format compact, sans copie intermédiaire en mémoire.
         if let Err(error) = write_new_atomic(&self.snapshot_path(&document.snapshot_id), |writer| {
-            serde_json::to_writer(writer, &document).map_err(std::io::Error::from)
+            serde_json::to_writer_pretty(writer, &document).map_err(std::io::Error::from)
         }) {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 let mut failed = parse_csv(csv, document.snapshot_id.clone());
