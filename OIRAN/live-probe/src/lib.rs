@@ -9329,7 +9329,7 @@ impl CaptureManager {
                 .join("session-plan")
                 .join(format!("{global_idx:06}"));
             let (ids, ids_digest, edges_digest) =
-                session_event_id_set(&plan_tmp, session, context, &global_edges).map_err(display_error)?;
+                session_event_id_set(&plan_tmp, session, context, &global_edges, &discovery.pdu_sessions).map_err(display_error)?;
             let key = callflow_reuse_key(
                 &session.session_id,
                 context.map(|context| context.pseudonym.as_str()),
@@ -9389,7 +9389,7 @@ impl CaptureManager {
                     .find(|context| context.context_id == session.ue_context_id);
                 let session_ids_tmp =
                     session_ids_staging_root.join(format!("{global_idx:06}"));
-                let (ids, _, _) = session_event_id_set(&session_ids_tmp, session, context, &global_edges)
+                let (ids, _, _) = session_event_id_set(&session_ids_tmp, session, context, &global_edges, &discovery.pdu_sessions)
                     .map_err(display_error)?;
                 let scratch_path =
                     session_scratch_staging_root.join(format!("{global_idx:06}.jsonl"));
@@ -14012,7 +14012,9 @@ fn session_event_id_set(
     session: &session_engine::DiscoveredPduSession,
     context: Option<&session_engine::DiscoveredUeContext>,
     global_edges: &[CorrelationEdge],
+    sessions: &[session_engine::DiscoveredPduSession],
 ) -> std::io::Result<(SpillingEventIdSet, SetDigest, SetDigest)> {
+    let _ = sessions;
     let mut ids = SpillingEventIdSet::new(staging, event_id_set_mem_cap())?;
     let mut digest = SetDigest::default();
     for event_id in &session.event_ids {
@@ -33514,5 +33516,103 @@ Content-Length: 0\r\n\
             ]
         );
         assert_eq!(rejected, 4);
+    }
+
+    // ---- 2.59.17 (lot de découverte, cœur OIRAN-POLARIS #14 7527601825 §3,
+    // proposition CLAUDE2 7527232024, relevé ANR2 7526425344) ----
+
+    fn edge_2_59_17(source: &str, source_if: &str, target: &str, target_if: &str, rule: &str) -> CorrelationEdge {
+        serde_json::from_value(serde_json::json!({
+            "edge_id": format!("{source}->{target}"), "source_event_id": source, "target_event_id": target,
+            "source_interface": source_if, "target_interface": target_if, "matching_identifiers": [],
+            "rule_id": rule, "rule_version": "0", "evidence_description": "", "packet_references": [],
+            "confidence": "EXACT", "matched_rules": [rule]
+        }))
+        .unwrap()
+    }
+
+    fn pdu_session_2_59_17(id: &str, pdu: &str, event_ids: &[&str], window: &[&str]) -> session_engine::DiscoveredPduSession {
+        serde_json::from_value(serde_json::json!({
+            "session_id": id, "ue_context_id": "ctx-1", "pdu_session_id": pdu, "dnn": null, "snssai": null,
+            "state": "ESTABLISHED", "establishment_timestamp_ns": 0, "release_timestamp_ns": null,
+            "interfaces": ["N2"], "correlation_status": "CORRELATED",
+            "event_ids": event_ids.iter().chain(window).collect::<Vec<_>>(),
+            "sbi_time_window_event_ids": window
+        }))
+        .unwrap()
+    }
+
+    /// Deux sessions PDU d'un même UE : un contexte qui porte l'enregistrement
+    /// et les N2 des deux sessions, un SBI rattaché par fenêtre aux deux, et
+    /// les tunnels de chaque session vers son PFCP puis son N3.
+    fn two_pdu_sessions_2_59_17() -> (
+        session_engine::DiscoveredUeContext,
+        Vec<session_engine::DiscoveredPduSession>,
+        Vec<CorrelationEdge>,
+    ) {
+        let context: session_engine::DiscoveredUeContext = serde_json::from_value(serde_json::json!({
+            "context_id": "ctx-1", "pseudonym": "ue-a", "ran_ue_ngap_id": null, "amf_ue_ngap_id": null,
+            "ran_endpoint": "ran", "amf_endpoint": "amf", "association_id": "assoc", "lifecycle_generation": 1,
+            "state": "ACTIVE", "first_timestamp_ns": 0, "last_timestamp_ns": 0,
+            "event_ids": ["reg", "n2-1", "n2-2"]
+        }))
+        .unwrap();
+        let sessions = vec![
+            pdu_session_2_59_17("s1", "1", &["n2-1"], &["sbi-w"]),
+            pdu_session_2_59_17("s2", "2", &["n2-2"], &["sbi-w"]),
+        ];
+        let edges = vec![
+            edge_2_59_17("reg", "N2", "nas-reg", "N1", "nas-parent"),
+            edge_2_59_17("reg", "N2", "n2-1", "N2", "ngap-ue-context"),
+            edge_2_59_17("reg", "N2", "n2-2", "N2", "ngap-ue-context"),
+            edge_2_59_17("n2-1", "N2", "pfcp-1", "N4", "ngap-pfcp-exact-tunnel"),
+            edge_2_59_17("pfcp-1", "N4", "n3-1", "N3", "pfcp-outer-header-matches-gtpu-tunnel"),
+            edge_2_59_17("n2-2", "N2", "pfcp-2", "N4", "ngap-pfcp-exact-tunnel"),
+            edge_2_59_17("pfcp-2", "N4", "n3-2", "N3", "pfcp-outer-header-matches-gtpu-tunnel"),
+            edge_2_59_17("sbi-w", "SBI", "pfcp-1", "N4", "sbi-n4-tunnel-match"),
+            edge_2_59_17("sbi-w", "SBI", "n2-1", "N2", "sbi-n2-tunnel-match"),
+        ];
+        (context, sessions, edges)
+    }
+
+    fn session_ids_2_59_17(label: &str, index: usize) -> BTreeSet<String> {
+        let (context, sessions, edges) = two_pdu_sessions_2_59_17();
+        let root = temporary_root(label);
+        let (ids, _, _) =
+            session_event_id_set(&root.join("ids"), &sessions[index], Some(&context), &edges, &sessions).unwrap();
+        ["reg", "nas-reg", "n2-1", "pfcp-1", "n3-1", "n2-2", "pfcp-2", "n3-2", "sbi-w"]
+            .into_iter()
+            .filter(|id| ids.contains(id).unwrap())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Preuve 2.59.17 : la session 2 ne reçoit rien du tunnel de la session 1
+    /// (N2, PFCP, N3), ni par le contexte, ni par le SBI rattaché par fenêtre.
+    /// Avant 2.59.17 : `n2-1`, `pfcp-1` et `n3-1` entrent dans la session 2.
+    #[test]
+    fn a_session_gets_nothing_of_the_tunnel_of_another_pdu_session_of_the_ue_2_59_17() {
+        let second = session_ids_2_59_17("pdu-seed-2", 1);
+        for foreign in ["n2-1", "pfcp-1", "n3-1"] {
+            assert!(!second.contains(foreign), "{foreign} of PDU session 1 is in PDU session 2: {second:?}");
+        }
+        assert!(second.contains("pfcp-2") && second.contains("n3-2"), "{second:?}");
+    }
+
+    /// Les événements de contexte (enregistrement et ce qui s'y rattache)
+    /// restent dans les deux sessions ; chaque session garde son tunnel.
+    #[test]
+    fn context_events_stay_in_every_pdu_session_and_each_keeps_its_tunnel_2_59_17() {
+        let first = session_ids_2_59_17("pdu-seed-1", 0);
+        let second = session_ids_2_59_17("pdu-seed-2b", 1);
+        for shared in ["reg", "nas-reg", "sbi-w"] {
+            assert!(first.contains(shared) && second.contains(shared), "{shared}: {first:?} / {second:?}");
+        }
+        for own in ["n2-1", "pfcp-1", "n3-1"] {
+            assert!(first.contains(own), "{own} missing from PDU session 1: {first:?}");
+        }
+        for foreign in ["n2-2", "pfcp-2", "n3-2"] {
+            assert!(!first.contains(foreign), "{foreign} of PDU session 2 is in PDU session 1: {first:?}");
+        }
     }
 }
