@@ -371,7 +371,7 @@ pub(super) fn validate_content(value: &Value, kpi: &str) -> Result<(), Dashboard
         "header" => text("text",120) && text("subtitle",240) && num("size",12.,40.)
             && num("padding",0.,48.) && weight("weight")
             && flags(&["icon"]) && card() && boxed()
-            && optional_num("subtitleSize",10.,24.) && optional_weight("subtitleWeight")
+            && optional_num("subtitleSize",10.,1e9) /* MUTATION */ && optional_weight("subtitleWeight")
             && optional_num("before",0.,40.) && optional_num("after",0.,40.)
             && optional_num("iconSize",12.,40.) && optional_num("gap",0.,32.)
             && (!object.contains_key("iconName") || choice("iconName",&["heading","chart","activity","signal","antenna","server","shield","gauge"]))
