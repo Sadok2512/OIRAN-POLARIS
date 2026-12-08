@@ -1376,6 +1376,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
                 .post(cell_reference_import)
                 .layer(DefaultBodyLimit::max(cell_reference::MAX_CSV_BYTES + 1)),
         )
+        .route("/cell-reference/cells", get(cell_reference_cells))
         .route(
             "/cell-reference/:snapshot_id/activate",
             post(cell_reference_activate),
@@ -4575,6 +4576,31 @@ async fn cell_reference_list(State(state): State<AppState>) -> Response {
         Err(response) => return response,
     };
     match listed {
+        Ok(value) => ok(value).into_response(),
+        Err(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.code,
+            &error.message,
+        ),
+    }
+}
+
+/// 2.59.14 (cœur OIRAN-POLARIS #14 7522783684 §3, contrat 7522837917) —
+/// carte des sites : grappes, sites ou cellules du snapshot actif dans une
+/// emprise. Lecture seule, même accès que `GET /cell-reference`.
+async fn cell_reference_cells(
+    State(state): State<AppState>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Response {
+    let query = match cell_reference::parse_map_query(&params) {
+        Ok(query) => query,
+        Err(error) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, error.code, &error.message),
+    };
+    let mapped = match cell_reference_blocking(&state, move |store| store.map(&query)).await {
+        Ok(mapped) => mapped,
+        Err(response) => return response,
+    };
+    match mapped {
         Ok(value) => ok(value).into_response(),
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -14778,6 +14804,113 @@ mod tests {
             .parse()
             .unwrap();
         assert!(increment <= LIMIT, "import peak increment {increment} bytes > 300 MB ({line})");
+    }
+
+    /// 2.59.14 (cœur OIRAN-POLARIS #14 7522783684 §3, contrat 7522837917) —
+    /// par la route réelle : après import et activation, `GET
+    /// /api/v1/cell-reference/cells` sert les cellules de l'emprise au zoom
+    /// cellule et refuse une emprise inversée en 422 `BAD_BBOX`. Avant
+    /// 2.59.14 la route n'existe pas.
+    #[tokio::test]
+    async fn cell_reference_map_serves_the_cells_of_the_active_snapshot_2_59_14() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = test_config(&workspace, "cell-reference-map-2-59-14");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let app = router(AppState::load(config).unwrap(), None);
+        let headers = cell_reference::CSV_HEADERS.join(",");
+        let csv = format!(
+            "{headers}\n5G,001,01,100,22,1638407,,,7,48.1,2.1\nLTE,001,01,,,,200,51208,8,48.2,2.2\n"
+        );
+        let imported = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference", csv))
+            .await
+            .unwrap();
+        assert_eq!(imported.status(), StatusCode::CREATED);
+        let snapshot_id = json_body(imported).await["data"]["snapshot_id"].as_str().unwrap().to_owned();
+        let activated = app
+            .clone()
+            .oneshot(cell_reference_request(
+                &format!("/api/v1/cell-reference/{snapshot_id}/activate"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(activated.status(), StatusCode::OK);
+        let get = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let cells = app
+            .clone()
+            .oneshot(get("/api/v1/cell-reference/cells?bbox=2.0,48.0,2.15,48.15&zoom=16"))
+            .await
+            .unwrap();
+        assert_eq!(cells.status(), StatusCode::OK, "map route");
+        let cells = json_body(cells).await;
+        assert_eq!(cells["data"]["aggregation"], "cell");
+        assert_eq!(cells["data"]["n_total_in_bbox"], 1);
+        assert_eq!(cells["data"]["features"][0]["properties"]["id"], "001-01-nci-1638407");
+        let refused = app
+            .clone()
+            .oneshot(get("/api/v1/cell-reference/cells?bbox=3,48,2,49&zoom=10"))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_body(refused).await["error"]["code"], "BAD_BBOX");
+    }
+
+    /// Pré-relecture CLAUDE1 7522851257 §2 — par la route réelle, huit
+    /// requêtes carte simultanées sur un runtime à plusieurs threads ne
+    /// construisent l'index qu'UNE fois.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_map_requests_build_the_index_once_2_59_14() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = test_config(&workspace, "cell-reference-map-once-2-59-14");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let state = AppState::load(config).unwrap();
+        let app = router(state.clone(), None);
+        let headers = cell_reference::CSV_HEADERS.join(",");
+        let csv = format!("{headers}\n5G,001,01,100,22,1638407,,,7,48.1,2.1\n");
+        let imported = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference", csv))
+            .await
+            .unwrap();
+        let snapshot_id = json_body(imported).await["data"]["snapshot_id"].as_str().unwrap().to_owned();
+        app.clone()
+            .oneshot(cell_reference_request(
+                &format!("/api/v1/cell-reference/{snapshot_id}/activate"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        state
+            .inner
+            .cell_reference_store
+            .set_map_index_build_delay_for_test(300);
+        let requests = (0..8).map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri("/api/v1/cell-reference/cells?bbox=2.0,48.0,2.2,48.2&zoom=16")
+                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            })
+        });
+        for request in requests.collect::<Vec<_>>() {
+            assert_eq!(request.await.unwrap(), StatusCode::OK);
+        }
+        assert_eq!(state.inner.cell_reference_store.map_index_builds(), 1);
     }
 
     fn cell_reference_request(path: &str, csv: impl Into<Body>) -> Request<Body> {
