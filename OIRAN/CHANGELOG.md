@@ -1,8 +1,9 @@
 # Changelog
 
-## oiran-api 2.59.7 — mixed dashboard widgets
+## oiran-api 2.59.8 — mixed dashboard widgets (d814d04 by Codex on 2984baf, numbered 2.59.8 by CLAUDE2; arbitrage cœur OIRAN-POLARIS #14 7499345444, file découplée 7501502522)
 
 - Supports bounded header, rich-text, separator and single-value widget definitions alongside existing graphs. Requires mixed-dashboard clients for edits to mixed documents.
+- **Guards**: `mixed_dashboard_reopens_and_requires_mixed_client_to_write`, `mixed_widget_content_round_trips_and_rejects_invalid_fields` (proof on 2984baf: both red).
 
 ## oiran-api 2.59.6 — user message KPIs grouped by cause and cell, stacked charts (43aab01 and a3e8fda by Codex, brought into the delivery chain; Sadok OIRAN-POLARIS #14 7488307039)
 
