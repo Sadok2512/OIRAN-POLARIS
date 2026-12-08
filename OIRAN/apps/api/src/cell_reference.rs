@@ -1,18 +1,24 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// 2.59.13 (cœur OIRAN-POLARIS #14 7519218944) — 50 Mio, même valeur que
-/// `DefaultBodyLimit` de la route et `MAX_BYTES` du Web.
-pub const MAX_CSV_BYTES: usize = 50 * 1024 * 1024;
+/// 2.59.19 (ordre Sadok, cœur OIRAN-POLARIS #14 7530379584) — 1 Gio : garde-fou
+/// contre un fichier aberrant, pas une contrainte d'usage ; l'import est en
+/// flux et sa mémoire ne dépend plus de la taille du fichier. Seule source
+/// de la limite (route, `DefaultBodyLimit`, en-tête `Content-Length`).
+/// 50 Mio en 2.59.13.
+pub const MAX_CSV_BYTES: usize = 1024 * 1024 * 1024;
 /// 2.59.13 — lignes de la pré-visualisation renvoyée par la validation : le
 /// rapport compte toutes les lignes (`valid_rows`) mais n'en sert qu'un aperçu.
 pub const PREVIEW_ROWS: usize = 100;
@@ -104,9 +110,6 @@ pub struct ValidationReport {
     pub cells_by_technology: BTreeMap<String, usize>,
     /// Les `PREVIEW_ROWS` premières cellules valides.
     pub preview: Vec<CellRecord>,
-    /// Toutes les cellules valides (jamais sérialisées : 50 Mio de CSV).
-    #[serde(skip)]
-    cells: Vec<CellRecord>,
 }
 
 impl ValidationReport {
@@ -214,73 +217,120 @@ impl CellReferenceStore {
     }
 
     pub fn validate(&self, csv: &[u8]) -> ValidationReport {
-        let snapshot_id = format!("snapshot-{}", &event_schema::sha256_hex(csv)[..24]);
-        let mut report = parse_csv(csv, snapshot_id.clone());
-        if self.snapshot_path(&snapshot_id).exists() {
-            report.push_error(validation_error(
-                0,
-                "snapshot_id",
-                "SNAPSHOT_EXISTS",
-                "a snapshot with this content already exists",
-            ));
-        }
-        report
+        let snapshot_id = snapshot_id_for(&event_schema::sha256_hex(csv));
+        self.validate_reader(csv, snapshot_id)
+            .expect("reading an in-memory CSV cannot fail")
     }
 
-    /// Importe un snapshot et rend son RÉSUMÉ (2.59.15 : plus les cellules,
-    /// libérées dès l'écriture ; la réponse HTTP ne les renvoie plus).
-    pub fn import(&self, csv: &[u8], actor: &str) -> Result<SnapshotSummary, ImportError> {
-        let _guard = self.mutation.lock().unwrap();
-        let report = self.validate(csv);
-        if !report.errors.is_empty() {
-            return Err(ImportError::Validation(report));
+    /// 2.59.19 — validation d'un CSV reçu en flux (fichier temporaire).
+    pub fn validate_upload(&self, upload: &UploadedCsv) -> Result<ValidationReport, StoreError> {
+        let file = fs::File::open(&upload.path)
+            .map_err(|error| StoreError::new("CELL_REFERENCE_UPLOAD_FAILED", error.to_string()))?;
+        self.validate_reader(std::io::BufReader::new(file), snapshot_id_for(&upload.sha256))
+            .map_err(|error| StoreError::new("CELL_REFERENCE_UPLOAD_FAILED", error.to_string()))
+    }
+
+    fn validate_reader<R: std::io::Read>(
+        &self,
+        reader: R,
+        snapshot_id: String,
+    ) -> std::io::Result<ValidationReport> {
+        let mut report = scan_csv(reader, snapshot_id.clone(), &mut |_| Ok(()))?;
+        if self.snapshot_path(&snapshot_id).exists() {
+            report.push_error(snapshot_exists_error());
         }
-        let document = SnapshotDocument {
-            snapshot_id: report.snapshot_id.clone(),
-            imported_by: actor.to_owned(),
-            imported_epoch_ms: epoch_ms(),
-            cell_count: report.cells.len(),
-            cells_by_technology: report.cells_by_technology,
-            cells: report.cells,
-        };
-        // 2.59.13-r1 (garde M, CLAUDE1 7521406346) — le snapshot est écrit en
-        // flux, au format compact, sans copie intermédiaire en mémoire.
-        if let Err(error) = write_new_atomic(&self.snapshot_path(&document.snapshot_id), |writer| {
-            serde_json::to_writer(writer, &document).map_err(std::io::Error::from)
-        }) {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                let mut failed = parse_csv(csv, document.snapshot_id.clone());
-                failed.push_error(validation_error(
-                    0,
-                    "snapshot_id",
-                    "SNAPSHOT_EXISTS",
-                    "a snapshot with this content already exists",
-                ));
-                return Err(ImportError::Validation(failed));
-            }
-            return Err(ImportError::Store(StoreError::new(
-                "CELL_REFERENCE_WRITE_FAILED",
-                error.to_string(),
+        Ok(report)
+    }
+
+    /// Importe un snapshot et rend son RÉSUMÉ (2.59.15). 2.59.19 : en flux —
+    /// chaque cellule valide est écrite aussitôt dans le snapshot temporaire,
+    /// aucune liste de toutes les cellules n'est gardée en mémoire.
+    pub fn import(&self, csv: &[u8], actor: &str) -> Result<SnapshotSummary, ImportError> {
+        self.import_reader(csv, &event_schema::sha256_hex(csv), actor)
+    }
+
+    /// 2.59.19 — import d'un CSV reçu en flux (fichier temporaire).
+    pub fn import_upload(&self, upload: &UploadedCsv, actor: &str) -> Result<SnapshotSummary, ImportError> {
+        let file = fs::File::open(&upload.path).map_err(|error| {
+            ImportError::Store(StoreError::new("CELL_REFERENCE_UPLOAD_FAILED", error.to_string()))
+        })?;
+        self.import_reader(std::io::BufReader::new(file), &upload.sha256, actor)
+    }
+
+    fn import_reader<R: std::io::Read>(
+        &self,
+        reader: R,
+        sha256: &str,
+        actor: &str,
+    ) -> Result<SnapshotSummary, ImportError> {
+        let _guard = self.mutation.lock().unwrap();
+        let snapshot_id = snapshot_id_for(sha256);
+        let path = self.snapshot_path(&snapshot_id);
+        if path.exists() {
+            return Err(ImportError::Validation(ValidationReport::single_error(
+                snapshot_id,
+                snapshot_exists_error(),
             )));
         }
+        let imported_by = actor.to_owned();
+        let imported_epoch_ms = epoch_ms();
+        let mut outcome: Option<ValidationReport> = None;
+        // Le snapshot s'écrit `{"cells":[...], <résumé>}` : l'ordre des champs
+        // est libre en JSON et `SnapshotDocument` se relit à l'identique.
+        let written = write_new_atomic(&path, |writer| {
+            writer.write_all(b"{\"cells\":[")?;
+            let mut first = true;
+            let report = scan_csv(reader, snapshot_id.clone(), &mut |cell| {
+                if !first {
+                    writer.write_all(b",")?;
+                }
+                first = false;
+                serde_json::to_writer(&mut *writer, cell).map_err(std::io::Error::from)
+            })?;
+            if !report.errors.is_empty() {
+                outcome = Some(report);
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "invalid cell reference"));
+            }
+            let summary = SnapshotSummary {
+                snapshot_id: snapshot_id.clone(),
+                imported_by: imported_by.clone(),
+                imported_epoch_ms,
+                cell_count: report.valid_rows,
+                cells_by_technology: report.cells_by_technology.clone(),
+            };
+            let tail = serde_json::to_string(&summary).map_err(std::io::Error::from)?;
+            writer.write_all(b"],")?;
+            writer.write_all(tail[1..].as_bytes())?;
+            outcome = Some(report);
+            Ok(())
+        });
+        let report = match (written, outcome) {
+            (Ok(()), Some(report)) => report,
+            (Err(_), Some(report)) if !report.errors.is_empty() => {
+                return Err(ImportError::Validation(report));
+            }
+            (Err(error), _) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(ImportError::Validation(ValidationReport::single_error(
+                    snapshot_id,
+                    snapshot_exists_error(),
+                )));
+            }
+            (Err(error), _) => {
+                return Err(ImportError::Store(StoreError::new(
+                    "CELL_REFERENCE_WRITE_FAILED",
+                    error.to_string(),
+                )));
+            }
+            (Ok(()), None) => unreachable!("the snapshot writer always records its report"),
+        };
         // Le snapshot d'abord : un arrêt entre les deux écritures laisse un
         // snapshot sans résumé, que `summary()` relit alors en entier.
-        let SnapshotDocument {
-            snapshot_id,
-            imported_by,
-            imported_epoch_ms,
-            cell_count,
-            cells_by_technology,
-            cells,
-        } = document;
-        // 2.59.15 — les cellules sont libérées dès le snapshot écrit.
-        drop(cells);
         let summary = SnapshotSummary {
             snapshot_id,
             imported_by,
             imported_epoch_ms,
-            cell_count,
-            cells_by_technology,
+            cell_count: report.valid_rows,
+            cells_by_technology: report.cells_by_technology,
         };
         let summary_bytes = serde_json::to_vec_pretty(&summary).map_err(|error| {
             ImportError::Store(StoreError::new(
@@ -291,6 +341,29 @@ impl CellReferenceStore {
         write_replace_atomic(&self.summary_path(&summary.snapshot_id), &summary_bytes)
             .map_err(ImportError::Store)?;
         Ok(summary)
+    }
+
+    /// 2.59.19 — fichier temporaire de réception d'un CSV (`.upload-*.csv`
+    /// dans la racine du référentiel, 0600), supprimé quand il est lâché.
+    pub fn upload_writer(&self) -> std::io::Result<UploadWriter> {
+        static NEXT_UPLOAD: AtomicUsize = AtomicUsize::new(0);
+        let path = self.root.join(format!(
+            ".upload-{}-{}-{}.csv",
+            std::process::id(),
+            epoch_ms(),
+            NEXT_UPLOAD.fetch_add(1, AtomicOrdering::SeqCst)
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        Ok(UploadWriter {
+            writer: Some(std::io::BufWriter::new(file)),
+            hasher: event_schema::Sha256Hasher::new(),
+            path: Some(path),
+            bytes: 0,
+        })
     }
 
     pub fn activate(&self, snapshot_id: &str, actor: &str) -> Result<Value, StoreError> {
@@ -365,6 +438,8 @@ impl CellReferenceStore {
         }
         snapshots.sort_by(|a, b| a["snapshot_id"].as_str().cmp(&b["snapshot_id"].as_str()));
         Ok(serde_json::json!({
+            // 2.59.19 (cœur 7530592213) — la limite servie : le Web la lit.
+            "max_csv_bytes": MAX_CSV_BYTES,
             "active_snapshot_id": active.as_ref().map(|value| value.snapshot_id.as_str()),
             "snapshots": snapshots,
         }))
@@ -406,17 +481,120 @@ impl CellReferenceStore {
     }
 }
 
-fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
+fn snapshot_id_for(sha256: &str) -> String {
+    format!("snapshot-{}", &sha256[..24])
+}
+
+fn snapshot_exists_error() -> ValidationError {
+    validation_error(
+        0,
+        "snapshot_id",
+        "SNAPSHOT_EXISTS",
+        "a snapshot with this content already exists",
+    )
+}
+
+impl ValidationReport {
+    fn single_error(snapshot_id: String, error: ValidationError) -> Self {
+        Self {
+            valid_rows: 0,
+            errors: vec![error],
+            error_count: 1,
+            errors_truncated: false,
+            snapshot_id,
+            cells_by_technology: BTreeMap::new(),
+            preview: Vec::new(),
+        }
+    }
+}
+
+/// 2.59.19 — écriture en flux d'un CSV reçu, avec son SHA-256.
+pub struct UploadWriter {
+    writer: Option<std::io::BufWriter<fs::File>>,
+    hasher: event_schema::Sha256Hasher,
+    path: Option<PathBuf>,
+    bytes: u64,
+}
+
+impl UploadWriter {
+    pub fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        self.hasher.update(chunk);
+        self.bytes += chunk.len() as u64;
+        self.writer
+            .as_mut()
+            .expect("upload writer used after finish")
+            .write_all(chunk)
+    }
+
+    pub fn finish(mut self) -> std::io::Result<UploadedCsv> {
+        let writer = self.writer.take().expect("upload writer finished twice");
+        writer.into_inner().map_err(|error| error.into_error())?.sync_all()?;
+        let hasher = std::mem::replace(&mut self.hasher, event_schema::Sha256Hasher::new());
+        Ok(UploadedCsv {
+            path: self.path.take().expect("upload path"),
+            sha256: hasher.finish_hex(),
+            bytes: self.bytes,
+        })
+    }
+}
+
+impl Drop for UploadWriter {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            self.writer.take();
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// 2.59.19 — CSV reçu en entier sur disque ; supprimé quand il est lâché.
+pub struct UploadedCsv {
+    path: PathBuf,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+impl Drop for UploadedCsv {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// 2.59.19 — identité EXACTE et compacte d'une cellule pour la détection
+/// des doublons (relecture CLAUDE1 7530758810 : pas de hash, donc aucune
+/// collision) : technologie, MCC et MNC numériques avec la longueur du MNC
+/// (« 01 » ≠ « 001 »), NCI ou ECI. 16 octets par cellule.
+fn cell_identity_key(cell: &CellRecord) -> (u8, u16, u16, u8, u64) {
+    let number = |digits: &str| digits.parse::<u16>().unwrap_or(u16::MAX);
+    if cell.technology == "5G" {
+        (0, number(&cell.mcc), number(&cell.mnc), cell.mnc.len() as u8, cell.nci.unwrap_or(0))
+    } else {
+        (1, number(&cell.mcc), number(&cell.mnc), cell.mnc.len() as u8, u64::from(cell.eci.unwrap_or(0)))
+    }
+}
+
+/// 2.59.19 — lecture en flux : chaque cellule valide est passée à `sink`
+/// (écriture du snapshot) puis oubliée ; le rapport ne garde que les
+/// compteurs, `PREVIEW_ROWS` cellules et `MAX_REPORTED_ERRORS` erreurs.
+fn scan_csv<R: std::io::Read>(
+    reader: R,
+    snapshot_id: String,
+    sink: &mut dyn FnMut(&CellRecord) -> std::io::Result<()>,
+) -> std::io::Result<ValidationReport> {
     let mut errors = Vec::new();
     let mut dropped = 0usize;
-    let mut cells = Vec::new();
+    let mut preview = Vec::new();
+    let mut valid_rows = 0usize;
     let mut cells_by_technology = BTreeMap::new();
-    let mut seen = BTreeSet::new();
+    let mut seen: std::collections::HashSet<(u8, u16, u16, u8, u64)> = std::collections::HashSet::new();
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
-        .from_reader(bytes);
+        .from_reader(reader);
     let columns = match reader.headers() {
         Ok(headers) => header_columns(headers, &mut errors),
+        Err(error) if error.is_io_error() => {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, error.to_string()));
+        }
         Err(error) => {
             errors.push(validation_error(
                 1,
@@ -429,24 +607,26 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
     };
     if !errors.is_empty() {
         bound_errors(&mut errors, &mut dropped);
-        return ValidationReport {
+        return Ok(ValidationReport {
             valid_rows: 0,
             error_count: errors.len() + dropped,
             errors_truncated: dropped > 0,
             errors,
             snapshot_id,
             cells_by_technology,
-            preview: Vec::new(),
-            cells,
-        };
+            preview,
+        });
     }
     let width = columns.len();
-    for (offset, row) in reader.records().enumerate() {
+    let mut row = csv::StringRecord::new();
+    let mut line = 1usize;
+    loop {
         bound_errors(&mut errors, &mut dropped);
-        let line = offset + 2;
-        let row = match row {
-            Ok(row) if row.len() == width => row,
-            Ok(_) => {
+        line += 1;
+        match reader.read_record(&mut row) {
+            Ok(false) => break,
+            Ok(true) if row.len() == width => {}
+            Ok(true) => {
                 errors.push(validation_error(
                     line,
                     "row",
@@ -454,6 +634,9 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
                     "row has the wrong number of columns",
                 ));
                 continue;
+            }
+            Err(error) if error.is_io_error() => {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, error.to_string()));
             }
             Err(error) => {
                 errors.push(validation_error(
@@ -464,14 +647,9 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
                 ));
                 continue;
             }
-        };
+        }
         if let Some(cell) = parse_row(line, &row, &columns, &mut errors) {
-            let identity = if cell.technology == "5G" {
-                format!("{}-{}-nci-{}", cell.mcc, cell.mnc, cell.nci.unwrap())
-            } else {
-                format!("{}-{}-eci-{}", cell.mcc, cell.mnc, cell.eci.unwrap())
-            };
-            if !seen.insert(identity) {
+            if !seen.insert(cell_identity_key(&cell)) {
                 errors.push(validation_error(
                     line,
                     "nci/eci",
@@ -483,20 +661,25 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
             *cells_by_technology
                 .entry(cell.technology.clone())
                 .or_insert(0) += 1;
-            cells.push(cell);
+            valid_rows += 1;
+            if errors.is_empty() && dropped == 0 {
+                sink(&cell)?;
+            }
+            if preview.len() < PREVIEW_ROWS {
+                preview.push(cell);
+            }
         }
     }
     bound_errors(&mut errors, &mut dropped);
-    ValidationReport {
-        valid_rows: cells.len(),
+    Ok(ValidationReport {
+        valid_rows,
         error_count: errors.len() + dropped,
         errors_truncated: dropped > 0,
         errors,
         snapshot_id,
         cells_by_technology,
-        preview: cells.iter().take(PREVIEW_ROWS).cloned().collect(),
-        cells,
-    }
+        preview,
+    })
 }
 
 /// 2.59.13 — colonnes par nom : les 11 de `CSV_HEADERS` obligatoires, celles
@@ -1322,6 +1505,24 @@ mod tests {
         let root = root("max-2-59-19");
         let store = CellReferenceStore::new(root.clone()).unwrap();
         assert_eq!(store.list().unwrap()["max_csv_bytes"], MAX_CSV_BYTES as u64);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 2.59.19 — la clé de doublon est exacte : même ECI sous MNC « 01 » et
+    /// « 001 » = deux cellules ; même ECI sous le même PLMN = doublon.
+    #[test]
+    fn duplicate_detection_uses_the_exact_cell_identity_2_59_19() {
+        let root = root("dup-key-2-59-19");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let header = CSV_HEADERS.join(",");
+        let distinct = format!("{header}\nLTE,001,01,,,,200,51208,8,48.2,2.2\nLTE,001,001,,,,200,51208,8,48.2,2.2\n");
+        let report = store.validate(distinct.as_bytes());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.valid_rows, 2);
+        let duplicate = format!("{header}\nLTE,001,01,,,,200,51208,8,48.2,2.2\nLTE,001,01,,,,200,51208,8,48.3,2.3\n");
+        let report = store.validate(duplicate.as_bytes());
+        assert_eq!(report.errors[0].code, "DUPLICATE_CELL");
+        assert_eq!(report.errors[0].line, 3);
         fs::remove_dir_all(root).unwrap();
     }
 }

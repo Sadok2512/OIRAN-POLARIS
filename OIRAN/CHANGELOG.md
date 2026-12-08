@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.59.19 — cell reference import streamed, size limit 1 GiB served to the Web (ordre Sadok « supprimer la limitation », cœur OIRAN-POLARIS #14 7530379584 / 7530592213 / 7530745277)
+
+- **Limit**: `MAX_CSV_BYTES` 50 MiB → **1 GiB** (safety net against an aberrant file, not a usage constraint), single source; served as `max_csv_bytes` by `GET /cell-reference` so the Web reads it instead of its own constant.
+- **Body streamed**: `POST /cell-reference` reads the request body as a stream into a temporary `.upload-*.csv` of the reference root (0600, SHA-256 computed on the fly, written off the tokio workers with back-pressure, deleted when dropped); `Content-Length` above the limit → 413 at once, a body growing past it → 413.
+- **Import streamed**: the CSV is scanned record by record; each valid cell is written straight into the snapshot temporary (`{"cells":[...], <summary>}`, compact, then fsync + hard link as before); no list of all cells is kept. The validation report keeps counters, 100 preview cells and 1 000 errors. Duplicates are detected by an **exact** compact key (technology, numeric MCC/MNC with MNC length, NCI/ECI; 16 bytes per cell, no hash collision — relecture CLAUDE1 7530758810).
+- Guards: `a_million_row_import_streams_under_300_mb_2_59_19` (1 000 000 rows, real router, separate process, `VmHWM` increment ≤ 300 MB), `the_list_serves_the_size_limit_2_59_19`, `duplicate_detection_uses_the_exact_cell_identity_2_59_19`; the 2.59.13 size guard now checks 413 by `Content-Length` above 1 GiB. Proof `test/oiran-2.59.19-proof`.
+
 ## oiran-api 2.59.15 — cell reference import memory: the 201 answer is the snapshot summary, cells freed after writing (priorité cœur OIRAN-POLARIS #14 7526421301 §1 ; diagnostic CLAUDE2 7526090226 ; garde M ANR2 7526026779 / 7526138046 ; cible CLAUDE1 7526156586)
 
 - **Defect** (2.59.9 → 2.59.13-r1): `POST /cell-reference` answered 201 with the whole `SnapshotDocument`, `cells` included, through `serde_json::to_value` — a JSON tree of every cell built in memory, then serialized as the response body. ANR2 measured a `VmHWM` increment of 2 426 720 256 bytes for a 50 MiB CSV (327 679 rows); with the served `VmRSS` this exceeds `MemoryMax`.

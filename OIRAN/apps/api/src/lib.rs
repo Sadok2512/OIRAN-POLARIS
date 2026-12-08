@@ -4584,32 +4584,109 @@ async fn cell_reference_list(State(state): State<AppState>) -> Response {
     }
 }
 
+/// 2.59.19 (ordre Sadok, cœur OIRAN-POLARIS #14 7530379584) — le corps est
+/// reçu EN FLUX dans un fichier temporaire du référentiel (hors des workers
+/// tokio, avec contre-pression), sans jamais être chargé en mémoire ; au-delà
+/// de `MAX_CSV_BYTES` (annoncé par `Content-Length` ou constaté), 413.
+async fn receive_cell_reference_csv(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Result<cell_reference::UploadedCsv, Response> {
+    let too_large = || {
+        api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "CELL_REFERENCE_TOO_LARGE",
+            "cell reference CSV exceeds 1 GiB",
+        )
+    };
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > cell_reference::MAX_CSV_BYTES as u64) {
+        return Err(too_large());
+    }
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
+    let inner = state.inner.clone();
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<cell_reference::UploadedCsv> {
+        let mut upload = inner.cell_reference_store.upload_writer()?;
+        while let Some(chunk) = receiver.blocking_recv() {
+            upload.write_chunk(&chunk)?;
+        }
+        upload.finish()
+    });
+    let mut stream = body.into_data_stream();
+    let mut total = 0usize;
+    let mut failure: Option<Response> = None;
+    while let Some(chunk) = tokio_stream::StreamExt::next(&mut stream).await {
+        match chunk {
+            Ok(chunk) => {
+                total += chunk.len();
+                if total > cell_reference::MAX_CSV_BYTES {
+                    failure = Some(too_large());
+                    break;
+                }
+                if sender.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                failure = Some(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "CELL_REFERENCE_BODY_FAILED",
+                    &error.to_string(),
+                ));
+                break;
+            }
+        }
+    }
+    drop(sender);
+    let written = writer.await;
+    if let Some(response) = failure {
+        // L'`UploadedCsv` éventuel est lâché ici : le fichier est supprimé.
+        drop(written);
+        return Err(response);
+    }
+    match written {
+        Ok(Ok(upload)) => Ok(upload),
+        Ok(Err(error)) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "CELL_REFERENCE_UPLOAD_FAILED",
+            &error.to_string(),
+        )),
+        Err(_) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "CELL_REFERENCE_TASK_FAILED",
+            "cell reference task failed",
+        )),
+    }
+}
+
 async fn cell_reference_import(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<CellReferenceImportQuery>,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
     let role = match require_operator_csrf(&state, &headers) {
         Ok(role) => role,
         Err(response) => return response,
     };
-    if body.len() > cell_reference::MAX_CSV_BYTES {
-        return api_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "CELL_REFERENCE_TOO_LARGE",
-            "cell reference CSV exceeds 50 MiB",
-        );
-    }
+    let upload = match receive_cell_reference_csv(&state, &headers, body).await {
+        Ok(upload) => upload,
+        Err(response) => return response,
+    };
     if query.dry_run {
-        return match cell_reference_blocking(&state, move |store| store.validate(&body)).await {
-            Ok(report) => ok(serde_json::to_value(report).unwrap()).into_response(),
+        return match cell_reference_blocking(&state, move |store| store.validate_upload(&upload)).await {
+            Ok(Ok(report)) => ok(serde_json::to_value(report).unwrap()).into_response(),
+            Ok(Err(error)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, error.code, &error.message),
             Err(response) => response,
         };
     }
     let actor = role.name().to_owned();
     let imported =
-        match cell_reference_blocking(&state, move |store| store.import(&body, &actor)).await {
+        match cell_reference_blocking(&state, move |store| store.import_upload(&upload, &actor)).await {
             Ok(imported) => imported,
             Err(response) => return response,
         };
@@ -14440,14 +14517,16 @@ mod tests {
         assert_eq!(large.status(), StatusCode::OK, "a 6 MiB CSV is read, not refused for its size");
         assert_eq!(json_body(large).await["data"]["errors"][0]["code"], "MISSING_FIELD");
 
-        let too_large = vec![b'x'; cell_reference::MAX_CSV_BYTES + 1];
-        let too_large = app
-            .clone()
-            .oneshot(cell_reference_request("/api/v1/cell-reference?dry_run=true", too_large))
-            .await
-            .unwrap();
+        // 2.59.19 : limite à 1 Gio ; un corps annoncé au-delà est refusé
+        // d'emblée par son `Content-Length` (sans rien allouer ni écrire).
+        let mut too_large = cell_reference_request("/api/v1/cell-reference?dry_run=true", "x");
+        too_large.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            (cell_reference::MAX_CSV_BYTES as u64 + 1).to_string().parse().unwrap(),
+        );
+        let too_large = app.clone().oneshot(too_large).await.unwrap();
         assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(cell_reference::MAX_CSV_BYTES, 50 * 1024 * 1024);
+        assert_eq!(cell_reference::MAX_CSV_BYTES, 1024 * 1024 * 1024);
     }
 
     /// 2.59.13 (réserve R2) — par la route réelle, sur un runtime à UN
