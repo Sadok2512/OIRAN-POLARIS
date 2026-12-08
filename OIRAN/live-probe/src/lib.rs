@@ -34077,4 +34077,56 @@ Content-Length: 0\r\n\
             assert!(!first.contains(foreign), "{foreign} of PDU session 2 is in PDU session 1: {first:?}");
         }
     }
+
+    /// 2.59.18 (cœur OIRAN-POLARIS #14 7527601825 §3 ; FAIL rejeu 2.59.12
+    /// ANR2 7519042063 : 22 REGISTER dans deux sessions) — deux sessions PDU
+    /// d'un même UE, chacune avec son tunnel N2 → PFCP (Establishment Request
+    /// et Response) et un SIP relié à SON établissement : chaque SIP n'entre que
+    /// dans sa session. Avant 2.59.17 le N2 de l'autre session, repris du
+    /// contexte, ramenait la Response, donc l'établissement en vigueur et son SIP.
+    #[test]
+    fn each_sip_joins_only_the_pdu_session_of_its_establishment_2_59_18() {
+        let lines = [
+            pfcp_r3("est-1", "scope-a", "c1", 10, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000a")),
+            pfcp_r3("resp-1", "scope-a", "c1", 11, "Session Establishment Response", Some("0x000000000000000a"), None),
+            pfcp_r3("est-2", "scope-a", "c1", 20, "Session Establishment Request", Some("0x0000000000000000"), Some("0x000000000000000b")),
+            pfcp_r3("resp-2", "scope-a", "c1", 21, "Session Establishment Response", Some("0x000000000000000b"), None),
+        ];
+        let events = session_engine::load_jsonl(std::io::Cursor::new(lines.join("\n"))).unwrap();
+        let index = PfcpEstablishmentIndex::new(&events, &CaptureScopes::default());
+        let context: session_engine::DiscoveredUeContext = serde_json::from_value(serde_json::json!({
+            "context_id": "ctx-1", "pseudonym": "ue-a", "ran_ue_ngap_id": null, "amf_ue_ngap_id": null,
+            "ran_endpoint": "ran", "amf_endpoint": "amf", "association_id": "assoc", "lifecycle_generation": 1,
+            "state": "ACTIVE", "first_timestamp_ns": 0, "last_timestamp_ns": 0,
+            "event_ids": ["reg", "n2-1", "n2-2"]
+        }))
+        .unwrap();
+        let sessions = vec![
+            pdu_session_2_59_17("s1", "1", &["n2-1"], &[]),
+            pdu_session_2_59_17("s2", "2", &["n2-2"], &[]),
+        ];
+        let edges = vec![
+            edge_2_59_17("reg", "N2", "n2-1", "N2", "ngap-ue-context"),
+            edge_2_59_17("reg", "N2", "n2-2", "N2", "ngap-ue-context"),
+            edge_2_59_17("n2-1", "N2", "resp-1", "N4", "ngap-pfcp-exact-tunnel"),
+            edge_2_59_17("n2-2", "N2", "resp-2", "N4", "ngap-pfcp-exact-tunnel"),
+            edge_2_59_17("sip-1", "IMS", "est-1", "N4", SIP_PFCP_RULE),
+            edge_2_59_17("sip-2", "IMS", "est-2", "N4", SIP_PFCP_RULE),
+        ];
+        let root = temporary_root("sip-per-pdu-2-59-18");
+        let mut seen = Vec::new();
+        for (index_in, session) in sessions.iter().enumerate() {
+            let (ids, _, _) = session_event_id_set(
+                &root.join(format!("ids-{index_in}")),
+                session,
+                Some(&context),
+                &edges,
+                &sessions,
+                &index,
+            )
+            .unwrap();
+            seen.push((ids.contains("sip-1").unwrap(), ids.contains("sip-2").unwrap()));
+        }
+        assert_eq!(seen, vec![(true, false), (false, true)], "(sip-1, sip-2) per PDU session");
+    }
 }
