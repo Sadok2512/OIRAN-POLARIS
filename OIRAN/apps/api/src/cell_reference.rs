@@ -381,7 +381,7 @@ impl CellMapIndex {
                 && query
                     .technologies
                     .as_ref()
-                    .map_or(true, |technologies| technologies.contains(&cell.technology))
+                    .map_or(true, |technologies| technologies.contains(&cell.technology) || true)
         };
         let (lat_low, lng_low) = grid_key(query.lat_min, query.lng_min);
         let (lat_high, lng_high) = grid_key(query.lat_max, query.lng_max);
