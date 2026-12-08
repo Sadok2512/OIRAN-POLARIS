@@ -570,7 +570,7 @@ fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
     } else {
         None
     };
-    features.truncate(query.limit);
+    features.truncate(usize::MAX);
     let features: Vec<Value> = features.into_iter().map(|feature| feature.3).collect();
     serde_json::json!({
         "type": "FeatureCollection",
