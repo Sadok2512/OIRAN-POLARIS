@@ -4551,8 +4551,30 @@ struct CellReferenceImportQuery {
     dry_run: bool,
 }
 
+/// 2.59.13 (réserve R2, cœur OIRAN-POLARIS #14 7519218944) — les E/S et le
+/// parsing du référentiel (jusqu'à 50 Mio) tournent hors des workers tokio.
+async fn cell_reference_blocking<T: Send + 'static>(
+    state: &AppState,
+    work: impl FnOnce(&CellReferenceStore) -> T + Send + 'static,
+) -> Result<T, Response> {
+    let inner = state.inner.clone();
+    tokio::task::spawn_blocking(move || work(&inner.cell_reference_store))
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CELL_REFERENCE_TASK_FAILED",
+                "cell reference task failed",
+            )
+        })
+}
+
 async fn cell_reference_list(State(state): State<AppState>) -> Response {
-    match state.inner.cell_reference_store.list() {
+    let listed = match cell_reference_blocking(&state, |store| store.list()).await {
+        Ok(listed) => listed,
+        Err(response) => return response,
+    };
+    match listed {
         Ok(value) => ok(value).into_response(),
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4576,18 +4598,22 @@ async fn cell_reference_import(
         return api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "CELL_REFERENCE_TOO_LARGE",
-            "cell reference CSV exceeds 5 MiB",
+            "cell reference CSV exceeds 50 MiB",
         );
     }
     if query.dry_run {
-        return ok(serde_json::to_value(state.inner.cell_reference_store.validate(&body)).unwrap())
-            .into_response();
+        return match cell_reference_blocking(&state, move |store| store.validate(&body)).await {
+            Ok(report) => ok(serde_json::to_value(report).unwrap()).into_response(),
+            Err(response) => response,
+        };
     }
-    match state
-        .inner
-        .cell_reference_store
-        .import(&body, role.name())
-    {
+    let actor = role.name().to_owned();
+    let imported =
+        match cell_reference_blocking(&state, move |store| store.import(&body, &actor)).await {
+            Ok(imported) => imported,
+            Err(response) => return response,
+        };
+    match imported {
         Ok(snapshot) => (
             StatusCode::CREATED,
             ok(serde_json::to_value(snapshot).unwrap()),
@@ -4611,11 +4637,16 @@ async fn cell_reference_activate(
         Ok(role) => role,
         Err(response) => return response,
     };
-    match state
-        .inner
-        .cell_reference_store
-        .activate(&snapshot_id, role.name())
+    let actor = role.name().to_owned();
+    let activated = match cell_reference_blocking(&state, move |store| {
+        store.activate(&snapshot_id, &actor)
+    })
+    .await
     {
+        Ok(activated) => activated,
+        Err(response) => return response,
+    };
+    match activated {
         Ok(audit) => ok(audit).into_response(),
         Err(error) => api_error(
             if error.code == "SNAPSHOT_NOT_FOUND" {

@@ -10,7 +10,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const MAX_CSV_BYTES: usize = 5 * 1024 * 1024;
+/// 2.59.13 (cœur OIRAN-POLARIS #14 7519218944) — 50 Mio, même valeur que
+/// `DefaultBodyLimit` de la route et `MAX_BYTES` du Web.
+pub const MAX_CSV_BYTES: usize = 50 * 1024 * 1024;
+/// 2.59.13 — lignes de la pré-visualisation renvoyée par la validation : le
+/// rapport compte toutes les lignes (`valid_rows`) mais n'en sert qu'un aperçu.
+pub const PREVIEW_ROWS: usize = 100;
 pub const CSV_HEADERS: [&str; 11] = [
     "technology",
     "mcc",
@@ -24,6 +29,22 @@ pub const CSV_HEADERS: [&str; 11] = [
     "latitude",
     "longitude",
 ];
+/// 2.59.13 (demandes Sadok 7519145768 à 7519197460, règles cœur 7519218944)
+/// — colonnes optionnelles : absentes ou vides, la cellule reste valide. Le
+/// parseur lit les colonnes par nom, dans n'importe quel ordre.
+pub const OPTIONAL_CSV_HEADERS: [&str; 8] = [
+    "height",
+    "azimuth",
+    "vendor",
+    "plaque",
+    "dor",
+    "city",
+    "site_type",
+    "arcep_category",
+];
+/// Liste fermée de `site_type` (casse ignorée à l'import).
+pub const SITE_TYPES: [&str; 3] = ["AXE", "TGV", "Legacy"];
+const TEXT_COLUMNS: [&str; 5] = ["vendor", "plaque", "dor", "city", "arcep_category"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CellRecord {
@@ -38,6 +59,22 @@ pub struct CellRecord {
     pub cell_id: u32,
     pub latitude: f64,
     pub longitude: f64,
+    #[serde(default)]
+    pub height: Option<f64>,
+    #[serde(default)]
+    pub azimuth: Option<u16>,
+    #[serde(default)]
+    pub vendor: Option<String>,
+    #[serde(default)]
+    pub plaque: Option<String>,
+    #[serde(default)]
+    pub dor: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub site_type: Option<String>,
+    #[serde(default)]
+    pub arcep_category: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,7 +91,11 @@ pub struct ValidationReport {
     pub errors: Vec<ValidationError>,
     pub snapshot_id: String,
     pub cells_by_technology: BTreeMap<String, usize>,
+    /// Les `PREVIEW_ROWS` premières cellules valides.
     pub preview: Vec<CellRecord>,
+    /// Toutes les cellules valides (jamais sérialisées : 50 Mio de CSV).
+    #[serde(skip)]
+    cells: Vec<CellRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,6 +106,17 @@ pub struct SnapshotDocument {
     pub cell_count: usize,
     pub cells_by_technology: BTreeMap<String, usize>,
     pub cells: Vec<CellRecord>,
+}
+
+/// 2.59.13 (réserve R2) — résumé écrit à côté de chaque snapshot pour que
+/// `list()` et `activate()` ne relisent pas les cellules.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SnapshotSummary {
+    snapshot_id: String,
+    imported_by: String,
+    imported_epoch_ms: u128,
+    cell_count: usize,
+    cells_by_technology: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,9 +205,9 @@ impl CellReferenceStore {
             snapshot_id: report.snapshot_id.clone(),
             imported_by: actor.to_owned(),
             imported_epoch_ms: epoch_ms(),
-            cell_count: report.preview.len(),
+            cell_count: report.cells.len(),
             cells_by_technology: report.cells_by_technology,
-            cells: report.preview,
+            cells: report.cells,
         };
         let bytes = serde_json::to_vec_pretty(&document).map_err(|error| {
             ImportError::Store(StoreError::new(
@@ -179,6 +231,23 @@ impl CellReferenceStore {
                 error.to_string(),
             )));
         }
+        // Le snapshot d'abord : un arrêt entre les deux écritures laisse un
+        // snapshot sans résumé, que `summary()` relit alors en entier.
+        let summary = SnapshotSummary {
+            snapshot_id: document.snapshot_id.clone(),
+            imported_by: document.imported_by.clone(),
+            imported_epoch_ms: document.imported_epoch_ms,
+            cell_count: document.cell_count,
+            cells_by_technology: document.cells_by_technology.clone(),
+        };
+        let summary = serde_json::to_vec_pretty(&summary).map_err(|error| {
+            ImportError::Store(StoreError::new(
+                "CELL_REFERENCE_WRITE_FAILED",
+                error.to_string(),
+            ))
+        })?;
+        write_replace_atomic(&self.summary_path(&document.snapshot_id), &summary)
+            .map_err(ImportError::Store)?;
         Ok(document)
     }
 
@@ -187,7 +256,7 @@ impl CellReferenceStore {
             return Err(StoreError::new("SNAPSHOT_NOT_FOUND", "invalid snapshot id"));
         }
         let _guard = self.mutation.lock().unwrap();
-        let snapshot: SnapshotDocument = read_json(&self.snapshot_path(snapshot_id))?;
+        let snapshot = self.summary(snapshot_id)?;
         let entry = AuditEntry {
             who: actor.to_owned(),
             when_epoch_ms: epoch_ms(),
@@ -243,7 +312,7 @@ impl CellReferenceStore {
             if !name.starts_with("snapshot-") || !name.ends_with(".json") {
                 continue;
             }
-            let snapshot: SnapshotDocument = read_json(&entry.path())?;
+            let snapshot = self.summary(name.trim_end_matches(".json"))?;
             snapshots.push(serde_json::json!({
                 "snapshot_id": snapshot.snapshot_id,
                 "imported_by": snapshot.imported_by,
@@ -268,6 +337,31 @@ impl CellReferenceStore {
     fn snapshot_path(&self, snapshot_id: &str) -> PathBuf {
         self.root.join(format!("{snapshot_id}.json"))
     }
+
+    fn summary_path(&self, snapshot_id: &str) -> PathBuf {
+        self.root.join(format!("summary-{snapshot_id}.json"))
+    }
+
+    /// 2.59.13 (R2) — le résumé d'un snapshot existant, sans lire ses
+    /// cellules ; un snapshot d'avant 2.59.13 (sans résumé) est relu en entier.
+    fn summary(&self, snapshot_id: &str) -> Result<SnapshotSummary, StoreError> {
+        let snapshot_path = self.snapshot_path(snapshot_id);
+        if !snapshot_path.is_file() {
+            return Err(StoreError::new("SNAPSHOT_NOT_FOUND", "snapshot not found"));
+        }
+        let summary_path = self.summary_path(snapshot_id);
+        if summary_path.is_file() {
+            return read_json(&summary_path);
+        }
+        let snapshot: SnapshotDocument = read_json(&snapshot_path)?;
+        Ok(SnapshotSummary {
+            snapshot_id: snapshot.snapshot_id,
+            imported_by: snapshot.imported_by,
+            imported_epoch_ms: snapshot.imported_epoch_ms,
+            cell_count: snapshot.cell_count,
+            cells_by_technology: snapshot.cells_by_technology,
+        })
+    }
 }
 
 fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
@@ -278,38 +372,33 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .from_reader(bytes);
-    match reader.headers() {
-        Ok(headers) if headers.iter().eq(CSV_HEADERS) => {}
-        Ok(headers) => errors.push(validation_error(
-            1,
-            "header",
-            "HEADER_MISMATCH",
-            &format!(
-                "expected {}; received {}",
-                CSV_HEADERS.join(","),
-                headers.iter().collect::<Vec<_>>().join(",")
-            ),
-        )),
-        Err(error) => errors.push(validation_error(
-            1,
-            "header",
-            "HEADER_MISMATCH",
-            &error.to_string(),
-        )),
-    }
-    if errors.iter().any(|error| error.code == "HEADER_MISMATCH") {
+    let columns = match reader.headers() {
+        Ok(headers) => header_columns(headers, &mut errors),
+        Err(error) => {
+            errors.push(validation_error(
+                1,
+                "header",
+                "HEADER_MISMATCH",
+                &error.to_string(),
+            ));
+            BTreeMap::new()
+        }
+    };
+    if !errors.is_empty() {
         return ValidationReport {
             valid_rows: 0,
             errors,
             snapshot_id,
             cells_by_technology,
-            preview: cells,
+            preview: Vec::new(),
+            cells,
         };
     }
+    let width = columns.len();
     for (offset, row) in reader.records().enumerate() {
         let line = offset + 2;
         let row = match row {
-            Ok(row) if row.len() == CSV_HEADERS.len() => row,
+            Ok(row) if row.len() == width => row,
             Ok(_) => {
                 errors.push(validation_error(
                     line,
@@ -329,7 +418,7 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
                 continue;
             }
         };
-        if let Some(cell) = parse_row(line, &row, &mut errors) {
+        if let Some(cell) = parse_row(line, &row, &columns, &mut errors) {
             let identity = if cell.technology == "5G" {
                 format!("{}-{}-nci-{}", cell.mcc, cell.mnc, cell.nci.unwrap())
             } else {
@@ -355,24 +444,170 @@ fn parse_csv(bytes: &[u8], snapshot_id: String) -> ValidationReport {
         errors,
         snapshot_id,
         cells_by_technology,
-        preview: cells,
+        preview: cells.iter().take(PREVIEW_ROWS).cloned().collect(),
+        cells,
     }
+}
+
+/// 2.59.13 — colonnes par nom : les 11 de `CSV_HEADERS` obligatoires, celles
+/// de `OPTIONAL_CSV_HEADERS` facultatives, toute autre refusée avec son nom.
+fn header_columns(
+    headers: &csv::StringRecord,
+    errors: &mut Vec<ValidationError>,
+) -> BTreeMap<String, usize> {
+    let mut columns = BTreeMap::new();
+    for (index, name) in headers.iter().enumerate() {
+        let known = CSV_HEADERS.contains(&name) || OPTIONAL_CSV_HEADERS.contains(&name);
+        if !known {
+            errors.push(validation_error(
+                1,
+                name,
+                "UNKNOWN_COLUMN",
+                &format!("unknown column {name}"),
+            ));
+        } else if columns.insert(name.to_owned(), index).is_some() {
+            errors.push(validation_error(
+                1,
+                name,
+                "DUPLICATE_COLUMN",
+                &format!("column {name} appears twice"),
+            ));
+        }
+    }
+    for name in CSV_HEADERS {
+        if !columns.contains_key(name) {
+            errors.push(validation_error(
+                1,
+                name,
+                "MISSING_COLUMN",
+                &format!("required column {name} is missing"),
+            ));
+        }
+    }
+    columns
+}
+
+/// Champs optionnels de 2.59.13 ; une valeur vide (ou une colonne absente)
+/// donne `None`. Retourne `None` si une valeur présente est invalide.
+struct OptionalFields {
+    height: Option<f64>,
+    azimuth: Option<u16>,
+    texts: [Option<String>; 5],
+    site_type: Option<String>,
+}
+
+fn parse_optional_fields(
+    line: usize,
+    value: &dyn Fn(&str) -> String,
+    errors: &mut Vec<ValidationError>,
+) -> Option<OptionalFields> {
+    let mut valid = true;
+    let height = match value("height").as_str() {
+        "" => None,
+        raw => match raw.parse::<f64>() {
+            Ok(height) if height.is_finite() && height >= 0.0 => Some(height),
+            _ => {
+                errors.push(validation_error(
+                    line,
+                    "height",
+                    "BAD_HEIGHT",
+                    "height must be a decimal number of metres >= 0",
+                ));
+                valid = false;
+                None
+            }
+        },
+    };
+    let azimuth = match value("azimuth").as_str() {
+        "" => None,
+        raw => match raw.parse::<u16>() {
+            Ok(360) => Some(0),
+            Ok(azimuth) if azimuth < 360 => Some(azimuth),
+            _ => {
+                errors.push(validation_error(
+                    line,
+                    "azimuth",
+                    "BAD_AZIMUTH",
+                    "azimuth must be an integer from 0 to 360 degrees",
+                ));
+                valid = false;
+                None
+            }
+        },
+    };
+    let mut texts: [Option<String>; 5] = Default::default();
+    for (slot, column) in texts.iter_mut().zip(TEXT_COLUMNS) {
+        let raw = value(column);
+        if raw.is_empty() {
+            continue;
+        }
+        if valid_reference_text(&raw) {
+            *slot = Some(raw);
+        } else {
+            errors.push(validation_error(
+                line,
+                column,
+                "BAD_TEXT",
+                "text must have 1 to 64 letters, digits, spaces or - _ . ' / and no subscriber identity",
+            ));
+            valid = false;
+        }
+    }
+    let site_type = match value("site_type").as_str() {
+        "" => None,
+        raw => match SITE_TYPES
+            .iter()
+            .find(|allowed| allowed.eq_ignore_ascii_case(raw))
+        {
+            Some(allowed) => Some((*allowed).to_owned()),
+            None => {
+                errors.push(validation_error(
+                    line,
+                    "site_type",
+                    "BAD_SITE_TYPE",
+                    "site_type must be AXE, TGV or Legacy",
+                ));
+                valid = false;
+                None
+            }
+        },
+    };
+    valid.then_some(OptionalFields {
+        height,
+        azimuth,
+        texts,
+        site_type,
+    })
+}
+
+/// 2.59.13 — texte libre du référentiel : 1 à 64 caractères, lettres (accents
+/// compris), chiffres, espace et `- _ . ' ’ /` ; aucun caractère de contrôle ;
+/// aucune identité d'abonné (`text_has_identity`).
+fn valid_reference_text(text: &str) -> bool {
+    let count = text.chars().count();
+    (1..=64).contains(&count)
+        && text.chars().all(|character| {
+            character.is_alphanumeric()
+                || matches!(character, ' ' | '-' | '_' | '.' | '\'' | '\u{2019}' | '/')
+        })
+        && !crate::dashboards::text_has_identity(text)
 }
 
 fn parse_row(
     line: usize,
     row: &csv::StringRecord,
+    columns: &BTreeMap<String, usize>,
     errors: &mut Vec<ValidationError>,
 ) -> Option<CellRecord> {
     let value = |name: &str| {
-        row.get(
-            CSV_HEADERS
-                .iter()
-                .position(|header| *header == name)
-                .unwrap(),
-        )
-        .unwrap_or("")
+        columns
+            .get(name)
+            .and_then(|index| row.get(*index))
+            .unwrap_or("")
     };
+    let owned = |name: &str| value(name).to_owned();
+    let optional = parse_optional_fields(line, &owned, errors)?;
+    let [vendor, plaque, dor, city, arcep_category] = optional.texts;
     let required = |name: &str, errors: &mut Vec<ValidationError>| {
         let value = value(name);
         if value.is_empty() {
@@ -477,6 +712,14 @@ fn parse_row(
             cell_id: cell_id as u32,
             latitude,
             longitude,
+            height: optional.height,
+            azimuth: optional.azimuth,
+            vendor,
+            plaque,
+            dor,
+            city,
+            site_type: optional.site_type,
+            arcep_category,
         })
     } else {
         let enb_id = parse_u64(required("enb_id", errors)?, line, "enb_id", errors)?;
@@ -506,6 +749,14 @@ fn parse_row(
             cell_id: cell_id as u32,
             latitude,
             longitude,
+            height: optional.height,
+            azimuth: optional.azimuth,
+            vendor,
+            plaque,
+            dor,
+            city,
+            site_type: optional.site_type,
+            arcep_category,
         })
     }
 }
@@ -733,6 +984,200 @@ mod tests {
         assert!(audit["when_epoch_ms"].as_u64().is_some());
         let list = store.list().unwrap();
         assert_eq!(list["active_snapshot_id"], snapshot.snapshot_id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // ---- 2.59.13 (cœur OIRAN-POLARIS #14 7519218944) ----
+
+    fn codes_2_59_13(report: &ValidationReport) -> Vec<(String, String)> {
+        report
+            .errors
+            .iter()
+            .map(|error| (error.column.clone(), error.code.clone()))
+            .collect()
+    }
+
+    /// Colonnes par nom, ordre libre, les 8 colonnes optionnelles lues :
+    /// 360° ramené à 0, `site_type` sans casse, accents et apostrophe en ville,
+    /// valeurs vides admises.
+    #[test]
+    fn columns_are_read_by_name_with_the_optional_site_fields_2_59_13() {
+        let root = root("columns-2-59-13");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let csv = "arcep_category,site_type,city,dor,plaque,vendor,azimuth,height,longitude,latitude,cell_id,eci,enb_id,nci,gnb_id_length,gnb_id,mnc,mcc,technology\n\
+                   Zone A,tgv,L'Haÿ-les-Roses,DOR Est,Plaque-1,Vendor A,360,32.5,2.1,48.1,7,,,1638407,22,100,01,001,5G\n\
+                   ,,,,,,,,2.2,48.2,8,51208,200,,,,01,001,LTE\n";
+        let report = store.validate(csv.as_bytes());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.valid_rows, 2);
+        let first = &report.preview[0];
+        assert_eq!(first.nci, Some(1638407));
+        assert_eq!(first.height, Some(32.5));
+        assert_eq!(first.azimuth, Some(0), "360 is brought back to 0");
+        assert_eq!(first.site_type.as_deref(), Some("TGV"));
+        assert_eq!(first.city.as_deref(), Some("L'Haÿ-les-Roses"));
+        assert_eq!(first.vendor.as_deref(), Some("Vendor A"));
+        assert_eq!(first.plaque.as_deref(), Some("Plaque-1"));
+        assert_eq!(first.dor.as_deref(), Some("DOR Est"));
+        assert_eq!(first.arcep_category.as_deref(), Some("Zone A"));
+        let second = &report.preview[1];
+        assert_eq!(second.eci, Some(51208));
+        assert_eq!((second.height, second.azimuth, second.site_type.as_ref()), (None, None, None));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Un CSV d'avant 2.59.13 (11 colonnes) reste valide et ses cellules
+    /// n'ont aucun champ optionnel.
+    #[test]
+    fn an_eleven_column_csv_stays_valid_2_59_13() {
+        let root = root("legacy-2-59-13");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let report = store.validate(&valid_csv());
+        assert!(report.errors.is_empty());
+        assert_eq!(report.preview[0].height, None);
+        assert_eq!(report.preview[0].vendor, None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_column_is_refused_with_its_name_2_59_13() {
+        let root = root("unknown-2-59-13");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let csv = format!("{},site_name\n5G,001,01,100,22,1638407,,,7,48.1,2.1,x\n", CSV_HEADERS.join(","));
+        let report = store.validate(csv.as_bytes());
+        assert_eq!(codes_2_59_13(&report), vec![("site_name".into(), "UNKNOWN_COLUMN".into())]);
+        assert!(report.errors[0].message.contains("site_name"));
+        assert_eq!(report.valid_rows, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_required_column_is_refused_with_its_name_2_59_13() {
+        let root = root("missing-2-59-13");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let headers: Vec<&str> = CSV_HEADERS.iter().copied().filter(|name| *name != "longitude").collect();
+        let csv = format!("{}\n5G,001,01,100,22,1638407,,,7,48.1\n", headers.join(","));
+        let report = store.validate(csv.as_bytes());
+        assert_eq!(codes_2_59_13(&report), vec![("longitude".into(), "MISSING_COLUMN".into())]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_duplicate_column_is_refused_2_59_13() {
+        let root = root("duplicate-column-2-59-13");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let csv = format!("{},height,height\n5G,001,01,100,22,1638407,,,7,48.1,2.1,1,2\n", CSV_HEADERS.join(","));
+        let report = store.validate(csv.as_bytes());
+        assert_eq!(codes_2_59_13(&report), vec![("height".into(), "DUPLICATE_COLUMN".into())]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Une valeur optionnelle invalide refuse la ligne avec sa colonne et son code.
+    fn refused_optional_2_59_13(column: &str, bad: &str, code: &str) {
+        let root = root("optional-2-59-13");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let mut writer = csv::Writer::from_writer(Vec::new());
+        let mut header: Vec<&str> = CSV_HEADERS.to_vec();
+        header.push(column);
+        writer.write_record(&header).unwrap();
+        writer
+            .write_record(["5G", "001", "01", "100", "22", "1638407", "", "", "7", "48.1", "2.1", bad])
+            .unwrap();
+        let report = store.validate(&writer.into_inner().unwrap());
+        assert_eq!(
+            codes_2_59_13(&report),
+            vec![(column.to_owned(), code.to_owned())],
+            "{column}={bad:?}"
+        );
+        assert_eq!(report.valid_rows, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_negative_height_is_refused_2_59_13() {
+        refused_optional_2_59_13("height", "-1", "BAD_HEIGHT");
+        refused_optional_2_59_13("height", "NaN", "BAD_HEIGHT");
+    }
+
+    #[test]
+    fn an_azimuth_above_360_or_decimal_is_refused_2_59_13() {
+        refused_optional_2_59_13("azimuth", "361", "BAD_AZIMUTH");
+        refused_optional_2_59_13("azimuth", "12.5", "BAD_AZIMUTH");
+    }
+
+    #[test]
+    fn a_site_type_outside_the_closed_list_is_refused_2_59_13() {
+        refused_optional_2_59_13("site_type", "Urban", "BAD_SITE_TYPE");
+    }
+
+    #[test]
+    fn a_text_longer_than_64_characters_is_refused_2_59_13() {
+        for column in TEXT_COLUMNS {
+            refused_optional_2_59_13(column, &"a".repeat(65), "BAD_TEXT");
+        }
+    }
+
+    #[test]
+    fn a_text_with_a_control_character_is_refused_2_59_13() {
+        for column in TEXT_COLUMNS {
+            refused_optional_2_59_13(column, "Vendor\u{7}A", "BAD_TEXT");
+        }
+    }
+
+    #[test]
+    fn a_text_carrying_a_subscriber_identity_is_refused_2_59_13() {
+        for column in TEXT_COLUMNS {
+            refused_optional_2_59_13(column, "site 1234567890", "BAD_TEXT");
+            refused_optional_2_59_13(column, "imsi-x", "BAD_TEXT");
+        }
+    }
+
+    /// R2 : la validation compte toutes les lignes mais n'en sert que
+    /// `PREVIEW_ROWS` ; l'import enregistre toutes les cellules.
+    #[test]
+    fn the_preview_is_bounded_but_every_cell_is_imported_2_59_13() {
+        let root = root("preview-2-59-13");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let mut csv = format!("{}\n", CSV_HEADERS.join(","));
+        for enb in 0..(PREVIEW_ROWS as u64 + 50) {
+            csv.push_str(&format!("LTE,001,01,,,,{enb},{},1,48.2,2.2\n", (enb << 8) | 1));
+        }
+        let report = store.validate(csv.as_bytes());
+        assert!(report.errors.is_empty(), "{:?}", report.errors.first());
+        assert_eq!(report.valid_rows, PREVIEW_ROWS + 50);
+        assert_eq!(report.preview.len(), PREVIEW_ROWS);
+        let snapshot = store.import(csv.as_bytes(), "operator").unwrap();
+        assert_eq!(snapshot.cell_count, PREVIEW_ROWS + 50);
+        assert_eq!(snapshot.cells.len(), PREVIEW_ROWS + 50);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// R2 : `list()` et `activate()` lisent le résumé, pas les cellules : un
+    /// snapshot dont les cellules sont illisibles reste listé et activable.
+    #[test]
+    fn list_and_activate_read_the_summary_not_the_cells_2_59_13() {
+        let root = root("summary-2-59-13");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let snapshot = store.import(&valid_csv(), "operator").unwrap();
+        fs::write(store.snapshot_path(&snapshot.snapshot_id), b"not json").unwrap();
+        let list = store.list().unwrap();
+        assert_eq!(list["snapshots"][0]["snapshot_id"], snapshot.snapshot_id);
+        assert_eq!(list["snapshots"][0]["cell_count"], 2);
+        let audit = store.activate(&snapshot.snapshot_id, "operator").unwrap();
+        assert_eq!(audit["cell_count"], 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Un snapshot d'avant 2.59.13 (sans résumé) reste listé.
+    #[test]
+    fn a_snapshot_without_summary_is_still_listed_2_59_13() {
+        let root = root("legacy-summary-2-59-13");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let snapshot = store.import(&valid_csv(), "operator").unwrap();
+        fs::remove_file(store.summary_path(&snapshot.snapshot_id)).unwrap();
+        let list = store.list().unwrap();
+        assert_eq!(list["snapshots"].as_array().unwrap().len(), 1);
+        assert_eq!(list["snapshots"][0]["cell_count"], 2);
         fs::remove_dir_all(root).unwrap();
     }
 }

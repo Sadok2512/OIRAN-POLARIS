@@ -1,5 +1,18 @@
 # Changelog
 
+## oiran-api 2.59.13 — cell reference: columns read by name, eight optional site columns, 50 MiB, parsing and I/O off the runtime (cœur OIRAN-POLARIS #14 7519218944 §2 ; demandes Sadok 7519145768 à 7519197460 ; en-tête figé 7519922235)
+
+- **Columns by name**: the CSV header is read by column name, in any order. The 11 columns of 2.59.9 stay **required** (`MISSING_COLUMN` with the name); eight columns are **optional** (an 11-column CSV stays valid); any other column is refused `UNKNOWN_COLUMN` with its name, a repeated column `DUPLICATE_COLUMN`. Header errors are reported on line 1 (422 on import, in the dry-run report).
+- **Optional columns** (empty or absent → `null`), served under the same names in `preview` and in the stored cells:
+  - `height`: decimal ≥ 0, metres (`BAD_HEIGHT`);
+  - `azimuth`: integer 0..359, 360 brought back to 0 (`BAD_AZIMUTH`);
+  - `vendor`, `plaque`, `dor`, `city`, `arcep_category`: 1 to 64 characters among letters (accents included), digits, space and `- _ . ' ’ /`, no control character, refused if `text_has_identity` (`BAD_TEXT`);
+  - `site_type`: closed list {AXE, TGV, Legacy}, case ignored, stored in that spelling (`BAD_SITE_TYPE`).
+- **Size**: `MAX_CSV_BYTES` 5 → **50 MiB** (route `DefaultBodyLimit` follows; Web 2.10.84 `MAX_BYTES` same value).
+- **R2 (blocking I/O)**: validate, import, activate and list run in `spawn_blocking`; each import also writes `summary-<snapshot>.json` (written after the snapshot), and `list()` / `activate()` read it instead of the cells (a snapshot without summary, from before 2.59.13, is read in full as before).
+- **Preview bounded**: the validation report serves the first `PREVIEW_ROWS` = 100 valid cells; `valid_rows` still counts every row and the import stores every cell (a 50 MiB reference would otherwise be echoed back to the browser).
+- Proof `test/oiran-2.59.13-proof` (route réelle : colonne inconnue nommée, 6 Mio, `/health` pendant un import bloqué) ; 14 unit guards `*_2_59_13` in `cell_reference.rs` (16 with the two route guards).
+
 ## oiran-api 2.59.11 — dashboard widget content written by the Web 2.10.82 editor (Lovable) is accepted (ordre Sadok OIRAN-POLARIS #14 7514191787 ; contrat CLAUDE1 7514172735 / CLAUDE2 7514201437)
 
 - **Defect**: the widget editor of Web 2.10.82 (Lovable commits) writes content fields that `validate_content` (2.59.8/2.59.9) refused with 400 "invalid dashboard widget content", so the dashboard was not saved as soon as the user touched those controls.
