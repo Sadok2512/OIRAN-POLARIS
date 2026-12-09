@@ -12889,6 +12889,12 @@ fn find_packet(state: &AppState, matches: impl Fn(&str, &Value, &Value) -> bool)
     packet_owners(state, None, matches).unwrap().into_values().next().map(|(_, packet)| packet)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 2.59.31 (preuve) — pic (clés retenues, dédoublonnage) de la passe 1.
+    static PACKETS_PAGE_PEAK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 struct PacketKey {
     capture_id: String,
     packet_number: u64,
@@ -12904,6 +12910,63 @@ struct PacketKey {
 /// `/packets` borné en mémoire : passe 1 = clés légères filtrées, tri canonique
 /// (capture_id, packet_number, event_id) ; passe 2 = seuls les paquets de la page
 /// sont matérialisés, en rechargeant uniquement leurs sessions.
+#[cfg(test)]
+fn packets_page_legacy_keys(state: &AppState, query: &ListQuery) -> Result<(usize, Vec<PacketKey>), Response> {
+    let search = query.search.as_deref().map(str::to_ascii_lowercase);
+    let mut seen = HashSet::<(usize, String)>::new();
+    let mut keys = Vec::<PacketKey>::new();
+    for_each_packet_reference(state, query.dataset_id.as_deref(), None, |session_index, _, _, event, reference| {
+        let packet_id = packet_id_for(event, reference);
+        if !seen.insert((session_index, packet_id.clone())) {
+            return true;
+        }
+        let capture_id = event["capture_id"].as_str().unwrap_or("unknown");
+        let packet_number = reference["packet_number"].as_u64().unwrap_or(0);
+        if query.capture_id.as_deref().is_some_and(|wanted| wanted != capture_id)
+            || query.event_id.as_deref().is_some_and(|wanted| event["event_id"] != wanted)
+            || query.packet_number.is_some_and(|wanted| wanted != packet_number)
+            || query.interface.as_deref().is_some_and(|wanted| event["interface"] != wanted)
+            || query.protocol.as_deref().is_some_and(|wanted| event["protocol"] != wanted)
+        {
+            return true;
+        }
+        if let Some(search) = search.as_deref() {
+            let text = packet_value_for(event, reference).to_string().to_ascii_lowercase();
+            if !text.contains(search) {
+                return true;
+            }
+        }
+        keys.push(PacketKey {
+            capture_id: capture_id.to_string(),
+            packet_number,
+            is_child: event["parent_event_id"].as_str().is_some_and(|id| !id.is_empty()),
+            emission_ordinal: session_engine::emission_ordinal(
+                event["stable_event_key"].as_str().unwrap_or(""),
+            ),
+            event_id: event["event_id"].as_str().map(str::to_string),
+            packet_id,
+            session_index,
+        });
+        true
+    })?;
+    drop(seen);
+    keys.sort_by(|a, b| {
+        a.capture_id
+            .cmp(&b.capture_id)
+            .then_with(|| a.packet_number.cmp(&b.packet_number))
+            .then_with(|| a.is_child.cmp(&b.is_child))
+            .then_with(|| a.emission_ordinal.cmp(&b.emission_ordinal))
+            .then_with(|| a.event_id.cmp(&b.event_id))
+            .then_with(|| a.session_index.cmp(&b.session_index))
+    });
+    let total = keys.len();
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(25).clamp(1, 100);
+    let start = (page - 1).saturating_mul(page_size);
+    let page_keys = keys.into_iter().skip(start).take(page_size).collect::<Vec<_>>();
+    Ok((total, page_keys))
+}
+
 fn packets_page(state: &AppState, query: &ListQuery) -> Result<Json<Value>, Response> {
     let search = query.search.as_deref().map(str::to_ascii_lowercase);
     let mut seen = HashSet::<(usize, String)>::new();
@@ -12939,6 +13002,11 @@ fn packets_page(state: &AppState, query: &ListQuery) -> Result<Json<Value>, Resp
             event_id: event["event_id"].as_str().map(str::to_string),
             packet_id,
             session_index,
+        });
+        #[cfg(test)]
+        PACKETS_PAGE_PEAK.with(|peak| {
+            let (most, dedup) = peak.get();
+            peak.set((most.max(keys.len()), dedup.max(seen.len())));
         });
         true
     })?;
@@ -21475,6 +21543,45 @@ mod tests {
         let found = find_packet(&state, |id, _, _| Some(id) == first["packet_id"].as_str())
             .expect("find_packet must resolve a listed packet");
         assert_eq!(found["event_id"], first["event_id"]);
+    }
+
+    /// 2.59.31 (OOM 15:49Z, CLAUDE2 OIRAN-POLARIS #14 7558652066) — la passe 1
+    /// de `/packets` ne garde que la fenêtre de la page (`start + page_size`
+    /// clés) et dédoublonne par session ; pages et total identiques à
+    /// l'ancienne passe matérialisée, page par page, filtres compris.
+    #[test]
+    fn packets_first_pass_keeps_only_the_page_window_2_59_31() {
+        let state = operator_state();
+        let mut query = ListQuery::default();
+        query.page_size = Some(2);
+        PACKETS_PAGE_PEAK.with(|peak| peak.set((0, 0)));
+        let Json(first) = packets_page(&state, &query).unwrap();
+        let (peak_keys, peak_dedup) = PACKETS_PAGE_PEAK.with(|peak| peak.get());
+        let total = first["meta"]["total"].as_u64().unwrap() as usize;
+        assert!(total > 4, "fixture must expose more packets than a page");
+        assert!(peak_keys <= 2, "page 1 of 2 keeps at most 2 keys, kept {peak_keys} of {total}");
+        assert!(peak_dedup < total, "dedup set is per session, not the whole dataset");
+        for page in 1..=total.div_ceil(2) {
+            query.page = Some(page);
+            let Json(value) = packets_page(&state, &query).unwrap();
+            let (legacy_total, legacy_keys) = packets_page_legacy_keys(&state, &query).unwrap();
+            assert_eq!(value["meta"]["total"].as_u64(), Some(legacy_total as u64), "page {page}");
+            let served: Vec<&str> = value["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["packet_id"].as_str().unwrap())
+                .collect();
+            let expected: Vec<&str> = legacy_keys.iter().map(|key| key.packet_id.as_str()).collect();
+            assert_eq!(served, expected, "page {page} order");
+        }
+        // Filtre : même résultat que l'ancienne passe.
+        let (_, legacy_first) = packets_page_legacy_keys(&state, &ListQuery::default()).unwrap();
+        let mut filtered = ListQuery::default();
+        filtered.capture_id = Some(legacy_first[0].capture_id.clone());
+        let Json(value) = packets_page(&state, &filtered).unwrap();
+        let (legacy_total, _) = packets_page_legacy_keys(&state, &filtered).unwrap();
+        assert_eq!(value["meta"]["total"].as_u64(), Some(legacy_total as u64));
     }
 
     /// X2a (ordre #10 7317860467) — deux époques N3 en ligne d'une même sonde,
