@@ -1,10 +1,11 @@
 # Changelog
 
-## oiran-api 2.59.31 — `/packets` first pass bounded to the page window (OOM 15:49Z ; ANR2 OIRAN-POLARIS #14 7558606568 ; CLAUDE2 7558652066)
+## oiran-api 2.59.31 / live-probe 0.8.13 — `/packets` first pass bounded to the page window (OOM 15:49Z ; ANR2 OIRAN-POLARIS #14 7558606568 ; CLAUDE2 7558652066)
 
 - OOM of 09/12 15:49:17Z outside any publication (9.4 GB anon). `HEAVY_ROUTE_TRACE` (2.59.28): `GET /packets` ended at 15:48:36Z after 51 341 ms with RSS 4.95 → 7.86 GB (+2.9 GB) for one request. Its pass 1 (`packets_page`) kept one `PacketKey` per packet reference of the WHOLE dataset (three `String`s each) plus a dedup set of all references, sorted them all, to serve 25 rows.
 - Pass 1 now counts `total` but keeps only the `start + page_size` smallest keys in a max-heap (same total order: `packet_key_cmp`, then first-encounter rank as the former stable sort did), and dedups per session (sessions are visited one after another). Memory O(page window + one session) instead of O(all references). Output unchanged.
 - Guard `packets_first_pass_keeps_only_the_page_window_2_59_31`: at most `start + page_size` keys retained and a per-session dedup set while `total` is larger; every page and the total identical to the former materialised pass (`packets_page_legacy_keys`, test only), filters included. Existing `packets_page_streams_flows_and_matches_legacy_materialized_listing` stays green. Proof `test/oiran-2.59.31-proof`.
+- **live-probe 0.8.13** (test only; ANR2 release bench 7559133714): `the_publication_peak_is_reset_at_each_cycle_2_59_24` failed in `--release` only — the optimiser removed the 256 MiB allocation (only a constant last byte was read), so `VmHWM` never rose. One write per 4 KiB page and `std::hint::black_box` make the allocation real; the service code (`reset_peak_rss`) is unchanged.
 
 ## oiran-api 2.59.30 — session catalog per generation (cœur OIRAN-POLARIS #14 7555985469 §1 ; incident Sadok 7555599565 ; ANR2 7555753646)
 
