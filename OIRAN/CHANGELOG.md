@@ -6,6 +6,7 @@
 - `GET /sessions/available_procedures`: procedures seen in the READY generation, in `ProcedureKind::ALL` order, with `session_count`, `success_session_count`, `failure_session_count` and `doc_anchor`; computed once per generation (cached on the generation's `Arc`); 503 `SESSION_FILTER_CACHE_WARMING` like `/sessions/filter`.
 - Ledger: **Deregistration** (5GMM Request opens, Accept succeeds) and **Detach** (EMM, same rule) — own open lists, never closed by the ICS Response; no failure case (without Accept: pending). Existing KPIs select their attempts by kind and are unchanged.
 - Docs (same lot): `criteres-requete#procedure` describes the criterion; `procedures` gains `#deregistration` and `#detach`.
+- Guard `polaris_doc_pages_carry_no_network_address_2_64_0` (CLAUDE1 7567922700): no IPv4 literal with a first number ≥ 10 outside RFC 5737 in any served documentation page (value never echoed).
 - Guards: `deregistration_and_detach_open_on_request_and_close_on_accept_2_64_0`; `procedure_criterion_selects_attempts_and_outcomes_2_64_0` (X, X + failure, X + success, OR, none); `sessions_filter_procedures_contract_2_64_0` (real router: filter totals = `available_procedures` counts for every outcome, `any` = absent, 400s, unchanged without `procedures`, AND with `causes`).
 
 ## oiran-api 2.63.3 — embedded POLARIS documentation route (cœur OIRAN-POLARIS #14 7566221809, slugs and anchors 7566279171 ; pages CLAUDE1 `docs/polaris-v1`)

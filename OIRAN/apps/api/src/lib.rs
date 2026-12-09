@@ -33145,6 +33145,32 @@ mod tests {
         }
     }
 
+    /// 2.64.0 (remarque CLAUDE1 OIRAN-POLARIS #14 7567922700) — les pages
+    /// de documentation sont servies sans nettoyage : aucune ne porte de
+    /// littéral d'adresse IPv4 hors RFC 5737 dont le premier nombre vaut 10
+    /// ou plus (les numéros de clause 3GPP restent permis). La valeur
+    /// fautive n'est jamais affichée.
+    #[test]
+    fn polaris_doc_pages_carry_no_network_address_2_64_0() {
+        for (slug, _, markdown) in polaris_docs::POLARIS_DOC_PAGES {
+            let mut offending = 0usize;
+            for token in markdown.split(|character: char| !(character.is_ascii_digit() || character == '.')) {
+                let parts: Vec<&str> = token.trim_matches('.').split('.').collect();
+                if parts.len() != 4 || parts.iter().any(|part| part.is_empty() || part.len() > 3) {
+                    continue;
+                }
+                let octets: Vec<u32> = parts.iter().filter_map(|part| part.parse().ok()).collect();
+                if octets.len() != 4 || octets.iter().any(|octet| *octet > 255) || octets[0] < 10 {
+                    continue;
+                }
+                if !matches!((octets[0], octets[1], octets[2]), (192, 0, 2) | (198, 51, 100) | (203, 0, 113)) {
+                    offending += 1;
+                }
+            }
+            assert_eq!(offending, 0, "network address literal in docs/polaris/{slug}.md (value not echoed)");
+        }
+    }
+
     /// 2.63.3 — la vérification du sommaire qui arrête la compilation
     /// (`build.rs`) : un fichier sans entrée, ou une entrée sans fichier,
     /// est refusé ; le sommaire réel passe.
