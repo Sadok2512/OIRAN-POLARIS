@@ -13446,6 +13446,8 @@ fn packet_entries_from_events<'a>(
 
 #[cfg(test)]
 thread_local! {
+    /// 2.63.0 — entrées de l'index examinées par la route (chemin court).
+    static PACKET_INDEX_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 2.60.3 — sessions relues par la route (garde : seulement celles de la page).
     static PACKET_PAGE_SESSIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -13738,9 +13740,34 @@ fn packets_page_from_index(state: &AppState, query: &ListQuery) -> Option<Result
             && query.interface.as_deref().is_none_or(|wanted| &*entry.interface == wanted)
             && query.protocol.as_deref().is_none_or(|wanted| &*entry.protocol == wanted)
     };
+    // Chemin court (cœur OIRAN-POLARIS #14 7564835168 : l'Inspecteur appelle
+    // `/packets?capture_id=…&packet_number=…` à chaque message) : l'ordre est
+    // trié d'abord par capture puis par numéro de paquet, la plage voulue se
+    // trouve par dichotomie, en O(log n).
+    let entry = |(session, index): (u32, u32)| &generation.sessions[session as usize][index as usize];
+    let range = match query.capture_id.as_deref() {
+        Some(capture) => {
+            let below = |position: &(u32, u32), inclusive: bool| {
+                let current = entry(*position);
+                let ordering = (&*current.capture)
+                    .cmp(capture)
+                    .then_with(|| match query.packet_number {
+                        Some(number) => current.packet_number.cmp(&number),
+                        None => std::cmp::Ordering::Equal,
+                    });
+                ordering.is_lt() || (inclusive && ordering.is_eq())
+            };
+            let low = generation.order.partition_point(|position| below(position, false));
+            let high = generation.order.partition_point(|position| below(position, true));
+            low..high
+        }
+        None => 0..generation.order.len(),
+    };
+    #[cfg(test)]
+    PACKET_INDEX_SCANNED.with(|count| count.set(range.len()));
     let mut total = 0usize;
     let mut page_refs = Vec::with_capacity(page_size);
-    for position in generation.order.iter().copied() {
+    for position in generation.order[range].iter().copied() {
         if !matches(position) {
             continue;
         }
@@ -22441,7 +22468,13 @@ mod tests {
             ListQuery { dataset_id: Some("dataset-b".into()), page_size: Some(100), ..ListQuery::default() },
         ];
         for (index, query) in filters.iter().enumerate() {
+            PACKET_INDEX_SCANNED.with(|count| count.set(usize::MAX));
             let Json(indexed) = packets_page_from_index(&state, query).unwrap().unwrap();
+            if query.capture_id.is_some() && query.packet_number.is_some() {
+                // Chemin court : seules les entrées de ce paquet sont examinées.
+                let scanned = PACKET_INDEX_SCANNED.with(|count| count.get());
+                assert!(scanned <= 2 && scanned < refs / 10, "filter {index}: scanned {scanned} of {refs}");
+            }
             let Json(legacy) = packets_page(&state, query).unwrap();
             assert!(legacy["meta"]["total"].as_u64().unwrap() > 0, "filter {index} selects something");
             assert_eq!(indexed["data"], legacy["data"], "filter {index}");
