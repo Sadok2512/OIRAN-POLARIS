@@ -750,12 +750,14 @@ where
                     // côté N2/NGAP : port 38412 == AMF, pair == gNB. Un transport
                     // qui ne se résout toujours pas garde `None` — le libellé
                     // « Unknown endpoint » affiché par l'UI reste explicite.
-                    infer_sctp_network_function(
+                    // 0.16.0 — ports identiques : sens lu sur la PDU.
+                    infer_sctp_network_function_with_payload(
                         interface,
                         &mut source,
                         &mut destination,
                         message.source_port,
                         message.destination_port,
+                        Some(&message.payload),
                     );
                     let association = std::sync::Arc::new(event_schema::SctpAssociationProvenance {
                         association_id: message.association_id,
@@ -1679,11 +1681,84 @@ pub fn infer_sctp_network_function(
     source_port: u16,
     destination_port: u16,
 ) {
+    infer_sctp_network_function_with_payload(interface, source, destination, source_port, destination_port, None);
+}
+
+/// 0.16.0 (OIRAN 2.66.0, cœur OIRAN-POLARIS #14 7566079341 §B.6 ; CLAUDE1
+/// 7565898501 point 1) — procédures NGAP et S1AP initiées par le RAN (gNB,
+/// eNB) : leur `initiatingMessage` va du RAN vers le cœur, leurs issues du
+/// cœur vers le RAN ; c'est l'inverse pour toutes les autres procédures.
+const NGAP_RAN_INITIATED: &[&str] = &[
+    "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired",
+    "HandoverNotify", "NGSetupRequest", "UEContextReleaseRequest",
+    "UERadioCapabilityInfoIndication", "HandoverCancel",
+];
+const S1AP_RAN_INITIATED: &[&str] = &[
+    "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired",
+    "HandoverNotify", "S1SetupRequest", "UEContextReleaseRequest",
+    "UECapabilityInfoIndication", "HandoverCancel",
+];
+
+/// 0.16.0 — le message vient-il du RAN ? Lu sur l'en-tête de la PDU (type
+/// et `procedureCode`) et les tables des décodeurs. `None` si la procédure
+/// n'est pas connue.
+pub fn sctp_message_from_ran(interface: &str, payload: &[u8]) -> Option<bool> {
+    if payload.len() < 2 || payload[0] & 0x80 != 0 {
+        return None;
+    }
+    let choice = (payload[0] >> 5) & 0x03;
+    if choice > 2 {
+        return None;
+    }
+    let code = payload[1];
+    let initiated_by_ran = match interface {
+        "N2" => {
+            let known = decoder_ngap::MESSAGES.iter().any(|(known, _, _)| *known == code);
+            let ran = decoder_ngap::MESSAGES.iter().any(|(known, kind, name)| {
+                *known == code && *kind == decoder_ngap::PduKind::Initiating && NGAP_RAN_INITIATED.contains(name)
+            });
+            known.then_some(ran)?
+        }
+        "S1-MME" => {
+            let known = decoder_s1ap::MESSAGES.iter().any(|(known, _, _)| *known == code);
+            let ran = decoder_s1ap::MESSAGES.iter().any(|(known, kind, name)| {
+                *known == code && *kind == decoder_s1ap::PduKind::Initiating && S1AP_RAN_INITIATED.contains(name)
+            });
+            known.then_some(ran)?
+        }
+        _ => return None,
+    };
+    Some(if choice == 0 { initiated_by_ran } else { !initiated_by_ran })
+}
+
+/// 0.16.0 — comme `infer_sctp_network_function` ; quand les DEUX ports sont
+/// identiques (un RAN lié lui aussi au port du cœur), le rôle se lit sur le
+/// sens du message (`sctp_message_from_ran`) au lieu du seul port source.
+pub fn infer_sctp_network_function_with_payload(
+    interface: &str,
+    source: &mut Endpoint,
+    destination: &mut Endpoint,
+    source_port: u16,
+    destination_port: u16,
+    payload: Option<&[u8]>,
+) {
     let (server_port, server_nf, peer_nf): (u16, &str, &str) = match interface {
         "S1-MME" => (36412, "MME", "eNB"),
         "N2" => (38412, "AMF", "gNB"),
         _ => return,
     };
+    if source_port == destination_port {
+        if let Some(from_ran) = payload.and_then(|payload| sctp_message_from_ran(interface, payload)) {
+            let (source_nf, destination_nf) = if from_ran { (peer_nf, server_nf) } else { (server_nf, peer_nf) };
+            if source.network_function.is_none() {
+                source.network_function = Some(source_nf.into());
+            }
+            if destination.network_function.is_none() {
+                destination.network_function = Some(destination_nf.into());
+            }
+            return;
+        }
+    }
     if source_port == server_port {
         if source.network_function.is_none() {
             source.network_function = Some(server_nf.into());
@@ -1835,6 +1910,34 @@ fn packet_reference(packet: &CapturePacket) -> PacketReference {
 
 #[cfg(test)]
 mod tests {
+    /// 0.16.0 (OIRAN 2.66.0) — deux côtés au port 38412 (ou 36412) : le rôle
+    /// suit le sens du message, pas le port source ; ports différents :
+    /// règle par port inchangée.
+    #[test]
+    fn sctp_role_follows_the_message_when_both_ports_are_equal_0_16_0() {
+        let endpoint = |address: &str| Endpoint { address: address.into(), port: Some(38412), network_function: None };
+        let roles = |interface: &str, payload: &[u8], source_port: u16, destination_port: u16| {
+            let (mut source, mut destination) = (endpoint("192.0.2.1"), endpoint("192.0.2.2"));
+            infer_sctp_network_function_with_payload(interface, &mut source, &mut destination, source_port, destination_port, Some(payload));
+            (source.network_function, destination.network_function)
+        };
+        let some = |text: &str| Some(text.to_owned());
+        // NGAP InitialUEMessage (initiating, code 15) : gNB → AMF.
+        assert_eq!(roles("N2", &[0x00, 15, 0x40, 0x00], 38412, 38412), (some("gNB"), some("AMF")));
+        // NGAP DownlinkNASTransport (initiating, code 4) : AMF → gNB.
+        assert_eq!(roles("N2", &[0x00, 4, 0x40, 0x00], 38412, 38412), (some("AMF"), some("gNB")));
+        // NGAP InitialContextSetupResponse (successful, code 14) : gNB → AMF.
+        assert_eq!(roles("N2", &[0x20, 14, 0x00, 0x00], 38412, 38412), (some("gNB"), some("AMF")));
+        // NGAP PathSwitchRequestAcknowledge (successful, code 25) : AMF → gNB.
+        assert_eq!(roles("N2", &[0x20, 25, 0x00, 0x00], 38412, 38412), (some("AMF"), some("gNB")));
+        // S1AP InitialUEMessage (initiating, code 12) : eNB → MME.
+        assert_eq!(roles("S1-MME", &[0x00, 12, 0x40, 0x00], 36412, 36412), (some("eNB"), some("MME")));
+        // Ports différents : règle par port, inchangée (source au port du cœur = AMF).
+        assert_eq!(roles("N2", &[0x00, 15, 0x40, 0x00], 38412, 49152), (some("AMF"), some("gNB")));
+        // Procédure inconnue : règle par port.
+        assert_eq!(roles("N2", &[0x00, 200, 0x40, 0x00], 38412, 38412), (some("AMF"), some("gNB")));
+    }
+
     use super::*;
 
     /// X2a (ordre #10 7317860467) — une époque N3 en ligne est un `capture_id`
