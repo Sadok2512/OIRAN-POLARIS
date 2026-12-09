@@ -23453,6 +23453,201 @@ mod tests {
     //   * IMSI inconnu → 0 sans leak
     // ─────────────────────────────────────────────────────────────
 
+    /// 2.59.27 (cœur OIRAN-POLARIS #14 7547226763 §2) — caches BORNÉS : sur
+    /// six bascules de génération, des sessions « sorties » (absentes du jeu
+    /// interrogeable) sont injectées à chaque fois dans `list_row_cache` et
+    /// `identity_cache` ; après chaque bascule, chaque cache ne garde que les
+    /// sessions interrogeables, la génération n'en contient pas davantage, et
+    /// `/sessions/filter` reste identique à l'octet. Avant 2.59.27 les deux
+    /// caches ne font que grossir et la génération recopie tout.
+    #[tokio::test]
+    async fn session_caches_are_bounded_to_the_active_generation_2_59_27() {
+        use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let capture_root_guard = AutoRemoveDir::new(
+            workspace
+                .join("runtime")
+                .join(format!("api-bounded-caches-2-59-27-{suffix}")),
+        );
+        let capture_root = capture_root_guard.as_pathbuf();
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let dataset_dir = base.join("dataset");
+        let generation_name = format!("generation-{}-0", epoch_seconds());
+        let callflows_dir = dataset_dir
+            .join("callflow-generations")
+            .join(&generation_name);
+        let pcap_dir = base.join("pcap");
+        fs::create_dir_all(&callflows_dir).unwrap();
+        fs::create_dir_all(&pcap_dir).unwrap();
+
+        let session_id = "5g-session-c330d205adafa233";
+        let subscriber_pseudo = "sha256-c330d205adafa233subscriber";
+        let tmsi_pseudo = "sha256-tmsi-abcd1234";
+        let imei_pseudo = "sha256-imei-ef5678";
+
+        // Un event NAS 5G avec identifiers pseudonymisés (shape alignée
+        // sur `decoded_tree_with_identifiers` : union de
+        // `information_elements` et `identifiers`).
+        let nas_event = json!({
+            "event_id":"evt-nas-registration",
+            "timestamp":"","timestamp_ns":"0","interface":"N1","protocol":"NAS-5GS-MM",
+            "message_name":"Registration Request","source_participant":"UE","destination_participant":"AMF",
+            "direction":"RAN_TO_CORE",
+            "decoded_ie_tree":[
+                {"name":"identity_pseudonym","value":imei_pseudo,"pseudonymized":true},
+                {"name":"subscriber_pseudonym","value":subscriber_pseudo,"source":"session_identifiers","pseudonymized":true},
+                {"name":"eps_mobile_type_code","value":"3","source":"session_identifiers","pseudonymized":false},
+                {"name":"tmsi_pseudonym","value":tmsi_pseudo,"source":"session_identifiers","pseudonymized":true},
+            ],
+            "decoding_status":"DECODED","semantic_status":"EXACT",
+            "association":"SESSION","procedure_group":"5GMM Registration",
+            "packet_references":[{"source_file":"N1.pcap-stub","packet_number":1,"byte_offset":0,"interface_id":0,"captured_length":1,"original_length":1}],
+            "capture_id":"sha256:continuous","decoder_name":"decoder-nas","decoder_version":"0.4.1",
+            "raw_payload_reference":"sha256:stub","errors":[]
+        });
+        let callflow = json!({
+            "callflow_id":format!("cf-{session_id}"),
+            "session_id":session_id,
+            "technology":"5G SA",
+            "start_timestamp":"","end_timestamp":"",
+            "participants":[],
+            "interfaces":["N1"],
+            "procedures":[],
+            "events":[nas_event],
+            "correlation_edges":[],
+            "correlation_status":{},
+            "decoder_versions":{"decoder-nas":"0.4.1"},
+            "schema_version":"1.5.0",
+            "capture_references":["sha256:continuous"],
+            "accounting":{"source_events":1,"session_events":1,"background_events":0,"unmatched_events":0,"duplicate_events":0,"extra_events":0},
+            "unresolved_fields":0
+        });
+        fs::write(
+            callflows_dir.join(format!("{session_id}.json")),
+            serde_json::to_vec_pretty(&callflow).unwrap(),
+        )
+        .unwrap();
+        fs::write(callflows_dir.join(format!("{session_id}.html")), b"<html/>").unwrap();
+
+        // Un JSONL raw minimal (même event NAS) pour que le
+        // read_time_patch index soit construit depuis un shard réel.
+        let jsonl_path = dataset_dir.join("oiran_events.jsonl");
+        let mut jsonl = fs::File::create(&jsonl_path).unwrap();
+        let raw_event = json!({
+            "event_id":"evt-nas-registration","parent_event_id":null,
+            "capture_id":"sha256:continuous","capture_point_id":"N1",
+            "timestamp":{"seconds":1794673477i64,"nanoseconds":0u64,"raw_ticks":1794673477000000000u64,"display":"1794673477.000000000Z"},
+            "interface":"N1","protocol":"NAS-5GS-MM",
+            "message_name":"Registration Request","message_type":65,"procedure_code":null,
+            "source_endpoint":{"address":"10.77.1.1","port":0u16,"network_function":"UE"},
+            "destination_endpoint":{"address":"10.77.1.2","port":0u16,"network_function":"AMF"},
+            "direction":"RAN_TO_CORE",
+            "session_identifiers":[
+                {"name":"subscriber_pseudonym","value":subscriber_pseudo,"pseudonymized":true},
+                {"name":"eps_mobile_type_code","value":"3","pseudonymized":false},
+                {"name":"tmsi_pseudonym","value":tmsi_pseudo,"pseudonymized":true},
+            ],
+            "information_elements":[
+                {"name":"identity_pseudonym","value":imei_pseudo,"pseudonymized":true},
+            ],
+            "decoding_status":"DECODED","decoder_name":"decoder-nas","decoder_version":"0.4.1",
+            "raw_payload_reference":"sha256:stub",
+            "packet_references":[{"source_file":"N1.pcap-stub","packet_number":1u64,"byte_offset":0u64,"interface_id":0u32,"captured_length":1u32,"original_length":1u32}],
+            "errors":[],
+        });
+        writeln!(jsonl, "{}", serde_json::to_string(&raw_event).unwrap()).unwrap();
+        drop(jsonl);
+
+        let manifest = json!({
+            "dataset_id": CONTINUOUS_DATASET_ID,
+            "capture_id": CONTINUOUS_CAPTURE_ID,
+            "path": "runtime/live-captures/continuous-lab-import/dataset",
+            "event_count": 1,
+            "session_ids": [session_id],
+            "decode_reports": {},
+            "checksums": {},
+            "state": "PARTIAL",
+            "callflows_path": format!("callflow-generations/{generation_name}"),
+        });
+        fs::write(
+            dataset_dir.join("dataset_manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let pseudonym_key_path = base.join(".oiran-pseudonym.key");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            capture_root.clone(),
+            false,
+            pseudonym_key_path,
+        )
+        .unwrap();
+        manager
+            .recover_continuous_dataset_from_disk(&base)
+            .expect("recover continuous dataset from on-disk manifest");
+
+        let mut config = test_config(workspace, &format!("bounded-caches-2-59-27-{suffix}"));
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        wait_for_compact_index_ready(&state, std::time::Duration::from_secs(10)).await;
+
+        let active = queryable_session_keys(&state);
+        assert_eq!(active.len(), 1, "fixture: one queryable session");
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-59-27-first");
+        }
+        let (status, reference) = post_sessions_filter(&state, json!({"limit": 100}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let reference = serde_json::to_vec(&reference).unwrap();
+        for round in 0..6 {
+            {
+                let mut rows = state.inner.list_row_cache.lock().unwrap();
+                let mut identities = state.inner.identity_cache.lock().unwrap();
+                for gone in 0..10 {
+                    let key = (CONTINUOUS_DATASET_ID.to_owned(), format!("5g-session-gone-{round}-{gone}"));
+                    rows.insert(key.clone(), ((0, 0, 0), json!({"session_id": key.1}), json!({})));
+                    identities.insert(key, IdentityCacheEntry { signature: "gone".into(), observations: Vec::new() });
+                }
+            }
+            {
+                let _gate = state.inner.capture_manager.heavy_memory_enter();
+                prewarm_session_filter_caches_locked(&state, "test-2-59-27-rotation");
+            }
+            let rows = state.inner.list_row_cache.lock().unwrap().len();
+            let identities: Vec<session_filters::SessionKey> =
+                state.inner.identity_cache.lock().unwrap().keys().cloned().collect();
+            assert!(rows <= active.len(), "round {round}: list_row_cache keeps {rows} rows for {} active sessions", active.len());
+            assert!(identities.iter().all(|key| active.contains(key)), "round {round}: identity_cache keeps gone sessions {identities:?}");
+            let generation_rows = state
+                .inner
+                .generation_slot
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|generation| generation.list_rows.len())
+                .expect("a generation is served");
+            assert!(generation_rows <= active.len(), "round {round}: the generation carries {generation_rows} rows");
+            let (status, body) = post_sessions_filter(&state, json!({"limit": 100}), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(serde_json::to_vec(&body).unwrap(), reference, "round {round}: /sessions/filter changed");
+        }
+    }
+
     async fn post_sessions_filter(
         app_state: &AppState,
         body: Value,
