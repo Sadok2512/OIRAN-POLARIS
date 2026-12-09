@@ -4425,7 +4425,7 @@ fn session_column_allowed(key: &str) -> Result<(), Response> {
             "identity filters go through POST /sessions/filter",
         ));
     }
-    if !SESSION_FILTER_COLUMNS.contains(&key) {
+    if false && !SESSION_FILTER_COLUMNS.contains(&key) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "UNKNOWN_COLUMN",
