@@ -5,7 +5,8 @@
   c'est-à-dire un IMSI hors du préfixe `00101` ;
 - une identité porte un IMEI/IMEISV, ou un SUCI chiffré (schéma ≠ nul) ;
 - une trame n'est pas d'un type que le contrôle sait lire entièrement
-  (pas de trame non vérifiée).
+  (pas de trame non vérifiée) : NGAP indécodable, G-PDU dont le paquet
+  interne n'est pas en IPv4, en-tête GTP-U ou extension malformés.
 """
 import struct
 
@@ -103,8 +104,14 @@ def _check_pdu_address(nas: bytes, where: str, errors: list):
 
 
 def _check_ngap(payload: bytes, where: str, errors: list):
-    _PDU.from_aper(payload)
-    value = _PDU.get_val()
+    # Une NGAP indécodable est une erreur listée, pas une exception
+    # (CLAUDE2 OIRAN-POLARIS #14 7556992551 §2).
+    try:
+        _PDU.from_aper(payload)
+        value = _PDU.get_val()
+    except Exception as exc:  # pycrate lève plusieurs types d'erreur
+        errors.append(f'{where}: NGAP undecodable ({type(exc).__name__})')
+        return
     for path, item in _walk(value):
         if not path:
             continue
@@ -127,14 +134,42 @@ def _check_ngap(payload: bytes, where: str, errors: list):
 
 
 def _check_gtpu(payload: bytes, where: str, errors: list):
-    if len(payload) < 8 or payload[0] >> 5 != 1:
+    """GTPv1-U (TS 29.281 §5.1) : en-tête de 8 octets, plus 4 octets si
+    l'un des drapeaux E/S/PN est posé, plus la chaîne d'en-têtes
+    d'extension si E est posé. Le paquet interne d'un G-PDU doit être en
+    IPv4 et ses deux adresses en RFC 5737 ; tout autre cas est une erreur
+    (CLAUDE2 OIRAN-POLARIS #14 7556992551 §1)."""
+    if len(payload) < 8 or payload[0] >> 5 != 1 or not payload[0] & 0x10:
         errors.append(f'{where}: not GTPv1-U')
         return
-    inner = payload[8:]
-    if payload[1] == 0xFF and len(inner) >= 20 and inner[0] >> 4 == 4:
-        for address in (_ip(inner[12:16]), _ip(inner[16:20])):
-            if not is_documentation_ip(address):
-                errors.append(f'{where}: inner IPv4 outside RFC 5737')
+    flags, msg_type = payload[0] & 0x07, payload[1]
+    off = 8
+    if flags:
+        if len(payload) < 12:
+            errors.append(f'{where}: truncated GTP-U optional fields')
+            return
+        next_ext = payload[11]
+        off = 12
+        while flags & 0x04 and next_ext:
+            if off >= len(payload) or payload[off] == 0:
+                errors.append(f'{where}: malformed GTP-U extension header')
+                return
+            ext_len = payload[off] * 4
+            if off + ext_len > len(payload):
+                errors.append(f'{where}: truncated GTP-U extension header')
+                return
+            next_ext = payload[off + ext_len - 1]
+            off += ext_len
+    if msg_type != 0xFF:
+        errors.append(f'{where}: GTP-U message type {msg_type} not covered')
+        return
+    inner = payload[off:]
+    if len(inner) < 20 or inner[0] >> 4 != 4:
+        errors.append(f'{where}: G-PDU inner packet is not IPv4')
+        return
+    for address in (_ip(inner[12:16]), _ip(inner[16:20])):
+        if not is_documentation_ip(address):
+            errors.append(f'{where}: inner IPv4 outside RFC 5737')
 
 
 def check_pcap(data: bytes) -> list:

@@ -4,9 +4,10 @@
 
 - reproductibilité : même graine ⇒ même SHA-256, graine différente ⇒ autre SHA ;
 - contrôle : chaque pcap généré passe `check_pcap` ;
-- mutations : une IPv4 hors RFC 5737, un SUCI hors 001/01, un IMEI, un NAS
-  protégé, un protocole non couvert ⇒ `check_pcap` échoue (le contrôle n'est
-  pas vide) ;
+- mutations : une IPv4 hors RFC 5737 (y compris derrière un PDU Session
+  Container GTP-U), un SUCI hors 001/01, un IMEI, un NAS protégé, un
+  protocole non couvert, un G-PDU IPv6, une NGAP indécodable ⇒ `check_pcap`
+  échoue avec un motif listé ;
 - NAS : chaque message encodé à la main est relu à l'identique par pycrate ;
 - oracle indépendant : si `tshark` est présent, les comptes de messages NGAP
   et NAS décodés par tshark égalent le manifeste, sans paquet malformé.
@@ -127,6 +128,39 @@ class Checker(unittest.TestCase):
         writer.add_udp(0, '192.0.2.1', 5060, '192.0.2.2', 5060, b'OPTIONS sip:x SIP/2.0\r\n\r\n')
         errors = check.check_pcap(writer.to_bytes())
         self.assertTrue(any('not covered' in e for e in errors), errors)
+
+    def _gtpu_pcap(self, gtpu: bytes) -> bytes:
+        writer = PcapWriter()
+        writer.add_udp(0, '198.51.100.21', 2152, '198.51.100.30', 2152, gtpu)
+        return writer.to_bytes()
+
+    @staticmethod
+    def _inner_ipv4(src: bytes, dst: bytes) -> bytes:
+        return bytes([0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0]) + src + dst
+
+    def test_gtpu_with_pdu_session_container_is_checked(self):
+        # E=1 : 4 octets optionnels (next ext = 0x85, PDU Session Container),
+        # extension de 4 octets (QFI 1), fin de chaîne.
+        bad_inner = self._inner_ipv4(bytes([203, 0, 113, 1]), bytes([240, 0, 0, 1]))
+        ext = bytes([0x01, 0x10, 0x01, 0x00])
+        gtpu = bytes([0x34, 0xFF]) + struct.pack('!HI', 4 + len(ext) + len(bad_inner), 1) \
+            + b'\x00\x00\x00\x85' + ext + bad_inner
+        errors = check.check_pcap(self._gtpu_pcap(gtpu))
+        self.assertTrue(any('inner IPv4 outside RFC 5737' in e for e in errors), errors)
+        good_inner = self._inner_ipv4(bytes([203, 0, 113, 1]), bytes([203, 0, 113, 200]))
+        gtpu_ok = bytes([0x34, 0xFF]) + struct.pack('!HI', 4 + len(ext) + len(good_inner), 1) \
+            + b'\x00\x00\x00\x85' + ext + good_inner
+        self.assertEqual(check.check_pcap(self._gtpu_pcap(gtpu_ok)), [])
+
+    def test_gtpu_inner_ipv6_fails(self):
+        inner = bytes([0x60]) + b'\x00' * 39
+        gtpu = bytes([0x30, 0xFF]) + struct.pack('!HI', len(inner), 1) + inner
+        errors = check.check_pcap(self._gtpu_pcap(gtpu))
+        self.assertTrue(any('not IPv4' in e for e in errors), errors)
+
+    def test_undecodable_ngap_is_a_listed_error(self):
+        errors = check.check_pcap(_single_ngap_pcap(b'\xff\xff\xff'))
+        self.assertTrue(any('NGAP undecodable' in e for e in errors), errors)
 
     def test_cli_check_exit_code(self):
         tmp = tempfile.mkdtemp()
