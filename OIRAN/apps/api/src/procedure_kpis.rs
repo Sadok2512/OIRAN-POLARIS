@@ -62,6 +62,80 @@ pub enum ProcedureKind {
     /// 2.59.0 (NR-010) — handover N2 (comme S1) et Xn (PathSwitchRequest,
     /// fermé par son Acknowledge ou sa Failure).
     HandoverNr,
+    /// 2.64.0 (cœur OIRAN-POLARIS #14 7566121377) — NAS 5GMM Deregistration
+    /// Request (UE ou réseau) ouvre, Deregistration Accept réussit ; pas de
+    /// cas d'échec dans TS 24.501 (sans Accept : en attente).
+    Deregistration,
+    /// 2.64.0 — NAS EMM Detach Request ouvre, Detach Accept réussit (même
+    /// règle).
+    Detach,
+}
+
+impl ProcedureKind {
+    /// 2.64.0 — toutes les procédures du registre, dans l'ordre de
+    /// `GET /sessions/available_procedures`.
+    pub(crate) const ALL: [ProcedureKind; 20] = [
+        ProcedureKind::Registration { initial: true },
+        ProcedureKind::Registration { initial: false },
+        ProcedureKind::ServiceRequest,
+        ProcedureKind::Ics5g,
+        ProcedureKind::PduSession,
+        ProcedureKind::HandoverNr,
+        ProcedureKind::Deregistration,
+        ProcedureKind::Attach,
+        ProcedureKind::ServiceRequestLte,
+        ProcedureKind::IcsLte,
+        ProcedureKind::ErabSetup,
+        ProcedureKind::Tau,
+        ProcedureKind::AuthenticationLte,
+        ProcedureKind::CreateSession,
+        ProcedureKind::HandoverLte,
+        ProcedureKind::Detach,
+        ProcedureKind::PfcpEstablishment,
+        ProcedureKind::PfcpModification,
+        ProcedureKind::ImsRegistration,
+        ProcedureKind::Call,
+    ];
+
+    /// 2.64.0 (contrat cœur 7566091985) — libellé stable, en minuscules,
+    /// celui que `/sessions/filter` attend dans `procedures[].name`.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            ProcedureKind::Registration { initial: true } => "registration-initial",
+            ProcedureKind::Registration { initial: false } => "registration-other",
+            ProcedureKind::ServiceRequest => "service-request",
+            ProcedureKind::Ics5g => "ics-5g",
+            ProcedureKind::PduSession => "pdu-session",
+            ProcedureKind::Attach => "attach",
+            ProcedureKind::IcsLte => "ics-lte",
+            ProcedureKind::ErabSetup => "erab-setup",
+            ProcedureKind::Call => "call",
+            ProcedureKind::PfcpEstablishment => "pfcp-establishment",
+            ProcedureKind::PfcpModification => "pfcp-modification",
+            ProcedureKind::ImsRegistration => "ims-registration",
+            ProcedureKind::ServiceRequestLte => "service-request-lte",
+            ProcedureKind::Tau => "tau",
+            ProcedureKind::AuthenticationLte => "authentication-lte",
+            ProcedureKind::CreateSession => "create-session",
+            ProcedureKind::HandoverLte => "handover-lte",
+            ProcedureKind::HandoverNr => "handover-nr",
+            ProcedureKind::Deregistration => "deregistration",
+            ProcedureKind::Detach => "detach",
+        }
+    }
+
+    /// 2.64.0 — ancre de sa fiche dans `docs/polaris/procedures.md`.
+    pub(crate) fn doc_anchor(self) -> &'static str {
+        match self {
+            ProcedureKind::Registration { .. } => "registration",
+            other => other.label(),
+        }
+    }
+
+    /// 2.64.0 — la procédure d'un libellé exact (minuscules).
+    pub(crate) fn from_label(label: &str) -> Option<ProcedureKind> {
+        ProcedureKind::ALL.into_iter().find(|kind| kind.label() == label)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -627,6 +701,10 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     // Response ferme la plus récente (relecture CLAUDE1 7415986198 §1).
     let mut nas5g_open: Vec<usize> = Vec::new();
     let mut nas_lte_open: Vec<usize> = Vec::new();
+    // 2.64.0 — Deregistration (5GMM) et Detach (EMM), listes à part : l'ICS
+    // Response ne ferme jamais ces tentatives.
+    let mut deregistration_open: Vec<usize> = Vec::new();
+    let mut detach_open: Vec<usize> = Vec::new();
     let mut ics5g_open: Vec<usize> = Vec::new();
     let mut ics_lte_open: Vec<usize> = Vec::new();
     let mut erab_open: Vec<usize> = Vec::new();
@@ -738,7 +816,27 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 }
             }
         }
+        // 2.64.0 (cœur 7566121377) — Deregistration 5GMM, UE ou réseau.
+        if has_part(event, "Deregistration Request") && is_5g_plane(event) && first_time(event, "deregistration") {
+            let attempt = open(&mut ledger, ProcedureKind::Deregistration, at);
+            deregistration_open.push(attempt);
+        }
+        if has_part(event, "Deregistration Accept") && is_5g_plane(event) && first_time(event, "deregistration-accept") {
+            if let Some(attempt) = deregistration_open.pop() {
+                close(&mut ledger, attempt, Outcome::Success, at);
+            }
+        }
         // --- NAS EMM ----------------------------------------------------
+        // 2.64.0 — Detach EMM.
+        if has_part(event, "Detach Request") && !is_5g_plane(event) && first_time(event, "detach") {
+            let attempt = open(&mut ledger, ProcedureKind::Detach, at);
+            detach_open.push(attempt);
+        }
+        if has_part(event, "Detach Accept") && !is_5g_plane(event) && first_time(event, "detach-accept") {
+            if let Some(attempt) = detach_open.pop() {
+                close(&mut ledger, attempt, Outcome::Success, at);
+            }
+        }
         if has_part(event, "Attach Request") && first_time(event, "attach") {
             let attempt = open(&mut ledger, ProcedureKind::Attach, at);
             nas_lte_open.push(attempt);
@@ -1385,6 +1483,29 @@ pub(crate) mod tests {
     fn ngap_cause(value: u8) -> Value {
         json!([{"id": 15, "name": "Cause",
                 "value": format!("cause_category=radio_network,cause_value={value}")}])
+    }
+
+    /// 2.64.0 (cœur 7566121377) — Deregistration et Detach : la Request
+    /// ouvre, l'Accept ferme en succès ; sans Accept, en attente ; l'ICS
+    /// Response ne les ferme pas ; les libellés sont stables et uniques.
+    #[test]
+    fn deregistration_and_detach_open_on_request_and_close_on_accept_2_64_0() {
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "NAS-5GS", "Deregistration Request", json!([])),
+            ev(2 * SECOND, 2, "NGAP", "InitialContextSetupResponse", json!([])),
+            ev(3 * SECOND, 3, "NAS-5GS", "Deregistration Accept", json!([])),
+            ev(4 * SECOND, 4, "NAS-EPS-MM", "Detach Request", json!([])),
+            ev(5 * SECOND, 5, "NAS-EPS-MM", "Detach Accept", json!([])),
+            ev(6 * SECOND, 6, "NAS-EPS-MM", "Detach Request", json!([])),
+        ]);
+        assert_eq!(outcomes_of(&ledger, ProcedureKind::Deregistration), vec![Outcome::Success]);
+        assert_eq!(outcomes_of(&ledger, ProcedureKind::Detach), vec![Outcome::Success, Outcome::Pending]);
+        let labels: BTreeSet<&str> = ProcedureKind::ALL.iter().map(|kind| kind.label()).collect();
+        assert_eq!(labels.len(), ProcedureKind::ALL.len(), "labels are unique");
+        for kind in ProcedureKind::ALL {
+            assert_eq!(ProcedureKind::from_label(kind.label()), Some(kind));
+            assert_eq!(kind.label(), kind.label().to_ascii_lowercase());
+        }
     }
 
     fn outcomes_of(ledger: &ProcedureLedger, kind: ProcedureKind) -> Vec<Outcome> {

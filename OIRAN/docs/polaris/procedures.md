@@ -68,6 +68,15 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
 
 ## Procédures LTE
 
+<a id="deregistration"></a>
+### Deregistration (5GMM)
+
+- **Depuis l'Analyzer 2.64.0.** Libellé du critère : `deregistration`.
+- **Ouverture :** `Deregistration Request` sur le plan 5G (UE ou réseau).
+- **Succès :** `Deregistration Accept`, qui ferme la tentative Deregistration la plus récente.
+- **Échec :** aucun cas d'échec n'est défini. Sans Accept, la tentative reste **en attente**, hors dénominateur.
+- **Appariement :** liste propre à la Deregistration ; l'ICS Response ne la ferme jamais.
+
 <a id="attach"></a>
 ### Attach
 
@@ -104,6 +113,15 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
 - **Ouverture :** `Tracking Area Update Request`, hors plan 5G (l. 769-773).
 - **Succès :** `Tracking Area Update Accept`. **Échec :** `Tracking Area Update Reject` (l. 774-791).
 - **Accept chiffré :** un Accept que l'Analyzer ne peut pas lire laisse la tentative **en attente**, hors dénominateur.
+
+<a id="detach"></a>
+### Detach (EMM)
+
+- **Depuis l'Analyzer 2.64.0.** Libellé du critère : `detach`.
+- **Ouverture :** `Detach Request`, hors plan 5G (UE ou réseau).
+- **Succès :** `Detach Accept`, qui ferme la tentative Detach la plus récente.
+- **Échec :** aucun cas d'échec n'est défini. Sans Accept, la tentative reste **en attente**, hors dénominateur.
+- **Appariement :** liste propre au Detach ; l'ICS Response ne la ferme jamais.
 
 <a id="authentication-lte"></a>
 ### Authentification (EPS)

@@ -157,6 +157,9 @@ struct Inner {
     cold_window_open: std::sync::atomic::AtomicBool,
     /// 2.60.1 — une requête `/packets` en cours.
     packets_in_flight: std::sync::atomic::AtomicBool,
+    /// 2.64.0 — `available_procedures` de la génération READY (clé : adresse
+    /// de son `Arc`), calculé une fois par génération.
+    available_procedures_cache: std::sync::Mutex<Option<(usize, Arc<Value>)>>,
     /// 2.60.3 — index de paquets de la génération courante.
     packet_index_generation: std::sync::RwLock<Option<Arc<PacketIndexGeneration>>>,
     /// 2.60.3 — entrées par session, réutilisées si le callflow n'a pas changé.
@@ -1044,6 +1047,7 @@ impl AppState {
                 cell_reference_store,
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
                 packets_in_flight: std::sync::atomic::AtomicBool::new(false),
+                available_procedures_cache: std::sync::Mutex::new(None),
                 packet_index_generation: std::sync::RwLock::new(None),
                 packet_session_cache: std::sync::Mutex::new(HashMap::new()),
                 catalog_generation: std::sync::RwLock::new(None),
@@ -1193,6 +1197,7 @@ impl AppState {
                 cell_reference_store,
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
                 packets_in_flight: std::sync::atomic::AtomicBool::new(false),
+                available_procedures_cache: std::sync::Mutex::new(None),
                 packet_index_generation: std::sync::RwLock::new(None),
                 packet_session_cache: std::sync::Mutex::new(HashMap::new()),
                 catalog_generation: std::sync::RwLock::new(None),
@@ -1493,6 +1498,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/kpi/dimensions/values", get(kpi_dimension_values_route))
         .route("/kpi/catalog", get(kpi_catalog_route))
         .route("/sessions/available_causes", get(sessions_available_causes))
+        .route("/sessions/available_procedures", get(sessions_available_procedures))
         // 2.19.0 — catalog + columns (ANR1 p900 2.7.0 en dépend).
         .route("/sessions/catalog", get(sessions_catalog))
         // 2.19.1 — explorateur de protocoles.
@@ -8655,10 +8661,76 @@ async fn sessions_available_causes(State(state): State<AppState>) -> Response {
     ok(serde_json::json!({ "causes": causes })).into_response()
 }
 
+/// 2.64.0 — `name` = libellé exact de `GET /sessions/available_procedures`
+/// (minuscules) ; `outcome` : `success`, `failure`, `any` ou absent (= toutes).
+/// 2.64.0 (cœur OIRAN-POLARIS #14 7565844075, 7566121377) — procédures vues
+/// dans la génération READY, avec leur nombre de sessions ; mises en cache par
+/// génération. 503 `SESSION_FILTER_CACHE_WARMING` comme `/sessions/filter`.
+async fn sessions_available_procedures(State(state): State<AppState>) -> Response {
+    tokio::task::spawn_blocking(move || {
+        let enforced = state
+            .inner
+            .session_filter_cache_readiness
+            .lock()
+            .map(|readiness| readiness.enforced)
+            .unwrap_or(false);
+        let generation: Option<Arc<FilterGeneration>> =
+            state.inner.generation_slot.read().ok().and_then(|slot| slot.clone());
+        let body = match generation {
+            Some(generation) => {
+                let key = Arc::as_ptr(&generation) as usize;
+                let mut cache = state.inner.available_procedures_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                match cache.as_ref() {
+                    Some((cached, body)) if *cached == key => body.clone(),
+                    _ => {
+                        let body = Arc::new(json!({"procedures": generation.filter_index.available_procedures()}));
+                        *cache = Some((key, body.clone()));
+                        body
+                    }
+                }
+            }
+            None if enforced => {
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "SESSION_FILTER_CACHE_WARMING",
+                    "no READY generation yet; publication prewarm in progress",
+                );
+            }
+            None => {
+                state.refresh_session_filter_index();
+                let procedures = state
+                    .inner
+                    .session_filter_index
+                    .read()
+                    .map(|index| index.available_procedures())
+                    .unwrap_or_default();
+                Arc::new(json!({"procedures": procedures}))
+            }
+        };
+        ok((*body).clone()).into_response()
+    })
+    .await
+    .unwrap_or_else(|_| {
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "AVAILABLE_PROCEDURES_FAILED", "handler panicked")
+    })
+}
+
+#[derive(Deserialize, Default)]
+struct SessionsFilterProcedure {
+    name: String,
+    #[serde(default)]
+    outcome: Option<String>,
+}
+
 #[derive(Deserialize, Default)]
 struct SessionsFilterRequest {
     #[serde(default)]
     messages: Vec<SessionsFilterMessage>,
+    /// 2.64.0 (contrat cœur OIRAN-POLARIS #14 7566091985) — critère
+    /// Procédure : `[{name, outcome?}]`, OU entre les entrées, ET avec les
+    /// autres familles.
+    #[serde(default)]
+    procedures: Vec<SessionsFilterProcedure>,
     #[serde(default)]
     causes: Vec<SessionsFilterCause>,
     #[serde(default)]
@@ -9217,6 +9289,32 @@ fn sessions_filter_blocking(
     // packet_number min sur ce capture_id).
     use session_filters::SessionKey;
 
+    // 2.64.0 — valide `procedures` tôt : libellé inconnu → 400
+    // `UNKNOWN_PROCEDURE`, issue inconnue → 400 `INVALID_PROCEDURE_OUTCOME`.
+    let mut procedure_criteria = Vec::with_capacity(request.procedures.len());
+    for criterion in &request.procedures {
+        let Some(kind) = procedure_kpis::ProcedureKind::from_label(&criterion.name) else {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "UNKNOWN_PROCEDURE",
+                "unknown procedure name; see /api/v1/sessions/available_procedures",
+            );
+        };
+        let outcome = match criterion.outcome.as_deref() {
+            None | Some("any") => None,
+            Some("success") => Some(procedure_kpis::Outcome::Success),
+            Some("failure") => Some(procedure_kpis::Outcome::Failure),
+            Some(_) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_PROCEDURE_OUTCOME",
+                    "outcome must be success, failure or any",
+                );
+            }
+        };
+        procedure_criteria.push((kind, outcome));
+    }
+
     let (matching_keys, sorted_keys) = {
         let fallback_guard;
         let index = match generation.as_ref() {
@@ -9240,7 +9338,10 @@ fn sessions_filter_blocking(
                 .into_iter()
                 .collect::<Vec<_>>()
         };
-        let keys: BTreeMap<_, _> = matching.into_iter().filter_map(|key| {
+        // 2.64.0 — critère Procédure, ET avec les autres familles.
+        let keys: BTreeMap<_, _> = matching.into_iter().filter(|key| {
+            index.procedures_match(key, &procedure_criteria)
+        }).filter_map(|key| {
             index.pagination_key(key).map(|(capture, seq, session, dataset)| (
                 key.clone(), (capture.to_owned(), seq, session.to_owned(), dataset.to_owned()),
             ))
@@ -32836,6 +32937,143 @@ mod tests {
             "the memory lock is free after the import"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.64.0 (cœur OIRAN-POLARIS #14 7565844075, 7566091985, 7566121377) —
+    /// sémantique du critère Procédure sur l'index : X → sessions qui ont une
+    /// tentative de X ; X + `failure` → celles dont X a échoué ; OU entre
+    /// critères ; aucun critère → toutes.
+    #[test]
+    fn procedure_criterion_selects_attempts_and_outcomes_2_64_0() {
+        use procedure_kpis::tests::{ev, registration_type, SECOND};
+        use procedure_kpis::{Outcome, ProcedureKind};
+        let fixture = state();
+        let base = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let flow = |session: &str, events: Vec<callflow_schema::CallFlowEvent>| {
+            let mut flow = base.clone();
+            flow.session_id = session.into();
+            flow.events = events;
+            flow
+        };
+        let accepted = flow("s-accepted", vec![
+            ev(SECOND, 1, "NAS-5GS", "Registration Request", registration_type(1)),
+            ev(2 * SECOND, 2, "NAS-5GS", "Registration Accept", json!([])),
+        ]);
+        let rejected = flow("s-rejected", vec![
+            ev(SECOND, 1, "NAS-5GS", "Registration Request", registration_type(1)),
+            ev(2 * SECOND, 2, "NAS-5GS", "Registration Reject", json!([])),
+        ]);
+        let detached = flow("s-detached", vec![
+            ev(SECOND, 1, "NAS-EPS-MM", "Detach Request", json!([])),
+            ev(2 * SECOND, 2, "NAS-EPS-MM", "Detach Accept", json!([])),
+        ]);
+        let index = session_filters::SessionFilterIndex::from_flows("ds", [&accepted, &rejected, &detached]);
+        let select = |criteria: &[(ProcedureKind, Option<Outcome>)]| -> BTreeSet<String> {
+            index
+                .matching_keys(&[], &[], false, None)
+                .into_iter()
+                .filter(|key| index.procedures_match(key, criteria))
+                .map(|key| key.1.clone())
+                .collect()
+        };
+        let initial = ProcedureKind::Registration { initial: true };
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(select(&[(initial, None)]), names(&["s-accepted", "s-rejected"]));
+        assert_eq!(select(&[(initial, Some(Outcome::Failure))]), names(&["s-rejected"]));
+        assert_eq!(select(&[(initial, Some(Outcome::Success))]), names(&["s-accepted"]));
+        assert_eq!(select(&[(ProcedureKind::Detach, None)]), names(&["s-detached"]));
+        assert_eq!(
+            select(&[(initial, Some(Outcome::Failure)), (ProcedureKind::Detach, None)]),
+            names(&["s-rejected", "s-detached"]),
+            "OR between criteria"
+        );
+        assert_eq!(select(&[]), names(&["s-accepted", "s-rejected", "s-detached"]));
+        let available = index.available_procedures();
+        let registration = available.iter().find(|item| item["name"] == "registration-initial").unwrap();
+        assert_eq!(registration["session_count"], 2);
+        assert_eq!(registration["success_session_count"], 1);
+        assert_eq!(registration["failure_session_count"], 1);
+        assert_eq!(registration["doc_anchor"], "registration");
+        assert!(available.iter().all(|item| item["session_count"].as_u64().unwrap() > 0), "only seen procedures");
+    }
+
+    /// 2.64.0 — par le vrai routeur : `available_procedures` et
+    /// `/sessions/filter` comptent pareil (toutes, `success`, `failure`) ;
+    /// `any` = absent ; 400 sur un nom ou une issue inconnus ; sans
+    /// `procedures`, la réponse ne change pas ; ET avec `causes`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_filter_procedures_contract_2_64_0() {
+        let app = router(state(), None);
+        let post = |body: Value| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/v1/sessions/filter")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                (response.status(), json_body(response).await)
+            }
+        };
+        let available = json_body(
+            app.clone()
+                .oneshot(Request::builder().uri("/api/v1/sessions/available_procedures").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let procedures = available["data"]["procedures"].as_array().unwrap().clone();
+        assert!(!procedures.is_empty(), "the reference dataset has procedures");
+        for item in &procedures {
+            let name = item["name"].as_str().unwrap();
+            for (outcome, count) in [(None, "session_count"), (Some("success"), "success_session_count"), (Some("failure"), "failure_session_count")] {
+                let mut criterion = json!({"name": name});
+                if let Some(outcome) = outcome {
+                    criterion["outcome"] = json!(outcome);
+                }
+                let (status, body) = post(json!({"procedures": [criterion], "limit": 0})).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(body["meta"]["total"], item[count], "{name} {outcome:?}");
+            }
+            let (_, any) = post(json!({"procedures": [{"name": name, "outcome": "any"}], "limit": 0})).await;
+            assert_eq!(any["meta"]["total"], item["session_count"], "{name} any = absent");
+        }
+        let (status, body) = post(json!({"procedures": [{"name": procedures[0]["name"], "outcome": "maybe"}]})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "INVALID_PROCEDURE_OUTCOME");
+        let (status, body) = post(json!({"procedures": [{"name": "Registration"}]})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "UNKNOWN_PROCEDURE");
+        // Sans `procedures` : réponse inchangée.
+        let (_, without) = post(json!({"limit": 100})).await;
+        let (_, empty) = post(json!({"limit": 100, "procedures": []})).await;
+        assert_eq!(without, empty);
+        // ET avec `causes`.
+        let causes = json_body(
+            app.clone()
+                .oneshot(Request::builder().uri("/api/v1/sessions/available_causes").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let ids = |body: &Value| -> BTreeSet<String> {
+            body["data"].as_array().unwrap().iter().map(|row| format!("{}/{}", row["dataset_id"], row["session_id"])).collect()
+        };
+        if let Some(cause) = causes["data"]["causes"].as_array().and_then(|list| list.first()).cloned() {
+            let cause = json!({"domain": cause["domain"], "value": cause["value"]});
+            let name = procedures[0]["name"].clone();
+            let (_, by_procedure) = post(json!({"limit": 100, "procedures": [{"name": name}]})).await;
+            let (_, by_cause) = post(json!({"limit": 100, "causes": [cause]})).await;
+            let (_, both) = post(json!({"limit": 100, "procedures": [{"name": name}], "causes": [cause]})).await;
+            let expected: BTreeSet<String> = ids(&by_procedure).intersection(&ids(&by_cause)).cloned().collect();
+            assert_eq!(ids(&both), expected, "procedures AND causes");
+        }
     }
 
     /// 2.63.3 (cœur OIRAN-POLARIS #14 7566221809, 7566279171) — par le vrai

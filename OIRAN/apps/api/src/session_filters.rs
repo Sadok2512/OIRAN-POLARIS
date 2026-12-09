@@ -670,6 +670,69 @@ impl SessionFilterIndex {
             .collect()
     }
 
+    /// 2.64.0 (cœur OIRAN-POLARIS #14 7565844075, contrat 7566091985,
+    /// 7566121377) — critère Procédure, lu sur le registre de la génération
+    /// (`ProcedureLedger`), jamais sur `procedure_group`. OU entre les
+    /// critères ; une session répond si elle a une tentative de la
+    /// procédure, avec l'issue demandée (`None` = toutes, `Pending` et
+    /// `Excluded` compris).
+    pub fn procedures_match(
+        &self,
+        key: &SessionKey,
+        criteria: &[(crate::procedure_kpis::ProcedureKind, Option<crate::procedure_kpis::Outcome>)],
+    ) -> bool {
+        if criteria.is_empty() {
+            return true;
+        }
+        let Some(entry) = self.sessions.get(key) else {
+            return false;
+        };
+        criteria.iter().any(|(kind, outcome)| {
+            entry
+                .procedures
+                .attempts
+                .iter()
+                .any(|attempt| attempt.kind == *kind && outcome.is_none_or(|wanted| attempt.outcome == wanted))
+        })
+    }
+
+    /// 2.64.0 — procédures vues dans l'index, avec leur nombre de sessions
+    /// (au moins une tentative), réussies et en échec. Ordre de
+    /// `ProcedureKind::ALL` ; une procédure jamais vue n'apparaît pas.
+    pub fn available_procedures(&self) -> Vec<Value> {
+        use crate::procedure_kpis::{Outcome, ProcedureKind};
+        let mut counts = vec![(0usize, 0usize, 0usize); ProcedureKind::ALL.len()];
+        for entry in self.sessions.values() {
+            for (slot, kind) in ProcedureKind::ALL.iter().enumerate() {
+                let mut seen = false;
+                let mut success = false;
+                let mut failure = false;
+                for attempt in entry.procedures.attempts.iter().filter(|attempt| attempt.kind == *kind) {
+                    seen = true;
+                    success |= attempt.outcome == Outcome::Success;
+                    failure |= attempt.outcome == Outcome::Failure;
+                }
+                counts[slot].0 += usize::from(seen);
+                counts[slot].1 += usize::from(success);
+                counts[slot].2 += usize::from(failure);
+            }
+        }
+        ProcedureKind::ALL
+            .iter()
+            .zip(counts)
+            .filter(|(_, (sessions, _, _))| *sessions > 0)
+            .map(|(kind, (sessions, success, failure))| {
+                serde_json::json!({
+                    "name": kind.label(),
+                    "doc_anchor": kind.doc_anchor(),
+                    "session_count": sessions,
+                    "success_session_count": success,
+                    "failure_session_count": failure,
+                })
+            })
+            .collect()
+    }
+
     /// Agrégat des causes réellement présentes avec compteur de
     /// sessions touchées. Jamais d'identité en clair dans la réponse.
     pub fn available_causes(&self) -> Vec<Value> {

@@ -16,11 +16,12 @@ Cette page décrit les critères de `POST /api/v1/sessions/filter` : ce que chaq
 <a id="procedure"></a>
 ## Procédure
 
-- **Dans la version décrite :** **aucun critère Procédure.** `SessionsFilterRequest` ne porte pas de champ `procedures`.
-- **Prévu en Analyzer 2.64.0** (cœur OIRAN-POLARIS #14 7566091985, 7566121377) :
-  - `procedures: [{ "name": "<procédure>", "outcome": "success" | "failure" }]`, où `outcome` absent (ou `"any"`) veut dire « toutes les issues » ;
-  - le filtre s'appuie sur le **registre des procédures** (`ProcedureLedger`), jamais sur le libellé grossier `procedure_group` ;
-  - `GET /sessions/available_procedures` donne la liste des noms acceptés.
+- **Depuis l'Analyzer 2.64.0** (cœur OIRAN-POLARIS #14 7566091985, 7566121377) : `procedures: [{ "name": "<procédure>", "outcome": "success" | "failure" | "any" }]`.
+  - `name` est le libellé exact, en minuscules, renvoyé par `GET /sessions/available_procedures` (`registration-initial`, `registration-other`, `service-request`, `ics-5g`, `pdu-session`, `handover-nr`, `deregistration`, `attach`, `service-request-lte`, `ics-lte`, `erab-setup`, `tau`, `authentication-lte`, `create-session`, `handover-lte`, `detach`, `pfcp-establishment`, `pfcp-modification`, `ims-registration`, `call`). Un nom inconnu donne 400 `UNKNOWN_PROCEDURE`.
+  - `outcome` absent ou `"any"` : toute session qui a **au moins une tentative** de la procédure, quelle qu'en soit l'issue (en attente et exclue comprises). `"success"` : au moins une tentative réussie. `"failure"` : au moins une tentative en échec. Toute autre valeur donne 400 `INVALID_PROCEDURE_OUTCOME`.
+  - **OU** entre les entrées de `procedures`, **ET** avec les autres familles (messages, causes, identité, `failures_only`…).
+  - Le filtre lit le **registre des procédures** de la génération (`ProcedureLedger`, `SessionFilterIndex::procedures_match`), jamais le libellé grossier `procedure_group`.
+- **`GET /sessions/available_procedures`** : les procédures vues dans la génération, dans l'ordre ci-dessus, avec `session_count`, `success_session_count`, `failure_session_count` et `doc_anchor` (l'ancre de leur fiche). Une procédure jamais vue n'y figure pas. La liste est calculée une fois par génération.
 - **Règles de chaque procédure :** voir la page [Procédures](procedures.md).
 
 <a id="resultat"></a>
