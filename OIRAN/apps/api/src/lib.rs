@@ -1647,7 +1647,7 @@ async fn heavy_route_trace_middleware(
     };
     // 2.59.29 — fenêtre froide : la route tient le verrou en lecture (une
     // publication attend sa fin), ou répond 503 si une publication le tient.
-    let _cold_hold = if COLD_WINDOW_ROUTES.contains(&route)
+    let _cold_hold = if false && COLD_WINDOW_ROUTES.contains(&route)
         && state
             .inner
             .cold_window_open
