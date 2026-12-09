@@ -328,6 +328,9 @@ pub struct ApiConfig {
     /// de release, il survit à une pose).
     pub dashboard_store_path: PathBuf,
     pub derived_import_root: PathBuf,
+    /// 2.62.0 (cœur OIRAN-POLARIS #14 7556109550 §2) — racine des jeux
+    /// fictifs (`OIRAN_SYNTHETIC_ROOT`), distincte des captures.
+    pub synthetic_root: PathBuf,
     pub lte_evidence_root: PathBuf,
     pub lte_evidence_bundle_root: PathBuf,
     pub capture_execution_enabled: bool,
@@ -378,6 +381,9 @@ impl ApiConfig {
             derived_import_root: std::env::var_os("OIRAN_DERIVED_IMPORT_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| workspace.join("benchmarks/E2E_002")),
+            synthetic_root: std::env::var_os("OIRAN_SYNTHETIC_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/lib/oiran/synthetic")),
             lte_evidence_root: std::env::var_os("OIRAN_LTE_EVIDENCE_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| workspace.join("runtime/lte-evidence")),
@@ -618,6 +624,11 @@ impl AppState {
                 .clone()
                 .unwrap_or_else(event_schema::PseudonymKey::resolve_default_path),
         )?.with_probe_identity(probe_identity);
+        // 2.62.0 — jeux fictifs : seulement si la racine existe (créée par le
+        // déploiement, `ReadWritePaths`).
+        if config.synthetic_root.is_dir() {
+            capture_manager.set_synthetic_root(config.synthetic_root.clone())?;
+        }
         if config.continuous_import_enabled {
             if config.continuous_native_capture && config.continuous_import_source.is_some() {
                 return Err("native continuous capture cannot also import collector files".into());
@@ -1401,6 +1412,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         )
         .route("/datasets", get(datasets))
         .route("/datasets/import-derived", post(import_derived_dataset))
+        .route("/datasets/synthetic", post(import_synthetic_dataset))
         .route("/lte/evidence/import", post(import_lte_evidence))
         .route("/lte/evidence/:run_id", get(lte_evidence_status))
         .route("/lte/evidence/:run_id/sessions", get(lte_evidence_sessions))
@@ -4343,6 +4355,8 @@ struct ListQuery {
     capture_id: Option<String>,
     event_id: Option<String>,
     packet_number: Option<u64>,
+    /// 2.62.0 — inclure les jeux fictifs (`/sessions`, `/datasets`).
+    include_synthetic: Option<bool>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -4717,6 +4731,22 @@ async fn datasets(
     headers: HeaderMap,
 ) -> Response {
     let mut items = dataset_summary_values(&state);
+    // 2.62.0 — jeux fictifs seulement sur demande, marqués.
+    if query.include_synthetic.unwrap_or(false) {
+        for dataset in state.inner.capture_manager.datasets_with_synthetic(true) {
+            if !dataset.synthetic {
+                continue;
+            }
+            items.push(json!({
+                "dataset_id": dataset.dataset_id,
+                "dataset_kind": "SYNTHETIC",
+                "synthetic": true,
+                "session_count": dataset.session_ids.len(),
+                "event_count": dataset.event_count,
+                "state": dataset.state,
+            }));
+        }
+    }
     if let Some(search) = query.search.as_deref() {
         let search = search.to_ascii_lowercase();
         items.retain(|item| item.to_string().to_ascii_lowercase().contains(&search));
@@ -5038,6 +5068,59 @@ async fn import_derived_dataset(
             &error,
         ),
     }
+}
+
+#[derive(Deserialize)]
+struct SyntheticImportRequest {
+    scenario: String,
+}
+
+/// 2.62.0 (cœur OIRAN-POLARIS #14 7556109550 §2, 7561229206 §2 ; plan
+/// CLAUDE2 7561184603) — importe le scénario fictif déposé dans
+/// `<OIRAN_SYNTHETIC_ROOT>/inbox/<scénario>/` par la chaîne de décodage
+/// réelle, sous le verrou mémoire d'écriture. Refus (422) si une adresse
+/// sort des plages de documentation ; rien n'est alors enregistré.
+async fn import_synthetic_dataset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SyntheticImportRequest>,
+) -> Response {
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    tokio::task::spawn_blocking(move || {
+        let _gate = state.inner.capture_manager.heavy_memory_enter();
+        match state.inner.capture_manager.import_synthetic_dataset(&request.scenario) {
+            Ok(dataset) => (
+                StatusCode::CREATED,
+                ok(json!({
+                    "dataset_id": dataset.dataset_id,
+                    "synthetic": true,
+                    "session_count": dataset.session_ids.len(),
+                    "event_count": dataset.event_count,
+                })),
+            )
+                .into_response(),
+            Err(error) if error.starts_with("SYNTHETIC_IMPORT_REJECTED") => api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "SYNTHETIC_IMPORT_REJECTED",
+                &error,
+            ),
+            Err(error) => api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "SYNTHETIC_IMPORT_FAILED",
+                &error,
+            ),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "SYNTHETIC_IMPORT_TASK_FAILED",
+            "synthetic import failed",
+        )
+    })
 }
 
 async fn import_lte_evidence(
@@ -6229,6 +6312,10 @@ fn live_session_summary(dataset: &live_probe::LiveDataset, flow: &CallFlow) -> V
     add_session_cell(&mut summary, &flow.events);
     add_session_xdr(&mut summary, &flow.events);
     add_session_investigation(&mut summary, &flow.events);
+    // 2.62.0 — une session d'un jeu fictif le dit.
+    if dataset.synthetic {
+        summary["synthetic"] = json!(true);
+    }
     summary
 }
 
@@ -8244,7 +8331,8 @@ fn sessions_blocking_with(
         .manifest
         .get("scenario_id")
         .and_then(Value::as_str);
-    let (live_datasets, lte_sessions) = session_population_sources(state)?;
+    let (live_datasets, lte_sessions) =
+        session_population_sources_with(state, query.include_synthetic.unwrap_or(false))?;
     route_metrics::record(|stats| stats.index_ns += route_metrics::elapsed_ns(stage_started));
     let stage_started = std::time::Instant::now();
     // 2.41.4 (cœur #13 7422135250 §1) — paginer AVANT de décorer : la
@@ -10271,15 +10359,29 @@ fn session_owners_unavailable() -> Response {
 type SessionPopulationSources = (Vec<live_probe::LiveDataset>, Vec<(LteDatasetManifest, Vec<LteSession>)>);
 
 fn session_population_sources(state: &AppState) -> Result<SessionPopulationSources, Response> {
-    read_session_population_sources(&state.inner.capture_manager, &state.inner.lte_evidence_store)
-        .map_err(|_| session_owners_unavailable())
+    session_population_sources_with(state, false)
+}
+
+/// 2.62.0 — la population des sessions, jeux fictifs compris si demandé
+/// (`include_synthetic=true` sur `/sessions`).
+fn session_population_sources_with(
+    state: &AppState,
+    include_synthetic: bool,
+) -> Result<SessionPopulationSources, Response> {
+    read_session_population_sources(
+        &state.inner.capture_manager,
+        &state.inner.lte_evidence_store,
+        include_synthetic,
+    )
+    .map_err(|_| session_owners_unavailable())
 }
 
 fn read_session_population_sources(
     capture_manager: &CaptureManager,
     store: &LteEvidenceStore,
+    include_synthetic: bool,
 ) -> Result<SessionPopulationSources, String> {
-    let live_datasets = capture_manager.datasets();
+    let live_datasets = capture_manager.datasets_with_synthetic(include_synthetic);
     let catalog = store
         .catalog_for_session_ownership()
         .map_err(|_| "session ownership sources are unavailable".to_owned())?;
@@ -10314,7 +10416,7 @@ fn identity_migration_owners<'a>(
     capture_manager: &CaptureManager,
     store: &LteEvidenceStore,
 ) -> Result<BTreeMap<String, String>, String> {
-    let (live, lte) = read_session_population_sources(capture_manager, store)?;
+    let (live, lte) = read_session_population_sources(capture_manager, store, false)?;
     let reference_sessions: Vec<String> = reference_sessions.map(str::to_owned).collect();
     let owners = collect_session_population_owners(
         reference_sessions.iter().map(String::as_str), reference_dataset, &live, &lte,
@@ -31479,6 +31581,124 @@ mod tests {
                 "unexpected key {key}"
             );
         }
+    }
+
+    fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
+        let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/synthetic/5g-service-request");
+        let root = std::env::temp_dir().join(format!(
+            "oiran-synthetic-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let inbox = root.join("inbox/5g-service-request");
+        fs::create_dir_all(&inbox).unwrap();
+        for name in ["N2.pcap", "5g-service-request.expected.json"] {
+            fs::copy(fixture.join(name), inbox.join(name)).unwrap();
+        }
+        root
+    }
+
+    /// 2.62.0 (cœur OIRAN-POLARIS #14 7556109550 §2, 7561229206 §2) — un
+    /// scénario fictif est importé par la chaîne de décodage réelle et marqué
+    /// `synthetic` ; il est EXCLU par défaut de `/sessions` et de `/datasets`,
+    /// et visible avec `include_synthetic=true`, chaque ligne portant
+    /// `synthetic: true`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synthetic_dataset_is_imported_marked_and_excluded_by_default_2_62_0() {
+        let fixture_state = state();
+        let root = synthetic_root_with_fixture_2_62_0("import");
+        let state = fixture_state;
+        state.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+        let dataset = state
+            .inner
+            .capture_manager
+            .import_synthetic_dataset("5g-service-request")
+            .unwrap();
+        assert_eq!(dataset.dataset_id, "SYNTH-5g-service-request");
+        assert!(dataset.synthetic);
+        assert!(!dataset.session_ids.is_empty(), "the fictitious pcap decodes into sessions");
+        assert!(root.join("registry.json").is_file());
+        let app = router(state.clone(), None);
+        let get = |uri: &str| {
+            let app = app.clone();
+            let uri = uri.to_owned();
+            async move {
+                json_body(
+                    app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                        .await
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        let is_synthetic = |row: &Value| row["dataset_id"] == "SYNTH-5g-service-request";
+        let default_rows = get("/api/v1/sessions?page_size=100").await;
+        assert!(
+            !default_rows["data"].as_array().unwrap().iter().any(is_synthetic),
+            "fictitious sessions are excluded by default"
+        );
+        let with_synthetic = get("/api/v1/sessions?page_size=100&include_synthetic=true").await;
+        let synthetic_rows: Vec<&Value> = with_synthetic["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| is_synthetic(row))
+            .collect();
+        assert!(!synthetic_rows.is_empty(), "visible with include_synthetic=true");
+        assert!(synthetic_rows.iter().all(|row| row["synthetic"] == true));
+        assert_eq!(
+            with_synthetic["meta"]["total"].as_u64().unwrap(),
+            default_rows["meta"]["total"].as_u64().unwrap() + synthetic_rows.len() as u64
+        );
+        let datasets = get("/api/v1/datasets?page_size=100").await;
+        assert!(!datasets["data"].as_array().unwrap().iter().any(is_synthetic));
+        let datasets = get("/api/v1/datasets?page_size=100&include_synthetic=true").await;
+        assert!(datasets["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| is_synthetic(item) && item["synthetic"] == true));
+        // Rechargé au démarrage suivant depuis le registre.
+        let restarted = super::tests::state();
+        restarted.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+        assert!(restarted
+            .inner
+            .capture_manager
+            .datasets_with_synthetic(true)
+            .iter()
+            .any(|dataset| dataset.dataset_id == "SYNTH-5g-service-request" && dataset.synthetic));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.62.0 — une adresse IPv4 hors des plages de documentation dans un pcap
+    /// fictif fait REFUSER l'import, et rien n'est enregistré.
+    #[test]
+    fn a_fictitious_pcap_with_a_real_address_is_refused_2_62_0() {
+        let state = state();
+        let root = synthetic_root_with_fixture_2_62_0("refused");
+        let pcap = root.join("inbox/5g-service-request/N2.pcap");
+        let mut bytes = fs::read(&pcap).unwrap();
+        // Trame 1 : en-tête global (24) + en-tête d'enregistrement (16) +
+        // Ethernet (14) + 12 = premier octet de l'adresse source IPv4.
+        bytes[24 + 16 + 14 + 12] = 10;
+        fs::write(&pcap, &bytes).unwrap();
+        state.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+        let error = state
+            .inner
+            .capture_manager
+            .import_synthetic_dataset("5g-service-request")
+            .unwrap_err();
+        assert!(error.starts_with("SYNTHETIC_IMPORT_REJECTED"), "{error}");
+        assert!(!error.contains("10."), "no address echoed: {error}");
+        assert!(state
+            .inner
+            .capture_manager
+            .datasets_with_synthetic(true)
+            .iter()
+            .all(|dataset| !dataset.synthetic));
+        assert!(!root.join("registry.json").exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     /// 2.60.0 (cœur OIRAN-POLARIS #14 7555745590 §A) — `release_cause` est la

@@ -1,0 +1,102 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "causes": [
+      {
+        "count": 4,
+        "domain": "NGAP",
+        "kind": "radioNetwork",
+        "value": "user-inactivity"
+      }
+    ],
+    "gtpu_packets": 0,
+    "handover_count": {
+      "n2": 0,
+      "xn": 0
+    },
+    "n6": {},
+    "nas_messages": {
+      "DL NAS Transport": 2,
+      "PDU Session Establishment Accept": 2,
+      "PDU Session Establishment Request": 2,
+      "Registration Accept": 2,
+      "Registration Complete": 2,
+      "Registration Request": 2,
+      "Service Accept": 2,
+      "Service Request": 2,
+      "UL NAS Transport": 2
+    },
+    "ngap_messages": {
+      "InitialContextSetupRequest": 4,
+      "InitialContextSetupResponse": 4,
+      "InitialUEMessage": 4,
+      "NGSetupRequest": 1,
+      "NGSetupResponse": 1,
+      "PDUSessionResourceSetupRequest": 2,
+      "PDUSessionResourceSetupResponse": 2,
+      "UEContextReleaseCommand": 2,
+      "UEContextReleaseComplete": 2,
+      "UEContextReleaseRequest": 2,
+      "UplinkNASTransport": 4
+    },
+    "procedures": {
+      "pdu_session_establishment": 2,
+      "registration": 2,
+      "service_request": 2,
+      "ue_context_release": 2
+    },
+    "results": {
+      "failure": 0,
+      "success": 2
+    },
+    "sessions": 2,
+    "setup_ms": {
+      "pdu_setup_ms": 120,
+      "registration_setup_ms": 40,
+      "service_request_ms": 30
+    },
+    "ue_count": 2
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "N2"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:12.335000Z",
+      "packet_count": 28,
+      "path": "N2.pcap",
+      "sha256": "3be1630a173bb387e3494c3b6daff549497480630fa27189a11bba9e35536cec",
+      "size_bytes": 4052
+    }
+  ],
+  "generator_version": "0.2.0",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "none (security header 0, null integrity)",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": null,
+    "mean_pdu_setup_ms": 120,
+    "mean_registration_setup_ms": 40,
+    "n6_dl_bytes": 0,
+    "n6_ul_bytes": 0,
+    "pdu_session_success_rate": 1.0,
+    "registration_success_rate": 1.0,
+    "service_request_success_rate": 1.0
+  },
+  "scenario_id": "5g-service-request",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "5G_SA"
+}

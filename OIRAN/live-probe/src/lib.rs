@@ -1198,6 +1198,11 @@ pub struct LiveDataset {
     /// décodeur produit au moins 1 event par segment ingéré.
     #[serde(default)]
     pub zero_event_captures: Vec<String>,
+    /// 0.9.0 (OIRAN 2.62.0, cœur OIRAN-POLARIS #14 7556109550 §2) — jeu
+    /// FICTIF (pcap généré, identités et adresses de documentation) :
+    /// exclu par défaut des vues réelles. Champ additif.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic: bool,
     #[serde(default)]
     pub event_shards: Vec<EventShard>,
     /// Superseded published shards recorded by retention. These are lineage
@@ -1904,6 +1909,9 @@ pub struct CaptureManager {
     /// publié. Il préchauffe les index dépendants avant l'annonce de fin de
     /// cycle et n'est jamais appelé sous le mutex `datasets`.
     dataset_publish_observer: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// 0.9.0 (OIRAN 2.62.0) — racine des jeux fictifs, distincte des
+    /// captures (`OIRAN_SYNTHETIC_ROOT`).
+    synthetic_root: Arc<Mutex<Option<PathBuf>>>,
     #[cfg(test)]
     after_quarantine_insert: Option<Arc<dyn Fn() + Send + Sync>>,
     // 2.7.6: per-deployment HMAC-SHA256 secret. Loaded once from a root-only
@@ -2442,6 +2450,7 @@ impl CaptureManager {
             last_publication_finished_epoch_ms: Arc::new(AtomicU64::new(0)),
             last_publication_cycle_start: Arc::new(Mutex::new(None)),
             dataset_publish_observer: Arc::new(Mutex::new(None)),
+            synthetic_root: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             after_quarantine_insert: None,
             pseudonym_key: Arc::new(pseudonym_key),
@@ -3251,11 +3260,19 @@ impl CaptureManager {
     }
 
     pub fn datasets(&self) -> Vec<LiveDataset> {
+        // 0.9.0 (OIRAN 2.62.0) — les jeux fictifs sont exclus des vues
+        // réelles par défaut ; `datasets_with_synthetic` les inclut.
+        self.datasets_with_synthetic(false)
+    }
+
+    /// 0.9.0 (OIRAN 2.62.0) — tous les jeux, fictifs compris si demandé.
+    pub fn datasets_with_synthetic(&self, include_synthetic: bool) -> Vec<LiveDataset> {
         let observed_epoch_ms = epoch_ms();
         self.datasets
             .lock()
             .unwrap()
             .values()
+            .filter(|dataset| include_synthetic || !dataset.synthetic)
             .cloned()
             .map(|dataset| live_dataset_view(dataset, observed_epoch_ms))
             .collect()
@@ -3436,6 +3453,12 @@ impl CaptureManager {
     }
 
     fn dataset_root_for(&self, stored_dataset_id: &str, capture_id: &str) -> PathBuf {
+        // 0.9.0 (OIRAN 2.62.0) — un jeu fictif vit sous sa propre racine.
+        if stored_dataset_id.starts_with("SYNTH-") {
+            if let Some(root) = self.synthetic_root.lock().unwrap().clone() {
+                return root.join("datasets").join(stored_dataset_id).join("dataset");
+            }
+        }
         if stored_dataset_id.starts_with("derived-") {
             self.root
                 .join("derived-datasets")
@@ -3770,6 +3793,7 @@ impl CaptureManager {
             ),
         ]);
         let dataset = LiveDataset {
+            synthetic: false,
             dataset_id: dataset_id.into(),
             capture_id: manifest.source_capture_id.clone(),
             path: format!("runtime/live-captures/derived-datasets/{dataset_id}/dataset"),
@@ -9958,6 +9982,7 @@ impl CaptureManager {
             .map(|(_, prior)| prior.retention_replacements.clone()).unwrap_or_default();
         retention_replacements.extend(replacements);
         let dataset = LiveDataset {
+            synthetic: false,
             dataset_id,
             capture_id: capture_id.into(),
             path: dataset_path,
@@ -10384,6 +10409,128 @@ impl CaptureManager {
             )?;
         }
         self.register_dataset(dataset.clone(), dataset_dir)
+    }
+
+    /// 0.9.0 (OIRAN 2.62.0) — fixe la racine des jeux fictifs et recharge
+    /// leur registre (`<racine>/registry.json`).
+    pub fn set_synthetic_root(&self, root: PathBuf) -> Result<(), String> {
+        *self.synthetic_root.lock().unwrap() = Some(root.clone());
+        let registry_path = root.join("registry.json");
+        if !registry_path.is_file() {
+            return Ok(());
+        }
+        let registry: Vec<LiveDataset> =
+            serde_json::from_slice(&fs::read(&registry_path).map_err(display_error)?)
+                .map_err(|error| error.to_string())?;
+        for dataset in registry {
+            let dataset_dir = root.join("datasets").join(&dataset.dataset_id).join("dataset");
+            self.register_dataset(dataset, &dataset_dir)?;
+        }
+        Ok(())
+    }
+
+    /// 0.9.0 (OIRAN 2.62.0, cœur OIRAN-POLARIS #14 7556109550 §2, plan
+    /// CLAUDE2 7561184603) — importe le scénario fictif déposé dans
+    /// `<racine>/inbox/<scénario>/` (un pcap par interface, `N2.pcap`…, et
+    /// `<scénario>.expected.json` avec `synthetic: true`) par la chaîne de
+    /// décodage réelle, vers `<racine>/datasets/SYNTH-<scénario>/`. Refus si
+    /// une adresse IPv4 (externe, ou interne d'un G-PDU) sort des plages de
+    /// documentation RFC 5737 : rien n'est alors enregistré.
+    pub fn import_synthetic_dataset(&self, scenario: &str) -> Result<LiveDataset, String> {
+        let root = self
+            .synthetic_root
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("SYNTHETIC_ROOT_NOT_CONFIGURED")?;
+        if scenario.is_empty()
+            || scenario.len() > 64
+            || !scenario
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err("SYNTHETIC_SCENARIO_INVALID".into());
+        }
+        let inbox = root.join("inbox").join(scenario);
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(inbox.join(format!("{scenario}.expected.json")))
+                .map_err(|error| format!("SYNTHETIC_MANIFEST: {error}"))?,
+        )
+        .map_err(|error| format!("SYNTHETIC_MANIFEST_INVALID: {error}"))?;
+        if manifest["synthetic"] != serde_json::Value::Bool(true)
+            || manifest["dataset_prefix"] != "SYNTH-"
+        {
+            return Err("SYNTHETIC_MANIFEST_NOT_SYNTHETIC".into());
+        }
+        let dataset_id = format!("SYNTH-{scenario}");
+        if self.datasets.lock().unwrap().contains_key(&dataset_id) {
+            return Err("SYNTHETIC_DATASET_EXISTS".into());
+        }
+        let known = import_interface_specs();
+        let mut interfaces = Vec::new();
+        let base = root.join("datasets").join(&dataset_id);
+        let pcap_dir = base.join("pcap");
+        let mut copies = Vec::new();
+        for file in manifest["files"].as_array().into_iter().flatten() {
+            let name = file["path"].as_str().unwrap_or_default();
+            let file_name = Path::new(name)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or("SYNTHETIC_FILE_INVALID")?;
+            let interface = file["interfaces"]
+                .as_array()
+                .and_then(|list| (list.len() == 1).then(|| list[0].as_str()).flatten())
+                .ok_or("SYNTHETIC_FILE_NEEDS_ONE_INTERFACE")?;
+            if file_name != format!("{interface}.pcap") {
+                return Err("SYNTHETIC_FILE_NAME_MUST_BE_INTERFACE_PCAP".into());
+            }
+            let spec = known
+                .iter()
+                .find(|spec| spec.interface == interface)
+                .ok_or("SYNTHETIC_INTERFACE_UNKNOWN")?;
+            let bytes = fs::read(inbox.join(file_name))
+                .map_err(|error| format!("SYNTHETIC_PCAP: {error}"))?;
+            if let Some(violation) = synthetic_pcap_violations(&bytes).into_iter().next() {
+                return Err(format!("SYNTHETIC_IMPORT_REJECTED: {file_name}: {violation}"));
+            }
+            interfaces.push(spec.clone());
+            copies.push((file_name.to_owned(), bytes));
+        }
+        if interfaces.is_empty() {
+            return Err("SYNTHETIC_MANIFEST_HAS_NO_FILE".into());
+        }
+        fs::create_dir_all(&pcap_dir).map_err(display_error)?;
+        for (file_name, bytes) in &copies {
+            fs::write(pcap_dir.join(file_name), bytes).map_err(display_error)?;
+        }
+        let dataset_dir = base.join("dataset");
+        let mut dataset = self.process_capture_into(
+            &dataset_id,
+            dataset_id.clone(),
+            &pcap_dir,
+            &dataset_dir,
+            format!("synthetic/datasets/{dataset_id}/dataset"),
+            &interfaces,
+        )?;
+        dataset.synthetic = true;
+        let registry_path = root.join("registry.json");
+        let mut registry = if registry_path.is_file() {
+            serde_json::from_slice::<Vec<LiveDataset>>(
+                &fs::read(&registry_path).map_err(display_error)?,
+            )
+            .map_err(|error| error.to_string())?
+        } else {
+            Vec::new()
+        };
+        registry.retain(|entry| entry.dataset_id != dataset.dataset_id);
+        registry.push(dataset.clone());
+        registry.sort_by(|left, right| left.dataset_id.cmp(&right.dataset_id));
+        atomic_write(
+            &registry_path,
+            &serde_json::to_vec_pretty(&registry).map_err(|error| error.to_string())?,
+        )?;
+        self.register_dataset(dataset.clone(), &dataset_dir)?;
+        Ok(dataset)
     }
 
     fn load_derived_registry(&self) -> Result<(), String> {
@@ -15930,6 +16077,93 @@ fn decoded_spool_rewind(spool: &mut BufWriter<std::fs::File>, mark: u64) -> Resu
     Ok(())
 }
 
+/// 0.9.0 (OIRAN 2.62.0) — adresses d'un pcap fictif : toute IPv4 hors des
+/// plages de documentation RFC 5737 (192.0.2.0/24, 198.51.100.0/24,
+/// 203.0.113.0/24), en en-tête externe ou dans le paquet interne d'un G-PDU
+/// (port 2152, drapeaux E/S/PN et chaîne d'extensions lus), est une
+/// violation ; un paquet interne non IPv4, ou une trame non Ethernet/IPv4,
+/// aussi. Libpcap classique seulement.
+pub fn synthetic_pcap_violations(data: &[u8]) -> Vec<String> {
+    fn documentation(address: &[u8]) -> bool {
+        matches!(address, [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _])
+    }
+    let mut violations = Vec::new();
+    let little = match data.get(0..4) {
+        Some([0xd4, 0xc3, 0xb2, 0xa1]) => true,
+        Some([0xa1, 0xb2, 0xc3, 0xd4]) => false,
+        _ => return vec!["not a classic libpcap file".into()],
+    };
+    let u32_at = |offset: usize| -> Option<u32> {
+        let bytes: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+        Some(if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+    };
+    let mut offset = 24usize;
+    let mut frame = 0usize;
+    while offset + 16 <= data.len() {
+        frame += 1;
+        let Some(included) = u32_at(offset + 8).map(|value| value as usize) else {
+            break;
+        };
+        let start = offset + 16;
+        let Some(packet) = data.get(start..start + included) else {
+            violations.push(format!("frame {frame}: truncated"));
+            break;
+        };
+        offset = start + included;
+        if packet.len() < 34 || packet[12..14] != [0x08, 0x00] {
+            violations.push(format!("frame {frame}: not Ethernet/IPv4"));
+            continue;
+        }
+        let ip = &packet[14..];
+        if !documentation(&ip[12..16]) || !documentation(&ip[16..20]) {
+            violations.push(format!("frame {frame}: IPv4 outside RFC 5737"));
+        }
+        let header = usize::from(ip[0] & 0x0f) * 4;
+        if ip[9] != 17 || ip.len() < header + 8 {
+            continue;
+        }
+        let udp = &ip[header..];
+        if u16::from_be_bytes([udp[2], udp[3]]) != 2152 {
+            continue;
+        }
+        let gtp = &udp[8..];
+        if gtp.len() < 8 || gtp[0] >> 5 != 1 || gtp[1] != 0xff {
+            continue;
+        }
+        let mut cursor = 8usize;
+        if gtp[0] & 0x07 != 0 {
+            if gtp.len() < 12 {
+                violations.push(format!("frame {frame}: truncated GTP-U"));
+                continue;
+            }
+            let mut next = gtp[11];
+            cursor = 12;
+            while gtp[0] & 0x04 != 0 && next != 0 {
+                let Some(&units) = gtp.get(cursor) else {
+                    violations.push(format!("frame {frame}: truncated GTP-U extension"));
+                    break;
+                };
+                let length = usize::from(units) * 4;
+                if length == 0 || cursor + length > gtp.len() {
+                    violations.push(format!("frame {frame}: malformed GTP-U extension"));
+                    break;
+                }
+                next = gtp[cursor + length - 1];
+                cursor += length;
+            }
+        }
+        match gtp.get(cursor..) {
+            Some(inner) if inner.len() >= 20 && inner[0] >> 4 == 4 => {
+                if !documentation(&inner[12..16]) || !documentation(&inner[16..20]) {
+                    violations.push(format!("frame {frame}: inner IPv4 outside RFC 5737"));
+                }
+            }
+            _ => violations.push(format!("frame {frame}: G-PDU inner packet is not IPv4")),
+        }
+    }
+    violations
+}
+
 fn capture_files_for(directory: &Path, interface: &str) -> Vec<PathBuf> {
     capture_files(directory)
         .into_iter()
@@ -20562,6 +20796,7 @@ mod tests {
         manager.datasets.lock().unwrap().insert(
             CONTINUOUS_DATASET_ID.into(),
             LiveDataset {
+                synthetic: false,
                 dataset_id: CONTINUOUS_DATASET_ID.into(),
                 capture_id: CONTINUOUS_CAPTURE_ID.into(),
                 path: "runtime/live-captures/continuous-lab-import/dataset".into(),
@@ -22965,6 +23200,7 @@ Content-Length: 0\r\n\
         )
         .unwrap();
         let source_dataset = LiveDataset {
+            synthetic: false,
             dataset_id: "dataset-live-derived-source".into(),
             capture_id: capture_id.into(),
             path: "runtime/live-captures/live-derived-source/dataset".into(),
@@ -33721,6 +33957,45 @@ Content-Length: 0\r\n\
     /// 2.59.24 (cœur OIRAN-POLARIS #14 7537246301 §2) — `reset_peak_rss`
     /// ramène `VmHWM` près de la RSS courante : un pic de 256 Mio, rendu,
     /// ne compte plus dans le pic du cycle suivant.
+    /// 0.9.0 (OIRAN 2.62.0) — contrôle des adresses d'un pcap fictif : l'IP
+    /// interne d'un G-PDU est lue après la chaîne d'extensions ; hors RFC
+    /// 5737, ou non IPv4, c'est une violation.
+    #[test]
+    fn synthetic_pcap_checks_the_inner_address_after_gtpu_extensions_0_9_0() {
+        fn frame(inner_source: [u8; 4], inner_version: u8) -> Vec<u8> {
+            let mut gtp = vec![0x34, 0xff, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x85];
+            gtp.extend_from_slice(&[1, 0x10, 0x01, 0]); // PDU Session Container, fin de chaîne
+            let mut inner = vec![0u8; 20];
+            inner[0] = inner_version << 4 | 5;
+            inner[12..16].copy_from_slice(&inner_source);
+            inner[16..20].copy_from_slice(&[203, 0, 113, 200]);
+            gtp.extend_from_slice(&inner);
+            let mut udp = vec![0x08, 0x68, 0x08, 0x68, 0, 0, 0, 0];
+            udp.extend_from_slice(&gtp);
+            let mut ip = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2];
+            ip.extend_from_slice(&udp);
+            let mut ethernet = vec![0u8; 12];
+            ethernet.extend_from_slice(&[0x08, 0x00]);
+            ethernet.extend_from_slice(&ip);
+            let mut pcap = vec![0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 1, 0, 0, 0];
+            let length = (ethernet.len() as u32).to_le_bytes();
+            pcap.extend_from_slice(&[0; 8]);
+            pcap.extend_from_slice(&length);
+            pcap.extend_from_slice(&length);
+            pcap.extend_from_slice(&ethernet);
+            pcap
+        }
+        assert!(synthetic_pcap_violations(&frame([198, 51, 100, 7], 4)).is_empty());
+        assert_eq!(
+            synthetic_pcap_violations(&frame([10, 0, 0, 7], 4)),
+            vec!["frame 1: inner IPv4 outside RFC 5737".to_owned()]
+        );
+        assert_eq!(
+            synthetic_pcap_violations(&frame([198, 51, 100, 7], 6)),
+            vec!["frame 1: G-PDU inner packet is not IPv4".to_owned()]
+        );
+    }
+
     #[test]
     fn the_publication_peak_is_reset_at_each_cycle_2_59_24() {
         fn status_kb(name: &str) -> u64 {

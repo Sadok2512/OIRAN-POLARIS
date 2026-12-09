@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.62.0 / live-probe 0.9.0 — fictitious (synthetic) datasets, minimal (cœur OIRAN-POLARIS #14 7556109550 §2, 7561229206 §2 ; plan CLAUDE2 7561184603 ; generator CLAUDE1 `tools/synthetic-pcap`)
+
+- **Import** `POST /api/v1/datasets/synthetic` (operator + CSRF) `{"scenario": "<name>"}`: reads `<OIRAN_SYNTHETIC_ROOT>/inbox/<scenario>/` (default root `/var/lib/oiran/synthetic`, separate from captures; needs `ReadWritePaths`; files dropped by ANR under LAB_LOCK): `<scenario>.expected.json` with `synthetic: true` and `dataset_prefix: "SYNTH-"`, and one pcap per interface named `<INTERFACE>.pcap` (`files[].interfaces` has exactly one entry). Decoded by the real capture chain (`process_capture_into`) under the memory write lock into `<root>/datasets/SYNTH-<scenario>/`, registered in `<root>/registry.json` and reloaded at start when the root exists.
+- **Refused** (422 `SYNTHETIC_IMPORT_REJECTED`, nothing registered, no address echoed) when any IPv4 — outer header, or inner packet of a G-PDU after the E/S/PN flags and extension chain — lies outside RFC 5737, or a G-PDU inner packet is not IPv4, or a frame is not Ethernet/IPv4 (`live_probe::synthetic_pcap_violations`). IMSI/IMEI checks stay with the generator's `check.py` in this minimal lot.
+- **Marking and default exclusion**: `LiveDataset.synthetic` (additive field, rollback-safe); `CaptureManager::datasets()` excludes synthetic datasets, so every real view, cache, generation and KPI keeps its 2.60.0 population; `datasets_with_synthetic(true)` includes them. `GET /sessions?include_synthetic=true` and `GET /datasets?include_synthetic=true` show them, each session row with `synthetic: true`, the dataset with `dataset_kind: SYNTHETIC`. Callflows of a synthetic session resolve under the synthetic root.
+- Out of this lot (cœur 7561229206): `DELETE /datasets/<id>` (2.62.1); until then, removal by manifest under LAB_LOCK. Web: badge « FICTIF » and the « include synthetic » switch (Lovable).
+- Guards: `synthetic_dataset_is_imported_marked_and_excluded_by_default_2_62_0` (fixture `apps/api/tests/fixtures/synthetic/5g-service-request`, generator 0.2.0 seed 1, 2 UEs), `a_fictitious_pcap_with_a_real_address_is_refused_2_62_0`, `synthetic_pcap_checks_the_inner_address_after_gtpu_extensions_0_9_0` (live-probe).
+
 ## oiran-api 2.60.0 — investigation columns, core and radio, and release cause (cœur OIRAN-POLARIS #14 7551590941 §2, 7555745590 §A ; split 7561229206 ; sources CLAUDE1 7551617187)
 
 - Keys **added** to the session row only (nothing redrawn); each key is written only when its value was seen in an already decoded event, never inferred; existing keys unchanged.
