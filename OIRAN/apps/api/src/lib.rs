@@ -148,6 +148,8 @@ struct Inner {
     cell_reference_join: std::sync::Mutex<
         BTreeMap<cell_reference::NrCellKey, cell_reference::CellReferenceFields>,
     >,
+    /// 2.60.0 — valeurs de colonne par (génération, clé, limite).
+    column_values_cache: std::sync::Mutex<HashMap<(u64, String, Option<usize>), Value>>,
     /// 2.59.29 (cœur OIRAN-POLARIS #14 7553928707 §2, plan CLAUDE2
     /// 7553493514) — « fenêtre froide » : ouverte au démarrage, fermée au
     /// premier `SESSIONS_FILTER_PREWARM_READY` déclenché par une publication
@@ -1011,6 +1013,7 @@ impl AppState {
                 identity_vault,
                 cell_reference_store,
                 cell_reference_join: std::sync::Mutex::new(BTreeMap::new()),
+                column_values_cache: std::sync::Mutex::new(HashMap::new()),
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
@@ -1156,6 +1159,7 @@ impl AppState {
                 identity_vault,
                 cell_reference_store,
                 cell_reference_join: std::sync::Mutex::new(BTreeMap::new()),
+                column_values_cache: std::sync::Mutex::new(HashMap::new()),
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
@@ -1454,6 +1458,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/sessions/catalog/search", get(sessions_catalog_search))
         .route("/sessions/catalog/param", get(sessions_catalog_param))
         .route("/sessions/columns", post(sessions_columns))
+        .route("/sessions/columns/:key/values", get(session_column_values_route))
         .route("/sessions/:id", get(session))
         .route("/sessions/:id/procedures", get(session_procedures))
         .route("/sessions/:id/events", get(session_events))
@@ -1521,6 +1526,7 @@ const HEAVY_UNGATED_ROUTES: &[&str] = &[
     "/sessions/catalog",
     "/sessions/available_causes",
     "/sessions/:id/callflow",
+    "/sessions/columns/:key/values",
     "/subscribers",
     "/subscribers/:pseudo/journey",
     "/kpi/series",
@@ -4338,6 +4344,114 @@ struct ListQuery {
     capture_id: Option<String>,
     event_id: Option<String>,
     packet_number: Option<u64>,
+    /// 2.60.0 — nombre de valeurs de `/sessions/columns/<clé>/values`.
+    limit: Option<usize>,
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7555828271) — filtres par colonne
+    /// `col.<clé>=<valeur>` / `col.<clé>~=<texte>`, lus à part
+    /// (`parse_session_column_filters`).
+    #[serde(skip)]
+    columns: Vec<SessionColumnFilter>,
+    /// 2.60.0 — colonne dont `/sessions/columns/<clé>/values` compte les valeurs.
+    #[serde(skip)]
+    values_column: Option<String>,
+}
+
+/// 2.60.0 (cœur OIRAN-POLARIS #14 7555828271) — un filtre de colonne de la
+/// liste des sessions : égalité exacte, ou « contient » insensible à la casse.
+#[derive(Clone, Debug, PartialEq)]
+struct SessionColumnFilter {
+    key: String,
+    value: String,
+    contains: bool,
+}
+
+/// 2.60.0 — colonnes de la ligne de session filtrables par `col.<clé>` et
+/// listables par `/sessions/columns/<clé>/values`. Ni identité, ni adresse.
+const SESSION_FILTER_COLUMNS: &[&str] = &[
+    "technology", "state", "dataset_kind", "session_type", "result", "failure_step",
+    "failure_causes", "traffic_main", "app_main", "tac", "dnn", "qfi", "cell", "cell_first",
+    "cell_plmn", "core_type", "amf_id", "snssai", "qos", "apn", "ebi", "pdu_session_type",
+    "registration_type", "handover_count", "release_cause", "release_cause_kind", "city",
+    "plaque", "dor", "vendor", "site_type", "arcep_category", "height", "azimuth",
+];
+
+/// 2.60.0 — identités : jamais par `col.`, toujours par le filtre d'identité
+/// de `POST /sessions/filter` (même règle d'affichage), saisie seulement.
+const SESSION_IDENTITY_COLUMNS: &[&str] = &[
+    "imsi", "supi", "suci", "msisdn", "imei", "imeisv", "tmsi", "s_tmsi", "m_tmsi", "guti",
+    "subscriber_pseudonym",
+];
+
+fn parse_session_column_filters(pairs: &[(String, String)]) -> Result<Vec<SessionColumnFilter>, Response> {
+    let mut filters = Vec::new();
+    for (name, value) in pairs {
+        let Some(rest) = name.strip_prefix("col.") else {
+            continue;
+        };
+        let (key, contains) = match rest.strip_suffix('~') {
+            Some(key) => (key, true),
+            None => (rest, false),
+        };
+        session_column_allowed(key)?;
+        filters.push(SessionColumnFilter {
+            key: key.to_owned(),
+            value: value.clone(),
+            contains,
+        });
+    }
+    Ok(filters)
+}
+
+fn session_column_allowed(key: &str) -> Result<(), Response> {
+    if SESSION_IDENTITY_COLUMNS.contains(&key) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "IDENTITY_FILTER_USES_SESSIONS_FILTER",
+            "identity filters go through POST /sessions/filter",
+        ));
+    }
+    if !SESSION_FILTER_COLUMNS.contains(&key) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "UNKNOWN_COLUMN",
+            "unknown session column",
+        ));
+    }
+    Ok(())
+}
+
+/// 2.60.0 — les valeurs comparables d'une colonne d'une ligne : texte tel
+/// quel, nombre en texte, causes d'échec en `domaine:valeur`.
+fn session_column_values(row: &Value, key: &str) -> Vec<String> {
+    match row.get(key) {
+        Some(Value::String(text)) => vec![text.clone()],
+        Some(Value::Number(number)) => vec![number.to_string()],
+        Some(Value::Bool(flag)) => vec![flag.to_string()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text.clone()),
+                Value::Object(_) => Some(format!(
+                    "{}:{}",
+                    item["domain"].as_str()?,
+                    item["value"].as_str()?
+                )),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn session_column_matches(row: &Value, filter: &SessionColumnFilter) -> bool {
+    let needle = filter.value.to_lowercase();
+    session_column_values(row, &filter.key).iter().any(|value| {
+        if filter.contains {
+            value.to_lowercase().contains(&needle)
+        } else {
+            *value == filter.value
+        }
+    })
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -5977,12 +6091,19 @@ fn add_session_investigation(summary: &mut Value, events: &[callflow_schema::Cal
     if handovers > 0 {
         summary["handover_count"] = json!(handovers);
     }
+    // 2.60.0 (cœur OIRAN-POLARIS #14 7555745590 §A) — la dernière cause vue,
+    // échec ou fin normale ; `failure_causes` (échecs seuls) ne change pas.
+    if let Some((domain, value, is_failure)) = session_filters::session_last_cause(events) {
+        summary["release_cause"] = json!(format!("{domain}:{value}"));
+        summary["release_cause_kind"] = json!(if is_failure { "failure" } else { "normal" });
+    }
 }
 
 /// 2.60.0 — clés « cœur » et « radio » ajoutées par le lot A (mesure).
-const INVESTIGATION_ROW_KEYS: [&str; 11] = [
+const INVESTIGATION_ROW_KEYS: [&str; 13] = [
     "core_type", "amf_id", "snssai", "qos", "apn", "ebi", "pdu_session_type",
     "registration_type", "cell_first", "cell_plmn", "handover_count",
+    "release_cause", "release_cause_kind",
 ];
 
 /// 2.60.0 — clé de référentiel de la DERNIÈRE cellule NR d'une ligne
@@ -8173,7 +8294,16 @@ fn cached_live_list_row_base_with(
     Some((summary, events_identities))
 }
 
-async fn sessions(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
+async fn sessions(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Response {
+    let mut query = query;
+    query.columns = match parse_session_column_filters(&pairs) {
+        Ok(columns) => columns,
+        Err(response) => return response,
+    };
     // 2.21.14 (audit handlers #9 6940906119) — ce handler itère
     // `state.inner.capture_manager.datasets()` puis appelle
     // `cached_live_list_row` qui résout chaque `callflow(dataset, session_id)` :
@@ -8230,6 +8360,9 @@ enum SessionsSanitize {
     /// dans `paginated`). Gardé comme oracle des gardes de sortie.
     #[cfg_attr(not(test), allow(dead_code))]
     PopulationTwice,
+    /// 2.60.0 — `/sessions/columns/<clé>/values` : même population et mêmes
+    /// filtres que la page, valeurs distinctes de la colonne comptées.
+    ColumnValues,
 }
 
 #[cfg(test)]
@@ -8483,6 +8616,11 @@ fn sessions_blocking_with(
                 .unwrap_or(false)
         });
     }
+    // 2.60.0 (cœur OIRAN-POLARIS #14 7555828271) — filtres par colonne, sur
+    // toute la population, ET entre colonnes.
+    for filter in &query.columns {
+        items.retain(|(item, _)| session_column_matches(item, filter));
+    }
     // Même comparaison que `sort_values` (tri stable, puis inversion).
     items.sort_by(|(a, _), (b, _)| {
         a.get(sort_field)
@@ -8515,6 +8653,33 @@ fn sessions_blocking_with(
             }
             json!({"data":data,"meta":{"page":page,"page_size":page_size,"total":total,"total_pages":total.div_ceil(page_size)}})
         }
+        SessionsSanitize::ColumnValues => {
+            items.retain(|(value, _)| !is_identity_object(value));
+            let key = query.values_column.as_deref().unwrap_or_default();
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for (item, _) in &items {
+                let mut seen = BTreeSet::new();
+                for value in session_column_values(item, key) {
+                    if seen.insert(value.clone()) {
+                        *counts.entry(value).or_default() += 1;
+                    }
+                }
+            }
+            let mut values: Vec<(String, usize)> = counts.into_iter().collect();
+            values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let distinct_total = values.len();
+            let limit = query.limit.unwrap_or(50).clamp(1, 500);
+            json!({"data": {
+                "column": key,
+                "values": values
+                    .into_iter()
+                    .take(limit)
+                    .map(|(value, sessions)| json!({"value": value, "sessions": sessions}))
+                    .collect::<Vec<_>>(),
+                "distinct_total": distinct_total,
+                "truncated": distinct_total > limit,
+            }})
+        }
         SessionsSanitize::PopulationTwice => {
             let mut items = items
                 .into_iter()
@@ -8529,6 +8694,70 @@ fn sessions_blocking_with(
     route_metrics::record(|stats| stats.post_ns += route_metrics::elapsed_ns(stage_started));
     Ok(page)
 }
+/// 2.60.0 (cœur OIRAN-POLARIS #14 7555828271 §2) — `GET
+/// /sessions/columns/<clé>/values?limit=50` : valeurs distinctes d'une
+/// colonne avec leur nombre de sessions (même population et mêmes filtres
+/// `col.` que `/sessions`), triées par nombre puis par valeur. Mis en cache
+/// par génération quand la requête n'a pas de filtre.
+async fn session_column_values_route(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Query(query): Query<ListQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Response {
+    if let Err(response) = session_column_allowed(&key) {
+        return response;
+    }
+    let mut query = query;
+    query.columns = match parse_session_column_filters(&pairs) {
+        Ok(columns) => columns,
+        Err(response) => return response,
+    };
+    query.values_column = Some(key.clone());
+    tokio::task::spawn_blocking(move || {
+        let generation = state
+            .inner
+            .generation_slot
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|generation| generation.generation));
+        let cache_key = (query.columns.is_empty() && query.search.is_none())
+            .then(|| generation.map(|generation| (generation, key.clone(), query.limit)))
+            .flatten();
+        if let Some(cache_key) = cache_key.as_ref() {
+            if let Some(cached) = state
+                .inner
+                .column_values_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(cache_key).cloned())
+            {
+                return Json(cached).into_response();
+            }
+        }
+        match sessions_blocking_with(&state, &query, SessionsSanitize::ColumnValues) {
+            Ok(value) => {
+                if let Some(cache_key) = cache_key {
+                    if let Ok(mut cache) = state.inner.column_values_cache.lock() {
+                        cache.retain(|(generation, _, _), _| *generation == cache_key.0);
+                        cache.insert(cache_key, value.clone());
+                    }
+                }
+                Json(value).into_response()
+            }
+            Err(response) => response,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "COLUMN_VALUES_TASK_FAILED",
+            "column values computation failed",
+        )
+    })
+}
+
 /// 2.21.14 — variante pure Value (hors axum) de `paginated` pour permettre
 /// l'appel depuis `sessions_blocking`.
 fn paginated_value(items: Vec<Value>, query: &ListQuery) -> Value {
@@ -31232,9 +31461,10 @@ mod tests {
     }
 
     /// 2.60.0 — clés que le lot A peut ajouter à une ligne de session.
-    const INVESTIGATION_KEYS_2_60_0: [&str; 11] = [
+    const INVESTIGATION_KEYS_2_60_0: [&str; 13] = [
         "core_type", "amf_id", "snssai", "qos", "apn", "ebi", "pdu_session_type",
         "registration_type", "cell_first", "cell_plmn", "handover_count",
+        "release_cause", "release_cause_kind",
     ];
 
     fn ie_event_2_60_0(
@@ -31321,6 +31551,205 @@ mod tests {
                 base.get(key).is_some() || INVESTIGATION_KEYS_2_60_0.contains(&key.as_str()),
                 "unexpected key {key}"
             );
+        }
+    }
+
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7555745590 §A) — `release_cause` est la
+    /// DERNIÈRE cause vue, échec ou fin normale, avec son genre ;
+    /// `failure_causes` garde les seuls échecs.
+    #[test]
+    fn session_summary_serves_the_last_release_cause_2_60_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        let mut failed = ie_event_2_60_0(&template, "NGAP", "UEContextReleaseRequest", json!([
+            {"name": "Cause", "value": "cause_category=radio_network,cause_value=0"},
+        ]));
+        failed.interface = "N2".into();
+        let mut normal = ie_event_2_60_0(&template, "NGAP", "UEContextReleaseCommand", json!([
+            {"name": "Cause", "value": "cause_category=nas,cause_value=0"},
+        ]));
+        normal.interface = "N2".into();
+        flow.events.push(failed.clone());
+        flow.events.push(normal);
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["release_cause"], "NGAP:cause_category=nas,cause_value=0");
+        assert_eq!(summary["release_cause_kind"], "normal");
+        let failures = summary["failure_causes"].to_string();
+        assert!(failures.contains("radio_network"), "failure_causes keeps the failure: {failures}");
+        assert!(!failures.contains("cause_category=nas"), "normal end stays out of failure_causes");
+        // La dernière cause est un échec : genre `failure`.
+        flow.events.push(failed);
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["release_cause_kind"], "failure");
+    }
+
+    fn all_session_rows_2_60_0(state: &AppState) -> Vec<Value> {
+        let mut query = ListQuery::default();
+        query.page_size = Some(100);
+        let page = sessions_blocking(state, &query).unwrap();
+        page["data"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7555828271) — `col.<clé>=<valeur>`
+    /// garde exactement les sessions qui ont cette valeur, sur toute la
+    /// population ; deux colonnes donnent l'intersection ; `~=` contient,
+    /// sans casse ; sans `col.`, la page est inchangée.
+    #[tokio::test]
+    async fn session_column_filters_select_on_the_whole_population_2_60_0() {
+        let state = state();
+        let rows = all_session_rows_2_60_0(&state);
+        assert!(rows.len() >= 2, "fixture needs several sessions");
+        // Une colonne et une valeur que certaines lignes ont, pas toutes.
+        let (key, value) = SESSION_FILTER_COLUMNS
+            .iter()
+            .find_map(|key| {
+                let values: Vec<Vec<String>> =
+                    rows.iter().map(|row| session_column_values(row, key)).collect();
+                values.iter().flatten().find(|candidate| {
+                    let with = values.iter().filter(|v| v.contains(candidate)).count();
+                    with > 0 && with < rows.len()
+                }).map(|candidate| (key.to_string(), candidate.clone()))
+            })
+            .expect("a discriminating column in the fixture");
+        let expected = rows
+            .iter()
+            .filter(|row| session_column_values(row, &key).contains(&value))
+            .count();
+        let app = router(state.clone(), None);
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                (response.status(), json_body(response).await)
+            }
+        };
+        let encode = |text: &str| -> String {
+            text.bytes().map(|byte| format!("%{byte:02X}")).collect()
+        };
+        let (status, filtered) = get(format!(
+            "/api/v1/sessions?page_size=100&col.{key}={}",
+            encode(&value)
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(filtered["meta"]["total"], expected, "{key}={value}");
+        for row in filtered["data"].as_array().unwrap() {
+            assert!(session_column_values(row, &key).contains(&value));
+        }
+        // Deux colonnes : l'intersection.
+        let other = SESSION_FILTER_COLUMNS
+            .iter()
+            .find(|other| **other != key && rows.iter().any(|row| !session_column_values(row, other).is_empty()))
+            .unwrap();
+        let other_value = rows
+            .iter()
+            .filter(|row| session_column_values(row, &key).contains(&value))
+            .find_map(|row| session_column_values(row, other).into_iter().next())
+            .unwrap_or_else(|| "absent-value".into());
+        let both = rows
+            .iter()
+            .filter(|row| {
+                session_column_values(row, &key).contains(&value)
+                    && session_column_values(row, other).contains(&other_value)
+            })
+            .count();
+        let (_, intersected) = get(format!(
+            "/api/v1/sessions?page_size=100&col.{key}={}&col.{other}={}",
+            encode(&value),
+            encode(&other_value)
+        ))
+        .await;
+        assert_eq!(intersected["meta"]["total"], both);
+        // « contient », insensible à la casse.
+        let fragment: String = value.chars().take(3).collect::<String>().to_uppercase();
+        let contains = rows
+            .iter()
+            .filter(|row| {
+                session_column_values(row, &key)
+                    .iter()
+                    .any(|v| v.to_lowercase().contains(&fragment.to_lowercase()))
+            })
+            .count();
+        let (_, partial) = get(format!(
+            "/api/v1/sessions?page_size=100&col.{key}~={}",
+            encode(&fragment)
+        ))
+        .await;
+        assert_eq!(partial["meta"]["total"], contains);
+        // Sans `col.` : la page d'avant.
+        let (_, plain) = get("/api/v1/sessions?page_size=100".into()).await;
+        assert_eq!(plain["meta"]["total"], rows.len());
+    }
+
+    /// 2.60.0 — clé inconnue : 400 `UNKNOWN_COLUMN` ; identité : renvoi au
+    /// filtre d'identité de `/sessions/filter`, jamais une liste.
+    #[tokio::test]
+    async fn session_column_filters_refuse_unknown_and_identity_columns_2_60_0() {
+        let app = router(state(), None);
+        for (uri, code) in [
+            ("/api/v1/sessions?col.not_a_column=x", "UNKNOWN_COLUMN"),
+            ("/api/v1/sessions?col.imsi=001", "IDENTITY_FILTER_USES_SESSIONS_FILTER"),
+            ("/api/v1/sessions/columns/not_a_column/values", "UNKNOWN_COLUMN"),
+            ("/api/v1/sessions/columns/imei/values", "IDENTITY_FILTER_USES_SESSIONS_FILTER"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(json_body(response).await["error"]["code"], code, "{uri}");
+        }
+    }
+
+    /// 2.60.0 — `/sessions/columns/<clé>/values` : valeurs distinctes et nombre
+    /// de sessions, triées par nombre puis valeur ; aucune adresse IP ni IMEI
+    /// dans aucune colonne listable.
+    #[tokio::test]
+    async fn session_column_values_count_sessions_without_addresses_2_60_0() {
+        let state = state();
+        let rows = all_session_rows_2_60_0(&state);
+        let app = router(state.clone(), None);
+        for key in SESSION_FILTER_COLUMNS {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/sessions/columns/{key}/values?limit=50"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{key}");
+            let body = json_body(response).await;
+            let values = body["data"]["values"].as_array().unwrap().clone();
+            let mut previous: Option<(u64, String)> = None;
+            for entry in &values {
+                let value = entry["value"].as_str().unwrap().to_owned();
+                let sessions = entry["sessions"].as_u64().unwrap();
+                let expected = rows
+                    .iter()
+                    .filter(|row| session_column_values(row, key).contains(&value))
+                    .count() as u64;
+                assert_eq!(sessions, expected, "{key}={value}");
+                assert!(value.parse::<std::net::IpAddr>().is_err(), "{key}: address listed");
+                assert!(
+                    !(value.len() >= 14 && value.chars().all(|c| c.is_ascii_digit())),
+                    "{key}: IMEI-like value listed"
+                );
+                if let Some((count, name)) = &previous {
+                    assert!(
+                        *count > sessions || (*count == sessions && *name < value),
+                        "{key}: order by sessions then value"
+                    );
+                }
+                previous = Some((sessions, value));
+            }
         }
     }
 
