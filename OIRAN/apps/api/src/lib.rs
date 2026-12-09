@@ -40,7 +40,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
-    middleware::{from_fn, Next},
+    middleware::{from_fn, from_fn_with_state, Next},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
     Json, Router,
@@ -142,7 +142,11 @@ struct Inner {
     administrator_token_sha256: Option<String>,
     identity_vault: IdentityVault,
     cell_reference_store: CellReferenceStore,
-    /// 2.59.29 (preuve) — souche : fenêtre jamais appliquée.
+    /// 2.59.29 (cœur OIRAN-POLARIS #14 7553928707 §2, plan CLAUDE2
+    /// 7553493514) — « fenêtre froide » : ouverte au démarrage, fermée au
+    /// premier `SESSIONS_FILTER_PREWARM_READY` déclenché par une publication
+    /// (après `COMMIT_VISIBLE`). Tant qu'elle est ouverte, les routes de
+    /// `COLD_WINDOW_ROUTES` prennent le verrou mémoire en lecture.
     cold_window_open: std::sync::atomic::AtomicBool,
     live_traces: live_trace::LiveTraceRegistry,
     /// 2.21.78 (ordre #9 7013448739) — registre des flux SSE de débit
@@ -1476,7 +1480,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/exports/callflow/:id", get(export_callflow))
         // 2.59.28 (cœur OIRAN-POLARIS #14 7551227433 §2) — une ligne de
         // journal par requête sur les routes lourdes hors verrou mémoire.
-        .route_layer(from_fn(heavy_route_trace_middleware))
+        .route_layer(from_fn_with_state(state.clone(), heavy_route_trace_middleware))
         .with_state(state.clone());
     let mut app = Router::new().nest("/api/v1", api).fallback(api_not_found);
     if let Some(dist) = frontend_dist {
@@ -1560,13 +1564,115 @@ fn heavy_route_trace_line(
 #[cfg(test)]
 static HEAVY_ROUTE_TRACE_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-async fn heavy_route_trace_middleware(req: Request, next: Next) -> Response {
+/// 2.59.29 (cœur OIRAN-POLARIS #14 7553928707 §2) — routes qui, à froid,
+/// reconstruisent l'index des filtres ou les lignes de session hors verrou
+/// (`refresh_session_filter_index`, `live_list_row`).
+const COLD_WINDOW_ROUTES: &[&str] = &[
+    "/sessions",
+    "/sessions/filter",
+    "/sessions/catalog",
+    "/sessions/available_causes",
+];
+
+/// 2.59.29 — la fenêtre froide se ferme sur un fait observé : un
+/// préchauffage PRÊT déclenché par une publication (donc après
+/// `CONTINUOUS_PUBLICATION_COMMIT_VISIBLE`) ; sans import continu, le
+/// préchauffage de démarrage suffit. Jamais sur un délai, jamais sur le
+/// repli de démarrage quand l'import continu tourne : un premier cycle
+/// échoué ou tué laisse la fenêtre ouverte.
+fn cold_window_closes(trigger: &str, continuous_import_enabled: bool) -> bool {
+    trigger == "publication" || !continuous_import_enabled
+}
+
+fn close_cold_window_after_ready(state: &AppState, trigger: &str) {
+    if cold_window_closes(trigger, state.inner.continuous_import_enabled)
+        && state
+            .inner
+            .cold_window_open
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        eprintln!(
+            "{}",
+            json!({"event": "COLD_WINDOW_CLOSED", "trigger": trigger})
+        );
+    }
+}
+
+/// 2.59.29 — lecture du verrou mémoire tenue pendant toute une requête :
+/// la garde vit dans un fil bloquant qui la rend quand ce jeton tombe.
+struct ColdWindowHold(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for ColdWindowHold {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            let _ = done.send(());
+        }
+    }
+}
+
+async fn cold_window_read_hold(state: &AppState) -> Option<ColdWindowHold> {
+    let manager = state.inner.capture_manager.clone();
+    let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel::<bool>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let guard = if manager.heavy_memory_write_requested() {
+            None
+        } else {
+            manager.heavy_memory_try_enter()
+        };
+        let held = guard.is_some();
+        let _ = acquired_tx.send(held);
+        if held {
+            let _ = done_rx.blocking_recv();
+        }
+        drop(guard);
+    });
+    match acquired_rx.await {
+        Ok(true) => Some(ColdWindowHold(Some(done_tx))),
+        _ => None,
+    }
+}
+
+async fn heavy_route_trace_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
     let route = req
         .extensions()
         .get::<axum::extract::MatchedPath>()
         .and_then(|matched| heavy_route_template(matched.as_str()));
     let Some(route) = route else {
         return next.run(req).await;
+    };
+    // 2.59.29 — fenêtre froide : la route tient le verrou en lecture (une
+    // publication attend sa fin), ou répond 503 si une publication le tient.
+    let _cold_hold = if COLD_WINDOW_ROUTES.contains(&route)
+        && state
+            .inner
+            .cold_window_open
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        match cold_window_read_hold(&state).await {
+            Some(hold) => Some(hold),
+            None => {
+                eprintln!(
+                    "{}",
+                    json!({"event": "COLD_WINDOW_REFUSED", "route": route})
+                );
+                let mut response = api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "COLD_START_PUBLICATION_IN_PROGRESS",
+                    "first publication after start in progress; retry shortly",
+                );
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("15"));
+                return response;
+            }
+        }
+    } else {
+        None
     };
     let method = req.method().as_str().to_owned();
     let vmrss_before_kb = proc_status_kb("VmRSS");
@@ -1588,13 +1694,6 @@ async fn heavy_route_trace_middleware(req: Request, next: Next) -> Response {
     }
     response
 }
-
-/// 2.59.29 (preuve) — souches.
-fn cold_window_closes(_trigger: &str, _continuous_import_enabled: bool) -> bool {
-    false
-}
-
-fn close_cold_window_after_ready(_state: &AppState, _trigger: &str) {}
 
 /// 2.9.0 (#9): per-path Cache-Control for the SPA's static tree. The
 /// ANR2 probe measured hashed `/assets/*` under the global `no-store`,
@@ -6919,6 +7018,9 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
                 "ready_since_ms": generation.ready_since_ms,
             })
         );
+    }
+    if ready {
+        close_cold_window_after_ready(state, trigger);
     }
     eprintln!(
         "{}",

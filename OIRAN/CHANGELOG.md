@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.59.29 — cold window after a restart (cœur OIRAN-POLARIS #14 7553928707 §2 ; plan CLAUDE2 7553493514 ; CLAUDE1 7553514973, 7553578189)
+
+- The 9.26 GB cycle of 09/12 11:00Z (first after the 11:00:32 OOM restart) grew by ~4.5 GB in the `00c` scan, before any representative, then gave it back at `01`. ANR2 7554010152: the startup prewarm fallback ended at attempt 2 with `outcome=already_ready` — `session_filter_signature` had been set **outside the lock** by a route calling `refresh_session_filter_index` (`/sessions/available_causes`, `/sessions/catalog`, `/sessions/filter`), and the 331 compact indexes of 11:02:55 came from cold `live_list_row` calls. Cold caches rebuilt by ungated routes during the first publication: a chained-OOM risk after every OOM restart.
+- **Cold window**: open at start; while open, `/sessions`, `/sessions/filter`, `/sessions/catalog` and `/sessions/available_causes` (`COLD_WINDOW_ROUTES`) hold the publication memory lock **in read** for the whole request (a publication waits for them), or answer **503 `COLD_START_PUBLICATION_IN_PROGRESS` + `Retry-After: 15`** when a publication holds or requests it. Trace `COLD_WINDOW_REFUSED route`.
+- It closes on an observed fact only: the first `SESSIONS_FILTER_PREWARM_READY` triggered by a publication (after `CONTINUOUS_PUBLICATION_COMMIT_VISIBLE`), or the startup prewarm when continuous import is off. Never on a delay, never on the startup fallback while continuous import runs: a failed or killed first cycle leaves it open. Trace `COLD_WINDOW_CLOSED trigger`. Afterwards the routes behave as in 2.59.28.
+- Guards: `cold_window_refuses_rebuilding_routes_during_a_publication_2_59_29`, `cold_window_closes_after_the_first_publication_prewarm_2_59_29`, `cold_window_stays_open_until_a_publication_prewarm_2_59_29`. Proof `test/oiran-2.59.29-proof`. Memory guard M (base after cold routes + first-cycle peak < 80 % of `MemoryMax`) is a lab measurement after the pose (ANR2).
+
 ## oiran-api 2.59.28 / live-probe 0.8.12 — diagnostic traces for the 11:00Z OOM (cœur OIRAN-POLARIS #14 7551227433 §2 ; plan CLAUDE2 7550858605 §1)
 
 - The OOM of 09/12 11:00:32Z hit during a publication that followed 31 min without a cycle; no HTTP access log existed, so a heavy route running alongside could be neither proven nor excluded. Traces only: no behaviour change.
