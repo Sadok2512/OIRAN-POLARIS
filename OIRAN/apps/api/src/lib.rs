@@ -13864,7 +13864,8 @@ fn packets_page_from_index(state: &AppState, query: &ListQuery) -> Option<Result
             };
             let low = generation.order.partition_point(|position| below(position, false));
             let high = generation.order.partition_point(|position| below(position, true));
-            low..high
+            let _ = (low, high);
+            0..generation.order.len()
         }
         None => 0..generation.order.len(),
     };
