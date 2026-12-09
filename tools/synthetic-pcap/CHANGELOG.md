@@ -1,5 +1,19 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.6.0 — aligné sur l'Analyzer (cœur OIRAN-POLARIS #14 7566079341 §A ; classement CLAUDE1 7565898501, points 1, 3 et 4)
+
+- **Port SCTP éphémère côté gNB et eNB** (49152 et suivants, 49252 et suivants). Seuls l'AMF et la MME gardent 38412 et 36412. Avec le même port des deux côtés, l'Analyzer `a13bc7e` (`infer_sctp_network_function`) prenait la source pour l'AMF dans les deux sens, et coupait chaque UE en deux contextes : messages montants d'un côté, descendants de l'autre.
+- **`ims-register-call` est ancré sur une session PDU IMS :** chaque UE fait d'abord une registration et une session PDU avec le DNN `ims` sur N2, et son SIP part de l'adresse UE de cette session. Les fichiers sont `N2.pcap` et `IMS.pcap`.
+- **Manifeste :**
+  - `expected.sessions` (égal au nombre d'UE) est **retiré** ;
+  - **`expected.analyzer_sessions`** suit la règle de l'Analyzer (une session par contexte UE et par `pdu_session_id`), ou vaut `null` quand elle n'est pas prédite (LTE) ;
+  - **`expected.procedure_groups`** donne, pour chaque groupe de procédures, les messages de premier niveau, selon le miroir de `procedure_group` et `lte_procedure_group` (`synthpcap/groups.py`, source `callflow-schema/src/lib.rs` l. 850-870 et 802-820).
+- **Gardes `AnalyzerAlignment` :**
+  - un seul côté de chaque association utilise le port connu. Une mutation qui remet le même port des deux côtés la rend rouge : `2 != 1 : ('5g-service-request', 'N2', 38412, 38412)` ;
+  - les groupes reproduisent les cas relevés sur le lab par ANR2 ;
+  - le SIP part de l'adresse UE de la session PDU IMS.
+- **Les SHA-256 changent** pour tous les fichiers N2 et S1-MME (à cause des ports) et pour le scénario IMS. Les autres pcap restent identiques.
+
 ## 0.5.1 — contrôle GTPv2 complété (relecture CLAUDE2 OIRAN-POLARIS #14 7562247538)
 
 - **F-TEID (IE 87) :** le drapeau V6 est **refusé**, et l'IPv4 est obligatoire et contrôlée. Avant, une F-TEID V6 passait sans contrôle.

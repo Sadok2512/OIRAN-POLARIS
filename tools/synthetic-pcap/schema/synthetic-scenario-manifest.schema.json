@@ -44,10 +44,11 @@
     },
     "expected": {
       "type": "object",
-      "required": ["ue_count", "sessions", "procedures", "results", "causes", "setup_ms", "handover_count", "ngap_messages", "nas_messages"],
+      "required": ["ue_count", "analyzer_sessions", "procedure_groups", "procedures", "results", "causes", "setup_ms", "handover_count", "ngap_messages", "nas_messages"],
       "properties": {
         "ue_count": {"type": "integer", "minimum": 1},
-        "sessions": {"type": "integer", "minimum": 0},
+        "analyzer_sessions": {"type": ["integer", "null"], "minimum": 0},
+        "procedure_groups": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
         "procedures": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
         "results": {
           "type": "object",

@@ -10,6 +10,7 @@ from collections import Counter
 
 from . import nas5g as N
 from . import ngap as G
+from . import groups as PG
 from . import gtpv2 as V2
 from . import nas4g as E
 from . import s1ap as A
@@ -20,6 +21,13 @@ from .fiction import (AMF_IP, ENB_IPS, ENB_S1U_IPS, GNB_IPS, GNB_N3_IPS, MME_IP,
 from .pcapw import SCTP_PORT_NGAP, SCTP_PPID_NGAP, SCTP_PPID_S1AP, UDP_PORT_GTPU, PcapWriter, SctpAssociation
 
 SCTP_PORT_S1AP = 36412
+# 0.6.0 (cœur OIRAN-POLARIS #14 7566079341 §A ; classement CLAUDE1 7565898501
+# point 1) — côté gNB / eNB, port SCTP éphémère : seul l'AMF / la MME garde
+# 38412 / 36412. Avec le même port des deux côtés, l'Analyzer `a13bc7e`
+# (`infer_sctp_network_function`) prenait la source pour l'AMF dans les deux
+# sens et coupait chaque UE en deux contextes.
+GNB_SCTP_PORT_BASE = 49152
+ENB_SCTP_PORT_BASE = 49252
 
 BASE_EPOCH_US = 1_767_225_600_000_000  # 2026-01-01T00:00:00Z, fixe
 UE_SPACING_MS = 1_000
@@ -59,6 +67,8 @@ class Trace:
         self.s1ap = Counter()
         self.gtpv2 = Counter()
         self.s1_assocs = {}
+        # Groupe de procédure Analyzer -> messages de premier niveau écrits.
+        self.groups = {}
         self.inner_ident = 1
 
     def writer(self, interface: str) -> PcapWriter:
@@ -67,16 +77,20 @@ class Trace:
     def assoc(self, gnb_index: int) -> SctpAssociation:
         if gnb_index not in self.assocs:
             self.assocs[gnb_index] = SctpAssociation(
-                GNB_IPS[gnb_index], SCTP_PORT_NGAP, AMF_IP, SCTP_PORT_NGAP, 0x5E000000 + gnb_index)
+                GNB_IPS[gnb_index], GNB_SCTP_PORT_BASE + gnb_index, AMF_IP, SCTP_PORT_NGAP, 0x5E000000 + gnb_index)
         return self.assocs[gnb_index]
 
     def send(self, t_ms: int, gnb_index: int, uplink: bool, ngap_name: str, pdu: bytes, nas=(), stream=1):
         src = GNB_IPS[gnb_index] if uplink else AMF_IP
         self.writer('N2').add_sctp(BASE_EPOCH_US + t_ms * 1000, self.assoc(gnb_index), src, pdu, stream, SCTP_PPID_NGAP)
         self.ngap[ngap_name] += 1
+        self._group(PG.procedure_group('NGAP', ngap_name), ngap_name)
         self.interfaces.add('N2')
         for name in nas:
             self.nas[name] += 1
+
+    def _group(self, group: str, message: str):
+        self.groups.setdefault(group, set()).add(message)
 
     def next_ident(self) -> int:
         self.inner_ident += 1
@@ -85,13 +99,14 @@ class Trace:
     def s1(self, t_ms: int, enb_index: int, uplink: bool, name: str, pdu: bytes, nas=(), stream=1):
         """Un message S1AP (fichier S1-MME), eNB <-> MME, journalisé."""
         if enb_index not in self.s1_assocs:
-            self.s1_assocs[enb_index] = SctpAssociation(ENB_IPS[enb_index], SCTP_PORT_S1AP, MME_IP, SCTP_PORT_S1AP,
+            self.s1_assocs[enb_index] = SctpAssociation(ENB_IPS[enb_index], ENB_SCTP_PORT_BASE + enb_index, MME_IP, SCTP_PORT_S1AP,
                                                         0x51000000 + enb_index)
         src = ENB_IPS[enb_index] if uplink else MME_IP
         self.writer('S1-MME').add_sctp(BASE_EPOCH_US + t_ms * 1000, self.s1_assocs[enb_index], src, pdu, stream,
                                        SCTP_PPID_S1AP)
         self.interfaces.add('S1-MME')
         self.s1ap[name] += 1
+        self._group(PG.lte_procedure_group('S1AP', name), name)
         for item in nas:
             self.nas[item] += 1
 
@@ -101,6 +116,7 @@ class Trace:
         self.writer('S11').add_udp(BASE_EPOCH_US + t_ms * 1000, src, V2.UDP_PORT_GTPV2, dst, V2.UDP_PORT_GTPV2, payload)
         self.interfaces.add('S11')
         self.gtpv2[V2.MESSAGE_NAMES[payload[1]]] += 1
+        self._group(PG.lte_procedure_group('GTPv2-C', V2.MESSAGE_NAMES[payload[1]]), V2.MESSAGE_NAMES[payload[1]])
 
     def sip_message(self, t_ms: int, src: str, dst: str, payload: bytes):
         """Un message SIP sur UDP 5060 (fichier IMS), journalisé par méthode
@@ -119,6 +135,7 @@ class Trace:
         self.writer('N3').add_udp(BASE_EPOCH_US + t_ms * 1000, src, UDP_PORT_GTPU, dst, UDP_PORT_GTPU, payload)
         self.interfaces.add('N3')
         self.gtpu_packets += 1
+        self._group(PG.procedure_group('GTP-U', 'G-PDU'), 'G-PDU')
         entry = self.n6.setdefault(category, {'ul_packets': 0, 'dl_packets': 0, 'ul_bytes': 0, 'dl_bytes': 0})
         way = 'ul' if uplink else 'dl'
         entry[f'{way}_packets'] += 1
@@ -132,7 +149,7 @@ def _ng_setup(trace: Trace, gnb_index: int, t_ms: int):
     trace.send(t_ms + 5, gnb_index, False, 'NGSetupResponse', G.ng_setup_response(SST), stream=0)
 
 
-def _register_and_pdu(trace: Trace, ue: dict, t: int) -> int:
+def _register_and_pdu(trace: Trace, ue: dict, t: int, dnn: str = DNN) -> int:
     """Registration + PDU session sur le gNB `ue['gnb']`. Rend l'instant final."""
     g, amf_id, ran_id, nci = ue['gnb'], ue['amf_id'], ue['ran_id'], ue['nci']
     trace.send(t, g, True, 'InitialUEMessage',
@@ -150,10 +167,10 @@ def _register_and_pdu(trace: Trace, ue: dict, t: int) -> int:
     t += 5
     sm_req = N.pdu_session_establishment_request(PSI, 1)
     trace.send(t, g, True, 'UplinkNASTransport',
-               G.uplink_nas_transport(amf_id, ran_id, N.ul_nas_transport(sm_req, PSI, SST, DNN), nci),
+               G.uplink_nas_transport(amf_id, ran_id, N.ul_nas_transport(sm_req, PSI, SST, dnn), nci),
                nas=['UL NAS Transport', 'PDU Session Establishment Request'])
     t += PDU_ACCEPT_MS
-    sm_acc = N.pdu_session_establishment_accept(PSI, 1, ue['ue_ip'], SST, DNN)
+    sm_acc = N.pdu_session_establishment_accept(PSI, 1, ue['ue_ip'], SST, dnn)
     trace.send(t, g, False, 'PDUSessionResourceSetupRequest',
                G.pdu_session_resource_setup_request(amf_id, ran_id, PSI, SST, N.dl_nas_transport(sm_acc, PSI),
                                                     UPF_N3_IP, ue['ul_teid']),
@@ -210,6 +227,9 @@ def service_request(seed: int, ues: int) -> tuple:
                    G.initial_context_setup_response(ue['amf_id'], ue['ran_id'], pdu=(PSI, GNB_N3_IPS[0], ue['dl_teid'])))
     expected = {
         'ue_count': ues,
+        # Règle de l'Analyzer `a13bc7e` : une session = (contexte UE, pdu_session_id)
+        # (`session-engine` `discover_sessions_with_progress`). un contexte pour l'enregistrement et la PDU, puis un nouveau contexte (nouvel RAN-UE-NGAP-ID) pour le Service Request qui reporte la PDU.
+        'analyzer_sessions': 2 * ues,
         'procedures': {'registration': ues, 'pdu_session_establishment': ues,
                        'ue_context_release': ues, 'service_request': ues},
         'results': {'success': ues, 'failure': 0},
@@ -252,6 +272,9 @@ def handover_n2(seed: int, ues: int) -> tuple:
                    G.ue_context_release_complete(amf_id, src_ran, ue['nci']))
     expected = {
         'ue_count': ues,
+        # Règle de l'Analyzer `a13bc7e` : une session = (contexte UE, pdu_session_id)
+        # (`session-engine` `discover_sessions_with_progress`). contexte source (gNB-1) avec la PDU, puis contexte cible (association gNB-2) ouvert par HandoverRequest qui porte la PDU.
+        'analyzer_sessions': 2 * ues,
         'procedures': {'registration': ues, 'pdu_session_establishment': ues, 'handover_n2': ues},
         'results': {'success': ues, 'failure': 0},
         'causes': [
@@ -338,6 +361,9 @@ def n6_traffic(seed: int, ues: int) -> tuple:
         _icmp(trace, ue, t + 50)
     expected = {
         'ue_count': ues,
+        # Règle de l'Analyzer `a13bc7e` : une session = (contexte UE, pdu_session_id)
+        # (`session-engine` `discover_sessions_with_progress`). un contexte et une PDU par UE ; le GTP-U s'attache à la session, il n'en crée pas.
+        'analyzer_sessions': ues,
         'procedures': {'registration': ues, 'pdu_session_establishment': ues},
         'results': {'success': ues, 'failure': 0},
         'causes': [],
@@ -347,6 +373,7 @@ def n6_traffic(seed: int, ues: int) -> tuple:
     return trace, expected
 
 
+IMS_DNN = 'ims'
 IMS_REGISTER_CHALLENGE_MS = 15   # REGISTER -> 401
 IMS_REGISTER_OK_MS = 25          # second REGISTER -> 200
 IMS_TRYING_MS = 5
@@ -418,22 +445,34 @@ def ims_register_call(seed: int, ues: int) -> tuple:
     """IMS : chaque UE s'enregistre (REGISTER, 401, REGISTER, 200), puis les
     UE sont appairés (0->1, 2->3…) pour un appel voix AMR-WB par le P-CSCF
     fictif : INVITE, 100, 180, 200 (SDP), ACK, BYE, 200 sur les deux jambes.
-    Fichier `IMS.pcap` seul (SIP sur UDP 5060, en clair)."""
+    0.6.0 (cœur 7566079341 §A ; classement CLAUDE1 7565898501 point 3) :
+    chaque UE ouvre d'abord une session PDU IMS sur N2 (DNN `ims`), et son
+    SIP part de l'adresse UE de cette session, comme sur le lab. Fichiers
+    `N2.pcap` et `IMS.pcap` (SIP sur UDP 5060, en clair)."""
     if ues < 2:
         raise ValueError('ims-register-call needs at least 2 UEs')
     trace = Trace(seed)
+    _ng_setup(trace, 0, 0)
     members = [_new_ue(trace, i, 0) for i in range(ues)]
     for ue in members:
-        _ims_register(trace, ue, 100 + ue['index'] * 200)
+        _register_and_pdu(trace, ue, 100 + ue['index'] * UE_SPACING_MS, IMS_DNN)
+    ims_start = 100 + ues * UE_SPACING_MS + 1_000
+    for ue in members:
+        _ims_register(trace, ue, ims_start + ue['index'] * 200)
     calls = ues // 2
     for k in range(calls):
-        _ims_call(trace, members[2 * k], members[2 * k + 1], 10_000 + k * 30_000, k)
+        _ims_call(trace, members[2 * k], members[2 * k + 1], ims_start + 10_000 + k * 30_000, k)
     expected = {
         'ue_count': ues,
-        'procedures': {'ims_registration': ues, 'ims_call': calls},
+        # Règle de l'Analyzer `a13bc7e` : une session = (contexte UE, pdu_session_id)
+        # (`session-engine` `discover_sessions_with_progress`). un contexte et une PDU IMS par UE ; le SIP s'attache par l'adresse UE, il n'en crée pas.
+        'analyzer_sessions': ues,
+        'procedures': {'registration': ues, 'pdu_session_establishment': ues, 'ims_registration': ues,
+                       'ims_call': calls},
         'results': {'success': ues + calls, 'failure': 0},
         'causes': [],
-        'setup_ms': {'ims_register_challenge_ms': IMS_REGISTER_CHALLENGE_MS,
+        'setup_ms': {'registration_setup_ms': REG_ACCEPT_MS, 'pdu_setup_ms': PDU_ACCEPT_MS,
+                     'ims_register_challenge_ms': IMS_REGISTER_CHALLENGE_MS,
                      'ims_call_ringing_ms': IMS_RINGING_MS,
                      'ims_call_answer_ms': IMS_RINGING_MS + IMS_ANSWER_MS},
         'handover_count': {'n2': 0, 'xn': 0},
@@ -527,6 +566,9 @@ def lte_attach_ho_detach(seed: int, ues: int) -> tuple:
         trace.s1(d + 45, 2, True, 'UEContextReleaseComplete', A.ue_context_release_complete(mme_id, enb_ids[2]))
     expected = {
         'ue_count': ues,
+        # Règle de l'Analyzer `a13bc7e` : une session = (contexte UE, pdu_session_id)
+        # (`session-engine` `discover_sessions_with_progress`). non prédit : découpage LTE propre à l'Analyzer (sessions `lte-session-*`).
+        'analyzer_sessions': None,
         'procedures': {'attach': ues, 'default_bearer': ues, 'handover_x2': ues, 'handover_s1': ues,
                        'detach': ues},
         'results': {'success': ues, 'failure': 0},
@@ -612,6 +654,9 @@ def failures_5g(seed: int, ues: int) -> tuple:
     rejected = groups[1] + groups[2]
     expected = {
         'ue_count': ues,
+        # Règle de l'Analyzer `a13bc7e` : une session = (contexte UE, pdu_session_id)
+        # (`session-engine` `discover_sessions_with_progress`). seuls les UE « DNN inconnu » ont une PDU ; les Registration Reject n'ont pas de session tant que la 2.66.0 (sessions de signalisation) n'est pas servie.
+        'analyzer_sessions': groups[0],
         'procedures': {'registration': ues, 'registration_rejected': rejected,
                        'pdu_session_establishment': groups[0], 'pdu_session_rejected': groups[0]},
         'results': {'success': 0, 'failure': ues},
@@ -659,6 +704,9 @@ def attach_reject_4g(seed: int, ues: int) -> tuple:
         trace.s1(t + REJECT_MS + 10, 0, True, 'UEContextReleaseComplete', A.ue_context_release_complete(mme_id, enb_id))
     expected = {
         'ue_count': ues,
+        # Règle de l'Analyzer `a13bc7e` : une session = (contexte UE, pdu_session_id)
+        # (`session-engine` `discover_sessions_with_progress`). non prédit : découpage LTE propre à l'Analyzer.
+        'analyzer_sessions': None,
         'procedures': {'attach': ues, 'attach_rejected': ues},
         'results': {'success': 0, 'failure': ues},
         'causes': [

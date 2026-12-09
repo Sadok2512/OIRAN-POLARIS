@@ -46,10 +46,16 @@ Une même graine produit toujours le même SHA-256.
 | `5g-failures` (0.5.0) | `N2.pcap`, trois groupes : DNN inconnu (PDU Session Establishment Reject 5GSM #27), slice refusée (Registration Reject 5GMM #62), 5GS refusé (5GMM #7) | `results.failure`, causes 5GSM et 5GMM |
 | `4g-attach-reject` (0.5.0) | `S1-MME.pcap` : Attach Reject EMM #7, ou EMM #19 avec PDN Connectivity Reject ESM #27 (APN inconnu) | causes EMM, ESM et S1AP |
 | `4g-attach-ho-detach` (0.4.0) | `S1-MME.pcap` et `S11.pcap` : attach (Create Session, bearer par défaut), HO X2 (Path Switch), HO S1 (Required → Notify, libération de la source), puis detach (Delete Session) | `handover_count.s1/x2`, `attach_setup_ms` 50, `s1ap_messages` et `gtpv2_messages` |
-| `ims-register-call` (0.3.0) | `IMS.pcap` : REGISTER, 401, REGISTER et 200 par UE, puis un appel AMR-WB par paire d'UE (INVITE, 100, 180, 200, ACK, BYE, 200 sur les deux jambes) par un P-CSCF fictif | `expected.ims` (inscrits, appels, codec) et `expected.sip_messages` |
+| `ims-register-call` (0.3.0, ancré en 0.6.0) | `N2.pcap` (registration et session PDU IMS, DNN `ims`) et `IMS.pcap` : REGISTER, 401, REGISTER et 200 par UE, depuis l'adresse UE de la session, puis un appel AMR-WB par paire d'UE (INVITE, 100, 180, 200, ACK, BYE, 200 sur les deux jambes) par un P-CSCF fictif | `expected.ims` (inscrits, appels, codec) et `expected.sip_messages` |
 | `n6-traffic` (0.2.0) | Registration et PDU session, puis trafic GTP-U sur N3 avec PDU Session Container : DNS, HTTPS (TCP 443 complet) et ICMP echo, vers un serveur N6 fictif | `expected.n6` : paquets et octets IP internes par catégorie et par sens |
 
 Les durées suivent la définition de l'API (`setup_ms`, de Request à Accept). Le manifeste est calculé par le même script, à partir du journal des messages réellement écrits : `expected.ngap_messages` et `expected.nas_messages`.
+
+## Alignement sur l'Analyzer (0.6.0)
+
+- Seuls l'AMF et la MME utilisent le port SCTP connu (38412 ou 36412). Le gNB et l'eNB ont un port éphémère, comme sur le lab.
+- `expected.analyzer_sessions` donne le nombre de sessions attendu selon la règle de l'Analyzer : une session par contexte UE et par `pdu_session_id`. La valeur est `null` quand elle n'est pas prédite.
+- `expected.procedure_groups` donne les groupes de procédures de l'Analyzer, recopiés dans `synthpcap/groups.py`.
 
 ## Oracle indépendant
 

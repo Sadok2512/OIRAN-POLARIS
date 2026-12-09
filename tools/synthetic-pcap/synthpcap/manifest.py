@@ -6,7 +6,7 @@ import hashlib
 
 from .scenarios import BASE_EPOCH_US
 
-GENERATOR_VERSION = '0.5.1'
+GENERATOR_VERSION = '0.6.0'
 SCHEMA_ID = 'urn:oiran:synthetic-scenario-manifest:1.0.0'
 
 
@@ -61,7 +61,9 @@ def build(scenario_id: str, seed: int, files: dict, trace, expected: dict) -> di
             'last_timestamp_utc': _iso(max(trace.writers[interface].frames)[0]),
         } for interface, (name, pcap) in sorted(files.items())],
         'expected': dict(expected, **{
-            'sessions': ues,
+            # 0.6.0 — `sessions` (= nombre d'UE) est retiré : il ne correspond pas au
+            # découpage de l'Analyzer. `analyzer_sessions` suit sa règle (ou None).
+            'procedure_groups': {group: sorted(messages) for group, messages in sorted(trace.groups.items())},
             'ngap_messages': dict(sorted(trace.ngap.items())),
             'nas_messages': dict(sorted(trace.nas.items())),
             'gtpu_packets': trace.gtpu_packets,

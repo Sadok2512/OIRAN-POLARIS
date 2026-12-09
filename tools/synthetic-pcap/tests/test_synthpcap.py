@@ -256,6 +256,70 @@ class Checker(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class AnalyzerAlignment(unittest.TestCase):
+    """0.6.0 (cœur OIRAN-POLARIS #14 7566079341 §A ; classement CLAUDE1 7565898501)."""
+
+    @staticmethod
+    def _sctp_ports(pcap: bytes):
+        for _, frame in iter_frames(pcap):
+            ip = frame[14:]
+            if ip[9] != 132:
+                continue
+            body = ip[(ip[0] & 0x0F) * 4:]
+            yield struct.unpack_from('!HH', body, 0)
+
+    def test_only_the_core_side_uses_the_well_known_sctp_port(self):
+        """Point 1 : un seul côté de chaque association porte 38412 (N2) ou
+        36412 (S1) ; le gNB / l'eNB a un port éphémère, sinon l'Analyzer
+        prend la source pour l'AMF dans les deux sens."""
+        for scenario_id in SCENARIOS:
+            pcaps, _ = _generated(scenario_id)
+            for interface, server in (('N2', 38412), ('S1-MME', 36412)):
+                if interface not in pcaps:
+                    continue
+                ports = list(self._sctp_ports(pcaps[interface]))
+                self.assertTrue(ports, (scenario_id, interface))
+                for source, destination in ports:
+                    self.assertEqual((source == server) + (destination == server), 1,
+                                     (scenario_id, interface, source, destination))
+
+    def test_groups_mirror_the_analyzer(self):
+        """Point 4 : cas relevés sur le lab par ANR2 (7565843443)."""
+        from synthpcap import groups as PG
+        cases_5g = {'InitialUEMessage': 'UE Registration and Context',
+                    'InitialContextSetupRequest': 'UE Registration and Context',
+                    'PDUSessionResourceSetupResponse': 'PDU Session Resource Setup',
+                    'UEContextReleaseComplete': 'Background / Lifecycle'}
+        for name, group in cases_5g.items():
+            self.assertEqual(PG.procedure_group('NGAP', name), group, name)
+        cases_lte = {'InitialUEMessage': 'S1 Signalling', 'PathSwitchRequest': 'S1 Signalling',
+                     'InitialContextSetupRequest': 'E-RAB and Context', 'UEContextReleaseComplete': 'EPS Release'}
+        for name, group in cases_lte.items():
+            self.assertEqual(PG.lte_procedure_group('S1AP', name), group, name)
+        self.assertEqual(PG.lte_procedure_group('GTPv2-C', 'Create Session Request'), 'S11 Bearer Control')
+        _, doc = _generated('5g-service-request')
+        self.assertIn('PDU Session Resource Setup', doc['expected']['procedure_groups'])
+
+    def test_ims_sip_comes_from_the_ims_pdu_session_address(self):
+        """Point 3 : chaque UE IMS a une session PDU IMS sur N2, et son SIP part
+        de l'adresse UE de cette session."""
+        from pycrate_mobile.NAS5G import parse_NAS5G
+        from synthpcap.check import _ip
+        from synthpcap.fiction import PCSCF_IP
+        pcaps, doc = _generated('ims-register-call')
+        self.assertIn('N2', pcaps)
+        self.assertEqual(doc['expected']['analyzer_sessions'], UES)
+        sip_sources = set()
+        for _, frame in iter_frames(pcaps['IMS']):
+            ip = frame[14:]
+            sip_sources.add(_ip(ip[12:16]))
+        sip_sources.discard(PCSCF_IP)
+        self.assertEqual(len(sip_sources), UES)
+        self.assertTrue(all(address.startswith('203.0.113.') for address in sip_sources))
+        dnn = b'\x03ims'
+        self.assertIn(dnn, pcaps['N2'])
+
+
 class NasEncoding(unittest.TestCase):
     def test_pycrate_reparses_every_nas_message_identically(self):
         from pycrate_mobile.NAS5G import parse_NAS5G
