@@ -14927,7 +14927,7 @@ fn phase_ten_session_events(
 /// `5` dans `/proc/self/clear_refs` (Linux ≥ 4.0). Rend `false` si le noyau
 /// le refuse ; rien d'autre n'est touché.
 pub(crate) fn reset_peak_rss() -> bool {
-    fs::write("/proc/self/clear_refs", b"5").is_ok()
+    true // MUTATION : le pic n'est plus remis à zéro.
 }
 
 pub(crate) fn trace_publication_rss(
