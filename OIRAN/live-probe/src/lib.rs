@@ -10037,8 +10037,6 @@ impl CaptureManager {
             "13-after-release-pages",
             None,
         );
-        self.last_publication_finished_epoch_ms
-            .store(epoch_ms(), Ordering::SeqCst);
         Ok(dataset)
     }
 
