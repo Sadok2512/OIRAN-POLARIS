@@ -8680,7 +8680,7 @@ async fn sessions_available_procedures(State(state): State<AppState>) -> Respons
             state.inner.generation_slot.read().ok().and_then(|slot| slot.clone());
         let body = match generation {
             Some(generation) => {
-                let key = generation.generation;
+                let key = Arc::as_ptr(&generation) as usize as u64;
                 let mut cache = state.inner.available_procedures_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 match cache.as_ref() {
                     Some((cached, body)) if *cached == key => body.clone(),
