@@ -6880,6 +6880,55 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// session-engine 0.5.41 (oiran-api 2.59.24) — traces seulement : la
+    /// découverte avec `progress` rend EXACTEMENT le résultat d'avant, et
+    /// appelle les étapes dans l'ordre ; la fusion des représentants rend
+    /// sa taille avant ET après le tri.
+    #[test]
+    fn discovery_and_representative_progress_change_nothing_but_report_steps_0_5_41() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let staging = std::env::temp_dir().join(format!("oiran-progress-0-5-41-{}", std::process::id()));
+        let mut calls = Vec::new();
+        let index = load_paths_spilling_representatives_with_progress(&[source], &staging, 4 * 1024, |scanned, retained| {
+            calls.push((scanned, retained))
+        })
+        .expect("representatives");
+        let _ = fs::remove_dir_all(&staging);
+        let total = index.events.len();
+        assert!(total > 0);
+        let finals = calls.iter().filter(|(_, retained)| *retained == total).count();
+        assert!(finals >= 2, "merged size reported before and after the sort: {calls:?}");
+        let mut plain = index.events.clone();
+        let mut traced = index.events;
+        let expected = serde_json::to_value(discover_sessions(&mut plain)).unwrap();
+        let mut steps = Vec::new();
+        let actual = serde_json::to_value(discover_sessions_with_progress(&mut traced, &mut |step| {
+            steps.push(step.to_owned())
+        }))
+        .unwrap();
+        assert_eq!(actual, expected, "the progress callback changes nothing");
+        assert_eq!(serde_json::to_value(&traced).unwrap(), serde_json::to_value(&plain).unwrap());
+        assert_eq!(
+            steps,
+            [
+                "sorted",
+                "duplicate-observations",
+                "deduplicated",
+                "ngap-contexts",
+                "nas-resolved",
+                "event-index",
+                "pdu-sessions",
+                "pfcp-sessions",
+                "gtpu-tunnels",
+                "sbi-attached",
+                "accounted",
+            ]
+        );
+    }
+
     #[test]
     fn spilling_representatives_match_legacy_on_certified_fixture() {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

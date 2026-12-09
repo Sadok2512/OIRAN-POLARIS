@@ -33515,4 +33515,30 @@ Content-Length: 0\r\n\
         );
         assert_eq!(rejected, 4);
     }
+
+    /// 2.59.24 (cœur OIRAN-POLARIS #14 7537246301 §2) — `reset_peak_rss`
+    /// ramène `VmHWM` près de la RSS courante : un pic de 256 Mio, rendu,
+    /// ne compte plus dans le pic du cycle suivant.
+    #[test]
+    fn the_publication_peak_is_reset_at_each_cycle_2_59_24() {
+        fn status_kb(name: &str) -> u64 {
+            fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find(|line| line.starts_with(name))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|value| value.parse().ok())
+                .unwrap()
+        }
+        let spike = vec![1u8; 256 * 1024 * 1024];
+        assert_eq!(spike[spike.len() - 1], 1);
+        drop(spike);
+        let before = status_kb("VmHWM:");
+        assert!(reset_peak_rss(), "the kernel refused /proc/self/clear_refs");
+        let after = status_kb("VmHWM:");
+        assert!(
+            after + 128 * 1024 <= before,
+            "VmHWM not reset: {before} kB before, {after} kB after"
+        );
+    }
 }
