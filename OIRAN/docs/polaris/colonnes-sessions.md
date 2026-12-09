@@ -2,7 +2,7 @@
 
 Cette page décrit chaque clé d'une ligne de la liste des sessions : son type, les producteurs qui la publient et la fonction qui la calcule. Une clé n'est **jamais inventée** : un producteur qui n'a pas vu la valeur ne publie pas la clé, et le Web affiche alors « — ».
 
-- **Version décrite :** Analyzer 2.62.0, commit `a13bc7e`.
+- **Version décrite :** celle de l'Analyzer qui sert cette page (`GET /api/v1/docs`, champ `analyzer_version`). Les lignes de code citées ont été relevées sur le commit `a13bc7e` (2.62.0).
 - **Catalogue des colonnes :** `OIRAN/apps/api/src/session_catalog.rs`, `columns_catalog` (l. 56-317). Les clés toujours présentes sont listées dans `ALWAYS_PRESENT_COLUMNS` (l. 43-48).
 - **Producteurs** (`OIRAN/apps/api/src/lib.rs`) :
   - `session_summary` (l. 6083), pour l'historique 5G ;

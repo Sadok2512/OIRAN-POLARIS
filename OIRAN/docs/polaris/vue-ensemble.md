@@ -2,7 +2,7 @@
 
 POLARIS observe un cœur de réseau mobile (5G SA et LTE) à partir de ses captures. Il en tire des **sessions**, des **procédures** et des **KPI**, sans jamais exposer d'identité en clair hors des écrans autorisés.
 
-- **Version décrite :** Analyzer 2.62.0 (commit `a13bc7e`) et Web 2.11.4.
+- **Version décrite :** celle de l'Analyzer qui sert cette page (`GET /api/v1/docs`, champ `analyzer_version`). Les lignes de code citées ont été relevées sur le commit `a13bc7e` (2.62.0) et le Web 2.11.4.
 
 ## Chaîne des données
 

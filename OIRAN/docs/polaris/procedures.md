@@ -2,7 +2,7 @@
 
 Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une session : ce qui ouvre une tentative, ce qui la ferme en succès ou en échec, et ce qui l'exclut du dénominateur. Chaque règle renvoie au code qui fait foi.
 
-- **Version décrite :** Analyzer 2.62.0, commit `a13bc7e`.
+- **Version décrite :** celle de l'Analyzer qui sert cette page (`GET /api/v1/docs`, champ `analyzer_version`). Les lignes de code citées ont été relevées sur le commit `a13bc7e` (2.62.0).
 - **Source :** `OIRAN/apps/api/src/procedure_kpis.rs`, fonction `build_ledger` (l. 612-1217), appelée **session par session**.
 - **Mise à jour :** un lot qui change l'une de ces règles met à jour cette page dans le même lot.
 

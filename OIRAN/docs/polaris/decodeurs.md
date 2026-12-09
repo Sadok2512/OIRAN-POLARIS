@@ -2,7 +2,7 @@
 
 Cette page liste **ce que chaque décodeur de l'Analyzer sait décoder** : interface, protocole, messages nommés et attributs nommés, avec la table du code qui fait foi. Elle signale aussi **les interfaces sans décodeur**.
 
-- **Version décrite :** Analyzer 2.62.0, commit `a13bc7e`.
+- **Version décrite :** celle de l'Analyzer qui sert cette page (`GET /api/v1/docs`, champ `analyzer_version`). Les lignes de code citées ont été relevées sur le commit `a13bc7e` (2.62.0).
 - **Routage des interfaces :** `OIRAN/oiran-decode/src/lib.rs`, `udp_route` (l. 109-130) et `sctp_route` (l. 132-153).
 - **Lecture des comptes :** ils viennent des tables des décodeurs, tests exclus. Un message non nommé est publié sous un nom générique (par exemple `UnknownNGAPProcedure`). Il est conservé, mais il n'est pas reconnu comme procédure.
 - **Mise à jour :** un lot qui ajoute un décodeur, un message ou un attribut met à jour cette page dans le même lot.

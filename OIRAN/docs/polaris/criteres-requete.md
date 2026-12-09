@@ -2,7 +2,7 @@
 
 Cette page décrit les critères de `POST /api/v1/sessions/filter` : ce que chaque critère compare, et comment les critères se combinent.
 
-- **Version décrite :** Analyzer 2.62.0, commit `a13bc7e`.
+- **Version décrite :** celle de l'Analyzer qui sert cette page (`GET /api/v1/docs`, champ `analyzer_version`). Les lignes de code citées ont été relevées sur le commit `a13bc7e` (2.62.0).
 - **Requête :** structure `SessionsFilterRequest`, dans `OIRAN/apps/api/src/lib.rs`, l. 8535.
 - **Index interrogé :** `OIRAN/apps/api/src/session_filters.rs`, méthode `matching_keys`, l. 629-671.
 

@@ -9,6 +9,13 @@
 
 // 2.59.9 — référentiel cellules versionné (import CSV, lot 59262070).
 mod cell_reference;
+/// 2.63.3 — sommaire de la documentation (partagé avec build.rs).
+#[allow(dead_code)]
+mod docs_manifest;
+/// 2.63.3 — pages de `OIRAN/docs/polaris/` embarquées au build.
+mod polaris_docs {
+    include!(concat!(env!("OUT_DIR"), "/polaris_docs.rs"));
+}
 // 2.28.0-p0 (cœur #13 7360754030) — décodage d'un paquet sur liste blanche.
 mod decoded_view;
 mod enumerations;
@@ -1431,6 +1438,10 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
             "/cell-reference/:snapshot_id/activate",
             post(cell_reference_activate),
         )
+        // 2.63.3 (cœur OIRAN-POLARIS #14 7566221809) — documentation
+        // embarquée : celle de la version en service.
+        .route("/docs", get(polaris_docs_index))
+        .route("/docs/:slug", get(polaris_docs_page))
         .route("/datasets", get(datasets))
         .route("/datasets/import-derived", post(import_derived_dataset))
         .route("/datasets/synthetic", post(import_synthetic_dataset))
@@ -5198,6 +5209,47 @@ async fn delete_synthetic_dataset(
             "synthetic delete failed",
         )
     })
+}
+
+/// 2.63.3 — ancres explicites `<a id="…">` d'une page.
+fn polaris_doc_anchors(markdown: &str) -> Vec<&str> {
+    markdown
+        .match_indices("<a id=\"")
+        .filter_map(|(index, needle)| {
+            let rest = &markdown[index + needle.len()..];
+            rest.find('"').map(|end| &rest[..end])
+        })
+        .collect()
+}
+
+/// 2.63.3 — `GET /api/v1/docs` : le sommaire (slug, titre, ancres).
+async fn polaris_docs_index() -> Response {
+    let pages: Vec<Value> = polaris_docs::POLARIS_DOC_PAGES
+        .iter()
+        .map(|(slug, title, markdown)| {
+            json!({"slug": slug, "title": title, "anchors": polaris_doc_anchors(markdown)})
+        })
+        .collect();
+    let total = pages.len();
+    Json(json!({"data": pages, "meta": {"total": total, "analyzer_version": env!("CARGO_PKG_VERSION")}})).into_response()
+}
+
+/// 2.63.3 — `GET /api/v1/docs/:slug` : la page en Markdown ; 404 sinon.
+async fn polaris_docs_page(Path(slug): Path<String>) -> Response {
+    match polaris_docs::POLARIS_DOC_PAGES.iter().find(|(known, _, _)| *known == slug) {
+        // Texte versionné et relu (aucune donnée d'abonné) : servi tel quel,
+        // sans le nettoyage des réponses de données, qui masquerait une page
+        // qui parle d'IMSI.
+        Some((slug, title, markdown)) => Json(json!({"data": {
+            "slug": slug,
+            "title": title,
+            "markdown": markdown,
+            "anchors": polaris_doc_anchors(markdown),
+            "analyzer_version": env!("CARGO_PKG_VERSION"),
+        }}))
+        .into_response(),
+        None => api_error(StatusCode::NOT_FOUND, "DOC_NOT_FOUND", "unknown documentation page"),
+    }
 }
 
 async fn import_lte_evidence(
@@ -32784,6 +32836,104 @@ mod tests {
             "the memory lock is free after the import"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.63.3 (cœur OIRAN-POLARIS #14 7566221809, 7566279171) — par le vrai
+    /// routeur : chaque fichier de `docs/polaris/` est servi, à l'identique,
+    /// au sommaire et en page ; slugs et ancres figés présents ; une ancre
+    /// par code de KPI de `SECTIONS` dans `kpi`.
+    #[tokio::test]
+    async fn every_polaris_doc_file_is_served_with_its_frozen_anchors_2_63_3() {
+        let docs = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/polaris");
+        let mut files: Vec<String> = fs::read_dir(&docs)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".md"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty());
+        let app = router(state(), None);
+        let index = json_body(
+            app.clone()
+                .oneshot(Request::builder().uri("/api/v1/docs").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let listed: BTreeSet<String> = index["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| page["slug"].as_str().unwrap().to_owned())
+            .collect();
+        let frozen = ["vue-ensemble", "procedures", "kpi", "criteres-requete", "colonnes-sessions", "decodeurs", "donnees-fictives", "glossaire"];
+        assert!(frozen.iter().all(|slug| listed.contains(*slug)), "frozen slugs (7566279171)");
+        for file in &files {
+            let slug = file.trim_end_matches(".md");
+            assert!(listed.contains(slug), "{file} listed in /docs");
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(format!("/api/v1/docs/{slug}")).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{slug}");
+            let page = json_body(response).await;
+            assert_eq!(page["data"]["markdown"].as_str().unwrap(), fs::read_to_string(docs.join(file)).unwrap(), "{slug} served as committed");
+        }
+        let missing = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/v1/docs/not-a-page").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let anchors = |slug: &str| -> BTreeSet<String> {
+            let markdown = polaris_docs::POLARIS_DOC_PAGES.iter().find(|(known, _, _)| *known == slug).unwrap().2;
+            polaris_doc_anchors(markdown).into_iter().map(str::to_owned).collect()
+        };
+        let criteria = anchors("criteres-requete");
+        for anchor in ["procedure", "resultat", "cause", "identite", "interface-protocole-message"] {
+            assert!(criteria.contains(anchor), "criteres-requete#{anchor}");
+        }
+        let procedures = anchors("procedures");
+        for anchor in ["registration", "service-request", "pdu-session", "attach", "handover-nr", "handover-lte"] {
+            assert!(procedures.contains(anchor), "procedures#{anchor}");
+        }
+        let kpi = anchors("kpi");
+        for section in kpi_catalog::SECTIONS {
+            for entry in section.kpis {
+                let anchor = entry.code.to_ascii_lowercase().replace('_', "-");
+                assert!(kpi.contains(&anchor), "kpi#{anchor} for {}", entry.code);
+            }
+        }
+    }
+
+    /// 2.63.3 — la vérification du sommaire qui arrête la compilation
+    /// (`build.rs`) : un fichier sans entrée, ou une entrée sans fichier,
+    /// est refusé ; le sommaire réel passe.
+    #[test]
+    fn a_doc_file_without_sommaire_entry_stops_the_build_2_63_3() {
+        let sommaire = "# commentaire\nkpi\tKPI\nglossaire\tGlossaire\n";
+        let files = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            docs_manifest::docs_manifest(sommaire, &files(&["glossaire.md", "kpi.md"])).unwrap(),
+            vec![("kpi".to_owned(), "KPI".to_owned()), ("glossaire".to_owned(), "Glossaire".to_owned())]
+        );
+        let extra = docs_manifest::docs_manifest(sommaire, &files(&["glossaire.md", "kpi.md", "nouvelle.md"])).unwrap_err();
+        assert!(extra.contains("nouvelle.md has no entry"), "{extra}");
+        let orphan = docs_manifest::docs_manifest(sommaire, &files(&["kpi.md"])).unwrap_err();
+        assert!(orphan.contains("glossaire"), "{orphan}");
+        let docs = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/polaris");
+        let real: Vec<String> = {
+            let mut names: Vec<String> = fs::read_dir(&docs)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".md"))
+                .collect();
+            names.sort();
+            names
+        };
+        let pages = docs_manifest::docs_manifest(&fs::read_to_string(docs.join("sommaire.txt")).unwrap(), &real).unwrap();
+        assert_eq!(pages.len(), polaris_docs::POLARIS_DOC_PAGES.len());
     }
 
     /// 2.63.1 (plan CLAUDE2 7561184603 §5 ; CLAUDE1 OIRAN-POLARIS #14

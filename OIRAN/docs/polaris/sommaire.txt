@@ -1,0 +1,12 @@
+# Sommaire de la documentation POLARIS (Analyzer 2.63.3).
+# Une ligne par page : <slug><TAB><titre>, dans l'ordre d'affichage.
+# Tout fichier `<slug>.md` de ce répertoire DOIT y figurer : sinon la
+# compilation de l'Analyzer échoue (apps/api/build.rs, docs_manifest.rs).
+vue-ensemble	Vue d'ensemble
+procedures	Procédures
+kpi	KPI
+criteres-requete	Critères de requête
+colonnes-sessions	Colonnes de la liste des sessions
+decodeurs	Décodeurs et couverture
+donnees-fictives	Données fictives
+glossaire	Glossaire

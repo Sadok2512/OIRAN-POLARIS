@@ -2,7 +2,7 @@
 
 Cette page liste **tous les KPI du catalogue POLARIS** : formule, numérateur, dénominateur, référence, état de calcul et écart déclaré. Elle est **générée depuis la table du code**, sans liste écrite à la main.
 
-- **Version décrite :** Analyzer 2.62.0, commit `a13bc7e`.
+- **Version décrite :** celle de l'Analyzer qui sert cette page (`GET /api/v1/docs`, champ `analyzer_version`). Les lignes de code citées ont été relevées sur le commit `a13bc7e` (2.62.0).
 - **Source qui fait foi :** `OIRAN/apps/api/src/kpi_catalog.rs`, table `SECTIONS`. Chaque fiche cite la ligne de son entrée. Le catalogue est servi par `GET /api/v1/kpi/catalog`, et une série se demande par `GET /api/v1/kpi/series?kpi=<code>`.
 - **États** (`kpi_catalog.rs` l. 1-12) :
   - **calculé** : servi par `/kpi/series`, depuis l'index de la génération ;
