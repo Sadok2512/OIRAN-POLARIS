@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.59.30 — session catalog per generation (cœur OIRAN-POLARIS #14 7555985469 §1 ; incident Sadok 7555599565 ; ANR2 7555753646)
+
+- « Catalogue indisponible. Réessayer » (Critères de recherche): `GET /sessions/catalog` rebuilt the protocol tree over every call flow after each publication (cache keyed by `commit_seq`): 38 to 43 s measured in production, against a 60 s Web client timeout and no retry. The work also ran directly in the async handler.
+- The **default** catalog (no scope) is built **once per generation in the prewarm**, under the write lock, right before the generation is announced ready (`refresh_catalog_generation`, trace `SESSIONS_CATALOG_GENERATION_READY trigger build_ms bytes`). The route serves it as is — including during the next publication — in `spawn_blocking`. A scoped request keeps the previous computation and cache (`sessions_catalog_body`, body unchanged), off the async thread.
+- Guard `sessions_catalog_is_served_from_the_generation_2_59_30`: one build per generation, two requests without rebuild, served in < 1 s while a publication holds the write lock, content identical to the previous computation. Proof `test/oiran-2.59.30-proof`.
+
 ## oiran-api 2.59.29-r1 — `/sessions/filter` out of the cold window (FAIL Back100, CLAUDE2 7555573772)
 
 - The full `oiran-api` suite of `258c021` failed `sessions_filter_serves_previous_generation_during_publication_2_21_85` (700/1): the cold window answered 503 on `/sessions/filter` during a publication. With the prewarm installed (production, `enforced=true`), `/sessions/filter` never rebuilds: it serves the READY generation or answers its own 503 `SESSION_FILTER_CACHE_WARMING`; it only calls `refresh_session_filter_index` without the prewarm (tests). It is removed from `COLD_WINDOW_ROUTES`; `/sessions`, `/sessions/catalog` and `/sessions/available_causes` stay. Nothing else changes. Same Cargo version (2.59.29), by precedent.
