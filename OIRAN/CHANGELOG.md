@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.60.1-r1 — the guard-rail covers the sibling packet routes (reserve CLAUDE1 OIRAN-POLARIS #14 7563328231)
+
+- `GET /packets/:id` (`packet_owners`) and `GET /packets/:capture_id/:packet_number/decoded` walk every call flow like `/packets` and had no guard-rail; opening a packet or its decoded tab could still peak in parallel with a `/packets`. They now share the **same** one-at-a-time flag (`begin_packet_work`, 429 `PACKETS_BUSY` + `Retry-After: 5`) and the same memory read lock (503 during a publication). Same Cargo version, by precedent.
+- Guard `packets_serve_one_request_at_a_time_and_never_during_a_publication_2_60_1` extended: with a `/packets` in flight, both sibling routes answer 429. All 22 `packet` tests stay green.
+
 ## oiran-api 2.60.1 — `/packets` guard-rail (the cœur's « 2.59.32a », OIRAN-POLARIS #14 7563061873 ; OOM 15:49Z and 18:43Z)
 
 - `/packets` was the main OOM trigger: one request kept +2 to +3 GB resident (ANR2 7562793467: 18:37Z, 4.90 → 6.76 GB, 23 s; 7563116177: 30 s on 2.60.0). Until the per-generation packet index (2.59.32b), the route now serves **one request at a time** (`packets_in_flight`, released when the blocking work ends even if the client left) — a concurrent request gets **429 `PACKETS_BUSY` + `Retry-After: 5`** — and **never during a publication**: it takes the memory lock in read (`heavy_memory_try_enter`), else **503 `HEAVY_WORK_IN_PROGRESS` + `Retry-After`**. Pages are unchanged.

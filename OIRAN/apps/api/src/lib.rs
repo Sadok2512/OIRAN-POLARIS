@@ -13356,9 +13356,11 @@ impl Drop for PacketsInFlight {
     }
 }
 
-async fn packets(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
-    // 2.60.1 — au plus UNE requête à la fois (429 sinon), et jamais pendant
-    // une publication (verrou mémoire en lecture, 503 + Retry-After sinon).
+/// 2.60.1-r1 (réserve CLAUDE1 OIRAN-POLARIS #14 7563328231) — UN seul
+/// parcours des paquets à la fois, partagé par `/packets`, `/packets/:id` et
+/// `/packets/:capture_id/:packet_number/decoded` (même parcours de tous les
+/// callflows) ; 429 `PACKETS_BUSY` + `Retry-After: 5` sinon.
+fn begin_packet_work(state: &AppState) -> Result<PacketsInFlight, Response> {
     if state
         .inner
         .packets_in_flight
@@ -13372,9 +13374,18 @@ async fn packets(State(state): State<AppState>, Query(query): Query<ListQuery>) 
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-        return response;
+        return Err(response);
     }
-    let in_flight = PacketsInFlight(state.inner.clone());
+    Ok(PacketsInFlight(state.inner.clone()))
+}
+
+async fn packets(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
+    // 2.60.1 — au plus UNE requête à la fois (429 sinon), et jamais pendant
+    // une publication (verrou mémoire en lecture, 503 + Retry-After sinon).
+    let in_flight = match begin_packet_work(&state) {
+        Ok(in_flight) => in_flight,
+        Err(response) => return response,
+    };
     // 2.21.21 — borné en mémoire (OOM 3.7 G en 2.21.19 au lab) et hors runtime.
     tokio::task::spawn_blocking(move || {
         let _in_flight = in_flight;
@@ -13392,7 +13403,16 @@ async fn packet(
     Path(id): Path<String>,
     Query(query): Query<SessionDatasetQuery>,
 ) -> Response {
+    // 2.60.1-r1 — même garde-fou que `/packets` (parcours de tous les callflows).
+    let in_flight = match begin_packet_work(&state) {
+        Ok(in_flight) => in_flight,
+        Err(response) => return response,
+    };
     tokio::task::spawn_blocking(move || {
+        let _in_flight = in_flight;
+        let Some(_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+            return heavy_work_in_progress();
+        };
         if let Some(error) = unknown_dataset(&state, query.dataset_id.as_deref()) {
             return error;
         }
@@ -13611,7 +13631,16 @@ async fn packet_decoded(
     if let Err(response) = require_operator(&state, &headers) {
         return response;
     }
+    // 2.60.1-r1 — même garde-fou que `/packets` (parcours de tous les callflows).
+    let in_flight = match begin_packet_work(&state) {
+        Ok(in_flight) => in_flight,
+        Err(response) => return response,
+    };
     tokio::task::spawn_blocking(move || {
+        let _in_flight = in_flight;
+        let Some(_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+            return heavy_work_in_progress();
+        };
         packet_decoded_blocking(
             &state,
             &capture_id,
@@ -21842,7 +21871,7 @@ mod tests {
     /// et le drapeau est relâché.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn packets_serve_one_request_at_a_time_and_never_during_a_publication_2_60_1() {
-        let state = state();
+        let state = operator_state();
         let app = router(state.clone(), None);
         let get = || Request::builder().uri("/api/v1/packets?page_size=2").body(Body::empty()).unwrap();
         state.inner.packets_in_flight.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -21861,6 +21890,24 @@ mod tests {
         let free = app.clone().oneshot(get()).await.unwrap();
         assert_eq!(free.status(), StatusCode::OK);
         assert!(!state.inner.packets_in_flight.load(std::sync::atomic::Ordering::SeqCst));
+        // 2.60.1-r1 — routes sœurs : même drapeau partagé (un `/packets` en
+        // cours fait refuser `/packets/:id` et `…/decoded`).
+        state.inner.packets_in_flight.store(true, std::sync::atomic::Ordering::SeqCst);
+        for uri in ["/api/v1/packets/pkt-any-1", "/api/v1/packets/sha256:any/1/decoded"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
+        }
+        state.inner.packets_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// 2.59.31 (OOM 15:49Z, CLAUDE2 OIRAN-POLARIS #14 7558652066) — la passe 1
