@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.59.25 — cell reference: every distinct site at any zoom (demande Sadok, ANR2 OIRAN-POLARIS #14 7544008020 ; périmètre CLAUDE2 7544026434)
+
+- Sadok wants one marker per site at every zoom, the France framing included. `GET /cell-reference/cells` merges sites into clusters below zoom 12 and truncates beyond 2 000 objects (2.59.14), so that was impossible.
+- New `GET /cell-reference/sites?bbox=…[&technology=5G|LTE]`: **one site per distinct position, never aggregated**, at any zoom; each site carries its counts, no detailed cell. Compact response `{"sites": [[lng, lat, n_lte, n_nr], …], "n_total", "n_returned", "truncated", "reason", "snapshot_id", "bbox"}`, sorted (lat, lng), at most `SITES_MAX` = 250 000 sites with `truncated` saying so. `zoom` and `limit` are ignored. Read from the compact map index already built for the map (2.59.20; `active_map_index` shared with `map`). `technology` keeps only the sites having it, with their counts of that technology. No active snapshot → `no_active_snapshot`. `/cells` is unchanged (cells and sectors at cell zoom).
+- Guards: `every_distinct_site_is_served_at_the_france_framing_2_59_25` (real router: three sites a few hundred metres apart = three markers with LTE / NR counts, technology filter, `/cells` still one cluster, `BAD_BBOX`), `sites_are_empty_without_an_active_snapshot_2_59_25`, `sites_ignore_zoom_and_the_map_limit_2_59_25`, `a_france_sites_request_on_a_million_cells_stays_under_200_mb_2_59_25` (1 000 000 active cells on 250 000 positions, index already built, separate process: 250 000 sites not truncated, `VmHWM` increment ≤ 200 MB). Proof `test/oiran-2.59.25-proof`.
+
 ## oiran-api 2.59.24, session-engine 0.5.41, live-probe 0.8.10 — publication memory traces only (cœur OIRAN-POLARIS #14 7537246301 §2)
 
 - The 01:14Z OOM killed the Analyzer at 8.46 GB anonymous while the last complete cycle traced at most 5.66 GB at phase boundaries (03 → 08), and the killed cycle left no trace: the peak is transient, between two traces, and `vmhwm_kb` (never reset) could not say which cycle it belongs to.

@@ -1377,6 +1377,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
                 .layer(DefaultBodyLimit::max(cell_reference::MAX_CSV_BYTES + 1)),
         )
         .route("/cell-reference/cells", get(cell_reference_cells))
+        .route("/cell-reference/sites", get(cell_reference_sites))
         .route(
             "/cell-reference/:snapshot_id/activate",
             post(cell_reference_activate),
@@ -4612,6 +4613,23 @@ async fn cell_reference_cells(
             error.code,
             &error.message,
         ),
+    }
+}
+
+/// 2.59.25 (demande Sadok, ANR2 OIRAN-POLARIS #14 7544008020) — un marqueur
+/// par site distinct à tout zoom : jamais de grappe, au plus `SITES_MAX`.
+async fn cell_reference_sites(
+    State(state): State<AppState>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Response {
+    let query = match cell_reference::parse_sites_query(&params) {
+        Ok(query) => query,
+        Err(error) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, error.code, &error.message),
+    };
+    match cell_reference_blocking(&state, move |store| store.sites(&query)).await {
+        Ok(Ok(value)) => ok(value).into_response(),
+        Ok(Err(error)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, error.code, &error.message),
+        Err(response) => response,
     }
 }
 

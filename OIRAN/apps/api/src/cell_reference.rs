@@ -251,6 +251,10 @@ pub struct CellReferenceStore {
 
 /// Plafond d'objets par réponse carte.
 pub const MAP_MAX_FEATURES: usize = 2_000;
+/// 2.59.25 (demande Sadok, ANR2 OIRAN-POLARIS #14 7544008020 ; périmètre
+/// CLAUDE2 7544026434) — plafond de `GET /cell-reference/sites` : un site par
+/// position distincte, jamais agrégé ; au-delà, `truncated` le dit.
+pub const SITES_MAX: usize = 250_000;
 /// Pas de la grille de l'index (degrés).
 const MAP_GRID_STEP: f64 = 0.01;
 
@@ -746,6 +750,52 @@ thread_local! {
 }
 
 /// Réponse carte (contrat 7522837917) sur un index.
+/// 2.59.25 — `bbox` et `technology` seulement (ni `zoom` ni `limit` : les
+/// sites ne sont jamais agrégés ni limités à `MAP_MAX_FEATURES`).
+pub fn parse_sites_query(params: &BTreeMap<String, String>) -> Result<MapQuery, MapQueryError> {
+    let kept: BTreeMap<String, String> = params
+        .iter()
+        .filter(|(key, _)| key.as_str() == "bbox" || key.as_str() == "technology")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    parse_map_query(&kept)
+}
+
+/// 2.59.25 — un site = les cellules d'une même position ; chaque site porte
+/// ses comptes LTE / NR, aucune cellule détaillée. Réponse compacte
+/// `[lng, lat, n_lte, n_nr]`, triée (lat, lng), au plus `SITES_MAX`.
+fn sites_response(index: &CellMapIndex, query: &MapQuery) -> Value {
+    let mut sites: BTreeMap<(u64, u64), (f64, f64, usize, usize)> = BTreeMap::new();
+    for cell in index.matching(query) {
+        let site = sites
+            .entry((cell.latitude.to_bits(), cell.longitude.to_bits()))
+            .or_insert((cell.latitude, cell.longitude, 0, 0));
+        if cell.is_5g() {
+            site.3 += 1;
+        } else {
+            site.2 += 1;
+        }
+    }
+    let mut ordered: Vec<(f64, f64, usize, usize)> = sites.into_values().collect();
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let n_total = ordered.len();
+    let truncated = n_total > SITES_MAX;
+    ordered.truncate(SITES_MAX);
+    let rows: Vec<Value> = ordered
+        .into_iter()
+        .map(|(latitude, longitude, n_lte, n_nr)| serde_json::json!([longitude, latitude, n_lte, n_nr]))
+        .collect();
+    serde_json::json!({
+        "snapshot_id": index.snapshot_id,
+        "bbox": [query.lng_min, query.lat_min, query.lng_max, query.lat_max],
+        "n_total": n_total,
+        "n_returned": rows.len(),
+        "truncated": truncated,
+        "reason": if n_total == 0 { Some("empty_bbox") } else if truncated { Some("truncated_at_sites_max") } else { None },
+        "sites": rows,
+    })
+}
+
 fn map_response(index: &CellMapIndex, query: &MapQuery) -> Value {
     let cells = index.matching(query);
     let n_total = cells.len();
@@ -1188,7 +1238,31 @@ impl CellReferenceStore {
                 "reason": "no_active_snapshot",
             }));
         }
-        let active: ActiveDocument = read_json(&active_path)?;
+        let index = self.active_map_index()?;
+        Ok(map_response(&index, query))
+    }
+
+    /// 2.59.25 — `GET /cell-reference/sites` : chaque site distinct de
+    /// l'emprise, à tout zoom (même index compact que la carte).
+    pub fn sites(&self, query: &MapQuery) -> Result<Value, StoreError> {
+        if !self.root.join("active.json").exists() {
+            return Ok(serde_json::json!({
+                "snapshot_id": null,
+                "bbox": [query.lng_min, query.lat_min, query.lng_max, query.lat_max],
+                "n_total": 0,
+                "n_returned": 0,
+                "truncated": false,
+                "reason": "no_active_snapshot",
+                "sites": [],
+            }));
+        }
+        let index = self.active_map_index()?;
+        Ok(sites_response(&index, query))
+    }
+
+    /// L'index carte du snapshot actif, construit une fois (2.59.14/2.59.20).
+    fn active_map_index(&self) -> Result<Arc<CellMapIndex>, StoreError> {
+        let active: ActiveDocument = read_json(&self.root.join("active.json"))?;
         let index = {
             let mut slot = self.map_index.lock().unwrap();
             match slot.as_ref() {
@@ -1212,7 +1286,7 @@ impl CellReferenceStore {
                 }
             }
         };
-        Ok(map_response(&index, query))
+        Ok(index)
     }
 
     /// Tests : nombre de constructions de l'index carte.
@@ -3011,5 +3085,109 @@ mod tests {
         let summary_file: SnapshotSummary = read_json(&store.summary_path(&summary.snapshot_id)).unwrap();
         assert_eq!(summary_file.conflicts_excluded, 2);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // ---- 2.59.25 (demande Sadok, ANR2 OIRAN-POLARIS #14 7544008020) ----
+
+    #[test]
+    fn sites_are_empty_without_an_active_snapshot_2_59_25() {
+        let root = root("sites-inactive-2-59-25");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let query = parse_sites_query(&BTreeMap::from([("bbox".to_owned(), "-5.3,41.3,9.7,51.2".to_owned())])).unwrap();
+        let sites = store.sites(&query).unwrap();
+        assert_eq!(sites["reason"], "no_active_snapshot");
+        assert_eq!(sites["sites"], serde_json::json!([]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `zoom` et `limit` n'agissent pas sur les sites : jamais d'agrégation,
+    /// jamais la limite de 2 000 de la carte.
+    #[test]
+    fn sites_ignore_zoom_and_the_map_limit_2_59_25() {
+        let query = parse_sites_query(&BTreeMap::from([
+            ("bbox".to_owned(), "-5.3,41.3,9.7,51.2".to_owned()),
+            ("zoom".to_owned(), "3".to_owned()),
+            ("limit".to_owned(), "999999".to_owned()),
+        ]))
+        .unwrap();
+        assert_eq!(query.technologies, None);
+        assert!(SITES_MAX >= 100 * MAP_MAX_FEATURES);
+    }
+
+    fn vm_hwm_2_59_25() -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 1024
+    }
+
+    /// Garde M : 1 000 000 de cellules actives sur 250 000 positions (4 par
+    /// site), index déjà construit ; la requête sites au cadrage France, dans
+    /// un PROCESSUS SÉPARÉ, sert les 250 000 sites (non tronqués) et fait
+    /// monter `VmHWM` d'au plus 200 Mo.
+    #[test]
+    fn a_france_sites_request_on_a_million_cells_stays_under_200_mb_2_59_25() {
+        const LIMIT: u64 = 200 * 1024 * 1024;
+        const ROWS: u64 = 1_000_000;
+        if let Some(root) = std::env::var_os("OIRAN_SITES_MEMORY_CHILD_ROOT") {
+            let store = CellReferenceStore::new(PathBuf::from(root)).unwrap();
+            let france = BTreeMap::from([("bbox".to_owned(), "-5.3,41.3,9.7,51.2".to_owned())]);
+            let mut warm = parse_map_query(&france).unwrap();
+            warm.zoom = 16;
+            warm.lng_min = 2.0;
+            warm.lng_max = 2.5;
+            warm.lat_min = 48.0;
+            warm.lat_max = 48.5;
+            store.map(&warm).unwrap();
+            let before = vm_hwm_2_59_25();
+            let sites = store.sites(&parse_sites_query(&france).unwrap()).unwrap();
+            let bytes = serde_json::to_vec(&sites).unwrap().len();
+            let after = vm_hwm_2_59_25();
+            println!(
+                "sites_child n_total={} n_returned={} truncated={} json_bytes={bytes} vmhwm_before={before} vmhwm_after={after} vmhwm_increment_bytes={}",
+                sites["n_total"], sites["n_returned"], sites["truncated"], after - before
+            );
+            return;
+        }
+        let root = root("sites-memory-2-59-25");
+        {
+            let store = CellReferenceStore::new(root.clone()).unwrap();
+            let mut csv = String::with_capacity(70 * ROWS as usize);
+            csv.push_str(&CSV_HEADERS.join(","));
+            csv.push('\n');
+            for n in 0..ROWS {
+                let site = n / 4;
+                csv.push_str(&format!(
+                    "LTE,001,01,,,,{},{},{},{:.5},{:.5}\n",
+                    n >> 8,
+                    n,
+                    n & 0xff,
+                    42.0 + (site % 500) as f64 * 0.018,
+                    -4.0 + (site / 500) as f64 * 0.024,
+                ));
+            }
+            let snapshot = store.import(csv.as_bytes(), "operator").unwrap();
+            store.activate(&snapshot.snapshot_id, "operator").unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cell_reference::tests::a_france_sites_request_on_a_million_cells_stays_under_200_mb_2_59_25",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("OIRAN_SITES_MEMORY_CHILD_ROOT", &root)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .find(|line| line.contains("sites_child "))
+            .unwrap_or_else(|| panic!("child did not report: {stdout}"));
+        println!("{line}");
+        assert!(line.contains("n_total=250000"), "{line}");
+        assert!(line.contains("truncated=false"), "{line}");
+        let increment: u64 = line.split("vmhwm_increment_bytes=").nth(1).unwrap().trim().parse().unwrap();
+        assert!(increment <= LIMIT, "sites request peak increment {increment} bytes > 200 MB ({line})");
     }
 }
