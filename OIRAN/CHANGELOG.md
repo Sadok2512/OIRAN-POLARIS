@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.59.29-r1 — `/sessions/filter` out of the cold window (FAIL Back100, CLAUDE2 7555573772)
+
+- The full `oiran-api` suite of `258c021` failed `sessions_filter_serves_previous_generation_during_publication_2_21_85` (700/1): the cold window answered 503 on `/sessions/filter` during a publication. With the prewarm installed (production, `enforced=true`), `/sessions/filter` never rebuilds: it serves the READY generation or answers its own 503 `SESSION_FILTER_CACHE_WARMING`; it only calls `refresh_session_filter_index` without the prewarm (tests). It is removed from `COLD_WINDOW_ROUTES`; `/sessions`, `/sessions/catalog` and `/sessions/available_causes` stay. Nothing else changes. Same Cargo version (2.59.29), by precedent.
+
 ## oiran-api 2.59.29 — cold window after a restart (cœur OIRAN-POLARIS #14 7553928707 §2 ; plan CLAUDE2 7553493514 ; CLAUDE1 7553514973, 7553578189)
 
 - The 9.26 GB cycle of 09/12 11:00Z (first after the 11:00:32 OOM restart) grew by ~4.5 GB in the `00c` scan, before any representative, then gave it back at `01`. ANR2 7554010152: the startup prewarm fallback ended at attempt 2 with `outcome=already_ready` — `session_filter_signature` had been set **outside the lock** by a route calling `refresh_session_filter_index` (`/sessions/available_causes`, `/sessions/catalog`, `/sessions/filter`), and the 331 compact indexes of 11:02:55 came from cold `live_list_row` calls. Cold caches rebuilt by ungated routes during the first publication: a chained-OOM risk after every OOM restart.

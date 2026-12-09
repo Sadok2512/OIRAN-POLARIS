@@ -1567,9 +1567,13 @@ static HEAVY_ROUTE_TRACE_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex
 /// 2.59.29 (cœur OIRAN-POLARIS #14 7553928707 §2) — routes qui, à froid,
 /// reconstruisent l'index des filtres ou les lignes de session hors verrou
 /// (`refresh_session_filter_index`, `live_list_row`).
+/// 2.59.29-r1 (FAIL Back100 `sessions_filter_serves_previous_generation_
+/// during_publication_2_21_85`, CLAUDE2 7555573772) — `/sessions/filter`
+/// n'y est plus : avec le préchauffage installé (production), elle ne
+/// reconstruit rien — elle sert la génération READY ou répond elle-même 503
+/// `SESSION_FILTER_CACHE_WARMING` (2.21.85).
 const COLD_WINDOW_ROUTES: &[&str] = &[
     "/sessions",
-    "/sessions/filter",
     "/sessions/catalog",
     "/sessions/available_causes",
 ];
