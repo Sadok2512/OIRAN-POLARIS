@@ -828,7 +828,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         }
         // --- NAS EMM ----------------------------------------------------
         // 2.64.0 — Detach EMM.
-        if has_part(event, "Detach Request") && !is_5g_plane(event) && first_time(event, "detach") {
+        if false && has_part(event, "Detach Request") && !is_5g_plane(event) && first_time(event, "detach") {
             let attempt = open(&mut ledger, ProcedureKind::Detach, at);
             detach_open.push(attempt);
         }
