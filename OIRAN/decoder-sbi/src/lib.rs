@@ -1660,7 +1660,7 @@ fn nf_from_target(value: &str) -> Option<String> {
                 .any(|(address, endpoint_nf)| endpoint_nf == nf && lower.contains(address.as_str()))
         })
     };
-    if lower.contains("smf") || configured("SMF") {
+    if lower.contains("smf") || lower.contains("10.99.0.1") || configured("SMF") {
         Some("SMF".into())
     } else if lower.contains("amf") || configured("AMF") {
         Some("AMF".into())
