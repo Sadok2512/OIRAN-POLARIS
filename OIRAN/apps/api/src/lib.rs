@@ -5796,6 +5796,9 @@ fn add_session_cell(summary: &mut Value, events: &[callflow_schema::CallFlowEven
     }
 }
 
+/// 2.60.0 (preuve) — souche.
+fn add_session_investigation(_summary: &mut Value, _events: &[callflow_schema::CallFlowEvent]) {}
+
 fn session_summary(state: &AppState, flow: &CallFlow) -> Value {
     let (parsed_ue, parsed_pdu) = parse_session_identity(&flow.session_id);
     let is_lte = flow.technology == "LTE";
@@ -31189,6 +31192,151 @@ mod tests {
         let summary = session_summary(&fixture, &bare);
         assert!(summary.get("cell").is_none());
         assert!(summary.get("cell_scope").is_none());
+    }
+
+    /// 2.60.0 — clés que le lot A peut ajouter à une ligne de session.
+    const INVESTIGATION_KEYS_2_60_0: [&str; 13] = [
+        "core_type", "amf_id", "snssai", "qos", "apn", "ebi", "pdu_session_type",
+        "registration_type", "cell_first", "cell_plmn", "handover_count",
+        "release_cause", "release_cause_kind",
+    ];
+
+    fn ie_event_2_60_0(
+        template: &callflow_schema::CallFlowEvent,
+        protocol: &str,
+        message: &str,
+        ies: Value,
+    ) -> callflow_schema::CallFlowEvent {
+        let mut event = template.clone();
+        event.protocol = protocol.into();
+        event.message_name = message.into();
+        event.decoded_ie_tree = ies;
+        event
+    }
+
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7551590941 §2, groupe CŒUR) — les
+    /// colonnes cœur viennent des IE déjà décodées, telles que vues ; sans
+    /// ces IE, aucune clé ; et les clés existantes ne changent pas.
+    #[test]
+    fn session_summary_serves_core_investigation_columns_2_60_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        flow.events.push(ie_event_2_60_0(&template, "NGAP", "InitialContextSetupRequest", json!([
+            {"name": "GUAMI", "value": "plmn=001-01,amf_region=202,amf_set_id=1,amf_pointer=0"},
+            {"name": "PDUSessionResourceSetupListCxtReq",
+             "value": "item_0_pdu_session_id=1,item_0_qfi_0=1,item_0_five_qi_0=9"},
+        ])));
+        flow.events.push(ie_event_2_60_0(&template, "NAS-5GS", "Registration Request", json!([
+            {"name": "5GS registration type / ngKSI", "value": "registration_type=1,ngksi=0"},
+        ])));
+        flow.events.push(ie_event_2_60_0(&template, "NAS-5GS", "PDU Session Establishment Accept", json!([
+            {"name": "Selected SSC mode / PDU session type", "value": "ssc_mode=1,pdu_session_type=3"},
+            {"name": "S-NSSAI", "value": "sst=1,sd=010203"},
+        ])));
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["core_type"], "5GC");
+        assert_eq!(summary["amf_id"], "202/1/0");
+        assert_eq!(summary["snssai"], "1-010203");
+        assert_eq!(summary["qos"], "5QI=9");
+        assert_eq!(summary["pdu_session_type"], "IPv4v6");
+        assert_eq!(summary["registration_type"], "initial");
+
+        // LTE : APN, EBI, QCI tels que décodés (GTPv2-C, S1AP).
+        let lte = vec![
+            ie_event_2_60_0(&template, "GTPv2-C", "CreateSessionRequest", json!([
+                {"name": "APN", "value": "apn=internet"},
+                {"name": "EBI", "value": "ebi=5"},
+            ])),
+            ie_event_2_60_0(&template, "S1AP", "InitialContextSetupRequest", json!([
+                {"name": "E-RABToBeSetupListCtxtSUReq", "value": "item_0_e_rab_id=5,qci=8"},
+            ])),
+        ];
+        let mut lte_summary = json!({});
+        add_session_investigation(&mut lte_summary, &lte);
+        assert_eq!(lte_summary["core_type"], "EPC");
+        assert_eq!(lte_summary["apn"], "internet");
+        assert_eq!(lte_summary["ebi"], "5");
+        assert_eq!(lte_summary["qos"], "QCI=8");
+
+        // Sans IE : aucune clé inventée.
+        let mut bare = json!({});
+        let mut empty = flow.events.clone();
+        for event in empty.iter_mut() {
+            event.decoded_ie_tree = json!([]);
+            event.protocol = "PFCP".into();
+            event.message_name = "PFCP Heartbeat".into();
+        }
+        add_session_investigation(&mut bare, &empty);
+        assert_eq!(bare, json!({}), "no key without a seen value");
+
+        // Les clés existantes restent identiques : le lot n'ajoute que des clés.
+        let mut base = summary.clone();
+        for key in INVESTIGATION_KEYS_2_60_0 {
+            base.as_object_mut().unwrap().remove(key);
+        }
+        let mut again = base.clone();
+        add_session_investigation(&mut again, &flow.events);
+        for (key, value) in base.as_object().unwrap() {
+            assert_eq!(&again[key], value, "existing key {key} changed");
+        }
+        for key in again.as_object().unwrap().keys() {
+            assert!(
+                base.get(key).is_some() || INVESTIGATION_KEYS_2_60_0.contains(&key.as_str()),
+                "unexpected key {key}"
+            );
+        }
+    }
+
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7555745590 §A) — `release_cause` est la
+    /// DERNIÈRE cause vue, échec ou fin normale, avec son genre ;
+    /// `failure_causes` garde les seuls échecs.
+    #[test]
+    fn session_summary_serves_the_last_release_cause_2_60_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        let mut failed = ie_event_2_60_0(&template, "NGAP", "UEContextReleaseRequest", json!([
+            {"name": "Cause", "value": "cause_category=radio_network,cause_value=0"},
+        ]));
+        failed.interface = "N2".into();
+        let mut normal = ie_event_2_60_0(&template, "NGAP", "UEContextReleaseCommand", json!([
+            {"name": "Cause", "value": "cause_category=nas,cause_value=0"},
+        ]));
+        normal.interface = "N2".into();
+        flow.events.push(failed.clone());
+        flow.events.push(normal);
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["release_cause"], "NGAP:cause_category=nas,cause_value=0");
+        assert_eq!(summary["release_cause_kind"], "normal");
+        let failures = summary["failure_causes"].to_string();
+        assert!(failures.contains("radio_network"), "failure_causes keeps the failure: {failures}");
+        assert!(!failures.contains("cause_category=nas"), "normal end stays out of failure_causes");
+        // La dernière cause est un échec : genre `failure`.
+        flow.events.push(failed);
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["release_cause_kind"], "failure");
+    }
+
+    /// 2.60.0 (groupe RADIO) — première et dernière cellule NR, PLMN de la
+    /// cellule, et nombre de handovers vus (HandoverNotify, PathSwitchRequest).
+    #[test]
+    fn session_summary_serves_radio_investigation_columns_2_60_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        flow.events.push(ie_event_2_60_0(&template, "NGAP", "HandoverNotify", json!([
+            {"name": "UserLocationInformation",
+             "value": "plmn=001-01,nr_cell_id=0x000000020,tai_plmn=001-01,tac=0x0000c8"},
+        ])));
+        flow.events.push(ie_event_2_60_0(&template, "NGAP", "PathSwitchRequest", json!([])));
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["cell_first"], "0x000000010");
+        assert_eq!(summary["cell"], "0x000000020");
+        assert_eq!(summary["cell_plmn"], "001-01");
+        assert_eq!(summary["handover_count"], 2);
+        let plain = session_summary(&fixture, flow_for(&fixture, "5g-UE-A-pdu-1").unwrap());
+        assert!(plain.get("handover_count").is_none(), "no handover seen, no key");
     }
 }
 
