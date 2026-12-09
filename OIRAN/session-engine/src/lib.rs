@@ -1653,7 +1653,14 @@ where
             }
         }
         events.push(winner.expect("at least one run owns the minimum key").event);
+        // session-engine 0.5.41 (oiran-api 2.59.24) — la fusion des passages
+        // remplit `events` : une trace tous les 100 000 représentants, et
+        // juste avant le tri (traces mémoire de la publication).
+        if events.len() % 100_000 == 0 {
+            progress(source_event_count, events.len());
+        }
     }
+    progress(source_event_count, events.len());
     deterministic_sort(&mut events);
     progress(source_event_count, events.len());
 
@@ -2550,10 +2557,24 @@ pub fn reconstruct(mut events: Vec<EventRecord>, hints: ReconstructionHints) -> 
 /// a single subscriber or a single PDU session. The function is deterministic and
 /// side-effect free so repeated ingestion of the same observations is idempotent.
 pub fn discover_sessions(events: &mut Vec<EventRecord>) -> DiscoveryResult {
+    discover_sessions_with_progress(events, &mut |_| {})
+}
+
+/// session-engine 0.5.41 (oiran-api 2.59.24, cœur OIRAN-POLARIS #14
+/// 7537246301 §2) — même découverte, avec `progress(étape)` appelé à la fin
+/// de chaque étape interne, pour les traces mémoire de la publication.
+/// Aucun effet sur le résultat.
+pub fn discover_sessions_with_progress(
+    events: &mut Vec<EventRecord>,
+    progress: &mut dyn FnMut(&str),
+) -> DiscoveryResult {
     deterministic_sort(events);
+    progress("sorted");
     let duplicate_observations = duplicate_observation_keys(events);
+    progress("duplicate-observations");
     let mut seen = HashSet::new();
     events.retain(|event| seen.insert(observation_key(event)));
+    progress("deduplicated");
 
     let mut contexts: Vec<DiscoveredUeContext> = Vec::new();
     let mut event_context: BTreeMap<String, String> = BTreeMap::new();
@@ -2635,6 +2656,7 @@ pub fn discover_sessions(events: &mut Vec<EventRecord>) -> DiscoveryResult {
         }
     }
 
+    progress("ngap-contexts");
     // NAS events are logical children of an NGAP event and inherit the exact UE
     // context of that parent. They never create a context from time proximity.
     // Iterate to resolve a nested 5GSM child whose direct parent is a 5GMM event.
@@ -2667,10 +2689,12 @@ pub fn discover_sessions(events: &mut Vec<EventRecord>) -> DiscoveryResult {
         }
     }
 
+    progress("nas-resolved");
     let event_by_id: BTreeMap<_, _> = events
         .iter()
         .map(|event| (event.event_id.clone(), event))
         .collect();
+    progress("event-index");
     let mut pdu_sessions = Vec::new();
     let mut procedures = Vec::new();
     for context in &contexts {
@@ -2737,8 +2761,11 @@ pub fn discover_sessions(events: &mut Vec<EventRecord>) -> DiscoveryResult {
         }
     }
 
+    progress("pdu-sessions");
     let pfcp_sessions = discover_pfcp_sessions(&events);
+    progress("pfcp-sessions");
     let gtpu_tunnels = discover_gtpu_tunnels(&events, &pfcp_sessions);
+    progress("gtpu-tunnels");
 
     // 2.9.9 (#9 comment 6725858177) : attachment SBI à la session.
     // ANR2 a prouvé que les 25 événements SBI de la fenêtre callflow
@@ -2758,6 +2785,7 @@ pub fn discover_sessions(events: &mut Vec<EventRecord>) -> DiscoveryResult {
     // pduSessionId) ni (TEID, IP) reste non rattaché et compte en
     // `unmatched`. Aucun critère temporel n'est utilisé.
     let sbi_counters = attach_sbi_to_sessions(&events, &mut pdu_sessions, &mut event_context);
+    progress("sbi-attached");
 
     let assigned: HashSet<_> = event_context.keys().cloned().collect();
     let mut background_event_ids = Vec::new();
@@ -2779,6 +2807,7 @@ pub fn discover_sessions(events: &mut Vec<EventRecord>) -> DiscoveryResult {
             unmatched_event_ids.push(event.event_id.clone());
         }
     }
+    progress("accounted");
     let session_associated = events.len() - background_event_ids.len() - unmatched_event_ids.len();
     let mut event_accounting = BTreeMap::new();
     event_accounting.insert("source_events".into(), events.len());

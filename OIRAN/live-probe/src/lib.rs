@@ -9020,9 +9020,16 @@ impl CaptureManager {
             .unwrap_or_else(|| vec![events_path.clone()]);
         let publication_started_epoch_ms =
             publication_started_epoch_ms.unwrap_or_else(epoch_ms);
+        // 2.59.24 (cœur OIRAN-POLARIS #14 7537246301 §2) — `vmhwm_kb` des
+        // traces devient le pic DE CE CYCLE (et non depuis le démarrage).
+        let peak_reset = reset_peak_rss();
         trace_publication_rss(
             publication_started_epoch_ms,
-            "00a-before-heap-release",
+            if peak_reset {
+                "00a-before-heap-release-peak-reset"
+            } else {
+                "00a-before-heap-release"
+            },
             None,
         );
         release_unused_heap_pages();
@@ -9132,7 +9139,15 @@ impl CaptureManager {
             .iter()
             .map(|context| context.ue_ip.clone())
             .collect::<Vec<_>>();
-        let mut discovery = discover_sessions(&mut events);
+        // 2.59.24 — une trace à chaque étape interne de la découverte.
+        let discovery_events = events.len();
+        let mut discovery = session_engine::discover_sessions_with_progress(&mut events, &mut |step| {
+            trace_publication_rss(
+                publication_started_epoch_ms,
+                &format!("03-discover-{step}"),
+                Some(discovery_events),
+            );
+        });
         trace_publication_rss(
             publication_started_epoch_ms,
             "03-after-discover-sessions",
@@ -14906,6 +14921,13 @@ fn phase_ten_session_events(
     } else {
         load_path(scratch_path)
     }
+}
+
+/// 2.59.24 — remet `VmHWM` (pic de RSS du processus) à la RSS courante :
+/// `5` dans `/proc/self/clear_refs` (Linux ≥ 4.0). Rend `false` si le noyau
+/// le refuse ; rien d'autre n'est touché.
+pub(crate) fn reset_peak_rss() -> bool {
+    fs::write("/proc/self/clear_refs", b"5").is_ok()
 }
 
 pub(crate) fn trace_publication_rss(

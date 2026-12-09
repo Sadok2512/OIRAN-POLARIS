@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.59.24, session-engine 0.5.41, live-probe 0.8.10 — publication memory traces only (cœur OIRAN-POLARIS #14 7537246301 §2)
+
+- The 01:14Z OOM killed the Analyzer at 8.46 GB anonymous while the last complete cycle traced at most 5.66 GB at phase boundaries (03 → 08), and the killed cycle left no trace: the peak is transient, between two traces, and `vmhwm_kb` (never reset) could not say which cycle it belongs to.
+- **Traces only, no behaviour change**:
+  - `vmhwm_kb` becomes the peak **of the cycle**: `VmHWM` is reset at the start of each publication (`5` → `/proc/self/clear_refs`); the first trace reads `00a-before-heap-release-peak-reset` when the kernel accepted it.
+  - phase `00c`: besides the existing trace every 100 000 scanned events, the **merge of the representative runs** now traces every 100 000 merged representatives and **just before the sort** (`retained_events` > 0 tells them apart).
+  - phase `03`: `discover_sessions_with_progress` (session-engine 0.5.41) calls back after each internal step, traced as `03-discover-<step>`: `sorted`, `duplicate-observations`, `deduplicated`, `ngap-contexts`, `nas-resolved`, `event-index`, `pdu-sessions`, `pfcp-sessions`, `gtpu-tunnels`, `sbi-attached`, `accounted`. `discover_sessions` delegates to it with a no-op.
+- Guards: `discovery_and_representative_progress_change_nothing_but_report_steps_0_5_41` (certified fixture: identical discovery JSON and events with and without the callback, steps in order, merged size reported before and after the sort), `the_publication_peak_is_reset_at_each_cycle_2_59_24`.
+
 ## oiran-api 2.59.23 — cell reference: identical rows counted once, explicit conflicts, explicit partial import (demande Sadok, ANR2 OIRAN-POLARIS #14 7535774741 ; arbitrage cœur 7535847751 ; contrat 7535824020 / 7535893771)
 
 - Sadok's original reference was refused for 14 771 errors (first all `DUPLICATE_CELL`), and after cleaning still for 6 402 `MISSING_FIELD` + 3 `BAD_TEXT`: with an all-or-nothing import it could never pass.
