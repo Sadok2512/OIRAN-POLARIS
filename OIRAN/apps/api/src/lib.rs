@@ -5078,7 +5078,7 @@ struct SyntheticImportRequest {
 /// 2.62.0 (cœur OIRAN-POLARIS #14 7556109550 §2, 7561229206 §2 ; plan
 /// CLAUDE2 7561184603) — importe le scénario fictif déposé dans
 /// `<OIRAN_SYNTHETIC_ROOT>/inbox/<scénario>/` par la chaîne de décodage
-/// réelle, sous le verrou mémoire d'écriture. Refus (422) si une adresse
+/// réelle (la publication prend le verrou mémoire d'écriture). Refus (422) si une adresse
 /// sort des plages de documentation ; rien n'est alors enregistré.
 async fn import_synthetic_dataset(
     State(state): State<AppState>,
@@ -5089,7 +5089,10 @@ async fn import_synthetic_dataset(
         return response;
     }
     tokio::task::spawn_blocking(move || {
-        let _gate = state.inner.capture_manager.heavy_memory_enter();
+        // 2.62.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7562550029) — pas de
+        // verrou ici : `publish_events_to_dataset_dir` prend déjà le verrou
+        // mémoire d'écriture pour la phase lourde (comme une capture réelle) ;
+        // le reprendre sur le même fil bloquait (RwLock non réentrant).
         match state.inner.capture_manager.import_synthetic_dataset(&request.scenario) {
             Ok(dataset) => (
                 StatusCode::CREATED,
@@ -31593,9 +31596,22 @@ mod tests {
         ));
         let inbox = root.join("inbox/5g-service-request");
         fs::create_dir_all(&inbox).unwrap();
-        for name in ["N2.pcap", "5g-service-request.expected.json"] {
-            fs::copy(fixture.join(name), inbox.join(name)).unwrap();
-        }
+        fs::copy(
+            fixture.join("5g-service-request.expected.json"),
+            inbox.join("5g-service-request.expected.json"),
+        )
+        .unwrap();
+        // 2.62.0-r1 — le pcap fictif est versionné en hexadécimal (`*.pcap`
+        // est exclu du dépôt) et reconstitué ici.
+        let hex: String = fs::read_to_string(fixture.join("N2.pcap.hex"))
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect();
+        fs::write(inbox.join("N2.pcap"), bytes).unwrap();
         root
     }
 
@@ -31668,6 +31684,46 @@ mod tests {
             .datasets_with_synthetic(true)
             .iter()
             .any(|dataset| dataset.dataset_id == "SYNTH-5g-service-request" && dataset.synthetic));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.62.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7562550029) — l'import passe
+    /// par le VRAI routeur et se termine (201) en temps borné ; ensuite
+    /// `/health` répond et le verrou mémoire est libre (aucun interblocage).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_synthetic_import_route_completes_without_deadlock_2_62_0() {
+        let state = operator_state();
+        let root = synthetic_root_with_fixture_2_62_0("route");
+        state.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+        let app = router(state.clone(), None);
+        let import = Request::builder()
+            .method("POST")
+            .uri("/api/v1/datasets/synthetic")
+            .header(header::AUTHORIZATION, "Bearer test-operator-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"))
+            .body(Body::from(json!({"scenario": "5g-service-request"}).to_string()))
+            .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            app.clone().oneshot(import),
+        )
+        .await
+        .expect("the import route must not deadlock")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = json_body(response).await;
+        assert_eq!(body["data"]["dataset_id"], "SYNTH-5g-service-request");
+        let health = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert!(
+            state.inner.capture_manager.heavy_memory_try_enter_exclusive().is_some(),
+            "the memory lock is free after the import"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
