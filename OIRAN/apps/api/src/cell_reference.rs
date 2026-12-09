@@ -108,6 +108,18 @@ pub struct ValidationReport {
     /// code, sur TOUTES les lignes (pas seulement les `errors` servies).
     #[serde(default)]
     pub error_counts: BTreeMap<String, usize>,
+    /// 2.59.23 (demande Sadok, ANR2 OIRAN-POLARIS #14 7535774741) — lignes
+    /// strictement identiques à une cellule déjà lue, ignorées (non comptées).
+    #[serde(default)]
+    pub duplicates_ignored: usize,
+    /// 2.59.23 (cœur 7535847751 §2) — lignes en erreur, écartées par un import
+    /// `skip_invalid` (hors conflits).
+    #[serde(default)]
+    pub rows_skipped: usize,
+    /// 2.59.23 (cœur 7535847751 §3) — lignes des identités en conflit : TOUTES
+    /// leurs variantes sont écartées, aucune n'est choisie.
+    #[serde(default)]
+    pub conflicts_excluded: usize,
     pub snapshot_id: String,
     pub cells_by_technology: BTreeMap<String, usize>,
     /// Les `PREVIEW_ROWS` premières cellules valides.
@@ -170,6 +182,17 @@ pub struct SnapshotSummary {
     pub imported_epoch_ms: u128,
     pub cell_count: usize,
     pub cells_by_technology: BTreeMap<String, usize>,
+    /// 2.59.23 — lignes identiques ignorées à l'import (0 pour un ancien snapshot).
+    #[serde(default)]
+    pub duplicates_ignored: usize,
+    /// 2.59.23 — import `skip_invalid` : lignes en erreur écartées, lignes des
+    /// identités en conflit écartées, comptes par code (0 / vide sinon).
+    #[serde(default)]
+    pub rows_skipped: usize,
+    #[serde(default)]
+    pub conflicts_excluded: usize,
+    #[serde(default)]
+    pub error_counts: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -885,22 +908,39 @@ impl CellReferenceStore {
     /// chaque cellule valide est écrite aussitôt dans le snapshot temporaire,
     /// aucune liste de toutes les cellules n'est gardée en mémoire.
     pub fn import(&self, csv: &[u8], actor: &str) -> Result<SnapshotSummary, ImportError> {
-        self.import_reader(csv, &event_schema::sha256_hex(csv), actor)
+        self.import_with(csv, actor, false)
+    }
+
+    /// 2.59.23 (cœur 7535847751 §2) — `skip_invalid` : import partiel explicite.
+    pub fn import_with(&self, csv: &[u8], actor: &str, skip_invalid: bool) -> Result<SnapshotSummary, ImportError> {
+        self.import_reader(&|| Ok(csv), &event_schema::sha256_hex(csv), actor, skip_invalid)
     }
 
     /// 2.59.19 — import d'un CSV reçu en flux (fichier temporaire).
-    pub fn import_upload(&self, upload: &UploadedCsv, actor: &str) -> Result<SnapshotSummary, ImportError> {
-        let file = fs::File::open(&upload.path).map_err(|error| {
-            ImportError::Store(StoreError::new("CELL_REFERENCE_UPLOAD_FAILED", error.to_string()))
-        })?;
-        self.import_reader(std::io::BufReader::new(file), &upload.sha256, actor)
+    pub fn import_upload(
+        &self,
+        upload: &UploadedCsv,
+        actor: &str,
+        skip_invalid: bool,
+    ) -> Result<SnapshotSummary, ImportError> {
+        let open = || fs::File::open(&upload.path).map(std::io::BufReader::new);
+        self.import_reader(&open, &upload.sha256, actor, skip_invalid)
+            .map_err(|error| match error {
+                ImportError::Store(error) if error.code == "CELL_REFERENCE_READ_FAILED" => {
+                    ImportError::Store(StoreError::new("CELL_REFERENCE_UPLOAD_FAILED", error.message))
+                }
+                other => other,
+            })
     }
 
+    /// `open` rouvre la source : l'import `skip_invalid` la lit DEUX fois (2.59.23),
+    /// la 1re passe repère les identités en conflit, la 2e écrit le snapshot.
     fn import_reader<R: std::io::Read>(
         &self,
-        reader: R,
+        open: &dyn Fn() -> std::io::Result<R>,
         sha256: &str,
         actor: &str,
+        skip_invalid: bool,
     ) -> Result<SnapshotSummary, ImportError> {
         let _guard = self.mutation.lock().unwrap();
         let snapshot_id = snapshot_id_for(sha256);
@@ -911,6 +951,29 @@ impl CellReferenceStore {
                 snapshot_exists_error(),
             )));
         }
+        let read_failed =
+            |error: std::io::Error| ImportError::Store(StoreError::new("CELL_REFERENCE_READ_FAILED", error.to_string()));
+        let mut options = ScanOptions {
+            skip_invalid,
+            excluded: std::collections::HashSet::new(),
+        };
+        let mut first_pass: Option<ValidationReport> = None;
+        if skip_invalid {
+            let (report, conflicting) = scan_csv_with(
+                open().map_err(read_failed)?,
+                snapshot_id.clone(),
+                &ScanOptions::default(),
+                &mut |_| Ok(()),
+            )
+            .map_err(read_failed)?;
+            // Rien d'importable, ou un en-tête refusé : pas de snapshot.
+            if report.valid_rows == 0 || report.errors.iter().any(|error| error.line == 1) {
+                return Err(ImportError::Validation(report));
+            }
+            options.excluded = conflicting;
+            first_pass = Some(report);
+        }
+        let reader = open().map_err(read_failed)?;
         let imported_by = actor.to_owned();
         let imported_epoch_ms = epoch_ms();
         let mut outcome: Option<ValidationReport> = None;
@@ -919,16 +982,22 @@ impl CellReferenceStore {
         let written = write_new_atomic(&path, |writer| {
             writer.write_all(b"{\"cells\":[")?;
             let mut first = true;
-            let report = scan_csv(reader, snapshot_id.clone(), &mut |cell| {
+            let (mut report, _) = scan_csv_with(reader, snapshot_id.clone(), &options, &mut |cell| {
                 if !first {
                     writer.write_all(b",")?;
                 }
                 first = false;
                 serde_json::to_writer(&mut *writer, cell).map_err(std::io::Error::from)
             })?;
-            if !report.errors.is_empty() {
+            if !skip_invalid && !report.errors.is_empty() {
                 outcome = Some(report);
                 return Err(std::io::Error::new(std::io::ErrorKind::Other, "invalid cell reference"));
+            }
+            if let Some(first_pass) = &first_pass {
+                // Les comptes servis sont ceux de la validation (1re passe,
+                // conflits compris) : identiques à la validation à blanc.
+                report.error_counts = first_pass.error_counts.clone();
+                report.error_count = first_pass.error_count;
             }
             let summary = SnapshotSummary {
                 snapshot_id: snapshot_id.clone(),
@@ -936,6 +1005,10 @@ impl CellReferenceStore {
                 imported_epoch_ms,
                 cell_count: report.valid_rows,
                 cells_by_technology: report.cells_by_technology.clone(),
+                duplicates_ignored: report.duplicates_ignored,
+                rows_skipped: report.rows_skipped,
+                conflicts_excluded: report.conflicts_excluded,
+                error_counts: if skip_invalid { report.error_counts.clone() } else { BTreeMap::new() },
             };
             let tail = serde_json::to_string(&summary).map_err(std::io::Error::from)?;
             writer.write_all(b"],")?;
@@ -945,7 +1018,7 @@ impl CellReferenceStore {
         });
         let report = match (written, outcome) {
             (Ok(()), Some(report)) => report,
-            (Err(_), Some(report)) if !report.errors.is_empty() => {
+            (Err(_), Some(report)) if !skip_invalid && !report.errors.is_empty() => {
                 return Err(ImportError::Validation(report));
             }
             (Err(error), _) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -970,6 +1043,10 @@ impl CellReferenceStore {
             imported_epoch_ms,
             cell_count: report.valid_rows,
             cells_by_technology: report.cells_by_technology,
+            duplicates_ignored: report.duplicates_ignored,
+            rows_skipped: report.rows_skipped,
+            conflicts_excluded: report.conflicts_excluded,
+            error_counts: if skip_invalid { report.error_counts } else { BTreeMap::new() },
         };
         let summary_bytes = serde_json::to_vec_pretty(&summary).map_err(|error| {
             ImportError::Store(StoreError::new(
@@ -1075,6 +1152,9 @@ impl CellReferenceStore {
                 "imported_epoch_ms": snapshot.imported_epoch_ms,
                 "cell_count": snapshot.cell_count,
                 "cells_by_technology": snapshot.cells_by_technology,
+                "duplicates_ignored": snapshot.duplicates_ignored,
+                "rows_skipped": snapshot.rows_skipped,
+                "conflicts_excluded": snapshot.conflicts_excluded,
             }));
         }
         snapshots.sort_by(|a, b| a["snapshot_id"].as_str().cmp(&b["snapshot_id"].as_str()));
@@ -1179,6 +1259,10 @@ impl CellReferenceStore {
             imported_epoch_ms: snapshot.imported_epoch_ms,
             cell_count: snapshot.cell_count,
             cells_by_technology: snapshot.cells_by_technology,
+            duplicates_ignored: 0,
+            rows_skipped: 0,
+            conflicts_excluded: 0,
+            error_counts: BTreeMap::new(),
         })
     }
 }
@@ -1253,6 +1337,9 @@ impl ValidationReport {
             error_count: 1,
             errors_truncated: false,
             error_counts,
+            duplicates_ignored: 0,
+            rows_skipped: 0,
+            conflicts_excluded: 0,
             snapshot_id,
             cells_by_technology: BTreeMap::new(),
             preview: Vec::new(),
@@ -1316,6 +1403,17 @@ impl Drop for UploadedCsv {
 /// des doublons (relecture CLAUDE1 7530758810 : pas de hash, donc aucune
 /// collision) : technologie, MCC et MNC numériques avec la longueur du MNC
 /// (« 01 » ≠ « 001 »), NCI ou ECI. 16 octets par cellule.
+/// 2.59.23 — empreinte de la cellule normalisée entière (tous ses champs) :
+/// deux lignes de même empreinte sont strictement identiques.
+fn cell_fingerprint(cell: &CellRecord) -> [u8; 16] {
+    let mut hasher = event_schema::Sha256Hasher::new();
+    hasher.update(&serde_json::to_vec(cell).expect("a cell record always serializes"));
+    let digest = hasher.finish_bytes();
+    let mut fingerprint = [0u8; 16];
+    fingerprint.copy_from_slice(&digest[..16]);
+    fingerprint
+}
+
 fn cell_identity_key(cell: &CellRecord) -> (u8, u16, u16, u8, u64) {
     let number = |digits: &str| digits.parse::<u16>().unwrap_or(u16::MAX);
     if cell.technology == "5G" {
@@ -1333,13 +1431,53 @@ fn scan_csv<R: std::io::Read>(
     snapshot_id: String,
     sink: &mut dyn FnMut(&CellRecord) -> std::io::Result<()>,
 ) -> std::io::Result<ValidationReport> {
+    scan_csv_with(reader, snapshot_id, &ScanOptions::default(), sink).map(|(report, _)| report)
+}
+
+type CellIdentity = (u8, u16, u16, u8, u64);
+
+/// 2.59.23 (cœur OIRAN-POLARIS #14 7535847751) — options de lecture.
+#[derive(Default)]
+struct ScanOptions {
+    /// Import partiel : chaque cellule valide est passée à `sink`, même après
+    /// des erreurs (sinon : plus rien dès la première erreur, tout ou rien).
+    skip_invalid: bool,
+    /// Identités en conflit relevées par une 1re passe : toutes leurs lignes
+    /// sont écartées (comptées dans `conflicts_excluded`).
+    excluded: std::collections::HashSet<CellIdentity>,
+}
+
+/// 2.59.23 — ce qui est gardé par identité (~40 octets, pas la cellule).
+struct SeenCell {
+    fingerprint: [u8; 16],
+    first_line: u32,
+    rows: u32,
+    duplicates: u32,
+    technology: u16,
+    conflict: bool,
+}
+
+/// Lecture en flux ; rend aussi les identités en conflit (pour la 2e passe).
+fn scan_csv_with<R: std::io::Read>(
+    reader: R,
+    snapshot_id: String,
+    options: &ScanOptions,
+    sink: &mut dyn FnMut(&CellRecord) -> std::io::Result<()>,
+) -> std::io::Result<(ValidationReport, std::collections::HashSet<CellIdentity>)> {
     let mut errors = Vec::new();
     let mut dropped = 0usize;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut preview = Vec::new();
     let mut valid_rows = 0usize;
     let mut cells_by_technology = BTreeMap::new();
-    let mut seen: std::collections::HashSet<(u8, u16, u16, u8, u64)> = std::collections::HashSet::new();
+    // 2.59.23 — identité → empreinte, 1re ligne, nombre de lignes, doublons.
+    let mut seen: std::collections::HashMap<CellIdentity, SeenCell> = std::collections::HashMap::new();
+    let mut technologies: Vec<String> = Vec::new();
+    let mut duplicates_ignored = 0usize;
+    let mut conflicts_excluded = 0usize;
+    let mut conflict_rows = 0usize;
+    let mut rows_with_errors = 0usize;
+    let mut errors_before_row = 0usize;
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .from_reader(reader);
@@ -1360,22 +1498,30 @@ fn scan_csv<R: std::io::Read>(
     };
     if !errors.is_empty() {
         bound_errors(&mut errors, &mut dropped, &mut counts);
-        return Ok(ValidationReport {
+        return Ok((ValidationReport {
             valid_rows: 0,
             error_count: errors.len() + dropped,
             errors_truncated: dropped > 0,
             error_counts: counted(&errors, counts),
+            duplicates_ignored,
+            rows_skipped: 0,
+            conflicts_excluded: 0,
             errors,
             snapshot_id,
             cells_by_technology,
             preview,
-        });
+        }, std::collections::HashSet::new()));
     }
     let width = columns.len();
     let mut row = csv::StringRecord::new();
     let mut line = 1usize;
     loop {
         bound_errors(&mut errors, &mut dropped, &mut counts);
+        // 2.59.23 — la ligne précédente a-t-elle produit au moins une erreur ?
+        if errors.len() + dropped > errors_before_row {
+            rows_with_errors += 1;
+        }
+        errors_before_row = errors.len() + dropped;
         line += 1;
         match reader.read_record(&mut row) {
             Ok(false) => break,
@@ -1403,20 +1549,57 @@ fn scan_csv<R: std::io::Read>(
             }
         }
         if let Some(cell) = parse_row(line, &row, &columns, &mut errors) {
-            if !seen.insert(cell_identity_key(&cell)) {
-                errors.push(validation_error(
-                    line,
-                    "nci/eci",
-                    "DUPLICATE_CELL",
-                    "cell already appears in this snapshot",
-                ));
+            let identity = cell_identity_key(&cell);
+            if options.excluded.contains(&identity) {
+                conflicts_excluded += 1;
                 continue;
+            }
+            let fingerprint = cell_fingerprint(&cell);
+            match seen.entry(identity) {
+                std::collections::hash_map::Entry::Occupied(mut first) => {
+                    let first = first.get_mut();
+                    first.rows += 1;
+                    if first.fingerprint == fingerprint {
+                        first.duplicates += 1;
+                        duplicates_ignored += 1;
+                        continue;
+                    }
+                    first.conflict = true;
+                    conflict_rows += 1;
+                    errors.push(validation_error(
+                        line,
+                        "nci/eci",
+                        "CONFLICTING_CELL",
+                        &format!(
+                            "same cell identity as line {} with different attributes",
+                            first.first_line
+                        ),
+                    ));
+                    continue;
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let technology = match technologies.iter().position(|name| *name == cell.technology) {
+                        Some(index) => index,
+                        None => {
+                            technologies.push(cell.technology.clone());
+                            technologies.len() - 1
+                        }
+                    };
+                    slot.insert(SeenCell {
+                        fingerprint,
+                        first_line: line as u32,
+                        rows: 1,
+                        duplicates: 0,
+                        technology: technology as u16,
+                        conflict: false,
+                    });
+                }
             }
             *cells_by_technology
                 .entry(cell.technology.clone())
                 .or_insert(0) += 1;
             valid_rows += 1;
-            if errors.is_empty() && dropped == 0 {
+            if options.skip_invalid || (errors.is_empty() && dropped == 0) {
                 sink(&cell)?;
             }
             if preview.len() < PREVIEW_ROWS {
@@ -1425,16 +1608,41 @@ fn scan_csv<R: std::io::Read>(
         }
     }
     bound_errors(&mut errors, &mut dropped, &mut counts);
-    Ok(ValidationReport {
+    // 2.59.23 — une identité en conflit n'a AUCUNE variante retenue : sa 1re
+    // variante sort des cellules valides, toutes ses lignes (doublons compris)
+    // vont dans `conflicts_excluded` — mêmes comptes qu'à la 2e passe.
+    let mut conflicting = std::collections::HashSet::new();
+    for (identity, first) in &seen {
+        if !first.conflict {
+            continue;
+        }
+        conflicting.insert(*identity);
+        conflicts_excluded += first.rows as usize;
+        duplicates_ignored -= first.duplicates as usize;
+        valid_rows -= 1;
+        let technology = &technologies[first.technology as usize];
+        if let Some(count) = cells_by_technology.get_mut(technology) {
+            *count -= 1;
+            if *count == 0 {
+                cells_by_technology.remove(technology);
+            }
+        }
+    }
+    preview.retain(|cell| !conflicting.contains(&cell_identity_key(cell)));
+    let report = ValidationReport {
         valid_rows,
         error_count: errors.len() + dropped,
         errors_truncated: dropped > 0,
         error_counts: counted(&errors, counts),
+        duplicates_ignored,
+        rows_skipped: rows_with_errors - conflict_rows,
+        conflicts_excluded,
         errors,
         snapshot_id,
         cells_by_technology,
         preview,
-    })
+    };
+    Ok((report, conflicting))
 }
 
 /// 2.59.13 — colonnes par nom : les 11 de `CSV_HEADERS` obligatoires, celles
@@ -1937,10 +2145,11 @@ mod tests {
             CSV_HEADERS.join(",")
         );
         let report = store.validate(csv.as_bytes());
+        // 2.59.23 : même identité, coordonnées différentes = conflit explicite.
         assert!(report
             .errors
             .iter()
-            .any(|error| error.code == "DUPLICATE_CELL"));
+            .any(|error| error.code == "CONFLICTING_CELL"));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2297,7 +2506,7 @@ mod tests {
         assert_eq!(report.valid_rows, 2);
         let duplicate = format!("{header}\nLTE,001,01,,,,200,51208,8,48.2,2.2\nLTE,001,01,,,,200,51208,8,48.3,2.3\n");
         let report = store.validate(duplicate.as_bytes());
-        assert_eq!(report.errors[0].code, "DUPLICATE_CELL");
+        assert_eq!(report.errors[0].code, "CONFLICTING_CELL", "2.59.23: other coordinates");
         assert_eq!(report.errors[0].line, 3);
         fs::remove_dir_all(root).unwrap();
     }
@@ -2707,6 +2916,100 @@ mod tests {
             serde_json::json!({"BAD_HEIGHT": 1200, "BAD_AZIMUTH": 300}),
             "error_counts must count every row, not only the {MAX_REPORTED_ERRORS} kept errors"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // ---- 2.59.23 (demande Sadok, ANR2 OIRAN-POLARIS #14 7535774741 ; contrat 7535824020) ----
+
+    /// Lignes strictement identiques : validées sans erreur, comptées une fois,
+    /// `duplicates_ignored` servi au rapport, à l'import, au résumé et à la liste.
+    #[test]
+    fn identical_rows_are_counted_once_and_reported_as_ignored_2_59_23() {
+        let root = root("dedupe-2-59-23");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let header = format!("{},site_type", CSV_HEADERS.join(","));
+        let row = "LTE,001,01,,,,200,51208,8,48.2,2.2,Macro";
+        let csv = format!("{header}\n{row}\n5G,001,01,100,22,1638407,,,7,48.1,2.1,Macro\n{row}\n{row}\n");
+        let report = store.validate(csv.as_bytes());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.valid_rows, 2);
+        assert_eq!(report.duplicates_ignored, 2);
+        assert_eq!(report.cells_by_technology["LTE"], 1);
+        let snapshot = store.import(csv.as_bytes(), "operator").unwrap();
+        assert_eq!(snapshot.cell_count, 2);
+        assert_eq!(snapshot.duplicates_ignored, 2);
+        let list = store.list().unwrap();
+        assert_eq!(list["snapshots"][0]["duplicates_ignored"], 2);
+        assert_eq!(list["snapshots"][0]["cell_count"], 2);
+        store.activate(&snapshot.snapshot_id, "operator").unwrap();
+        let index = store.map(&MapQuery {
+            lng_min: 2.0,
+            lat_min: 48.0,
+            lng_max: 2.5,
+            lat_max: 48.5,
+            zoom: 16,
+            limit: MAP_MAX_FEATURES,
+            technologies: None,
+        });
+        assert_eq!(index.unwrap()["n_total_in_bbox"], 2, "the snapshot holds each cell once");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Même identité, un seul attribut différent : `CONFLICTING_CELL` (ligne de
+    /// la première occurrence dans le message), import refusé, aucune variante
+    /// retenue, rien d'écrit.
+    #[test]
+    fn a_same_identity_with_other_attributes_is_an_explicit_conflict_2_59_23() {
+        for (first, second) in [
+            ("48.2,2.2,Macro", "48.3,2.2,Macro"),
+            ("48.2,2.2,Macro", "48.2,2.2,Micro"),
+        ] {
+            let root = root("conflict-2-59-23");
+            let store = CellReferenceStore::new(root.clone()).unwrap();
+            let header = format!("{},site_type", CSV_HEADERS.join(","));
+            let csv = format!(
+                "{header}\nLTE,001,01,,,,200,51208,8,{first}\nLTE,001,01,,,,200,51208,8,{second}\n"
+            );
+            let report = store.validate(csv.as_bytes());
+            assert_eq!(report.duplicates_ignored, 0);
+            assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+            assert_eq!(report.errors[0].code, "CONFLICTING_CELL");
+            assert_eq!(report.errors[0].line, 3);
+            assert!(report.errors[0].message.contains("line 2"), "{}", report.errors[0].message);
+            assert_eq!(report.error_counts["CONFLICTING_CELL"], 1);
+            assert!(matches!(store.import(csv.as_bytes(), "operator"), Err(ImportError::Validation(_))));
+            assert_eq!(store.list().unwrap()["snapshots"], serde_json::json!([]));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// 2.59.23 (cœur 7535847751) — `skip_invalid` sans aucune ligne importable :
+    /// refus, rien d'écrit ; avec des lignes valides : le snapshot ne contient
+    /// que les cellules valides, aucune variante d'une identité en conflit.
+    #[test]
+    fn skip_invalid_writes_only_valid_cells_and_never_an_empty_snapshot_2_59_23() {
+        let root = root("skip-invalid-2-59-23");
+        let store = CellReferenceStore::new(root.clone()).unwrap();
+        let header = CSV_HEADERS.join(",");
+        let only_bad = format!("{header}\nLTE,001,01,,,,202\n");
+        assert!(matches!(store.import_with(only_bad.as_bytes(), "operator", true), Err(ImportError::Validation(_))));
+        assert_eq!(store.list().unwrap()["snapshots"], serde_json::json!([]));
+        let csv = format!(
+            "{header}\nLTE,001,01,,,,201,51465,9,48.12,2.12\nLTE,001,01,,,,200,51208,8,48.10,2.10\nLTE,001,01,,,,201,51465,9,48.13,2.13\nLTE,001,01,,,,202\n"
+        );
+        assert!(matches!(store.import(csv.as_bytes(), "operator"), Err(ImportError::Validation(_))));
+        let summary = store.import_with(csv.as_bytes(), "operator", true).unwrap();
+        assert_eq!(
+            (summary.cell_count, summary.conflicts_excluded, summary.rows_skipped, summary.duplicates_ignored),
+            (1, 2, 1, 0)
+        );
+        assert_eq!(summary.error_counts["CONFLICTING_CELL"], 1);
+        assert_eq!(summary.error_counts["MISSING_FIELD"], 1);
+        let document: SnapshotDocument = read_json(&store.snapshot_path(&summary.snapshot_id)).unwrap();
+        assert_eq!(document.cells.len(), 1);
+        assert_eq!(document.cells[0].eci, Some(51208));
+        let summary_file: SnapshotSummary = read_json(&store.summary_path(&summary.snapshot_id)).unwrap();
+        assert_eq!(summary_file.conflicts_excluded, 2);
         fs::remove_dir_all(root).unwrap();
     }
 }

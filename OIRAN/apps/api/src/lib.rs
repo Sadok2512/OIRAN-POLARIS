@@ -4550,6 +4550,11 @@ struct DerivedDatasetImportRequest {
 struct CellReferenceImportQuery {
     #[serde(default)]
     dry_run: bool,
+    /// 2.59.23 (cœur OIRAN-POLARIS #14 7535847751 §2) — import partiel
+    /// explicite : lignes en erreur et identités en conflit écartées et
+    /// comptées ; sans ce paramètre, l'import reste en tout ou rien (422).
+    #[serde(default)]
+    skip_invalid: bool,
 }
 
 /// 2.59.13 (réserve R2, cœur OIRAN-POLARIS #14 7519218944) — les E/S et le
@@ -4711,8 +4716,12 @@ async fn cell_reference_import(
         };
     }
     let actor = role.name().to_owned();
-    let imported =
-        match cell_reference_blocking(&state, move |store| store.import_upload(&upload, &actor)).await {
+    let skip_invalid = query.skip_invalid;
+    let imported = match cell_reference_blocking(&state, move |store| {
+        store.import_upload(&upload, &actor, skip_invalid)
+    })
+    .await
+    {
             Ok(imported) => imported,
             Err(response) => return response,
         };

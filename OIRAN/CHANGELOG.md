@@ -1,5 +1,15 @@
 # Changelog
 
+## oiran-api 2.59.23 — cell reference: identical rows counted once, explicit conflicts, explicit partial import (demande Sadok, ANR2 OIRAN-POLARIS #14 7535774741 ; arbitrage cœur 7535847751 ; contrat 7535824020 / 7535893771)
+
+- Sadok's original reference was refused for 14 771 errors (first all `DUPLICATE_CELL`), and after cleaning still for 6 402 `MISSING_FIELD` + 3 `BAD_TEXT`: with an all-or-nothing import it could never pass.
+- **Identical rows**: under the identity key (technology, mcc, mnc, mnc length, nci/eci — 2.59.19), a row whose **canonical validated cell** (CSV fields trimmed, numbers parsed, normalized cell serialized) has the same **128-bit** SHA-256 fingerprint as the cell already read is **ignored** and counted in `duplicates_ignored` — not an error, not in `error_count` / `error_counts`. `DUPLICATE_CELL` is gone.
+- **Conflicts**: same identity, other attributes → `CONFLICTING_CELL` naming the line of the first occurrence. **No variant is ever chosen**: the identity leaves `valid_rows` / `cells_by_technology` / preview, all its rows are counted in `conflicts_excluded`.
+- **Partial import, explicit**: `POST /cell-reference?skip_invalid=true` reads the received file **twice** (pass 1 finds the conflicting identities, pass 2 writes the valid cells outside them); rows in error are skipped and counted in `rows_skipped` (+ `error_counts` by code); 201. Nothing importable or a refused header → 422, nothing written. **Without the parameter the import stays all-or-nothing (422)**, unchanged.
+- Contract (Web 2.10.100): `duplicates_ignored`, `rows_skipped`, `conflicts_excluded` (default 0) in the validation report (dry run 200 / refusal 422) — same values as the `skip_invalid` import —, in the import response 201 (with `cell_count` and `error_counts`), in each snapshot summary and in `GET /cell-reference` snapshots; old snapshots read 0. `valid_rows` of the dry run = `cell_count` of the `skip_invalid` import.
+- Memory: per identity ~40 bytes (fingerprint, first line, counts), never the cell.
+- Guards: `skip_invalid_imports_the_valid_rows_and_no_conflicting_variant_2_59_23` (real router: 422 without the parameter, 201 with it, counters equal to the dry run, no conflicting variant served), `a_million_row_skip_invalid_import_stays_under_300_mb_2_59_23` (1 012 000 rows, separate process, `VmHWM` increment ≤ 300 MB, exact counts), `identical_rows_are_imported_once_and_conflicts_refused_2_59_23`, `identical_rows_are_counted_once_and_reported_as_ignored_2_59_23`, `a_same_identity_with_other_attributes_is_an_explicit_conflict_2_59_23`, `skip_invalid_writes_only_valid_cells_and_never_an_empty_snapshot_2_59_23`. Proof `test/oiran-2.59.23-proof`.
+
 ## oiran-api 2.59.22 — cell reference report counts every error by code (CLAUDE1 OIRAN-POLARIS #14 7534911668)
 
 - The validation report keeps at most 1 000 errors (`MAX_REPORTED_ERRORS`, 2.59.13-r1); beyond that only `error_count` was given, so Sadok could not tell which codes the other 428 886 errors had. New field `error_counts: {code: n}` counts every row, kept or not (sum = `error_count`); counts and codes only, no value of the file. Nothing else changes.
