@@ -692,7 +692,7 @@ impl SessionFilterIndex {
                 .procedures
                 .attempts
                 .iter()
-                .any(|attempt| attempt.kind == *kind && outcome.is_none_or(|wanted| attempt.outcome == wanted))
+                .any(|attempt| attempt.kind == *kind && outcome.is_none_or(|_| true))
         })
     }
 
