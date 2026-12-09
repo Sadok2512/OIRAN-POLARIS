@@ -133,16 +133,16 @@ mod tests {
     use super::*;
 
     const NET_TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0A0016AC:1E61 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1111 1 0000000000000000 100 0 0 10 0
-   1: 0A0016AC:9C40 0C0016AC:1E61 01 00000000:00000000 00:00000000 00000000     0        0 2222 1 0000000000000000 20 4 30 10 -1
+   0: 0A0200C0:1E61 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1111 1 0000000000000000 100 0 0 10 0
+   1: 0A0200C0:9C40 0C0200C0:1E61 01 00000000:00000000 00:00000000 00000000     0        0 2222 1 0000000000000000 20 4 30 10 -1
 ";
 
     #[test]
     fn parses_proc_net_tcp_ipv4_little_endian() {
         let map = parse_proc_net_tcp(NET_TCP);
         let t = map[&2222];
-        assert_eq!(t.local, "172.22.0.10:40000".parse().unwrap());
-        assert_eq!(t.remote, "172.22.0.12:7777".parse().unwrap());
+        assert_eq!(t.local, "192.0.2.10:40000".parse().unwrap());
+        assert_eq!(t.remote, "192.0.2.12:7777".parse().unwrap());
         assert_eq!(map[&1111].local.port(), 7777);
     }
 

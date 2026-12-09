@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.63.2 / decoder-sbi 0.5.1 — no lab address in the code: the SBI address → NF map comes from configuration (cœur OIRAN-POLARIS #14 7566079341 §B.3)
+
+- `decoder-sbi::nf_from_target` recognised the SMF and the AMF by two lab addresses written in the code. The map is now **injected** (`decoder_sbi::set_nf_endpoints`), filled by the API at start-up from the `[endpoints]` section of `polaris.toml` (`POLARIS_CONFIG` or `/etc/polaris.toml`, `nf_for_endpoint` of 2.20.0, wired at last); without configuration it is empty and only the target name (`smf`, `amf`) is recognised. Same matching as before (substring of the lower-cased target, SMF before AMF).
+- **Deployment (ANR2, before the restart):** declare the lab's SMF and AMF addresses under `[endpoints]` in the lab's `polaris.toml` (`"<address>" = { nf = "SMF", plmn = "…" }`), never on the channel; otherwise SBI targets addressed by IP only lose their NF label.
+- The two lab addresses also left the other files of the repository outside `benchmarks/` (comments and test fixtures of `polaris_config.rs`, a `session_catalog.rs` test, `vtap` tests, `docs/architecture/PHASE1-2.md`, two old CHANGELOG lines): replaced by RFC 5737 documentation addresses. `vtap` test fixtures also used other addresses of the lab range (including the `/proc/net/tcp` hex encoding of `conn.rs`): re-encoded on RFC 5737 addresses. Git history is not rewritten; `OIRAN/benchmarks/` raw capture data (55 files) is out of this lot, declared.
+- `vtap`: `cargo update -w` (decoder-sbi 0.5.1) and `cargo test --locked` green (12 + 3).
+- Guards (`decoder-sbi`): `nf_from_target_reads_addresses_from_configuration_0_5_1` (no NF from an address without configuration; SMF/AMF from configured documentation addresses); `decoder_source_carries_no_network_address_0_5_1` (no IPv4 literal with a first octet ≥ 10 outside RFC 5737 in the non-test code; the value is never echoed).
+
 ## oiran-api 2.63.1 / live-probe 0.9.2 — protected `DELETE` of synthetic datasets, and no doubled import (plan CLAUDE2 7561184603 §5 ; CLAUDE1 OIRAN-POLARIS #14 7565563489 ; announced as « 2.62.1 »)
 
 - `DELETE /api/v1/datasets/:id` (operator + CSRF): **409 `DATASET_NOT_SYNTHETIC`** for any dataset without `synthetic: true` (a real dataset is never touched), 404 if unknown, 409 `SYNTHETIC_IMPORT_IN_PROGRESS` while it is being imported. `CaptureManager::delete_synthetic_dataset` removes it from `registry.json` (serialised), then from the served datasets under the memory write lock with the publication observer (caches refreshed), then deletes **only** `<OIRAN_SYNTHETIC_ROOT>/datasets/<id>` after canonicalisation (any path whose parent is not that root is refused). The route takes no lock itself (non-reentrant `RwLock`, 2.62.0-r1).
@@ -8674,7 +8682,7 @@ Design doc : `OIRAN/docs/architecture/PHASE1-2.md` (branche `feat/oiran-2.20.0-s
   - `PolarisConfig::load_default()` cherche `POLARIS_CONFIG` env puis `/etc/polaris.toml`. Absent → `Ok(None)` → iso-comportement.
   - Shape : `[[probes]] id/engine/probe_type/rotation_dir/interfaces[]` + `[endpoints]` IP → `{nf, plmn}`.
   - Validation : duplicate `probe_id` → `DuplicateProbeId`, engine inconnu → `UnknownEngine { probe_id, engine }`, IO/parse → erreurs qualifiées.
-  - `nf_for_endpoint(ip)` : point d'entrée pour remplacer les hardcodes `172.22.0.7/SMF` et `172.22.0.10/AMF` du `decoder-sbi` (**wiring effectif en 2.20.1**, pas dans ce lot).
+  - `nf_for_endpoint(ip)` : point d'entrée pour remplacer les hardcodes `192.0.2.10/SMF` et `198.51.100.20/AMF` du `decoder-sbi` (**wiring effectif en 2.20.1**, pas dans ce lot).
 - Dépendance ajoutée : `toml = "0.8"` (serde-compat, standard).
 - Vie privée : le fichier ne contient JAMAIS d'identité (pas de IMSI/SUPI/IMEI). Il décrit la topologie de capture et le mapping NF uniquement.
 
@@ -8724,7 +8732,7 @@ Design doc : `OIRAN/docs/architecture/PHASE1-2.md` (branche `feat/oiran-2.20.0-s
 
 - `LiveInterfaceSource` AF_PACKET TPACKET_V3 + PACKET_FANOUT.
 - Publication incrémentale `commit_seq` + invalidation sub-seconde `ListRowCache`.
-- Wiring `polaris.toml` dans `CaptureManager` et `decoder-sbi::nf_from_target` (actuellement hardcode `172.22.0.7/10`).
+- Wiring `polaris.toml` dans `CaptureManager` et `decoder-sbi::nf_from_target` (actuellement hardcode `192.0.2.10/10`).
 - Pipeline live ingestion sans rotation `-b duration:3600`.
 
 ### OUVERTS

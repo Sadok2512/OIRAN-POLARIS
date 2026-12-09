@@ -19,14 +19,14 @@ fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
 
 fn amf() -> ConnTuple {
     ConnTuple {
-        local: "172.22.0.10:40000".parse().unwrap(),
-        remote: "172.22.0.12:7777".parse().unwrap(),
+        local: "198.51.100.20:40000".parse().unwrap(),
+        remote: "203.0.113.12:7777".parse().unwrap(),
     }
 }
 fn nrf() -> ConnTuple {
     ConnTuple {
-        local: "172.22.0.12:7777".parse().unwrap(),
-        remote: "172.22.0.10:40000".parse().unwrap(),
+        local: "203.0.113.12:7777".parse().unwrap(),
+        remote: "198.51.100.20:40000".parse().unwrap(),
     }
 }
 
@@ -37,7 +37,7 @@ fn exchange(with_preface: bool) -> (Vec<u8>, Vec<u8>) {
     let req = enc_c.encode(vec![
         (&b":method"[..], &b"GET"[..]),
         (&b":scheme"[..], &b"http"[..]),
-        (&b":authority"[..], &b"172.22.0.12:7777"[..]),
+        (&b":authority"[..], &b"203.0.113.12:7777"[..]),
         (
             &b":path"[..],
             &b"/nnrf-disc/v1/nf-instances?target-nf-type=UDM&requester-nf-type=AMF"[..],
@@ -83,8 +83,8 @@ fn decode(path: &std::path::Path) -> oiran_decode::DecodeOutput {
         capture_id: format!("sha256:{}", "0".repeat(64)),
         interface: "SBI".into(),
         endpoints: HashMap::from([
-            ("172.22.0.10".to_string(), "AMF".to_string()),
-            ("172.22.0.12".to_string(), "NRF".to_string()),
+            ("198.51.100.20".to_string(), "AMF".to_string()),
+            ("203.0.113.12".to_string(), "NRF".to_string()),
         ]),
         stable_source_file: String::new(),
     })

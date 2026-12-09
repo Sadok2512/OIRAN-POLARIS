@@ -350,14 +350,14 @@ mod tests {
 
     fn amf_to_udm() -> ConnTuple {
         ConnTuple {
-            local: "172.22.0.10:40000".parse().unwrap(),
-            remote: "172.22.0.12:7777".parse().unwrap(),
+            local: "198.51.100.20:40000".parse().unwrap(),
+            remote: "203.0.113.12:7777".parse().unwrap(),
         }
     }
     fn udm_view() -> ConnTuple {
         ConnTuple {
-            local: "172.22.0.12:7777".parse().unwrap(),
-            remote: "172.22.0.10:40000".parse().unwrap(),
+            local: "203.0.113.12:7777".parse().unwrap(),
+            remote: "198.51.100.20:40000".parse().unwrap(),
         }
     }
     fn tcp_seq(p: &SynthPacket) -> u32 {
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(tcp_ack(&r[0]), tcp_seq(&p[3]).wrapping_add(data.len() as u32));
         let m = s.manifest();
         assert_eq!(m.len(), 1);
-        assert_eq!(m[0].client, "172.22.0.10:40000");
+        assert_eq!(m[0].client, "198.51.100.20:40000");
         assert_eq!(m[0].hpack_context, HpackContext::PrefaceSeen);
     }
 

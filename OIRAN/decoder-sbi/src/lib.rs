@@ -1631,11 +1631,38 @@ fn sm_context(path: &str) -> Option<String> {
     let value = rest.split(['/', '?']).next()?;
     (!value.is_empty()).then(|| value.to_string())
 }
+/// 0.5.1 (OIRAN 2.63.2, cœur OIRAN-POLARIS #14 7566079341 §B.3) —
+/// correspondance adresse → NF, injectée par la configuration
+/// (`[endpoints]` de `polaris.toml`, câblée par l'API au démarrage). Aucune
+/// adresse n'est écrite dans le code : sans configuration, seul le nom de la
+/// cible (`smf`, `amf`) permet de reconnaître la NF.
+static NF_ENDPOINTS: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
+
+/// 0.5.1 — remplace la correspondance adresse → NF (nom de NF en
+/// majuscules, par exemple `SMF`, `AMF`). Appelée au démarrage.
+pub fn set_nf_endpoints(endpoints: impl IntoIterator<Item = (String, String)>) {
+    let endpoints = endpoints
+        .into_iter()
+        .filter(|(address, _)| !address.is_empty())
+        .map(|(address, nf)| (address.to_ascii_lowercase(), nf.to_ascii_uppercase()))
+        .collect();
+    if let Ok(mut slot) = NF_ENDPOINTS.write() {
+        *slot = endpoints;
+    }
+}
+
 fn nf_from_target(value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
-    if lower.contains("smf") || lower.contains("172.22.0.7") {
+    let configured = |nf: &str| {
+        NF_ENDPOINTS.read().is_ok_and(|endpoints| {
+            endpoints
+                .iter()
+                .any(|(address, endpoint_nf)| endpoint_nf == nf && lower.contains(address.as_str()))
+        })
+    };
+    if lower.contains("smf") || configured("SMF") {
         Some("SMF".into())
-    } else if lower.contains("amf") || lower.contains("172.22.0.10") {
+    } else if lower.contains("amf") || configured("AMF") {
         Some("AMF".into())
     } else {
         None
@@ -2055,6 +2082,49 @@ fn scalar(value: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// 0.5.1 (OIRAN 2.63.2) — la NF d'une cible vient du nom ou de la
+    /// configuration, jamais d'une adresse écrite dans le code.
+    #[test]
+    fn nf_from_target_reads_addresses_from_configuration_0_5_1() {
+        set_nf_endpoints(Vec::new());
+        assert_eq!(nf_from_target("http://192.0.2.10:7777"), None);
+        assert_eq!(nf_from_target("http://198.51.100.20:7777"), None);
+        assert_eq!(nf_from_target("http://smf.fixture:7777").as_deref(), Some("SMF"));
+        set_nf_endpoints(vec![
+            ("192.0.2.10".to_owned(), "smf".to_owned()),
+            ("198.51.100.20".to_owned(), "AMF".to_owned()),
+        ]);
+        assert_eq!(nf_from_target("http://192.0.2.10:7777").as_deref(), Some("SMF"));
+        assert_eq!(nf_from_target("http://198.51.100.20:7777").as_deref(), Some("AMF"));
+        assert_eq!(nf_from_target("http://203.0.113.5:7777"), None);
+        set_nf_endpoints(Vec::new());
+    }
+
+    /// 0.5.1 (OIRAN 2.63.2) — aucun littéral IPv4 hors des plages de
+    /// documentation (RFC 5737) dans le code hors tests de ce décodeur. Les
+    /// numéros de clause 3GPP (premier nombre < 10) restent permis.
+    #[test]
+    fn decoder_source_carries_no_network_address_0_5_1() {
+        let source = include_str!("lib.rs");
+        let code = &source[..source.find("#[cfg(test)]\nmod tests {").expect("tests module")];
+        let mut offending = 0usize;
+        for token in code.split(|character: char| !(character.is_ascii_digit() || character == '.')) {
+            let parts: Vec<&str> = token.trim_matches('.').split('.').collect();
+            if parts.len() != 4 || parts.iter().any(|part| part.is_empty() || part.len() > 3) {
+                continue;
+            }
+            let octets: Vec<u32> = parts.iter().filter_map(|part| part.parse().ok()).collect();
+            if octets.len() != 4 || octets.iter().any(|octet| *octet > 255) || octets[0] < 10 {
+                continue;
+            }
+            let documentation = matches!((octets[0], octets[1], octets[2]), (192, 0, 2) | (198, 51, 100) | (203, 0, 113));
+            if !documentation {
+                offending += 1;
+            }
+        }
+        assert_eq!(offending, 0, "network address literal in decoder-sbi code (value not echoed)");
+    }
+
     #[test]
     fn am_data_gpsis_array_yields_msisdn_pseudonym() {
         let key = PseudonymKey::from_bytes([7; 32]);

@@ -29,8 +29,8 @@
 //! ]
 //!
 //! [endpoints]
-//! "172.22.0.7"  = { nf = "SMF", plmn = "00101" }
-//! "172.22.0.10" = { nf = "AMF", plmn = "00101" }
+//! "192.0.2.10"  = { nf = "SMF", plmn = "00101" }
+//! "198.51.100.20" = { nf = "AMF", plmn = "00101" }
 //! ```
 //!
 //! Vie privée : le fichier NE contient JAMAIS d'identité (pas de
@@ -403,7 +403,7 @@ impl PolarisConfig {
     }
 
     /// Lookup endpoint → NF. Utilisé en 2.20.1+ pour remplacer les
-    /// hardcodes `172.22.0.7`/`172.22.0.10` dans `decoder-sbi`.
+    /// hardcodes `192.0.2.10`/`198.51.100.20` dans `decoder-sbi`.
     pub fn nf_for_endpoint(&self, address: &str) -> Option<&EndpointConfig> {
         self.endpoints.get(address)
     }
@@ -627,8 +627,8 @@ interfaces = [
 ]
 
 [endpoints]
-"172.22.0.7"  = { nf = "SMF", plmn = "00101" }
-"172.22.0.10" = { nf = "AMF", plmn = "00101" }
+"192.0.2.10"  = { nf = "SMF", plmn = "00101" }
+"198.51.100.20" = { nf = "AMF", plmn = "00101" }
 "#;
         let config =
             PolarisConfig::load_from_str(text, &tmp_path("single")).expect("parses");
@@ -641,7 +641,7 @@ interfaces = [
         assert_eq!(probe.interfaces[0].label, "N2");
         assert_eq!(probe.interfaces[0].device, "br-oiran-n2");
         assert_eq!(probe.interfaces[1].decoder.as_deref(), Some("sbi"));
-        let smf = config.nf_for_endpoint("172.22.0.7").unwrap();
+        let smf = config.nf_for_endpoint("192.0.2.10").unwrap();
         assert_eq!(smf.nf, "SMF");
         assert_eq!(smf.plmn.as_deref(), Some("00101"));
     }

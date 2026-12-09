@@ -604,6 +604,15 @@ impl AppState {
             .map(polaris_config::PolarisConfig::load_from_file)
             .transpose()
             .map_err(|error| error.to_string())?;
+        // 2.63.2 (cœur OIRAN-POLARIS #14 7566079341 §B.3) — la
+        // correspondance adresse → NF du décodeur SBI vient de `[endpoints]`
+        // (aucune adresse dans le code) ; sans configuration, elle est vide.
+        decoder_sbi::set_nf_endpoints(
+            polaris
+                .iter()
+                .flat_map(|polaris| polaris.endpoints.iter())
+                .map(|(address, endpoint)| (address.clone(), endpoint.nf.clone())),
+        );
         // M3d-2a (R5) — aucune racine source dans la racine de capture.
         if let Some(polaris) = &polaris {
             polaris

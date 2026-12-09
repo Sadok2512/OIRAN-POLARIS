@@ -83,7 +83,7 @@ Tableau `fichier:ligne → remplacement`. **Toutes** les hypothèses observables
 
 | Fichier:ligne | Hypothèse | Remplacement |
 |---------------|-----------|--------------|
-| `OIRAN/decoder-sbi/src/lib.rs:1084-1086` | `nf_from_target` : `"172.22.0.7"` → SMF, `"172.22.0.10"` → AMF | `EndpointMapper` trait ; mapping chargé depuis `endpoints.toml` par `probe_id` |
+| `OIRAN/decoder-sbi/src/lib.rs:1084-1086` | `nf_from_target` : `"192.0.2.10"` → SMF, `"198.51.100.20"` → AMF | `EndpointMapper` trait ; mapping chargé depuis `endpoints.toml` par `probe_id` |
 | `OIRAN/decoder-sbi/src/lib.rs:143` | `SBI_DEFAULT_PORT = 7777` | Const laissée par défaut ; config override |
 | `OIRAN/capture-helper/src/lib.rs:1054-1062` | `InterfaceId::N3` → `port(2152)` ; `InterfaceId::Sbi` → `port(7777)` ; `InterfaceId::Ims` → `port(5060)` | Filtres BPF publiés par `InterfaceSpecProvider` |
 | `OIRAN/decoder-gtpu/src/lib.rs:392-447` | Port 2152 hardcodé | Const + override via spec |
@@ -182,8 +182,8 @@ interfaces = [
 
 [endpoints]
 # Remplace les hardcodes decoder-sbi:1084-1086
-"172.22.0.7"  = { nf = "SMF", plmn = "00101" }
-"172.22.0.10" = { nf = "AMF", plmn = "00101" }
+"192.0.2.10"  = { nf = "SMF", plmn = "00101" }
+"198.51.100.20" = { nf = "AMF", plmn = "00101" }
 ```
 
 Overrides env : `POLARIS_CONFIG=/etc/polaris.toml`, `OIRAN_<PLANE>_BRIDGE_DEVICE` (déjà en place pour IMS).

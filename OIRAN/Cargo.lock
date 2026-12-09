@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-sbi"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "decoder-nas",
  "decoder-ngap",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.63.1"
+version = "2.63.2"
 dependencies = [
  "axum",
  "callflow-renderer",

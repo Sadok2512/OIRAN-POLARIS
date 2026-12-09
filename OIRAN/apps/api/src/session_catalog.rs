@@ -1645,7 +1645,7 @@ mod tests {
                 Participant {
                     id: "AMF".into(),
                     role: "AMF".into(),
-                    addresses: vec!["172.22.0.10".into()],
+                    addresses: vec!["198.51.100.20".into()],
                 },
             ],
             interfaces: vec!["N2".into()],
