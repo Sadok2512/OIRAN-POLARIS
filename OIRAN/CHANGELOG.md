@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.60.0 — investigation columns, lot A (cœur OIRAN-POLARIS #14 7551590941 §2, 7553442273 §4 ; sources CLAUDE1 7551617187)
+
+- Keys **added** to the session row only (nothing redrawn); each key is written only when its value was seen in an already decoded event, never inferred. Existing keys are unchanged.
+- **Core** (`add_session_investigation`): `core_type` (`5GC` if NGAP seen, `EPC` if S1AP or GTPv2-C seen), `amf_id` (last GUAMI, `region/set/pointer`), `snssai` (NAS S-NSSAI, `sst` or `sst-sd`), `qos` (`5QI=<n>` from NGAP `item_*_five_qi_*`, else `QCI=<n>` from S1AP), `apn` (GTPv2-C APN), `ebi` (GTPv2-C EBI), `pdu_session_type` (NAS, IPv4/IPv6/IPv4v6/Unstructured/Ethernet), `registration_type` (first NAS 5GS registration type, else EPS attach type).
+- **Radio**: `cell_first` (first NR cell, `cell` stays the last seen), `cell_plmn` (PLMN of the last ULI, the join key), `handover_count` (HandoverNotify + PathSwitchRequest seen; absent when none).
+- **Reference**: `city`, `plaque`, `dor`, `vendor`, `site_type`, `arcep_category`, `height`, `azimuth`, joined on (`mcc`, `mnc`, `nci`) of the last NR cell with the **active** cell reference, **once per generation** (`refresh_session_cell_reference_join`, end of the list-row prewarm): one streaming read of the active snapshot keeping only the requested cells, then patch of the cached rows; requests only read the per-generation join map. Trace `SESSIONS_CELL_REFERENCE_JOIN cells_requested cells_resolved rows_joined list_rows list_row_bytes list_row_bytes_added_2_60_0`.
+- **Out of lot A** (CLAUDE1 7551617187): `mme_id`, `enb_id` and LTE ECI/TAC are hashed by the S1AP decoder (LTE has no reference join); `site_name` is not a reference column; `core_node_name` (AMF/MME name) and `gnb_id` are only in setup messages, per SCTP association, absent from session events — a follow-up lot; GTPv2 Bearer QoS is not decoded.
+- Guards: `session_summary_serves_core_investigation_columns_2_60_0`, `session_summary_serves_radio_investigation_columns_2_60_0`, `session_rows_join_the_active_cell_reference_once_per_generation_2_60_0`. Proof `test/oiran-2.60.0-proof`.
+
 ## oiran-api 2.59.28 / live-probe 0.8.12 — diagnostic traces for the 11:00Z OOM (cœur OIRAN-POLARIS #14 7551227433 §2 ; plan CLAUDE2 7550858605 §1)
 
 - The OOM of 09/12 11:00:32Z hit during a publication that followed 31 min without a cycle; no HTTP access log existed, so a heavy route running alongside could be neither proven nor excluded. Traces only: no behaviour change.

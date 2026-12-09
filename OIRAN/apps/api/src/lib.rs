@@ -142,6 +142,12 @@ struct Inner {
     administrator_token_sha256: Option<String>,
     identity_vault: IdentityVault,
     cell_reference_store: CellReferenceStore,
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7551590941 §2) — colonnes du
+    /// référentiel des cellules NR vues dans les sessions, résolues une fois
+    /// par génération (`refresh_session_cell_reference_join`).
+    cell_reference_join: std::sync::Mutex<
+        BTreeMap<cell_reference::NrCellKey, cell_reference::CellReferenceFields>,
+    >,
     live_traces: live_trace::LiveTraceRegistry,
     /// 2.21.78 (ordre #9 7013448739) — registre des flux SSE de débit
     /// par session. Partagé avec le lecteur unique de `live_trace`
@@ -998,6 +1004,7 @@ impl AppState {
                 administrator_token_sha256: config.administrator_token_sha256,
                 identity_vault,
                 cell_reference_store,
+                cell_reference_join: std::sync::Mutex::new(BTreeMap::new()),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters: read_time_patch_counters.clone(),
@@ -1141,6 +1148,7 @@ impl AppState {
                 administrator_token_sha256: config.administrator_token_sha256,
                 identity_vault,
                 cell_reference_store,
+                cell_reference_join: std::sync::Mutex::new(BTreeMap::new()),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters,
@@ -5673,11 +5681,316 @@ fn add_session_cell(summary: &mut Value, events: &[callflow_schema::CallFlowEven
     }
 }
 
-/// 2.60.0 (preuve) — souches : aucune colonne d'investigation.
-fn add_session_investigation(_summary: &mut Value, _events: &[callflow_schema::CallFlowEvent]) {}
+/// 2.60.0 (cœur OIRAN-POLARIS #14 7551590941 §2, lot A ; sources CLAUDE1
+/// 7551617187) — les champs `clé=valeur` de chaque IE dont le nom est dans
+/// `names`, une liste par IE, dans l'ordre des events.
+fn named_ie_fields(
+    events: &[callflow_schema::CallFlowEvent],
+    names: &[&str],
+) -> Vec<Vec<(String, String)>> {
+    events
+        .iter()
+        .flat_map(|event| event.decoded_ie_tree.as_array().into_iter().flatten())
+        .filter(|ie| ie["name"].as_str().is_some_and(|name| names.contains(&name)))
+        .filter_map(|ie| ie["value"].as_str())
+        .filter_map(ie_tree::parse_fields)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(|field| {
+                    Some((
+                        field["name"].as_str()?.to_owned(),
+                        field["value"].as_str()?.to_owned(),
+                    ))
+                })
+                .filter(|(_, value)| !value.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
 
-/// 2.60.0 (preuve) — souche : aucune jointure du référentiel.
-fn refresh_session_cell_reference_join(_state: &AppState) {}
+fn field_of<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+/// 2.60.0 — dernière valeur d'un champ dans les IE nommées.
+fn last_named_field(events: &[callflow_schema::CallFlowEvent], names: &[&str], key: &str) -> Option<String> {
+    named_ie_fields(events, names)
+        .iter()
+        .rev()
+        .find_map(|fields| field_of(fields, key).map(str::to_owned))
+}
+
+/// 2.60.0 — première valeur d'un champ dans les IE nommées.
+fn first_named_field(events: &[callflow_schema::CallFlowEvent], names: &[&str], key: &str) -> Option<String> {
+    named_ie_fields(events, names)
+        .iter()
+        .find_map(|fields| field_of(fields, key).map(str::to_owned))
+}
+
+/// 2.60.0 — dernière valeur d'un champ dont le nom vérifie `matches`, dans
+/// toutes les IE (les 5QI NGAP sont `item_<i>_five_qi_<j>`).
+fn last_matching_field(
+    events: &[callflow_schema::CallFlowEvent],
+    matches: impl Fn(&str) -> bool,
+) -> Option<String> {
+    events
+        .iter()
+        .rev()
+        .flat_map(|event| event.decoded_ie_tree.as_array().into_iter().flatten().rev())
+        .filter_map(|ie| ie["value"].as_str())
+        .filter_map(ie_tree::parse_fields)
+        .find_map(|fields| {
+            fields.iter().rev().find_map(|field| {
+                let name = field["name"].as_str()?;
+                matches(name)
+                    .then(|| field["value"].as_str())
+                    .flatten()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+        })
+}
+
+/// 2.60.0 — première cellule NR vue (même IE que `last_nr_cell_id`).
+fn first_nr_cell_id(events: &[callflow_schema::CallFlowEvent]) -> Option<String> {
+    first_named_field(events, &["UserLocationInformation"], "nr_cell_id")
+}
+
+/// 2.60.0 — colonnes d'investigation « cœur » et « radio » de la ligne de
+/// session. Chaque clé n'est posée que si la valeur a été vue dans un event
+/// déjà décodé ; aucune n'est déduite ni inventée. Hors lot (CLAUDE1
+/// 7551617187) : `mme_id`, `enb_id` et l'ECI LTE sont hachés par le décodeur
+/// S1AP ; `core_node_name` et `gnb_id` ne sont portés que par les messages de
+/// setup (par association SCTP), absents des events de session.
+fn add_session_investigation(summary: &mut Value, events: &[callflow_schema::CallFlowEvent]) {
+    let protocol_seen =
+        |protocol: &str| events.iter().any(|event| event.protocol.eq_ignore_ascii_case(protocol));
+    if protocol_seen("NGAP") {
+        summary["core_type"] = json!("5GC");
+    } else if protocol_seen("S1AP") || protocol_seen("GTPv2-C") {
+        summary["core_type"] = json!("EPC");
+    }
+    if let Some(guami) = named_ie_fields(events, &["GUAMI"]).into_iter().rev().find(|fields| {
+        ["amf_region", "amf_set_id", "amf_pointer"]
+            .iter()
+            .all(|key| field_of(fields, key).is_some())
+    }) {
+        summary["amf_id"] = json!(format!(
+            "{}/{}/{}",
+            field_of(&guami, "amf_region").unwrap_or_default(),
+            field_of(&guami, "amf_set_id").unwrap_or_default(),
+            field_of(&guami, "amf_pointer").unwrap_or_default(),
+        ));
+    }
+    if let Some(snssai) = named_ie_fields(events, &["S-NSSAI"])
+        .into_iter()
+        .rev()
+        .find(|fields| field_of(fields, "sst").is_some())
+    {
+        let sst = field_of(&snssai, "sst").unwrap_or_default();
+        summary["snssai"] = json!(match field_of(&snssai, "sd") {
+            Some(sd) => format!("{sst}-{sd}"),
+            None => sst.to_owned(),
+        });
+    }
+    let five_qi = last_matching_field(events, |name| {
+        name.starts_with("item_") && name.contains("_five_qi_")
+    });
+    if let Some(five_qi) = five_qi {
+        summary["qos"] = json!(format!("5QI={five_qi}"));
+    } else if let Some(qci) = last_matching_field(events, |name| name == "qci") {
+        summary["qos"] = json!(format!("QCI={qci}"));
+    }
+    if let Some(apn) = last_named_field(events, &["APN"], "apn") {
+        summary["apn"] = json!(apn);
+    }
+    if let Some(ebi) = last_named_field(events, &["EBI"], "ebi") {
+        summary["ebi"] = json!(ebi);
+    }
+    if let Some(kind) = last_named_field(
+        events,
+        &["Selected SSC mode / PDU session type"],
+        "pdu_session_type",
+    ) {
+        summary["pdu_session_type"] = json!(match kind.as_str() {
+            "1" => "IPv4".to_owned(),
+            "2" => "IPv6".to_owned(),
+            "3" => "IPv4v6".to_owned(),
+            "4" => "Unstructured".to_owned(),
+            "5" => "Ethernet".to_owned(),
+            other => other.to_owned(),
+        });
+    }
+    if let Some(kind) = first_named_field(
+        events,
+        &["5GS registration type / ngKSI"],
+        "registration_type",
+    ) {
+        summary["registration_type"] = json!(match kind.as_str() {
+            "1" => "initial".to_owned(),
+            "2" => "mobility updating".to_owned(),
+            "3" => "periodic updating".to_owned(),
+            "4" => "emergency".to_owned(),
+            other => other.to_owned(),
+        });
+    } else if let Some(kind) = first_named_field(
+        events,
+        &["EPS attach type / NAS key set identifier"],
+        "attach_type",
+    ) {
+        summary["registration_type"] = json!(match kind.as_str() {
+            "1" => "EPS attach".to_owned(),
+            "2" => "combined EPS/IMSI attach".to_owned(),
+            "6" => "EPS emergency attach".to_owned(),
+            other => other.to_owned(),
+        });
+    }
+    if let Some(cell) = first_nr_cell_id(events) {
+        summary["cell_first"] = json!(cell);
+    }
+    if let Some(plmn) = last_uli_field(events, "plmn") {
+        summary["cell_plmn"] = json!(plmn);
+    }
+    let handovers = events
+        .iter()
+        .filter(|event| {
+            event
+                .message_name
+                .split(" · ")
+                .any(|part| matches!(part, "HandoverNotify" | "PathSwitchRequest"))
+        })
+        .count();
+    if handovers > 0 {
+        summary["handover_count"] = json!(handovers);
+    }
+}
+
+/// 2.60.0 — clés « cœur » et « radio » ajoutées par le lot A (mesure).
+const INVESTIGATION_ROW_KEYS: [&str; 11] = [
+    "core_type", "amf_id", "snssai", "qos", "apn", "ebi", "pdu_session_type",
+    "registration_type", "cell_first", "cell_plmn", "handover_count",
+];
+
+/// 2.60.0 — clé de référentiel de la DERNIÈRE cellule NR d'une ligne
+/// (`cell` = `0x…` hexadécimal, `cell_plmn` = `mcc-mnc`).
+fn session_nr_cell_key(summary: &Value) -> Option<cell_reference::NrCellKey> {
+    let cell = summary["cell"].as_str()?;
+    let nci = u64::from_str_radix(cell.trim_start_matches("0x"), 16).ok()?;
+    let (mcc, mnc) = summary["cell_plmn"].as_str()?.split_once('-')?;
+    Some(cell_reference::NrCellKey {
+        mcc: mcc.to_owned(),
+        mnc: mnc.to_owned(),
+        nci,
+    })
+}
+
+/// 2.60.0 — pose (ou retire) les colonnes du référentiel d'une ligne depuis
+/// la jointure de la génération courante. Aucune lecture disque ici.
+fn apply_session_cell_reference(
+    join: &BTreeMap<cell_reference::NrCellKey, cell_reference::CellReferenceFields>,
+    summary: &mut Value,
+) {
+    let Some(object) = summary.as_object_mut() else {
+        return;
+    };
+    for key in cell_reference::CELL_REFERENCE_JOIN_KEYS {
+        object.remove(key);
+    }
+    let Some(fields) = session_nr_cell_key(&Value::Object(object.clone()))
+        .and_then(|key| join.get(&key))
+    else {
+        return;
+    };
+    for (key, value) in fields.entries() {
+        object.insert(key.to_owned(), value);
+    }
+}
+
+fn apply_session_cell_reference_from_state(state: &AppState, summary: &mut Value) {
+    if let Ok(join) = state.inner.cell_reference_join.lock() {
+        apply_session_cell_reference(&join, summary);
+    }
+}
+
+/// 2.60.0 — UNE fois par génération (fin du préchauffage des lignes) :
+/// les cellules NR des lignes en cache et des flux certifiés sont résolues
+/// en une lecture en flux du référentiel actif, puis posées sur les lignes
+/// en cache. Trace `SESSIONS_CELL_REFERENCE_JOIN` (comptes seulement).
+fn refresh_session_cell_reference_join(state: &AppState) {
+    let mut keys = std::collections::BTreeSet::new();
+    if let Ok(cache) = state.inner.list_row_cache.lock() {
+        keys.extend(cache.values().filter_map(|(_, row, _)| session_nr_cell_key(row)));
+    }
+    for flow in state.inner.flows.values() {
+        let mut probe = json!({});
+        if let Some(cell) = last_nr_cell_id(&flow.events) {
+            probe["cell"] = json!(cell);
+        }
+        if let Some(plmn) = last_uli_field(&flow.events, "plmn") {
+            probe["cell_plmn"] = json!(plmn);
+        }
+        keys.extend(session_nr_cell_key(&probe));
+    }
+    let resolved = match state.inner.cell_reference_store.resolve_nr_cells(&keys) {
+        Ok(resolved) => resolved.unwrap_or_default(),
+        Err(error) => {
+            eprintln!(
+                "{}",
+                json!({"event": "SESSIONS_CELL_REFERENCE_JOIN_FAILED", "code": error.code})
+            );
+            return;
+        }
+    };
+    let mut patched = 0usize;
+    // 2.60.0 — mesure de la taille des lignes (cœur §2 : « mesure de la
+    // taille de `list_rows` avant et après ») : octets JSON de toutes les
+    // lignes, et part des clés ajoutées par le lot A.
+    let mut rows = 0usize;
+    let mut row_bytes = 0usize;
+    let mut added_bytes = 0usize;
+    if let Ok(mut cache) = state.inner.list_row_cache.lock() {
+        for (_, row, _) in cache.values_mut() {
+            apply_session_cell_reference(&resolved, row);
+            if session_nr_cell_key(row).is_some_and(|key| resolved.contains_key(&key)) {
+                patched += 1;
+            }
+            rows += 1;
+            row_bytes += serde_json::to_vec(row).map(|bytes| bytes.len()).unwrap_or(0);
+            if let Some(object) = row.as_object() {
+                for key in INVESTIGATION_ROW_KEYS
+                    .iter()
+                    .chain(cell_reference::CELL_REFERENCE_JOIN_KEYS.iter())
+                {
+                    if let Some(value) = object.get(*key) {
+                        // `"key":value,` : clé, guillemets, deux-points, virgule.
+                        added_bytes += key.len()
+                            + 4
+                            + serde_json::to_vec(value).map(|bytes| bytes.len()).unwrap_or(0);
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "{}",
+        json!({
+            "event": "SESSIONS_CELL_REFERENCE_JOIN",
+            "cells_requested": keys.len(),
+            "cells_resolved": resolved.len(),
+            "rows_joined": patched,
+            "list_rows": rows,
+            "list_row_bytes": row_bytes,
+            "list_row_bytes_added_2_60_0": added_bytes,
+        })
+    );
+    if let Ok(mut join) = state.inner.cell_reference_join.lock() {
+        *join = resolved;
+    }
+}
 
 fn session_summary(state: &AppState, flow: &CallFlow) -> Value {
     let (parsed_ue, parsed_pdu) = parse_session_identity(&flow.session_id);
@@ -5802,6 +6115,9 @@ fn session_summary(state: &AppState, flow: &CallFlow) -> Value {
     });
     add_session_cell(&mut summary, &flow.events);
     add_session_xdr(&mut summary, &flow.events);
+    add_session_investigation(&mut summary, &flow.events);
+    // 2.60.0 — colonnes du référentiel, depuis la jointure de la génération.
+    apply_session_cell_reference_from_state(state, &mut summary);
     summary
 }
 
@@ -5916,6 +6232,7 @@ fn live_session_summary(dataset: &live_probe::LiveDataset, flow: &CallFlow) -> V
     });
     add_session_cell(&mut summary, &flow.events);
     add_session_xdr(&mut summary, &flow.events);
+    add_session_investigation(&mut summary, &flow.events);
     summary
 }
 
@@ -6998,6 +7315,9 @@ fn prewarm_live_list_row_cache_locked(state: &AppState) -> ListRowPrewarmStats {
             }
         }
     }
+    // 2.60.0 (cœur OIRAN-POLARIS #14 7551590941 §2) — jointure du référentiel
+    // des cellules, une fois par génération, avant la copie dans `list_rows`.
+    refresh_session_cell_reference_join(state);
     stats
 }
 
@@ -7456,6 +7776,8 @@ fn live_list_row(
 ) -> (Value, Value, bool) {
     let state = state.clone();
     let mut summary = live_session_summary(dataset, flow);
+    // 2.60.0 — colonnes du référentiel, depuis la jointure de la génération.
+    apply_session_cell_reference_from_state(&state, &mut summary);
     // 2.14.8 (ANR1 #10) — patcher à la lecture sur le chemin B
     // (continuous / derived / recovered). On sérialise les
     // events, on patch via le raw JSONL du dataset_root,

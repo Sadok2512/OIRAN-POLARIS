@@ -54,7 +54,68 @@ pub const OPTIONAL_CSV_HEADERS: [&str; 8] = [
 ];
 const TEXT_COLUMNS: [&str; 5] = ["vendor", "plaque", "dor", "city", "arcep_category"];
 
-/// 2.60.0 (preuve) — clés de la jointure.
+/// 2.60.0 — clé d'une cellule NR du référentiel.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct NrCellKey {
+    pub(crate) mcc: String,
+    pub(crate) mnc: String,
+    pub(crate) nci: u64,
+}
+
+/// 2.60.0 — colonnes du référentiel jointes à une ligne de session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CellReferenceFields {
+    pub(crate) city: Option<String>,
+    pub(crate) plaque: Option<String>,
+    pub(crate) dor: Option<String>,
+    pub(crate) vendor: Option<String>,
+    pub(crate) site_type: Option<String>,
+    pub(crate) arcep_category: Option<String>,
+    pub(crate) height: Option<f64>,
+    pub(crate) azimuth: Option<u16>,
+}
+
+impl CellReferenceFields {
+    fn from_record(cell: &CellRecord) -> Self {
+        Self {
+            city: cell.city.clone(),
+            plaque: cell.plaque.clone(),
+            dor: cell.dor.clone(),
+            vendor: cell.vendor.clone(),
+            site_type: cell.site_type.clone(),
+            arcep_category: cell.arcep_category.clone(),
+            height: cell.height,
+            azimuth: cell.azimuth,
+        }
+    }
+
+    /// Les clés posées sur une ligne de session : seulement celles qui ont
+    /// une valeur dans le référentiel, jamais inventées.
+    pub(crate) fn entries(&self) -> Vec<(&'static str, serde_json::Value)> {
+        let mut entries = Vec::new();
+        for (key, value) in [
+            ("city", &self.city),
+            ("plaque", &self.plaque),
+            ("dor", &self.dor),
+            ("vendor", &self.vendor),
+            ("site_type", &self.site_type),
+            ("arcep_category", &self.arcep_category),
+        ] {
+            if let Some(value) = value.as_ref().filter(|value| !value.is_empty()) {
+                entries.push((key, serde_json::json!(value)));
+            }
+        }
+        if let Some(height) = self.height {
+            entries.push(("height", serde_json::json!(height)));
+        }
+        if let Some(azimuth) = self.azimuth {
+            entries.push(("azimuth", serde_json::json!(azimuth)));
+        }
+        entries
+    }
+}
+
+/// 2.60.0 — toutes les clés que la jointure peut poser.
 pub(crate) const CELL_REFERENCE_JOIN_KEYS: [&str; 8] = [
     "city", "plaque", "dor", "vendor", "site_type", "arcep_category", "height", "azimuth",
 ];
@@ -1310,6 +1371,42 @@ impl CellReferenceStore {
     #[cfg(test)]
     pub(crate) fn map_index_for_test(&self) -> Option<Arc<CellMapIndex>> {
         self.map_index.lock().unwrap().clone()
+    }
+
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7551590941 §2, lot A) — résout, en UNE
+    /// lecture en flux du snapshot ACTIF, les seules cellules NR demandées
+    /// (`mcc`, `mnc`, `nci`). Rien n'est gardé hors des cellules trouvées.
+    /// `Ok(None)` : aucun snapshot actif.
+    pub(crate) fn resolve_nr_cells(
+        &self,
+        keys: &std::collections::BTreeSet<NrCellKey>,
+    ) -> Result<Option<std::collections::BTreeMap<NrCellKey, CellReferenceFields>>, StoreError> {
+        let active_path = self.root.join("active.json");
+        if !active_path.is_file() {
+            return Ok(None);
+        }
+        let active: ActiveDocument = read_json(&active_path)?;
+        let mut found = std::collections::BTreeMap::new();
+        if keys.is_empty() {
+            return Ok(Some(found));
+        }
+        let file = fs::File::open(self.snapshot_path(&active.snapshot_id))
+            .map_err(|error| StoreError::new("SNAPSHOT_NOT_FOUND", error.to_string()))?;
+        read_snapshot_cells(std::io::BufReader::new(file), &mut |cell| {
+            let Some(nci) = cell.nci else {
+                return;
+            };
+            let key = NrCellKey {
+                mcc: cell.mcc.clone(),
+                mnc: cell.mnc.clone(),
+                nci,
+            };
+            if keys.contains(&key) {
+                found.insert(key, CellReferenceFields::from_record(&cell));
+            }
+        })
+        .map_err(|error| StoreError::new("CELL_REFERENCE_INVALID", error.to_string()))?;
+        Ok(Some(found))
     }
 
     fn snapshot_path(&self, snapshot_id: &str) -> PathBuf {
