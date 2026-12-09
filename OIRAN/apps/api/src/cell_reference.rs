@@ -54,6 +54,11 @@ pub const OPTIONAL_CSV_HEADERS: [&str; 8] = [
 ];
 const TEXT_COLUMNS: [&str; 5] = ["vendor", "plaque", "dor", "city", "arcep_category"];
 
+/// 2.60.0 (preuve) — clés de la jointure.
+pub(crate) const CELL_REFERENCE_JOIN_KEYS: [&str; 8] = [
+    "city", "plaque", "dor", "vendor", "site_type", "arcep_category", "height", "azimuth",
+];
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CellRecord {
     pub technology: String,

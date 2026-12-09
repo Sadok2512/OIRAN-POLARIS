@@ -5673,6 +5673,12 @@ fn add_session_cell(summary: &mut Value, events: &[callflow_schema::CallFlowEven
     }
 }
 
+/// 2.60.0 (preuve) — souches : aucune colonne d'investigation.
+fn add_session_investigation(_summary: &mut Value, _events: &[callflow_schema::CallFlowEvent]) {}
+
+/// 2.60.0 (preuve) — souche : aucune jointure du référentiel.
+fn refresh_session_cell_reference_join(_state: &AppState) {}
+
 fn session_summary(state: &AppState, flow: &CallFlow) -> Value {
     let (parsed_ue, parsed_pdu) = parse_session_identity(&flow.session_id);
     let is_lte = flow.technology == "LTE";
@@ -30706,6 +30712,157 @@ mod tests {
         let summary = session_summary(&fixture, &bare);
         assert!(summary.get("cell").is_none());
         assert!(summary.get("cell_scope").is_none());
+    }
+
+    /// 2.60.0 — clés que le lot A peut ajouter à une ligne de session.
+    const INVESTIGATION_KEYS_2_60_0: [&str; 11] = [
+        "core_type", "amf_id", "snssai", "qos", "apn", "ebi", "pdu_session_type",
+        "registration_type", "cell_first", "cell_plmn", "handover_count",
+    ];
+
+    fn ie_event_2_60_0(
+        template: &callflow_schema::CallFlowEvent,
+        protocol: &str,
+        message: &str,
+        ies: Value,
+    ) -> callflow_schema::CallFlowEvent {
+        let mut event = template.clone();
+        event.protocol = protocol.into();
+        event.message_name = message.into();
+        event.decoded_ie_tree = ies;
+        event
+    }
+
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7551590941 §2, groupe CŒUR) — les
+    /// colonnes cœur viennent des IE déjà décodées, telles que vues ; sans
+    /// ces IE, aucune clé ; et les clés existantes ne changent pas.
+    #[test]
+    fn session_summary_serves_core_investigation_columns_2_60_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        flow.events.push(ie_event_2_60_0(&template, "NGAP", "InitialContextSetupRequest", json!([
+            {"name": "GUAMI", "value": "plmn=001-01,amf_region=202,amf_set_id=1,amf_pointer=0"},
+            {"name": "PDUSessionResourceSetupListCxtReq",
+             "value": "item_0_pdu_session_id=1,item_0_qfi_0=1,item_0_five_qi_0=9"},
+        ])));
+        flow.events.push(ie_event_2_60_0(&template, "NAS-5GS", "Registration Request", json!([
+            {"name": "5GS registration type / ngKSI", "value": "registration_type=1,ngksi=0"},
+        ])));
+        flow.events.push(ie_event_2_60_0(&template, "NAS-5GS", "PDU Session Establishment Accept", json!([
+            {"name": "Selected SSC mode / PDU session type", "value": "ssc_mode=1,pdu_session_type=3"},
+            {"name": "S-NSSAI", "value": "sst=1,sd=010203"},
+        ])));
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["core_type"], "5GC");
+        assert_eq!(summary["amf_id"], "202/1/0");
+        assert_eq!(summary["snssai"], "1-010203");
+        assert_eq!(summary["qos"], "5QI=9");
+        assert_eq!(summary["pdu_session_type"], "IPv4v6");
+        assert_eq!(summary["registration_type"], "initial");
+
+        // LTE : APN, EBI, QCI tels que décodés (GTPv2-C, S1AP).
+        let lte = vec![
+            ie_event_2_60_0(&template, "GTPv2-C", "CreateSessionRequest", json!([
+                {"name": "APN", "value": "apn=internet"},
+                {"name": "EBI", "value": "ebi=5"},
+            ])),
+            ie_event_2_60_0(&template, "S1AP", "InitialContextSetupRequest", json!([
+                {"name": "E-RABToBeSetupListCtxtSUReq", "value": "item_0_e_rab_id=5,qci=8"},
+            ])),
+        ];
+        let mut lte_summary = json!({});
+        add_session_investigation(&mut lte_summary, &lte);
+        assert_eq!(lte_summary["core_type"], "EPC");
+        assert_eq!(lte_summary["apn"], "internet");
+        assert_eq!(lte_summary["ebi"], "5");
+        assert_eq!(lte_summary["qos"], "QCI=8");
+
+        // Sans IE : aucune clé inventée.
+        let mut bare = json!({});
+        let mut empty = flow.events.clone();
+        for event in empty.iter_mut() {
+            event.decoded_ie_tree = json!([]);
+            event.protocol = "PFCP".into();
+            event.message_name = "PFCP Heartbeat".into();
+        }
+        add_session_investigation(&mut bare, &empty);
+        assert_eq!(bare, json!({}), "no key without a seen value");
+
+        // Les clés existantes restent identiques : le lot n'ajoute que des clés.
+        let mut base = summary.clone();
+        for key in INVESTIGATION_KEYS_2_60_0 {
+            base.as_object_mut().unwrap().remove(key);
+        }
+        let mut again = base.clone();
+        add_session_investigation(&mut again, &flow.events);
+        for (key, value) in base.as_object().unwrap() {
+            assert_eq!(&again[key], value, "existing key {key} changed");
+        }
+        for key in again.as_object().unwrap().keys() {
+            assert!(
+                base.get(key).is_some() || INVESTIGATION_KEYS_2_60_0.contains(&key.as_str()),
+                "unexpected key {key}"
+            );
+        }
+    }
+
+    /// 2.60.0 (groupe RADIO) — première et dernière cellule NR, PLMN de la
+    /// cellule, et nombre de handovers vus (HandoverNotify, PathSwitchRequest).
+    #[test]
+    fn session_summary_serves_radio_investigation_columns_2_60_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        flow.events.push(ie_event_2_60_0(&template, "NGAP", "HandoverNotify", json!([
+            {"name": "UserLocationInformation",
+             "value": "plmn=001-01,nr_cell_id=0x000000020,tai_plmn=001-01,tac=0x0000c8"},
+        ])));
+        flow.events.push(ie_event_2_60_0(&template, "NGAP", "PathSwitchRequest", json!([])));
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["cell_first"], "0x000000010");
+        assert_eq!(summary["cell"], "0x000000020");
+        assert_eq!(summary["cell_plmn"], "001-01");
+        assert_eq!(summary["handover_count"], 2);
+        let plain = session_summary(&fixture, flow_for(&fixture, "5g-UE-A-pdu-1").unwrap());
+        assert!(plain.get("handover_count").is_none(), "no handover seen, no key");
+    }
+
+    /// 2.60.0 (groupe RÉFÉRENTIEL) — la cellule de la ligne est jointe au
+    /// référentiel ACTIF une fois par génération : ville, plaque, DOR,
+    /// constructeur, type de site, catégorie ARCEP, hauteur, azimut. Une
+    /// cellule absente du référentiel ne reçoit aucune clé.
+    #[test]
+    fn session_rows_join_the_active_cell_reference_once_per_generation_2_60_0() {
+        let fixture = state();
+        let store = &fixture.inner.cell_reference_store;
+        let csv = "arcep_category,site_type,city,dor,plaque,vendor,azimuth,height,longitude,latitude,cell_id,eci,enb_id,nci,gnb_id_length,gnb_id,mnc,mcc,technology\n\
+                   Zone A,macro,Ville-Test,DOR Test,Plaque-T,Vendor T,120,30.5,2.1,48.1,16,,,16,22,0,01,001,5G\n";
+        let snapshot = store.import(csv.as_bytes(), "operator").unwrap();
+        store.activate(&snapshot.snapshot_id, "operator").unwrap();
+        let flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let before = session_summary(&fixture, &flow);
+        assert!(before.get("city").is_none(), "no join before the generation");
+        refresh_session_cell_reference_join(&fixture);
+        let joined = session_summary(&fixture, &flow);
+        assert_eq!(joined["city"], "Ville-Test");
+        assert_eq!(joined["plaque"], "Plaque-T");
+        assert_eq!(joined["dor"], "DOR Test");
+        assert_eq!(joined["vendor"], "Vendor T");
+        assert_eq!(joined["site_type"], "macro");
+        assert_eq!(joined["arcep_category"], "Zone A");
+        assert_eq!(joined["height"], 30.5);
+        assert_eq!(joined["azimuth"], 120);
+        // Une autre cellule (absente du référentiel) : aucune clé.
+        let mut elsewhere = flow.clone();
+        for event in elsewhere.events.iter_mut() {
+            event.decoded_ie_tree = json!([{"name": "UserLocationInformation",
+                "value": "plmn=001-01,nr_cell_id=0x000000099,tai_plmn=001-01,tac=0x0000c8"}]);
+        }
+        let other = session_summary(&fixture, &elsewhere);
+        for key in cell_reference::CELL_REFERENCE_JOIN_KEYS {
+            assert!(other.get(key).is_none(), "{key} invented for an unknown cell");
+        }
     }
 }
 
