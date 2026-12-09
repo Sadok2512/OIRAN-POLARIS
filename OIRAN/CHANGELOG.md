@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.59.28 / live-probe 0.8.12 — diagnostic traces for the 11:00Z OOM (cœur OIRAN-POLARIS #14 7551227433 §2 ; plan CLAUDE2 7550858605 §1)
+
+- The OOM of 09/12 11:00:32Z hit during a publication that followed 31 min without a cycle; no HTTP access log existed, so a heavy route running alongside could be neither proven nor excluded. Traces only: no behaviour change.
+- **Heavy routes**: `route_layer` middleware `heavy_route_trace_middleware` writes one `HEAVY_ROUTE_TRACE route method status elapsed_ms vmrss_before_kb vmrss_after_kb vmhwm_kb` line per request on the heavy routes that do not take the publication memory lock (`HEAVY_UNGATED_ROUTES`, inventory 7549682256). The line carries the route **template** (`MatchedPath`), never the real path nor the query: no session id, subscriber, or address.
+- **Publication cycle**: `PUBLICATION_CYCLE_START since_previous_cycle_end_ms shards shard_events prior_events pending_events capture_id` at the start of each cycle (`none` for the first cycle of the process); the end of each successful cycle is recorded on the `CaptureManager`.
+- Guards: `heavy_ungated_routes_trace_template_duration_and_memory_2_59_28` (oiran-api), `each_publication_cycle_traces_the_gap_since_the_previous_one_2_59_28` and `cycle_start_line_counts_pending_events_without_identifiers_2_59_28` (live-probe). Proof `test/oiran-2.59.28-proof`.
+
 ## oiran-api 2.59.27 — session caches bounded to the active generation (cœur OIRAN-POLARIS #14 7547226763 §2 ; inventaire CLAUDE2 7546542911)
 
 - OOMs at 9 GiB while a fresh process cycles at ~4.6 GB peak over a 1.1 GB base: the base must grow with the process age. The inventory of long-lived structures found session caches with **no eviction** in production code: `list_row_cache` (pre-rendered `/sessions` rows) only inserted into, and **copied whole** (stale entries included) into every new filter generation; `identity_cache` (hydrated identities per session) never removed.

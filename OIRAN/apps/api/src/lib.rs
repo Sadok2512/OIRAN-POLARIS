@@ -1470,6 +1470,9 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/correlation/edges", get(correlation_edges))
         .route("/correlation/rules", get(correlation_rules))
         .route("/exports/callflow/:id", get(export_callflow))
+        // 2.59.28 (cœur OIRAN-POLARIS #14 7551227433 §2) — une ligne de
+        // journal par requête sur les routes lourdes hors verrou mémoire.
+        .route_layer(from_fn(heavy_route_trace_middleware))
         .with_state(state.clone());
     let mut app = Router::new().nest("/api/v1", api).fallback(api_not_found);
     if let Some(dist) = frontend_dist {
@@ -1492,13 +1495,95 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         ))
 }
 
-/// 2.59.28 (preuve) — souche : aucune route tracée.
-fn heavy_route_template(_matched: &str) -> Option<&'static str> {
-    None
+/// 2.59.28 (cœur OIRAN-POLARIS #14 7551227433 §2, inventaire CLAUDE2
+/// 7549682256) — routes lourdes qui ne prennent PAS le verrou mémoire de
+/// publication (`heavy_memory_try_enter`) : elles peuvent tourner pendant
+/// tout un cycle. Modèles de route, sans le préfixe `/api/v1`.
+const HEAVY_UNGATED_ROUTES: &[&str] = &[
+    "/sessions",
+    "/sessions/filter",
+    "/sessions/catalog",
+    "/sessions/available_causes",
+    "/sessions/:id/callflow",
+    "/subscribers",
+    "/subscribers/:pseudo/journey",
+    "/kpi/series",
+    "/kpi/user/preview",
+    "/kpi/dimensions/values",
+    "/packets",
+    "/correlation/edges",
+    "/exports/callflow/:id",
+    "/ues",
+];
+
+/// 2.59.28 — modèle de route tracé pour un chemin apparié (`MatchedPath`),
+/// ou `None` si la route n'est pas dans `HEAVY_UNGATED_ROUTES`.
+fn heavy_route_template(matched: &str) -> Option<&'static str> {
+    let template = matched.strip_prefix("/api/v1").unwrap_or(matched);
+    HEAVY_UNGATED_ROUTES
+        .iter()
+        .copied()
+        .find(|route| *route == template)
+}
+
+fn proc_status_kb(name: &str) -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// 2.59.28 — la ligne ne porte que le MODÈLE de route (jamais le chemin
+/// réel ni la requête : aucun identifiant de session, d'abonné ni adresse),
+/// la méthode, le statut, la durée et la mémoire du processus.
+fn heavy_route_trace_line(
+    route: &str,
+    method: &str,
+    status: u16,
+    elapsed_ms: u64,
+    vmrss_before_kb: u64,
+    vmrss_after_kb: u64,
+    vmhwm_kb: u64,
+) -> String {
+    format!(
+        "HEAVY_ROUTE_TRACE route={route} method={method} status={status} elapsed_ms={elapsed_ms} vmrss_before_kb={vmrss_before_kb} vmrss_after_kb={vmrss_after_kb} vmhwm_kb={vmhwm_kb}"
+    )
 }
 
 #[cfg(test)]
 static HEAVY_ROUTE_TRACE_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+async fn heavy_route_trace_middleware(req: Request, next: Next) -> Response {
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .and_then(|matched| heavy_route_template(matched.as_str()));
+    let Some(route) = route else {
+        return next.run(req).await;
+    };
+    let method = req.method().as_str().to_owned();
+    let vmrss_before_kb = proc_status_kb("VmRSS");
+    let started = std::time::Instant::now();
+    let response = next.run(req).await;
+    let line = heavy_route_trace_line(
+        route,
+        &method,
+        response.status().as_u16(),
+        started.elapsed().as_millis() as u64,
+        vmrss_before_kb,
+        proc_status_kb("VmRSS"),
+        proc_status_kb("VmHWM"),
+    );
+    eprintln!("{line}");
+    #[cfg(test)]
+    if let Ok(mut lines) = HEAVY_ROUTE_TRACE_LINES.lock() {
+        lines.push(line);
+    }
+    response
+}
 
 /// 2.9.0 (#9): per-path Cache-Control for the SPA's static tree. The
 /// ANR2 probe measured hashed `/assets/*` under the global `no-store`,

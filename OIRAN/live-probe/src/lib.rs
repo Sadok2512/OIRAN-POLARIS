@@ -1894,6 +1894,12 @@ pub struct CaptureManager {
     /// dit, pour qu'un travail de lecture long (reprise d'hydratation
     /// `tshark`) s'efface devant une publication au lieu de la retarder.
     heavy_memory_write_requests: Arc<std::sync::atomic::AtomicUsize>,
+    /// 0.8.12 (OIRAN 2.59.28, cœur OIRAN-POLARIS #14 7551227433 §2) — fin
+    /// (epoch ms) du dernier cycle de publication réussi ; 0 = aucun cycle
+    /// depuis le démarrage du processus.
+    last_publication_finished_epoch_ms: Arc<AtomicU64>,
+    /// 0.8.12 — dernière ligne `PUBLICATION_CYCLE_START` émise.
+    last_publication_cycle_start: Arc<Mutex<Option<String>>>,
     /// 0.6.20 — callback API exécuté après l'upsert atomique d'un dataset
     /// publié. Il préchauffe les index dépendants avant l'annonce de fin de
     /// cycle et n'est jamais appelé sous le mutex `datasets`.
@@ -2142,9 +2148,12 @@ impl CaptureManager {
         guard
     }
 
-    /// 0.8.12 (preuve) — souche : aucune ligne de début de cycle.
+    /// 0.8.12 (OIRAN 2.59.28) — dernière ligne `PUBLICATION_CYCLE_START`.
     pub fn last_publication_cycle_start(&self) -> Option<String> {
-        None
+        self.last_publication_cycle_start
+            .lock()
+            .ok()
+            .and_then(|line| line.clone())
     }
 
     /// 0.6.44 — une publication attend (ou acquiert) l'écriture.
@@ -2430,6 +2439,8 @@ impl CaptureManager {
             shard_inventory_running: Arc::new(AtomicBool::new(false)),
             heavy_memory_gate: Arc::new(std::sync::RwLock::new(())),
             heavy_memory_write_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            last_publication_finished_epoch_ms: Arc::new(AtomicU64::new(0)),
+            last_publication_cycle_start: Arc::new(Mutex::new(None)),
             dataset_publish_observer: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             after_quarantine_insert: None,
@@ -9025,6 +9036,21 @@ impl CaptureManager {
             .unwrap_or_else(|| vec![events_path.clone()]);
         let publication_started_epoch_ms =
             publication_started_epoch_ms.unwrap_or_else(epoch_ms);
+        // 0.8.12 (OIRAN 2.59.28, cœur OIRAN-POLARIS #14 7551227433 §2) — au
+        // début du cycle : temps écoulé depuis la fin du cycle précédent et
+        // nombre d'events à publier (l'OOM du 09/12 11:00Z a suivi 31 min sans
+        // cycle). Comptes et durées seulement.
+        let cycle_start = publication_cycle_start_line(
+            self.last_publication_finished_epoch_ms.load(Ordering::SeqCst),
+            epoch_ms(),
+            &event_shards,
+            prior_continuous.as_ref().map(|(_, prior)| prior.event_count),
+            capture_id,
+        );
+        eprintln!("{cycle_start}");
+        if let Ok(mut last) = self.last_publication_cycle_start.lock() {
+            *last = Some(cycle_start);
+        }
         // 2.59.24 (cœur OIRAN-POLARIS #14 7537246301 §2) — `vmhwm_kb` des
         // traces devient le pic DE CE CYCLE (et non depuis le démarrage).
         let peak_reset = reset_peak_rss();
@@ -10011,6 +10037,8 @@ impl CaptureManager {
             "13-after-release-pages",
             None,
         );
+        self.last_publication_finished_epoch_ms
+            .store(epoch_ms(), Ordering::SeqCst);
         Ok(dataset)
     }
 
@@ -14981,15 +15009,32 @@ pub(crate) fn reset_peak_rss() -> bool {
     fs::write("/proc/self/clear_refs", b"5").is_ok()
 }
 
-/// 0.8.12 (preuve) — souche.
+/// 0.8.12 (OIRAN 2.59.28, cœur OIRAN-POLARIS #14 7551227433 §2) — ligne de
+/// début de cycle de publication. `event_shards` est le jeu complet (shards
+/// du jeu antérieur compris) : les events à publier sont donc ceux des shards
+/// moins ceux du jeu antérieur. Comptes et durées seulement, aucun
+/// identifiant d'abonné ni adresse.
 pub(crate) fn publication_cycle_start_line(
-    _previous_finished_epoch_ms: u64,
-    _now_epoch_ms: u64,
-    _event_shards: &[EventShard],
-    _prior_event_count: Option<usize>,
-    _capture_id: &str,
+    previous_finished_epoch_ms: u64,
+    now_epoch_ms: u64,
+    event_shards: &[EventShard],
+    prior_event_count: Option<usize>,
+    capture_id: &str,
 ) -> String {
-    String::new()
+    let since_previous = if previous_finished_epoch_ms == 0 {
+        "none".to_owned()
+    } else {
+        now_epoch_ms
+            .saturating_sub(previous_finished_epoch_ms)
+            .to_string()
+    };
+    let shard_events: usize = event_shards.iter().map(|shard| shard.event_count).sum();
+    let prior_events = prior_event_count.unwrap_or(0);
+    format!(
+        "PUBLICATION_CYCLE_START since_previous_cycle_end_ms={since_previous} shards={} shard_events={shard_events} prior_events={prior_events} pending_events={} capture_id={capture_id}",
+        event_shards.len(),
+        shard_events.saturating_sub(prior_events),
+    )
 }
 
 pub(crate) fn trace_publication_rss(
