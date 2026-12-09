@@ -757,7 +757,7 @@ where
                         &mut destination,
                         message.source_port,
                         message.destination_port,
-                        Some(&message.payload),
+                        None,
                     );
                     let association = std::sync::Arc::new(event_schema::SctpAssociationProvenance {
                         association_id: message.association_id,
