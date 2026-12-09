@@ -9975,6 +9975,8 @@ fn build_protocol_tree(
             }
             builder.observe_event(event);
         }
+        // 2.65.0 — une session de plus pour chaque nœud vu dans ce flow.
+        builder.end_session();
     };
     // 2.21.10 (défaut 2 #9 6929162657) — en production, `state.inner.flows`
     // est vide (iso-comportement opérationnel ; les flows live sont lus
@@ -33002,6 +33004,111 @@ mod tests {
         assert_eq!(registration["failure_session_count"], 1);
         assert_eq!(registration["doc_anchor"], "registration");
         assert!(available.iter().all(|item| item["session_count"].as_u64().unwrap() > 0), "only seen procedures");
+    }
+
+    /// 2.65.0 (cœur OIRAN-POLARIS #14 7565888327 §2, 7566079341 §B.5) — le
+    /// builder compte les SESSIONS distinctes par nœud, et un nom décodable
+    /// porté par un message composé (« a · b ») n'est pas ajouté en double.
+    #[test]
+    fn protocol_tree_counts_sessions_and_matches_composite_names_2_65_0() {
+        use procedure_kpis::tests::{ev, SECOND};
+        let mut builder = session_catalog::ProtocolTreeBuilder::new();
+        for session in 0..2 {
+            let mut event = ev(SECOND, 1, "NAS-5GMM", "initialUEMessage · Registration Request", json!([{"name": "Cause", "value": "x"}]));
+            event.event_id = format!("evt-{session}");
+            builder.observe_event(&event);
+            builder.observe_event(&event);
+            builder.end_session();
+        }
+        let tree = builder.to_protocol_tree_json();
+        let nodes = |protocol: &str| -> Vec<Value> {
+            tree.as_array().unwrap().iter()
+                .flat_map(|interface| interface["protocols"].as_array().unwrap().iter().cloned())
+                .filter(|node| node["protocol"] == protocol)
+                .flat_map(|node| node["messages"].as_array().unwrap().clone())
+                .collect()
+        };
+        let nas = nodes("NAS-5GMM");
+        let composite = nas.iter().find(|node| node["message"] == "initialUEMessage · Registration Request").unwrap();
+        assert_eq!(composite["detail"]["occurrences"], 4);
+        assert_eq!(composite["detail"]["observed_sessions"], 2, "two sessions, four events");
+        assert!(!nas.iter().any(|node| node["message"] == "Registration Request"), "composite match: no duplicate decodable node");
+        let unseen = nas.iter().find(|node| node["message"] == "Registration Reject").expect("decodable, never seen");
+        assert_eq!(unseen["detail"]["observed_sessions"], 0);
+        assert_eq!(unseen["detail"]["occurrences"], 0);
+        assert_eq!(unseen["detail"]["decodable"], true);
+    }
+
+    /// 2.65.0 — par le vrai routeur : CHAQUE entrée des tables des décodeurs
+    /// est au catalogue (vue ou non) ; un message jamais vu porte
+    /// `observed_sessions: 0` ; les nœuds observés gardent leurs comptes ;
+    /// les attributs nommés sont servis par protocole.
+    #[tokio::test]
+    async fn every_decoder_table_entry_is_in_the_catalog_2_65_0() {
+        let body = json_body(
+            router(state(), None)
+                .oneshot(Request::builder().uri("/api/v1/sessions/catalog").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let tree = body["data"]["protocol_tree"].as_array().unwrap().clone();
+        let protocols: Vec<(String, Value)> = tree
+            .iter()
+            .flat_map(|interface| {
+                let name = interface["interface"].as_str().unwrap().to_owned();
+                interface["protocols"].as_array().unwrap().iter().map(move |node| (name.clone(), node.clone())).collect::<Vec<_>>()
+            })
+            .collect();
+        let has = |protocol: &str, message: &str| {
+            protocols.iter().any(|(_, node)| {
+                node["protocol"] == protocol
+                    && node["messages"].as_array().unwrap().iter().any(|entry| {
+                        entry["message"].as_str().is_some_and(|name| name.split(" · ").any(|part| part == message))
+                    })
+            })
+        };
+        // Lu DIRECTEMENT dans les tables des décodeurs (pas par
+        // `decodable_messages`), pour qu'une table oubliée soit vue.
+        let mut tables: Vec<(&str, &str)> = Vec::new();
+        tables.extend(decoder_ngap::MESSAGES.iter().map(|(_, _, name)| ("NGAP", *name)));
+        tables.extend(decoder_s1ap::MESSAGES.iter().map(|(_, _, name)| ("S1AP", *name)));
+        tables.extend(decoder_nas::MM_5GS_MESSAGES.iter().map(|(_, name, _)| ("NAS-5GMM", *name)));
+        tables.extend(decoder_nas::SM_5GS_MESSAGES.iter().map(|(_, name, _)| ("NAS-5GSM", *name)));
+        tables.extend(decoder_nas::EMM_MESSAGES.iter().map(|(_, name, _)| ("NAS-EPS-MM", *name)));
+        tables.extend(decoder_nas::ESM_MESSAGES.iter().map(|(_, name, _)| ("NAS-EPS-SM", *name)));
+        tables.extend(decoder_gtpv2c::MESSAGES.iter().map(|(_, name)| ("GTPv2-C", *name)));
+        tables.extend(decoder_pfcp::MESSAGES.iter().map(|(_, name)| ("PFCP", *name)));
+        tables.extend(decoder_diameter::COMMANDS.iter().map(|(_, _, name)| ("Diameter", *name)));
+        assert!(tables.len() > 200, "decoder tables: {}", tables.len());
+        for (protocol, message) in &tables {
+            assert!(has(protocol, message), "{protocol} {message} missing from the catalogue");
+        }
+        let node = |protocol: &str, message: &str| -> Value {
+            protocols.iter().filter(|(_, node)| node["protocol"] == protocol)
+                .flat_map(|(_, node)| node["messages"].as_array().unwrap().clone())
+                .find(|entry| entry["message"] == message)
+                .unwrap()["detail"].clone()
+        };
+        let never_seen = node("NGAP", "NGSetupRequest");
+        assert_eq!(never_seen["observed_sessions"], 0);
+        assert_eq!(never_seen["occurrences"], 0);
+        assert_eq!(never_seen["decodable"], true);
+        let seen = node("NGAP", "UplinkNASTransport");
+        let occurrences = seen["occurrences"].as_u64().unwrap();
+        let sessions = seen["observed_sessions"].as_u64().unwrap();
+        assert!(occurrences > 0 && (1..=occurrences).contains(&sessions), "observed node keeps its counts: {occurrences} / {sessions}");
+        let ngap_attributes = protocols.iter().find(|(_, node)| node["protocol"] == "NGAP").unwrap().1["decodable_attributes"].clone();
+        assert!(ngap_attributes.as_array().unwrap().iter().any(|attribute| attribute["name"] == "Cause"));
+        for (protocol, name) in session_catalog::decodable_attributes() {
+            if protocols.iter().any(|(_, node)| node["protocol"] == protocol) {
+                assert!(
+                    protocols.iter().filter(|(_, node)| node["protocol"] == protocol)
+                        .any(|(_, node)| node["decodable_attributes"].as_array().is_some_and(|list| list.iter().any(|attribute| attribute["name"] == name))),
+                    "{protocol} attribute {name} missing"
+                );
+            }
+        }
     }
 
     /// 2.64.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7568365119) — le cache de

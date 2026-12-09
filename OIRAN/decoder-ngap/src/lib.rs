@@ -1890,96 +1890,107 @@ fn unsigned(v: &[u8]) -> u64 {
 fn be16(v: &[u8]) -> u16 {
     u16::from_be_bytes([v[0], v[1]])
 }
+/// 0.9.0 (OIRAN 2.65.0, cœur OIRAN-POLARIS #14 7565888327 §2, 7566079341 §B.5)
+/// — table des messages NGAP décodés `(procedureCode, type de PDU, nom)`,
+/// lue par `message_name` ET par le catalogue de l'Analyzer (nœuds décodables).
+pub const MESSAGES: &[(u8, PduKind, &str)] = &[
+    (4, PduKind::Initiating, "DownlinkNASTransport"),
+    // 0.8.3 (Analyzer 2.59.0, Sadok OIRAN-POLARIS #14 7464719033 §5,
+    // NR-010) — handover N2 et Xn (TS 38.413 §8.4 ; codes de procédure
+    // de NGAP-Constants). Jusqu'en 0.8.2 : `UnknownNGAPProcedure`.
+    (10, PduKind::Initiating, "HandoverCancel"),
+    (10, PduKind::SuccessfulOutcome, "HandoverCancelAcknowledge"),
+    (11, PduKind::Initiating, "HandoverNotify"),
+    (12, PduKind::Initiating, "HandoverRequired"),
+    (12, PduKind::SuccessfulOutcome, "HandoverCommand"),
+    (12, PduKind::UnsuccessfulOutcome, "HandoverPreparationFailure"),
+    (13, PduKind::Initiating, "HandoverRequest"),
+    (13, PduKind::SuccessfulOutcome, "HandoverRequestAcknowledge"),
+    (13, PduKind::UnsuccessfulOutcome, "HandoverFailure"),
+    (14, PduKind::Initiating, "InitialContextSetupRequest"),
+    (14, PduKind::SuccessfulOutcome, "InitialContextSetupResponse"),
+    (14, PduKind::UnsuccessfulOutcome, "InitialContextSetupFailure"),
+    (15, PduKind::Initiating, "InitialUEMessage"),
+    (21, PduKind::Initiating, "NGSetupRequest"),
+    (21, PduKind::SuccessfulOutcome, "NGSetupResponse"),
+    (21, PduKind::UnsuccessfulOutcome, "NGSetupFailure"),
+    (25, PduKind::Initiating, "PathSwitchRequest"),
+    (25, PduKind::SuccessfulOutcome, "PathSwitchRequestAcknowledge"),
+    (25, PduKind::UnsuccessfulOutcome, "PathSwitchRequestFailure"),
+    // 2.21.66 (ordre #9 7004955176) — procedureCode 28 câblé :
+    // libération de session côté NGAP (TS 38.413 §8.2.4).
+    (28, PduKind::Initiating, "PDUSessionResourceReleaseCommand"),
+    (28, PduKind::SuccessfulOutcome, "PDUSessionResourceReleaseResponse"),
+    (28, PduKind::UnsuccessfulOutcome, "PDUSessionResourceReleaseFailure"),
+    (29, PduKind::Initiating, "PDUSessionResourceSetupRequest"),
+    (29, PduKind::SuccessfulOutcome, "PDUSessionResourceSetupResponse"),
+    (29, PduKind::UnsuccessfulOutcome, "PDUSessionResourceSetupFailure"),
+    (41, PduKind::Initiating, "UEContextReleaseCommand"),
+    (41, PduKind::SuccessfulOutcome, "UEContextReleaseComplete"),
+    (42, PduKind::Initiating, "UEContextReleaseRequest"),
+    (44, PduKind::Initiating, "UERadioCapabilityInfoIndication"),
+    (46, PduKind::Initiating, "UplinkNASTransport"),
+];
+
 pub fn message_name(code: u8, kind: PduKind) -> &'static str {
-    match (code, kind) {
-        (4, PduKind::Initiating) => "DownlinkNASTransport",
-        // 0.8.3 (Analyzer 2.59.0, Sadok OIRAN-POLARIS #14 7464719033 §5,
-        // NR-010) — handover N2 et Xn (TS 38.413 §8.4 ; codes de procédure
-        // de NGAP-Constants). Jusqu'en 0.8.2 : `UnknownNGAPProcedure`.
-        (10, PduKind::Initiating) => "HandoverCancel",
-        (10, PduKind::SuccessfulOutcome) => "HandoverCancelAcknowledge",
-        (11, PduKind::Initiating) => "HandoverNotify",
-        (12, PduKind::Initiating) => "HandoverRequired",
-        (12, PduKind::SuccessfulOutcome) => "HandoverCommand",
-        (12, PduKind::UnsuccessfulOutcome) => "HandoverPreparationFailure",
-        (13, PduKind::Initiating) => "HandoverRequest",
-        (13, PduKind::SuccessfulOutcome) => "HandoverRequestAcknowledge",
-        (13, PduKind::UnsuccessfulOutcome) => "HandoverFailure",
-        (14, PduKind::Initiating) => "InitialContextSetupRequest",
-        (14, PduKind::SuccessfulOutcome) => "InitialContextSetupResponse",
-        (14, PduKind::UnsuccessfulOutcome) => "InitialContextSetupFailure",
-        (15, PduKind::Initiating) => "InitialUEMessage",
-        (21, PduKind::Initiating) => "NGSetupRequest",
-        (21, PduKind::SuccessfulOutcome) => "NGSetupResponse",
-        (21, PduKind::UnsuccessfulOutcome) => "NGSetupFailure",
-        (25, PduKind::Initiating) => "PathSwitchRequest",
-        (25, PduKind::SuccessfulOutcome) => "PathSwitchRequestAcknowledge",
-        (25, PduKind::UnsuccessfulOutcome) => "PathSwitchRequestFailure",
-        // 2.21.66 (ordre #9 7004955176) — procedureCode 28 câblé :
-        // libération de session côté NGAP (TS 38.413 §8.2.4).
-        (28, PduKind::Initiating) => "PDUSessionResourceReleaseCommand",
-        (28, PduKind::SuccessfulOutcome) => "PDUSessionResourceReleaseResponse",
-        (28, PduKind::UnsuccessfulOutcome) => "PDUSessionResourceReleaseFailure",
-        (29, PduKind::Initiating) => "PDUSessionResourceSetupRequest",
-        (29, PduKind::SuccessfulOutcome) => "PDUSessionResourceSetupResponse",
-        (29, PduKind::UnsuccessfulOutcome) => "PDUSessionResourceSetupFailure",
-        (41, PduKind::Initiating) => "UEContextReleaseCommand",
-        (41, PduKind::SuccessfulOutcome) => "UEContextReleaseComplete",
-        (42, PduKind::Initiating) => "UEContextReleaseRequest",
-        (44, PduKind::Initiating) => "UERadioCapabilityInfoIndication",
-        (46, PduKind::Initiating) => "UplinkNASTransport",
-        _ => "UnknownNGAPProcedure",
-    }
+    MESSAGES
+        .iter()
+        .find(|(known, known_kind, _)| *known == code && *known_kind == kind)
+        .map(|(_, _, name)| *name)
+        .unwrap_or("UnknownNGAPProcedure")
 }
+/// 0.9.0 (OIRAN 2.65.0) — table des IE NGAP nommées `(id, nom)`, lue par
+/// `ie_name` ET par le catalogue de l'Analyzer.
+pub const IES: &[(u16, &str)] = &[
+    (0, "AllowedNSSAI"),
+    (1, "AMFName"),
+    (10, "AMF-UE-NGAP-ID"),
+    (15, "Cause"),
+    // 2.21.66 (ordre #9 7004955176) — IE id 19 et 107 : noms exposés
+    // pour que les events ne portent plus `errors += "unknown NGAP IE
+    // 19/107 preserved by length and SHA-256"`.
+    (19, "CriticalityDiagnostics"),
+    (107, "TimeToWait"),
+    // 2.7.7: identity-bearing IE names rewritten so no serialised field
+    // carries `tmsi` / `imeisv` (POLARIS 0.29.16 privacy allowlist).
+    (26, "identity_pseudonym"),
+    (27, "GlobalRANNodeID"),
+    (28, "GUAMI"),
+    (38, "NAS-PDU"),
+    (21, "DefaultPagingDRX"),
+    (34, "identity_pseudonym"),
+    (53, "PDUSessionResourceAdmittedList"),
+    (55, "PDUSessionResourceFailedToSetupListCxtRes"),
+    (60, "PDUSessionResourceListCxtRelCpl"),
+    (67, "PDUSessionResourceReleasedListNot"),
+    (70, "PDUSessionResourceReleasedListRelRes"),
+    (71, "PDUSessionResourceSetupListCxtReq"),
+    (72, "PDUSessionResourceSetupListCxtRes"),
+    (74, "PDUSessionResourceSetupListSUReq"),
+    (75, "PDUSessionResourceSetupListSURes"),
+    (79, "PDUSessionResourceToReleaseListRelCmd"),
+    (80, "PLMNSupportList"),
+    (82, "RANNodeName"),
+    (85, "RAN-UE-NGAP-ID"),
+    (90, "RRCEstablishmentCause"),
+    (94, "SecurityKey"),
+    (96, "ServedGUAMIList"),
+    (102, "SupportedTAList"),
+    (110, "UEAggregateMaximumBitRate"),
+    (112, "UEContextRequest"),
+    (113, "RANPagingPriority"),
+    (114, "UE-NGAP-IDs"),
+    (117, "UERadioCapability"),
+    (119, "UESecurityCapabilities"),
+    (121, "UserLocationInformation"),
+    (130, "PDUSessionAggregateMaximumBitRate"),
+    (133, "PDUSessionResourceListCxtRelReq"),
+    (134, "PDUSessionType"),
+    (141, "WarningAreaCoordinates"),
+];
+
 fn ie_name(id: u16) -> Option<&'static str> {
-    Some(match id {
-        0 => "AllowedNSSAI",
-        1 => "AMFName",
-        10 => "AMF-UE-NGAP-ID",
-        15 => "Cause",
-        // 2.21.66 (ordre #9 7004955176) — IE id 19 et 107 : noms exposés
-        // pour que les events ne portent plus `errors += "unknown NGAP IE
-        // 19/107 preserved by length and SHA-256"`.
-        19 => "CriticalityDiagnostics",
-        107 => "TimeToWait",
-        // 2.7.7: identity-bearing IE names rewritten so no serialised field
-        // carries `tmsi` / `imeisv` (POLARIS 0.29.16 privacy allowlist).
-        26 => "identity_pseudonym",
-        27 => "GlobalRANNodeID",
-        28 => "GUAMI",
-        38 => "NAS-PDU",
-        21 => "DefaultPagingDRX",
-        34 => "identity_pseudonym",
-        53 => "PDUSessionResourceAdmittedList",
-        55 => "PDUSessionResourceFailedToSetupListCxtRes",
-        60 => "PDUSessionResourceListCxtRelCpl",
-        67 => "PDUSessionResourceReleasedListNot",
-        70 => "PDUSessionResourceReleasedListRelRes",
-        71 => "PDUSessionResourceSetupListCxtReq",
-        72 => "PDUSessionResourceSetupListCxtRes",
-        74 => "PDUSessionResourceSetupListSUReq",
-        75 => "PDUSessionResourceSetupListSURes",
-        79 => "PDUSessionResourceToReleaseListRelCmd",
-        80 => "PLMNSupportList",
-        82 => "RANNodeName",
-        85 => "RAN-UE-NGAP-ID",
-        90 => "RRCEstablishmentCause",
-        94 => "SecurityKey",
-        96 => "ServedGUAMIList",
-        102 => "SupportedTAList",
-        110 => "UEAggregateMaximumBitRate",
-        112 => "UEContextRequest",
-        113 => "RANPagingPriority",
-        114 => "UE-NGAP-IDs",
-        117 => "UERadioCapability",
-        119 => "UESecurityCapabilities",
-        121 => "UserLocationInformation",
-        130 => "PDUSessionAggregateMaximumBitRate",
-        133 => "PDUSessionResourceListCxtRelReq",
-        134 => "PDUSessionType",
-        141 => "WarningAreaCoordinates",
-        _ => return None,
-    })
+    IES.iter().find(|(known, _)| *known == id).map(|(_, name)| *name)
 }
 
 #[cfg(test)]

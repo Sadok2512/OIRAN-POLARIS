@@ -296,68 +296,78 @@ fn decode_plmn_avp(
     )
 }
 
+/// (OIRAN 2.65.0, cœur OIRAN-POLARIS #14 7565888327 §2) — commandes (code, requête ?) Diameter,
+/// lus par le décodeur ET par le catalogue de l'Analyzer.
+pub const COMMANDS: &[(u32, bool, &str)] = &[
+    (257, true, "Capabilities-Exchange-Request"),
+    (257, false, "Capabilities-Exchange-Answer"),
+    (280, true, "Device-Watchdog-Request"),
+    (280, false, "Device-Watchdog-Answer"),
+    (316, true, "Update-Location-Request"),
+    (316, false, "Update-Location-Answer"),
+    (317, true, "Cancel-Location-Request"),
+    (317, false, "Cancel-Location-Answer"),
+    (318, true, "Authentication-Information-Request"),
+    (318, false, "Authentication-Information-Answer"),
+    (321, true, "Purge-UE-Request"),
+    (321, false, "Purge-UE-Answer"),
+    (323, true, "Notify-Request"),
+    (323, false, "Notify-Answer"),
+];
+
 fn command_name(code: u32, is_request: bool) -> &'static str {
-    match (code, is_request) {
-        (257, true) => "Capabilities-Exchange-Request",
-        (257, false) => "Capabilities-Exchange-Answer",
-        (280, true) => "Device-Watchdog-Request",
-        (280, false) => "Device-Watchdog-Answer",
-        (316, true) => "Update-Location-Request",
-        (316, false) => "Update-Location-Answer",
-        (317, true) => "Cancel-Location-Request",
-        (317, false) => "Cancel-Location-Answer",
-        (318, true) => "Authentication-Information-Request",
-        (318, false) => "Authentication-Information-Answer",
-        (321, true) => "Purge-UE-Request",
-        (321, false) => "Purge-UE-Answer",
-        (323, true) => "Notify-Request",
-        (323, false) => "Notify-Answer",
-        _ => "UnknownDiameterCommand",
-    }
+        COMMANDS
+        .iter()
+        .find(|(known, request, _)| *known == code && *request == is_request)
+        .map(|(_, _, name)| *name)
+        .unwrap_or("UnknownDiameterCommand")
 }
 
+/// (OIRAN 2.65.0, cœur OIRAN-POLARIS #14 7565888327 §2) — AVP nommées (code, vendeur) Diameter,
+/// lus par le décodeur ET par le catalogue de l'Analyzer.
+pub const AVPS: &[(u32, Option<u32>, &str)] = &[
+    // 2.7.7: identity-bearing AVP names rewritten so no serialised
+    // field carries `imsi` / `msisdn` substrings in any position.
+    (1, None, "identity_pseudonym"),
+    (258, None, "Auth-Application-Id"),
+    (259, None, "Acct-Application-Id"),
+    (260, None, "Vendor-Specific-Application-Id"),
+    (263, None, "Session-Id"),
+    (264, None, "Origin-Host"),
+    (266, None, "Vendor-Id"),
+    (268, None, "Result-Code"),
+    (277, None, "Auth-Session-State"),
+    (278, None, "Origin-State-Id"),
+    (283, None, "Destination-Realm"),
+    (293, None, "Destination-Host"),
+    (296, None, "Origin-Realm"),
+    (297, None, "Experimental-Result"),
+    (298, None, "Experimental-Result-Code"),
+    (701, Some(10415), "identity_pseudonym"),
+    (1032, Some(10415), "RAT-Type"),
+    (1400, Some(10415), "Subscription-Data"),
+    (1401, Some(10415), "Terminal-Information"),
+    (1404, Some(10415), "QoS-Subscribed"),
+    (1405, Some(10415), "ULR-Flags"),
+    (1406, Some(10415), "ULA-Flags"),
+    (1407, Some(10415), "Visited-PLMN-Id"),
+    (1408, Some(10415), "Requested-EUTRAN-Authentication-Info"),
+    (1409, Some(10415), "Requested-UTRAN-GERAN-Authentication-Info"),
+    (1410, Some(10415), "Number-Of-Requested-Vectors"),
+    (1411, Some(10415), "Re-Synchronization-Info"),
+    (1412, Some(10415), "Immediate-Response-Preferred"),
+    (1413, Some(10415), "Authentication-Info"),
+    (1414, Some(10415), "E-UTRAN-Vector"),
+    (1415, Some(10415), "UTRAN-Vector"),
+    (1416, Some(10415), "GERAN-Vector"),
+    (1424, Some(10415), "Subscriber-Status"),
+    (1429, Some(10415), "APN-Configuration-Profile"),
+    (1430, Some(10415), "APN-Configuration"),
+    (1435, Some(10415), "AMBR"),
+];
+
 fn avp_name(code: u32, vendor: Option<u32>) -> Option<&'static str> {
-    Some(match (code, vendor) {
-        // 2.7.7: identity-bearing AVP names rewritten so no serialised
-        // field carries `imsi` / `msisdn` substrings in any position.
-        (1, None) => "identity_pseudonym",
-        (258, None) => "Auth-Application-Id",
-        (259, None) => "Acct-Application-Id",
-        (260, None) => "Vendor-Specific-Application-Id",
-        (263, None) => "Session-Id",
-        (264, None) => "Origin-Host",
-        (266, None) => "Vendor-Id",
-        (268, None) => "Result-Code",
-        (277, None) => "Auth-Session-State",
-        (278, None) => "Origin-State-Id",
-        (283, None) => "Destination-Realm",
-        (293, None) => "Destination-Host",
-        (296, None) => "Origin-Realm",
-        (297, None) => "Experimental-Result",
-        (298, None) => "Experimental-Result-Code",
-        (701, Some(10415)) => "identity_pseudonym",
-        (1032, Some(10415)) => "RAT-Type",
-        (1400, Some(10415)) => "Subscription-Data",
-        (1401, Some(10415)) => "Terminal-Information",
-        (1404, Some(10415)) => "QoS-Subscribed",
-        (1405, Some(10415)) => "ULR-Flags",
-        (1406, Some(10415)) => "ULA-Flags",
-        (1407, Some(10415)) => "Visited-PLMN-Id",
-        (1408, Some(10415)) => "Requested-EUTRAN-Authentication-Info",
-        (1409, Some(10415)) => "Requested-UTRAN-GERAN-Authentication-Info",
-        (1410, Some(10415)) => "Number-Of-Requested-Vectors",
-        (1411, Some(10415)) => "Re-Synchronization-Info",
-        (1412, Some(10415)) => "Immediate-Response-Preferred",
-        (1413, Some(10415)) => "Authentication-Info",
-        (1414, Some(10415)) => "E-UTRAN-Vector",
-        (1415, Some(10415)) => "UTRAN-Vector",
-        (1416, Some(10415)) => "GERAN-Vector",
-        (1424, Some(10415)) => "Subscriber-Status",
-        (1429, Some(10415)) => "APN-Configuration-Profile",
-        (1430, Some(10415)) => "APN-Configuration",
-        (1435, Some(10415)) => "AMBR",
-        _ => return None,
-    })
+        AVPS.iter().find(|(known, known_vendor, _)| *known == code && *known_vendor == vendor).map(|(_, _, name)| *name)
 }
 
 impl ProtocolDecoder for DiameterDecoder {

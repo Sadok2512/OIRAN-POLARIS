@@ -321,58 +321,64 @@ fn decode_plmn(v: &[u8]) -> String {
     format!("{mcc}-{mnc}")
 }
 
+/// (OIRAN 2.65.0, cœur OIRAN-POLARIS #14 7565888327 §2) — messages GTPv2-C,
+/// lus par le décodeur ET par le catalogue de l'Analyzer.
+pub const MESSAGES: &[(u8, &str)] = &[
+    (1, "EchoRequest"),
+    (2, "EchoResponse"),
+    (3, "VersionNotSupportedIndication"),
+    (32, "CreateSessionRequest"),
+    (33, "CreateSessionResponse"),
+    (34, "ModifyBearerRequest"),
+    (35, "ModifyBearerResponse"),
+    (36, "DeleteSessionRequest"),
+    (37, "DeleteSessionResponse"),
+    (95, "CreateBearerRequest"),
+    (96, "CreateBearerResponse"),
+    (97, "UpdateBearerRequest"),
+    (98, "UpdateBearerResponse"),
+    (99, "DeleteBearerRequest"),
+    (100, "DeleteBearerResponse"),
+    (170, "ReleaseAccessBearersRequest"),
+    (171, "ReleaseAccessBearersResponse"),
+];
+
 fn message_name(code: u8) -> &'static str {
-    match code {
-        1 => "EchoRequest",
-        2 => "EchoResponse",
-        3 => "VersionNotSupportedIndication",
-        32 => "CreateSessionRequest",
-        33 => "CreateSessionResponse",
-        34 => "ModifyBearerRequest",
-        35 => "ModifyBearerResponse",
-        36 => "DeleteSessionRequest",
-        37 => "DeleteSessionResponse",
-        95 => "CreateBearerRequest",
-        96 => "CreateBearerResponse",
-        97 => "UpdateBearerRequest",
-        98 => "UpdateBearerResponse",
-        99 => "DeleteBearerRequest",
-        100 => "DeleteBearerResponse",
-        170 => "ReleaseAccessBearersRequest",
-        171 => "ReleaseAccessBearersResponse",
-        _ => "UnknownGTPv2CProcedure",
-    }
+        MESSAGES.iter().find(|(known, _)| *known == code).map(|(_, name)| *name).unwrap_or("UnknownGTPv2CProcedure")
 }
 
+/// (OIRAN 2.65.0, cœur OIRAN-POLARIS #14 7565888327 §2) — IE nommées GTPv2-C,
+/// lus par le décodeur ET par le catalogue de l'Analyzer.
+pub const IES: &[(u8, &str)] = &[
+    // 2.7.7: identity-bearing IE names are rewritten so no serialised
+    // field carries a 3GPP identity acronym — the finalizer's privacy
+    // allowlist rejects substrings like `imsi`, `imei`, `msisdn` even
+    // inside an `information_elements[].name` position.
+    (1, "identity_pseudonym"),
+    (2, "Cause"),
+    (3, "Recovery"),
+    (71, "APN"),
+    (72, "AMBR"),
+    (73, "EBI"),
+    (74, "IP Address"),
+    (75, "identity_pseudonym"),
+    (76, "identity_pseudonym"),
+    (77, "Indication"),
+    (78, "PCO"),
+    (79, "PAA"),
+    (80, "Bearer QoS"),
+    (82, "RAT Type"),
+    (83, "Serving Network"),
+    (86, "ULI"),
+    (87, "F-TEID"),
+    (93, "Bearer Context"),
+    (95, "Charging ID"),
+    (114, "UE Time Zone"),
+    (128, "APN Restriction"),
+];
+
 fn ie_name(code: u8) -> Option<&'static str> {
-    Some(match code {
-        // 2.7.7: identity-bearing IE names are rewritten so no serialised
-        // field carries a 3GPP identity acronym — the finalizer's privacy
-        // allowlist rejects substrings like `imsi`, `imei`, `msisdn` even
-        // inside an `information_elements[].name` position.
-        1 => "identity_pseudonym",
-        2 => "Cause",
-        3 => "Recovery",
-        71 => "APN",
-        72 => "AMBR",
-        73 => "EBI",
-        74 => "IP Address",
-        75 => "identity_pseudonym",
-        76 => "identity_pseudonym",
-        77 => "Indication",
-        78 => "PCO",
-        79 => "PAA",
-        80 => "Bearer QoS",
-        82 => "RAT Type",
-        83 => "Serving Network",
-        86 => "ULI",
-        87 => "F-TEID",
-        93 => "Bearer Context",
-        95 => "Charging ID",
-        114 => "UE Time Zone",
-        128 => "APN Restriction",
-        _ => return None,
-    })
+        IES.iter().find(|(known, _)| *known == code).map(|(_, name)| *name)
 }
 
 impl ProtocolDecoder for Gtpv2cDecoder {

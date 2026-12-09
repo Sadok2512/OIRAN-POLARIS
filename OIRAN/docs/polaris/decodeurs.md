@@ -25,37 +25,37 @@ Cette page liste **ce que chaque décodeur de l'Analyzer sait décoder** : inter
 ## NGAP
 
 - **Interface :** N2, SCTP PPID 60 (`sctp_route`, l. 134).
-- **Messages :** 32 messages élémentaires nommés. Ils couvrent NG Setup, Initial UE, NAS Transport, Initial Context Setup, PDU Session Resource Setup et Release, UE Context Release, Handover N2 (Required, Request, Command, Notify, Cancel) et Path Switch (Xn). Table : `OIRAN/decoder-ngap/src/lib.rs`, `message_name`, l. 1893-1933.
-- **Attributs :** 40 IE nommées (`ie_name`, l. 1934-1983). Les sous-champs, par exemple `nr_cell_id` et `tac` sous `UserLocationInformation`, sont produits par les fonctions `decode_*` du même fichier.
+- **Messages :** 31 messages élémentaires nommés. Ils couvrent NG Setup, Initial UE, NAS Transport, Initial Context Setup, PDU Session Resource Setup et Release, UE Context Release, Handover N2 (Required, Request, Command, Notify, Cancel) et Path Switch (Xn). Table : `OIRAN/decoder-ngap/src/lib.rs`, `MESSAGES` (lue par `message_name` et par le catalogue, depuis l'Analyzer 2.65.0).
+- **Attributs :** 40 IE nommées (table `IES`, lue par `ie_name` et par le catalogue). Les sous-champs, par exemple `nr_cell_id` et `tac` sous `UserLocationInformation`, sont produits par les fonctions `decode_*` du même fichier.
 - **Non nommés :** Paging, NGReset, ErrorIndication, AMF Configuration Update et RAN Configuration Update sont publiés en `UnknownNGAPProcedure`.
 
 <a id="s1ap"></a>
 ## S1AP
 
 - **Interface :** S1-MME, SCTP PPID 18 (`sctp_route`, l. 149).
-- **Messages :** 95 noms. Table : `OIRAN/decoder-s1ap/src/lib.rs`, `message_name`, l. 627-735.
-- **Attributs :** 33 IE nommées (`ie_name`, l. 737-778). La liste des E-RAB en échec (IE 29 et IE 48) n'est pas nommée.
+- **Messages :** 95 noms. Table : `OIRAN/decoder-s1ap/src/lib.rs`, `MESSAGES` (lue par `message_name` et par le catalogue).
+- **Attributs :** 33 IE nommées (table `IES`). La liste des E-RAB en échec (IE 29 et IE 48) n'est pas nommée.
 
 <a id="nas-5gs"></a>
 ## NAS-5GS
 
 - **Transport :** dans le NAS-PDU NGAP. En clair seulement : un NAS protégé n'est pas déchiffré.
-- **Messages :** 5GMM 27 (`OIRAN/decoder-nas/src/lib.rs`, `mm_name`, l. 1073-1114) et 5GSM 17 (`sm_name`, l. 1123-1176).
+- **Messages :** 5GMM 26 noms (`OIRAN/decoder-nas/src/lib.rs`, table `MM_5GS_MESSAGES`, 28 types : Deregistration Request et Accept ont chacun deux types) et 5GSM 16 (table `SM_5GS_MESSAGES`).
 - **Attributs :** les IE obligatoires sont nommées dans les fonctions de décodage. Les IE optionnelles le sont par leur IEI (`parse_optional_tlvs`, l. 728 ; table IEI commune avec EPS, l. 773-1887).
 
 <a id="nas-eps"></a>
 ## NAS-EPS
 
 - **Transport :** dans le NAS-PDU S1AP. En clair seulement.
-- **Messages :** EMM 33 (`mm_eps_name`, l. 1780-1841) et ESM 20 (`sm_eps_name`, l. 1843-1890).
+- **Messages :** EMM 32 (table `EMM_MESSAGES`) et ESM 19 (table `ESM_MESSAGES`).
 - **Attributs :** 75 IEI nommés dans la table commune 5GS et EPS (l. 773-1887), plus 29 IE obligatoires nommées par `ie("…")`.
 
 <a id="gtpv2-c"></a>
 ## GTPv2-C
 
 - **Interfaces :** S11 et S5-C, UDP 2123 (`udp_route`, l. 115 et 120).
-- **Messages :** 18 (`OIRAN/decoder-gtpv2c/src/lib.rs`, `message_name`, l. 324-345).
-- **Attributs :** 21 IE nommées (`ie_name`, l. 347-376). La Bearer QoS (IE 80) n'est pas décodée.
+- **Messages :** 17 (`OIRAN/decoder-gtpv2c/src/lib.rs`, table `MESSAGES`).
+- **Attributs :** 21 IE nommées (table `IES`). La Bearer QoS (IE 80) n'est pas décodée.
 
 <a id="gtp-u"></a>
 ## GTP-U
@@ -68,15 +68,15 @@ Cette page liste **ce que chaque décodeur de l'Analyzer sait décoder** : inter
 ## PFCP
 
 - **Interfaces :** N4 et Sxab, UDP 8805 (`udp_route`, l. 113 et 121).
-- **Messages :** 13 (`OIRAN/decoder-pfcp/src/lib.rs`, `message_name`, l. 543-559).
-- **Attributs :** 62 IE nommées (`ie_name`, l. 560-626).
+- **Messages :** 12 (`OIRAN/decoder-pfcp/src/lib.rs`, table `MESSAGES`).
+- **Attributs :** 62 IE nommées (table `IES`).
 
 <a id="diameter"></a>
 ## Diameter
 
 - **Interface :** **S6a seulement**, en SCTP quel que soit le PPID ou en TCP 3868 (`sctp_route`, l. 150 ; `is_s6a_diameter_tcp`).
-- **Commandes :** 15, soit CER, DWR, ULR, CLR, AIR, PUR et NOR avec leurs réponses (`OIRAN/decoder-diameter/src/lib.rs`, `command_name`, l. 299-317).
-- **Attributs :** 36 AVP nommés (`avp_name`, l. 319-361). Les AVP de clés sont effacés à la source (`wipe_key_avps`).
+- **Commandes :** 14, soit CER, DWR, ULR, CLR, AIR, PUR et NOR avec leurs réponses (`OIRAN/decoder-diameter/src/lib.rs`, table `COMMANDS`, 14 entrées).
+- **Attributs :** 36 AVP nommés (table `AVPS`). Les AVP de clés sont effacés à la source (`wipe_key_avps`).
 
 <a id="sbi"></a>
 ## SBI HTTP/2

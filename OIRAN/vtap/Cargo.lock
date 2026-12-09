@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-diameter"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "decoder-nas",
  "event-schema",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-gtpv2c"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "event-schema",
  "plugin-runtime",
@@ -119,14 +119,14 @@ dependencies = [
 
 [[package]]
 name = "decoder-nas"
-version = "0.9.3"
+version = "0.10.0"
 dependencies = [
  "event-schema",
 ]
 
 [[package]]
 name = "decoder-ngap"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "decoder-nas",
  "decoder-s1ap",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-pfcp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "event-schema",
  "plugin-runtime",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-s1ap"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "decoder-nas",
  "event-schema",

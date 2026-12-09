@@ -583,6 +583,51 @@ pub struct ProtocolTreeBuilder {
     distinct_seen: BTreeMap<ProtocolTreeKey, usize>,
     /// 2.19.1 — network_elements = (role, address pseudonymisée).
     network_elements: BTreeMap<(String, String), usize>,
+    /// 2.65.0 — sessions distinctes par message, par paramètre et par
+    /// attribut de premier niveau `(protocole, nom)` ; `current_*` = clés
+    /// vues dans la session en cours (`end_session` les compte).
+    message_sessions: BTreeMap<(String, String, String), usize>,
+    param_sessions: BTreeMap<ProtocolTreeKey, usize>,
+    attribute_sessions: BTreeMap<(String, String), usize>,
+    current_messages: BTreeSet<(String, String, String)>,
+    current_params: BTreeSet<ProtocolTreeKey>,
+    current_attributes: BTreeSet<(String, String)>,
+}
+
+/// 2.65.0 (cœur OIRAN-POLARIS #14 7565888327 §2, 7566079341 §B.5) — ce que
+/// les décodeurs savent décoder, lu dans leurs tables `const` (les mêmes que
+/// celles qu'ils consultent pour nommer) : `(interface, protocole, message)`.
+/// Interface d'après le routage de `oiran-decode`.
+pub fn decodable_messages() -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
+    out.extend(decoder_ngap::MESSAGES.iter().map(|(_, _, name)| ("N2", "NGAP", *name)));
+    out.extend(decoder_s1ap::MESSAGES.iter().map(|(_, _, name)| ("S1-MME", "S1AP", *name)));
+    out.extend(decoder_nas::MM_5GS_MESSAGES.iter().map(|(_, name, _)| ("N2", "NAS-5GMM", *name)));
+    out.extend(decoder_nas::SM_5GS_MESSAGES.iter().map(|(_, name, _)| ("N2", "NAS-5GSM", *name)));
+    out.extend(decoder_nas::EMM_MESSAGES.iter().map(|(_, name, _)| ("S1-MME", "NAS-EPS-MM", *name)));
+    out.extend(decoder_nas::ESM_MESSAGES.iter().map(|(_, name, _)| ("S1-MME", "NAS-EPS-SM", *name)));
+    out.extend(decoder_gtpv2c::MESSAGES.iter().map(|(_, name)| ("S11", "GTPv2-C", *name)));
+    out.extend(decoder_pfcp::MESSAGES.iter().map(|(_, name)| ("N4", "PFCP", *name)));
+    out.extend(decoder_diameter::COMMANDS.iter().map(|(_, _, name)| ("S6a", "Diameter", *name)));
+    let mut seen = BTreeSet::new();
+    out.retain(|entry| seen.insert(*entry));
+    out
+}
+
+/// 2.65.0 — attributs (IE, AVP) nommés par les décodeurs : `(protocole, nom)`.
+pub fn decodable_attributes() -> Vec<(&'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+    out.extend(decoder_ngap::IES.iter().map(|(_, name)| ("NGAP", *name)));
+    out.extend(decoder_s1ap::IES.iter().map(|(_, name)| ("S1AP", *name)));
+    out.extend(decoder_gtpv2c::IES.iter().map(|(_, name)| ("GTPv2-C", *name)));
+    out.extend(decoder_pfcp::IES.iter().map(|(_, name)| ("PFCP", *name)));
+    out.extend(decoder_diameter::AVPS.iter().map(|(_, _, name)| ("Diameter", *name)));
+    // Jamais un nom d'identité ni de matériau de clé (règle 2.38.2) : le
+    // même filtre que les paramètres observés.
+    out.retain(|(_, name)| segment_is_exposable(name));
+    let mut seen = BTreeSet::new();
+    out.retain(|entry| seen.insert(*entry));
+    out
 }
 
 impl ProtocolTreeBuilder {
@@ -606,6 +651,7 @@ impl ProtocolTreeBuilder {
             event.message_name.clone(),
         );
         *self.message_counts.entry(key_msg.clone()).or_insert(0) += 1;
+        self.current_messages.insert(key_msg.clone());
         // 2.38.2 — feuilles exposables seulement (ni identité ni matériau de
         // clé, sur tout le chemin), sous-champs `clé=valeur` compris.
         for_each_exposable_leaf(&served_ie_tree(event), &mut |path, value, _label, decoded| {
@@ -616,6 +662,10 @@ impl ProtocolTreeBuilder {
                 event.message_name.clone(),
                 path_joined,
             );
+            if let Some(first) = path.first() {
+                self.current_attributes.insert((event.protocol.clone(), first.clone()));
+            }
+            self.current_params.insert(key.clone());
             let entry = self.params.entry(key.clone()).or_default();
             let seen_before = entry.observed_values.contains_key(
                 &classify_value(value).1,
@@ -626,6 +676,24 @@ impl ProtocolTreeBuilder {
                 *distinct += 1;
             }
         });
+    }
+
+    /// 2.65.0 — fin d'une session : chaque message, paramètre et attribut vu
+    /// pendant la session compte une session de plus.
+    pub fn end_session(&mut self) {
+        for key in std::mem::take(&mut self.current_messages) {
+            *self.message_sessions.entry(key).or_insert(0) += 1;
+        }
+        for key in std::mem::take(&mut self.current_params) {
+            *self.param_sessions.entry(key).or_insert(0) += 1;
+        }
+        for key in std::mem::take(&mut self.current_attributes) {
+            *self.attribute_sessions.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    fn sessions_of<K: Ord>(counted: &BTreeMap<K, usize>, current: &BTreeSet<K>, key: &K) -> usize {
+        counted.get(key).copied().unwrap_or(0) + usize::from(current.contains(key))
     }
 
     /// Ingère un participant (pour `network_elements`). Les rôles
@@ -670,6 +738,14 @@ impl ProtocolTreeBuilder {
                     let mut param_json = observations.to_json(truncated_total);
                     if let Some(object) = param_json.as_object_mut() {
                         object.insert("param_path".into(), Value::String(path.clone()));
+                        object.insert(
+                            "observed_sessions".into(),
+                            json!(Self::sessions_of(
+                                &self.param_sessions,
+                                &self.current_params,
+                                &(p_interface.clone(), p_protocol.clone(), p_message.clone(), path.clone()),
+                            )),
+                        );
                         // 2.58.2 (Sadok OIRAN-POLARIS #14 7461401173) — un
                         // paramètre à valeurs normalisées sert toute son
                         // énumération (`values`), chaque valeur avec son
@@ -698,9 +774,36 @@ impl ProtocolTreeBuilder {
                     message.clone(),
                     json!({
                         "occurrences": occurrences,
+                        "observed_sessions": Self::sessions_of(
+                            &self.message_sessions,
+                            &self.current_messages,
+                            &(interface.clone(), protocol.clone(), message.clone()),
+                        ),
+                        "decodable": true,
                         "params": params,
                     }),
                 );
+        }
+        // 2.65.0 — les messages que les décodeurs savent décoder et jamais
+        // vus : `occurrences: 0`, `observed_sessions: 0`. Un nom décodable
+        // est « vu » si un message observé du même protocole le porte
+        // exactement ou comme partie d'un nom composé (« a · b »).
+        for (interface, protocol, message) in decodable_messages() {
+            let seen = self.message_counts.keys().any(|(_, observed_protocol, observed)| {
+                observed_protocol == protocol && observed.split(" · ").any(|part| part == message)
+            });
+            if seen {
+                continue;
+            }
+            by_interface
+                .entry(interface.to_owned())
+                .or_default()
+                .entry(protocol.to_owned())
+                .or_default()
+                .entry(message.to_owned())
+                .or_insert_with(|| {
+                    json!({"occurrences": 0, "observed_sessions": 0, "decodable": true, "params": []})
+                });
         }
         // Serialize hierarchy.
         let interfaces: Vec<Value> = by_interface
@@ -713,7 +816,24 @@ impl ProtocolTreeBuilder {
                             .into_iter()
                             .map(|(message, body)| json!({"message": message, "detail": body}))
                             .collect();
-                        json!({"protocol": protocol, "messages": message_vec})
+                        // 2.65.0 — attributs nommés par le décodeur de ce
+                        // protocole, avec leurs sessions observées.
+                        let attributes: Vec<Value> = decodable_attributes()
+                            .into_iter()
+                            .filter(|(attribute_protocol, _)| *attribute_protocol == protocol)
+                            .map(|(_, name)| {
+                                let key = (protocol.clone(), name.to_owned());
+                                json!({
+                                    "name": name,
+                                    "observed_sessions": Self::sessions_of(&self.attribute_sessions, &self.current_attributes, &key),
+                                })
+                            })
+                            .collect();
+                        let mut node = json!({"protocol": protocol, "messages": message_vec});
+                        if !attributes.is_empty() {
+                            node["decodable_attributes"] = Value::Array(attributes);
+                        }
+                        node
                     })
                     .collect();
                 json!({"interface": interface, "protocols": protocol_vec})
@@ -1715,7 +1835,14 @@ mod tests {
             .iter()
             .find(|p| p["protocol"] == "NGAP")
             .unwrap();
-        let message = &ngap["messages"][0];
+        // 2.65.0 — l'arbre porte aussi les messages décodables jamais vus :
+        // le nœud observé est cherché par son nom.
+        let message = ngap["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["message"] == "PDUSessionResourceSetupResponse")
+            .unwrap();
         assert_eq!(message["message"], "PDUSessionResourceSetupResponse");
         assert_eq!(message["detail"]["occurrences"], 2);
         let params = message["detail"]["params"].as_array().unwrap();
@@ -2001,7 +2128,21 @@ mod tests {
         let mut builder = ProtocolTreeBuilder::new();
         builder.observe_event(&event);
         let tree = builder.to_protocol_tree_json();
-        let param = &tree[0]["protocols"][0]["messages"][0]["detail"]["params"][0];
+        // 2.65.0 — nœud observé cherché par son nom (l'arbre porte aussi
+        // les messages décodables jamais vus).
+        let ngap = tree[0]["protocols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|protocol| protocol["protocol"] == "NGAP")
+            .unwrap();
+        let message = ngap["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["message"] == "UEContextReleaseRequest")
+            .unwrap();
+        let param = &message["detail"]["params"][0];
         assert_eq!(param["param_path"], "Cause");
         let values = param["values"].as_array().expect("enumerated values");
         assert_eq!(values.len(), 45 + 2 + 4 + 7 + 6);

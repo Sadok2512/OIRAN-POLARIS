@@ -1070,6 +1070,45 @@ fn decode_eps_ue_network_capability(value: &[u8]) -> Option<String> {
     Some(parts.join(","))
 }
 
+/// 0.10.0 (OIRAN 2.65.0, cœur OIRAN-POLARIS #14 7565888327 §2) — messages
+/// 5GMM (TS 24.501 §9.7.1) décodés `(type, nom, procédure)`, lus par la fonction de nom
+/// ET par le catalogue de l'Analyzer.
+pub const MM_5GS_MESSAGES: &[(u8, &str, &str)] = &[
+    (0x41, "Registration Request", "REGISTRATION"),
+    (0x42, "Registration Accept", "REGISTRATION"),
+    (0x43, "Registration Complete", "REGISTRATION"),
+    (0x44, "Registration Reject", "REGISTRATION"),
+    (0x45, "Deregistration Request", "DEREGISTRATION"),
+    (0x47, "Deregistration Request", "DEREGISTRATION"),
+    (0x46, "Deregistration Accept", "DEREGISTRATION"),
+    (0x48, "Deregistration Accept", "DEREGISTRATION"),
+    (0x4c, "Service Request", "SERVICE"),
+    // 0.4.6 (CLAUDE1 OIRAN-POLARIS #13 7435817580) — TS 24.501 table
+    // 9.7.1 (`tshark` nas_5gs.mm.message_type 77, 78) : 0x4d Service
+    // Reject, 0x4e Service Accept. Jusqu'à 0.4.5, les deux étaient
+    // inversés.
+    (0x4d, "Service Reject", "SERVICE"),
+    (0x4e, "Service Accept", "SERVICE"),
+    (0x54, "Configuration Update Command", "CONFIGURATION_UPDATE"),
+    (0x55, "Configuration Update Complete", "CONFIGURATION_UPDATE"),
+    (0x56, "Authentication Request", "AUTHENTICATION"),
+    (0x57, "Authentication Response", "AUTHENTICATION"),
+    // 2.30.0 — TS 24.501 table 9.7.1 : 0x58 reject, 0x5a result (inversés avant).
+    (0x58, "Authentication Reject", "AUTHENTICATION"),
+    (0x59, "Authentication Failure", "AUTHENTICATION"),
+    (0x5a, "Authentication Result", "AUTHENTICATION"),
+    (0x5b, "Identity Request", "IDENTITY"),
+    (0x5c, "Identity Response", "IDENTITY"),
+    (0x5d, "Security Mode Command", "SECURITY_MODE"),
+    (0x5e, "Security Mode Complete", "SECURITY_MODE"),
+    (0x5f, "Security Mode Reject", "SECURITY_MODE"),
+    (0x64, "5GMM Status", "STATUS"),
+    (0x65, "Notification", "NOTIFICATION"),
+    (0x66, "Notification Response", "NOTIFICATION"),
+    (0x67, "UL NAS Transport", "NAS_TRANSPORT"),
+    (0x68, "DL NAS Transport", "NAS_TRANSPORT"),
+];
+
 pub fn mm_name(mt: u8) -> (&'static str, &'static str) {
     // 2.14.9 (ANR1 #10) : table 5GMM auditée contre TS 24.501
     // §9.7.1 Table 9.7.1.1. Entrées ajoutées en 2.14.9 :
@@ -1077,40 +1116,11 @@ pub fn mm_name(mt: u8) -> (&'static str, &'static str) {
     // 0x64 5GMM Status, 0x65 Notification, 0x66 Notification
     // Response. Les autres entrées sont inchangées (0x41-0x5F déjà
     // couvertes conformément à la spec).
-    match mt {
-        0x41 => ("Registration Request", "REGISTRATION"),
-        0x42 => ("Registration Accept", "REGISTRATION"),
-        0x43 => ("Registration Complete", "REGISTRATION"),
-        0x44 => ("Registration Reject", "REGISTRATION"),
-        0x45 | 0x47 => ("Deregistration Request", "DEREGISTRATION"),
-        0x46 | 0x48 => ("Deregistration Accept", "DEREGISTRATION"),
-        0x4c => ("Service Request", "SERVICE"),
-        // 0.4.6 (CLAUDE1 OIRAN-POLARIS #13 7435817580) — TS 24.501 table
-        // 9.7.1 (`tshark` nas_5gs.mm.message_type 77, 78) : 0x4d Service
-        // Reject, 0x4e Service Accept. Jusqu'à 0.4.5, les deux étaient
-        // inversés.
-        0x4d => ("Service Reject", "SERVICE"),
-        0x4e => ("Service Accept", "SERVICE"),
-        0x54 => ("Configuration Update Command", "CONFIGURATION_UPDATE"),
-        0x55 => ("Configuration Update Complete", "CONFIGURATION_UPDATE"),
-        0x56 => ("Authentication Request", "AUTHENTICATION"),
-        0x57 => ("Authentication Response", "AUTHENTICATION"),
-        // 2.30.0 — TS 24.501 table 9.7.1 : 0x58 reject, 0x5a result (inversés avant).
-        0x58 => ("Authentication Reject", "AUTHENTICATION"),
-        0x59 => ("Authentication Failure", "AUTHENTICATION"),
-        0x5a => ("Authentication Result", "AUTHENTICATION"),
-        0x5b => ("Identity Request", "IDENTITY"),
-        0x5c => ("Identity Response", "IDENTITY"),
-        0x5d => ("Security Mode Command", "SECURITY_MODE"),
-        0x5e => ("Security Mode Complete", "SECURITY_MODE"),
-        0x5f => ("Security Mode Reject", "SECURITY_MODE"),
-        0x64 => ("5GMM Status", "STATUS"),
-        0x65 => ("Notification", "NOTIFICATION"),
-        0x66 => ("Notification Response", "NOTIFICATION"),
-        0x67 => ("UL NAS Transport", "NAS_TRANSPORT"),
-        0x68 => ("DL NAS Transport", "NAS_TRANSPORT"),
-        _ => ("Unknown 5GMM message", "UNKNOWN"),
-    }
+    MM_5GS_MESSAGES
+        .iter()
+        .find(|(known, _, _)| *known == mt)
+        .map(|(_, name, procedure)| (*name, *procedure))
+        .unwrap_or(("Unknown 5GMM message", "UNKNOWN"))
 }
 
 /// 2.14.9 (ANR1 #10) — nom 5GSM depuis `message_type` TS 24.501 §9.11.
@@ -1120,59 +1130,34 @@ pub fn sm_name_5g(mt: u8) -> (&'static str, &'static str) {
     sm_name(mt)
 }
 
+/// 0.10.0 (OIRAN 2.65.0, cœur OIRAN-POLARIS #14 7565888327 §2) — messages
+/// 5GSM (TS 24.501 §9.7.2) décodés `(type, nom, procédure)`, lus par la fonction de nom
+/// ET par le catalogue de l'Analyzer.
+pub const SM_5GS_MESSAGES: &[(u8, &str, &str)] = &[
+    (0xc1, "PDU Session Establishment Request", "PDU_SESSION_ESTABLISHMENT"),
+    (0xc2, "PDU Session Establishment Accept", "PDU_SESSION_ESTABLISHMENT"),
+    (0xc3, "PDU Session Establishment Reject", "PDU_SESSION_ESTABLISHMENT"),
+    (0xc5, "PDU Session Authentication Command", "PDU_SESSION_AUTHENTICATION"),
+    (0xc6, "PDU Session Authentication Complete", "PDU_SESSION_AUTHENTICATION"),
+    (0xc7, "PDU Session Authentication Result", "PDU_SESSION_AUTHENTICATION"),
+    (0xc9, "PDU Session Modification Request", "PDU_SESSION_MODIFICATION"),
+    (0xca, "PDU Session Modification Reject", "PDU_SESSION_MODIFICATION"),
+    (0xcb, "PDU Session Modification Command", "PDU_SESSION_MODIFICATION"),
+    (0xcc, "PDU Session Modification Complete", "PDU_SESSION_MODIFICATION"),
+    (0xcd, "PDU Session Modification Command Reject", "PDU_SESSION_MODIFICATION"),
+    (0xd1, "PDU Session Release Request", "PDU_SESSION_RELEASE"),
+    (0xd2, "PDU Session Release Reject", "PDU_SESSION_RELEASE"),
+    (0xd3, "PDU Session Release Command", "PDU_SESSION_RELEASE"),
+    (0xd4, "PDU Session Release Complete", "PDU_SESSION_RELEASE"),
+    (0xd6, "5GSM Status", "PDU_SESSION_STATUS"),
+];
+
 fn sm_name(mt: u8) -> (&'static str, &'static str) {
-    match mt {
-        0xc1 => (
-            "PDU Session Establishment Request",
-            "PDU_SESSION_ESTABLISHMENT",
-        ),
-        0xc2 => (
-            "PDU Session Establishment Accept",
-            "PDU_SESSION_ESTABLISHMENT",
-        ),
-        0xc3 => (
-            "PDU Session Establishment Reject",
-            "PDU_SESSION_ESTABLISHMENT",
-        ),
-        0xc5 => (
-            "PDU Session Authentication Command",
-            "PDU_SESSION_AUTHENTICATION",
-        ),
-        0xc6 => (
-            "PDU Session Authentication Complete",
-            "PDU_SESSION_AUTHENTICATION",
-        ),
-        0xc7 => (
-            "PDU Session Authentication Result",
-            "PDU_SESSION_AUTHENTICATION",
-        ),
-        0xc9 => (
-            "PDU Session Modification Request",
-            "PDU_SESSION_MODIFICATION",
-        ),
-        0xca => (
-            "PDU Session Modification Reject",
-            "PDU_SESSION_MODIFICATION",
-        ),
-        0xcb => (
-            "PDU Session Modification Command",
-            "PDU_SESSION_MODIFICATION",
-        ),
-        0xcc => (
-            "PDU Session Modification Complete",
-            "PDU_SESSION_MODIFICATION",
-        ),
-        0xcd => (
-            "PDU Session Modification Command Reject",
-            "PDU_SESSION_MODIFICATION",
-        ),
-        0xd1 => ("PDU Session Release Request", "PDU_SESSION_RELEASE"),
-        0xd2 => ("PDU Session Release Reject", "PDU_SESSION_RELEASE"),
-        0xd3 => ("PDU Session Release Command", "PDU_SESSION_RELEASE"),
-        0xd4 => ("PDU Session Release Complete", "PDU_SESSION_RELEASE"),
-        0xd6 => ("5GSM Status", "PDU_SESSION_STATUS"),
-        _ => ("Unknown 5GSM message", "UNKNOWN"),
-    }
+    SM_5GS_MESSAGES
+        .iter()
+        .find(|(known, _, _)| *known == mt)
+        .map(|(_, name, procedure)| (*name, *procedure))
+        .unwrap_or(("Unknown 5GSM message", "UNKNOWN"))
 }
 
 fn nv(name: &str, value: impl Into<String>) -> NamedValue {
@@ -1777,116 +1762,102 @@ fn decode_eps_sm(payload: &[u8], source_offset: usize) -> NasMessage {
     msg
 }
 
+/// 0.10.0 (OIRAN 2.65.0, cœur OIRAN-POLARIS #14 7565888327 §2) — messages
+/// EMM (TS 24.301 §9.8.1) décodés `(type, nom, procédure)`, lus par la fonction de nom
+/// ET par le catalogue de l'Analyzer.
+pub const EMM_MESSAGES: &[(u8, &str, &str)] = &[
+    (0x41, "Attach Request", "EPS_ATTACH"),
+    (0x42, "Attach Accept", "EPS_ATTACH"),
+    (0x43, "Attach Complete", "EPS_ATTACH"),
+    (0x44, "Attach Reject", "EPS_ATTACH"),
+    (0x45, "Detach Request", "EPS_DETACH"),
+    (0x46, "Detach Accept", "EPS_DETACH"),
+    (0x48, "Tracking Area Update Request", "EPS_TAU"),
+    (0x49, "Tracking Area Update Accept", "EPS_TAU"),
+    (0x4a, "Tracking Area Update Complete", "EPS_TAU"),
+    (0x4b, "Tracking Area Update Reject", "EPS_TAU"),
+    (0x4c, "Extended Service Request", "EPS_SERVICE_REQUEST"),
+    // 0.4.5 (Analyzer 2.46.0, CLAUDE2 OIRAN-POLARIS #13 7429207322) —
+    // TS 24.301 Table 9.8.1 (`tshark -G values`, nas_eps.nas_msg_emm_type
+    // 77, 78, 79) : 0x4d Control plane service request, 0x4e Service
+    // reject, 0x4f Service accept. Jusqu'à 0.4.4, 0x4d était nommé
+    // « Service Reject » et 0x4e « EPS Service Request ». Le Service
+    // Request court (en-tête de sécurité 12) garde son nom « EPS Service
+    // Request ».
+    (0x4d, "Control Plane Service Request", "EPS_SERVICE_REQUEST"),
+    (0x4e, "Service Reject", "EPS_SERVICE_REQUEST"),
+    (0x4f, "Service Accept", "EPS_SERVICE_REQUEST"),
+    (0x50, "GUTI Reallocation Command", "EPS_GUTI_REALLOCATION"),
+    (0x51, "GUTI Reallocation Complete", "EPS_GUTI_REALLOCATION"),
+    (0x52, "Authentication Request", "EPS_AUTHENTICATION"),
+    (0x53, "Authentication Response", "EPS_AUTHENTICATION"),
+    (0x54, "Authentication Reject", "EPS_AUTHENTICATION"),
+    // 0.6.0 (Analyzer 2.51.0) — TS 24.301 Table 9.8.1 (Wireshark
+    // `nas_msg_emm_strings`) : 0x55 Identity request, 0x56 Identity
+    // response, 0x5c Authentication failure ; 0x57 n'existe pas. Jusqu'à
+    // 0.5.0, 0x55 était nommé « Authentication Failure », 0x56 « Identity
+    // Request », 0x57 « Identity Response », et 0x5c était inconnu.
+    (0x55, "Identity Request", "EPS_IDENTITY"),
+    (0x56, "Identity Response", "EPS_IDENTITY"),
+    (0x5c, "Authentication Failure", "EPS_AUTHENTICATION"),
+    // TS 24.301 §9.8.1 Table 9.8.1.1 : les codes 0x5D / 0x5E / 0x5F
+    // sont réservés aux messages Security Mode Command / Complete / Reject
+    // dans cet ordre. La table pré-2.14.4 décalait les trois d'un cran
+    // (0x5C erronément étiqueté « Security Mode Command »), ce qui faisait
+    // apparaître le msg04 de la capture lab (pkt 26, security_header_type
+    // = 3, nas_msg_emm_type = 0x5D) en « Security Mode Complete » au lieu
+    // de « Security Mode Command ». Cf. ANR2 ladder écart 2.
+    (0x5d, "Security Mode Command", "EPS_SECURITY_MODE"),
+    (0x5e, "Security Mode Complete", "EPS_SECURITY_MODE"),
+    (0x5f, "Security Mode Reject", "EPS_SECURITY_MODE"),
+    (0x60, "EMM Status", "EPS_EMM_STATUS"),
+    (0x61, "EMM Information", "EPS_EMM_INFORMATION"),
+    (0x62, "Downlink NAS Transport", "EPS_NAS_TRANSPORT"),
+    (0x63, "Uplink NAS Transport", "EPS_NAS_TRANSPORT"),
+    (0x64, "CS Service Notification", "EPS_CS_SERVICE_NOTIFICATION"),
+    (0x68, "Downlink Generic NAS Transport", "EPS_GENERIC_NAS_TRANSPORT"),
+    (0x69, "Uplink Generic NAS Transport", "EPS_GENERIC_NAS_TRANSPORT"),
+];
+
 pub fn mm_eps_name(mt: u8) -> (&'static str, &'static str) {
-    match mt {
-        0x41 => ("Attach Request", "EPS_ATTACH"),
-        0x42 => ("Attach Accept", "EPS_ATTACH"),
-        0x43 => ("Attach Complete", "EPS_ATTACH"),
-        0x44 => ("Attach Reject", "EPS_ATTACH"),
-        0x45 => ("Detach Request", "EPS_DETACH"),
-        0x46 => ("Detach Accept", "EPS_DETACH"),
-        0x48 => ("Tracking Area Update Request", "EPS_TAU"),
-        0x49 => ("Tracking Area Update Accept", "EPS_TAU"),
-        0x4a => ("Tracking Area Update Complete", "EPS_TAU"),
-        0x4b => ("Tracking Area Update Reject", "EPS_TAU"),
-        0x4c => ("Extended Service Request", "EPS_SERVICE_REQUEST"),
-        // 0.4.5 (Analyzer 2.46.0, CLAUDE2 OIRAN-POLARIS #13 7429207322) —
-        // TS 24.301 Table 9.8.1 (`tshark -G values`, nas_eps.nas_msg_emm_type
-        // 77, 78, 79) : 0x4d Control plane service request, 0x4e Service
-        // reject, 0x4f Service accept. Jusqu'à 0.4.4, 0x4d était nommé
-        // « Service Reject » et 0x4e « EPS Service Request ». Le Service
-        // Request court (en-tête de sécurité 12) garde son nom « EPS Service
-        // Request ».
-        0x4d => ("Control Plane Service Request", "EPS_SERVICE_REQUEST"),
-        0x4e => ("Service Reject", "EPS_SERVICE_REQUEST"),
-        0x4f => ("Service Accept", "EPS_SERVICE_REQUEST"),
-        0x50 => ("GUTI Reallocation Command", "EPS_GUTI_REALLOCATION"),
-        0x51 => ("GUTI Reallocation Complete", "EPS_GUTI_REALLOCATION"),
-        0x52 => ("Authentication Request", "EPS_AUTHENTICATION"),
-        0x53 => ("Authentication Response", "EPS_AUTHENTICATION"),
-        0x54 => ("Authentication Reject", "EPS_AUTHENTICATION"),
-        // 0.6.0 (Analyzer 2.51.0) — TS 24.301 Table 9.8.1 (Wireshark
-        // `nas_msg_emm_strings`) : 0x55 Identity request, 0x56 Identity
-        // response, 0x5c Authentication failure ; 0x57 n'existe pas. Jusqu'à
-        // 0.5.0, 0x55 était nommé « Authentication Failure », 0x56 « Identity
-        // Request », 0x57 « Identity Response », et 0x5c était inconnu.
-        0x55 => ("Identity Request", "EPS_IDENTITY"),
-        0x56 => ("Identity Response", "EPS_IDENTITY"),
-        0x5c => ("Authentication Failure", "EPS_AUTHENTICATION"),
-        // TS 24.301 §9.8.1 Table 9.8.1.1 : les codes 0x5D / 0x5E / 0x5F
-        // sont réservés aux messages Security Mode Command / Complete / Reject
-        // dans cet ordre. La table pré-2.14.4 décalait les trois d'un cran
-        // (0x5C erronément étiqueté « Security Mode Command »), ce qui faisait
-        // apparaître le msg04 de la capture lab (pkt 26, security_header_type
-        // = 3, nas_msg_emm_type = 0x5D) en « Security Mode Complete » au lieu
-        // de « Security Mode Command ». Cf. ANR2 ladder écart 2.
-        0x5d => ("Security Mode Command", "EPS_SECURITY_MODE"),
-        0x5e => ("Security Mode Complete", "EPS_SECURITY_MODE"),
-        0x5f => ("Security Mode Reject", "EPS_SECURITY_MODE"),
-        0x60 => ("EMM Status", "EPS_EMM_STATUS"),
-        0x61 => ("EMM Information", "EPS_EMM_INFORMATION"),
-        0x62 => ("Downlink NAS Transport", "EPS_NAS_TRANSPORT"),
-        0x63 => ("Uplink NAS Transport", "EPS_NAS_TRANSPORT"),
-        0x64 => ("CS Service Notification", "EPS_CS_SERVICE_NOTIFICATION"),
-        0x68 => (
-            "Downlink Generic NAS Transport",
-            "EPS_GENERIC_NAS_TRANSPORT",
-        ),
-        0x69 => (
-            "Uplink Generic NAS Transport",
-            "EPS_GENERIC_NAS_TRANSPORT",
-        ),
-        _ => ("Unknown EPS EMM message", "UNKNOWN"),
-    }
+    EMM_MESSAGES
+        .iter()
+        .find(|(known, _, _)| *known == mt)
+        .map(|(_, name, procedure)| (*name, *procedure))
+        .unwrap_or(("Unknown EPS EMM message", "UNKNOWN"))
 }
 
+/// 0.10.0 (OIRAN 2.65.0, cœur OIRAN-POLARIS #14 7565888327 §2) — messages
+/// ESM (TS 24.301 §9.8.2) décodés `(type, nom, procédure)`, lus par la fonction de nom
+/// ET par le catalogue de l'Analyzer.
+pub const ESM_MESSAGES: &[(u8, &str, &str)] = &[
+    (0xc1, "Activate Default EPS Bearer Context Request", "EPS_DEFAULT_BEARER_ACTIVATE"),
+    (0xc2, "Activate Default EPS Bearer Context Accept", "EPS_DEFAULT_BEARER_ACTIVATE"),
+    (0xc3, "Activate Default EPS Bearer Context Reject", "EPS_DEFAULT_BEARER_ACTIVATE"),
+    (0xc5, "Activate Dedicated EPS Bearer Context Request", "EPS_DEDICATED_BEARER_ACTIVATE"),
+    (0xc6, "Activate Dedicated EPS Bearer Context Accept", "EPS_DEDICATED_BEARER_ACTIVATE"),
+    (0xc7, "Activate Dedicated EPS Bearer Context Reject", "EPS_DEDICATED_BEARER_ACTIVATE"),
+    (0xc9, "Modify EPS Bearer Context Request", "EPS_BEARER_MODIFY"),
+    (0xca, "Modify EPS Bearer Context Accept", "EPS_BEARER_MODIFY"),
+    (0xcb, "Modify EPS Bearer Context Reject", "EPS_BEARER_MODIFY"),
+    (0xcd, "Deactivate EPS Bearer Context Request", "EPS_BEARER_DEACTIVATE"),
+    (0xce, "Deactivate EPS Bearer Context Accept", "EPS_BEARER_DEACTIVATE"),
+    (0xd0, "PDN Connectivity Request", "EPS_PDN_CONNECTIVITY"),
+    (0xd1, "PDN Connectivity Reject", "EPS_PDN_CONNECTIVITY"),
+    (0xd2, "PDN Disconnect Request", "EPS_PDN_DISCONNECT"),
+    (0xd3, "PDN Disconnect Reject", "EPS_PDN_DISCONNECT"),
+    (0xd9, "ESM Information Request", "EPS_ESM_INFO"),
+    (0xda, "ESM Information Response", "EPS_ESM_INFO"),
+    (0xdb, "Notification", "EPS_ESM_NOTIFICATION"),
+    (0xe8, "ESM Status", "EPS_ESM_STATUS"),
+];
+
 fn sm_eps_name(mt: u8) -> (&'static str, &'static str) {
-    match mt {
-        0xc1 => (
-            "Activate Default EPS Bearer Context Request",
-            "EPS_DEFAULT_BEARER_ACTIVATE",
-        ),
-        0xc2 => (
-            "Activate Default EPS Bearer Context Accept",
-            "EPS_DEFAULT_BEARER_ACTIVATE",
-        ),
-        0xc3 => (
-            "Activate Default EPS Bearer Context Reject",
-            "EPS_DEFAULT_BEARER_ACTIVATE",
-        ),
-        0xc5 => (
-            "Activate Dedicated EPS Bearer Context Request",
-            "EPS_DEDICATED_BEARER_ACTIVATE",
-        ),
-        0xc6 => (
-            "Activate Dedicated EPS Bearer Context Accept",
-            "EPS_DEDICATED_BEARER_ACTIVATE",
-        ),
-        0xc7 => (
-            "Activate Dedicated EPS Bearer Context Reject",
-            "EPS_DEDICATED_BEARER_ACTIVATE",
-        ),
-        0xc9 => ("Modify EPS Bearer Context Request", "EPS_BEARER_MODIFY"),
-        0xca => ("Modify EPS Bearer Context Accept", "EPS_BEARER_MODIFY"),
-        0xcb => ("Modify EPS Bearer Context Reject", "EPS_BEARER_MODIFY"),
-        0xcd => (
-            "Deactivate EPS Bearer Context Request",
-            "EPS_BEARER_DEACTIVATE",
-        ),
-        0xce => (
-            "Deactivate EPS Bearer Context Accept",
-            "EPS_BEARER_DEACTIVATE",
-        ),
-        0xd0 => ("PDN Connectivity Request", "EPS_PDN_CONNECTIVITY"),
-        0xd1 => ("PDN Connectivity Reject", "EPS_PDN_CONNECTIVITY"),
-        0xd2 => ("PDN Disconnect Request", "EPS_PDN_DISCONNECT"),
-        0xd3 => ("PDN Disconnect Reject", "EPS_PDN_DISCONNECT"),
-        0xd9 => ("ESM Information Request", "EPS_ESM_INFO"),
-        0xda => ("ESM Information Response", "EPS_ESM_INFO"),
-        0xdb => ("Notification", "EPS_ESM_NOTIFICATION"),
-        0xe8 => ("ESM Status", "EPS_ESM_STATUS"),
-        _ => ("Unknown EPS ESM message", "UNKNOWN"),
-    }
+    ESM_MESSAGES
+        .iter()
+        .find(|(known, _, _)| *known == mt)
+        .map(|(_, name, procedure)| (*name, *procedure))
+        .unwrap_or(("Unknown EPS ESM message", "UNKNOWN"))
 }
 
 #[cfg(test)]
