@@ -12889,12 +12889,6 @@ fn find_packet(state: &AppState, matches: impl Fn(&str, &Value, &Value) -> bool)
     packet_owners(state, None, matches).unwrap().into_values().next().map(|(_, packet)| packet)
 }
 
-#[cfg(test)]
-thread_local! {
-    /// 2.59.31 (preuve) — pic (clés retenues, dédoublonnage) de la passe 1.
-    static PACKETS_PAGE_PEAK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
-
 struct PacketKey {
     capture_id: String,
     packet_number: u64,
@@ -12905,6 +12899,48 @@ struct PacketKey {
     event_id: Option<String>,
     packet_id: String,
     session_index: usize,
+    /// 2.59.31 — rang de première rencontre : départage final, comme le tri
+    /// stable d'avant.
+    sequence: usize,
+}
+
+/// 2.59.31 — l'ordre canonique de `/packets` (inchangé), total : il sert au
+/// tri comme à la fenêtre bornée de la passe 1.
+fn packet_key_cmp(a: &PacketKey, b: &PacketKey) -> std::cmp::Ordering {
+    a.capture_id
+        .cmp(&b.capture_id)
+        .then_with(|| a.packet_number.cmp(&b.packet_number))
+        .then_with(|| a.is_child.cmp(&b.is_child))
+        .then_with(|| a.emission_ordinal.cmp(&b.emission_ordinal))
+        .then_with(|| a.event_id.cmp(&b.event_id))
+        .then_with(|| a.session_index.cmp(&b.session_index))
+}
+
+impl PartialEq for PacketKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for PacketKey {}
+
+impl PartialOrd for PacketKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PacketKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        packet_key_cmp(self, other).then_with(|| self.sequence.cmp(&other.sequence))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 2.59.31 — pic (clés retenues, ensemble de dédoublonnage) de la
+    /// dernière passe 1 de `/packets` sur ce fil (garde de mémoire).
+    static PACKETS_PAGE_PEAK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// `/packets` borné en mémoire : passe 1 = clés légères filtrées, tri canonique
@@ -12946,6 +12982,7 @@ fn packets_page_legacy_keys(state: &AppState, query: &ListQuery) -> Result<(usiz
             event_id: event["event_id"].as_str().map(str::to_string),
             packet_id,
             session_index,
+            sequence: keys.len(),
         });
         true
     })?;
@@ -12968,12 +13005,29 @@ fn packets_page_legacy_keys(state: &AppState, query: &ListQuery) -> Result<(usiz
 }
 
 fn packets_page(state: &AppState, query: &ListQuery) -> Result<Json<Value>, Response> {
+    // 2.59.31 (OOM 15:49Z, ANR2 OIRAN-POLARIS #14 7558606568 ; CLAUDE2
+    // 7558652066) — la passe 1 gardait une clé par référence de paquet de
+    // TOUT le jeu (trois `String` chacune) et un ensemble de dédoublonnage
+    // de toutes les références : +2,9 Go pour servir 25 lignes. Elle compte
+    // désormais le total mais ne garde que les `start + page_size` plus
+    // petites clés (même comparateur total), et dédoublonne par session
+    // (les sessions sont parcourues l'une après l'autre).
     let search = query.search.as_deref().map(str::to_ascii_lowercase);
-    let mut seen = HashSet::<(usize, String)>::new();
-    let mut keys = Vec::<PacketKey>::new();
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(25).clamp(1, 100);
+    let start = (page - 1).saturating_mul(page_size);
+    let window = start.saturating_add(page_size);
+    let mut total = 0usize;
+    let mut kept = std::collections::BinaryHeap::<PacketKey>::new();
+    let mut seen = HashSet::<String>::new();
+    let mut seen_session = usize::MAX;
     for_each_packet_reference(state, query.dataset_id.as_deref(), None, |session_index, _, _, event, reference| {
+        if session_index != seen_session {
+            seen.clear();
+            seen_session = session_index;
+        }
         let packet_id = packet_id_for(event, reference);
-        if !seen.insert((session_index, packet_id.clone())) {
+        if !seen.insert(packet_id.clone()) {
             return true;
         }
         let capture_id = event["capture_id"].as_str().unwrap_or("unknown");
@@ -12992,7 +13046,7 @@ fn packets_page(state: &AppState, query: &ListQuery) -> Result<Json<Value>, Resp
                 return true;
             }
         }
-        keys.push(PacketKey {
+        let key = PacketKey {
             capture_id: capture_id.to_string(),
             packet_number,
             is_child: event["parent_event_id"].as_str().is_some_and(|id| !id.is_empty()),
@@ -13002,29 +13056,29 @@ fn packets_page(state: &AppState, query: &ListQuery) -> Result<Json<Value>, Resp
             event_id: event["event_id"].as_str().map(str::to_string),
             packet_id,
             session_index,
-        });
+            sequence: total,
+        };
+        total += 1;
+        if kept.len() < window {
+            kept.push(key);
+        } else if kept.peek().is_some_and(|largest| key < *largest) {
+            kept.pop();
+            kept.push(key);
+        }
         #[cfg(test)]
         PACKETS_PAGE_PEAK.with(|peak| {
-            let (most, dedup) = peak.get();
-            peak.set((most.max(keys.len()), dedup.max(seen.len())));
+            let (keys, dedup) = peak.get();
+            peak.set((keys.max(kept.len()), dedup.max(seen.len())));
         });
         true
     })?;
     drop(seen);
-    keys.sort_by(|a, b| {
-        a.capture_id
-            .cmp(&b.capture_id)
-            .then_with(|| a.packet_number.cmp(&b.packet_number))
-            .then_with(|| a.is_child.cmp(&b.is_child))
-            .then_with(|| a.emission_ordinal.cmp(&b.emission_ordinal))
-            .then_with(|| a.event_id.cmp(&b.event_id))
-            .then_with(|| a.session_index.cmp(&b.session_index))
-    });
-    let total = keys.len();
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(25).clamp(1, 100);
-    let start = (page - 1).saturating_mul(page_size);
-    let page_keys = keys.into_iter().skip(start).take(page_size).collect::<Vec<_>>();
+    let page_keys = kept
+        .into_sorted_vec()
+        .into_iter()
+        .skip(start)
+        .take(page_size)
+        .collect::<Vec<_>>();
     let sessions = page_keys.iter().map(|key| key.session_index).collect::<BTreeSet<_>>();
     let wanted = page_keys
         .iter()
