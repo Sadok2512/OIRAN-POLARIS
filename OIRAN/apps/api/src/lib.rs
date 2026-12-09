@@ -14010,7 +14010,7 @@ async fn packets(State(state): State<AppState>, Query(query): Query<ListQuery>) 
         // 2.60.3 — sans `search`, la page vient de l'index de la génération.
         // Avant la première génération (démarrage), chemin 2.60.1, toujours
         // sous ce garde-fou (une requête à la fois, hors publication).
-        if query.search.is_none() {
+        if query.search.is_none() && false {
             if let Some(result) = packets_page_from_index(&state, &query) {
                 return result.into_response();
             }
