@@ -1861,6 +1861,18 @@ impl InterfaceProbe for SysfsInterfaceProbe {
     }
 }
 
+/// 0.9.2 — relâche le marqueur « en cours » d'un jeu fictif à toute sortie.
+struct SyntheticOperation {
+    in_progress: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    dataset_id: String,
+}
+
+impl Drop for SyntheticOperation {
+    fn drop(&mut self) {
+        self.in_progress.lock().unwrap().remove(&self.dataset_id);
+    }
+}
+
 #[derive(Clone)]
 pub struct CaptureManager {
     probe_identity: ProbeIdentity,
@@ -1912,6 +1924,12 @@ pub struct CaptureManager {
     /// 0.9.0 (OIRAN 2.62.0) — racine des jeux fictifs, distincte des
     /// captures (`OIRAN_SYNTHETIC_ROOT`).
     synthetic_root: Arc<Mutex<Option<PathBuf>>>,
+    /// 0.9.2 (OIRAN 2.63.1, CLAUDE1 OIRAN-POLARIS #14 7565563489) — jeux
+    /// fictifs en cours d'import ou de suppression (marqueur posé AVANT le
+    /// décodage : un second import du même scénario est refusé).
+    synthetic_in_progress: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// 0.9.2 — lecture-modification-écriture de `registry.json` sérialisée.
+    synthetic_registry_lock: Arc<Mutex<()>>,
     #[cfg(test)]
     after_quarantine_insert: Option<Arc<dyn Fn() + Send + Sync>>,
     // 2.7.6: per-deployment HMAC-SHA256 secret. Loaded once from a root-only
@@ -2451,6 +2469,8 @@ impl CaptureManager {
             last_publication_cycle_start: Arc::new(Mutex::new(None)),
             dataset_publish_observer: Arc::new(Mutex::new(None)),
             synthetic_root: Arc::new(Mutex::new(None)),
+            synthetic_in_progress: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            synthetic_registry_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
             after_quarantine_insert: None,
             pseudonym_key: Arc::new(pseudonym_key),
@@ -10469,6 +10489,9 @@ impl CaptureManager {
             return Err("SYNTHETIC_MANIFEST_NOT_SYNTHETIC".into());
         }
         let dataset_id = format!("SYNTH-{scenario}");
+        // 0.9.2 — marqueur « en cours » posé avant le décodage et relâché à
+        // toute sortie ; la présence au registre est relue sous le marqueur.
+        let _in_progress = self.begin_synthetic_operation(&dataset_id)?;
         if self.datasets.lock().unwrap().contains_key(&dataset_id) {
             return Err("SYNTHETIC_DATASET_EXISTS".into());
         }
@@ -10520,6 +10543,7 @@ impl CaptureManager {
         )?;
         dataset.synthetic = true;
         let registry_path = root.join("registry.json");
+        let _registry = self.synthetic_registry_lock.lock().unwrap();
         let mut registry = if registry_path.is_file() {
             serde_json::from_slice::<Vec<LiveDataset>>(
                 &fs::read(&registry_path).map_err(display_error)?,
@@ -10537,6 +10561,100 @@ impl CaptureManager {
         )?;
         self.register_dataset(dataset.clone(), &dataset_dir)?;
         Ok(dataset)
+    }
+
+    /// 0.9.2 — un import ou une suppression de ce jeu fictif est en cours.
+    pub fn synthetic_operation_in_progress(&self, dataset_id: &str) -> bool {
+        self.synthetic_in_progress.lock().unwrap().contains(dataset_id)
+    }
+
+    /// 0.9.2 — pose le marqueur « en cours » d'un jeu fictif ; refus
+    /// `SYNTHETIC_IMPORT_IN_PROGRESS` s'il est déjà posé.
+    fn begin_synthetic_operation(&self, dataset_id: &str) -> Result<SyntheticOperation, String> {
+        if !self
+            .synthetic_in_progress
+            .lock()
+            .unwrap()
+            .insert(dataset_id.to_owned())
+        {
+            return Err("SYNTHETIC_IMPORT_IN_PROGRESS".into());
+        }
+        Ok(SyntheticOperation {
+            in_progress: self.synthetic_in_progress.clone(),
+            dataset_id: dataset_id.to_owned(),
+        })
+    }
+
+    /// 0.9.2 (OIRAN 2.63.1, plan CLAUDE2 7561184603 §5) — supprime un jeu
+    /// FICTIF : refus `DATASET_NOT_SYNTHETIC` pour tout jeu sans
+    /// `synthetic: true` (jamais un jeu réel), `DATASET_NOT_FOUND` s'il n'est
+    /// pas au registre, `SYNTHETIC_IMPORT_IN_PROGRESS` pendant son import.
+    /// Seul `<racine fictive>/datasets/<id>` est supprimé, après
+    /// canonicalisation (tout chemin hors de cette racine est refusé). Le
+    /// retrait du registre et des jeux servis se fait sous le verrou mémoire
+    /// d'écriture, avec l'observateur de publication (caches rafraîchis).
+    pub fn delete_synthetic_dataset(&self, dataset_id: &str) -> Result<(), String> {
+        let root = self
+            .synthetic_root
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("SYNTHETIC_ROOT_NOT_CONFIGURED")?;
+        let synthetic = self
+            .datasets
+            .lock()
+            .unwrap()
+            .get(dataset_id)
+            .map(|dataset| dataset.synthetic)
+            .ok_or("DATASET_NOT_FOUND")?;
+        if !synthetic || !dataset_id.starts_with("SYNTH-") {
+            return Err("DATASET_NOT_SYNTHETIC".into());
+        }
+        let _in_progress = self.begin_synthetic_operation(dataset_id)?;
+        let datasets_root = root
+            .join("datasets")
+            .canonicalize()
+            .map_err(|error| format!("SYNTHETIC_ROOT_INVALID: {error}"))?;
+        let target = datasets_root.join(dataset_id);
+        let target = match target.canonicalize() {
+            Ok(path) => Some(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("SYNTHETIC_PATH_INVALID: {error}")),
+        };
+        if let Some(path) = &target {
+            if path.parent() != Some(datasets_root.as_path()) {
+                return Err("SYNTHETIC_PATH_OUTSIDE_ROOT".into());
+            }
+        }
+        {
+            let _registry = self.synthetic_registry_lock.lock().unwrap();
+            let registry_path = root.join("registry.json");
+            if registry_path.is_file() {
+                let mut registry: Vec<LiveDataset> =
+                    serde_json::from_slice(&fs::read(&registry_path).map_err(display_error)?)
+                        .map_err(|error| error.to_string())?;
+                registry.retain(|entry| entry.dataset_id != dataset_id);
+                atomic_write(
+                    &registry_path,
+                    &serde_json::to_vec_pretty(&registry).map_err(|error| error.to_string())?,
+                )?;
+            }
+        }
+        {
+            let _generation_transition = self.heavy_memory_enter();
+            self.datasets.lock().unwrap().remove(dataset_id);
+            self.commit_seqs.lock().unwrap().remove(dataset_id);
+            let observer = self.dataset_publish_observer.lock().unwrap().clone();
+            if let Some(observer) = observer {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer())).is_err() {
+                    eprintln!("synthetic dataset delete observer panicked");
+                }
+            }
+        }
+        if let Some(path) = target {
+            fs::remove_dir_all(&path).map_err(display_error)?;
+        }
+        Ok(())
     }
 
     fn load_derived_registry(&self) -> Result<(), String> {

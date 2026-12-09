@@ -1433,7 +1433,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
             get(lte_evidence_callflow),
         )
         .route("/lte/evidence/:run_id/exports", post(export_lte_evidence))
-        .route("/datasets/:id", get(dataset))
+        .route("/datasets/:id", get(dataset).delete(delete_synthetic_dataset))
         .route("/datasets/:id/sessions", get(dataset_sessions))
         .route("/ues", get(ues))
         .route("/ues/:id", get(ue))
@@ -5116,6 +5116,13 @@ async fn import_synthetic_dataset(
                 })),
             )
                 .into_response(),
+            // 2.63.1 (CLAUDE1 OIRAN-POLARIS #14 7565563489) — un import du même
+            // scénario est déjà en cours (requête expirée côté client).
+            Err(error) if error == "SYNTHETIC_IMPORT_IN_PROGRESS" => api_error(
+                StatusCode::CONFLICT,
+                "SYNTHETIC_IMPORT_IN_PROGRESS",
+                "an import of this scenario is already running; check /datasets?include_synthetic=true",
+            ),
             Err(error) if error.starts_with("SYNTHETIC_IMPORT_REJECTED") => api_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "SYNTHETIC_IMPORT_REJECTED",
@@ -5134,6 +5141,52 @@ async fn import_synthetic_dataset(
             StatusCode::INTERNAL_SERVER_ERROR,
             "SYNTHETIC_IMPORT_TASK_FAILED",
             "synthetic import failed",
+        )
+    })
+}
+
+/// 2.63.1 (plan CLAUDE2 7561184603 §5) — supprime un jeu FICTIF
+/// (opérateur + CSRF). 409 `DATASET_NOT_SYNTHETIC` pour tout jeu réel (rien
+/// n'est touché), 404 s'il est inconnu, 409 `SYNTHETIC_IMPORT_IN_PROGRESS`
+/// pendant son import. Pas de verrou ici : `delete_synthetic_dataset` prend
+/// lui-même le verrou mémoire d'écriture (RwLock non réentrant, 2.62.0-r1).
+async fn delete_synthetic_dataset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    tokio::task::spawn_blocking(move || {
+        match state.inner.capture_manager.delete_synthetic_dataset(&id) {
+            Ok(()) => ok(json!({"dataset_id": id, "deleted": true})).into_response(),
+            Err(error) if error == "DATASET_NOT_FOUND" => {
+                api_error(StatusCode::NOT_FOUND, "DATASET_NOT_FOUND", "unknown dataset id")
+            }
+            Err(error) if error == "DATASET_NOT_SYNTHETIC" => api_error(
+                StatusCode::CONFLICT,
+                "DATASET_NOT_SYNTHETIC",
+                "only synthetic datasets can be deleted",
+            ),
+            Err(error) if error == "SYNTHETIC_IMPORT_IN_PROGRESS" => api_error(
+                StatusCode::CONFLICT,
+                "SYNTHETIC_IMPORT_IN_PROGRESS",
+                "this synthetic dataset is being imported or deleted",
+            ),
+            Err(error) => api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SYNTHETIC_DELETE_FAILED",
+                &error,
+            ),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "SYNTHETIC_DELETE_TASK_FAILED",
+            "synthetic delete failed",
         )
     })
 }
@@ -32574,6 +32627,151 @@ mod tests {
             state.inner.capture_manager.heavy_memory_try_enter_exclusive().is_some(),
             "the memory lock is free after the import"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.63.1 (plan CLAUDE2 7561184603 §5 ; CLAUDE1 OIRAN-POLARIS #14
+    /// 7565563489) — par le VRAI routeur : `DELETE /datasets/<réel>` → 409
+    /// `DATASET_NOT_SYNTHETIC`, le jeu réel reste servi et son répertoire
+    /// intact ; pendant qu'un import attend le verrou de publication, un
+    /// second import du même scénario → 409 `SYNTHETIC_IMPORT_IN_PROGRESS` ;
+    /// ensuite `DELETE` du jeu fictif → 200, retiré du registre, des jeux
+    /// servis et du disque ; `/health` répond et le verrou est libre.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_synthetic_dataset_is_deleted_and_a_running_import_is_not_doubled_2_63_1() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "synthetic-delete-2-63-1");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        config.capture_root = temporary_directory("synthetic-delete-2-63-1");
+        let (capture_id, real_id, session_id) = ("capture-real", "dataset-real", "5g-real-session");
+        let base = config.capture_root.join(capture_id);
+        let real_dir = base.join("dataset");
+        fs::create_dir_all(real_dir.join("callflows")).unwrap();
+        fs::write(base.join("job.json"), serde_json::to_vec(&json!({
+            "capture_id": capture_id, "probe_id": "fixture", "name": "fixture",
+            "profile": "fixture", "interfaces": [], "state": "COMPLETED",
+            "created_epoch_ms": 0, "owner": "fixture",
+            "metrics": live_probe::CaptureMetrics::default(),
+            "output_directory": base, "dataset_id": real_id,
+            "session_ids": [session_id], "process_ids": []
+        })).unwrap()).unwrap();
+        fs::write(real_dir.join("dataset_manifest.json"), serde_json::to_vec(&json!({
+            "dataset_id": real_id, "capture_id": capture_id, "path": real_dir,
+            "event_count": 0, "session_ids": [session_id], "decode_reports": {},
+            "checksums": {}, "state": "PUBLISHED"
+        })).unwrap()).unwrap();
+        let mut flow: Value = serde_json::from_slice(&fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap()).unwrap();
+        flow["session_id"] = json!(session_id);
+        fs::write(real_dir.join("callflows").join(format!("{session_id}.json")), serde_json::to_vec(&flow).unwrap()).unwrap();
+        let state = AppState::load(config).unwrap();
+        let manager = state.inner.capture_manager.clone();
+        assert!(manager.datasets().iter().any(|dataset| dataset.dataset_id == real_id && !dataset.synthetic));
+        let root = synthetic_root_with_fixture_2_62_0("delete");
+        manager.set_synthetic_root(root.clone()).unwrap();
+        let app = router(state.clone(), None);
+        let call = |method: &str, uri: &str, body: Option<Value>| {
+            let app = app.clone();
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"))
+                .body(body.map(|value| Body::from(value.to_string())).unwrap_or_else(Body::empty))
+                .unwrap();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(60), app.oneshot(request))
+                    .await
+                    .expect("no deadlock")
+                    .unwrap()
+            }
+        };
+
+        // 1. Un jeu réel n'est jamais supprimé.
+        let refused = call("DELETE", &format!("/api/v1/datasets/{real_id}"), None).await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(refused).await["error"]["code"], "DATASET_NOT_SYNTHETIC");
+        assert!(real_dir.join("dataset_manifest.json").is_file(), "real dataset untouched on disk");
+        assert!(manager.datasets().iter().any(|dataset| dataset.dataset_id == real_id));
+        let unknown = call("DELETE", "/api/v1/datasets/SYNTH-not-present", None).await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        // 2. Un import attend le verrou de publication : un second import du
+        //    même scénario est refusé tout de suite.
+        let dataset_id = "SYNTH-5g-service-request";
+        let publication = manager.heavy_memory_enter();
+        let first = {
+            let manager = manager.clone();
+            tokio::task::spawn_blocking(move || manager.import_synthetic_dataset("5g-service-request"))
+        };
+        let started = std::time::Instant::now();
+        while !manager.synthetic_operation_in_progress(dataset_id) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "the import marks itself in progress");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let second = call("POST", "/api/v1/datasets/synthetic", Some(json!({"scenario": "5g-service-request"}))).await;
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(second).await["error"]["code"], "SYNTHETIC_IMPORT_IN_PROGRESS");
+        drop(publication);
+        let imported = tokio::time::timeout(std::time::Duration::from_secs(60), first)
+            .await
+            .expect("the first import completes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported.dataset_id, dataset_id);
+        assert!(!manager.synthetic_operation_in_progress(dataset_id), "marker released");
+
+        // 3. Le jeu fictif est supprimé : registre, jeux servis, disque.
+        let synthetic_dir = root.join("datasets").join(dataset_id);
+        assert!(synthetic_dir.is_dir());
+        let deleted = call("DELETE", &format!("/api/v1/datasets/{dataset_id}"), None).await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert!(!synthetic_dir.exists(), "synthetic directory removed");
+        assert!(manager.datasets_with_synthetic(true).iter().all(|dataset| dataset.dataset_id != dataset_id));
+        let registry: Vec<Value> = serde_json::from_slice(&fs::read(root.join("registry.json")).unwrap()).unwrap();
+        assert!(registry.iter().all(|entry| entry["dataset_id"] != dataset_id));
+        assert!(real_dir.join("dataset_manifest.json").is_file(), "real dataset still untouched");
+        assert!(manager.datasets().iter().any(|dataset| dataset.dataset_id == real_id));
+        let again = call("DELETE", &format!("/api/v1/datasets/{dataset_id}"), None).await;
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        let health = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert!(manager.heavy_memory_try_enter_exclusive().is_some(), "memory lock free");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.63.1 — sans jeton opérateur ni CSRF, `DELETE` est refusé et rien
+    /// n'est supprimé.
+    #[tokio::test]
+    async fn synthetic_delete_requires_operator_and_csrf_2_63_1() {
+        let state = operator_state();
+        let root = synthetic_root_with_fixture_2_62_0("delete-auth");
+        state.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+        let state_for_import = state.clone();
+        tokio::task::spawn_blocking(move || {
+            state_for_import.inner.capture_manager.import_synthetic_dataset("5g-service-request").unwrap()
+        })
+        .await
+        .unwrap();
+        let app = router(state.clone(), None);
+        for request in [
+            Request::builder().method("DELETE").uri("/api/v1/datasets/SYNTH-5g-service-request").body(Body::empty()).unwrap(),
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/datasets/SYNTH-5g-service-request")
+                .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(response.status() == StatusCode::FORBIDDEN || response.status() == StatusCode::UNAUTHORIZED, "{}", response.status());
+        }
+        assert!(root.join("datasets/SYNTH-5g-service-request").is_dir());
+        assert!(state.inner.capture_manager.datasets_with_synthetic(true).iter().any(|dataset| dataset.dataset_id == "SYNTH-5g-service-request"));
         let _ = fs::remove_dir_all(root);
     }
 
