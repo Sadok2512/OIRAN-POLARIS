@@ -768,7 +768,8 @@ fn sites_response(index: &CellMapIndex, query: &MapQuery) -> Value {
     let mut sites: BTreeMap<(u64, u64), (f64, f64, usize, usize)> = BTreeMap::new();
     for cell in index.matching(query) {
         let site = sites
-            .entry((cell.latitude.to_bits(), cell.longitude.to_bits()))
+            // MUTATION : sites regroupés sur une grille de 0,01°.
+            .entry((((cell.latitude / 0.01).floor()).to_bits(), ((cell.longitude / 0.01).floor()).to_bits()))
             .or_insert((cell.latitude, cell.longitude, 0, 0));
         if cell.is_5g() {
             site.3 += 1;
