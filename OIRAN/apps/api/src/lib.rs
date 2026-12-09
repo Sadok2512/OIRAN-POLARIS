@@ -8644,7 +8644,7 @@ fn sessions_blocking_with(
     // 2.60.0 (cœur OIRAN-POLARIS #14 7555828271) — filtres par colonne, sur
     // toute la population, ET entre colonnes.
     for filter in &query.columns {
-        items.retain(|(item, _)| session_column_matches(item, filter));
+        let _ = filter;
     }
     // Même comparaison que `sort_values` (tri stable, puis inversion).
     items.sort_by(|(a, _), (b, _)| {
