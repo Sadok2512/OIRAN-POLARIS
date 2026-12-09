@@ -14967,6 +14967,247 @@ mod tests {
         assert_eq!(json_body(cells).await["data"]["features"][0]["properties"]["site_type"], "Macro urbaine");
     }
 
+    /// 2.59.23 (demande Sadok, ANR2 OIRAN-POLARIS #14 7535774741) — par la
+    /// route réelle : la même ligne répétée est validée à blanc en 200
+    /// (`duplicates_ignored` = 2), importée en 201 avec UNE cellule ; la même
+    /// identité avec d'autres coordonnées est refusée en 422 `CONFLICTING_CELL`.
+    /// Avant 2.59.23 : `DUPLICATE_CELL`, validation en erreur, import refusé.
+    #[tokio::test]
+    async fn identical_rows_are_imported_once_and_conflicts_refused_2_59_23() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = test_config(&workspace, "cell-reference-dedupe-2-59-23");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let app = router(AppState::load(config).unwrap(), None);
+        let headers = cell_reference::CSV_HEADERS.join(",");
+        let row = "5G,001,01,100,22,1638407,,,7,48.1,2.1";
+        let repeated = format!("{headers}\n{row}\n{row}\n{row}\n");
+        let dry = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference?dry_run=true", repeated.clone()))
+            .await
+            .unwrap();
+        assert_eq!(dry.status(), StatusCode::OK);
+        let dry = json_body(dry).await;
+        assert_eq!(dry["data"]["errors"], json!([]));
+        assert_eq!(dry["data"]["valid_rows"], 1);
+        assert_eq!(dry["data"]["duplicates_ignored"], 2);
+        let imported = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference", repeated))
+            .await
+            .unwrap();
+        assert_eq!(imported.status(), StatusCode::CREATED);
+        let imported = json_body(imported).await;
+        assert_eq!(imported["data"]["cell_count"], 1);
+        assert_eq!(imported["data"]["duplicates_ignored"], 2);
+        let conflicting = format!("{headers}\n{row}\n5G,001,01,100,22,1638407,,,7,48.3,2.3\n");
+        let refused = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference", conflicting))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let refused = json_body(refused).await;
+        assert_eq!(refused["data"]["errors"][0]["code"], "CONFLICTING_CELL");
+        assert_eq!(refused["data"]["error_counts"]["CONFLICTING_CELL"], 1);
+    }
+
+    /// 2.59.23 (cœur OIRAN-POLARIS #14 7535847751 §2-3) — par la route réelle :
+    /// un fichier avec doublons, lignes en erreur et une identité en conflit est
+    /// refusé en 422 sans paramètre (tout ou rien), importé en 201 avec
+    /// `skip_invalid=true` : lignes valides seulement, compteurs identiques à la
+    /// validation à blanc, AUCUNE variante de l'identité en conflit servie.
+    #[tokio::test]
+    async fn skip_invalid_imports_the_valid_rows_and_no_conflicting_variant_2_59_23() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = test_config(&workspace, "cell-reference-skip-invalid-2-59-23");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let app = router(AppState::load(config).unwrap(), None);
+        let headers = format!("{},city", cell_reference::CSV_HEADERS.join(","));
+        let a = "LTE,001,01,,,,200,51208,8,48.10,2.10,Ville A";
+        let b = "5G,001,01,100,22,1638407,,,7,48.11,2.11,Ville B";
+        let x1 = "LTE,001,01,,,,201,51465,9,48.12,2.12,Ville X";
+        let x2 = "LTE,001,01,,,,201,51465,9,48.13,2.13,Ville X";
+        let csv = format!(
+            "{headers}\n{a}\n{x1}\n{a}\nLTE,001,01,,,,202\n{x2}\nLTE,001,01,,,,203,51968,0,48.14,2.14,Ville 1234567890\n{x1}\n{b}\n"
+        );
+        let dry = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference?dry_run=true", csv.clone()))
+            .await
+            .unwrap();
+        assert_eq!(dry.status(), StatusCode::OK);
+        let dry = json_body(dry).await["data"].clone();
+        let strict = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference", csv.clone()))
+            .await
+            .unwrap();
+        assert_eq!(strict.status(), StatusCode::UNPROCESSABLE_ENTITY, "without skip_invalid: all or nothing");
+        let partial = app
+            .clone()
+            .oneshot(cell_reference_request("/api/v1/cell-reference?skip_invalid=true", csv))
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), StatusCode::CREATED);
+        let partial = json_body(partial).await["data"].clone();
+        let expected = json!({"valid_rows": 2, "duplicates_ignored": 1, "rows_skipped": 2, "conflicts_excluded": 3});
+        for (field, value) in expected.as_object().unwrap() {
+            assert_eq!(&dry[field], value, "dry run {field}");
+        }
+        assert_eq!(partial["cell_count"], 2);
+        let total: u64 = ["valid_rows", "rows_skipped", "conflicts_excluded", "duplicates_ignored"]
+            .iter()
+            .map(|field| dry[*field].as_u64().unwrap_or(0))
+            .sum();
+        assert_eq!(total, 8, "every data row is counted once (CLAUDE1 7535890629)");
+        for field in ["duplicates_ignored", "rows_skipped", "conflicts_excluded"] {
+            assert_eq!(partial[field], dry[field], "import {field} = dry run");
+        }
+        assert_eq!(partial["error_counts"], dry["error_counts"]);
+        assert_eq!(dry["error_counts"]["CONFLICTING_CELL"], 1);
+        let snapshot_id = partial["snapshot_id"].as_str().unwrap().to_owned();
+        let activated = app
+            .clone()
+            .oneshot(cell_reference_request(
+                &format!("/api/v1/cell-reference/{snapshot_id}/activate"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(activated.status(), StatusCode::OK);
+        let cells = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/cell-reference/cells?bbox=2.0,48.0,2.2,48.2&zoom=16")
+                    .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cells = json_body(cells).await;
+        assert_eq!(cells["data"]["n_total_in_bbox"], 2);
+        let cities: Vec<&str> = cells["data"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|feature| feature["properties"]["city"].as_str())
+            .collect();
+        assert!(!cities.contains(&"Ville X"), "no variant of the conflicting identity is served: {cities:?}");
+    }
+
+    /// 2.59.23 (cœur 7535847751) — garde M : 1 012 001 lignes (10 000 doublons,
+    /// 1 001 identités en conflit dont une à ~1 M de lignes d'écart, 1 000
+    /// lignes en erreur ; somme des comptes = lignes de données) importées en
+    /// `skip_invalid` (deux passes) par la route réelle, mesurées dans un
+    /// PROCESSUS SÉPARÉ : 201, comptes exacts, incrément `VmHWM` ≤ 300 Mo.
+    #[test]
+    fn a_million_row_skip_invalid_import_stays_under_300_mb_2_59_23() {
+        const LIMIT: u64 = 300 * 1024 * 1024;
+        const ROWS: u64 = 1_000_000;
+        if std::env::var_os("OIRAN_CELL_SKIP_MEMORY_CHILD").is_some() {
+            let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let mut config = test_config(&workspace, "cell-reference-skip-memory-2-59-23");
+            config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+            let app = router(AppState::load(config).unwrap(), None);
+            let mut csv = String::with_capacity(115 * ROWS as usize);
+            csv.push_str(&cell_reference::CSV_HEADERS.join(","));
+            csv.push_str(",height,azimuth,vendor,plaque,dor,city,site_type,arcep_category\n");
+            let row = |n: u64, azimuth: u64| {
+                format!(
+                    "LTE,001,01,,,,{},{},{},{:.5},{:.5},30.5,{},Vendor A,Plaque Nord,DOR Est,Ville {},AXE,Zone A\n",
+                    n >> 8,
+                    n,
+                    n & 0xff,
+                    42.0 + (n % 900) as f64 * 0.01,
+                    -4.0 + ((n / 900) % 1300) as f64 * 0.01,
+                    azimuth,
+                    n % 97,
+                )
+            };
+            for n in 0..ROWS {
+                let line = row(n, n % 360);
+                csv.push_str(&line);
+                if n % 100 == 0 {
+                    csv.push_str(&line);
+                }
+                if n % 1000 == 550 {
+                    csv.push_str(&row(n, (n + 1) % 360));
+                }
+                if n % 1000 == 250 {
+                    csv.push_str("LTE,001,01,,,,1\n");
+                }
+            }
+            // CLAUDE1 7535890629 : 2e variante très loin de la 1re (ligne 4).
+            csv.push_str(&row(1, 8));
+            let csv_bytes = csv.len();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let before = vm_hwm_bytes_2_59_15();
+            let started = std::time::Instant::now();
+            let (status, data) = runtime.block_on(async {
+                let response = app
+                    .oneshot(cell_reference_request("/api/v1/cell-reference?skip_invalid=true", csv))
+                    .await
+                    .unwrap();
+                let status = response.status();
+                (status, json_body(response).await["data"].clone())
+            });
+            let after = vm_hwm_bytes_2_59_15();
+            println!(
+                "skip_child csv_bytes={csv_bytes} status={} cell_count={} duplicates_ignored={} conflicts_excluded={} rows_skipped={} seconds={:.1} vmhwm_before={before} vmhwm_after={after} vmhwm_increment_bytes={}",
+                status.as_u16(),
+                data["cell_count"],
+                data["duplicates_ignored"],
+                data["conflicts_excluded"],
+                data["rows_skipped"],
+                started.elapsed().as_secs_f64(),
+                after - before
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_million_row_skip_invalid_import_stays_under_300_mb_2_59_23",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("OIRAN_CELL_SKIP_MEMORY_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .find(|line| line.contains("skip_child "))
+            .unwrap_or_else(|| panic!("child did not report: {stdout}"));
+        println!("{line}");
+        for expected in [
+            "status=201",
+            "cell_count=998999",
+            "duplicates_ignored=10000",
+            "conflicts_excluded=2002",
+            "rows_skipped=1000",
+        ] {
+            assert!(line.contains(expected), "{expected} missing: {line}");
+        }
+        // valid + skipped + conflicts + duplicates = lignes de données.
+        assert_eq!(998_999 + 1_000 + 2_002 + 10_000, ROWS + 10_000 + 1_000 + 1_000 + 1);
+        let increment: u64 = line
+            .split("vmhwm_increment_bytes=")
+            .nth(1)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(increment <= LIMIT, "skip_invalid import peak increment {increment} bytes > 300 MB ({line})");
+    }
+
     fn cell_reference_request(path: &str, csv: impl Into<Body>) -> Request<Body> {
         let csrf = sha256_hex(b"oiran-csrf-v1:test-operator-token");
         Request::builder()
