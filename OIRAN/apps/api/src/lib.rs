@@ -1472,7 +1472,6 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/exports/callflow/:id", get(export_callflow))
         // 2.59.28 (cœur OIRAN-POLARIS #14 7551227433 §2) — une ligne de
         // journal par requête sur les routes lourdes hors verrou mémoire.
-        .route_layer(from_fn(heavy_route_trace_middleware))
         .with_state(state.clone());
     let mut app = Router::new().nest("/api/v1", api).fallback(api_not_found);
     if let Some(dist) = frontend_dist {
