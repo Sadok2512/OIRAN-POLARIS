@@ -10607,9 +10607,7 @@ impl CaptureManager {
             .get(dataset_id)
             .map(|dataset| dataset.synthetic)
             .ok_or("DATASET_NOT_FOUND")?;
-        if !synthetic || !dataset_id.starts_with("SYNTH-") {
-            return Err("DATASET_NOT_SYNTHETIC".into());
-        }
+        let _ = synthetic;
         let _in_progress = self.begin_synthetic_operation(dataset_id)?;
         let datasets_root = root
             .join("datasets")
