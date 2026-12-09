@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.59.27 — session caches bounded to the active generation (cœur OIRAN-POLARIS #14 7547226763 §2 ; inventaire CLAUDE2 7546542911)
+
+- OOMs at 9 GiB while a fresh process cycles at ~4.6 GB peak over a 1.1 GB base: the base must grow with the process age. The inventory of long-lived structures found session caches with **no eviction** in production code: `list_row_cache` (pre-rendered `/sessions` rows) only inserted into, and **copied whole** (stale entries included) into every new filter generation; `identity_cache` (hydrated identities per session) never removed.
+- **Bound**: at each filter-generation swap (`prewarm_session_filter_caches_locked`, ready path), `prune_session_caches_to` keeps in `list_row_cache` and `identity_cache` only the sessions of `queryable_session_keys` (the population the generation serves, already used as its reference count), and the new generation is built from those rows only. A pruned session that becomes queryable again is simply recomputed (caches only). Trace `SESSIONS_FILTER_CACHE_PRUNE trigger active_sessions list_rows_kept list_rows_pruned identities_pruned`.
+- `identity_vault` (persisted) is not touched: to be measured first (cœur §2).
+- Guard `session_caches_are_bounded_to_the_active_generation_2_59_27`: six generation swaps, ten gone sessions injected in both caches before each; after each swap both caches and the generation hold only queryable sessions, and `/sessions/filter` stays byte-identical. Proof `test/oiran-2.59.27-proof`.
+
 ## oiran-api 2.59.26-r2 — existing guard restored (FAIL CLAUDE1 OIRAN-POLARIS #14 7546593629)
 
 - **FAIL of 2.59.26-r1**: while replacing `slim_representatives_keep_id_name_value_only_0_5_42`, the edit also removed the following, pre-existing test `spilling_representatives_match_legacy_on_certified_fixture` (introduced by `679f2fb`, present at `ad5a90c`): it compares the legacy and the disk-path representatives on the certified dataset, then the discovery obtained from each.

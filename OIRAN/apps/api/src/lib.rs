@@ -6496,6 +6496,34 @@ fn next_filter_generation(root: &FsPath, first_commit_seq: u64) -> std::io::Resu
     Ok(next)
 }
 
+/// 2.59.27 — retire de `list_row_cache` et `identity_cache` toute session
+/// absente de `active` ; rend (lignes retirées, identités retirées). Une
+/// session retirée qui redeviendrait interrogeable serait simplement
+/// recalculée : ce ne sont que des caches.
+fn prune_session_caches_to(
+    state: &AppState,
+    active: &BTreeSet<session_filters::SessionKey>,
+) -> (usize, usize) {
+    let rows = match state.inner.list_row_cache.lock() {
+        Ok(mut cache) => {
+            let before = cache.len();
+            cache.retain(|key, _| active.contains(key));
+            cache.shrink_to_fit();
+            before - cache.len()
+        }
+        Err(_) => 0,
+    };
+    let identities = match state.inner.identity_cache.lock() {
+        Ok(mut cache) => {
+            let before = cache.len();
+            cache.retain(|key, _| active.contains(key));
+            before - cache.len()
+        }
+        Err(_) => 0,
+    };
+    (rows, identities)
+}
+
 fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
     trace_session_filter_prewarm_rss(trigger, "before_heap_release");
     live_probe::release_publication_heap_pages();
@@ -6563,10 +6591,19 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
                 return;
             }
         };
+        // 2.59.27 (cœur OIRAN-POLARIS #14 7547226763 §2 ; inventaire CLAUDE2
+        // 7546542911) — les caches de session sont BORNÉS aux sessions
+        // interrogeables de la génération : à chaque bascule, `list_row_cache`
+        // et `identity_cache` oublient les sessions sorties, et la génération
+        // n'est construite qu'à partir des lignes encore valides (plus de copie
+        // complète du cache, entrées périmées comprises).
+        let active = queryable_session_keys(state);
+        let (pruned_rows, pruned_identities) = prune_session_caches_to(state, &active);
         let list_rows_map: std::collections::HashMap<(String, String), (Value, Value)> =
             match state.inner.list_row_cache.lock() {
                 Ok(cache) => cache
                     .iter()
+                    .filter(|(k, _)| active.contains(*k))
                     .map(|(k, (_sig, summary, extra))| {
                         (k.clone(), (summary.clone(), extra.clone()))
                     })
@@ -6603,7 +6640,12 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         // alors que `/health.published_session_count=325`.
         // The generation and /health.queryable_session_pair_count use the
         // same dataset/session pair population. The legacy health field counts IDs.
-        let reference_session_count = queryable_session_keys(state).len() as u64;
+        let reference_session_count = active.len() as u64;
+        eprintln!(
+            "SESSIONS_FILTER_CACHE_PRUNE trigger={trigger} active_sessions={} list_rows_kept={} list_rows_pruned={pruned_rows} identities_pruned={pruned_identities}",
+            active.len(),
+            list_rows_arc.len()
+        );
         // 2.21.92 raffinement (ordre #9 7036719807 trou 1) — règle
         // « empty_after_nonempty_unconfirmed » via la fonction pure
         // `empty_after_nonempty_decision`.
