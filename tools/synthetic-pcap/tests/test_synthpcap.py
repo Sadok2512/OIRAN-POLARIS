@@ -226,6 +226,14 @@ class Checker(unittest.TestCase):
                                                                     'internet', 5, 9)), 'IMSI outside prefix 00101'),
             'GTPv2 MSISDN': (self._s11_pcap(V2.message(32, 0, 1, V2.ie(V2.IE_MSISDN, b'\x00'))), 'MEI/MSISDN'),
             'F-TEID': (self._s11_pcap(V2.modify_bearer_request(1, 1, 5, 7, '240.0.0.1')), 'F-TEID address'),
+            # 0.5.1 (CLAUDE2 7562247538) — F-TEID V6, PAA non IPv4, IE 74, drapeau P.
+            'F-TEID V6': (self._s11_pcap(V2.message(34, 1, 1, V2.ie(V2.IE_FTEID, bytes([0x40]) + b'\x00' * 20))),
+                          'IPv6 is refused'),
+            'PAA IPv6': (self._s11_pcap(V2.message(33, 1, 1, V2.ie(V2.IE_PAA, bytes([0x02]) + b'\x00' * 17))),
+                         'PAA type other than IPv4'),
+            'IP Address': (self._s11_pcap(V2.message(34, 1, 1, V2.ie(74, bytes([240, 0, 0, 1])))),
+                           'GTPv2 IP Address'),
+            'piggyback': (self._s11_pcap(bytes([0x58]) + V2.message(32, 0, 1, b'')[1:]), 'piggybacked'),
         }
         for name, (pcap, reason) in cases.items():
             errors = check.check_pcap(pcap)

@@ -303,12 +303,23 @@ def _check_gtpv2_ies(ies: bytes, where: str, errors: list):
             _check_imsi_digits(_bcd_digits(value), where, errors)
         elif ie_type in (75, 76):
             errors.append(f'{where}: GTPv2 MEI/MSISDN is forbidden')
-        elif ie_type == 87 and value and value[0] & 0x80:
-            if not is_documentation_ip(_ip(value[5:9])):
+        elif ie_type == 87:
+            # F-TEID : IPv4 seule (drapeau V4), contrôlée ; IPv6 refusée
+            # (CLAUDE2 OIRAN-POLARIS #14 7562247538 §1).
+            if not value or value[0] & 0x40:
+                errors.append(f'{where}: F-TEID without IPv4 only (IPv6 is refused)')
+            elif not value[0] & 0x80 or len(value) < 9 or not is_documentation_ip(_ip(value[5:9])):
                 errors.append(f'{where}: F-TEID address outside RFC 5737')
-        elif ie_type == 79 and value[:1] == b'\x01':
-            if not is_documentation_ip(_ip(value[1:5])):
+        elif ie_type == 79:
+            # PAA : type 1 (IPv4) seul ; IPv6 / IPv4v6 refusés (§2).
+            if value[:1] != b'\x01' or len(value) < 5:
+                errors.append(f'{where}: PAA type other than IPv4 is refused')
+            elif not is_documentation_ip(_ip(value[1:5])):
                 errors.append(f'{where}: PAA outside RFC 5737')
+        elif ie_type == 74:
+            # IP Address : IPv4 en RFC 5737, sinon refus (§3).
+            if len(value) != 4 or not is_documentation_ip(_ip(value)):
+                errors.append(f'{where}: GTPv2 IP Address outside RFC 5737 or not IPv4')
         elif ie_type == 93:
             _check_gtpv2_ies(value, where, errors)
         off += 4 + length
@@ -317,6 +328,10 @@ def _check_gtpv2_ies(ies: bytes, where: str, errors: list):
 def _check_gtpv2(payload: bytes, where: str, errors: list):
     if len(payload) < 12 or payload[0] >> 5 != 2 or not payload[0] & 0x08:
         errors.append(f'{where}: not GTPv2-C with TEID')
+        return
+    if payload[0] & 0x10:
+        # Drapeau P : un message piggybacké suivrait la longueur (§3).
+        errors.append(f'{where}: piggybacked GTPv2 message is refused')
         return
     length = struct.unpack_from('!H', payload, 2)[0]
     _check_gtpv2_ies(payload[12:4 + length], where, errors)

@@ -1,5 +1,13 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.5.1 — contrôle GTPv2 complété (relecture CLAUDE2 OIRAN-POLARIS #14 7562247538)
+
+- **F-TEID (IE 87) :** le drapeau V6 est **refusé**, et l'IPv4 est obligatoire et contrôlée. Avant, une F-TEID V6 passait sans contrôle.
+- **PAA (IE 79) :** tout type autre que 1 (IPv4) est **refusé**. Avant, IPv6 et IPv4v6 passaient sans contrôle.
+- **IP Address (IE 74) :** l'IPv4 doit être en RFC 5737, sinon l'IE est refusé.
+- **Drapeau P (message piggybacké) :** il est refusé, puisque le message qui suivrait la longueur ne serait pas lu.
+- **Gardes :** quatre cas ajoutés à `test_lte_fiction_is_enforced`. Les 9 pcap de la graine 1 ne changent pas, car seul le contrôle a changé.
+
 ## 0.5.0 — scénarios d'échec `5g-failures` et `4g-attach-reject` (cœur OIRAN-POLARIS #14 7561091609)
 
 - **`5g-failures`** (`N2.pcap`) répartit les UE en trois groupes (`i mod 3`) :
