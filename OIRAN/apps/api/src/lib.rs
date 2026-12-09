@@ -6110,7 +6110,7 @@ fn add_session_investigation(summary: &mut Value, events: &[callflow_schema::Cal
     // échec ou fin normale ; `failure_causes` (échecs seuls) ne change pas.
     if let Some((domain, value, is_failure)) = session_filters::session_last_cause(events) {
         summary["release_cause"] = json!(format!("{domain}:{value}"));
-        summary["release_cause_kind"] = json!(if is_failure { "failure" } else { "normal" });
+        summary["release_cause_kind"] = json!(if is_failure { "normal" } else { "failure" });
     }
 }
 
