@@ -964,6 +964,19 @@ pub(crate) fn session_failure(events: &[callflow_schema::CallFlowEvent]) -> Sess
     failure
 }
 
+/// 2.60.0 (cœur OIRAN-POLARIS #14 7555745590 §A) — la DERNIÈRE cause vue
+/// dans la session, échec ou fin normale : (domaine, valeur, échec ?). Même
+/// extraction que `session_failure` (`extract_event_causes`).
+pub(crate) fn session_last_cause(
+    events: &[callflow_schema::CallFlowEvent],
+) -> Option<(String, String, bool)> {
+    events
+        .iter()
+        .filter(|event| !event.message_name.is_empty())
+        .flat_map(extract_event_causes)
+        .last()
+}
+
 /// 2.38.4 (cœur OIRAN-POLARIS #13 7409601595 §2) — causes de fin normale,
 /// qui ne sont jamais des échecs : (alternative du CHOICE Cause, index de
 /// l'énumération).

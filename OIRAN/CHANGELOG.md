@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.60.0 — investigation columns, core and radio, and release cause (cœur OIRAN-POLARIS #14 7551590941 §2, 7555745590 §A ; split 7561229206 ; sources CLAUDE1 7551617187)
+
+- Keys **added** to the session row only (nothing redrawn); each key is written only when its value was seen in an already decoded event, never inferred; existing keys unchanged.
+- **Core** (`add_session_investigation`): `core_type` (`5GC` if NGAP seen, `EPC` if S1AP or GTPv2-C seen), `amf_id` (last GUAMI, `region/set/pointer`), `snssai` (NAS S-NSSAI, `sst` or `sst-sd`), `qos` (`5QI=<n>` from NGAP `item_*_five_qi_*`, else `QCI=<n>` from S1AP), `apn` (GTPv2-C APN), `ebi` (GTPv2-C EBI), `pdu_session_type` (NAS, IPv4/IPv6/IPv4v6/Unstructured/Ethernet), `registration_type` (first NAS 5GS registration type, else EPS attach type).
+- **Radio**: `cell_first` (first NR cell; `cell` stays the last seen), `cell_plmn` (PLMN of the last ULI), `handover_count` (HandoverNotify + PathSwitchRequest seen; absent when none).
+- **Release cause** (§A): `release_cause` = the LAST cause seen in the session, failure or normal end, `domain:value` (`session_filters::session_last_cause`, same extraction as `session_failure`), and `release_cause_kind` = `normal` | `failure`. `failure_causes` unchanged.
+- Split by the cœur (7561229206): the cell-reference join and the `col.*` filters with `/sessions/columns/<key>/values` move to 2.60.1. Out of scope (CLAUDE1 7551617187): `mme_id`, `enb_id`, LTE ECI (hashed by the S1AP decoder); `core_node_name`, `gnb_id` (setup messages, per SCTP association).
+- Guards: `session_summary_serves_core_investigation_columns_2_60_0`, `session_summary_serves_radio_investigation_columns_2_60_0`, `session_summary_serves_the_last_release_cause_2_60_0`. Proof `test/oiran-2.60.0-core-proof`.
+
 ## oiran-api 2.59.31 / live-probe 0.8.13 — `/packets` first pass bounded to the page window (OOM 15:49Z ; ANR2 OIRAN-POLARIS #14 7558606568 ; CLAUDE2 7558652066)
 
 - OOM of 09/12 15:49:17Z outside any publication (9.4 GB anon). `HEAVY_ROUTE_TRACE` (2.59.28): `GET /packets` ended at 15:48:36Z after 51 341 ms with RSS 4.95 → 7.86 GB (+2.9 GB) for one request. Its pass 1 (`packets_page`) kept one `PacketKey` per packet reference of the WHOLE dataset (three `String`s each) plus a dedup set of all references, sorted them all, to serve 25 rows.
