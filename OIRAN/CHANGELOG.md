@@ -1,5 +1,11 @@
 # Changelog
 
+## docs/polaris v1 — pages « Procédures » et « Décodeurs et couverture » (cœur OIRAN-POLARIS #14 7566221809, 7566279171)
+
+- `OIRAN/docs/polaris/procedures.md` : une fiche par procédure du registre (`ProcedureKind`), avec ancres explicites (`#registration`, `#service-request`, `#pdu-session`, `#attach`, `#handover-nr`, `#handover-lte`, …) ; pour chacune, l'ouverture, la réussite, l'échec et l'appariement, avec le fichier:ligne de `procedure_kpis.rs` (`build_ledger`, `a13bc7e`) ; puis les libérations et les huit limites connues (cœur 7566203475, vérifiées par CLAUDE1 en 7566312158).
+- `OIRAN/docs/polaris/decodeurs.md` : une ancre par décodeur (`#ngap`, `#s1ap`, `#nas-5gs`, `#nas-eps`, `#gtpv2-c`, `#gtp-u`, `#pfcp`, `#diameter`, `#sbi`, `#sip-sdp`, `#rtp`) et `#manques` ; interfaces, messages et attributs nommés, avec la table du code qui fait foi (inventaire CLAUDE1 7565953235).
+- Markdown seulement : aucun code, aucune IP, aucune identité.
+
 ## oiran-api 2.62.0-r1 — no deadlock on the synthetic import route (FAIL CLAUDE1 OIRAN-POLARIS #14 7562550029)
 
 - `POST /datasets/synthetic` took the memory write lock (`heavy_memory_enter`) and then `publish_events_to_dataset_dir`, reached through `process_capture_into`, took it again on the same thread: `std::sync::RwLock` is not reentrant, so the first import on the lab would block forever while holding the write lock. The guard called the manager directly and never ran that path. The route no longer takes the lock (the publication takes it for the heavy phase, as for a real capture). Same Cargo version, by precedent.
