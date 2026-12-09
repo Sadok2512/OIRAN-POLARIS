@@ -792,7 +792,7 @@ impl ProtocolTreeBuilder {
             let seen = self.message_counts.keys().any(|(_, observed_protocol, observed)| {
                 observed_protocol == protocol && observed.split(" · ").any(|part| part == message)
             });
-            if seen {
+            if seen || true {
                 continue;
             }
             by_interface
