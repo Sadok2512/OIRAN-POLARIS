@@ -5796,6 +5796,18 @@ fn add_session_cell(summary: &mut Value, events: &[callflow_schema::CallFlowEven
     }
 }
 
+/// 2.60.0 (preuve) — souches : ni colonnes d'investigation, ni jointure,
+/// ni filtre de colonne.
+fn add_session_investigation(_summary: &mut Value, _events: &[callflow_schema::CallFlowEvent]) {}
+
+fn refresh_session_cell_reference_join(_state: &AppState) {}
+
+const SESSION_FILTER_COLUMNS: &[&str] = &["technology"];
+
+fn session_column_values(_row: &Value, _key: &str) -> Vec<String> {
+    Vec::new()
+}
+
 fn session_summary(state: &AppState, flow: &CallFlow) -> Value {
     let (parsed_ue, parsed_pdu) = parse_session_identity(&flow.session_id);
     let is_lte = flow.technology == "LTE";
@@ -31028,6 +31040,357 @@ mod tests {
         let summary = session_summary(&fixture, &bare);
         assert!(summary.get("cell").is_none());
         assert!(summary.get("cell_scope").is_none());
+    }
+
+    /// 2.60.0 — clés que le lot A peut ajouter à une ligne de session.
+    const INVESTIGATION_KEYS_2_60_0: [&str; 13] = [
+        "core_type", "amf_id", "snssai", "qos", "apn", "ebi", "pdu_session_type",
+        "registration_type", "cell_first", "cell_plmn", "handover_count",
+        "release_cause", "release_cause_kind",
+    ];
+
+    fn ie_event_2_60_0(
+        template: &callflow_schema::CallFlowEvent,
+        protocol: &str,
+        message: &str,
+        ies: Value,
+    ) -> callflow_schema::CallFlowEvent {
+        let mut event = template.clone();
+        event.protocol = protocol.into();
+        event.message_name = message.into();
+        event.decoded_ie_tree = ies;
+        event
+    }
+
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7551590941 §2, groupe CŒUR) — les
+    /// colonnes cœur viennent des IE déjà décodées, telles que vues ; sans
+    /// ces IE, aucune clé ; et les clés existantes ne changent pas.
+    #[test]
+    fn session_summary_serves_core_investigation_columns_2_60_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        flow.events.push(ie_event_2_60_0(&template, "NGAP", "InitialContextSetupRequest", json!([
+            {"name": "GUAMI", "value": "plmn=001-01,amf_region=202,amf_set_id=1,amf_pointer=0"},
+            {"name": "PDUSessionResourceSetupListCxtReq",
+             "value": "item_0_pdu_session_id=1,item_0_qfi_0=1,item_0_five_qi_0=9"},
+        ])));
+        flow.events.push(ie_event_2_60_0(&template, "NAS-5GS", "Registration Request", json!([
+            {"name": "5GS registration type / ngKSI", "value": "registration_type=1,ngksi=0"},
+        ])));
+        flow.events.push(ie_event_2_60_0(&template, "NAS-5GS", "PDU Session Establishment Accept", json!([
+            {"name": "Selected SSC mode / PDU session type", "value": "ssc_mode=1,pdu_session_type=3"},
+            {"name": "S-NSSAI", "value": "sst=1,sd=010203"},
+        ])));
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["core_type"], "5GC");
+        assert_eq!(summary["amf_id"], "202/1/0");
+        assert_eq!(summary["snssai"], "1-010203");
+        assert_eq!(summary["qos"], "5QI=9");
+        assert_eq!(summary["pdu_session_type"], "IPv4v6");
+        assert_eq!(summary["registration_type"], "initial");
+
+        // LTE : APN, EBI, QCI tels que décodés (GTPv2-C, S1AP).
+        let lte = vec![
+            ie_event_2_60_0(&template, "GTPv2-C", "CreateSessionRequest", json!([
+                {"name": "APN", "value": "apn=internet"},
+                {"name": "EBI", "value": "ebi=5"},
+            ])),
+            ie_event_2_60_0(&template, "S1AP", "InitialContextSetupRequest", json!([
+                {"name": "E-RABToBeSetupListCtxtSUReq", "value": "item_0_e_rab_id=5,qci=8"},
+            ])),
+        ];
+        let mut lte_summary = json!({});
+        add_session_investigation(&mut lte_summary, &lte);
+        assert_eq!(lte_summary["core_type"], "EPC");
+        assert_eq!(lte_summary["apn"], "internet");
+        assert_eq!(lte_summary["ebi"], "5");
+        assert_eq!(lte_summary["qos"], "QCI=8");
+
+        // Sans IE : aucune clé inventée.
+        let mut bare = json!({});
+        let mut empty = flow.events.clone();
+        for event in empty.iter_mut() {
+            event.decoded_ie_tree = json!([]);
+            event.protocol = "PFCP".into();
+            event.message_name = "PFCP Heartbeat".into();
+        }
+        add_session_investigation(&mut bare, &empty);
+        assert_eq!(bare, json!({}), "no key without a seen value");
+
+        // Les clés existantes restent identiques : le lot n'ajoute que des clés.
+        let mut base = summary.clone();
+        for key in INVESTIGATION_KEYS_2_60_0 {
+            base.as_object_mut().unwrap().remove(key);
+        }
+        let mut again = base.clone();
+        add_session_investigation(&mut again, &flow.events);
+        for (key, value) in base.as_object().unwrap() {
+            assert_eq!(&again[key], value, "existing key {key} changed");
+        }
+        for key in again.as_object().unwrap().keys() {
+            assert!(
+                base.get(key).is_some() || INVESTIGATION_KEYS_2_60_0.contains(&key.as_str()),
+                "unexpected key {key}"
+            );
+        }
+    }
+
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7555745590 §A) — `release_cause` est la
+    /// DERNIÈRE cause vue, échec ou fin normale, avec son genre ;
+    /// `failure_causes` garde les seuls échecs.
+    #[test]
+    fn session_summary_serves_the_last_release_cause_2_60_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        let mut failed = ie_event_2_60_0(&template, "NGAP", "UEContextReleaseRequest", json!([
+            {"name": "Cause", "value": "cause_category=radio_network,cause_value=0"},
+        ]));
+        failed.interface = "N2".into();
+        let mut normal = ie_event_2_60_0(&template, "NGAP", "UEContextReleaseCommand", json!([
+            {"name": "Cause", "value": "cause_category=nas,cause_value=0"},
+        ]));
+        normal.interface = "N2".into();
+        flow.events.push(failed.clone());
+        flow.events.push(normal);
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["release_cause"], "NGAP:cause_category=nas,cause_value=0");
+        assert_eq!(summary["release_cause_kind"], "normal");
+        let failures = summary["failure_causes"].to_string();
+        assert!(failures.contains("radio_network"), "failure_causes keeps the failure: {failures}");
+        assert!(!failures.contains("cause_category=nas"), "normal end stays out of failure_causes");
+        // La dernière cause est un échec : genre `failure`.
+        flow.events.push(failed);
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["release_cause_kind"], "failure");
+    }
+
+    fn all_session_rows_2_60_0(state: &AppState) -> Vec<Value> {
+        let mut query = ListQuery::default();
+        query.page_size = Some(100);
+        let page = sessions_blocking(state, &query).unwrap();
+        page["data"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// 2.60.0 (cœur OIRAN-POLARIS #14 7555828271) — `col.<clé>=<valeur>`
+    /// garde exactement les sessions qui ont cette valeur, sur toute la
+    /// population ; deux colonnes donnent l'intersection ; `~=` contient,
+    /// sans casse ; sans `col.`, la page est inchangée.
+    #[tokio::test]
+    async fn session_column_filters_select_on_the_whole_population_2_60_0() {
+        let state = state();
+        let rows = all_session_rows_2_60_0(&state);
+        assert!(rows.len() >= 2, "fixture needs several sessions");
+        // Une colonne et une valeur que certaines lignes ont, pas toutes.
+        let (key, value) = SESSION_FILTER_COLUMNS
+            .iter()
+            .find_map(|key| {
+                let values: Vec<Vec<String>> =
+                    rows.iter().map(|row| session_column_values(row, key)).collect();
+                values.iter().flatten().find(|candidate| {
+                    let with = values.iter().filter(|v| v.contains(candidate)).count();
+                    with > 0 && with < rows.len()
+                }).map(|candidate| (key.to_string(), candidate.clone()))
+            })
+            .expect("a discriminating column in the fixture");
+        let expected = rows
+            .iter()
+            .filter(|row| session_column_values(row, &key).contains(&value))
+            .count();
+        let app = router(state.clone(), None);
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                (response.status(), json_body(response).await)
+            }
+        };
+        let encode = |text: &str| -> String {
+            text.bytes().map(|byte| format!("%{byte:02X}")).collect()
+        };
+        let (status, filtered) = get(format!(
+            "/api/v1/sessions?page_size=100&col.{key}={}",
+            encode(&value)
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(filtered["meta"]["total"], expected, "{key}={value}");
+        for row in filtered["data"].as_array().unwrap() {
+            assert!(session_column_values(row, &key).contains(&value));
+        }
+        // Deux colonnes : l'intersection.
+        let other = SESSION_FILTER_COLUMNS
+            .iter()
+            .find(|other| **other != key && rows.iter().any(|row| !session_column_values(row, other).is_empty()))
+            .unwrap();
+        let other_value = rows
+            .iter()
+            .filter(|row| session_column_values(row, &key).contains(&value))
+            .find_map(|row| session_column_values(row, other).into_iter().next())
+            .unwrap_or_else(|| "absent-value".into());
+        let both = rows
+            .iter()
+            .filter(|row| {
+                session_column_values(row, &key).contains(&value)
+                    && session_column_values(row, other).contains(&other_value)
+            })
+            .count();
+        let (_, intersected) = get(format!(
+            "/api/v1/sessions?page_size=100&col.{key}={}&col.{other}={}",
+            encode(&value),
+            encode(&other_value)
+        ))
+        .await;
+        assert_eq!(intersected["meta"]["total"], both);
+        // « contient », insensible à la casse.
+        let fragment: String = value.chars().take(3).collect::<String>().to_uppercase();
+        let contains = rows
+            .iter()
+            .filter(|row| {
+                session_column_values(row, &key)
+                    .iter()
+                    .any(|v| v.to_lowercase().contains(&fragment.to_lowercase()))
+            })
+            .count();
+        let (_, partial) = get(format!(
+            "/api/v1/sessions?page_size=100&col.{key}~={}",
+            encode(&fragment)
+        ))
+        .await;
+        assert_eq!(partial["meta"]["total"], contains);
+        // Sans `col.` : la page d'avant.
+        let (_, plain) = get("/api/v1/sessions?page_size=100".into()).await;
+        assert_eq!(plain["meta"]["total"], rows.len());
+    }
+
+    /// 2.60.0 — clé inconnue : 400 `UNKNOWN_COLUMN` ; identité : renvoi au
+    /// filtre d'identité de `/sessions/filter`, jamais une liste.
+    #[tokio::test]
+    async fn session_column_filters_refuse_unknown_and_identity_columns_2_60_0() {
+        let app = router(state(), None);
+        for (uri, code) in [
+            ("/api/v1/sessions?col.not_a_column=x", "UNKNOWN_COLUMN"),
+            ("/api/v1/sessions?col.imsi=001", "IDENTITY_FILTER_USES_SESSIONS_FILTER"),
+            ("/api/v1/sessions/columns/not_a_column/values", "UNKNOWN_COLUMN"),
+            ("/api/v1/sessions/columns/imei/values", "IDENTITY_FILTER_USES_SESSIONS_FILTER"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(json_body(response).await["error"]["code"], code, "{uri}");
+        }
+    }
+
+    /// 2.60.0 — `/sessions/columns/<clé>/values` : valeurs distinctes et nombre
+    /// de sessions, triées par nombre puis valeur ; aucune adresse IP ni IMEI
+    /// dans aucune colonne listable.
+    #[tokio::test]
+    async fn session_column_values_count_sessions_without_addresses_2_60_0() {
+        let state = state();
+        let rows = all_session_rows_2_60_0(&state);
+        let app = router(state.clone(), None);
+        for key in SESSION_FILTER_COLUMNS {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/sessions/columns/{key}/values?limit=50"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{key}");
+            let body = json_body(response).await;
+            let values = body["data"]["values"].as_array().unwrap().clone();
+            let mut previous: Option<(u64, String)> = None;
+            for entry in &values {
+                let value = entry["value"].as_str().unwrap().to_owned();
+                let sessions = entry["sessions"].as_u64().unwrap();
+                let expected = rows
+                    .iter()
+                    .filter(|row| session_column_values(row, key).contains(&value))
+                    .count() as u64;
+                assert_eq!(sessions, expected, "{key}={value}");
+                assert!(value.parse::<std::net::IpAddr>().is_err(), "{key}: address listed");
+                assert!(
+                    !(value.len() >= 14 && value.chars().all(|c| c.is_ascii_digit())),
+                    "{key}: IMEI-like value listed"
+                );
+                if let Some((count, name)) = &previous {
+                    assert!(
+                        *count > sessions || (*count == sessions && *name < value),
+                        "{key}: order by sessions then value"
+                    );
+                }
+                previous = Some((sessions, value));
+            }
+        }
+    }
+
+    /// 2.60.0 (groupe RADIO) — première et dernière cellule NR, PLMN de la
+    /// cellule, et nombre de handovers vus (HandoverNotify, PathSwitchRequest).
+    #[test]
+    fn session_summary_serves_radio_investigation_columns_2_60_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        flow.events.push(ie_event_2_60_0(&template, "NGAP", "HandoverNotify", json!([
+            {"name": "UserLocationInformation",
+             "value": "plmn=001-01,nr_cell_id=0x000000020,tai_plmn=001-01,tac=0x0000c8"},
+        ])));
+        flow.events.push(ie_event_2_60_0(&template, "NGAP", "PathSwitchRequest", json!([])));
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["cell_first"], "0x000000010");
+        assert_eq!(summary["cell"], "0x000000020");
+        assert_eq!(summary["cell_plmn"], "001-01");
+        assert_eq!(summary["handover_count"], 2);
+        let plain = session_summary(&fixture, flow_for(&fixture, "5g-UE-A-pdu-1").unwrap());
+        assert!(plain.get("handover_count").is_none(), "no handover seen, no key");
+    }
+
+    /// 2.60.0 (groupe RÉFÉRENTIEL) — la cellule de la ligne est jointe au
+    /// référentiel ACTIF une fois par génération : ville, plaque, DOR,
+    /// constructeur, type de site, catégorie ARCEP, hauteur, azimut. Une
+    /// cellule absente du référentiel ne reçoit aucune clé.
+    #[test]
+    fn session_rows_join_the_active_cell_reference_once_per_generation_2_60_0() {
+        let fixture = state();
+        let store = &fixture.inner.cell_reference_store;
+        let csv = "arcep_category,site_type,city,dor,plaque,vendor,azimuth,height,longitude,latitude,cell_id,eci,enb_id,nci,gnb_id_length,gnb_id,mnc,mcc,technology\n\
+                   Zone A,macro,Ville-Test,DOR Test,Plaque-T,Vendor T,120,30.5,2.1,48.1,16,,,16,22,0,01,001,5G\n";
+        let snapshot = store.import(csv.as_bytes(), "operator").unwrap();
+        store.activate(&snapshot.snapshot_id, "operator").unwrap();
+        let flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let before = session_summary(&fixture, &flow);
+        assert!(before.get("city").is_none(), "no join before the generation");
+        refresh_session_cell_reference_join(&fixture);
+        let joined = session_summary(&fixture, &flow);
+        assert_eq!(joined["city"], "Ville-Test");
+        assert_eq!(joined["plaque"], "Plaque-T");
+        assert_eq!(joined["dor"], "DOR Test");
+        assert_eq!(joined["vendor"], "Vendor T");
+        assert_eq!(joined["site_type"], "macro");
+        assert_eq!(joined["arcep_category"], "Zone A");
+        assert_eq!(joined["height"], 30.5);
+        assert_eq!(joined["azimuth"], 120);
+        // Une autre cellule (absente du référentiel) : aucune clé.
+        let mut elsewhere = flow.clone();
+        for event in elsewhere.events.iter_mut() {
+            event.decoded_ie_tree = json!([{"name": "UserLocationInformation",
+                "value": "plmn=001-01,nr_cell_id=0x000000099,tai_plmn=001-01,tac=0x0000c8"}]);
+        }
+        let other = session_summary(&fixture, &elsewhere);
+        for key in cell_reference::CELL_REFERENCE_JOIN_KEYS {
+            assert!(other.get(key).is_none(), "{key} invented for an unknown cell");
+        }
     }
 }
 
