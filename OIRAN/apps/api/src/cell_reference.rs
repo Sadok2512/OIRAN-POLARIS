@@ -1559,11 +1559,7 @@ fn scan_csv_with<R: std::io::Read>(
                 std::collections::hash_map::Entry::Occupied(mut first) => {
                     let first = first.get_mut();
                     first.rows += 1;
-                    if first.fingerprint == fingerprint {
-                        first.duplicates += 1;
-                        duplicates_ignored += 1;
-                        continue;
-                    }
+                    // MUTATION : une ligne identique devient un conflit.
                     first.conflict = true;
                     conflict_rows += 1;
                     errors.push(validation_error(
