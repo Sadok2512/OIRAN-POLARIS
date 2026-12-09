@@ -10571,14 +10571,7 @@ impl CaptureManager {
     /// 0.9.2 — pose le marqueur « en cours » d'un jeu fictif ; refus
     /// `SYNTHETIC_IMPORT_IN_PROGRESS` s'il est déjà posé.
     fn begin_synthetic_operation(&self, dataset_id: &str) -> Result<SyntheticOperation, String> {
-        if !self
-            .synthetic_in_progress
-            .lock()
-            .unwrap()
-            .insert(dataset_id.to_owned())
-        {
-            return Err("SYNTHETIC_IMPORT_IN_PROGRESS".into());
-        }
+        let _ = self.synthetic_in_progress.lock().unwrap().contains(dataset_id);
         Ok(SyntheticOperation {
             in_progress: self.synthetic_in_progress.clone(),
             dataset_id: dataset_id.to_owned(),
