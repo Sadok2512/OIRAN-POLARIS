@@ -156,6 +156,11 @@ struct Inner {
     /// (après `COMMIT_VISIBLE`). Tant qu'elle est ouverte, les routes de
     /// `COLD_WINDOW_ROUTES` prennent le verrou mémoire en lecture.
     cold_window_open: std::sync::atomic::AtomicBool,
+    /// 2.59.30 (cœur OIRAN-POLARIS #14 7555985469 §1) — catalogue par défaut
+    /// de la génération courante, construit dans le préchauffage.
+    catalog_generation: std::sync::RwLock<Option<Arc<Value>>>,
+    /// 2.59.30 — nombre de calculs complets du catalogue (garde).
+    catalog_body_builds: std::sync::atomic::AtomicUsize,
     live_traces: live_trace::LiveTraceRegistry,
     /// 2.21.78 (ordre #9 7013448739) — registre des flux SSE de débit
     /// par session. Partagé avec le lecteur unique de `live_trace`
@@ -1015,6 +1020,8 @@ impl AppState {
                 cell_reference_join: std::sync::Mutex::new(BTreeMap::new()),
                 column_values_cache: std::sync::Mutex::new(HashMap::new()),
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
+                catalog_generation: std::sync::RwLock::new(None),
+                catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters: read_time_patch_counters.clone(),
@@ -1161,6 +1168,8 @@ impl AppState {
                 cell_reference_join: std::sync::Mutex::new(BTreeMap::new()),
                 column_values_cache: std::sync::Mutex::new(HashMap::new()),
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
+                catalog_generation: std::sync::RwLock::new(None),
+                catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters,
@@ -1581,11 +1590,17 @@ static HEAVY_ROUTE_TRACE_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex
 /// 2.59.29 (cœur OIRAN-POLARIS #14 7553928707 §2) — routes qui, à froid,
 /// reconstruisent l'index des filtres ou les lignes de session hors verrou
 /// (`refresh_session_filter_index`, `live_list_row`).
+/// 2.59.29-r1 (FAIL Back100 `sessions_filter_serves_previous_generation_
+/// during_publication_2_21_85`, CLAUDE2 7555573772) — `/sessions/filter`
+/// n'y est plus : avec le préchauffage installé (production), elle ne
+/// reconstruit rien — elle sert la génération READY ou répond elle-même 503
+/// `SESSION_FILTER_CACHE_WARMING` (2.21.85).
 const COLD_WINDOW_ROUTES: &[&str] = &[
     "/sessions",
-    "/sessions/filter",
     "/sessions/catalog",
     "/sessions/available_causes",
+    // 2.60.0 — même population que `/sessions` (lignes construites à froid).
+    "/sessions/columns/:key/values",
 ];
 
 /// 2.59.29 — la fenêtre froide se ferme sur un fait observé : un
@@ -7464,6 +7479,9 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         );
     }
     if ready {
+        // 2.59.30 — le catalogue de cette génération, avant qu'elle soit
+        // annoncée prête.
+        refresh_catalog_generation(state, trigger);
         close_cold_window_after_ready(state, trigger);
     }
     eprintln!(
@@ -10169,7 +10187,7 @@ async fn sessions_catalog_param(
 
 /// 2.19.1 — query params du GET /sessions/catalog qui scopent la
 /// construction de `protocol_tree` + `network_elements`.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 struct SessionsCatalogQuery {
     #[serde(default)]
     interfaces: Option<String>,
@@ -10203,10 +10221,84 @@ fn parse_ns(opt: &Option<String>) -> Option<i128> {
 
 /// 2.19.0 (liste des filtres + colonnes) + 2.19.1 (protocol_tree +
 /// network_elements scopés par query). Lecture seule.
+/// 2.59.30 (cœur OIRAN-POLARIS #14 7555985469 §1) — `GET /sessions/catalog`
+/// prenait 38 à 43 s à chaque publication (cache invalidé par le
+/// `commit_seq`), et le client Web coupe à 60 s. Le catalogue PAR DÉFAUT
+/// (sans portée) est désormais construit une fois par génération dans le
+/// préchauffage (`refresh_catalog_generation`) ; la route le sert tel quel,
+/// y compris pendant la publication suivante. Une requête avec portée garde
+/// le calcul et le cache d'avant, hors du fil asynchrone.
 async fn sessions_catalog(
     State(state): State<AppState>,
     Query(query): Query<SessionsCatalogQuery>,
 ) -> Response {
+    tokio::task::spawn_blocking(move || {
+        if catalog_query_is_default(&query) {
+            if let Some(body) = current_generation_catalog(&state) {
+                return ok((*body).clone()).into_response();
+            }
+        }
+        ok(sessions_catalog_body(&state, &query)).into_response()
+    })
+    .await
+    .unwrap_or_else(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "CATALOG_TASK_FAILED",
+            "catalog computation failed",
+        )
+    })
+}
+
+/// 2.59.30 — portée vide : le catalogue servi par génération.
+fn catalog_query_is_default(query: &SessionsCatalogQuery) -> bool {
+    [
+        &query.interfaces,
+        &query.technologies,
+        &query.from,
+        &query.to,
+        &query.run_id,
+    ]
+    .iter()
+    .all(|value| value.as_deref().map(str::trim).unwrap_or("").is_empty())
+}
+
+fn current_generation_catalog(state: &AppState) -> Option<Arc<Value>> {
+    state
+        .inner
+        .catalog_generation
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+}
+
+/// 2.59.30 — UNE construction du catalogue par défaut par génération, dans
+/// le préchauffage (verrou d'écriture tenu). Trace
+/// `SESSIONS_CATALOG_GENERATION_READY` (durée, octets).
+fn refresh_catalog_generation(state: &AppState, trigger: &str) {
+    let started = std::time::Instant::now();
+    let body = sessions_catalog_body(state, &SessionsCatalogQuery::default());
+    let bytes = serde_json::to_vec(&body).map(|bytes| bytes.len()).unwrap_or(0);
+    if let Ok(mut slot) = state.inner.catalog_generation.write() {
+        *slot = Some(Arc::new(body));
+    }
+    eprintln!(
+        "{}",
+        json!({
+            "event": "SESSIONS_CATALOG_GENERATION_READY",
+            "trigger": trigger,
+            "build_ms": started.elapsed().as_millis(),
+            "bytes": bytes,
+        })
+    );
+}
+
+/// Le calcul du catalogue (corps inchangé depuis 2.21.11), pour une portée.
+fn sessions_catalog_body(state: &AppState, query: &SessionsCatalogQuery) -> Value {
+    state
+        .inner
+        .catalog_body_builds
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     state.refresh_session_filter_index();
     let guard = state
         .inner
@@ -10334,7 +10426,7 @@ async fn sessions_catalog(
             "run_id": query.run_id,
         }
     });
-    ok(body).into_response()
+    body
 }
 
 /// 2.19.0 — projection sur une liste d'ids : `{session_ids,
@@ -24337,6 +24429,43 @@ mod tests {
         let (status, _) = status_of_2_59_29(&app, "/api/v1/sessions?page_size=1").await;
         assert_eq!(status, StatusCode::OK, "window closed: no cold gate");
         release.send(()).unwrap();
+    }
+
+    /// 2.59.30 (cœur OIRAN-POLARIS #14 7555985469 §1) — le catalogue par
+    /// défaut est construit UNE fois par génération (préchauffage) : deux
+    /// requêtes sur la même génération ne le recalculent pas ; pendant une
+    /// publication, la génération courante est servie en moins d'une
+    /// seconde ; le contenu est celui de l'ancien calcul.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_catalog_is_served_from_the_generation_2_59_30() {
+        let state = state();
+        close_cold_window_after_ready(&state, "publication");
+        refresh_catalog_generation(&state, "publication");
+        let builds = || state.inner.catalog_body_builds.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(builds(), 1, "one build in the prewarm");
+        let app = router(state.clone(), None);
+        let get = || Request::builder().uri("/api/v1/sessions/catalog").body(Body::empty()).unwrap();
+        let first = json_body(app.clone().oneshot(get()).await.unwrap()).await;
+        let second = json_body(app.clone().oneshot(get()).await.unwrap()).await;
+        assert_eq!(builds(), 1, "no rebuild on the same generation");
+        assert_eq!(first, second);
+        // Pendant une publication : la génération courante, tout de suite.
+        let release = hold_publication_write_2_59_29(&state);
+        let started = std::time::Instant::now();
+        let during = app.clone().oneshot(get()).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(during.status(), StatusCode::OK);
+        assert!(elapsed < std::time::Duration::from_secs(1), "served in {elapsed:?}");
+        let during = json_body(during).await;
+        release.send(()).unwrap();
+        assert_eq!(during, first);
+        assert_eq!(builds(), 1);
+        // Contenu identique à l'ancien calcul (même enveloppe `ok`).
+        let legacy = json_body(
+            ok(sessions_catalog_body(&state, &SessionsCatalogQuery::default())).into_response(),
+        )
+        .await;
+        assert_eq!(first["data"], legacy["data"]);
     }
 
     /// 2.59.29 — la fenêtre ne se ferme que sur un fait observé : avec
