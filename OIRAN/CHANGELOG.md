@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.63.1-r1 — test states never load the host synthetic root (banc ANR2 OIRAN-POLARIS #14 7568218319 ; CLAUDE1 7568289432)
+
+- On the lab, `/var/lib/oiran/synthetic` exists (7 `SYNTH-*` since 2.62.0): every test `state()` loaded them through `ApiConfig::from_workspace` → `AppState::load`, so the 2.62.0/2.63.1 synthetic imports found `SYNTH-5g-service-request` already registered (5 of 7 `synthetic` tests red on the bench, green on Back100 where the directory does not exist). `test_config` now sets `synthetic_root` to an absent temporary path. **Tests only; the served code is unchanged.** Same Cargo version, by precedent.
+- Guard `test_states_never_load_the_host_synthetic_root_2_63_1`.
+
 ## oiran-api 2.63.1 / live-probe 0.9.2 — protected `DELETE` of synthetic datasets, and no doubled import (plan CLAUDE2 7561184603 §5 ; CLAUDE1 OIRAN-POLARIS #14 7565563489 ; announced as « 2.62.1 »)
 
 - `DELETE /api/v1/datasets/:id` (operator + CSRF): **409 `DATASET_NOT_SYNTHETIC`** for any dataset without `synthetic: true` (a real dataset is never touched), 404 if unknown, 409 `SYNTHETIC_IMPORT_IN_PROGRESS` while it is being imported. `CaptureManager::delete_synthetic_dataset` removes it from `registry.json` (serialised), then from the served datasets under the memory write lock with the publication observer (caches refreshed), then deletes **only** `<OIRAN_SYNTHETIC_ROOT>/datasets/<id>` after canonicalisation (any path whose parent is not that root is refused). The route takes no lock itself (non-reentrant `RwLock`, 2.62.0-r1).
