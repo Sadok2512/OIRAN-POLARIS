@@ -1,5 +1,36 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.4.0 — scénario `4g-attach-ho-detach` (cœur OIRAN-POLARIS #14 7561091609)
+
+- **Nouveau scénario `4g-attach-ho-detach`**, sur les fichiers `S1-MME.pcap` (S1AP, SCTP PPID 18) et `S11.pcap` (GTPv2-C, UDP 2123). Il commence par le S1 Setup de trois eNB, puis enchaîne pour chaque UE :
+  - **Attach :** InitialUEMessage (Attach Request + PDN Connectivity Request), Create Session Request et Response, InitialContextSetupRequest (Attach Accept + Activate Default EPS Bearer Context Request), Response, Attach Complete (+ Accept), Modify Bearer Request et Response.
+  - **Handover X2** (eNB-1 → eNB-2) : PathSwitchRequest, Modify Bearer, PathSwitchRequestAcknowledge.
+  - **Handover S1** (eNB-2 → eNB-3) : HandoverRequired, Request, RequestAcknowledge, Command, Notify, Modify Bearer, puis libération de la source (`successful-handover`). Les conteneurs transparents RRC LTE sont encodés par pycrate.
+  - **Detach à l'initiative de l'UE :** Detach Request, Delete Session Request et Response, Detach Accept, puis libération (`nas:detach`).
+- **Encodage :**
+  - NAS EPS en clair (en-tête de sécurité 0), encodé à la main et relu à l'identique par pycrate ;
+  - S1AP en APER par pycrate, depuis le module ASN.1 TS 36.413 ;
+  - GTPv2-C en TLV.
+
+  Aucune clé (`SecurityKey` nulle), ni MSISDN ni MEI.
+- **Nouveaux attendus :**
+  - `expected.s1ap_messages` et `expected.gtpv2_messages` ;
+  - `handover_count.s1` et `handover_count.x2` ;
+  - `setup_ms.attach_setup_ms` (de Attach Request à Attach Accept) et `setup_ms.create_session_ms` ;
+  - les causes S1AP.
+
+  `technology` vaut `LTE`.
+- **Contrôle `check.py`**, nouveau sur S1AP, NAS EPS et GTPv2-C. Il refuse :
+  - une adresse de transport ou un PLMN hors fiction ;
+  - un NAS protégé ;
+  - un IMSI hors `00101` (NAS EPS et IE IMSI GTPv2) ;
+  - un IMEI ou IMEISV, un MEI ou un MSISDN GTPv2 ;
+  - une F-TEID, une PAA ou une adresse PDN hors RFC 5737.
+- **Gardes :**
+  - cas du contrôle LTE ;
+  - **oracle tshark** : messages S1AP, NAS EPS et GTPv2, causes S1AP (`radioNetwork`, `nas`) égaux au manifeste, 0 paquet malformé ;
+  - une seule interface par fichier, pour les cinq interfaces.
+
 ## 0.3.0 — scénario `ims-register-call` (cœur OIRAN-POLARIS #14 7561091609)
 
 - **Nouveau scénario `ims-register-call`**, dans un seul fichier `IMS.pcap`, en SIP sur UDP 5060 et en clair, entre les UE et un P-CSCF fictif (192.0.2.50).

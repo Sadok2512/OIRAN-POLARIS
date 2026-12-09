@@ -10,10 +10,16 @@ from collections import Counter
 
 from . import nas5g as N
 from . import ngap as G
+from . import gtpv2 as V2
+from . import nas4g as E
+from . import s1ap as A
 from . import sip as SIP
 from . import userplane as U
-from .fiction import AMF_IP, GNB_IPS, GNB_N3_IPS, N6_SERVER_IP, PCSCF_IP, UPF_N3_IP, Fiction
-from .pcapw import SCTP_PORT_NGAP, SCTP_PPID_NGAP, UDP_PORT_GTPU, PcapWriter, SctpAssociation
+from .fiction import (AMF_IP, ENB_IPS, ENB_S1U_IPS, GNB_IPS, GNB_N3_IPS, MME_IP, N6_SERVER_IP, PCSCF_IP,
+                      SGW_C_IP, SGW_U_IP, UPF_N3_IP, Fiction)
+from .pcapw import SCTP_PORT_NGAP, SCTP_PPID_NGAP, SCTP_PPID_S1AP, UDP_PORT_GTPU, PcapWriter, SctpAssociation
+
+SCTP_PORT_S1AP = 36412
 
 BASE_EPOCH_US = 1_767_225_600_000_000  # 2026-01-01T00:00:00Z, fixe
 UE_SPACING_MS = 1_000
@@ -50,6 +56,9 @@ class Trace:
         self.gtpu_packets = 0
         # SIP : méthode ou code de statut -> nombre de messages écrits.
         self.sip = Counter()
+        self.s1ap = Counter()
+        self.gtpv2 = Counter()
+        self.s1_assocs = {}
         self.inner_ident = 1
 
     def writer(self, interface: str) -> PcapWriter:
@@ -72,6 +81,26 @@ class Trace:
     def next_ident(self) -> int:
         self.inner_ident += 1
         return self.inner_ident
+
+    def s1(self, t_ms: int, enb_index: int, uplink: bool, name: str, pdu: bytes, nas=(), stream=1):
+        """Un message S1AP (fichier S1-MME), eNB <-> MME, journalisé."""
+        if enb_index not in self.s1_assocs:
+            self.s1_assocs[enb_index] = SctpAssociation(ENB_IPS[enb_index], SCTP_PORT_S1AP, MME_IP, SCTP_PORT_S1AP,
+                                                        0x51000000 + enb_index)
+        src = ENB_IPS[enb_index] if uplink else MME_IP
+        self.writer('S1-MME').add_sctp(BASE_EPOCH_US + t_ms * 1000, self.s1_assocs[enb_index], src, pdu, stream,
+                                       SCTP_PPID_S1AP)
+        self.interfaces.add('S1-MME')
+        self.s1ap[name] += 1
+        for item in nas:
+            self.nas[item] += 1
+
+    def s11(self, t_ms: int, to_sgw: bool, payload: bytes):
+        """Un message GTPv2-C (fichier S11), MME <-> SGW-C, journalisé."""
+        src, dst = (MME_IP, SGW_C_IP) if to_sgw else (SGW_C_IP, MME_IP)
+        self.writer('S11').add_udp(BASE_EPOCH_US + t_ms * 1000, src, V2.UDP_PORT_GTPV2, dst, V2.UDP_PORT_GTPV2, payload)
+        self.interfaces.add('S11')
+        self.gtpv2[V2.MESSAGE_NAMES[payload[1]]] += 1
 
     def sip_message(self, t_ms: int, src: str, dst: str, payload: bytes):
         """Un message SIP sur UDP 5060 (fichier IMS), journalisé par méthode
@@ -414,9 +443,108 @@ def ims_register_call(seed: int, ues: int) -> tuple:
     return trace, expected
 
 
+LTE_EBI = 5
+LTE_QCI = 9
+LTE_APN = 'internet'
+LTE_CREATE_SESSION_MS = 20     # Create Session Request -> Response
+LTE_ATTACH_ACCEPT_MS = 50      # Attach Request -> Attach Accept
+LTE_X2_AT_MS = 2_000
+LTE_S1_AT_MS = 4_000
+LTE_DETACH_AT_MS = 8_000
+
+
+def lte_attach_ho_detach(seed: int, ues: int) -> tuple:
+    """4G : S1 Setup des trois eNB ; par UE, attach avec bearer par défaut
+    (S1AP + NAS EPS + S11 Create Session / Modify Bearer), handover X2 de
+    eNB-1 vers eNB-2 (Path Switch + Modify Bearer), handover S1 de eNB-2
+    vers eNB-3 (Required, Request, Ack, Command, Notify, Modify Bearer,
+    libération de la source), puis detach à l'initiative de l'UE (Delete
+    Session, Detach Accept, libération). Fichiers `S1-MME.pcap` et `S11.pcap`."""
+    trace = Trace(seed)
+    for enb in range(3):
+        trace.s1(enb * 5, enb, True, 'S1SetupRequest', A.s1_setup_request(enb + 1, f'SYNTH-eNB-{enb + 1}'), stream=0)
+        trace.s1(enb * 5 + 3, enb, False, 'S1SetupResponse', A.s1_setup_response(), stream=0)
+    seq = 1
+    for i in range(ues):
+        ue = _new_ue(trace, i, 0)
+        mme_id, enb_ids = 5000 + i, [100 + i, 200 + i, 300 + i]
+        eci = [((enb + 1) << 8) | 1 for enb in range(3)]
+        mme_cp, sgw_cp = 0x10000 + i, 0x20000 + i
+        sgw_u, enb_u = trace.fiction.teid(), [trace.fiction.teid() for _ in range(3)]
+        guti = E.eps_guti(A.MMEGI, A.MMEC, ue['tmsi'])
+        t = 100 + i * 10_000
+        trace.s1(t, 0, True, 'InitialUEMessage', A.initial_ue_message(enb_ids[0], E.attach_request(ue['imsi'], 1), eci[0]),
+                 nas=['Attach Request', 'PDN Connectivity Request'])
+        trace.s11(t + 10, True, V2.create_session_request(seq, ue['imsi'], mme_cp, MME_IP, LTE_APN, LTE_EBI, LTE_QCI))
+        trace.s11(t + 10 + LTE_CREATE_SESSION_MS, False,
+                  V2.create_session_response(seq, mme_cp, sgw_cp, SGW_C_IP, ue['ue_ip'], LTE_EBI, sgw_u, SGW_U_IP))
+        seq += 1
+        accept = E.attach_accept(1, E.activate_default_bearer_request(LTE_EBI, 1, LTE_APN, ue['ue_ip'], LTE_QCI), guti)
+        trace.s1(t + LTE_ATTACH_ACCEPT_MS, 0, False, 'InitialContextSetupRequest',
+                 A.initial_context_setup_request(mme_id, enb_ids[0], LTE_EBI, LTE_QCI, SGW_U_IP, sgw_u, accept),
+                 nas=['Attach Accept', 'Activate Default EPS Bearer Context Request'])
+        trace.s1(t + 70, 0, True, 'InitialContextSetupResponse',
+                 A.initial_context_setup_response(mme_id, enb_ids[0], LTE_EBI, ENB_S1U_IPS[0], enb_u[0]))
+        trace.s1(t + 80, 0, True, 'UplinkNASTransport',
+                 A.uplink_nas_transport(mme_id, enb_ids[0], E.attach_complete(LTE_EBI), eci[0]),
+                 nas=['Attach Complete', 'Activate Default EPS Bearer Context Accept'])
+        trace.s11(t + 85, True, V2.modify_bearer_request(seq, sgw_cp, LTE_EBI, enb_u[0], ENB_S1U_IPS[0]))
+        trace.s11(t + 95, False, V2.modify_bearer_response(seq, mme_cp, LTE_EBI))
+        seq += 1
+        # Handover X2 : eNB-1 -> eNB-2, puis bascule du chemin S1-U.
+        h = t + LTE_X2_AT_MS
+        trace.s1(h, 1, True, 'PathSwitchRequest',
+                 A.path_switch_request(enb_ids[1], mme_id, LTE_EBI, ENB_S1U_IPS[1], enb_u[1], eci[1]))
+        trace.s11(h + 10, True, V2.modify_bearer_request(seq, sgw_cp, LTE_EBI, enb_u[1], ENB_S1U_IPS[1]))
+        trace.s11(h + 20, False, V2.modify_bearer_response(seq, mme_cp, LTE_EBI))
+        seq += 1
+        trace.s1(h + 30, 1, False, 'PathSwitchRequestAcknowledge', A.path_switch_request_acknowledge(mme_id, enb_ids[1]))
+        # Handover S1 : eNB-2 -> eNB-3.
+        h = t + LTE_S1_AT_MS
+        trace.s1(h, 1, True, 'HandoverRequired', A.handover_required(mme_id, enb_ids[1], 3, eci[1], eci[2]))
+        trace.s1(h + 10, 2, False, 'HandoverRequest', A.handover_request(mme_id, LTE_EBI, LTE_QCI, SGW_U_IP, sgw_u, eci[1], eci[2]))
+        trace.s1(h + 25, 2, True, 'HandoverRequestAcknowledge',
+                 A.handover_request_acknowledge(mme_id, enb_ids[2], LTE_EBI, ENB_S1U_IPS[2], enb_u[2]))
+        trace.s1(h + 35, 1, False, 'HandoverCommand', A.handover_command(mme_id, enb_ids[1]))
+        trace.s1(h + 70, 2, True, 'HandoverNotify', A.handover_notify(mme_id, enb_ids[2], eci[2]))
+        trace.s11(h + 75, True, V2.modify_bearer_request(seq, sgw_cp, LTE_EBI, enb_u[2], ENB_S1U_IPS[2]))
+        trace.s11(h + 85, False, V2.modify_bearer_response(seq, mme_cp, LTE_EBI))
+        seq += 1
+        trace.s1(h + 90, 1, False, 'UEContextReleaseCommand',
+                 A.ue_context_release_command(mme_id, enb_ids[1], ('radioNetwork', 'successful-handover')))
+        trace.s1(h + 95, 1, True, 'UEContextReleaseComplete', A.ue_context_release_complete(mme_id, enb_ids[1]))
+        # Detach à l'initiative de l'UE sur eNB-3.
+        d = t + LTE_DETACH_AT_MS
+        trace.s1(d, 2, True, 'UplinkNASTransport',
+                 A.uplink_nas_transport(mme_id, enb_ids[2], E.detach_request_mo(guti), eci[2]), nas=['Detach Request'])
+        trace.s11(d + 10, True, V2.delete_session_request(seq, sgw_cp, LTE_EBI))
+        trace.s11(d + 25, False, V2.delete_session_response(seq, mme_cp))
+        seq += 1
+        trace.s1(d + 30, 2, False, 'DownlinkNASTransport',
+                 A.downlink_nas_transport(mme_id, enb_ids[2], E.detach_accept()), nas=['Detach Accept'])
+        trace.s1(d + 40, 2, False, 'UEContextReleaseCommand',
+                 A.ue_context_release_command(mme_id, enb_ids[2], ('nas', 'detach')))
+        trace.s1(d + 45, 2, True, 'UEContextReleaseComplete', A.ue_context_release_complete(mme_id, enb_ids[2]))
+    expected = {
+        'ue_count': ues,
+        'procedures': {'attach': ues, 'default_bearer': ues, 'handover_x2': ues, 'handover_s1': ues,
+                       'detach': ues},
+        'results': {'success': ues, 'failure': 0},
+        'causes': [
+            {'domain': 'S1AP', 'kind': 'radioNetwork', 'value': 'handover-desirable-for-radio-reason',
+             'count': 2 * ues},
+            {'domain': 'S1AP', 'kind': 'radioNetwork', 'value': 'successful-handover', 'count': ues},
+            {'domain': 'S1AP', 'kind': 'nas', 'value': 'detach', 'count': ues}],
+        'setup_ms': {'attach_setup_ms': LTE_ATTACH_ACCEPT_MS, 'create_session_ms': LTE_CREATE_SESSION_MS},
+        'handover_count': {'n2': 0, 'xn': 0, 's1': ues, 'x2': ues},
+    }
+    return trace, expected
+
+
 SCENARIOS = {
     '5g-service-request': service_request,
     '5g-handover-n2': handover_n2,
     'n6-traffic': n6_traffic,
     'ims-register-call': ims_register_call,
+    '4g-attach-ho-detach': lte_attach_ho_detach,
 }

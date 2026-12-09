@@ -6,7 +6,7 @@ import hashlib
 
 from .scenarios import BASE_EPOCH_US
 
-GENERATOR_VERSION = '0.3.0'
+GENERATOR_VERSION = '0.4.0'
 SCHEMA_ID = 'urn:oiran:synthetic-scenario-manifest:1.0.0'
 
 
@@ -31,8 +31,8 @@ def build(scenario_id: str, seed: int, files: dict, trace, expected: dict) -> di
         'pdu_session_success_rate': _rate(procedures.get('pdu_session_establishment', 0), ues),
         'service_request_success_rate': _rate(procedures.get('service_request', 0),
                                               procedures.get('service_request', 0)),
-        'handover_success_rate': _rate(expected['handover_count']['n2'] + expected['handover_count']['xn'],
-                                       expected['handover_count']['n2'] + expected['handover_count']['xn']),
+        'handover_success_rate': _rate(sum(expected['handover_count'].values()),
+                                       sum(expected['handover_count'].values())),
         'mean_registration_setup_ms': expected['setup_ms'].get('registration_setup_ms'),
         'mean_pdu_setup_ms': expected['setup_ms'].get('pdu_setup_ms'),
         'n6_ul_bytes': n6_ul,
@@ -46,7 +46,8 @@ def build(scenario_id: str, seed: int, files: dict, trace, expected: dict) -> di
         'scenario_id': scenario_id,
         'seed': seed,
         'generator_version': GENERATOR_VERSION,
-        'technology': 'IMS' if trace.interfaces == {'IMS'} else '5G_SA',
+        'technology': ('IMS' if trace.interfaces == {'IMS'}
+                       else 'LTE' if trace.interfaces <= {'S1-MME', 'S11', 'S1-U'} else '5G_SA'),
         'identities': {'plmn': '001/01', 'imsi_prefix': '00101', 'ip_ranges': [
             '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24'], 'imei_present': False,
             'nas_security': 'none (security header 0, null integrity)'},
@@ -66,6 +67,8 @@ def build(scenario_id: str, seed: int, files: dict, trace, expected: dict) -> di
             'gtpu_packets': trace.gtpu_packets,
             'n6': {category: dict(values) for category, values in sorted(trace.n6.items())},
             'sip_messages': dict(sorted(trace.sip.items())),
+            's1ap_messages': dict(sorted(trace.s1ap.items())),
+            'gtpv2_messages': dict(sorted(trace.gtpv2.items())),
         }),
         'kpi': kpi,
         'base_epoch_utc': _iso(BASE_EPOCH_US),

@@ -71,12 +71,14 @@
         "handover_count": {
           "type": "object",
           "required": ["n2", "xn"],
-          "properties": {"n2": {"type": "integer"}, "xn": {"type": "integer"}}
+          "properties": {"n2": {"type": "integer"}, "xn": {"type": "integer"}, "s1": {"type": "integer"}, "x2": {"type": "integer"}}
         },
         "ngap_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
         "nas_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
         "gtpu_packets": {"type": "integer", "minimum": 0},
         "sip_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "s1ap_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "gtpv2_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
         "ims": {
           "type": "object",
           "required": ["registered", "calls", "codec"],

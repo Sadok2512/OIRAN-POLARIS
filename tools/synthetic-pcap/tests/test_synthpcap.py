@@ -92,8 +92,12 @@ class Reproducibility(unittest.TestCase):
                 self.assertEqual(entry['packet_count'], sum(1 for _ in iter_frames(pcaps[interface])))
             self.assertIs(doc['synthetic'], True)
             counts = {entry['interfaces'][0]: entry['packet_count'] for entry in doc['files']}
-            self.assertEqual(sum(doc['expected']['ngap_messages'].values()), counts.get('N2', 0))
-            self.assertEqual(doc['expected']['gtpu_packets'], counts.get('N3', 0))
+            expected = doc['expected']
+            self.assertEqual(sum(expected['ngap_messages'].values()), counts.get('N2', 0))
+            self.assertEqual(expected['gtpu_packets'], counts.get('N3', 0))
+            self.assertEqual(sum(expected['sip_messages'].values()), counts.get('IMS', 0))
+            self.assertEqual(sum(expected['s1ap_messages'].values()), counts.get('S1-MME', 0))
+            self.assertEqual(sum(expected['gtpv2_messages'].values()), counts.get('S11', 0))
 
 
 class Checker(unittest.TestCase):
@@ -200,6 +204,35 @@ class Checker(unittest.TestCase):
             errors = check.check_pcap(self._sip_pcap(text))
             self.assertTrue(any(reason in e for e in errors), (name, errors))
 
+    def _s11_pcap(self, payload: bytes) -> bytes:
+        writer = PcapWriter()
+        writer.add_udp(0, '192.0.2.30', 2123, '192.0.2.40', 2123, payload)
+        return writer.to_bytes()
+
+    @staticmethod
+    def _s1ap_pcap(pdu: bytes) -> bytes:
+        writer = PcapWriter()
+        writer.add_sctp(0, SctpAssociation('192.0.2.31', 36412, '192.0.2.30', 36412, 1), '192.0.2.31', pdu, 1, 18)
+        return writer.to_bytes()
+
+    def test_lte_fiction_is_enforced(self):
+        from synthpcap import gtpv2 as V2, nas4g as E, s1ap as A
+        cases = {
+            'EPS IMSI': (self._s1ap_pcap(A.initial_ue_message(1, E.attach_request('999990000000001', 1), 16)),
+                         'IMSI outside prefix 00101'),
+            'S1AP address': (self._s1ap_pcap(A.initial_context_setup_response(1, 1, 5, '240.0.0.1', 7)),
+                             'S1AP transport address'),
+            'GTPv2 IMSI': (self._s11_pcap(V2.create_session_request(1, '999990000000001', 1, '192.0.2.30',
+                                                                    'internet', 5, 9)), 'IMSI outside prefix 00101'),
+            'GTPv2 MSISDN': (self._s11_pcap(V2.message(32, 0, 1, V2.ie(V2.IE_MSISDN, b'\x00'))), 'MEI/MSISDN'),
+            'F-TEID': (self._s11_pcap(V2.modify_bearer_request(1, 1, 5, 7, '240.0.0.1')), 'F-TEID address'),
+        }
+        for name, (pcap, reason) in cases.items():
+            errors = check.check_pcap(pcap)
+            self.assertTrue(any(reason in e for e in errors), (name, errors))
+        good = self._s1ap_pcap(A.initial_ue_message(1, E.attach_request('001010000000001', 1), 16))
+        self.assertEqual(check.check_pcap(good), [])
+
     def test_cli_check_exit_code(self):
         tmp = tempfile.mkdtemp()
         try:
@@ -239,6 +272,12 @@ NAS_MM_NAMES = {0x41: 'Registration Request', 0x42: 'Registration Accept', 0x43:
                 0x4C: 'Service Request', 0x4E: 'Service Accept', 0x67: 'UL NAS Transport',
                 0x68: 'DL NAS Transport'}
 NAS_SM_NAMES = {0xC1: 'PDU Session Establishment Request', 0xC2: 'PDU Session Establishment Accept'}
+EPS_EMM_NAMES = {0x41: 'Attach Request', 0x42: 'Attach Accept', 0x43: 'Attach Complete', 0x45: 'Detach Request',
+                 0x46: 'Detach Accept'}
+EPS_ESM_NAMES = {0xD0: 'PDN Connectivity Request', 0xC1: 'Activate Default EPS Bearer Context Request',
+                 0xC2: 'Activate Default EPS Bearer Context Accept'}
+GTPV2_NAMES = {32: 'Create Session Request', 33: 'Create Session Response', 34: 'Modify Bearer Request',
+               35: 'Modify Bearer Response', 36: 'Delete Session Request', 37: 'Delete Session Response'}
 
 
 def _radio_network_causes():
@@ -246,7 +285,13 @@ def _radio_network_causes():
     return list(NGAP.NGAP_IEs.CauseRadioNetwork._cont.keys())
 
 
+def _s1ap_causes(kind):
+    from pycrate_asn1dir import S1AP
+    return list(getattr(S1AP.S1AP_IEs, kind)._cont.keys())
+
+
 RADIO_NETWORK_CAUSES = _radio_network_causes()
+S1AP_CAUSES = {'radioNetwork': _s1ap_causes('CauseRadioNetwork'), 'nas': _s1ap_causes('CauseNas')}
 
 
 @unittest.skipIf(shutil.which('tshark') is None, 'tshark absent : oracle indépendant non exécuté')
@@ -266,7 +311,7 @@ class TsharkOracle(unittest.TestCase):
             for scenario_id in SCENARIOS:
                 pcaps, doc = _generated(scenario_id)
                 ngap, nas, causes, n6 = collections.Counter(), collections.Counter(), collections.Counter(), {}
-                sip = collections.Counter()
+                sip, s1ap, gtpv2 = collections.Counter(), collections.Counter(), collections.Counter()
                 for interface, pcap in pcaps.items():
                     path = os.path.join(tmp, f'{scenario_id}-{interface}.pcap')
                     with open(path, 'wb') as handle:
@@ -276,7 +321,9 @@ class TsharkOracle(unittest.TestCase):
                                        display_filter='_ws.malformed || _ws.expert.severity >= error')
                     self.assertEqual(bad, [], where)
                     # Un fichier = une interface : ni GTP-U dans N2, ni NGAP dans N3.
-                    other = {'N2': 'gtp || sip', 'N3': 'ngap || sip', 'IMS': 'ngap || gtp'}[interface]
+                    other = {'N2': 'gtp || sip || s1ap || gtpv2', 'N3': 'ngap || sip || s1ap || gtpv2',
+                             'IMS': 'ngap || gtp || s1ap || gtpv2', 'S1-MME': 'ngap || gtp || sip || gtpv2',
+                             'S11': 'ngap || gtp || sip || s1ap'}[interface]
                     self.assertEqual(self._fields(path, 'frame.number', display_filter=other), [], where)
                     ngap.update(row[0].split(',')[0]
                                 for row in self._fields(path, '_ws.col.Info', display_filter='ngap'))
@@ -287,7 +334,20 @@ class TsharkOracle(unittest.TestCase):
                             nas[NAS_SM_NAMES[int(value, 16)]] += 1
                     for (value,) in self._fields(path, 'ngap.radioNetwork'):
                         for index in filter(None, value.split(',')):
-                            causes[RADIO_NETWORK_CAUSES[int(index)]] += 1
+                            causes[('NGAP', 'radioNetwork', RADIO_NETWORK_CAUSES[int(index)])] += 1
+                    for kind in ('radioNetwork', 'nas'):
+                        for (value,) in self._fields(path, f's1ap.{kind}'):
+                            for index in filter(None, value.split(',')):
+                                causes[('S1AP', kind, S1AP_CAUSES[kind][int(index)])] += 1
+                    s1ap.update(row[0].split(' ')[0].split(',')[0].split('[')[0]
+                                for row in self._fields(path, '_ws.col.Info', display_filter='s1ap'))
+                    for emm, esm in self._fields(path, 'nas_eps.nas_msg_emm_type', 'nas_eps.nas_msg_esm_type'):
+                        for value in filter(None, emm.split(',')):
+                            nas[EPS_EMM_NAMES[int(value, 16)]] += 1
+                        for value in filter(None, esm.split(',')):
+                            nas[EPS_ESM_NAMES[int(value, 16)]] += 1
+                    for (value,) in self._fields(path, 'gtpv2.message_type', display_filter='gtpv2'):
+                        gtpv2[GTPV2_NAMES[int(value)]] += 1
                     for method, status in self._fields(path, 'sip.Method', 'sip.Status-Code', display_filter='sip'):
                         sip[method or status] += 1
                     for category, values in self._n6_from_tshark(path).items():
@@ -295,9 +355,10 @@ class TsharkOracle(unittest.TestCase):
                         entry.update(values)
                 self.assertEqual(dict(ngap), doc['expected']['ngap_messages'], scenario_id)
                 self.assertEqual(dict(nas), doc['expected']['nas_messages'], scenario_id)
-                expected = {c['value']: c['count'] for c in doc['expected']['causes']
-                            if c['domain'] == 'NGAP' and c['kind'] == 'radioNetwork'}
+                expected = {(c['domain'], c['kind'], c['value']): c['count'] for c in doc['expected']['causes']}
                 self.assertEqual(dict(causes), expected, scenario_id)
+                self.assertEqual(dict(s1ap), doc['expected']['s1ap_messages'], scenario_id)
+                self.assertEqual(dict(gtpv2), doc['expected']['gtpv2_messages'], scenario_id)
                 self.assertEqual({k: dict(v) for k, v in n6.items()}, doc['expected']['n6'], scenario_id)
                 self.assertEqual(dict(sip), doc['expected']['sip_messages'], scenario_id)
         finally:

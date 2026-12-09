@@ -11,12 +11,14 @@
 import re
 import struct
 
-from pycrate_asn1dir import NGAP
+from pycrate_asn1dir import NGAP, S1AP
 
 from .fiction import TEST_PLMN_BYTES, is_documentation_ip
-from .pcapw import SCTP_PPID_NGAP, UDP_PORT_GTPU
+from .pcapw import SCTP_PPID_NGAP, SCTP_PPID_S1AP, UDP_PORT_GTPU
 
 UDP_PORT_SIP = 5060
+UDP_PORT_GTPV2 = 2123
+_S1AP_PDU = S1AP.S1AP_PDU_Descriptions.S1AP_PDU
 _IPV4_TEXT = re.compile(rb'(?<![0-9.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9.])')
 _DIGITS_14 = re.compile(rb'\d{14,}')
 
@@ -201,6 +203,121 @@ def _check_sip(payload: bytes, where: str, errors: list):
         errors.append(f'{where}: IMEI in SIP is forbidden')
 
 
+def _bcd_digits(raw: bytes) -> str:
+    digits = ''
+    for byte in raw:
+        for nibble in (byte & 0x0F, byte >> 4):
+            if nibble == 0x0F:
+                return digits
+            digits += str(nibble)
+    return digits
+
+
+def _check_imsi_digits(imsi: str, where: str, errors: list):
+    if len(imsi) != 15 or not imsi.startswith('00101'):
+        errors.append(f'{where}: IMSI outside prefix 00101')
+
+
+def _check_eps_nas(nas: bytes, where: str, errors: list):
+    """NAS EPS en clair : en-tête de sécurité 0, IMSI `00101`, ni IMEI ni
+    IMEISV, adresse PDN en RFC 5737."""
+    if len(nas) < 2:
+        errors.append(f'{where}: EPS NAS too short')
+        return
+    pd, sec = nas[0] & 0x0F, nas[0] >> 4
+    if pd == 0x07:
+        if sec != 0:
+            errors.append(f'{where}: protected EPS NAS (security header {sec}) is not allowed')
+            return
+        mt = nas[1]
+        if mt == 0x41:  # Attach Request : EPS mobile identity (LV) puis UE net cap, ESM (LV-E)
+            length = nas[3]
+            identity = nas[4:4 + length]
+            kind = identity[0] & 0x07
+            if kind in (2, 3):
+                errors.append(f'{where}: IMEI/IMEISV identity is forbidden')
+            elif kind == 1:
+                _check_imsi_digits(str(identity[0] >> 4) + _bcd_digits(identity[1:]), where, errors)
+            elif kind != 6:
+                errors.append(f'{where}: EPS identity type {kind} not covered by the checker')
+        elif mt == 0x42:  # Attach Accept : résultat, T3412, TAI list (LV), ESM (LV-E)
+            off = 4 + nas[4] + 1
+            esm_len = struct.unpack_from('!H', nas, off)[0]
+            _check_eps_nas(nas[off + 2:off + 2 + esm_len], where + '/ESM', errors)
+        elif mt not in (0x43, 0x45, 0x46):
+            errors.append(f'{where}: EMM message type 0x{mt:02x} not covered by the checker')
+    elif pd == 0x02:
+        mt = nas[2]
+        if mt == 0xC1:  # Activate default EPS bearer context request : QoS, APN, PDN address (LV)
+            off = 3
+            off += 1 + nas[off]
+            off += 1 + nas[off]
+            address = nas[off + 1:off + 1 + nas[off]]
+            if len(address) != 5 or address[0] != 0x01 or not is_documentation_ip(_ip(address[1:5])):
+                errors.append(f'{where}: PDN address outside RFC 5737')
+        elif mt not in (0xC2, 0xD0):
+            errors.append(f'{where}: ESM message type 0x{mt:02x} not covered by the checker')
+    else:
+        errors.append(f'{where}: unknown EPS NAS protocol discriminator {pd}')
+
+
+def _check_s1ap(payload: bytes, where: str, errors: list):
+    try:
+        _S1AP_PDU.from_aper(payload)
+        value = _S1AP_PDU.get_val()
+    except Exception as exc:  # pycrate lève plusieurs types d'erreur
+        errors.append(f'{where}: S1AP undecodable ({type(exc).__name__})')
+        return
+    for path, item in _walk(value):
+        if not path:
+            continue
+        key = path[-1]
+        if key == 'transportLayerAddress' and isinstance(item, tuple):
+            bits, width = item
+            if width != 32 or not is_documentation_ip(_ip(bits.to_bytes(4, 'big'))):
+                errors.append(f'{where}: S1AP transport address outside RFC 5737')
+        elif key == 'pLMNidentity' and item != TEST_PLMN_BYTES:
+            errors.append(f'{where}: PLMN outside 001/01')
+        elif key == 'nAS-PDU' and isinstance(item, bytes):
+            _check_eps_nas(item, where, errors)
+        elif key == 'value' and isinstance(item, tuple) and item and item[0] == 'NAS-PDU':
+            _check_eps_nas(item[1], where, errors)
+
+
+def _check_gtpv2_ies(ies: bytes, where: str, errors: list):
+    off = 0
+    while off < len(ies):
+        if off + 4 > len(ies):
+            errors.append(f'{where}: truncated GTPv2 IE')
+            return
+        ie_type, length = ies[off], struct.unpack_from('!H', ies, off + 1)[0]
+        value = ies[off + 4:off + 4 + length]
+        if len(value) != length:
+            errors.append(f'{where}: truncated GTPv2 IE {ie_type}')
+            return
+        if ie_type == 1:
+            _check_imsi_digits(_bcd_digits(value), where, errors)
+        elif ie_type in (75, 76):
+            errors.append(f'{where}: GTPv2 MEI/MSISDN is forbidden')
+        elif ie_type == 87 and value and value[0] & 0x80:
+            if not is_documentation_ip(_ip(value[5:9])):
+                errors.append(f'{where}: F-TEID address outside RFC 5737')
+        elif ie_type == 79 and value[:1] == b'\x01':
+            if not is_documentation_ip(_ip(value[1:5])):
+                errors.append(f'{where}: PAA outside RFC 5737')
+        elif ie_type == 93:
+            _check_gtpv2_ies(value, where, errors)
+        off += 4 + length
+
+
+def _check_gtpv2(payload: bytes, where: str, errors: list):
+    if len(payload) < 12 or payload[0] >> 5 != 2 or not payload[0] & 0x08:
+        errors.append(f'{where}: not GTPv2-C with TEID')
+        return
+    length = struct.unpack_from('!H', payload, 2)[0]
+    _check_gtpv2_ies(payload[12:4 + length], where, errors)
+
+
 def check_pcap(data: bytes) -> list:
     errors = []
     for index, frame in iter_frames(data):
@@ -222,15 +339,19 @@ def check_pcap(data: bytes) -> list:
                     errors.append(f'{where}: SCTP chunk type {ctype} not covered')
                     break
                 ppid, = struct.unpack_from('!I', body, off + 12)
-                if ppid != SCTP_PPID_NGAP:
-                    errors.append(f'{where}: SCTP PPID {ppid} not covered')
-                else:
+                if ppid == SCTP_PPID_NGAP:
                     _check_ngap(body[off + 16:off + clen], where, errors)
+                elif ppid == SCTP_PPID_S1AP:
+                    _check_s1ap(body[off + 16:off + clen], where, errors)
+                else:
+                    errors.append(f'{where}: SCTP PPID {ppid} not covered')
                 off += clen + ((-clen) % 4)
         elif proto == 17:
             _sport, dport = struct.unpack_from('!HH', body, 0)
             if dport == UDP_PORT_GTPU:
                 _check_gtpu(body[8:], where, errors)
+            elif dport == UDP_PORT_GTPV2:
+                _check_gtpv2(body[8:], where, errors)
             elif dport == UDP_PORT_SIP:
                 _check_sip(body[8:], where, errors)
             else:
