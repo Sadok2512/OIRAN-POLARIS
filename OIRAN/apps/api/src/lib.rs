@@ -15764,6 +15764,11 @@ mod tests {
         fs::set_permissions(&identity_directory, fs::Permissions::from_mode(0o700)).unwrap();
         config.identity_vault_path = identity_directory.join("identity-vault.json");
         config.cell_reference_root = temporary_directory(&format!("{label}-cell-reference"));
+        // 2.63.1-r1 (CLAUDE1 OIRAN-POLARIS #14 7568289432 ; banc ANR2
+        // 7568218319) — jamais la racine fictive de l'hôte
+        // (`OIRAN_SYNTHETIC_ROOT` ou `/var/lib/oiran/synthetic`) : un chemin
+        // absent, donc aucun jeu fictif chargé au démarrage d'un test.
+        config.synthetic_root = temporary_directory(&format!("{label}-synthetic")).join("absent");
         config
     }
     fn state() -> AppState {
@@ -32939,6 +32944,18 @@ mod tests {
         // Une session réelle répond toujours.
         assert_eq!(status("/api/v1/sessions/5g-UE-A-pdu-1".into()).await, StatusCode::OK);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.63.1-r1 (CLAUDE1 OIRAN-POLARIS #14 7568289432) — un état de test
+    /// ne charge jamais la racine fictive de l'hôte, même quand
+    /// `OIRAN_SYNTHETIC_ROOT` désigne une racine peuplée.
+    #[test]
+    fn test_states_never_load_the_host_synthetic_root_2_63_1() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let config = test_config(workspace, "synthetic-isolation");
+        assert!(!config.synthetic_root.exists(), "test synthetic root is an absent path");
+        assert!(config.synthetic_root.starts_with(std::env::temp_dir()), "test synthetic root is temporary");
+        assert!(state().inner.capture_manager.datasets_with_synthetic(true).iter().all(|dataset| !dataset.synthetic));
     }
 
     /// 2.63.1 — sans jeton opérateur ni CSRF, `DELETE` est refusé et rien
