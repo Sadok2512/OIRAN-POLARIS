@@ -607,7 +607,6 @@ pub fn decodable_messages() -> Vec<(&'static str, &'static str, &'static str)> {
     out.extend(decoder_nas::EMM_MESSAGES.iter().map(|(_, name, _)| ("S1-MME", "NAS-EPS-MM", *name)));
     out.extend(decoder_nas::ESM_MESSAGES.iter().map(|(_, name, _)| ("S1-MME", "NAS-EPS-SM", *name)));
     out.extend(decoder_gtpv2c::MESSAGES.iter().map(|(_, name)| ("S11", "GTPv2-C", *name)));
-    out.extend(decoder_pfcp::MESSAGES.iter().map(|(_, name)| ("N4", "PFCP", *name)));
     out.extend(decoder_diameter::COMMANDS.iter().map(|(_, _, name)| ("S6a", "Diameter", *name)));
     let mut seen = BTreeSet::new();
     out.retain(|entry| seen.insert(*entry));
