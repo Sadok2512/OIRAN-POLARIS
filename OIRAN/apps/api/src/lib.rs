@@ -32515,6 +32515,53 @@ mod tests {
         event
     }
 
+    /// 2.63.1 (CLAUDE1 OIRAN-POLARIS #14 7566486085 ; cœur 7566581403 §3)
+    /// — chaque clé publiée sur une ligne de session (référence et live,
+    /// avec toutes les colonnes d'investigation 2.60.0 remplies) a son
+    /// entrée dans `columns_catalog` : sinon le menu Colonnes ne la propose
+    /// pas et la projection `columns` la refuse (400 `UNKNOWN_COLUMN`).
+    #[test]
+    fn every_published_session_key_is_in_the_columns_catalog_2_63_1() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        let mut n2 = |message: &str, ies: Value| {
+            let mut event = ie_event_2_60_0(&template, "NGAP", message, ies);
+            event.interface = "N2".into();
+            event
+        };
+        let extra = vec![
+            n2("InitialContextSetupRequest", json!([
+                {"name": "GUAMI", "value": "plmn=001-01,amf_region=202,amf_set_id=1,amf_pointer=0"},
+                {"name": "PDUSessionResourceSetupListCxtReq", "value": "item_0_pdu_session_id=1,item_0_qfi_0=1,item_0_five_qi_0=9"},
+            ])),
+            n2("HandoverNotify", json!([])),
+            n2("UEContextReleaseCommand", json!([{"name": "Cause", "value": "cause_category=nas,cause_value=0"}])),
+            ie_event_2_60_0(&template, "NAS-5GS", "Registration Request", json!([
+                {"name": "5GS registration type / ngKSI", "value": "registration_type=1,ngksi=0"},
+            ])),
+            ie_event_2_60_0(&template, "NAS-5GS", "PDU Session Establishment Accept", json!([
+                {"name": "Selected SSC mode / PDU session type", "value": "ssc_mode=1,pdu_session_type=3"},
+                {"name": "S-NSSAI", "value": "sst=1,sd=010203"},
+            ])),
+            ie_event_2_60_0(&template, "GTPv2-C", "CreateSessionRequest", json!([
+                {"name": "APN", "value": "apn=fixture"},
+                {"name": "EBI", "value": "ebi=5"},
+            ])),
+        ];
+        flow.events.extend(extra);
+        let mut keys: BTreeSet<String> = session_summary(&fixture, &flow)
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.extend(INVESTIGATION_KEYS_2_60_0.iter().map(|key| key.to_string()));
+        let catalog = session_catalog::known_column_names();
+        let missing: Vec<&String> = keys.iter().filter(|key| !catalog.contains(*key)).collect();
+        assert!(missing.is_empty(), "published keys missing from columns_catalog: {missing:?}");
+    }
+
     /// 2.60.0 (cœur OIRAN-POLARIS #14 7551590941 §2, groupe CŒUR) — les
     /// colonnes cœur viennent des IE déjà décodées, telles que vues ; sans
     /// ces IE, aucune clé ; et les clés existantes ne changent pas.

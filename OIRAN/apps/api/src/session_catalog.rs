@@ -299,6 +299,23 @@ pub fn columns_catalog() -> Vec<Value> {
             "Main traffic category (port heuristic)",
         ),
         col("app_main", "string", historical_live, false, "Main application category (SNI or DNS)"),
+        // 2.63.1 (CLAUDE1 OIRAN-POLARIS #14 7566486085 ; cœur 7566581403 §3)
+        // — les 13 clés posées par `add_session_investigation` (2.60.0), qui
+        // manquaient au catalogue : chacune absente quand la donnée n'a pas
+        // été vue.
+        col("core_type", "string", historical_live, false, "Core network seen: 5GC | EPC"),
+        col("amf_id", "string", historical_live, false, "AMF region/set/pointer (GUAMI)"),
+        col("snssai", "string", historical_live, false, "S-NSSAI sst-sd (NAS)"),
+        col("qos", "string", historical_live, false, "5QI or QCI as decoded"),
+        col("apn", "string", historical_live, false, "APN (GTPv2-C)"),
+        col("ebi", "string", historical_live, false, "EPS bearer id (GTPv2-C)"),
+        col("pdu_session_type", "string", historical_live, false, "PDU session type (NAS)"),
+        col("registration_type", "string", historical_live, false, "5GS registration type (NAS)"),
+        col("cell_first", "string", historical_live, false, "First seen NR cell id (ULI)"),
+        col("cell_plmn", "string", historical_live, false, "PLMN of the cell (ULI)"),
+        col("handover_count", "integer", historical_live, false, "Handovers seen (HandoverNotify, PathSwitchRequest)"),
+        col("release_cause", "string", historical_live, false, "Last cause seen, failure or normal end"),
+        col("release_cause_kind", "string", historical_live, false, "failure | normal"),
         col(
             "user_plane_packets",
             "integer",
