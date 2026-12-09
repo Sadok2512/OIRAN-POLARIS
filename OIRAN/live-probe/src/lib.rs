@@ -2142,6 +2142,11 @@ impl CaptureManager {
         guard
     }
 
+    /// 0.8.12 (preuve) — souche : aucune ligne de début de cycle.
+    pub fn last_publication_cycle_start(&self) -> Option<String> {
+        None
+    }
+
     /// 0.6.44 — une publication attend (ou acquiert) l'écriture.
     pub fn heavy_memory_write_requested(&self) -> bool {
         self.heavy_memory_write_requests
@@ -14976,6 +14981,17 @@ pub(crate) fn reset_peak_rss() -> bool {
     fs::write("/proc/self/clear_refs", b"5").is_ok()
 }
 
+/// 0.8.12 (preuve) — souche.
+pub(crate) fn publication_cycle_start_line(
+    _previous_finished_epoch_ms: u64,
+    _now_epoch_ms: u64,
+    _event_shards: &[EventShard],
+    _prior_event_count: Option<usize>,
+    _capture_id: &str,
+) -> String {
+    String::new()
+}
+
 pub(crate) fn trace_publication_rss(
     publication_started_epoch_ms: u64,
     phase: &str,
@@ -25278,6 +25294,79 @@ Content-Length: 0\r\n\
         let dataset = result.expect("publication without prior sessions needs no retained-ID staging");
         assert_eq!(dataset.event_count, 0);
         assert!(dataset.session_ids.is_empty());
+    }
+
+    /// 0.8.12 (OIRAN 2.59.28, cœur OIRAN-POLARIS #14 7551227433 §2) — chaque
+    /// cycle trace l'écart avec la fin du cycle précédent : « none » au
+    /// premier cycle du processus, une durée ensuite.
+    #[test]
+    fn each_publication_cycle_traces_the_gap_since_the_previous_one_2_59_28() {
+        let root = temporary_root("2-59-28-cycle-gap");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join("fixture-key"),
+        ).unwrap();
+        let publish = |name: &str| {
+            let dataset_dir = root.join(name);
+            prepare_dataset_directory(&dataset_dir).unwrap();
+            fs::write(dataset_dir.join("oiran_events.jsonl"), b"").unwrap();
+            manager.publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &dataset_dir,
+                name.into(), None, BTreeMap::new(), BTreeMap::new(), Vec::new(),
+                Some(&[]), Vec::new(), 0, None, Vec::new(),
+                false,
+                None,
+            )
+        };
+        TEST_RETENTION_DAYS.with(|days| days.set(Some(60)));
+        let first = publish("first");
+        let first_line = manager.last_publication_cycle_start();
+        let second = publish("second");
+        let second_line = manager.last_publication_cycle_start();
+        TEST_RETENTION_DAYS.with(|days| days.set(None));
+        first.expect("first publication");
+        second.expect("second publication");
+        let first_line = first_line.expect("first cycle start line");
+        let second_line = second_line.expect("second cycle start line");
+        assert!(first_line.starts_with("PUBLICATION_CYCLE_START "), "{first_line}");
+        assert!(
+            first_line.contains(" since_previous_cycle_end_ms=none "),
+            "first cycle of the process: {first_line}"
+        );
+        let gap = second_line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("since_previous_cycle_end_ms="))
+            .expect("gap field");
+        assert!(
+            gap.parse::<u64>().is_ok(),
+            "second cycle must trace a duration since the first ended: {second_line}"
+        );
+    }
+
+    /// 0.8.12 — les events à publier sont ceux des shards moins ceux du jeu
+    /// antérieur ; la ligne ne contient que des comptes et des durées.
+    #[test]
+    fn cycle_start_line_counts_pending_events_without_identifiers_2_59_28() {
+        let shard = |path: &str, event_count: usize| EventShard {
+            path: path.into(),
+            sha256: "0".repeat(64),
+            bytes: 10,
+            event_count,
+            capture_ends: BTreeMap::new(),
+        };
+        let line = publication_cycle_start_line(
+            1_000,
+            61_000,
+            &[shard("event-shards/a.jsonl", 700), shard("event-shards/b.jsonl", 300)],
+            Some(700),
+            "continuous",
+        );
+        assert_eq!(
+            line,
+            "PUBLICATION_CYCLE_START since_previous_cycle_end_ms=60000 shards=2 shard_events=1000 prior_events=700 pending_events=300 capture_id=continuous"
+        );
+        assert!(!line.contains("event-shards/"), "no shard path in the line: {line}");
     }
 
     /// 0.7.19 (lot G1b, garde 2) — entrées de restauration et de réparation :

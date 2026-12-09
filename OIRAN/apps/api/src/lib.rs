@@ -1492,6 +1492,14 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         ))
 }
 
+/// 2.59.28 (preuve) — souche : aucune route tracée.
+fn heavy_route_template(_matched: &str) -> Option<&'static str> {
+    None
+}
+
+#[cfg(test)]
+static HEAVY_ROUTE_TRACE_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// 2.9.0 (#9): per-path Cache-Control for the SPA's static tree. The
 /// ANR2 probe measured hashed `/assets/*` under the global `no-store`,
 /// forcing every reload to re-download the full bundle (~0.87 GiB/h
@@ -23502,6 +23510,52 @@ mod tests {
     /// sessions interrogeables, la génération n'en contient pas davantage, et
     /// `/sessions/filter` reste identique à l'octet. Avant 2.59.27 les deux
     /// caches ne font que grossir et la génération recopie tout.
+    /// 2.59.28 (cœur OIRAN-POLARIS #14 7551227433 §2) — une requête sur une
+    /// route lourde hors verrou laisse UNE ligne `HEAVY_ROUTE_TRACE` portant
+    /// le modèle de route, jamais l'identifiant de session ni la requête ;
+    /// une route légère n'en laisse aucune.
+    #[tokio::test]
+    async fn heavy_ungated_routes_trace_template_duration_and_memory_2_59_28() {
+        let state = state();
+        let session_id = state.inner.primary_session_id.clone();
+        assert!(!session_id.is_empty(), "primary session is required");
+        let app = router(state, None);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/sessions/{session_id}/callflow?limit=1"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let lines = HEAVY_ROUTE_TRACE_LINES.lock().unwrap().clone();
+        let traced: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains(" route=/sessions/:id/callflow "))
+            .collect();
+        assert!(
+            !traced.is_empty(),
+            "the callflow route must leave a HEAVY_ROUTE_TRACE line: {lines:?}"
+        );
+        let line = traced
+            .iter()
+            .find(|line| line.contains(&format!(" status={status} ")))
+            .expect("a line with this request's status");
+        for field in ["method=GET", "elapsed_ms=", "vmrss_before_kb=", "vmrss_after_kb=", "vmhwm_kb="] {
+            assert!(line.contains(field), "missing {field}: {line}");
+        }
+        assert!(
+            lines.iter().all(|line| !line.contains(&session_id) && !line.contains("limit=")),
+            "no session id and no query string in the trace: {lines:?}"
+        );
+        assert_eq!(heavy_route_template("/api/v1/health"), None);
+        assert_eq!(heavy_route_template("/api/v1/sessions/catalog/search"), None);
+        assert_eq!(heavy_route_template("/api/v1/kpi/series"), Some("/kpi/series"));
+    }
+
     #[tokio::test]
     async fn session_caches_are_bounded_to_the_active_generation_2_59_27() {
         use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
