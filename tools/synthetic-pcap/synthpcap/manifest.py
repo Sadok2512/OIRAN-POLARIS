@@ -6,7 +6,7 @@ import hashlib
 
 from .scenarios import BASE_EPOCH_US
 
-GENERATOR_VERSION = '0.1.1'
+GENERATOR_VERSION = '0.2.0'
 SCHEMA_ID = 'urn:oiran:synthetic-scenario-manifest:1.0.0'
 
 
@@ -20,10 +20,12 @@ def _rate(ok: int, total: int):
     return None if total == 0 else round(ok / total, 6)
 
 
-def build(scenario_id: str, seed: int, pcap_name: str, pcap: bytes, trace, expected: dict) -> dict:
-    frames = sorted(trace.pcap.frames)
+def build(scenario_id: str, seed: int, files: dict, trace, expected: dict) -> dict:
+    """`files` : interface -> (nom de fichier, octets du pcap)."""
     procedures = expected['procedures']
     ues = expected['ue_count']
+    n6_ul = sum(v['ul_bytes'] for v in trace.n6.values())
+    n6_dl = sum(v['dl_bytes'] for v in trace.n6.values())
     kpi = {
         'registration_success_rate': _rate(procedures.get('registration', 0), ues),
         'pdu_session_success_rate': _rate(procedures.get('pdu_session_establishment', 0), ues),
@@ -33,6 +35,8 @@ def build(scenario_id: str, seed: int, pcap_name: str, pcap: bytes, trace, expec
                                        expected['handover_count']['n2'] + expected['handover_count']['xn']),
         'mean_registration_setup_ms': expected['setup_ms']['registration_setup_ms'],
         'mean_pdu_setup_ms': expected['setup_ms']['pdu_setup_ms'],
+        'n6_ul_bytes': n6_ul,
+        'n6_dl_bytes': n6_dl,
     }
     return {
         '$schema': SCHEMA_ID,
@@ -47,18 +51,20 @@ def build(scenario_id: str, seed: int, pcap_name: str, pcap: bytes, trace, expec
             '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24'], 'imei_present': False,
             'nas_security': 'none (security header 0, null integrity)'},
         'files': [{
-            'path': pcap_name,
+            'path': name,
             'sha256': hashlib.sha256(pcap).hexdigest(),
             'size_bytes': len(pcap),
-            'packet_count': len(frames),
-            'interfaces': ['N2'],
-            'first_timestamp_utc': _iso(frames[0][0]),
-            'last_timestamp_utc': _iso(frames[-1][0]),
-        }],
+            'packet_count': len(trace.writers[interface].frames),
+            'interfaces': [interface],
+            'first_timestamp_utc': _iso(min(trace.writers[interface].frames)[0]),
+            'last_timestamp_utc': _iso(max(trace.writers[interface].frames)[0]),
+        } for interface, (name, pcap) in sorted(files.items())],
         'expected': dict(expected, **{
             'sessions': ues,
             'ngap_messages': dict(sorted(trace.ngap.items())),
             'nas_messages': dict(sorted(trace.nas.items())),
+            'gtpu_packets': trace.gtpu_packets,
+            'n6': {category: dict(values) for category, values in sorted(trace.n6.items())},
         }),
         'kpi': kpi,
         'base_epoch_utc': _iso(BASE_EPOCH_US),

@@ -27,22 +27,23 @@ Outil **hors service**, sans lien avec `apps/api` (ordre du cœur, OIRAN-POLARIS
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # pycrate 0.7.8
 .venv/bin/python generate.py --out OUT --seed 1 --ues 10              # tous les scénarios
 .venv/bin/python generate.py --out OUT --scenario 5g-handover-n2
-.venv/bin/python generate.py --check OUT/*.pcap                       # contrôle seul, code 2 si échec
+.venv/bin/python generate.py --check OUT/*/*.pcap                     # contrôle seul, code 2 si échec
 .venv/bin/python -m unittest discover -s tests -v                     # gardes
 ```
 
-Chaque scénario écrit deux fichiers :
-- `OUT/<scénario>.pcap` : libpcap, Ethernet ;
-- `OUT/<scénario>.expected.json` : schéma `schema/synthetic-scenario-manifest.schema.json`.
+Chaque scénario écrit un répertoire `OUT/<scénario>/`, qui a la forme de `inbox/<scénario>/` de l'Analyzer 2.62.0 :
+- un pcap **par interface** (libpcap, Ethernet), dont chaque fichier ne porte qu'une interface : `N2.pcap` pour NGAP, `N3.pcap` pour GTP-U ;
+- `<scénario>.expected.json` : schéma `schema/synthetic-scenario-manifest.schema.json`, avec une entrée de `files[]` par interface.
 
 Une même graine produit toujours le même SHA-256.
 
-## Scénarios livrés (v0.1.0)
+## Scénarios livrés
 
 | Scénario | Contenu par UE | Attendus clés |
 |---|---|---|
 | `5g-service-request` | Registration, PDU session, UE Context Release (`user-inactivity`), puis Service Request et Service Accept dans InitialContextSetup, avec rétablissement de la session PDU | `registration_setup_ms` 40, `pdu_setup_ms` 120, `service_request_ms` 30 |
 | `5g-handover-n2` | Registration et PDU session sur gNB-1, puis HandoverRequired → Request → RequestAcknowledge → Command → Notify vers gNB-2, puis libération de la source (`successful-handover`) | `handover_count.n2` = UE, `handover_execution_ms` 55 |
+| `n6-traffic` (0.2.0) | Registration et PDU session, puis trafic GTP-U sur N3 avec PDU Session Container : DNS, HTTPS (TCP 443 complet) et ICMP echo, vers un serveur N6 fictif | `expected.n6` : paquets et octets IP internes par catégorie et par sens |
 
 Les durées suivent la définition de l'API (`setup_ms`, de Request à Accept). Le manifeste est calculé par le même script, à partir du journal des messages réellement écrits : `expected.ngap_messages` et `expected.nas_messages`.
 
@@ -56,8 +57,7 @@ Le décodage par les décodeurs OIRAN (Rust) se fait **sur Back100 uniquement**,
 
 ## Prochains scénarios, dans l'ordre du cœur
 
-1. Handover Xn (PathSwitchRequest).
-2. Trafic N6 GTP-U, avec des volumes UL/DL exacts.
-3. IMS REGISTER et INVITE.
-4. LTE : attach, handover S1/X2, detach.
-5. Échecs : DNN refusé (5GSM #27), slice refusée, cause 5GMM, cause EMM.
+Ordre fixé par le cœur (7561091609) :
+1. IMS REGISTER et INVITE.
+2. LTE : attach, handover S1/X2, detach.
+3. Échecs : DNN refusé (5GSM #27), slice refusée, cause 5GMM, cause EMM.

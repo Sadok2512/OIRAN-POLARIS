@@ -10,7 +10,9 @@
   échoue avec un motif listé ;
 - NAS : chaque message encodé à la main est relu à l'identique par pycrate ;
 - oracle indépendant : si `tshark` est présent, les comptes de messages NGAP
-  et NAS décodés par tshark égalent le manifeste, sans paquet malformé.
+  et NAS, les causes NGAP radioNetwork et les volumes N6 (paquets et octets
+  IP internes, par catégorie et par sens) décodés par tshark égalent le
+  manifeste, sans paquet malformé.
 """
 import collections
 import hashlib
@@ -35,8 +37,17 @@ UES = 4
 
 
 def _generated(scenario_id, seed=7):
-    pcap, doc = generate.generate(scenario_id, seed, UES)
-    return pcap, doc
+    """(interface -> octets du pcap, manifeste)."""
+    files, doc = generate.generate(scenario_id, seed, UES)
+    return {interface: pcap for interface, (_, pcap) in files.items()}, doc
+
+
+def _n2(scenario_id, seed=7) -> bytes:
+    return _generated(scenario_id, seed)[0]['N2']
+
+
+def _digests(pcaps: dict) -> dict:
+    return {interface: hashlib.sha256(pcap).hexdigest() for interface, pcap in pcaps.items()}
 
 
 def _single_ngap_pcap(pdu: bytes, src='192.0.2.21', dst='192.0.2.10') -> bytes:
@@ -61,33 +72,39 @@ class Reproducibility(unittest.TestCase):
         for scenario_id in SCENARIOS:
             a, _ = _generated(scenario_id)
             b, _ = _generated(scenario_id)
-            self.assertEqual(hashlib.sha256(a).hexdigest(), hashlib.sha256(b).hexdigest(), scenario_id)
+            self.assertEqual(_digests(a), _digests(b), scenario_id)
 
     def test_other_seed_other_sha256(self):
         for scenario_id in SCENARIOS:
             a, _ = _generated(scenario_id, seed=7)
             b, _ = _generated(scenario_id, seed=8)
-            self.assertNotEqual(hashlib.sha256(a).hexdigest(), hashlib.sha256(b).hexdigest(), scenario_id)
+            for interface in a:
+                self.assertNotEqual(_digests(a)[interface], _digests(b)[interface], (scenario_id, interface))
 
     def test_manifest_sha256_and_packet_count_match_file(self):
         for scenario_id in SCENARIOS:
-            pcap, doc = _generated(scenario_id)
-            entry = doc['files'][0]
-            self.assertEqual(entry['sha256'], hashlib.sha256(pcap).hexdigest())
-            self.assertEqual(entry['packet_count'], sum(1 for _ in iter_frames(pcap)))
+            pcaps, doc = _generated(scenario_id)
+            self.assertEqual(sorted(entry['interfaces'][0] for entry in doc['files']), sorted(pcaps))
+            for entry in doc['files']:
+                interface = entry['interfaces'][0]
+                self.assertEqual(entry['path'], f'{interface}.pcap')
+                self.assertEqual(entry['sha256'], hashlib.sha256(pcaps[interface]).hexdigest())
+                self.assertEqual(entry['packet_count'], sum(1 for _ in iter_frames(pcaps[interface])))
             self.assertIs(doc['synthetic'], True)
-            self.assertEqual(sum(doc['expected']['ngap_messages'].values()), entry['packet_count'])
+            counts = {entry['interfaces'][0]: entry['packet_count'] for entry in doc['files']}
+            self.assertEqual(sum(doc['expected']['ngap_messages'].values()), counts.get('N2', 0))
+            self.assertEqual(doc['expected']['gtpu_packets'], counts.get('N3', 0))
 
 
 class Checker(unittest.TestCase):
     def test_generated_pcaps_pass(self):
         for scenario_id in SCENARIOS:
-            pcap, _ = _generated(scenario_id)
-            self.assertEqual(check.check_pcap(pcap), [], scenario_id)
+            pcaps, _ = _generated(scenario_id)
+            for interface, pcap in pcaps.items():
+                self.assertEqual(check.check_pcap(pcap), [], (scenario_id, interface))
 
     def test_outer_ip_outside_rfc5737_fails(self):
-        pcap, _ = _generated('5g-service-request')
-        mutated = _replace_frame_ip(pcap, 3, bytes([240, 0, 0, 1]))
+        mutated = _replace_frame_ip(_n2('5g-service-request'), 3, bytes([240, 0, 0, 1]))
         errors = check.check_pcap(mutated)
         self.assertTrue(any('outside RFC 5737' in e for e in errors), errors)
 
@@ -165,7 +182,7 @@ class Checker(unittest.TestCase):
     def test_cli_check_exit_code(self):
         tmp = tempfile.mkdtemp()
         try:
-            pcap, _ = _generated('5g-handover-n2')
+            pcap = _n2('5g-handover-n2')
             good, bad = os.path.join(tmp, 'good.pcap'), os.path.join(tmp, 'bad.pcap')
             with open(good, 'wb') as handle:
                 handle.write(pcap)
@@ -226,30 +243,55 @@ class TsharkOracle(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         try:
             for scenario_id in SCENARIOS:
-                pcap, doc = _generated(scenario_id)
-                path = os.path.join(tmp, f'{scenario_id}.pcap')
-                with open(path, 'wb') as handle:
-                    handle.write(pcap)
-                bad = self._fields(path, 'frame.number', display_filter='_ws.malformed || _ws.expert.severity >= error')
-                self.assertEqual(bad, [], scenario_id)
-                ngap = collections.Counter(row[0].split(',')[0] for row in self._fields(path, '_ws.col.Info'))
+                pcaps, doc = _generated(scenario_id)
+                ngap, nas, causes, n6 = collections.Counter(), collections.Counter(), collections.Counter(), {}
+                for interface, pcap in pcaps.items():
+                    path = os.path.join(tmp, f'{scenario_id}-{interface}.pcap')
+                    with open(path, 'wb') as handle:
+                        handle.write(pcap)
+                    where = (scenario_id, interface)
+                    bad = self._fields(path, 'frame.number',
+                                       display_filter='_ws.malformed || _ws.expert.severity >= error')
+                    self.assertEqual(bad, [], where)
+                    # Un fichier = une interface : ni GTP-U dans N2, ni NGAP dans N3.
+                    other = {'N2': 'gtp', 'N3': 'ngap'}[interface]
+                    self.assertEqual(self._fields(path, 'frame.number', display_filter=other), [], where)
+                    ngap.update(row[0].split(',')[0]
+                                for row in self._fields(path, '_ws.col.Info', display_filter='ngap'))
+                    for mm, sm in self._fields(path, 'nas_5gs.mm.message_type', 'nas_5gs.sm.message_type'):
+                        for value in filter(None, mm.split(',')):
+                            nas[NAS_MM_NAMES[int(value, 16)]] += 1
+                        for value in filter(None, sm.split(',')):
+                            nas[NAS_SM_NAMES[int(value, 16)]] += 1
+                    for (value,) in self._fields(path, 'ngap.radioNetwork'):
+                        for index in filter(None, value.split(',')):
+                            causes[RADIO_NETWORK_CAUSES[int(index)]] += 1
+                    for category, values in self._n6_from_tshark(path).items():
+                        entry = n6.setdefault(category, collections.Counter())
+                        entry.update(values)
                 self.assertEqual(dict(ngap), doc['expected']['ngap_messages'], scenario_id)
-                nas = collections.Counter()
-                for mm, sm in self._fields(path, 'nas_5gs.mm.message_type', 'nas_5gs.sm.message_type'):
-                    for value in filter(None, mm.split(',')):
-                        nas[NAS_MM_NAMES[int(value, 16)]] += 1
-                    for value in filter(None, sm.split(',')):
-                        nas[NAS_SM_NAMES[int(value, 16)]] += 1
                 self.assertEqual(dict(nas), doc['expected']['nas_messages'], scenario_id)
-                causes = collections.Counter()
-                for (value,) in self._fields(path, 'ngap.radioNetwork'):
-                    for index in filter(None, value.split(',')):
-                        causes[RADIO_NETWORK_CAUSES[int(index)]] += 1
                 expected = {c['value']: c['count'] for c in doc['expected']['causes']
                             if c['domain'] == 'NGAP' and c['kind'] == 'radioNetwork'}
                 self.assertEqual(dict(causes), expected, scenario_id)
+                self.assertEqual({k: dict(v) for k, v in n6.items()}, doc['expected']['n6'], scenario_id)
         finally:
             shutil.rmtree(tmp)
+
+    def _n6_from_tshark(self, path):
+        """Volumes N6 relus par tshark : sens d'après l'IP externe (vers l'UPF
+        = montant), catégorie d'après le protocole interne, octets = longueur
+        de l'IP interne (dernière valeur de `ip.len`)."""
+        from synthpcap.fiction import UPF_N3_IP
+        categories = {'17': 'dns', '6': 'https', '1': 'icmp'}
+        n6 = {}
+        for outer_dst, lengths, protos in self._fields(path, 'ip.dst', 'ip.len', 'ip.proto', display_filter='gtp'):
+            way = 'ul' if outer_dst.split(',')[0] == UPF_N3_IP else 'dl'
+            category = categories[protos.split(',')[-1]]
+            entry = n6.setdefault(category, {'ul_packets': 0, 'dl_packets': 0, 'ul_bytes': 0, 'dl_bytes': 0})
+            entry[f'{way}_packets'] += 1
+            entry[f'{way}_bytes'] += int(lengths.split(',')[-1])
+        return n6
 
 
 if __name__ == '__main__':

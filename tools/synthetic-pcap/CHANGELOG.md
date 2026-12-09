@@ -1,5 +1,28 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.2.0 — scénario `n6-traffic` ; un pcap par interface (cœur OIRAN-POLARIS #14 7561091609 ; plan 2.62.0 CLAUDE2 7561184603 §1)
+
+- **Nouveau scénario `n6-traffic`.**
+  - Chaque UE fait une registration et une session PDU, puis échange du trafic usager en GTP-U sur N3, vers un serveur N6 fictif (203.0.113.200) :
+    - DNS (UDP 53, domaine réservé `synth.example`) ;
+    - HTTPS (TCP 443 : poignée de main, segments dans les deux sens dont les tailles viennent de la graine, fermeture) ;
+    - ICMP echo (4 aller-retours).
+  - Chaque G-PDU porte un PDU Session Container (TS 38.415) : QFI 1, type 0 en descendant, type 1 en montant.
+  - Les sommes de contrôle IP, UDP, TCP et ICMP sont calculées.
+- **`expected.n6` et `expected.gtpu_packets` :** paquets et octets par catégorie et par sens. Un octet compte la longueur de l'IP interne. Ces valeurs sont lues dans le journal de ce qui a été écrit.
+- **Nouveaux KPI :** `kpi.n6_ul_bytes` et `kpi.n6_dl_bytes`.
+- **Sortie, changement de forme : un pcap par interface.**
+  - Chaque scénario écrit `OUT/<scénario>/N2.pcap`, `OUT/<scénario>/N3.pcap` et `OUT/<scénario>/<scénario>.expected.json`. C'est la forme de `inbox/<scénario>/` prévue par la 2.62.0.
+  - `files[]` contient une entrée par interface, avec `path`, `sha256`, `packet_count` et `interfaces: [<une seule>]`.
+  - Le contenu des pcap N2 des deux scénarios de la 0.1.x ne change pas (mêmes SHA-256 pour la graine 1).
+- **Gardes de l'oracle tshark :**
+  - les volumes N6 relus par tshark (sens d'après l'IP externe, octets d'après l'IP interne) égalent `expected.n6` ;
+  - **un fichier ne contient qu'une interface** : pas de GTP-U dans `N2.pcap`, pas de NGAP dans `N3.pcap`.
+
+  Deux mutations ont été faites dans une copie, toutes deux rouges sur assertion :
+  - octets GTP comptés au lieu de l'IP interne ;
+  - GTP-U écrit dans `N2.pcap`.
+
 ## 0.1.1 — contrôle GTP-U et NGAP indécodable (relecture CLAUDE2 OIRAN-POLARIS #14 7556992551)
 
 - `_check_gtpu` lit les drapeaux E/S/PN et saute les 4 octets optionnels ainsi que la chaîne d'en-têtes d'extension (PDU Session Container). En 0.1.0, un G-PDU avec en-tête long passait sans contrôle de l'IP interne.

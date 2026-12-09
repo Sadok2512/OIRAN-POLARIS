@@ -10,8 +10,9 @@ from collections import Counter
 
 from . import nas5g as N
 from . import ngap as G
-from .fiction import AMF_IP, GNB_IPS, GNB_N3_IPS, UPF_N3_IP, Fiction
-from .pcapw import SCTP_PORT_NGAP, SCTP_PPID_NGAP, PcapWriter, SctpAssociation
+from . import userplane as U
+from .fiction import AMF_IP, GNB_IPS, GNB_N3_IPS, N6_SERVER_IP, UPF_N3_IP, Fiction
+from .pcapw import SCTP_PORT_NGAP, SCTP_PPID_NGAP, UDP_PORT_GTPU, PcapWriter, SctpAssociation
 
 BASE_EPOCH_US = 1_767_225_600_000_000  # 2026-01-01T00:00:00Z, fixe
 UE_SPACING_MS = 1_000
@@ -35,11 +36,21 @@ class Trace:
 
     def __init__(self, seed: int):
         self.fiction = Fiction(seed)
-        self.pcap = PcapWriter()
+        # Un pcap par interface (plan 2.62.0, CLAUDE2 7561184603 §1) : chaque
+        # fichier ne porte qu'une interface.
+        self.writers = {}
         self.assocs = {}
         self.ngap = Counter()
         self.nas = Counter()
         self.ues = []
+        self.interfaces = set()
+        # Plan usager : catégorie -> compteurs (octets = longueur IP interne).
+        self.n6 = {}
+        self.gtpu_packets = 0
+        self.inner_ident = 1
+
+    def writer(self, interface: str) -> PcapWriter:
+        return self.writers.setdefault(interface, PcapWriter())
 
     def assoc(self, gnb_index: int) -> SctpAssociation:
         if gnb_index not in self.assocs:
@@ -49,10 +60,29 @@ class Trace:
 
     def send(self, t_ms: int, gnb_index: int, uplink: bool, ngap_name: str, pdu: bytes, nas=(), stream=1):
         src = GNB_IPS[gnb_index] if uplink else AMF_IP
-        self.pcap.add_sctp(BASE_EPOCH_US + t_ms * 1000, self.assoc(gnb_index), src, pdu, stream, SCTP_PPID_NGAP)
+        self.writer('N2').add_sctp(BASE_EPOCH_US + t_ms * 1000, self.assoc(gnb_index), src, pdu, stream, SCTP_PPID_NGAP)
         self.ngap[ngap_name] += 1
+        self.interfaces.add('N2')
         for name in nas:
             self.nas[name] += 1
+
+    def next_ident(self) -> int:
+        self.inner_ident += 1
+        return self.inner_ident
+
+    def user_plane(self, t_ms: int, ue: dict, uplink: bool, category: str, inner: bytes, qfi: int = 1):
+        """Un G-PDU sur N3 (gNB <-> UPF), journalisé par catégorie et sens."""
+        gnb_ip = GNB_N3_IPS[ue['gnb']]
+        teid = ue['ul_teid'] if uplink else ue['dl_teid']
+        payload = U.gtpu_gpdu(teid, qfi, uplink, inner)
+        src, dst = (gnb_ip, UPF_N3_IP) if uplink else (UPF_N3_IP, gnb_ip)
+        self.writer('N3').add_udp(BASE_EPOCH_US + t_ms * 1000, src, UDP_PORT_GTPU, dst, UDP_PORT_GTPU, payload)
+        self.interfaces.add('N3')
+        self.gtpu_packets += 1
+        entry = self.n6.setdefault(category, {'ul_packets': 0, 'dl_packets': 0, 'ul_bytes': 0, 'dl_bytes': 0})
+        way = 'ul' if uplink else 'dl'
+        entry[f'{way}_packets'] += 1
+        entry[f'{way}_bytes'] += len(inner)
 
 
 def _ng_setup(trace: Trace, gnb_index: int, t_ms: int):
@@ -195,7 +225,90 @@ def handover_n2(seed: int, ues: int) -> tuple:
     return trace, expected
 
 
+N6_DNS_NAME = 'synth.example'   # domaine réservé (RFC 2606)
+N6_HTTPS_UL_SEGMENTS = 3
+N6_HTTPS_DL_SEGMENTS = 6
+N6_ICMP_ECHOES = 4
+
+
+def _dns(trace: Trace, ue: dict, t: int) -> int:
+    txid = 0x1000 + ue['index']
+    sport = 40000 + ue['index']
+    trace.user_plane(t, ue, True, 'dns', U.udp(ue['ue_ip'], N6_SERVER_IP, sport, 53,
+                                               U.dns_query(txid, N6_DNS_NAME), trace.next_ident()))
+    trace.user_plane(t + 8, ue, False, 'dns', U.udp(N6_SERVER_IP, ue['ue_ip'], 53, sport,
+                                                    U.dns_response(txid, N6_DNS_NAME, N6_SERVER_IP),
+                                                    trace.next_ident()))
+    return t + 8
+
+
+def _https(trace: Trace, ue: dict, t: int) -> int:
+    """Une connexion TCP 443 complète : poignée de main, données dans les deux
+    sens (tailles tirées de la graine), fermeture."""
+    rng = trace.fiction.rng
+    ue_ip, sport, dport = ue['ue_ip'], 50000 + ue['index'], 443
+    up = lambda seq, ack, flags, data=b'': U.tcp(ue_ip, N6_SERVER_IP, sport, dport, seq, ack, flags, data,
+                                                 trace.next_ident())
+    down = lambda seq, ack, flags, data=b'': U.tcp(N6_SERVER_IP, ue_ip, dport, sport, seq, ack, flags, data,
+                                                   trace.next_ident())
+    cseq, sseq = 1000, 5000
+    trace.user_plane(t, ue, True, 'https', up(cseq, 0, U.TCP_SYN)); cseq += 1
+    trace.user_plane(t + 10, ue, False, 'https', down(sseq, cseq, U.TCP_SYN | U.TCP_ACK)); sseq += 1
+    trace.user_plane(t + 20, ue, True, 'https', up(cseq, sseq, U.TCP_ACK))
+    t += 20
+    for _ in range(N6_HTTPS_UL_SEGMENTS):
+        data = bytes(rng.randrange(200, 600))
+        t += 5
+        trace.user_plane(t, ue, True, 'https', up(cseq, sseq, U.TCP_ACK | U.TCP_PSH, data)); cseq += len(data)
+    for _ in range(N6_HTTPS_DL_SEGMENTS):
+        data = bytes(rng.randrange(800, 1400))
+        t += 5
+        trace.user_plane(t, ue, False, 'https', down(sseq, cseq, U.TCP_ACK | U.TCP_PSH, data)); sseq += len(data)
+    t += 5
+    trace.user_plane(t, ue, True, 'https', up(cseq, sseq, U.TCP_ACK | U.TCP_FIN)); cseq += 1
+    trace.user_plane(t + 10, ue, False, 'https', down(sseq, cseq, U.TCP_ACK | U.TCP_FIN)); sseq += 1
+    trace.user_plane(t + 20, ue, True, 'https', up(cseq, sseq, U.TCP_ACK))
+    return t + 20
+
+
+def _icmp(trace: Trace, ue: dict, t: int) -> int:
+    for seq in range(1, N6_ICMP_ECHOES + 1):
+        data = bytes(56)
+        trace.user_plane(t, ue, True, 'icmp', U.icmp_echo(ue['ue_ip'], N6_SERVER_IP, True, ue['index'], seq, data,
+                                                          trace.next_ident()))
+        trace.user_plane(t + 12, ue, False, 'icmp', U.icmp_echo(N6_SERVER_IP, ue['ue_ip'], False, ue['index'], seq,
+                                                                data, trace.next_ident()))
+        t += 1_000
+    return t
+
+
+def n6_traffic(seed: int, ues: int) -> tuple:
+    """Registration + PDU session, puis trafic usager GTP-U sur N3 vers un
+    serveur N6 fictif : DNS (UDP 53), HTTPS (TCP 443), ICMP echo. Les volumes
+    attendus (paquets et octets IP internes, par catégorie et par sens) sont
+    lus dans le journal de ce qui a été écrit."""
+    trace = Trace(seed)
+    _ng_setup(trace, 0, 0)
+    for i in range(ues):
+        ue = _new_ue(trace, i, 0)
+        t = 100 + i * UE_SPACING_MS * 10
+        t = _register_and_pdu(trace, ue, t)
+        t = _dns(trace, ue, t + 50)
+        t = _https(trace, ue, t + 50)
+        _icmp(trace, ue, t + 50)
+    expected = {
+        'ue_count': ues,
+        'procedures': {'registration': ues, 'pdu_session_establishment': ues},
+        'results': {'success': ues, 'failure': 0},
+        'causes': [],
+        'setup_ms': {'registration_setup_ms': REG_ACCEPT_MS, 'pdu_setup_ms': PDU_ACCEPT_MS},
+        'handover_count': {'n2': 0, 'xn': 0},
+    }
+    return trace, expected
+
+
 SCENARIOS = {
     '5g-service-request': service_request,
     '5g-handover-n2': handover_n2,
+    'n6-traffic': n6_traffic,
 }

@@ -4,7 +4,10 @@
     python3 generate.py --out DIR [--seed 1] [--ues 10] [--scenario NOM ...]
     python3 generate.py --check FICHIER.pcap ...
 
-Pour chaque scénario : `DIR/<scénario>.pcap` et `DIR/<scénario>.expected.json`.
+Pour chaque scénario, un répertoire `DIR/<scénario>/` : un pcap par interface
+(`N2.pcap`, `N3.pcap`…, chaque fichier ne porte qu'une interface) et
+`<scénario>.expected.json` — la forme de `inbox/<scénario>/` de la 2.62.0
+(plan CLAUDE2 OIRAN-POLARIS #14 7561184603 §1).
 Le pcap est contrôlé avant écriture (`synthpcap.check`) ; tout écart
 (IP hors RFC 5737, IMSI hors 00101, IMEI, NAS protégé, trame non lue)
 fait échouer la génération (code 2). Même graine ⇒ même SHA-256.
@@ -22,12 +25,14 @@ from synthpcap.scenarios import SCENARIOS  # noqa: E402
 
 def generate(scenario_id: str, seed: int, ues: int):
     trace, expected = SCENARIOS[scenario_id](seed, ues)
-    pcap = trace.pcap.to_bytes()
-    errors = check.check_pcap(pcap)
-    if errors:
-        raise SystemExit(f'{scenario_id}: check failed:\n  ' + '\n  '.join(errors[:20]))
-    name = f'{scenario_id}.pcap'
-    return pcap, manifest.build(scenario_id, seed, name, pcap, trace, expected)
+    files = {}
+    for interface, writer in sorted(trace.writers.items()):
+        pcap = writer.to_bytes()
+        errors = check.check_pcap(pcap)
+        if errors:
+            raise SystemExit(f'{scenario_id}/{interface}: check failed:\n  ' + '\n  '.join(errors[:20]))
+        files[interface] = (f'{interface}.pcap', pcap)
+    return files, manifest.build(scenario_id, seed, files, trace, expected)
 
 
 def main(argv=None) -> int:
@@ -52,13 +57,17 @@ def main(argv=None) -> int:
         parser.error('--out is required to generate')
     os.makedirs(args.out, exist_ok=True)
     for scenario_id in args.scenario or sorted(SCENARIOS):
-        pcap, doc = generate(scenario_id, args.seed, args.ues)
-        with open(os.path.join(args.out, f'{scenario_id}.pcap'), 'wb') as handle:
-            handle.write(pcap)
-        with open(os.path.join(args.out, f'{scenario_id}.expected.json'), 'w') as handle:
+        files, doc = generate(scenario_id, args.seed, args.ues)
+        directory = os.path.join(args.out, scenario_id)
+        os.makedirs(directory, exist_ok=True)
+        for name, pcap in files.values():
+            with open(os.path.join(directory, name), 'wb') as handle:
+                handle.write(pcap)
+        with open(os.path.join(directory, f'{scenario_id}.expected.json'), 'w') as handle:
             json.dump(doc, handle, indent=2, sort_keys=True)
             handle.write('\n')
-        print(f'{scenario_id}: {doc["files"][0]["packet_count"]} packets sha256={doc["files"][0]["sha256"]}')
+        for entry in doc['files']:
+            print(f'{scenario_id}/{entry["path"]}: {entry["packet_count"]} packets sha256={entry["sha256"]}')
     return 0
 
 

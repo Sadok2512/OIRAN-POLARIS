@@ -74,7 +74,21 @@
           "properties": {"n2": {"type": "integer"}, "xn": {"type": "integer"}}
         },
         "ngap_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
-        "nas_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}}
+        "nas_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "gtpu_packets": {"type": "integer", "minimum": 0},
+        "n6": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["ul_packets", "dl_packets", "ul_bytes", "dl_bytes"],
+            "properties": {
+              "ul_packets": {"type": "integer", "minimum": 0},
+              "dl_packets": {"type": "integer", "minimum": 0},
+              "ul_bytes": {"type": "integer", "minimum": 0},
+              "dl_bytes": {"type": "integer", "minimum": 0}
+            }
+          }
+        }
       }
     },
     "kpi": {"type": "object", "additionalProperties": {"type": ["number", "null"]}}
