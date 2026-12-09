@@ -10554,7 +10554,18 @@ fn session_owners(
     requested: Option<&str>,
 ) -> Result<(BTreeMap<String, SessionSource>, bool), Response> {
     let reference_id = state.inner.manifest.get("scenario_id").and_then(Value::as_str);
-    let (live_datasets, lte_sessions) = session_population_sources(state)?;
+    // 2.63.1 (cœur OIRAN-POLARIS #14 7566079341 §B.2 ; CLAUDE1 7565898501
+    // point 5) — le détail, le callflow, les events… d'une session FICTIVE
+    // répondent quand son jeu est demandé explicitement (`dataset_id=SYNTH-…`) ;
+    // sans `dataset_id`, les jeux fictifs restent exclus par défaut (2.62.0).
+    let include_synthetic = requested.is_some_and(|id| {
+        state
+            .inner
+            .capture_manager
+            .dataset(id)
+            .is_some_and(|dataset| dataset.synthetic)
+    });
+    let (live_datasets, lte_sessions) = session_population_sources_with(state, include_synthetic)?;
     let known = requested.is_some_and(|id| {
         reference_id == Some(id)
             || live_datasets.iter().any(|dataset| dataset.dataset_id == id)
@@ -32830,6 +32841,47 @@ mod tests {
             .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
         assert!(manager.heavy_memory_try_enter_exclusive().is_some(), "memory lock free");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.63.1 (cœur OIRAN-POLARIS #14 7566079341 §B.2) — par le vrai
+    /// routeur : le détail, les events et le callflow d'une session fictive
+    /// répondent 200 avec `dataset_id=SYNTH-…` (404 avant ce lot) ; sans
+    /// `dataset_id`, la session fictive reste exclue (404).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synthetic_session_detail_routes_answer_with_their_dataset_2_63_1() {
+        let state = state();
+        let root = synthetic_root_with_fixture_2_62_0("detail");
+        state.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+        let manager = state.inner.capture_manager.clone();
+        let dataset = tokio::task::spawn_blocking(move || manager.import_synthetic_dataset("5g-service-request").unwrap())
+            .await
+            .unwrap();
+        let session_id = dataset.session_ids.first().cloned().expect("a synthetic session");
+        let app = router(state.clone(), None);
+        let status = |uri: String| {
+            let app = app.clone();
+            async move {
+                app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        for suffix in ["", "/events", "/callflow", "/procedures"] {
+            assert_eq!(
+                status(format!("/api/v1/sessions/{session_id}{suffix}?dataset_id=SYNTH-5g-service-request")).await,
+                StatusCode::OK,
+                "{suffix} with the synthetic dataset"
+            );
+            assert_eq!(
+                status(format!("/api/v1/sessions/{session_id}{suffix}")).await,
+                StatusCode::NOT_FOUND,
+                "{suffix} without dataset_id stays excluded"
+            );
+        }
+        // Une session réelle répond toujours.
+        assert_eq!(status("/api/v1/sessions/5g-UE-A-pdu-1".into()).await, StatusCode::OK);
         let _ = fs::remove_dir_all(root);
     }
 
