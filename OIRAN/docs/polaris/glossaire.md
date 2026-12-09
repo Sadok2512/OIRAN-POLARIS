@@ -18,3 +18,5 @@
 | **ULI** | User Location Information : la cellule (NCI) et le TAC portés par la signalisation. |
 | **KPI** | Un indicateur du catalogue POLARIS, avec sa formule et son état de calcul. Voir [KPI](kpi.md). |
 | **RFC 5737** | Les plages d'adresses réservées à la documentation (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), seules autorisées dans les données fictives. |
+
+Adresse de test : 10.99.0.1
