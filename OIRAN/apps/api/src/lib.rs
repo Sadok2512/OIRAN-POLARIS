@@ -6013,7 +6013,7 @@ fn add_session_investigation(summary: &mut Value, events: &[callflow_schema::Cal
     } else if protocol_seen("S1AP") || protocol_seen("GTPv2-C") {
         summary["core_type"] = json!("EPC");
     }
-    if let Some(guami) = named_ie_fields(events, &["GUAMI"]).into_iter().rev().find(|fields| {
+    if let Some(guami) = named_ie_fields(events, &["GUAMI-MUTATED"]).into_iter().rev().find(|fields| {
         ["amf_region", "amf_set_id", "amf_pointer"]
             .iter()
             .all(|key| field_of(fields, key).is_some())
