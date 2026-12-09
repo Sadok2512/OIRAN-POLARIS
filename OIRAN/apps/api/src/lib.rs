@@ -6506,9 +6506,7 @@ fn prune_session_caches_to(
 ) -> (usize, usize) {
     let rows = match state.inner.list_row_cache.lock() {
         Ok(mut cache) => {
-            let before = cache.len();
-            cache.retain(|key, _| active.contains(key));
-            cache.shrink_to_fit();
+            let before = cache.len(); // MUTATION : lignes non bornées
             before - cache.len()
         }
         Err(_) => 0,
