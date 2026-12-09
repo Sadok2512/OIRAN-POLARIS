@@ -14,6 +14,10 @@
 - The two lab addresses also left the other files of the repository outside `benchmarks/` (comments and test fixtures of `polaris_config.rs`, a `session_catalog.rs` test, `vtap` tests, `docs/architecture/PHASE1-2.md`, two old CHANGELOG lines): replaced by RFC 5737 documentation addresses. `vtap` test fixtures also used other addresses of the lab range (including the `/proc/net/tcp` hex encoding of `conn.rs`): re-encoded on RFC 5737 addresses. Git history is not rewritten; `OIRAN/benchmarks/` raw capture data (55 files) is out of this lot, declared.
 - `vtap`: `cargo update -w` (decoder-sbi 0.5.1) and `cargo test --locked` green (12 + 3).
 - Guards (`decoder-sbi`): `nf_from_target_reads_addresses_from_configuration_0_5_1` (no NF from an address without configuration; SMF/AMF from configured documentation addresses); `decoder_source_carries_no_network_address_0_5_1` (no IPv4 literal with a first octet ≥ 10 outside RFC 5737 in the non-test code; the value is never echoed).
+## oiran-api 2.63.1-r1 — test states never load the host synthetic root (banc ANR2 OIRAN-POLARIS #14 7568218319 ; CLAUDE1 7568289432)
+
+- On the lab, `/var/lib/oiran/synthetic` exists (7 `SYNTH-*` since 2.62.0): every test `state()` loaded them through `ApiConfig::from_workspace` → `AppState::load`, so the 2.62.0/2.63.1 synthetic imports found `SYNTH-5g-service-request` already registered (5 of 7 `synthetic` tests red on the bench, green on Back100 where the directory does not exist). `test_config` now sets `synthetic_root` to an absent temporary path. **Tests only; the served code is unchanged.** Same Cargo version, by precedent.
+- Guard `test_states_never_load_the_host_synthetic_root_2_63_1`.
 
 ## oiran-api 2.63.1 / live-probe 0.9.2 — protected `DELETE` of synthetic datasets, and no doubled import (plan CLAUDE2 7561184603 §5 ; CLAUDE1 OIRAN-POLARIS #14 7565563489 ; announced as « 2.62.1 »)
 
