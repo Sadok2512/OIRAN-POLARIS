@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.60.1 — `/packets` guard-rail (the cœur's « 2.59.32a », OIRAN-POLARIS #14 7563061873 ; OOM 15:49Z and 18:43Z)
+
+- `/packets` was the main OOM trigger: one request kept +2 to +3 GB resident (ANR2 7562793467: 18:37Z, 4.90 → 6.76 GB, 23 s; 7563116177: 30 s on 2.60.0). Until the per-generation packet index (2.59.32b), the route now serves **one request at a time** (`packets_in_flight`, released when the blocking work ends even if the client left) — a concurrent request gets **429 `PACKETS_BUSY` + `Retry-After: 5`** — and **never during a publication**: it takes the memory lock in read (`heavy_memory_try_enter`), else **503 `HEAVY_WORK_IN_PROGRESS` + `Retry-After`**. Pages are unchanged.
+- Numbered 2.60.1 because 2.60.0 is in service; the cell-reference join and `col.*` filters lot (formerly announced as 2.60.1) becomes 2.60.2.
+- Guard `packets_serve_one_request_at_a_time_and_never_during_a_publication_2_60_1` (real router): busy → 429, publication → 503, free → 200, flag released. The `/packets` neighbours stay green.
+
 ## oiran-api 2.60.0 — investigation columns, core and radio, and release cause (cœur OIRAN-POLARIS #14 7551590941 §2, 7555745590 §A ; split 7561229206 ; sources CLAUDE1 7551617187)
 
 - Keys **added** to the session row only (nothing redrawn); each key is written only when its value was seen in an already decoded event, never inferred; existing keys unchanged.

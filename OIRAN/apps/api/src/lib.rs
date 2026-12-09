@@ -148,6 +148,8 @@ struct Inner {
     /// (après `COMMIT_VISIBLE`). Tant qu'elle est ouverte, les routes de
     /// `COLD_WINDOW_ROUTES` prennent le verrou mémoire en lecture.
     cold_window_open: std::sync::atomic::AtomicBool,
+    /// 2.60.1 — une requête `/packets` en cours.
+    packets_in_flight: std::sync::atomic::AtomicBool,
     /// 2.59.30 (cœur OIRAN-POLARIS #14 7555985469 §1) — catalogue par défaut
     /// de la génération courante, construit dans le préchauffage.
     catalog_generation: std::sync::RwLock<Option<Arc<Value>>>,
@@ -1010,6 +1012,7 @@ impl AppState {
                 identity_vault,
                 cell_reference_store,
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
+                packets_in_flight: std::sync::atomic::AtomicBool::new(false),
                 catalog_generation: std::sync::RwLock::new(None),
                 catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
@@ -1156,6 +1159,7 @@ impl AppState {
                 identity_vault,
                 cell_reference_store,
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
+                packets_in_flight: std::sync::atomic::AtomicBool::new(false),
                 catalog_generation: std::sync::RwLock::new(None),
                 catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
@@ -13338,12 +13342,49 @@ fn packet_source_path(state: &AppState, packet: &Value) -> Option<PathBuf> {
     resolved.is_file().then_some(resolved)
 }
 
+/// 2.60.1 (garde-fou « 2.59.32a » du cœur OIRAN-POLARIS #14 7563061873 ;
+/// OOM 15:49Z et 18:43Z) — une seule requête `/packets` à la fois : le
+/// drapeau est relâché quand le travail bloquant se termine, même si le
+/// client est parti.
+struct PacketsInFlight(Arc<Inner>);
+
+impl Drop for PacketsInFlight {
+    fn drop(&mut self) {
+        self.0
+            .packets_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 async fn packets(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
+    // 2.60.1 — au plus UNE requête à la fois (429 sinon), et jamais pendant
+    // une publication (verrou mémoire en lecture, 503 + Retry-After sinon).
+    if state
+        .inner
+        .packets_in_flight
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        let mut response = api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "PACKETS_BUSY",
+            "another packets request is in progress, retry shortly",
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return response;
+    }
+    let in_flight = PacketsInFlight(state.inner.clone());
     // 2.21.21 — borné en mémoire (OOM 3.7 G en 2.21.19 au lab) et hors runtime.
-    tokio::task::spawn_blocking(move || packets_page(&state, &query))
-        .await
-        .unwrap_or_else(|_| Ok(Json(json!({"error": "packets handler panicked"}))))
-        .into_response()
+    tokio::task::spawn_blocking(move || {
+        let _in_flight = in_flight;
+        let Some(_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+            return heavy_work_in_progress();
+        };
+        packets_page(&state, &query).into_response()
+    })
+    .await
+    .unwrap_or_else(|_| Json(json!({"error": "packets handler panicked"})).into_response())
 }
 
 async fn packet(
@@ -21793,6 +21834,33 @@ mod tests {
         let found = find_packet(&state, |id, _, _| Some(id) == first["packet_id"].as_str())
             .expect("find_packet must resolve a listed packet");
         assert_eq!(found["event_id"], first["event_id"]);
+    }
+
+    /// 2.60.1 (garde-fou « 2.59.32a », cœur OIRAN-POLARIS #14 7563061873) —
+    /// sur le routeur réel : une requête `/packets` déjà en cours donne 429
+    /// + `Retry-After` à la suivante ; pendant une publication, 503 ; sinon 200
+    /// et le drapeau est relâché.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn packets_serve_one_request_at_a_time_and_never_during_a_publication_2_60_1() {
+        let state = state();
+        let app = router(state.clone(), None);
+        let get = || Request::builder().uri("/api/v1/packets?page_size=2").body(Body::empty()).unwrap();
+        state.inner.packets_in_flight.store(true, std::sync::atomic::Ordering::SeqCst);
+        let busy = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(busy.headers().get(header::RETRY_AFTER).unwrap(), "5");
+        assert_eq!(json_body(busy).await["error"]["code"], "PACKETS_BUSY");
+        state.inner.packets_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let _publication = state.inner.capture_manager.heavy_memory_enter();
+            let during = app.clone().oneshot(get()).await.unwrap();
+            assert_eq!(during.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(during.headers().get(header::RETRY_AFTER).is_some());
+        }
+        assert!(!state.inner.packets_in_flight.load(std::sync::atomic::Ordering::SeqCst));
+        let free = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(free.status(), StatusCode::OK);
+        assert!(!state.inner.packets_in_flight.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// 2.59.31 (OOM 15:49Z, CLAUDE2 OIRAN-POLARIS #14 7558652066) — la passe 1
