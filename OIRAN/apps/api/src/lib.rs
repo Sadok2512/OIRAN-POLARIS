@@ -6362,8 +6362,6 @@ fn session_summary(state: &AppState, flow: &CallFlow) -> Value {
     add_session_cell(&mut summary, &flow.events);
     add_session_xdr(&mut summary, &flow.events);
     add_session_investigation(&mut summary, &flow.events);
-    // 2.60.0 — colonnes du référentiel, depuis la jointure de la génération.
-    apply_session_cell_reference_from_state(state, &mut summary);
     summary
 }
 
