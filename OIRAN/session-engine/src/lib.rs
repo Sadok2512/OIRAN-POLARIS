@@ -2763,7 +2763,7 @@ pub fn discover_sessions_with_progress(
 
     progress("pdu-sessions");
     let pfcp_sessions = discover_pfcp_sessions(&events);
-    progress("pfcp-sessions");
+    // MUTATION : étape pfcp-sessions non tracée.
     let gtpu_tunnels = discover_gtpu_tunnels(&events, &pfcp_sessions);
     progress("gtpu-tunnels");
 
