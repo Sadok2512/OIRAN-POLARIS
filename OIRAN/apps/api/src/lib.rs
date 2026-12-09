@@ -148,6 +148,8 @@ struct Inner {
     /// (après `COMMIT_VISIBLE`). Tant qu'elle est ouverte, les routes de
     /// `COLD_WINDOW_ROUTES` prennent le verrou mémoire en lecture.
     cold_window_open: std::sync::atomic::AtomicBool,
+    /// 2.59.30 (preuve) — souche.
+    catalog_body_builds: std::sync::atomic::AtomicUsize,
     live_traces: live_trace::LiveTraceRegistry,
     /// 2.21.78 (ordre #9 7013448739) — registre des flux SSE de débit
     /// par session. Partagé avec le lecteur unique de `live_trace`
@@ -1005,6 +1007,7 @@ impl AppState {
                 identity_vault,
                 cell_reference_store,
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
+                catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters: read_time_patch_counters.clone(),
@@ -1149,6 +1152,7 @@ impl AppState {
                 identity_vault,
                 cell_reference_store,
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
+                catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters,
@@ -1697,6 +1701,13 @@ async fn heavy_route_trace_middleware(
         lines.push(line);
     }
     response
+}
+
+/// 2.59.30 (preuve) — souches.
+fn refresh_catalog_generation(_state: &AppState, _trigger: &str) {}
+
+fn sessions_catalog_body(_state: &AppState, _query: &SessionsCatalogQuery) -> Value {
+    Value::Null
 }
 
 /// 2.9.0 (#9): per-path Cache-Control for the SPA's static tree. The
@@ -23784,6 +23795,43 @@ mod tests {
         let (status, _) = status_of_2_59_29(&app, "/api/v1/sessions?page_size=1").await;
         assert_eq!(status, StatusCode::OK, "window closed: no cold gate");
         release.send(()).unwrap();
+    }
+
+    /// 2.59.30 (cœur OIRAN-POLARIS #14 7555985469 §1) — le catalogue par
+    /// défaut est construit UNE fois par génération (préchauffage) : deux
+    /// requêtes sur la même génération ne le recalculent pas ; pendant une
+    /// publication, la génération courante est servie en moins d'une
+    /// seconde ; le contenu est celui de l'ancien calcul.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_catalog_is_served_from_the_generation_2_59_30() {
+        let state = state();
+        close_cold_window_after_ready(&state, "publication");
+        refresh_catalog_generation(&state, "publication");
+        let builds = || state.inner.catalog_body_builds.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(builds(), 1, "one build in the prewarm");
+        let app = router(state.clone(), None);
+        let get = || Request::builder().uri("/api/v1/sessions/catalog").body(Body::empty()).unwrap();
+        let first = json_body(app.clone().oneshot(get()).await.unwrap()).await;
+        let second = json_body(app.clone().oneshot(get()).await.unwrap()).await;
+        assert_eq!(builds(), 1, "no rebuild on the same generation");
+        assert_eq!(first, second);
+        // Pendant une publication : la génération courante, tout de suite.
+        let release = hold_publication_write_2_59_29(&state);
+        let started = std::time::Instant::now();
+        let during = app.clone().oneshot(get()).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(during.status(), StatusCode::OK);
+        assert!(elapsed < std::time::Duration::from_secs(1), "served in {elapsed:?}");
+        let during = json_body(during).await;
+        release.send(()).unwrap();
+        assert_eq!(during, first);
+        assert_eq!(builds(), 1);
+        // Contenu identique à l'ancien calcul (même enveloppe `ok`).
+        let legacy = json_body(
+            ok(sessions_catalog_body(&state, &SessionsCatalogQuery::default())).into_response(),
+        )
+        .await;
+        assert_eq!(first["data"], legacy["data"]);
     }
 
     /// 2.59.29 — la fenêtre ne se ferme que sur un fait observé : avec
