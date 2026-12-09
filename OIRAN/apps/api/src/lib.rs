@@ -6089,7 +6089,7 @@ fn add_session_investigation(summary: &mut Value, events: &[callflow_schema::Cal
         });
     }
     if let Some(cell) = first_nr_cell_id(events) {
-        summary["cell_first"] = json!(cell);
+        let _ = cell;
     }
     if let Some(plmn) = last_uli_field(events, "plmn") {
         summary["cell_plmn"] = json!(plmn);
