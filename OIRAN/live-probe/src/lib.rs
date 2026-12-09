@@ -33732,8 +33732,16 @@ Content-Length: 0\r\n\
                 .and_then(|value| value.parse().ok())
                 .unwrap()
         }
-        let spike = vec![1u8; 256 * 1024 * 1024];
-        assert_eq!(spike[spike.len() - 1], 1);
+        // 0.8.13 (OIRAN 2.59.31 ; banc release ANR2 OIRAN-POLARIS #14
+        // 7559133714) — en release, l'optimiseur supprimait l'allocation
+        // (seul le dernier octet, constant, était lu) : `VmHWM` ne montait
+        // pas. Une écriture par page et `black_box` la rendent réelle.
+        let mut spike = vec![0u8; 256 * 1024 * 1024];
+        for page in spike.chunks_mut(4096) {
+            page[0] = 1;
+        }
+        let spike = std::hint::black_box(spike);
+        assert_eq!(spike[spike.len() - 4096], 1);
         drop(spike);
         let before = status_kb("VmHWM:");
         assert!(reset_peak_rss(), "the kernel refused /proc/self/clear_refs");
