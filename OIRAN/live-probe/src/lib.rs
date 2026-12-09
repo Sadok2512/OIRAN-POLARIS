@@ -3262,7 +3262,7 @@ impl CaptureManager {
     pub fn datasets(&self) -> Vec<LiveDataset> {
         // 0.9.0 (OIRAN 2.62.0) — les jeux fictifs sont exclus des vues
         // réelles par défaut ; `datasets_with_synthetic` les inclut.
-        self.datasets_with_synthetic(false)
+        self.datasets_with_synthetic(true)
     }
 
     /// 0.9.0 (OIRAN 2.62.0) — tous les jeux, fictifs compris si demandé.
