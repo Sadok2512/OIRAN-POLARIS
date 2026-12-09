@@ -9674,7 +9674,7 @@ async fn sessions_catalog(
     Query(query): Query<SessionsCatalogQuery>,
 ) -> Response {
     tokio::task::spawn_blocking(move || {
-        if catalog_query_is_default(&query) {
+        if false && catalog_query_is_default(&query) {
             if let Some(body) = current_generation_catalog(&state) {
                 return ok((*body).clone()).into_response();
             }
