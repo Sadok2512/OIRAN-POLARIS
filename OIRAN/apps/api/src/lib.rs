@@ -1436,7 +1436,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/captures/validate", post(validate_capture))
         .route("/captures/start", post(start_capture))
         .route("/captures/:id/stop", post(stop_capture))
-        .route("/sessions", get(sessions))
+        .route("/sessions", get(sessions_route))
         .route("/sessions/filter", post(sessions_filter))
         // 2.36.0 (S8) — séries KPI réseau, en lecture seule.
         .route("/kpi/series", get(kpi_series_route))
@@ -8312,7 +8312,10 @@ fn cached_live_list_row_base_with(
     Some((summary, events_identities))
 }
 
-async fn sessions(
+/// 2.60.0 (cœur OIRAN-POLARIS #14 7555828271) — la route `GET /sessions` :
+/// les filtres `col.` sont lus à part, puis la logique de `sessions`
+/// (appelée aussi directement par d'autres routes, sans filtre de colonne).
+async fn sessions_route(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
     Query(pairs): Query<Vec<(String, String)>>,
@@ -8322,6 +8325,10 @@ async fn sessions(
         Ok(columns) => columns,
         Err(response) => return response,
     };
+    sessions(State(state), Query(query)).await
+}
+
+async fn sessions(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
     // 2.21.14 (audit handlers #9 6940906119) — ce handler itère
     // `state.inner.capture_manager.datasets()` puis appelle
     // `cached_live_list_row` qui résout chaque `callflow(dataset, session_id)` :
