@@ -14875,6 +14875,60 @@ mod tests {
         assert_eq!(json_body(refused).await["error"]["code"], "BAD_BBOX");
     }
 
+    /// 2.59.25 (demande Sadok, ANR2 OIRAN-POLARIS #14 7544008020) — par la route
+    /// réelle, au cadrage France : trois sites à quelques centaines de mètres
+    /// les uns des autres sont trois marqueurs (jamais une grappe), chacun avec
+    /// ses comptes LTE / NR ; le filtre `technology` garde seulement les sites
+    /// qui ont cette technologie. `/cells` au même cadrage les fusionne en une
+    /// grappe (inchangé). Avant 2.59.25 la route n'existe pas.
+    #[tokio::test]
+    async fn every_distinct_site_is_served_at_the_france_framing_2_59_25() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = test_config(&workspace, "cell-reference-sites-2-59-25");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let app = router(AppState::load(config).unwrap(), None);
+        let headers = cell_reference::CSV_HEADERS.join(",");
+        let csv = format!(
+            "{headers}\n5G,001,01,100,22,1638407,,,7,48.1000,2.1000\nLTE,001,01,,,,200,51208,8,48.1000,2.1000\nLTE,001,01,,,,200,51209,9,48.1000,2.1000\nLTE,001,01,,,,201,51465,9,48.1030,2.1030\n5G,001,01,101,22,1654791,,,7,48.1060,2.1000\n"
+        );
+        let imported = app.clone().oneshot(cell_reference_request("/api/v1/cell-reference", csv)).await.unwrap();
+        assert_eq!(imported.status(), StatusCode::CREATED);
+        let snapshot_id = json_body(imported).await["data"]["snapshot_id"].as_str().unwrap().to_owned();
+        let activated = app
+            .clone()
+            .oneshot(cell_reference_request(&format!("/api/v1/cell-reference/{snapshot_id}/activate"), Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(activated.status(), StatusCode::OK);
+        let get = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let france = "bbox=-5.3,41.3,9.7,51.2";
+        let sites = app.clone().oneshot(get(&format!("/api/v1/cell-reference/sites?{france}"))).await.unwrap();
+        assert_eq!(sites.status(), StatusCode::OK, "sites route");
+        let sites = json_body(sites).await;
+        assert_eq!(sites["data"]["n_total"], 3);
+        assert_eq!(sites["data"]["truncated"], false);
+        assert_eq!(
+            sites["data"]["sites"],
+            json!([[2.1, 48.1, 2, 1], [2.103, 48.103, 1, 0], [2.1, 48.106, 0, 1]]),
+            "one site per distinct position, with its LTE / NR counts"
+        );
+        let nr = app.clone().oneshot(get(&format!("/api/v1/cell-reference/sites?{france}&technology=5G"))).await.unwrap();
+        assert_eq!(json_body(nr).await["data"]["sites"], json!([[2.1, 48.1, 0, 1], [2.1, 48.106, 0, 1]]));
+        let clustered = app.clone().oneshot(get(&format!("/api/v1/cell-reference/cells?{france}&zoom=6"))).await.unwrap();
+        let clustered = json_body(clustered).await;
+        assert_eq!(clustered["data"]["aggregation"], "cluster");
+        assert_eq!(clustered["data"]["n_returned"], 1, "/cells still merges them at this zoom");
+        let refused = app.clone().oneshot(get("/api/v1/cell-reference/sites?bbox=3,48,2,49")).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_body(refused).await["error"]["code"], "BAD_BBOX");
+    }
+
     /// Pré-relecture CLAUDE1 7522851257 §2 — par la route réelle, huit
     /// requêtes carte simultanées sur un runtime à plusieurs threads ne
     /// construisent l'index qu'UNE fois.
