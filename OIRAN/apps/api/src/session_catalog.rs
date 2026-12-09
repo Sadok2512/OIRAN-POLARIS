@@ -599,16 +599,20 @@ pub struct ProtocolTreeBuilder {
 /// celles qu'ils consultent pour nommer) : `(interface, protocole, message)`.
 /// Interface d'après le routage de `oiran-decode`.
 pub fn decodable_messages() -> Vec<(&'static str, &'static str, &'static str)> {
+    // 2.65.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7569202059) — libellés de
+    // protocole tirés d'`event_schema::Protocol` (ceux que portent les
+    // events), jamais de littéraux : Diameter est « DIAMETER ».
+    use event_schema::Protocol;
     let mut out: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
-    out.extend(decoder_ngap::MESSAGES.iter().map(|(_, _, name)| ("N2", "NGAP", *name)));
-    out.extend(decoder_s1ap::MESSAGES.iter().map(|(_, _, name)| ("S1-MME", "S1AP", *name)));
-    out.extend(decoder_nas::MM_5GS_MESSAGES.iter().map(|(_, name, _)| ("N2", "NAS-5GMM", *name)));
-    out.extend(decoder_nas::SM_5GS_MESSAGES.iter().map(|(_, name, _)| ("N2", "NAS-5GSM", *name)));
-    out.extend(decoder_nas::EMM_MESSAGES.iter().map(|(_, name, _)| ("S1-MME", "NAS-EPS-MM", *name)));
-    out.extend(decoder_nas::ESM_MESSAGES.iter().map(|(_, name, _)| ("S1-MME", "NAS-EPS-SM", *name)));
-    out.extend(decoder_gtpv2c::MESSAGES.iter().map(|(_, name)| ("S11", "GTPv2-C", *name)));
-    out.extend(decoder_pfcp::MESSAGES.iter().map(|(_, name)| ("N4", "PFCP", *name)));
-    out.extend(decoder_diameter::COMMANDS.iter().map(|(_, _, name)| ("S6a", "Diameter", *name)));
+    out.extend(decoder_ngap::MESSAGES.iter().map(|(_, _, name)| ("N2", Protocol::Ngap.as_str(), *name)));
+    out.extend(decoder_s1ap::MESSAGES.iter().map(|(_, _, name)| ("S1-MME", Protocol::S1ap.as_str(), *name)));
+    out.extend(decoder_nas::MM_5GS_MESSAGES.iter().map(|(_, name, _)| ("N2", Protocol::Nas5gmm.as_str(), *name)));
+    out.extend(decoder_nas::SM_5GS_MESSAGES.iter().map(|(_, name, _)| ("N2", Protocol::Nas5gsm.as_str(), *name)));
+    out.extend(decoder_nas::EMM_MESSAGES.iter().map(|(_, name, _)| ("S1-MME", Protocol::NasEpsMm.as_str(), *name)));
+    out.extend(decoder_nas::ESM_MESSAGES.iter().map(|(_, name, _)| ("S1-MME", Protocol::NasEpsSm.as_str(), *name)));
+    out.extend(decoder_gtpv2c::MESSAGES.iter().map(|(_, name)| ("S11", Protocol::Gtpv2c.as_str(), *name)));
+    out.extend(decoder_pfcp::MESSAGES.iter().map(|(_, name)| ("N4", Protocol::Pfcp.as_str(), *name)));
+    out.extend(decoder_diameter::COMMANDS.iter().map(|(_, _, name)| ("S6a", Protocol::Diameter.as_str(), *name)));
     let mut seen = BTreeSet::new();
     out.retain(|entry| seen.insert(*entry));
     out
@@ -616,12 +620,13 @@ pub fn decodable_messages() -> Vec<(&'static str, &'static str, &'static str)> {
 
 /// 2.65.0 — attributs (IE, AVP) nommés par les décodeurs : `(protocole, nom)`.
 pub fn decodable_attributes() -> Vec<(&'static str, &'static str)> {
+    use event_schema::Protocol;
     let mut out: Vec<(&'static str, &'static str)> = Vec::new();
-    out.extend(decoder_ngap::IES.iter().map(|(_, name)| ("NGAP", *name)));
-    out.extend(decoder_s1ap::IES.iter().map(|(_, name)| ("S1AP", *name)));
-    out.extend(decoder_gtpv2c::IES.iter().map(|(_, name)| ("GTPv2-C", *name)));
-    out.extend(decoder_pfcp::IES.iter().map(|(_, name)| ("PFCP", *name)));
-    out.extend(decoder_diameter::AVPS.iter().map(|(_, _, name)| ("Diameter", *name)));
+    out.extend(decoder_ngap::IES.iter().map(|(_, name)| (Protocol::Ngap.as_str(), *name)));
+    out.extend(decoder_s1ap::IES.iter().map(|(_, name)| (Protocol::S1ap.as_str(), *name)));
+    out.extend(decoder_gtpv2c::IES.iter().map(|(_, name)| (Protocol::Gtpv2c.as_str(), *name)));
+    out.extend(decoder_pfcp::IES.iter().map(|(_, name)| (Protocol::Pfcp.as_str(), *name)));
+    out.extend(decoder_diameter::AVPS.iter().map(|(_, _, name)| (Protocol::Diameter.as_str(), *name)));
     // Jamais un nom d'identité ni de matériau de clé (règle 2.38.2) : le
     // même filtre que les paramètres observés.
     out.retain(|(_, name)| segment_is_exposable(name));

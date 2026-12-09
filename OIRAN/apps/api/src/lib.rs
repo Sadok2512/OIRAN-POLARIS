@@ -33039,6 +33039,61 @@ mod tests {
         assert_eq!(unseen["detail"]["decodable"], true);
     }
 
+    /// 2.65.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7569202059) — pour un
+    /// message OBSERVÉ de chaque protocole des tables, sous le libellé que
+    /// portent les events (`event_schema::Protocol`), l'arbre n'a qu'UN
+    /// nœud de ce nom : `observed_sessions: 1`, `decodable: true` (jamais un
+    /// double grisé sous un autre libellé).
+    #[test]
+    fn an_observed_decodable_message_is_never_doubled_2_65_0() {
+        use event_schema::Protocol;
+        use procedure_kpis::tests::{ev, SECOND};
+        let cases = [
+            ("N2", Protocol::Ngap, "InitialUEMessage"),
+            ("S1-MME", Protocol::S1ap, "InitialUEMessage"),
+            ("N2", Protocol::Nas5gmm, "Registration Request"),
+            ("N2", Protocol::Nas5gsm, "PDU Session Establishment Request"),
+            ("S1-MME", Protocol::NasEpsMm, "Attach Request"),
+            ("S1-MME", Protocol::NasEpsSm, "PDN Connectivity Request"),
+            ("S11", Protocol::Gtpv2c, "CreateSessionRequest"),
+            ("N4", Protocol::Pfcp, "PFCP Session Establishment Request"),
+            ("S6a", Protocol::Diameter, "Update-Location-Request"),
+        ];
+        for (interface, protocol, message) in cases {
+            assert!(
+                session_catalog::decodable_messages().iter().any(|(_, known, name)| *known == protocol.as_str() && *name == message),
+                "{message} is in the {} table", protocol.as_str()
+            );
+            let mut event = ev(SECOND, 1, protocol.as_str(), message, json!([]));
+            event.interface = interface.into();
+            let mut builder = session_catalog::ProtocolTreeBuilder::new();
+            builder.observe_event(&event);
+            builder.end_session();
+            let tree = builder.to_protocol_tree_json();
+            let nodes: Vec<Value> = tree.as_array().unwrap().iter()
+                .flat_map(|node| node["protocols"].as_array().unwrap().clone())
+                .flat_map(|node| {
+                    let label = node["protocol"].clone();
+                    node["messages"].as_array().unwrap().iter()
+                        .filter(|entry| entry["message"] == message)
+                        .map(move |entry| (label.clone(), entry["detail"].clone()))
+                        .collect::<Vec<_>>()
+                })
+                .map(|(label, detail)| json!({"protocol": label, "detail": detail}))
+                .collect();
+            let label = protocol.as_str();
+            let same: Vec<&Value> = nodes.iter().filter(|node| node["protocol"] == label).collect();
+            assert_eq!(same.len(), 1, "{label} {message}: one node under the event label, got {nodes:?}");
+            assert_eq!(same[0]["detail"]["observed_sessions"], 1);
+            assert_eq!(same[0]["detail"]["decodable"], true);
+            // Pas de double sous une autre graphie du même protocole.
+            let variants = nodes.iter().filter(|node| {
+                node["protocol"].as_str().is_some_and(|other| other != label && other.eq_ignore_ascii_case(label))
+            });
+            assert_eq!(variants.count(), 0, "{label} {message}: doubled under another spelling: {nodes:?}");
+        }
+    }
+
     /// 2.65.0 — par le vrai routeur : CHAQUE entrée des tables des décodeurs
     /// est au catalogue (vue ou non) ; un message jamais vu porte
     /// `observed_sessions: 0` ; les nœuds observés gardent leurs comptes ;
@@ -33079,7 +33134,7 @@ mod tests {
         tables.extend(decoder_nas::ESM_MESSAGES.iter().map(|(_, name, _)| ("NAS-EPS-SM", *name)));
         tables.extend(decoder_gtpv2c::MESSAGES.iter().map(|(_, name)| ("GTPv2-C", *name)));
         tables.extend(decoder_pfcp::MESSAGES.iter().map(|(_, name)| ("PFCP", *name)));
-        tables.extend(decoder_diameter::COMMANDS.iter().map(|(_, _, name)| ("Diameter", *name)));
+        tables.extend(decoder_diameter::COMMANDS.iter().map(|(_, _, name)| ("DIAMETER", *name)));
         assert!(tables.len() > 200, "decoder tables: {}", tables.len());
         for (protocol, message) in &tables {
             assert!(has(protocol, message), "{protocol} {message} missing from the catalogue");

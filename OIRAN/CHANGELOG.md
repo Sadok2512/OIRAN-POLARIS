@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.65.0-r1 — catalogue protocol labels from `event_schema::Protocol` (FAIL CLAUDE1 OIRAN-POLARIS #14 7569202059)
+
+- `decodable_messages` / `decodable_attributes` wrote the nine protocol labels as literals; Diameter was `"Diameter"` while events carry `"DIAMETER"`: every observed S6a command would have appeared twice (with its counts under `DIAMETER`, greyed under `Diameter`) and Diameter `decodable_attributes` hung on a phantom protocol. Labels now come from `event_schema::Protocol::…::as_str()`.
+- Guard `an_observed_decodable_message_is_never_doubled_2_65_0`: one observed message per protocol of the tables (NGAP, S1AP, NAS ×4, GTPv2-C, PFCP, Diameter `Update-Location-Request`), under the event label, gives exactly one node of that name with `observed_sessions: 1` and `decodable: true`. Same Cargo versions, by precedent.
+
 ## oiran-api 2.65.0 / decoder-ngap 0.9.0 / decoder-s1ap 0.6.0 / decoder-nas 0.10.0 / decoder-gtpv2c 0.2.0 / decoder-pfcp 0.4.0 / decoder-diameter 0.4.0 — complete catalogue: decoder tables ∪ observed data (cœur OIRAN-POLARIS #14 7565888327 §2, 7566079341 §B.5 ; plan CLAUDE2 7568641102)
 
 - Every message/IE naming `match` of NGAP, S1AP, NAS (5GMM, 5GSM, EMM, ESM), GTPv2-C, PFCP and Diameter becomes a public `const` table (`MESSAGES`, `IES`, `MM_5GS_MESSAGES`, `SM_5GS_MESSAGES`, `EMM_MESSAGES`, `ESM_MESSAGES`, `COMMANDS`, `AVPS`), read by the decoder's own naming function **and** by the Analyzer catalogue. Same names, same defaults (all decoder tests green).
