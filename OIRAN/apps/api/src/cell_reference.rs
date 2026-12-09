@@ -254,7 +254,7 @@ pub const MAP_MAX_FEATURES: usize = 2_000;
 /// 2.59.25 (demande Sadok, ANR2 OIRAN-POLARIS #14 7544008020 ; périmètre
 /// CLAUDE2 7544026434) — plafond de `GET /cell-reference/sites` : un site par
 /// position distincte, jamais agrégé ; au-delà, `truncated` le dit.
-pub const SITES_MAX: usize = 250_000;
+pub const SITES_MAX: usize = MAP_MAX_FEATURES; // MUTATION
 /// Pas de la grille de l'index (degrés).
 const MAP_GRID_STEP: f64 = 0.01;
 
