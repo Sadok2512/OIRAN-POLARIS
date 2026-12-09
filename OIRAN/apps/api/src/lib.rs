@@ -150,6 +150,10 @@ struct Inner {
     cold_window_open: std::sync::atomic::AtomicBool,
     /// 2.60.1 — une requête `/packets` en cours.
     packets_in_flight: std::sync::atomic::AtomicBool,
+    /// 2.60.3 — index de paquets de la génération courante.
+    packet_index_generation: std::sync::RwLock<Option<Arc<PacketIndexGeneration>>>,
+    /// 2.60.3 — entrées par session, réutilisées si le callflow n'a pas changé.
+    packet_session_cache: std::sync::Mutex<PacketSessionCache>,
     /// 2.59.30 (cœur OIRAN-POLARIS #14 7555985469 §1) — catalogue par défaut
     /// de la génération courante, construit dans le préchauffage.
     catalog_generation: std::sync::RwLock<Option<Arc<Value>>>,
@@ -1013,6 +1017,8 @@ impl AppState {
                 cell_reference_store,
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
                 packets_in_flight: std::sync::atomic::AtomicBool::new(false),
+                packet_index_generation: std::sync::RwLock::new(None),
+                packet_session_cache: std::sync::Mutex::new(HashMap::new()),
                 catalog_generation: std::sync::RwLock::new(None),
                 catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
@@ -1160,6 +1166,8 @@ impl AppState {
                 cell_reference_store,
                 cold_window_open: std::sync::atomic::AtomicBool::new(true),
                 packets_in_flight: std::sync::atomic::AtomicBool::new(false),
+                packet_index_generation: std::sync::RwLock::new(None),
+                packet_session_cache: std::sync::Mutex::new(HashMap::new()),
                 catalog_generation: std::sync::RwLock::new(None),
                 catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
@@ -7236,6 +7244,8 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         // 2.59.30 — le catalogue de cette génération, avant qu'elle soit
         // annoncée prête.
         refresh_catalog_generation(state, trigger);
+        // 2.60.3 — l'index de paquets de cette génération.
+        refresh_packet_index_generation(state);
         close_cold_window_after_ready(state, trigger);
     }
     eprintln!(
@@ -13309,6 +13319,479 @@ fn packets_page(state: &AppState, query: &ListQuery) -> Result<Json<Value>, Resp
     ))
 }
 
+// ---- 2.60.3 (« 2.59.32b », cœur OIRAN-POLARIS #14 7562903529 §1, 7563444969 ;
+// plan CLAUDE2 7563314159 ; CLAUDE1 7563139884) — index de paquets par
+// génération. Le pic de `/packets` venait de la plus grosse session, chargée en
+// trois copies (fichier, `CallFlow`, `serde_json::Value`). Ici : lecture EN FLUX
+// des seuls champs utiles (les arbres d'IE ne sont jamais matérialisés), index
+// par session mis en cache par signature de fichier, ordre global trié une fois
+// par génération dans le préchauffage ; la route découpe l'index et ne relit
+// que les events des paquets de la page.
+
+#[derive(Deserialize)]
+struct PacketIndexRef {
+    #[serde(default)]
+    packet_number: u64,
+}
+
+#[derive(Deserialize)]
+struct PacketIndexEvent {
+    #[serde(default)]
+    event_id: Option<String>,
+    #[serde(default)]
+    capture_id: Option<String>,
+    #[serde(default)]
+    parent_event_id: Option<String>,
+    #[serde(default)]
+    stable_event_key: Option<String>,
+    #[serde(default)]
+    interface: Option<String>,
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    packet_references: Vec<PacketIndexRef>,
+}
+
+#[derive(Deserialize)]
+struct PacketIndexFlow {
+    #[serde(default)]
+    events: Vec<PacketIndexEvent>,
+}
+
+/// Une référence de paquet indexée (dédoublonnée dans sa session).
+#[derive(Clone)]
+struct PacketIndexEntry {
+    capture: Arc<str>,
+    packet_number: u64,
+    is_child: bool,
+    ordinal: u32,
+    event_id: Option<Arc<str>>,
+    packet_hash: u64,
+    interface: Arc<str>,
+    protocol: Arc<str>,
+}
+
+/// Index de paquets d'une génération : propriétaires (jeu, session) dans
+/// l'ordre d'énumération de `/packets`, entrées par session, ordre global.
+struct PacketIndexGeneration {
+    owners: Vec<(String, String)>,
+    sessions: Vec<Arc<Vec<PacketIndexEntry>>>,
+    order: Vec<(u32, u32)>,
+    bytes_estimate: usize,
+    sessions_reread: usize,
+}
+
+type PacketSessionCache =
+    HashMap<(String, String), (Option<(u64, u128)>, Arc<Vec<PacketIndexEntry>>)>;
+
+fn packet_id_hash(packet_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    packet_id.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// L'identifiant de paquet, comme `packet_id_for`, depuis des champs typés.
+fn packet_id_from(capture_id: &str, packet_number: u64) -> String {
+    packet_id_for(
+        &json!({ "capture_id": capture_id }),
+        &json!({ "packet_number": packet_number }),
+    )
+}
+
+#[derive(Default)]
+struct PacketInterner(HashMap<String, Arc<str>>);
+
+impl PacketInterner {
+    fn get(&mut self, value: &str) -> Arc<str> {
+        if let Some(found) = self.0.get(value) {
+            return found.clone();
+        }
+        let shared: Arc<str> = Arc::from(value);
+        self.0.insert(value.to_owned(), shared.clone());
+        shared
+    }
+}
+
+/// Entrées d'une session depuis ses events (dans l'ordre), dédoublonnées par
+/// `packet_id` comme la passe 1 de `/packets`.
+fn packet_entries_from_events<'a>(
+    events: impl Iterator<Item = (&'a str, Option<&'a str>, bool, &'a str, &'a str, &'a str, Vec<u64>)>,
+    interner: &mut PacketInterner,
+) -> Vec<PacketIndexEntry> {
+    let mut seen = HashSet::<u64>::new();
+    let mut entries = Vec::new();
+    for (capture_id, event_id, is_child, stable_key, interface, protocol, numbers) in events {
+        let ordinal = session_engine::emission_ordinal(stable_key);
+        for packet_number in numbers {
+            let packet_hash = packet_id_hash(&packet_id_from(capture_id, packet_number));
+            if !seen.insert(packet_hash) {
+                continue;
+            }
+            entries.push(PacketIndexEntry {
+                capture: interner.get(capture_id),
+                packet_number,
+                is_child,
+                ordinal,
+                event_id: event_id.map(Arc::from),
+                packet_hash,
+                interface: interner.get(interface),
+                protocol: interner.get(protocol),
+            });
+        }
+    }
+    entries.shrink_to_fit();
+    entries
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 2.60.3 — sessions relues par la route (garde : seulement celles de la page).
+    static PACKET_PAGE_SESSIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Lecture EN FLUX des champs utiles d'un fichier de callflow.
+fn stream_packet_index_flow(path: &std::path::Path) -> Option<PacketIndexFlow> {
+    let file = fs::File::open(path).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+fn file_signature(path: &std::path::Path) -> Option<(u64, u128)> {
+    let metadata = fs::metadata(path).ok()?;
+    let mtime = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((metadata.len(), mtime))
+}
+
+/// 2.60.3 — construit l'index de la génération (préchauffage, verrou
+/// d'écriture tenu). Seules les sessions dont le callflow a changé sont relues.
+fn build_packet_index_generation(state: &AppState) -> Option<PacketIndexGeneration> {
+    let reference_id = state.inner.manifest.get("scenario_id").and_then(Value::as_str);
+    let (live, lte) = session_population_sources(state).ok()?;
+    let owners_map = session_population_owners(state, reference_id, &live, &lte);
+    let owners: Vec<(String, String)> = owners_map
+        .into_iter()
+        .flat_map(|(session_id, datasets)| {
+            datasets
+                .into_iter()
+                .map(move |dataset_id| (dataset_id.to_owned(), session_id.to_owned()))
+        })
+        .collect();
+    let mut interner = PacketInterner::default();
+    let mut cache = state.inner.packet_session_cache.lock().ok()?;
+    let mut next_cache = PacketSessionCache::new();
+    let mut sessions = Vec::with_capacity(owners.len());
+    let mut reread = 0usize;
+    for (dataset_id, session_id) in &owners {
+        let key = (dataset_id.clone(), session_id.clone());
+        let entries = if Some(dataset_id.as_str()) == reference_id {
+            // Jeu de référence : callflows typés déjà en mémoire.
+            flow_for(state, session_id).map(|flow| {
+                Arc::new(packet_entries_from_events(
+                    flow.events.iter().map(|event| {
+                        (
+                            event.capture_id.as_str(),
+                            Some(event.event_id.as_str()),
+                            false,
+                            event.stable_event_key.as_str(),
+                            event.interface.as_str(),
+                            event.protocol.as_str(),
+                            event.packet_references.iter().map(|reference| reference.packet_number).collect(),
+                        )
+                    }),
+                    &mut interner,
+                ))
+            })
+        } else if let Some((manifest, _)) = lte.iter().find(|(manifest, _)| manifest.dataset_id == *dataset_id) {
+            state
+                .inner
+                .lte_evidence_store
+                .callflow_for_export_in_dataset(&manifest.dataset_id, session_id)
+                .ok()
+                .map(|flow| {
+                    Arc::new(packet_entries_from_events(
+                        flow.events.iter().map(|event| {
+                            (
+                                event.capture_id.as_str(),
+                                Some(event.event_id.as_str()),
+                                // `CallFlowEvent` n'a pas de `parent_event_id` : l'ancien
+                                // chemin (`to_value`) le lisait absent, donc `false`.
+                                false,
+                                event.stable_event_key.as_str(),
+                                event.interface.as_str(),
+                                event.protocol.as_str(),
+                                event.packet_references.iter().map(|reference| reference.packet_number).collect(),
+                            )
+                        }),
+                        &mut interner,
+                    ))
+                })
+        } else {
+            let path = state.inner.capture_manager.callflow_file_path(dataset_id, session_id);
+            let signature = path.as_deref().and_then(file_signature);
+            match cache.remove(&key) {
+                Some((cached, entries)) if cached.is_some() && cached == signature => Some(entries),
+                _ => path.as_deref().and_then(stream_packet_index_flow).map(|flow| {
+                    reread += 1;
+                    let entries = Arc::new(packet_entries_from_events(
+                        flow.events.iter().map(|event| {
+                            (
+                                event.capture_id.as_deref().unwrap_or("unknown"),
+                                event.event_id.as_deref(),
+                                event.parent_event_id.as_deref().is_some_and(|id| !id.is_empty()),
+                                event.stable_event_key.as_deref().unwrap_or(""),
+                                event.interface.as_deref().unwrap_or(""),
+                                event.protocol.as_deref().unwrap_or(""),
+                                event.packet_references.iter().map(|reference| reference.packet_number).collect(),
+                            )
+                        }),
+                        &mut interner,
+                    ));
+                    next_cache.insert(key.clone(), (signature, entries.clone()));
+                    entries
+                }),
+            }
+            .inspect(|entries| {
+                next_cache
+                    .entry(key.clone())
+                    .or_insert_with(|| (signature, entries.clone()));
+            })
+        };
+        sessions.push(entries.unwrap_or_default());
+    }
+    *cache = next_cache;
+    drop(cache);
+    let mut order: Vec<(u32, u32)> = sessions
+        .iter()
+        .enumerate()
+        .flat_map(|(session, entries)| (0..entries.len()).map(move |entry| (session as u32, entry as u32)))
+        .collect();
+    let entry = |(session, index): (u32, u32)| &sessions[session as usize][index as usize];
+    order.sort_by(|left, right| {
+        let (a, b) = (entry(*left), entry(*right));
+        a.capture
+            .cmp(&b.capture)
+            .then_with(|| a.packet_number.cmp(&b.packet_number))
+            .then_with(|| a.is_child.cmp(&b.is_child))
+            .then_with(|| a.ordinal.cmp(&b.ordinal))
+            .then_with(|| a.event_id.cmp(&b.event_id))
+            .then_with(|| left.cmp(right))
+    });
+    order.shrink_to_fit();
+    let refs = order.len();
+    let bytes_estimate = refs * (std::mem::size_of::<PacketIndexEntry>() + std::mem::size_of::<(u32, u32)>())
+        + sessions
+            .iter()
+            .flat_map(|entries| entries.iter())
+            .filter_map(|entry| entry.event_id.as_ref().map(|id| id.len()))
+            .sum::<usize>();
+    eprintln!(
+        "{}",
+        json!({
+            "event": "PACKET_INDEX_GENERATION_READY",
+            "refs": refs,
+            "sessions": owners.len(),
+            "sessions_reread": reread,
+            "bytes_estimate": bytes_estimate,
+        })
+    );
+    Some(PacketIndexGeneration {
+        owners,
+        sessions,
+        order,
+        bytes_estimate,
+        sessions_reread: reread,
+    })
+}
+
+fn refresh_packet_index_generation(state: &AppState) {
+    if let Some(generation) = build_packet_index_generation(state) {
+        if let Ok(mut slot) = state.inner.packet_index_generation.write() {
+            *slot = Some(Arc::new(generation));
+        }
+    }
+}
+
+/// Profondeur maximale servie par l'index (`start`).
+const PACKETS_MAX_START: usize = 10_000;
+
+/// Les events (en `Value`) d'une session dont l'identifiant est dans
+/// `wanted`, lus EN FLUX pour un jeu live (un event à la fois).
+fn wanted_events_of_session(
+    state: &AppState,
+    dataset_id: &str,
+    session_id: &str,
+    wanted: &HashSet<&str>,
+) -> Vec<Value> {
+    #[cfg(test)]
+    PACKET_PAGE_SESSIONS_READ.with(|count| count.set(count.get() + 1));
+    let reference_id = state.inner.manifest.get("scenario_id").and_then(Value::as_str);
+    let keep = |event: &callflow_schema::CallFlowEvent| wanted.contains(event.event_id.as_str());
+    if Some(dataset_id) == reference_id {
+        return flow_for(state, session_id)
+            .map(|flow| {
+                flow.events
+                    .iter()
+                    .filter(|event| keep(event))
+                    .filter_map(|event| serde_json::to_value(event).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if let Ok(flow) = state
+        .inner
+        .lte_evidence_store
+        .callflow_for_export_in_dataset(dataset_id, session_id)
+    {
+        return flow
+            .events
+            .iter()
+            .filter(|event| keep(event))
+            .filter_map(|event| serde_json::to_value(event).ok())
+            .collect();
+    }
+    let Some(path) = state.inner.capture_manager.callflow_file_path(dataset_id, session_id) else {
+        return Vec::new();
+    };
+    let Ok(file) = fs::File::open(&path) else {
+        return Vec::new();
+    };
+    struct Events<'w>(&'w HashSet<&'w str>, Vec<Value>);
+    impl<'de> serde::de::Visitor<'de> for &mut Events<'_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a call flow")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "events" {
+                    map.next_value_seed(EventsSeq(self))?;
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+    struct EventsSeq<'a, 'w>(&'a mut Events<'w>);
+    impl<'de> serde::de::DeserializeSeed<'de> for EventsSeq<'_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_seq(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for EventsSeq<'_, '_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("events")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while let Some(event) = seq.next_element::<Value>()? {
+                if event["event_id"].as_str().is_some_and(|id| self.0 .0.contains(id)) {
+                    self.0 .1.push(event);
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut events = Events(wanted, Vec::new());
+    let mut deserializer = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    if serde::Deserializer::deserialize_map(&mut deserializer, &mut events).is_err() {
+        return Vec::new();
+    }
+    events.1
+}
+
+/// 2.60.3 — `/packets` servi depuis l'index de la génération (sans `search`).
+/// `None` : pas encore d'index (la route garde alors le chemin 2.60.1).
+fn packets_page_from_index(state: &AppState, query: &ListQuery) -> Option<Result<Json<Value>, Response>> {
+    let generation = state
+        .inner
+        .packet_index_generation
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())?;
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(25).clamp(1, 100);
+    let start = (page - 1).saturating_mul(page_size);
+    if start > PACKETS_MAX_START {
+        return Some(Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "PAGE_TOO_DEEP",
+            "packets pages are served up to 10 000 rows deep; narrow the query",
+        )));
+    }
+    let wanted_dataset = query.dataset_id.as_deref();
+    let matches = |(session, index): (u32, u32)| {
+        let entry = &generation.sessions[session as usize][index as usize];
+        wanted_dataset.is_none_or(|wanted| generation.owners[session as usize].0 == wanted)
+            && query.capture_id.as_deref().is_none_or(|wanted| &*entry.capture == wanted)
+            && query
+                .event_id
+                .as_deref()
+                .is_none_or(|wanted| entry.event_id.as_deref() == Some(wanted))
+            && query.packet_number.is_none_or(|wanted| entry.packet_number == wanted)
+            && query.interface.as_deref().is_none_or(|wanted| &*entry.interface == wanted)
+            && query.protocol.as_deref().is_none_or(|wanted| &*entry.protocol == wanted)
+    };
+    let mut total = 0usize;
+    let mut page_refs = Vec::with_capacity(page_size);
+    for position in generation.order.iter().copied() {
+        if !matches(position) {
+            continue;
+        }
+        if total >= start && page_refs.len() < page_size {
+            page_refs.push(position);
+        }
+        total += 1;
+    }
+    // Les events des paquets de la page, session par session, en flux.
+    let mut by_session: BTreeMap<u32, HashSet<&str>> = BTreeMap::new();
+    for (session, index) in &page_refs {
+        if let Some(event_id) = generation.sessions[*session as usize][*index as usize].event_id.as_deref() {
+            by_session.entry(*session).or_default().insert(event_id);
+        }
+    }
+    let mut built = HashMap::<(u32, u64), Value>::new();
+    for (session, wanted) in &by_session {
+        let (dataset_id, session_id) = &generation.owners[*session as usize];
+        for event in wanted_events_of_session(state, dataset_id, session_id, wanted) {
+            for reference in event["packet_references"].as_array().into_iter().flatten() {
+                let hash = packet_id_hash(&packet_id_for(&event, reference));
+                built.entry((*session, hash)).or_insert_with(|| {
+                    let mut packet = packet_value_for(&event, reference);
+                    packet["dataset_id"] = json!(dataset_id);
+                    packet["session_id"] = json!(session_id);
+                    packet
+                });
+            }
+        }
+    }
+    let mut data = page_refs
+        .iter()
+        .filter_map(|(session, index)| {
+            let hash = generation.sessions[*session as usize][*index as usize].packet_hash;
+            built.remove(&(*session, hash))
+        })
+        .collect::<Vec<_>>();
+    sanitize_all(&mut data);
+    Some(Ok(Json(json!({
+        "data": data,
+        "meta": {
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "total_pages": total.div_ceil(page_size),
+            "index_refs": generation.order.len(),
+            "index_bytes_estimate": generation.bytes_estimate,
+        }
+    }))))
+}
+
 #[cfg(test)]
 fn queryable_flow_values(state: &AppState) -> Vec<Value> {
     queryable_flows(state)
@@ -13392,6 +13875,14 @@ async fn packets(State(state): State<AppState>, Query(query): Query<ListQuery>) 
         let Some(_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
             return heavy_work_in_progress();
         };
+        // 2.60.3 — sans `search`, la page vient de l'index de la génération.
+        // Avant la première génération (démarrage), chemin 2.60.1, toujours
+        // sous ce garde-fou (une requête à la fois, hors publication).
+        if query.search.is_none() {
+            if let Some(result) = packets_page_from_index(&state, &query) {
+                return result.into_response();
+            }
+        }
         packets_page(&state, &query).into_response()
     })
     .await
@@ -21863,6 +22354,195 @@ mod tests {
         let found = find_packet(&state, |id, _, _| Some(id) == first["packet_id"].as_str())
             .expect("find_packet must resolve a listed packet");
         assert_eq!(found["event_id"], first["event_id"]);
+    }
+
+    /// 2.60.3 (« 2.59.32b ») — fixture mixte (jeu de référence typé + deux
+    /// jeux live lus en flux) : chaque page servie par l'index est IDENTIQUE,
+    /// ligne pour ligne, à celle du chemin 2.59.31 (`packets_page`), filtres
+    /// compris ; la route ne relit que les sessions de la page ; une
+    /// génération suivante ne relit aucune session inchangée ; au-delà de
+    /// 10 000 lignes, 400 `PAGE_TOO_DEEP`.
+    #[test]
+    fn packet_index_pages_match_the_2_59_31_path_2_60_3() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "packet-index-parity-2-60-3");
+        config.capture_root = temporary_directory("packet-index-parity-2-60-3");
+        let flow: Value = serde_json::from_slice(&fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap()).unwrap();
+        for (capture_id, dataset_id, sessions) in [
+            ("capture-a", "dataset-a", vec!["5g-live-a1", "5g-live-shared"]),
+            ("capture-b", "dataset-b", vec!["5g-live-shared"]),
+        ] {
+            let base = config.capture_root.join(capture_id);
+            let dataset = base.join("dataset");
+            fs::create_dir_all(dataset.join("callflows")).unwrap();
+            let job = json!({
+                "capture_id": capture_id, "probe_id": "fixture", "name": "fixture",
+                "profile": "fixture", "interfaces": [], "state": "COMPLETED",
+                "created_epoch_ms": 0, "owner": "fixture",
+                "metrics": live_probe::CaptureMetrics::default(),
+                "output_directory": base, "dataset_id": dataset_id,
+                "session_ids": sessions, "process_ids": []
+            });
+            let manifest = json!({
+                "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
+                "event_count": 0, "session_ids": sessions, "decode_reports": {},
+                "checksums": {}, "state": "PUBLISHED"
+            });
+            fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+            fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            for session_id in &sessions {
+                let mut flow = flow.clone();
+                flow["session_id"] = json!(session_id);
+                // Des captures distinctes par jeu (identifiants de paquet distincts).
+                for event in flow["events"].as_array_mut().unwrap() {
+                    event["capture_id"] = json!(format!("sha256:{capture_id}{}", "0".repeat(20)));
+                }
+                fs::write(
+                    dataset.join("callflows").join(format!("{session_id}.json")),
+                    serde_json::to_vec(&flow).unwrap(),
+                ).unwrap();
+            }
+        }
+        let state = AppState::load(config).unwrap();
+        let generation = build_packet_index_generation(&state).expect("index built");
+        assert!(generation.sessions_reread >= 3, "live sessions are streamed once");
+        let refs = generation.order.len();
+        *state.inner.packet_index_generation.write().unwrap() = Some(Arc::new(generation));
+        let legacy_first = packets_page(&state, &ListQuery { page_size: Some(100), ..ListQuery::default() }).unwrap().0;
+        let total = legacy_first["meta"]["total"].as_u64().unwrap() as usize;
+        assert_eq!(refs, total, "the index holds every listed packet");
+        assert!(total > 30, "fixture must span several datasets: {total}");
+        let page_size = 7;
+        for page in 1..=total.div_ceil(page_size) {
+            let query = ListQuery { page: Some(page), page_size: Some(page_size), ..ListQuery::default() };
+            PACKET_PAGE_SESSIONS_READ.with(|count| count.set(0));
+            let Json(indexed) = packets_page_from_index(&state, &query).unwrap().unwrap();
+            let read = PACKET_PAGE_SESSIONS_READ.with(|count| count.get());
+            let sessions_in_page = indexed["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| format!("{}/{}", row["dataset_id"], row["session_id"]))
+                .collect::<BTreeSet<_>>()
+                .len();
+            assert!(read <= sessions_in_page, "page {page}: read {read} sessions for {sessions_in_page}");
+            let Json(legacy) = packets_page(&state, &query).unwrap();
+            assert_eq!(indexed["data"], legacy["data"], "page {page}");
+            assert_eq!(indexed["meta"]["total"], legacy["meta"]["total"], "page {page}");
+        }
+        let first = legacy_first["data"][0].clone();
+        let deep_row = legacy_first["data"][total.min(100) - 1].clone();
+        let filters = [
+            ListQuery { capture_id: first["capture_id"].as_str().map(str::to_owned), ..ListQuery::default() },
+            ListQuery { capture_id: deep_row["capture_id"].as_str().map(str::to_owned), packet_number: deep_row["packet_number"].as_u64(), ..ListQuery::default() },
+            ListQuery { interface: Some("N3".into()), page_size: Some(100), ..ListQuery::default() },
+            ListQuery { protocol: first["protocol"].as_str().map(str::to_owned), ..ListQuery::default() },
+            ListQuery { event_id: first["event_id"].as_str().map(str::to_owned), ..ListQuery::default() },
+            ListQuery { dataset_id: Some("dataset-b".into()), page_size: Some(100), ..ListQuery::default() },
+        ];
+        for (index, query) in filters.iter().enumerate() {
+            let Json(indexed) = packets_page_from_index(&state, query).unwrap().unwrap();
+            let Json(legacy) = packets_page(&state, query).unwrap();
+            assert!(legacy["meta"]["total"].as_u64().unwrap() > 0, "filter {index} selects something");
+            assert_eq!(indexed["data"], legacy["data"], "filter {index}");
+            assert_eq!(indexed["meta"]["total"], legacy["meta"]["total"], "filter {index}");
+        }
+        let deep = ListQuery { page: Some(10_001 / 25 + 2), page_size: Some(25), ..ListQuery::default() };
+        let Err(response) = packets_page_from_index(&state, &deep).unwrap() else {
+            panic!("pages deeper than 10 000 rows are refused");
+        };
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Le vrai routeur sert la page depuis l'index (`meta.index_refs`).
+        let routed = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let response = router(state.clone(), None)
+                .oneshot(Request::builder().uri("/api/v1/packets?page_size=7").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            json_body(response).await
+        });
+        assert_eq!(routed["meta"]["index_refs"], json!(refs), "the route serves from the index");
+        assert_eq!(routed["data"], packets_page(&state, &ListQuery { page_size: Some(7), ..ListQuery::default() }).unwrap().0["data"]);
+        // Génération suivante : aucune session inchangée n'est relue.
+        let next = build_packet_index_generation(&state).unwrap();
+        assert_eq!(next.sessions_reread, 0, "unchanged sessions come from the cache");
+        assert_eq!(next.order.len(), refs);
+    }
+
+    /// 2.60.3 — pic du PRÉCHAUFFAGE (CLAUDE1 7563139884) : une session de
+    /// 50 000 events à gros arbre d'IE (~100 Mo de fichier) est indexée en
+    /// flux ; le pic mesuré (VmHWM après remise à zéro) reste sous 40 % de la
+    /// taille du fichier (le chemin `fs::read` + `CallFlow` + `to_value` en
+    /// faisait ~3 fois la taille).
+    #[test]
+    fn packet_index_streams_a_huge_session_without_materializing_it_2_60_3() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "packet-index-huge-2-60-3");
+        config.reference_dataset_enabled = false;
+        config.capture_root = temporary_directory("packet-index-huge-2-60-3");
+        let (capture_id, dataset_id, session_id) = ("capture-huge", "dataset-huge", "5g-huge-session");
+        let base = config.capture_root.join(capture_id);
+        let dataset = base.join("dataset");
+        fs::create_dir_all(dataset.join("callflows")).unwrap();
+        fs::write(base.join("job.json"), serde_json::to_vec(&json!({
+            "capture_id": capture_id, "probe_id": "fixture", "name": "fixture",
+            "profile": "fixture", "interfaces": [], "state": "COMPLETED",
+            "created_epoch_ms": 0, "owner": "fixture",
+            "metrics": live_probe::CaptureMetrics::default(),
+            "output_directory": base, "dataset_id": dataset_id,
+            "session_ids": [session_id], "process_ids": []
+        })).unwrap()).unwrap();
+        fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&json!({
+            "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
+            "event_count": 0, "session_ids": [session_id], "decode_reports": {},
+            "checksums": {}, "state": "PUBLISHED"
+        })).unwrap()).unwrap();
+        let template: Value = serde_json::from_slice(&fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap()).unwrap();
+        let mut event = template["events"][0].clone();
+        event["decoded_ie_tree"] = json!({ "filler": "x".repeat(2_000) });
+        let path = dataset.join("callflows").join(format!("{session_id}.json"));
+        {
+            use std::io::Write;
+            let mut file = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+            let mut head = template.clone();
+            head["session_id"] = json!(session_id);
+            head["events"] = json!([]);
+            let head = serde_json::to_string(&head).unwrap();
+            let (before, after) = head.split_once("\"events\":[]").unwrap();
+            write!(file, "{before}\"events\":[").unwrap();
+            for number in 0..50_000u64 {
+                event["event_id"] = json!(format!("evt-huge-{number:08}"));
+                event["capture_id"] = json!("sha256:huge0000000000000000");
+                event["packet_references"][0]["packet_number"] = json!(number + 1);
+                if number > 0 {
+                    write!(file, ",").unwrap();
+                }
+                serde_json::to_writer(&mut file, &event).unwrap();
+            }
+            write!(file, "]{after}").unwrap();
+        }
+        let file_bytes = fs::metadata(&path).unwrap().len();
+        assert!(file_bytes > 90_000_000, "fixture is ~100 MB: {file_bytes}");
+        let state = AppState::load(config).unwrap();
+        let hwm = || {
+            fs::read_to_string("/proc/self/status").unwrap().lines()
+                .find_map(|line| line.strip_prefix("VmHWM:"))
+                .and_then(|value| value.trim().trim_end_matches(" kB").trim().parse::<u64>().ok())
+                .unwrap() * 1024
+        };
+        let rss = || {
+            fs::read_to_string("/proc/self/status").unwrap().lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))
+                .and_then(|value| value.trim().trim_end_matches(" kB").trim().parse::<u64>().ok())
+                .unwrap() * 1024
+        };
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before = rss();
+        let generation = build_packet_index_generation(&state).expect("index built");
+        let peak = hwm().saturating_sub(before);
+        eprintln!("{}", json!({"event": "PACKET_INDEX_HUGE_SESSION_PEAK", "file_bytes": file_bytes, "peak_bytes": peak, "refs": generation.order.len()}));
+        assert_eq!(generation.order.len(), 50_000);
+        assert!(peak < file_bytes * 2 / 5, "prewarm peak {peak} B for a {file_bytes} B call flow");
     }
 
     /// 2.60.1 (garde-fou « 2.59.32a », cœur OIRAN-POLARIS #14 7563061873) —

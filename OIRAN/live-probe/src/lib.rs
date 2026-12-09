@@ -3366,6 +3366,12 @@ impl CaptureManager {
             .unwrap_or(0)
     }
 
+    /// 0.8.14 (OIRAN 2.60.3) — chemin du fichier de callflow d'une session,
+    /// pour une lecture EN FLUX par l'appelant (index de paquets).
+    pub fn callflow_file_path(&self, dataset_id: &str, session_id: &str) -> Option<PathBuf> {
+        self.callflow_path(dataset_id, session_id)
+    }
+
     fn callflow_path(&self, dataset_id: &str, session_id: &str) -> Option<PathBuf> {
         if !safe_identifier(session_id) {
             return None;
