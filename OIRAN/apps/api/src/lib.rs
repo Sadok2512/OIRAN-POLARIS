@@ -22476,6 +22476,28 @@ mod tests {
     /// faisait ~3 fois la taille).
     #[test]
     fn packet_index_streams_a_huge_session_without_materializing_it_2_60_3() {
+        // VmHWM est celui du PROCESSUS : la mesure tourne seule, dans un
+        // sous-processus qui ne lance que ce test (la suite parallèle ne
+        // peut pas fausser le pic).
+        const CHILD: &str = "OIRAN_PACKET_INDEX_HUGE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "tests::packet_index_streams_a_huge_session_without_materializing_it_2_60_3",
+                    "--exact",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!("{stderr}");
+            assert!(output.status.success(), "child measurement failed:\n{stdout}\n{stderr}");
+            assert!(stdout.contains("1 passed"), "child ran the measurement:\n{stdout}");
+            return;
+        }
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let mut config = test_config(workspace, "packet-index-huge-2-60-3");
         config.reference_dataset_enabled = false;
