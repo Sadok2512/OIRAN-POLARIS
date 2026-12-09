@@ -32807,6 +32807,46 @@ mod tests {
         }
     }
 
+    /// 2.66.0 (cœur OIRAN-POLARIS #14 7566079341 §B.6 ; CLAUDE1 7565898501
+    /// point 1) — le pcap fictif versionné de la 2.62.0 met le port 38412
+    /// des DEUX côtés : chaque message NGAP garde son vrai émetteur (gNB pour
+    /// InitialUEMessage, UplinkNASTransport et les réponses ; AMF pour les
+    /// requêtes), et la montée et la descente d'un UE ne sont plus coupées en
+    /// deux contextes : 4 sessions pour les 2 UE (6 avant, toutes « AMF »).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn equal_sctp_ports_keep_the_real_sender_and_one_context_per_ue_2_66_0() {
+        let state = state();
+        let root = synthetic_root_with_fixture_2_62_0("sctp-role");
+        state.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+        let manager = state.inner.capture_manager.clone();
+        let dataset = tokio::task::spawn_blocking(move || manager.import_synthetic_dataset("5g-service-request").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dataset.session_ids.len(), 4, "two sessions per UE, not three");
+        let from_ran = ["InitialUEMessage", "UplinkNASTransport", "InitialContextSetupResponse", "PDUSessionResourceSetupResponse", "UEContextReleaseRequest", "UEContextReleaseComplete"];
+        let from_core = ["InitialContextSetupRequest", "PDUSessionResourceSetupRequest", "UEContextReleaseCommand"];
+        let mut checked = 0;
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            let mut directions = BTreeSet::new();
+            for event in flow.events.iter().filter(|event| event.protocol == "NGAP") {
+                if from_ran.contains(&event.message_name.as_str()) {
+                    assert_eq!(event.source_participant, "gNB", "{}", event.message_name);
+                    directions.insert("up");
+                    checked += 1;
+                }
+                if from_core.contains(&event.message_name.as_str()) {
+                    assert_eq!(event.source_participant, "AMF", "{}", event.message_name);
+                    directions.insert("down");
+                    checked += 1;
+                }
+            }
+            assert!(directions.contains("up") && directions.contains("down"), "uplink and downlink in the same session");
+        }
+        assert!(checked > 10, "NGAP messages checked: {checked}");
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");

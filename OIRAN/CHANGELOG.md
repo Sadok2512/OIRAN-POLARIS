@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.66.0 / oiran-decode 0.16.0 — SCTP role read on the message when both ports are equal (cœur OIRAN-POLARIS #14 7566079341 §B.6 ; CLAUDE1 7565898501 point 1 ; plan CLAUDE2 7569170566 §A)
+
+- `infer_sctp_network_function` decided AMF/MME by `source_port == 38412/36412` alone: when the RAN also binds the core port (both sides 38412 — some real gNBs, and the 0.5.1 synthetic pcaps), every NGAP message was « sent by the AMF », the association endpoints were inverted between uplink and downlink, and one UE was split into two contexts. New `infer_sctp_network_function_with_payload` (ingestion passes the PDU): **only when both ports are equal**, the role is read on the PDU header (type + `procedureCode`) against the RAN-initiated procedures, resolved by name in the public `decoder_ngap::MESSAGES` / `decoder_s1ap::MESSAGES` tables (initiatingMessage of a RAN-initiated procedure and outcomes of core-initiated ones come from the RAN). Different ports or an unknown procedure: rule by port, unchanged. `infer_sctp_network_function` keeps its signature (read-time patch, without payload).
+- Proof on the versioned 2.62.0 synthetic fixture (both sides 38412, 2 UEs): **before (`be35932`) 6 sessions, every NGAP message from « AMF », uplink and downlink split; after: 4 sessions, real senders, uplink and downlink together.**
+- Guards: `sctp_role_follows_the_message_when_both_ports_are_equal_0_16_0` (oiran-decode); `equal_sctp_ports_keep_the_real_sender_and_one_context_per_ue_2_66_0` (Analyzer, real decode chain).
+- Signalling sessions without PDU (§B) and the S1AP cause name (§C): waiting for the cœur's decision (7569170566).
+
 ## oiran-api 2.65.0-r1 — catalogue protocol labels from `event_schema::Protocol` (FAIL CLAUDE1 OIRAN-POLARIS #14 7569202059)
 
 - `decodable_messages` / `decodable_attributes` wrote the nine protocol labels as literals; Diameter was `"Diameter"` while events carry `"DIAMETER"`: every observed S6a command would have appeared twice (with its counts under `DIAMETER`, greyed under `Diameter`) and Diameter `decodable_attributes` hung on a phantom protocol. Labels now come from `event_schema::Protocol::…::as_str()`.
