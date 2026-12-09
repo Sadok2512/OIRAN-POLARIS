@@ -1589,7 +1589,7 @@ fn close_cold_window_after_ready(state: &AppState, trigger: &str) {
         && state
             .inner
             .cold_window_open
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
     {
         eprintln!(
             "{}",
