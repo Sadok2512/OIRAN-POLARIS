@@ -4,6 +4,7 @@ les seules plages de documentation RFC 5737, aucun IMEI, aucune clé.
 """
 import ipaddress
 import random
+import re
 
 TEST_PLMN_MCC = '001'
 TEST_PLMN_MNC = '01'
@@ -19,6 +20,7 @@ GNB_IPS = ['192.0.2.21', '192.0.2.22']
 UPF_N3_IP = '198.51.100.30'
 GNB_N3_IPS = ['198.51.100.21', '198.51.100.22']
 N6_SERVER_IP = '203.0.113.200'
+PCSCF_IP = '192.0.2.50'
 
 
 def is_documentation_ip(address: str) -> bool:
@@ -48,6 +50,16 @@ class Fiction:
 
     def teid(self) -> int:
         return self.rng.randrange(0x00010000, 0x7FFFFFFF)
+
+    def hex_token(self, nbytes: int) -> str:
+        """Jeton hexadécimal (nonce, branche, Call-ID). Retiré tant qu'il
+        contient 10 chiffres consécutifs ou plus : une telle suite ressemble à
+        une identité, et le contrôle refuse toute suite de 14 chiffres qui
+        n'est pas un IMSI `00101`."""
+        while True:
+            token = ''.join(f'{self.rng.randrange(256):02x}' for _ in range(nbytes))
+            if not re.search(r'\d{10,}', token):
+                return token
 
     def tmsi(self) -> int:
         return self.rng.randrange(0x01000000, 0xFFFFFFFE)

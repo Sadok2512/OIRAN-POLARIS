@@ -32,7 +32,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # pycrate 0
 ```
 
 Chaque scénario écrit un répertoire `OUT/<scénario>/`, qui a la forme de `inbox/<scénario>/` de l'Analyzer 2.62.0 :
-- un pcap **par interface** (libpcap, Ethernet), dont chaque fichier ne porte qu'une interface : `N2.pcap` pour NGAP, `N3.pcap` pour GTP-U ;
+- un pcap **par interface** (libpcap, Ethernet), dont chaque fichier ne porte qu'une interface : `N2.pcap` pour NGAP, `N3.pcap` pour GTP-U, `IMS.pcap` pour SIP ;
 - `<scénario>.expected.json` : schéma `schema/synthetic-scenario-manifest.schema.json`, avec une entrée de `files[]` par interface.
 
 Une même graine produit toujours le même SHA-256.
@@ -43,6 +43,7 @@ Une même graine produit toujours le même SHA-256.
 |---|---|---|
 | `5g-service-request` | Registration, PDU session, UE Context Release (`user-inactivity`), puis Service Request et Service Accept dans InitialContextSetup, avec rétablissement de la session PDU | `registration_setup_ms` 40, `pdu_setup_ms` 120, `service_request_ms` 30 |
 | `5g-handover-n2` | Registration et PDU session sur gNB-1, puis HandoverRequired → Request → RequestAcknowledge → Command → Notify vers gNB-2, puis libération de la source (`successful-handover`) | `handover_count.n2` = UE, `handover_execution_ms` 55 |
+| `ims-register-call` (0.3.0) | `IMS.pcap` : REGISTER, 401, REGISTER et 200 par UE, puis un appel AMR-WB par paire d'UE (INVITE, 100, 180, 200, ACK, BYE, 200 sur les deux jambes) par un P-CSCF fictif | `expected.ims` (inscrits, appels, codec) et `expected.sip_messages` |
 | `n6-traffic` (0.2.0) | Registration et PDU session, puis trafic GTP-U sur N3 avec PDU Session Container : DNS, HTTPS (TCP 443 complet) et ICMP echo, vers un serveur N6 fictif | `expected.n6` : paquets et octets IP internes par catégorie et par sens |
 
 Les durées suivent la définition de l'API (`setup_ms`, de Request à Accept). Le manifeste est calculé par le même script, à partir du journal des messages réellement écrits : `expected.ngap_messages` et `expected.nas_messages`.
@@ -58,6 +59,5 @@ Le décodage par les décodeurs OIRAN (Rust) se fait **sur Back100 uniquement**,
 ## Prochains scénarios, dans l'ordre du cœur
 
 Ordre fixé par le cœur (7561091609) :
-1. IMS REGISTER et INVITE.
-2. LTE : attach, handover S1/X2, detach.
-3. Échecs : DNN refusé (5GSM #27), slice refusée, cause 5GMM, cause EMM.
+1. LTE : attach, handover S1/X2, detach.
+2. Échecs : DNN refusé (5GSM #27), slice refusée, cause 5GMM, cause EMM.

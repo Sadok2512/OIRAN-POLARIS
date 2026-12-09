@@ -142,7 +142,8 @@ class Checker(unittest.TestCase):
 
     def test_uncovered_protocol_fails(self):
         writer = PcapWriter()
-        writer.add_udp(0, '192.0.2.1', 5060, '192.0.2.2', 5060, b'OPTIONS sip:x SIP/2.0\r\n\r\n')
+        # 0.3.0 : SIP (5060) est désormais couvert ; un port UDP non couvert reste refusé.
+        writer.add_udp(0, '192.0.2.1', 5061, '192.0.2.2', 5061, b'OPTIONS sip:x SIP/2.0\r\n\r\n')
         errors = check.check_pcap(writer.to_bytes())
         self.assertTrue(any('not covered' in e for e in errors), errors)
 
@@ -178,6 +179,26 @@ class Checker(unittest.TestCase):
     def test_undecodable_ngap_is_a_listed_error(self):
         errors = check.check_pcap(_single_ngap_pcap(b'\xff\xff\xff'))
         self.assertTrue(any('NGAP undecodable' in e for e in errors), errors)
+
+    @staticmethod
+    def _sip_pcap(text: str) -> bytes:
+        writer = PcapWriter()
+        writer.add_udp(0, '203.0.113.1', 5060, '192.0.2.50', 5060, text.encode())
+        return writer.to_bytes()
+
+    def test_generated_sip_passes_and_fiction_is_enforced(self):
+        good = 'REGISTER sip:ims.example SIP/2.0\r\nFrom: <sip:001010000000001@ims.example>\r\n\r\n'
+        self.assertEqual(check.check_pcap(self._sip_pcap(good)), [])
+        cases = {
+            'SDP address': ('INVITE sip:x SIP/2.0\r\n\r\nc=IN IP4 240.0.0.1\r\n', 'SIP/SDP IPv4 outside RFC 5737'),
+            'identity': ('REGISTER sip:x SIP/2.0\r\nFrom: <sip:999990000000001@x>\r\n\r\n', 'IMSI prefix 00101'),
+            'IMEI': ('REGISTER sip:x SIP/2.0\r\nContact: <sip:x>;+sip.instance="<urn:gsma:imei:0>"\r\n\r\n',
+                     'IMEI in SIP'),
+            'not SIP': ('hello\r\n\r\n', 'not SIP'),
+        }
+        for name, (text, reason) in cases.items():
+            errors = check.check_pcap(self._sip_pcap(text))
+            self.assertTrue(any(reason in e for e in errors), (name, errors))
 
     def test_cli_check_exit_code(self):
         tmp = tempfile.mkdtemp()
@@ -245,6 +266,7 @@ class TsharkOracle(unittest.TestCase):
             for scenario_id in SCENARIOS:
                 pcaps, doc = _generated(scenario_id)
                 ngap, nas, causes, n6 = collections.Counter(), collections.Counter(), collections.Counter(), {}
+                sip = collections.Counter()
                 for interface, pcap in pcaps.items():
                     path = os.path.join(tmp, f'{scenario_id}-{interface}.pcap')
                     with open(path, 'wb') as handle:
@@ -254,7 +276,7 @@ class TsharkOracle(unittest.TestCase):
                                        display_filter='_ws.malformed || _ws.expert.severity >= error')
                     self.assertEqual(bad, [], where)
                     # Un fichier = une interface : ni GTP-U dans N2, ni NGAP dans N3.
-                    other = {'N2': 'gtp', 'N3': 'ngap'}[interface]
+                    other = {'N2': 'gtp || sip', 'N3': 'ngap || sip', 'IMS': 'ngap || gtp'}[interface]
                     self.assertEqual(self._fields(path, 'frame.number', display_filter=other), [], where)
                     ngap.update(row[0].split(',')[0]
                                 for row in self._fields(path, '_ws.col.Info', display_filter='ngap'))
@@ -266,6 +288,8 @@ class TsharkOracle(unittest.TestCase):
                     for (value,) in self._fields(path, 'ngap.radioNetwork'):
                         for index in filter(None, value.split(',')):
                             causes[RADIO_NETWORK_CAUSES[int(index)]] += 1
+                    for method, status in self._fields(path, 'sip.Method', 'sip.Status-Code', display_filter='sip'):
+                        sip[method or status] += 1
                     for category, values in self._n6_from_tshark(path).items():
                         entry = n6.setdefault(category, collections.Counter())
                         entry.update(values)
@@ -275,6 +299,7 @@ class TsharkOracle(unittest.TestCase):
                             if c['domain'] == 'NGAP' and c['kind'] == 'radioNetwork'}
                 self.assertEqual(dict(causes), expected, scenario_id)
                 self.assertEqual({k: dict(v) for k, v in n6.items()}, doc['expected']['n6'], scenario_id)
+                self.assertEqual(dict(sip), doc['expected']['sip_messages'], scenario_id)
         finally:
             shutil.rmtree(tmp)
 

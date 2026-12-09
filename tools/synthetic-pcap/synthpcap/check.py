@@ -8,12 +8,17 @@
   (pas de trame non vérifiée) : NGAP indécodable, G-PDU dont le paquet
   interne n'est pas en IPv4, en-tête GTP-U ou extension malformés.
 """
+import re
 import struct
 
 from pycrate_asn1dir import NGAP
 
 from .fiction import TEST_PLMN_BYTES, is_documentation_ip
 from .pcapw import SCTP_PPID_NGAP, UDP_PORT_GTPU
+
+UDP_PORT_SIP = 5060
+_IPV4_TEXT = re.compile(rb'(?<![0-9.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9.])')
+_DIGITS_14 = re.compile(rb'\d{14,}')
 
 _PDU = NGAP.NGAP_PDU_Descriptions.NGAP_PDU
 
@@ -172,6 +177,30 @@ def _check_gtpu(payload: bytes, where: str, errors: list):
             errors.append(f'{where}: inner IPv4 outside RFC 5737')
 
 
+def _check_sip(payload: bytes, where: str, errors: list):
+    """SIP/SDP en clair : toute IPv4 écrite dans le texte (Via, Contact, SDP
+    `c=`/`o=`…) doit être en RFC 5737 ; toute suite de 14 chiffres ou plus
+    est une identité possible et doit être un IMSI `00101` + 10 chiffres ;
+    aucun IMEI (`imei`, `urn:gsma`) ; un message qui n'est pas du SIP est
+    refusé."""
+    first = payload.split(b'\r\n', 1)[0]
+    if not (first.startswith(b'SIP/2.0 ') or first.endswith(b' SIP/2.0')):
+        errors.append(f'{where}: UDP 5060 payload is not SIP')
+        return
+    for match in _IPV4_TEXT.finditer(payload):
+        if any(int(part) > 255 for part in match.groups()):
+            continue
+        if not is_documentation_ip(match.group(0).decode()):
+            errors.append(f'{where}: SIP/SDP IPv4 outside RFC 5737')
+    for match in _DIGITS_14.finditer(payload):
+        digits = match.group(0)
+        if len(digits) != 15 or not digits.startswith(b'00101'):
+            errors.append(f'{where}: SIP identity outside IMSI prefix 00101')
+    lowered = payload.lower()
+    if b'imei' in lowered or b'urn:gsma' in lowered:
+        errors.append(f'{where}: IMEI in SIP is forbidden')
+
+
 def check_pcap(data: bytes) -> list:
     errors = []
     for index, frame in iter_frames(data):
@@ -202,6 +231,8 @@ def check_pcap(data: bytes) -> list:
             _sport, dport = struct.unpack_from('!HH', body, 0)
             if dport == UDP_PORT_GTPU:
                 _check_gtpu(body[8:], where, errors)
+            elif dport == UDP_PORT_SIP:
+                _check_sip(body[8:], where, errors)
             else:
                 errors.append(f'{where}: UDP port {dport} not covered')
         else:

@@ -1,5 +1,25 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.3.0 — scénario `ims-register-call` (cœur OIRAN-POLARIS #14 7561091609)
+
+- **Nouveau scénario `ims-register-call`**, dans un seul fichier `IMS.pcap`, en SIP sur UDP 5060 et en clair, entre les UE et un P-CSCF fictif (192.0.2.50).
+  - Chaque UE s'enregistre : REGISTER, 401 avec un défi Digest fictif (nonce tiré de la graine), REGISTER avec une `Authorization` fictive sans aucun calcul AKA ni aucune clé, puis 200.
+  - Les UE sont ensuite appairés pour un appel voix **AMR-WB** : INVITE avec SDP, 100, 180, 200 avec SDP, ACK, BYE et 200, sur les deux jambes (A-P et P-B).
+- **Identités IMS :** `sip:<imsi>@ims.mnc001.mcc001.3gppnetwork.org`, IMSI en `00101`. Ni MSISDN, ni IMEI, ni `+sip.instance`.
+- **`expected.sip_messages`** (méthode ou code → nombre) et **`expected.ims`** (`registered`, `calls`, `codec`, `call_duration_ms`), plus les délais dans `setup_ms` : `ims_register_challenge_ms`, `ims_call_ringing_ms` et `ims_call_answer_ms`.
+- **Contrôle `check.py`**, nouveau sur UDP 5060 : il refuse
+  - toute IPv4 écrite dans le texte SIP ou SDP hors RFC 5737 ;
+  - toute suite de 14 chiffres ou plus qui n'est pas un IMSI `00101` à 15 chiffres ;
+  - `imei` ou `urn:gsma` ;
+  - une charge utile qui n'est pas du SIP.
+  
+  Le contrôle a bloqué la première génération : un nonce contenait 14 chiffres consécutifs. Les jetons (`Fiction.hex_token`) sont désormais tirés à nouveau tant qu'ils contiennent 10 chiffres consécutifs ou plus.
+- **Gardes :**
+  - cas du contrôle SIP : adresse SDP, identité hors `00101`, IMEI, charge non SIP ;
+  - l'oracle tshark compte les méthodes et les codes SIP et les compare à `expected.sip_messages` ;
+  - une seule interface par fichier (ni NGAP ni GTP-U dans `IMS.pcap`).
+  - `test_uncovered_protocol_fails` passe du port 5060, désormais couvert, au port 5061, qui ne l'est pas. Le test est conservé et garde le même sens.
+
 ## 0.2.0 — scénario `n6-traffic` ; un pcap par interface (cœur OIRAN-POLARIS #14 7561091609 ; plan 2.62.0 CLAUDE2 7561184603 §1)
 
 - **Nouveau scénario `n6-traffic`.**

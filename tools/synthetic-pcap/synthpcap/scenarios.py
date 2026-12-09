@@ -10,8 +10,9 @@ from collections import Counter
 
 from . import nas5g as N
 from . import ngap as G
+from . import sip as SIP
 from . import userplane as U
-from .fiction import AMF_IP, GNB_IPS, GNB_N3_IPS, N6_SERVER_IP, UPF_N3_IP, Fiction
+from .fiction import AMF_IP, GNB_IPS, GNB_N3_IPS, N6_SERVER_IP, PCSCF_IP, UPF_N3_IP, Fiction
 from .pcapw import SCTP_PORT_NGAP, SCTP_PPID_NGAP, UDP_PORT_GTPU, PcapWriter, SctpAssociation
 
 BASE_EPOCH_US = 1_767_225_600_000_000  # 2026-01-01T00:00:00Z, fixe
@@ -47,6 +48,8 @@ class Trace:
         # Plan usager : catégorie -> compteurs (octets = longueur IP interne).
         self.n6 = {}
         self.gtpu_packets = 0
+        # SIP : méthode ou code de statut -> nombre de messages écrits.
+        self.sip = Counter()
         self.inner_ident = 1
 
     def writer(self, interface: str) -> PcapWriter:
@@ -69,6 +72,14 @@ class Trace:
     def next_ident(self) -> int:
         self.inner_ident += 1
         return self.inner_ident
+
+    def sip_message(self, t_ms: int, src: str, dst: str, payload: bytes):
+        """Un message SIP sur UDP 5060 (fichier IMS), journalisé par méthode
+        ou par code de statut."""
+        self.writer('IMS').add_udp(BASE_EPOCH_US + t_ms * 1000, src, SIP.SIP_PORT, dst, SIP.SIP_PORT, payload)
+        self.interfaces.add('IMS')
+        first = payload.split(b'\r\n', 1)[0].decode()
+        self.sip[first.split(' ')[1] if first.startswith('SIP/2.0') else first.split(' ')[0]] += 1
 
     def user_plane(self, t_ms: int, ue: dict, uplink: bool, category: str, inner: bytes, qfi: int = 1):
         """Un G-PDU sur N3 (gNB <-> UPF), journalisé par catégorie et sens."""
@@ -307,8 +318,105 @@ def n6_traffic(seed: int, ues: int) -> tuple:
     return trace, expected
 
 
+IMS_REGISTER_CHALLENGE_MS = 15   # REGISTER -> 401
+IMS_REGISTER_OK_MS = 25          # second REGISTER -> 200
+IMS_TRYING_MS = 5
+IMS_RINGING_MS = 180             # INVITE (appelant) -> 180 vu par l'appelant
+IMS_ANSWER_MS = 3_000            # 180 -> 200 OK (décroché)
+IMS_CALL_HOLD_MS = 20_000        # durée de la communication
+
+
+def _ims_register(trace: Trace, ue: dict, t: int) -> int:
+    imsi, ue_ip = ue['imsi'], ue['ue_ip']
+    call_id = f'reg-{trace.fiction.hex_token(8)}@{ue_ip}'
+    first = SIP.register(ue_ip, PCSCF_IP, imsi, 1, trace.fiction.hex_token(6), call_id)
+    trace.sip_message(t, ue_ip, PCSCF_IP, first)
+    nonce = trace.fiction.hex_token(16)
+    challenge = SIP.response(401, 'Unauthorized', first, to_tag=trace.fiction.hex_token(4), extra=[
+        f'WWW-Authenticate: Digest realm="{SIP.IMS_DOMAIN}",nonce="{nonce}",algorithm=AKAv1-MD5,qop="auth"'])
+    trace.sip_message(t + IMS_REGISTER_CHALLENGE_MS, PCSCF_IP, ue_ip, challenge)
+    # Réponse fictive (aucun calcul AKA, aucune clé) : une empreinte tirée de la graine.
+    authorization = (f'Authorization: Digest username="{imsi}@{SIP.IMS_DOMAIN}",realm="{SIP.IMS_DOMAIN}",'
+                     f'nonce="{nonce}",uri="sip:{SIP.IMS_DOMAIN}",response="{trace.fiction.hex_token(16)}",'
+                     f'algorithm=AKAv1-MD5,qop=auth,nc=00000001,cnonce="{trace.fiction.hex_token(8)}"')
+    second = SIP.register(ue_ip, PCSCF_IP, imsi, 2, trace.fiction.hex_token(6), call_id, authorization)
+    t += IMS_REGISTER_CHALLENGE_MS + 10
+    trace.sip_message(t, ue_ip, PCSCF_IP, second)
+    t += IMS_REGISTER_OK_MS
+    trace.sip_message(t, PCSCF_IP, ue_ip, SIP.response(200, 'OK', second, to_tag=trace.fiction.hex_token(4),
+                                                         extra=['Service-Route: <sip:orig@192.0.2.50:5060;lr>']))
+    return t
+
+
+def _ims_call(trace: Trace, caller: dict, callee: dict, t: int, index: int) -> int:
+    """Appel A -> B par le P-CSCF ; les deux jambes (A-P et P-B) sont capturées."""
+    a_ip, b_ip = caller['ue_ip'], callee['ue_ip']
+    call_id = f'call-{trace.fiction.hex_token(8)}@{a_ip}'
+    session_id = 1000 + index
+    invite_a = SIP.invite(a_ip, caller['imsi'], callee['imsi'], PCSCF_IP, trace.fiction.hex_token(6), call_id,
+                          40000 + 2 * index, session_id)
+    trace.sip_message(t, a_ip, PCSCF_IP, invite_a)
+    trace.sip_message(t + IMS_TRYING_MS, PCSCF_IP, a_ip, SIP.response(100, 'Trying', invite_a))
+    invite_b = SIP.invite(PCSCF_IP, caller['imsi'], callee['imsi'], b_ip, trace.fiction.hex_token(6), call_id,
+                          40000 + 2 * index, session_id)
+    trace.sip_message(t + 20, PCSCF_IP, b_ip, invite_b)
+    to_tag = f'b{session_id}'
+    trace.sip_message(t + IMS_RINGING_MS - 10, b_ip, PCSCF_IP, SIP.response(180, 'Ringing', invite_b, to_tag))
+    trace.sip_message(t + IMS_RINGING_MS, PCSCF_IP, a_ip, SIP.response(180, 'Ringing', invite_a, to_tag))
+    answer = t + IMS_RINGING_MS + IMS_ANSWER_MS
+    sdp_b = SIP.sdp(b_ip, 42000 + 2 * index, session_id + 500)
+    trace.sip_message(answer - 10, b_ip, PCSCF_IP, SIP.response(200, 'OK', invite_b, to_tag, body=sdp_b))
+    trace.sip_message(answer, PCSCF_IP, a_ip, SIP.response(200, 'OK', invite_a, to_tag, body=sdp_b))
+    from_tag = f'a{session_id}'
+    trace.sip_message(answer + 20, a_ip, PCSCF_IP, SIP.in_dialog('ACK', 1, a_ip, caller['imsi'], callee['imsi'],
+                                                                 from_tag, to_tag, trace.fiction.hex_token(6), call_id))
+    trace.sip_message(answer + 30, PCSCF_IP, b_ip, SIP.in_dialog('ACK', 1, PCSCF_IP, caller['imsi'],
+                                                                 callee['imsi'], from_tag, to_tag,
+                                                                 trace.fiction.hex_token(6), call_id))
+    end = answer + IMS_CALL_HOLD_MS
+    bye_a = SIP.in_dialog('BYE', 2, a_ip, caller['imsi'], callee['imsi'], from_tag, to_tag,
+                          trace.fiction.hex_token(6), call_id)
+    trace.sip_message(end, a_ip, PCSCF_IP, bye_a)
+    bye_b = SIP.in_dialog('BYE', 2, PCSCF_IP, caller['imsi'], callee['imsi'], from_tag, to_tag,
+                          trace.fiction.hex_token(6), call_id)
+    trace.sip_message(end + 10, PCSCF_IP, b_ip, bye_b)
+    trace.sip_message(end + 30, b_ip, PCSCF_IP, SIP.response(200, 'OK', bye_b))
+    trace.sip_message(end + 40, PCSCF_IP, a_ip, SIP.response(200, 'OK', bye_a))
+    return end + 40
+
+
+def ims_register_call(seed: int, ues: int) -> tuple:
+    """IMS : chaque UE s'enregistre (REGISTER, 401, REGISTER, 200), puis les
+    UE sont appairés (0->1, 2->3…) pour un appel voix AMR-WB par le P-CSCF
+    fictif : INVITE, 100, 180, 200 (SDP), ACK, BYE, 200 sur les deux jambes.
+    Fichier `IMS.pcap` seul (SIP sur UDP 5060, en clair)."""
+    if ues < 2:
+        raise ValueError('ims-register-call needs at least 2 UEs')
+    trace = Trace(seed)
+    members = [_new_ue(trace, i, 0) for i in range(ues)]
+    for ue in members:
+        _ims_register(trace, ue, 100 + ue['index'] * 200)
+    calls = ues // 2
+    for k in range(calls):
+        _ims_call(trace, members[2 * k], members[2 * k + 1], 10_000 + k * 30_000, k)
+    expected = {
+        'ue_count': ues,
+        'procedures': {'ims_registration': ues, 'ims_call': calls},
+        'results': {'success': ues + calls, 'failure': 0},
+        'causes': [],
+        'setup_ms': {'ims_register_challenge_ms': IMS_REGISTER_CHALLENGE_MS,
+                     'ims_call_ringing_ms': IMS_RINGING_MS,
+                     'ims_call_answer_ms': IMS_RINGING_MS + IMS_ANSWER_MS},
+        'handover_count': {'n2': 0, 'xn': 0},
+        'ims': {'registered': ues, 'calls': calls, 'codec': 'AMR-WB',
+                'call_duration_ms': IMS_CALL_HOLD_MS},
+    }
+    return trace, expected
+
+
 SCENARIOS = {
     '5g-service-request': service_request,
     '5g-handover-n2': handover_n2,
     'n6-traffic': n6_traffic,
+    'ims-register-call': ims_register_call,
 }
