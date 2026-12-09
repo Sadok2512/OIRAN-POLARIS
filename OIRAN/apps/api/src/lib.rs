@@ -13016,7 +13016,7 @@ fn packets_page(state: &AppState, query: &ListQuery) -> Result<Json<Value>, Resp
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(25).clamp(1, 100);
     let start = (page - 1).saturating_mul(page_size);
-    let window = start.saturating_add(page_size);
+    let window = usize::MAX;
     let mut total = 0usize;
     let mut kept = std::collections::BinaryHeap::<PacketKey>::new();
     let mut seen = HashSet::<String>::new();
