@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "title": "OIRAN synthetic scenario expected-results manifest",
+  "type": "object",
+  "required": ["$schema", "schema_version", "synthetic", "dataset_prefix", "scenario_id", "seed", "generator_version", "technology", "identities", "files", "expected", "kpi"],
+  "properties": {
+    "$schema": {"const": "urn:oiran:synthetic-scenario-manifest:1.0.0"},
+    "schema_version": {"const": "1.0.0"},
+    "synthetic": {"const": true},
+    "dataset_prefix": {"const": "SYNTH-"},
+    "scenario_id": {"type": "string", "pattern": "^(5g|4g|ims|n6|mix)-[a-z0-9-]+$"},
+    "seed": {"type": "integer"},
+    "generator_version": {"type": "string"},
+    "technology": {"enum": ["5G_SA", "LTE", "IMS", "N6", "MIX"]},
+    "base_epoch_utc": {"type": "string"},
+    "identities": {
+      "type": "object",
+      "required": ["plmn", "imsi_prefix", "ip_ranges", "imei_present"],
+      "properties": {
+        "plmn": {"const": "001/01"},
+        "imsi_prefix": {"const": "00101"},
+        "ip_ranges": {"type": "array", "items": {"enum": ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"]}},
+        "imei_present": {"const": false},
+        "nas_security": {"type": "string"}
+      }
+    },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["path", "sha256", "size_bytes", "packet_count", "interfaces", "first_timestamp_utc", "last_timestamp_utc"],
+        "properties": {
+          "path": {"type": "string"},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "size_bytes": {"type": "integer", "minimum": 24},
+          "packet_count": {"type": "integer", "minimum": 1},
+          "interfaces": {"type": "array", "items": {"enum": ["N2", "N3", "N4", "N6", "S1-MME", "S11", "S1-U", "Gm"]}},
+          "first_timestamp_utc": {"type": "string"},
+          "last_timestamp_utc": {"type": "string"}
+        }
+      }
+    },
+    "expected": {
+      "type": "object",
+      "required": ["ue_count", "sessions", "procedures", "results", "causes", "setup_ms", "handover_count", "ngap_messages", "nas_messages"],
+      "properties": {
+        "ue_count": {"type": "integer", "minimum": 1},
+        "sessions": {"type": "integer", "minimum": 0},
+        "procedures": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+        "results": {
+          "type": "object",
+          "required": ["success", "failure"],
+          "properties": {"success": {"type": "integer"}, "failure": {"type": "integer"}}
+        },
+        "causes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["domain", "kind", "value", "count"],
+            "properties": {
+              "domain": {"enum": ["NGAP", "S1AP", "5GMM", "5GSM", "EMM", "ESM", "GTPv2", "SIP"]},
+              "kind": {"type": "string"},
+              "value": {"type": ["string", "integer"]},
+              "count": {"type": "integer", "minimum": 1}
+            }
+          }
+        },
+        "setup_ms": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+        "handover_count": {
+          "type": "object",
+          "required": ["n2", "xn"],
+          "properties": {"n2": {"type": "integer"}, "xn": {"type": "integer"}}
+        },
+        "ngap_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "nas_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}}
+      }
+    },
+    "kpi": {"type": "object", "additionalProperties": {"type": ["number", "null"]}}
+  }
+}

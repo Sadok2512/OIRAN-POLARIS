@@ -1,0 +1,174 @@
+"""Contrôle d'un pcap généré : il ÉCHOUE (liste d'erreurs non vide) si
+- une adresse IPv4 (en-tête externe, en-tête interne GTP-U, adresse de
+  transport NGAP, adresse UE du NAS 5GSM) sort des plages RFC 5737 ;
+- une identité d'abonné (SUCI) n'est pas sous le PLMN de test 001/01,
+  c'est-à-dire un IMSI hors du préfixe `00101` ;
+- une identité porte un IMEI/IMEISV, ou un SUCI chiffré (schéma ≠ nul) ;
+- une trame n'est pas d'un type que le contrôle sait lire entièrement
+  (pas de trame non vérifiée).
+"""
+import struct
+
+from pycrate_asn1dir import NGAP
+
+from .fiction import TEST_PLMN_BYTES, is_documentation_ip
+from .pcapw import SCTP_PPID_NGAP, UDP_PORT_GTPU
+
+_PDU = NGAP.NGAP_PDU_Descriptions.NGAP_PDU
+
+
+def _ip(raw: bytes) -> str:
+    return '.'.join(str(b) for b in raw)
+
+
+def iter_frames(data: bytes):
+    magic, = struct.unpack_from('<I', data, 0)
+    if magic != 0xA1B2C3D4:
+        raise ValueError('not a little-endian microsecond pcap')
+    off = 24
+    index = 0
+    while off < len(data):
+        _sec, _usec, incl, _orig = struct.unpack_from('<IIII', data, off)
+        off += 16
+        index += 1
+        yield index, data[off:off + incl]
+        off += incl
+
+
+def _walk(value, path=()):
+    """Parcourt une valeur pycrate (dict / list / tuple) en profondeur."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield path + (key,), item
+            yield from _walk(item, path + (key,))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield path, item
+            yield from _walk(item, path)
+
+
+def _check_nas(nas: bytes, where: str, errors: list):
+    """Identités et adresse UE dans un NAS 5GS en clair."""
+    if len(nas) < 3:
+        errors.append(f'{where}: NAS too short')
+        return
+    epd, sec = nas[0], nas[1] & 0x0F
+    if epd == 0x7E and sec != 0:
+        errors.append(f'{where}: protected NAS (security header {sec}) is not allowed')
+        return
+    if epd == 0x7E:
+        mt = nas[2]
+        if mt == 0x41:  # Registration Request : 5GS mobile identity
+            _check_identity(nas[6:6 + struct.unpack_from('!H', nas, 4)[0]], where, errors)
+        elif mt in (0x67, 0x68):  # UL/DL NAS transport : conteneur 5GSM
+            length, = struct.unpack_from('!H', nas, 4)
+            _check_nas(nas[6:6 + length], where + '/5GSM', errors)
+        elif mt in (0x42, 0x43, 0x4C, 0x4E):
+            pass  # GUTI / S-TMSI / vide : aucune identité permanente
+        else:
+            errors.append(f'{where}: 5GMM message type 0x{mt:02x} not covered by the checker')
+    elif epd == 0x2E:
+        mt = nas[3]
+        if mt == 0xC2:  # PDU Session Establishment Accept : IEI 0x29 PDU address
+            _check_pdu_address(nas, where, errors)
+        elif mt != 0xC1:
+            errors.append(f'{where}: 5GSM message type 0x{mt:02x} not covered by the checker')
+    else:
+        errors.append(f'{where}: unknown NAS EPD 0x{epd:02x}')
+
+
+def _check_identity(ident: bytes, where: str, errors: list):
+    kind = ident[0] & 0x07
+    if kind in (3, 5):
+        errors.append(f'{where}: IMEI/IMEISV identity is forbidden')
+    elif kind == 1:
+        if ident[0] & 0x70:
+            errors.append(f'{where}: SUCI format other than IMSI')
+        elif ident[1:4] != TEST_PLMN_BYTES:
+            errors.append(f'{where}: SUCI outside test PLMN 001/01 (IMSI prefix 00101)')
+        elif ident[6] & 0x0F != 0:
+            errors.append(f'{where}: SUCI protection scheme is not null')
+    elif kind not in (0, 2, 4):
+        errors.append(f'{where}: identity type {kind} not covered by the checker')
+
+
+def _check_pdu_address(nas: bytes, where: str, errors: list):
+    i = nas.find(b'\x29\x05\x01')
+    if i < 0:
+        errors.append(f'{where}: PDU address IE not found')
+        return
+    address = _ip(nas[i + 3:i + 7])
+    if not is_documentation_ip(address):
+        errors.append(f'{where}: UE address outside RFC 5737')
+
+
+def _check_ngap(payload: bytes, where: str, errors: list):
+    _PDU.from_aper(payload)
+    value = _PDU.get_val()
+    for path, item in _walk(value):
+        if not path:
+            continue
+        key = path[-1]
+        if key == 'transportLayerAddress' and isinstance(item, tuple):
+            bits, width = item
+            if width != 32:
+                errors.append(f'{where}: non-IPv4 transport address')
+            elif not is_documentation_ip(_ip(bits.to_bytes(4, 'big'))):
+                errors.append(f'{where}: NGAP transport address outside RFC 5737')
+        elif key == 'pLMNIdentity' and item != TEST_PLMN_BYTES:
+            errors.append(f'{where}: PLMN outside 001/01')
+        elif key in ('NAS-PDU', 'pDUSessionNAS-PDU') and isinstance(item, bytes):
+            _check_nas(item, where, errors)
+        elif key == 'value' and isinstance(item, tuple) and item and item[0] == 'NAS-PDU':
+            _check_nas(item[1], where, errors)
+        elif key == 'value' and isinstance(item, tuple) and item and item[0] in (
+                'PDUSessionResourceSetupRequestTransfer', 'PDUSessionResourceSetupResponseTransfer'):
+            pass
+
+
+def _check_gtpu(payload: bytes, where: str, errors: list):
+    if len(payload) < 8 or payload[0] >> 5 != 1:
+        errors.append(f'{where}: not GTPv1-U')
+        return
+    inner = payload[8:]
+    if payload[1] == 0xFF and len(inner) >= 20 and inner[0] >> 4 == 4:
+        for address in (_ip(inner[12:16]), _ip(inner[16:20])):
+            if not is_documentation_ip(address):
+                errors.append(f'{where}: inner IPv4 outside RFC 5737')
+
+
+def check_pcap(data: bytes) -> list:
+    errors = []
+    for index, frame in iter_frames(data):
+        where = f'frame {index}'
+        if len(frame) < 34 or frame[12:14] != b'\x08\x00':
+            errors.append(f'{where}: not Ethernet/IPv4')
+            continue
+        ip = frame[14:]
+        ihl = (ip[0] & 0x0F) * 4
+        for address in (_ip(ip[12:16]), _ip(ip[16:20])):
+            if not is_documentation_ip(address):
+                errors.append(f'{where}: IPv4 {address.split(".")[0]}.x.x.x outside RFC 5737')
+        proto, body = ip[9], ip[ihl:]
+        if proto == 132:
+            off = 12
+            while off + 16 <= len(body):
+                ctype, _flags, clen = struct.unpack_from('!BBH', body, off)
+                if ctype != 0:
+                    errors.append(f'{where}: SCTP chunk type {ctype} not covered')
+                    break
+                ppid, = struct.unpack_from('!I', body, off + 12)
+                if ppid != SCTP_PPID_NGAP:
+                    errors.append(f'{where}: SCTP PPID {ppid} not covered')
+                else:
+                    _check_ngap(body[off + 16:off + clen], where, errors)
+                off += clen + ((-clen) % 4)
+        elif proto == 17:
+            _sport, dport = struct.unpack_from('!HH', body, 0)
+            if dport == UDP_PORT_GTPU:
+                _check_gtpu(body[8:], where, errors)
+            else:
+                errors.append(f'{where}: UDP port {dport} not covered')
+        else:
+            errors.append(f'{where}: IP protocol {proto} not covered')
+    return errors
