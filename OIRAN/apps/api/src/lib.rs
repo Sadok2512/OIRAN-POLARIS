@@ -6515,8 +6515,7 @@ fn prune_session_caches_to(
     };
     let identities = match state.inner.identity_cache.lock() {
         Ok(mut cache) => {
-            let before = cache.len();
-            cache.retain(|key, _| active.contains(key));
+            let before = cache.len(); // MUTATION : identités non bornées
             before - cache.len()
         }
         Err(_) => 0,
