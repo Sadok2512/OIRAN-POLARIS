@@ -2390,7 +2390,7 @@ pub fn slim_representative(event: &mut EventRecord) {
         for item in items.iter_mut() {
             if let Some(map) = item.as_object() {
                 let rebuilt: serde_json::Map<String, Value> =
-                    map.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+                    map.iter().filter(|(key, _)| key.as_str() != "raw_sha256").map(|(key, value)| (key.clone(), value.clone())).collect(); // MUTATION
                 *item = Value::Object(rebuilt);
             }
         }
