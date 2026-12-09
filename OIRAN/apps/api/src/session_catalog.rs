@@ -314,7 +314,6 @@ pub fn columns_catalog() -> Vec<Value> {
         col("cell_first", "string", historical_live, false, "First seen NR cell id (ULI)"),
         col("cell_plmn", "string", historical_live, false, "PLMN of the cell (ULI)"),
         col("handover_count", "integer", historical_live, false, "Handovers seen (HandoverNotify, PathSwitchRequest)"),
-        col("release_cause", "string", historical_live, false, "Last cause seen, failure or normal end"),
         col("release_cause_kind", "string", historical_live, false, "failure | normal"),
         col(
             "user_plane_packets",
