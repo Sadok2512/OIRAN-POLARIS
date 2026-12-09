@@ -10565,7 +10565,8 @@ fn session_owners(
             .dataset(id)
             .is_some_and(|dataset| dataset.synthetic)
     });
-    let (live_datasets, lte_sessions) = session_population_sources_with(state, include_synthetic)?;
+    let _ = include_synthetic;
+    let (live_datasets, lte_sessions) = session_population_sources_with(state, false)?;
     let known = requested.is_some_and(|id| {
         reference_id == Some(id)
             || live_datasets.iter().any(|dataset| dataset.dataset_id == id)
