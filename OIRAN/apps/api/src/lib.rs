@@ -13820,7 +13820,10 @@ fn wanted_events_of_session(
     let Ok(file) = fs::File::open(&path) else {
         return Vec::new();
     };
-    struct Events<'w>(&'w HashSet<&'w str>, Vec<Value>);
+    // 2.63.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7565843663) — les jetons
+    // d'IMEISV masqué (IE 34) et de 5G-S-TMSI (IE 26) sont relevés sur TOUS
+    // les events lus (sans les garder), comme `CaptureManager::callflow`.
+    struct Events<'w>(&'w HashSet<&'w str>, Vec<Value>, BTreeSet<String>, BTreeSet<String>);
     impl<'de> serde::de::Visitor<'de> for &mut Events<'_> {
         type Value = ();
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -13851,6 +13854,9 @@ fn wanted_events_of_session(
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
             while let Some(event) = seq.next_element::<Value>()? {
+                let tree = std::iter::once(&event["decoded_ie_tree"]);
+                self.0 .2.extend(callflow_schema::masked_imeisv_tokens(tree.clone()));
+                self.0 .3.extend(callflow_schema::s_tmsi_tokens(tree));
                 if event["event_id"].as_str().is_some_and(|id| self.0 .0.contains(id)) {
                     self.0 .1.push(event);
                 }
@@ -13858,12 +13864,19 @@ fn wanted_events_of_session(
             Ok(())
         }
     }
-    let mut events = Events(wanted, Vec::new());
+    let (equipment, temporary) = state.inner.capture_manager.equipment_and_temporary_tokens(dataset_id);
+    let mut events = Events(wanted, Vec::new(), equipment, temporary);
     let mut deserializer = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
     if serde::Deserializer::deserialize_map(&mut deserializer, &mut events).is_err() {
         return Vec::new();
     }
-    events.1
+    // 2.21.154 / 2.21.155 — mêmes noms qu'à la lecture par `callflow`.
+    let Events(_, mut kept, equipment, temporary) = events;
+    for event in &mut kept {
+        callflow_schema::relabel_masked_imeisv(&mut event["decoded_ie_tree"], &equipment);
+        callflow_schema::relabel_subscriber_tokens(&mut event["decoded_ie_tree"], &temporary, callflow_schema::S_TMSI_PSEUDONYM);
+    }
+    kept
 }
 
 /// 2.60.3 — `/packets` servi depuis l'index de la génération (sans `search`).
@@ -22541,6 +22554,17 @@ mod tests {
         assert_eq!(found["event_id"], first["event_id"]);
     }
 
+    fn generation_event_ids_with_prefix(state: &AppState, prefix: &str) -> Vec<String> {
+        let generation = state.inner.packet_index_generation.read().unwrap().clone().unwrap();
+        let ids: BTreeSet<String> = generation
+            .sessions
+            .iter()
+            .flat_map(|entries| entries.iter())
+            .filter_map(|entry| entry.event_id.as_deref().filter(|id| id.starts_with(prefix)).map(str::to_owned))
+            .collect();
+        ids.into_iter().collect()
+    }
+
     /// 2.60.3 (« 2.59.32b ») — fixture mixte (jeu de référence typé + deux
     /// jeux live lus en flux) : chaque page servie par l'index est IDENTIQUE,
     /// ligne pour ligne, à celle du chemin 2.59.31 (`packets_page`), filtres
@@ -22582,6 +22606,49 @@ mod tests {
                 for event in flow["events"].as_array_mut().unwrap() {
                     event["capture_id"] = json!(format!("sha256:{capture_id}{}", "0".repeat(20)));
                 }
+                // 2.63.0-r1 — IE 34 (IMEISV masqué) et IE 26 (5G-S-TMSI) sur un
+                // event, leur jeton promu sur un autre : le renommage doit
+                // s'appliquer à la page servie par l'index comme à l'ancienne.
+                if *session_id == "5g-live-a1" {
+                    let events = flow["events"].as_array_mut().unwrap();
+                    let ie = |id: u64, name: &str, value: &str, fields: Value| json!({
+                        "id": id, "length": 8, "name": name, "raw_sha256": "0".repeat(64),
+                        "status": "DECODED", "value": value, "fields": fields,
+                    });
+                    let carrier = json!([
+                        ie(34, "MaskedIMEISV", "subscriber_pseudonym=psn-equipment-r1", json!([])),
+                        ie(26, "FiveG-S-TMSI", "subscriber_pseudonym=psn-temporary-r1", json!([])),
+                    ]);
+                    let promoted = json!([ie(85, "UserLocationInformation", "fixture", json!([
+                        {"name": "subscriber_pseudonym", "value": "psn-equipment-r1"},
+                        {"name": "subscriber_pseudonym", "value": "psn-temporary-r1"},
+                    ]))]);
+                    // Premiers porteurs de leur paquet (la page dédoublonne par paquet).
+                    let mut seen = BTreeSet::new();
+                    let mut n2 = Vec::new();
+                    for (index, event) in events.iter().enumerate() {
+                        let numbers: Vec<u64> = event["packet_references"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|reference| reference["packet_number"].as_u64())
+                            .collect();
+                        let first = !numbers.is_empty() && numbers.iter().all(|number| !seen.contains(number));
+                        seen.extend(numbers);
+                        if first && event["interface"] == "N2" && n2.len() < 2 {
+                            n2.push(index);
+                        }
+                    }
+                    assert_eq!(n2.len(), 2, "fixture has two N2 events");
+                    for (index, extra) in [(n2[0], carrier), (n2[1], promoted)] {
+                        events[index]["event_id"] = json!(format!("evt-identity-r1-{index}"));
+                        let tree = &mut events[index]["decoded_ie_tree"];
+                        if !tree.is_array() {
+                            *tree = json!([tree.clone()]);
+                        }
+                        tree.as_array_mut().unwrap().extend(extra.as_array().unwrap().iter().cloned());
+                    }
+                }
                 fs::write(
                     dataset.join("callflows").join(format!("{session_id}.json")),
                     serde_json::to_vec(&flow).unwrap(),
@@ -22615,6 +22682,28 @@ mod tests {
             assert_eq!(indexed["data"], legacy["data"], "page {page}");
             assert_eq!(indexed["meta"]["total"], legacy["meta"]["total"], "page {page}");
         }
+        // 2.63.0-r1 — la fixture porte bien les identités renommées.
+        let mut identity_pages = String::new();
+        let identity_ids: Vec<String> = generation_event_ids_with_prefix(&state, "evt-identity-r1-");
+        assert_eq!(identity_ids.len(), 2, "both identity events are indexed");
+        for event_id in identity_ids {
+            let query = ListQuery { event_id: Some(event_id), ..ListQuery::default() };
+            let Json(indexed) = packets_page_from_index(&state, &query).unwrap().unwrap();
+            if indexed["meta"]["total"].as_u64().unwrap_or(0) == 0 {
+                continue;
+            }
+            let Json(legacy) = packets_page(&state, &query).unwrap();
+            assert_eq!(indexed["data"], legacy["data"], "identity page");
+            identity_pages.push_str(&indexed.to_string());
+        }
+        // Renommé, le jeton porte un libellé d'identité (équipement, identité
+        // temporaire) et n'est plus servi ; sans renommage, il le serait sous
+        // `subscriber_pseudonym` (régression des 2.21.154 et 2.21.155).
+        assert!(identity_pages.contains("UserLocationInformation"), "the promoted IE is served");
+        assert!(
+            !identity_pages.contains("psn-equipment-r1") && !identity_pages.contains("psn-temporary-r1"),
+            "no equipment or temporary token served as a subscriber pseudonym"
+        );
         let first = legacy_first["data"][0].clone();
         let deep_row = legacy_first["data"][total.min(100) - 1].clone();
         let filters = [
