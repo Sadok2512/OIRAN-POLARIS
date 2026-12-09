@@ -261,21 +261,46 @@ class NasEncoding(unittest.TestCase):
             N.pdu_session_establishment_accept(1, 1, '203.0.113.1', 1, 'internet'),
             N.ul_nas_transport(N.pdu_session_establishment_request(1, 1), 1, 1, 'internet'),
             N.dl_nas_transport(N.pdu_session_establishment_accept(1, 1, '203.0.113.1', 1, 'internet'), 1),
+            N.registration_request('001010000000001', 9),
+            N.registration_reject(62),
+            N.pdu_session_establishment_reject(1, 1, 27),
         ]
         for raw in messages:
             msg, err = parse_NAS5G(raw)
             self.assertEqual(err, 0, raw.hex())
             self.assertEqual(msg.to_bytes(), raw, raw.hex())
 
+    def test_pycrate_reparses_every_eps_nas_message_identically(self):
+        from pycrate_mobile.NASLTE import parse_NASLTE_MO, parse_NASLTE_MT
+        from synthpcap import nas4g as E
+        guti = E.eps_guti(0x8001, 1, 0x01020304)
+        uplink = [E.attach_request('001010000000001', 1), E.attach_complete(5), E.detach_request_mo(guti),
+                  E.pdn_connectivity_request(1), E.activate_default_bearer_accept(5)]
+        downlink = [E.attach_accept(1, E.activate_default_bearer_request(5, 1, 'internet', '203.0.113.1', 9), guti),
+                    E.detach_accept(), E.attach_reject(7), E.attach_reject(19, E.pdn_connectivity_reject(1, 27)),
+                    E.activate_default_bearer_request(5, 1, 'internet', '203.0.113.1', 9),
+                    E.pdn_connectivity_reject(1, 27)]
+        for parse, messages in ((parse_NASLTE_MO, uplink), (parse_NASLTE_MT, downlink)):
+            for raw in messages:
+                msg, err = parse(raw)
+                self.assertEqual(err, 0, raw.hex())
+                self.assertEqual(msg.to_bytes(), raw, raw.hex())
+
 
 NAS_MM_NAMES = {0x41: 'Registration Request', 0x42: 'Registration Accept', 0x43: 'Registration Complete',
+                0x44: 'Registration Reject',
                 0x4C: 'Service Request', 0x4E: 'Service Accept', 0x67: 'UL NAS Transport',
                 0x68: 'DL NAS Transport'}
-NAS_SM_NAMES = {0xC1: 'PDU Session Establishment Request', 0xC2: 'PDU Session Establishment Accept'}
-EPS_EMM_NAMES = {0x41: 'Attach Request', 0x42: 'Attach Accept', 0x43: 'Attach Complete', 0x45: 'Detach Request',
+NAS_SM_NAMES = {0xC1: 'PDU Session Establishment Request', 0xC2: 'PDU Session Establishment Accept',
+                0xC3: 'PDU Session Establishment Reject'}
+EPS_EMM_NAMES = {0x41: 'Attach Request', 0x42: 'Attach Accept', 0x43: 'Attach Complete', 0x44: 'Attach Reject',
+                 0x45: 'Detach Request',
                  0x46: 'Detach Accept'}
 EPS_ESM_NAMES = {0xD0: 'PDN Connectivity Request', 0xC1: 'Activate Default EPS Bearer Context Request',
-                 0xC2: 'Activate Default EPS Bearer Context Accept'}
+                 0xC2: 'Activate Default EPS Bearer Context Accept', 0xD1: 'PDN Connectivity Reject'}
+# Causes NAS relues par tshark : (domaine, nature) -> champ.
+NAS_CAUSE_FIELDS = {('5GMM', 'cause'): 'nas_5gs.mm.5gmm_cause', ('5GSM', 'cause'): 'nas_5gs.sm.5gsm_cause',
+                    ('EMM', 'cause'): 'nas_eps.emm.cause', ('ESM', 'cause'): 'nas_eps.esm.cause'}
 GTPV2_NAMES = {32: 'Create Session Request', 33: 'Create Session Response', 34: 'Modify Bearer Request',
                35: 'Modify Bearer Response', 36: 'Delete Session Request', 37: 'Delete Session Response'}
 
@@ -292,6 +317,14 @@ def _s1ap_causes(kind):
 
 RADIO_NETWORK_CAUSES = _radio_network_causes()
 S1AP_CAUSES = {'radioNetwork': _s1ap_causes('CauseRadioNetwork'), 'nas': _s1ap_causes('CauseNas')}
+
+
+def _ngap_nas_causes():
+    from pycrate_asn1dir import NGAP
+    return list(NGAP.NGAP_IEs.CauseNas._cont.keys())
+
+
+NGAP_NAS_CAUSES = _ngap_nas_causes()
 
 
 @unittest.skipIf(shutil.which('tshark') is None, 'tshark absent : oracle indépendant non exécuté')
@@ -335,6 +368,13 @@ class TsharkOracle(unittest.TestCase):
                     for (value,) in self._fields(path, 'ngap.radioNetwork'):
                         for index in filter(None, value.split(',')):
                             causes[('NGAP', 'radioNetwork', RADIO_NETWORK_CAUSES[int(index)])] += 1
+                    for (value,) in self._fields(path, 'ngap.nas'):
+                        for index in filter(None, value.split(',')):
+                            causes[('NGAP', 'nas', NGAP_NAS_CAUSES[int(index)])] += 1
+                    for key, field in NAS_CAUSE_FIELDS.items():
+                        for (value,) in self._fields(path, field):
+                            for code in filter(None, value.split(',')):
+                                causes[key + (int(code),)] += 1
                     for kind in ('radioNetwork', 'nas'):
                         for (value,) in self._fields(path, f's1ap.{kind}'):
                             for index in filter(None, value.split(',')):

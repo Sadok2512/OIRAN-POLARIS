@@ -1,5 +1,24 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.5.0 — scénarios d'échec `5g-failures` et `4g-attach-reject` (cœur OIRAN-POLARIS #14 7561091609)
+
+- **`5g-failures`** (`N2.pcap`) répartit les UE en trois groupes (`i mod 3`) :
+  - **DNN inconnu** : registration acceptée, puis PDU Session Establishment Request vers `unknown.dnn`, rejetée en **5GSM #27** dans un DL NAS Transport ;
+  - **slice refusée** : Requested NSSAI SST 9, puis Registration Reject **5GMM #62** ;
+  - **5GS refusé** : Registration Reject **5GMM #7**.
+
+  Après chaque Registration Reject, l'UE est libéré : UEContextReleaseCommand avec la cause `nas:unspecified`, puis Complete.
+- **`4g-attach-reject`** (`S1-MME.pcap`) : le rejet a lieu avant tout Create Session.
+  - **Groupe pair :** Attach Reject **EMM #7**.
+  - **Groupe impair :** Attach Reject **EMM #19** (ESM failure) avec un PDN Connectivity Reject **ESM #27** (APN inconnu).
+
+  Ensuite, libération avec la cause `nas:unspecified`.
+- **Résultats :** `results.failure` = nombre d'UE. Les causes NAS sont dans `causes` avec une valeur numérique : domaine `5GMM`, `5GSM`, `EMM` ou `ESM`, nature `cause`.
+- **NAS :** ajout de `registration_reject`, `pdu_session_establishment_reject`, Requested NSSAI dans `registration_request`, `attach_reject` (avec conteneur ESM facultatif) et `pdn_connectivity_reject`. Le contrôle accepte ces messages et vérifie le conteneur ESM d'un Attach Reject.
+- **Gardes :**
+  - l'oracle tshark compare aussi les causes NAS (5GMM, 5GSM, EMM, ESM) et les causes `nas` de libération NGAP au manifeste ;
+  - nouvelle garde de relecture pycrate des messages NAS EPS, y compris les rejets.
+
 ## 0.4.0 — scénario `4g-attach-ho-detach` (cœur OIRAN-POLARIS #14 7561091609)
 
 - **Nouveau scénario `4g-attach-ho-detach`**, sur les fichiers `S1-MME.pcap` (S1AP, SCTP PPID 18) et `S11.pcap` (GTPv2-C, UDP 2123). Il commence par le S1 Setup de trois eNB, puis enchaîne pour chaque UE :

@@ -66,6 +66,16 @@ def attach_accept(tac: int, esm: bytes, guti: bytes) -> bytes:
     return _emm(0x42, bytes([0x01, 0x21]) + _lv(tai_list) + _lve(esm) + bytes([0x50]) + _lv(guti))
 
 
+def pdn_connectivity_reject(pti: int, cause: int) -> bytes:
+    """PDN Connectivity Reject (TS 24.301 §8.3.19), cause ESM."""
+    return bytes([PD_ESM, pti, 0xD1, cause])
+
+
+def attach_reject(cause: int, esm: bytes = None) -> bytes:
+    """Attach Reject (TS 24.301 §8.2.3), cause EMM, conteneur ESM facultatif (IEI 0x78)."""
+    return _emm(0x44, bytes([cause]) + (bytes([0x78]) + _lve(esm) if esm is not None else b''))
+
+
 def attach_complete(ebi: int) -> bytes:
     return _emm(0x43, _lve(activate_default_bearer_accept(ebi)))
 

@@ -43,6 +43,8 @@ Une même graine produit toujours le même SHA-256.
 |---|---|---|
 | `5g-service-request` | Registration, PDU session, UE Context Release (`user-inactivity`), puis Service Request et Service Accept dans InitialContextSetup, avec rétablissement de la session PDU | `registration_setup_ms` 40, `pdu_setup_ms` 120, `service_request_ms` 30 |
 | `5g-handover-n2` | Registration et PDU session sur gNB-1, puis HandoverRequired → Request → RequestAcknowledge → Command → Notify vers gNB-2, puis libération de la source (`successful-handover`) | `handover_count.n2` = UE, `handover_execution_ms` 55 |
+| `5g-failures` (0.5.0) | `N2.pcap`, trois groupes : DNN inconnu (PDU Session Establishment Reject 5GSM #27), slice refusée (Registration Reject 5GMM #62), 5GS refusé (5GMM #7) | `results.failure`, causes 5GSM et 5GMM |
+| `4g-attach-reject` (0.5.0) | `S1-MME.pcap` : Attach Reject EMM #7, ou EMM #19 avec PDN Connectivity Reject ESM #27 (APN inconnu) | causes EMM, ESM et S1AP |
 | `4g-attach-ho-detach` (0.4.0) | `S1-MME.pcap` et `S11.pcap` : attach (Create Session, bearer par défaut), HO X2 (Path Switch), HO S1 (Required → Notify, libération de la source), puis detach (Delete Session) | `handover_count.s1/x2`, `attach_setup_ms` 50, `s1ap_messages` et `gtpv2_messages` |
 | `ims-register-call` (0.3.0) | `IMS.pcap` : REGISTER, 401, REGISTER et 200 par UE, puis un appel AMR-WB par paire d'UE (INVITE, 100, 180, 200, ACK, BYE, 200 sur les deux jambes) par un P-CSCF fictif | `expected.ims` (inscrits, appels, codec) et `expected.sip_messages` |
 | `n6-traffic` (0.2.0) | Registration et PDU session, puis trafic GTP-U sur N3 avec PDU Session Container : DNS, HTTPS (TCP 443 complet) et ICMP echo, vers un serveur N6 fictif | `expected.n6` : paquets et octets IP internes par catégorie et par sens |
@@ -57,7 +59,6 @@ Si `tshark` est installé, le test `TsharkOracle` vérifie deux choses :
 
 Le décodage par les décodeurs OIRAN (Rust) se fait **sur Back100 uniquement**, par les tests des décodeurs, avant la 2.62.0. Rien ne va au lab avant la pose de la 2.62.0.
 
-## Prochains scénarios, dans l'ordre du cœur
+## Couverture
 
-Ordre fixé par le cœur (7561091609) :
-1. Échecs : DNN refusé (5GSM #27), slice refusée, cause 5GMM, cause EMM.
+Les quatre familles demandées par le cœur (7561091609) sont livrées : N6 GTP-U, IMS, LTE et échecs. La suite dépend des besoins d'import de l'Analyzer 2.62.0.

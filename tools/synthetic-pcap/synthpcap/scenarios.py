@@ -541,10 +541,144 @@ def lte_attach_ho_detach(seed: int, ues: int) -> tuple:
     return trace, expected
 
 
+CAUSE_5GSM_MISSING_OR_UNKNOWN_DNN = 27
+CAUSE_5GMM_NO_NETWORK_SLICES = 62
+CAUSE_5GMM_5GS_SERVICES_NOT_ALLOWED = 7
+CAUSE_EMM_EPS_SERVICES_NOT_ALLOWED = 7
+CAUSE_EMM_ESM_FAILURE = 19
+CAUSE_ESM_MISSING_OR_UNKNOWN_APN = 27
+REJECT_MS = 30          # requête -> rejet
+UNKNOWN_DNN = 'unknown.dnn'
+UNKNOWN_SST = 9
+
+
+def _registration_rejected(trace: Trace, ue: dict, t: int, cause: int, requested_sst=None):
+    g, amf_id, ran_id, nci = ue['gnb'], ue['amf_id'], ue['ran_id'], ue['nci']
+    trace.send(t, g, True, 'InitialUEMessage',
+               G.initial_ue_message(ran_id, N.registration_request(ue['imsi'], requested_sst), nci, 'mo-Signalling'),
+               nas=['Registration Request'])
+    trace.send(t + REJECT_MS, g, False, 'DownlinkNASTransport',
+               G.downlink_nas_transport(amf_id, ran_id, N.registration_reject(cause)), nas=['Registration Reject'])
+    release = ('nas', 'unspecified')
+    trace.send(t + REJECT_MS + 5, g, False, 'UEContextReleaseCommand', G.ue_context_release_command(amf_id, ran_id, release))
+    trace.send(t + REJECT_MS + 10, g, True, 'UEContextReleaseComplete', G.ue_context_release_complete(amf_id, ran_id, nci))
+
+
+def _pdu_rejected_unknown_dnn(trace: Trace, ue: dict, t: int):
+    """Registration acceptée, puis PDU Session Establishment Request vers un
+    DNN inconnu, rejetée en 5GSM #27 dans un DL NAS Transport."""
+    g, amf_id, ran_id, nci = ue['gnb'], ue['amf_id'], ue['ran_id'], ue['nci']
+    trace.send(t, g, True, 'InitialUEMessage',
+               G.initial_ue_message(ran_id, N.registration_request(ue['imsi']), nci, 'mo-Signalling'),
+               nas=['Registration Request'])
+    t += REG_ACCEPT_MS
+    accept = N.registration_accept(G.AMF_REGION, G.AMF_SET, G.AMF_POINTER, ue['tmsi'])
+    trace.send(t, g, False, 'InitialContextSetupRequest',
+               G.initial_context_setup_request(amf_id, ran_id, SST, nas=accept), nas=['Registration Accept'])
+    trace.send(t + 5, g, True, 'InitialContextSetupResponse', G.initial_context_setup_response(amf_id, ran_id))
+    t += REG_COMPLETE_MS
+    trace.send(t, g, True, 'UplinkNASTransport', G.uplink_nas_transport(amf_id, ran_id, N.registration_complete(), nci),
+               nas=['Registration Complete'])
+    t += 5
+    request = N.ul_nas_transport(N.pdu_session_establishment_request(PSI, 1), PSI, SST, UNKNOWN_DNN)
+    trace.send(t, g, True, 'UplinkNASTransport', G.uplink_nas_transport(amf_id, ran_id, request, nci),
+               nas=['UL NAS Transport', 'PDU Session Establishment Request'])
+    reject = N.dl_nas_transport(N.pdu_session_establishment_reject(PSI, 1, CAUSE_5GSM_MISSING_OR_UNKNOWN_DNN), PSI)
+    trace.send(t + REJECT_MS, g, False, 'DownlinkNASTransport', G.downlink_nas_transport(amf_id, ran_id, reject),
+               nas=['DL NAS Transport', 'PDU Session Establishment Reject'])
+
+
+def failures_5g(seed: int, ues: int) -> tuple:
+    """5G SA, échecs : les UE sont répartis en trois groupes (i mod 3) :
+    0 = DNN inconnu (registration acceptée, PDU session rejetée 5GSM #27),
+    1 = slice refusée (Requested NSSAI SST 9, Registration Reject 5GMM #62),
+    2 = 5GS refusé (Registration Reject 5GMM #7). Fichier `N2.pcap`."""
+    if ues < 3:
+        raise ValueError('5g-failures needs at least 3 UEs')
+    trace = Trace(seed)
+    _ng_setup(trace, 0, 0)
+    groups = Counter()
+    for i in range(ues):
+        ue = _new_ue(trace, i, 0)
+        t = 100 + i * UE_SPACING_MS
+        group = i % 3
+        groups[group] += 1
+        if group == 0:
+            _pdu_rejected_unknown_dnn(trace, ue, t)
+        elif group == 1:
+            _registration_rejected(trace, ue, t, CAUSE_5GMM_NO_NETWORK_SLICES, UNKNOWN_SST)
+        else:
+            _registration_rejected(trace, ue, t, CAUSE_5GMM_5GS_SERVICES_NOT_ALLOWED)
+    rejected = groups[1] + groups[2]
+    expected = {
+        'ue_count': ues,
+        'procedures': {'registration': ues, 'registration_rejected': rejected,
+                       'pdu_session_establishment': groups[0], 'pdu_session_rejected': groups[0]},
+        'results': {'success': 0, 'failure': ues},
+        'causes': [c for c in [
+            {'domain': '5GSM', 'kind': 'cause', 'value': CAUSE_5GSM_MISSING_OR_UNKNOWN_DNN, 'count': groups[0]},
+            {'domain': '5GMM', 'kind': 'cause', 'value': CAUSE_5GMM_NO_NETWORK_SLICES, 'count': groups[1]},
+            {'domain': '5GMM', 'kind': 'cause', 'value': CAUSE_5GMM_5GS_SERVICES_NOT_ALLOWED, 'count': groups[2]},
+            {'domain': 'NGAP', 'kind': 'nas', 'value': 'unspecified', 'count': rejected},
+        ] if c['count']],
+        'setup_ms': {'registration_setup_ms': REG_ACCEPT_MS, 'reject_ms': REJECT_MS},
+        'handover_count': {'n2': 0, 'xn': 0},
+    }
+    return trace, expected
+
+
+def attach_reject_4g(seed: int, ues: int) -> tuple:
+    """4G, échecs d'attach : groupe pair = Attach Reject EMM #7 (EPS refusé) ;
+    groupe impair = Attach Reject EMM #19 (ESM failure) avec PDN Connectivity
+    Reject ESM #27 (APN inconnu). Rejet avant tout Create Session : fichier
+    `S1-MME.pcap` seul."""
+    if ues < 2:
+        raise ValueError('4g-attach-reject needs at least 2 UEs')
+    trace = Trace(seed)
+    trace.s1(0, 0, True, 'S1SetupRequest', A.s1_setup_request(1, 'SYNTH-eNB-1'), stream=0)
+    trace.s1(3, 0, False, 'S1SetupResponse', A.s1_setup_response(), stream=0)
+    emm7 = esm27 = 0
+    for i in range(ues):
+        ue = _new_ue(trace, i, 0)
+        mme_id, enb_id, eci = 5000 + i, 100 + i, (1 << 8) | 1
+        t = 100 + i * UE_SPACING_MS
+        trace.s1(t, 0, True, 'InitialUEMessage', A.initial_ue_message(enb_id, E.attach_request(ue['imsi'], 1), eci),
+                 nas=['Attach Request', 'PDN Connectivity Request'])
+        if i % 2 == 0:
+            reject = E.attach_reject(CAUSE_EMM_EPS_SERVICES_NOT_ALLOWED)
+            names = ['Attach Reject']
+            emm7 += 1
+        else:
+            reject = E.attach_reject(CAUSE_EMM_ESM_FAILURE, E.pdn_connectivity_reject(1, CAUSE_ESM_MISSING_OR_UNKNOWN_APN))
+            names = ['Attach Reject', 'PDN Connectivity Reject']
+            esm27 += 1
+        trace.s1(t + REJECT_MS, 0, False, 'DownlinkNASTransport', A.downlink_nas_transport(mme_id, enb_id, reject),
+                 nas=names)
+        trace.s1(t + REJECT_MS + 5, 0, False, 'UEContextReleaseCommand',
+                 A.ue_context_release_command(mme_id, enb_id, ('nas', 'unspecified')))
+        trace.s1(t + REJECT_MS + 10, 0, True, 'UEContextReleaseComplete', A.ue_context_release_complete(mme_id, enb_id))
+    expected = {
+        'ue_count': ues,
+        'procedures': {'attach': ues, 'attach_rejected': ues},
+        'results': {'success': 0, 'failure': ues},
+        'causes': [
+            {'domain': 'EMM', 'kind': 'cause', 'value': CAUSE_EMM_EPS_SERVICES_NOT_ALLOWED, 'count': emm7},
+            {'domain': 'EMM', 'kind': 'cause', 'value': CAUSE_EMM_ESM_FAILURE, 'count': esm27},
+            {'domain': 'ESM', 'kind': 'cause', 'value': CAUSE_ESM_MISSING_OR_UNKNOWN_APN, 'count': esm27},
+            {'domain': 'S1AP', 'kind': 'nas', 'value': 'unspecified', 'count': ues},
+        ],
+        'setup_ms': {'reject_ms': REJECT_MS},
+        'handover_count': {'n2': 0, 'xn': 0},
+    }
+    return trace, expected
+
+
 SCENARIOS = {
     '5g-service-request': service_request,
     '5g-handover-n2': handover_n2,
     'n6-traffic': n6_traffic,
     'ims-register-call': ims_register_call,
     '4g-attach-ho-detach': lte_attach_ho_detach,
+    '5g-failures': failures_5g,
+    '4g-attach-reject': attach_reject_4g,
 }

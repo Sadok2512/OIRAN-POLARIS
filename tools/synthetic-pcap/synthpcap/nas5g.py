@@ -47,9 +47,18 @@ def s_tmsi(amf_set: int, amf_pointer: int, tmsi: int) -> bytes:
     return bytes([0xF4]) + struct.pack('!H', set_ptr) + struct.pack('!I', tmsi)
 
 
-def registration_request(imsi: str) -> bytes:
+def registration_request(imsi: str, requested_sst: int = None) -> bytes:
     # ngKSI = 7 (aucune clé), FOR = 1, type = 1 (initial registration).
-    return _mm(0x41, bytes([0x79]) + _lve(None, suci_null_scheme(imsi)))
+    body = bytes([0x79]) + _lve(None, suci_null_scheme(imsi))
+    if requested_sst is not None:
+        # IEI 0x2F, Requested NSSAI : une S-NSSAI (longueur 1, SST).
+        body += bytes([0x2F, 0x02, 0x01, requested_sst])
+    return _mm(0x41, body)
+
+
+def registration_reject(cause: int) -> bytes:
+    """Registration Reject (TS 24.501 §8.2.9), cause 5GMM."""
+    return _mm(0x44, bytes([cause]))
 
 
 def registration_accept(amf_region: int, amf_set: int, amf_pointer: int, tmsi: int) -> bytes:
@@ -81,6 +90,11 @@ def _dnn(dnn: str) -> bytes:
 def pdu_session_establishment_request(psi: int, pti: int) -> bytes:
     # Integrity protection maximum data rate : FF FF ; PDU session type IPv4.
     return bytes([EPD_5GSM, psi, pti, 0xC1, 0xFF, 0xFF, 0x91])
+
+
+def pdu_session_establishment_reject(psi: int, pti: int, cause: int) -> bytes:
+    """PDU Session Establishment Reject (TS 24.501 §8.3.3), cause 5GSM."""
+    return bytes([EPD_5GSM, psi, pti, 0xC3, cause])
 
 
 def pdu_session_establishment_accept(psi: int, pti: int, ue_ip: str, sst: int, dnn: str) -> bytes:
