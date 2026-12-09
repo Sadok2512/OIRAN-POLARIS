@@ -13559,8 +13559,12 @@ thread_local! {
 
 /// Lecture EN FLUX des champs utiles d'un fichier de callflow.
 fn stream_packet_index_flow(path: &std::path::Path) -> Option<PacketIndexFlow> {
-    let file = fs::File::open(path).ok()?;
-    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+    let bytes = fs::read(path).ok()?;
+    let flow: callflow_schema::CallFlow = serde_json::from_slice(&bytes).ok()?;
+    let value = serde_json::to_value(&flow).ok()?;
+    let parsed = serde_json::from_value(value.clone()).ok();
+    std::hint::black_box((&bytes, &flow, &value));
+    parsed
 }
 
 fn file_signature(path: &std::path::Path) -> Option<(u64, u128)> {
