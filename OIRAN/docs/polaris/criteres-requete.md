@@ -23,7 +23,7 @@ Cette page décrit les critères de `POST /api/v1/sessions/filter` : ce que chaq
   - `GET /sessions/available_procedures` donne la liste des noms acceptés.
 - **Règles de chaque procédure :** voir la page [Procédures](procedures.md).
 
-<a id="resultat"></a>
+
 ## Résultat
 
 - **Champ :** `failures_only: true`.
