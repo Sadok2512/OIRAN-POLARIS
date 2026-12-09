@@ -203,5 +203,5 @@ Ces limites sont relevées dans la version décrite et seront corrigées par le 
 4. **Attach Reject :** il ferme la tentative EMM la plus récente, **même un Service Request EPS** (l. 762-766).
 5. **E-RAB Setup :** il n'a pas d'échec. La liste des E-RAB en échec (IE 29) n'est pas non plus nommée par le décodeur S1AP (l. 970-980).
 6. **HO X2 :** il n'est pas compté, parce que le `PathSwitchRequest` S1AP n'ouvre rien (l. 1031-1032, 1059).
-7. **Deregistration et Detach :** ils ne sont pas des procédures du registre. L'enum `ProcedureKind` (l. 18-66) ne les contient pas. Ils seront ajoutés en 2.64.0.
+7. **Deregistration et Detach : corrigé en Analyzer 2.64.0.** Ils sont des procédures du registre (`ProcedureKind::Deregistration`, `ProcedureKind::Detach`) : voir [Deregistration](#deregistration) et [Detach](#detach).
 8. **Release Command PDU :** elle retire le plus petit ID établi, pas ceux de l'IE 79. Le total reste juste, mais le marquage IMS de la libération peut viser la mauvaise session (l. 923-934).

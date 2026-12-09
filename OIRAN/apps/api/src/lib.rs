@@ -157,9 +157,11 @@ struct Inner {
     cold_window_open: std::sync::atomic::AtomicBool,
     /// 2.60.1 — une requête `/packets` en cours.
     packets_in_flight: std::sync::atomic::AtomicBool,
-    /// 2.64.0 — `available_procedures` de la génération READY (clé : adresse
-    /// de son `Arc`), calculé une fois par génération.
-    available_procedures_cache: std::sync::Mutex<Option<(usize, Arc<Value>)>>,
+    /// 2.64.0 — `available_procedures` de la génération READY, calculé une
+    /// fois par génération. 2.64.0-r1 (FAIL CLAUDE1 7568365119) — clé : son
+    /// numéro monotone (`FilterGeneration::generation`), jamais l'adresse de
+    /// son `Arc`, qu'une génération suivante peut réutiliser.
+    available_procedures_cache: std::sync::Mutex<Option<(u64, Arc<Value>)>>,
     /// 2.60.3 — index de paquets de la génération courante.
     packet_index_generation: std::sync::RwLock<Option<Arc<PacketIndexGeneration>>>,
     /// 2.60.3 — entrées par session, réutilisées si le callflow n'a pas changé.
@@ -8678,7 +8680,7 @@ async fn sessions_available_procedures(State(state): State<AppState>) -> Respons
             state.inner.generation_slot.read().ok().and_then(|slot| slot.clone());
         let body = match generation {
             Some(generation) => {
-                let key = Arc::as_ptr(&generation) as usize;
+                let key = generation.generation;
                 let mut cache = state.inner.available_procedures_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 match cache.as_ref() {
                     Some((cached, body)) if *cached == key => body.clone(),
@@ -33000,6 +33002,67 @@ mod tests {
         assert_eq!(registration["failure_session_count"], 1);
         assert_eq!(registration["doc_anchor"], "registration");
         assert!(available.iter().all(|item| item["session_count"].as_u64().unwrap() > 0), "only seen procedures");
+    }
+
+    /// 2.64.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7568365119) — le cache de
+    /// `available_procedures` suit le NUMÉRO de génération : une génération
+    /// suivante à la MÊME adresse (réutilisation par l'allocateur, simulée
+    /// par `Arc::get_mut`) mais avec d'autres comptes est relue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn available_procedures_cache_follows_the_generation_number_2_64_0() {
+        use procedure_kpis::tests::{ev, registration_type, SECOND};
+        let state = state();
+        let base = flow_for(&state, "5g-UE-A-pdu-1").unwrap().clone();
+        let flow = |session: &str, events: Vec<callflow_schema::CallFlowEvent>| {
+            let mut flow = base.clone();
+            flow.session_id = session.into();
+            flow.events = events;
+            flow
+        };
+        let registered = flow("s-registered", vec![
+            ev(SECOND, 1, "NAS-5GS", "Registration Request", registration_type(1)),
+            ev(2 * SECOND, 2, "NAS-5GS", "Registration Accept", json!([])),
+        ]);
+        let detached = flow("s-detached", vec![
+            ev(SECOND, 1, "NAS-EPS-MM", "Detach Request", json!([])),
+            ev(2 * SECOND, 2, "NAS-EPS-MM", "Detach Accept", json!([])),
+        ]);
+        let generation = |number: u64, flows: &[&CallFlow]| FilterGeneration {
+            generation: number,
+            commit_seq: 0,
+            dataset_commit_seqs: BTreeMap::new(),
+            signature: Vec::new(),
+            ready_since_ms: 0,
+            filter_index: Arc::new(session_filters::SessionFilterIndex::from_flows("ds", flows.iter().copied())),
+            journey_index: Arc::new(subscriber_journey::JourneyIndex::default()),
+            list_rows: Arc::new(std::collections::HashMap::new()),
+            bytes_estimate: 0,
+            session_count: flows.len() as u64,
+        };
+        let names = |body: &Value| -> Vec<String> {
+            body["data"]["procedures"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap().to_owned()).collect()
+        };
+        let app = router(state.clone(), None);
+        let get = || {
+            let app = app.clone();
+            async move {
+                json_body(
+                    app.oneshot(Request::builder().uri("/api/v1/sessions/available_procedures").body(Body::empty()).unwrap())
+                        .await
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        *state.inner.generation_slot.write().unwrap() = Some(Arc::new(generation(1, &[&registered])));
+        assert_eq!(names(&get().await), vec!["registration-initial"]);
+        // Même adresse, génération suivante, autres comptes.
+        let mut same_allocation = state.inner.generation_slot.write().unwrap().take().unwrap();
+        *Arc::get_mut(&mut same_allocation).expect("sole owner") = generation(2, &[&detached]);
+        let address = Arc::as_ptr(&same_allocation);
+        *state.inner.generation_slot.write().unwrap() = Some(same_allocation);
+        assert_eq!(Arc::as_ptr(state.inner.generation_slot.read().unwrap().as_ref().unwrap()), address);
+        assert_eq!(names(&get().await), vec!["detach"], "the next generation is read, not the cached one");
     }
 
     /// 2.64.0 — par le vrai routeur : `available_procedures` et

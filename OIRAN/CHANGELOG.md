@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.64.0-r1 — `available_procedures` cache keyed by the generation number; procedures page consistent (FAIL CLAUDE1 OIRAN-POLARIS #14 7568365119)
+
+- The per-generation cache was keyed by the address of the generation's `Arc` (`Arc::as_ptr`): after generation N is freed, a later generation can be allocated at the same address and the route would serve N's counts. Key is now `FilterGeneration::generation` (monotone number). Guard `available_procedures_cache_follows_the_generation_number_2_64_0` (real router; a next generation at the **same** address, built by `Arc::get_mut`, with other counts is read).
+- `docs/polaris/procedures.md`: known gap 7 (Deregistration and Detach absent) marked corrected in 2.64.0, with links to the two new sheets.
+- Same Cargo version, by precedent.
+
 ## oiran-api 2.64.0 — « Procédure » criterion in `/sessions/filter`, `GET /sessions/available_procedures`, Deregistration and Detach (cœur OIRAN-POLARIS #14 7565844075, contract 7566091985, 7566121377)
 
 - `POST /sessions/filter` accepts `procedures: [{name, outcome?}]`: `name` is the stable lower-case label of a `ProcedureKind` (`ProcedureKind::label`, `from_label`), `outcome` `success` | `failure` | `any` | absent (= every attempt, pending and excluded included). Read on the generation's `ProcedureLedger` (`SessionFilterIndex::procedures_match`), never on `procedure_group`. OR between entries, AND with the other families. 400 `UNKNOWN_PROCEDURE` / `INVALID_PROCEDURE_OUTCOME`. Without `procedures`, responses are unchanged.
