@@ -9046,10 +9046,25 @@ impl CaptureManager {
         let representative_staging = dataset_dir
             .join(".publish-staging")
             .join("representatives");
-        let index = session_engine::load_paths_spilling_representatives_with_progress(
+        // 2.59.26 (cœur OIRAN-POLARIS #14 7545444679 §2) — au-delà du seuil en
+        // mémoire, la phase 10 relit les events complets sur disque : les
+        // représentants ne servent plus qu'aux phases 02 à 08, qui ne lisent
+        // des IE que `id`, `name` et `value`. Ils sont alors allégés dès leur
+        // création. En deçà du seuil (chemin en mémoire), rien ne change.
+        let slim_above = slim_representatives_enabled()
+            .then(|| {
+                let worker = self
+                    .continuous_worker_for_capture(capture_id)
+                    .unwrap_or_else(|| self.local_continuous_worker());
+                self.worker_state(&worker)
+                    .map(|state| state.in_memory_session_events_limit.load(Ordering::SeqCst))
+            })
+            .transpose()?;
+        let index = session_engine::load_paths_spilling_representatives_slim_above(
             &event_paths,
             &representative_staging,
             PUBLICATION_REPRESENTATIVE_RUN_MEMORY_BYTES,
+            slim_above,
             |scanned_events, retained_events| {
                 trace_publication_rss_progress(
                     publication_started_epoch_ms,
@@ -9069,6 +9084,7 @@ impl CaptureManager {
         let masked_imeisv_tokens = index.masked_imeisv_tokens;
         let s_tmsi_tokens = index.s_tmsi_tokens;
         let subscriber_alias_pairs = index.subscriber_alias_pairs;
+        let representatives_slimmed = index.slimmed;
         let mut events = index.events;
         // The legacy BTreeMap kept keys, tree nodes and freed allocation pages
         // resident through phase 07. Runs are gone at this point; return those
@@ -9124,6 +9140,20 @@ impl CaptureManager {
         } else {
             None
         };
+        // 2.59.26 (cœur OIRAN-POLARIS #14 7545444679 §2) — au-delà du seuil en
+        // mémoire, la phase 10 relit les events complets sur disque : les
+        // représentants ne servent plus qu'aux phases 02 à 08, qui ne lisent
+        // des IE que `id`, `name` et `value`. On les allège avant ces phases.
+        // En deçà du seuil (chemin en mémoire), rien ne change.
+        if representatives_slimmed {
+            #[cfg(test)]
+            SLIMMED_REPRESENTATIVES_FOR_TEST.with(|count| count.set(count.get() + events.len()));
+            trace_publication_rss(
+                publication_started_epoch_ms,
+                "01b-representatives-slimmed",
+                Some(events.len()),
+            );
+        }
         let (last_packet_epoch_ms, fresh_packet_count, active_pdu_contexts) = continuous_activity(
             &events,
             activity_started_epoch_ms,
@@ -14921,6 +14951,22 @@ fn phase_ten_session_events(
     } else {
         load_path(scratch_path)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 2.59.26 — tests : désactive l'allègement (comparaison avant / après).
+    static SLIM_REPRESENTATIVES_DISABLED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 2.59.26 — tests : nombre de représentants allégés.
+    static SLIMMED_REPRESENTATIVES_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn slim_representatives_enabled() -> bool {
+    #[cfg(test)]
+    if SLIM_REPRESENTATIVES_DISABLED_FOR_TEST.with(std::cell::Cell::get) {
+        return false;
+    }
+    true
 }
 
 /// 2.59.24 — remet `VmHWM` (pic de RSS du processus) à la RSS courante :
@@ -33562,5 +33608,58 @@ Content-Length: 0\r\n\
             after + 128 * 1024 <= before,
             "VmHWM not reset: {before} kB before, {after} kB after"
         );
+    }
+
+    /// 2.59.26 (cœur OIRAN-POLARIS #14 7545444679 §2) — garde d'identité : sur
+    /// le chemin disque (seuil en mémoire à 0), la publication du jeu certifié
+    /// est la même, fichier pour fichier, avec et sans l'allègement des
+    /// représentants ; l'allègement a bien eu lieu dans la première.
+    #[test]
+    fn slim_representatives_publish_the_same_dataset_2_59_26() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let publish = |label: &str, slim: bool| {
+            let root = temporary_root(label);
+            let dataset_dir = root.join("dataset");
+            prepare_dataset_directory(&dataset_dir).unwrap();
+            fs::copy(&source, dataset_dir.join("oiran_events.jsonl")).unwrap();
+            let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join("key")).unwrap();
+            manager.local_worker_state().in_memory_session_events_limit.store(0, Ordering::SeqCst);
+            SLIM_REPRESENTATIVES_DISABLED_FOR_TEST.with(|flag| flag.set(!slim));
+            SLIMMED_REPRESENTATIVES_FOR_TEST.with(|count| count.set(0));
+            let dataset = manager
+                .publish_events_to_dataset_dir(
+                    CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID.into(), &dataset_dir,
+                    "dataset".into(), None, BTreeMap::new(), BTreeMap::new(), Vec::new(),
+                    None, Vec::new(), 0, None, Vec::new(), false, None,
+                )
+                .unwrap();
+            SLIM_REPRESENTATIVES_DISABLED_FOR_TEST.with(|flag| flag.set(false));
+            let slimmed = SLIMMED_REPRESENTATIVES_FOR_TEST.with(std::cell::Cell::get);
+            let mut callflows: Vec<(String, Vec<u8>)> = fs::read_dir(dataset_dir.join("callflows"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (path.file_name().unwrap().to_string_lossy().into_owned(), fs::read(&path).unwrap()))
+                .collect();
+            callflows.sort();
+            let discovery = serde_json::to_value(dataset.discovery.as_ref()).unwrap();
+            let sessions = dataset.session_ids.clone();
+            drop(root);
+            (slimmed, callflows, discovery, sessions)
+        };
+        let (slimmed, slim_flows, slim_discovery, slim_sessions) = publish("slim-2-59-26-on", true);
+        let (unslimmed, full_flows, full_discovery, full_sessions) = publish("slim-2-59-26-off", false);
+        assert!(slimmed > 0, "the disk path slims the representatives");
+        assert_eq!(unslimmed, 0);
+        assert!(!full_flows.is_empty(), "the certified dataset publishes callflows");
+        assert_eq!(slim_sessions, full_sessions);
+        assert_eq!(slim_discovery, full_discovery, "same discovery");
+        assert_eq!(slim_flows.len(), full_flows.len());
+        for ((slim_name, slim_bytes), (full_name, full_bytes)) in slim_flows.iter().zip(&full_flows) {
+            assert_eq!(slim_name, full_name);
+            assert!(slim_bytes == full_bytes, "{slim_name} differs once the representatives are slimmed");
+        }
     }
 }

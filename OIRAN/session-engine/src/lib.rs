@@ -1140,6 +1140,9 @@ pub struct StreamingRepresentativesIndex {
     /// 0.5.34 (POLARIS 2.21.156) — paires d'alias d'abonné prouvées par un
     /// message Diameter (AVP 1 + AVP 701), relevées avant compaction.
     pub subscriber_alias_pairs: BTreeSet<(String, String)>,
+    /// 0.5.42 (oiran-api 2.59.26) — vrai si les représentants ont été allégés
+    /// (`slim_representative`) : plus de `slim_above` représentants distincts.
+    pub slimmed: bool,
 }
 
 /// 0.5.31 (POLARIS 2.21.154) — ajoute à `out` les jetons `psn-…` portés
@@ -1514,11 +1517,48 @@ pub fn load_paths_spilling_representatives_with_progress<F>(
     paths: &[PathBuf],
     staging_root: &Path,
     memory_cap_bytes: usize,
+    progress: F,
+) -> Result<StreamingRepresentativesIndex, String>
+where
+    F: FnMut(usize, usize),
+{
+    load_paths_spilling_representatives_slim_above(paths, staging_root, memory_cap_bytes, None, progress)
+}
+
+/// 0.5.42 (oiran-api 2.59.26, cœur OIRAN-POLARIS #14 7545444679) — même passe ;
+/// avec `slim_above = Some(seuil)`, le nombre de représentants distincts est
+/// compté au fil du scan (empreinte 128 bits de la clé sémantique) et, s'il
+/// dépasse le seuil, chaque représentant est allégé AU MOMENT où il est créé
+/// (`slim_representative`) — l'allègement en place ne rendait aucune page.
+/// Si le compte final contredit la décision (collision d'empreinte), la passe
+/// est refaite sans allègement : le résultat ne dépend que du vrai compte.
+pub fn load_paths_spilling_representatives_slim_above<F>(
+    paths: &[PathBuf],
+    staging_root: &Path,
+    memory_cap_bytes: usize,
+    slim_above: Option<usize>,
     mut progress: F,
 ) -> Result<StreamingRepresentativesIndex, String>
 where
     F: FnMut(usize, usize),
 {
+    let index = load_paths_spilling_representatives_inner(paths, staging_root, memory_cap_bytes, slim_above, &mut progress)?;
+    match slim_above {
+        Some(limit) if index.slimmed && index.events.len() <= limit => {
+            drop(index);
+            load_paths_spilling_representatives_inner(paths, staging_root, memory_cap_bytes, None, &mut progress)
+        }
+        _ => Ok(index),
+    }
+}
+
+fn load_paths_spilling_representatives_inner(
+    paths: &[PathBuf],
+    staging_root: &Path,
+    memory_cap_bytes: usize,
+    slim_above: Option<usize>,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<StreamingRepresentativesIndex, String> {
     if memory_cap_bytes == 0 {
         return Err("representative run memory cap must be greater than zero".into());
     }
@@ -1540,6 +1580,7 @@ where
     let mut run_paths = Vec::<PathBuf>::new();
     let mut source_event_count = 0usize;
     let mut ordinal = 0u64;
+    let mut distinct_keys: HashSet<u128> = HashSet::new();
     for path in paths {
         let file = fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let mut reader = BufReader::new(&file);
@@ -1576,6 +1617,9 @@ where
                 ordinal,
                 event,
             };
+            if slim_above.is_some() {
+                distinct_keys.insert(key_fingerprint(&record.key));
+            }
             // 2.21.151 / session-engine 0.5.30 (relecture ANR1 #10
             // 7087035661, FAIL de 2.21.150) — le plafond porte sur la
             // MÉMOIRE retenue, pas sur la longueur du JSON sérialisé.
@@ -1629,7 +1673,15 @@ where
         .cloned()
         .map(RepresentativeRunReader::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut events = Vec::<EventRecord>::new();
+    // 0.5.42 (2.59.26 ; relecture CLAUDE1 7545620132 §2) — réservé d'emblée à
+    // une borne haute CALCULÉE : `source_event_count`, le nombre d'events lus
+    // (chaque représentant en vient). Plus de recopie du tableau à chaque
+    // doublement. Une telle réservation dépasse le seuil `mmap` de la glibc :
+    // ses pages jamais écrites ne sont pas résidentes. Le tableau n'est ensuite
+    // ni recopié ni `shrink_to_fit` (qui referait une copie complète).
+    let slimmed = slim_above.is_some_and(|limit| distinct_keys.len() > limit);
+    drop(distinct_keys);
+    let mut events = Vec::<EventRecord>::with_capacity(source_event_count);
     loop {
         let Some(next_key) = readers
             .iter()
@@ -1652,7 +1704,11 @@ where
                 reader.advance()?;
             }
         }
-        events.push(winner.expect("at least one run owns the minimum key").event);
+        let mut representative = winner.expect("at least one run owns the minimum key").event;
+        if slimmed {
+            slim_representative(&mut representative);
+        }
+        events.push(representative);
         // session-engine 0.5.41 (oiran-api 2.59.24) — la fusion des passages
         // remplit `events` : une trace tous les 100 000 représentants, et
         // juste avant le tri (traces mémoire de la publication).
@@ -1675,6 +1731,7 @@ where
         masked_imeisv_tokens,
         s_tmsi_tokens,
         subscriber_alias_pairs,
+        slimmed,
     })
 }
 
@@ -1773,6 +1830,7 @@ where
         masked_imeisv_tokens,
         s_tmsi_tokens,
         subscriber_alias_pairs,
+        slimmed: false,
     })
 }
 
@@ -2281,7 +2339,72 @@ pub fn emission_ordinal(stable_event_key: &str) -> u32 {
 }
 
 pub fn deterministic_sort(events: &mut [EventRecord]) {
-    events.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+    // session-engine 0.5.42 (oiran-api 2.59.26, cœur OIRAN-POLARIS #14
+    // 7545444679) — même ordre que `sort_by` (tri STABLE sur la même clé),
+    // mais on trie une permutation d'indices : le tri par fusion ne recopie
+    // plus n/2 `EventRecord` (688 octets chacun) dans un tampon.
+    let order = {
+        let keys: Vec<_> = events.iter().map(canonical_sort_key).collect();
+        let mut order: Vec<usize> = (0..events.len()).collect();
+        order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+        order
+    };
+    apply_order(events, order);
+}
+
+/// Range `events` selon `order` (`order[k]` = position d'origine de
+/// l'event qui va en `k`), en place, par échanges.
+fn apply_order<T>(items: &mut [T], order: Vec<usize>) {
+    let mut target = vec![0usize; order.len()];
+    for (position, origin) in order.into_iter().enumerate() {
+        target[origin] = position;
+    }
+    for index in 0..items.len() {
+        while target[index] != index {
+            let destination = target[index];
+            items.swap(index, destination);
+            target.swap(index, destination);
+        }
+    }
+}
+
+/// session-engine 0.5.42 (oiran-api 2.59.26) — allège les représentants de
+/// publication quand ils partent sur le chemin disque de la phase 10 (au-delà
+/// du seuil en mémoire, les callflows sont relus depuis les events complets) :
+/// les items d'IE ne gardent que `id`, `name` et `value` — les seules clés lues
+/// par la découverte et la corrélation (phases 02 à 08) — et chaque `Vec` est
+/// ramené à sa longueur. Rien n'est retiré d'autre.
+pub fn slim_representatives_for_disk_path(events: &mut [EventRecord]) {
+    events.iter_mut().for_each(slim_representative);
+}
+
+/// Un représentant allégé : chaque item d'IE est RECONSTRUIT avec ses seules
+/// clés `id`, `name`, `value` (une nouvelle table, pas un `retain` qui garde
+/// le nœud), et chaque `Vec` est ramené à sa longueur.
+pub fn slim_representative(event: &mut EventRecord) {
+    if let Some(items) = event.information_elements.as_array_mut() {
+        for item in items.iter_mut() {
+            if let Some(map) = item.as_object() {
+                let kept: serde_json::Map<String, Value> = map
+                    .iter()
+                    .filter(|(key, _)| matches!(key.as_str(), "id" | "name" | "value"))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                *item = Value::Object(kept);
+            }
+        }
+        items.shrink_to_fit();
+    }
+    event.identifiers.shrink_to_fit();
+    event.packet_references.shrink_to_fit();
+    event.errors.shrink_to_fit();
+}
+
+fn key_fingerprint(key: &str) -> u128 {
+    let mut hasher = event_schema::Sha256Hasher::new();
+    hasher.update(key.as_bytes());
+    let digest = hasher.finish_bytes();
+    u128::from_be_bytes(digest[..16].try_into().expect("16 bytes"))
 }
 
 /// 2.15.0 (ANR1 #10 6883006379) — étend un ensemble d'`event_id`
@@ -6956,6 +7079,155 @@ mod tests {
                 "accounted",
             ]
         );
+    }
+
+    // ---- session-engine 0.5.42 (oiran-api 2.59.26, cœur OIRAN-POLARIS #14 7545444679) ----
+
+    fn certified_events_0_5_42() -> Vec<EventRecord> {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        load_path(&source).expect("certified events")
+    }
+
+    /// Le tri par permutation d'indices rend EXACTEMENT l'ordre de l'ancien
+    /// `sort_by` stable, égalités de clé comprises (doublons de clé portant un
+    /// autre `message_name`), quel que soit l'ordre de départ.
+    #[test]
+    fn deterministic_sort_by_permutation_keeps_the_stable_order_0_5_42() {
+        let mut base = certified_events_0_5_42();
+        let twins: Vec<EventRecord> = base
+            .iter()
+            .take(10)
+            .map(|event| {
+                let mut twin = event.clone();
+                twin.message_name = format!("twin-of-{}", event.message_name);
+                twin
+            })
+            .collect();
+        base.extend(twins);
+        for seed in 0..12u64 {
+            let mut shuffled = base.clone();
+            let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            for index in (1..shuffled.len()).rev() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                shuffled.swap(index, (state >> 33) as usize % (index + 1));
+            }
+            let mut expected = shuffled.clone();
+            expected.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+            deterministic_sort(&mut shuffled);
+            let order = |events: &[EventRecord]| {
+                events.iter().map(|event| (event.event_id.clone(), event.message_name.clone())).collect::<Vec<_>>()
+            };
+            assert_eq!(order(&shuffled), order(&expected), "seed {seed}");
+        }
+    }
+
+    /// La passe des représentants avec `slim_above` : au-delà du seuil, les
+    /// représentants sont allégés dès leur création (mêmes clés, mêmes events,
+    /// même ordre, IE réduits à `id`/`name`/`value`) ; en deçà, la passe rend
+    /// exactement la même liste que sans l'option.
+    #[test]
+    fn the_representative_pass_slims_only_above_the_threshold_0_5_42() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let staging = std::env::temp_dir().join(format!("oiran-slim-above-0-5-42-{}", std::process::id()));
+        let pass = |slim_above: Option<usize>| {
+            load_paths_spilling_representatives_slim_above(&[source.clone()], &staging, 4 * 1024, slim_above, |_, _| {}).unwrap()
+        };
+        let plain = pass(None);
+        let total = plain.events.len();
+        let below = pass(Some(total));
+        assert!(!below.slimmed);
+        assert_eq!(serde_json::to_value(&below.events).unwrap(), serde_json::to_value(&plain.events).unwrap());
+        let above = pass(Some(total - 1));
+        assert!(above.slimmed);
+        let _ = fs::remove_dir_all(&staging);
+        assert_eq!(above.events.len(), total);
+        let mut expected = plain.events.clone();
+        slim_representatives_for_disk_path(&mut expected);
+        assert_eq!(serde_json::to_value(&above.events).unwrap(), serde_json::to_value(&expected).unwrap());
+        assert_ne!(serde_json::to_value(&above.events).unwrap(), serde_json::to_value(&plain.events).unwrap());
+    }
+
+    fn vm_hwm_0_5_42() -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 1024
+    }
+
+    /// Garde M du tri (relecture CLAUDE1 7545620132 §1) : 200 000 events dans
+    /// le désordre, triés par `deterministic_sort` dans un PROCESSUS SÉPARÉ ;
+    /// l'incrément de `VmHWM` reste sous 32 Mo (clés empruntées, indices,
+    /// permutation appliquée en place). Le tri par fusion de `sort_by` y
+    /// ajoutait un tampon de n/2 × 688 o ≈ 69 Mo.
+    #[test]
+    fn deterministic_sort_needs_no_event_buffer_0_5_42() {
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        if std::env::var_os("OIRAN_SORT_MEMORY_CHILD").is_some() {
+            let base = certified_events_0_5_42();
+            let mut events = Vec::with_capacity(200_000);
+            for index in 0..200_000usize {
+                let mut event = base[(index * 7919) % base.len()].clone();
+                event.event_id = format!("evt-{index:016x}");
+                event.information_elements = Value::Array(Vec::new());
+                event.source_json = Value::Null;
+                events.push(event);
+            }
+            let before = vm_hwm_0_5_42();
+            deterministic_sort(&mut events);
+            let after = vm_hwm_0_5_42();
+            println!("sort_child events={} vmhwm_increment_bytes={}", events.len(), after - before);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::deterministic_sort_needs_no_event_buffer_0_5_42", "--nocapture", "--test-threads=1"])
+            .env("OIRAN_SORT_MEMORY_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout.lines().find(|line| line.contains("sort_child ")).unwrap_or_else(|| panic!("child did not report: {stdout}"));
+        println!("{line}");
+        let increment: u64 = line.split("vmhwm_increment_bytes=").nth(1).unwrap().trim().parse().unwrap();
+        assert!(increment <= LIMIT, "sort peak increment {increment} bytes > 32 MB ({line})");
+    }
+
+    /// L'allègement ne garde des items d'IE que `id`, `name` et `value`, ne
+    /// touche à rien d'autre, et réduit vraiment les octets des IE.
+    #[test]
+    fn slim_representatives_keep_id_name_value_only_0_5_42() {
+        let mut events = certified_events_0_5_42();
+        for event in &mut events {
+            compact_publication_event(event);
+        }
+        let before = events.clone();
+        let ie_before = publication_projection_field_bytes(&events)["information_elements"];
+        slim_representatives_for_disk_path(&mut events);
+        let ie_after = publication_projection_field_bytes(&events)["information_elements"];
+        let mut items = 0;
+        for (slim, full) in events.iter().zip(&before) {
+            assert_eq!(slim.identifiers, full.identifiers);
+            assert_eq!(slim.packet_references.len(), full.packet_references.len());
+            assert_eq!(slim.source_json, full.source_json);
+            let (Some(slim_items), Some(full_items)) = (slim.information_elements.as_array(), full.information_elements.as_array()) else {
+                assert_eq!(slim.information_elements, full.information_elements);
+                continue;
+            };
+            assert_eq!(slim_items.len(), full_items.len());
+            for (slim_item, full_item) in slim_items.iter().zip(full_items) {
+                items += 1;
+                let keys: Vec<&str> = slim_item.as_object().unwrap().keys().map(String::as_str).collect();
+                assert!(keys.iter().all(|key| ["id", "name", "value"].contains(key)), "{keys:?}");
+                for key in ["id", "name", "value"] {
+                    assert_eq!(slim_item.get(key), full_item.get(key), "{key}");
+                }
+            }
+        }
+        assert!(items > 0, "the certified fixture keeps PFCP / NGAP items");
+        assert!(ie_after * 10 <= ie_before * 7, "IE bytes {ie_before} -> {ie_after}: less than 30 % saved");
     }
 
     #[test]
