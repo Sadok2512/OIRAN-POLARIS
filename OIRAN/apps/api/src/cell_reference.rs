@@ -1564,6 +1564,11 @@ fn scan_csv_with<R: std::io::Read>(
                         duplicates_ignored += 1;
                         continue;
                     }
+                    // MUTATION : la 1re variante est gardée en silence.
+                    if first.rows > 0 {
+                        duplicates_ignored += 1;
+                        continue;
+                    }
                     first.conflict = true;
                     conflict_rows += 1;
                     errors.push(validation_error(
