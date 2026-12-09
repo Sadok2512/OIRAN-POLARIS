@@ -1,0 +1,71 @@
+# Données fictives
+
+Les données fictives servent à **tester ce que le lab ne produit pas**, ou pas encore : handovers, Service Request, trafic N6, IMS, LTE et échecs. Elles sont **entièrement inventées**, marquées comme telles, et **exclues des vues réelles par défaut**.
+
+- **Versions décrites :** générateur `tools/synthetic-pcap` 0.6.0 et Analyzer 2.62.0 (commit `a13bc7e`).
+
+## Le générateur
+
+- **Emplacement :** `tools/synthetic-pcap/`. C'est un outil Python **hors service** : rien de ce qu'il contient n'est chargé par l'Analyzer.
+- **Commande :** `python3 generate.py --out OUT --seed 1 --ues 10`. Pour chaque scénario, elle crée un répertoire `OUT/<scénario>/` avec :
+  - **un pcap par interface** (`N2.pcap`, `N3.pcap`, `IMS.pcap`, `S1-MME.pcap`, `S11.pcap`), chaque fichier ne portant qu'une interface ;
+  - le **manifeste d'attendus** `<scénario>.expected.json` (schéma `urn:oiran:synthetic-scenario-manifest:1.0.0`).
+- **Reproductible :** une même graine donne toujours les mêmes octets, donc la même empreinte SHA-256.
+- **Encodage :** NGAP et S1AP sont encodés par pycrate à partir des modules ASN.1 3GPP. Le NAS 5GS et le NAS EPS sont **en clair** (sans protection, sans clé). GTPv2-C, GTP-U, SIP et SDP sont écrits directement.
+- **Scénarios livrés :**
+
+  | Scénario | Contenu |
+  |---|---|
+  | `5g-service-request` | Registration, session PDU, libération, Service Request |
+  | `5g-handover-n2` | handover N2 d'un gNB à l'autre |
+  | `n6-traffic` | trafic GTP-U (DNS, HTTPS, ICMP) |
+  | `ims-register-call` | session PDU IMS, REGISTER et appel AMR-WB |
+  | `4g-attach-ho-detach` | attach, HO X2, HO S1 et detach |
+  | `5g-failures` | DNN inconnu, slice refusée, 5GMM #7 |
+  | `4g-attach-reject` | EMM #7, EMM #19 avec ESM #27 |
+
+## Règles de fiction
+
+- **PLMN :** 001/01, le PLMN de test.
+- **IMSI :** `00101` suivi de 10 chiffres, porté en SUCI au schéma nul en 5G.
+- **Adresses IPv4 :** uniquement dans les plages de documentation RFC 5737 (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24).
+- **Interdits :** aucun IMEI, aucun MSISDN, aucune clé. Le NAS est en clair, et la `SecurityKey` NGAP ou S1AP est nulle.
+- **Contrôle bloquant** (`synthpcap/check.py`) : il relit chaque pcap **avant écriture** et fait échouer la génération dans les cas suivants :
+  - une IPv4 hors des plages : en-têtes, paquet interne GTP-U, adresses de transport NGAP ou S1AP, F-TEID, PAA, adresse PDN, texte SIP ou SDP ;
+  - un IMSI ou un SUCI hors `00101` ;
+  - un IMEI ou un IMEISV, un MEI ou un MSISDN GTPv2 ;
+  - un NAS protégé ;
+  - une trame d'un type qu'il ne sait pas lire.
+
+## Le manifeste d'attendus
+
+Il est **calculé par le même script** que les pcap, à partir de ce qui a réellement été écrit. Il contient :
+- les fichiers, avec leur empreinte et leur nombre de paquets ;
+- les messages par protocole et les causes attendues ;
+- les délais de setup ;
+- les volumes N6 et les attendus IMS ;
+- **`analyzer_sessions`**, le nombre de sessions selon la règle de l'Analyzer (une par contexte UE et par PDU Session ID), ou `null` quand il n'est pas prédit ;
+- **`procedure_groups`**, les groupes de procédures de l'Analyzer, recopiés de `OIRAN/callflow-schema/src/lib.rs` l. 802-820 et 850-870.
+
+## Import dans l'Analyzer
+
+- **Racine :** `OIRAN_SYNTHETIC_ROOT`, par défaut `/var/lib/oiran/synthetic`. Elle est distincte des captures, et l'import est désactivé si elle n'existe pas.
+- **Dépôt :** le répertoire d'un scénario est copié dans `<racine>/inbox/<scénario>/`, sous LAB_LOCK.
+- **Import :** `POST /api/v1/datasets/synthetic` avec `{"scenario": "<nom>"}`, réservé à l'opérateur et protégé par CSRF. Le décodage passe par **la même chaîne que les captures réelles**. Le résultat est le dataset `SYNTH-<scénario>`, inscrit dans `<racine>/registry.json` et rechargé au démarrage (`OIRAN/live-probe/src/lib.rs`, `import_synthetic_dataset`).
+- **Refus (422) :** l'Analyzer refait son propre contrôle d'adresses, en-têtes et paquet interne GTP-U (`synthetic_pcap_violations`). En cas de refus, **rien n'est enregistré**.
+- **Marquage :** le dataset et chacune de ses sessions portent `synthetic: true`.
+- **Exclusion par défaut :** les vues réelles, les caches, les générations et les KPI ne voient pas les datasets fictifs. `GET /sessions?include_synthetic=true` et `GET /datasets?include_synthetic=true` les montrent.
+- **Une requête qui expire côté client** laisse l'import se poursuivre côté serveur. **Ne pas relancer** le même scénario avant de l'avoir vu dans `GET /datasets?include_synthetic=true`.
+
+## Suppression
+
+- **Version décrite :** il n'y a pas de route de suppression. Le retrait d'un `SYNTH-*` passe par la **procédure manifeste, sous LAB_LOCK**.
+- **Prévu en Analyzer 2.63.1 :**
+  - `DELETE` réservé aux datasets fictifs, avec 409 pour un dataset réel ;
+  - refus `SYNTHETIC_IMPORT_IN_PROGRESS` pendant un import ;
+  - détail, callflow et events des sessions `SYNTH-*`.
+
+## Limites connues
+
+- Dans la version décrite, le **détail d'une session `SYNTH-*`** répond 404, ce qui rend `release_cause` illisible. Correction prévue en 2.63.1.
+- Une **registration ou un attach rejeté** ne crée pas de session, puisque les sessions sont créées par PDU. Correction prévue en 2.66.0, avec les sessions de signalisation.

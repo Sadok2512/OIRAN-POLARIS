@@ -1,10 +1,12 @@
 # Changelog
 
-## docs/polaris v1 — pages « Procédures » et « Décodeurs et couverture » (cœur OIRAN-POLARIS #14 7566221809, 7566279171)
+## docs/polaris v1 — pages « Procédures », « Décodeurs et couverture », « Critères de requête » et « Données fictives » (cœur OIRAN-POLARIS #14 7566221809, 7566279171)
 
 - `OIRAN/docs/polaris/procedures.md` : une fiche par procédure du registre (`ProcedureKind`), avec ancres explicites (`#registration`, `#service-request`, `#pdu-session`, `#attach`, `#handover-nr`, `#handover-lte`, …) ; pour chacune, l'ouverture, la réussite, l'échec et l'appariement, avec le fichier:ligne de `procedure_kpis.rs` (`build_ledger`, `a13bc7e`) ; puis les libérations et les huit limites connues (cœur 7566203475, vérifiées par CLAUDE1 en 7566312158).
 - `OIRAN/docs/polaris/decodeurs.md` : une ancre par décodeur (`#ngap`, `#s1ap`, `#nas-5gs`, `#nas-eps`, `#gtpv2-c`, `#gtp-u`, `#pfcp`, `#diameter`, `#sbi`, `#sip-sdp`, `#rtp`) et `#manques` ; interfaces, messages et attributs nommés, avec la table du code qui fait foi (inventaire CLAUDE1 7565953235).
-- Markdown seulement : aucun code, aucune IP, aucune identité.
+- `OIRAN/docs/polaris/criteres-requete.md` : ancres `#procedure` (2.64.0 annoncée), `#resultat`, `#cause`, `#identite`, `#interface-protocole-message` ; combinaison ET entre familles, OU à l'intérieur ; fichier:ligne de `SessionsFilterRequest`, `matching_keys`, `apply_op`, `semantic_status`.
+- `OIRAN/docs/polaris/donnees-fictives.md` : générateur (scénarios, règles de fiction, contrôle bloquant, manifeste), import 2.62.0, exclusion, suppression (2.63.1 annoncée), limites.
+- Markdown seulement : aucun code, aucune identité ; les seules adresses citées sont les plages de documentation RFC 5737 du générateur.
 
 ## oiran-api 2.62.0-r1 — no deadlock on the synthetic import route (FAIL CLAUDE1 OIRAN-POLARIS #14 7562550029)
 
