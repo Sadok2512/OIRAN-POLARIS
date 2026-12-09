@@ -2357,7 +2357,7 @@ pub fn deterministic_sort(events: &mut [EventRecord]) {
 fn apply_order<T>(items: &mut [T], order: Vec<usize>) {
     let mut target = vec![0usize; order.len()];
     for (position, origin) in order.into_iter().enumerate() {
-        target[origin] = position;
+        target[position] = origin; // MUTATION : permutation non inversée
     }
     for index in 0..items.len() {
         while target[index] != index {
