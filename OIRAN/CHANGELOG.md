@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.59.26-r1 — representatives tightened with identical content (FAIL CLAUDE1 OIRAN-POLARIS #14 7545999799)
+
+- **FAIL of 2.59.26**: removing `length`, `raw_sha256` and `status` from the IE items of the representatives changed the published JSON on the disk path — the LTE (`offline_lte_callflows`) and runtime (`runtime_pdu_callflow`) callflows of phases 07-08 copy the representatives' IE (`decoded_tree_with_identifiers`). The 2.59.26 identity guard ran on the 5G certified dataset, where both are empty.
+- **Fix limited to the FAIL**: `slim_representative` rebuilds each IE item as a fresh, tight map with **all** its keys, and keeps the tight `Vec`s; the content no longer changes at all. Everything else of 2.59.26 is kept (slimming only above the in-memory limit, at creation, reserved merge `Vec`, sort by in-place permutation).
+- Measured (Back100, 90 129 synthetic representatives, `examples/field_audit.rs`): RSS per representative **5 980 → 5 602 bytes (−6 %)**, pass peak **527 → 494 MB**, peak = final (no growth transient); plus the sort buffer removed (Δ `VmHWM` 12 MB for 200 000 events). The lab trace of 2.59.25 (7546235017) shows the 00c growth transient at +0.30 GB, removed here.
+- Guard: `slimming_keeps_every_representative_byte_identical_0_5_42` — every representative serialises identically before and after, on the certified dataset AND on LTE / PFCP-Sx / G-PDU events carrying six-key IE items (the ones copied by the LTE and runtime callflows); replaces `slim_representatives_keep_id_name_value_only_0_5_42`. `the_representative_pass_slims_only_above_the_threshold_0_5_42` now asserts identical content above the limit.
+
 ## oiran-api 2.59.26, session-engine 0.5.42, live-probe 0.8.11 — lighter publication representatives (cœur OIRAN-POLARIS #14 7545444679 §2 ; audit 7545508335 ; plan 7545592201)
 
 - Two OOMs of the continuous publication (01:14Z global with the Analyzer at 8.46 GB anonymous, 08:39Z in its own 9 GiB cgroup). Audit (Back100, synthetic 200 000 events → 90 129 representatives, same pass as phase 00c): **~5.9 KB RSS per representative**, half of it the IE tree (`serde_json` objects: one `BTreeMap` node per IE item), the rest the inline record and the allocator.

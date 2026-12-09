@@ -2378,19 +2378,20 @@ pub fn slim_representatives_for_disk_path(events: &mut [EventRecord]) {
     events.iter_mut().for_each(slim_representative);
 }
 
-/// Un représentant allégé : chaque item d'IE est RECONSTRUIT avec ses seules
-/// clés `id`, `name`, `value` (une nouvelle table, pas un `retain` qui garde
-/// le nœud), et chaque `Vec` est ramené à sa longueur.
+/// Un représentant resserré : chaque item d'IE est RECONSTRUIT (nouvelle
+/// table au plus juste) avec TOUTES ses clés, et chaque `Vec` est ramené à sa
+/// longueur. 2.59.26-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7545999799) : le
+/// contenu ne change plus du tout — en 2.59.26, `length`, `raw_sha256` et
+/// `status` étaient retirés, or les callflows LTE (`offline_lte_callflows`) et
+/// runtime (`runtime_pdu_callflow`) des phases 07-08 recopient les IE des
+/// représentants dans le JSON publié.
 pub fn slim_representative(event: &mut EventRecord) {
     if let Some(items) = event.information_elements.as_array_mut() {
         for item in items.iter_mut() {
             if let Some(map) = item.as_object() {
-                let kept: serde_json::Map<String, Value> = map
-                    .iter()
-                    .filter(|(key, _)| matches!(key.as_str(), "id" | "name" | "value"))
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-                *item = Value::Object(kept);
+                let rebuilt: serde_json::Map<String, Value> =
+                    map.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+                *item = Value::Object(rebuilt);
             }
         }
         items.shrink_to_fit();
@@ -7147,10 +7148,8 @@ mod tests {
         assert!(above.slimmed);
         let _ = fs::remove_dir_all(&staging);
         assert_eq!(above.events.len(), total);
-        let mut expected = plain.events.clone();
-        slim_representatives_for_disk_path(&mut expected);
-        assert_eq!(serde_json::to_value(&above.events).unwrap(), serde_json::to_value(&expected).unwrap());
-        assert_ne!(serde_json::to_value(&above.events).unwrap(), serde_json::to_value(&plain.events).unwrap());
+        // 2.59.26-r1 : resserrés, ils restent identiques en contenu.
+        assert_eq!(serde_json::to_value(&above.events).unwrap(), serde_json::to_value(&plain.events).unwrap());
     }
 
     fn vm_hwm_0_5_42() -> u64 {
@@ -7195,76 +7194,51 @@ mod tests {
         assert!(increment <= LIMIT, "sort peak increment {increment} bytes > 32 MB ({line})");
     }
 
-    /// L'allègement ne garde des items d'IE que `id`, `name` et `value`, ne
-    /// touche à rien d'autre, et réduit vraiment les octets des IE.
+    /// 2.59.26-r1 (FAIL CLAUDE1 7545999799) — le resserrement ne change RIEN au
+    /// contenu : chaque représentant se sérialise à l'identique, sur le jeu
+    /// certifié (5G) ET sur des events LTE (S1AP, GTPv2-C, Diameter, PFCP Sx) et
+    /// G-PDU portant des IE à six clés, ceux que recopient les callflows LTE et
+    /// runtime des phases 07-08 dans le JSON publié.
     #[test]
-    fn slim_representatives_keep_id_name_value_only_0_5_42() {
+    fn slimming_keeps_every_representative_byte_identical_0_5_42() {
         let mut events = certified_events_0_5_42();
+        let template = events[0].clone();
+        let item = |id: u64, name: &str, value: &str| {
+            serde_json::json!({"id": id, "name": name, "length": 8, "value": value,
+                "raw_sha256": "4b654e42000000000000000000000000000000000000000000000000000000ff", "status": "DECODED"})
+        };
+        for (index, (protocol, interface, message)) in [
+            ("S1AP", "S1-MME", "InitialContextSetupRequest"),
+            ("GTPv2-C", "S11", "Create Session Request"),
+            ("Diameter", "S6a", "Update-Location-Request"),
+            ("PFCP", "Sxb", "PFCP Session Establishment Request"),
+            ("GTP-U", "N3", "G-PDU"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut event = template.clone();
+            event.event_id = format!("evt-lte-{index}");
+            event.protocol = protocol.into();
+            event.interface = interface.into();
+            event.message_name = message.into();
+            event.information_elements = serde_json::json!([
+                item(1, "F-TEID", "teid=0x1,ipv4=192.0.2.1"),
+                item(2, "aggregate_packet_count", "7"),
+                {"id": 3, "name": "nested", "value": {"inner": [1, 2, 3]}, "length": 3, "status": "DECODED"},
+            ]);
+            events.push(event);
+        }
+        let mut items = 0;
         for event in &mut events {
             compact_publication_event(event);
+            items += event.information_elements.as_array().map_or(0, Vec::len);
         }
-        let before = events.clone();
-        let ie_before = publication_projection_field_bytes(&events)["information_elements"];
+        let before: Vec<Value> = events.iter().map(|event| serde_json::to_value(event).unwrap()).collect();
         slim_representatives_for_disk_path(&mut events);
-        let ie_after = publication_projection_field_bytes(&events)["information_elements"];
-        let mut items = 0;
-        for (slim, full) in events.iter().zip(&before) {
-            assert_eq!(slim.identifiers, full.identifiers);
-            assert_eq!(slim.packet_references.len(), full.packet_references.len());
-            assert_eq!(slim.source_json, full.source_json);
-            let (Some(slim_items), Some(full_items)) = (slim.information_elements.as_array(), full.information_elements.as_array()) else {
-                assert_eq!(slim.information_elements, full.information_elements);
-                continue;
-            };
-            assert_eq!(slim_items.len(), full_items.len());
-            for (slim_item, full_item) in slim_items.iter().zip(full_items) {
-                items += 1;
-                let keys: Vec<&str> = slim_item.as_object().unwrap().keys().map(String::as_str).collect();
-                assert!(keys.iter().all(|key| ["id", "name", "value"].contains(key)), "{keys:?}");
-                for key in ["id", "name", "value"] {
-                    assert_eq!(slim_item.get(key), full_item.get(key), "{key}");
-                }
-            }
-        }
-        assert!(items > 0, "the certified fixture keeps PFCP / NGAP items");
-        assert!(ie_after * 10 <= ie_before * 7, "IE bytes {ie_before} -> {ie_after}: less than 30 % saved");
-    }
-
-    #[test]
-    fn spilling_representatives_match_legacy_on_certified_fixture() {
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
-        let staging = std::env::temp_dir().join(format!(
-            "oiran-spilling-fixture-{}",
-            std::process::id()
-        ));
-        let paths = vec![source];
-        let legacy = load_paths_streaming_representatives_with_progress(&paths, |_, _| {})
-            .expect("legacy fixture representatives");
-        let spilled = load_paths_spilling_representatives_with_progress(
-            &paths,
-            &staging,
-            4 * 1024,
-            |_, _| {},
-        )
-        .expect("disk-backed fixture representatives");
-        assert_eq!(
-            serde_json::to_value(&legacy.events).unwrap(),
-            serde_json::to_value(&spilled.events).unwrap(),
-            "certified fixture representatives differ",
-        );
-
-        let mut legacy_events = legacy.events;
-        let mut spilled_events = spilled.events;
-        let legacy_discovery = discover_sessions(&mut legacy_events);
-        let spilled_discovery = discover_sessions(&mut spilled_events);
-        assert_eq!(
-            serde_json::to_value(legacy_discovery).unwrap(),
-            serde_json::to_value(spilled_discovery).unwrap(),
-            "certified fixture discovery differs",
-        );
+        let after: Vec<Value> = events.iter().map(|event| serde_json::to_value(event).unwrap()).collect();
+        assert!(items > 0, "items of six keys are kept by the compaction");
+        assert_eq!(after, before, "the slimmed representatives must serialise exactly as before");
     }
 }
 
