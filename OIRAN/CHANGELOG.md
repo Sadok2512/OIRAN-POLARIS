@@ -1,12 +1,14 @@
 # Changelog
 
-## docs/polaris v1 — pages « Procédures », « Décodeurs et couverture », « Critères de requête », « Données fictives » et « Colonnes de la liste des sessions » (cœur OIRAN-POLARIS #14 7566221809, 7566279171)
+## docs/polaris v1 — les huit pages (cœur OIRAN-POLARIS #14 7566221809, 7566279171)
 
 - `OIRAN/docs/polaris/procedures.md` : une fiche par procédure du registre (`ProcedureKind`), avec ancres explicites (`#registration`, `#service-request`, `#pdu-session`, `#attach`, `#handover-nr`, `#handover-lte`, …) ; pour chacune, l'ouverture, la réussite, l'échec et l'appariement, avec le fichier:ligne de `procedure_kpis.rs` (`build_ledger`, `a13bc7e`) ; puis les libérations et les huit limites connues (cœur 7566203475, vérifiées par CLAUDE1 en 7566312158).
 - `OIRAN/docs/polaris/decodeurs.md` : une ancre par décodeur (`#ngap`, `#s1ap`, `#nas-5gs`, `#nas-eps`, `#gtpv2-c`, `#gtp-u`, `#pfcp`, `#diameter`, `#sbi`, `#sip-sdp`, `#rtp`) et `#manques` ; interfaces, messages et attributs nommés, avec la table du code qui fait foi (inventaire CLAUDE1 7565953235).
 - `OIRAN/docs/polaris/criteres-requete.md` : ancres `#procedure` (2.64.0 annoncée), `#resultat`, `#cause`, `#identite`, `#interface-protocole-message` ; combinaison ET entre familles, OU à l'intérieur ; fichier:ligne de `SessionsFilterRequest`, `matching_keys`, `apply_op`, `semantic_status`.
 - `OIRAN/docs/polaris/donnees-fictives.md` : générateur (scénarios, règles de fiction, contrôle bloquant, manifeste), import 2.62.0, exclusion, suppression (2.63.1 annoncée), limites.
 - `OIRAN/docs/polaris/colonnes-sessions.md` : une ancre par clé (56 clés : les 43 du catalogue et les 13 de la 2.60.0), avec type, producteurs et fonction source ; limite déclarée : les 13 clés de la 2.60.0 manquent à `columns_catalog`.
+- `OIRAN/docs/polaris/kpi.md` : les 103 KPI du catalogue, **générés depuis la table `SECTIONS` de `kpi_catalog.rs`** (définition, numérateur, dénominateur, référence, état, écart déclaré, ligne source), une ancre par code.
+- `OIRAN/docs/polaris/vue-ensemble.md` et `glossaire.md` : chaîne des données, sessions, générations, identités, mémoire ; termes.
 - Markdown seulement : aucun code, aucune identité ; les seules adresses citées sont les plages de documentation RFC 5737 du générateur.
 
 ## oiran-api 2.62.0-r1 — no deadlock on the synthetic import route (FAIL CLAUDE1 OIRAN-POLARIS #14 7562550029)
