@@ -1581,7 +1581,8 @@ const COLD_WINDOW_ROUTES: &[&str] = &[
 /// repli de démarrage quand l'import continu tourne : un premier cycle
 /// échoué ou tué laisse la fenêtre ouverte.
 fn cold_window_closes(trigger: &str, continuous_import_enabled: bool) -> bool {
-    trigger == "publication" || !continuous_import_enabled
+    let _ = (trigger, continuous_import_enabled);
+    true
 }
 
 fn close_cold_window_after_ready(state: &AppState, trigger: &str) {
