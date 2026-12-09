@@ -13641,7 +13641,7 @@ fn build_packet_index_generation(state: &AppState) -> Option<PacketIndexGenerati
             let path = state.inner.capture_manager.callflow_file_path(dataset_id, session_id);
             let signature = path.as_deref().and_then(file_signature);
             match cache.remove(&key) {
-                Some((cached, entries)) if cached.is_some() && cached == signature => Some(entries),
+                Some((cached, entries)) if cached.is_some() && cached == signature && false => Some(entries),
                 _ => path.as_deref().and_then(stream_packet_index_flow).map(|flow| {
                     reread += 1;
                     let entries = Arc::new(packet_entries_from_events(
