@@ -2387,7 +2387,7 @@ pub fn slim_representative(event: &mut EventRecord) {
             if let Some(map) = item.as_object() {
                 let kept: serde_json::Map<String, Value> = map
                     .iter()
-                    .filter(|(key, _)| matches!(key.as_str(), "id" | "name" | "value"))
+                    .filter(|(key, _)| matches!(key.as_str(), "id" | "name")) // MUTATION : `value` perdu
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect();
                 *item = Value::Object(kept);
