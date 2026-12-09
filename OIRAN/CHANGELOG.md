@@ -4,6 +4,7 @@
 
 - `POST /datasets/synthetic` took the memory write lock (`heavy_memory_enter`) and then `publish_events_to_dataset_dir`, reached through `process_capture_into`, took it again on the same thread: `std::sync::RwLock` is not reentrant, so the first import on the lab would block forever while holding the write lock. The guard called the manager directly and never ran that path. The route no longer takes the lock (the publication takes it for the heavy phase, as for a real capture). Same Cargo version, by precedent.
 - Guard `the_synthetic_import_route_completes_without_deadlock_2_62_0`: through the real router (operator + CSRF), the import returns 201 within 60 s, then `/health` answers and the memory lock is free. Mutation `mut/oiran-2.62.0-r1-route-locks`.
+- Contains 2.60.1-r1 (`/packets` guard-rail) by a merge, no rebase: the candidate contains the version in service (CLAUDE1 7563343700).
 - The 2.62.0 fixture pcap was never committed (`*.pcap` is git-ignored), so the 2.62.0 guards could only pass on the author's tree: the fixture is now versioned as hex text (`N2.pcap.hex`, same bytes, SHA-256 `3be1630a…`) and rebuilt by the test helper.
 
 ## oiran-api 2.62.0 / live-probe 0.9.0 — fictitious (synthetic) datasets, minimal (cœur OIRAN-POLARIS #14 7556109550 §2, 7561229206 §2 ; plan CLAUDE2 7561184603 ; generator CLAUDE1 `tools/synthetic-pcap`)
@@ -13,6 +14,17 @@
 - **Marking and default exclusion**: `LiveDataset.synthetic` (additive field, rollback-safe); `CaptureManager::datasets()` excludes synthetic datasets, so every real view, cache, generation and KPI keeps its 2.60.0 population; `datasets_with_synthetic(true)` includes them. `GET /sessions?include_synthetic=true` and `GET /datasets?include_synthetic=true` show them, each session row with `synthetic: true`, the dataset with `dataset_kind: SYNTHETIC`. Callflows of a synthetic session resolve under the synthetic root.
 - Out of this lot (cœur 7561229206): `DELETE /datasets/<id>` (2.62.1); until then, removal by manifest under LAB_LOCK. Web: badge « FICTIF » and the « include synthetic » switch (Lovable).
 - Guards: `synthetic_dataset_is_imported_marked_and_excluded_by_default_2_62_0` (fixture `apps/api/tests/fixtures/synthetic/5g-service-request`, generator 0.2.0 seed 1, 2 UEs; hex since 2.62.0-r1), `a_fictitious_pcap_with_a_real_address_is_refused_2_62_0`, `synthetic_pcap_checks_the_inner_address_after_gtpu_extensions_0_9_0` (live-probe).
+
+## oiran-api 2.60.1-r1 — the guard-rail covers the sibling packet routes (reserve CLAUDE1 OIRAN-POLARIS #14 7563328231)
+
+- `GET /packets/:id` (`packet_owners`) and `GET /packets/:capture_id/:packet_number/decoded` walk every call flow like `/packets` and had no guard-rail; opening a packet or its decoded tab could still peak in parallel with a `/packets`. They now share the **same** one-at-a-time flag (`begin_packet_work`, 429 `PACKETS_BUSY` + `Retry-After: 5`) and the same memory read lock (503 during a publication). Same Cargo version, by precedent.
+- Guard `packets_serve_one_request_at_a_time_and_never_during_a_publication_2_60_1` extended: with a `/packets` in flight, both sibling routes answer 429. All 22 `packet` tests stay green.
+
+## oiran-api 2.60.1 — `/packets` guard-rail (the cœur's « 2.59.32a », OIRAN-POLARIS #14 7563061873 ; OOM 15:49Z and 18:43Z)
+
+- `/packets` was the main OOM trigger: one request kept +2 to +3 GB resident (ANR2 7562793467: 18:37Z, 4.90 → 6.76 GB, 23 s; 7563116177: 30 s on 2.60.0). Until the per-generation packet index (2.59.32b), the route now serves **one request at a time** (`packets_in_flight`, released when the blocking work ends even if the client left) — a concurrent request gets **429 `PACKETS_BUSY` + `Retry-After: 5`** — and **never during a publication**: it takes the memory lock in read (`heavy_memory_try_enter`), else **503 `HEAVY_WORK_IN_PROGRESS` + `Retry-After`**. Pages are unchanged.
+- Numbered 2.60.1 because 2.60.0 is in service; the cell-reference join and `col.*` filters lot (formerly announced as 2.60.1) becomes 2.60.2.
+- Guard `packets_serve_one_request_at_a_time_and_never_during_a_publication_2_60_1` (real router): busy → 429, publication → 503, free → 200, flag released. The `/packets` neighbours stay green.
 
 ## oiran-api 2.60.0 — investigation columns, core and radio, and release cause (cœur OIRAN-POLARIS #14 7551590941 §2, 7555745590 §A ; split 7561229206 ; sources CLAUDE1 7551617187)
 
