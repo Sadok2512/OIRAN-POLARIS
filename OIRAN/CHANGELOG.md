@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.59.26-r2 — existing guard restored (FAIL CLAUDE1 OIRAN-POLARIS #14 7546593629)
+
+- **FAIL of 2.59.26-r1**: while replacing `slim_representatives_keep_id_name_value_only_0_5_42`, the edit also removed the following, pre-existing test `spilling_representatives_match_legacy_on_certified_fixture` (introduced by `679f2fb`, present at `ad5a90c`): it compares the legacy and the disk-path representatives on the certified dataset, then the discovery obtained from each.
+- **Fix limited to the FAIL**: the test is restored **verbatim** from `ad5a90c`. Nothing else changes; the session-engine suite counts one test more than at -r1. Checked: `git diff ad5a90c <head> | grep '^-.*fn '` lists no function.
+
 ## oiran-api 2.59.26-r1 — representatives tightened with identical content (FAIL CLAUDE1 OIRAN-POLARIS #14 7545999799)
 
 - **FAIL of 2.59.26**: removing `length`, `raw_sha256` and `status` from the IE items of the representatives changed the published JSON on the disk path — the LTE (`offline_lte_callflows`) and runtime (`runtime_pdu_callflow`) callflows of phases 07-08 copy the representatives' IE (`decoded_tree_with_identifiers`). The 2.59.26 identity guard ran on the 5G certified dataset, where both are empty.

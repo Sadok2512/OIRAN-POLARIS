@@ -7194,6 +7194,43 @@ mod tests {
         assert!(increment <= LIMIT, "sort peak increment {increment} bytes > 32 MB ({line})");
     }
 
+    #[test]
+    fn spilling_representatives_match_legacy_on_certified_fixture() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let staging = std::env::temp_dir().join(format!(
+            "oiran-spilling-fixture-{}",
+            std::process::id()
+        ));
+        let paths = vec![source];
+        let legacy = load_paths_streaming_representatives_with_progress(&paths, |_, _| {})
+            .expect("legacy fixture representatives");
+        let spilled = load_paths_spilling_representatives_with_progress(
+            &paths,
+            &staging,
+            4 * 1024,
+            |_, _| {},
+        )
+        .expect("disk-backed fixture representatives");
+        assert_eq!(
+            serde_json::to_value(&legacy.events).unwrap(),
+            serde_json::to_value(&spilled.events).unwrap(),
+            "certified fixture representatives differ",
+        );
+
+        let mut legacy_events = legacy.events;
+        let mut spilled_events = spilled.events;
+        let legacy_discovery = discover_sessions(&mut legacy_events);
+        let spilled_discovery = discover_sessions(&mut spilled_events);
+        assert_eq!(
+            serde_json::to_value(legacy_discovery).unwrap(),
+            serde_json::to_value(spilled_discovery).unwrap(),
+            "certified fixture discovery differs",
+        );
+    }
+
     /// 2.59.26-r1 (FAIL CLAUDE1 7545999799) — le resserrement ne change RIEN au
     /// contenu : chaque représentant se sérialise à l'identique, sur le jeu
     /// certifié (5G) ET sur des events LTE (S1AP, GTPv2-C, Diameter, PFCP Sx) et
