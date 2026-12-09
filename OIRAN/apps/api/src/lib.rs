@@ -142,6 +142,8 @@ struct Inner {
     administrator_token_sha256: Option<String>,
     identity_vault: IdentityVault,
     cell_reference_store: CellReferenceStore,
+    /// 2.59.29 (preuve) — souche : fenêtre jamais appliquée.
+    cold_window_open: std::sync::atomic::AtomicBool,
     live_traces: live_trace::LiveTraceRegistry,
     /// 2.21.78 (ordre #9 7013448739) — registre des flux SSE de débit
     /// par session. Partagé avec le lecteur unique de `live_trace`
@@ -998,6 +1000,7 @@ impl AppState {
                 administrator_token_sha256: config.administrator_token_sha256,
                 identity_vault,
                 cell_reference_store,
+                cold_window_open: std::sync::atomic::AtomicBool::new(true),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters: read_time_patch_counters.clone(),
@@ -1141,6 +1144,7 @@ impl AppState {
                 administrator_token_sha256: config.administrator_token_sha256,
                 identity_vault,
                 cell_reference_store,
+                cold_window_open: std::sync::atomic::AtomicBool::new(true),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters,
@@ -1584,6 +1588,13 @@ async fn heavy_route_trace_middleware(req: Request, next: Next) -> Response {
     }
     response
 }
+
+/// 2.59.29 (preuve) — souches.
+fn cold_window_closes(_trigger: &str, _continuous_import_enabled: bool) -> bool {
+    false
+}
+
+fn close_cold_window_after_ready(_state: &AppState, _trigger: &str) {}
 
 /// 2.9.0 (#9): per-path Cache-Control for the SPA's static tree. The
 /// ANR2 probe measured hashed `/assets/*` under the global `no-store`,
@@ -23599,6 +23610,88 @@ mod tests {
     /// route lourde hors verrou laisse UNE ligne `HEAVY_ROUTE_TRACE` portant
     /// le modèle de route, jamais l'identifiant de session ni la requête ;
     /// une route légère n'en laisse aucune.
+    /// 2.59.29 — tient le verrou mémoire en ÉCRITURE (comme une
+    /// publication) dans un fil, jusqu'à l'envoi sur le canal rendu.
+    fn hold_publication_write_2_59_29(state: &AppState) -> std::sync::mpsc::Sender<()> {
+        let manager = state.inner.capture_manager.clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _publication = manager.heavy_memory_enter();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        release_tx
+    }
+
+    async fn status_of_2_59_29(app: &Router, uri: &str) -> (StatusCode, Option<String>) {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let retry = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        (response.status(), retry)
+    }
+
+    /// 2.59.29 (cœur OIRAN-POLARIS #14 7553928707 §2) — fenêtre froide
+    /// ouverte et publication en cours : les routes qui reconstruisent
+    /// l'index des filtres ou les lignes répondent 503 + `Retry-After` ;
+    /// `/health` répond. Sans publication, elles répondent normalement.
+    #[tokio::test]
+    async fn cold_window_refuses_rebuilding_routes_during_a_publication_2_59_29() {
+        let state = state();
+        assert!(state.inner.cold_window_open.load(std::sync::atomic::Ordering::SeqCst));
+        let app = router(state.clone(), None);
+        let (free, _) = status_of_2_59_29(&app, "/api/v1/sessions?page_size=1").await;
+        assert_eq!(free, StatusCode::OK, "no publication: served");
+        let release = hold_publication_write_2_59_29(&state);
+        for uri in [
+            "/api/v1/sessions?page_size=1",
+            "/api/v1/sessions/catalog",
+            "/api/v1/sessions/available_causes",
+        ] {
+            let (status, retry) = status_of_2_59_29(&app, uri).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri} during a cold publication");
+            assert_eq!(retry.as_deref(), Some("15"), "{uri} Retry-After");
+        }
+        let (health, _) = status_of_2_59_29(&app, "/api/v1/health").await;
+        assert_eq!(health, StatusCode::OK);
+        release.send(()).unwrap();
+    }
+
+    /// 2.59.29 — après le premier préchauffage PRÊT déclenché par une
+    /// publication, la fenêtre est fermée : pendant une publication, les
+    /// mêmes routes répondent comme avant la 2.59.29 (sans verrou).
+    #[tokio::test]
+    async fn cold_window_closes_after_the_first_publication_prewarm_2_59_29() {
+        let state = state();
+        close_cold_window_after_ready(&state, "publication");
+        assert!(!state.inner.cold_window_open.load(std::sync::atomic::Ordering::SeqCst));
+        let app = router(state.clone(), None);
+        let release = hold_publication_write_2_59_29(&state);
+        let (status, _) = status_of_2_59_29(&app, "/api/v1/sessions?page_size=1").await;
+        assert_eq!(status, StatusCode::OK, "window closed: no cold gate");
+        release.send(()).unwrap();
+    }
+
+    /// 2.59.29 — la fenêtre ne se ferme que sur un fait observé : avec
+    /// l'import continu, ni le repli de démarrage ni le démarrage seul ne la
+    /// ferment (un premier cycle échoué ou tué la laisse ouverte) ; sans
+    /// import continu, le préchauffage de démarrage suffit.
+    #[test]
+    fn cold_window_stays_open_until_a_publication_prewarm_2_59_29() {
+        assert!(cold_window_closes("publication", true));
+        assert!(!cold_window_closes("startup-fallback", true));
+        assert!(!cold_window_closes("startup", true));
+        assert!(cold_window_closes("startup", false));
+    }
+
     #[tokio::test]
     async fn heavy_ungated_routes_trace_template_duration_and_memory_2_59_28() {
         let state = state();
