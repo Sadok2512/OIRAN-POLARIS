@@ -1,0 +1,186 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": null,
+    "causes": [
+      {
+        "count": 1,
+        "domain": "ESM",
+        "kind": "cause",
+        "value": 27
+      }
+    ],
+    "gap": {
+      "create_session_ms": {
+        "failure": [
+          10
+        ],
+        "success": [
+          20,
+          40
+        ]
+      },
+      "create_session_ms_with_defect": {
+        "failure": [
+          15
+        ],
+        "success": [
+          20,
+          35
+        ]
+      },
+      "gtpv2_cause_rejected": 78,
+      "number": 2,
+      "out_of_scope": "crossed PFCP Session Establishment (N4): not generated in 0.7.0, the generator has no PFCP writer yet",
+      "rule": "a Create Session Response closes the Create Session Request with the same GTPv2 sequence number, not the oldest open one"
+    },
+    "gtpu_packets": 0,
+    "gtpv2_messages": {
+      "CreateSessionRequest": 3,
+      "CreateSessionResponse": 3,
+      "ModifyBearerRequest": 1,
+      "ModifyBearerResponse": 1
+    },
+    "handover_count": {
+      "n2": 0,
+      "xn": 0
+    },
+    "ledger": {
+      "create-session": {
+        "failure": 1,
+        "pending": 0,
+        "success": 2
+      },
+      "erab-setup": {
+        "failure": 0,
+        "pending": 0,
+        "success": 1
+      }
+    },
+    "ledger_with_defect": {
+      "create-session": {
+        "failure": 1,
+        "pending": 0,
+        "success": 2
+      },
+      "erab-setup": {
+        "failure": 0,
+        "pending": 0,
+        "success": 1
+      }
+    },
+    "n6": {},
+    "nas_messages": {
+      "Activate Default EPS Bearer Context Accept": 2,
+      "Activate Default EPS Bearer Context Request": 2,
+      "Attach Accept": 1,
+      "Attach Complete": 1,
+      "Attach Request": 1,
+      "PDN Connectivity Reject": 1,
+      "PDN Connectivity Request": 3
+    },
+    "ngap_messages": {},
+    "procedure_groups": {
+      "E-RAB and Context": [
+        "E-RABSetupRequest",
+        "E-RABSetupResponse",
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse"
+      ],
+      "S1 Signalling": [
+        "DownlinkNASTransport",
+        "InitialUEMessage",
+        "S1SetupRequest",
+        "S1SetupResponse",
+        "UplinkNASTransport"
+      ],
+      "S11 Bearer Control": [
+        "CreateSessionRequest",
+        "CreateSessionResponse",
+        "ModifyBearerRequest",
+        "ModifyBearerResponse"
+      ]
+    },
+    "procedures": {
+      "attach": 1,
+      "create_session": 3,
+      "default_bearer": 2,
+      "erab_setup": 1,
+      "pdn_connectivity_rejected": 1
+    },
+    "results": {
+      "failure": 1,
+      "success": 1
+    },
+    "s1ap_messages": {
+      "DownlinkNASTransport": 1,
+      "E-RABSetupRequest": 1,
+      "E-RABSetupResponse": 1,
+      "InitialContextSetupRequest": 1,
+      "InitialContextSetupResponse": 1,
+      "InitialUEMessage": 1,
+      "S1SetupRequest": 1,
+      "S1SetupResponse": 1,
+      "UplinkNASTransport": 4
+    },
+    "setup_ms": {
+      "attach_setup_ms": 50,
+      "create_session_ms": 20
+    },
+    "sip_messages": {},
+    "ue_count": 1
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "S1-MME"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:01.180000Z",
+      "packet_count": 12,
+      "path": "S1-MME.pcap",
+      "sha256": "68eecb01e17953631fc080122e4def8c486f42b0cd5285c952bdc24e330ab69d",
+      "size_bytes": 1684
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.110000Z",
+      "interfaces": [
+        "S11"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:01.150000Z",
+      "packet_count": 8,
+      "path": "S11.pcap",
+      "sha256": "05034915e61e0095672091fb2fc6a31e67e79bb64bd6e089f68d47cdcf8bc6a4",
+      "size_bytes": 977
+    }
+  ],
+  "generator_version": "0.7.2",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "none (security header 0, null integrity)",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": null,
+    "mean_pdu_setup_ms": null,
+    "mean_registration_setup_ms": null,
+    "n6_dl_bytes": 0,
+    "n6_ul_bytes": 0,
+    "pdu_session_success_rate": 0.0,
+    "registration_success_rate": 0.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "4g-create-session-crossed",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "LTE"
+}

@@ -5315,6 +5315,124 @@ mod tests {
         assert_eq!(session.duration_ns, 4);
     }
 
+    /// 0.5.43 (Analyzer 2.66.3, cœur OIRAN-POLARIS #14 7585466302 §2) — le
+    /// représentant de publication garde les IE lues par le registre (causes,
+    /// listes NGAP 55/58/71/72/74/75/79, listes S1AP 16/24/28/29/48, type
+    /// d'enregistrement, corps du Service Request court, tout `N6-FLOW`) et
+    /// retire toujours les autres.
+    #[test]
+    fn compaction_keeps_the_ies_read_by_the_ledger_0_5_43() {
+        let with = |protocol: &str, ies: Value| {
+            let mut record = event("e", protocol, "m", &[], 1);
+            record.information_elements = ies;
+            compact_publication_event(&mut record);
+            record
+                .information_elements
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|ie| ie["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let ie = |id: u64, name: &str, value: &str| serde_json::json!({"id": id, "name": name, "value": value});
+        assert_eq!(
+            with("S1AP", serde_json::json!([
+                ie(2, "Cause", "cause_category=nas"), ie(28, "E-RABSetupListBearerSURes", "erab_id=5"),
+                ie(29, "E-RABFailedToSetupListBearerSURes", "erab_id=6"), ie(48, "E-RABFailedToSetupListCtxtSURes", "erab_id=7"),
+                ie(16, "E-RABToBeSetupListBearerSUReq", "erab_id=5"), ie(24, "E-RABToBeSetupListCtxtSUReq", "erab_id=5"),
+                ie(100, "EUTRAN-CGI", "eutran_cgi_sha256=00"), ie(134, "RRC-Establishment-Cause", "rrc_establishment_cause=3")
+            ])),
+            ["Cause", "E-RABSetupListBearerSURes", "E-RABFailedToSetupListBearerSURes", "E-RABFailedToSetupListCtxtSURes",
+             "E-RABToBeSetupListBearerSUReq", "E-RABToBeSetupListCtxtSUReq"]
+        );
+        assert_eq!(
+            with("NGAP", serde_json::json!([
+                ie(79, "PDUSessionResourceToReleaseListRelCmd", "item_0_pdu_session_id=2"), ie(15, "Cause", "cause_value=36"),
+                ie(55, "list", "pdu_session_id=1"), ie(121, "UserLocationInformation", "nr_cgi_sha256=00")
+            ])),
+            ["PDUSessionResourceToReleaseListRelCmd", "Cause", "list"]
+        );
+        assert_eq!(
+            with("NAS-5GMM", serde_json::json!([
+                {"name": "5GS registration type / ngKSI", "value": "registration_type=1,ngksi=0"},
+                {"name": "5GMM cause", "value": "62"}, {"name": "UE security capability", "value": "x"}
+            ])),
+            ["5GS registration type / ngKSI", "5GMM cause"]
+        );
+        assert_eq!(
+            with("NAS-EPS-MM", serde_json::json!([
+                {"name": "EPS Service Request body", "value": "ksi=0"}, {"name": "EMM cause", "value": "7"},
+                {"name": "EPS mobile identity", "value": "x"}
+            ])),
+            ["EPS Service Request body", "EMM cause"]
+        );
+        assert_eq!(
+            with("GTPv2-C", serde_json::json!([{"name": "Cause", "value": "cause_value=78"}, {"name": "APN", "value": "x"}])),
+            ["Cause"]
+        );
+        assert_eq!(
+            with("N6-FLOW", serde_json::json!([{"name": "ul_bytes", "value": "1"}, {"name": "tcp_rst", "value": "0"}])),
+            ["ul_bytes", "tcp_rst"]
+        );
+        assert!(with("DIAMETER", serde_json::json!([{"name": "Result-Code", "value": "2001"}])).is_empty());
+    }
+
+    /// 0.5.43 — deux occurrences S1AP, NAS EPS ou N6-FLOW identiques (mêmes
+    /// identifiants, mêmes adresses) gardent chacune leur représentant.
+    #[test]
+    fn s1ap_eps_nas_and_n6_flow_occurrences_are_kept_apart_0_5_43() {
+        for (protocol, name) in [
+            ("S1AP", "UEContextReleaseRequest"),
+            ("NAS-EPS-MM", "Attach Reject"),
+            ("NAS-EPS-SM", "PDN Connectivity Reject"),
+            ("N6-FLOW", "Traffic flow"),
+        ] {
+            let mut first = event("a", protocol, name, &[("enb_ue_s1ap_id", "1")], 1);
+            let mut second = event("b", protocol, name, &[("enb_ue_s1ap_id", "1")], 2);
+            compact_publication_event(&mut first);
+            compact_publication_event(&mut second);
+            assert_ne!(publication_semantic_key(&first), publication_semantic_key(&second), "{protocol}");
+        }
+    }
+
+    /// 0.5.43 — la Create Session Request entre dans la session LTE par sa
+    /// transaction (la réponse acceptée porte le TEID de l'E-RAB) ; une Create
+    /// Session refusée, sans aucun TEID de bearer, entre par la F-TEID de
+    /// contrôle S11 déjà détenue, puis sa réponse par la transaction.
+    #[test]
+    fn create_session_requests_and_rejections_join_the_lte_session_0_5_43() {
+        let mut s1ap = event(
+            "s1ap",
+            "S1AP",
+            "InitialContextSetupRequest",
+            &[("enb_ue_s1ap_id", "41"), ("mme_ue_s1ap_id", "7"), ("erab_teid", "0x01020304")],
+            1,
+        );
+        s1ap.interface = "S1-MME".into();
+        let s11 = |id: &str, name: &str, ids: &[(&str, &str)], packet: u64, from_mme: bool| {
+            let mut e = event(id, "GTPv2-C", name, ids, packet);
+            e.interface = "S11".into();
+            e.capture_id = "capture-s11".into();
+            let (source, destination) = if from_mme { ("192.0.2.10", "192.0.2.20") } else { ("192.0.2.20", "192.0.2.10") };
+            e.source_address = source.into();
+            e.destination_address = destination.into();
+            e
+        };
+        let events = vec![
+            s1ap,
+            s11("req-1", "CreateSessionRequest", &[("gtpv2c_sequence", "1"), ("f_teid", "0x0000aaaa")], 2, true),
+            s11("resp-1", "CreateSessionResponse", &[("gtpv2c_sequence", "1"), ("f_teid", "0x0000bbbb"), ("bearer_f_teid", "0x01020304")], 3, false),
+            s11("req-2", "CreateSessionRequest", &[("gtpv2c_sequence", "2"), ("f_teid", "0x0000aaaa")], 4, true),
+            s11("resp-2", "CreateSessionResponse", &[("gtpv2c_sequence", "2")], 5, false),
+        ];
+        let sessions = discover_lte_sessions(&events);
+        assert_eq!(sessions.len(), 1);
+        let ids: BTreeSet<&str> = sessions[0].event_ids.iter().map(String::as_str).collect();
+        for id in ["req-1", "resp-1", "req-2", "resp-2"] {
+            assert!(ids.contains(id), "{id} in {ids:?}");
+        }
+    }
+
     #[test]
     fn s1_s11_s1u_correlate_by_teid_without_any_subscriber_identifier() {
         // 2.7.6: imports can run with no IMSI anywhere in the trace (the

@@ -32876,6 +32876,110 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.66.3 — un scénario fictif versionné (`tests/fixtures/synthetic/<s>`,
+    /// pcap en hexadécimal), importé par la vraie chaîne : décodage,
+    /// publication, callflows.
+    fn import_synthetic_fixture_2_66_3(scenario: &str) -> (AppState, live_probe::LiveDataset, PathBuf, Value) {
+        let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic").join(scenario);
+        let root = std::env::temp_dir().join(format!(
+            "oiran-synthetic-2-66-3-{scenario}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let inbox = root.join("inbox").join(scenario);
+        fs::create_dir_all(&inbox).unwrap();
+        for entry in fs::read_dir(&fixture).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if let Some(pcap) = name.strip_suffix(".hex") {
+                let hex: String = fs::read_to_string(&path).unwrap().split_whitespace().collect();
+                let bytes: Vec<u8> = (0..hex.len())
+                    .step_by(2)
+                    .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+                    .collect();
+                fs::write(inbox.join(pcap), bytes).unwrap();
+            } else {
+                fs::copy(&path, inbox.join(&name)).unwrap();
+            }
+        }
+        let expected: Value =
+            serde_json::from_slice(&fs::read(fixture.join(format!("{scenario}.expected.json"))).unwrap()).unwrap();
+        let state = state();
+        state.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+        let manager = state.inner.capture_manager.clone();
+        let dataset = tokio::task::block_in_place(|| manager.import_synthetic_dataset(scenario).unwrap());
+        (state, dataset, root, expected["expected"].clone())
+    }
+
+    /// 2.66.3 (cœur OIRAN-POLARIS #14 7585466302 §2) — les règles du registre
+    /// 2.66.2 tiennent sur les callflows PUBLIÉS des scénarios du générateur
+    /// 0.7.0 (`5ba66ef`) : registre par procédure (tentatives dédoublonnées
+    /// entre sessions) égal à `expected.ledger`, durées Create Session,
+    /// libérations de l'IE 79. Avant 2.66.3, la compaction de publication
+    /// retirait les IE lues (S1AP, NAS, IE 79) et la `CreateSessionRequest`
+    /// restait hors de la session LTE.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ledger_rules_hold_on_published_synthetic_scenarios_2_66_3() {
+        use crate::procedure_kpis::{build_ledger, Outcome};
+        for scenario in [
+            "5g-timestamps-inverted",
+            "4g-create-session-crossed",
+            "5g-ics-before-registration-reject",
+            "4g-attach-reject-after-service-request",
+            "4g-erab-setup-failure",
+            "5g-pdu-release-second",
+        ] {
+            let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3(scenario);
+            let mut attempts: BTreeSet<(String, i128, &'static str)> = BTreeSet::new();
+            let mut setups: BTreeMap<String, BTreeSet<(i128, i128)>> = BTreeMap::new();
+            let mut releases: BTreeSet<Vec<(u64, u64)>> = BTreeSet::new();
+            for session in &dataset.session_ids {
+                let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+                let ledger = build_ledger(&flow.events);
+                for attempt in &ledger.attempts {
+                    let outcome = match attempt.outcome {
+                        Outcome::Success => "success",
+                        Outcome::Failure => "failure",
+                        Outcome::Pending => "pending",
+                        Outcome::Excluded => "excluded",
+                    };
+                    let label = attempt.kind.label().to_owned();
+                    attempts.insert((label.clone(), attempt.request_ns, outcome));
+                    if let Some(setup) = attempt.setup_ns {
+                        setups.entry(label).or_default().insert((attempt.request_ns, setup / 1_000_000));
+                    }
+                }
+                let weights: Vec<(u64, u64)> =
+                    ledger.releases.iter().map(|release| (release.weight, release.ims_weight)).collect();
+                if !weights.is_empty() {
+                    releases.insert(weights);
+                }
+            }
+            for (label, wanted) in expected["ledger"].as_object().unwrap() {
+                for outcome in ["success", "failure", "pending"] {
+                    let seen = attempts.iter().filter(|(l, _, o)| l == label && *o == outcome).count() as u64;
+                    assert_eq!(seen, wanted[outcome].as_u64().unwrap(), "{scenario}: {label} {outcome}");
+                }
+            }
+            if let Some(timings) = expected["gap"]["create_session_ms"]["success"].as_array() {
+                let mut wanted: Vec<i128> = timings.iter().map(|value| value.as_i64().unwrap() as i128).collect();
+                wanted.sort();
+                let mut seen: Vec<i128> =
+                    setups.get("create-session").into_iter().flatten().map(|(_, ms)| *ms).collect();
+                seen.sort();
+                assert_eq!(seen, wanted, "{scenario}: Create Session durations");
+            }
+            if let Some(wanted) = expected["releases"].as_array() {
+                let wanted: Vec<(u64, u64)> = wanted
+                    .iter()
+                    .map(|release| (release["count"].as_u64().unwrap(), release["ims"].as_u64().unwrap()))
+                    .collect();
+                assert_eq!(releases, BTreeSet::from([wanted]), "{scenario}: releases");
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");

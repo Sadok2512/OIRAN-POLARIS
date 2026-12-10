@@ -1,0 +1,195 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": 2,
+    "causes": [
+      {
+        "count": 2,
+        "domain": "NGAP",
+        "kind": "radioNetwork",
+        "value": "user-inactivity"
+      },
+      {
+        "count": 1,
+        "domain": "NGAP",
+        "kind": "nas",
+        "value": "normal-release"
+      },
+      {
+        "count": 1,
+        "domain": "5GSM",
+        "kind": "cause",
+        "value": 36
+      }
+    ],
+    "gap": {
+      "kept_pdu_session_id": 1,
+      "number": 8,
+      "released_pdu_session_id": 2,
+      "rule": "a PDUSessionResourceReleaseCommand releases the PDU session IDs of IE 79 (PDUSessionResourceToReleaseListRelCmd), not an arbitrary established one"
+    },
+    "gtpu_packets": 0,
+    "gtpv2_messages": {},
+    "handover_count": {
+      "n2": 0,
+      "xn": 0
+    },
+    "ledger": {
+      "pdu-session": {
+        "failure": 0,
+        "pending": 0,
+        "success": 2
+      }
+    },
+    "ledger_with_defect": {
+      "pdu-session": {
+        "failure": 0,
+        "pending": 0,
+        "success": 2
+      }
+    },
+    "n6": {},
+    "nas_messages": {
+      "DL NAS Transport": 3,
+      "PDU Session Establishment Accept": 2,
+      "PDU Session Establishment Request": 2,
+      "PDU Session Release Command": 1,
+      "PDU Session Release Complete": 1,
+      "Registration Accept": 1,
+      "Registration Complete": 1,
+      "Registration Request": 1,
+      "UL NAS Transport": 3
+    },
+    "ngap_messages": {
+      "InitialContextSetupRequest": 1,
+      "InitialContextSetupResponse": 1,
+      "InitialUEMessage": 1,
+      "NGSetupRequest": 1,
+      "NGSetupResponse": 1,
+      "PDUSessionResourceReleaseCommand": 1,
+      "PDUSessionResourceReleaseResponse": 1,
+      "PDUSessionResourceSetupRequest": 2,
+      "PDUSessionResourceSetupResponse": 2,
+      "UEContextReleaseCommand": 1,
+      "UEContextReleaseComplete": 1,
+      "UEContextReleaseRequest": 1,
+      "UplinkNASTransport": 4
+    },
+    "procedure_groups": {
+      "Background / Lifecycle": [
+        "PDUSessionResourceReleaseCommand",
+        "PDUSessionResourceReleaseResponse",
+        "UEContextReleaseCommand",
+        "UEContextReleaseComplete",
+        "UEContextReleaseRequest"
+      ],
+      "PDU Session Resource Setup": [
+        "PDUSessionResourceSetupRequest",
+        "PDUSessionResourceSetupResponse"
+      ],
+      "UE Registration and Context": [
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse",
+        "InitialUEMessage",
+        "NGSetupRequest",
+        "NGSetupResponse",
+        "UplinkNASTransport"
+      ]
+    },
+    "procedures": {
+      "pdu_session_establishment": 2,
+      "pdu_session_release": 1,
+      "registration": 1,
+      "ue_context_release": 1
+    },
+    "releases": [
+      {
+        "count": 1,
+        "ims": 1,
+        "pdu_session_ids": [
+          2
+        ],
+        "trigger": "PDUSessionResourceReleaseCommand"
+      },
+      {
+        "count": 1,
+        "ims": 0,
+        "pdu_session_ids": [
+          1
+        ],
+        "trigger": "UEContextRelease"
+      }
+    ],
+    "releases_with_defect": [
+      {
+        "count": 1,
+        "ims": 0,
+        "pdu_session_ids": [
+          1
+        ],
+        "trigger": "PDUSessionResourceReleaseCommand"
+      },
+      {
+        "count": 1,
+        "ims": 1,
+        "pdu_session_ids": [
+          2
+        ],
+        "trigger": "UEContextRelease"
+      }
+    ],
+    "results": {
+      "failure": 0,
+      "success": 1
+    },
+    "s1ap_messages": {},
+    "setup_ms": {
+      "pdu_setup_ms": 120,
+      "registration_setup_ms": 40
+    },
+    "sip_messages": {},
+    "ue_count": 1
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "N2"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:02.400000Z",
+      "packet_count": 18,
+      "path": "N2.pcap",
+      "sha256": "9343be3886e46aca8f8e08282f0f7f54ae67bc7a8b2cbe3813dce82963d49c3a",
+      "size_bytes": 2520
+    }
+  ],
+  "generator_version": "0.7.2",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "none (security header 0, null integrity)",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": null,
+    "mean_pdu_setup_ms": 120,
+    "mean_registration_setup_ms": 40,
+    "n6_dl_bytes": 0,
+    "n6_ul_bytes": 0,
+    "pdu_session_success_rate": 2.0,
+    "registration_success_rate": 1.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "5g-pdu-release-second",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "5G_SA"
+}
