@@ -94,6 +94,7 @@ Les interfaces sans décodeur sont listées en [8.14](decodeurs.md#manques).
 | 2.66.0 | Rôle SCTP lu sur le message ; libellé 3GPP des causes S1AP. |
 | 2.66.2 | Règles de procédures : ordre de capture, appariement par identifiant, échecs E-RAB, libération par IE 79. |
 | 2.66.3 | La publication garde les paramètres lus par le registre ; Create Session rattachée à la session LTE. |
+| 2.66.4 | Chaque flux N6 a son identifiant et rejoint sa session par le PFCP. |
 
 ### Générateur de données fictives
 
