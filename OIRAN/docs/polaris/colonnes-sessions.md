@@ -68,6 +68,7 @@ Cette page décrit chaque clé d'une ligne de la liste des sessions : son type, 
 | [`handover_count`](#handover_count) | entier | 5G, live |
 | [`release_cause`](#release_cause) | texte | 5G, live |
 | [`release_cause_kind`](#release_cause_kind) | texte | 5G, live |
+| [`release_cause_label`](#release_cause_label) | texte | 5G, live |
 
 <a id="session_id"></a>
 ## `session_id`
@@ -460,6 +461,14 @@ Cette page décrit chaque clé d'une ligne de la liste des sessions : son type, 
 - **Type :** texte. **Producteurs :** 5G, live.
 - `normal` ou `failure`, selon la nature de `release_cause`.
 - **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+
+<a id="release_cause_label"></a>
+## `release_cause_label`
+
+- **Type :** texte. **Producteurs :** 5G, live.
+- Le libellé 3GPP de `release_cause`, par exemple `radioNetwork · handover-desirable-for-radio-reason (16)` pour une cause S1AP publiée en `cause_aper=0x0200`. Absente si la valeur n'est pas dans une énumération connue.
+- **La valeur `release_cause` ne change pas** : filtres, critères et KPI la lisent telle quelle. Chaque entrée de `failure_causes` porte de même un `label`, et l'IE `Cause` de l'arbre servi aussi.
+- **Source :** `enumerations::cause_label`, appelée par `add_session_investigation`. Ajoutée en 2.66.0 (cœur OIRAN-POLARIS #14 7569649162 §2, décision C2).
 
 <a id="limites-connues"></a>
 ## Limites connues

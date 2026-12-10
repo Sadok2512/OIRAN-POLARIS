@@ -5918,7 +5918,11 @@ fn add_session_xdr(summary: &mut Value, events: &[callflow_schema::CallFlowEvent
         summary["failure_causes"] = failure
             .causes
             .iter()
-            .map(|(domain, value)| json!({"domain": domain, "value": value}))
+            // 2.66.0 (décision C2) — le libellé 3GPP à côté de la valeur.
+            .map(|(domain, value)| match enumerations::cause_label(domain, value) {
+                Some(label) => json!({"domain": domain, "value": value, "label": label}),
+                None => json!({"domain": domain, "value": value}),
+            })
             .collect();
     }
     if let Some(step) = failure.step {
@@ -6206,6 +6210,10 @@ fn add_session_investigation(summary: &mut Value, events: &[callflow_schema::Cal
     // échec ou fin normale ; `failure_causes` (échecs seuls) ne change pas.
     if let Some((domain, value, is_failure)) = session_filters::session_last_cause(events) {
         summary["release_cause"] = json!(format!("{domain}:{value}"));
+        // 2.66.0 (décision C2) — son libellé 3GPP, la valeur ne change pas.
+        if let Some(label) = enumerations::cause_label(&domain, &value) {
+            summary["release_cause_label"] = json!(label);
+        }
         summary["release_cause_kind"] = json!(if is_failure { "failure" } else { "normal" });
     }
 }
@@ -33726,6 +33734,41 @@ mod tests {
         flow.events.push(failed);
         let summary = session_summary(&fixture, &flow);
         assert_eq!(summary["release_cause_kind"], "failure");
+    }
+
+    /// 2.66.0 (cœur OIRAN-POLARIS #14 7569649162 §2, décision C2 ; CLAUDE1
+    /// 7565898501 point 6) — une cause S1AP publiée en `cause_aper` est servie
+    /// avec son libellé 3GPP (`release_cause_label`, `failure_causes[].label`,
+    /// IE `Cause` de l'arbre) ; la VALEUR servie ne change pas.
+    #[test]
+    fn s1ap_cause_is_served_with_its_3gpp_name_2_66_0() {
+        let fixture = state();
+        let mut flow = flow_for(&fixture, "5g-UE-A-pdu-1").unwrap().clone();
+        let template = flow.events.last().unwrap().clone();
+        let value = "cause_category=radio_network,cause_aper=0x0200";
+        let mut release = ie_event_2_60_0(&template, "S1AP", "UEContextReleaseRequest", json!([
+            {"name": "Cause", "value": value},
+        ]));
+        release.interface = "S1-MME".into();
+        flow.events.push(release.clone());
+        let summary = session_summary(&fixture, &flow);
+        assert_eq!(summary["release_cause"], format!("S1AP:{value}"), "value unchanged");
+        let expected = "radioNetwork · handover-desirable-for-radio-reason (16)";
+        assert_eq!(summary["release_cause_label"], expected);
+        if let Some(causes) = summary["failure_causes"].as_array() {
+            for cause in causes.iter().filter(|cause| cause["value"] == value) {
+                assert_eq!(cause["label"], expected);
+            }
+        }
+        let tree = ie_tree::structured_tree(&release.decoded_ie_tree);
+        let cause = tree.as_array().unwrap().iter().find(|item| item["name"] == "Cause").unwrap();
+        assert_eq!(cause["value"], value, "IE value unchanged");
+        assert_eq!(cause["label"], expected);
+        // NGAP : même service.
+        assert_eq!(
+            enumerations::cause_label("NGAP", "cause_category=radio_network,cause_value=20").as_deref(),
+            Some("radioNetwork · user-inactivity (20)")
+        );
     }
 
     /// 2.60.0 (groupe RADIO) — première et dernière cellule NR, PLMN de la

@@ -316,6 +316,8 @@ pub fn columns_catalog() -> Vec<Value> {
         col("handover_count", "integer", historical_live, false, "Handovers seen (HandoverNotify, PathSwitchRequest)"),
         col("release_cause", "string", historical_live, false, "Last cause seen, failure or normal end"),
         col("release_cause_kind", "string", historical_live, false, "failure | normal"),
+        // 2.66.0 (décision C2) — libellé 3GPP de `release_cause`.
+        col("release_cause_label", "string", historical_live, false, "3GPP name of release_cause"),
         col(
             "user_plane_packets",
             "integer",

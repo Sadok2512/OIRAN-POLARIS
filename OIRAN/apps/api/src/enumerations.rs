@@ -780,6 +780,31 @@ pub(crate) fn field_values(attribute: &str) -> Option<Vec<EnumValue>> {
     })
 }
 
+/// 2.66.0 (cœur OIRAN-POLARIS #14 7569649162 §2, décision C2 ; CLAUDE1
+/// 7565898501 point 6) — le libellé 3GPP d'une cause telle qu'elle est
+/// SERVIE (`release_cause`, `failure_causes`, IE `Cause`), sans changer la
+/// valeur. S1AP : la catégorie est relue depuis `cause_aper` (forme des events
+/// antérieurs à `decoder-s1ap` 0.3.3). Listes construites une fois.
+pub(crate) fn cause_label(domain: &str, value: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static LISTS: OnceLock<std::collections::BTreeMap<&'static str, Vec<EnumValue>>> = OnceLock::new();
+    let lists = LISTS.get_or_init(|| {
+        ["NGAP", "S1AP", "5GMM", "5GSM", "EMM", "ESM", "GTPV2", "PFCP"]
+            .into_iter()
+            .filter_map(|domain| cause_values(domain).map(|values| (domain, values)))
+            .collect()
+    });
+    let values = lists.get(domain)?;
+    if domain == "S1AP" {
+        if let Some(relabelled) = crate::ie_tree::legacy_s1ap_cause(value) {
+            if let Some(label) = label_in(values, &relabelled) {
+                return Some(label);
+            }
+        }
+    }
+    label_in(values, value)
+}
+
 /// Le libellé d'une valeur publiée, si elle est dans une énumération.
 pub(crate) fn label_in(values: &[EnumValue], value: &str) -> Option<String> {
     values

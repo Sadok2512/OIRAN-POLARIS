@@ -122,6 +122,16 @@ pub(crate) fn structured_tree(tree: &Value) -> Value {
                 item["fields"] = Value::Array(fields);
             }
         }
+        // 2.66.0 (décision C2, cœur 7569649162 §2) — une IE `Cause` NGAP ou
+        // S1AP sort aussi avec son libellé 3GPP ; la valeur ne change pas.
+        if ie_name == "Cause" {
+            if let Some(value) = item.get("value").and_then(Value::as_str) {
+                let domain = if value.contains("cause_aper=") { "S1AP" } else { "NGAP" };
+                if let Some(label) = crate::enumerations::cause_label(domain, value) {
+                    item["label"] = Value::String(label);
+                }
+            }
+        }
         out.push(item);
     }
     if !identifiers.is_empty() {
