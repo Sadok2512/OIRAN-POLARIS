@@ -2,13 +2,13 @@
 
 Les données fictives servent à **tester ce que le lab ne produit pas**, ou pas encore : handovers, Service Request, trafic N6, IMS, LTE et échecs. Elles sont **entièrement inventées**, marquées comme telles, et **exclues des vues réelles par défaut**.
 
-- **Versions décrites :** générateur `tools/synthetic-pcap` 0.7.3 et Analyzer 2.66.1 (commit `ad5a4e4`).
+- **Versions décrites :** générateur `tools/synthetic-pcap` 0.7.4 et Analyzer 2.66.1 (commit `ad5a4e4`).
 
 ## Le générateur
 
 - **Emplacement :** `tools/synthetic-pcap/`. C'est un outil Python **hors service** : rien de ce qu'il contient n'est chargé par l'Analyzer.
 - **Commande :** `python3 generate.py --out OUT --seed 1 --ues 10`. Pour chaque scénario, elle crée un répertoire `OUT/<scénario>/` avec :
-  - **un pcap par interface** (`N2.pcap`, `N3.pcap`, `IMS.pcap`, `S1-MME.pcap`, `S11.pcap`), chaque fichier ne portant qu'une interface ;
+  - **un pcap par interface** (`N2.pcap`, `N3.pcap`, `N4.pcap`, `N6.pcap`, `IMS.pcap`, `S1-MME.pcap`, `S11.pcap`), chaque fichier ne portant qu'une interface ;
   - le **manifeste d'attendus** `<scénario>.expected.json` (schéma `urn:oiran:synthetic-scenario-manifest:1.0.0`).
 - **Reproductible :** une même graine donne toujours les mêmes octets, donc la même empreinte SHA-256.
 - **Encodage :** depuis la 0.7.3, le QUIC Initial est protégé selon RFC 9001 (clés publiques dérivées du DCID, bibliothèque `cryptography`). NGAP et S1AP sont encodés par pycrate à partir des modules ASN.1 3GPP. Le NAS 5GS et le NAS EPS sont **en clair** (sans protection, sans clé). GTPv2-C, GTP-U, SIP et SDP sont écrits directement.
@@ -66,6 +66,8 @@ Il est **calculé par le même script** que les pcap, à partir de ce qui a rée
 - **pour `n6-tcp-impaired` (0.7.1)** : `tcp.kpi`, la valeur exacte de TRP-002 à TRP-008 selon la règle de la sonde N6 de l'Analyzer (voir [KPI](kpi.md)), avec numérateur et dénominateur ; `tcp.truth` quand cette règle diffère de la réalité (sans réassemblage, un segment qui comble un trou compte comme retransmission) ; `tcp.tshark`, les compteurs d'analyse TCP attendus de tshark.
 
 - **pour `n6-app-mix` (0.7.2)** : `classification.flows`, la classe actuelle et la cible de la classification du trafic par flux, et `classification.kpi`, la valeur exacte des KPI APP calculés (voir [KPI](kpi.md)). Le manifeste ne cite aucun nom de domaine, seulement la ligne de la table d'`oiran-decode`.
+
+**Rattachement des flux N6 (0.7.4).** `n6-tcp-impaired` et `n6-app-mix` écrivent aussi `N4.pcap` (PFCP : l'adresse UE dans le PDI, et un Created PDR dont la F-TEID égale la F-TEID UL de la NGAP) et `N6.pcap` (le trafic interne de N3, en IP nue). L'Analyzer rattache ainsi un flux N6 à sa session : N2 et N4 par le tunnel, N4 et N6 par l'adresse UE.
 
 Les noms GTPv2 du manifeste sont ceux de `decoder-gtpv2c` (`CreateSessionRequest`…) depuis la 0.7.0.
 
