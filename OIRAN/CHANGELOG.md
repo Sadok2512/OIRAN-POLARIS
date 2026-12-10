@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.66.4-r3 (candidate) — a `/sessions/filter` that reads every call flow yields to a publication (cœur OIRAN-POLARIS #14 7595383891 ; second OOM 16:09:32Z)
+
+- Suspect n°1 of the second OOM (concurrent work allocating close to 1 GB per wave while the publication read its events, CLAUDE2 7593471106): `POST /sessions/filter` with protocol criteria, a free-text search, `run_id` or network elements reads the WHOLE call flow of every session of the generation, one after the other (`capture_manager.callflow`), and this route does not take the publication memory lock (`HEAVY_UNGATED_ROUTES`). The Web reads up to 50 pages that way (`fetchAllFilteredSessions`).
+- Now the first call-flow read of such a filter takes the memory lock for reading (`heavy_memory_try_enter`); during a publication it answers `503 HEAVY_WORK_IN_PROGRESS` (`Retry-After: 60`) without reading anything, and a scan already running stops (503) as soon as a publication requests the write lock. Filters the generation decides alone (technology, time window, indexed pseudonym) read no call flow and are unchanged.
+- Posed only if the `HEAVY_ROUTE_TRACE` table of the next cycle names `/sessions/filter` (cœur 7595383891).
+- Guard: `a_flow_scanning_filter_yields_to_a_publication_2_66_4` (real router; write lock held: 5 criteria requests → 503 in under 1 s each, 0 call flow read (`filter_flow_resolutions`); technology-only → 200; lock released → 200 and call flows read again; red on `d0aafcb4`).
+
 ## oiran-api 2.66.4-r2 — `HEAVY_ROUTE_TRACE` on every `/sessions*`, `/packets*`, `/kpi*`, `/datasets*`, `/cell-reference*` route, with the body size (cœur OIRAN-POLARIS #14 7594073229 §1)
 
 - Second OOM (16:09:32Z): during the mere reading of the publication (no event indexed yet), anon went in saw-teeth from 1.4 to 2.3 GB, against a flat 0.55 GB in the 14:55Z cycle: a concurrent, untraced work allocated close to 1 GB per wave (CLAUDE2 7593471106). The request trace of 2.59.28 only covered the 14 routes of `HEAVY_UNGATED_ROUTES`. It now covers every route whose template starts with `/sessions`, `/packets`, `/kpi`, `/datasets` or `/cell-reference` (`TRACED_ROUTE_FAMILIES`, `traced_route_template`), and each line ends with `body_bytes=` (exact size of the rendered body, `-` for a streamed body). Same rules: route template only, never the real path nor the query. The cold window still only applies to `COLD_WINDOW_ROUTES`. Instrumentation only, no behaviour change.

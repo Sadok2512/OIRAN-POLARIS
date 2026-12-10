@@ -9612,6 +9612,15 @@ fn sessions_filter_blocking(
         if has_extended_filter {
             let mut built: BTreeMap<SessionKey, Value> = BTreeMap::new();
             let mut matching_extended = Vec::new();
+            // 2.66.4-r3 (cœur OIRAN-POLARIS #14 7595383891 ; 2ᵉ OOM 16:09:32Z) —
+            // un filtre qui relit le call flow de chaque session (critères
+            // protocolaires, recherche texte, `run_id`, éléments réseau) ne
+            // tourne plus PENDANT une publication : il prend le verrou mémoire
+            // en lecture à la première relecture, et s'efface (503) dès qu'une
+            // publication attend l'écriture. Les filtres que la génération
+            // tranche seule (technologie, fenêtre, pseudonyme indexé) ne
+            // relisent rien et ne sont pas touchés.
+            let mut flow_scan_gate = None;
             for key in &sorted_keys {
                 let (dataset_id, session_id) = key;
                 // 2.21.52 : la fenêtre lit les bornes de l'index. Aucun
@@ -9663,6 +9672,17 @@ fn sessions_filter_blocking(
                 } else {
                     needs_flow_for_match
                 };
+                if needs_flow_for_match {
+                    if state.inner.capture_manager.heavy_memory_write_requested() {
+                        return heavy_work_in_progress();
+                    }
+                    if flow_scan_gate.is_none() {
+                        match state.inner.capture_manager.heavy_memory_try_enter() {
+                            Some(gate) => flow_scan_gate = Some(gate),
+                            None => return heavy_work_in_progress(),
+                        }
+                    }
+                }
                 #[cfg(test)]
                 if needs_flow_for_match {
                     state
@@ -29116,6 +29136,60 @@ mod tests {
             .unwrap();
         let response = router(state, None).oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// 2.66.4-r3 (cœur OIRAN-POLARIS #14 7595383891) — pendant une
+    /// publication (verrou mémoire tenu en écriture), un filtre qui relirait
+    /// le call flow de chaque session rend 503 `HEAVY_WORK_IN_PROGRESS` en
+    /// moins d'1 s, sans rien relire ; un filtre de technologie seule (tranché
+    /// sans call flow) répond 200. Avant : la relecture de tous les call flows
+    /// tournait en même temps que la publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_scanning_filter_yields_to_a_publication_2_66_4() {
+        let state = state();
+        let manager = state.inner.capture_manager.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let publication = std::thread::spawn(move || {
+            let _write = manager.heavy_memory_enter();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        // N pages (comme `fetchAllFilteredSessions` du Web) pendant la
+        // publication : aucune ne relit un seul call flow (la relecture est
+        // ce qui coûte la mémoire : un call flow entier par session).
+        let resolutions = |state: &AppState| {
+            state.inner.filter_flow_resolutions.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = resolutions(&state);
+        for page in 0..5 {
+            let started = std::time::Instant::now();
+            let (status, body) = post_sessions_filter(
+                &state,
+                json!({"limit": 1, "criteria": [{"interface": "N2", "protocol": "NGAP", "message": "InitialUEMessage", "param_path": "Cause", "op": "eq", "value": "1"}]}),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "page {page}: {body}");
+            assert_eq!(body["error"]["code"], "HEAVY_WORK_IN_PROGRESS");
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        }
+        assert_eq!(resolutions(&state) - before, 0, "call flows read during the publication");
+        let (status, body) =
+            post_sessions_filter(&state, json!({"limit": 10, "technologies": ["5G SA"]}), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        release_tx.send(()).unwrap();
+        publication.join().unwrap();
+        let before = resolutions(&state);
+        let (status, body) = post_sessions_filter(
+            &state,
+            json!({"limit": 10, "criteria": [{"interface": "N2", "protocol": "NGAP", "message": "InitialUEMessage", "param_path": "Cause", "op": "eq", "value": "1"}]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(resolutions(&state) > before, "outside a publication the filter reads call flows as before");
     }
 
     /// 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7406645539 ; cœur 7407046163 §1) — un
