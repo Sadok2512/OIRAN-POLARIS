@@ -741,3 +741,8 @@ SCENARIOS.update(GAP_SCENARIOS)
 from .tcp_impaired import tcp_impaired  # noqa: E402
 
 SCENARIOS['n6-tcp-impaired'] = tcp_impaired
+
+# 0.7.2 — un flux N6 par cas de classification (module `app_mix`).
+from .app_mix import app_mix  # noqa: E402
+
+SCENARIOS['n6-app-mix'] = app_mix

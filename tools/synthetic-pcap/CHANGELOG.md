@@ -1,5 +1,16 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.2 — `n6-app-mix` : un flux N6 par cas de classification (cœur OIRAN-POLARIS #14 7583757263 §2, demande de Sadok)
+
+- **Par UE** : Registration, session PDU, puis **16 flux** sur N3 : SNI TLS des catégories Video, Messaging, Social, Web, Gaming, System (sous-domaines `synth.` des suffixes de `APP_CATEGORY_SUFFIXES`, `oiran-decode/src/n6_traffic.rs` l. 38-79, table version 1), SNI hors table, TLS sans SNI, HTTP en clair (TCP 80), DNS d'un nom vidéo, NTP, QUIC, STUN puis RTP (SRTP opaque), IKE (500), IKE NAT-T (4500), WireGuard (51820).
+- **`expected.classification`** :
+  - par flux : la classe **actuelle** (`AppClass::of` sur `app_category`, `app_category_source`, `traffic_category`), la **cible 2.67.0** (catégorie et méthode : `sni`, `dns`, `quic_sni`, `port`, `heuristic`), la ligne de table, les octets montants et descendants (longueur IP interne, comme le décodeur), la durée active ;
+  - `kpi` : la valeur **exacte** des KPI APP calculés aujourd'hui (APP-001, 003, 004, 005, 007, 009, 010) : octets, flux, sessions, débit moyen (Σ octets × 8 / Σ durée active, Mbit/s) ;
+  - `notes` : un flux DNS qui demande un nom vidéo reste « Infrastructure » (le port 53 l'emporte dans `AppClass::of`) ; QUIC et APP-006 déclarés ci-dessous.
+- Le manifeste ne cite **aucun nom de domaine**, seulement la ligne de la table.
+- **Gardes `AppMix`** : chaque nom lu (SNI, DNS) donne la catégorie déclarée dans la table Rust du dépôt ; les volumes par KPI sont la somme de leurs flux et du journal N6. **Oracle tshark** : volumes N6 par transport égaux au manifeste, aucune trame malformée.
+- **Hors scénario, déclaré :** le QUIC Initial a un en-tête long valide (v1) mais une charge **non protégée** selon RFC 9001 (le générateur n'a pas de bibliothèque AES-GCM) : la cible `quic_sni` de la 2.67.0 demandera une protection réelle ; **APP-006** (téléchargement/cloud) attend la liste de domaines de la 2.67.0.
+
 ## 0.7.1 — `n6-tcp-impaired` : trafic TCP perturbé sur N3 (cœur OIRAN-POLARIS #14 7583734280, demande de Sadok)
 
 - **Par UE** : Registration, session PDU, puis **sept flux TCP** vers le serveur N6 fictif (port 443), un par famille :

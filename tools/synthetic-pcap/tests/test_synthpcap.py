@@ -516,6 +516,51 @@ class TcpImpaired(unittest.TestCase):
                                                 'syn_unanswered', 'syn_rst'})
 
 
+
+class AppMix(unittest.TestCase):
+    """0.7.2 — `n6-app-mix` (cœur 7583757263 §2)."""
+
+    def _table(self):
+        """Table `APP_CATEGORY_SUFFIXES` lue dans le code de l'Analyzer du dépôt."""
+        import re
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))),
+                            'OIRAN', 'oiran-decode', 'src', 'n6_traffic.rs')
+        with open(path) as handle:
+            source = handle.read()
+        block = source[source.index('const APP_CATEGORY_SUFFIXES'):]
+        block = block[:block.index('];')]
+        return re.findall(r'\("([^"]+)", "([^"]+)"\)', block)
+
+    def _category(self, name, table):
+        for suffix, category in table:
+            if name == suffix or name.endswith('.' + suffix):
+                return category
+        return 'Other'
+
+    def test_names_take_the_declared_category_in_the_analyzer_table(self):
+        from synthpcap.app_mix import FLOWS, _NAMES
+        table = self._table()
+        for name, _l4, _port, _current, category, source, *_ in FLOWS:
+            if source in ('sni', 'dns'):
+                self.assertEqual(self._category(_NAMES[name], table), category, name)
+
+    def test_kpi_volumes_are_the_sum_of_their_flows(self):
+        _, doc = _generated('n6-app-mix')
+        classification = doc['expected']['classification']
+        totals = collections.Counter()
+        for flow in classification['flows']:
+            code = {'Video': 'APP-001', 'Messaging': 'APP-003', 'Social': 'APP-004', 'Web': 'APP-005',
+                    'Gaming': 'APP-007', 'Infrastructure': 'APP-009',
+                    'Unclassified': 'APP-010'}[flow['current']['app_class']]
+            totals[code] += flow['ul_bytes'] + flow['dl_bytes']
+            self.assertEqual(flow['flows'], UES, flow['flow'])
+        for code, values in classification['kpi'].items():
+            self.assertEqual(values['value_bytes'], totals[code], code)
+        self.assertEqual(sum(v['flows'] for v in classification['kpi'].values()), 16 * UES)
+        n6 = doc['expected']['n6']
+        self.assertEqual(sum(v['ul_bytes'] + v['dl_bytes'] for v in n6.values()), sum(totals.values()))
+
+
 NAS_MM_NAMES = {0x41: 'Registration Request', 0x42: 'Registration Accept', 0x43: 'Registration Complete',
                 0x44: 'Registration Reject', 0x45: 'Deregistration Request', 0x46: 'Deregistration Accept',
                 0x47: 'Deregistration Request', 0x48: 'Deregistration Accept',
@@ -631,7 +676,8 @@ class TsharkOracle(unittest.TestCase):
                         gtpv2[GTPV2_NAMES[int(value)]] += 1
                     for method, status in self._fields(path, 'sip.Method', 'sip.Status-Code', display_filter='sip'):
                         sip[method or status] += 1
-                    for category, values in self._n6_from_tshark(path).items():
+                    by_transport = 'classification' in doc['expected']
+                    for category, values in self._n6_from_tshark(path, by_transport).items():
                         entry = n6.setdefault(category, collections.Counter())
                         entry.update(values)
                 self.assertEqual(dict(ngap), doc['expected']['ngap_messages'], scenario_id)
@@ -656,12 +702,13 @@ class TsharkOracle(unittest.TestCase):
                   'window_update': 'tcp.analysis.window_update', 'reset': 'tcp.flags.reset == 1'}
         return {name: len(self._fields(path, 'frame.number', display_filter=flt)) for name, flt in fields.items()}
 
-    def _n6_from_tshark(self, path):
+    def _n6_from_tshark(self, path, by_transport=False):
         """Volumes N6 relus par tshark : sens d'après l'IP externe (vers l'UPF
         = montant), catégorie d'après le protocole interne, octets = longueur
         de l'IP interne (dernière valeur de `ip.len`)."""
         from synthpcap.fiction import UPF_N3_IP
-        categories = {'17': 'dns', '6': 'https', '1': 'icmp'}
+        # 0.7.2 — `n6-app-mix` journalise par transport (tcp, udp).
+        categories = {'17': 'udp', '6': 'tcp'} if by_transport else {'17': 'dns', '6': 'https', '1': 'icmp'}
         n6 = {}
         for outer_dst, lengths, protos in self._fields(path, 'ip.dst', 'ip.len', 'ip.proto', display_filter='gtp'):
             way = 'ul' if outer_dst.split(',')[0] == UPF_N3_IP else 'dl'
