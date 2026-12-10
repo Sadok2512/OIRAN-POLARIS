@@ -14327,17 +14327,21 @@ async fn packets(State(state): State<AppState>, Query(query): Query<ListQuery>) 
     // 2.21.21 — borné en mémoire (OOM 3.7 G en 2.21.19 au lab) et hors runtime.
     tokio::task::spawn_blocking(move || {
         let _in_flight = in_flight;
-        let Some(_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
-            return heavy_work_in_progress();
-        };
         // 2.60.3 — sans `search`, la page vient de l'index de la génération.
-        // Avant la première génération (démarrage), chemin 2.60.1, toujours
-        // sous ce garde-fou (une requête à la fois, hors publication).
+        // 2.66.5 (cœur OIRAN-POLARIS #14 7591080190 §2) — servie SANS le verrou
+        // mémoire : l'index est en mémoire, la page ne relit que les callflows
+        // de ses sessions (au plus `page_size`), en flux. Une publication en
+        // cours n'empêche plus de lire la génération installée.
         if query.search.is_none() {
             if let Some(result) = packets_page_from_index(&state, &query) {
                 return result.into_response();
             }
         }
+        // Sans index (avant la première génération) ou avec `search` : chemin
+        // 2.60.1, sous le verrou (une requête à la fois, hors publication).
+        let Some(_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+            return heavy_work_in_progress();
+        };
         packets_page(&state, &query).into_response()
     })
     .await
@@ -33264,6 +33268,18 @@ mod tests {
         })
         .await
         .unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.66.5 (cœur OIRAN-POLARIS #14 7591080190 §1) — `n6-app-mix` publié
+    /// est COMPLET : les flux N6 entrés par les arêtes ne comptent plus comme
+    /// non rattachés, et le NGSetup (message de nœud) est de l'arrière-plan.
+    /// Avant 2.66.5 : `PARTIAL`, 16 events (14 flux N6 + NGSetup Request et
+    /// Response).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n6_app_mix_publication_is_complete_2_66_5() {
+        let (_state, dataset, root, _expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        assert_eq!(dataset.state, "COMPLETED");
         let _ = fs::remove_dir_all(root);
     }
 

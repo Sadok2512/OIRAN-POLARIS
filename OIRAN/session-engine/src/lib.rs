@@ -4047,10 +4047,27 @@ fn endpoint_scope(event: &EventRecord) -> String {
     format!("{}|{}", endpoints[0], endpoints[1])
 }
 
+/// Un message de nœud (sans contexte UE) : jamais « non rattaché ».
+/// 0.5.44 (Analyzer 2.66.5, cœur OIRAN-POLARIS #14 7591080190 §1) — les noms
+/// RÉELS des décodeurs NGAP et S1AP (`NGSetupRequest`, `S1SetupResponse`,
+/// mises à jour de configuration) : la forme « NG Setup » ne correspondait à
+/// aucun message publié, et chaque NGSetup rendait la publication `PARTIAL`.
 fn is_background(event: &EventRecord) -> bool {
+    const NODE_PROCEDURES: &[&str] = &[
+        "NGSetup",
+        "S1Setup",
+        "RANConfigurationUpdate",
+        "AMFConfigurationUpdate",
+        "ENBConfigurationUpdate",
+        "MMEConfigurationUpdate",
+    ];
     event.message_name.contains("Heartbeat")
         || event.message_name.contains("Association Setup")
         || event.message_name.contains("NG Setup")
+        || (protocol_is_any(event, &["NGAP", "S1AP"])
+            && NODE_PROCEDURES
+                .iter()
+                .any(|procedure| event.message_name.starts_with(procedure)))
 }
 
 fn observation_key(event: &EventRecord) -> String {
@@ -4132,6 +4149,35 @@ fn stable_hash(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.5.44 — les procédures de nœud NGAP et S1AP, sous les noms que les
+    /// décodeurs publient, sont de l'arrière-plan ; un message d'UE ne l'est
+    /// pas.
+    #[test]
+    fn node_procedures_under_their_decoder_names_are_background_0_5_44() {
+        for (protocol, name) in [
+            ("NGAP", "NGSetupRequest"),
+            ("NGAP", "NGSetupResponse"),
+            ("NGAP", "RANConfigurationUpdate"),
+            ("NGAP", "AMFConfigurationUpdateAcknowledge"),
+            ("S1AP", "S1SetupRequest"),
+            ("S1AP", "S1SetupResponse"),
+            ("S1AP", "ENBConfigurationUpdate"),
+            ("S1AP", "MMEConfigurationUpdateAcknowledge"),
+            ("PFCP", "PFCP Association Setup Request"),
+            ("PFCP", "PFCP Heartbeat Request"),
+        ] {
+            assert!(is_background(&event("e", protocol, name, &[], 1)), "{protocol} {name}");
+        }
+        for (protocol, name) in [
+            ("NGAP", "InitialUEMessage"),
+            ("NGAP", "PDUSessionResourceSetupRequest"),
+            ("S1AP", "InitialContextSetupRequest"),
+            ("NAS-5GMM", "NGSetupRequest-like name"),
+        ] {
+            assert!(!is_background(&event("e", protocol, name, &[], 1)), "{protocol} {name}");
+        }
+    }
 
     #[test]
     fn compact_projection_drops_only_unread_schema_metadata() {

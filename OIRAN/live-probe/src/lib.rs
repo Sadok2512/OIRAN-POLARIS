@@ -9340,6 +9340,33 @@ impl CaptureManager {
             "08-after-runtime-flows-built",
             Some(events.len()),
         );
+        // 2.66.5 (cœur OIRAN-POLARIS #14 7591080190 §1) — les events que la
+        // découverte n'a pas rattachés mais qu'un callflow publié contient
+        // (entrés par les arêtes, ou par un callflow LTE / runtime) ne
+        // rendent plus la publication `PARTIAL`.
+        let unmatched_by_discovery: BTreeSet<String> =
+            discovery.unmatched_event_ids.iter().cloned().collect();
+        let mut published_unmatched: BTreeSet<String> = BTreeSet::new();
+        // L'étiquette (interface, protocole, message) de chaque event non
+        // rattaché : la trace `PARTIAL` compte les restants par étiquette,
+        // sans identifiant.
+        let unmatched_labels: BTreeMap<String, String> = events
+            .iter()
+            .filter(|event| unmatched_by_discovery.contains(&event.event_id))
+            .map(|event| {
+                (
+                    event.event_id.clone(),
+                    format!("{} {} {}", event.interface, event.protocol, event.message_name),
+                )
+            })
+            .collect();
+        for flow in lte_flows.iter().chain(runtime_flows.iter()) {
+            for event in &flow.events {
+                if unmatched_by_discovery.contains(&event.event_id) {
+                    published_unmatched.insert(event.event_id.clone());
+                }
+            }
+        }
         let indexed_events_count = events.len();
         let retained_publication_events = if indexed_events_count
             <= owner_state.in_memory_session_events_limit.load(Ordering::SeqCst)
@@ -9456,6 +9483,11 @@ impl CaptureManager {
                 .join(format!("{global_idx:06}"));
             let (ids, ids_digest, edges_digest) =
                 session_event_id_set(&plan_tmp, session, context, &global_edges).map_err(display_error)?;
+            for event_id in &unmatched_by_discovery {
+                if ids.contains(event_id).map_err(display_error)? {
+                    published_unmatched.insert(event_id.clone());
+                }
+            }
             let key = callflow_reuse_key(
                 &session.session_id,
                 context.map(|context| context.pseudonym.as_str()),
@@ -9615,6 +9647,9 @@ impl CaptureManager {
                     .iter()
                     .map(|event| event.event_id.clone())
                     .collect();
+                for event_id in selected_ids.intersection(&unmatched_by_discovery) {
+                    published_unmatched.insert(event_id.clone());
+                }
                 let plan_edges: Vec<CorrelationEdge> = global_edges
                     .iter()
                     .filter(|edge| {
@@ -9976,17 +10011,17 @@ impl CaptureManager {
         // n'était pas démontrable à l'instant de la publication.
         // COMPLETED = `unmatched_event_ids ∩ dataset = ∅`.
         // COMPLETED_EMPTY = `event_count == 0`.
+        let still_unmatched = unmatched_by_discovery.len() - published_unmatched.len();
         let dataset_state: &str = if event_count == 0 {
             "COMPLETED_EMPTY"
-        } else if discovery.unmatched_event_ids.is_empty() {
+        } else if still_unmatched == 0 {
             "COMPLETED"
         } else {
             "PARTIAL"
         };
         let partial_reason: Option<String> = if dataset_state == "PARTIAL" {
             Some(format!(
-                "{} unmatched event(s) — session-engine could not bind to an N2 UE context, an S1-MME context, nor a GTP-U tunnel at publish time",
-                discovery.unmatched_event_ids.len()
+                "{still_unmatched} unmatched event(s) — not bound by session-engine to an N2 UE context, an S1-MME context or a GTP-U tunnel, nor reached by any published call flow"
             ))
         } else {
             None
@@ -9998,7 +10033,15 @@ impl CaptureManager {
                     "event": "CONTINUOUS_PUBLICATION_PARTIAL",
                     "state": dataset_state,
                     "reason": reason,
-                    "unmatched_event_count": discovery.unmatched_event_ids.len(),
+                    "unmatched_event_count": still_unmatched,
+                    "reached_by_call_flows": published_unmatched.len(),
+                    "unmatched_messages": unmatched_labels
+                        .iter()
+                        .filter(|(event_id, _)| !published_unmatched.contains(*event_id))
+                        .fold(BTreeMap::<&str, usize>::new(), |mut counts, (_, label)| {
+                            *counts.entry(label.as_str()).or_default() += 1;
+                            counts
+                        }),
                     "event_count": event_count,
                     "zero_event_captures": zero_event_captures.len(),
                 })

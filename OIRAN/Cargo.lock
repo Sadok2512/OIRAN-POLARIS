@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "session-engine"
-version = "0.5.43"
+version = "0.5.44"
 dependencies = [
  "event-schema",
  "libc",
