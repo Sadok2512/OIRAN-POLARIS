@@ -7204,7 +7204,7 @@ fn next_filter_generation(root: &FsPath, first_commit_seq: u64) -> std::io::Resu
 fn prune_session_caches_to(
     state: &AppState,
     active: &BTreeSet<session_filters::SessionKey>,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let rows = match state.inner.list_row_cache.lock() {
         Ok(mut cache) => {
             let before = cache.len();
@@ -7222,7 +7222,9 @@ fn prune_session_caches_to(
         }
         Err(_) => 0,
     };
-    (rows, identities)
+    // 2.66.5 — les états d'hydratation suivent la même génération.
+    let hydration = state.inner.identity_hydration.retain_sessions(active);
+    (rows, identities, hydration)
 }
 
 fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
@@ -7309,7 +7311,7 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         // n'est construite qu'à partir des lignes encore valides (plus de copie
         // complète du cache, entrées périmées comprises).
         let active = queryable_session_keys(state);
-        let (pruned_rows, pruned_identities) = prune_session_caches_to(state, &active);
+        let (pruned_rows, pruned_identities, pruned_hydration) = prune_session_caches_to(state, &active);
         let list_rows_map: std::collections::HashMap<(String, String), (Value, Value)> =
             match state.inner.list_row_cache.lock() {
                 Ok(cache) => cache
@@ -7353,7 +7355,7 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         // same dataset/session pair population. The legacy health field counts IDs.
         let reference_session_count = active.len() as u64;
         eprintln!(
-            "SESSIONS_FILTER_CACHE_PRUNE trigger={trigger} active_sessions={} list_rows_kept={} list_rows_pruned={pruned_rows} identities_pruned={pruned_identities}",
+            "SESSIONS_FILTER_CACHE_PRUNE trigger={trigger} active_sessions={} list_rows_kept={} list_rows_pruned={pruned_rows} identities_pruned={pruned_identities} hydration_states_pruned={pruned_hydration}",
             active.len(),
             list_rows_arc.len()
         );
@@ -11736,6 +11738,30 @@ impl IdentityHydration {
     pub(crate) fn queued(&self) -> usize {
         self.queue.lock().map(|queue| queue.len()).unwrap_or(0)
     }
+
+    /// 2.66.5 (écart CLAUDE1 7596164163, décision cœur 7596445963) — oublie
+    /// les états, attentes et reprises des sessions sorties de la génération
+    /// servie ; rend le nombre d'états retirés.
+    fn retain_sessions(&self, active: &BTreeSet<session_filters::SessionKey>) -> usize {
+        let removed = match self.status.lock() {
+            Ok(mut status) => {
+                let before = status.len();
+                status.retain(|key, _| active.contains(key));
+                before - status.len()
+            }
+            Err(_) => 0,
+        };
+        if let Ok(mut unavailable) = self.unavailable.lock() {
+            unavailable.retain(|key, _| active.contains(key));
+        }
+        if let Ok(mut timeouts) = self.timeouts.lock() {
+            timeouts.retain(|key, _| active.contains(key));
+        }
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.retain(|key| active.contains(key));
+        }
+        removed
+    }
 }
 
 #[cfg(test)]
@@ -11825,7 +11851,7 @@ fn identities_status_for_key(state: &AppState, key: &session_filters::SessionKey
 fn schedule_identity_hydration(state: &AppState, key: &session_filters::SessionKey) {
     if matches!(
         state.inner.identity_hydration.status_of(key),
-        Some(Hydration::Complete)
+        Some(Hydration::Complete | Hydration::Unavailable("callflow_missing"))
     ) {
         return;
     }
@@ -11874,6 +11900,18 @@ fn ensure_identity_worker(state: &AppState) {
             IDENTITY_HYDRATION_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let outcome = hydrate_identities_for_key(&state, &key);
             IDENTITY_HYDRATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            // 2.66.5 (écart CLAUDE1 7596164163) — un call flow ramassé par
+            // le GC alors que sa session est encore servie : état FINAL
+            // `unavailable/callflow_missing` au lieu de `deferred/source_changed`
+            // remis en file à chaque lecture de liste. La session sortira de
+            // la génération à la bascule suivante (`retain_sessions`).
+            if matches!(&outcome, Err(error) if error == "SESSION_NOT_FOUND") {
+                state.inner.identity_hydration.record(
+                    &key,
+                    Hydration::Unavailable("callflow_missing"),
+                    &identity_source_signature(&state, &key),
+                );
+            }
             if matches!(outcome, Ok(Hydration::Deferred(_))) {
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
@@ -33635,6 +33673,34 @@ mod tests {
             assert!(!written.contains(cleartext), "cleartext {cleartext} in the snapshot");
         }
         assert!(!written.contains("_cleartext"), "no cleartext field in the snapshot");
+    }
+
+    /// 2.66.5 (écart CLAUDE1 7596164163 ; décision cœur 7596445963) — une
+    /// session encore servie dont le call flow a été ramassé finit dans l'état
+    /// FINAL `unavailable/callflow_missing` (avant : `deferred/source_changed`
+    /// pour toujours), n'est plus remise en file à chaque lecture de liste, et
+    /// son état est oublié quand elle sort de la génération.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_call_flow_ends_in_a_final_hydration_state_then_is_pruned_2_66_5() {
+        let state = state();
+        let key: session_filters::SessionKey = ("dataset-without-files".into(), "5g-session-ramassee".into());
+        tokio::task::block_in_place(|| {
+            schedule_identity_hydration(&state, &key);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while state.inner.identity_hydration.status_of(&key) != Some(Hydration::Unavailable("callflow_missing")) {
+                assert!(std::time::Instant::now() < deadline, "{:?}", state.inner.identity_hydration.status_of(&key));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        assert_eq!(
+            identities_status_for_key(&state, &key),
+            json!({"status": "unavailable", "reason": "callflow_missing"})
+        );
+        schedule_identity_hydration(&state, &key);
+        assert_eq!(state.inner.identity_hydration.queued(), 0, "a final state is not queued again");
+        let (_, _, pruned) = prune_session_caches_to(&state, &BTreeSet::new());
+        assert!(pruned >= 1);
+        assert_eq!(state.inner.identity_hydration.status_of(&key), None, "forgotten once out of the generation");
     }
 
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
