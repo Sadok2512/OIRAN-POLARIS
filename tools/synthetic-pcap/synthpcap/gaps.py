@@ -49,10 +49,12 @@ def _s1_setup(trace: Trace, enbs: int):
         trace.s1(enb * 5 + 3, enb, False, 'S1SetupResponse', A.s1_setup_response(), stream=0)
 
 
-def _lte_attach(trace: Trace, i: int, t: int, seq: list) -> dict:
-    """Attach réussi sur eNB-1 (Create Session `seq[0]`). Rend le contexte."""
+def _lte_attach(trace: Trace, i: int, t: int, seq: list, mme_id: int = None, enb_id: int = None) -> dict:
+    """Attach réussi sur eNB-1 (Create Session `seq[0]`). Rend le contexte.
+    0.7.6 — `mme_id` et `enb_id` imposables (par défaut 5000 + i et 100 + i)."""
     ue = _new_ue(trace, i, 0)
-    ctx = {'ue': ue, 'mme_id': 5000 + i, 'enb_id': 100 + i, 'eci': [((enb + 1) << 8) | 1 for enb in range(3)],
+    ctx = {'ue': ue, 'mme_id': 5000 + i if mme_id is None else mme_id,
+           'enb_id': 100 + i if enb_id is None else enb_id, 'eci': [((enb + 1) << 8) | 1 for enb in range(3)],
            'mme_cp': 0x10000 + i, 'sgw_cp': 0x20000 + i, 'sgw_u': trace.fiction.teid(),
            'enb_u': trace.fiction.teid(), 'guti': E.eps_guti(A.MMEGI, A.MMEC, ue['tmsi'])}
     mme_id, enb_id, eci = ctx['mme_id'], ctx['enb_id'], ctx['eci'][0]
@@ -517,6 +519,51 @@ def detach_4g(seed: int, ues: int) -> tuple:
 
 
 # ---------------------------------------------------------------------------
+# 0.7.6 — garde de la 2.66.6 (`lte-handover-continuity`) : un identifiant MME
+# réutilisé après une libération ne relie pas deux abonnés.
+
+MME_ID_REUSE_GAP_MS = 3_000
+
+
+def mme_id_reuse_4g(seed: int, ues: int) -> tuple:
+    """4G (cœur OIRAN-POLARIS #14 7599102717 §6) : pour chaque i, un abonné
+    fait attach, detach (UE) et UE Context Release ; puis un AUTRE abonné fait
+    attach et detach avec le MÊME `mme_ue_s1ap_id` (5000 + i) mais un autre
+    `enb_ue_s1ap_id` (100 + i, puis 400 + i), sans aucune procédure de
+    mobilité entre les deux. Attendu : deux sessions, avant comme après la
+    2.66.6 ; une règle qui relierait par l'identifiant MME seul en ferait une."""
+    trace = Trace(seed)
+    _s1_setup(trace, 1)
+    seq = [1]
+    for i in range(ues):
+        t = 100 + i * LTE_UE_SPACING_MS
+        for k, enb_id in enumerate((100 + i, 400 + i)):
+            start = t + k * MME_ID_REUSE_GAP_MS
+            ctx = _lte_attach(trace, i + k * ues, start, seq, mme_id=5000 + i, enb_id=enb_id)
+            d = start + 1_000
+            _ul(trace, ctx, d, E.detach_request_mo(ctx['guti']), ['Detach Request'])
+            trace.s11(d + 10, True, V2.delete_session_request(seq[0], ctx['sgw_cp'], LTE_EBI))
+            trace.s11(d + 25, False, V2.delete_session_response(seq[0], ctx['mme_cp']))
+            seq[0] += 1
+            _dl(trace, ctx, d + 30, E.detach_accept(), ['Detach Accept'])
+            _lte_release(trace, ctx, d + 40, ('nas', 'detach'))
+    lives = 2 * ues
+    expected = _lte_expected(
+        ues, {'attach': lives, 'default_bearer': lives, 'detach': lives, 'detach_ue_originating': lives},
+        {'success': lives, 'failure': 0},
+        [{'domain': 'S1AP', 'kind': 'nas', 'value': 'detach', 'count': lives}],
+        {'rule': 'an mme_ue_s1ap_id reused after UE Context Release links nothing: two subscribers, two sessions',
+         'guards': 'Analyzer 2.66.6 lte-handover-continuity (cœur 7598701347)',
+         'sessions_with_defect': ues},
+        _ledger(attach=(lives, 0, 0), detach=(lives, 0, 0)),
+        _ledger(attach=(lives, 0, 0), detach=(lives, 0, 0)))
+    # Découpage LTE de l'Analyzer : un contexte par (capture, enb_ue_s1ap_id,
+    # mme_ue_s1ap_id) ; ici chaque vie a son couple, sans mobilité.
+    expected['analyzer_sessions'] = lives
+    return trace, expected
+
+
+# ---------------------------------------------------------------------------
 # Écart 8 — la Release Command libère les sessions de l'IE 79.
 
 IMS_FIVE_QI = 5
@@ -604,5 +651,6 @@ GAP_SCENARIOS = {
     '4g-x2-path-switch': x2_path_switch,
     '5g-deregistration': deregistration_5g,
     '4g-detach': detach_4g,
+    '4g-mme-id-reuse': mme_id_reuse_4g,
     '5g-pdu-release-second': pdu_release_second,
 }

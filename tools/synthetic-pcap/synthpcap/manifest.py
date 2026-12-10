@@ -6,7 +6,7 @@ import hashlib
 
 from .scenarios import BASE_EPOCH_US
 
-GENERATOR_VERSION = '0.7.5'
+GENERATOR_VERSION = '0.7.6'
 SCHEMA_ID = 'urn:oiran:synthetic-scenario-manifest:1.0.0'
 
 

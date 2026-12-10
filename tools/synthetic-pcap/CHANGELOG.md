@@ -1,5 +1,12 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.6 — `4g-mme-id-reuse` : identifiant MME réutilisé après libération (cœur OIRAN-POLARIS #14 7599102717 §6)
+
+- **Scénario `4g-mme-id-reuse`** (`synthpcap/gaps.py`) : pour chaque i, un abonné fait attach, detach (UE) et UE Context Release ; 3 s plus tard, un **autre** abonné fait attach et detach avec le **même `mme_ue_s1ap_id`** (5000 + i) et un autre `enb_ue_s1ap_id` (100 + i, puis 400 + i), **sans aucune procédure de mobilité** (ni Path Switch ni Handover). Preuve pcap de la garde de l'Analyzer 2.66.6 (`lte-handover-continuity`, cœur 7598701347) : jamais de lien par l'identifiant MME seul.
+- **Manifeste** : `analyzer_sessions = 2 × UE` (un contexte par couple eNB / MME, deux vies par i) ; `gap.sessions_with_defect = UE` (ce que donnerait une règle qui relierait par l'identifiant MME seul) ; registre `attach` et `detach` en succès.
+- `_lte_attach` accepte `mme_id` et `enb_id` ; par défaut, les mêmes valeurs qu'avant : **les 19 autres scénarios sont identiques octet pour octet** à la 0.7.5 (graine 1, 10 UE, comparés par `cmp`).
+- Garde `MmeIdReuse` ; oracle tshark inchangé (aucune trame malformée, aucun Handover ni Path Switch).
+
 ## 0.7.5 — `ims-rtp-impaired` : média RTP perturbé de façon connue (cœur OIRAN-POLARIS #14 7598261662, point 5)
 
 - **Scénario `ims-rtp-impaired`** (module `synthpcap/rtp_impaired.py`) : comme `ims-register-call` (session PDU IMS, REGISTER, appel AMR-WB par le P-CSCF), puis **5 s de RTP dans chaque sens** (250 paquets, 20 ms, type 116, horloge 16 kHz), entre les adresses et ports des SDP de l'offre (40000 + 2k) et de la réponse (42000 + 2k). Sens appelant -> appelé perturbé, sens retour propre. Une famille par appel, dans l'ordre : `clean`, `loss` (8 paquets jamais émis), `reorder` (5 paires : i+1 arrive au créneau de i), `jitter` (retard d'arrivée cyclique 0/7/2/11/4/9 ms, ordre conservé), `loss_jitter`.

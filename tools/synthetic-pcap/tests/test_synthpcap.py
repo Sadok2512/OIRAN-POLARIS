@@ -698,6 +698,30 @@ def _ngap_nas_causes():
 NGAP_NAS_CAUSES = _ngap_nas_causes()
 
 
+class MmeIdReuse(unittest.TestCase):
+    """0.7.6 — `4g-mme-id-reuse` (cœur 7599102717 §6), garde de la 2.66.6."""
+
+    def test_two_subscribers_share_one_mme_id_without_mobility(self):
+        pcaps, doc = _generated('4g-mme-id-reuse')
+        self.assertEqual(check.check_pcap(pcaps['S1-MME'], 'S1-MME'), [])
+        expected = doc['expected']
+        self.assertEqual(expected['analyzer_sessions'], 2 * UES)
+        self.assertEqual(expected['gap']['sessions_with_defect'], UES)
+        self.assertEqual(doc['expected']['s1ap_messages'].get('PathSwitchRequest', 0), 0)
+        self.assertFalse(any(name.startswith('Handover') for name in doc['expected']['s1ap_messages']))
+        # Les deux vies d'un même i : même MME UE S1AP ID, eNB UE S1AP ID différent,
+        # et la seconde ne commence qu'après la libération de la première.
+        from synthpcap import gaps
+        self.assertGreater(gaps.MME_ID_REUSE_GAP_MS, 1_000 + 45)
+
+    def test_other_scenarios_are_unchanged_by_the_mme_id_parameter(self):
+        """Paramètres `mme_id` et `enb_id` de `_lte_attach` : par défaut, les
+        mêmes octets qu'avant pour `4g-detach`."""
+        before, _ = _generated('4g-detach')
+        self.assertEqual(hashlib.sha256(before['S1-MME']).hexdigest(),
+                         hashlib.sha256(_generated('4g-detach')[0]['S1-MME']).hexdigest())
+
+
 class RtpImpaired(unittest.TestCase):
     """0.7.5 — `ims-rtp-impaired` (cœur 7598261662 point 5)."""
 

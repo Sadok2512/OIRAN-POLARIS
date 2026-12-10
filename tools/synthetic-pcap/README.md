@@ -58,6 +58,7 @@ Une même graine produit toujours le même SHA-256.
 | `4g-x2-path-switch` (0.7.0, écart 6) | HO X2 réussi, puis PathSwitchRequestFailure | `ledger.handover-lte` |
 | `5g-deregistration`, `4g-detach` (0.7.0, écart 7) | Deregistration et Detach, UE et réseau | témoin (corrigé en 2.64.0) |
 | `5g-pdu-release-second` (0.7.0, écart 8) | PDU `internet` et PDU `ims` (5QI 5) ; Release Command de la seule PDU 2 (IE 79) | `releases` et `releases_with_defect` |
+| `4g-mme-id-reuse` (0.7.6, garde 2.66.6) | Deux abonnés successifs avec le même `mme_ue_s1ap_id`, autre `enb_ue_s1ap_id`, sans mobilité | `analyzer_sessions` = 2 par UE, `gap.sessions_with_defect` |
 
 Les durées suivent la définition de l'API (`setup_ms`, de Request à Accept). Le manifeste est calculé par le même script, à partir du journal des messages réellement écrits : `expected.ngap_messages` et `expected.nas_messages`.
 
