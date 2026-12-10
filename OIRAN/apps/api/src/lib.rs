@@ -6744,7 +6744,15 @@ fn cached_journey_index_with(
 /// `/sessions/filter` après une publication. L'appelant tient toujours la
 /// garde lourde exclusive : tant que le préchauffage n'est pas terminé, les
 /// routes reçoivent un 503 explicite et ne voient jamais un cache partiel.
+#[cfg(test)]
+thread_local! {
+    /// 2.66.4-r1 — phases tracées par le préchauffage, dans l'ordre (garde).
+    static PREWARM_PHASES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn trace_session_filter_prewarm_rss(trigger: &str, phase: &str) {
+    #[cfg(test)]
+    PREWARM_PHASES.with(|phases| phases.borrow_mut().push(phase.to_owned()));
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
     let proc_kb = |name: &str| {
         status
@@ -33028,6 +33036,38 @@ mod tests {
         assert_eq!(flows.len(), tracked, "N6 flows in the session");
         assert_eq!(flows, published, "the very flows the decoder published");
         assert_eq!(edges, flows, "one n6-flow-pfcp edge per flow");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.66.4-r1 (cœur OIRAN-POLARIS #14 7591424937 ; garde M CLAUDE1
+    /// 7591927857) — le préchauffage trace la mémoire après chacune de ses
+    /// phases, dans l'ordre. Avant : rien entre le relâchement du tas et la
+    /// fin, et l'OOM de 15:04:06Z ne désignait aucune phase.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prewarm_traces_memory_after_each_phase_2_66_4() {
+        let (state, _dataset, root, _expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        tokio::task::spawn_blocking(move || {
+            PREWARM_PHASES.with(|phases| phases.borrow_mut().clear());
+            let _gate = state.inner.capture_manager.heavy_memory_try_enter_exclusive().unwrap();
+            prewarm_session_filter_caches_locked(&state, "publication");
+            let phases = PREWARM_PHASES.with(|phases| phases.borrow().clone());
+            assert_eq!(
+                phases,
+                [
+                    "before_heap_release",
+                    "after_heap_release",
+                    "after_filter_index",
+                    "after_journey_index",
+                    "after_list_rows",
+                    "after_generation_swap",
+                    "after_catalog",
+                    "after_packet_index",
+                    "after_prewarm",
+                ]
+            );
+        })
+        .await
+        .unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
