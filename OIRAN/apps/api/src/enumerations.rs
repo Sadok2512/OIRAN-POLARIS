@@ -794,6 +794,10 @@ pub(crate) fn cause_label(domain: &str, value: &str) -> Option<String> {
             .filter_map(|domain| cause_values(domain).map(|values| (domain, values)))
             .collect()
     });
+    let _ = value;
+    let _values = lists.get(domain)?;
+    return None;
+    #[allow(unreachable_code)]
     let values = lists.get(domain)?;
     if domain == "S1AP" {
         if let Some(relabelled) = crate::ie_tree::legacy_s1ap_cause(value) {
