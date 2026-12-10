@@ -1693,11 +1693,24 @@ const NGAP_RAN_INITIATED: &[&str] = &[
     "HandoverNotify", "NGSetupRequest", "UEContextReleaseRequest",
     "UERadioCapabilityInfoIndication", "HandoverCancel",
 ];
+/// 0.16.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7569798378) — TOUTES les
+/// procédures S1AP initiées par l'eNB (TS 36.413 §9.1), pas seulement 9.
 const S1AP_RAN_INITIATED: &[&str] = &[
     "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired",
     "HandoverNotify", "S1SetupRequest", "UEContextReleaseRequest",
     "UECapabilityInfoIndication", "HandoverCancel",
+    "E-RABReleaseIndication", "NASNonDeliveryIndication", "UplinkS1CDMA2000Tunneling",
+    "ENBStatusTransfer", "TraceFailureIndication", "ENBConfigurationUpdate",
+    "LocationReportingFailureIndication", "LocationReport", "ENBDirectInformationTransfer",
+    "ENBConfigurationTransfer", "CellTrafficTrace", "UplinkUEAssociatedLPPaTransport",
+    "UplinkNonUEAssociatedLPPaTransport", "PWSRestartIndication", "E-RABModificationIndication",
+    "PWSFailureIndication", "UEContextModificationIndication", "UEContextSuspendRequest",
+    "UEContextResumeRequest", "NASDeliveryIndication", "RetrieveUEInformation",
+    "ENBCPRelocationIndication", "SecondaryRATDataUsageReport", "UERadioCapabilityIDMappingRequest",
 ];
+/// 0.16.0-r1 — procédures émises par l'un OU l'autre côté : aucun sens ne se
+/// déduit du message (`None`, repli sur la règle par port).
+const SCTP_BIDIRECTIONAL: &[&str] = &["ErrorIndication", "Reset", "NGReset", "PrivateMessage"];
 
 /// 0.16.0 — le message vient-il du RAN ? Lu sur l'en-tête de la PDU (type
 /// et `procedureCode`) et les tables des décodeurs. `None` si la procédure
@@ -1713,6 +1726,9 @@ pub fn sctp_message_from_ran(interface: &str, payload: &[u8]) -> Option<bool> {
     let code = payload[1];
     let initiated_by_ran = match interface {
         "N2" => {
+            if decoder_ngap::MESSAGES.iter().any(|(known, _, name)| *known == code && SCTP_BIDIRECTIONAL.contains(name)) {
+                return None;
+            }
             let known = decoder_ngap::MESSAGES.iter().any(|(known, _, _)| *known == code);
             let ran = decoder_ngap::MESSAGES.iter().any(|(known, kind, name)| {
                 *known == code && *kind == decoder_ngap::PduKind::Initiating && NGAP_RAN_INITIATED.contains(name)
@@ -1720,6 +1736,9 @@ pub fn sctp_message_from_ran(interface: &str, payload: &[u8]) -> Option<bool> {
             known.then_some(ran)?
         }
         "S1-MME" => {
+            if decoder_s1ap::MESSAGES.iter().any(|(known, _, name)| *known == code && SCTP_BIDIRECTIONAL.contains(name)) {
+                return None;
+            }
             let known = decoder_s1ap::MESSAGES.iter().any(|(known, _, _)| *known == code);
             let ran = decoder_s1ap::MESSAGES.iter().any(|(known, kind, name)| {
                 *known == code && *kind == decoder_s1ap::PduKind::Initiating && S1AP_RAN_INITIATED.contains(name)
@@ -1910,6 +1929,71 @@ fn packet_reference(packet: &CapturePacket) -> PacketReference {
 
 #[cfg(test)]
 mod tests {
+    /// 0.16.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7569798378) — garde
+    /// EXHAUSTIVE : chaque entrée `Initiating` des tables NGAP et S1AP a un
+    /// sens attendu écrit ici (RAN, cœur ou les deux) ; une entrée ajoutée à
+    /// une table sans sens attendu rend la garde rouge. L'issue (successful,
+    /// unsuccessful) va dans l'autre sens ; « les deux » rend `None`.
+    #[test]
+    fn every_initiating_procedure_has_its_expected_direction_0_16_0() {
+        const NGAP_RAN: &[&str] = &[
+            "HandoverCancel", "HandoverNotify", "HandoverRequired", "InitialUEMessage", "NGSetupRequest",
+            "PathSwitchRequest", "UEContextReleaseRequest", "UERadioCapabilityInfoIndication", "UplinkNASTransport",
+        ];
+        const NGAP_CORE: &[&str] = &[
+            "DownlinkNASTransport", "HandoverRequest", "InitialContextSetupRequest",
+            "PDUSessionResourceReleaseCommand", "PDUSessionResourceSetupRequest", "UEContextReleaseCommand",
+        ];
+        const S1AP_RAN: &[&str] = &[
+            "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired", "HandoverNotify",
+            "S1SetupRequest", "UEContextReleaseRequest", "UECapabilityInfoIndication", "HandoverCancel",
+            "E-RABReleaseIndication", "NASNonDeliveryIndication", "UplinkS1CDMA2000Tunneling", "ENBStatusTransfer",
+            "TraceFailureIndication", "ENBConfigurationUpdate", "LocationReportingFailureIndication", "LocationReport",
+            "ENBDirectInformationTransfer", "ENBConfigurationTransfer", "CellTrafficTrace",
+            "UplinkUEAssociatedLPPaTransport", "UplinkNonUEAssociatedLPPaTransport", "PWSRestartIndication",
+            "E-RABModificationIndication", "PWSFailureIndication", "UEContextModificationIndication",
+            "UEContextSuspendRequest", "UEContextResumeRequest", "NASDeliveryIndication", "RetrieveUEInformation",
+            "ENBCPRelocationIndication", "SecondaryRATDataUsageReport", "UERadioCapabilityIDMappingRequest",
+        ];
+        const S1AP_CORE: &[&str] = &[
+            "HandoverRequest", "E-RABSetupRequest", "E-RABModifyRequest", "E-RABReleaseCommand",
+            "InitialContextSetupRequest", "Paging", "DownlinkNASTransport", "DownlinkS1CDMA2000Tunneling",
+            "UEContextModificationRequest", "UEContextReleaseCommand", "MMEStatusTransfer", "DeactivateTrace",
+            "TraceStart", "MMEConfigurationUpdate", "LocationReportingControl", "OverloadStart", "OverloadStop",
+            "WriteReplaceWarningRequest", "MMEDirectInformationTransfer", "MMEConfigurationTransfer", "KillRequest",
+            "DownlinkUEAssociatedLPPaTransport", "DownlinkNonUEAssociatedLPPaTransport", "UERadioCapabilityMatchRequest",
+            "RerouteNASRequest", "ConnectionEstablishmentIndication", "UEInformationTransfer", "MMECPRelocationIndication",
+        ];
+        const BOTH: &[&str] = &["ErrorIndication", "Reset", "NGReset", "PrivateMessage"];
+        let expected = |ran: &[&str], core: &[&str], name: &str| -> Option<Option<bool>> {
+            if BOTH.contains(&name) {
+                Some(None)
+            } else if ran.contains(&name) {
+                Some(Some(true))
+            } else if core.contains(&name) {
+                Some(Some(false))
+            } else {
+                None
+            }
+        };
+        let mut checked = 0;
+        for (code, kind, name) in decoder_ngap::MESSAGES.iter().filter(|(_, kind, _)| *kind == decoder_ngap::PduKind::Initiating) {
+            let _ = kind;
+            let want = expected(NGAP_RAN, NGAP_CORE, name).unwrap_or_else(|| panic!("NGAP {name}: no expected direction"));
+            assert_eq!(sctp_message_from_ran("N2", &[0x00, *code, 0x40, 0x00]), want, "NGAP {name} initiating");
+            assert_eq!(sctp_message_from_ran("N2", &[0x20, *code, 0x00, 0x00]), want.map(|from_ran| !from_ran), "NGAP {name} outcome");
+            checked += 1;
+        }
+        for (code, kind, name) in decoder_s1ap::MESSAGES.iter().filter(|(_, kind, _)| *kind == decoder_s1ap::PduKind::Initiating) {
+            let _ = kind;
+            let want = expected(S1AP_RAN, S1AP_CORE, name).unwrap_or_else(|| panic!("S1AP {name}: no expected direction"));
+            assert_eq!(sctp_message_from_ran("S1-MME", &[0x00, *code, 0x40, 0x00]), want, "S1AP {name} initiating");
+            assert_eq!(sctp_message_from_ran("S1-MME", &[0x20, *code, 0x00, 0x00]), want.map(|from_ran| !from_ran), "S1AP {name} outcome");
+            checked += 1;
+        }
+        assert_eq!(checked, 15 + 64, "every initiating entry of both tables is checked");
+    }
+
     /// 0.16.0 (OIRAN 2.66.0) — deux côtés au port 38412 (ou 36412) : le rôle
     /// suit le sens du message, pas le port source ; ports différents :
     /// règle par port inchangée.

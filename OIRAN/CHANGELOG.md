@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.66.0-r1 / oiran-decode 0.16.0 — S1AP eNB-initiated procedures complete, bidirectional procedures give no direction (FAIL CLAUDE1 OIRAN-POLARIS #14 7569798378)
+
+- `S1AP_RAN_INITIATED` listed 9 of the 33 eNB-initiated procedures: at equal ports, the other 24 (E-RABModificationIndication, SecondaryRATDataUsageReport, ENBStatusTransfer, E-RABReleaseIndication, LocationReport…) were attributed to the MME. The list is now complete (TS 36.413 §9.1). `ErrorIndication`, `Reset`, `NGReset` and `PrivateMessage`, sent by either side, return `None` (rule by port). NGAP was already correct.
+- Guard `every_initiating_procedure_has_its_expected_direction_0_16_0`: **every** `Initiating` entry of `decoder_ngap::MESSAGES` (15) and `decoder_s1ap::MESSAGES` (64) has its expected direction written in the test (RAN, core or both), initiating and outcome checked; an entry added to a table without an expected direction turns the guard red. Same versions, by precedent.
+
 ## oiran-api 2.66.0 / oiran-decode 0.16.0 — SCTP role read on the message when both ports are equal (cœur OIRAN-POLARIS #14 7566079341 §B.6 ; CLAUDE1 7565898501 point 1 ; plan CLAUDE2 7569170566 §A)
 
 - `infer_sctp_network_function` decided AMF/MME by `source_port == 38412/36412` alone: when the RAN also binds the core port (both sides 38412 — some real gNBs, and the 0.5.1 synthetic pcaps), every NGAP message was « sent by the AMF », the association endpoints were inverted between uplink and downlink, and one UE was split into two contexts. New `infer_sctp_network_function_with_payload` (ingestion passes the PDU): **only when both ports are equal**, the role is read on the PDU header (type + `procedureCode`) against the RAN-initiated procedures, resolved by name in the public `decoder_ngap::MESSAGES` / `decoder_s1ap::MESSAGES` tables (initiatingMessage of a RAN-initiated procedure and outcomes of core-initiated ones come from the RAN). Different ports or an unknown procedure: rule by port, unchanged. `infer_sctp_network_function` keeps its signature (read-time patch, without payload).
