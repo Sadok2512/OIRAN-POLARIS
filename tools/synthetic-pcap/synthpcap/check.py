@@ -394,6 +394,22 @@ def _check_pfcp(payload: bytes, where: str, errors: list):
 N6_PROTOCOLS = (1, 6, 17, 50)
 
 
+# 0.7.5 — RTP sur IMS : ports média des SDP fictifs (offre 40000 + 2k,
+# réponse 42000 + 2k), RTP v2 de type 116 (a=rtpmap:116 AMR-WB/16000/1).
+RTP_MEDIA_PORTS = range(40_000, 44_000)
+RTP_PAYLOAD_TYPES = {116}
+
+
+def _check_rtp(payload: bytes, where: str, errors: list):
+    """RTP v2, sans CSRC ni extension, d'un type annoncé par le SDP fictif.
+    La charge est opaque : aucune identité ne peut y être lue."""
+    if len(payload) < 12 or payload[0] != 0x80:
+        errors.append(f'{where}: RTP header is not v2 without CSRC/extension')
+        return
+    if payload[1] & 0x7F not in RTP_PAYLOAD_TYPES:
+        errors.append(f'{where}: RTP payload type {payload[1] & 0x7F} not announced by the SDP')
+
+
 def check_pcap(data: bytes, interface: str = None) -> list:
     errors = []
     for index, frame in iter_frames(data):
@@ -436,6 +452,8 @@ def check_pcap(data: bytes, interface: str = None) -> list:
                 _check_sip(body[8:], where, errors)
             elif UDP_PORT_PFCP in (_sport, dport):
                 _check_pfcp(body[8:], where, errors)
+            elif interface == 'IMS' and dport in RTP_MEDIA_PORTS:
+                _check_rtp(body[8:], where, errors)
             else:
                 errors.append(f'{where}: UDP port {dport} not covered')
         else:

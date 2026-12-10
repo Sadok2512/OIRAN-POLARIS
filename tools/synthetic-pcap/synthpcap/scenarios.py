@@ -776,3 +776,8 @@ SCENARIOS['n6-tcp-impaired'] = tcp_impaired
 from .app_mix import app_mix  # noqa: E402
 
 SCENARIOS['n6-app-mix'] = app_mix
+
+# 0.7.5 — média RTP perturbé de façon connue (module `rtp_impaired`).
+from .rtp_impaired import rtp_impaired  # noqa: E402
+
+SCENARIOS['ims-rtp-impaired'] = rtp_impaired

@@ -99,7 +99,8 @@ class Reproducibility(unittest.TestCase):
             expected = doc['expected']
             self.assertEqual(sum(expected['ngap_messages'].values()), counts.get('N2', 0))
             self.assertEqual(expected['gtpu_packets'], counts.get('N3', 0))
-            self.assertEqual(sum(expected['sip_messages'].values()), counts.get('IMS', 0))
+            # 0.7.5 — IMS porte le SIP et, pour `ims-rtp-impaired`, le média RTP.
+            self.assertEqual(sum(expected['sip_messages'].values()) + expected.get('rtp_packets', 0), counts.get('IMS', 0))
             self.assertEqual(sum(expected['s1ap_messages'].values()), counts.get('S1-MME', 0))
             self.assertEqual(sum(expected['gtpv2_messages'].values()), counts.get('S11', 0))
 
@@ -697,6 +698,46 @@ def _ngap_nas_causes():
 NGAP_NAS_CAUSES = _ngap_nas_causes()
 
 
+class RtpImpaired(unittest.TestCase):
+    """0.7.5 — `ims-rtp-impaired` (cœur 7598261662 point 5)."""
+
+    def test_each_family_gives_its_exact_loss_and_jitter(self):
+        from synthpcap import rtp_impaired as R
+        files, doc = generate.generate('ims-rtp-impaired', 7, 10)
+        self.assertEqual(check.check_pcap(files['IMS'][1], 'IMS'), [])
+        flows = doc['expected']['rtp']['flows']
+        self.assertEqual(len(flows), 10)
+        impaired = {f['family']: f for f in flows if f['direction'] == 'caller_to_callee'}
+        self.assertEqual(set(impaired), set(R.FAMILIES))
+        for flow in flows:
+            self.assertEqual((flow['codec_payload_type'], flow['jitter_clock_rate_hz']), (116, 16_000))
+            self.assertEqual(flow['sent'], R.PACKETS_PER_FLOW)
+        for flow in (f for f in flows if f['family'] == 'clean'):
+            self.assertEqual((flow['packets'], flow['loss_count'], flow['jitter_ns']), (250, 0, 0))
+        self.assertEqual((impaired['loss']['packets'], impaired['loss']['loss_count']), (242, 8))
+        self.assertEqual(impaired['loss']['jitter_ns'], 0)
+        self.assertEqual((impaired['reorder']['loss_count'], impaired['reorder']['loss_apparent']), (0, 0))
+        self.assertGreater(impaired['reorder']['jitter_ns'], 0)
+        self.assertEqual(impaired['jitter']['jitter_rtp_ticks'], 112)
+        self.assertEqual(impaired['jitter']['jitter_ns'], 7_000_000)
+        self.assertEqual((impaired['loss_jitter']['loss_count'], impaired['loss_jitter']['packets']), (8, 242))
+
+    def test_model_follows_the_decoder_sequence_rules(self):
+        """Mêmes règles que `decoder-rtp` (RFC 3550 annexe A.1) : passage par
+        0xFFFF, désordre, saut isolé hors de la suite, reprise confirmée."""
+        from synthpcap.rtp_impaired import expected_flow
+        flow = lambda seqs: expected_flow([(i * 20_000, s, i * 320) for i, s in enumerate(seqs)])
+        self.assertEqual((flow([65534, 65535, 0, 1])['expected_packets'], flow([65534, 65535, 0, 1])['loss_count']), (4, 0))
+        self.assertEqual(flow([1, 2, 4, 3, 5])['loss_count'], 0)
+        self.assertEqual(flow([1, 2, 5])['loss_count'], 2)
+        isolated = flow([1, 2, 3, 40000, 4, 5])
+        self.assertEqual((isolated['packets'], isolated['expected_packets'], isolated['loss_count']), (6, 5, 0))
+        resumed = flow([1, 2, 3, 40000, 40001, 40002])
+        self.assertEqual((resumed['expected_packets'], resumed['loss_count']), (6, 0))
+        # Gigue : écart signé, moyenne /16 tronquée vers zéro (Rust).
+        self.assertEqual(expected_flow([(0, 1, 0), (30_000, 2, 320)])['jitter_rtp_ticks'], 10)
+
+
 @unittest.skipIf(shutil.which('tshark') is None, 'tshark absent : oracle indépendant non exécuté')
 class TsharkOracle(unittest.TestCase):
     def _fields(self, path, *fields, display_filter=None):
@@ -710,6 +751,44 @@ class TsharkOracle(unittest.TestCase):
             cmd += ['-Y', display_filter]
         out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
         return [line.split('\t') for line in out.splitlines()]
+
+    def test_tshark_reads_rtp_flows_as_the_manifest_says(self):
+        """0.7.5 — tshark lit chaque flux RTP de `ims-rtp-impaired` (via le SDP) :
+        paquets et pertes égaux au manifeste ; gigue RFC 3550 recalculée en
+        flottant depuis ses champs, égale au modèle à 0,1 ms près hors désordre
+        (le décodeur tronque ses divisions : écart déclaré pour `reorder`)."""
+        tmp = tempfile.mkdtemp()
+        try:
+            files, doc = generate.generate('ims-rtp-impaired', 7, 10)
+            path = os.path.join(tmp, 'IMS.pcap')
+            with open(path, 'wb') as handle:
+                handle.write(files['IMS'][1])
+            out = subprocess.run(['tshark', '-r', path, '-q', '-z', 'rtp,streams'], check=True,
+                                 capture_output=True, text=True).stdout
+            streams = {}
+            for line in out.splitlines():
+                cols = line.split()
+                # Début, fin, source, port, destination, port, SSRC, charge, paquets, pertes…
+                if len(cols) > 9 and cols[7] == 'AMR-WB':
+                    streams[(int(cols[3]), int(cols[5]))] = (int(cols[8]), int(cols[9]))
+            rows = self._fields(path, 'frame.time_epoch', 'udp.srcport', 'udp.dstport', 'rtp.timestamp',
+                                display_filter='rtp')
+            packets = collections.defaultdict(list)
+            for t, sport, dport, ts in rows:
+                packets[(int(sport), int(dport))].append((float(t), int(ts)))
+            for flow in doc['expected']['rtp']['flows']:
+                key = (flow['source_port'], flow['destination_port'])
+                self.assertEqual(streams[key], (flow['packets'], flow['loss_count']), key)
+                jitter, previous = 0.0, None
+                for t, ts in packets[key]:
+                    if previous:
+                        d = (t - previous[0]) * 16_000 - (ts - previous[1])
+                        jitter += (abs(d) - jitter) / 16
+                    previous = (t, ts)
+                if flow['family'] != 'reorder':
+                    self.assertLess(abs(jitter / 16 - flow['jitter_ns'] / 1e6), 0.1, flow)
+        finally:
+            shutil.rmtree(tmp)
 
     def test_tshark_counts_equal_manifest(self):
         tmp = tempfile.mkdtemp()

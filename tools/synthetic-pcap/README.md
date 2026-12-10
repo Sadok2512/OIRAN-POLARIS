@@ -61,6 +61,10 @@ Une même graine produit toujours le même SHA-256.
 
 Les durées suivent la définition de l'API (`setup_ms`, de Request à Accept). Le manifeste est calculé par le même script, à partir du journal des messages réellement écrits : `expected.ngap_messages` et `expected.nas_messages`.
 
+## Média RTP perturbé (0.7.5)
+
+`ims-rtp-impaired` reprend `ims-register-call` et ajoute 5 s de RTP AMR-WB dans chaque sens de chaque appel, entre les ports des SDP. Le sens appelant -> appelé porte une perturbation connue (`clean`, `loss`, `reorder`, `jitter`, `loss_jitter`, une par appel). `expected.rtp.flows` donne, par flux, ce que `decoder-rtp` doit publier : paquets, pertes (`loss_count`, `loss_apparent`) et gigue (`jitter_ns`, RFC 3550, calculée comme le décodeur).
+
 ## Rattachement N6 (0.7.4)
 
 `n6-tcp-impaired` et `n6-app-mix` écrivent aussi `N4.pcap` (PFCP : UE IP Address dans le PDI, Created PDR dont la F-TEID égale la F-TEID UL de la NGAP) et `N6.pcap` (le trafic interne de N3, en IP nue), pour que l'Analyzer rattache les flux N6 à la session (N2 <-> N4 par tunnel, N4 <-> N6 par adresse UE).

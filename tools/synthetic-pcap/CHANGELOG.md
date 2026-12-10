@@ -1,5 +1,13 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.5 — `ims-rtp-impaired` : média RTP perturbé de façon connue (cœur OIRAN-POLARIS #14 7598261662, point 5)
+
+- **Scénario `ims-rtp-impaired`** (module `synthpcap/rtp_impaired.py`) : comme `ims-register-call` (session PDU IMS, REGISTER, appel AMR-WB par le P-CSCF), puis **5 s de RTP dans chaque sens** (250 paquets, 20 ms, type 116, horloge 16 kHz), entre les adresses et ports des SDP de l'offre (40000 + 2k) et de la réponse (42000 + 2k). Sens appelant -> appelé perturbé, sens retour propre. Une famille par appel, dans l'ordre : `clean`, `loss` (8 paquets jamais émis), `reorder` (5 paires : i+1 arrive au créneau de i), `jitter` (retard d'arrivée cyclique 0/7/2/11/4/9 ms, ordre conservé), `loss_jitter`.
+- **Manifeste `expected.rtp.flows`** : par flux, `packets`, `expected_packets`, `loss_count`, `loss_apparent`, `jitter_rtp_ticks`, `jitter_ns`, `jitter_clock_rate_hz`, `codec_payload_type`. Valeurs calculées par `expected_flow`, qui reproduit `decoder-rtp` (`SequenceTracker::observe`, `observe_rtp`, `finish` : RFC 3550 annexe A.1 et §6.4.1 en ticks, divisions tronquées vers zéro). `VOX-007` et `VOX-008` restent `null` (non décodé au catalogue).
+- **Contrôle (`--check`)** : sur IMS, l'UDP des ports média 40000-43999 doit être du RTP v2 de type 116 (charge opaque).
+- **Gardes** : `RtpImpaired` (valeurs exactes par famille ; règles de suite du décodeur : passage par 0xFFFF, désordre, saut isolé, reprise). **Oracle tshark** : paquets et pertes de `-z rtp,streams` égaux au manifeste pour chaque flux ; gigue RFC 3550 recalculée en flottant depuis les champs tshark, égale au modèle à 0,1 ms près, sauf `reorder` (la troncature entière du décodeur freine la décroissance : 1,375 ms contre 0,885 ms en flottant, écart déclaré).
+- **Recette** : `expected_report.py` et `recette/attendus-0.7.4.md` (branche `recette/synthetic-0.7.4-expected`) restent valables ; la sortie 0.7.5 ajoute ce scénario.
+
 ## 0.7.4 — N4 (PFCP) et N6 (IP nue) : chemin de rattachement des flux N6 (demande CLAUDE2 OIRAN-POLARIS #14 7587180628 (c), cœur 7587139142)
 
 - **`n6-tcp-impaired` et `n6-app-mix` écrivent aussi `N4.pcap` et `N6.pcap`** ; `N2.pcap` et `N3.pcap` ne changent pas (même SHA-256 qu'en 0.7.3).
