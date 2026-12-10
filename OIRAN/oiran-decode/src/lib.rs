@@ -1703,7 +1703,7 @@ const S1AP_RAN_INITIATED: &[&str] = &[
     "ENBStatusTransfer", "TraceFailureIndication", "ENBConfigurationUpdate",
     "LocationReportingFailureIndication", "LocationReport", "ENBDirectInformationTransfer",
     "ENBConfigurationTransfer", "CellTrafficTrace", "UplinkUEAssociatedLPPaTransport",
-    "UplinkNonUEAssociatedLPPaTransport", "PWSRestartIndication", "E-RABModificationIndication",
+    "UplinkNonUEAssociatedLPPaTransport", "PWSRestartIndication",
     "PWSFailureIndication", "UEContextModificationIndication", "UEContextSuspendRequest",
     "UEContextResumeRequest", "NASDeliveryIndication", "RetrieveUEInformation",
     "ENBCPRelocationIndication", "SecondaryRATDataUsageReport", "UERadioCapabilityIDMappingRequest",
