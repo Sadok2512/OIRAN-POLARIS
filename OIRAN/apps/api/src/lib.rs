@@ -33063,6 +33063,7 @@ mod tests {
                     "after_catalog",
                     "after_packet_index",
                     "after_prewarm",
+                    "after_prewarm_heap_release",
                 ]
             );
         })
