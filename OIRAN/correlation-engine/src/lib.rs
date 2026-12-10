@@ -476,6 +476,7 @@ fn n6_flow_edges_from_events(
         .filter(|(_, values)| !values.is_empty())
         .collect();
     let mut edges = Vec::new();
+    let mut anchors: BTreeMap<String, &EventRecord> = BTreeMap::new();
     for (flow, ue_ip) in &flows {
         // 0.8.1 (revue CLAUDE1 #13 7414701323 §1) — borne temporelle : une IP
         // d'UE est réattribuée après la fin d'une session. Seuls les PFCP
@@ -536,6 +537,47 @@ fn n6_flow_edges_from_events(
             "The UE IP pseudonym match binds the N6 flow to the N4 PFCP session on the same UE allocation; it assumes no NAT on the UPF".into(),
         ];
         edges.push(found);
+        anchors.insert(chosen.event_id.clone(), chosen);
+    }
+    // 0.8.2 (Analyzer 2.66.4, cœur OIRAN-POLARIS #14 7588991701 §2) — le flux
+    // est rattaché à la Session Establishment REQUEST (seule porteuse de
+    // l'adresse UE), alors que la session N2 n'atteint le PFCP que par la
+    // RESPONSE (`ngap-pfcp-exact-tunnel`, F-TEID du Created PDR) ; la Request
+    // n'y entrait qu'après l'extension par les arêtes
+    // (`expand_pfcp_session_members`), trop tard pour suivre les arêtes N6.
+    // Une arête relie donc la Request ancre à SA Response : même capture,
+    // même `pfcp_sequence`, extrémités inversées, Response unique ; aucune
+    // arête sinon.
+    for request in anchors.values() {
+        let Some(sequence) = request.first_identifier("pfcp_sequence") else {
+            continue;
+        };
+        let responses: Vec<&EventRecord> = events
+            .iter()
+            .filter(|e| {
+                e.interface == "N4"
+                    && protocol_is(e, "PFCP")
+                    && e.capture_id == request.capture_id
+                    && e.message_name.contains("Session Establishment Response")
+                    && e.first_identifier("pfcp_sequence") == Some(sequence)
+                    && e.source_address == request.destination_address
+                    && e.destination_address == request.source_address
+            })
+            .collect();
+        if let [response] = responses.as_slice() {
+            let mut found = edge(
+                request,
+                response,
+                vec![format!("pfcp_sequence={sequence}")],
+                "n6-flow-pfcp-establishment-transaction",
+                "EXACT",
+                "The PFCP Session Establishment Request anchoring an N6 flow and its unique Response of the same transaction",
+            );
+            found.rule_version = E2E_EVIDENCE_RULE_VERSION.into();
+            found.evidence_type = "EXACT_TRANSACTION_MATCH".into();
+            found.scope = "pfcp-transaction".into();
+            edges.push(found);
+        }
     }
     edges
 }
@@ -3950,6 +3992,39 @@ mod tests {
         assert!(discovery.pdu_sessions.is_empty());
         assert!(discovery.pfcp_sessions.is_empty());
         assert!(discovery.gtpu_tunnels.is_empty());
+    }
+
+    /// 0.8.2 (Analyzer 2.66.4) — la Session Establishment Request qui ancre
+    /// un flux N6 est reliée à SA Response (même capture, même séquence,
+    /// extrémités inversées) ; aucune arête si la Response manque ou si deux
+    /// candidates existent, ni pour une Request qui n'ancre aucun flux.
+    #[test]
+    fn an_anchoring_pfcp_request_reaches_its_response_0_8_2() {
+        let ue = "psn-0123456789abcdef0123456789abcdef";
+        let flow = e("flow", "N6", "N6-FLOW", "Traffic flow", 9, &[("ue_ip", ue)], json!([]));
+        let request = e("req", "N4", "PFCP", "PFCP Session Establishment Request", 1, &[("ue_ip", ue), ("pfcp_sequence", "7")], json!([]));
+        let response = |id: &str, sequence: &str| {
+            let mut event = e(id, "N4", "PFCP", "PFCP Session Establishment Response", 2, &[("pfcp_sequence", sequence)], json!([]));
+            std::mem::swap(&mut event.source_address, &mut event.destination_address);
+            event
+        };
+        let transaction = |events: &[EventRecord]| {
+            correlate_cross_interface_evidence(events)
+                .into_iter()
+                .filter(|edge| edge.rule_id == "n6-flow-pfcp-establishment-transaction")
+                .map(|edge| (edge.source_event_id, edge.target_event_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            transaction(&[flow.clone(), request.clone(), response("resp", "7")]),
+            vec![("req".to_owned(), "resp".to_owned())]
+        );
+        assert!(transaction(&[flow.clone(), request.clone(), response("resp", "8")]).is_empty(), "other sequence");
+        assert!(
+            transaction(&[flow.clone(), request.clone(), response("a", "7"), response("b", "7")]).is_empty(),
+            "two candidate responses"
+        );
+        assert!(transaction(&[request, response("resp", "7")]).is_empty(), "no N6 flow anchored");
     }
 
     /// 0.8.1 (revue CLAUDE1 #13 7414701323 §1) — une IP d'UE réattribuée :
