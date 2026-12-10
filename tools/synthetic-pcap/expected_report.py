@@ -28,6 +28,29 @@ TRP_NAMES = {
 }
 
 
+# Sessions LTE attendues selon la version de l'Analyzer (le manifeste ne les
+# prédit pas : `analyzer_sessions` = null). Avant 2.66.6, chaque handover coupe
+# la session (contexte par `enb_ue_s1ap_id`) ; à partir de 2.66.6, l'arête
+# `lte-handover-continuity` en fait une seule session par UE (cœur
+# OIRAN-POLARIS #14 7598701347, diagnostic CLAUDE2 7598632866 / 7598638832).
+LTE_SESSIONS_BY_VERSION = {
+    '4g-attach-ho-detach': {'before_2_66_6': 4, 'from_2_66_6': 1},
+    '4g-x2-path-switch': {'before_2_66_6': 3, 'from_2_66_6': 1},
+}
+
+
+def expected_sessions(manifest) -> str:
+    """Attendu de la colonne « Sessions » : le manifeste, sinon la règle par version."""
+    sessions = manifest['expected'].get('analyzer_sessions')
+    if sessions is not None:
+        return fmt(sessions)
+    rule = LTE_SESSIONS_BY_VERSION.get(manifest['scenario_id'])
+    if rule:
+        ues = manifest['expected']['ue_count']
+        return f'{rule["from_2_66_6"] * ues} (Analyzer 2.66.6 et plus) ; {rule["before_2_66_6"] * ues} avant'
+    return '— (non prédit)'
+
+
 def fmt(value):
     if value is None:
         return '`null`'
@@ -49,9 +72,8 @@ def scenario(manifest):
     out.append(f'Technologie : {manifest.get("technology", "—")} · UE : {e.get("ue_count", "—")} · '
                f'graine : {manifest.get("seed")} · générateur {manifest.get("generator_version")}')
     out.append('')
-    sessions = e.get('analyzer_sessions')
     out += table(['Sessions', 'Attendu', 'Obtenu'],
-                 [['nombre de sessions (`POST /datasets/synthetic`)', fmt(sessions) if sessions is not None else '— (non prédit)', '']])
+                 [['nombre de sessions (`POST /datasets/synthetic`)', expected_sessions(manifest), '']])
     out.append('')
     procedures = e.get('procedures') or {}
     if procedures:
@@ -117,9 +139,7 @@ def main(root):
                'Les attendus sont recopiés des manifestes, sans recalcul. '
                'La colonne « Obtenu » se remplit depuis l\'Analyzer, un dataset à la fois.')
     out.append('')
-    rows = [[m['scenario_id'], m.get('technology', '—'),
-             fmt(m['expected'].get('analyzer_sessions')) if m['expected'].get('analyzer_sessions') is not None else '—', '']
-            for m in manifests]
+    rows = [[m['scenario_id'], m.get('technology', '—'), expected_sessions(m), ''] for m in manifests]
     out += table(['Scénario', 'Technologie', 'Sessions attendues', 'Sessions obtenues'], rows)
     out.append('')
     for manifest in manifests:

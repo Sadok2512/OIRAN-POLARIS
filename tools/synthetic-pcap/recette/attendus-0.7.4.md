@@ -4,13 +4,13 @@ Générateur 0.7.4 · 18 scénarios. Les attendus sont recopiés des manifestes,
 
 | Scénario | Technologie | Sessions attendues | Sessions obtenues |
 |---|---|---|---|
-| 4g-attach-ho-detach | LTE | — |  |
-| 4g-attach-reject-after-service-request | LTE | — |  |
-| 4g-attach-reject | LTE | — |  |
-| 4g-create-session-crossed | LTE | — |  |
-| 4g-detach | LTE | — |  |
-| 4g-erab-setup-failure | LTE | — |  |
-| 4g-x2-path-switch | LTE | — |  |
+| 4g-attach-ho-detach | LTE | 10 (Analyzer 2.66.6 et plus) ; 40 avant |  |
+| 4g-attach-reject-after-service-request | LTE | — (non prédit) |  |
+| 4g-attach-reject | LTE | — (non prédit) |  |
+| 4g-create-session-crossed | LTE | — (non prédit) |  |
+| 4g-detach | LTE | — (non prédit) |  |
+| 4g-erab-setup-failure | LTE | — (non prédit) |  |
+| 4g-x2-path-switch | LTE | 10 (Analyzer 2.66.6 et plus) ; 30 avant |  |
 | 5g-deregistration | 5G_SA | 10 |  |
 | 5g-failures | 5G_SA | 4 |  |
 | 5g-handover-n2 | 5G_SA | 20 |  |
@@ -29,7 +29,7 @@ Technologie : LTE · UE : 10 · graine : 1 · générateur 0.7.4
 
 | Sessions | Attendu | Obtenu |
 |---|---|---|
-| nombre de sessions (`POST /datasets/synthetic`) | — (non prédit) |  |
+| nombre de sessions (`POST /datasets/synthetic`) | 10 (Analyzer 2.66.6 et plus) ; 40 avant |  |
 
 | Procédure (générateur) | Occurrences attendues | Obtenu |
 |---|---|---|
@@ -188,7 +188,7 @@ Technologie : LTE · UE : 10 · graine : 1 · générateur 0.7.4
 
 | Sessions | Attendu | Obtenu |
 |---|---|---|
-| nombre de sessions (`POST /datasets/synthetic`) | — (non prédit) |  |
+| nombre de sessions (`POST /datasets/synthetic`) | 10 (Analyzer 2.66.6 et plus) ; 30 avant |  |
 
 | Procédure (générateur) | Occurrences attendues | Obtenu |
 |---|---|---|
