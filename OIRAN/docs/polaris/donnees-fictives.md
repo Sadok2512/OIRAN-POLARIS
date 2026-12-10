@@ -2,7 +2,7 @@
 
 Les données fictives servent à **tester ce que le lab ne produit pas**, ou pas encore : handovers, Service Request, trafic N6, IMS, LTE et échecs. Elles sont **entièrement inventées**, marquées comme telles, et **exclues des vues réelles par défaut**.
 
-- **Versions décrites :** générateur `tools/synthetic-pcap` 0.7.2 et Analyzer 2.66.1 (commit `ad5a4e4`).
+- **Versions décrites :** générateur `tools/synthetic-pcap` 0.7.3 et Analyzer 2.66.1 (commit `ad5a4e4`).
 
 ## Le générateur
 
@@ -11,7 +11,7 @@ Les données fictives servent à **tester ce que le lab ne produit pas**, ou pas
   - **un pcap par interface** (`N2.pcap`, `N3.pcap`, `IMS.pcap`, `S1-MME.pcap`, `S11.pcap`), chaque fichier ne portant qu'une interface ;
   - le **manifeste d'attendus** `<scénario>.expected.json` (schéma `urn:oiran:synthetic-scenario-manifest:1.0.0`).
 - **Reproductible :** une même graine donne toujours les mêmes octets, donc la même empreinte SHA-256.
-- **Encodage :** NGAP et S1AP sont encodés par pycrate à partir des modules ASN.1 3GPP. Le NAS 5GS et le NAS EPS sont **en clair** (sans protection, sans clé). GTPv2-C, GTP-U, SIP et SDP sont écrits directement.
+- **Encodage :** depuis la 0.7.3, le QUIC Initial est protégé selon RFC 9001 (clés publiques dérivées du DCID, bibliothèque `cryptography`). NGAP et S1AP sont encodés par pycrate à partir des modules ASN.1 3GPP. Le NAS 5GS et le NAS EPS sont **en clair** (sans protection, sans clé). GTPv2-C, GTP-U, SIP et SDP sont écrits directement.
 - **Scénarios livrés :**
 
   | Scénario | Contenu |
@@ -23,7 +23,7 @@ Les données fictives servent à **tester ce que le lab ne produit pas**, ou pas
   | `4g-attach-ho-detach` | attach, HO X2, HO S1 et detach |
   | `5g-failures` | DNN inconnu, slice refusée, 5GMM #7 |
   | `4g-attach-reject` | EMM #7, EMM #19 avec ESM #27 |
-  | `n6-app-mix` (0.7.2) | un flux N6 par cas de classification : SNI de six catégories, SNI hors table, TLS sans SNI, HTTP en clair, DNS, NTP, QUIC, STUN et RTP, IKE, WireGuard |
+  | `n6-app-mix` (0.7.2, 0.7.3) | un flux N6 par cas de classification, chacun vers sa propre adresse : SNI de six catégories, SNI hors table, TLS sans SNI, HTTP en clair, DNS et flux sans SNI vers l'adresse qu'il donne, NTP, QUIC (Initial protégé selon RFC 9001), STUN et RTP, IKE, WireGuard, ESP |
   | `n6-tcp-impaired` (0.7.1) | sept flux TCP perturbés : pertes et retransmissions, hors ordre, ACK dupliqués, fenêtre nulle, RST, SYN sans réponse, SYN puis RST |
   | `5g-timestamps-inverted` (0.7.0) | écart 1 : Registration Accept écrite après la Request, datée avant |
   | `4g-create-session-crossed` (0.7.0) | écart 2 : deux Create Session aux réponses croisées (refus cause 78 en premier) |
