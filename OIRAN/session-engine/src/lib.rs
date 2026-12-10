@@ -676,6 +676,95 @@ pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
         }
     }
 
+    // 0.5.43 (Analyzer 2.66.3, cœur OIRAN-POLARIS #14 7585466302 §2) — the
+    // S11 Create Session Request carries the MME control F-TEID only, never
+    // the E-RAB TEID that owns its response: it stayed out of the LTE
+    // session. Same companion rule as S5-C below: once one half is uniquely
+    // owned, its other half is admitted by the exact GTPv2-C transaction
+    // (capture, sequence, procedure, endpoint pair). Structural only.
+    for event in lte.iter().copied().filter(|event| event.interface == "S11") {
+        if lte_contexts
+            .iter()
+            .any(|context| context.s11_events.iter().any(|owned| owned.event_id == event.event_id))
+        {
+            continue;
+        }
+        let owners = lte_contexts
+            .iter()
+            .enumerate()
+            .filter(|(_, context)| {
+                context
+                    .s11_events
+                    .iter()
+                    .any(|owned| same_gtpv2c_transaction(event, owned))
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if let [owner] = owners.as_slice() {
+            lte_contexts[*owner].s11_events.push(event);
+        }
+    }
+
+    // 0.5.43 — a rejected Create Session (cause ≥ 64) carries no bearer
+    // F-TEID at all: its request is admitted by the S11 control F-TEID
+    // (`f_teid`, the MME tunnel of this UE) already owned by exactly one
+    // context through an earlier transaction, then its response by the
+    // transaction rule above. Bearer F-TEIDs never take part here.
+    let control_teids = |event: &EventRecord| {
+        event
+            .identifier_values("f_teid")
+            .into_iter()
+            .filter_map(normalized_lte_teid)
+            .collect::<BTreeSet<_>>()
+    };
+    for event in lte.iter().copied().filter(|event| event.interface == "S11") {
+        if lte_contexts
+            .iter()
+            .any(|context| context.s11_events.iter().any(|owned| owned.event_id == event.event_id))
+        {
+            continue;
+        }
+        let teids = control_teids(event);
+        if teids.is_empty() {
+            continue;
+        }
+        let owners = lte_contexts
+            .iter()
+            .enumerate()
+            .filter(|(_, context)| {
+                context.s11_events.iter().any(|owned| {
+                    owned.capture_id == event.capture_id && !control_teids(owned).is_disjoint(&teids)
+                }) && within_lte_window(event, &context.s1_events)
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if let [owner] = owners.as_slice() {
+            lte_contexts[*owner].s11_events.push(event);
+        }
+    }
+    for event in lte.iter().copied().filter(|event| event.interface == "S11") {
+        if lte_contexts
+            .iter()
+            .any(|context| context.s11_events.iter().any(|owned| owned.event_id == event.event_id))
+        {
+            continue;
+        }
+        let owners = lte_contexts
+            .iter()
+            .enumerate()
+            .filter(|(_, context)| {
+                context
+                    .s11_events
+                    .iter()
+                    .any(|owned| same_gtpv2c_transaction(event, owned))
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if let [owner] = owners.as_slice() {
+            lte_contexts[*owner].s11_events.push(event);
+        }
+    }
+
     // A user-plane TEID is admitted only when the already established
     // S1/S11 chain assigns it to one context. Reused TEIDs stay unmatched.
     for event in lte
@@ -1881,8 +1970,13 @@ fn compact_publication_event(event: &mut EventRecord) {
         .retain(|(name, _)| STABLE_IDENTIFIERS.contains(&name.as_str()));
     event.identifiers.sort();
     if protocol_is_any(event, &["PFCP", "NGAP"]) {
+        let protocol = event.protocol.clone();
         if let Some(items) = event.information_elements.as_array_mut() {
             items.retain(|item| {
+                // 0.5.43 — les IE lues par le registre restent aussi.
+                if is_ledger_ie(&protocol, item) {
+                    return true;
+                }
                 let name = item
                     .get("name")
                     .and_then(Value::as_str)
@@ -1917,6 +2011,14 @@ fn compact_publication_event(event: &mut EventRecord) {
                      "aggregate_wire_bytes" | "aggregate_first_seen_ns" | "aggregate_last_seen_ns")
             ));
         }
+    } else if protocol_is(event, "N6-FLOW") {
+        // 0.5.43 — un event N6-FLOW n'a que des comptes, des durées et sa
+        // classification (aucun domaine) : tout est lu par le registre.
+    } else if is_ledger_protocol(event) {
+        let protocol = event.protocol.clone();
+        if let Some(items) = event.information_elements.as_array_mut() {
+            items.retain(|item| is_ledger_ie(&protocol, item));
+        }
     } else {
         event.information_elements = Value::Array(Vec::new());
     }
@@ -1946,6 +2048,43 @@ fn compact_publication_event(event: &mut EventRecord) {
     // both are consumed by downstream discovery/correlation.
     if let Some(source) = event.source_json.as_object_mut() {
         source.remove("schema_version");
+    }
+}
+
+/// 0.5.43 (Analyzer 2.66.3, cœur OIRAN-POLARIS #14 7585466302 §2) — les
+/// protocoles dont le registre des procédures (`procedure_kpis`) et les
+/// causes (`session_filters::extract_event_causes`) lisent des IE.
+fn is_ledger_protocol(event: &EventRecord) -> bool {
+    protocol_is_any(event, &["S1AP", "GTPv2-C"])
+        || protocol_starts_with(event, "NAS-")
+}
+
+/// 0.5.43 — une IE lue par le registre ou par les causes, gardée dans le
+/// représentant de publication (les callflows LTE, et les 5G sous le seuil
+/// en mémoire, sont construits depuis ces représentants). Liste fermée,
+/// relevée sur les lecteurs de l'Analyzer 2.66.2 :
+/// - toute cause (nom qui finit par `cause`, hors cause d'établissement RRC) ;
+/// - NGAP : listes de PDU sessions 55, 58, 71, 72, 74, 75 et 79 ;
+/// - S1AP : listes d'E-RAB 16, 24, 28, 29 et 48 ;
+/// - NAS 5GMM : le type d'enregistrement (`registration_type=`) ;
+/// - NAS EMM : le corps du Service Request court.
+fn is_ledger_ie(protocol: &str, item: &Value) -> bool {
+    let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+    let normalized = name.to_ascii_lowercase().replace([' ', '-'], "_");
+    if normalized.ends_with("cause") && !normalized.contains("establishment") {
+        return true;
+    }
+    let id = item.get("id").and_then(Value::as_u64);
+    let protocol = protocol.to_ascii_uppercase();
+    match protocol.as_str() {
+        "NGAP" => matches!(id, Some(55 | 58 | 71 | 72 | 74 | 75 | 79)),
+        "S1AP" => matches!(id, Some(16 | 24 | 28 | 29 | 48)),
+        "NAS-5GMM" | "NAS-5GS-MM" | "NAS-5GS" => item
+            .get("value")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.contains("registration_type=")),
+        "NAS-EPS-MM" => name == "EPS Service Request body",
+        _ => false,
     }
 }
 
@@ -2046,11 +2185,11 @@ fn publication_semantic_key(event: &EventRecord) -> String {
     // volume) : chaque occurrence est préservée. Avant, deux essais du même
     // UE (mêmes identifiants, mêmes adresses) partageaient une clé et le
     // second écrasait les events N2 du premier (« last observation wins »).
+    // 0.5.43 (Analyzer 2.66.3) — de même pour S1AP, le NAS EPS et les flux
+    // N6 (un event par flux, borné par `MAX_FLOWS_PER_CAPTURE`) : deux Attach
+    // Reject, ou deux flux N6 d'un UE, ne partagent plus un représentant.
     let preserve_occurrence = protocol_is(event, "NGAP")
-        || protocol_is_any(event, &["NAS-5GMM", "NAS-5GSM"])
-        || (protocol_is(event, "S1AP")
-            && (procedure.contains("initialcontextsetup")
-                || procedure.contains("erabsetup")))
+        || protocol_is_any(event, &["NAS-5GMM", "NAS-5GSM", "NAS-EPS-MM", "NAS-EPS-SM", "S1AP", "N6-FLOW"])
         || (protocol_is(event, "GTPv2-C") && procedure.contains("createsession"))
         || (protocol_is(event, "PFCP") && procedure.contains("sessionestablishment"))
         || protocol_is(event, "SBI-HTTP2");
@@ -5313,6 +5452,124 @@ mod tests {
         assert_eq!(session.start_timestamp_ns, 1_000_000_001);
         assert_eq!(session.end_timestamp_ns, 1_000_000_005);
         assert_eq!(session.duration_ns, 4);
+    }
+
+    /// 0.5.43 (Analyzer 2.66.3, cœur OIRAN-POLARIS #14 7585466302 §2) — le
+    /// représentant de publication garde les IE lues par le registre (causes,
+    /// listes NGAP 55/58/71/72/74/75/79, listes S1AP 16/24/28/29/48, type
+    /// d'enregistrement, corps du Service Request court, tout `N6-FLOW`) et
+    /// retire toujours les autres.
+    #[test]
+    fn compaction_keeps_the_ies_read_by_the_ledger_0_5_43() {
+        let with = |protocol: &str, ies: Value| {
+            let mut record = event("e", protocol, "m", &[], 1);
+            record.information_elements = ies;
+            compact_publication_event(&mut record);
+            record
+                .information_elements
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|ie| ie["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let ie = |id: u64, name: &str, value: &str| serde_json::json!({"id": id, "name": name, "value": value});
+        assert_eq!(
+            with("S1AP", serde_json::json!([
+                ie(2, "Cause", "cause_category=nas"), ie(28, "E-RABSetupListBearerSURes", "erab_id=5"),
+                ie(29, "E-RABFailedToSetupListBearerSURes", "erab_id=6"), ie(48, "E-RABFailedToSetupListCtxtSURes", "erab_id=7"),
+                ie(16, "E-RABToBeSetupListBearerSUReq", "erab_id=5"), ie(24, "E-RABToBeSetupListCtxtSUReq", "erab_id=5"),
+                ie(100, "EUTRAN-CGI", "eutran_cgi_sha256=00"), ie(134, "RRC-Establishment-Cause", "rrc_establishment_cause=3")
+            ])),
+            ["Cause", "E-RABSetupListBearerSURes", "E-RABFailedToSetupListBearerSURes", "E-RABFailedToSetupListCtxtSURes",
+             "E-RABToBeSetupListBearerSUReq", "E-RABToBeSetupListCtxtSUReq"]
+        );
+        assert_eq!(
+            with("NGAP", serde_json::json!([
+                ie(79, "PDUSessionResourceToReleaseListRelCmd", "item_0_pdu_session_id=2"), ie(15, "Cause", "cause_value=36"),
+                ie(55, "list", "pdu_session_id=1"), ie(121, "UserLocationInformation", "nr_cgi_sha256=00")
+            ])),
+            ["PDUSessionResourceToReleaseListRelCmd", "Cause", "list"]
+        );
+        assert_eq!(
+            with("NAS-5GMM", serde_json::json!([
+                {"name": "5GS registration type / ngKSI", "value": "registration_type=1,ngksi=0"},
+                {"name": "5GMM cause", "value": "62"}, {"name": "UE security capability", "value": "x"}
+            ])),
+            ["5GS registration type / ngKSI", "5GMM cause"]
+        );
+        assert_eq!(
+            with("NAS-EPS-MM", serde_json::json!([
+                {"name": "EPS Service Request body", "value": "ksi=0"}, {"name": "EMM cause", "value": "7"},
+                {"name": "EPS mobile identity", "value": "x"}
+            ])),
+            ["EPS Service Request body", "EMM cause"]
+        );
+        assert_eq!(
+            with("GTPv2-C", serde_json::json!([{"name": "Cause", "value": "cause_value=78"}, {"name": "APN", "value": "x"}])),
+            ["Cause"]
+        );
+        assert_eq!(
+            with("N6-FLOW", serde_json::json!([{"name": "ul_bytes", "value": "1"}, {"name": "tcp_rst", "value": "0"}])),
+            ["ul_bytes", "tcp_rst"]
+        );
+        assert!(with("DIAMETER", serde_json::json!([{"name": "Result-Code", "value": "2001"}])).is_empty());
+    }
+
+    /// 0.5.43 — deux occurrences S1AP, NAS EPS ou N6-FLOW identiques (mêmes
+    /// identifiants, mêmes adresses) gardent chacune leur représentant.
+    #[test]
+    fn s1ap_eps_nas_and_n6_flow_occurrences_are_kept_apart_0_5_43() {
+        for (protocol, name) in [
+            ("S1AP", "UEContextReleaseRequest"),
+            ("NAS-EPS-MM", "Attach Reject"),
+            ("NAS-EPS-SM", "PDN Connectivity Reject"),
+            ("N6-FLOW", "Traffic flow"),
+        ] {
+            let mut first = event("a", protocol, name, &[("enb_ue_s1ap_id", "1")], 1);
+            let mut second = event("b", protocol, name, &[("enb_ue_s1ap_id", "1")], 2);
+            compact_publication_event(&mut first);
+            compact_publication_event(&mut second);
+            assert_ne!(publication_semantic_key(&first), publication_semantic_key(&second), "{protocol}");
+        }
+    }
+
+    /// 0.5.43 — la Create Session Request entre dans la session LTE par sa
+    /// transaction (la réponse acceptée porte le TEID de l'E-RAB) ; une Create
+    /// Session refusée, sans aucun TEID de bearer, entre par la F-TEID de
+    /// contrôle S11 déjà détenue, puis sa réponse par la transaction.
+    #[test]
+    fn create_session_requests_and_rejections_join_the_lte_session_0_5_43() {
+        let mut s1ap = event(
+            "s1ap",
+            "S1AP",
+            "InitialContextSetupRequest",
+            &[("enb_ue_s1ap_id", "41"), ("mme_ue_s1ap_id", "7"), ("erab_teid", "0x01020304")],
+            1,
+        );
+        s1ap.interface = "S1-MME".into();
+        let s11 = |id: &str, name: &str, ids: &[(&str, &str)], packet: u64, from_mme: bool| {
+            let mut e = event(id, "GTPv2-C", name, ids, packet);
+            e.interface = "S11".into();
+            e.capture_id = "capture-s11".into();
+            let (source, destination) = if from_mme { ("192.0.2.10", "192.0.2.20") } else { ("192.0.2.20", "192.0.2.10") };
+            e.source_address = source.into();
+            e.destination_address = destination.into();
+            e
+        };
+        let events = vec![
+            s1ap,
+            s11("req-1", "CreateSessionRequest", &[("gtpv2c_sequence", "1"), ("f_teid", "0x0000aaaa")], 2, true),
+            s11("resp-1", "CreateSessionResponse", &[("gtpv2c_sequence", "1"), ("f_teid", "0x0000bbbb"), ("bearer_f_teid", "0x01020304")], 3, false),
+            s11("req-2", "CreateSessionRequest", &[("gtpv2c_sequence", "2"), ("f_teid", "0x0000aaaa")], 4, true),
+            s11("resp-2", "CreateSessionResponse", &[("gtpv2c_sequence", "2")], 5, false),
+        ];
+        let sessions = discover_lte_sessions(&events);
+        assert_eq!(sessions.len(), 1);
+        let ids: BTreeSet<&str> = sessions[0].event_ids.iter().map(String::as_str).collect();
+        for id in ["req-1", "resp-1", "req-2", "resp-2"] {
+            assert!(ids.contains(id), "{id} in {ids:?}");
+        }
     }
 
     #[test]

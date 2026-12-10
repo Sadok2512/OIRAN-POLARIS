@@ -8,7 +8,7 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
 
 ## Règles communes
 
-- **Ordre de lecture (depuis 2.66.2).** Les events d'une session sont lus dans l'ordre canonique `(capture_id, numéro du premier paquet)`. Dans un même paquet, l'ordre du callflow départage : le parent passe avant l'enfant. `timestamp_ns` ne sert qu'à dater la tentative. Une réponse datée **avant** sa requête la ferme quand même, mais **sans durée**. Un event dont l'horodatage ne se lit pas comme un entier reste **ignoré**.
+- **Ordre de lecture (depuis 2.66.2).** Les events d'une session sont lus dans l'ordre canonique `(capture_id, numéro du premier paquet)`. Entre deux captures, cet ordre suit le **nom** de la capture (ordre lexical de `capture_id`) : il suppose des noms qui croissent avec le temps. Dans un même paquet, l'ordre du callflow départage : le parent passe avant l'enfant. `timestamp_ns` ne sert qu'à dater la tentative. Une réponse datée **avant** sa requête la ferme quand même, mais **sans durée**. Un event dont l'horodatage ne se lit pas comme un entier reste **ignoré**.
 - **Appariement par identifiant (depuis 2.66.2).** Une réponse ne ferme qu'une tentative **de même clé** :
   - séquence GTPv2-C (`gtpv2c_sequence`) pour Create Session ;
   - séquence PFCP (`pfcp_sequence`) pour l'établissement et la modification PFCP ;
@@ -214,4 +214,13 @@ Ces écarts ont été relevés par le cœur dans OIRAN-POLARIS #14 7566203475, p
 6. **HO X2 :** il n'est pas compté, parce que le `PathSwitchRequest` S1AP n'ouvre rien (l. 1031-1032, 1059).
 7. **Deregistration et Detach : corrigé en Analyzer 2.64.0.** Ils sont des procédures du registre (`ProcedureKind::Deregistration`, `ProcedureKind::Detach`) : voir [Deregistration](#deregistration) et [Detach](#detach).
 8. **Release Command PDU : corrigé en 2.66.2.** Elle retire les ID de l'IE 79.
-9. **IE absentes des callflows compactés (jusqu'à la 2.66.3).** En LTE, et en 5G sous `in_memory_session_events_limit` (petits datasets, dont les fictifs), les callflows sont construits depuis les représentants de publication compactés (`session-engine` `compact_publication_event`). Ceux-ci n'ont plus d'IE S1AP ni NAS, et seulement les IE de tunnel en NGAP. Les règles des écarts 4, 5 et 8, ainsi que la clé UE S1AP, n'y trouvent donc pas leurs IE. De plus, la `CreateSessionRequest` n'est pas rattachée à la session LTE : seule la réponse y figure, et aucune tentative Create Session ne s'ouvre.
+9. **IE absentes des callflows compactés : corrigé en 2.66.3.** Le représentant de publication (`session-engine` `compact_publication_event`) garde les IE que lit le registre :
+   - toute cause ;
+   - les listes NGAP 55, 58, 71, 72, 74, 75 et 79 ;
+   - les listes S1AP 16, 24, 28, 29 et 48 ;
+   - le type d'enregistrement 5GMM ;
+   - le corps du Service Request EPS court ;
+   - toutes les IE `N6-FLOW`.
+
+   Les occurrences S1AP, NAS EPS et `N6-FLOW` ne sont plus fusionnées. La `CreateSessionRequest` entre dans la session LTE par sa transaction GTPv2-C, et une Create Session refusée y entre par la F-TEID de contrôle S11.
+10. **SIP sur les callflows compactés :** les IE SIP (`CSeq`, `Reason`) et l'identifiant `sip_call_id` ne sont pas gardés par la compaction. Les appels et les enregistrements IMS d'un petit dataset n'y sont donc pas comptés. C'est hors de la 2.66.3.

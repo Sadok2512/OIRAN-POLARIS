@@ -1,0 +1,174 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": null,
+    "causes": [
+      {
+        "count": 1,
+        "domain": "EMM",
+        "kind": "cause",
+        "value": 7
+      },
+      {
+        "count": 1,
+        "domain": "S1AP",
+        "kind": "nas",
+        "value": "unspecified"
+      }
+    ],
+    "gap": {
+      "number": 4,
+      "rule": "an Attach Reject closes the open Attach, never a Service Request"
+    },
+    "gtpu_packets": 0,
+    "gtpv2_messages": {
+      "CreateSessionRequest": 1,
+      "CreateSessionResponse": 1,
+      "ModifyBearerRequest": 1,
+      "ModifyBearerResponse": 1
+    },
+    "handover_count": {
+      "n2": 0,
+      "xn": 0
+    },
+    "ledger": {
+      "attach": {
+        "failure": 1,
+        "pending": 0,
+        "success": 1
+      },
+      "service-request-lte": {
+        "failure": 0,
+        "pending": 1,
+        "success": 0
+      }
+    },
+    "ledger_with_defect": {
+      "attach": {
+        "failure": 0,
+        "pending": 1,
+        "success": 1
+      },
+      "service-request-lte": {
+        "failure": 1,
+        "pending": 0,
+        "success": 0
+      }
+    },
+    "n6": {},
+    "nas_messages": {
+      "Activate Default EPS Bearer Context Accept": 1,
+      "Activate Default EPS Bearer Context Request": 1,
+      "Attach Accept": 1,
+      "Attach Complete": 1,
+      "Attach Reject": 1,
+      "Attach Request": 2,
+      "EPS Service Request": 1,
+      "PDN Connectivity Request": 2
+    },
+    "ngap_messages": {},
+    "procedure_groups": {
+      "E-RAB and Context": [
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse"
+      ],
+      "EPS Release": [
+        "UEContextReleaseCommand",
+        "UEContextReleaseComplete"
+      ],
+      "S1 Signalling": [
+        "DownlinkNASTransport",
+        "InitialUEMessage",
+        "S1SetupRequest",
+        "S1SetupResponse",
+        "UplinkNASTransport"
+      ],
+      "S11 Bearer Control": [
+        "CreateSessionRequest",
+        "CreateSessionResponse",
+        "ModifyBearerRequest",
+        "ModifyBearerResponse"
+      ]
+    },
+    "procedures": {
+      "attach": 2,
+      "attach_rejected": 1,
+      "default_bearer": 1,
+      "service_request_lte": 1
+    },
+    "results": {
+      "failure": 1,
+      "success": 1
+    },
+    "s1ap_messages": {
+      "DownlinkNASTransport": 1,
+      "InitialContextSetupRequest": 1,
+      "InitialContextSetupResponse": 1,
+      "InitialUEMessage": 1,
+      "S1SetupRequest": 1,
+      "S1SetupResponse": 1,
+      "UEContextReleaseCommand": 1,
+      "UEContextReleaseComplete": 1,
+      "UplinkNASTransport": 3
+    },
+    "setup_ms": {
+      "attach_setup_ms": 50,
+      "create_session_ms": 20
+    },
+    "sip_messages": {},
+    "ue_count": 1
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "S1-MME"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:02.140000Z",
+      "packet_count": 11,
+      "path": "S1-MME.pcap",
+      "sha256": "c9dca23553296ff010e9bd8590064fa40cde2fe0c2c8f74000e2bffc9919bb1f",
+      "size_bytes": 1486
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.110000Z",
+      "interfaces": [
+        "S11"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:00.195000Z",
+      "packet_count": 4,
+      "path": "S11.pcap",
+      "sha256": "b23e7f10526f215a2bf512afe738ae5fd3712004d11db8e566da12dfcfb03e21",
+      "size_bytes": 481
+    }
+  ],
+  "generator_version": "0.7.2",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "none (security header 0, null integrity)",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": null,
+    "mean_pdu_setup_ms": null,
+    "mean_registration_setup_ms": null,
+    "n6_dl_bytes": 0,
+    "n6_ul_bytes": 0,
+    "pdu_session_success_rate": 0.0,
+    "registration_success_rate": 0.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "4g-attach-reject-after-service-request",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "LTE"
+}
