@@ -3952,6 +3952,39 @@ mod tests {
         assert!(discovery.gtpu_tunnels.is_empty());
     }
 
+    /// 0.8.2 (Analyzer 2.66.4) — la Session Establishment Request qui ancre
+    /// un flux N6 est reliée à SA Response (même capture, même séquence,
+    /// extrémités inversées) ; aucune arête si la Response manque ou si deux
+    /// candidates existent, ni pour une Request qui n'ancre aucun flux.
+    #[test]
+    fn an_anchoring_pfcp_request_reaches_its_response_0_8_2() {
+        let ue = "psn-0123456789abcdef0123456789abcdef";
+        let flow = e("flow", "N6", "N6-FLOW", "Traffic flow", 9, &[("ue_ip", ue)], json!([]));
+        let request = e("req", "N4", "PFCP", "PFCP Session Establishment Request", 1, &[("ue_ip", ue), ("pfcp_sequence", "7")], json!([]));
+        let response = |id: &str, sequence: &str| {
+            let mut event = e(id, "N4", "PFCP", "PFCP Session Establishment Response", 2, &[("pfcp_sequence", sequence)], json!([]));
+            std::mem::swap(&mut event.source_address, &mut event.destination_address);
+            event
+        };
+        let transaction = |events: &[EventRecord]| {
+            correlate_cross_interface_evidence(events)
+                .into_iter()
+                .filter(|edge| edge.rule_id == "n6-flow-pfcp-establishment-transaction")
+                .map(|edge| (edge.source_event_id, edge.target_event_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            transaction(&[flow.clone(), request.clone(), response("resp", "7")]),
+            vec![("req".to_owned(), "resp".to_owned())]
+        );
+        assert!(transaction(&[flow.clone(), request.clone(), response("resp", "8")]).is_empty(), "other sequence");
+        assert!(
+            transaction(&[flow.clone(), request.clone(), response("a", "7"), response("b", "7")]).is_empty(),
+            "two candidate responses"
+        );
+        assert!(transaction(&[request, response("resp", "7")]).is_empty(), "no N6 flow anchored");
+    }
+
     /// 0.8.1 (revue CLAUDE1 #13 7414701323 §1) — une IP d'UE réattribuée :
     /// deux sessions PFCP successives de même `ue_ip`. Un flux entre les deux
     /// se rattache à la première, un flux après la seconde à la seconde seule ;

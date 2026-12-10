@@ -872,6 +872,43 @@ pub(crate) mod tests {
         assert_eq!(traffic_category_of(L4::Udp, 53), "DNS");
     }
 
+    /// 0.16.1 (Analyzer 2.66.4) — chaque flux N6 porte un identifiant
+    /// d'event déterministe (`evt-<16 hex>`), distinct d'un flux à l'autre et
+    /// stable d'une exécution à l'autre.
+    #[test]
+    fn every_n6_flow_has_its_own_deterministic_event_id_0_16_1() {
+        let run = || {
+            let key = PseudonymKey::from_bytes([0x5d; 32]);
+            let is_ue = |address: &str| address.starts_with("203.0.113.");
+            let mut aggregator = TrafficFlowAggregator::new();
+            for (index, port) in [443u16, 80, 53].into_iter().enumerate() {
+                aggregator.observe(
+                    if port == 53 { L4::Udp } else { L4::Tcp },
+                    "203.0.113.7",
+                    40000 + index as u16,
+                    "198.51.100.9",
+                    port,
+                    100,
+                    &[],
+                    &timestamp(10 + index as i64),
+                    &packet_reference(index as u64 + 1),
+                    &key,
+                    is_ue,
+                );
+            }
+            aggregator.finish("cap-n6", "N6", "0.16.1")
+        };
+        let events = run();
+        assert_eq!(events.len(), 3);
+        let ids: std::collections::BTreeSet<&str> = events.iter().map(|event| event.event_id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "distinct ids: {ids:?}");
+        for id in &ids {
+            assert!(id.starts_with("evt-") && id.len() == 20, "{id}");
+        }
+        let again: Vec<String> = run().into_iter().map(|event| event.event_id).collect();
+        assert_eq!(again, events.iter().map(|event| event.event_id.clone()).collect::<Vec<_>>());
+    }
+
     /// 0.14.0 — un flux est orienté côté UE (UL/DL), agrégé (un event par
     /// flux), rattaché par le pseudonyme de l'IP de l'UE (domaine PFCP), et
     /// aucun nom de domaine ni adresse en clair ne sort dans l'event.

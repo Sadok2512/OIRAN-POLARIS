@@ -32980,6 +32980,57 @@ mod tests {
         }
     }
 
+    /// 2.66.4 (cœur OIRAN-POLARIS #14 7588991701 §2) — `n6-app-mix` du
+    /// générateur 0.7.4 (`6963213`, N2 + N3 + N4 + N6, graine 1, 1 UE) importé
+    /// par la vraie chaîne : TOUS les flux N6 publiés entrent dans la session
+    /// par `n6-flow-pfcp-ue-ip-pseudonym-match` (puis la transaction PFCP
+    /// Request → Response, que la session N2 atteint), chacun avec son
+    /// identifiant. Avant 2.66.4 : `event_id` vide, et la Request ancre hors
+    /// de l'extension par les arêtes — 0 flux.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n6_flows_join_their_session_through_pfcp_2_66_4() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        let _ = &expected;
+        // Les flux N6 publiés par le décodeur (events du dataset).
+        let mut published = BTreeSet::new();
+        let mut pending = vec![root.join("datasets")];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+                    for line in fs::read_to_string(&path).unwrap().lines() {
+                        let event: Value = serde_json::from_str(line).unwrap();
+                        if event["protocol"] == "N6-FLOW" {
+                            published.insert(event["event_id"].as_str().unwrap().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let tracked = published.len();
+        assert!(tracked >= 10, "N6 flows published: {tracked}");
+        let mut flows = BTreeSet::new();
+        let mut edges = BTreeSet::new();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            for event in flow.events.iter().filter(|event| event.protocol == "N6-FLOW") {
+                assert!(event.event_id.starts_with("evt-"), "{:?}", event.event_id);
+                flows.insert(event.event_id.clone());
+            }
+            for edge in flow.correlation_edges.iter().filter(|edge| edge.rule_id == "n6-flow-pfcp-ue-ip-pseudonym-match") {
+                // L'extrémité N6 de l'arête (l'autre est le PFCP).
+                let end = if edge.source_interface == "N6" { &edge.source_event_id } else { &edge.target_event_id };
+                edges.insert(end.clone());
+            }
+        }
+        assert_eq!(flows.len(), tracked, "N6 flows in the session");
+        assert_eq!(flows, published, "the very flows the decoder published");
+        assert_eq!(edges, flows, "one n6-flow-pfcp edge per flow");
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
