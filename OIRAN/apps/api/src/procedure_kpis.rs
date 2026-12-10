@@ -2420,4 +2420,169 @@ pub(crate) mod tests {
             "le parent NGAP composé ne ferme rien"
         );
     }
+
+    // --- 2.66.2 (cœur OIRAN-POLARIS #14 7583673756 §2 ; écarts confirmés
+    // par CLAUDE1 7566312158) ---------------------------------------------
+
+    fn ident(name: &str, value: &str) -> Value {
+        json!({"name": name, "value": value, "source": "session_identifiers"})
+    }
+
+    fn ran(id: u32) -> Value {
+        ident("ran_ue_ngap_id", &id.to_string())
+    }
+
+    fn enb(id: u32) -> Value {
+        ident("enb_ue_s1ap_id", &id.to_string())
+    }
+
+    /// Écart 1 — l'ordre canonique `(capture_id, paquet)` décide : une
+    /// réponse au paquet suivant, horodatée AVANT sa requête, la ferme
+    /// quand même, sans durée.
+    #[test]
+    fn ledger_reads_events_in_canonical_packet_order_2_66_2() {
+        let ledger = build_ledger(&[
+            ev(5 * SECOND, 1, "NGAP", "InitialContextSetupRequest", json!([ran(1)])),
+            ev(3 * SECOND, 2, "NGAP", "InitialContextSetupResponse", json!([ran(1)])),
+        ]);
+        let ics: Vec<&ProcedureAttempt> = ledger
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.kind == ProcedureKind::Ics5g)
+            .collect();
+        assert_eq!(ics.len(), 1);
+        assert_eq!(ics[0].outcome, Outcome::Success);
+        assert_eq!(ics[0].request_ns, 5 * SECOND, "l'instant reste l'horodatage");
+        assert_eq!(ics[0].setup_ns, None, "réponse datée avant sa requête : pas de durée");
+    }
+
+    /// Écart 2 — appariement par identifiant : séquence GTPv2-C, séquence
+    /// PFCP, clé UE NGAP. Les réponses arrivent dans l'ordre inverse.
+    #[test]
+    fn responses_pair_with_their_request_by_identifier_2_66_2() {
+        use Outcome::*;
+        let gtp = |packet: u64, name: &str, sequence: &str, cause: Option<&str>| {
+            let mut ies = vec![ident("gtpv2c_sequence", sequence)];
+            if let Some(cause) = cause {
+                ies.push(json!({"name": "Cause", "value": format!("cause_value={cause}")}));
+            }
+            ev(packet as i128 * SECOND, packet, "GTPv2-C", name, Value::Array(ies))
+        };
+        let pfcp = |packet: u64, name: &str, sequence: &str, cause: Option<&str>| {
+            let mut ies = vec![ident("pfcp_sequence", sequence)];
+            if let Some(cause) = cause {
+                ies.push(json!({"name": "Cause", "value": format!("cause={cause}")}));
+            }
+            ev(packet as i128 * SECOND, packet, "PFCP", name, Value::Array(ies))
+        };
+        let ledger = build_ledger(&[
+            gtp(1, "CreateSessionRequest", "10", None),
+            gtp(2, "CreateSessionRequest", "11", None),
+            gtp(3, "CreateSessionResponse", "11", Some("16")),
+            gtp(4, "CreateSessionResponse", "10", Some("64")),
+            pfcp(5, "PFCP Session Establishment Request", "1", None),
+            pfcp(6, "PFCP Session Establishment Request", "2", None),
+            pfcp(7, "PFCP Session Establishment Response", "2", Some("1")),
+            pfcp(8, "PFCP Session Establishment Response", "1", Some("64")),
+            ev(9 * SECOND, 9, "NGAP", "InitialContextSetupRequest", json!([ran(1)])),
+            ev(10 * SECOND, 10, "NGAP", "InitialContextSetupRequest", json!([ran(2)])),
+            ev(11 * SECOND, 11, "NGAP", "InitialContextSetupResponse", json!([ran(2)])),
+            ev(12 * SECOND, 12, "NGAP", "InitialContextSetupFailure", json!([ran(1)])),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::CreateSession), vec![Failure, Success]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::PfcpEstablishment), vec![Failure, Success]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::Ics5g), vec![Failure, Success]);
+        // Une réponse dont la séquence n'a pas de requête ne ferme rien.
+        let ledger = build_ledger(&[
+            gtp(1, "CreateSessionRequest", "10", None),
+            gtp(2, "CreateSessionResponse", "99", Some("16")),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::CreateSession), vec![Pending]);
+    }
+
+    /// Écart 3 — la fermeture par l'ICS Response est provisoire : un
+    /// Registration Reject du même UE la remplace par un échec. L'ICS
+    /// Response ne ferme que la tentative NAS de SON UE.
+    #[test]
+    fn an_explicit_nas_verdict_replaces_the_ics_closure_2_66_2() {
+        use Outcome::*;
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "NGAP", "InitialUEMessage · Registration Request", json!([ran(1)])),
+            ev(2 * SECOND, 2, "NGAP", "InitialContextSetupResponse", json!([ran(1)])),
+            ev(3 * SECOND, 3, "NGAP", "DownlinkNASTransport · Registration Reject", json!([ran(1)])),
+        ]);
+        let registration: Vec<Outcome> = ledger
+            .attempts
+            .iter()
+            .filter(|attempt| matches!(attempt.kind, ProcedureKind::Registration { .. }))
+            .map(|attempt| attempt.outcome)
+            .collect();
+        assert_eq!(registration, vec![Failure]);
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "NGAP", "InitialUEMessage · Service Request", json!([ran(1)])),
+            ev(2 * SECOND, 2, "NGAP", "InitialUEMessage · Service Request", json!([ran(2)])),
+            ev(3 * SECOND, 3, "NGAP", "InitialContextSetupResponse", json!([ran(1)])),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::ServiceRequest), vec![Success, Pending]);
+    }
+
+    /// Écart 4 — l'Attach Reject ne ferme que l'Attach ; un Service Request
+    /// EPS ouvert ensuite reste en attente.
+    #[test]
+    fn attach_reject_closes_only_an_attach_2_66_2() {
+        use Outcome::*;
+        let service_request = json!([enb(1), {"name": "EPS Service Request body", "value": "ksi=0"}]);
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "NAS-EPS-MM", "Attach Request", json!([enb(1)])),
+            ev(2 * SECOND, 2, "NAS-EPS-MM", "EPS Service Request", service_request),
+            ev(3 * SECOND, 3, "NAS-EPS-MM", "Attach Reject", json!([enb(1)])),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::Attach), vec![Failure]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::ServiceRequestLte), vec![Pending]);
+    }
+
+    /// Écart 5 — une E-RAB Setup Response qui porte l'IE 29 sans aucun E-RAB
+    /// établi (IE 28) échoue et n'établit aucun bearer ; un établissement
+    /// partiel réussit.
+    #[test]
+    fn erab_setup_fails_when_every_erab_failed_2_66_2() {
+        use Outcome::*;
+        let failed = json!({"id": 29, "name": "E-RABFailedToSetupListBearerSURes",
+                            "value": "erab_id=5,cause_category=radio_network"});
+        let setup = json!({"id": 28, "name": "E-RABSetupListBearerSURes", "value": "erab_id=6"});
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "S1AP", "E-RABSetupRequest", json!([enb(1)])),
+            ev(2 * SECOND, 2, "S1AP", "E-RABSetupResponse", json!([enb(1), failed.clone()])),
+            ev(3 * SECOND, 3, "S1AP", "UEContextReleaseCommand", json!([enb(1)])),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::ErabSetup), vec![Failure]);
+        assert!(ledger.releases.is_empty(), "aucun bearer établi, aucune libération");
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "S1AP", "E-RABSetupRequest", json!([enb(1)])),
+            ev(2 * SECOND, 2, "S1AP", "E-RABSetupResponse", json!([enb(1), setup, failed])),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::ErabSetup), vec![Success]);
+    }
+
+    /// Écart 8 — la Release Command retire les ID de son IE 79 : libérer la
+    /// seconde session (IMS) la pèse en IMS, et la libération de contexte
+    /// qui suit ne pèse plus que la première.
+    #[test]
+    fn release_command_releases_the_pdu_sessions_of_ie_79_2_66_2() {
+        let request = json!([ran(1), {"id": 74, "name": "list", "value":
+            "nested_list_sha256=00,item_0_pdu_session_id=1,item_0_five_qi_0=9,item_1_pdu_session_id=2,item_1_five_qi_0=5"}]);
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "NGAP", "PDUSessionResourceSetupRequest", request),
+            ev(2 * SECOND, 2, "NGAP", "PDUSessionResourceSetupResponse", json!([ran(1), pdu_list(75, &[1, 2])])),
+            ev(3 * SECOND, 3, "NGAP", "PDUSessionResourceReleaseCommand", json!([ran(1), {"id": 79, "name": "list", "value":
+                "nested_list_sha256=00,release_list_type=to_release,release_item_count=1,item_0_pdu_session_id=2,pdu_session_id=2,item_0_transfer_length=3"}])),
+            ev(4 * SECOND, 4, "NGAP", "UEContextReleaseCommand", json!([ran(1)])),
+        ]);
+        let weights: Vec<(u64, u64)> = ledger
+            .releases
+            .iter()
+            .map(|release| (release.weight, release.ims_weight))
+            .collect();
+        assert_eq!(weights, vec![(1, 1), (1, 0)]);
+    }
 }
