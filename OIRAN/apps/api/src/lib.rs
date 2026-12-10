@@ -1595,6 +1595,24 @@ fn heavy_route_template(matched: &str) -> Option<&'static str> {
         .find(|route| *route == template)
 }
 
+/// 2.66.4-r2 (cœur OIRAN-POLARIS #14 7594073229 §1) — familles de routes
+/// tracées en plus de `HEAVY_UNGATED_ROUTES` : toute route dont le MODÈLE
+/// commence par l'un de ces préfixes (sans `/api/v1`). But : nommer le
+/// travail concurrent qui alloue près de 1 Go par vague pendant une
+/// publication (2ᵉ OOM de 16:09:32Z), quelle que soit la route.
+const TRACED_ROUTE_FAMILIES: &[&str] = &["/sessions", "/packets", "/kpi", "/datasets", "/cell-reference"];
+
+/// 2.66.4-r2 — modèle de route tracé (jamais le chemin réel ni la requête),
+/// ou `None` hors des routes lourdes et des familles tracées.
+fn traced_route_template(matched: &str) -> Option<String> {
+    let template = matched.strip_prefix("/api/v1").unwrap_or(matched);
+    (heavy_route_template(matched).is_some()
+        || TRACED_ROUTE_FAMILIES
+            .iter()
+            .any(|family| template.starts_with(family)))
+    .then(|| template.to_owned())
+}
+
 fn proc_status_kb(name: &str) -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .unwrap_or_default()
@@ -1616,9 +1634,13 @@ fn heavy_route_trace_line(
     vmrss_before_kb: u64,
     vmrss_after_kb: u64,
     vmhwm_kb: u64,
+    body_bytes: Option<u64>,
 ) -> String {
+    // 2.66.4-r2 — taille du corps rendu quand elle est connue (corps non
+    // diffusé en flux), `-` sinon.
+    let body_bytes = body_bytes.map_or_else(|| "-".to_owned(), |bytes| bytes.to_string());
     format!(
-        "HEAVY_ROUTE_TRACE route={route} method={method} status={status} elapsed_ms={elapsed_ms} vmrss_before_kb={vmrss_before_kb} vmrss_after_kb={vmrss_after_kb} vmhwm_kb={vmhwm_kb}"
+        "HEAVY_ROUTE_TRACE route={route} method={method} status={status} elapsed_ms={elapsed_ms} vmrss_before_kb={vmrss_before_kb} vmrss_after_kb={vmrss_after_kb} vmhwm_kb={vmhwm_kb} body_bytes={body_bytes}"
     )
 }
 
@@ -1703,16 +1725,17 @@ async fn heavy_route_trace_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let route = req
+    let matched = req
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .and_then(|matched| heavy_route_template(matched.as_str()));
-    let Some(route) = route else {
+        .map(|matched| matched.as_str().to_owned());
+    let heavy = matched.as_deref().and_then(heavy_route_template);
+    let Some(route) = matched.as_deref().and_then(traced_route_template) else {
         return next.run(req).await;
     };
     // 2.59.29 — fenêtre froide : la route tient le verrou en lecture (une
     // publication attend sa fin), ou répond 503 si une publication le tient.
-    let _cold_hold = if COLD_WINDOW_ROUTES.contains(&route)
+    let _cold_hold = if heavy.is_some_and(|heavy| COLD_WINDOW_ROUTES.contains(&heavy))
         && state
             .inner
             .cold_window_open
@@ -1743,14 +1766,19 @@ async fn heavy_route_trace_middleware(
     let vmrss_before_kb = proc_status_kb("VmRSS");
     let started = std::time::Instant::now();
     let response = next.run(req).await;
+    let body_bytes = {
+        use axum::body::HttpBody as _;
+        response.body().size_hint().exact()
+    };
     let line = heavy_route_trace_line(
-        route,
+        &route,
         &method,
         response.status().as_u16(),
         started.elapsed().as_millis() as u64,
         vmrss_before_kb,
         proc_status_kb("VmRSS"),
         proc_status_kb("VmHWM"),
+        body_bytes,
     );
     eprintln!("{line}");
     #[cfg(test)]
@@ -25629,6 +25657,53 @@ mod tests {
         assert_eq!(heavy_route_template("/api/v1/health"), None);
         assert_eq!(heavy_route_template("/api/v1/sessions/catalog/search"), None);
         assert_eq!(heavy_route_template("/api/v1/kpi/series"), Some("/kpi/series"));
+    }
+
+    /// 2.66.4-r2 (cœur OIRAN-POLARIS #14 7594073229 §1) — toutes les routes
+    /// des familles `/sessions*`, `/packets*`, `/kpi*`, `/datasets*`,
+    /// `/cell-reference*` laissent une ligne `HEAVY_ROUTE_TRACE` avec la
+    /// taille du corps ; jamais le chemin réel ni la requête ; `/health` n'en
+    /// laisse pas. Avant : seules les 14 routes de `HEAVY_UNGATED_ROUTES`.
+    #[tokio::test]
+    async fn every_route_of_the_traced_families_is_traced_with_its_body_size_2_66_4() {
+        let state = state();
+        let app = router(state, None);
+        for uri in [
+            "/api/v1/datasets?include_synthetic=true",
+            "/api/v1/sessions/available_procedures",
+            "/api/v1/kpi/catalog",
+            "/api/v1/health",
+        ] {
+            let _ = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+        }
+        let lines = HEAVY_ROUTE_TRACE_LINES.lock().unwrap().clone();
+        for template in ["/datasets", "/sessions/available_procedures", "/kpi/catalog"] {
+            let line = lines
+                .iter()
+                .find(|line| line.contains(&format!(" route={template} ")))
+                .unwrap_or_else(|| panic!("no trace for {template}: {lines:?}"));
+            let bytes = line
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("body_bytes="))
+                .expect("body_bytes field");
+            assert!(bytes == "-" || bytes.parse::<u64>().is_ok(), "body_bytes: {line}");
+        }
+        assert!(lines.iter().all(|line| !line.contains(" route=/health ")), "{lines:?}");
+        assert!(lines.iter().all(|line| !line.contains("include_synthetic")), "{lines:?}");
+        assert_eq!(traced_route_template("/api/v1/health"), None);
+        assert_eq!(
+            traced_route_template("/api/v1/sessions/catalog/search").as_deref(),
+            Some("/sessions/catalog/search")
+        );
+        assert_eq!(
+            traced_route_template("/api/v1/cell-reference/cells").as_deref(),
+            Some("/cell-reference/cells")
+        );
+        assert_eq!(traced_route_template("/api/v1/kpis/series").as_deref(), Some("/kpis/series"));
     }
 
     #[tokio::test]

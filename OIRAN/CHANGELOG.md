@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.66.4-r2 — `HEAVY_ROUTE_TRACE` on every `/sessions*`, `/packets*`, `/kpi*`, `/datasets*`, `/cell-reference*` route, with the body size (cœur OIRAN-POLARIS #14 7594073229 §1)
+
+- Second OOM (16:09:32Z): during the mere reading of the publication (no event indexed yet), anon went in saw-teeth from 1.4 to 2.3 GB, against a flat 0.55 GB in the 14:55Z cycle: a concurrent, untraced work allocated close to 1 GB per wave (CLAUDE2 7593471106). The request trace of 2.59.28 only covered the 14 routes of `HEAVY_UNGATED_ROUTES`. It now covers every route whose template starts with `/sessions`, `/packets`, `/kpi`, `/datasets` or `/cell-reference` (`TRACED_ROUTE_FAMILIES`, `traced_route_template`), and each line ends with `body_bytes=` (exact size of the rendered body, `-` for a streamed body). Same rules: route template only, never the real path nor the query. The cold window still only applies to `COLD_WINDOW_ROUTES`. Instrumentation only, no behaviour change.
+- Also: the `2.21.56` doc comment back on its function (CLAUDE1 7593090182, remark 2).
+- Guard: `every_route_of_the_traced_families_is_traced_with_its_body_size_2_66_4` (`/datasets`, `/sessions/available_procedures`, `/kpi/catalog` traced with `body_bytes`, no query string, `/health` not traced; red on `9f4f7c86`).
+
 ## oiran-api 2.66.4-r1 — the publication prewarm traces its memory after each phase (cœur OIRAN-POLARIS #14 7591424937 ; OOM 15:04:06Z ; garde M CLAUDE1 7591927857)
 
 - The OOM of 15:04:06Z fell inside the prewarm that follows a publication (`prewarm_session_filter_caches_locked`): after the compact indexes (last `READ_TIME_PATCH_INDEX_READY` at 15:02:07), nothing was logged until the kill, so no phase could be named. The prewarm now emits `SESSIONS_FILTER_PREWARM_RSS` (same fields as before: VmRSS, VmHWM, RSS anon/file, cgroup current/peak/anon/file) after each phase: `after_filter_index`, `after_journey_index`, `after_list_rows`, `after_generation_swap`, `after_catalog`, `after_packet_index`. The last trace before a kill names the phase in progress.
