@@ -25,7 +25,7 @@ Les quatre paramètres apparaissent dans l'arbre de l'event `N6-FLOW`. Aucun nom
 | `sni` | le nom du serveur est lu dans le ClientHello TLS | `high` |
 | `quic_sni` | le nom du serveur est lu dans le premier paquet Initial QUIC du client | `high` |
 | `dns` | le flux, sans nom lu, vise une adresse donnée par une réponse DNS de la même session | `medium` |
-| `heuristic` | une signature est reconnue : STUN, poignée de main WireGuard | `medium` |
+| `heuristic` | une signature est reconnue (STUN, poignée de main WireGuard), ou un flux TLS sans nom reste Non classé | `medium` pour une signature, `low` pour le TLS sans nom |
 | `port` | seul le port ou le protocole IP décide | `low` |
 
 ### 7.2.1 Nom du serveur, TLS et QUIC
@@ -104,26 +104,26 @@ Version de la table : 1.
 
 Ces cas sont ceux du scénario fictif `n6-app-mix` ([9. Données fictives](donnees-fictives.md)).
 
-| Flux | Transport | Catégorie | Méthode |
-|---|---|---|---|
-| nom vidéo en TLS | TCP 443 | Video | `sni` |
-| nom de messagerie en TLS | TCP 443 | Messaging | `sni` |
-| nom de réseau social en TLS | TCP 443 | Social | `sni` |
-| nom de recherche web en TLS | TCP 443 | Web | `sni` |
-| nom de jeu en TLS | TCP 443 | Gaming | `sni` |
-| nom système en TLS | TCP 443 | Infrastructure | `sni` |
-| nom hors table en TLS | TCP 443 | Web | `sni` |
-| TLS sans nom | TCP 443 | Unclassified | `heuristic` |
-| HTTP en clair | TCP 80 | Web | `port` |
-| requête DNS d'un nom vidéo | UDP 53 | Infrastructure | `port` |
-| TLS sans nom vers l'adresse de cette réponse | TCP 443 | Video | `dns` |
-| NTP | UDP 123 | Infrastructure | `port` |
-| QUIC avec nom vidéo | UDP 443 | Video | `quic_sni` |
-| STUN puis SRTP | UDP 3478 | VoiceVideo | `heuristic` |
-| IKE | UDP 500 | Vpn | `port` |
-| IKE NAT-T | UDP 4500 | Vpn | `port` |
-| WireGuard | UDP 51820 | Vpn | `heuristic` |
-| ESP | IP 50 | Vpn | `port` |
+| Flux | Transport | Catégorie | Méthode | Confiance |
+|---|---|---|---|---|
+| nom vidéo en TLS | TCP 443 | Video | `sni` | `high` |
+| nom de messagerie en TLS | TCP 443 | Messaging | `sni` | `high` |
+| nom de réseau social en TLS | TCP 443 | Social | `sni` | `high` |
+| nom de recherche web en TLS | TCP 443 | Web | `sni` | `high` |
+| nom de jeu en TLS | TCP 443 | Gaming | `sni` | `high` |
+| nom système en TLS | TCP 443 | Infrastructure | `sni` | `high` |
+| nom hors table en TLS | TCP 443 | Web | `sni` | `high` |
+| TLS sans nom | TCP 443 | Unclassified | `heuristic` | `low` |
+| HTTP en clair | TCP 80 | Web | `port` | `low` |
+| requête DNS d'un nom vidéo | UDP 53 | Infrastructure | `port` | `low` |
+| TLS sans nom vers l'adresse de cette réponse | TCP 443 | Video | `dns` | `medium` |
+| NTP | UDP 123 | Infrastructure | `port` | `low` |
+| QUIC avec nom vidéo | UDP 443 | Video | `quic_sni` | `high` |
+| STUN puis SRTP | UDP 3478 | VoiceVideo | `heuristic` | `medium` |
+| IKE | UDP 500 | Vpn | `port` | `low` |
+| IKE NAT-T | UDP 4500 | Vpn | `port` | `low` |
+| WireGuard | UDP 51820 | Vpn | `heuristic` | `medium` |
+| ESP | IP 50 | Vpn | `port` | `low` |
 
 ## 7.6 KPI APP
 
@@ -167,6 +167,6 @@ Leur fiche est au chapitre [3. Sessions et colonnes](colonnes-sessions.md).
 | QUIC sur deux paquets | un ClientHello réparti sur deux paquets Initial donne « sans nom ». |
 | Réponse DNS | elle ne vaut que dans la même capture et pour le même UE ; la table est bornée. |
 | Ports seuls | IKE, OpenVPN et ESP sont classés par le port, avec une confiance `low`. |
-| TLS sans nom | sans réponse DNS ni signature, le flux reste Non classé. |
+| TLS sans nom | sans réponse DNS ni signature, le flux reste Non classé, méthode `heuristic`, confiance `low`. |
 
 Ces limites sont aussi listées au chapitre [10. Limites connues](limites.md#trafic).
