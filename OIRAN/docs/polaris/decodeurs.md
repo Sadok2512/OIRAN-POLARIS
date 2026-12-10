@@ -109,6 +109,12 @@ Ces interfaces sont **le vrai manque à combler**. Le chantier « décodeurs man
 2. **XnAP** (Xn-C, SCTP PPID 61) : aucun décodeur ni route. Le handover Xn n'est vu que par le Path Switch NGAP.
 3. **Diameter Gx et Rx** : le Diameter n'est routé que sur S6a, et aucune commande Gx ou Rx n'est nommée (CCR/CCA, RAR/RAA, AAR/AAA, STR/STA, ASR/ASA). Côté S6a, IDR, DSR et RSR manquent aussi.
 4. **NGAP, procédures manquantes :** Paging, NGReset, ErrorIndication, AMF Configuration Update et RAN Configuration Update.
-5. **N6 hors SIP et RTP :** pas de décodeur applicatif du trafic vers le réseau de données (DNS, HTTP). Seul le trafic interne GTP-U est classé, côté N3 et S1-U.
+5. **N6 hors SIP et RTP :** pas de décodeur applicatif complet du trafic vers le réseau de données. Depuis l'Analyzer 2.67.0 (oiran-decode 0.17.0), chaque flux N6 est **classé** (`OIRAN/oiran-decode/src/n6_traffic.rs`, table `APP_TABLE` version 2, et `quic.rs`).
+   - **Méthodes :** SNI TLS, SNI QUIC, DNS (nom, puis adresses des réponses), STUN, WireGuard, ports IKE, OpenVPN et 3478.
+   - **Limites :**
+     - un ClientHello QUIC réparti sur plusieurs paquets n'est pas lu ;
+     - l'étiquette AEAD du paquet Initial n'est pas vérifiée ;
+     - ESP n'est pas suivi ;
+     - seule une capture de l'**interface N6** produit des flux : le trafic interne de N3 n'est pas agrégé (lot 2.67.1 proposé).
 
 Chaque nouveau décodeur est livré avec des pcap fictifs du générateur (voir la page « Données fictives »).

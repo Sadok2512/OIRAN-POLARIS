@@ -959,3 +959,21 @@ mod tests {
         );
     }
 }
+
+/// 0.11.0 (Analyzer 2.67.0) — un bloc AES-128 (FIPS 197) chiffré avec `key`.
+/// Exposé pour le SNI du paquet Initial QUIC (`oiran-decode::quic`, RFC 9001
+/// §5.4 et §5.3), dont les clés sont publiques, dérivées du DCID. Les
+/// sous-clés de tour sont effacées après usage.
+pub fn aes128_encrypt_block(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
+    let mut round_keys = aes128_round_keys(key);
+    let out = aes128_encrypt(&round_keys, block);
+    for round in round_keys.iter_mut() {
+        wipe(round);
+    }
+    out
+}
+
+/// 0.11.0 — HMAC-SHA-256 (RFC 2104), pour le HKDF de QUIC (RFC 9001 §5.2).
+pub fn hmac_sha256_digest(key: &[u8], data: &[u8]) -> [u8; 32] {
+    hmac_sha256(key, data)
+}

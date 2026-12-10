@@ -53,6 +53,7 @@ Cette page décrit chaque clé d'une ligne de la liste des sessions : son type, 
 | [`traffic`](#traffic) | liste | 5G, live |
 | [`traffic_main`](#traffic_main) | texte | 5G, live |
 | [`app_main`](#app_main) | texte | 5G, live |
+| [`app_categories`](#app_categories) | liste | 5G, live |
 | [`user_plane_packets`](#user_plane_packets) | entier | LTE |
 | [`limitations`](#limitations) | liste | LTE |
 | [`core_type`](#core_type) | texte | 5G, live |
@@ -356,6 +357,13 @@ Cette page décrit chaque clé d'une ligne de la liste des sessions : son type, 
 - **Type :** texte. **Producteurs :** 5G, live.
 - Application principale, déduite du SNI ou du DNS.
 - **Source :** `add_session_xdr` (l. 5775-5823).
+
+<a id="app_categories"></a>
+## `app_categories`
+
+- **Type :** liste. **Producteurs :** 5G, live. **Depuis l'Analyzer 2.67.0.**
+- Catégories d'application vues dans la session (`app_category` des flux `N6-FLOW`, table version 2), triées par nom et sans doublon. Absente si aucun flux n'est classé.
+- **Source :** `session_traffic` et `add_session_xdr` (`lib.rs`).
 
 <a id="user_plane_packets"></a>
 ## `user_plane_packets`

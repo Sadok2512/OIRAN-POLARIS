@@ -283,14 +283,24 @@ pub enum AppClass {
     Gaming,
     Infrastructure,
     Unclassified,
+    /// 2.67.0 (cœur OIRAN-POLARIS #14 7583757263 §1) — APP-002 : voix et visio
+    /// OTT (catégorie `VoiceVideo` d'`oiran-decode` 0.17.0 : SNI, STUN puis
+    /// SRTP du même port UE, port 3478).
+    VoiceVideo,
+    /// 2.67.0 — APP-006 : téléchargement, mises à jour et stockage.
+    Download,
+    /// 2.67.0 — APP-008 : VPN (IKE 500 / 4500, OpenVPN 1194, WireGuard).
+    Vpn,
 }
 
 impl AppClass {
     /// DNS et NTP (port) ou catégorie « System » : infrastructure. Une
-    /// catégorie lue (Video, Messaging, Social, Web, Gaming) l'emporte ;
-    /// un SNI lu hors table (« Other » de source `sni`) et HTTP en clair
-    /// (TCP 80, 8080) sont du web ; le reste (TLS ou QUIC sans SNI lisible,
-    /// autres ports) est non classé.
+    /// catégorie lue (Video, Messaging, Social, Web, Gaming ; 2.67.0 :
+    /// VoiceVideo, Download, Vpn) l'emporte ; un SNI lu hors table (« Other »
+    /// de source `sni` ; 2.67.0 : ou `quic_sni`) et HTTP en clair (TCP 80,
+    /// 8080) sont du web ; le reste (TLS ou QUIC sans SNI lisible, autres
+    /// ports) est non classé. Le flux DNS lui-même reste en infrastructure
+    /// (port 53 d'abord), même quand son nom est classé.
     pub(crate) fn of(
         app_category: Option<&str>,
         source: Option<&str>,
@@ -304,8 +314,11 @@ impl AppClass {
             (Some("Messaging"), _) => AppClass::Messaging,
             (Some("Social"), _) => AppClass::Social,
             (Some("Gaming"), _) => AppClass::Gaming,
+            (Some("VoiceVideo"), _) => AppClass::VoiceVideo,
+            (Some("Download"), _) => AppClass::Download,
+            (Some("Vpn"), _) => AppClass::Vpn,
             (Some("System"), _) => AppClass::Infrastructure,
-            (Some("Web"), _) | (Some("Other"), Some("sni")) => AppClass::Web,
+            (Some("Web"), _) | (Some("Other"), Some("sni" | "quic_sni")) => AppClass::Web,
             _ if traffic_category == Some("Web") => AppClass::Web,
             _ => AppClass::Unclassified,
         }
@@ -2797,5 +2810,20 @@ pub(crate) mod tests {
             .map(|release| (release.weight, release.ims_weight))
             .collect();
         assert_eq!(weights, vec![(1, 1), (1, 0)]);
+    }
+
+    /// 2.67.0 (cœur OIRAN-POLARIS #14 7583757263 §1) — les catégories de la
+    /// table version 2 rangent leurs flux en APP-002, -006 et -008 ; un SNI
+    /// QUIC hors table est du web, comme un SNI TLS ; le flux DNS reste en
+    /// infrastructure même quand son nom est classé.
+    #[test]
+    fn table_v2_categories_reach_app_002_006_008_2_67_0() {
+        assert_eq!(AppClass::of(Some("VoiceVideo"), Some("heuristic"), Some("Other")), AppClass::VoiceVideo);
+        assert_eq!(AppClass::of(Some("Download"), Some("sni"), Some("Web (TLS)")), AppClass::Download);
+        assert_eq!(AppClass::of(Some("Vpn"), Some("port"), Some("Other")), AppClass::Vpn);
+        assert_eq!(AppClass::of(Some("Other"), Some("quic_sni"), Some("Web (QUIC)")), AppClass::Web);
+        assert_eq!(AppClass::of(Some("Video"), Some("dns"), Some("DNS")), AppClass::Infrastructure);
+        assert_eq!(AppClass::of(Some("Video"), Some("dns"), Some("Web (TLS)")), AppClass::Video);
+        assert_eq!(AppClass::of(None, None, Some("Web (QUIC)")), AppClass::Unclassified);
     }
 }

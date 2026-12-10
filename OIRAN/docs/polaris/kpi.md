@@ -644,6 +644,22 @@ Cette page liste **tous les KPI du catalogue POLARIS** : formule, numérateur, d
 
 ## APP — Services & Usages
 
+**Classification d'un flux (depuis l'Analyzer 2.67.0, oiran-decode 0.17.0).** Chaque event `N6-FLOW` porte :
+- `app_category` ;
+- `app_name`, une application de la table version 2, **jamais un domaine** ;
+- `classification_method` ;
+- `classification_confidence`.
+
+Les méthodes, appliquées dans cet ordre :
+1. `sni` : SNI TLS (confiance haute) ;
+2. `quic_sni` : SNI du premier Initial QUIC, dont les clés sont dérivées du DCID selon RFC 9001 (confiance haute) ;
+3. `heuristic` : STUN, ou WireGuard (confiance moyenne) ;
+4. `dns` : sur le flux DNS lui-même, le nom demandé ; sur un flux **sans SNI**, l'adresse donnée par une réponse DNS d'un nom classé (confiance moyenne) ;
+5. `heuristic` : le même port UE qu'un STUN (SRTP) ;
+6. `port` : port seul (confiance basse).
+
+Le flux DNS lui-même reste en Infrastructure. Les noms et les adresses ne sont jamais publiés.
+
 <a id="app-video-streaming"></a>
 ### APP-001 · Streaming vidéo (`APP_VIDEO_STREAMING`)
 
@@ -660,7 +676,8 @@ Cette page liste **tous les KPI du catalogue POLARIS** : formule, numérateur, d
 - **Définition :** WebRTC, SRTP
 - **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
 - **Référence :** —
-- **État :** non calculé (ouvert) — aucune catégorie voix/visio OTT dans la table de catégories d'oiran-decode
+- **État :** calculé (`/kpi/series`) ; `kpi.app.ott_voice_video` (depuis l'Analyzer 2.67.0)
+- **Écart déclaré :** catégorie `VoiceVideo` d'oiran-decode 0.17.0. Elle vient du SNI TLS ou QUIC des domaines voix et visio de la table version 2 (Zoom, Teams, Meet, FaceTime, Webex), d'un STUN (cookie magique) puis du SRTP du même port UE, ou du port 3478. Les appels WhatsApp passent par STUN.
 - **Source :** `kpi_catalog.rs` l. 197
 
 <a id="app-messaging"></a>
@@ -699,7 +716,8 @@ Cette page liste **tous les KPI du catalogue POLARIS** : formule, numérateur, d
 - **Définition :** Stockage, mises à jour
 - **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
 - **Référence :** —
-- **État :** non calculé (ouvert) — aucune catégorie téléchargement/cloud dans la table de catégories d'oiran-decode
+- **État :** calculé (`/kpi/series`) ; `kpi.app.download` (depuis l'Analyzer 2.67.0)
+- **Écart déclaré :** catégorie `Download` d'oiran-decode 0.17.0. Elle vient du SNI TLS ou QUIC, ou de l'adresse apprise par DNS, des domaines de magasins, de mises à jour et de stockage de la table version 2. `windowsupdate.com` et `mzstatic.com`, en System dans la version 1, y sont passés.
 - **Source :** `kpi_catalog.rs` l. 201
 
 <a id="app-gaming"></a>
@@ -718,7 +736,8 @@ Cette page liste **tous les KPI du catalogue POLARIS** : formule, numérateur, d
 - **Définition :** IPsec, WireGuard, OpenVPN
 - **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
 - **Référence :** —
-- **État :** non calculé (ouvert) — aucune heuristique IPsec (500, 4500), WireGuard (51820) ni OpenVPN (1194) dans oiran-decode
+- **État :** calculé (`/kpi/series`) ; `kpi.app.vpn` (depuis l'Analyzer 2.67.0)
+- **Écart déclaré :** IKE (UDP 500, 4500) et OpenVPN (1194), par le port, avec une confiance basse. WireGuard est reconnu par sa signature d'initiation (148 octets, type 1), avec une confiance moyenne, ou par le port UDP 51820. **ESP (protocole IP 50) n'est pas suivi** : l'agrégateur ne lit que TCP et UDP.
 - **Source :** `kpi_catalog.rs` l. 203
 
 <a id="app-infra"></a>

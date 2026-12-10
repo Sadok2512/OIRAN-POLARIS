@@ -14,7 +14,7 @@
 //! pseudonyme (`UE_IP_PSEUDO_DOMAIN`, le domaine de PFCP, pour la
 //! corrélation) ; l'IP du serveur ne sort pas.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use event_schema::{
     pseudonym_ip_text, DecodeStatus, Direction, Endpoint, EvidenceReference, EvidenceState,
@@ -22,9 +22,9 @@ use event_schema::{
     PseudonymKey,
 };
 
-/// Version de la table des catégories d'application. À incrémenter à
-/// chaque modification de `APP_CATEGORY_SUFFIXES`.
-pub const APP_CATEGORY_TABLE_VERSION: &str = "1";
+/// Version de la table de classification. À incrémenter à chaque
+/// modification de `APP_TABLE`.
+pub const APP_CATEGORY_TABLE_VERSION: &str = "2";
 
 /// Borne mémoire : au-delà, un nouveau flux n'est plus suivi (compté dans
 /// `dropped_flows`), les flux déjà suivis continuent d'être comptés.
@@ -33,71 +33,99 @@ pub const MAX_FLOWS_PER_CAPTURE: usize = 20_000;
 /// Nom de décodeur publié par les events de flux.
 pub const DECODER_NAME: &str = "oiran-decode-n6-traffic";
 
-/// Catégorie d'application par suffixe de domaine (égalité ou `.suffixe`).
-/// Une table courte et explicite : un domaine absent donne « Other ».
-const APP_CATEGORY_SUFFIXES: &[(&str, &str)] = &[
-    ("youtube.com", "Video"),
-    ("googlevideo.com", "Video"),
-    ("ytimg.com", "Video"),
-    ("netflix.com", "Video"),
-    ("nflxvideo.net", "Video"),
-    ("twitch.tv", "Video"),
-    ("dailymotion.com", "Video"),
-    ("vimeo.com", "Video"),
-    ("facebook.com", "Social"),
-    ("fbcdn.net", "Social"),
-    ("instagram.com", "Social"),
-    ("cdninstagram.com", "Social"),
-    ("tiktok.com", "Social"),
-    ("tiktokcdn.com", "Social"),
-    ("twitter.com", "Social"),
-    ("x.com", "Social"),
-    ("twimg.com", "Social"),
-    ("snapchat.com", "Social"),
-    ("linkedin.com", "Social"),
-    ("whatsapp.net", "Messaging"),
-    ("whatsapp.com", "Messaging"),
-    ("telegram.org", "Messaging"),
-    ("signal.org", "Messaging"),
-    ("messenger.com", "Messaging"),
-    ("google.com", "Web"),
-    ("bing.com", "Web"),
-    ("wikipedia.org", "Web"),
-    ("duckduckgo.com", "Web"),
-    ("apple.com", "System"),
-    ("icloud.com", "System"),
-    ("mzstatic.com", "System"),
-    ("microsoft.com", "System"),
-    ("windowsupdate.com", "System"),
-    ("android.com", "System"),
-    ("gstatic.com", "System"),
-    ("googleapis.com", "System"),
-    ("steampowered.com", "Gaming"),
-    ("epicgames.com", "Gaming"),
-    ("xboxlive.com", "Gaming"),
-    ("playstation.net", "Gaming"),
+/// Table de classification par suffixe de domaine (égalité ou `.suffixe`),
+/// version 2 (Analyzer 2.67.0) : `(suffixe, catégorie, application)`. Le
+/// suffixe le plus LONG l'emporte (`meet.google.com` avant `google.com`). Un
+/// domaine absent donne « Other », sans application. Changements par rapport
+/// à la version 1 : catégories `VoiceVideo` et `Download` ; `windowsupdate.com`
+/// et `mzstatic.com` passent de System à Download ; une application par entrée.
+const APP_TABLE: &[(&str, &str, &str)] = &[
+    ("youtube.com", "Video", "YouTube"),
+    ("googlevideo.com", "Video", "YouTube"),
+    ("ytimg.com", "Video", "YouTube"),
+    ("netflix.com", "Video", "Netflix"),
+    ("nflxvideo.net", "Video", "Netflix"),
+    ("twitch.tv", "Video", "Twitch"),
+    ("dailymotion.com", "Video", "Dailymotion"),
+    ("vimeo.com", "Video", "Vimeo"),
+    ("facebook.com", "Social", "Facebook"),
+    ("fbcdn.net", "Social", "Facebook"),
+    ("instagram.com", "Social", "Instagram"),
+    ("cdninstagram.com", "Social", "Instagram"),
+    ("tiktok.com", "Social", "TikTok"),
+    ("tiktokcdn.com", "Social", "TikTok"),
+    ("twitter.com", "Social", "X"),
+    ("x.com", "Social", "X"),
+    ("twimg.com", "Social", "X"),
+    ("snapchat.com", "Social", "Snapchat"),
+    ("linkedin.com", "Social", "LinkedIn"),
+    ("whatsapp.net", "Messaging", "WhatsApp"),
+    ("whatsapp.com", "Messaging", "WhatsApp"),
+    ("telegram.org", "Messaging", "Telegram"),
+    ("signal.org", "Messaging", "Signal"),
+    ("messenger.com", "Messaging", "Messenger"),
+    ("google.com", "Web", "Google"),
+    ("bing.com", "Web", "Bing"),
+    ("wikipedia.org", "Web", "Wikipedia"),
+    ("duckduckgo.com", "Web", "DuckDuckGo"),
+    ("apple.com", "System", "Apple"),
+    ("icloud.com", "System", "iCloud"),
+    ("microsoft.com", "System", "Microsoft"),
+    ("android.com", "System", "Android"),
+    ("gstatic.com", "System", "Google"),
+    ("googleapis.com", "System", "Google"),
+    ("steampowered.com", "Gaming", "Steam"),
+    ("epicgames.com", "Gaming", "Epic Games"),
+    ("xboxlive.com", "Gaming", "Xbox"),
+    ("playstation.net", "Gaming", "PlayStation"),
+    // Version 2 — voix et visio OTT (APP-002).
+    ("zoom.us", "VoiceVideo", "Zoom"),
+    ("zoom.com", "VoiceVideo", "Zoom"),
+    ("teams.microsoft.com", "VoiceVideo", "Teams"),
+    ("teams.live.com", "VoiceVideo", "Teams"),
+    ("meet.google.com", "VoiceVideo", "Meet"),
+    ("facetime.apple.com", "VoiceVideo", "FaceTime"),
+    ("webex.com", "VoiceVideo", "Webex"),
+    // Version 2 — téléchargement, mises à jour et stockage (APP-006).
+    ("windowsupdate.com", "Download", "Windows Update"),
+    ("mzstatic.com", "Download", "App Store"),
+    ("swcdn.apple.com", "Download", "Apple Update"),
+    ("play.googleapis.com", "Download", "Google Play"),
+    ("dl.google.com", "Download", "Google"),
+    ("dropbox.com", "Download", "Dropbox"),
+    ("dropboxusercontent.com", "Download", "Dropbox"),
+    ("drive.google.com", "Download", "Google Drive"),
+    ("onedrive.live.com", "Download", "OneDrive"),
+    ("icloud-content.com", "Download", "iCloud"),
+    ("steamcontent.com", "Download", "Steam"),
 ];
+
+/// La catégorie et l'application d'un nom de domaine (comparaison sans
+/// casse, suffixe le plus long). Ne rend jamais le nom lui-même.
+pub(crate) fn classify_name(name: &str) -> (&'static str, Option<&'static str>) {
+    let name = name.trim_end_matches('.');
+    let mut best: Option<(usize, &'static str, &'static str)> = None;
+    for (suffix, category, app) in APP_TABLE {
+        let matched = name.eq_ignore_ascii_case(suffix)
+            || (name.len() > suffix.len() && {
+                let start = name.len() - suffix.len();
+                name.as_bytes()[start - 1] == b'.'
+                    && name.get(start..).is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+            });
+        if matched && best.is_none_or(|(length, _, _)| suffix.len() > length) {
+            best = Some((suffix.len(), category, app));
+        }
+    }
+    match best {
+        Some((_, category, app)) => (category, Some(app)),
+        None => ("Other", None),
+    }
+}
 
 /// Catégorie d'un nom de domaine (comparaison sans casse). Ne rend jamais le
 /// nom lui-même.
 pub(crate) fn app_category_of(name: &str) -> &'static str {
-    let name = name.trim_end_matches('.');
-    for (suffix, category) in APP_CATEGORY_SUFFIXES {
-        if name.eq_ignore_ascii_case(suffix) {
-            return category;
-        }
-        if name.len() > suffix.len() {
-            let start = name.len() - suffix.len();
-            if name.as_bytes()[start - 1] == b'.'
-                && name
-                    .get(start..)
-                    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
-            {
-                return category;
-            }
-        }
-    }
-    "Other"
+    classify_name(name).0
 }
 
 /// Type de trafic par port du serveur : une heuristique, publiée comme telle.
@@ -115,16 +143,11 @@ pub(crate) fn traffic_category_of(l4: L4, server_port: u16) -> &'static str {
     }
 }
 
-/// Catégorie d'application lue dans le SNI d'un ClientHello TLS porté par ce
-/// segment TCP (sans réassemblage). `None` si le segment n'en porte pas.
-pub(crate) fn sni_app_category(payload: &[u8]) -> Option<&'static str> {
-    let mut reader = Reader::new(payload);
-    // Enregistrement TLS : handshake (22), version, longueur.
-    if reader.u8()? != 22 {
-        return None;
-    }
-    reader.skip(4)?;
-    // Handshake : ClientHello (1), longueur sur 3 octets.
+/// Le nom du serveur (extension `server_name`, type `host_name`) d'un
+/// message Handshake ClientHello (type 1, longueur sur 3 octets, puis le
+/// corps). Emprunté au message ; l'appelant le convertit en catégorie.
+pub(crate) fn client_hello_server_name(handshake: &[u8]) -> Option<&str> {
+    let mut reader = Reader::new(handshake);
     if reader.u8()? != 1 {
         return None;
     }
@@ -155,8 +178,7 @@ pub(crate) fn sni_app_category(payload: &[u8]) -> Option<&'static str> {
             let name_len = usize::from(list.u16()?);
             let raw = list.take(name_len)?;
             if name_type == 0 {
-                let name = std::str::from_utf8(raw).ok()?;
-                return Some(app_category_of(name));
+                return std::str::from_utf8(raw).ok();
             }
         }
         return None;
@@ -164,7 +186,48 @@ pub(crate) fn sni_app_category(payload: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Catégorie d'application lue dans la question d'une requête DNS (UDP). Le
+/// Catégorie et application lues dans le SNI d'un ClientHello TLS porté par
+/// ce segment TCP (sans réassemblage). `None` si le segment n'en porte pas.
+pub(crate) fn sni_classification(payload: &[u8]) -> Option<(&'static str, Option<&'static str>)> {
+    let mut reader = Reader::new(payload);
+    // Enregistrement TLS : handshake (22), version, longueur.
+    if reader.u8()? != 22 {
+        return None;
+    }
+    reader.skip(4)?;
+    let handshake = &payload[5..];
+    client_hello_server_name(handshake).map(classify_name)
+}
+
+/// Catégorie d'application lue dans le SNI d'un ClientHello TLS.
+pub(crate) fn sni_app_category(payload: &[u8]) -> Option<&'static str> {
+    sni_classification(payload).map(|(category, _)| category)
+}
+
+/// 0.17.0 — catégorie et application lues dans le SNI du premier paquet
+/// Initial QUIC d'un client (`crate::quic`, RFC 9001). Le ClientHello
+/// déchiffré et le nom sont des variables locales, abandonnées ici.
+pub(crate) fn quic_classification(datagram: &[u8]) -> Option<(&'static str, Option<&'static str>)> {
+    let hello = crate::quic::initial_client_hello(datagram)?;
+    client_hello_server_name(&hello).map(classify_name)
+}
+
+/// 0.17.0 — un message STUN (RFC 8489 §5) : deux bits de tête à zéro, cookie
+/// magique `0x2112A442`, 20 octets d'en-tête au moins.
+fn is_stun(payload: &[u8]) -> bool {
+    payload.len() >= 20 && payload[0] & 0xc0 == 0 && payload[4..8] == [0x21, 0x12, 0xa4, 0x42]
+}
+
+/// 0.17.0 — un message d'initiation de poignée de main WireGuard : type 1,
+/// trois octets réservés nuls, 148 octets.
+fn is_wireguard_initiation(payload: &[u8]) -> bool {
+    payload.len() == 148 && payload[0] == 1 && payload[1..4] == [0, 0, 0]
+}
+
+/// Catégorie d'application lue dans la question d'une requête DNS (UDP).
+/// 0.17.0 — ne classe plus le flux DNS lui-même (infrastructure, par le
+/// port) ; gardée pour les gardes de lecture du nom.
+#[cfg_attr(not(test), allow(dead_code))] Le
 /// QNAME est reconstruit dans une variable locale, converti, puis abandonné.
 pub(crate) fn dns_query_app_category(payload: &[u8]) -> Option<&'static str> {
     let mut reader = Reader::new(payload);
@@ -204,6 +267,126 @@ pub(crate) fn dns_query_app_category(payload: &[u8]) -> Option<&'static str> {
     Some(app_category_of(&name))
 }
 
+/// 0.17.0 (Analyzer 2.67.0) — la classification d'un flux : catégorie,
+/// application de la table (jamais un domaine), méthode et confiance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Classification {
+    pub category: &'static str,
+    pub app: Option<&'static str>,
+    /// `sni`, `quic_sni`, `dns`, `port` ou `heuristic`.
+    pub method: &'static str,
+    /// `high` (SNI), `medium` (DNS, signature), `low` (port seul).
+    pub confidence: &'static str,
+}
+
+impl Classification {
+    fn of(
+        (category, app): (&'static str, Option<&'static str>),
+        method: &'static str,
+        confidence: &'static str,
+    ) -> Self {
+        Self { category, app, method, confidence }
+    }
+}
+
+/// 0.17.0 — classification par le seul port du serveur, en dernier recours.
+fn port_classification(l4: L4, server_port: u16) -> Option<Classification> {
+    let (category, app) = match (l4, server_port) {
+        // Le flux DNS et le NTP sont de l'infrastructure ; le nom demandé
+        // dans un DNS ne classe que les flux suivants (adresse apprise).
+        (_, 53) | (L4::Udp, 123) => ("System", None),
+        (L4::Tcp, 80) | (L4::Tcp, 8080) => ("Web", None),
+        (_, 3478) => ("VoiceVideo", None),
+        (L4::Udp, 500) | (L4::Udp, 4500) => ("Vpn", Some("IPsec")),
+        (_, 1194) => ("Vpn", Some("OpenVPN")),
+        (L4::Udp, 51820) => ("Vpn", Some("WireGuard")),
+        _ => return None,
+    };
+    Some(Classification::of((category, app), "port", "low"))
+}
+
+/// Adresses (A, AAAA) apprises par les réponses DNS, au plus.
+pub const MAX_DNS_ADDRESSES: usize = 4096;
+/// Ports UE ayant porté du STUN, au plus.
+pub const MAX_STUN_PORTS: usize = 4096;
+
+/// Passe un nom DNS (étiquettes, ou pointeur de compression).
+fn skip_dns_name(reader: &mut Reader<'_>) -> Option<()> {
+    loop {
+        let len = reader.u8()?;
+        if len == 0 {
+            return Some(());
+        }
+        if len & 0xc0 == 0xc0 {
+            reader.skip(1)?;
+            return Some(());
+        }
+        reader.skip(usize::from(len))?;
+    }
+}
+
+/// 0.17.0 — la classification du nom demandé par une RÉPONSE DNS et les
+/// adresses (A, AAAA) qu'elle donne, si le nom est dans la table. Le nom
+/// est une variable locale, abandonnée ici ; les adresses restent dans
+/// l'agrégateur (jamais publiées).
+fn dns_answer_addresses(payload: &[u8]) -> Option<((&'static str, Option<&'static str>), Vec<String>)> {
+    let mut reader = Reader::new(payload);
+    reader.skip(2)?;
+    let flags = reader.u16()?;
+    if flags & 0x8000 == 0 || flags & 0x000f != 0 {
+        return None;
+    }
+    let questions = reader.u16()?;
+    let answers = reader.u16()?;
+    reader.skip(4)?;
+    if questions != 1 || answers == 0 {
+        return None;
+    }
+    let mut name = String::new();
+    loop {
+        let len = usize::from(reader.u8()?);
+        if len == 0 {
+            break;
+        }
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        let label = std::str::from_utf8(reader.take(len)?).ok()?;
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(label);
+        if name.len() > 253 {
+            return None;
+        }
+    }
+    let classified = classify_name(&name);
+    drop(name);
+    if classified.0 == "Other" {
+        return None;
+    }
+    reader.skip(4)?;
+    let mut addresses = Vec::new();
+    for _ in 0..answers {
+        skip_dns_name(&mut reader)?;
+        let kind = reader.u16()?;
+        let class = reader.u16()?;
+        reader.skip(4)?;
+        let length = usize::from(reader.u16()?);
+        let data = reader.take(length)?;
+        match (kind, class, length) {
+            (1, 1, 4) => addresses.push(std::net::Ipv4Addr::new(data[0], data[1], data[2], data[3]).to_string()),
+            (28, 1, 16) => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(data);
+                addresses.push(std::net::Ipv6Addr::from(octets).to_string());
+            }
+            _ => {}
+        }
+    }
+    (!addresses.is_empty()).then_some((classified, addresses))
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
@@ -237,7 +420,10 @@ impl<'a> Reader<'a> {
 /// Un port de serveur : bien connu (< 1024) ou présent dans la table des
 /// types de trafic.
 fn is_server_port(l4: L4, port: u16) -> bool {
-    port != 0 && (port < 1024 || traffic_category_of(l4, port) != "Other")
+    port != 0
+        && (port < 1024
+            || traffic_category_of(l4, port) != "Other"
+            || port_classification(l4, port).is_some())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -433,8 +619,9 @@ struct FlowState {
     first: ExactTimestamp,
     last: ExactTimestamp,
     first_packet_reference: PacketReference,
-    /// (catégorie, source : `sni` ou `dns`).
-    app_category: Option<(&'static str, &'static str)>,
+    /// 0.17.0 — classification lue sur le flux lui-même (SNI TLS ou QUIC,
+    /// requête DNS, STUN, WireGuard).
+    classification: Option<Classification>,
     /// 0.15.0 — qualité de transport (TCP, TLS, DNS).
     transport: TransportQuality,
     /// 0.15.0 — un segment TCP a été lu avec son en-tête.
@@ -447,6 +634,10 @@ pub struct TrafficFlowAggregator {
     flows: BTreeMap<FlowKey, FlowState>,
     dropped_flows: u64,
     unknown_direction_packets: u64,
+    /// 0.17.0 — (IP UE, IP serveur) apprise par une réponse DNS classée.
+    dns_addresses: BTreeMap<(String, String), (&'static str, Option<&'static str>)>,
+    /// 0.17.0 — (IP UE, port UE) ayant porté du STUN.
+    stun_ports: BTreeSet<(String, u16)>,
 }
 
 impl TrafficFlowAggregator {
@@ -575,7 +766,7 @@ impl TrafficFlowAggregator {
                     first: timestamp.clone(),
                     last: timestamp.clone(),
                     first_packet_reference: packet_reference.clone(),
-                    app_category: None,
+                    classification: None,
                     transport: TransportQuality::default(),
                     tcp_seen: false,
                 },
@@ -601,10 +792,30 @@ impl TrafficFlowAggregator {
         } else if l4 == L4::Udp && server_port == 53 {
             state.transport.observe_dns(uplink, payload, at);
         }
-        if uplink && state.app_category.is_none() && !payload.is_empty() {
-            state.app_category = match (l4, server_port) {
-                (L4::Tcp, 443) => sni_app_category(payload).map(|category| (category, "sni")),
-                (L4::Udp, 53) => dns_query_app_category(payload).map(|category| (category, "dns")),
+        // 0.17.0 — réponse DNS : les adresses d'un nom classé.
+        if l4 == L4::Udp && server_port == 53 && !uplink {
+            if let Some((classified, addresses)) = dns_answer_addresses(payload) {
+                for address in addresses {
+                    if self.dns_addresses.len() < MAX_DNS_ADDRESSES {
+                        self.dns_addresses.insert((key.ue_ip.clone(), address), classified);
+                    }
+                }
+            }
+        }
+        if state.classification.is_none() && !payload.is_empty() {
+            if l4 == L4::Udp && is_stun(payload) {
+                state.classification = Some(Classification::of(("VoiceVideo", None), "heuristic", "medium"));
+                if self.stun_ports.len() < MAX_STUN_PORTS {
+                    self.stun_ports.insert((key.ue_ip.clone(), key.ue_port));
+                }
+            } else if l4 == L4::Udp && is_wireguard_initiation(payload) {
+                state.classification = Some(Classification::of(("Vpn", Some("WireGuard")), "heuristic", "medium"));
+            }
+        }
+        if uplink && state.classification.is_none() && !payload.is_empty() {
+            state.classification = match (l4, server_port) {
+                (L4::Tcp, _) => sni_classification(payload).map(|found| Classification::of(found, "sni", "high")),
+                (L4::Udp, 443) => quic_classification(payload).map(|found| Classification::of(found, "quic_sni", "high")),
                 _ => None,
             };
         }
@@ -625,7 +836,23 @@ impl TrafficFlowAggregator {
         decoder_version: &str,
     ) -> Vec<NormalizedEvent> {
         let mut out = Vec::with_capacity(self.flows.len());
+        let dns_addresses = self.dns_addresses;
+        let stun_ports = self.stun_ports;
         for (key, state) in self.flows {
+            // 0.17.0 — le flux lui-même, puis l'adresse DNS (sans SNI lu),
+            // puis le port UE d'un STUN (SRTP), puis le port seul.
+            let classification = state
+                .classification
+                .or_else(|| {
+                    dns_addresses
+                        .get(&(key.ue_ip.clone(), key.server_ip.clone()))
+                        .map(|found| Classification::of(*found, "dns", "medium"))
+                })
+                .or_else(|| {
+                    (key.l4 == L4::Udp && stun_ports.contains(&(key.ue_ip.clone(), key.ue_port)))
+                        .then(|| Classification::of(("VoiceVideo", None), "heuristic", "medium"))
+                })
+                .or_else(|| port_classification(key.l4, key.server_port));
             let ue_pseudonym = state.ue_pseudonym;
             let first_ns = state.first.unix_nanoseconds().unwrap_or(0);
             let last_ns = state.last.unix_nanoseconds().unwrap_or(0);
@@ -690,9 +917,14 @@ impl TrafficFlowAggregator {
                     quality.dns_response_time_ns.to_string(),
                 ));
             }
-            if let Some((category, source)) = state.app_category {
-                ies.push(ie("app_category", category.into()));
-                ies.push(ie("app_category_source", source.into()));
+            if let Some(found) = classification {
+                ies.push(ie("app_category", found.category.into()));
+                ies.push(ie("app_category_source", found.method.into()));
+                if let Some(app) = found.app {
+                    ies.push(ie("app_name", app.into()));
+                }
+                ies.push(ie("classification_method", found.method.into()));
+                ies.push(ie("classification_confidence", found.confidence.into()));
                 ies.push(ie(
                     "app_category_table_version",
                     APP_CATEGORY_TABLE_VERSION.into(),
@@ -870,6 +1102,140 @@ pub(crate) mod tests {
         assert_eq!(traffic_category_of(L4::Tcp, 443), "Web (TLS)");
         assert_eq!(traffic_category_of(L4::Udp, 443), "Web (QUIC)");
         assert_eq!(traffic_category_of(L4::Udp, 53), "DNS");
+    }
+
+    /// Réponse DNS : `qname` → adresses A données.
+    fn dns_response(qname: &str, addresses: &[[u8; 4]]) -> Vec<u8> {
+        let mut message = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, addresses.len() as u8, 0, 0, 0, 0];
+        for label in qname.split('.') {
+            message.push(label.len() as u8);
+            message.extend(label.as_bytes());
+        }
+        message.extend([0, 0, 1, 0, 1]);
+        for address in addresses {
+            message.extend([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            message.extend(address);
+        }
+        message
+    }
+
+    fn flow_values(event: &NormalizedEvent) -> BTreeMap<String, String> {
+        event
+            .information_elements
+            .iter()
+            .map(|ie| (ie.name.clone(), ie.value.clone().unwrap_or_default()))
+            .collect()
+    }
+
+    /// 0.17.0 (Analyzer 2.67.0) — table version 2 : le suffixe le plus long
+    /// l'emporte, chaque entrée nomme une application, deux catégories
+    /// nouvelles (VoiceVideo, Download), deux reclassements déclarés.
+    #[test]
+    fn table_v2_prefers_the_longest_suffix_and_names_the_app_0_17_0() {
+        assert_eq!(APP_CATEGORY_TABLE_VERSION, "2");
+        assert_eq!(classify_name("meet.google.com"), ("VoiceVideo", Some("Meet")));
+        assert_eq!(classify_name("www.google.com"), ("Web", Some("Google")));
+        assert_eq!(classify_name("x.teams.microsoft.com"), ("VoiceVideo", Some("Teams")));
+        assert_eq!(classify_name("login.microsoft.com"), ("System", Some("Microsoft")));
+        assert_eq!(classify_name("download.windowsupdate.com"), ("Download", Some("Windows Update")));
+        assert_eq!(classify_name("is1.mzstatic.com"), ("Download", Some("App Store")));
+        assert_eq!(classify_name("rr3.googlevideo.com"), ("Video", Some("YouTube")));
+        assert_eq!(classify_name("notyoutube.com"), ("Other", None));
+        // Chaque suffixe n'apparaît qu'une fois (une entrée = une décision).
+        let mut seen = BTreeSet::new();
+        for (suffix, _, _) in APP_TABLE {
+            assert!(seen.insert(*suffix), "doubled suffix {suffix}");
+        }
+    }
+
+    /// 0.17.0 — méthodes de classification d'un flux, publiées avec leur
+    /// confiance : SNI TLS (`sni`, high), adresse apprise par une réponse
+    /// DNS d'un nom classé sur un flux sans SNI (`dns`, medium), STUN puis
+    /// SRTP sur le même port UE (`heuristic`), WireGuard (`heuristic`), IKE
+    /// (`port`, low). Ni domaine ni adresse serveur dans l'event.
+    #[test]
+    fn flows_carry_their_classification_method_and_confidence_0_17_0() {
+        let key = PseudonymKey::from_bytes([0x5b; 32]);
+        let is_ue = |address: &str| address.starts_with("203.0.113.");
+        let mut aggregator = TrafficFlowAggregator::new();
+        let mut packet = 0u64;
+        let mut send = |aggregator: &mut TrafficFlowAggregator, l4, src: &str, sport, dst: &str, dport, payload: &[u8]| {
+            packet += 1;
+            aggregator.observe(l4, src, sport, dst, dport, 100, payload, &timestamp(10 + packet as i64), &packet_reference(packet), &key, is_ue);
+        };
+        let ue = "203.0.113.5";
+        // SNI.
+        send(&mut aggregator, L4::Tcp, ue, 40001, "198.51.100.10", 443, &client_hello("m.facebook.com"));
+        // DNS : le nom vidéo donne l'adresse .20 ; un flux TLS sans SNI y va.
+        send(&mut aggregator, L4::Udp, ue, 40002, "198.51.100.53", 53, &dns_query("cdn.netflix.com"));
+        send(&mut aggregator, L4::Udp, "198.51.100.53", 53, ue, 40002, &dns_response("cdn.netflix.com", &[[198, 51, 100, 20]]));
+        send(&mut aggregator, L4::Tcp, ue, 40003, "198.51.100.20", 443, &[0x16, 3, 3, 0, 0]);
+        // STUN puis SRTP opaque sur le même port UE.
+        let mut stun = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+        stun.extend([7u8; 12]);
+        send(&mut aggregator, L4::Udp, ue, 40004, "198.51.100.30", 3478, &stun);
+        send(&mut aggregator, L4::Udp, ue, 40004, "198.51.100.31", 443, &[0x80, 0x60, 1, 2, 3, 4]);
+        // WireGuard (initiation, 148 octets) et IKE.
+        let mut wireguard = vec![1, 0, 0, 0];
+        wireguard.resize(148, 9);
+        send(&mut aggregator, L4::Udp, ue, 40005, "198.51.100.40", 51820, &wireguard);
+        send(&mut aggregator, L4::Udp, ue, 40006, "198.51.100.50", 500, &[0x21; 28]);
+        let events = aggregator.finish("cap-n6", "N6", "0.17.0");
+        let by_port = |port: &str| {
+            events
+                .iter()
+                .map(flow_values)
+                .find(|values| values.get("server_port").map(String::as_str) == Some(port)
+                    && values.contains_key("app_category"))
+        };
+        let expect = |values: Option<BTreeMap<String, String>>, category: &str, app: Option<&str>, method: &str, confidence: &str| {
+            let values = values.expect("flow");
+            assert_eq!(values.get("app_category").map(String::as_str), Some(category));
+            assert_eq!(values.get("app_name").map(String::as_str), app);
+            assert_eq!(values.get("classification_method").map(String::as_str), Some(method));
+            assert_eq!(values.get("app_category_source").map(String::as_str), Some(method));
+            assert_eq!(values.get("classification_confidence").map(String::as_str), Some(confidence));
+            assert_eq!(values.get("app_category_table_version").map(String::as_str), Some("2"));
+        };
+        let tls: Vec<BTreeMap<String, String>> = events
+            .iter()
+            .map(flow_values)
+            .filter(|values| values.get("server_port").map(String::as_str) == Some("443") && values.get("l4").map(String::as_str) == Some("tcp"))
+            .collect();
+        assert_eq!(tls.len(), 2);
+        assert!(tls.iter().any(|v| v.get("classification_method").map(String::as_str) == Some("sni") && v.get("app_name").map(String::as_str) == Some("Facebook")));
+        assert!(tls.iter().any(|v| v.get("classification_method").map(String::as_str) == Some("dns") && v.get("app_category").map(String::as_str) == Some("Video") && v.get("classification_confidence").map(String::as_str) == Some("medium")));
+        expect(by_port("3478"), "VoiceVideo", None, "heuristic", "medium");
+        let srtp = events.iter().map(flow_values).find(|v| v.get("server_port").map(String::as_str) == Some("443") && v.get("l4").map(String::as_str) == Some("udp"));
+        expect(srtp, "VoiceVideo", None, "heuristic", "medium");
+        expect(by_port("51820"), "Vpn", Some("WireGuard"), "heuristic", "medium");
+        expect(by_port("500"), "Vpn", Some("IPsec"), "port", "low");
+        for event in &events {
+            for text in flow_values(event).values() {
+                for forbidden in ["facebook.com", "netflix", "198.51.100.", "203.0.113."] {
+                    assert!(!text.contains(forbidden), "{forbidden} leaked: {text}");
+                }
+            }
+        }
+    }
+
+    /// 0.17.0 — le SNI du premier Initial QUIC d'un client (RFC 9001 annexe
+    /// A.2, « example.com », hors table) classe le flux par `quic_sni` ;
+    /// un datagramme UDP 443 qui n'est pas un Initial ne classe rien.
+    #[test]
+    fn quic_initial_sni_classifies_the_flow_0_17_0() {
+        let hex: String = include_str!("quic_rfc9001_a2.hex").split_whitespace().collect();
+        let packet: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(quic_classification(&packet), Some(("Other", None)));
+        assert_eq!(quic_classification(&[0x40, 1, 2, 3, 4]), None);
+        let key = PseudonymKey::from_bytes([0x5c; 32]);
+        let mut aggregator = TrafficFlowAggregator::new();
+        aggregator.observe(L4::Udp, "203.0.113.9", 50000, "198.51.100.60", 443, 1228, &packet, &timestamp(1), &packet_reference(1), &key, |a: &str| a.starts_with("203.0.113."));
+        let events = aggregator.finish("cap-n6", "N6", "0.17.0");
+        let values = flow_values(&events[0]);
+        assert_eq!(values.get("classification_method").map(String::as_str), Some("quic_sni"));
+        assert_eq!(values.get("classification_confidence").map(String::as_str), Some("high"));
+        assert_eq!(values.get("app_category").map(String::as_str), Some("Other"));
     }
 
     /// 0.14.0 — un flux est orienté côté UE (UL/DL), agrégé (un event par
