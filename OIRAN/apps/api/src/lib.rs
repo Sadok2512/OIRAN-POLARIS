@@ -28052,6 +28052,75 @@ mod tests {
         assert_eq!(json_body(address).await["error"]["code"], "ATTRIBUTE_NOT_DISPLAYABLE");
     }
 
+    /// 2.66.5-a1 (cœur OIRAN-POLARIS #14 7603056860 §2) — refus PAR CONTENU,
+    /// par le vrai routeur, sur les deux routes. Une session de la fixture
+    /// reçoit un event dont la feuille `NeutralLeaf` porte une adresse IPv4
+    /// (construite à l'exécution, plage de documentation) et la feuille témoin
+    /// `NeutralCount` la valeur `7`.
+    /// - `/sessions/attribute-values` sur `NeutralLeaf` : session absente,
+    ///   `meta.redacted` 1 ; sur `NeutralCount` : `["7"]` (garde non vide).
+    /// - `/sessions/columns` `fields` sur `NeutralLeaf` : `value` null,
+    ///   `redacted` 1 ; l'adresse n'apparaît nulle part dans les deux corps.
+    /// Rouge sur `90e13671` : l'adresse est servie sur les deux routes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_address_under_a_neutral_name_is_never_served_2_66_5_a1() {
+        let address = std::net::Ipv4Addr::new(192, 0, 2, 41).to_string();
+        let mut state = state();
+        let session_id = {
+            let inner = Arc::get_mut(&mut state.inner).unwrap();
+            let (session_id, flow) = inner.flows.iter_mut().next().expect("a reference flow");
+            let mut event = flow.events.first().expect("an event").clone();
+            event.event_id = "evt-guard-2-66-5-a1".into();
+            event.interface = "N2".into();
+            event.protocol = "NGAP".into();
+            event.message_name = "GuardMessageA1".into();
+            event.decoded_ie_tree = json!([
+                {"name": "NeutralLeaf", "value": address, "status": "DECODED"},
+                {"name": "NeutralCount", "value": "7", "status": "DECODED"},
+            ]);
+            flow.events.push(event);
+            session_id.clone()
+        };
+        let app = router(state.clone(), None);
+        let post = |uri: &str, body: Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let attribute = |path: &str| json!({
+            "interface": "N2", "protocol": "NGAP", "message": "GuardMessageA1",
+            "param_path": path, "session_ids": [session_id.clone()],
+        });
+
+        let response = app.clone().oneshot(post("/api/v1/sessions/attribute-values", attribute("NeutralLeaf"))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert!(!body.to_string().contains(&address), "address served by attribute-values: {body}");
+        assert!(body["data"].get(&session_id).is_none(), "{body}");
+        assert_eq!(body["meta"]["redacted"], 1, "{body}");
+
+        let control = json_body(app.clone().oneshot(post("/api/v1/sessions/attribute-values", attribute("NeutralCount"))).await.unwrap()).await;
+        assert_eq!(control["data"][&session_id]["values"], json!(["7"]), "{control}");
+        assert_eq!(control["meta"]["redacted"], 0, "{control}");
+
+        let columns = app.oneshot(post("/api/v1/sessions/columns", json!({
+            "session_ids": [session_id.clone()],
+            "columns": ["state"],
+            "fields": [{"interface": "N2", "protocol": "NGAP", "message": "GuardMessageA1",
+                        "param_path": "NeutralLeaf", "mode": "last"}],
+        }))).await.unwrap();
+        assert_eq!(columns.status(), StatusCode::OK);
+        let columns = json_body(columns).await;
+        assert!(!columns.to_string().contains(&address), "address served by columns: {columns}");
+        let field = &columns["data"][0]["fields"][0];
+        assert!(field["value"].is_null(), "{columns}");
+        assert_eq!(field["redacted"], 1, "{columns}");
+        assert_eq!(columns["meta"]["redacted"], 1, "{columns}");
+    }
+
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sessions_columns_answers_503_while_continuous_publication_holds_memory_gate() {
