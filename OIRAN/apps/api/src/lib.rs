@@ -27645,10 +27645,40 @@ mod tests {
             .expect("x-oiran-generation header missing after GC");
         assert_eq!(after_gen, gen_n, "after GC must still serve generation N");
         let after_body = json_body(after_response).await;
+        // 2.66.4-r3 (CLAUDE2 7596166317, décision cœur 7596275764 §2) —
+        // `identities_status` est calculé à CHAQUE réponse depuis le fil
+        // d'hydratation de fond (2.21.168), pas depuis la génération : selon
+        // que le fil est passé avant ou après cette lecture, il dit
+        // `source_changed` (callflow ramassé) ou non (2 échecs sur 12).
+        // Le reste de la ligne vient de la génération N et reste identique
+        // octet pour octet ; ce champ est vérifié à part.
+        let without_status = |data: &Value| {
+            let mut data = data.clone();
+            for row in data.as_array_mut().into_iter().flatten() {
+                if let Some(row) = row.as_object_mut() {
+                    row.remove("identities_status");
+                }
+            }
+            data
+        };
         assert_eq!(
-            after_body["data"], before_data,
-            "data must be byte-identical after GC"
+            without_status(&after_body["data"]),
+            without_status(&before_data),
+            "data must be byte-identical after GC (identities_status aside)"
         );
+        for row in after_body["data"].as_array().into_iter().flatten() {
+            let status = &row["identities_status"];
+            let known = match status["status"].as_str() {
+                Some("complete") => true,
+                Some("deferred") => matches!(
+                    status["reason"].as_str(),
+                    Some("hydration_requested" | "source_changed" | "publication_in_progress" | "retry_queue_full" | "tshark_timeout_retrying")
+                ),
+                Some("unavailable") => status["reason"].is_string(),
+                _ => false,
+            };
+            assert!(known, "identities_status must be a known state: {status}");
+        }
     }
 
     /// Une génération réellement vide devient READY comme les autres et
