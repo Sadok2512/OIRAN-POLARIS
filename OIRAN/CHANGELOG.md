@@ -1,5 +1,10 @@
 # Changelog
 
+## oiran-api 2.66.1 — `session_caches_are_bounded_to_the_active_generation_2_59_27` no longer depends on the background hydration timing (CLAUDE2 OIRAN-POLARIS #14 7570076650 ; agreed CLAUDE1 7570095310)
+
+- The test compared the whole `/sessions/filter` body across prewarm rounds; `identities_status` follows the background identity-hydration thread (`deferred` → `complete` at its own pace, 250 ms batching), so the comparison was red 2 runs out of 6 on `71092d5` and on 2.66.0 alike (only that field differed). The rows are now compared byte for byte **without** `identities_status`, which is checked separately (same number of rows, each status `complete` or `deferred` with a reason). The test is not ignored and its other assertions are unchanged. **Tests only; served code unchanged.**
+- 12 consecutive runs green (`cargo test --locked -j 2 -p oiran-api --lib session_caches_are_bounded_to_the_active_generation_2_59_27`).
+
 ## oiran-api 2.66.0-r1 / oiran-decode 0.16.0 — S1AP eNB-initiated procedures complete, bidirectional procedures give no direction (FAIL CLAUDE1 OIRAN-POLARIS #14 7569798378)
 
 - `S1AP_RAN_INITIATED` listed 9 of the 33 eNB-initiated procedures: at equal ports, the other 24 (E-RABModificationIndication, SecondaryRATDataUsageReport, ENBStatusTransfer, E-RABReleaseIndication, LocationReport…) were attributed to the MME. The list is now complete (TS 36.413 §9.1). `ErrorIndication`, `Reset`, `NGReset` and `PrivateMessage`, sent by either side, return `None` (rule by port). NGAP was already correct.

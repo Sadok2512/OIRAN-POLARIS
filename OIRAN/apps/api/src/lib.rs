@@ -25758,9 +25758,27 @@ mod tests {
             let _gate = state.inner.capture_manager.heavy_memory_enter();
             prewarm_session_filter_caches_locked(&state, "test-2-59-27-first");
         }
+        // 2.66.1 (CLAUDE2 OIRAN-POLARIS #14 7570076650, accord CLAUDE1
+        // 7570095310) — `identities_status` suit le fil d'hydratation de
+        // FOND (`deferred` puis `complete`, à son rythme) : il est comparé à
+        // part (valeur connue), le reste de la ligne octet pour octet. Avant,
+        // le test était rouge 2 fois sur 6 selon l'instant de l'hydratation.
+        fn stable_rows(mut body: Value) -> (Vec<u8>, Vec<Value>) {
+            let mut statuses = Vec::new();
+            for row in body["data"].as_array_mut().into_iter().flatten() {
+                if let Some(map) = row.as_object_mut() {
+                    statuses.push(map.remove("identities_status").unwrap_or(Value::Null));
+                }
+            }
+            (serde_json::to_vec(&body).unwrap(), statuses)
+        }
+        let known_status = |status: &Value| {
+            status["status"] == "complete" || (status["status"] == "deferred" && status["reason"].is_string())
+        };
         let (status, reference) = post_sessions_filter(&state, json!({"limit": 100}), None).await;
         assert_eq!(status, StatusCode::OK);
-        let reference = serde_json::to_vec(&reference).unwrap();
+        let (reference, reference_statuses) = stable_rows(reference);
+        assert!(reference_statuses.iter().all(|status| known_status(status)), "{reference_statuses:?}");
         for round in 0..6 {
             {
                 let mut rows = state.inner.list_row_cache.lock().unwrap();
@@ -25791,7 +25809,10 @@ mod tests {
             assert!(generation_rows <= active.len(), "round {round}: the generation carries {generation_rows} rows");
             let (status, body) = post_sessions_filter(&state, json!({"limit": 100}), None).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(serde_json::to_vec(&body).unwrap(), reference, "round {round}: /sessions/filter changed");
+            let (rows, statuses) = stable_rows(body);
+            assert_eq!(rows, reference, "round {round}: /sessions/filter changed");
+            assert_eq!(statuses.len(), reference_statuses.len(), "round {round}: same rows");
+            assert!(statuses.iter().all(|status| known_status(status)), "round {round}: {statuses:?}");
         }
     }
 
