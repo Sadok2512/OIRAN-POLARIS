@@ -29118,6 +29118,60 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    /// 2.66.4-r3 (cœur OIRAN-POLARIS #14 7595383891) — pendant une
+    /// publication (verrou mémoire tenu en écriture), un filtre qui relirait
+    /// le call flow de chaque session rend 503 `HEAVY_WORK_IN_PROGRESS` en
+    /// moins d'1 s, sans rien relire ; un filtre de technologie seule (tranché
+    /// sans call flow) répond 200. Avant : la relecture de tous les call flows
+    /// tournait en même temps que la publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_scanning_filter_yields_to_a_publication_2_66_4() {
+        let state = state();
+        let manager = state.inner.capture_manager.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let publication = std::thread::spawn(move || {
+            let _write = manager.heavy_memory_enter();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        // N pages (comme `fetchAllFilteredSessions` du Web) pendant la
+        // publication : aucune ne relit un seul call flow (la relecture est
+        // ce qui coûte la mémoire : un call flow entier par session).
+        let resolutions = |state: &AppState| {
+            state.inner.filter_flow_resolutions.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = resolutions(&state);
+        for page in 0..5 {
+            let started = std::time::Instant::now();
+            let (status, body) = post_sessions_filter(
+                &state,
+                json!({"limit": 1, "criteria": [{"interface": "N2", "protocol": "NGAP", "message": "InitialUEMessage", "param_path": "Cause", "op": "eq", "value": "1"}]}),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "page {page}: {body}");
+            assert_eq!(body["error"]["code"], "HEAVY_WORK_IN_PROGRESS");
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        }
+        assert_eq!(resolutions(&state) - before, 0, "call flows read during the publication");
+        let (status, body) =
+            post_sessions_filter(&state, json!({"limit": 10, "technologies": ["5G SA"]}), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        release_tx.send(()).unwrap();
+        publication.join().unwrap();
+        let before = resolutions(&state);
+        let (status, body) = post_sessions_filter(
+            &state,
+            json!({"limit": 10, "criteria": [{"interface": "N2", "protocol": "NGAP", "message": "InitialUEMessage", "param_path": "Cause", "op": "eq", "value": "1"}]}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(resolutions(&state) > before, "outside a publication the filter reads call flows as before");
+    }
+
     /// 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7406645539 ; cœur 7407046163 §1) — un
     /// critère de `/sessions/filter` sur une identité ou un matériau de clé
     /// rend 400 `FIELD_NOT_EXPOSABLE`, comme `/sessions/columns` et
