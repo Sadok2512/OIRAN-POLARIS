@@ -200,6 +200,7 @@ struct BodyOut<'a> {
     journey_index: &'a JourneyIndex,
     list_rows: SeqRef<'a, ListRows>,
     catalog: Option<&'a Value>,
+    catalog_by_technology: Option<&'a BTreeMap<String, Value>>,
     packet_index: Option<&'a PacketIndexGeneration>,
     interner_names: &'a [Arc<str>],
     dimension_names: &'a [Arc<str>],
@@ -212,6 +213,8 @@ struct BodyIn {
     #[serde(with = "as_seq")]
     list_rows: ListRows,
     catalog: Option<Value>,
+    #[serde(default)]
+    catalog_by_technology: Option<BTreeMap<String, Value>>,
     packet_index: Option<PacketIndexGeneration>,
     interner_names: Vec<String>,
     dimension_names: Vec<String>,
@@ -293,10 +296,17 @@ pub(crate) fn write(state: &AppState) -> Result<Option<u64>, String> {
         .read()
         .ok()
         .and_then(|slot| slot.clone());
+    let catalog_by_technology = state
+        .inner
+        .catalog_by_technology
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone());
     write_generation(
         &state.inner.filter_generation_root,
         &generation,
         catalog.as_deref(),
+        catalog_by_technology.as_deref(),
         packet_index.as_deref(),
         segment_inventory(state),
     )
@@ -306,6 +316,7 @@ pub(crate) fn write_generation(
     root: &Path,
     generation: &FilterGeneration,
     catalog: Option<&Value>,
+    catalog_by_technology: Option<&BTreeMap<String, Value>>,
     packet_index: Option<&PacketIndexGeneration>,
     segments: BTreeMap<String, u64>,
 ) -> Result<Option<u64>, String> {
@@ -350,6 +361,7 @@ pub(crate) fn write_generation(
             journey_index: &generation.journey_index,
             list_rows: SeqRef(&*generation.list_rows),
             catalog,
+            catalog_by_technology,
             packet_index,
             interner_names: &interner_names,
             dimension_names: &dimension_names,
@@ -488,6 +500,7 @@ pub(crate) fn install_locked(state: &AppState) -> Result<u64, &'static str> {
         journey_index,
         list_rows,
         catalog,
+        catalog_by_technology,
         packet_index,
         interner_names,
         dimension_names,
@@ -511,6 +524,7 @@ pub(crate) fn install_locked(state: &AppState) -> Result<u64, &'static str> {
             session_count: header.session_count,
         },
         catalog,
+        catalog_by_technology,
         packet_index,
     );
     Ok(header.generation)

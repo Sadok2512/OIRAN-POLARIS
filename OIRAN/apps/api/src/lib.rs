@@ -7591,6 +7591,7 @@ fn install_snapshot_generation(
     state: &AppState,
     generation: FilterGeneration,
     catalog: Option<Value>,
+    catalog_by_technology: Option<BTreeMap<String, Value>>,
     packet_index: Option<PacketIndexGeneration>,
 ) {
     let signature = generation.signature.clone();
@@ -7623,6 +7624,11 @@ fn install_snapshot_generation(
     if let Some(catalog) = catalog {
         if let Ok(mut slot) = state.inner.catalog_generation.write() {
             *slot = Some(Arc::new(catalog));
+        }
+    }
+    if let Some(catalogs) = catalog_by_technology {
+        if let Ok(mut slot) = state.inner.catalog_by_technology.write() {
+            *slot = Some(Arc::new(catalogs));
         }
     }
     if let Some(packet_index) = packet_index {
@@ -33581,6 +33587,7 @@ mod tests {
         for (method, uri, body) in [
             ("POST", "/api/v1/sessions/filter", Some(json!({"limit": 100}))),
             ("GET", "/api/v1/sessions/catalog", None),
+            ("GET", "/api/v1/sessions/catalog?technologies=5G%20SA", None),
             ("GET", "/api/v1/sessions/available_procedures", None),
             ("GET", "/api/v1/packets?page=1&page_size=25", None),
         ] {
@@ -33699,7 +33706,7 @@ mod tests {
             session_count: current.session_count,
         };
         assert_eq!(
-            generation_snapshot::write_generation(&state.inner.filter_generation_root, &older, None, None, BTreeMap::new()),
+            generation_snapshot::write_generation(&state.inner.filter_generation_root, &older, None, None, None, BTreeMap::new()),
             Ok(None)
         );
         assert_eq!(generation_snapshot::written_generation(&file), Some(written));
