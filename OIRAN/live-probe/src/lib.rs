@@ -33668,6 +33668,27 @@ Content-Length: 0\r\n\
     /// * la génération du manifeste précédent : GARDÉE.
     ///
     /// Dans tous les cas le jeu publié reste celui du dernier manifeste.
+    /// Analyzer 2.66.5 (CLAUDE1 OIRAN-POLARIS #14 7590825830 point 5) — le
+    /// GC des générations de call flows ne parcourt que
+    /// `<jeu>/callflow-generations` : l'instantané de génération de l'API,
+    /// posé à la racine de capture (`.sessions-generation-snapshot.json.gz`),
+    /// sort intact d'un cycle de GC qui ramasse une orpheline.
+    #[test]
+    fn the_generation_gc_never_touches_the_api_generation_snapshot_2_66_5() {
+        let root = std::env::temp_dir().join(format!("oiran-gc-snapshot-{}-{}", std::process::id(), epoch_ms()));
+        let generations = root.join(CONTINUOUS_CAPTURE_ID).join("dataset").join("callflow-generations");
+        let orphan = generations.join("generation-1-orpheline");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join("5g-session-orpheline.json"), b"{}").unwrap();
+        let snapshot = root.join(".sessions-generation-snapshot.json.gz");
+        fs::write(&snapshot, b"snapshot bytes").unwrap();
+        let (removed, _) = remove_unreferenced_callflow_generations(&generations, &[], 0);
+        assert_eq!(removed, 1, "the orphan generation is collected");
+        assert!(!orphan.exists());
+        assert_eq!(fs::read(&snapshot).unwrap(), b"snapshot bytes", "the snapshot is untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn old_orphan_callflow_generations_are_collected_and_recent_ones_kept_2_21_149() {
         let lab = archived_lab_shaped_dataset_2_21_146("orphan-generations");

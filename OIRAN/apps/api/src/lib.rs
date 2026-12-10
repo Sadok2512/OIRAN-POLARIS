@@ -19,6 +19,7 @@ mod polaris_docs {
 // 2.28.0-p0 (cœur #13 7360754030) — décodage d'un paquet sur liste blanche.
 mod decoded_view;
 mod enumerations;
+mod flow_scan;
 mod generation_snapshot;
 mod identity_vault;
 mod ie_tree;
@@ -9701,15 +9702,12 @@ fn sessions_filter_blocking(
         if has_extended_filter {
             let mut built: BTreeMap<SessionKey, Value> = BTreeMap::new();
             let mut matching_extended = Vec::new();
-            // 2.66.4-r3 (cœur OIRAN-POLARIS #14 7595383891 ; 2ᵉ OOM 16:09:32Z) —
-            // un filtre qui relit le call flow de chaque session (critères
-            // protocolaires, recherche texte, `run_id`, éléments réseau) ne
-            // tourne plus PENDANT une publication : il prend le verrou mémoire
-            // en lecture à la première relecture, et s'efface (503) dès qu'une
-            // publication attend l'écriture. Les filtres que la génération
-            // tranche seule (technologie, fenêtre, pseudonyme indexé) ne
-            // relisent rien et ne sont pas touchés.
-            let mut flow_scan_gate = None;
+            // 2.66.5 (cœur OIRAN-POLARIS #14 7598261662 point 2) — un filtre
+            // qui lit les events de chaque session (critères protocolaires,
+            // recherche texte, `run_id`, éléments réseau) les lit EN FLUX
+            // (`flow_scan`) : un event à la fois, jamais le call flow entier.
+            // Il est servi pendant une publication, sans verrou ni 503 ; le
+            // garde-fou 503 de 2.66.4-r3 est retiré.
             for key in &sorted_keys {
                 let (dataset_id, session_id) = key;
                 // 2.21.52 : la fenêtre lit les bornes de l'index. Aucun
@@ -9761,17 +9759,6 @@ fn sessions_filter_blocking(
                 } else {
                     needs_flow_for_match
                 };
-                if needs_flow_for_match {
-                    if state.inner.capture_manager.heavy_memory_write_requested() {
-                        return heavy_work_in_progress();
-                    }
-                    if flow_scan_gate.is_none() {
-                        match state.inner.capture_manager.heavy_memory_try_enter() {
-                            Some(gate) => flow_scan_gate = Some(gate),
-                            None => return heavy_work_in_progress(),
-                        }
-                    }
-                }
                 #[cfg(test)]
                 if needs_flow_for_match {
                     state
@@ -9779,25 +9766,45 @@ fn sessions_filter_blocking(
                         .filter_flow_resolutions
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
-                let flow_for_match: Option<&CallFlow> = if needs_flow_for_match && dataset_id == state.reference_filter_dataset_id() {
-                    state.inner.flows.get(session_id)
+                let text_needle = free_text_search.as_deref().filter(|_| !search_decided_by_index);
+                let pseudonym_needle = search_pseudonym.as_deref().filter(|_| !search_decided_by_index);
+                let scan: flow_scan::FlowScan = if !needs_flow_for_match {
+                    flow_scan::FlowScan::default()
+                } else if let Some(flow) = (dataset_id == state.reference_filter_dataset_id())
+                    .then(|| state.inner.flows.get(session_id))
+                    .flatten()
+                {
+                    flow_scan::scan_events(
+                        &flow.events,
+                        &flow.participants,
+                        &flow.capture_references,
+                        &criteria,
+                        text_needle,
+                        pseudonym_needle,
+                    )
+                } else if let Some(scan) = flow_scan::scan_live_flow(
+                    &state.inner.capture_manager,
+                    dataset_id,
+                    session_id,
+                    &criteria,
+                    text_needle,
+                    pseudonym_needle,
+                ) {
+                    scan
+                } else if let Ok(flow) =
+                    state.inner.lte_evidence_store.callflow_for_export_in_dataset(dataset_id, session_id)
+                {
+                    flow_scan::scan_events(
+                        &flow.events,
+                        &flow.participants,
+                        &flow.capture_references,
+                        &criteria,
+                        text_needle,
+                        pseudonym_needle,
+                    )
                 } else {
-                    None
+                    flow_scan::FlowScan::default()
                 };
-                let owned_live_flow: Option<CallFlow> =
-                    if needs_flow_for_match && flow_for_match.is_none() {
-                        state.inner.capture_manager.callflow(dataset_id, session_id).or_else(|| {
-                            state.inner.lte_evidence_store.callflow_for_export_in_dataset(dataset_id, session_id).ok()
-                        })
-                    } else {
-                        None
-                    };
-                let events_ref: &[callflow_schema::CallFlowEvent] =
-                    match (flow_for_match, &owned_live_flow) {
-                        (Some(f), _) => f.events.as_slice(),
-                        (None, Some(f)) => f.events.as_slice(),
-                        _ => &[],
-                    };
                 let summary = if needs_summary_for_match {
                     let Some(summary) = resolve_summary(key) else {
                         continue;
@@ -9818,18 +9825,8 @@ fn sessions_filter_blocking(
                 // 2.19.1 — filtres protocolaires + time window +
                 // run_id + search + network_elements. Besoin des
                 // events du flow pour matcher criteria/search.
-                let participants_ref: &[callflow_schema::Participant] =
-                    match (flow_for_match, &owned_live_flow) {
-                        (Some(f), _) => f.participants.as_slice(),
-                        (None, Some(f)) => f.participants.as_slice(),
-                        _ => &[],
-                    };
-                let capture_references_ref: &[String] =
-                    match (flow_for_match, &owned_live_flow) {
-                        (Some(f), _) => f.capture_references.as_slice(),
-                        (None, Some(f)) => f.capture_references.as_slice(),
-                        _ => &[],
-                    };
+                let participants_ref: &[callflow_schema::Participant] = &scan.participants;
+                let capture_references_ref: &[String] = &scan.capture_references;
 
                 // 2.19.1 : network_elements AND entre familles.
                 if !network_elements_scope.is_empty() {
@@ -9848,39 +9845,26 @@ fn sessions_filter_blocking(
                         continue;
                     }
                 }
-                // 2.19.1 : free text search.
-                if let Some(needle) = free_text_search.as_ref().filter(|_| !search_decided_by_index) {
-                    let hit = events_ref.iter().any(|event| {
-                        event.message_name.to_ascii_lowercase().contains(needle)
-                            || event
-                                .decoded_ie_tree
-                                .to_string()
-                                .to_ascii_lowercase()
-                                .contains(needle)
-                    });
-                    if !hit {
-                        continue;
-                    }
+                // 2.19.1 : free text search (lu au parcours, 2.66.5).
+                if text_needle.is_some() && !scan.text_hit {
+                    continue;
                 }
                 // 2.19.1 : search IMSI → pseudonyme (substring sur
                 // decoded_ie_tree, même sémantique que live_trace).
-                if let Some(pseudo) = search_pseudonym.as_ref().filter(|_| !search_decided_by_index) {
-                    let hit = events_ref.iter().any(|event| {
-                        event.decoded_ie_tree.to_string().contains(pseudo)
-                    });
-                    if !hit {
-                        continue;
-                    }
+                if pseudonym_needle.is_some() && !scan.pseudonym_hit {
+                    continue;
                 }
-                // 2.19.1 : criteria + combinator.
-                let (hits, passes) = session_catalog::aggregate_session_hits(
-                    events_ref,
-                    &criteria,
-                    &combinator,
-                );
+                // 2.19.1 : criteria + combinator (même règle que
+                // `aggregate_session_hits`, évaluée au parcours).
+                let passes = criteria.is_empty()
+                    || match combinator {
+                        session_catalog::FilterCombinator::And => scan.covered.len() == criteria.len(),
+                        session_catalog::FilterCombinator::Or => !scan.covered.is_empty(),
+                    };
                 if !passes {
                     continue;
                 }
+                let hits = scan.hits;
                 if !hits.is_empty() {
                     matched_hits.insert(key.clone(), hits);
                 }
@@ -29263,15 +29247,18 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    /// 2.66.4-r3 (cœur OIRAN-POLARIS #14 7595383891) — pendant une
-    /// publication (verrou mémoire tenu en écriture), un filtre qui relirait
-    /// le call flow de chaque session rend 503 `HEAVY_WORK_IN_PROGRESS` en
-    /// moins d'1 s, sans rien relire ; un filtre de technologie seule (tranché
-    /// sans call flow) répond 200. Avant : la relecture de tous les call flows
-    /// tournait en même temps que la publication.
+    /// 2.66.5 (cœur OIRAN-POLARIS #14 7598261662 point 2 ; remplace la garde
+    /// 503 de 2.66.4-r3) — pendant une publication (verrou mémoire tenu en
+    /// écriture), un filtre qui lit les events de chaque session est SERVI
+    /// (200), page après page, par le vrai routeur, avec le même résultat
+    /// qu'en dehors de la publication : il lit les call flows en flux, sans
+    /// verrou.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_flow_scanning_filter_yields_to_a_publication_2_66_4() {
+    async fn a_flow_scanning_filter_is_served_during_a_publication_2_66_5() {
         let state = state();
+        let body = json!({"limit": 1, "criteria": [{"interface": "N2", "protocol": "NGAP", "message": "InitialUEMessage", "param_path": "Cause", "op": "eq", "value": "1"}]});
+        let (status, outside) = post_sessions_filter(&state, body.clone(), None).await;
+        assert_eq!(status, StatusCode::OK, "{outside}");
         let manager = state.inner.capture_manager.clone();
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -29281,40 +29268,94 @@ mod tests {
             let _ = release_rx.recv();
         });
         held_rx.recv().unwrap();
-        // N pages (comme `fetchAllFilteredSessions` du Web) pendant la
-        // publication : aucune ne relit un seul call flow (la relecture est
-        // ce qui coûte la mémoire : un call flow entier par session).
-        let resolutions = |state: &AppState| {
-            state.inner.filter_flow_resolutions.load(std::sync::atomic::Ordering::SeqCst)
-        };
-        let before = resolutions(&state);
+        let before = state.inner.filter_flow_resolutions.load(std::sync::atomic::Ordering::SeqCst);
         for page in 0..5 {
-            let started = std::time::Instant::now();
-            let (status, body) = post_sessions_filter(
-                &state,
-                json!({"limit": 1, "criteria": [{"interface": "N2", "protocol": "NGAP", "message": "InitialUEMessage", "param_path": "Cause", "op": "eq", "value": "1"}]}),
-                None,
-            )
-            .await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "page {page}: {body}");
-            assert_eq!(body["error"]["code"], "HEAVY_WORK_IN_PROGRESS");
-            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+            let (status, during) = post_sessions_filter(&state, body.clone(), None).await;
+            assert_eq!(status, StatusCode::OK, "page {page}: {during}");
+            assert_eq!(during["data"], outside["data"], "page {page}");
+            assert_eq!(during["meta"]["total"], outside["meta"]["total"], "page {page}");
         }
-        assert_eq!(resolutions(&state) - before, 0, "call flows read during the publication");
-        let (status, body) =
-            post_sessions_filter(&state, json!({"limit": 10, "technologies": ["5G SA"]}), None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            state.inner.filter_flow_resolutions.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "the filter did read the sessions' events during the publication"
+        );
         release_tx.send(()).unwrap();
         publication.join().unwrap();
-        let before = resolutions(&state);
-        let (status, body) = post_sessions_filter(
-            &state,
-            json!({"limit": 10, "criteria": [{"interface": "N2", "protocol": "NGAP", "message": "InitialUEMessage", "param_path": "Cause", "op": "eq", "value": "1"}]}),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(resolutions(&state) > before, "outside a publication the filter reads call flows as before");
+    }
+
+    /// 2.66.5 — le parcours en flux d'un call flow publié donne EXACTEMENT ce
+    /// que donnait la lecture complète (`capture_manager.callflow` puis
+    /// `aggregate_session_hits` et les recherches texte / pseudonyme), sur
+    /// chaque session d'un jeu importé, pour des critères ET et OU.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_scan_matches_the_full_call_flow_read_2_66_5() {
+        let (state, dataset, root, _expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        let criteria: Vec<session_catalog::FilterCriterion> = serde_json::from_value(json!([
+            {"interface": "N2", "protocol": "NGAP", "message": "InitialUEMessage", "param_path": "RRC-Establishment-Cause", "op": "exists"},
+            {"interface": "N4", "protocol": "PFCP", "message": "PFCP Session Establishment Request", "param_path": "Node ID", "op": "exists"}
+        ]))
+        .unwrap();
+        let mut compared = 0;
+        for session_id in &dataset.session_ids {
+            let full = state.inner.capture_manager.callflow(&dataset.dataset_id, session_id).unwrap();
+            for (needle, pseudonym) in [(None, None), (Some("pfcp"), None), (Some("absent-needle"), Some("psn-absent"))] {
+                let scan = flow_scan::scan_live_flow(
+                    &state.inner.capture_manager,
+                    &dataset.dataset_id,
+                    session_id,
+                    &criteria,
+                    needle,
+                    pseudonym,
+                )
+                .unwrap();
+                let (hits, passes_and) = session_catalog::aggregate_session_hits(
+                    &full.events,
+                    &criteria,
+                    &session_catalog::FilterCombinator::And,
+                );
+                let (_, passes_or) = session_catalog::aggregate_session_hits(
+                    &full.events,
+                    &criteria,
+                    &session_catalog::FilterCombinator::Or,
+                );
+                assert_eq!(scan.covered.len() == criteria.len(), passes_and, "{session_id}");
+                assert_eq!(!scan.covered.is_empty(), passes_or, "{session_id}");
+                let key = |hit: &session_catalog::CriterionHit| (hit.criterion_index, hit.event_id.clone(), hit.capture_id.clone(), hit.seq);
+                assert_eq!(scan.hits.iter().map(key).collect::<Vec<_>>(), hits.iter().map(key).collect::<Vec<_>>());
+                let text = needle.is_some_and(|needle| full.events.iter().any(|event| {
+                    event.message_name.to_ascii_lowercase().contains(needle)
+                        || event.decoded_ie_tree.to_string().to_ascii_lowercase().contains(needle)
+                }));
+                assert_eq!(scan.text_hit, text, "{session_id} {needle:?}");
+                let pseudo = pseudonym.is_some_and(|pseudonym| full.events.iter().any(|event| event.decoded_ie_tree.to_string().contains(pseudonym)));
+                assert_eq!(scan.pseudonym_hit, pseudo);
+                assert_eq!(scan.capture_references, full.capture_references);
+                assert_eq!(scan.participants.len(), full.participants.len());
+                compared += 1;
+            }
+        }
+        assert!(compared >= 3, "sessions compared: {compared}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.66.5 — le parcours est INCRÉMENTAL : les events sont rendus au fil de
+    /// la lecture, avant la fin du fichier (un fichier dont la fin est
+    /// illisible rend quand même ses premiers events à l'appelant). Une
+    /// lecture complète (`serde_json::from_slice::<CallFlow>`) n'en rendrait
+    /// aucun.
+    #[test]
+    fn the_streaming_scan_yields_events_before_the_end_of_the_file_2_66_5() {
+        let state = state();
+        let flow = state.inner.flows.values().next().expect("a reference flow");
+        let event = serde_json::to_string(&flow.events[0]).unwrap();
+        let text = format!("{{\"participants\":[],\"events\":[{event},{event},{event},}} not json");
+        let path = temporary_directory("streaming-scan-2-66-5").join("flow.json");
+        fs::write(&path, text).unwrap();
+        let mut seen = 0;
+        let result = flow_scan::stream_flow(&path, &mut |_event| seen += 1);
+        assert!(result.is_none(), "the broken tail is still an error");
+        assert_eq!(seen, 3, "the events read before the error were handed over one by one");
+        assert!(serde_json::from_slice::<CallFlow>(&fs::read(&path).unwrap()).is_err());
     }
 
     /// 2.38.3 (CLAUDE1 OIRAN-POLARIS #13 7406645539 ; cœur 7407046163 §1) — un
@@ -33544,6 +33585,56 @@ mod tests {
         assert_eq!(generation_snapshot::remove_orphan_temporaries(&state.inner.filter_generation_root), 1);
         assert!(!orphan.exists());
         assert!(file.is_file(), "the snapshot itself is never an orphan");
+    }
+
+    /// 2.66.5 (CLAUDE1 7590825830 point 1) — aucune identité en clair dans
+    /// l'instantané : le coffre porte un IMSI, un IMEI et un MSISDN en clair
+    /// (fabriqués), les routes d'écran les servent, et aucun n'apparaît dans
+    /// le fichier décompressé.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_cleartext_identity_reaches_the_snapshot_2_66_5() {
+        use std::io::Read as _;
+        let root = snapshot_capture_root_2_66_5("cleartext");
+        let state = AppState::load(snapshot_config_2_66_5(root.as_pathbuf().as_path())).unwrap();
+        let session_id = state.inner.primary_session_id.clone();
+        let cleartexts = ["208010123456789", "490154203237518", "33600000001"];
+        for (kind, value, cleartext) in [
+            ("imsi", "imsi-REDACTED-pseudo-abc", Some(cleartexts[0])),
+            ("imei", cleartexts[1], None),
+            ("msisdn", cleartexts[2], None),
+        ] {
+            state
+                .inner
+                .identity_vault
+                .upsert(vec![IdentityObservation {
+                    dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
+                    session_id: session_id.clone(),
+                    subscriber_pseudonym: Some("psn-null-scheme".into()),
+                    kind: kind.into(),
+                    value: value.into(),
+                    value_type: None,
+                    role: "presented".into(),
+                    event_id: format!("event-{kind}"),
+                    capture_id: "cap-null-scheme".into(),
+                    packet_number: 7,
+                    cleartext: cleartext.map(str::to_owned),
+                }])
+                .unwrap();
+        }
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&state));
+        let served = router(state.clone(), None).oneshot(req("/api/v1/sessions", true)).await.unwrap();
+        let served = json_body(served).await.to_string();
+        assert!(served.contains(cleartexts[0]), "the screen route serves the cleartext (test is meaningful)");
+        tokio::task::block_in_place(|| generation_snapshot::write(&state).unwrap());
+        let mut written = String::new();
+        flate2::read::GzDecoder::new(fs::File::open(generation_snapshot::path(&state.inner.filter_generation_root)).unwrap())
+            .read_to_string(&mut written)
+            .unwrap();
+        assert!(written.contains(&session_id), "the snapshot carries the session (test is meaningful)");
+        for cleartext in cleartexts {
+            assert!(!written.contains(cleartext), "cleartext {cleartext} in the snapshot");
+        }
+        assert!(!written.contains("_cleartext"), "no cleartext field in the snapshot");
     }
 
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
