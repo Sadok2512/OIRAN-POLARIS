@@ -9620,7 +9620,7 @@ fn sessions_filter_blocking(
             // publication attend l'écriture. Les filtres que la génération
             // tranche seule (technologie, fenêtre, pseudonyme indexé) ne
             // relisent rien et ne sont pas touchés.
-            let mut flow_scan_gate = None;
+            let mut flow_scan_gate: Option<()> = None;
             for key in &sorted_keys {
                 let (dataset_id, session_id) = key;
                 // 2.21.52 : la fenêtre lit les bornes de l'index. Aucun
@@ -9676,12 +9676,8 @@ fn sessions_filter_blocking(
                     if state.inner.capture_manager.heavy_memory_write_requested() {
                         return heavy_work_in_progress();
                     }
-                    if flow_scan_gate.is_none() {
-                        match state.inner.capture_manager.heavy_memory_try_enter() {
-                            Some(gate) => flow_scan_gate = Some(gate),
-                            None => return heavy_work_in_progress(),
-                        }
-                    }
+                    // MUTATION : pas de prise du verrou en lecture.
+                    let _ = &mut flow_scan_gate;
                 }
                 #[cfg(test)]
                 if needs_flow_for_match {
