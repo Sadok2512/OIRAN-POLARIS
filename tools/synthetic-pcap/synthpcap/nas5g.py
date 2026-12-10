@@ -47,9 +47,13 @@ def s_tmsi(amf_set: int, amf_pointer: int, tmsi: int) -> bytes:
     return bytes([0xF4]) + struct.pack('!H', set_ptr) + struct.pack('!I', tmsi)
 
 
-def registration_request(imsi: str, requested_sst: int = None) -> bytes:
-    # ngKSI = 7 (aucune clé), FOR = 1, type = 1 (initial registration).
-    body = bytes([0x79]) + _lve(None, suci_null_scheme(imsi))
+REGISTRATION_INITIAL = 1
+REGISTRATION_MOBILITY = 2
+
+
+def registration_request(imsi: str, requested_sst: int = None, reg_type: int = REGISTRATION_INITIAL) -> bytes:
+    # ngKSI = 7 (aucune clé), FOR = 1, type = 1 (initial) ou 2 (mobility updating).
+    body = bytes([0x78 | reg_type]) + _lve(None, suci_null_scheme(imsi))
     if requested_sst is not None:
         # IEI 0x2F, Requested NSSAI : une S-NSSAI (longueur 1, SST).
         body += bytes([0x2F, 0x02, 0x01, requested_sst])
@@ -124,3 +128,37 @@ def ul_nas_transport(sm: bytes, psi: int, sst: int, dnn: str) -> bytes:
 
 def dl_nas_transport(sm: bytes, psi: int) -> bytes:
     return _mm(0x68, bytes([0x01]) + _lve(None, sm) + bytes([0x12, psi]))
+
+
+# ---- 0.7.0 : Deregistration (TS 24.501 §8.2.12-15) et PDU Session Release (§8.3.14-15) ----
+
+def deregistration_request_ue_originating(amf_region: int, amf_set: int, amf_pointer: int, tmsi: int) -> bytes:
+    # ngKSI = 7 | switch off = 0 | re-registration = 0 | access type 1 (3GPP), puis le 5G-GUTI.
+    return _mm(0x45, bytes([0x71]) + _lve(None, guti(amf_region, amf_set, amf_pointer, tmsi)))
+
+
+def deregistration_accept_ue_originating() -> bytes:
+    return _mm(0x46, b'')
+
+
+def deregistration_request_ue_terminated(cause: int) -> bytes:
+    # spare | re-registration not required | access type 1, puis 5GMM cause (TV, IEI 0x58).
+    return _mm(0x47, bytes([0x01, 0x58, cause]))
+
+
+def deregistration_accept_ue_terminated() -> bytes:
+    return _mm(0x48, b'')
+
+
+def pdu_session_release_command(psi: int, pti: int, cause: int) -> bytes:
+    return bytes([EPD_5GSM, psi, pti, 0xD3, cause])
+
+
+def pdu_session_release_complete(psi: int, pti: int) -> bytes:
+    return bytes([EPD_5GSM, psi, pti, 0xD4])
+
+
+def ul_nas_transport_sm(sm: bytes, psi: int) -> bytes:
+    """UL NAS Transport d'un message 5GSM sur une session existante (sans
+    type de requête, S-NSSAI ni DNN)."""
+    return _mm(0x67, bytes([0x01]) + _lve(None, sm) + bytes([0x12, psi]))

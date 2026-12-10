@@ -39,9 +39,10 @@ def _apn(apn: str) -> bytes:
     return b''.join(bytes([len(label)]) + label.encode('ascii') for label in apn.split('.'))
 
 
-def pdn_connectivity_request(pti: int) -> bytes:
-    # EBI 0 | PD ESM, PTI, type 0xD0, PDN type IPv4 (1) | request type initial (1).
-    return bytes([PD_ESM, pti, 0xD0, 0x11])
+def pdn_connectivity_request(pti: int, apn: str = None) -> bytes:
+    # EBI 0 | PD ESM, PTI, type 0xD0, PDN type IPv4 (1) | request type initial (1),
+    # APN facultatif (TLV, IEI 0x28) pour une demande hors attach.
+    return bytes([PD_ESM, pti, 0xD0, 0x11]) + (bytes([0x28]) + _lv(_apn(apn)) if apn else b'')
 
 
 def activate_default_bearer_request(ebi: int, pti: int, apn: str, ue_ip: str, qci: int) -> bytes:
@@ -87,3 +88,28 @@ def detach_request_mo(guti: bytes) -> bytes:
 
 def detach_accept() -> bytes:
     return _emm(0x46, b'')
+
+
+# ---- 0.7.0 ----
+
+def service_request_short(ksi: int, sequence: int) -> bytes:
+    """Service Request, forme courte (TS 24.301 §9.3.1a, en-tête 1100) : KSI,
+    numéro de séquence court, MAC court nul (aucune clé)."""
+    return bytes([0xC0 | PD_EMM, ((ksi & 0x07) << 5) | (sequence & 0x1F), 0x00, 0x00])
+
+
+def detach_request_mt(cause: int) -> bytes:
+    """Detach Request à l'initiative du réseau (TS 24.301 §8.2.11.2) :
+    « re-attach not required » (2), cause EMM (TV, IEI 0x53)."""
+    return _emm(0x45, bytes([0x02, 0x53, cause]))
+
+
+def activate_dedicated_bearer_request(ebi: int, linked_ebi: int, qci: int) -> bytes:
+    """Activate Dedicated EPS Bearer Context Request (§8.3.3) : EBI lié, QoS
+    (QCI seul), TFT « créer », un filtre bidirectionnel « protocole UDP »."""
+    tft = bytes([0x21, 0x31, 0x00, 0x02, 0x30, 0x11])
+    return bytes([(ebi << 4) | PD_ESM, 0x00, 0xC5, linked_ebi & 0x0F]) + _lv(bytes([qci])) + _lv(tft)
+
+
+def activate_dedicated_bearer_accept(ebi: int) -> bytes:
+    return bytes([(ebi << 4) | PD_ESM, 0x00, 0xC6])

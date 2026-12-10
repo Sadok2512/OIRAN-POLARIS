@@ -243,3 +243,42 @@ def handover_notify(mme_id, enb_id, eci) -> bytes:
     return encode_pdu(_initiating(2, 'HandoverNotify', _ids(mme_id, enb_id) + [
         _ie(100, 'ignore', 'EUTRAN-CGI', _ecgi(eci)),
         _ie(67, 'ignore', 'TAI', _tai())], 'ignore'))
+
+
+def _unsuccessful(code: int, name: str, ies: list):
+    return ('unsuccessfulOutcome', {'procedureCode': code, 'criticality': 'reject',
+                                    'value': (name, {'protocolIEs': ies})})
+
+
+# ---- 0.7.0 : échec du Path Switch (§8.4.4.3) ----
+
+def path_switch_request_failure(mme_id, enb_id, cause: tuple) -> bytes:
+    return encode_pdu(_unsuccessful(3, 'PathSwitchRequestFailure', _ids(mme_id, enb_id, 'ignore') + [
+        _ie(2, 'ignore', 'Cause', cause)]))
+
+
+# ---- 0.7.0 : E-RAB Setup (§8.2.1), avec liste d'échecs (IE 29) ----
+
+def erab_setup_request(mme_id, enb_id, bearers) -> bytes:
+    """`bearers` : (ebi, qci, sgw_ip, ul_teid, nas)."""
+    return encode_pdu(_initiating(5, 'E-RABSetupRequest', _ids(mme_id, enb_id) + [
+        _ie(16, 'reject', 'E-RABToBeSetupListBearerSUReq', [{
+            'id': 17, 'criticality': 'reject', 'value': ('E-RABToBeSetupItemBearerSUReq', {
+                'e-RAB-ID': ebi, 'e-RABlevelQoSParameters': _qos(qci),
+                'transportLayerAddress': _address(sgw_ip), 'gTP-TEID': teid.to_bytes(4, 'big'),
+                'nAS-PDU': nas})} for ebi, qci, sgw_ip, teid, nas in bearers])]))
+
+
+def erab_setup_response(mme_id, enb_id, setup, failed) -> bytes:
+    """`setup` : (ebi, enb_ip, dl_teid) ; `failed` : (ebi, cause)."""
+    ies = _ids(mme_id, enb_id, 'ignore')
+    if setup:
+        ies.append(_ie(28, 'ignore', 'E-RABSetupListBearerSURes', [{
+            'id': 39, 'criticality': 'ignore', 'value': ('E-RABSetupItemBearerSURes', {
+                'e-RAB-ID': ebi, 'transportLayerAddress': _address(ip), 'gTP-TEID': teid.to_bytes(4, 'big')})}
+            for ebi, ip, teid in setup]))
+    if failed:
+        ies.append(_ie(29, 'ignore', 'E-RABList', [{
+            'id': 35, 'criticality': 'ignore', 'value': ('E-RABItem', {'e-RAB-ID': ebi, 'cause': cause})}
+            for ebi, cause in failed]))
+    return encode_pdu(_successful(5, 'E-RABSetupResponse', ies))

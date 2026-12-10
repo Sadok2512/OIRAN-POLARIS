@@ -15,9 +15,13 @@ IE_PAA, IE_BEARER_QOS, IE_RAT_TYPE, IE_FTEID, IE_BEARER_CONTEXT = 79, 80, 82, 87
 IF_S1U_ENB, IF_S1U_SGW, IF_S11_MME, IF_S11_SGW = 0, 1, 10, 11
 
 CAUSE_ACCEPTED = 16
+CAUSE_MISSING_OR_UNKNOWN_APN = 78
 
-MESSAGE_NAMES = {32: 'Create Session Request', 33: 'Create Session Response', 34: 'Modify Bearer Request',
-                 35: 'Modify Bearer Response', 36: 'Delete Session Request', 37: 'Delete Session Response'}
+# 0.7.0 — noms de `decoder-gtpv2c` (`MESSAGES`), ceux que l'Analyzer publie et
+# que son registre lit (`CreateSessionRequest`…) ; 0.6.0 écrivait « Create
+# Session Request » dans le manifeste.
+MESSAGE_NAMES = {32: 'CreateSessionRequest', 33: 'CreateSessionResponse', 34: 'ModifyBearerRequest',
+                 35: 'ModifyBearerResponse', 36: 'DeleteSessionRequest', 37: 'DeleteSessionResponse'}
 
 
 def ie(ie_type: int, value: bytes, instance: int = 0) -> bytes:
@@ -62,8 +66,8 @@ def bearer_context(*ies: bytes, instance: int = 0) -> bytes:
     return ie(IE_BEARER_CONTEXT, b''.join(ies), instance)
 
 
-def create_session_request(seq, imsi_value, mme_cp_teid, mme_ip, apn_value, ebi_value, qci) -> bytes:
-    return message(32, 0, seq, imsi(imsi_value) + ie(IE_RAT_TYPE, b'\x06') + fteid(IF_S11_MME, mme_cp_teid, mme_ip)
+def create_session_request(seq, imsi_value, mme_cp_teid, mme_ip, apn_value, ebi_value, qci, teid: int = 0) -> bytes:
+    return message(32, teid, seq, imsi(imsi_value) + ie(IE_RAT_TYPE, b'\x06') + fteid(IF_S11_MME, mme_cp_teid, mme_ip)
                    + apn(apn_value) + bearer_context(ebi(ebi_value), bearer_qos(qci)))
 
 
@@ -86,3 +90,8 @@ def delete_session_request(seq, sgw_cp_teid, ebi_value) -> bytes:
 
 def delete_session_response(seq, mme_cp_teid) -> bytes:
     return message(37, mme_cp_teid, seq, cause())
+
+
+def create_session_response_rejected(seq, mme_cp_teid, cause_value) -> bytes:
+    """Create Session Response refusée (TS 29.274 §7.2.2) : cause seule."""
+    return message(33, mme_cp_teid, seq, cause(cause_value))

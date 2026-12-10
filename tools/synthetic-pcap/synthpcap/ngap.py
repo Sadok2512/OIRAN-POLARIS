@@ -125,7 +125,7 @@ def uplink_nas_transport(amf_id: int, ran_id: int, nas: bytes, nci: int) -> byte
         _ie(121, 'ignore', 'UserLocationInformation', _uli(nci))], 'ignore'))
 
 
-def _setup_request_transfer(upf_ip: str, ul_teid: int) -> bytes:
+def _setup_request_transfer(upf_ip: str, ul_teid: int, five_qi: int = 9) -> bytes:
     return _encode_ie('PDUSessionResourceSetupRequestTransfer', {'protocolIEs': [
         _ie(130, 'reject', 'PDUSessionAggregateMaximumBitRate', {
             'pDUSessionAggregateMaximumBitRateDL': 100_000_000,
@@ -135,7 +135,7 @@ def _setup_request_transfer(upf_ip: str, ul_teid: int) -> bytes:
         _ie(136, 'reject', 'QosFlowSetupRequestList', [{
             'qosFlowIdentifier': 1,
             'qosFlowLevelQosParameters': {
-                'qosCharacteristics': ('nonDynamic5QI', {'fiveQI': 9}),
+                'qosCharacteristics': ('nonDynamic5QI', {'fiveQI': five_qi}),
                 'allocationAndRetentionPriority': {
                     'priorityLevelARP': 8,
                     'pre-emptionCapability': 'shall-not-trigger-pre-emption',
@@ -150,11 +150,11 @@ def _setup_response_transfer(gnb_ip: str, dl_teid: int) -> bytes:
             'associatedQosFlowList': [{'qosFlowIdentifier': 1}]}})
 
 
-def pdu_session_resource_setup_request(amf_id, ran_id, psi, sst, nas, upf_ip, ul_teid) -> bytes:
+def pdu_session_resource_setup_request(amf_id, ran_id, psi, sst, nas, upf_ip, ul_teid, five_qi: int = 9) -> bytes:
     return encode_pdu(_initiating(29, 'PDUSessionResourceSetupRequest', _ids(amf_id, ran_id) + [
         _ie(74, 'reject', 'PDUSessionResourceSetupListSUReq', [{
             'pDUSessionID': psi, 'pDUSessionNAS-PDU': nas, 's-NSSAI': _snssai(sst),
-            'pDUSessionResourceSetupRequestTransfer': _setup_request_transfer(upf_ip, ul_teid)}])]))
+            'pDUSessionResourceSetupRequestTransfer': _setup_request_transfer(upf_ip, ul_teid, five_qi)}])]))
 
 
 def pdu_session_resource_setup_response(amf_id, ran_id, psi, gnb_ip, dl_teid) -> bytes:
@@ -299,3 +299,24 @@ def handover_command(amf_id, ran_id, psi) -> bytes:
 def handover_notify(amf_id, ran_id, nci) -> bytes:
     return encode_pdu(_initiating(11, 'HandoverNotify', _ids(amf_id, ran_id) + [
         _ie(121, 'ignore', 'UserLocationInformation', _uli(nci))], 'ignore'))
+
+
+# ---- 0.7.0 : libération d'une session PDU (TS 38.413 §8.2.2) ----
+
+def pdu_session_resource_release_command(amf_id, ran_id, psis, nas=None) -> bytes:
+    """IE 79 `PDUSessionResourceToReleaseListRelCmd` : les seules sessions
+    libérées, chacune avec sa cause (NAS normal-release)."""
+    transfer = _encode_ie('PDUSessionResourceReleaseCommandTransfer', {'cause': ('nas', 'normal-release')})
+    ies = _ids(amf_id, ran_id)
+    if nas is not None:
+        ies.append(_ie(38, 'ignore', 'NAS-PDU', nas))
+    ies.append(_ie(79, 'reject', 'PDUSessionResourceToReleaseListRelCmd', [
+        {'pDUSessionID': psi, 'pDUSessionResourceReleaseCommandTransfer': transfer} for psi in psis]))
+    return encode_pdu(_initiating(28, 'PDUSessionResourceReleaseCommand', ies))
+
+
+def pdu_session_resource_release_response(amf_id, ran_id, psis) -> bytes:
+    transfer = _encode_ie('PDUSessionResourceReleaseResponseTransfer', {})
+    return encode_pdu(_successful(28, 'PDUSessionResourceReleaseResponse', _ids(amf_id, ran_id, 'ignore') + [
+        _ie(70, 'ignore', 'PDUSessionResourceReleasedListRelRes', [
+            {'pDUSessionID': psi, 'pDUSessionResourceReleaseResponseTransfer': transfer} for psi in psis])]))

@@ -71,15 +71,17 @@ def _check_nas(nas: bytes, where: str, errors: list):
         elif mt in (0x67, 0x68):  # UL/DL NAS transport : conteneur 5GSM
             length, = struct.unpack_from('!H', nas, 4)
             _check_nas(nas[6:6 + length], where + '/5GSM', errors)
-        elif mt in (0x42, 0x43, 0x44, 0x4C, 0x4E):
+        elif mt in (0x42, 0x43, 0x44, 0x4C, 0x4E, 0x46, 0x47, 0x48):
             pass  # GUTI / S-TMSI / cause / vide : aucune identité permanente
+        elif mt == 0x45:  # Deregistration Request (UE originating) : 5GS mobile identity
+            _check_identity(nas[6:6 + struct.unpack_from('!H', nas, 4)[0]], where, errors)
         else:
             errors.append(f'{where}: 5GMM message type 0x{mt:02x} not covered by the checker')
     elif epd == 0x2E:
         mt = nas[3]
         if mt == 0xC2:  # PDU Session Establishment Accept : IEI 0x29 PDU address
             _check_pdu_address(nas, where, errors)
-        elif mt not in (0xC1, 0xC3):
+        elif mt not in (0xC1, 0xC3, 0xD3, 0xD4):
             errors.append(f'{where}: 5GSM message type 0x{mt:02x} not covered by the checker')
     else:
         errors.append(f'{where}: unknown NAS EPD 0x{epd:02x}')
@@ -225,6 +227,12 @@ def _check_eps_nas(nas: bytes, where: str, errors: list):
         errors.append(f'{where}: EPS NAS too short')
         return
     pd, sec = nas[0] & 0x0F, nas[0] >> 4
+    if pd == 0x07 and sec == 12:
+        # Service Request, forme courte (TS 24.301 §9.3.1a) : KSI, séquence,
+        # MAC court ; ni identité ni clé.
+        if len(nas) != 4:
+            errors.append(f'{where}: EPS short Service Request is not 4 octets')
+        return
     if pd == 0x07:
         if sec != 0:
             errors.append(f'{where}: protected EPS NAS (security header {sec}) is not allowed')
@@ -259,7 +267,7 @@ def _check_eps_nas(nas: bytes, where: str, errors: list):
             address = nas[off + 1:off + 1 + nas[off]]
             if len(address) != 5 or address[0] != 0x01 or not is_documentation_ip(_ip(address[1:5])):
                 errors.append(f'{where}: PDN address outside RFC 5737')
-        elif mt not in (0xC2, 0xD0, 0xD1):
+        elif mt not in (0xC2, 0xC5, 0xC6, 0xD0, 0xD1):
             errors.append(f'{where}: ESM message type 0x{mt:02x} not covered by the checker')
     else:
         errors.append(f'{where}: unknown EPS NAS protocol discriminator {pd}')

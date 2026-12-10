@@ -48,8 +48,20 @@ Une même graine produit toujours le même SHA-256.
 | `4g-attach-ho-detach` (0.4.0) | `S1-MME.pcap` et `S11.pcap` : attach (Create Session, bearer par défaut), HO X2 (Path Switch), HO S1 (Required → Notify, libération de la source), puis detach (Delete Session) | `handover_count.s1/x2`, `attach_setup_ms` 50, `s1ap_messages` et `gtpv2_messages` |
 | `ims-register-call` (0.3.0, ancré en 0.6.0) | `N2.pcap` (registration et session PDU IMS, DNN `ims`) et `IMS.pcap` : REGISTER, 401, REGISTER et 200 par UE, depuis l'adresse UE de la session, puis un appel AMR-WB par paire d'UE (INVITE, 100, 180, 200, ACK, BYE, 200 sur les deux jambes) par un P-CSCF fictif | `expected.ims` (inscrits, appels, codec) et `expected.sip_messages` |
 | `n6-traffic` (0.2.0) | Registration et PDU session, puis trafic GTP-U sur N3 avec PDU Session Container : DNS, HTTPS (TCP 443 complet) et ICMP echo, vers un serveur N6 fictif | `expected.n6` : paquets et octets IP internes par catégorie et par sens |
+| `5g-timestamps-inverted` (0.7.0, écart 1) | Registration Accept écrite après la Request, datée 10 ms avant ; puis PDU | `gap`, `ledger`, `ledger_with_defect` |
+| `4g-create-session-crossed` (0.7.0, écart 2) | Attach, puis deux PDN Connectivity ; Create Session croisées (refus cause 78 avant l'acceptation) | `gap.create_session_ms` et `…_with_defect` |
+| `5g-ics-before-registration-reject` (0.7.0, écart 3) | Registration mobility, ICS Request et Response, puis Registration Reject 5GMM #10 | `ledger.registration-other` |
+| `4g-attach-reject-after-service-request` (0.7.0, écart 4) | Attach, puis Attach Request, Service Request EPS court, Attach Reject EMM #7 | `ledger.attach`, `ledger.service-request-lte` |
+| `4g-erab-setup-failure` (0.7.0, écart 5) | E-RAB Setup partiel (IE 29), puis entièrement refusé | `gap.erab` |
+| `4g-x2-path-switch` (0.7.0, écart 6) | HO X2 réussi, puis PathSwitchRequestFailure | `ledger.handover-lte` |
+| `5g-deregistration`, `4g-detach` (0.7.0, écart 7) | Deregistration et Detach, UE et réseau | témoin (corrigé en 2.64.0) |
+| `5g-pdu-release-second` (0.7.0, écart 8) | PDU `internet` et PDU `ims` (5QI 5) ; Release Command de la seule PDU 2 (IE 79) | `releases` et `releases_with_defect` |
 
 Les durées suivent la définition de l'API (`setup_ms`, de Request à Accept). Le manifeste est calculé par le même script, à partir du journal des messages réellement écrits : `expected.ngap_messages` et `expected.nas_messages`.
+
+## Écarts du registre (0.7.0)
+
+Chaque scénario d'écart porte `expected.ledger` (issue juste) et `expected.ledger_with_defect` (règle de l'Analyzer `ad5a4e4`) : importé avant le correctif, l'Analyzer doit donner le second ; après, le premier. Les libellés sont ceux du critère Procédure (`/sessions/available_procedures`, 2.64.0).
 
 ## Alignement sur l'Analyzer (0.6.0)
 

@@ -730,3 +730,9 @@ SCENARIOS = {
     '5g-failures': failures_5g,
     '4g-attach-reject': attach_reject_4g,
 }
+
+
+# 0.7.0 — un scénario par écart du registre des procédures (module `gaps`).
+from .gaps import GAP_SCENARIOS  # noqa: E402
+
+SCENARIOS.update(GAP_SCENARIOS)

@@ -97,11 +97,16 @@ class SctpAssociation:
 
 
 class PcapWriter:
-    """Accumule les trames, puis écrit un pcap trié par horodatage."""
+    """Accumule les trames, puis écrit un pcap trié par horodatage.
 
-    def __init__(self):
+    0.7.0 — `keep_order=True` écrit les trames dans l'ordre d'ajout, même si
+    leurs horodatages ne sont pas croissants (scénario `5g-timestamps-inverted`,
+    écart 1 de CLAUDE1 OIRAN-POLARIS #14 7566312158)."""
+
+    def __init__(self, keep_order: bool = False):
         self.frames = []
         self.ident = 1
+        self.keep_order = keep_order
 
     def add_ip(self, ts_us: int, src: str, dst: str, proto: int, payload: bytes):
         frame = ethernet_frame(src, dst, ipv4_packet(src, dst, proto, payload, self.ident))
@@ -117,7 +122,7 @@ class PcapWriter:
 
     def to_bytes(self) -> bytes:
         out = [struct.pack('<IHHiIII', 0xA1B2C3D4, 2, 4, 0, 0, 65535, LINKTYPE_ETHERNET)]
-        for ts_us, _order, frame in sorted(self.frames):
+        for ts_us, _order, frame in (self.frames if self.keep_order else sorted(self.frames)):
             out.append(struct.pack('<IIII', ts_us // 1_000_000, ts_us % 1_000_000, len(frame), len(frame)))
             out.append(frame)
         return b''.join(out)

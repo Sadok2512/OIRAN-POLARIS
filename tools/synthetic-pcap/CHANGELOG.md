@@ -1,5 +1,39 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.0 — un scénario par écart du registre des procédures (cœur OIRAN-POLARIS #14 7583673756 §3 ; écarts CLAUDE1 7566312158 ; règles 2.66.2 CLAUDE2 7583784868)
+
+- **Neuf scénarios** (module `synthpcap/gaps.py`), chacun placé dans un contexte UE qui porte une session, puisque le registre est calculé par session :
+
+  | # | Scénario | Ce qu'il isole |
+  |---|---|---|
+  | 1 | `5g-timestamps-inverted` | la Registration Accept est écrite **après** la Request, mais datée 10 ms **avant** (pcap écrit dans l'ordre d'ajout, `PcapWriter(keep_order=True)`) |
+  | 2 | `4g-create-session-crossed` | deux PDN Connectivity autonomes ; deux Create Session (séquences distinctes) dont les réponses arrivent **croisées** : la refusée (cause 78) avant l'acceptée |
+  | 3 | `5g-ics-before-registration-reject` | Registration (mobility) puis ICS Request, ICS Response, et **ensuite** Registration Reject (5GMM #10) |
+  | 4 | `4g-attach-reject-after-service-request` | Attach Request, puis Service Request EPS (forme courte), puis Attach Reject (EMM #7) |
+  | 5 | `4g-erab-setup-failure` | E-RAB Setup partiel (EBI 6 établi, EBI 7 refusé, IE 29), puis E-RAB Setup entièrement refusé |
+  | 6 | `4g-x2-path-switch` | HO X2 réussi (Path Switch + Acknowledge), puis refusé (`PathSwitchRequestFailure`) |
+  | 7 | `5g-deregistration`, `4g-detach` | Deregistration et Detach, à l'initiative de l'UE et du réseau (corrigé en 2.64.0 : témoin) |
+  | 8 | `5g-pdu-release-second` | deux PDU (`internet` 5QI 9, `ims` 5QI 5) ; la Release Command (IE 79) ne libère **que la seconde** |
+
+- **Manifeste :**
+  - `expected.gap` : numéro, règle visée, paramètres ;
+  - `expected.ledger` : l'issue **juste** des tentatives visées, par libellé du critère Procédure (2.64.0) ;
+  - `expected.ledger_with_defect` : ce que donne la règle de `ad5a4e4` (`build_ledger`, relue ligne à ligne). **C'est la preuve rouge attendue de la 2.66.2.** Pour l'écart 2, la différence porte sur les durées (`gap.create_session_ms` et `…_with_defect`) ; pour l'écart 8, sur `releases` et `releases_with_defect` ;
+  - les nouvelles clés sont hors de `setup_ms`, dont le schéma n'admet que des entiers.
+- **Noms GTPv2 alignés sur `decoder-gtpv2c`** (`CreateSessionRequest`…) dans `gtpv2_messages` et `procedure_groups`. La 0.6.0 écrivait « Create Session Request », que l'Analyzer ne publie pas.
+- **Messages ajoutés :**
+  - NAS 5GS : Registration Request *mobility updating*, Deregistration Request et Accept (UE et réseau), PDU Session Release Command et Complete, UL NAS Transport d'un 5GSM sur session existante ;
+  - NAS EPS : PDN Connectivity Request avec APN, Service Request forme courte, Detach Request réseau, Activate Dedicated EPS Bearer Context Request et Accept ;
+  - NGAP : PDUSessionResourceReleaseCommand (IE 79) et Response (IE 70), 5QI réglable ;
+  - S1AP : E-RABSetupRequest et Response (IE 28, IE 29), PathSwitchRequestFailure ;
+  - GTPv2 : Create Session Response refusée, TEID d'en-tête réglable.
+  Chaque message NAS est relu à l'identique par pycrate.
+- **Contrôle (`--check`) :** couvre les nouveaux types NAS ; le Service Request EPS court (en-tête 12) est admis s'il fait 4 octets.
+- **Oracle tshark :** lit le NAS EPS **en clair** (`-o nas-eps.dissect_plain:TRUE`). Sans cette préférence, tshark attend un ESM autonome protégé et lit le quartet EBI d'un ESM en clair comme un en-tête de sécurité ; le contrôle reste strict (aucune trame malformée, aucune erreur d'expert).
+- **Gardes ajoutées (`GapScenarios`) :** chaque écart a son scénario et une preuve rouge (sauf l'écart 7, corrigé) ; tous les manifestes valident le schéma (jsonschema) ; ordre et horodatage inversés (1) ; réponses croisées à séquences distinctes, cause 78 (2) ; IE 29 présent (5) ; IE 79 limité à la PDU 2 (8).
+- **Hors lot, déclaré :** PFCP croisé (écart 2, N4) — le générateur n'a pas encore d'écrivain PFCP ; `n6-tcp-impaired` (7583734280) arrive en **0.7.1**.
+- **Les pcap des sept scénarios existants sont identiques octet pour octet à la 0.6.0** (graine 1, 4 UE) ; seuls leurs manifestes changent (version, noms GTPv2).
+
 ## 0.6.0 — aligné sur l'Analyzer (cœur OIRAN-POLARIS #14 7566079341 §A ; classement CLAUDE1 7565898501, points 1, 3 et 4)
 
 - **Port SCTP éphémère côté gNB et eNB** (49152 et suivants, 49252 et suivants). Seuls l'AMF et la MME gardent 38412 et 36412. Avec le même port des deux côtés, l'Analyzer `a13bc7e` (`infer_sctp_network_function`) prenait la source pour l'AMF dans les deux sens, et coupait chaque UE en deux contextes : messages montants d'un côté, descendants de l'autre.

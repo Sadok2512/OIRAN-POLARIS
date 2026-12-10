@@ -296,7 +296,7 @@ class AnalyzerAlignment(unittest.TestCase):
                      'InitialContextSetupRequest': 'E-RAB and Context', 'UEContextReleaseComplete': 'EPS Release'}
         for name, group in cases_lte.items():
             self.assertEqual(PG.lte_procedure_group('S1AP', name), group, name)
-        self.assertEqual(PG.lte_procedure_group('GTPv2-C', 'Create Session Request'), 'S11 Bearer Control')
+        self.assertEqual(PG.lte_procedure_group('GTPv2-C', 'CreateSessionRequest'), 'S11 Bearer Control')
         _, doc = _generated('5g-service-request')
         self.assertIn('PDU Session Resource Setup', doc['expected']['procedure_groups'])
 
@@ -336,6 +336,14 @@ class NasEncoding(unittest.TestCase):
             N.registration_request('001010000000001', 9),
             N.registration_reject(62),
             N.pdu_session_establishment_reject(1, 1, 27),
+            # 0.7.0
+            N.registration_request('001010000000001', reg_type=N.REGISTRATION_MOBILITY),
+            N.deregistration_request_ue_originating(2, 1, 0, 0x01020304),
+            N.deregistration_accept_ue_originating(),
+            N.deregistration_request_ue_terminated(10),
+            N.deregistration_accept_ue_terminated(),
+            N.dl_nas_transport(N.pdu_session_release_command(2, 0, 36), 2),
+            N.ul_nas_transport_sm(N.pdu_session_release_complete(2, 0), 2),
         ]
         for raw in messages:
             msg, err = parse_NAS5G(raw)
@@ -347,11 +355,16 @@ class NasEncoding(unittest.TestCase):
         from synthpcap import nas4g as E
         guti = E.eps_guti(0x8001, 1, 0x01020304)
         uplink = [E.attach_request('001010000000001', 1), E.attach_complete(5), E.detach_request_mo(guti),
-                  E.pdn_connectivity_request(1), E.activate_default_bearer_accept(5)]
+                  E.pdn_connectivity_request(1), E.activate_default_bearer_accept(5),
+                  # 0.7.0
+                  E.pdn_connectivity_request(2, 'ims'), E.service_request_short(7, 1), E.detach_accept(),
+                  E.activate_dedicated_bearer_accept(6)]
         downlink = [E.attach_accept(1, E.activate_default_bearer_request(5, 1, 'internet', '203.0.113.1', 9), guti),
                     E.detach_accept(), E.attach_reject(7), E.attach_reject(19, E.pdn_connectivity_reject(1, 27)),
                     E.activate_default_bearer_request(5, 1, 'internet', '203.0.113.1', 9),
-                    E.pdn_connectivity_reject(1, 27)]
+                    E.pdn_connectivity_reject(1, 27),
+                    # 0.7.0
+                    E.detach_request_mt(7), E.activate_dedicated_bearer_request(6, 5, 1)]
         for parse, messages in ((parse_NASLTE_MO, uplink), (parse_NASLTE_MT, downlink)):
             for raw in messages:
                 msg, err = parse(raw)
@@ -359,22 +372,147 @@ class NasEncoding(unittest.TestCase):
                 self.assertEqual(msg.to_bytes(), raw, raw.hex())
 
 
+
+def _records(pcap: bytes):
+    """(horodatage en µs, trame) dans l'ordre du fichier."""
+    off, out = 24, []
+    while off < len(pcap):
+        sec, usec, incl, _orig = struct.unpack_from('<IIII', pcap, off)
+        out.append((sec * 1_000_000 + usec, pcap[off + 16:off + 16 + incl]))
+        off += 16 + incl
+    return out
+
+
+def _ngap_pdus(pcap: bytes):
+    """(nom NGAP, valeur pycrate) de chaque trame N2, dans l'ordre du fichier."""
+    from pycrate_asn1dir import NGAP
+    pdu = NGAP.NGAP_PDU_Descriptions.NGAP_PDU
+    out = []
+    for _, frame in iter_frames(pcap):
+        body = frame[14 + 20:]
+        pdu.from_aper(body[12 + 16:12 + struct.unpack_from('!H', body, 12 + 2)[0]])
+        value = pdu.get_val()
+        out.append((value[1]['value'][0], value[1]['value'][1]))
+    return out
+
+
+def _s1ap_pdus(pcap: bytes):
+    from pycrate_asn1dir import S1AP
+    pdu = S1AP.S1AP_PDU_Descriptions.S1AP_PDU
+    out = []
+    for _, frame in iter_frames(pcap):
+        body = frame[14 + 20:]
+        pdu.from_aper(body[12 + 16:12 + struct.unpack_from('!H', body, 12 + 2)[0]])
+        value = pdu.get_val()
+        out.append((value[1]['value'][0], value[1]['value'][1]))
+    return out
+
+
+GAP_IDS = ['5g-timestamps-inverted', '4g-create-session-crossed', '5g-ics-before-registration-reject',
+           '4g-attach-reject-after-service-request', '4g-erab-setup-failure', '4g-x2-path-switch',
+           '5g-deregistration', '4g-detach', '5g-pdu-release-second']
+
+
+class GapScenarios(unittest.TestCase):
+    """0.7.0 — un scénario par écart du registre (CLAUDE1 7566312158)."""
+
+    def test_every_gap_has_its_scenario_and_a_red_proof(self):
+        numbers = set()
+        for scenario_id in GAP_IDS:
+            _, doc = _generated(scenario_id)
+            expected = doc['expected']
+            numbers.add(expected['gap']['number'])
+            self.assertIn('ledger', expected, scenario_id)
+            self.assertIn('ledger_with_defect', expected, scenario_id)
+            fixed = 'fixed_in' in expected['gap']
+            differs = (expected['ledger'] != expected['ledger_with_defect']
+                       or expected.get('releases') != expected.get('releases_with_defect')
+                       or expected['gap'].get('create_session_ms') != expected['gap'].get('create_session_ms_with_defect'))
+            # Un écart encore ouvert a une preuve rouge ; un écart corrigé (7) n'en a pas.
+            self.assertEqual(differs, not fixed, scenario_id)
+        self.assertEqual(numbers, set(range(1, 9)))
+
+    def test_manifests_match_the_schema(self):
+        import json
+        import jsonschema
+        with open(os.path.join(os.path.dirname(HERE), 'schema', 'synthetic-scenario-manifest.schema.json')) as handle:
+            schema = json.load(handle)
+        for scenario_id in SCENARIOS:
+            _, doc = _generated(scenario_id)
+            jsonschema.validate(doc, schema)
+
+    def test_gap1_accept_is_written_after_the_request_with_an_earlier_timestamp(self):
+        pcaps, _ = _generated('5g-timestamps-inverted')
+        records = _records(pcaps['N2'])
+        names = [name for name, _ in _ngap_pdus(pcaps['N2'])]
+        inverted = 0
+        for index, name in enumerate(names):
+            if name == 'DownlinkNASTransport' and names[index - 1] == 'InitialUEMessage':
+                self.assertLess(records[index][0], records[index - 1][0])
+                inverted += 1
+        self.assertEqual(inverted, UES)
+        self.assertNotEqual([ts for ts, _ in records], sorted(ts for ts, _ in records))
+
+    def test_gap2_rejected_response_precedes_the_accepted_one_with_distinct_sequences(self):
+        pcaps, doc = _generated('4g-create-session-crossed')
+        sequence = []
+        for _, frame in iter_frames(pcaps['S11']):
+            gtp = frame[14 + 20 + 8:]
+            # En-tête avec TEID (12 octets), puis le premier IE (Cause : type, longueur, instance, valeur).
+            sequence.append((gtp[1], struct.unpack_from('!I', gtp, 8)[0] >> 8, gtp[16] if gtp[1] == 33 else None))
+        crossed = 0
+        for index in range(len(sequence) - 3):
+            window = sequence[index:index + 4]
+            if [w[0] for w in window] == [32, 32, 33, 33]:
+                (_, s_ims, _), (_, s_unknown, _), (_, first, cause), (_, second, ok) = window
+                self.assertEqual((first, second), (s_unknown, s_ims))
+                self.assertEqual(cause, 78)
+                self.assertEqual(ok, 16)
+                crossed += 1
+        self.assertEqual(crossed, UES)
+        self.assertEqual(doc['expected']['gap']['create_session_ms']['success'], [20, 40])
+
+    def test_gap5_erab_responses_carry_the_failed_list(self):
+        pcaps, _ = _generated('4g-erab-setup-failure')
+        responses = [value for name, value in _s1ap_pdus(pcaps['S1-MME']) if name == 'E-RABSetupResponse']
+        self.assertEqual(len(responses), 2 * UES)
+        for value in responses:
+            ids = {ie['id'] for ie in value['protocolIEs']}
+            self.assertIn(29, ids)
+        self.assertEqual(sum(28 in {ie['id'] for ie in value['protocolIEs']} for value in responses), UES)
+
+    def test_gap8_release_command_lists_only_the_ims_session(self):
+        pcaps, doc = _generated('5g-pdu-release-second')
+        commands = [value for name, value in _ngap_pdus(pcaps['N2']) if name == 'PDUSessionResourceReleaseCommand']
+        self.assertEqual(len(commands), UES)
+        for value in commands:
+            [items] = [ie['value'][1] for ie in value['protocolIEs'] if ie['id'] == 79]
+            self.assertEqual([item['pDUSessionID'] for item in items], [2])
+        setups = [value for name, value in _ngap_pdus(pcaps['N2']) if name == 'PDUSessionResourceSetupRequest']
+        self.assertEqual(len(setups), 2 * UES)
+        self.assertEqual(doc['expected']['analyzer_sessions'], 2 * UES)
+
+
 NAS_MM_NAMES = {0x41: 'Registration Request', 0x42: 'Registration Accept', 0x43: 'Registration Complete',
-                0x44: 'Registration Reject',
+                0x44: 'Registration Reject', 0x45: 'Deregistration Request', 0x46: 'Deregistration Accept',
+                0x47: 'Deregistration Request', 0x48: 'Deregistration Accept',
                 0x4C: 'Service Request', 0x4E: 'Service Accept', 0x67: 'UL NAS Transport',
                 0x68: 'DL NAS Transport'}
 NAS_SM_NAMES = {0xC1: 'PDU Session Establishment Request', 0xC2: 'PDU Session Establishment Accept',
-                0xC3: 'PDU Session Establishment Reject'}
+                0xC3: 'PDU Session Establishment Reject', 0xD3: 'PDU Session Release Command',
+                0xD4: 'PDU Session Release Complete'}
 EPS_EMM_NAMES = {0x41: 'Attach Request', 0x42: 'Attach Accept', 0x43: 'Attach Complete', 0x44: 'Attach Reject',
                  0x45: 'Detach Request',
                  0x46: 'Detach Accept'}
 EPS_ESM_NAMES = {0xD0: 'PDN Connectivity Request', 0xC1: 'Activate Default EPS Bearer Context Request',
-                 0xC2: 'Activate Default EPS Bearer Context Accept', 0xD1: 'PDN Connectivity Reject'}
+                 0xC2: 'Activate Default EPS Bearer Context Accept', 0xD1: 'PDN Connectivity Reject',
+                 0xC5: 'Activate Dedicated EPS Bearer Context Request',
+                 0xC6: 'Activate Dedicated EPS Bearer Context Accept'}
 # Causes NAS relues par tshark : (domaine, nature) -> champ.
 NAS_CAUSE_FIELDS = {('5GMM', 'cause'): 'nas_5gs.mm.5gmm_cause', ('5GSM', 'cause'): 'nas_5gs.sm.5gsm_cause',
                     ('EMM', 'cause'): 'nas_eps.emm.cause', ('ESM', 'cause'): 'nas_eps.esm.cause'}
-GTPV2_NAMES = {32: 'Create Session Request', 33: 'Create Session Response', 34: 'Modify Bearer Request',
-               35: 'Modify Bearer Response', 36: 'Delete Session Request', 37: 'Delete Session Response'}
+# 0.7.0 — les noms de `decoder-gtpv2c`, ceux que publie l'Analyzer.
+from synthpcap.gtpv2 import MESSAGE_NAMES as GTPV2_NAMES  # noqa: E402
 
 
 def _radio_network_causes():
@@ -402,7 +540,10 @@ NGAP_NAS_CAUSES = _ngap_nas_causes()
 @unittest.skipIf(shutil.which('tshark') is None, 'tshark absent : oracle indépendant non exécuté')
 class TsharkOracle(unittest.TestCase):
     def _fields(self, path, *fields, display_filter=None):
-        cmd = ['tshark', '-r', path, '-T', 'fields']
+        # 0.7.0 — NAS EPS lu en clair : sans cette préférence, tshark attend un ESM
+        # autonome protégé et lit le quartet EBI d'un ESM en clair comme un en-tête
+        # de sécurité (TS 24.301 §9.3.1 : c'est l'EBI ; `decoder-nas` le lit ainsi).
+        cmd = ['tshark', '-o', 'nas-eps.dissect_plain:TRUE', '-r', path, '-T', 'fields']
         for field in fields:
             cmd += ['-e', field]
         if display_filter:
@@ -453,6 +594,11 @@ class TsharkOracle(unittest.TestCase):
                                 causes[('S1AP', kind, S1AP_CAUSES[kind][int(index)])] += 1
                     s1ap.update(row[0].split(' ')[0].split(',')[0].split('[')[0]
                                 for row in self._fields(path, '_ws.col.Info', display_filter='s1ap'))
+                    # 0.7.0 — Service Request EPS en forme courte (en-tête 12) : sans type de message.
+                    for (value,) in self._fields(path, 'nas_eps.security_header_type'):
+                        for v in filter(None, value.split(',')):
+                            if int(v, 0) == 12:
+                                nas['EPS Service Request'] += 1
                     for emm, esm in self._fields(path, 'nas_eps.nas_msg_emm_type', 'nas_eps.nas_msg_esm_type'):
                         for value in filter(None, emm.split(',')):
                             nas[EPS_EMM_NAMES[int(value, 16)]] += 1
