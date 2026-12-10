@@ -10294,9 +10294,8 @@ async fn sessions_catalog(
         // par appel, 199 appels pendant un cycle) — le Web envoie
         // `technologies=<une technologie>` : servi depuis la génération, sans
         // relire un seul call flow.
-        if let Some(body) = generation_catalog_for_technology(&state, &query) {
-            return ok(body).into_response();
-        }
+        // MUTATION : pas de catalogue par technologie servi.
+        let _ = generation_catalog_for_technology;
         // Les autres portées relisent tous les call flows : jamais pendant
         // une publication (verrou mémoire en lecture, 503 sinon), comme
         // `/sessions/catalog/search`.
