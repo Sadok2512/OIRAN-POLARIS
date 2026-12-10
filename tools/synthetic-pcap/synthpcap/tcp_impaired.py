@@ -222,6 +222,8 @@ def _mean(values: list) -> dict:
 
 def tcp_impaired(seed: int, ues: int) -> tuple:
     trace = Trace(seed)
+    # 0.7.4 — N4 (PFCP) et N6 (IP nue) : chemin de rattachement des flux N6 à la session.
+    trace.n6_mirror = True
     _ng_setup(trace, 0, 0)
     stats = {'flows': 0, 'syn_flows': 0, 'established': 0, 'data_segments': 0, 'retransmissions': 0,
              'out_of_order': 0, 'zero_window': 0, 'rst': 0, 'rtt_network_ms': [], 'rtt_ue_ms': []}
@@ -231,7 +233,7 @@ def tcp_impaired(seed: int, ues: int) -> tuple:
     families = {}
     for i in range(ues):
         ue = _new_ue(trace, i, 0)
-        t = _register_and_pdu(trace, ue, 100 + i * UE_SPACING_MS * 40) + 500
+        t = _register_and_pdu(trace, ue, 100 + i * UE_SPACING_MS * 40, n4=True) + 500
         for k, family in enumerate(FAMILIES):
             before = dict(stats, rtt_network_ms=None, rtt_ue_ms=None)
             flow = _Flow(trace, ue, 50_000 + 10 * ue['index'] + k, stats)

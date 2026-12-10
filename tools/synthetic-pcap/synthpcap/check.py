@@ -14,7 +14,7 @@ import struct
 from pycrate_asn1dir import NGAP, S1AP
 
 from .fiction import TEST_PLMN_BYTES, is_documentation_ip
-from .pcapw import SCTP_PPID_NGAP, SCTP_PPID_S1AP, UDP_PORT_GTPU
+from .pcapw import SCTP_PPID_NGAP, SCTP_PPID_S1AP, UDP_PORT_GTPU, UDP_PORT_PFCP
 
 UDP_PORT_SIP = 5060
 UDP_PORT_GTPV2 = 2123
@@ -345,7 +345,56 @@ def _check_gtpv2(payload: bytes, where: str, errors: list):
     _check_gtpv2_ies(payload[12:4 + length], where, errors)
 
 
-def check_pcap(data: bytes) -> list:
+def _check_pfcp_ies(ies: bytes, where: str, errors: list):
+    """0.7.4 — IE PFCP : adresses (Node ID, F-SEID, F-TEID, UE IP Address)
+    en RFC 5737, IPv4 seule ; IE groupés relus récursivement."""
+    off = 0
+    while off < len(ies):
+        if off + 4 > len(ies):
+            errors.append(f'{where}: truncated PFCP IE')
+            return
+        ie_type, length = struct.unpack_from('!HH', ies, off)
+        value = ies[off + 4:off + 4 + length]
+        if len(value) != length:
+            errors.append(f'{where}: truncated PFCP IE {ie_type}')
+            return
+        address = None
+        if ie_type == 60:                       # Node ID : type 0 (IPv4)
+            address = value[1:5] if value[:1] == b'\x00' else None
+            if value[:1] != b'\x00':
+                errors.append(f'{where}: PFCP Node ID other than IPv4 is refused')
+        elif ie_type == 57:                     # F-SEID : V4 seul
+            address = value[9:13] if value[:1] == b'\x02' else None
+            if value[:1] != b'\x02':
+                errors.append(f'{where}: PFCP F-SEID other than IPv4 is refused')
+        elif ie_type == 21 and value[:1] != b'\x05':   # F-TEID, sauf CH (choix de l'UPF)
+            address = value[5:9] if value[:1] == b'\x01' else None
+            if value[:1] != b'\x01':
+                errors.append(f'{where}: PFCP F-TEID other than IPv4 is refused')
+        elif ie_type == 93:                     # UE IP Address : V4 seul
+            address = value[1:5] if value[:1] in (b'\x02', b'\x06') else None
+            if address is None:
+                errors.append(f'{where}: PFCP UE IP Address other than IPv4 is refused')
+        elif ie_type in (1, 2, 3, 8):           # Create PDR, PDI, Create FAR, Created PDR
+            _check_pfcp_ies(value, where, errors)
+        if address is not None and (len(address) != 4 or not is_documentation_ip(_ip(address))):
+            errors.append(f'{where}: PFCP address outside RFC 5737')
+        off += 4 + length
+
+
+def _check_pfcp(payload: bytes, where: str, errors: list):
+    if len(payload) < 16 or payload[0] >> 5 != 1 or not payload[0] & 0x01:
+        errors.append(f'{where}: not PFCP v1 with SEID')
+        return
+    length = struct.unpack_from('!H', payload, 2)[0]
+    _check_pfcp_ies(payload[16:4 + length], where, errors)
+
+
+# 0.7.4 — N6 : IP nue côté DN (TCP, UDP, ICMP, ESP), seules les adresses sont contrôlées.
+N6_PROTOCOLS = (1, 6, 17, 50)
+
+
+def check_pcap(data: bytes, interface: str = None) -> list:
     errors = []
     for index, frame in iter_frames(data):
         where = f'frame {index}'
@@ -358,6 +407,10 @@ def check_pcap(data: bytes) -> list:
             if not is_documentation_ip(address):
                 errors.append(f'{where}: IPv4 {address.split(".")[0]}.x.x.x outside RFC 5737')
         proto, body = ip[9], ip[ihl:]
+        if interface == 'N6':
+            if proto not in N6_PROTOCOLS:
+                errors.append(f'{where}: N6 IP protocol {proto} not covered')
+            continue
         if proto == 132:
             off = 12
             while off + 16 <= len(body):
@@ -381,6 +434,8 @@ def check_pcap(data: bytes) -> list:
                 _check_gtpv2(body[8:], where, errors)
             elif dport == UDP_PORT_SIP:
                 _check_sip(body[8:], where, errors)
+            elif UDP_PORT_PFCP in (_sport, dport):
+                _check_pfcp(body[8:], where, errors)
             else:
                 errors.append(f'{where}: UDP port {dport} not covered')
         else:

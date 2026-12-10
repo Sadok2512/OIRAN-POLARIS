@@ -79,6 +79,10 @@ class Reproducibility(unittest.TestCase):
             a, _ = _generated(scenario_id, seed=7)
             b, _ = _generated(scenario_id, seed=8)
             for interface in a:
+                # 0.7.4 — `N6.pcap` ne porte que le trafic IP de l'UE (tailles fixes, adresses par
+                # index) : rien n'y dépend de la graine ; son jumeau N3 (TEID tirés) change, lui.
+                if interface == 'N6':
+                    continue
                 self.assertNotEqual(_digests(a)[interface], _digests(b)[interface], (scenario_id, interface))
 
     def test_manifest_sha256_and_packet_count_match_file(self):
@@ -105,7 +109,7 @@ class Checker(unittest.TestCase):
         for scenario_id in SCENARIOS:
             pcaps, _ = _generated(scenario_id)
             for interface, pcap in pcaps.items():
-                self.assertEqual(check.check_pcap(pcap), [], (scenario_id, interface))
+                self.assertEqual(check.check_pcap(pcap, interface), [], (scenario_id, interface))
 
     def test_outer_ip_outside_rfc5737_fails(self):
         mutated = _replace_frame_ip(_n2('5g-service-request'), 3, bytes([240, 0, 0, 1]))
@@ -596,6 +600,59 @@ class AppMix(unittest.TestCase):
         self.assertEqual(len(servers), 18)     # 17 flux à adresse propre + l'adresse donnée par le DNS
 
 
+
+class N4N6Bridge(unittest.TestCase):
+    """0.7.4 — chemin de rattachement des flux N6 (demande CLAUDE2 7587180628 (c))."""
+
+    def test_pfcp_bridges_n2_and_n6_and_n6_mirrors_n3(self):
+        from pycrate_asn1dir import NGAP
+        from synthpcap import pfcp as P
+        from synthpcap.check import _ip
+        for scenario_id in ('n6-tcp-impaired', 'n6-app-mix'):
+            pcaps, doc = _generated(scenario_id)
+            self.assertEqual(doc['expected']['pfcp_messages'],
+                             {P.MESSAGE_NAMES[50]: UES, P.MESSAGE_NAMES[51]: UES}, scenario_id)
+            # N2 : F-TEID UL annoncée par chaque PDUSessionResourceSetupRequestTransfer.
+            transfer = NGAP.NGAP_IEs.PDUSessionResourceSetupRequestTransfer
+            ngap_tunnels = set()
+            for name, value in _ngap_pdus(pcaps['N2']):
+                if name != 'PDUSessionResourceSetupRequest':
+                    continue
+                for ie in value['protocolIEs']:
+                    if ie['id'] == 74:
+                        for item in ie['value'][1]:
+                            content = item['pDUSessionResourceSetupRequestTransfer']
+                            if isinstance(content, (bytes, bytearray)):
+                                transfer.from_aper(content)
+                                content = transfer.get_val()
+                            elif isinstance(content, tuple):     # conteneur déjà décodé : (nom, valeur)
+                                content = content[1]
+                            for sub in content['protocolIEs']:
+                                if sub['id'] == 139:
+                                    tunnel = sub['value'][1][1]
+                                    ngap_tunnels.add((_ip(tunnel['transportLayerAddress'][0].to_bytes(4, 'big')),
+                                                      int.from_bytes(tunnel['gTP-TEID'], 'big')))
+            # N4 : UE IP Address (Request) et F-TEID du Created PDR (Response).
+            ue_ips, pfcp_tunnels = set(), set()
+            for _, frame in iter_frames(pcaps['N4']):
+                message = frame[14 + 20 + 8:]
+                body = message[16:]
+                if message[1] == 50:
+                    i = body.find(struct.pack('!HH', 93, 5))
+                    ue_ips.add(_ip(body[i + 5:i + 9]))
+                else:
+                    i = body.find(struct.pack('!HH', 21, 9))
+                    pfcp_tunnels.add((_ip(body[i + 9:i + 13]), struct.unpack_from('!I', body, i + 5)[0]))
+            self.assertEqual(pfcp_tunnels, ngap_tunnels, scenario_id)
+            self.assertEqual(len(ue_ips), UES, scenario_id)
+            # N6 : chaque paquet interne de N3, dans le même ordre ; adresses UE = celles du PFCP.
+            n3_inner = [frame[14 + 20 + 8 + 16:] for _, frame in iter_frames(pcaps['N3'])]
+            n6_ip = [frame[14:] for _, frame in iter_frames(pcaps['N6'])]
+            self.assertEqual(n6_ip, n3_inner, scenario_id)
+            n6_ues = {_ip(packet[12:16]) for packet in n6_ip} & ue_ips
+            self.assertEqual(n6_ues, ue_ips, scenario_id)
+
+
 NAS_MM_NAMES = {0x41: 'Registration Request', 0x42: 'Registration Accept', 0x43: 'Registration Complete',
                 0x44: 'Registration Reject', 0x45: 'Deregistration Request', 0x46: 'Deregistration Accept',
                 0x47: 'Deregistration Request', 0x48: 'Deregistration Accept',
@@ -670,9 +727,10 @@ class TsharkOracle(unittest.TestCase):
                                        display_filter='_ws.malformed || _ws.expert.severity >= error')
                     self.assertEqual(bad, [], where)
                     # Un fichier = une interface : ni GTP-U dans N2, ni NGAP dans N3.
-                    other = {'N2': 'gtp || sip || s1ap || gtpv2', 'N3': 'ngap || sip || s1ap || gtpv2',
-                             'IMS': 'ngap || gtp || s1ap || gtpv2', 'S1-MME': 'ngap || gtp || sip || gtpv2',
-                             'S11': 'ngap || gtp || sip || s1ap'}[interface]
+                    other = {'N2': 'gtp || sip || s1ap || gtpv2 || pfcp', 'N3': 'ngap || sip || s1ap || gtpv2 || pfcp',
+                             'IMS': 'ngap || gtp || s1ap || gtpv2 || pfcp', 'S1-MME': 'ngap || gtp || sip || gtpv2 || pfcp',
+                             'S11': 'ngap || gtp || sip || s1ap || pfcp', 'N4': 'ngap || gtp || sip || s1ap || gtpv2',
+                             'N6': 'ngap || gtp || s1ap || gtpv2 || pfcp'}[interface]
                     self.assertEqual(self._fields(path, 'frame.number', display_filter=other), [], where)
                     ngap.update(row[0].split(',')[0]
                                 for row in self._fields(path, '_ws.col.Info', display_filter='ngap'))

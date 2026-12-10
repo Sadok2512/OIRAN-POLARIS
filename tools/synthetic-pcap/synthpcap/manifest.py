@@ -6,7 +6,7 @@ import hashlib
 
 from .scenarios import BASE_EPOCH_US
 
-GENERATOR_VERSION = '0.7.3'
+GENERATOR_VERSION = '0.7.4'
 SCHEMA_ID = 'urn:oiran:synthetic-scenario-manifest:1.0.0'
 
 
@@ -71,6 +71,7 @@ def build(scenario_id: str, seed: int, files: dict, trace, expected: dict) -> di
             'sip_messages': dict(sorted(trace.sip.items())),
             's1ap_messages': dict(sorted(trace.s1ap.items())),
             'gtpv2_messages': dict(sorted(trace.gtpv2.items())),
+            'pfcp_messages': dict(sorted(trace.pfcp.items())),
         }),
         'kpi': kpi,
         'base_epoch_utc': _iso(BASE_EPOCH_US),

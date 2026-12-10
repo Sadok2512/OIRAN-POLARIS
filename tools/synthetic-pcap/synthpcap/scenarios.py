@@ -12,12 +12,13 @@ from . import nas5g as N
 from . import ngap as G
 from . import groups as PG
 from . import gtpv2 as V2
+from . import pfcp as P
 from . import nas4g as E
 from . import s1ap as A
 from . import sip as SIP
 from . import userplane as U
 from .fiction import (AMF_IP, ENB_IPS, ENB_S1U_IPS, GNB_IPS, GNB_N3_IPS, MME_IP, N6_SERVER_IP, PCSCF_IP,
-                      SGW_C_IP, SGW_U_IP, UPF_N3_IP, Fiction)
+                      SGW_C_IP, SGW_U_IP, SMF_N4_IP, UPF_N3_IP, UPF_N4_IP, Fiction)
 from .pcapw import SCTP_PORT_NGAP, SCTP_PPID_NGAP, SCTP_PPID_S1AP, UDP_PORT_GTPU, PcapWriter, SctpAssociation
 
 SCTP_PORT_S1AP = 36412
@@ -44,6 +45,8 @@ INACTIVITY_MS = 10_000      # session établie → UE Context Release (inactivit
 SERVICE_ACCEPT_MS = 30      # Service Request → Service Accept
 HO_PREP_MS = 20
 HO_EXEC_MS = 35
+PFCP_REQUEST_MS = 20        # PDU Session Establishment Request -> PFCP Session Establishment Request
+PFCP_RESPONSE_MS = 40
 
 
 class Trace:
@@ -70,6 +73,10 @@ class Trace:
         # Groupe de procédure Analyzer -> messages de premier niveau écrits.
         self.groups = {}
         self.inner_ident = 1
+        # 0.7.4 — N4 (PFCP) et copie N6 (IP nue côté DN) des paquets N3.
+        self.pfcp = Counter()
+        self.pfcp_sequence = 1
+        self.n6_mirror = False
 
     def writer(self, interface: str) -> PcapWriter:
         return self.writers.setdefault(interface, PcapWriter())
@@ -118,6 +125,15 @@ class Trace:
         self.gtpv2[V2.MESSAGE_NAMES[payload[1]]] += 1
         self._group(PG.lte_procedure_group('GTPv2-C', V2.MESSAGE_NAMES[payload[1]]), V2.MESSAGE_NAMES[payload[1]])
 
+    def n4(self, t_ms: int, to_upf: bool, payload: bytes):
+        """0.7.4 — un message PFCP (fichier N4), SMF <-> UPF, journalisé."""
+        src, dst = (SMF_N4_IP, UPF_N4_IP) if to_upf else (UPF_N4_IP, SMF_N4_IP)
+        self.writer('N4').add_udp(BASE_EPOCH_US + t_ms * 1000, src, P.UDP_PORT_PFCP, dst, P.UDP_PORT_PFCP, payload)
+        self.interfaces.add('N4')
+        name = P.MESSAGE_NAMES[payload[1]]
+        self.pfcp[name] += 1
+        self._group(PG.procedure_group('PFCP', name), name)
+
     def sip_message(self, t_ms: int, src: str, dst: str, payload: bytes):
         """Un message SIP sur UDP 5060 (fichier IMS), journalisé par méthode
         ou par code de statut."""
@@ -134,6 +150,10 @@ class Trace:
         src, dst = (gnb_ip, UPF_N3_IP) if uplink else (UPF_N3_IP, gnb_ip)
         self.writer('N3').add_udp(BASE_EPOCH_US + t_ms * 1000, src, UDP_PORT_GTPU, dst, UDP_PORT_GTPU, payload)
         self.interfaces.add('N3')
+        if self.n6_mirror:
+            # 0.7.4 — le même paquet IP, vu côté DN (N6), sans GTP-U.
+            self.writer('N6').add_raw_ip(BASE_EPOCH_US + t_ms * 1000, inner)
+            self.interfaces.add('N6')
         self.gtpu_packets += 1
         self._group(PG.procedure_group('GTP-U', 'G-PDU'), 'G-PDU')
         entry = self.n6.setdefault(category, {'ul_packets': 0, 'dl_packets': 0, 'ul_bytes': 0, 'dl_bytes': 0})
@@ -149,8 +169,11 @@ def _ng_setup(trace: Trace, gnb_index: int, t_ms: int):
     trace.send(t_ms + 5, gnb_index, False, 'NGSetupResponse', G.ng_setup_response(SST), stream=0)
 
 
-def _register_and_pdu(trace: Trace, ue: dict, t: int, dnn: str = DNN) -> int:
-    """Registration + PDU session sur le gNB `ue['gnb']`. Rend l'instant final."""
+def _register_and_pdu(trace: Trace, ue: dict, t: int, dnn: str = DNN, n4: bool = False) -> int:
+    """Registration + PDU session sur le gNB `ue['gnb']`. Rend l'instant final.
+    0.7.4 — `n4=True` : la session PFCP de l'UPF (fichier N4), dont le Created
+    PDR porte la F-TEID UL que la NGAP annonce (pont N2 <-> N4) et le PDI
+    l'adresse UE (pont N4 <-> N6) ; le fichier N2 ne change pas."""
     g, amf_id, ran_id, nci = ue['gnb'], ue['amf_id'], ue['ran_id'], ue['nci']
     trace.send(t, g, True, 'InitialUEMessage',
                G.initial_ue_message(ran_id, N.registration_request(ue['imsi']), nci, 'mo-Signalling'),
@@ -169,6 +192,13 @@ def _register_and_pdu(trace: Trace, ue: dict, t: int, dnn: str = DNN) -> int:
     trace.send(t, g, True, 'UplinkNASTransport',
                G.uplink_nas_transport(amf_id, ran_id, N.ul_nas_transport(sm_req, PSI, SST, dnn), nci),
                nas=['UL NAS Transport', 'PDU Session Establishment Request'])
+    if n4:
+        sequence = trace.pfcp_sequence
+        trace.pfcp_sequence += 1
+        cp_seid, up_seid = 0x1000 + ue['index'], 0x2000 + ue['index']
+        trace.n4(t + PFCP_REQUEST_MS, True, P.session_establishment_request(sequence, cp_seid, SMF_N4_IP, ue['ue_ip']))
+        trace.n4(t + PFCP_RESPONSE_MS, False,
+                 P.session_establishment_response(sequence, cp_seid, up_seid, UPF_N4_IP, UPF_N3_IP, ue['ul_teid']))
     t += PDU_ACCEPT_MS
     sm_acc = N.pdu_session_establishment_accept(PSI, 1, ue['ue_ip'], SST, dnn)
     trace.send(t, g, False, 'PDUSessionResourceSetupRequest',

@@ -117,6 +117,12 @@ class PcapWriter:
         dst, packet = assoc.data_chunk(src, payload, stream, ppid)
         self.add_ip(ts_us, src, dst, 132, packet)
 
+    def add_raw_ip(self, ts_us: int, ip_packet: bytes):
+        """0.7.4 — un paquet IPv4 déjà construit (trafic N6, IP nue)."""
+        src = '.'.join(str(b) for b in ip_packet[12:16])
+        dst = '.'.join(str(b) for b in ip_packet[16:20])
+        self.frames.append((ts_us, len(self.frames), ethernet_frame(src, dst, ip_packet)))
+
     def add_udp(self, ts_us: int, src: str, sport: int, dst: str, dport: int, payload: bytes):
         self.add_ip(ts_us, src, dst, 17, udp_datagram(sport, dport, payload))
 

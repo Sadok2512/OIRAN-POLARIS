@@ -228,11 +228,13 @@ def _run(flow: _Flow, name: str, t: int, index: int):
 
 def app_mix(seed: int, ues: int) -> tuple:
     trace = Trace(seed)
+    # 0.7.4 — N4 (PFCP) et N6 (IP nue) : chemin de rattachement des flux N6 à la session.
+    trace.n6_mirror = True
     _ng_setup(trace, 0, 0)
     per_flow = {}
     for i in range(ues):
         ue = _new_ue(trace, i, 0)
-        t = _register_and_pdu(trace, ue, 100 + i * UE_SPACING_MS * 40) + 500
+        t = _register_and_pdu(trace, ue, 100 + i * UE_SPACING_MS * 40, n4=True) + 500
         for k, spec in enumerate(FLOWS):
             name, l4, port = spec[0], spec[1], spec[2]
             server_ip = DNS_RESOLVED_IP if name == 'dns_resolved_no_sni' else f'203.0.113.{SERVER_IP_BASE + k}'

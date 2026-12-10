@@ -28,7 +28,7 @@ def generate(scenario_id: str, seed: int, ues: int):
     files = {}
     for interface, writer in sorted(trace.writers.items()):
         pcap = writer.to_bytes()
-        errors = check.check_pcap(pcap)
+        errors = check.check_pcap(pcap, interface)
         if errors:
             raise SystemExit(f'{scenario_id}/{interface}: check failed:\n  ' + '\n  '.join(errors[:20]))
         files[interface] = (f'{interface}.pcap', pcap)
@@ -47,7 +47,8 @@ def main(argv=None) -> int:
         failed = 0
         for path in args.check:
             with open(path, 'rb') as handle:
-                errors = check.check_pcap(handle.read())
+                # 0.7.4 — l'interface vient du nom du fichier (`N6.pcap`…).
+                errors = check.check_pcap(handle.read(), os.path.splitext(os.path.basename(path))[0])
             print(f'{path}: {"OK" if not errors else "FAIL"}')
             for error in errors[:20]:
                 print(f'  {error}')

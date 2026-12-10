@@ -61,6 +61,10 @@ Une même graine produit toujours le même SHA-256.
 
 Les durées suivent la définition de l'API (`setup_ms`, de Request à Accept). Le manifeste est calculé par le même script, à partir du journal des messages réellement écrits : `expected.ngap_messages` et `expected.nas_messages`.
 
+## Rattachement N6 (0.7.4)
+
+`n6-tcp-impaired` et `n6-app-mix` écrivent aussi `N4.pcap` (PFCP : UE IP Address dans le PDI, Created PDR dont la F-TEID égale la F-TEID UL de la NGAP) et `N6.pcap` (le trafic interne de N3, en IP nue), pour que l'Analyzer rattache les flux N6 à la session (N2 <-> N4 par tunnel, N4 <-> N6 par adresse UE).
+
 ## Écarts du registre (0.7.0)
 
 Chaque scénario d'écart porte `expected.ledger` (issue juste) et `expected.ledger_with_defect` (règle de l'Analyzer `ad5a4e4`) : importé avant le correctif, l'Analyzer doit donner le second ; après, le premier. Les libellés sont ceux du critère Procédure (`/sessions/available_procedures`, 2.64.0).

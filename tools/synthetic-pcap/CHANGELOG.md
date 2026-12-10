@@ -1,5 +1,15 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.4 — N4 (PFCP) et N6 (IP nue) : chemin de rattachement des flux N6 (demande CLAUDE2 OIRAN-POLARIS #14 7587180628 (c), cœur 7587139142)
+
+- **`n6-tcp-impaired` et `n6-app-mix` écrivent aussi `N4.pcap` et `N6.pcap`** ; `N2.pcap` et `N3.pcap` ne changent pas (même SHA-256 qu'en 0.7.3).
+  - **N4** (module `synthpcap/pfcp.py`, TS 29.244) : par session PDU, une PFCP Session Establishment Request (Node ID, F-SEID, Create PDR avec PDI : Source Interface, F-TEID « CH », **UE IP Address** = adresse UE de la session ; Create FAR) et sa Response (Cause acceptée, F-SEID, **Created PDR avec la F-TEID N3 = la F-TEID UL de `PDUSessionResourceSetupRequestTransfer`**). C'est le pont N2 <-> N4 (`correlation-engine` `ngap-pfcp-exact-tunnel`), puis N4 <-> N6 par l'adresse UE (`n6-flow-pfcp-ue-ip-pseudonym-match`). Même répertoire source, donc même `capture_scope`.
+  - **N6** : chaque paquet IP interne de N3, sans GTP-U, au même instant.
+- **Contrôle (`--check`)** : le PFCP est relu (Node ID, F-SEID, F-TEID, UE IP Address : IPv4 en RFC 5737, IE groupés récursivement) ; un fichier N6 admet TCP, UDP, ICMP et ESP en IP nue, adresses contrôlées. En ligne de commande, l'interface vient du nom du fichier.
+- **Manifeste** : `pfcp_messages`.
+- **Garde `N4N6Bridge`** : les F-TEID des Created PDR égalent exactement les tunnels UL annoncés en N2 ; une adresse UE PFCP par UE ; `N6.pcap` est, paquet par paquet et dans l'ordre, le trafic interne de N3. **Oracle tshark** : N4 et N6 sans trame malformée ni erreur, aucun autre protocole par fichier.
+- **Toujours hors lot, déclaré** : le PFCP croisé de l'écart 2. Le pont N2 <-> N4 rattache chaque session PFCP à **une** session PDU ; deux établissements croisés tomberaient dans deux registres distincts, sans croisement à observer. Le scénario attend de savoir comment l'Analyzer répartit le PFCP par session.
+
 ## 0.7.3 — `n6-app-mix` prêt pour la 2.67.0 : QUIC protégé, adresses distinctes, flux DNS vers adresse, ESP (cœur OIRAN-POLARIS #14 7585466302 §3)
 
 - **QUIC Initial protégé selon RFC 9001** (module `synthpcap/quic.py`) : clés dérivées du DCID choisi par le client (HKDF-SHA256, sel v1), charge AES-128-GCM, protection d'en-tête AES-128-ECB ; le ClientHello (SNI) est porté dans une trame CRYPTO ; le serveur répond par des Initial (ACK + PADDING). Ces clés sont publiques par construction (RFC 9001 §5.2). **Garde** : vecteurs de l'annexe A (clés client et serveur, masque de protection d'en-tête) ; **tshark déchiffre l'Initial et lit le SNI** (4 sur 4, graine 1).
