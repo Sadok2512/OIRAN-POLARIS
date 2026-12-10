@@ -1,20 +1,27 @@
-# Glossaire
+# 11. Glossaire
+
+> Les termes employés dans cette documentation, par ordre alphabétique.
+> Chaque terme renvoie au chapitre qui le détaille.
+
+## 11.1 Termes
 
 | Terme | Définition |
 |---|---|
-| **Event** | Un message décodé, avec son interface, son protocole, son nom, son arbre d'IE et sa référence de paquet (capture et numéro de paquet). |
-| **Session** | Un couple (contexte UE, PDU Session ID) en 5G, ou une session LTE. C'est une ligne de la liste des sessions. |
-| **Contexte UE** | L'ensemble des events d'un UE sur une association SCTP, identifié par ses identifiants RAN et AMF (NGAP) ou eNB et MME (S1AP). |
-| **Procédure** | Une tentative du registre des procédures (Registration, PDU Session, Attach, Handover…), avec son issue. Voir [Procédures](procedures.md). |
-| **Groupe de procédures** | Libellé grossier tiré du nom d'un message (« UE Registration and Context », « PDU Session Resource Setup »…). Il sert à l'affichage du call flow, pas aux KPI. |
+| **Cause** | Une cause décodée (NGAP, S1AP, 5GMM, 5GSM, EMM, ESM, GTPv2, SIP), en `domaine:valeur`, classée en échec ou en fin normale. Voir [4.4](criteres-requete.md#cause). |
+| **Classification** | La catégorie d'usage d'un flux de données (vidéo, messagerie, web…). Voir [7](classification.md). |
+| **Contexte UE** | Les events d'un UE sur une association, repérés par ses identifiants NGAP ou S1AP. |
+| **Dataset** | Un ensemble publié de sessions : HISTORICAL, CAPTURED_LIVE, EVIDENCE, DERIVED, RECOVERED ou SYNTHETIC. |
+| **Données fictives** | Des datasets `SYNTH-*` inventés, marqués et exclus par défaut. Voir [9](donnees-fictives.md). |
+| **Event** | Un message décodé : interface, protocole, nom, paramètres et paquet d'origine. |
+| **Flux N6** | Le trafic de données d'un UE vers un serveur, regroupé par adresses et ports. Voir [7](classification.md). |
+| **Génération** | L'état publié d'un cycle : index des filtres, lignes de session et catalogue. |
+| **Groupe de procédures** | Un libellé tiré du nom d'un message, utilisé pour l'affichage du call flow, pas pour les KPI. |
 | **Issue** | Le résultat d'une tentative : succès, échec, en attente ou exclue. Les deux dernières sont hors dénominateur. |
-| **Cause** | Une cause décodée (NGAP, S1AP, 5GMM, 5GSM, EMM, ESM, GTPv2, SIP), en `domaine:valeur`, classée en échec ou en fin normale. |
-| **Génération** | L'état publié et servi d'un cycle de publication : index des filtres, lignes de session et catalogue. |
-| **Préchauffage** | La préparation d'une génération sous le verrou mémoire, avant qu'elle soit servie. |
-| **Fenêtre froide** | La période qui suit un redémarrage, avant le premier préchauffage d'une publication. Les routes qui reconstruiraient des index hors verrou y sont limitées. |
-| **Pseudonyme** | La forme non réversible d'une identité d'abonné (`psn-…`). Le clair n'est lu que dans le coffre. |
-| **Dataset** | Un ensemble publié de sessions : HISTORICAL, CAPTURED_LIVE, EVIDENCE, DERIVED, RECOVERED, ou SYNTHETIC pour un dataset fictif. |
-| **Données fictives** | Des datasets `SYNTH-*` produits par le générateur, marqués `synthetic: true` et exclus par défaut. Voir [Données fictives](donnees-fictives.md). |
-| **ULI** | User Location Information : la cellule (NCI) et le TAC portés par la signalisation. |
-| **KPI** | Un indicateur du catalogue POLARIS, avec sa formule et son état de calcul. Voir [KPI](kpi.md). |
-| **RFC 5737** | Les plages d'adresses réservées à la documentation (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), seules autorisées dans les données fictives. |
+| **KPI** | Un indicateur du catalogue, avec sa formule et son état de calcul. Voir [6](kpi.md). |
+| **Préchauffage** | La préparation d'une génération avant qu'elle soit servie. |
+| **Procédure** | Une tentative du registre : Registration, PDU Session, Attach, Handover… Voir [5](procedures.md). |
+| **Pseudonyme** | La forme non réversible d'une identité d'abonné (`psn-…`). |
+| **RFC 5737** | Les plages d'adresses de documentation, seules autorisées dans les données fictives. |
+| **Session** | Un couple (contexte UE, session PDU) en 5G, ou une session LTE : une ligne de la liste. Voir [3](colonnes-sessions.md). |
+| **SNI** | Le nom du serveur annoncé au début d'une connexion TLS ou QUIC ; il sert à classer un flux. |
+| **ULI** | User Location Information : la cellule et la zone de suivi portées par la signalisation. |
