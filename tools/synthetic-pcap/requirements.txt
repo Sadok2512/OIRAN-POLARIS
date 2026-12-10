@@ -1,1 +1,2 @@
 pycrate==0.7.8
+cryptography==51.0.1

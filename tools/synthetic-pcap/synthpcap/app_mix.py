@@ -21,16 +21,16 @@ Et `kpi` : la valeur EXACTE de chaque KPI APP calculé aujourd'hui (APP-001,
 (Σ octets × 8 / Σ durée active, Mbit/s), selon `kpi_series.rs`.
 
 Hors scénario, déclaré :
-- QUIC : le paquet Initial a un en-tête long valide (version 1) mais une
-  charge NON chiffrée selon RFC 9001 (le générateur n'a pas de bibliothèque
-  AES-GCM) ; un SNI QUIC lisible demandera une protection Initial réelle ;
+- 0.7.3 : QUIC Initial PROTÉGÉ selon RFC 9001 (module `quic`), une adresse
+  serveur par flux, un flux TLS sans SNI vers l'adresse donnée par le DNS,
+  un flux ESP (protocole IP 50) ;
 - téléchargement/cloud (APP-006) : la liste de domaines n'existe pas encore
   dans la table ; le flux sera ajouté avec la table de la 2.67.0.
 """
 import struct
 
+from . import quic as Q
 from . import userplane as U
-from .fiction import N6_SERVER_IP
 from .scenarios import PDU_ACCEPT_MS, REG_ACCEPT_MS, UE_SPACING_MS, Trace, _new_ue, _ng_setup, _register_and_pdu
 
 FLOW_SPACING_MS = 2_000
@@ -58,15 +58,6 @@ def tls_record(kind: int, size: int) -> bytes:
 
 def ntp_packet(mode: int) -> bytes:
     return bytes([(4 << 3) | mode]) + bytes(47)
-
-
-def quic_initial(dcid: bytes) -> bytes:
-    """En-tête long QUIC v1, type Initial, DCID/SCID de 8 octets, jeton vide,
-    longueur sur 2 octets ; charge non protégée (voir la docstring du module) ;
-    datagramme complété à 1200 octets (RFC 9000 §14.1)."""
-    header = bytes([0xC3]) + struct.pack('!I', 1) + bytes([len(dcid)]) + dcid + bytes([8]) + bytes(8) + b'\x00'
-    payload_len = 1200 - len(header) - 2
-    return header + struct.pack('!H', 0x4000 | payload_len) + bytes(payload_len)
 
 
 def stun_binding(request: bool, transaction: bytes) -> bytes:
@@ -104,13 +95,22 @@ FLOWS = [
     ('tls_without_sni', 'tcp', 443, 'Unclassified', None, None, 'Web (TLS)', 'Unclassified', 'heuristic', None),
     ('http_clear', 'tcp', 80, 'Web', None, None, 'Web', 'Web', 'port', None),
     ('dns_video_name', 'udp', 53, 'Infrastructure', 'Video', 'dns', 'DNS', 'Infrastructure', 'port', 40),
+    # 0.7.3 — flux TLS SANS SNI vers l'adresse que la réponse DNS a donnée au nom vidéo.
+    ('dns_resolved_no_sni', 'tcp', 443, 'Unclassified', None, None, 'Web (TLS)', 'Video', 'dns', 40),
     ('ntp', 'udp', 123, 'Infrastructure', None, None, 'System (NTP)', 'Infrastructure', 'port', None),
     ('quic', 'udp', 443, 'Unclassified', None, None, 'Web (QUIC)', 'Video', 'quic_sni', 40),
-    ('stun_srtp', 'udp', 3478, 'Unclassified', None, None, 'Other', 'Voice/video OTT', 'heuristic', None),
-    ('ike_500', 'udp', 500, 'Unclassified', None, None, 'Other', 'VPN', 'port', None),
-    ('ike_nat_t_4500', 'udp', 4500, 'Unclassified', None, None, 'Other', 'VPN', 'port', None),
-    ('wireguard', 'udp', 51820, 'Unclassified', None, None, 'Other', 'VPN', 'heuristic', None),
+    ('stun_srtp', 'udp', 3478, 'Unclassified', None, None, 'Other', 'VoiceVideo', 'heuristic', None),
+    ('ike_500', 'udp', 500, 'Unclassified', None, None, 'Other', 'Vpn', 'port', None),
+    ('ike_nat_t_4500', 'udp', 4500, 'Unclassified', None, None, 'Other', 'Vpn', 'port', None),
+    ('wireguard', 'udp', 51820, 'Unclassified', None, None, 'Other', 'Vpn', 'heuristic', None),
+    # 0.7.3 — ESP (protocole IP 50) : l'Analyzer `ad5a4e4` ne suit que TCP et UDP (aucun flux publié).
+    ('esp', 'esp', None, None, None, None, None, 'Vpn', 'port', None),
 ]
+
+# 0.7.3 (cœur 7585466302 §3) — une adresse serveur DISTINCTE par flux (RFC 5737),
+# et une adresse dédiée que la réponse DNS donne au nom vidéo.
+SERVER_IP_BASE = 201
+DNS_RESOLVED_IP = '203.0.113.230'
 
 # Noms lus par l'Analyzer : sous-domaines `synth.` des suffixes de la table.
 _NAMES = {'video_sni': 'synth.googlevideo.com', 'messaging_sni': 'synth.whatsapp.net',
@@ -124,8 +124,8 @@ APP_KPIS = {'APP-001': 'Video', 'APP-003': 'Messaging', 'APP-004': 'Social', 'AP
 
 
 class _Flow:
-    def __init__(self, trace: Trace, ue: dict, l4: str, ue_port: int, server_port: int):
-        self.trace, self.ue, self.l4 = trace, ue, l4
+    def __init__(self, trace: Trace, ue: dict, l4: str, ue_port: int, server_port: int, server_ip: str):
+        self.trace, self.ue, self.l4, self.server_ip = trace, ue, l4, server_ip
         self.ue_port, self.server_port = ue_port, server_port
         self.ul_bytes = self.dl_bytes = 0
         self.first = self.last = None
@@ -133,9 +133,11 @@ class _Flow:
 
     def packet(self, t: int, uplink: bool, payload: bytes = b'', flags: int = U.TCP_ACK | U.TCP_PSH):
         ue_ip = self.ue['ue_ip']
-        src, dst, sp, dp = ((ue_ip, N6_SERVER_IP, self.ue_port, self.server_port) if uplink
-                            else (N6_SERVER_IP, ue_ip, self.server_port, self.ue_port))
-        if self.l4 == 'udp':
+        src, dst, sp, dp = ((ue_ip, self.server_ip, self.ue_port, self.server_port) if uplink
+                            else (self.server_ip, ue_ip, self.server_port, self.ue_port))
+        if self.l4 == 'esp':
+            inner = U.inner_ipv4(src, dst, 50, payload, self.trace.next_ident())
+        elif self.l4 == 'udp':
             inner = U.udp(src, dst, sp, dp, payload, self.trace.next_ident())
         else:
             seq, ack = (self.cseq, self.sseq) if uplink else (self.sseq, self.cseq)
@@ -175,7 +177,7 @@ def _tcp_flow(flow: _Flow, t: int, first_ul: bytes, dl_sizes, ul_sizes, tls: boo
 
 def _run(flow: _Flow, name: str, t: int, index: int):
     tls_dl, tls_ul = (1_200, 1_400, 1_400, 900), (220,)
-    if name == 'tls_without_sni':
+    if name in ('tls_without_sni', 'dns_resolved_no_sni'):
         _tcp_flow(flow, t, client_hello(None), tls_dl, tls_ul, True)
     elif name.endswith('_sni') or name == 'sni_out_of_table':
         _tcp_flow(flow, t, client_hello(_NAMES[name]), tls_dl, tls_ul, True)
@@ -185,14 +187,26 @@ def _run(flow: _Flow, name: str, t: int, index: int):
     elif name == 'dns_video_name':
         txid = 0x2000 + index
         flow.packet(t, True, U.dns_query(txid, _NAMES[name]))
-        flow.packet(t + STEP_MS, False, U.dns_response(txid, _NAMES[name], N6_SERVER_IP))
+        flow.packet(t + STEP_MS, False, U.dns_response(txid, _NAMES[name], DNS_RESOLVED_IP))
     elif name == 'ntp':
         flow.packet(t, True, ntp_packet(3))
         flow.packet(t + STEP_MS, False, ntp_packet(4))
     elif name == 'quic':
-        flow.packet(t, True, quic_initial(bytes([0x51, index & 0xFF, 1, 2, 3, 4, 5, 6])))
+        # 0.7.3 — Initial client PROTÉGÉ (RFC 9001) portant le ClientHello (SNI) dans une
+        # trame CRYPTO ; réponses Initial du serveur (ACK + PADDING), clés du même DCID.
+        dcid, client_cid, server_cid = (bytes([0x51, index & 0xFF]) + bytes(6), bytes([0x53, index & 0xFF]) + bytes(6),
+                                        bytes([0x52, index & 0xFF]) + bytes(6))
+        hello = client_hello(_NAMES[name])[5:]  # message Handshake, sans en-tête d'enregistrement TLS
+        flow.packet(t, True, Q.initial_packet(dcid, dcid, client_cid, True, Q.crypto_frame(hello)))
         for k in range(3):
-            flow.packet(t + (k + 1) * STEP_MS, False, quic_initial(bytes([0x52, index & 0xFF, k, 2, 3, 4, 5, 6])))
+            flow.packet(t + (k + 1) * STEP_MS, False,
+                        Q.initial_packet(dcid, client_cid, server_cid, False, Q.ack_frame(), packet_number=k))
+    elif name == 'esp':
+        for k in range(4):
+            spi = struct.pack('!I', 0x1000 + index)
+            flow.packet(t + k * STEP_MS, True, spi + struct.pack('!I', k + 1) + bytes(120))
+            flow.packet(t + k * STEP_MS + 5, False, struct.pack('!I', 0x2000 + index) + struct.pack('!I', k + 1)
+                        + bytes(200))
     elif name == 'stun_srtp':
         transaction = bytes([index & 0xFF]) + bytes(11)
         flow.packet(t, True, stun_binding(True, transaction))
@@ -221,7 +235,8 @@ def app_mix(seed: int, ues: int) -> tuple:
         t = _register_and_pdu(trace, ue, 100 + i * UE_SPACING_MS * 40) + 500
         for k, spec in enumerate(FLOWS):
             name, l4, port = spec[0], spec[1], spec[2]
-            flow = _Flow(trace, ue, l4, 40_000 + 100 * ue['index'] + k, port)
+            server_ip = DNS_RESOLVED_IP if name == 'dns_resolved_no_sni' else f'203.0.113.{SERVER_IP_BASE + k}'
+            flow = _Flow(trace, ue, l4, 40_000 + 100 * ue['index'] + k, port, server_ip)
             _run(flow, name, t + k * FLOW_SPACING_MS, ue['index'])
             entry = per_flow.setdefault(name, {'flows': 0, 'ul_bytes': 0, 'dl_bytes': 0, 'active_ms': 0})
             entry['flows'] += 1
@@ -238,6 +253,8 @@ def app_mix(seed: int, ues: int) -> tuple:
                       'target_2_67_0': {'category': target, 'method': method},
                       'table_line': None if line is None else f'OIRAN/oiran-decode/src/n6_traffic.rs:{line}',
                       **values})
+        if current is None:
+            continue  # ESP : aucun flux publié par l'Analyzer `ad5a4e4`
         code = next(code for code, cls in APP_KPIS.items() if cls == current)
         for key in ('ul_bytes', 'dl_bytes', 'flows', 'active_ms'):
             kpi[code][key] += values[key]
@@ -260,8 +277,11 @@ def app_mix(seed: int, ues: int) -> tuple:
             'notes': [
                 'dns_video_name: the DNS flow carries app_category Video (source dns), but AppClass::of puts every '
                 'port-53 flow in Infrastructure first; no video volume comes from DNS',
-                'quic: Initial with a valid long header (v1) and an UNPROTECTED payload; the 2.67.0 quic_sni target '
-                'needs an RFC 9001 protected Initial (generator without AES-GCM)',
+                'dns_resolved_no_sni: TLS without SNI to the address the DNS answer gave the video name; target '
+                '2.67.0 Video / dns (address learned from the DNS answer), Unclassified today',
+                'quic: client Initial protected per RFC 9001 (keys from the client DCID, AES-128-GCM, header '
+                'protection), ClientHello with SNI in a CRYPTO frame; Web (QUIC) port today, so Unclassified',
+                'esp: IP protocol 50; ad5a4e4 tracks TCP and UDP only, so no flow and no KPI today; target Vpn / port',
                 'APP-006 download/cloud: no flow until the 2.67.0 table lists its domains',
             ],
         },

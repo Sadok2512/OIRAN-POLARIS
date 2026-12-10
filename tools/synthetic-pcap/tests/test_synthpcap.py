@@ -549,6 +549,8 @@ class AppMix(unittest.TestCase):
         classification = doc['expected']['classification']
         totals = collections.Counter()
         for flow in classification['flows']:
+            if flow['current']['app_class'] is None:
+                continue
             code = {'Video': 'APP-001', 'Messaging': 'APP-003', 'Social': 'APP-004', 'Web': 'APP-005',
                     'Gaming': 'APP-007', 'Infrastructure': 'APP-009',
                     'Unclassified': 'APP-010'}[flow['current']['app_class']]
@@ -556,9 +558,42 @@ class AppMix(unittest.TestCase):
             self.assertEqual(flow['flows'], UES, flow['flow'])
         for code, values in classification['kpi'].items():
             self.assertEqual(values['value_bytes'], totals[code], code)
-        self.assertEqual(sum(v['flows'] for v in classification['kpi'].values()), 16 * UES)
+        from synthpcap.app_mix import FLOWS
+        published = sum(1 for spec in FLOWS if spec[3] is not None)   # ESP n'a pas de flux publié
+        self.assertEqual(sum(v['flows'] for v in classification['kpi'].values()), published * UES)
         n6 = doc['expected']['n6']
-        self.assertEqual(sum(v['ul_bytes'] + v['dl_bytes'] for v in n6.values()), sum(totals.values()))
+        esp = next(flow for flow in classification['flows'] if flow['flow'] == 'esp')
+        self.assertEqual(sum(v['ul_bytes'] + v['dl_bytes'] for v in n6.values()),
+                         sum(totals.values()) + esp['ul_bytes'] + esp['dl_bytes'])
+
+    def test_quic_initial_follows_rfc_9001_appendix_a_and_carries_the_sni(self):
+        from synthpcap import quic as Q
+        from synthpcap.app_mix import client_hello
+        keys = Q.initial_keys(bytes.fromhex('8394c8f03e515708'), True)
+        self.assertEqual(keys['key'].hex(), '1f369613dd76d5467730efcbe3b1a22d')
+        self.assertEqual(keys['iv'].hex(), 'fa044b2f42a3fd3b46fb255c')
+        self.assertEqual(keys['hp'].hex(), '9f50449e04a0e810283a1e9933adedd2')
+        server = Q.initial_keys(bytes.fromhex('8394c8f03e515708'), False)
+        self.assertEqual(server['key'].hex(), 'cf3a5331653c364c88f0f379b6067e37')
+        dcid = bytes(range(8))
+        hello = client_hello('synth.googlevideo.com')[5:]
+        packet = Q.initial_packet(dcid, dcid, bytes(8), True, Q.crypto_frame(hello))
+        self.assertEqual(len(packet), 1200)
+        self.assertNotIn(b'googlevideo', packet)            # protégé
+        self.assertIn(b'googlevideo', Q.unprotect(dcid, packet, True))
+
+    def test_flows_use_distinct_server_addresses_and_dns_points_to_the_dedicated_one(self):
+        from synthpcap.app_mix import DNS_RESOLVED_IP
+        pcaps, _ = _generated('n6-app-mix')
+        from synthpcap.check import _ip
+        from synthpcap.fiction import Fiction
+        ue_ips = {Fiction(0).ue_ip(i) for i in range(UES)}
+        servers = set()
+        for _, frame in iter_frames(pcaps['N3']):
+            inner = frame[14 + 20 + 8 + 16:]   # Ethernet, IP, UDP, GTP-U avec PDU Session Container
+            servers.update({_ip(inner[12:16]), _ip(inner[16:20])} - ue_ips)
+        self.assertIn(DNS_RESOLVED_IP, servers)
+        self.assertEqual(len(servers), 18)     # 17 flux à adresse propre + l'adresse donnée par le DNS
 
 
 NAS_MM_NAMES = {0x41: 'Registration Request', 0x42: 'Registration Accept', 0x43: 'Registration Complete',
@@ -708,7 +743,7 @@ class TsharkOracle(unittest.TestCase):
         de l'IP interne (dernière valeur de `ip.len`)."""
         from synthpcap.fiction import UPF_N3_IP
         # 0.7.2 — `n6-app-mix` journalise par transport (tcp, udp).
-        categories = {'17': 'udp', '6': 'tcp'} if by_transport else {'17': 'dns', '6': 'https', '1': 'icmp'}
+        categories = {'17': 'udp', '6': 'tcp', '50': 'esp'} if by_transport else {'17': 'dns', '6': 'https', '1': 'icmp'}
         n6 = {}
         for outer_dst, lengths, protos in self._fields(path, 'ip.dst', 'ip.len', 'ip.proto', display_filter='gtp'):
             way = 'ul' if outer_dst.split(',')[0] == UPF_N3_IP else 'dl'

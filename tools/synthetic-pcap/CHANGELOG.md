@@ -1,5 +1,15 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.3 — `n6-app-mix` prêt pour la 2.67.0 : QUIC protégé, adresses distinctes, flux DNS vers adresse, ESP (cœur OIRAN-POLARIS #14 7585466302 §3)
+
+- **QUIC Initial protégé selon RFC 9001** (module `synthpcap/quic.py`) : clés dérivées du DCID choisi par le client (HKDF-SHA256, sel v1), charge AES-128-GCM, protection d'en-tête AES-128-ECB ; le ClientHello (SNI) est porté dans une trame CRYPTO ; le serveur répond par des Initial (ACK + PADDING). Ces clés sont publiques par construction (RFC 9001 §5.2). **Garde** : vecteurs de l'annexe A (clés client et serveur, masque de protection d'en-tête) ; **tshark déchiffre l'Initial et lit le SNI** (4 sur 4, graine 1).
+- **Une adresse serveur distincte par flux** (203.0.113.201 et suivantes) : la règle DNS → adresse de la 2.67.0 ne fait plus hériter tous les flux de la catégorie DNS.
+- **`dns_resolved_no_sni`** : flux TLS **sans SNI** vers l'adresse dédiée que la réponse DNS donne au nom vidéo ; attendu `Video / dns` en cible 2.67.0, `Unclassified` aujourd'hui.
+- **`esp`** : protocole IP 50 ; l'Analyzer `ad5a4e4` ne suit que TCP et UDP (aucun flux, aucun KPI aujourd'hui) ; cible `Vpn / port`.
+- **Noms de cible** alignés sur la table version 2 du plan CLAUDE2 7584785111 : `VoiceVideo`, `Vpn`.
+- **Dépendance** : `cryptography==51.0.1` (outil hors service, sans effet sur l'Analyzer ; GO cœur 7585466302 §3).
+- Les pcap des autres scénarios ne changent pas.
+
 ## 0.7.2 — `n6-app-mix` : un flux N6 par cas de classification (cœur OIRAN-POLARIS #14 7583757263 §2, demande de Sadok)
 
 - **Par UE** : Registration, session PDU, puis **16 flux** sur N3 : SNI TLS des catégories Video, Messaging, Social, Web, Gaming, System (sous-domaines `synth.` des suffixes de `APP_CATEGORY_SUFFIXES`, `oiran-decode/src/n6_traffic.rs` l. 38-79, table version 1), SNI hors table, TLS sans SNI, HTTP en clair (TCP 80), DNS d'un nom vidéo, NTP, QUIC, STUN puis RTP (SRTP opaque), IKE (500), IKE NAT-T (4500), WireGuard (51820).
