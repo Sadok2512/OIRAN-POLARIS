@@ -1287,6 +1287,110 @@ pub fn evaluate_field_on_session(
     Some(result)
 }
 
+// =====================================================================
+// 2.66.5-a — POST /sessions/attribute-values (cœur OIRAN-POLARIS #14
+// 7600615028 ordre 2 ; contrat 7555745590 §B, forme 7556226360)
+// =====================================================================
+
+/// Nombre maximal de sessions par requête : la page du Web.
+pub const ATTRIBUTE_VALUES_SESSION_LIMIT: usize = 200;
+/// Nombre maximal de valeurs distinctes servies par session.
+pub const ATTRIBUTE_VALUES_PER_SESSION: usize = 5;
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct AttributeValuesRequest {
+    pub interface: String,
+    pub protocol: String,
+    pub message: String,
+    pub param_path: String,
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+}
+
+/// Segment d'un chemin qui nomme une adresse IP : jamais servi en colonne
+/// d'attribut (contrat 7555745590 §B : IP, IMEI, clé, SUCI, K/OPc/RES/XRES
+/// refusés ; les identités et les clés sont déjà refusées par
+/// `param_path_is_exposable`).
+fn segment_names_an_address(segment: &str) -> bool {
+    let normalized: String = segment
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    ["transportlayeraddress", "ipaddress", "ipv4", "ipv6", "ueip", "pdnaddress", "pduaddress"]
+        .iter()
+        .any(|marker| normalized.contains(marker))
+}
+
+/// Un attribut affichable en colonne : chemin exposable (ni identité, ni
+/// matériau de clé) et aucun segment d'adresse IP.
+pub fn attribute_is_displayable(param_path: &str) -> bool {
+    param_path_is_exposable(param_path)
+        && !param_path
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .any(segment_names_an_address)
+}
+
+/// Valeurs d'un attribut dans UNE session : `None` si l'attribut n'y est pas
+/// vu (la session est alors absente de la réponse). Sinon
+/// `{values, distinct_total, occurrences, truncated}` : valeurs distinctes
+/// (au plus 5) dans l'ordre canonique `(capture_id, seq)` de leur première
+/// apparition, nombre total de distinctes, occurrences doublons compris,
+/// `truncated = distinct_total > values.len()`. Même parcours de feuilles
+/// que les colonnes protocolaires (`for_each_exposable_leaf`), même clé de
+/// dédoublonnage que leur mode `distinct` (`classify_value`).
+pub fn attribute_values_on_session(
+    events: &[CallFlowEvent],
+    interface: &str,
+    protocol: &str,
+    message: &str,
+    param_path: &str,
+) -> Option<Value> {
+    let path_segments: Vec<&str> = param_path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut hits: Vec<(&str, u64, &str, Value)> = Vec::new();
+    for event in events {
+        if event.interface != interface
+            || event.protocol != protocol
+            || event.message_name != message
+        {
+            continue;
+        }
+        let seq = event
+            .packet_references
+            .first()
+            .map(|reference| reference.packet_number)
+            .unwrap_or(0);
+        for_each_exposable_leaf(&served_ie_tree(event), &mut |ie_path, value, _label, _decoded| {
+            if ie_path.len() == path_segments.len()
+                && ie_path.iter().zip(&path_segments).all(|(a, b)| a == b)
+            {
+                hits.push((event.capture_id.as_str(), seq, event.event_id.as_str(), value.clone()));
+            }
+        });
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    // Ordre canonique (capture_id, seq), event_id pour départager.
+    hits.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
+    let occurrences = hits.len();
+    let mut seen = BTreeSet::new();
+    let mut values = Vec::new();
+    for (_, _, _, value) in hits {
+        if seen.insert(classify_value(&value).1) && values.len() < ATTRIBUTE_VALUES_PER_SESSION {
+            values.push(value);
+        }
+    }
+    let distinct_total = seen.len();
+    Some(serde_json::json!({
+        "values": values,
+        "distinct_total": distinct_total,
+        "occurrences": occurrences,
+        "truncated": distinct_total > values.len(),
+    }))
+}
+
 pub fn validate_fields(fields: &[ColumnField]) -> Result<(), String> {
     for (i, f) in fields.iter().enumerate() {
         if f.interface.is_empty() {
@@ -2006,6 +2110,55 @@ mod tests {
 
     /// 2.19.1 — les 4 modes de `ColumnField` et la preuve
     /// `{event_id, capture_id, seq}` en ordre canonique.
+    /// 2.66.5-a (cœur #14 7556226360) — 8 valeurs distinctes, servies dans
+    /// l'ordre canonique `(capture_id, seq)` même si les events arrivent dans
+    /// le désordre : `values` de longueur 5, `distinct_total` 8, `occurrences`
+    /// doublons compris, `truncated` vrai. Attribut absent → `None`.
+    #[test]
+    fn attribute_values_are_canonical_distinct_and_truncated_2_66_5_a() {
+        let cause = |id: &str, value: &str, capture: &str, seq: u64| {
+            mk_event(
+                id,
+                "N2",
+                "NGAP",
+                "PDUSessionResourceSetupResponse",
+                json!([{"name": "Cause", "value": value, "status": "DECODED"}]),
+                capture,
+                seq,
+            )
+        };
+        // Ordre d'arrivée volontairement non canonique ; "3" vu deux fois.
+        let events = vec![
+            cause("e9", "8", "cap-b", 5),
+            cause("e1", "3", "cap-a", 90),
+            cause("e2", "1", "cap-a", 10),
+            cause("e3", "2", "cap-a", 20),
+            cause("e4", "3", "cap-a", 30),
+            cause("e5", "4", "cap-a", 40),
+            cause("e6", "5", "cap-a", 50),
+            cause("e7", "6", "cap-a", 60),
+            cause("e8", "7", "cap-a", 70),
+            mk_event("x", "N2", "NGAP", "InitialUEMessage",
+                json!([{"name": "Cause", "value": "99", "status": "DECODED"}]), "cap-a", 1),
+        ];
+        let body = attribute_values_on_session(
+            &events, "N2", "NGAP", "PDUSessionResourceSetupResponse", "Cause",
+        )
+        .expect("attribute seen");
+        assert_eq!(body["values"], json!(["1", "2", "3", "4", "5"]));
+        assert_eq!(body["distinct_total"], 8);
+        assert_eq!(body["occurrences"], 9);
+        assert_eq!(body["truncated"], true);
+        assert!(attribute_values_on_session(
+            &events, "N2", "NGAP", "PDUSessionResourceSetupResponse", "NoSuchParam",
+        )
+        .is_none());
+        for refused in ["TransportLayerAddress", "IE/ipv4_address", "UE-IP", "IMEISV", "SUCI", "OPc", "RES*"] {
+            assert!(!attribute_is_displayable(refused), "{refused} must be refused");
+        }
+        assert!(attribute_is_displayable("Cause"));
+    }
+
     #[test]
     fn column_field_modes_last_first_all_count_with_proof() {
         let e1 = mk_event(
