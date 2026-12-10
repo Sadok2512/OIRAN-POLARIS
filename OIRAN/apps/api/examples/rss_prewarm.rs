@@ -56,6 +56,10 @@ async fn main() -> Result<(), String> {
     // fil, pas le runtime.
     tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&state));
     stage("after-prewarm");
+    // Même relâchement sur la base et sur le candidat : `vmrss_kb` de
+    // `after-prewarm-trim` est la mémoire que la génération RETIENT.
+    live_probe::release_publication_heap_pages();
+    stage("after-prewarm-trim");
     println!("prewarm_total_ms={}", started.elapsed().as_millis());
     Ok(())
 }
