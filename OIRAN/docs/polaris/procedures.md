@@ -8,7 +8,15 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
 
 ## Règles communes
 
-- **Ordre de lecture.** Les events d'une session sont lus dans l'ordre de leur horodatage `timestamp_ns`. En cas d'égalité, l'ordre d'origine départage (l. 613-624). Un event dont l'horodatage ne se lit pas comme un entier est **ignoré** (l. 616-621). Voir [Limites connues](#limites-connues), points 1 et 2.
+- **Ordre de lecture (depuis 2.66.2).** Les events d'une session sont lus dans l'ordre canonique `(capture_id, numéro du premier paquet)`. Dans un même paquet, l'ordre du callflow départage : le parent passe avant l'enfant. `timestamp_ns` ne sert qu'à dater la tentative. Une réponse datée **avant** sa requête la ferme quand même, mais **sans durée**. Un event dont l'horodatage ne se lit pas comme un entier reste **ignoré**.
+- **Appariement par identifiant (depuis 2.66.2).** Une réponse ne ferme qu'une tentative **de même clé** :
+  - séquence GTPv2-C (`gtpv2c_sequence`) pour Create Session ;
+  - séquence PFCP (`pfcp_sequence`) pour l'établissement et la modification PFCP ;
+  - clé UE NGAP (`ran_ue_ngap_id`) pour le NAS 5G et l'ICS 5G ;
+  - clé UE S1AP (`enb_ue_s1ap_id`) pour le NAS EMM, l'ICS LTE et l'E-RAB Setup.
+
+  Si la clé manque d'un côté, l'appariement se fait comme avant : par pile pour le NAS, par file pour les autres (`take_open`).
+- **Message fermant (`closed_by`, depuis 2.66.2).** Chaque tentative fermée garde le nom du message qui l'a fermée, par exemple `registration-accept` ou `ics-response`.
 - **Reconnaissance d'un message.** Un nom de message peut être composé, par exemple « initialUEMessage · Registration Request ». Une règle s'applique si **l'une des parties** du nom vaut exactement le message cherché (`has_part`, l. 372-374).
 - **Un même paquet n'ouvre qu'une tentative.** Un message NAS apparaît deux fois, une fois dans le nom composé NGAP ou S1AP et une fois comme event NAS enfant. Il ne compte qu'une fois par paquet (`first_time`, l. 656-666 ; `registrations_by_packet`, l. 667).
 - **Issues possibles** (`Outcome`, l. 68) :
@@ -25,17 +33,17 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
 - **Ouverture :** `Registration Request` (l. 686-703). La tentative est **initiale** si l'IE porte `registration_type=1` (`registration_is_initial`, l. 558-575).
 - **Succès :**
   - `Registration Accept`, qui ferme la Registration ouverte la plus récente (l. 711-718) ;
-  - **ou** la NGAP `InitialContextSetupResponse`, qui ferme en succès la tentative NAS 5G la plus récente (l. 852-855). Voir [limite 3](#limites-connues).
-- **Échec :** `Registration Reject`, qui ferme la Registration ouverte la plus récente (l. 719-726).
-- **Appariement :** par pile (la plus récente), sans identifiant.
+  - **ou** la NGAP `InitialContextSetupResponse`, qui ferme en succès la tentative NAS 5G la plus récente **du même UE** (`closed_by` = `ics-response`). Cette fermeture est **provisoire** : un `Registration Accept` ou un `Registration Reject` du même UE arrivé ensuite la remplace (2.66.2).
+- **Échec :** `Registration Reject`, qui ferme la Registration ouverte la plus récente du même UE (l. 719-726).
+- **Appariement :** par pile (la plus récente), sur la clé UE NGAP.
 
 <a id="service-request"></a>
 ### Service Request (5G)
 
 - **Ouverture :** `Service Request` au plan 5G (l. 706-710).
 - **Succès ou échec :** `Service Accept` (succès) ou `Service Reject` (échec), lus sur l'event NAS-5GMM seul (`fiveg_service_outcome`, l. 399-417 ; fermeture l. 730-740). Pour `decoder-nas` avant 0.4.6, les deux étaient inversés à la source, et la règle les remet dans le bon sens.
-- **Succès aussi par la NGAP `InitialContextSetupResponse`**, qui ferme la tentative NAS 5G la plus récente (l. 852-855).
-- **Appariement :** par pile, sans identifiant.
+- **Succès aussi par la NGAP `InitialContextSetupResponse`**, qui ferme la tentative NAS 5G la plus récente du même UE. Cette fermeture est provisoire : un `Service Accept` ou un `Service Reject` arrivé ensuite la remplace (2.66.2).
+- **Appariement :** par pile, sur la clé UE NGAP.
 
 <a id="ics-5g"></a>
 ### Initial Context Setup (5G)
@@ -43,7 +51,7 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
 - **Ouverture :** NGAP `InitialContextSetupRequest` (l. 835-837).
 - **Succès :** `InitialContextSetupResponse` (l. 847-851).
 - **Échec :** `InitialContextSetupFailure` (l. 881-884).
-- **Appariement :** par file (la plus ancienne), sans identifiant.
+- **Appariement :** par file (la plus ancienne), sur la clé UE NGAP.
 
 <a id="pdu-session"></a>
 ### PDU Session
@@ -81,9 +89,9 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
 ### Attach
 
 - **Ouverture :** `Attach Request` (l. 742-745).
-- **Succès :** la S1AP `InitialContextSetupResponse` ferme en succès la tentative EMM la plus récente (l. 962-964).
-- **Échec :** `Attach Reject` ferme la tentative EMM la plus récente, **quelle que soit sa nature** (l. 762-766). Voir [limite 4](#limites-connues).
-- **Appariement :** par pile, sans identifiant.
+- **Succès :** la S1AP `InitialContextSetupResponse` ferme en succès la tentative EMM la plus récente du même UE. Cette fermeture est provisoire : un `Attach Reject` arrivé ensuite la remplace (2.66.2).
+- **Échec :** `Attach Reject` ne ferme **qu'un Attach** du même UE (2.66.2). Un Service Request EPS ouvert reste en attente.
+- **Appariement :** par pile, sur la clé UE S1AP.
 
 <a id="service-request-lte"></a>
 ### Service Request (EPS)
@@ -105,7 +113,8 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
 
 - **Ouverture :** `E-RABSetupRequest` (l. 970-974).
 - **Succès :** `E-RABSetupResponse` (l. 975-980).
-- **Échec :** **aucun cas** dans la version décrite. Voir [limite 5](#limites-connues).
+- **Échec (depuis 2.66.2) :** la réponse porte la liste des E-RAB en échec (IE 29, `E-RABFailedToSetupListBearerSURes`, décodée par `decoder-s1ap` 0.7.0) **sans aucun** E-RAB établi (IE 28). Un établissement partiel compte en succès au niveau de la procédure. Un échec n'ajoute aucun bearer établi.
+- **Appariement :** par file, sur la clé UE S1AP.
 
 <a id="tau"></a>
 ### Tracking Area Update
@@ -138,7 +147,7 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
   - cause 16 à 63 : succès ;
   - toute autre cause : échec ;
   - aucune cause lisible : en attente (`gtpv2_outcome`, l. 474-483).
-- **Appariement :** par file, **sans la séquence GTPv2**. Voir [limite 2](#limites-connues).
+- **Appariement :** par file, sur la séquence GTPv2-C (2.66.2). Une réponse sans requête de même séquence ne ferme rien.
 
 <a id="handover-lte"></a>
 ### Handover LTE (S1)
@@ -156,7 +165,7 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
   - cause 1 à 63 : succès ;
   - 64 et plus : échec ;
   - aucune cause lisible : en attente (`pfcp_outcome`, l. 580-590).
-- **Appariement :** par file, **sans la séquence PFCP**.
+- **Appariement :** par file, sur la séquence PFCP (2.66.2).
 
 <a id="pfcp-modification"></a>
 ### PFCP Session Modification
@@ -189,19 +198,19 @@ Cette page décrit **comment l'Analyzer reconnaît une procédure** dans une ses
 ## Libérations
 
 - **Libération de contexte, 5G et LTE :** `UEContextReleaseRequest` (venant du nœud radio) puis `UEContextReleaseCommand` comptent pour **une seule** libération. Elle libère tous les bearers établis, en tenant compte de leur nombre (`release_context`, l. 1285-1313).
-- **Libération d'une PDU 5G :** `PDUSessionResourceReleaseCommand` compte pour 1 (l. 923-935). Voir [limite 8](#limites-connues).
+- **Libération d'une PDU 5G (depuis 2.66.2) :** `PDUSessionResourceReleaseCommand` retire les PDU Session ID de son IE 79 (`PDUSessionResourceToReleaseListRelCmd`). Le poids vaut le nombre d'ID établis retirés, avec au moins 1, et le marquage IMS porte sur ces ID. Sans IE 79 lisible, un ID établi quelconque est retiré, avec un poids de 1.
 - **E-RAB LTE :** `E-RABReleaseIndication` compte pour 1 (l. 981-986).
 
 <a id="limites-connues"></a>
 ## Limites connues
 
-Ces limites sont relevées dans la version décrite et seront corrigées par le lot Analyzer 2.66.1 « règles de procédures ». Décision du cœur : OIRAN-POLARIS #14 7566203475, vérifié par CLAUDE1 en 7566312158.
+Ces écarts ont été relevés par le cœur dans OIRAN-POLARIS #14 7566203475, puis vérifiés par CLAUDE1 en 7566312158. Les points 1 à 5 et 8 sont corrigés par l'Analyzer 2.66.2 « règles de procédures ».
 
-1. **Ordre :** le tri se fait sur `timestamp_ns`, pas sur l'ordre canonique `(capture_id, numéro de paquet)`. Un horodatage illisible écarte l'event (l. 613-624).
-2. **Appariement sans identifiant :** les tentatives NAS sont appariées par pile, et celles de Create Session, PFCP et ICS par file, **sans** la séquence GTPv2 ou PFCP ni les identifiants UE NGAP ou S1AP. Deux procédures simultanées dans une même session peuvent se croiser (l. 712-738, 828-830, 849, 957, 1060, 1099-1101).
-3. **Fermeture par l'ICS Response :** la tentative NAS la plus récente est fermée en succès, **qu'il s'agisse d'une Registration, d'un Attach ou d'un Service Request** (l. 852-855, 962-964).
-4. **Attach Reject :** il ferme la tentative EMM la plus récente, **même un Service Request EPS** (l. 762-766).
-5. **E-RAB Setup :** il n'a pas d'échec. La liste des E-RAB en échec (IE 29) n'est pas non plus nommée par le décodeur S1AP (l. 970-980).
+1. **Ordre : corrigé en 2.66.2.** La lecture suit l'ordre canonique `(capture_id, numéro de paquet)`. Un horodatage illisible écarte toujours l'event.
+2. **Appariement par identifiant : corrigé en 2.66.2**, pour Create Session, PFCP, le NAS, l'ICS et l'E-RAB Setup. Les **handovers** restent appariés par pile, sans identifiant, parce que les ID côté cible diffèrent.
+3. **Fermeture par l'ICS Response : corrigé en 2.66.2.** Elle ne vise que le même UE, elle est provisoire, et `closed_by` la distingue.
+4. **Attach Reject : corrigé en 2.66.2.** Il ne ferme qu'un Attach.
+5. **E-RAB Setup : corrigé en 2.66.2.** L'échec est lu dans l'IE 29.
 6. **HO X2 :** il n'est pas compté, parce que le `PathSwitchRequest` S1AP n'ouvre rien (l. 1031-1032, 1059).
 7. **Deregistration et Detach : corrigé en Analyzer 2.64.0.** Ils sont des procédures du registre (`ProcedureKind::Deregistration`, `ProcedureKind::Detach`) : voir [Deregistration](#deregistration) et [Detach](#detach).
-8. **Release Command PDU :** elle retire le plus petit ID établi, pas ceux de l'IE 79. Le total reste juste, mais le marquage IMS de la libération peut viser la mauvaise session (l. 923-934).
+8. **Release Command PDU : corrigé en 2.66.2.** Elle retire les ID de l'IE 79.

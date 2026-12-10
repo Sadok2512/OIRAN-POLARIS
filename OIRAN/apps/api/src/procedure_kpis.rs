@@ -164,6 +164,10 @@ pub struct ProcedureAttempt {
     /// 2.46.0 — appel établi terminé : classe de la fin (`Reason` Q.850 du
     /// BYE ; normale sans `Reason`, aucune pour une cause hors table).
     pub end_class: Option<crate::release_class::ReleaseClass>,
+    /// 2.66.2 (cœur OIRAN-POLARIS #14 7583673756 §2, écart 3) — le message
+    /// qui a fermé la tentative (`registration-accept`, `ics-response`…) ;
+    /// `None` tant qu'elle est en attente.
+    pub closed_by: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -681,10 +685,86 @@ fn sip_status(event: &CallFlowEvent) -> Option<u16> {
         .filter(|code| (100..700).contains(code))
 }
 
-/// Construit le registre d'une session. Les events sont lus dans l'ordre de
-/// leur horodatage (`timestamp_ns`), les égalités dans l'ordre d'origine.
+/// 2.66.2 (écart 2) — un identifiant publié par le décodeur : l'identifiant
+/// de session `name` (`source` = `session_identifiers`), sinon `name=<v>`
+/// dans la valeur d'une IE de premier niveau.
+fn identifier(event: &CallFlowEvent, name: &str) -> Option<String> {
+    tree_items(event).find_map(|ie| {
+        let value = ie["value"].as_str()?;
+        if ie["name"] == name {
+            return Some(value.trim().to_owned());
+        }
+        value
+            .split(',')
+            .find_map(|part| part.trim().strip_prefix(name)?.strip_prefix('='))
+            .map(|found| found.trim().to_owned())
+    })
+}
+
+/// 2.66.2 — la clé UE d'un message NGAP (`ran_ue_ngap_id`) ou S1AP
+/// (`enb_ue_s1ap_id`), et celle d'un NAS qu'ils portent.
+fn ue_key(event: &CallFlowEvent) -> Option<String> {
+    identifier(event, "ran_ue_ngap_id")
+        .map(|id| format!("ngap:{id}"))
+        .or_else(|| identifier(event, "enb_ue_s1ap_id").map(|id| format!("s1ap:{id}")))
+}
+
+/// 2.66.2 — une tentative ouverte et sa clé d'appariement.
+type Open = Vec<(usize, Option<String>)>;
+
+/// 2.66.2 (écart 2) — retire de `list` la tentative qui répond à `key` et
+/// satisfait `wanted` : la plus récente (`newest`) ou la plus ancienne. Deux
+/// clés connues doivent être égales ; une clé absente d'un côté apparie comme
+/// avant 2.66.2.
+fn take_open(
+    list: &mut Open,
+    key: &Option<String>,
+    newest: bool,
+    wanted: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let matches = |(attempt, open_key): &(usize, Option<String>)| {
+        wanted(*attempt)
+            && match (open_key, key) {
+                (Some(left), Some(right)) => left == right,
+                _ => true,
+            }
+    };
+    let position = if newest {
+        list.iter().rposition(matches)
+    } else {
+        list.iter().position(matches)
+    }?;
+    Some(list.remove(position).0)
+}
+
+/// 2.66.2 (écart 3) — un verdict NAS explicite remplace la fermeture
+/// provisoire par l'ICS Response d'une tentative de même nature et de même UE.
+fn override_provisional(
+    ledger: &mut ProcedureLedger,
+    provisional: &mut Open,
+    key: &Option<String>,
+    wanted: impl Fn(&ProcedureKind) -> bool,
+    outcome: Outcome,
+    by: &'static str,
+    at: i128,
+) {
+    let kinds: Vec<ProcedureKind> = ledger.attempts.iter().map(|attempt| attempt.kind).collect();
+    if let Some(index) = take_open(provisional, key, true, |i| wanted(&kinds[i])) {
+        let attempt = &mut ledger.attempts[index];
+        attempt.outcome = Outcome::Pending;
+        attempt.setup_ns = None;
+        attempt.closed_by = None;
+        close_attempt(ledger, index, outcome, at, by);
+    }
+}
+
+/// Construit le registre d'une session. 2.66.2 (cœur OIRAN-POLARIS #14
+/// 7583673756 §2, écart 1) — les events sont lus dans l'ordre canonique
+/// `(capture_id, numéro du premier paquet)`, les égalités dans l'ordre du
+/// callflow (parent avant enfant) ; `timestamp_ns` ne fait que dater. Un event
+/// sans `timestamp_ns` lisible reste écarté (inchangé, déclaré).
 pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
-    let mut order: Vec<(i128, usize)> = events
+    let mut order: Vec<((String, u64), usize, i128)> = events
         .iter()
         .enumerate()
         .filter_map(|(index, event)| {
@@ -692,22 +772,27 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 .timestamp_ns
                 .parse::<i128>()
                 .ok()
-                .map(|ns| (ns, index))
+                .map(|ns| (packet_key(event), index, ns))
         })
         .collect();
     order.sort();
     let mut ledger = ProcedureLedger::default();
     // Tentatives NAS ouvertes (Registration, Service Request) : la NGAP ICS
     // Response ferme la plus récente (relecture CLAUDE1 7415986198 §1).
-    let mut nas5g_open: Vec<usize> = Vec::new();
-    let mut nas_lte_open: Vec<usize> = Vec::new();
+    // 2.66.2 (écart 2) — chaque tentative ouverte garde sa clé UE ; (écart 3)
+    // celles fermées par l'ICS Response restent remplaçables par un verdict
+    // NAS explicite.
+    let mut nas5g_open: Open = Vec::new();
+    let mut nas_lte_open: Open = Vec::new();
+    let mut nas5g_provisional: Open = Vec::new();
+    let mut nas_lte_provisional: Open = Vec::new();
     // 2.64.0 — Deregistration (5GMM) et Detach (EMM), listes à part : l'ICS
     // Response ne ferme jamais ces tentatives.
     let mut deregistration_open: Vec<usize> = Vec::new();
     let mut detach_open: Vec<usize> = Vec::new();
-    let mut ics5g_open: Vec<usize> = Vec::new();
-    let mut ics_lte_open: Vec<usize> = Vec::new();
-    let mut erab_open: Vec<usize> = Vec::new();
+    let mut ics5g_open: Open = Vec::new();
+    let mut ics_lte_open: Open = Vec::new();
+    let mut erab_open: Open = Vec::new();
     let mut pdu_open: BTreeMap<String, usize> = BTreeMap::new();
     let mut pdu_established: BTreeSet<String> = BTreeSet::new();
     // 2.45.0 — les PDU Session ID demandés avec un 5QI IMS.
@@ -718,7 +803,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     let mut lte_ims_established: u64 = 0;
     let mut tau_open: Vec<usize> = Vec::new();
     let mut auth_lte_open: Vec<usize> = Vec::new();
-    let mut create_session_open: Vec<usize> = Vec::new();
+    let mut create_session_open: Open = Vec::new();
     // 2.45.0 — appels établis (Call-ID → tentative), pour le BYE.
     let mut calls_answered: BTreeMap<String, usize> = BTreeMap::new();
     // Les ID demandés par l'ICS en cours (IE 71) et par la dernière PDU
@@ -730,7 +815,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     let mut release_requested = [false, false];
     let mut calls_open: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut registers_open: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut pfcp_open: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    let mut pfcp_open: [Open; 2] = [Vec::new(), Vec::new()];
     // Une même procédure NAS peut apparaître deux fois pour un paquet (nom
     // composé S1AP « procédure · NAS » et event NAS enfant) : une seule
     // tentative.
@@ -753,13 +838,15 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             ringing_ns: None,
             ended_ns: None,
             end_class: None,
+            closed_by: None,
         });
         ledger.attempts.len() - 1
     };
     let close = close_attempt;
-    for (at, index) in order {
+    for (_, index, at) in order {
         let event = &events[index];
         let protocol = event.protocol.as_str();
+        let key = ue_key(event);
         // --- NAS 5GMM ---------------------------------------------------
         if has_part(event, "Registration Request") {
             let initial = registration_is_initial(event);
@@ -775,7 +862,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 None => {
                     let attempt = open(&mut ledger, ProcedureKind::Registration { initial }, at);
                     registrations_by_packet.insert(key, attempt);
-                    nas5g_open.push(attempt);
+                    nas5g_open.push((attempt, ue_key(event)));
                 }
             }
         }
@@ -784,22 +871,29 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         if has_part(event, "Service Request") && is_5g_plane(event) && first_time(event, "service")
         {
             let attempt = open(&mut ledger, ProcedureKind::ServiceRequest, at);
-            nas5g_open.push(attempt);
+            nas5g_open.push((attempt, key.clone()));
         }
-        if has_part(event, "Registration Accept") && first_time(event, "registration-accept") {
-            if let Some(position) = nas5g_open.iter().rposition(|&i| {
-                matches!(ledger.attempts[i].kind, ProcedureKind::Registration { .. })
-            }) {
-                let attempt = nas5g_open.remove(position);
-                close(&mut ledger, attempt, Outcome::Success, at);
-            }
-        }
-        if has_part(event, "Registration Reject") && first_time(event, "registration-reject") {
-            if let Some(position) = nas5g_open.iter().rposition(|&i| {
-                matches!(ledger.attempts[i].kind, ProcedureKind::Registration { .. })
-            }) {
-                let attempt = nas5g_open.remove(position);
-                close(&mut ledger, attempt, Outcome::Failure, at);
+        for (name, outcome, label) in [
+            ("Registration Accept", Outcome::Success, "registration-accept"),
+            ("Registration Reject", Outcome::Failure, "registration-reject"),
+        ] {
+            if has_part(event, name) && first_time(event, label) {
+                let is_registration =
+                    |kind: &ProcedureKind| matches!(kind, ProcedureKind::Registration { .. });
+                let kinds: Vec<ProcedureKind> =
+                    ledger.attempts.iter().map(|attempt| attempt.kind).collect();
+                match take_open(&mut nas5g_open, &key, true, |i| is_registration(&kinds[i])) {
+                    Some(attempt) => close(&mut ledger, attempt, outcome, at, label),
+                    None => override_provisional(
+                        &mut ledger,
+                        &mut nas5g_provisional,
+                        &key,
+                        is_registration,
+                        outcome,
+                        label,
+                        at,
+                    ),
+                }
             }
         }
         // 2.48.0 (CLAUDE1 OIRAN-POLARIS #13 7435817580) — l'issue d'un Service
@@ -807,12 +901,25 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         // 0.4.6, Accept et Reject étaient inversés).
         if let Some(outcome) = fiveg_service_outcome(event) {
             if first_time(event, "service-outcome") {
-                if let Some(position) = nas5g_open
-                    .iter()
-                    .rposition(|&i| ledger.attempts[i].kind == ProcedureKind::ServiceRequest)
-                {
-                    let attempt = nas5g_open.remove(position);
-                    close(&mut ledger, attempt, outcome, at);
+                let label = if outcome == Outcome::Success {
+                    "service-accept"
+                } else {
+                    "service-reject"
+                };
+                let is_service = |kind: &ProcedureKind| *kind == ProcedureKind::ServiceRequest;
+                let kinds: Vec<ProcedureKind> =
+                    ledger.attempts.iter().map(|attempt| attempt.kind).collect();
+                match take_open(&mut nas5g_open, &key, true, |i| is_service(&kinds[i])) {
+                    Some(attempt) => close(&mut ledger, attempt, outcome, at, label),
+                    None => override_provisional(
+                        &mut ledger,
+                        &mut nas5g_provisional,
+                        &key,
+                        is_service,
+                        outcome,
+                        label,
+                        at,
+                    ),
                 }
             }
         }
@@ -823,7 +930,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         }
         if has_part(event, "Deregistration Accept") && is_5g_plane(event) && first_time(event, "deregistration-accept") {
             if let Some(attempt) = deregistration_open.pop() {
-                close(&mut ledger, attempt, Outcome::Success, at);
+                close(&mut ledger, attempt, Outcome::Success, at, "deregistration-accept");
             }
         }
         // --- NAS EMM ----------------------------------------------------
@@ -834,32 +941,49 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         }
         if has_part(event, "Detach Accept") && !is_5g_plane(event) && first_time(event, "detach-accept") {
             if let Some(attempt) = detach_open.pop() {
-                close(&mut ledger, attempt, Outcome::Success, at);
+                close(&mut ledger, attempt, Outcome::Success, at, "detach-accept");
             }
         }
         if has_part(event, "Attach Request") && first_time(event, "attach") {
             let attempt = open(&mut ledger, ProcedureKind::Attach, at);
-            nas_lte_open.push(attempt);
+            nas_lte_open.push((attempt, key.clone()));
         }
         // 2.45.0 — Service Request EPS (le plan 5G a sa propre tentative).
         // 2.46.0 (CLAUDE2 7429207322) — le Service Request EPS publié par
         // `decoder-nas` (« EPS Service Request » court, ou Extended).
         if is_eps_service_request(event) && first_time(event, "service-lte") {
             let attempt = open(&mut ledger, ProcedureKind::ServiceRequestLte, at);
-            nas_lte_open.push(attempt);
+            nas_lte_open.push((attempt, key.clone()));
         }
-        if is_eps_service_reject(event) && first_time(event, "service-reject-lte") {
-            if let Some(position) = nas_lte_open
-                .iter()
-                .rposition(|&i| ledger.attempts[i].kind == ProcedureKind::ServiceRequestLte)
-            {
-                let attempt = nas_lte_open.remove(position);
-                close(&mut ledger, attempt, Outcome::Failure, at);
-            }
-        }
-        if has_part(event, "Attach Reject") && first_time(event, "attach-reject") {
-            if let Some(attempt) = nas_lte_open.pop() {
-                close(&mut ledger, attempt, Outcome::Failure, at);
+        // 2.66.2 (écart 4) — l'Attach Reject ne ferme qu'un Attach ; le
+        // Service Reject EPS, qu'un Service Request EPS (même UE).
+        for (rejected, wanted, label) in [
+            (
+                is_eps_service_reject(event),
+                ProcedureKind::ServiceRequestLte,
+                "service-reject-lte",
+            ),
+            (
+                has_part(event, "Attach Reject"),
+                ProcedureKind::Attach,
+                "attach-reject",
+            ),
+        ] {
+            if rejected && first_time(event, label) {
+                let kinds: Vec<ProcedureKind> =
+                    ledger.attempts.iter().map(|attempt| attempt.kind).collect();
+                match take_open(&mut nas_lte_open, &key, true, |i| kinds[i] == wanted) {
+                    Some(attempt) => close(&mut ledger, attempt, Outcome::Failure, at, label),
+                    None => override_provisional(
+                        &mut ledger,
+                        &mut nas_lte_provisional,
+                        &key,
+                        |kind| *kind == wanted,
+                        Outcome::Failure,
+                        label,
+                        at,
+                    ),
+                }
             }
         }
         // 2.46.0 — TAU et authentification EMM (en clair : un Accept chiffré
@@ -883,7 +1007,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             ] {
                 if has_part(event, name) && first_time(event, label) {
                     if let Some(attempt) = tau_open.pop() {
-                        close(&mut ledger, attempt, outcome, at);
+                        close(&mut ledger, attempt, outcome, at, label);
                     }
                 }
             }
@@ -912,27 +1036,30 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             ] {
                 if closing && first_time(event, label) {
                     if let Some(attempt) = auth_lte_open.pop() {
-                        close(&mut ledger, attempt, outcome, at);
+                        close(&mut ledger, attempt, outcome, at, label);
                     }
                 }
             }
         }
         // --- GTPv2-C (2.46.0) ----------------------------------------------
         if protocol == "GTPv2-C" {
+            // 2.66.2 (écart 2) — appariement sur la séquence GTPv2-C.
+            let sequence = identifier(event, "gtpv2c_sequence");
             if has_part(event, "CreateSessionRequest") {
                 let attempt = open(&mut ledger, ProcedureKind::CreateSession, at);
-                create_session_open.push(attempt);
+                create_session_open.push((attempt, sequence.clone()));
             }
-            if has_part(event, "CreateSessionResponse") && !create_session_open.is_empty() {
-                let attempt = create_session_open.remove(0);
-                close(&mut ledger, attempt, gtpv2_outcome(event), at);
+            if has_part(event, "CreateSessionResponse") {
+                if let Some(attempt) = take_open(&mut create_session_open, &sequence, false, |_| true) {
+                    close(&mut ledger, attempt, gtpv2_outcome(event), at, "create-session-response");
+                }
             }
         }
         // --- NGAP -------------------------------------------------------
         if protocol == "NGAP" {
             if has_part(event, "InitialContextSetupRequest") {
                 let attempt = open(&mut ledger, ProcedureKind::Ics5g, at);
-                ics5g_open.push(attempt);
+                ics5g_open.push((attempt, key.clone()));
                 // CLAUDE1 7416075379 — les PDU rétablies dans l'ICS (IE 71).
                 ics5g_pdu_requested_at = Some(at);
                 ics5g_pdu_ids = pdu_session_ids(event, 71);
@@ -943,13 +1070,14 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 }
             }
             if has_part(event, "InitialContextSetupResponse") {
-                if !ics5g_open.is_empty() {
-                    let attempt = ics5g_open.remove(0);
-                    close(&mut ledger, attempt, Outcome::Success, at);
+                if let Some(attempt) = take_open(&mut ics5g_open, &key, false, |_| true) {
+                    close(&mut ledger, attempt, Outcome::Success, at, "ics-response");
                 }
-                // Le fermant partagé ferme la tentative NAS la plus récente.
-                if let Some(attempt) = nas5g_open.pop() {
-                    close(&mut ledger, attempt, Outcome::Success, at);
+                // Le fermant partagé ferme la tentative NAS la plus récente du
+                // même UE ; 2.66.2 (écart 3) — fermeture provisoire.
+                if let Some(attempt) = take_open(&mut nas5g_open, &key, true, |_| true) {
+                    close(&mut ledger, attempt, Outcome::Success, at, "ics-response");
+                    nas5g_provisional.push((attempt, key.clone()));
                 }
                 // PDU de l'ICS : succès = IE 72, échecs = IE 55 (nommée) ;
                 // un ID vu dans la réponse sans l'être dans l'IE 71 (premier
@@ -974,11 +1102,14 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                     &failed,
                     has_ie_id(event, 55),
                     at,
+                    "ics-response",
                 );
             }
             if has_part(event, "InitialContextSetupFailure") && !ics5g_open.is_empty() {
-                let attempt = ics5g_open.remove(0);
-                close(&mut ledger, attempt, Outcome::Failure, at);
+                let attempt = take_open(&mut ics5g_open, &key, false, |_| true);
+                if let Some(attempt) = attempt {
+                    close(&mut ledger, attempt, Outcome::Failure, at, "ics-failure");
+                }
                 // Les PDU demandées dans l'ICS échouent avec lui.
                 ics5g_pdu_requested_at = None;
                 let scope = std::mem::take(&mut ics5g_pdu_ids);
@@ -992,6 +1123,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                     &none,
                     true,
                     at,
+                    "ics-failure",
                 );
             }
             if has_part(event, "PDUSessionResourceSetupRequest") {
@@ -1016,19 +1148,33 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                     &BTreeSet::new(),
                     has_ie_id(event, 58),
                     at,
+                    "pdu-session-resource-setup-response",
                 );
             }
-            // Déclaré (CLAUDE1 7416535572 §3) : la Release Command compte
-            // pour 1 et retire un ID établi arbitraire, non ceux de l'IE 79
-            // (non modélisé) ; le total reste juste.
+            // 2.66.2 (cœur OIRAN-POLARIS #14 7583673756 §2, écart 8) — la
+            // Release Command retire les ID de son IE 79
+            // (`PDUSessionResourceToReleaseListRelCmd`, `decoder-ngap`
+            // `item_<i>_pdu_session_id`) ; poids = ID établis retirés, au
+            // moins 1. Sans IE 79 lisible : un ID établi quelconque, poids 1
+            // (règle d'avant, déclarée par CLAUDE1 7416535572 §3).
             if has_part(event, "PDUSessionResourceReleaseCommand") {
-                let released = pdu_established.iter().next().cloned();
-                let ims = u64::from(released.as_ref().is_some_and(|id| pdu_ims.contains(id)));
+                let listed = pdu_session_ids(event, 79);
+                let released: Vec<String> = if listed.is_empty() {
+                    pdu_established.iter().next().cloned().into_iter().collect()
+                } else {
+                    listed
+                        .iter()
+                        .filter(|id| pdu_established.contains(*id))
+                        .cloned()
+                        .collect()
+                };
+                let ims = released.iter().filter(|id| pdu_ims.contains(*id)).count() as u64;
+                let weight = (released.len() as u64).max(1);
                 ledger
                     .releases
-                    .push(release_record(event, Plane::FiveG, at, 1, ims));
-                if let Some(first) = released {
-                    pdu_established.remove(&first);
+                    .push(release_record(event, Plane::FiveG, at, weight, ims));
+                for id in &released {
+                    pdu_established.remove(id);
                 }
             }
             if release_context(
@@ -1047,34 +1193,46 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         if protocol == "S1AP" {
             if has_part(event, "InitialContextSetupRequest") {
                 let attempt = open(&mut ledger, ProcedureKind::IcsLte, at);
-                ics_lte_open.push(attempt);
+                ics_lte_open.push((attempt, key.clone()));
                 lte_ims_requested = ims_erab_count(event, 24);
             }
             if has_part(event, "InitialContextSetupResponse") {
-                if !ics_lte_open.is_empty() {
-                    let attempt = ics_lte_open.remove(0);
-                    close(&mut ledger, attempt, Outcome::Success, at);
+                if let Some(attempt) = take_open(&mut ics_lte_open, &key, false, |_| true) {
+                    close(&mut ledger, attempt, Outcome::Success, at, "ics-response");
                     lte_established += 1;
                     lte_ims_established += std::mem::take(&mut lte_ims_requested);
                 }
-                if let Some(attempt) = nas_lte_open.pop() {
-                    close(&mut ledger, attempt, Outcome::Success, at);
+                // 2.66.2 (écarts 2 et 3) — même UE, fermeture provisoire.
+                if let Some(attempt) = take_open(&mut nas_lte_open, &key, true, |_| true) {
+                    close(&mut ledger, attempt, Outcome::Success, at, "ics-response");
+                    nas_lte_provisional.push((attempt, key.clone()));
                 }
             }
-            if has_part(event, "InitialContextSetupFailure") && !ics_lte_open.is_empty() {
-                let attempt = ics_lte_open.remove(0);
-                close(&mut ledger, attempt, Outcome::Failure, at);
+            if has_part(event, "InitialContextSetupFailure") {
+                if let Some(attempt) = take_open(&mut ics_lte_open, &key, false, |_| true) {
+                    close(&mut ledger, attempt, Outcome::Failure, at, "ics-failure");
+                }
             }
             if has_part(event, "E-RABSetupRequest") {
                 let attempt = open(&mut ledger, ProcedureKind::ErabSetup, at);
-                erab_open.push(attempt);
+                erab_open.push((attempt, key.clone()));
                 lte_ims_requested = ims_erab_count(event, 16);
             }
-            if has_part(event, "E-RABSetupResponse") && !erab_open.is_empty() {
-                let attempt = erab_open.remove(0);
-                close(&mut ledger, attempt, Outcome::Success, at);
-                lte_established += 1;
-                lte_ims_established += std::mem::take(&mut lte_ims_requested);
+            // 2.66.2 (écart 5) — échec si la réponse porte l'IE 29
+            // (`E-RABFailedToSetupListBearerSURes`, `decoder-s1ap` 0.7.0) sans
+            // aucun E-RAB établi (IE 28) ; un établissement partiel réussit.
+            if has_part(event, "E-RABSetupResponse") {
+                if let Some(attempt) = take_open(&mut erab_open, &key, false, |_| true) {
+                    let failed = has_ie_id(event, 29) && !has_ie_id(event, 28);
+                    if failed {
+                        close(&mut ledger, attempt, Outcome::Failure, at, "erab-setup-response");
+                        lte_ims_requested = 0;
+                    } else {
+                        close(&mut ledger, attempt, Outcome::Success, at, "erab-setup-response");
+                        lte_established += 1;
+                        lte_ims_established += std::mem::take(&mut lte_ims_requested);
+                    }
+                }
             }
             if has_part(event, "E-RABReleaseIndication") {
                 ledger
@@ -1156,7 +1314,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             ] {
                 if (nr || !xn) && has_part(event, name) && first_time(event, label) {
                     if let Some(attempt) = handover_open[usize::from(nr)].pop() {
-                        close(&mut ledger, attempt, outcome, at);
+                        close(&mut ledger, attempt, outcome, at, label);
                     }
                 }
             }
@@ -1176,27 +1334,32 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         }
         // --- PFCP (2.44.0) -------------------------------------------------
         if protocol == "PFCP" {
-            for (slot, kind, request, response) in [
+            // 2.66.2 (écart 2) — appariement sur la séquence PFCP.
+            let sequence = identifier(event, "pfcp_sequence");
+            for (slot, kind, request, response, label) in [
                 (
                     0,
                     ProcedureKind::PfcpEstablishment,
                     "PFCP Session Establishment Request",
                     "PFCP Session Establishment Response",
+                    "pfcp-establishment-response",
                 ),
                 (
                     1,
                     ProcedureKind::PfcpModification,
                     "PFCP Session Modification Request",
                     "PFCP Session Modification Response",
+                    "pfcp-modification-response",
                 ),
             ] {
                 if has_part(event, request) {
                     let attempt = open(&mut ledger, kind, at);
-                    pfcp_open[slot].push(attempt);
+                    pfcp_open[slot].push((attempt, sequence.clone()));
                 }
-                if has_part(event, response) && !pfcp_open[slot].is_empty() {
-                    let attempt = pfcp_open[slot].remove(0);
-                    close(&mut ledger, attempt, pfcp_outcome(event), at);
+                if has_part(event, response) {
+                    if let Some(attempt) = take_open(&mut pfcp_open[slot], &sequence, false, |_| true) {
+                        close(&mut ledger, attempt, pfcp_outcome(event), at, label);
+                    }
                 }
             }
         }
@@ -1219,7 +1382,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                                 401 | 407 => Outcome::Excluded,
                                 _ => Outcome::Failure,
                             };
-                            close(&mut ledger, attempt, outcome, at);
+                            close(&mut ledger, attempt, outcome, at, "sip-register-response");
                         }
                     }
                 }
@@ -1279,7 +1442,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                                     _ => Outcome::Failure,
                                 };
                                 ledger.attempts[attempt].status = Some(status);
-                                close(&mut ledger, attempt, outcome, at);
+                                close(&mut ledger, attempt, outcome, at, "sip-invite-response");
                                 if outcome == Outcome::Success {
                                     calls_answered.insert(call_id.clone(), attempt);
                                 }
@@ -1328,11 +1491,20 @@ fn voice_end(at: i128, class: crate::release_class::ReleaseClass, cause: String)
 }
 
 /// Ferme une tentative en attente ; la durée d'un succès = réponse − requête.
-fn close_attempt(ledger: &mut ProcedureLedger, index: usize, outcome: Outcome, at: i128) {
+/// 2.66.2 — `by` = le message qui ferme (écart 3) ; une réponse datée avant sa
+/// requête (ordre canonique, écart 1) ferme sans durée.
+fn close_attempt(
+    ledger: &mut ProcedureLedger,
+    index: usize,
+    outcome: Outcome,
+    at: i128,
+    by: &'static str,
+) {
     let attempt = &mut ledger.attempts[index];
     if attempt.outcome == Outcome::Pending {
         attempt.outcome = outcome;
-        if outcome == Outcome::Success {
+        attempt.closed_by = Some(by);
+        if outcome == Outcome::Success && at >= attempt.request_ns {
             attempt.setup_ns = Some(at - attempt.request_ns);
         }
     }
@@ -1351,6 +1523,7 @@ fn settle_pdu(
     failed: &BTreeSet<String>,
     failed_list: bool,
     at: i128,
+    by: &'static str,
 ) {
     // Seuls les ID demandés par la procédure qui répond (ICS ou PDU Session
     // Resource Setup) sont réglés.
@@ -1368,7 +1541,7 @@ fn settle_pdu(
             continue;
         };
         if let Some(attempt) = pdu_open.remove(&id) {
-            close_attempt(ledger, attempt, outcome, at);
+            close_attempt(ledger, attempt, outcome, at, by);
         }
         if outcome == Outcome::Success {
             established.insert(id);
@@ -2419,5 +2592,210 @@ pub(crate) mod tests {
             vec![Pending],
             "le parent NGAP composé ne ferme rien"
         );
+    }
+
+    // --- 2.66.2 (cœur OIRAN-POLARIS #14 7583673756 §2 ; écarts confirmés
+    // par CLAUDE1 7566312158) ---------------------------------------------
+
+    fn ident(name: &str, value: &str) -> Value {
+        json!({"name": name, "value": value, "source": "session_identifiers"})
+    }
+
+    fn ran(id: u32) -> Value {
+        ident("ran_ue_ngap_id", &id.to_string())
+    }
+
+    fn enb(id: u32) -> Value {
+        ident("enb_ue_s1ap_id", &id.to_string())
+    }
+
+    /// Écart 1 — l'ordre canonique `(capture_id, paquet)` décide : une
+    /// réponse au paquet suivant, horodatée AVANT sa requête, la ferme
+    /// quand même, sans durée.
+    #[test]
+    fn ledger_reads_events_in_canonical_packet_order_2_66_2() {
+        let ledger = build_ledger(&[
+            ev(5 * SECOND, 1, "NGAP", "InitialContextSetupRequest", json!([ran(1)])),
+            ev(3 * SECOND, 2, "NGAP", "InitialContextSetupResponse", json!([ran(1)])),
+        ]);
+        let ics: Vec<&ProcedureAttempt> = ledger
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.kind == ProcedureKind::Ics5g)
+            .collect();
+        assert_eq!(ics.len(), 1);
+        assert_eq!(ics[0].outcome, Outcome::Success);
+        assert_eq!(ics[0].request_ns, 5 * SECOND, "l'instant reste l'horodatage");
+        assert_eq!(ics[0].setup_ns, None, "réponse datée avant sa requête : pas de durée");
+    }
+
+    /// Écart 2 — appariement par identifiant : séquence GTPv2-C, séquence
+    /// PFCP, clé UE NGAP. Les réponses arrivent dans l'ordre inverse.
+    #[test]
+    fn responses_pair_with_their_request_by_identifier_2_66_2() {
+        use Outcome::*;
+        let gtp = |packet: u64, name: &str, sequence: &str, cause: Option<&str>| {
+            let mut ies = vec![ident("gtpv2c_sequence", sequence)];
+            if let Some(cause) = cause {
+                ies.push(json!({"name": "Cause", "value": format!("cause_value={cause}")}));
+            }
+            ev(packet as i128 * SECOND, packet, "GTPv2-C", name, Value::Array(ies))
+        };
+        let pfcp = |packet: u64, name: &str, sequence: &str, cause: Option<&str>| {
+            let mut ies = vec![ident("pfcp_sequence", sequence)];
+            if let Some(cause) = cause {
+                ies.push(json!({"name": "Cause", "value": format!("cause={cause}")}));
+            }
+            ev(packet as i128 * SECOND, packet, "PFCP", name, Value::Array(ies))
+        };
+        let ledger = build_ledger(&[
+            gtp(1, "CreateSessionRequest", "10", None),
+            gtp(2, "CreateSessionRequest", "11", None),
+            gtp(3, "CreateSessionResponse", "11", Some("16")),
+            gtp(4, "CreateSessionResponse", "10", Some("64")),
+            pfcp(5, "PFCP Session Establishment Request", "1", None),
+            pfcp(6, "PFCP Session Establishment Request", "2", None),
+            pfcp(7, "PFCP Session Establishment Response", "2", Some("1")),
+            pfcp(8, "PFCP Session Establishment Response", "1", Some("64")),
+            ev(9 * SECOND, 9, "NGAP", "InitialContextSetupRequest", json!([ran(1)])),
+            ev(10 * SECOND, 10, "NGAP", "InitialContextSetupRequest", json!([ran(2)])),
+            ev(11 * SECOND, 11, "NGAP", "InitialContextSetupResponse", json!([ran(2)])),
+            ev(12 * SECOND, 12, "NGAP", "InitialContextSetupFailure", json!([ran(1)])),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::CreateSession), vec![Failure, Success]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::PfcpEstablishment), vec![Failure, Success]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::Ics5g), vec![Failure, Success]);
+        // Une réponse dont la séquence n'a pas de requête ne ferme rien.
+        let ledger = build_ledger(&[
+            gtp(1, "CreateSessionRequest", "10", None),
+            gtp(2, "CreateSessionResponse", "99", Some("16")),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::CreateSession), vec![Pending]);
+    }
+
+    /// Écart 3 — la fermeture par l'ICS Response est provisoire : un
+    /// Registration Reject du même UE la remplace par un échec. L'ICS
+    /// Response ne ferme que la tentative NAS de SON UE.
+    #[test]
+    fn an_explicit_nas_verdict_replaces_the_ics_closure_2_66_2() {
+        use Outcome::*;
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "NGAP", "InitialUEMessage · Registration Request", json!([ran(1)])),
+            ev(2 * SECOND, 2, "NGAP", "InitialContextSetupResponse", json!([ran(1)])),
+            ev(3 * SECOND, 3, "NGAP", "DownlinkNASTransport · Registration Reject", json!([ran(1)])),
+        ]);
+        let registration: Vec<Outcome> = ledger
+            .attempts
+            .iter()
+            .filter(|attempt| matches!(attempt.kind, ProcedureKind::Registration { .. }))
+            .map(|attempt| attempt.outcome)
+            .collect();
+        assert_eq!(registration, vec![Failure]);
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "NGAP", "InitialUEMessage · Service Request", json!([ran(1)])),
+            ev(2 * SECOND, 2, "NGAP", "InitialUEMessage · Service Request", json!([ran(2)])),
+            ev(3 * SECOND, 3, "NGAP", "InitialContextSetupResponse", json!([ran(1)])),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::ServiceRequest), vec![Success, Pending]);
+    }
+
+    /// Écart 3 — `closed_by` nomme le message qui ferme, et distingue la
+    /// fermeture par l'ICS Response d'un Accept NAS.
+    #[test]
+    fn attempts_record_the_message_that_closed_them_2_66_2() {
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "NGAP", "InitialUEMessage · Registration Request", json!([ran(1)])),
+            ev(2 * SECOND, 2, "NGAP", "InitialContextSetupResponse", json!([ran(1)])),
+            ev(3 * SECOND, 3, "NGAP", "InitialUEMessage · Service Request", json!([ran(1)])),
+            ev(4 * SECOND, 4, "NGAP", "InitialContextSetupResponse", json!([ran(1)])),
+            ev(5 * SECOND, 5, "NGAP", "InitialUEMessage · Registration Request", json!([ran(1)])),
+            ev(6 * SECOND, 6, "NGAP", "DownlinkNASTransport · Registration Accept", json!([ran(1)])),
+            ev(7 * SECOND, 7, "NGAP", "InitialUEMessage · Registration Request", json!([ran(1)])),
+            ev(8 * SECOND, 8, "NGAP", "InitialContextSetupResponse", json!([ran(1)])),
+            ev(9 * SECOND, 9, "NGAP", "DownlinkNASTransport · Registration Reject", json!([ran(1)])),
+        ]);
+        let nas: Vec<(ProcedureKind, Outcome, Option<&str>)> = ledger
+            .attempts
+            .iter()
+            .filter(|attempt| {
+                matches!(
+                    attempt.kind,
+                    ProcedureKind::Registration { .. } | ProcedureKind::ServiceRequest
+                )
+            })
+            .map(|attempt| (attempt.kind, attempt.outcome, attempt.closed_by))
+            .collect();
+        let registration = ProcedureKind::Registration { initial: false };
+        assert_eq!(
+            nas,
+            vec![
+                (registration, Outcome::Success, Some("ics-response")),
+                (ProcedureKind::ServiceRequest, Outcome::Success, Some("ics-response")),
+                (registration, Outcome::Success, Some("registration-accept")),
+                (registration, Outcome::Failure, Some("registration-reject")),
+            ]
+        );
+        let pending = build_ledger(&[ev(SECOND, 1, "NGAP", "InitialContextSetupRequest", json!([]))]);
+        assert_eq!(pending.attempts[0].closed_by, None);
+    }
+
+    /// Écart 4 — l'Attach Reject ne ferme que l'Attach ; un Service Request
+    /// EPS ouvert ensuite reste en attente.
+    #[test]
+    fn attach_reject_closes_only_an_attach_2_66_2() {
+        use Outcome::*;
+        let service_request = json!([enb(1), {"name": "EPS Service Request body", "value": "ksi=0"}]);
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "NAS-EPS-MM", "Attach Request", json!([enb(1)])),
+            ev(2 * SECOND, 2, "NAS-EPS-MM", "EPS Service Request", service_request),
+            ev(3 * SECOND, 3, "NAS-EPS-MM", "Attach Reject", json!([enb(1)])),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::Attach), vec![Failure]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::ServiceRequestLte), vec![Pending]);
+    }
+
+    /// Écart 5 — une E-RAB Setup Response qui porte l'IE 29 sans aucun E-RAB
+    /// établi (IE 28) échoue et n'établit aucun bearer ; un établissement
+    /// partiel réussit.
+    #[test]
+    fn erab_setup_fails_when_every_erab_failed_2_66_2() {
+        use Outcome::*;
+        let failed = json!({"id": 29, "name": "E-RABFailedToSetupListBearerSURes",
+                            "value": "erab_id=5,cause_category=radio_network"});
+        let setup = json!({"id": 28, "name": "E-RABSetupListBearerSURes", "value": "erab_id=6"});
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "S1AP", "E-RABSetupRequest", json!([enb(1)])),
+            ev(2 * SECOND, 2, "S1AP", "E-RABSetupResponse", json!([enb(1), failed.clone()])),
+            ev(3 * SECOND, 3, "S1AP", "UEContextReleaseCommand", json!([enb(1)])),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::ErabSetup), vec![Failure]);
+        assert!(ledger.releases.is_empty(), "aucun bearer établi, aucune libération");
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "S1AP", "E-RABSetupRequest", json!([enb(1)])),
+            ev(2 * SECOND, 2, "S1AP", "E-RABSetupResponse", json!([enb(1), setup, failed])),
+        ]);
+        assert_eq!(outcomes(&ledger, ProcedureKind::ErabSetup), vec![Success]);
+    }
+
+    /// Écart 8 — la Release Command retire les ID de son IE 79 : libérer la
+    /// seconde session (IMS) la pèse en IMS, et la libération de contexte
+    /// qui suit ne pèse plus que la première.
+    #[test]
+    fn release_command_releases_the_pdu_sessions_of_ie_79_2_66_2() {
+        let request = json!([ran(1), {"id": 74, "name": "list", "value":
+            "nested_list_sha256=00,item_0_pdu_session_id=1,item_0_five_qi_0=9,item_1_pdu_session_id=2,item_1_five_qi_0=5"}]);
+        let ledger = build_ledger(&[
+            ev(SECOND, 1, "NGAP", "PDUSessionResourceSetupRequest", request),
+            ev(2 * SECOND, 2, "NGAP", "PDUSessionResourceSetupResponse", json!([ran(1), pdu_list(75, &[1, 2])])),
+            ev(3 * SECOND, 3, "NGAP", "PDUSessionResourceReleaseCommand", json!([ran(1), {"id": 79, "name": "list", "value":
+                "nested_list_sha256=00,release_list_type=to_release,release_item_count=1,item_0_pdu_session_id=2,pdu_session_id=2,item_0_transfer_length=3"}])),
+            ev(4 * SECOND, 4, "NGAP", "UEContextReleaseCommand", json!([ran(1)])),
+        ]);
+        let weights: Vec<(u64, u64)> = ledger
+            .releases
+            .iter()
+            .map(|release| (release.weight, release.ims_weight))
+            .collect();
+        assert_eq!(weights, vec![(1, 1), (1, 0)]);
     }
 }

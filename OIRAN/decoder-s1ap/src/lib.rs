@@ -158,6 +158,55 @@ fn decode_erab_list(id: u16, value: &[u8]) -> Result<Vec<ErabTunnel>, String> {
     Ok(tunnels)
 }
 
+/// 0.7.0 (Analyzer 2.66.2, cœur OIRAN-POLARIS #14 7583673756 §2, écart 5
+/// confirmé par CLAUDE1 7566312158) — `E-RABList` des IE 29
+/// (`E-RABFailedToSetupListBearerSURes`) et 48
+/// (`E-RABFailedToSetupListCtxtSURes`), TS 36.413 §9.2.1.36 : SEQUENCE OF
+/// `ProtocolIE-SingleContainer { E-RABItem (id 35) }`, chaque élément
+/// `{ e-RAB-ID, cause, iE-Extensions OPTIONAL, ... }`. Rend, par élément,
+/// l'E-RAB ID et la catégorie de la cause (choix de premier niveau) ; la
+/// valeur de la cause n'est pas lue (déclaré).
+fn decode_erab_failed_list(value: &[u8]) -> Result<Vec<(u8, &'static str)>, String> {
+    let mut bits = AperBits::new(value);
+    let count = bits.read_bits(8)? as usize + 1;
+    bits.align();
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let item_id = bits.read_bits(16)? as u16;
+        if item_id != 35 {
+            return Err(format!("unexpected E-RAB item id {item_id}, expected 35"));
+        }
+        let criticality = bits.read_bits(2)?;
+        if criticality > 2 {
+            return Err("invalid E-RAB item criticality".into());
+        }
+        bits.align();
+        let item = bits.read_open_type()?;
+        let mut inner = AperBits::new(item);
+        // Extension de la SEQUENCE, puis présence de iE-Extensions.
+        let _extended = inner.read_bit()?;
+        let _extensions = inner.read_bit()?;
+        if inner.read_bit()? {
+            return Err("extended E-RAB-ID is unsupported".into());
+        }
+        let erab_id = inner.read_bits(4)? as u8;
+        let category = if inner.read_bit()? {
+            "extension"
+        } else {
+            match inner.read_bits(3)? {
+                0 => "radio_network",
+                1 => "transport",
+                2 => "nas",
+                3 => "protocol",
+                4 => "misc",
+                _ => "unknown",
+            }
+        };
+        items.push((erab_id, category));
+    }
+    Ok(items)
+}
+
 fn decode_erab_item(
     value: &[u8],
     request_with_qos: bool,
@@ -751,6 +800,8 @@ pub const IES: &[(u16, &str)] = &[
     (24, "E-RABToBeSetupListCtxtSUReq"),
     (26, "NAS-PDU"),
     (28, "E-RABSetupListBearerSURes"),
+    // 0.7.0 (Analyzer 2.66.2) — listes des E-RAB en échec.
+    (29, "E-RABFailedToSetupListBearerSURes"),
     (33, "E-RABToBeReleasedList"),
     // 2.7.7: identity-bearing IE names replaced by `identity_pseudonym`
     // so the serialised event never carries `tmsi`/`imsi`/`imei` even
@@ -758,6 +809,7 @@ pub const IES: &[(u16, &str)] = &[
     // contract with POLARIS 0.29.16.
     (43, "identity_pseudonym"),
     (44, "pagingDRX"),
+    (48, "E-RABFailedToSetupListCtxtSURes"),
     (50, "E-RABSetupItemCtxtSURes"),
     (51, "E-RABSetupListCtxtSURes"),
     (59, "GlobalENB-ID"),
@@ -855,7 +907,29 @@ impl ProtocolDecoder for S1apDecoder {
                         }
                     }
                     let erab_list = matches!(ie.id, 16 | 24 | 28 | 51);
-                    let (value, ie_status, sensitive) = if erab_list {
+                    let (value, ie_status, sensitive) = if matches!(ie.id, 29 | 48) {
+                        // 0.7.0 — E-RAB en échec : `erab_id=<n>,cause_category=<c>`
+                        // par élément, séparés par `;`.
+                        match decode_erab_failed_list(&ie.value) {
+                            Ok(items) => (
+                                Some(
+                                    items
+                                        .iter()
+                                        .map(|(erab_id, category)| {
+                                            format!("erab_id={erab_id},cause_category={category}")
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(";"),
+                                ),
+                                DecodeStatus::Decoded,
+                                false,
+                            ),
+                            Err(error) => {
+                                errors.push(format!("{}: {error}", ie.known_name.unwrap_or("E-RAB failed list")));
+                                (None, DecodeStatus::Unsupported, false)
+                            }
+                        }
+                    } else if erab_list {
                         match decode_erab_list(ie.id, &ie.value) {
                             Ok(tunnels) => {
                                 // 0.5.0 — each item's NAS-PDU, for the
@@ -1790,6 +1864,54 @@ mod tests {
             let json = S1apDecoder.decode(&input).events[0].to_json();
             assert!(json.contains(expected), "{json}");
             assert_eq!(json.contains("qci="), qci, "{json}");
+        }
+    }
+
+    /// 0.7.0 (Analyzer 2.66.2, écart 5 confirmé par CLAUDE1 7566312158) —
+    /// les IE 29 et 48 sont nommées et publient, par élément, l'E-RAB ID et
+    /// la catégorie de la cause ; deux éléments sont séparés par `;`.
+    #[test]
+    fn failed_erab_lists_publish_erab_id_and_cause_category_0_7_0() {
+        // E-RABItem : ext 0, iE-Extensions absent 0, E-RAB-ID (ext 0 + 4 bits),
+        // Cause (ext 0 + choix sur 3 bits) puis la valeur (non lue).
+        let item = |erab_id: u64, choice: u64| {
+            let mut bits = TestBits::default();
+            bits.push_bits(0, 2);
+            bits.push_bits(0, 1);
+            bits.push_bits(erab_id, 4);
+            bits.push_bits(0, 1);
+            bits.push_bits(choice, 3);
+            bits.push_bits(0, 5);
+            bits.finish()
+        };
+        let mut list = TestBits::default();
+        list.push_bits(1, 8); // deux éléments
+        list.align();
+        for (erab_id, choice) in [(5, 0), (6, 2)] {
+            let item = item(erab_id, choice);
+            list.push_bits(35, 16);
+            list.push_bits(1, 2);
+            list.align();
+            list.push_octets(&[item.len() as u8]);
+            list.push_octets(&item);
+        }
+        let list = list.finish();
+        for (kind, proc, ie_id, name) in [
+            (1, 5, 29, "E-RABFailedToSetupListBearerSURes"),
+            (1, 9, 48, "E-RABFailedToSetupListCtxtSURes"),
+        ] {
+            assert_eq!(ie_name(ie_id), Some(name));
+            let bytes = pdu(kind, proc, &[(ie_id, 1, &list)]);
+            let (packets, timestamp) = fixtures();
+            let key = PseudonymKey::from_bytes([0x22; 32]);
+            let input = synthetic_input(&bytes, &packets, &timestamp, &key, "MME", "eNB");
+            let output = S1apDecoder.decode(&input);
+            let json = output.events[0].to_json();
+            assert!(
+                json.contains("erab_id=5,cause_category=radio_network;erab_id=6,cause_category=nas"),
+                "{json}"
+            );
+            assert!(json.contains(name), "{json}");
         }
     }
 
