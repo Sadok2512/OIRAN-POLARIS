@@ -1,5 +1,9 @@
 # Changelog
 
+## oiran-api 2.66.2-r1 — known limit of the procedure rules on compacted call flows (FAIL documentation CLAUDE1 OIRAN-POLARIS #14 7584788111)
+
+- `procedures.md#limites-connues` point 9 and this entry: until 2.66.3, LTE call flows (always) and 5G call flows under `in_memory_session_events_limit` (small datasets, synthetic ones included) are built from the compacted publication representatives (`session-engine` `compact_publication_event`), which carry no S1AP or NAS IE and only tunnel IEs for NGAP. The rules of gaps 4, 5 and 8 and the S1AP UE key find no IE there (data proof 7584742023: 2 gaps out of 6 effective on the imported 0.7.0 scenarios); the `CreateSessionRequest` is not attached to the LTE session (only its response is), so no Create Session attempt opens. **Documentation only; code unchanged.** Same Cargo versions, by precedent.
+
 ## oiran-api 2.66.2 / decoder-s1ap 0.7.0 — procedure rules: canonical order, pairing by identifier, `closed_by`, targeted Attach Reject, E-RAB failure, Release Command on IE 79 (cœur OIRAN-POLARIS #14 7583673756 §2 ; gaps 7566203475 confirmed by CLAUDE1 7566312158 ; rules CLAUDE2 7583784868)
 
 - **Gap 1 — order.** `build_ledger` reads events in the canonical order `(capture_id, first packet number)`, ties in call-flow order (parent before child); `timestamp_ns` only dates the attempt. A response dated before its request closes it without a duration (`setup_ns` absent). An event whose `timestamp_ns` does not parse is still left out (unchanged, declared).
