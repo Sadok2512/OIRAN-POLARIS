@@ -2,7 +2,7 @@
 
 Les données fictives servent à **tester ce que le lab ne produit pas**, ou pas encore : handovers, Service Request, trafic N6, IMS, LTE et échecs. Elles sont **entièrement inventées**, marquées comme telles, et **exclues des vues réelles par défaut**.
 
-- **Versions décrites :** générateur `tools/synthetic-pcap` 0.7.1 et Analyzer 2.66.1 (commit `ad5a4e4`).
+- **Versions décrites :** générateur `tools/synthetic-pcap` 0.7.2 et Analyzer 2.66.1 (commit `ad5a4e4`).
 
 ## Le générateur
 
@@ -23,6 +23,7 @@ Les données fictives servent à **tester ce que le lab ne produit pas**, ou pas
   | `4g-attach-ho-detach` | attach, HO X2, HO S1 et detach |
   | `5g-failures` | DNN inconnu, slice refusée, 5GMM #7 |
   | `4g-attach-reject` | EMM #7, EMM #19 avec ESM #27 |
+  | `n6-app-mix` (0.7.2) | un flux N6 par cas de classification : SNI de six catégories, SNI hors table, TLS sans SNI, HTTP en clair, DNS, NTP, QUIC, STUN et RTP, IKE, WireGuard |
   | `n6-tcp-impaired` (0.7.1) | sept flux TCP perturbés : pertes et retransmissions, hors ordre, ACK dupliqués, fenêtre nulle, RST, SYN sans réponse, SYN puis RST |
   | `5g-timestamps-inverted` (0.7.0) | écart 1 : Registration Accept écrite après la Request, datée avant |
   | `4g-create-session-crossed` (0.7.0) | écart 2 : deux Create Session aux réponses croisées (refus cause 78 en premier) |
@@ -63,6 +64,8 @@ Il est **calculé par le même script** que les pcap, à partir de ce qui a rée
   - `ledger_with_defect`, l'issue que donne la règle de l'Analyzer `ad5a4e4` : c'est la **preuve rouge** attendue d'un correctif (avant : `ledger_with_defect` ; après : `ledger`).
 
 - **pour `n6-tcp-impaired` (0.7.1)** : `tcp.kpi`, la valeur exacte de TRP-002 à TRP-008 selon la règle de la sonde N6 de l'Analyzer (voir [KPI](kpi.md)), avec numérateur et dénominateur ; `tcp.truth` quand cette règle diffère de la réalité (sans réassemblage, un segment qui comble un trou compte comme retransmission) ; `tcp.tshark`, les compteurs d'analyse TCP attendus de tshark.
+
+- **pour `n6-app-mix` (0.7.2)** : `classification.flows`, la classe actuelle et la cible de la classification du trafic par flux, et `classification.kpi`, la valeur exacte des KPI APP calculés (voir [KPI](kpi.md)). Le manifeste ne cite aucun nom de domaine, seulement la ligne de la table d'`oiran-decode`.
 
 Les noms GTPv2 du manifeste sont ceux de `decoder-gtpv2c` (`CreateSessionRequest`…) depuis la 0.7.0.
 
