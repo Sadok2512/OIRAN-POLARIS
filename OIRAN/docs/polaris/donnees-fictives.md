@@ -2,7 +2,7 @@
 
 Les données fictives servent à **tester ce que le lab ne produit pas**, ou pas encore : handovers, Service Request, trafic N6, IMS, LTE et échecs. Elles sont **entièrement inventées**, marquées comme telles, et **exclues des vues réelles par défaut**.
 
-- **Versions décrites :** générateur `tools/synthetic-pcap` 0.6.0 et Analyzer 2.62.0 (commit `a13bc7e`).
+- **Versions décrites :** générateur `tools/synthetic-pcap` 0.7.0 et Analyzer 2.66.1 (commit `ad5a4e4`).
 
 ## Le générateur
 
@@ -23,6 +23,16 @@ Les données fictives servent à **tester ce que le lab ne produit pas**, ou pas
   | `4g-attach-ho-detach` | attach, HO X2, HO S1 et detach |
   | `5g-failures` | DNN inconnu, slice refusée, 5GMM #7 |
   | `4g-attach-reject` | EMM #7, EMM #19 avec ESM #27 |
+  | `5g-timestamps-inverted` (0.7.0) | écart 1 : Registration Accept écrite après la Request, datée avant |
+  | `4g-create-session-crossed` (0.7.0) | écart 2 : deux Create Session aux réponses croisées (refus cause 78 en premier) |
+  | `5g-ics-before-registration-reject` (0.7.0) | écart 3 : ICS Response avant un Registration Reject |
+  | `4g-attach-reject-after-service-request` (0.7.0) | écart 4 : Attach, Service Request EPS, puis Attach Reject |
+  | `4g-erab-setup-failure` (0.7.0) | écart 5 : E-RAB Setup partiel (IE 29), puis entièrement refusé |
+  | `4g-x2-path-switch` (0.7.0) | écart 6 : HO X2 réussi, puis PathSwitchRequestFailure |
+  | `5g-deregistration`, `4g-detach` (0.7.0) | écart 7 : Deregistration et Detach, UE et réseau |
+  | `5g-pdu-release-second` (0.7.0) | écart 8 : Release Command de la seule PDU IMS (IE 79) |
+
+  Les écarts sont ceux du registre des procédures, décrits dans [Procédures](procedures.md#limites-connues).
 
 ## Règles de fiction
 
@@ -45,7 +55,13 @@ Il est **calculé par le même script** que les pcap, à partir de ce qui a rée
 - les délais de setup ;
 - les volumes N6 et les attendus IMS ;
 - **`analyzer_sessions`**, le nombre de sessions selon la règle de l'Analyzer (une par contexte UE et par PDU Session ID), ou `null` quand il n'est pas prédit ;
-- **`procedure_groups`**, les groupes de procédures de l'Analyzer, recopiés de `OIRAN/callflow-schema/src/lib.rs` l. 802-820 et 850-870.
+- **`procedure_groups`**, les groupes de procédures de l'Analyzer, recopiés de `OIRAN/callflow-schema/src/lib.rs` l. 802-820 et 850-870 ;
+- **pour les scénarios d'écart (0.7.0)** :
+  - `gap`, le numéro de l'écart, la règle visée et ses paramètres ;
+  - `ledger`, l'issue **juste** des tentatives visées, par libellé du critère Procédure ;
+  - `ledger_with_defect`, l'issue que donne la règle de l'Analyzer `ad5a4e4` : c'est la **preuve rouge** attendue d'un correctif (avant : `ledger_with_defect` ; après : `ledger`).
+
+Les noms GTPv2 du manifeste sont ceux de `decoder-gtpv2c` (`CreateSessionRequest`…) depuis la 0.7.0.
 
 ## Import dans l'Analyzer
 
