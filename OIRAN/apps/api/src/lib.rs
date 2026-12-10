@@ -25631,6 +25631,43 @@ mod tests {
         assert_eq!(heavy_route_template("/api/v1/kpi/series"), Some("/kpi/series"));
     }
 
+    /// 2.66.4-r2 (cœur OIRAN-POLARIS #14 7594073229 §1) — toutes les routes
+    /// des familles `/sessions*`, `/packets*`, `/kpi*`, `/datasets*`,
+    /// `/cell-reference*` laissent une ligne `HEAVY_ROUTE_TRACE` avec la
+    /// taille du corps ; jamais le chemin réel ni la requête ; `/health` n'en
+    /// laisse pas. Avant : seules les 14 routes de `HEAVY_UNGATED_ROUTES`.
+    #[tokio::test]
+    async fn every_route_of_the_traced_families_is_traced_with_its_body_size_2_66_4() {
+        let state = state();
+        let app = router(state, None);
+        for uri in [
+            "/api/v1/datasets?include_synthetic=true",
+            "/api/v1/sessions/available_procedures",
+            "/api/v1/kpi/catalog",
+            "/api/v1/health",
+        ] {
+            let _ = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+        }
+        let lines = HEAVY_ROUTE_TRACE_LINES.lock().unwrap().clone();
+        for template in ["/datasets", "/sessions/available_procedures", "/kpi/catalog"] {
+            let line = lines
+                .iter()
+                .find(|line| line.contains(&format!(" route={template} ")))
+                .unwrap_or_else(|| panic!("no trace for {template}: {lines:?}"));
+            let bytes = line
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("body_bytes="))
+                .expect("body_bytes field");
+            assert!(bytes == "-" || bytes.parse::<u64>().is_ok(), "body_bytes: {line}");
+        }
+        assert!(lines.iter().all(|line| !line.contains(" route=/health ")), "{lines:?}");
+        assert!(lines.iter().all(|line| !line.contains("include_synthetic")), "{lines:?}");
+    }
+
     #[tokio::test]
     async fn session_caches_are_bounded_to_the_active_generation_2_59_27() {
         use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
