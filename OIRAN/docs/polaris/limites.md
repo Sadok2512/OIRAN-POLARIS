@@ -95,6 +95,7 @@ Les interfaces sans décodeur sont listées en [8.14](decodeurs.md#manques).
 | 2.66.2 | Règles de procédures : ordre de capture, appariement par identifiant, échecs E-RAB, libération par IE 79. |
 | 2.66.3 | La publication garde les paramètres lus par le registre ; Create Session rattachée à la session LTE. |
 | 2.66.4 | Chaque flux N6 a son identifiant et rejoint sa session par le PFCP. |
+| 2.66.5 | Démarrage rapide sur instantané ; filtre et catalogue par technologie servis pendant une publication. |
 
 ### Générateur de données fictives
 

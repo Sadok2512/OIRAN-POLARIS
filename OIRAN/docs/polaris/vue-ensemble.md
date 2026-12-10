@@ -44,8 +44,9 @@ Exemple : un UE s'enregistre puis ouvre une session PDU. Ses messages N2 et N3 f
 
 ## 1.4 Disponibilité
 
-- **Publication :** pendant une publication, les routes lourdes attendent ou répondent 503 avec `Retry-After`.
-- **Après un redémarrage :** tant que la première publication n'est pas prête, certaines routes répondent 503.
+- **Publication :** pendant une publication, la génération déjà prête reste servie. La liste et le filtre des sessions (critères protocolaires compris), le catalogue par défaut ou par technologie et la liste des paquets répondent normalement.
+- **Routes encore en 503 pendant une publication**, avec `Retry-After` : la recherche dans le catalogue, le catalogue sur une autre portée (période, interfaces, run), le détail d'un paramètre du catalogue, les colonnes protocolaires et le détail d'un paquet. Elles relisent toutes les sessions et ne doivent pas s'ajouter à la mémoire de la publication.
+- **Après un redémarrage :** la dernière génération est rechargée depuis un instantané sur disque, si elle correspond encore aux données. Les routes répondent alors en quelques secondes. Sinon, certaines routes répondent 503 jusqu'à la première publication.
 - **Paquets :** la lecture des paquets est limitée à une requête à la fois (429 sinon).
 
 Le Web affiche alors « Publication en cours » et réessaie.

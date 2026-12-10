@@ -45,7 +45,7 @@ Exemple : la requête « Procédure registration-initial » enregistrée comme K
 
 ## 2.5 Pendant une publication
 
-Quand une nouvelle génération se prépare, certaines vues affichent « Publication en cours » et réessaient d'elles-mêmes. Il suffit d'attendre.
+Quand une nouvelle génération se prépare, la liste, le filtre et le catalogue restent servis par la génération précédente. Seules les vues qui relisent toutes les sessions (recherche dans le catalogue, colonnes protocolaires, détail d'un paquet) affichent « Publication en cours » et réessaient d'elles-mêmes. Il suffit d'attendre.
 
 ## 2.6 Aide
 
