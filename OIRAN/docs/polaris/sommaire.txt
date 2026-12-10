@@ -1,12 +1,15 @@
-# Sommaire de la documentation POLARIS (Analyzer 2.63.3).
+# Sommaire de la documentation POLARIS, par chapitre.
 # Une ligne par page : <slug><TAB><titre>, dans l'ordre d'affichage.
 # Tout fichier `<slug>.md` de ce répertoire DOIT y figurer : sinon la
 # compilation de l'Analyzer échoue (apps/api/build.rs, docs_manifest.rs).
-vue-ensemble	Vue d'ensemble
-procedures	Procédures
-kpi	KPI
-criteres-requete	Critères de requête
-colonnes-sessions	Colonnes de la liste des sessions
-decodeurs	Décodeurs et couverture
-donnees-fictives	Données fictives
-glossaire	Glossaire
+vue-ensemble	1. Présentation de POLARIS
+prise-en-main	2. Prise en main de l'Analyzer
+colonnes-sessions	3. Sessions et colonnes
+criteres-requete	4. Critères de requête
+procedures	5. Procédures
+kpi	6. KPI
+classification	7. Classification du trafic
+decodeurs	8. Interfaces et décodeurs
+donnees-fictives	9. Données fictives
+limites	10. Limites connues et versions
+glossaire	11. Glossaire

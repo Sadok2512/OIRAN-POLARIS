@@ -1,14 +1,26 @@
-# Colonnes de la liste des sessions
+# 3. Sessions et colonnes
 
-Cette page décrit chaque clé d'une ligne de la liste des sessions : son type, les producteurs qui la publient et la fonction qui la calcule. Une clé n'est **jamais inventée** : un producteur qui n'a pas vu la valeur ne publie pas la clé, et le Web affiche alors « — ».
+> Ce que contient chaque colonne de la liste des sessions.
+> Pour chaque clé : sa définition, son producteur, un exemple et ses limites.
+> Une clé n'est jamais inventée : si la valeur n'a pas été vue, la colonne affiche « — ».
 
-- **Version décrite :** celle de l'Analyzer qui sert cette page (`GET /api/v1/docs`, champ `analyzer_version`). Les lignes de code citées ont été relevées sur le commit `a13bc7e` (2.62.0).
-- **Catalogue des colonnes :** `OIRAN/apps/api/src/session_catalog.rs`, `columns_catalog` (l. 56-317). Les clés toujours présentes sont listées dans `ALWAYS_PRESENT_COLUMNS` (l. 43-48).
-- **Producteurs** (`OIRAN/apps/api/src/lib.rs`) :
-  - `session_summary` (l. 6083), pour l'historique 5G ;
-  - `live_session_summary` (l. 6210), pour les captures en direct et l'import continu ;
-  - `lte_session_summary` (l. 6329), pour les preuves LTE.
-- **Projection `columns` de `POST /sessions/filter` :** une clé hors catalogue y est refusée (400 `UNKNOWN_COLUMN`, `lib.rs` l. 9143-9151).
+## 3.1 Une session
+
+Une session est un contexte UE et une session PDU (5G), ou une session LTE. Elle porte les messages, les procédures et les causes vus pour cet UE. Les procédures sont décrites au chapitre [5. Procédures](procedures.md).
+
+## 3.2 Producteurs
+
+| Producteur | Sessions concernées |
+|---|---|
+| 5G | Historique 5G publié. |
+| live | Captures en direct et import continu. |
+| LTE | Sessions LTE construites hors ligne. |
+
+Le menu « Colonnes » du Web propose les clés du catalogue de colonnes. Une clé hors catalogue est refusée par la projection `columns` de `POST /sessions/filter` (400 `UNKNOWN_COLUMN`).
+
+*Source : `apps/api/src/session_catalog.rs` (`columns_catalog`) ; `apps/api/src/lib.rs` (`session_summary`, `live_session_summary`, `lte_session_summary`).*
+
+## 3.3 Liste des colonnes
 
 | Clé | Type | Producteurs |
 |---|---|---|
@@ -71,415 +83,647 @@ Cette page décrit chaque clé d'une ligne de la liste des sessions : son type, 
 | [`release_cause_kind`](#release_cause_kind) | texte | 5G, live |
 | [`release_cause_label`](#release_cause_label) | texte | 5G, live |
 
-<a id="session_id"></a>
-## `session_id`
+## 3.4 Fiches
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Identifiant canonique de la session. Toujours présent.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+<a id="session_id"></a>
+### 3.4.1 `session_id`
+
+- **Définition :** Identifiant canonique de la session. Toujours présent.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** `5g-ctx-…-pdu-1`
+- **Limites :** aucune : la clé est toujours présente.
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="dataset_id"></a>
-## `dataset_id`
+### 3.4.2 `dataset_id`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Dataset propriétaire de la session. Toujours présent.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Dataset propriétaire de la session. Toujours présent.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** aucune : la clé est toujours présente.
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="dataset_kind"></a>
-## `dataset_kind`
+### 3.4.3 `dataset_kind`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Nature du dataset : HISTORICAL, CAPTURED_LIVE, EVIDENCE, DERIVED, RECOVERED, ou SYNTHETIC pour un dataset fictif. Toujours présent.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Nature du dataset : HISTORICAL, CAPTURED_LIVE, EVIDENCE, DERIVED, RECOVERED, ou SYNTHETIC pour un dataset fictif. Toujours présent.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** `HISTORICAL`
+- **Limites :** aucune : la clé est toujours présente.
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="technology"></a>
-## `technology`
+### 3.4.4 `technology`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- « 5G SA » ou « LTE ». Toujours présent.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** « 5G SA » ou « LTE ». Toujours présent.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** `5G SA`
+- **Limites :** aucune : la clé est toujours présente.
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="ue_pseudonym"></a>
-## `ue_pseudonym`
+### 3.4.5 `ue_pseudonym`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Pseudonyme de l'UE dans la session.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Pseudonyme de l'UE dans la session.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="subscriber_pseudonym"></a>
-## `subscriber_pseudonym`
+### 3.4.6 `subscriber_pseudonym`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Pseudonyme de l'abonné, commun à ses sessions.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Pseudonyme de l'abonné, commun à ses sessions.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="ue_context_id"></a>
-## `ue_context_id`
+### 3.4.7 `ue_context_id`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Contexte UE 5G (contexte NGAP).
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210).
+- **Définition :** Contexte UE 5G (contexte NGAP).
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`)*
 
 <a id="pdu_session_id"></a>
-## `pdu_session_id`
+### 3.4.8 `pdu_session_id`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- PDU Session ID en 5G, EPS Bearer ID en LTE.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** PDU Session ID en 5G, EPS Bearer ID en LTE.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** `1`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="serving_node"></a>
-## `serving_node`
+### 3.4.9 `serving_node`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Résumé du nœud radio. Conservé pour compatibilité, égal à `serving_ran_node`.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Résumé du nœud radio. Conservé pour compatibilité, égal à `serving_ran_node`.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="serving_ran_node"></a>
-## `serving_ran_node`
+### 3.4.10 `serving_ran_node`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Nœud radio (gNB ou eNB).
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Nœud radio (gNB ou eNB).
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="core_node"></a>
-## `core_node`
+### 3.4.11 `core_node`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Nœud cœur (AMF ou MME).
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Nœud cœur (AMF ou MME).
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="procedure"></a>
-## `procedure`
+### 3.4.12 `procedure`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Noms des groupes de procédures de la session, joints par « + », sans « Background / Lifecycle ». Ce sont les libellés grossiers de `procedure_group`, à ne pas confondre avec le registre des procédures (page Procédures).
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210) ; `OIRAN/apps/api/src/lib.rs` l. 6198.
+- **Définition :** Noms des groupes de procédures de la session, joints par « + », sans « Background / Lifecycle ». Ce sont les libellés grossiers de `procedure_group`, à ne pas confondre avec le registre des procédures (page Procédures).
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** `PDU Session Establishment`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`) ; `OIRAN/apps/api/src/lib.rs` l. 6198*
 
 <a id="start_timestamp"></a>
-## `start_timestamp`
+### 3.4.13 `start_timestamp`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Début de la session, en ISO 8601.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Début de la session, en ISO 8601.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="end_timestamp"></a>
-## `end_timestamp`
+### 3.4.14 `end_timestamp`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Fin de la session, en ISO 8601.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Fin de la session, en ISO 8601.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="interfaces"></a>
-## `interfaces`
+### 3.4.15 `interfaces`
 
-- **Type :** liste. **Producteurs :** 5G, live, LTE.
-- Interfaces observées (N2, N3, N4, SBI, S1-MME, S1-U, S11…).
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Interfaces observées (N2, N3, N4, SBI, S1-MME, S1-U, S11…).
+- **Calcul :** Liste, publié par : 5G, live, LTE.
+- **Exemple :** `["N2", "N3"]`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="message_count"></a>
-## `message_count`
+### 3.4.16 `message_count`
 
-- **Type :** entier. **Producteurs :** 5G, live, LTE.
-- Nombre d'events rattachés à la session.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Nombre d'events rattachés à la session.
+- **Calcul :** Entier, publié par : 5G, live, LTE.
+- **Exemple :** `14`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="source_event_count"></a>
-## `source_event_count`
+### 3.4.17 `source_event_count`
 
-- **Type :** entier. **Producteurs :** 5G, live, LTE.
-- Nombre d'events vus avant le rattachement.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Nombre d'events vus avant le rattachement.
+- **Calcul :** Entier, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="background_event_count"></a>
-## `background_event_count`
+### 3.4.18 `background_event_count`
 
-- **Type :** entier. **Producteurs :** 5G, live, LTE.
-- Nombre d'events de cycle de vie (arrière-plan).
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Nombre d'events de cycle de vie (arrière-plan).
+- **Calcul :** Entier, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="correlation_status"></a>
-## `correlation_status`
+### 3.4.19 `correlation_status`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- Résultat de la corrélation de bout en bout.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Résultat de la corrélation de bout en bout.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="decode_completeness"></a>
-## `decode_completeness`
+### 3.4.20 `decode_completeness`
 
-- **Type :** objet. **Producteurs :** 5G, live, LTE.
-- `{decoded, partial, unresolved_fields}`. Le Web l'affiche en pourcentage.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** `{decoded, partial, unresolved_fields}`. Le Web l'affiche en pourcentage.
+- **Calcul :** Objet, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="state"></a>
-## `state`
+### 3.4.21 `state`
 
-- **Type :** texte. **Producteurs :** 5G, live, LTE.
-- ACTIVE_WITH_USER_PLANE, RELEASED, INCOMPLETE, HISTORICAL_CONTEXT ou UNKNOWN.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** ACTIVE_WITH_USER_PLANE, RELEASED, INCOMPLETE, HISTORICAL_CONTEXT ou UNKNOWN.
+- **Calcul :** Texte, publié par : 5G, live, LTE.
+- **Exemple :** `CLOSED`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="runtime_evidence"></a>
-## `runtime_evidence`
+### 3.4.22 `runtime_evidence`
 
-- **Type :** objet. **Producteurs :** live.
-- Contexte de capture en direct : époque observée, provenance, adresse UE, TEID, sens.
-- **Source :** `live_session_summary` (l. 6210).
+- **Définition :** Contexte de capture en direct : époque observée, provenance, adresse UE, TEID, sens.
+- **Calcul :** Objet, publié par : live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `live_session_summary` (`lib.rs:6348`)*
 
 <a id="identities"></a>
-## `identities`
+### 3.4.23 `identities`
 
-- **Type :** objet. **Producteurs :** 5G, live, LTE.
-- Résumé des identités, en pseudonymes (SUPI, GUTI, TMSI, IMEI).
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210), `lte_session_summary` (l. 6329).
+- **Définition :** Résumé des identités, en pseudonymes (SUPI, GUTI, TMSI, IMEI).
+- **Calcul :** Objet, publié par : 5G, live, LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`), `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="subscriber_session_count"></a>
-## `subscriber_session_count`
+### 3.4.24 `subscriber_session_count`
 
-- **Type :** entier. **Producteurs :** 5G, live.
-- Nombre de sessions du même abonné.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210).
+- **Définition :** Nombre de sessions du même abonné.
+- **Calcul :** Entier, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`)*
 
 <a id="previous_session_id"></a>
-## `previous_session_id`
+### 3.4.25 `previous_session_id`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Session précédente du même abonné.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210).
+- **Définition :** Session précédente du même abonné.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`)*
 
 <a id="next_session_id"></a>
-## `next_session_id`
+### 3.4.26 `next_session_id`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Session suivante du même abonné.
-- **Source :** `session_summary` (l. 6083), `live_session_summary` (l. 6210).
+- **Définition :** Session suivante du même abonné.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_summary` (`lib.rs:6221`), `live_session_summary` (`lib.rs:6348`)*
 
 <a id="cell"></a>
-## `cell`
+### 3.4.27 `cell`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Dernière cellule NR vue (NCI, ULI).
-- **Source :** `add_session_cell` (l. 5882-5887).
+- **Définition :** Dernière cellule NR vue (NCI, ULI).
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_cell` (`lib.rs:6016`)*
 
 <a id="cell_scope"></a>
-## `cell_scope`
+### 3.4.28 `cell_scope`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Portée de `cell` : `last_seen`.
-- **Source :** `add_session_cell` (l. 5882-5887).
+- **Définition :** Portée de `cell` : `last_seen`.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_cell` (`lib.rs:6016`)*
 
 <a id="result"></a>
-## `result`
+### 3.4.29 `result`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- FAILURE si un échec est observé, sinon NO_FAILURE_OBSERVED.
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** FAILURE si un échec est observé, sinon NO_FAILURE_OBSERVED.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `SUCCESS`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="failure_causes"></a>
-## `failure_causes`
+### 3.4.30 `failure_causes`
 
-- **Type :** liste. **Producteurs :** 5G, live.
-- Causes d'échec, en `{domain, value}`. Les fins normales n'y sont pas.
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** Causes d'échec, en `{domain, value}`. Les fins normales n'y sont pas.
+- **Calcul :** Liste, publié par : 5G, live.
+- **Exemple :** `[{"domain": "5GMM", "value": "7"}]`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="failure_step"></a>
-## `failure_step`
+### 3.4.31 `failure_step`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Première procédure en échec.
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** Première procédure en échec.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="session_type"></a>
-## `session_type`
+### 3.4.32 `session_type`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- DATA si une session PDU est vue, sinon SIGNALLING.
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** DATA si une session PDU est vue, sinon SIGNALLING.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `DATA`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="tac"></a>
-## `tac`
+### 3.4.33 `tac`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- TAC de la dernière ULI.
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** TAC de la dernière ULI.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `000001`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="dnn"></a>
-## `dnn`
+### 3.4.34 `dnn`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Dernier DNN vu (NAS).
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** Dernier DNN vu (NAS).
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `internet`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="qfi"></a>
-## `qfi`
+### 3.4.35 `qfi`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Dernier QFI vu (GTP-U).
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** Dernier QFI vu (GTP-U).
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `1`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="registration_setup_ms"></a>
-## `registration_setup_ms`
+### 3.4.36 `registration_setup_ms`
 
-- **Type :** entier. **Producteurs :** 5G, live.
-- Délai de Registration Request à Registration Accept.
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** Délai de Registration Request à Registration Accept.
+- **Calcul :** Entier, publié par : 5G, live.
+- **Exemple :** `40`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="pdu_setup_ms"></a>
-## `pdu_setup_ms`
+### 3.4.37 `pdu_setup_ms`
 
-- **Type :** entier. **Producteurs :** 5G, live.
-- Délai de PDU Session Establishment Request à Accept.
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** Délai de PDU Session Establishment Request à Accept.
+- **Calcul :** Entier, publié par : 5G, live.
+- **Exemple :** `120`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="interface_events"></a>
-## `interface_events`
+### 3.4.38 `interface_events`
 
-- **Type :** liste. **Producteurs :** 5G, live.
-- Nombre d'events par interface.
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** Nombre d'events par interface.
+- **Calcul :** Liste, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="traffic"></a>
-## `traffic`
+### 3.4.39 `traffic`
 
-- **Type :** liste. **Producteurs :** 5G, live.
-- Trafic N6 par catégorie (octets montants et descendants, flux).
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** Trafic N6 par catégorie (octets montants et descendants, flux).
+- **Calcul :** Liste, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="traffic_main"></a>
-## `traffic_main`
+### 3.4.40 `traffic_main`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Catégorie de trafic principale, déduite des ports.
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** Catégorie de trafic principale, déduite des ports.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `Web (TLS)`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="app_main"></a>
-## `app_main`
+### 3.4.41 `app_main`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Application principale, déduite du SNI ou du DNS.
-- **Source :** `add_session_xdr` (l. 5775-5823).
+- **Définition :** Application principale, déduite du SNI ou du DNS.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `Video`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_xdr` (`lib.rs:5905`)*
 
 <a id="app_categories"></a>
-## `app_categories`
+### 3.4.41.1 `app_categories`
 
-- **Type :** liste. **Producteurs :** 5G, live. **Depuis l'Analyzer 2.67.0.**
-- Catégories d'application vues dans la session (`app_category` des flux `N6-FLOW`, table version 2), triées par nom et sans doublon. Absente si aucun flux n'est classé.
-- **Source :** `session_traffic` et `add_session_xdr` (`lib.rs`).
+- **Définition :** catégories d'usage vues dans les flux de la session.
+- **Calcul :** liste, publiée par : 5G, live. Triée par nom, sans doublon. Voir [7. Classification](classification.md).
+- **Exemple :** `["Video", "Web"]`
+- **Limites :** absente quand aucun flux n'est classé ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_traffic` et `add_session_xdr` (`apps/api/src/lib.rs`)*
 
 <a id="user_plane_packets"></a>
-## `user_plane_packets`
+### 3.4.42 `user_plane_packets`
 
-- **Type :** entier. **Producteurs :** LTE.
-- Nombre de paquets du plan utilisateur LTE.
-- **Source :** `lte_session_summary` (l. 6329).
+- **Définition :** Nombre de paquets du plan utilisateur LTE.
+- **Calcul :** Entier, publié par : LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="limitations"></a>
-## `limitations`
+### 3.4.43 `limitations`
 
-- **Type :** liste. **Producteurs :** LTE.
-- Limites déclarées de la preuve LTE.
-- **Source :** `lte_session_summary` (l. 6329).
+- **Définition :** Limites déclarées de la preuve LTE.
+- **Calcul :** Liste, publié par : LTE.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `lte_session_summary` (`lib.rs:6467`)*
 
 <a id="core_type"></a>
-## `core_type`
+### 3.4.44 `core_type`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- « 5GC » si du NGAP est vu ; « EPC » si du S1AP ou du GTPv2-C est vu.
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** « 5GC » si du NGAP est vu ; « EPC » si du S1AP ou du GTPv2-C est vu.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `5GC`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="amf_id"></a>
-## `amf_id`
+### 3.4.45 `amf_id`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Dernier GUAMI, au format `région/set/pointeur`.
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** Dernier GUAMI, au format `région/set/pointeur`.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="snssai"></a>
-## `snssai`
+### 3.4.46 `snssai`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- S-NSSAI vue dans le NAS : `sst` ou `sst-sd`.
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** S-NSSAI vue dans le NAS : `sst` ou `sst-sd`.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `1-000001`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="qos"></a>
-## `qos`
+### 3.4.47 `qos`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- `5QI=<n>` (NGAP), sinon `QCI=<n>` (S1AP).
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** `5QI=<n>` (NGAP), sinon `QCI=<n>` (S1AP).
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `9`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="apn"></a>
-## `apn`
+### 3.4.48 `apn`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- APN GTPv2-C.
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** APN GTPv2-C.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="ebi"></a>
-## `ebi`
+### 3.4.49 `ebi`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- EBI GTPv2-C.
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** EBI GTPv2-C.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="pdu_session_type"></a>
-## `pdu_session_type`
+### 3.4.50 `pdu_session_type`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Type de PDU dans le NAS : IPv4, IPv6, IPv4v6, Unstructured ou Ethernet.
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** Type de PDU dans le NAS : IPv4, IPv6, IPv4v6, Unstructured ou Ethernet.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `IPv4`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="registration_type"></a>
-## `registration_type`
+### 3.4.51 `registration_type`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Premier type de registration 5GS, sinon type d'attach EPS.
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** Premier type de registration 5GS, sinon type d'attach EPS.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `initial`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="cell_first"></a>
-## `cell_first`
+### 3.4.52 `cell_first`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Première cellule NR vue (`cell` garde la dernière).
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** Première cellule NR vue (`cell` garde la dernière).
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** —
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="cell_plmn"></a>
-## `cell_plmn`
+### 3.4.53 `cell_plmn`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- PLMN de la dernière ULI, au format `mcc-mnc`.
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** PLMN de la dernière ULI, au format `mcc-mnc`.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `001-01`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="handover_count"></a>
-## `handover_count`
+### 3.4.54 `handover_count`
 
-- **Type :** entier. **Producteurs :** 5G, live.
-- Nombre de HandoverNotify et de PathSwitchRequest vus. Absent s'il n'y en a aucun.
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** Nombre de HandoverNotify et de PathSwitchRequest vus. Absent s'il n'y en a aucun.
+- **Calcul :** Entier, publié par : 5G, live.
+- **Exemple :** `2`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="release_cause"></a>
-## `release_cause`
+### 3.4.55 `release_cause`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- **Dernière** cause vue dans la session, échec ou fin normale, au format `domaine:valeur`.
-- **Source :** `add_session_investigation` (l. 5974-6081) ; `session_last_cause`, `session_filters.rs`. Ajoutée en 2.60.0.
+- **Définition :** **Dernière** cause vue dans la session, échec ou fin normale, au format `domaine:valeur`.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `NGAP:radioNetwork/user-inactivity`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`) ; `session_last_cause`, `session_filters.rs`.60.0*
 
 <a id="release_cause_kind"></a>
-## `release_cause_kind`
+### 3.4.56 `release_cause_kind`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- `normal` ou `failure`, selon la nature de `release_cause`.
-- **Source :** `add_session_investigation` (l. 5974-6081). Ajoutée en 2.60.0.
+- **Définition :** `normal` ou `failure`, selon la nature de `release_cause`.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `normal`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `add_session_investigation` (`lib.rs:6108`).60.0*
 
 <a id="release_cause_label"></a>
-## `release_cause_label`
+### 3.4.57 `release_cause_label`
 
-- **Type :** texte. **Producteurs :** 5G, live.
-- Le libellé 3GPP de `release_cause`, par exemple `radioNetwork · handover-desirable-for-radio-reason (16)` pour une cause S1AP publiée en `cause_aper=0x0200`. Absente si la valeur n'est pas dans une énumération connue.
-- **La valeur `release_cause` ne change pas** : filtres, critères et KPI la lisent telle quelle. Chaque entrée de `failure_causes` porte de même un `label`, et l'IE `Cause` de l'arbre servi aussi.
-- **Source :** `enumerations::cause_label`, appelée par `add_session_investigation`. Ajoutée en 2.66.0 (cœur OIRAN-POLARIS #14 7569649162 §2, décision C2).
+- **Définition :** Le libellé 3GPP de `release_cause`, par exemple `radioNetwork · handover-desirable-for-radio-reason (16)` pour une cause S1AP publiée en `cause_aper=0x0200`. Absente si la valeur n'est pas dans une énumération connue. **La valeur `release_cause` ne change pas** : filtres, critères et KPI la lisent telle quelle. Chaque entrée de `failure_causes` porte de même un `label`, et l'IE `Cause` de l'arbre servi aussi.
+- **Calcul :** Texte, publié par : 5G, live.
+- **Exemple :** `radioNetwork · user-inactivity (20)`
+- **Limites :** absente quand la valeur n'a pas été vue ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `enumerations::cause_label`, appelée par `add_session_investigation`.66.0*
 
 <a id="limites-connues"></a>
-## Limites connues
+## 3.5 Limites connues
 
-- **Corrigé en Analyzer 2.63.1 :** les 13 clés ajoutées en 2.60.0 (`core_type`, `amf_id`, `snssai`, `qos`, `apn`, `ebi`, `pdu_session_type`, `registration_type`, `cell_first`, `cell_plmn`, `handover_count`, `release_cause`, `release_cause_kind`) figurent dans `columns_catalog` (`session_catalog.rs`). `GET /sessions/catalog` les annonce et la projection `columns` les accepte. Une garde vérifie que chaque clé publiée sur une ligne y figure (`every_published_session_key_is_in_the_columns_catalog_2_63_1`).
-- **Colonnes du référentiel des cellules** (`city`, `plaque`, `dor`, `vendor`, `site_type`, `arcep_category`, `height`, `azimuth`) et **filtres par colonne** `col.<clé>` : prévus en Analyzer 2.60.2. Ils ne sont pas servis dans la version décrite.
+Les limites des colonnes sont regroupées au chapitre [10. Limites connues](limites.md#colonnes).

@@ -33624,6 +33624,27 @@ mod tests {
         }
     }
 
+    /// docs/polaris-v2 — chaque ancre figée (`docs/polaris/ancres-figees.txt`,
+    /// une ligne `<slug>#<ancre>`) existe encore dans la page servie : le Web
+    /// et les liens d'aide s'y appuient. Une ancre retirée ou renommée échoue ici.
+    #[test]
+    fn every_frozen_doc_anchor_still_exists_docs_v2() {
+        let frozen = include_str!("../../../docs/polaris/ancres-figees.txt");
+        let mut checked = 0usize;
+        let mut missing = Vec::new();
+        for line in frozen.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            let (slug, anchor) = line.split_once('#').expect("ancres-figees.txt: <slug>#<ancre>");
+            let page = polaris_docs::POLARIS_DOC_PAGES.iter().find(|(known, _, _)| *known == slug);
+            let present = page.is_some_and(|(_, _, markdown)| polaris_doc_anchors(markdown).contains(&anchor));
+            if !present {
+                missing.push(line.to_owned());
+            }
+            checked += 1;
+        }
+        assert!(checked >= 199, "ancres-figees.txt lists {checked} anchors");
+        assert!(missing.is_empty(), "frozen anchors missing: {missing:?}");
+    }
+
     /// 2.64.0 (remarque CLAUDE1 OIRAN-POLARIS #14 7567922700) — les pages
     /// de documentation sont servies sans nettoyage : aucune ne porte de
     /// littéral d'adresse IPv4 hors RFC 5737 dont le premier nombre vaut 10

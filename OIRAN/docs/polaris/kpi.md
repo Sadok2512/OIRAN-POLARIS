@@ -1,1053 +1,1302 @@
-# KPI
+# 6. KPI
 
-Cette page liste **tous les KPI du catalogue POLARIS** : formule, numérateur, dénominateur, référence, état de calcul et écart déclaré. Elle est **générée depuis la table du code**, sans liste écrite à la main.
+> Tous les KPI du catalogue POLARIS, avec leur définition et leur calcul.
+> Chaque fiche dit si la valeur est calculée, et pourquoi sinon.
+> La page est générée depuis la table du code : elle suit toujours la version servie.
 
-- **Version décrite :** celle de l'Analyzer qui sert cette page (`GET /api/v1/docs`, champ `analyzer_version`). Les lignes de code citées ont été relevées sur le commit `a13bc7e` (2.62.0).
-- **Source qui fait foi :** `OIRAN/apps/api/src/kpi_catalog.rs`, table `SECTIONS`. Chaque fiche cite la ligne de son entrée. Le catalogue est servi par `GET /api/v1/kpi/catalog`, et une série se demande par `GET /api/v1/kpi/series?kpi=<code>`.
-- **États** (`kpi_catalog.rs` l. 1-12) :
-  - **calculé** : servi par `/kpi/series`, depuis l'index de la génération ;
-  - **servi ailleurs** : la route et le champ sont nommés ;
-  - **non calculé** : calculable avec le décodé actuel, mais ouvert ;
-  - **non décodé** : le décodage manque.
-  
-  **Hors « calculé », la valeur est `null`, jamais 0.**
-- **Règles des procédures** sous-jacentes (ouverture, succès, échec, exclusions) : voir la page [Procédures](procedures.md).
+## 6.1 Lire une fiche
 
-## PLT — Santé sonde
+| Rubrique | Contenu |
+|---|---|
+| Définition | Ce que mesure le KPI. |
+| Calcul | Numérateur et dénominateur, ou la grandeur comptée ; l'état de calcul. |
+| Exemple | Une lecture de la valeur. |
+| Limites | L'écart connu entre la définition et le calcul servi. |
+| Référence 3GPP | La norme qui définit le KPI, ou « — ». |
+
+| État | Sens |
+|---|---|
+| calculé | Servi par `GET /api/v1/kpi/series?kpi=<code>`. |
+| servi ailleurs | Une autre route le donne ; elle est nommée. |
+| non calculé | Calculable avec le décodage actuel, mais pas encore servi. |
+| non décodé | Le décodage nécessaire manque. |
+
+Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et de fermeture des procédures sont au chapitre [5. Procédures](procedures.md). Les KPI APP sont expliqués au chapitre [7. Classification du trafic](classification.md). Les écarts connus sont regroupés au chapitre [10. Limites connues](limites.md).
+
+*Source : `OIRAN/apps/api/src/kpi_catalog.rs`, table `SECTIONS`.*
+
+## 6.2 PLT — Santé sonde
+
+| KPI | Nom | État |
+|---|---|---|
+| [PLT-001](#plt-probes-online) | Sondes en ligne | servi ailleurs |
+| [PLT-002](#plt-capture-throughput) | Débit capturé | non calculé |
+| [PLT-003](#plt-capture-pps) | Paquets capturés | non calculé |
+| [PLT-004](#plt-capture-drop-rate) | Taux de pertes de capture | non décodé |
+| [PLT-005](#plt-import-lag) | Retard d'import | servi ailleurs |
+| [PLT-006](#plt-segments-quarantined) | Segments en quarantaine | servi ailleurs |
+| [PLT-007](#plt-ingest-fail-rate) | Taux d'échec d'ingestion | servi ailleurs |
+| [PLT-008](#plt-decode-rate) | Taux de décodage | calculé |
+| [PLT-009](#plt-unknown-traffic-share) | Part de trafic inconnu | non calculé |
+| [PLT-010](#plt-import-stock) | Stock d'import | servi ailleurs |
+| [PLT-011](#plt-disk-headroom) | Marge disque | servi ailleurs |
+| [PLT-012](#plt-last-ue-event) | Dernier événement UE | servi ailleurs |
+| [PLT-013](#plt-api-latency-p95) | Latence API p95 | servi ailleurs |
 
 <a id="plt-probes-online"></a>
-### PLT-001 · Sondes en ligne (`PLT_PROBES_ONLINE`)
+### 6.2.1 PLT-001 · Sondes en ligne
 
-- **Définition :** Sondes actives / sondes déclarées
-- **Numérateur :** sondes actives ; **dénominateur :** sondes déclarées
-- **Référence :** —
-- **État :** servi ailleurs — /api/v1/metrics probes_online, probes_total
-- **Source :** `kpi_catalog.rs` l. 102
+- **Définition :** Sondes actives / sondes déclarées.
+- **Calcul :** Numérateur : sondes actives ; dénominateur : sondes déclarées. État : **servi ailleurs** — /api/v1/metrics probes_online, probes_total.
+- **Exemple :** Lire le champ indiqué sur la route citée ci-dessus.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:102`*
 
 <a id="plt-capture-throughput"></a>
-### PLT-002 · Débit capturé (`PLT_CAPTURE_THROUGHPUT`)
+### 6.2.2 PLT-002 · Débit capturé
 
-- **Définition :** bit/s capturés par interface
-- **Numérateur :** bit/s capturés (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** non calculé (ouvert) — octets par interface non publiés par la sonde ; débit global sur /api/v1/metrics bitrate_bps
-- **Source :** `kpi_catalog.rs` l. 103
+- **Définition :** Bit/s capturés par interface.
+- **Calcul :** Bit/s capturés (compte, durée ou répartition, sans dénominateur). État : **non calculé**.
+- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
+- **Limites :** Octets par interface non publiés par la sonde ; débit global sur /api/v1/metrics bitrate_bps. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:103`*
 
 <a id="plt-capture-pps"></a>
-### PLT-003 · Paquets capturés (`PLT_CAPTURE_PPS`)
+### 6.2.3 PLT-003 · Paquets capturés
 
-- **Définition :** Paquets/s par interface
-- **Numérateur :** paquets/s capturés (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** non calculé (ouvert) — paquets par interface non publiés par la sonde ; global sur /api/v1/metrics packet_rate_pps
-- **Source :** `kpi_catalog.rs` l. 104
+- **Définition :** Paquets/s par interface.
+- **Calcul :** Paquets/s capturés (compte, durée ou répartition, sans dénominateur). État : **non calculé**.
+- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
+- **Limites :** Paquets par interface non publiés par la sonde ; global sur /api/v1/metrics packet_rate_pps. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:104`*
 
 <a id="plt-capture-drop-rate"></a>
-### PLT-004 · Taux de pertes de capture (`PLT_CAPTURE_DROP_RATE`)
+### 6.2.4 PLT-004 · Taux de pertes de capture
 
-- **Définition :** Paquets perdus / reçus
-- **Numérateur :** paquets perdus ; **dénominateur :** paquets reçus
-- **Référence :** —
-- **État :** non décodé — pertes de capture par interface non mesurées
-- **Source :** `kpi_catalog.rs` l. 105
+- **Définition :** Paquets perdus / reçus.
+- **Calcul :** Numérateur : paquets perdus ; dénominateur : paquets reçus. État : **non décodé**.
+- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
+- **Limites :** Pertes de capture par interface non mesurées. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:105`*
 
 <a id="plt-import-lag"></a>
-### PLT-005 · Retard d'import (`PLT_IMPORT_LAG`)
+### 6.2.5 PLT-005 · Retard d'import
 
 - **Définition :** Maintenant − dernier segment publié (s)
-- **Numérateur :** maintenant − dernier segment publié (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** servi ailleurs — /api/v1/metrics last_ingested_epoch_ms
-- **Source :** `kpi_catalog.rs` l. 106
+- **Calcul :** Maintenant − dernier segment publié (compte, durée ou répartition, sans dénominateur). État : **servi ailleurs** — /api/v1/metrics last_ingested_epoch_ms.
+- **Exemple :** Lire le champ indiqué sur la route citée ci-dessus.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:106`*
 
 <a id="plt-segments-quarantined"></a>
-### PLT-006 · Segments en quarantaine (`PLT_SEGMENTS_QUARANTINED`)
+### 6.2.6 PLT-006 · Segments en quarantaine
 
-- **Définition :** Segments exclus de l'ingestion
-- **Numérateur :** segments en quarantaine (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** servi ailleurs — /api/v1/metrics quarantined_segments
-- **Source :** `kpi_catalog.rs` l. 107
+- **Définition :** Segments exclus de l'ingestion.
+- **Calcul :** Segments en quarantaine (compte, durée ou répartition, sans dénominateur). État : **servi ailleurs** — /api/v1/metrics quarantined_segments.
+- **Exemple :** Lire le champ indiqué sur la route citée ci-dessus.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:107`*
 
 <a id="plt-ingest-fail-rate"></a>
-### PLT-007 · Taux d'échec d'ingestion (`PLT_INGEST_FAIL_RATE`)
+### 6.2.7 PLT-007 · Taux d'échec d'ingestion
 
-- **Définition :** Segments en échec / segments clos
-- **Numérateur :** segments en échec ; **dénominateur :** segments clos
-- **Référence :** —
-- **État :** servi ailleurs — /api/v1/metrics ingestion_failures, segments_ingested
-- **Écart déclaré :** servis en comptes ; le ratio se lit ingestion_failures / segments_ingested
-- **Source :** `kpi_catalog.rs` l. 108
+- **Définition :** Segments en échec / segments clos.
+- **Calcul :** Numérateur : segments en échec ; dénominateur : segments clos. État : **servi ailleurs** — /api/v1/metrics ingestion_failures, segments_ingested.
+- **Exemple :** Lire le champ indiqué sur la route citée ci-dessus.
+- **Limites :** Servis en comptes ; le ratio se lit ingestion_failures / segments_ingested.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:108`*
 
 <a id="plt-decode-rate"></a>
-### PLT-008 · Taux de décodage (`PLT_DECODE_RATE`)
+### 6.2.8 PLT-008 · Taux de décodage
 
-- **Définition :** Messages décodés / vus, par protocole
-- **Numérateur :** messages décodés ; **dénominateur :** messages vus
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.decode.success_ratio`
-- **Écart déclaré :** events publiés DECODED / events publiés, pas les trames vues par la sonde
-- **Source :** `kpi_catalog.rs` l. 109
+- **Définition :** Messages décodés / vus, par protocole.
+- **Calcul :** Numérateur : messages décodés ; dénominateur : messages vus. État : **calculé**, code `PLT_DECODE_RATE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Events publiés DECODED / events publiés, pas les trames vues par la sonde.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:109`*
 
 <a id="plt-unknown-traffic-share"></a>
-### PLT-009 · Part de trafic inconnu (`PLT_UNKNOWN_TRAFFIC_SHARE`)
+### 6.2.9 PLT-009 · Part de trafic inconnu
 
-- **Définition :** Trames non classées / total
-- **Numérateur :** trames non classées ; **dénominateur :** trames
-- **Référence :** —
-- **État :** non calculé (ouvert) — trames non classées non comptées par la sonde (decode_reports ne les porte pas)
-- **Source :** `kpi_catalog.rs` l. 110
+- **Définition :** Trames non classées / total.
+- **Calcul :** Numérateur : trames non classées ; dénominateur : trames. État : **non calculé**.
+- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
+- **Limites :** Trames non classées non comptées par la sonde (decode_reports ne les porte pas) Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:110`*
 
 <a id="plt-import-stock"></a>
-### PLT-010 · Stock d'import (`PLT_IMPORT_STOCK`)
+### 6.2.10 PLT-010 · Stock d'import
 
-- **Définition :** capture_owned_bytes (Gio)
-- **Numérateur :** octets possédés par l'import (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** servi ailleurs — /api/v1/metrics capture_owned_bytes
-- **Source :** `kpi_catalog.rs` l. 111
+- **Définition :** Capture_owned_bytes (Gio)
+- **Calcul :** Octets possédés par l'import (compte, durée ou répartition, sans dénominateur). État : **servi ailleurs** — /api/v1/metrics capture_owned_bytes.
+- **Exemple :** Lire le champ indiqué sur la route citée ci-dessus.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:111`*
 
 <a id="plt-disk-headroom"></a>
-### PLT-011 · Marge disque (`PLT_DISK_HEADROOM`)
+### 6.2.11 PLT-011 · Marge disque
 
 - **Définition :** Espace libre partition de capture (%)
-- **Numérateur :** espace libre ; **dénominateur :** taille de la partition
-- **Référence :** —
-- **État :** servi ailleurs — /api/v1/metrics disk.usage_percent
-- **Écart déclaré :** partition du stockage de l'Analyzer (marge = 100 − usage_percent), à confirmer comme partition de capture
-- **Source :** `kpi_catalog.rs` l. 112
+- **Calcul :** Numérateur : espace libre ; dénominateur : taille de la partition. État : **servi ailleurs** — /api/v1/metrics disk.usage_percent.
+- **Exemple :** Lire le champ indiqué sur la route citée ci-dessus.
+- **Limites :** Partition du stockage de l'Analyzer (marge = 100 − usage_percent), à confirmer comme partition de capture.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:112`*
 
 <a id="plt-last-ue-event"></a>
-### PLT-012 · Dernier événement UE (`PLT_LAST_UE_EVENT`)
+### 6.2.12 PLT-012 · Dernier événement UE
 
-- **Définition :** last_ue_event_at
-- **Numérateur :** horodatage du dernier event UE (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** servi ailleurs — /api/v1/health last_ue_event_ns, last_ue_event_at
-- **Source :** `kpi_catalog.rs` l. 113
+- **Définition :** Last_ue_event_at.
+- **Calcul :** Horodatage du dernier event UE (compte, durée ou répartition, sans dénominateur). État : **servi ailleurs** — /api/v1/health last_ue_event_ns, last_ue_event_at.
+- **Exemple :** Lire le champ indiqué sur la route citée ci-dessus.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:113`*
 
 <a id="plt-api-latency-p95"></a>
-### PLT-013 · Latence API p95 (`PLT_API_LATENCY_P95`)
+### 6.2.13 PLT-013 · Latence API p95
 
-- **Définition :** p95 /sessions et /sessions/filter (ms)
-- **Numérateur :** p95 de la durée de requête (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** servi ailleurs — /api/v1/metrics session_routes.sessions.p95_ms, session_routes.sessions_filter.p95_ms (Operator)
-- **Écart déclaré :** p95 au rang le plus proche sur les 1 000 dernières requêtes mesurées de chaque route, depuis le démarrage du service
-- **Source :** `kpi_catalog.rs` l. 114
+- **Définition :** P95 /sessions et /sessions/filter (ms)
+- **Calcul :** P95 de la durée de requête (compte, durée ou répartition, sans dénominateur). État : **servi ailleurs** — /api/v1/metrics session_routes.sessions.p95_ms, session_routes.sessions_filter.p95_ms (Operator).
+- **Exemple :** Lire le champ indiqué sur la route citée ci-dessus.
+- **Limites :** P95 au rang le plus proche sur les 1 000 dernières requêtes mesurées de chaque route, depuis le démarrage du service.
+- **Référence 3GPP :** —
 
-## GLB — Global
+*Source : `kpi_catalog.rs:114`*
+
+## 6.3 GLB — Global
+
+| KPI | Nom | État |
+|---|---|---|
+| [GLB-001](#glb-total-sessions) | Sessions totales | calculé |
+| [GLB-002](#glb-distinct-ue) | UE distincts | calculé |
+| [GLB-003](#glb-session-sr) | Taux de succès des sessions | calculé |
+| [GLB-004](#glb-session-dr) | Taux de coupure global | calculé |
+| [GLB-005](#glb-rat-share) | Répartition technologie | calculé |
+| [GLB-006](#glb-session-duration-avg) | Durée moyenne de session | calculé |
+| [GLB-007](#glb-top-failure-causes) | Top causes d'échec | calculé |
+| [GLB-008](#glb-data-drop-rate) | Data Drop Rate | calculé |
 
 <a id="glb-total-sessions"></a>
-### GLB-001 · Sessions totales (`GLB_TOTAL_SESSIONS`)
+### 6.3.1 GLB-001 · Sessions totales
 
-- **Définition :** Nombre de sessions, toutes technologies
-- **Numérateur :** sessions, à leur premier event (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 28.554 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.sessions.total`
-- **Source :** `kpi_catalog.rs` l. 121
+- **Définition :** Nombre de sessions, toutes technologies.
+- **Calcul :** Sessions, à leur premier event (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `GLB_TOTAL_SESSIONS`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** TS 28.554 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:121`*
 
 <a id="glb-distinct-ue"></a>
-### GLB-002 · UE distincts (`GLB_DISTINCT_UE`)
+### 6.3.2 GLB-002 · UE distincts
 
-- **Définition :** IMSI pseudonymisés distincts
-- **Numérateur :** pseudonymes IMSI distincts (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 28.554 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.sessions.distinct_ue`
-- **Écart déclaré :** pseudonymes d'abonné (IE subscriber_pseudonym, imsi_pseudonym) distincts des sessions qui commencent dans la tranche ; un UE vu en 4G et en 5G sous deux pseudonymes compte deux fois
-- **Source :** `kpi_catalog.rs` l. 122
+- **Définition :** IMSI pseudonymisés distincts.
+- **Calcul :** Pseudonymes IMSI distincts (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `GLB_DISTINCT_UE`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Pseudonymes d'abonné (IE subscriber_pseudonym, imsi_pseudonym) distincts des sessions qui commencent dans la tranche ; un UE vu en 4G et en 5G sous deux pseudonymes compte deux fois.
+- **Référence 3GPP :** TS 28.554 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:122`*
 
 <a id="glb-session-sr"></a>
-### GLB-003 · Taux de succès des sessions (`GLB_SESSION_SR`)
+### 6.3.3 GLB-003 · Taux de succès des sessions
 
-- **Définition :** Sessions réussies / sessions fermées
-- **Numérateur :** sessions sans échec ; **dénominateur :** sessions
-- **Référence :** TS 28.554 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.sessions.success_ratio`
-- **Écart déclaré :** dénominateur = toutes les sessions de la tranche (une session ouverte n'est pas distinguée d'une session fermée)
-- **Source :** `kpi_catalog.rs` l. 123
+- **Définition :** Sessions réussies / sessions fermées.
+- **Calcul :** Numérateur : sessions sans échec ; dénominateur : sessions. État : **calculé**, code `GLB_SESSION_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Dénominateur = toutes les sessions de la tranche (une session ouverte n'est pas distinguée d'une session fermée)
+- **Référence 3GPP :** TS 28.554 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:123`*
 
 <a id="glb-session-dr"></a>
-### GLB-004 · Taux de coupure global (`GLB_SESSION_DR`)
+### 6.3.4 GLB-004 · Taux de coupure global
 
 - **Définition :** Anormales / (normales + anormales)
-- **Numérateur :** fins anormales ; **dénominateur :** fins normales + anormales
-- **Référence :** TS 28.554 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.release.global.drop_ratio`
-- **Écart déclaré :** fins d'appel classées par leur statut SIP final (486, 487 normales ; 408, 5xx anormales réseau) ; un BYE est une fin normale (en-tête Reason Q.850 non publié) ; bearers de données : tous
-- **Source :** `kpi_catalog.rs` l. 124
+- **Calcul :** Numérateur : fins anormales ; dénominateur : fins normales + anormales. État : **calculé**, code `GLB_SESSION_DR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Fins d'appel classées par leur statut SIP final (486, 487 normales ; 408, 5xx anormales réseau) ; un BYE est une fin normale (en-tête Reason Q.850 non publié) ; bearers de données : tous.
+- **Référence 3GPP :** TS 28.554 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:124`*
 
 <a id="glb-rat-share"></a>
-### GLB-005 · Répartition technologie (`GLB_RAT_SHARE`)
+### 6.3.5 GLB-005 · Répartition technologie
 
-- **Définition :** Part 4G / 5G SA / 5G NSA
-- **Numérateur :** sessions par technologie ; **dénominateur :** sessions
-- **Référence :** TS 28.554 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.sessions.rat_share`
-- **Écart déclaré :** technologie = interfaces portées (S1-MME → LTE, N2 → NR SA, les deux → lte_and_nr) ; 5G NSA non séparable de LTE
-- **Source :** `kpi_catalog.rs` l. 125
+- **Définition :** Part 4G / 5G SA / 5G NSA.
+- **Calcul :** Numérateur : sessions par technologie ; dénominateur : sessions. État : **calculé**, code `GLB_RAT_SHARE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Technologie = interfaces portées (S1-MME → LTE, N2 → NR SA, les deux → lte_and_nr) ; 5G NSA non séparable de LTE.
+- **Référence 3GPP :** TS 28.554 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:125`*
 
 <a id="glb-session-duration-avg"></a>
-### GLB-006 · Durée moyenne de session (`GLB_SESSION_DURATION_AVG`)
+### 6.3.6 GLB-006 · Durée moyenne de session
 
 - **Définition :** Moyenne fin − début (s)
-- **Numérateur :** Σ (dernier event − premier event) ; **dénominateur :** sessions
-- **Référence :** TS 28.554 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.sessions.duration_s`
-- **Écart déclaré :** bornes = premier et dernier event publié de la session
-- **Source :** `kpi_catalog.rs` l. 126
+- **Calcul :** Numérateur : Σ (dernier event − premier event) ; dénominateur : sessions. État : **calculé**, code `GLB_SESSION_DURATION_AVG`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Bornes = premier et dernier event publié de la session.
+- **Référence 3GPP :** TS 28.554 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:126`*
 
 <a id="glb-top-failure-causes"></a>
-### GLB-007 · Top causes d'échec (`GLB_TOP_FAILURE_CAUSES`)
+### 6.3.7 GLB-007 · Top causes d'échec
 
-- **Définition :** 10 causes d'échec les plus fréquentes
-- **Numérateur :** sessions par cause d'échec (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 28.554 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.causes.top`
-- **Source :** `kpi_catalog.rs` l. 127
+- **Définition :** 10 causes d'échec les plus fréquentes.
+- **Calcul :** Sessions par cause d'échec (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `GLB_TOP_FAILURE_CAUSES`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** TS 28.554 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:127`*
 
 <a id="glb-data-drop-rate"></a>
-### GLB-008 · Data Drop Rate (`GLB_DATA_DROP_RATE`)
+### 6.3.8 GLB-008 · Data Drop Rate
 
-- **Définition :** Sessions data (PDU 5G + E-RAB LTE par défaut) libérées en classe anormale / (normales + anormales). Mobilité, refus, administratif exclus
-- **Numérateur :** bearers libérés en classe anormale (radio + réseau) ; **dénominateur :** bearers libérés en classe normale ou anormale
-- **Référence :** TS 28.554 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.release.data.drop_ratio`
-- **Écart déclaré :** 5G : PDU sessions IMS (5QI 1, 2 ou 5) exclues ; LTE : E-RAB IMS (QCI 1, 2 ou 5, decoder-s1ap 0.3.4) exclus, sauf un E-RAB GBR (QCI 1, 2) dont la liste n'est pas décodée ; une E-RAB Release Indication compte comme un E-RAB de données
-- **Source :** `kpi_catalog.rs` l. 128
+- **Définition :** Sessions data (PDU 5G + E-RAB LTE par défaut) libérées en classe anormale / (normales + anormales). Mobilité, refus, administratif exclus.
+- **Calcul :** Numérateur : bearers libérés en classe anormale (radio + réseau) ; dénominateur : bearers libérés en classe normale ou anormale. État : **calculé**, code `GLB_DATA_DROP_RATE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** 5G : PDU sessions IMS (5QI 1, 2 ou 5) exclues ; LTE : E-RAB IMS (QCI 1, 2 ou 5) exclus, sauf un E-RAB GBR (QCI 1, 2) dont la liste n'est pas décodée ; une E-RAB Release Indication compte comme un E-RAB de données.
+- **Référence 3GPP :** TS 28.554 (§ à confirmer au texte)
 
-## LTE — LTE
+*Source : `kpi_catalog.rs:128`*
+
+## 6.4 LTE — LTE
+
+| KPI | Nom | État |
+|---|---|---|
+| [LTE-001](#lte-total-sessions) | Sessions LTE totales | calculé |
+| [LTE-002](#lte-attach-sr) | Taux de succès Attach | calculé |
+| [LTE-003](#lte-tau-sr) | Taux de succès TAU | calculé |
+| [LTE-004](#lte-service-req-sr) | Taux de succès Service Request | calculé |
+| [LTE-005](#lte-ics-sr) | Taux de succès Initial Context Setup | calculé |
+| [LTE-006](#lte-erab-setup-sr) | Taux de succès établissement E-RAB | calculé |
+| [LTE-007](#lte-erab-dr) | Taux de coupure E-RAB | calculé |
+| [LTE-008](#lte-s1-ho-sr) | Taux de succès handover S1 | calculé |
+| [LTE-009](#lte-create-session-sr) | Taux de succès Create Session | calculé |
+| [LTE-010](#lte-auth-sr) | Taux de succès authentification | calculé |
+| [LTE-011](#lte-attach-t) | Temps d'Attach | calculé |
+| [LTE-012](#lte-ue-ctx-release-by-cause) | Libérations par cause | calculé |
+| [LTE-013](#lte-data-drop-rate) | Data Drop Rate LTE | calculé |
 
 <a id="lte-total-sessions"></a>
-### LTE-001 · Sessions LTE totales (`LTE_TOTAL_SESSIONS`)
+### 6.4.1 LTE-001 · Sessions LTE totales
 
-- **Définition :** Nombre de sessions LTE
-- **Numérateur :** sessions portant l'interface S1-MME (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.sessions.lte.total`
-- **Écart déclaré :** session LTE = session portant l'interface S1-MME
-- **Source :** `kpi_catalog.rs` l. 135
+- **Définition :** Nombre de sessions LTE.
+- **Calcul :** Sessions portant l'interface S1-MME (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `LTE_TOTAL_SESSIONS`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Session LTE = session portant l'interface S1-MME.
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:135`*
 
 <a id="lte-attach-sr"></a>
-### LTE-002 · Taux de succès Attach (`LTE_ATTACH_SR`)
+### 6.4.2 LTE-002 · Taux de succès Attach
 
-- **Définition :** Attach Accept / Attach Request
-- **Numérateur :** Attach Accept ; **dénominateur :** Attach Request
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.attach.success_ratio`
-- **Écart déclaré :** succès lu sur la S1AP InitialContextSetupResponse : l'Attach Accept part chiffré ; échec = Attach Reject
-- **Source :** `kpi_catalog.rs` l. 136
+- **Définition :** Attach Accept / Attach Request.
+- **Calcul :** Numérateur : Attach Accept ; dénominateur : Attach Request. État : **calculé**, code `LTE_ATTACH_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Succès lu sur la S1AP InitialContextSetupResponse : l'Attach Accept part chiffré ; échec = Attach Reject.
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:136`*
 
 <a id="lte-tau-sr"></a>
-### LTE-003 · Taux de succès TAU (`LTE_TAU_SR`)
+### 6.4.3 LTE-003 · Taux de succès TAU
 
-- **Définition :** TAU Accept / TAU Request
-- **Numérateur :** TAU Accept ; **dénominateur :** TAU Request
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.tau.success_ratio`
-- **Écart déclaré :** un TAU Accept chiffré n'est pas lu : la tentative reste en attente, hors dénominateur
-- **Source :** `kpi_catalog.rs` l. 137
+- **Définition :** TAU Accept / TAU Request.
+- **Calcul :** Numérateur : TAU Accept ; dénominateur : TAU Request. État : **calculé**, code `LTE_TAU_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Un TAU Accept chiffré n'est pas lu : la tentative reste en attente, hors dénominateur.
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:137`*
 
 <a id="lte-service-req-sr"></a>
-### LTE-004 · Taux de succès Service Request (`LTE_SERVICE_REQ_SR`)
+### 6.4.4 LTE-004 · Taux de succès Service Request
 
-- **Définition :** Contexte établi / Service Request
-- **Numérateur :** contextes établis ; **dénominateur :** Service Request
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.service_request.lte.success_ratio`
-- **Écart déclaré :** 2.46.0 : « EPS Service Request » court (corps publié par decoder-nas) ou Extended Service Request ; succès = S1AP InitialContextSetupResponse, échec = Service Reject EPS (avant decoder-nas 0.4.5 : « EPS Service Request » sans corps)
-- **Source :** `kpi_catalog.rs` l. 138
+- **Définition :** Contexte établi / Service Request.
+- **Calcul :** Numérateur : contextes établis ; dénominateur : Service Request. État : **calculé**, code `LTE_SERVICE_REQ_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** « EPS Service Request » court (corps publié par decoder-nas) ou Extended Service Request ; succès = S1AP InitialContextSetupResponse, échec = Service Reject EPS (avant « EPS Service Request » sans corps)
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:138`*
 
 <a id="lte-ics-sr"></a>
-### LTE-005 · Taux de succès Initial Context Setup (`LTE_ICS_SR`)
+### 6.4.5 LTE-005 · Taux de succès Initial Context Setup
 
-- **Définition :** ICS Response / ICS Request
-- **Numérateur :** S1AP InitialContextSetupResponse ; **dénominateur :** S1AP InitialContextSetupRequest fermées
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.erab.ics.success_ratio`
-- **Écart déclaré :** liste d'échec de la réponse non lue : une réponse compte en succès
-- **Source :** `kpi_catalog.rs` l. 139
+- **Définition :** ICS Response / ICS Request.
+- **Calcul :** Numérateur : S1AP InitialContextSetupResponse ; dénominateur : S1AP InitialContextSetupRequest fermées. État : **calculé**, code `LTE_ICS_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Liste d'échec de la réponse non lue : une réponse compte en succès.
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:139`*
 
 <a id="lte-erab-setup-sr"></a>
-### LTE-006 · Taux de succès établissement E-RAB (`LTE_ERAB_SETUP_SR`)
+### 6.4.6 LTE-006 · Taux de succès établissement E-RAB
 
-- **Définition :** E-RAB établis / demandés
-- **Numérateur :** E-RABSetupResponse ; **dénominateur :** E-RABSetupRequest fermées
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.erab.add.success_ratio`
-- **Écart déclaré :** liste d'échec de la réponse non lue : une réponse compte en succès
-- **Source :** `kpi_catalog.rs` l. 140
+- **Définition :** E-RAB établis / demandés.
+- **Calcul :** Numérateur : E-RABSetupResponse ; dénominateur : E-RABSetupRequest fermées. État : **calculé**, code `LTE_ERAB_SETUP_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Liste d'échec de la réponse non lue : une réponse compte en succès.
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:140`*
 
 <a id="lte-erab-dr"></a>
-### LTE-007 · Taux de coupure E-RAB (`LTE_ERAB_DR`)
+### 6.4.7 LTE-007 · Taux de coupure E-RAB
 
 - **Définition :** Libérations E-RAB anormales / (normales + anormales)
-- **Numérateur :** E-RAB libérés en classe anormale (radio + réseau) ; **dénominateur :** E-RAB libérés en classe normale ou anormale
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.release.lte.drop_ratio`
-- **Source :** `kpi_catalog.rs` l. 141
+- **Calcul :** Numérateur : E-RAB libérés en classe anormale (radio + réseau) ; dénominateur : E-RAB libérés en classe normale ou anormale. État : **calculé**, code `LTE_ERAB_DR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:141`*
 
 <a id="lte-s1-ho-sr"></a>
-### LTE-008 · Taux de succès handover S1 (`LTE_S1_HO_SR`)
+### 6.4.8 LTE-008 · Taux de succès handover S1
 
-- **Définition :** Handover Notify / Handover Required
-- **Numérateur :** Handover Notify ; **dénominateur :** Handover Required
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.handover.lte.success_ratio`
-- **Écart déclaré :** vu côté source dans la session ; lab mono-cellule : null sans tentative
-- **Source :** `kpi_catalog.rs` l. 142
+- **Définition :** Handover Notify / Handover Required.
+- **Calcul :** Numérateur : Handover Notify ; dénominateur : Handover Required. État : **calculé**, code `LTE_S1_HO_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu côté source dans la session ; lab mono-cellule : null sans tentative.
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:142`*
 
 <a id="lte-create-session-sr"></a>
-### LTE-009 · Taux de succès Create Session (`LTE_CREATE_SESSION_SR`)
+### 6.4.9 LTE-009 · Taux de succès Create Session
 
 - **Définition :** Response acceptée / Request (S11)
-- **Numérateur :** Create Session Response acceptées ; **dénominateur :** Create Session Request
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.create_session.success_ratio`
-- **Écart déclaré :** cause 16 à 63 acceptée ; réponses appariées dans l'ordre ; seules les sessions qui portent S11 sont vues
-- **Source :** `kpi_catalog.rs` l. 143
+- **Calcul :** Numérateur : Create Session Response acceptées ; dénominateur : Create Session Request. État : **calculé**, code `LTE_CREATE_SESSION_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Cause 16 à 63 acceptée ; réponses appariées dans l'ordre ; seules les sessions qui portent S11 sont vues.
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:143`*
 
 <a id="lte-auth-sr"></a>
-### LTE-010 · Taux de succès authentification (`LTE_AUTH_SR`)
+### 6.4.10 LTE-010 · Taux de succès authentification
 
-- **Définition :** Authentication Response / Request
-- **Numérateur :** Authentication Response ; **dénominateur :** Authentication Request
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.authentication.lte.success_ratio`
-- **Source :** `kpi_catalog.rs` l. 144
+- **Définition :** Authentication Response / Request.
+- **Calcul :** Numérateur : Authentication Response ; dénominateur : Authentication Request. État : **calculé**, code `LTE_AUTH_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:144`*
 
 <a id="lte-attach-t"></a>
-### LTE-011 · Temps d'Attach (`LTE_ATTACH_T`)
+### 6.4.11 LTE-011 · Temps d'Attach
 
 - **Définition :** Attach Request → Attach Complete (ms)
-- **Numérateur :** Σ (Attach Complete − Attach Request) ; **dénominateur :** Attach réussis
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.attach.setup_ms`
-- **Écart déclaré :** Attach Request → S1AP InitialContextSetupResponse (l'Attach Complete part chiffré)
-- **Source :** `kpi_catalog.rs` l. 145
+- **Calcul :** Numérateur : Σ (Attach Complete − Attach Request) ; dénominateur : Attach réussis. État : **calculé**, code `LTE_ATTACH_T`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Attach Request → S1AP InitialContextSetupResponse (l'Attach Complete part chiffré)
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:145`*
 
 <a id="lte-ue-ctx-release-by-cause"></a>
-### LTE-012 · Libérations par cause (`LTE_UE_CTX_RELEASE_BY_CAUSE`)
+### 6.4.12 LTE-012 · Libérations par cause
 
-- **Définition :** Libérations contexte UE S1AP par classe et cause
-- **Numérateur :** E-RAB libérés par (classe, cause) (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 36.413 §9.2.1.3 ; TS 24.301
-- **État :** calculé (`/kpi/series`) ; `kpi.release.lte.by_cause`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 146
+- **Définition :** Libérations contexte UE S1AP par classe et cause.
+- **Calcul :** E-RAB libérés par (classe, cause) (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `LTE_UE_CTX_RELEASE_BY_CAUSE`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 36.413 §9.2.1.3 ; TS 24.301
+
+*Source : `kpi_catalog.rs:146`*
 
 <a id="lte-data-drop-rate"></a>
-### LTE-013 · Data Drop Rate LTE (`LTE_DATA_DROP_RATE`)
+### 6.4.13 LTE-013 · Data Drop Rate LTE
 
 - **Définition :** E-RAB par défaut (data) libérés en classe anormale / (normales + anormales)
-- **Numérateur :** E-RAB libérés en classe anormale (radio + réseau) ; **dénominateur :** E-RAB libérés en classe normale ou anormale
-- **Référence :** TS 32.425 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.release.lte.drop_ratio`
-- **Écart déclaré :** tous les E-RAB : le QCI publié (decoder-s1ap 0.3.4) sert l'exclusion IMS de GLB_DATA_DROP_RATE ; E-RAB par défaut non distingué ; même calcul que LTE_ERAB_DR
-- **Source :** `kpi_catalog.rs` l. 147
+- **Calcul :** Numérateur : E-RAB libérés en classe anormale (radio + réseau) ; dénominateur : E-RAB libérés en classe normale ou anormale. État : **calculé**, code `LTE_DATA_DROP_RATE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Tous les E-RAB : le QCI publié sert l'exclusion IMS de GLB_DATA_DROP_RATE ; E-RAB par défaut non distingué ; même calcul que LTE_ERAB_DR.
+- **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
 
-## NR — NR
+*Source : `kpi_catalog.rs:147`*
+
+## 6.5 NR — NR
+
+| KPI | Nom | État |
+|---|---|---|
+| [NR-001](#nr-total-sessions) | Sessions NR totales | calculé |
+| [NR-002](#nr-reg-initial-sr) | Taux de succès Registration initiale | calculé |
+| [NR-003](#nr-reg-all-sr) | Taux de succès Registration (tous types) | calculé |
+| [NR-004](#nr-pdu-setup-sr) | Taux de succès établissement PDU | calculé |
+| [NR-005](#nr-service-req-sr) | Taux de succès Service Request | calculé |
+| [NR-006](#nr-ics-sr) | Taux de succès Initial Context Setup | calculé |
+| [NR-007](#nr-pdu-dr) | Taux de coupure session PDU | calculé |
+| [NR-008](#nr-pfcp-est-sr) | Taux de succès PFCP Establishment | calculé |
+| [NR-009](#nr-pfcp-mod-sr) | Taux de succès PFCP Modification | calculé |
+| [NR-010](#nr-ho-sr) | Taux de succès handover | calculé |
+| [NR-011](#nr-eps-fallback-rate) | Taux de repli EPS | calculé |
+| [NR-012](#nr-reg-t) | Temps de Registration | calculé |
+| [NR-013](#nr-pdu-setup-t) | Temps d'établissement PDU | calculé |
+| [NR-014](#nr-sbi-sr) | Taux de succès SBI | non décodé |
+| [NR-015](#nr-ue-ctx-release-by-cause) | Libérations par cause | calculé |
+| [NR-016](#nr-data-drop-rate) | Data Drop Rate NR | calculé |
 
 <a id="nr-total-sessions"></a>
-### NR-001 · Sessions NR totales (`NR_TOTAL_SESSIONS`)
+### 6.5.1 NR-001 · Sessions NR totales
 
-- **Définition :** Nombre de sessions 5G SA
-- **Numérateur :** sessions portant l'interface N2 (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.sessions.nr.total`
-- **Écart déclaré :** session NR = session portant l'interface N2
-- **Source :** `kpi_catalog.rs` l. 154
+- **Définition :** Nombre de sessions 5G SA.
+- **Calcul :** Sessions portant l'interface N2 (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `NR_TOTAL_SESSIONS`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Session NR = session portant l'interface N2.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:154`*
 
 <a id="nr-reg-initial-sr"></a>
-### NR-002 · Taux de succès Registration initiale (`NR_REG_INITIAL_SR`)
+### 6.5.2 NR-002 · Taux de succès Registration initiale
 
 - **Définition :** Registration Accept / Request (initial)
-- **Numérateur :** Registration Request initiales fermées en succès ; **dénominateur :** Registration Request initiales fermées
-- **Référence :** TS 28.552 §5.2.2.1 RM.RegInitReq / RM.RegInitSucc
-- **État :** calculé (`/kpi/series`) ; `kpi.registration.initial.success_ratio`
-- **Écart déclaré :** succès lu sur l'InitialContextSetupResponse en clair quand l'Accept NAS est chiffré
-- **Source :** `kpi_catalog.rs` l. 155
+- **Calcul :** Numérateur : Registration Request initiales fermées en succès ; dénominateur : Registration Request initiales fermées. État : **calculé**, code `NR_REG_INITIAL_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Succès lu sur l'InitialContextSetupResponse en clair quand l'Accept NAS est chiffré.
+- **Référence 3GPP :** TS 28.552 §5.2.2.1 RM.RegInitReq / RM.RegInitSucc
+
+*Source : `kpi_catalog.rs:155`*
 
 <a id="nr-reg-all-sr"></a>
-### NR-003 · Taux de succès Registration (tous types) (`NR_REG_ALL_SR`)
+### 6.5.3 NR-003 · Taux de succès Registration (tous types)
 
-- **Définition :** Registration Accept / Request
-- **Numérateur :** Registration Request fermées en succès ; **dénominateur :** Registration Request fermées
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.registration.all.success_ratio`
-- **Écart déclaré :** succès lu sur l'InitialContextSetupResponse en clair quand l'Accept NAS est chiffré
-- **Source :** `kpi_catalog.rs` l. 156
+- **Définition :** Registration Accept / Request.
+- **Calcul :** Numérateur : Registration Request fermées en succès ; dénominateur : Registration Request fermées. État : **calculé**, code `NR_REG_ALL_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Succès lu sur l'InitialContextSetupResponse en clair quand l'Accept NAS est chiffré.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:156`*
 
 <a id="nr-pdu-setup-sr"></a>
-### NR-004 · Taux de succès établissement PDU (`NR_PDU_SETUP_SR`)
+### 6.5.4 NR-004 · Taux de succès établissement PDU
 
-- **Définition :** PDU Session Establishment Accept / Request, y compris via ICS
-- **Numérateur :** PDU sessions établies (IE 75 / 72) ; **dénominateur :** PDU sessions établies ou refusées (IE 58 / 55)
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.pdu.success_ratio`
-- **Source :** `kpi_catalog.rs` l. 157
+- **Définition :** PDU Session Establishment Accept / Request, y compris via ICS.
+- **Calcul :** Numérateur : PDU sessions établies (IE 75 / 72) ; dénominateur : PDU sessions établies ou refusées (IE 58 / 55). État : **calculé**, code `NR_PDU_SETUP_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:157`*
 
 <a id="nr-service-req-sr"></a>
-### NR-005 · Taux de succès Service Request (`NR_SERVICE_REQ_SR`)
+### 6.5.5 NR-005 · Taux de succès Service Request
 
-- **Définition :** Service Accept / Service Request
-- **Numérateur :** Service Request fermées en succès ; **dénominateur :** Service Request fermées
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.service_request.success_ratio`
-- **Écart déclaré :** succès lu sur l'InitialContextSetupResponse en clair quand l'Accept NAS est chiffré
-- **Source :** `kpi_catalog.rs` l. 158
+- **Définition :** Service Accept / Service Request.
+- **Calcul :** Numérateur : Service Request fermées en succès ; dénominateur : Service Request fermées. État : **calculé**, code `NR_SERVICE_REQ_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Succès lu sur l'InitialContextSetupResponse en clair quand l'Accept NAS est chiffré.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:158`*
 
 <a id="nr-ics-sr"></a>
-### NR-006 · Taux de succès Initial Context Setup (`NR_ICS_SR`)
+### 6.5.6 NR-006 · Taux de succès Initial Context Setup
 
-- **Définition :** ICS Response / ICS Request
-- **Numérateur :** NGAP InitialContextSetupResponse ; **dénominateur :** NGAP InitialContextSetupRequest fermées
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.ics.success_ratio`
-- **Source :** `kpi_catalog.rs` l. 159
+- **Définition :** ICS Response / ICS Request.
+- **Calcul :** Numérateur : NGAP InitialContextSetupResponse ; dénominateur : NGAP InitialContextSetupRequest fermées. État : **calculé**, code `NR_ICS_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:159`*
 
 <a id="nr-pdu-dr"></a>
-### NR-007 · Taux de coupure session PDU (`NR_PDU_DR`)
+### 6.5.7 NR-007 · Taux de coupure session PDU
 
-- **Définition :** Libérations AN anormales / toutes libérations AN
-- **Numérateur :** libérations anormales de ressources PDU (AN) ; **dénominateur :** toutes les libérations de ressources PDU (AN, dont inactivité)
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.release.nr.drop_ratio`
-- **Écart déclaré :** 2.45.0 : définition par classe de libération (anormales / normales + anormales, mobilité exclue), qui remplace celle de 2.40.1 (kpi.pdu.drop_ratio, toujours servi par son identifiant interne) ; PDU sessions IMS comprises
-- **Source :** `kpi_catalog.rs` l. 160
+- **Définition :** Libérations AN anormales / toutes libérations AN.
+- **Calcul :** Numérateur : libérations anormales de ressources PDU (AN) ; dénominateur : toutes les libérations de ressources PDU (AN, dont inactivité). État : **calculé**, code `NR_PDU_DR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Définition par classe de libération (anormales / normales + anormales, mobilité exclue) ; PDU sessions IMS comprises.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:160`*
 
 <a id="nr-pfcp-est-sr"></a>
-### NR-008 · Taux de succès PFCP Establishment (`NR_PFCP_EST_SR`)
+### 6.5.8 NR-008 · Taux de succès PFCP Establishment
 
 - **Définition :** Response acceptée / Request (N4)
-- **Numérateur :** PFCP Session Establishment Response acceptées (cause 1 à 63) ; **dénominateur :** PFCP Session Establishment Request fermées
-- **Référence :** TS 29.244 §8.2.1
-- **État :** calculé (`/kpi/series`) ; `kpi.pfcp.establishment.success_ratio`
-- **Écart déclaré :** réponses appariées dans l'ordre des requêtes de la session, sans numéro de séquence
-- **Source :** `kpi_catalog.rs` l. 161
+- **Calcul :** Numérateur : PFCP Session Establishment Response acceptées (cause 1 à 63) ; dénominateur : PFCP Session Establishment Request fermées. État : **calculé**, code `NR_PFCP_EST_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Réponses appariées dans l'ordre des requêtes de la session, sans numéro de séquence.
+- **Référence 3GPP :** TS 29.244 §8.2.1
+
+*Source : `kpi_catalog.rs:161`*
 
 <a id="nr-pfcp-mod-sr"></a>
-### NR-009 · Taux de succès PFCP Modification (`NR_PFCP_MOD_SR`)
+### 6.5.9 NR-009 · Taux de succès PFCP Modification
 
 - **Définition :** Response acceptée / Request (N4)
-- **Numérateur :** PFCP Session Modification Response acceptées (cause 1 à 63) ; **dénominateur :** PFCP Session Modification Request fermées
-- **Référence :** TS 29.244 §8.2.1
-- **État :** calculé (`/kpi/series`) ; `kpi.pfcp.modification.success_ratio`
-- **Écart déclaré :** réponses appariées dans l'ordre des requêtes de la session, sans numéro de séquence
-- **Source :** `kpi_catalog.rs` l. 162
+- **Calcul :** Numérateur : PFCP Session Modification Response acceptées (cause 1 à 63) ; dénominateur : PFCP Session Modification Request fermées. État : **calculé**, code `NR_PFCP_MOD_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Réponses appariées dans l'ordre des requêtes de la session, sans numéro de séquence.
+- **Référence 3GPP :** TS 29.244 §8.2.1
+
+*Source : `kpi_catalog.rs:162`*
 
 <a id="nr-ho-sr"></a>
-### NR-010 · Taux de succès handover (`NR_HO_SR`)
+### 6.5.10 NR-010 · Taux de succès handover
 
 - **Définition :** Notify / Required (N2 + Xn)
-- **Numérateur :** Handover Notify ; **dénominateur :** Handover Required
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.handover.nr.success_ratio`
-- **Écart déclaré :** N2 et Xn ; decoder-ngap 0.8.3 : events antérieurs non comptés ; lab mono-cellule : null sans tentative
-- **Source :** `kpi_catalog.rs` l. 163
+- **Calcul :** Numérateur : Handover Notify ; dénominateur : Handover Required. État : **calculé**, code `NR_HO_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** N2 et Xn ; events antérieurs non comptés ; lab mono-cellule : null sans tentative.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:163`*
 
 <a id="nr-eps-fallback-rate"></a>
-### NR-011 · Taux de repli EPS (`NR_EPS_FALLBACK_RATE`)
+### 6.5.11 NR-011 · Taux de repli EPS
 
-- **Définition :** Repli EPS voix / appels initiés sur NR
-- **Numérateur :** replis EPS voix ; **dénominateur :** appels initiés sur NR
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.call.eps_fallback_ratio`
-- **Écart déclaré :** Cause NGAP de premier niveau radioNetwork 36 dans les 30 s d'un INVITE de la session N2
-- **Source :** `kpi_catalog.rs` l. 164
+- **Définition :** Repli EPS voix / appels initiés sur NR.
+- **Calcul :** Numérateur : replis EPS voix ; dénominateur : appels initiés sur NR. État : **calculé**, code `NR_EPS_FALLBACK_RATE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Cause NGAP de premier niveau radioNetwork 36 dans les 30 s d'un INVITE de la session N2.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:164`*
 
 <a id="nr-reg-t"></a>
-### NR-012 · Temps de Registration (`NR_REG_T`)
+### 6.5.12 NR-012 · Temps de Registration
 
 - **Définition :** Registration Request → Accept (ms)
-- **Numérateur :** Σ (succès − Registration Request) ; **dénominateur :** Registration réussies
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.registration.setup_ms`
-- **Écart déclaré :** succès = Registration Accept, ou InitialContextSetupResponse quand l'Accept est chiffré
-- **Source :** `kpi_catalog.rs` l. 165
+- **Calcul :** Numérateur : Σ (succès − Registration Request) ; dénominateur : Registration réussies. État : **calculé**, code `NR_REG_T`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Succès = Registration Accept, ou InitialContextSetupResponse quand l'Accept est chiffré.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:165`*
 
 <a id="nr-pdu-setup-t"></a>
-### NR-013 · Temps d'établissement PDU (`NR_PDU_SETUP_T`)
+### 6.5.13 NR-013 · Temps d'établissement PDU
 
 - **Définition :** PDU Request → Accept (ms)
-- **Numérateur :** Σ (établissement − demande) ; **dénominateur :** PDU sessions établies
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.pdu.setup_ms`
-- **Source :** `kpi_catalog.rs` l. 166
+- **Calcul :** Numérateur : Σ (établissement − demande) ; dénominateur : PDU sessions établies. État : **calculé**, code `NR_PDU_SETUP_T`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:166`*
 
 <a id="nr-sbi-sr"></a>
-### NR-014 · Taux de succès SBI (`NR_SBI_SR`)
+### 6.5.14 NR-014 · Taux de succès SBI
 
-- **Définition :** Réponses 2xx / requêtes, par NF
-- **Numérateur :** réponses 2xx ; **dénominateur :** requêtes
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** non décodé — HTTP/2 SBI non apparié requête / réponse dans les sessions
-- **Source :** `kpi_catalog.rs` l. 167
+- **Définition :** Réponses 2xx / requêtes, par NF.
+- **Calcul :** Numérateur : réponses 2xx ; dénominateur : requêtes. État : **non décodé**.
+- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
+- **Limites :** HTTP/2 SBI non apparié requête / réponse dans les sessions. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
+
+*Source : `kpi_catalog.rs:167`*
 
 <a id="nr-ue-ctx-release-by-cause"></a>
-### NR-015 · Libérations par cause (`NR_UE_CTX_RELEASE_BY_CAUSE`)
+### 6.5.15 NR-015 · Libérations par cause
 
-- **Définition :** Libérations contexte UE NGAP par classe et cause
-- **Numérateur :** bearers libérés par (classe, cause) (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 38.413 §9.3.1.2 ; TS 24.501
-- **État :** calculé (`/kpi/series`) ; `kpi.release.nr.by_cause`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 168
+- **Définition :** Libérations contexte UE NGAP par classe et cause.
+- **Calcul :** Bearers libérés par (classe, cause) (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `NR_UE_CTX_RELEASE_BY_CAUSE`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 38.413 §9.3.1.2 ; TS 24.501
+
+*Source : `kpi_catalog.rs:168`*
 
 <a id="nr-data-drop-rate"></a>
-### NR-016 · Data Drop Rate NR (`NR_DATA_DROP_RATE`)
+### 6.5.16 NR-016 · Data Drop Rate NR
 
 - **Définition :** Sessions PDU (data, hors IMS) libérées en classe anormale / (normales + anormales)
-- **Numérateur :** PDU sessions libérées en classe anormale (radio + réseau) ; **dénominateur :** PDU sessions libérées en classe normale ou anormale
-- **Référence :** TS 28.552 (§ à confirmer au texte)
-- **État :** calculé (`/kpi/series`) ; `kpi.release.nr.data.drop_ratio`
-- **Écart déclaré :** PDU session IMS = un flux QoS demandé en 5QI 1, 2 ou 5 (IE 74 ou 71), exclue ; une Release Command retire un ID établi arbitraire
-- **Source :** `kpi_catalog.rs` l. 169
+- **Calcul :** Numérateur : PDU sessions libérées en classe anormale (radio + réseau) ; dénominateur : PDU sessions libérées en classe normale ou anormale. État : **calculé**, code `NR_DATA_DROP_RATE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** PDU session IMS = un flux QoS demandé en 5QI 1, 2 ou 5 (IE 74 ou 71), exclue ; une Release Command retire un ID établi arbitraire.
+- **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
 
-## VOX — Voix & IMS
+*Source : `kpi_catalog.rs:169`*
+
+## 6.6 VOX — Voix & IMS
+
+| KPI | Nom | État |
+|---|---|---|
+| [VOX-001](#vox-total-calls) | Appels totaux | calculé |
+| [VOX-002](#vox-call-setup-sr) | Call Setup SR (global) | calculé |
+| [VOX-003](#vox-call-dr) | Taux de coupure d'appel (global) | calculé |
+| [VOX-004](#vox-pdd-t) | Délai de sonnerie | calculé |
+| [VOX-005](#vox-call-setup-t) | Temps d'établissement d'appel | calculé |
+| [VOX-006](#vox-ims-reg-sr) | Taux d'enregistrement IMS | calculé |
+| [VOX-007](#vox-rtp-loss) | Perte RTP | non décodé |
+| [VOX-008](#vox-rtp-jitter) | Gigue RTP | non décodé |
+| [VOX-009](#vox-mos-est) | MOS estimé | non décodé |
+| [VOX-010](#vox-call-duration-avg) | Durée moyenne d'appel | calculé |
+| [VOX-011](#volte-call-setup-sr) | VoLTE Call Setup SR | calculé |
+| [VOX-012](#vonr-call-setup-sr) | VoNR Call Setup SR | calculé |
+| [VOX-013](#volte-drop-rate) | VoLTE Drop Rate | calculé |
+| [VOX-014](#vonr-drop-rate) | VoNR Drop Rate | calculé |
 
 <a id="vox-total-calls"></a>
-### VOX-001 · Appels totaux (`VOX_TOTAL_CALLS`)
+### 6.6.1 VOX-001 · Appels totaux
 
-- **Définition :** Nombre d'INVITE initiaux
-- **Numérateur :** INVITE (Call-ID + CSeq) hors défi 401 / 407 et abandon 487 (compte, durée ou répartition, sans dénominateur)
-- **Référence :** RFC 3261
-- **État :** calculé (`/kpi/series`) ; `kpi.call.total`
-- **Écart déclaré :** un INVITE défié (401 / 407) ne compte pas, son INVITE ré-émis compte ; un INVITE abandonné (487) ne compte pas
-- **Source :** `kpi_catalog.rs` l. 176
+- **Définition :** Nombre d'INVITE initiaux.
+- **Calcul :** INVITE (Call-ID + CSeq) hors défi 401 / 407 et abandon 487 (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `VOX_TOTAL_CALLS`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Un INVITE défié (401 / 407) ne compte pas, son INVITE ré-émis compte ; un INVITE abandonné (487) ne compte pas.
+- **Référence 3GPP :** RFC 3261
+
+*Source : `kpi_catalog.rs:176`*
 
 <a id="vox-call-setup-sr"></a>
-### VOX-002 · Call Setup SR (global) (`VOX_CALL_SETUP_SR`)
+### 6.6.2 VOX-002 · Call Setup SR (global)
 
 - **Définition :** INVITE suivis d'un 200 OK / INVITE initiaux (hors CANCEL appelant, 486 occupé, 480/487 non-réponse comptés à part)
-- **Numérateur :** INVITE fermés par 2xx ; **dénominateur :** INVITE fermés par 2xx, 3xx ou 4xx-6xx
-- **Référence :** RFC 3261
-- **État :** calculé (`/kpi/series`) ; `kpi.call.setup_success_ratio`
-- **Écart déclaré :** 401, 407 et 487 exclus ; 486 (occupé) et 480 (sans réponse) hors du dénominateur, servis à part dans busy et no_answer
-- **Source :** `kpi_catalog.rs` l. 177
+- **Calcul :** Numérateur : INVITE fermés par 2xx ; dénominateur : INVITE fermés par 2xx, 3xx ou 4xx-6xx. État : **calculé**, code `VOX_CALL_SETUP_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** 401, 407 et 487 exclus ; 486 (occupé) et 480 (sans réponse) hors du dénominateur, servis à part dans busy et no_answer.
+- **Référence 3GPP :** RFC 3261
+
+*Source : `kpi_catalog.rs:177`*
 
 <a id="vox-call-dr"></a>
-### VOX-003 · Taux de coupure d'appel (global) (`VOX_CALL_DR`)
+### 6.6.3 VOX-003 · Taux de coupure d'appel (global)
 
-- **Définition :** Fins anormales / appels établis
-- **Numérateur :** fins anormales ; **dénominateur :** appels établis
-- **Référence :** RFC 3261
-- **État :** calculé (`/kpi/series`) ; `kpi.call.drop_ratio`
-- **Écart déclaré :** fin anormale = BYE avec Reason Q.850 38, 41 ou 102 ; BYE sans Reason = normale ; coupure RTP et libération anormale du bearer voix non lues
-- **Source :** `kpi_catalog.rs` l. 178
+- **Définition :** Fins anormales / appels établis.
+- **Calcul :** Numérateur : fins anormales ; dénominateur : appels établis. État : **calculé**, code `VOX_CALL_DR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Fin anormale = BYE avec Reason Q.850 38, 41 ou 102 ; BYE sans Reason = normale ; coupure RTP et libération anormale du bearer voix non lues.
+- **Référence 3GPP :** RFC 3261
+
+*Source : `kpi_catalog.rs:178`*
 
 <a id="vox-pdd-t"></a>
-### VOX-004 · Délai de sonnerie (`VOX_PDD_T`)
+### 6.6.4 VOX-004 · Délai de sonnerie
 
 - **Définition :** INVITE → 180 Ringing (ms)
-- **Numérateur :** Σ (180 − INVITE) ; **dénominateur :** appels avec 180
-- **Référence :** RFC 3261
-- **État :** calculé (`/kpi/series`) ; `kpi.call.pdd_ms`
-- **Écart déclaré :** 180 Ringing seul ; un 183 Session Progress n'est pas compté
-- **Source :** `kpi_catalog.rs` l. 179
+- **Calcul :** Numérateur : Σ (180 − INVITE) ; dénominateur : appels avec 180. État : **calculé**, code `VOX_PDD_T`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** 180 Ringing seul ; un 183 Session Progress n'est pas compté.
+- **Référence 3GPP :** RFC 3261
+
+*Source : `kpi_catalog.rs:179`*
 
 <a id="vox-call-setup-t"></a>
-### VOX-005 · Temps d'établissement d'appel (`VOX_CALL_SETUP_T`)
+### 6.6.5 VOX-005 · Temps d'établissement d'appel
 
 - **Définition :** INVITE → 200 OK (ms)
-- **Numérateur :** Σ (2xx − INVITE) ; **dénominateur :** appels établis
-- **Référence :** RFC 3261
-- **État :** calculé (`/kpi/series`) ; `kpi.call.setup_ms`
-- **Source :** `kpi_catalog.rs` l. 180
+- **Calcul :** Numérateur : Σ (2xx − INVITE) ; dénominateur : appels établis. État : **calculé**, code `VOX_CALL_SETUP_T`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** aucune connue.
+- **Référence 3GPP :** RFC 3261
+
+*Source : `kpi_catalog.rs:180`*
 
 <a id="vox-ims-reg-sr"></a>
-### VOX-006 · Taux d'enregistrement IMS (`VOX_IMS_REG_SR`)
+### 6.6.6 VOX-006 · Taux d'enregistrement IMS
 
-- **Définition :** REGISTER 200 / REGISTER
-- **Numérateur :** REGISTER fermés par 2xx ; **dénominateur :** REGISTER fermés par une réponse finale (défi 401 / 407 exclu)
-- **Référence :** RFC 3261 §10
-- **État :** calculé (`/kpi/series`) ; `kpi.ims.registration.success_ratio`
-- **Écart déclaré :** le défi 401 / 407 sort du dénominateur : le REGISTER ré-émis porte la tentative
-- **Source :** `kpi_catalog.rs` l. 181
+- **Définition :** REGISTER 200 / REGISTER.
+- **Calcul :** Numérateur : REGISTER fermés par 2xx ; dénominateur : REGISTER fermés par une réponse finale (défi 401 / 407 exclu). État : **calculé**, code `VOX_IMS_REG_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Le défi 401 / 407 sort du dénominateur : le REGISTER ré-émis porte la tentative.
+- **Référence 3GPP :** RFC 3261 §10
+
+*Source : `kpi_catalog.rs:181`*
 
 <a id="vox-rtp-loss"></a>
-### VOX-007 · Perte RTP (`VOX_RTP_LOSS`)
+### 6.6.7 VOX-007 · Perte RTP
 
 - **Définition :** Paquets perdus / attendus (%)
-- **Numérateur :** paquets RTP perdus ; **dénominateur :** paquets RTP attendus
-- **Référence :** RFC 3550
-- **État :** non décodé — perte et gigue RTP non décodées
-- **Source :** `kpi_catalog.rs` l. 182
+- **Calcul :** Numérateur : paquets RTP perdus ; dénominateur : paquets RTP attendus. État : **non décodé**.
+- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
+- **Limites :** Perte et gigue RTP non décodées. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Référence 3GPP :** RFC 3550
+
+*Source : `kpi_catalog.rs:182`*
 
 <a id="vox-rtp-jitter"></a>
-### VOX-008 · Gigue RTP (`VOX_RTP_JITTER`)
+### 6.6.8 VOX-008 · Gigue RTP
 
 - **Définition :** Gigue moyenne (ms)
-- **Numérateur :** gigue (compte, durée ou répartition, sans dénominateur)
-- **Référence :** RFC 3550
-- **État :** non décodé — perte et gigue RTP non décodées
-- **Source :** `kpi_catalog.rs` l. 183
+- **Calcul :** Gigue (compte, durée ou répartition, sans dénominateur). État : **non décodé**.
+- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
+- **Limites :** Perte et gigue RTP non décodées. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Référence 3GPP :** RFC 3550
+
+*Source : `kpi_catalog.rs:183`*
 
 <a id="vox-mos-est"></a>
-### VOX-009 · MOS estimé (`VOX_MOS_EST`)
+### 6.6.9 VOX-009 · MOS estimé
 
-- **Définition :** MOS à partir de perte et gigue
-- **Numérateur :** MOS estimé (compte, durée ou répartition, sans dénominateur)
-- **Référence :** ITU-T G.107
-- **État :** non décodé — perte et gigue RTP non décodées
-- **Source :** `kpi_catalog.rs` l. 184
+- **Définition :** MOS à partir de perte et gigue.
+- **Calcul :** MOS estimé (compte, durée ou répartition, sans dénominateur). État : **non décodé**.
+- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
+- **Limites :** Perte et gigue RTP non décodées. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Référence 3GPP :** ITU-T G.107
+
+*Source : `kpi_catalog.rs:184`*
 
 <a id="vox-call-duration-avg"></a>
-### VOX-010 · Durée moyenne d'appel (`VOX_CALL_DURATION_AVG`)
+### 6.6.10 VOX-010 · Durée moyenne d'appel
 
 - **Définition :** 200 OK → BYE (s)
-- **Numérateur :** Σ (BYE − 200 OK) ; **dénominateur :** appels établis terminés
-- **Référence :** RFC 3261
-- **État :** calculé (`/kpi/series`) ; `kpi.call.duration_s`
-- **Écart déclaré :** appels établis terminés par un BYE de même Call-ID, rangés à leur INVITE
-- **Source :** `kpi_catalog.rs` l. 185
+- **Calcul :** Numérateur : Σ (BYE − 200 OK) ; dénominateur : appels établis terminés. État : **calculé**, code `VOX_CALL_DURATION_AVG`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Appels établis terminés par un BYE de même Call-ID, rangés à leur INVITE.
+- **Référence 3GPP :** RFC 3261
+
+*Source : `kpi_catalog.rs:185`*
 
 <a id="volte-call-setup-sr"></a>
-### VOX-011 · VoLTE Call Setup SR (`VOLTE_CALL_SETUP_SR`)
+### 6.6.11 VOX-011 · VoLTE Call Setup SR
 
 - **Définition :** Même formule que VOX-002, appels dont le côté accès est LTE (S1/EPS)
-- **Numérateur :** INVITE VoLTE fermés par 2xx ; **dénominateur :** INVITE VoLTE fermés
-- **Référence :** RFC 3261
-- **État :** calculé (`/kpi/series`) ; `kpi.call.volte.setup_success_ratio`
-- **Écart déclaré :** accès LTE = la session porte S1-MME sans N2 ; 486 et 480 à part
-- **Source :** `kpi_catalog.rs` l. 186
+- **Calcul :** Numérateur : INVITE VoLTE fermés par 2xx ; dénominateur : INVITE VoLTE fermés. État : **calculé**, code `VOLTE_CALL_SETUP_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Accès LTE = la session porte S1-MME sans N2 ; 486 et 480 à part.
+- **Référence 3GPP :** RFC 3261
+
+*Source : `kpi_catalog.rs:186`*
 
 <a id="vonr-call-setup-sr"></a>
-### VOX-012 · VoNR Call Setup SR (`VONR_CALL_SETUP_SR`)
+### 6.6.12 VOX-012 · VoNR Call Setup SR
 
 - **Définition :** Même formule que VOX-002, appels dont le côté accès est NR (N2/5GS)
-- **Numérateur :** INVITE VoNR fermés par 2xx ; **dénominateur :** INVITE VoNR fermés
-- **Référence :** RFC 3261
-- **État :** calculé (`/kpi/series`) ; `kpi.call.vonr.setup_success_ratio`
-- **Écart déclaré :** accès NR = la session porte N2 sans S1-MME ; 486 et 480 à part
-- **Source :** `kpi_catalog.rs` l. 187
+- **Calcul :** Numérateur : INVITE VoNR fermés par 2xx ; dénominateur : INVITE VoNR fermés. État : **calculé**, code `VONR_CALL_SETUP_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Accès NR = la session porte N2 sans S1-MME ; 486 et 480 à part.
+- **Référence 3GPP :** RFC 3261
+
+*Source : `kpi_catalog.rs:187`*
 
 <a id="volte-drop-rate"></a>
-### VOX-013 · VoLTE Drop Rate (`VOLTE_DROP_RATE`)
+### 6.6.13 VOX-013 · VoLTE Drop Rate
 
-- **Définition :** Appels VoLTE établis terminés en classe anormale (BYE après coupure RTP, 408, 5xx, Q.850 38/41/102, ou libération E-RAB QCI 1 anormale) / appels VoLTE établis
-- **Numérateur :** appels VoLTE terminés en classe anormale ; **dénominateur :** appels VoLTE établis
-- **Référence :** RFC 3261 ; Q.850
-- **État :** calculé (`/kpi/series`) ; `kpi.call.volte.drop_ratio`
-- **Écart déclaré :** accès LTE = la session porte S1-MME sans N2 ; fin anormale = Reason Q.850 38, 41 ou 102 ; RTP, 408 / 5xx en cours d'appel et E-RAB QCI 1 non lus
-- **Source :** `kpi_catalog.rs` l. 188
+- **Définition :** Appels VoLTE établis terminés en classe anormale (BYE après coupure RTP, 408, 5xx, Q.850 38/41/102, ou libération E-RAB QCI 1 anormale) / appels VoLTE établis.
+- **Calcul :** Numérateur : appels VoLTE terminés en classe anormale ; dénominateur : appels VoLTE établis. État : **calculé**, code `VOLTE_DROP_RATE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Accès LTE = la session porte S1-MME sans N2 ; fin anormale = Reason Q.850 38, 41 ou 102 ; RTP, 408 / 5xx en cours d'appel et E-RAB QCI 1 non lus.
+- **Référence 3GPP :** RFC 3261 ; Q.850
+
+*Source : `kpi_catalog.rs:188`*
 
 <a id="vonr-drop-rate"></a>
-### VOX-014 · VoNR Drop Rate (`VONR_DROP_RATE`)
+### 6.6.14 VOX-014 · VoNR Drop Rate
 
-- **Définition :** Appels VoNR établis terminés en classe anormale (mêmes critères SIP, ou libération QoS flow 5QI 1 anormale) / appels VoNR établis
-- **Numérateur :** appels VoNR terminés en classe anormale ; **dénominateur :** appels VoNR établis
-- **Référence :** RFC 3261 ; Q.850
-- **État :** calculé (`/kpi/series`) ; `kpi.call.vonr.drop_ratio`
-- **Écart déclaré :** accès NR = la session porte N2 sans S1-MME ; fin anormale = Reason Q.850 38, 41 ou 102 ; RTP, 408 / 5xx en cours d'appel et QoS flow 5QI 1 non lus
-- **Source :** `kpi_catalog.rs` l. 189
+- **Définition :** Appels VoNR établis terminés en classe anormale (mêmes critères SIP, ou libération QoS flow 5QI 1 anormale) / appels VoNR établis.
+- **Calcul :** Numérateur : appels VoNR terminés en classe anormale ; dénominateur : appels VoNR établis. État : **calculé**, code `VONR_DROP_RATE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Accès NR = la session porte N2 sans S1-MME ; fin anormale = Reason Q.850 38, 41 ou 102 ; RTP, 408 / 5xx en cours d'appel et QoS flow 5QI 1 non lus.
+- **Référence 3GPP :** RFC 3261 ; Q.850
 
-## APP — Services & Usages
+*Source : `kpi_catalog.rs:189`*
 
-**Classification d'un flux (depuis l'Analyzer 2.67.0, oiran-decode 0.17.0).** Chaque event `N6-FLOW` porte :
-- `app_category` ;
-- `app_name`, une application de la table version 2, **jamais un domaine** ;
-- `classification_method` ;
-- `classification_confidence`.
+## 6.7 APP — Services & Usages
 
-Les méthodes, appliquées dans cet ordre :
-1. `sni` : SNI TLS (confiance haute) ;
-2. `quic_sni` : SNI du premier Initial QUIC, dont les clés sont dérivées du DCID selon RFC 9001 (confiance haute) ;
-3. `heuristic` : STUN, ou WireGuard (confiance moyenne) ;
-4. `dns` : sur le flux DNS lui-même, le nom demandé ; sur un flux **sans SNI**, l'adresse donnée par une réponse DNS d'un nom classé (confiance moyenne) ;
-5. `heuristic` : le même port UE qu'un STUN (SRTP) ;
-6. `port` : port seul (confiance basse).
-
-Le flux DNS lui-même reste en Infrastructure. Les noms et les adresses ne sont jamais publiés.
+| KPI | Nom | État |
+|---|---|---|
+| [APP-001](#app-video-streaming) | Streaming vidéo | calculé |
+| [APP-002](#app-ott-voice-video) | Voix/visio OTT | calculé |
+| [APP-003](#app-messaging) | Messagerie | calculé |
+| [APP-004](#app-social) | Réseaux sociaux | calculé |
+| [APP-005](#app-web) | Web / navigation | calculé |
+| [APP-006](#app-download-cloud) | Téléchargement / cloud | calculé |
+| [APP-007](#app-gaming) | Jeux | calculé |
+| [APP-008](#app-vpn) | VPN / tunnel | calculé |
+| [APP-009](#app-infra) | Infrastructure | calculé |
+| [APP-010](#app-unclassified) | Non classé | calculé |
 
 <a id="app-video-streaming"></a>
-### APP-001 · Streaming vidéo (`APP_VIDEO_STREAMING`)
+### 6.7.1 APP-001 · Streaming vidéo
 
-- **Définition :** CDN vidéo, DASH/HLS
-- **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.app.video`
-- **Écart déclaré :** catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)
-- **Source :** `kpi_catalog.rs` l. 196
+- **Définition :** CDN vidéo, DASH/HLS.
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_VIDEO_STREAMING`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:196`*
 
 <a id="app-ott-voice-video"></a>
-### APP-002 · Voix/visio OTT (`APP_OTT_VOICE_VIDEO`)
+### 6.7.2 APP-002 · Voix/visio OTT
 
-- **Définition :** WebRTC, SRTP
-- **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.app.ott_voice_video` (depuis l'Analyzer 2.67.0)
-- **Écart déclaré :** catégorie `VoiceVideo` d'oiran-decode 0.17.0. Elle vient du SNI TLS ou QUIC des domaines voix et visio de la table version 2 (Zoom, Teams, Meet, FaceTime, Webex), d'un STUN (cookie magique) puis du SRTP du même port UE, ou du port 3478. Les appels WhatsApp passent par STUN.
-- **Source :** `kpi_catalog.rs` l. 197
+- **Définition :** WebRTC, SRTP.
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_OTT_VOICE_VIDEO`.
+- **Exemple :** un appel par STUN puis SRTP sur le même port UE compte comme un flux voix et visio.
+- **Limites :** catégorie VoiceVideo : nom du serveur (TLS ou QUIC) des domaines de la table, STUN puis SRTP du même port UE, ou port 3478. Voir [7. Classification](classification.md#limites).
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:197`*
 
 <a id="app-messaging"></a>
-### APP-003 · Messagerie (`APP_MESSAGING`)
+### 6.7.3 APP-003 · Messagerie
 
-- **Définition :** Messagerie, push
-- **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.app.messaging`
-- **Écart déclaré :** catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)
-- **Source :** `kpi_catalog.rs` l. 198
+- **Définition :** Messagerie, push.
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_MESSAGING`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:198`*
 
 <a id="app-social"></a>
-### APP-004 · Réseaux sociaux (`APP_SOCIAL`)
+### 6.7.4 APP-004 · Réseaux sociaux
 
 - **Définition :** Domaines sociaux (catégorie)
-- **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.app.social`
-- **Écart déclaré :** catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)
-- **Source :** `kpi_catalog.rs` l. 199
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_SOCIAL`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:199`*
 
 <a id="app-web"></a>
-### APP-005 · Web / navigation (`APP_WEB`)
+### 6.7.5 APP-005 · Web / navigation
 
-- **Définition :** HTTPS générique
-- **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.app.web`
-- **Écart déclaré :** SNI « Web », SNI hors table (HTTPS générique) et HTTP en clair (TCP 80, 8080)
-- **Source :** `kpi_catalog.rs` l. 200
+- **Définition :** HTTPS générique.
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_WEB`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** SNI « Web », SNI hors table (HTTPS générique) et HTTP en clair (TCP 80, 8080)
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:200`*
 
 <a id="app-download-cloud"></a>
-### APP-006 · Téléchargement / cloud (`APP_DOWNLOAD_CLOUD`)
+### 6.7.6 APP-006 · Téléchargement / cloud
 
-- **Définition :** Stockage, mises à jour
-- **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.app.download` (depuis l'Analyzer 2.67.0)
-- **Écart déclaré :** catégorie `Download` d'oiran-decode 0.17.0. Elle vient du SNI TLS ou QUIC, ou de l'adresse apprise par DNS, des domaines de magasins, de mises à jour et de stockage de la table version 2. `windowsupdate.com` et `mzstatic.com`, en System dans la version 1, y sont passés.
-- **Source :** `kpi_catalog.rs` l. 201
+- **Définition :** Stockage, mises à jour.
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_DOWNLOAD_CLOUD`.
+- **Exemple :** une mise à jour du système téléchargée depuis un domaine de mises à jour compte ici.
+- **Limites :** catégorie Download : magasins, mises à jour et stockage de la table, par le nom du serveur ou l'adresse apprise par DNS. Voir [7. Classification](classification.md#limites).
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:201`*
 
 <a id="app-gaming"></a>
-### APP-007 · Jeux (`APP_GAMING`)
+### 6.7.7 APP-007 · Jeux
 
-- **Définition :** UDP petits paquets réguliers
-- **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.app.gaming`
-- **Écart déclaré :** catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode) ; pas d'heuristique « petits paquets UDP »
-- **Source :** `kpi_catalog.rs` l. 202
+- **Définition :** UDP petits paquets réguliers.
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_GAMING`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode) ; pas d'heuristique « petits paquets UDP »
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:202`*
 
 <a id="app-vpn"></a>
-### APP-008 · VPN / tunnel (`APP_VPN`)
+### 6.7.8 APP-008 · VPN / tunnel
 
-- **Définition :** IPsec, WireGuard, OpenVPN
-- **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.app.vpn` (depuis l'Analyzer 2.67.0)
-- **Écart déclaré :** IKE (UDP 500, 4500) et OpenVPN (1194), par le port, avec une confiance basse. WireGuard est reconnu par sa signature d'initiation (148 octets, type 1), avec une confiance moyenne, ou par le port UDP 51820. **ESP (protocole IP 50) n'est pas suivi** : l'agrégateur ne lit que TCP et UDP.
-- **Source :** `kpi_catalog.rs` l. 203
+- **Définition :** IPsec, WireGuard, OpenVPN.
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_VPN`.
+- **Exemple :** un tunnel WireGuard reconnu à sa poignée de main compte ici.
+- **Limites :** IKE (UDP 500, 4500) et OpenVPN (1194) par le port ; WireGuard par sa poignée de main ou le port 51820. ESP n'est pas suivi. Voir [7. Classification](classification.md#limites).
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:203`*
 
 <a id="app-infra"></a>
-### APP-009 · Infrastructure (`APP_INFRA`)
+### 6.7.9 APP-009 · Infrastructure
 
-- **Définition :** DNS, NTP
-- **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.app.infrastructure`
-- **Écart déclaré :** DNS (53), NTP (123) et domaines « System »
-- **Source :** `kpi_catalog.rs` l. 204
+- **Définition :** DNS, NTP.
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_INFRA`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** DNS (53), NTP (123) et domaines « System »
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:204`*
 
 <a id="app-unclassified"></a>
-### APP-010 · Non classé (`APP_UNCLASSIFIED`)
+### 6.7.10 APP-010 · Non classé
 
-- **Définition :** Chiffré sans SNI lisible
-- **Numérateur :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.app.unclassified`
-- **Écart déclaré :** TLS ou QUIC sans SNI lisible, ports hors heuristique
-- **Source :** `kpi_catalog.rs` l. 205
+- **Définition :** Chiffré sans SNI lisible.
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_UNCLASSIFIED`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** TLS ou QUIC sans SNI lisible, ports hors heuristique.
+- **Référence 3GPP :** —
 
-## TRP — Qualité de transport
+*Source : `kpi_catalog.rs:205`*
+
+## 6.8 TRP — Qualité de transport
+
+| KPI | Nom | État |
+|---|---|---|
+| [TRP-001](#trp-protocol-share) | Répartition TCP/UDP/QUIC | calculé |
+| [TRP-002](#trp-tcp-rtt-net) | Établissement TCP côté réseau | calculé |
+| [TRP-003](#trp-tcp-rtt-ue) | Établissement TCP côté UE | calculé |
+| [TRP-004](#trp-tcp-retrans-rate) | Taux de retransmission TCP | calculé |
+| [TRP-005](#trp-tcp-ooo-rate) | Taux hors ordre | calculé |
+| [TRP-006](#trp-tcp-zero-win) | Fenêtres nulles | calculé |
+| [TRP-007](#trp-tcp-rst-rate) | Taux de fermeture par RST | calculé |
+| [TRP-008](#trp-tcp-setup-sr) | Taux de succès d'ouverture TCP | calculé |
+| [TRP-009](#trp-tls-handshake-t) | Temps de négociation TLS | calculé |
+| [TRP-010](#trp-dns-sr) | Taux de succès DNS | calculé |
+| [TRP-011](#trp-dns-t) | Temps de réponse DNS | calculé |
+| [TRP-012](#trp-user-tput-dl) | Débit utile DL | calculé |
+| [TRP-013](#trp-user-tput-ul) | Débit utile UL | calculé |
+| [TRP-014](#trp-volume-by-qos) | Volume par QoS | non calculé |
 
 <a id="trp-protocol-share"></a>
-### TRP-001 · Répartition TCP/UDP/QUIC (`TRP_PROTOCOL_SHARE`)
+### 6.8.1 TRP-001 · Répartition TCP/UDP/QUIC
 
-- **Définition :** Volume par protocole
-- **Numérateur :** octets par protocole ; **dénominateur :** octets
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.volume.by_protocol`
-- **Écart déclaré :** QUIC = UDP vers le port 443 ; volume rangé au début du flux N6 ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 212
+- **Définition :** Volume par protocole.
+- **Calcul :** Numérateur : octets par protocole ; dénominateur : octets. État : **calculé**, code `TRP_PROTOCOL_SHARE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** QUIC = UDP vers le port 443 ; volume rangé au début du flux N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:212`*
 
 <a id="trp-tcp-rtt-net"></a>
-### TRP-002 · Établissement TCP côté réseau (`TRP_TCP_RTT_NET`)
+### 6.8.2 TRP-002 · Établissement TCP côté réseau
 
 - **Définition :** SYN → SYN/ACK (ms)
-- **Numérateur :** Σ (SYN/ACK − SYN) ; **dénominateur :** ouvertures
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.tcp.rtt_network_ms`
-- **Écart déclaré :** vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 213
+- **Calcul :** Numérateur : Σ (SYN/ACK − SYN) ; dénominateur : ouvertures. État : **calculé**, code `TRP_TCP_RTT_NET`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:213`*
 
 <a id="trp-tcp-rtt-ue"></a>
-### TRP-003 · Établissement TCP côté UE (`TRP_TCP_RTT_UE`)
+### 6.8.3 TRP-003 · Établissement TCP côté UE
 
 - **Définition :** SYN/ACK → ACK (ms)
-- **Numérateur :** Σ (ACK − SYN/ACK) ; **dénominateur :** ouvertures
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.tcp.rtt_ue_ms`
-- **Écart déclaré :** vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 214
+- **Calcul :** Numérateur : Σ (ACK − SYN/ACK) ; dénominateur : ouvertures. État : **calculé**, code `TRP_TCP_RTT_UE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:214`*
 
 <a id="trp-tcp-retrans-rate"></a>
-### TRP-004 · Taux de retransmission TCP (`TRP_TCP_RETRANS_RATE`)
+### 6.8.4 TRP-004 · Taux de retransmission TCP
 
-- **Définition :** Retransmis / segments
-- **Numérateur :** segments retransmis ; **dénominateur :** segments
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.tcp.retransmission_ratio`
-- **Écart déclaré :** vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 215
+- **Définition :** Retransmis / segments.
+- **Calcul :** Numérateur : segments retransmis ; dénominateur : segments. État : **calculé**, code `TRP_TCP_RETRANS_RATE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:215`*
 
 <a id="trp-tcp-ooo-rate"></a>
-### TRP-005 · Taux hors ordre (`TRP_TCP_OOO_RATE`)
+### 6.8.5 TRP-005 · Taux hors ordre
 
-- **Définition :** Hors ordre / segments
-- **Numérateur :** segments hors ordre ; **dénominateur :** segments
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.tcp.out_of_order_ratio`
-- **Écart déclaré :** vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 216
+- **Définition :** Hors ordre / segments.
+- **Calcul :** Numérateur : segments hors ordre ; dénominateur : segments. État : **calculé**, code `TRP_TCP_OOO_RATE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:216`*
 
 <a id="trp-tcp-zero-win"></a>
-### TRP-006 · Fenêtres nulles (`TRP_TCP_ZERO_WIN`)
+### 6.8.6 TRP-006 · Fenêtres nulles
 
-- **Définition :** Zero window par flux
-- **Numérateur :** fenêtres nulles ; **dénominateur :** flux
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.tcp.zero_window_per_flow`
-- **Écart déclaré :** vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 217
+- **Définition :** Zero window par flux.
+- **Calcul :** Numérateur : fenêtres nulles ; dénominateur : flux. État : **calculé**, code `TRP_TCP_ZERO_WIN`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:217`*
 
 <a id="trp-tcp-rst-rate"></a>
-### TRP-007 · Taux de fermeture par RST (`TRP_TCP_RST_RATE`)
+### 6.8.7 TRP-007 · Taux de fermeture par RST
 
-- **Définition :** Flux fermés par RST / flux
-- **Numérateur :** flux fermés par RST ; **dénominateur :** flux
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.tcp.rst_ratio`
-- **Écart déclaré :** vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 218
+- **Définition :** Flux fermés par RST / flux.
+- **Calcul :** Numérateur : flux fermés par RST ; dénominateur : flux. État : **calculé**, code `TRP_TCP_RST_RATE`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:218`*
 
 <a id="trp-tcp-setup-sr"></a>
-### TRP-008 · Taux de succès d'ouverture TCP (`TRP_TCP_SETUP_SR`)
+### 6.8.8 TRP-008 · Taux de succès d'ouverture TCP
 
-- **Définition :** Flux établis / SYN
-- **Numérateur :** flux établis ; **dénominateur :** SYN
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.tcp.setup_success_ratio`
-- **Écart déclaré :** vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 219
+- **Définition :** Flux établis / SYN.
+- **Calcul :** Numérateur : flux établis ; dénominateur : SYN. État : **calculé**, code `TRP_TCP_SETUP_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:219`*
 
 <a id="trp-tls-handshake-t"></a>
-### TRP-009 · Temps de négociation TLS (`TRP_TLS_HANDSHAKE_T`)
+### 6.8.9 TRP-009 · Temps de négociation TLS
 
 - **Définition :** ClientHello → fin de négociation (ms)
-- **Numérateur :** Σ (fin de négociation − ClientHello) ; **dénominateur :** négociations
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.tls.handshake_ms`
-- **Écart déclaré :** vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 220
+- **Calcul :** Numérateur : Σ (fin de négociation − ClientHello) ; dénominateur : négociations. État : **calculé**, code `TRP_TLS_HANDSHAKE_T`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:220`*
 
 <a id="trp-dns-sr"></a>
-### TRP-010 · Taux de succès DNS (`TRP_DNS_SR`)
+### 6.8.10 TRP-010 · Taux de succès DNS
 
-- **Définition :** Réponses sans erreur / requêtes
-- **Numérateur :** réponses sans erreur ; **dénominateur :** requêtes
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.dns.success_ratio`
-- **Écart déclaré :** vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 221
+- **Définition :** Réponses sans erreur / requêtes.
+- **Calcul :** Numérateur : réponses sans erreur ; dénominateur : requêtes. État : **calculé**, code `TRP_DNS_SR`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:221`*
 
 <a id="trp-dns-t"></a>
-### TRP-011 · Temps de réponse DNS (`TRP_DNS_T`)
+### 6.8.11 TRP-011 · Temps de réponse DNS
 
 - **Définition :** Requête → réponse (ms)
-- **Numérateur :** Σ (réponse − requête) ; **dénominateur :** réponses
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.dns.response_ms`
-- **Écart déclaré :** vu de la sonde N6 (oiran-decode 0.15.0) ; seuls les flux N6 rattachés à une session sont lus
-- **Source :** `kpi_catalog.rs` l. 222
+- **Calcul :** Numérateur : Σ (réponse − requête) ; dénominateur : réponses. État : **calculé**, code `TRP_DNS_T`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Vu de la sonde N6 ; seuls les flux N6 rattachés à une session sont lus.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:222`*
 
 <a id="trp-user-tput-dl"></a>
-### TRP-012 · Débit utile DL (`TRP_USER_TPUT_DL`)
+### 6.8.12 TRP-012 · Débit utile DL
 
 - **Définition :** Octets DL / temps actif, N3 (Mbit/s)
-- **Numérateur :** octets DL ; **dénominateur :** temps actif
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.throughput.dl_mbps`
-- **Écart déclaré :** mesuré sur N6, pas sur N3 ; durée active = dernier − premier paquet du flux
-- **Source :** `kpi_catalog.rs` l. 223
+- **Calcul :** Numérateur : octets DL ; dénominateur : temps actif. État : **calculé**, code `TRP_USER_TPUT_DL`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Mesuré sur N6, pas sur N3 ; durée active = dernier − premier paquet du flux.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:223`*
 
 <a id="trp-user-tput-ul"></a>
-### TRP-013 · Débit utile UL (`TRP_USER_TPUT_UL`)
+### 6.8.13 TRP-013 · Débit utile UL
 
 - **Définition :** Octets UL / temps actif, N3 (Mbit/s)
-- **Numérateur :** octets UL ; **dénominateur :** temps actif
-- **Référence :** —
-- **État :** calculé (`/kpi/series`) ; `kpi.transport.throughput.ul_mbps`
-- **Écart déclaré :** mesuré sur N6, pas sur N3 ; durée active = dernier − premier paquet du flux
-- **Source :** `kpi_catalog.rs` l. 224
+- **Calcul :** Numérateur : octets UL ; dénominateur : temps actif. État : **calculé**, code `TRP_USER_TPUT_UL`.
+- **Exemple :** 45 pour un dénominateur de 50 donnent 0,9, soit 90 %.
+- **Limites :** Mesuré sur N6, pas sur N3 ; durée active = dernier − premier paquet du flux.
+- **Référence 3GPP :** —
+
+*Source : `kpi_catalog.rs:224`*
 
 <a id="trp-volume-by-qos"></a>
-### TRP-014 · Volume par QoS (`TRP_VOLUME_BY_QOS`)
+### 6.8.14 TRP-014 · Volume par QoS
 
 - **Définition :** Octets par QFI / 5QI (QCI en LTE)
-- **Numérateur :** octets par QFI (compte, durée ou répartition, sans dénominateur)
-- **Référence :** —
-- **État :** non calculé (ouvert) — N6 ne porte pas de QFI ; le QFI du GTP-U N3 n'est pas rattaché aux flux
-- **Source :** `kpi_catalog.rs` l. 225
+- **Calcul :** Octets par QFI (compte, durée ou répartition, sans dénominateur). État : **non calculé**.
+- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
+- **Limites :** N6 ne porte pas de QFI ; le QFI du GTP-U N3 n'est pas rattaché aux flux. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Référence 3GPP :** —
 
-## REL — Causes de libération
+*Source : `kpi_catalog.rs:225`*
+
+## 6.9 REL — Causes de libération
+
+| KPI | Nom | État |
+|---|---|---|
+| [REL-001](#rel-lte-normal) | Libérations LTE normales | calculé |
+| [REL-002](#rel-lte-mobility) | Libérations LTE mobilité | calculé |
+| [REL-003](#rel-lte-abn-radio) | Libérations LTE anormales radio | calculé |
+| [REL-004](#rel-lte-abn-core) | Libérations LTE anormales réseau | calculé |
+| [REL-005](#rel-lte-admin) | Libérations LTE administratives | calculé |
+| [REL-006](#rel-nr-normal) | Libérations NR normales | calculé |
+| [REL-007](#rel-nr-mobility) | Libérations NR mobilité | calculé |
+| [REL-008](#rel-nr-abn-radio) | Libérations NR anormales radio | calculé |
+| [REL-009](#rel-nr-abn-core) | Libérations NR anormales réseau | calculé |
+| [REL-010](#rel-nr-reject-sub) | Refus abonnement NR | calculé |
+| [REL-011](#rel-nr-admin) | Libérations NR administratives | calculé |
+| [REL-012](#rel-vox-normal) | Fins d'appel normales | calculé |
+| [REL-013](#rel-vox-no-answer) | Appels sans réponse | calculé |
+| [REL-014](#rel-vox-abn-radio) | Fins d'appel anormales radio | non décodé |
+| [REL-015](#rel-vox-abn-core) | Fins d'appel anormales réseau | calculé |
 
 <a id="rel-lte-normal"></a>
-### REL-001 · Libérations LTE normales (`REL_LTE_NORMAL`)
+### 6.9.1 REL-001 · Libérations LTE normales
 
-- **Définition :** user-inactivity (20), nas normal-release (0), detach (2), ESM #36
-- **Numérateur :** E-RAB libérés en classe normale (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 36.413 §9.2.1.3 ; TS 24.301
-- **État :** calculé (`/kpi/series`) ; `kpi.release.lte.normal`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 232
+- **Définition :** User-inactivity (20), nas normal-release (0), detach (2), ESM #36.
+- **Calcul :** E-RAB libérés en classe normale (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_LTE_NORMAL`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 36.413 §9.2.1.3 ; TS 24.301
+
+*Source : `kpi_catalog.rs:232`*
 
 <a id="rel-lte-mobility"></a>
-### REL-002 · Libérations LTE mobilité (`REL_LTE_MOBILITY`)
+### 6.9.2 REL-002 · Libérations LTE mobilité
 
-- **Définition :** successful-handover (2), x2-ho (35), s1-ho (33/34), interrat-redirection (28), cs-fallback (23)
-- **Numérateur :** E-RAB libérés en classe mobilité (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 36.413 §9.2.1.3 ; TS 24.301
-- **État :** calculé (`/kpi/series`) ; `kpi.release.lte.mobility`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 233
+- **Définition :** Successful-handover (2), x2-ho (35), s1-ho (33/34), interrat-redirection (28), cs-fallback (23)
+- **Calcul :** E-RAB libérés en classe mobilité (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_LTE_MOBILITY`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 36.413 §9.2.1.3 ; TS 24.301
+
+*Source : `kpi_catalog.rs:233`*
 
 <a id="rel-lte-abn-radio"></a>
-### REL-003 · Libérations LTE anormales radio (`REL_LTE_ABN_RADIO`)
+### 6.9.3 REL-003 · Libérations LTE anormales radio
 
-- **Définition :** radio-connection-with-ue-lost (21), failure-in-radio-interface (26), radio-resources-not-available (25), eutran-generated (3), unspecified (0)
-- **Numérateur :** E-RAB libérés en classe anormale radio (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 36.413 §9.2.1.3 ; TS 24.301
-- **État :** calculé (`/kpi/series`) ; `kpi.release.lte.abnormal_radio`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 234
+- **Définition :** Radio-connection-with-ue-lost (21), failure-in-radio-interface (26), radio-resources-not-available (25), eutran-generated (3), unspecified (0)
+- **Calcul :** E-RAB libérés en classe anormale radio (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_LTE_ABN_RADIO`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 36.413 §9.2.1.3 ; TS 24.301
+
+*Source : `kpi_catalog.rs:234`*
 
 <a id="rel-lte-abn-core"></a>
-### REL-004 · Libérations LTE anormales réseau (`REL_LTE_ABN_CORE`)
+### 6.9.4 REL-004 · Libérations LTE anormales réseau
 
-- **Définition :** transport-resource-unavailable, authentication-failure (1), overload, UP resources, hardware-failure, ESM #26 / #38
-- **Numérateur :** E-RAB libérés en classe anormale réseau (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 36.413 §9.2.1.3 ; TS 24.301
-- **État :** calculé (`/kpi/series`) ; `kpi.release.lte.abnormal_core`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 235
+- **Définition :** Transport-resource-unavailable, authentication-failure (1), overload, UP resources, hardware-failure, ESM #26 / #38.
+- **Calcul :** E-RAB libérés en classe anormale réseau (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_LTE_ABN_CORE`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 36.413 §9.2.1.3 ; TS 24.301
+
+*Source : `kpi_catalog.rs:235`*
 
 <a id="rel-lte-admin"></a>
-### REL-005 · Libérations LTE administratives (`REL_LTE_ADMIN`)
+### 6.9.5 REL-005 · Libérations LTE administratives
 
-- **Définition :** om-intervention (3)
-- **Numérateur :** E-RAB libérés en classe administrative (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 36.413 §9.2.1.3 ; TS 24.301
-- **État :** calculé (`/kpi/series`) ; `kpi.release.lte.administrative`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 236
+- **Définition :** Om-intervention (3)
+- **Calcul :** E-RAB libérés en classe administrative (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_LTE_ADMIN`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 36.413 §9.2.1.3 ; TS 24.301
+
+*Source : `kpi_catalog.rs:236`*
 
 <a id="rel-nr-normal"></a>
-### REL-006 · Libérations NR normales (`REL_NR_NORMAL`)
+### 6.9.6 REL-006 · Libérations NR normales
 
-- **Définition :** user-inactivity (20), nas normal-release (0), deregister (2), 5GSM #36 / #39
-- **Numérateur :** PDU sessions libérées en classe normale (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 38.413 §9.3.1.2 ; TS 24.501
-- **État :** calculé (`/kpi/series`) ; `kpi.release.nr.normal`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 237
+- **Définition :** User-inactivity (20), nas normal-release (0), deregister (2), 5GSM #36 / #39.
+- **Calcul :** PDU sessions libérées en classe normale (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_NR_NORMAL`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 38.413 §9.3.1.2 ; TS 24.501
+
+*Source : `kpi_catalog.rs:237`*
 
 <a id="rel-nr-mobility"></a>
-### REL-007 · Libérations NR mobilité (`REL_NR_MOBILITY`)
+### 6.9.7 REL-007 · Libérations NR mobilité
 
-- **Définition :** successful-handover (2), xn-ho (33), ng-ho (31/32), redirection (41), ue-context-transfer (35), ims-voice-eps-fallback (36)
-- **Numérateur :** PDU sessions libérées en classe mobilité (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 38.413 §9.3.1.2 ; TS 24.501
-- **État :** calculé (`/kpi/series`) ; `kpi.release.nr.mobility`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 238
+- **Définition :** Successful-handover (2), xn-ho (33), ng-ho (31/32), redirection (41), ue-context-transfer (35), ims-voice-eps-fallback (36)
+- **Calcul :** PDU sessions libérées en classe mobilité (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_NR_MOBILITY`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 38.413 §9.3.1.2 ; TS 24.501
+
+*Source : `kpi_catalog.rs:238`*
 
 <a id="rel-nr-abn-radio"></a>
-### REL-008 · Libérations NR anormales radio (`REL_NR_ABN_RADIO`)
+### 6.9.8 REL-008 · Libérations NR anormales radio
 
-- **Définition :** radio-connection-with-ue-lost (21), failure-in-radio-interface (24), radio-resources-not-available (22), ngran-generated (3), rrc-inactive-not-reachable (40)
-- **Numérateur :** PDU sessions libérées en classe anormale radio (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 38.413 §9.3.1.2 ; TS 24.501
-- **État :** calculé (`/kpi/series`) ; `kpi.release.nr.abnormal_radio`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 239
+- **Définition :** Radio-connection-with-ue-lost (21), failure-in-radio-interface (24), radio-resources-not-available (22), ngran-generated (3), rrc-inactive-not-reachable (40)
+- **Calcul :** PDU sessions libérées en classe anormale radio (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_NR_ABN_RADIO`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 38.413 §9.3.1.2 ; TS 24.501
+
+*Source : `kpi_catalog.rs:239`*
 
 <a id="rel-nr-abn-core"></a>
-### REL-009 · Libérations NR anormales réseau (`REL_NR_ABN_CORE`)
+### 6.9.9 REL-009 · Libérations NR anormales réseau
 
-- **Définition :** 5gc-generated (4), slice-not-supported (39), resources-for-slice (42), auth-failure, overload, hardware, 5GSM #26/#67/#69, 5GMM #22
-- **Numérateur :** PDU sessions libérées en classe anormale réseau (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 38.413 §9.3.1.2 ; TS 24.501
-- **État :** calculé (`/kpi/series`) ; `kpi.release.nr.abnormal_core`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 240
+- **Définition :** 5gc-generated (4), slice-not-supported (39), resources-for-slice (42), auth-failure, overload, hardware, 5GSM #26/#67/#69, 5GMM #22.
+- **Calcul :** PDU sessions libérées en classe anormale réseau (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_NR_ABN_CORE`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 38.413 §9.3.1.2 ; TS 24.501
+
+*Source : `kpi_catalog.rs:240`*
 
 <a id="rel-nr-reject-sub"></a>
-### REL-010 · Refus abonnement NR (`REL_NR_REJECT_SUB`)
+### 6.9.10 REL-010 · Refus abonnement NR
 
-- **Définition :** 5GSM #27/#29/#33, 5GMM #7/#11/#12/#62
-- **Numérateur :** PDU sessions libérées en classe refus (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 38.413 §9.3.1.2 ; TS 24.501
-- **État :** calculé (`/kpi/series`) ; `kpi.release.nr.reject`
-- **Écart déclaré :** seules les causes NAS portées par le message qui libère sont lues ; un refus sans bearer établi n'est pas une libération vue
-- **Source :** `kpi_catalog.rs` l. 241
+- **Définition :** 5GSM #27/#29/#33, 5GMM #7/#11/#12/#62.
+- **Calcul :** PDU sessions libérées en classe refus (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_NR_REJECT_SUB`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Seules les causes NAS portées par le message qui libère sont lues ; un refus sans bearer établi n'est pas une libération vue.
+- **Référence 3GPP :** TS 38.413 §9.3.1.2 ; TS 24.501
+
+*Source : `kpi_catalog.rs:241`*
 
 <a id="rel-nr-admin"></a>
-### REL-011 · Libérations NR administratives (`REL_NR_ADMIN`)
+### 6.9.11 REL-011 · Libérations NR administratives
 
-- **Définition :** om-intervention
-- **Numérateur :** PDU sessions libérées en classe administrative (compte, durée ou répartition, sans dénominateur)
-- **Référence :** TS 38.413 §9.3.1.2 ; TS 24.501
-- **État :** calculé (`/kpi/series`) ; `kpi.release.nr.administrative`
-- **Écart déclaré :** bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues
-- **Source :** `kpi_catalog.rs` l. 242
+- **Définition :** Om-intervention.
+- **Calcul :** PDU sessions libérées en classe administrative (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_NR_ADMIN`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues.
+- **Référence 3GPP :** TS 38.413 §9.3.1.2 ; TS 24.501
+
+*Source : `kpi_catalog.rs:242`*
 
 <a id="rel-vox-normal"></a>
-### REL-012 · Fins d'appel normales (`REL_VOX_NORMAL`)
+### 6.9.12 REL-012 · Fins d'appel normales
 
-- **Définition :** BYE Q.850 16/31, CANCEL / 487, 486 / Q.850 17
-- **Numérateur :** fins d'appel en classe normale (compte, durée ou répartition, sans dénominateur)
-- **Référence :** RFC 3261 ; Q.850
-- **État :** calculé (`/kpi/series`) ; `kpi.release.vox.normal`
-- **Écart déclaré :** statut final 487 ou 486, ou BYE d'un appel établi : Reason Q.850 16, 31 ou 17, ou sans Reason (decoder-sip 0.3.2)
-- **Source :** `kpi_catalog.rs` l. 243
+- **Définition :** BYE Q.850 16/31, CANCEL / 487, 486 / Q.850 17.
+- **Calcul :** Fins d'appel en classe normale (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_VOX_NORMAL`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Statut final 487 ou 486, ou BYE d'un appel établi : Reason Q.850 16, 31 ou 17, ou sans Reason.
+- **Référence 3GPP :** RFC 3261 ; Q.850
+
+*Source : `kpi_catalog.rs:243`*
 
 <a id="rel-vox-no-answer"></a>
-### REL-013 · Appels sans réponse (`REL_VOX_NO_ANSWER`)
+### 6.9.13 REL-013 · Appels sans réponse
 
-- **Définition :** 480, Q.850 18/19
-- **Numérateur :** appels en classe sans réponse (compte, durée ou répartition, sans dénominateur)
-- **Référence :** RFC 3261 ; Q.850
-- **État :** calculé (`/kpi/series`) ; `kpi.release.vox.no_answer`
-- **Écart déclaré :** statut final 480, ou BYE avec Reason Q.850 18 ou 19
-- **Source :** `kpi_catalog.rs` l. 244
+- **Définition :** 480, Q.850 18/19.
+- **Calcul :** Appels en classe sans réponse (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_VOX_NO_ANSWER`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Statut final 480, ou BYE avec Reason Q.850 18 ou 19.
+- **Référence 3GPP :** RFC 3261 ; Q.850
+
+*Source : `kpi_catalog.rs:244`*
 
 <a id="rel-vox-abn-radio"></a>
-### REL-014 · Fins d'appel anormales radio (`REL_VOX_ABN_RADIO`)
+### 6.9.14 REL-014 · Fins d'appel anormales radio
 
-- **Définition :** BYE après coupure RTP
-- **Numérateur :** fins d'appel en classe anormale radio (compte, durée ou répartition, sans dénominateur)
-- **Référence :** RFC 3261 ; Q.850
-- **État :** non décodé — perte et gigue RTP non décodées
-- **Source :** `kpi_catalog.rs` l. 245
+- **Définition :** BYE après coupure RTP.
+- **Calcul :** Fins d'appel en classe anormale radio (compte, durée ou répartition, sans dénominateur). État : **non décodé**.
+- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
+- **Limites :** Perte et gigue RTP non décodées. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Référence 3GPP :** RFC 3261 ; Q.850
+
+*Source : `kpi_catalog.rs:245`*
 
 <a id="rel-vox-abn-core"></a>
-### REL-015 · Fins d'appel anormales réseau (`REL_VOX_ABN_CORE`)
+### 6.9.15 REL-015 · Fins d'appel anormales réseau
 
-- **Définition :** 408, 5xx, Q.850 38/41/102
-- **Numérateur :** fins d'appel en classe anormale réseau (compte, durée ou répartition, sans dénominateur)
-- **Référence :** RFC 3261 ; Q.850
-- **État :** calculé (`/kpi/series`) ; `kpi.release.vox.abnormal_core`
-- **Écart déclaré :** statut final 408 ou 5xx, ou BYE avec Reason Q.850 38, 41 ou 102
-- **Source :** `kpi_catalog.rs` l. 246
+- **Définition :** 408, 5xx, Q.850 38/41/102.
+- **Calcul :** Fins d'appel en classe anormale réseau (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `REL_VOX_ABN_CORE`.
+- **Exemple :** La valeur est un compte sur la période choisie, par exemple 12.
+- **Limites :** Statut final 408 ou 5xx, ou BYE avec Reason Q.850 38, 41 ou 102.
+- **Référence 3GPP :** RFC 3261 ; Q.850
+
+*Source : `kpi_catalog.rs:246`*
