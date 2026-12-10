@@ -33267,6 +33267,64 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.66.4-r4 (tableau ANR2 OIRAN-POLARIS #14 7599055934 : `/sessions/catalog`
+    /// jusqu'à +2,8 Go par appel, 199 appels pendant un cycle) — pendant une
+    /// publication (verrou d'écriture tenu), `GET /sessions/catalog?technologies=<t>`
+    /// est servi depuis la génération : 200, le même catalogue qu'un calcul
+    /// direct, et AUCUNE reconstruction (`catalog_body_builds` inchangé). Une
+    /// autre portée, qui relirait tous les call flows, rend 503 au lieu de
+    /// tourner pendant la publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_technology_catalog_is_served_from_the_generation_during_a_publication_2_66_4() {
+        let state = state();
+        tokio::task::block_in_place(|| {
+            let _gate = state.inner.capture_manager.heavy_memory_try_enter_exclusive().unwrap();
+            prewarm_session_filter_caches_locked(&state, "publication");
+        });
+        let technology = state
+            .inner
+            .flows
+            .values()
+            .next()
+            .map(|flow| flow.technology.clone())
+            .expect("the reference generation has a technology");
+        let mut direct = sessions_catalog_body(
+            &state,
+            &SessionsCatalogQuery { technologies: Some(technology.clone()), ..SessionsCatalogQuery::default() },
+        );
+        sanitize_value(&mut direct);
+        let manager = state.inner.capture_manager.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let publication = std::thread::spawn(move || {
+            let _write = manager.heavy_memory_enter();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        let builds = || state.inner.catalog_body_builds.load(std::sync::atomic::Ordering::SeqCst);
+        let before = builds();
+        let app = router(state.clone(), None);
+        let uri = format!("/api/v1/sessions/catalog?technologies={}", technology.replace(' ', "%20"));
+        for call in 0..5 {
+            let response = app.clone().oneshot(req(&uri, false)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "call {call}");
+            assert_eq!(json_body(response).await["data"], direct, "call {call}");
+        }
+        assert_eq!(builds(), before, "no catalog rebuilt during the publication");
+        let response = app.clone().oneshot(req("/api/v1/sessions/catalog?run_id=any-run", false)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(builds(), before);
+        let response = app
+            .clone()
+            .oneshot(req("/api/v1/sessions/catalog/param?interface=N2&protocol=NGAP&message=InitialUEMessage&param_path=Cause", false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "catalog/param never rebuilds the tree during a publication");
+        release_tx.send(()).unwrap();
+        publication.join().unwrap();
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
