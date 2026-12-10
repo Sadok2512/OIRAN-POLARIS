@@ -27810,6 +27810,118 @@ mod tests {
         assert_ne!(free.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    /// 2.66.5-a (cœur OIRAN-POLARIS #14 7600615028 ordre 2) — garde par le
+    /// vrai routeur de `POST /sessions/attribute-values`.
+    /// 1. 200, corps égal à un calcul direct : pour chaque session de la
+    ///    fixture, les modes `distinct` et `count` de la colonne protocolaire
+    ///    en service (`evaluate_field_on_session`) sur son callflow ; une
+    ///    session sans l'attribut est absente. Un seul callflow lu par id.
+    /// 2. Pendant une publication (verrou mémoire tenu en écriture) : 503
+    ///    `HEAVY_WORK_IN_PROGRESS`, `Retry-After: 60`, 0 callflow lu.
+    /// 3. Refus : 201 ids → 400, attribut d'adresse → 400.
+    /// Rouge sur `7ba893bb` : la route n'existe pas (405 sous `/sessions/:id`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attribute_values_match_a_direct_computation_then_yield_to_a_publication_2_66_5_a() {
+        let state = state();
+        // L'attribut observé dans le plus de sessions de la fixture.
+        let mut builder = session_catalog::ProtocolTreeBuilder::new();
+        for flow in state.inner.flows.values() {
+            for event in &flow.events {
+                builder.observe_event(event);
+            }
+            builder.end_session();
+        }
+        let mut best: Option<(u64, (String, String, String, String))> = None;
+        for interface in builder.to_protocol_tree_json().as_array().unwrap() {
+            for protocol in interface["protocols"].as_array().unwrap() {
+                for message in protocol["messages"].as_array().unwrap() {
+                    for param in message["detail"]["params"].as_array().into_iter().flatten() {
+                        let path = param["param_path"].as_str().unwrap_or_default();
+                        let sessions = param["observed_sessions"].as_u64().unwrap_or(0);
+                        if session_catalog::param_path_is_exposable(path)
+                            && best.as_ref().is_none_or(|(count, _)| sessions > *count)
+                        {
+                            best = Some((sessions, (
+                                interface["interface"].as_str().unwrap().to_owned(),
+                                protocol["protocol"].as_str().unwrap().to_owned(),
+                                message["message"].as_str().unwrap().to_owned(),
+                                path.to_owned(),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let (observed, (interface, protocol, message, param_path)) = best.expect("an attribute in the fixture");
+        assert!(observed >= 1, "fixture must observe the attribute");
+        let session_ids: Vec<String> = state.inner.flows.keys().cloned().collect();
+        assert!(session_ids.len() <= 200usize);
+
+        // Calcul direct, sans la route ni sa fonction.
+        let mut expected = serde_json::Map::new();
+        for (session_id, flow) in &state.inner.flows {
+            let field = |mode: &str| session_catalog::ColumnField {
+                interface: interface.clone(),
+                protocol: protocol.clone(),
+                message: Some(message.clone()),
+                param_path: param_path.clone(),
+                mode: mode.to_owned(),
+            };
+            let distinct = session_catalog::evaluate_field_on_session(&flow.events, &field("distinct")).unwrap();
+            let count = session_catalog::evaluate_field_on_session(&flow.events, &field("count")).unwrap();
+            let Some(distinct) = distinct.value.as_array().filter(|values| !values.is_empty()) else {
+                continue;
+            };
+            expected.insert(session_id.clone(), json!({
+                "values": distinct.iter().take(5).cloned().collect::<Vec<_>>(),
+                "distinct_total": distinct.len(),
+                "occurrences": count.value,
+                "truncated": distinct.len() > 5,
+            }));
+        }
+        assert!(!expected.is_empty(), "the direct computation must see the attribute");
+        eprintln!(
+            "ATTRIBUTE_VALUES_GUARD attribute={interface}/{protocol}/{message}/{param_path} requested={} with_attribute={}",
+            session_ids.len(),
+            expected.len(),
+        );
+
+        let app = router(state.clone(), None);
+        let build = |ids: &[String], path: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions/attribute-values")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({
+                    "interface": interface, "protocol": protocol, "message": message,
+                    "param_path": path, "session_ids": ids,
+                }).to_string()))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(build(&session_ids, &param_path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["data"], Value::Object(expected), "body must equal the direct computation");
+
+        {
+            let _publication = state.inner.capture_manager.heavy_memory_enter();
+            let busy = app.clone().oneshot(build(&session_ids, &param_path)).await.unwrap();
+            assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(busy.headers()[header::RETRY_AFTER], "60");
+            assert_eq!(json_body(busy).await["error"]["code"], "HEAVY_WORK_IN_PROGRESS");
+        }
+
+        let too_many: Vec<String> = (0..=200usize)
+            .map(|index| format!("s-{index}"))
+            .collect();
+        let refused = app.clone().oneshot(build(&too_many, &param_path)).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(refused).await["error"]["code"], "TOO_MANY_SESSION_IDS");
+        let address = app.oneshot(build(&session_ids, "TransportLayerAddress")).await.unwrap();
+        assert_eq!(address.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(address).await["error"]["code"], "ATTRIBUTE_NOT_DISPLAYABLE");
+    }
+
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sessions_columns_answers_503_while_continuous_publication_holds_memory_gate() {
