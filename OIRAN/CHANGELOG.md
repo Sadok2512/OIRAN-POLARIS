@@ -8,6 +8,7 @@
 - `/sessions/columns` already takes the memory lock (2.21.30); its +0.25 GB in the table were outside publications. Unchanged.
 - Known cost: the prewarm builds one more catalog per technology (one call-flow pass each, under the exclusive lock, nothing concurrent).
 - Guard: `a_technology_catalog_is_served_from_the_generation_during_a_publication_2_66_4` (real router, write lock held: 5 × `technologies=<t>` → 200, same catalog as a direct computation, 0 rebuild; `run_id=` → 503; `catalog/param` → 503; red on `24d65da8`). `sessions_catalog_is_served_from_the_generation_2_59_30` now counts the default catalog plus one per technology in the prewarm.
+- Test only: `prod_sessions_list_exposes_identities_from_items_when_vault_empty` compared the cold and prewarmed pages byte for byte, `identities_status` included; that field comes from the background hydration thread at each response (1 failure out of 12 with its neighbours, `deferred/hydration_requested` → `complete`). It now compares the pages without it and checks it separately, like `2_21_85` (decision cœur 7596275764 §2).
 
 ## oiran-api 2.66.4-r3 (candidate) — a `/sessions/filter` that reads every call flow yields to a publication (cœur OIRAN-POLARIS #14 7595383891 ; second OOM 16:09:32Z)
 

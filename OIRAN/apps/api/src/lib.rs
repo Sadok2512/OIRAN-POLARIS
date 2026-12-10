@@ -21852,11 +21852,34 @@ mod tests {
         let (warm_status, warm_filter) =
             post_sessions_filter(&state, json!({"limit": 100}), None).await;
         assert_eq!(warm_status, StatusCode::OK);
+        // 2.66.4-r4 (même course que `2_21_85`, CLAUDE2 7596166317, décision
+        // cœur 7596275764 §2) — `identities_status` est calculé à chaque
+        // réponse depuis le fil d'hydratation de fond, pas depuis le cache
+        // préchauffé : il peut passer de `deferred` à `complete` entre les
+        // deux lectures (1 échec sur 12 avec les tests voisins). Le reste de
+        // la page est comparé octet pour octet ; ce champ, à part.
+        let without_status = |page: &Value| {
+            let mut page = page.clone();
+            for row in page["data"].as_array_mut().into_iter().flatten() {
+                if let Some(row) = row.as_object_mut() {
+                    row.remove("identities_status");
+                }
+            }
+            serde_json::to_vec(&page).unwrap()
+        };
+        let cold: Value = serde_json::from_slice(&cold_bytes).unwrap();
         assert_eq!(
-            serde_json::to_vec(&warm_filter).unwrap(),
-            cold_bytes,
-            "prewarmed page must be byte-for-byte equivalent to the cold page"
+            without_status(&warm_filter),
+            without_status(&cold),
+            "prewarmed page must be byte-for-byte equivalent to the cold page (identities_status aside)"
         );
+        for row in warm_filter["data"].as_array().into_iter().flatten() {
+            let status = &row["identities_status"];
+            assert!(
+                matches!(status["status"].as_str(), Some("complete" | "deferred" | "unavailable")),
+                "identities_status must be a known state: {status}"
+            );
+        }
         assert_eq!(
             state
                 .inner
