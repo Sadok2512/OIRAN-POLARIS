@@ -6740,16 +6740,16 @@ fn cached_journey_index_with(
     index
 }
 
-/// 2.21.56 — construit les deux caches payés auparavant par le premier
-/// `/sessions/filter` après une publication. L'appelant tient toujours la
-/// garde lourde exclusive : tant que le préchauffage n'est pas terminé, les
-/// routes reçoivent un 503 explicite et ne voient jamais un cache partiel.
 #[cfg(test)]
 thread_local! {
     /// 2.66.4-r1 — phases tracées par le préchauffage, dans l'ordre (garde).
     static PREWARM_PHASES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// 2.21.56 — construit les deux caches payés auparavant par le premier
+/// `/sessions/filter` après une publication. L'appelant tient toujours la
+/// garde lourde exclusive : tant que le préchauffage n'est pas terminé, les
+/// routes reçoivent un 503 explicite et ne voient jamais un cache partiel.
 fn trace_session_filter_prewarm_rss(trigger: &str, phase: &str) {
     #[cfg(test)]
     PREWARM_PHASES.with(|phases| phases.borrow_mut().push(phase.to_owned()));
