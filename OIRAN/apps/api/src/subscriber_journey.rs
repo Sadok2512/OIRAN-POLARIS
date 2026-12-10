@@ -299,6 +299,16 @@ impl JourneyIndexBuilder {
 }
 
 impl JourneyIndex {
+    /// 2.66.4-r4 — les technologies des sessions indexées (catalogue par
+    /// technologie de la génération).
+    pub fn technologies(&self) -> BTreeSet<String> {
+        self.nodes
+            .values()
+            .map(|node| node.session.technology.clone())
+            .filter(|technology| !technology.is_empty())
+            .collect()
+    }
+
     pub fn builder() -> JourneyIndexBuilder {
         JourneyIndexBuilder::default()
     }

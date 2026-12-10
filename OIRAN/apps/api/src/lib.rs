@@ -172,6 +172,9 @@ struct Inner {
     /// 2.59.30 (cœur OIRAN-POLARIS #14 7555985469 §1) — catalogue par défaut
     /// de la génération courante, construit dans le préchauffage.
     catalog_generation: std::sync::RwLock<Option<Arc<Value>>>,
+    /// 2.66.4-r4 (cœur OIRAN-POLARIS #14 ; tableau ANR2 7599055934) — un
+    /// catalogue par technologie de la génération, construit au préchauffage.
+    catalog_by_technology: std::sync::RwLock<Option<Arc<BTreeMap<String, Value>>>>,
     /// 2.59.30 — nombre de calculs complets du catalogue (garde).
     catalog_body_builds: std::sync::atomic::AtomicUsize,
     /// 2.66.5 — préchauffages lancés (garde « 0 préchauffage » après
@@ -1068,6 +1071,7 @@ impl AppState {
                 packet_index_generation: std::sync::RwLock::new(None),
                 packet_session_cache: std::sync::Mutex::new(HashMap::new()),
                 catalog_generation: std::sync::RwLock::new(None),
+                catalog_by_technology: std::sync::RwLock::new(None),
                 catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 prewarm_runs: std::sync::atomic::AtomicUsize::new(0),
                 snapshot_writes: std::sync::atomic::AtomicUsize::new(0),
@@ -1221,6 +1225,7 @@ impl AppState {
                 packet_index_generation: std::sync::RwLock::new(None),
                 packet_session_cache: std::sync::Mutex::new(HashMap::new()),
                 catalog_generation: std::sync::RwLock::new(None),
+                catalog_by_technology: std::sync::RwLock::new(None),
                 catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 prewarm_runs: std::sync::atomic::AtomicUsize::new(0),
                 snapshot_writes: std::sync::atomic::AtomicUsize::new(0),
@@ -10262,6 +10267,12 @@ async fn sessions_catalog_param(
             "`param_path` names an identity or key material",
         );
     }
+    // 2.66.4-r4 (cœur OIRAN-POLARIS #14 7599102717 §3) — l'arbre complet
+    // relit tous les call flows : jamais pendant une publication (verrou
+    // mémoire en lecture, 503 sinon), comme `/sessions/catalog/search`.
+    let Some(_heavy_memory_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+        return heavy_work_in_progress();
+    };
     let empty_set = std::collections::BTreeSet::<String>::new();
     let builder = build_protocol_tree(&state, &empty_set, &empty_set, None, None, None);
     let mut body = match session_catalog::lookup_param(
@@ -10354,6 +10365,19 @@ async fn sessions_catalog(
                 return ok((*body).clone()).into_response();
             }
         }
+        // 2.66.4-r4 (tableau ANR2 7599055934 : `/sessions/catalog` +2,8 Go
+        // par appel, 199 appels pendant un cycle) — le Web envoie
+        // `technologies=<une technologie>` : servi depuis la génération, sans
+        // relire un seul call flow.
+        if let Some(body) = generation_catalog_for_technology(&state, &query) {
+            return ok(body).into_response();
+        }
+        // Les autres portées relisent tous les call flows : jamais pendant
+        // une publication (verrou mémoire en lecture, 503 sinon), comme
+        // `/sessions/catalog/search`.
+        let Some(_heavy_memory_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+            return heavy_work_in_progress();
+        };
         ok(sessions_catalog_body(&state, &query)).into_response()
     })
     .await
@@ -10379,6 +10403,23 @@ fn catalog_query_is_default(query: &SessionsCatalogQuery) -> bool {
     .all(|value| value.as_deref().map(str::trim).unwrap_or("").is_empty())
 }
 
+/// 2.66.4-r4 — une portée faite de la seule `technologies` (une valeur) :
+/// le catalogue de cette technologie construit au préchauffage.
+fn generation_catalog_for_technology(state: &AppState, query: &SessionsCatalogQuery) -> Option<Value> {
+    let only_technologies = [&query.interfaces, &query.from, &query.to, &query.run_id]
+        .iter()
+        .all(|value| value.as_deref().map(str::trim).unwrap_or("").is_empty());
+    if !only_technologies {
+        return None;
+    }
+    let technologies = parse_csv(&query.technologies);
+    let [technology] = technologies.iter().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let catalogs = state.inner.catalog_by_technology.read().ok()?.clone()?;
+    catalogs.get(technology.as_str()).cloned()
+}
+
 fn current_generation_catalog(state: &AppState) -> Option<Arc<Value>> {
     state
         .inner
@@ -10394,9 +10435,26 @@ fn current_generation_catalog(state: &AppState) -> Option<Arc<Value>> {
 fn refresh_catalog_generation(state: &AppState, trigger: &str) {
     let started = std::time::Instant::now();
     let body = sessions_catalog_body(state, &SessionsCatalogQuery::default());
-    let bytes = serde_json::to_vec(&body).map(|bytes| bytes.len()).unwrap_or(0);
+    let mut bytes = serde_json::to_vec(&body).map(|bytes| bytes.len()).unwrap_or(0);
     if let Ok(mut slot) = state.inner.catalog_generation.write() {
         *slot = Some(Arc::new(body));
+    }
+    // 2.66.4-r4 — un catalogue par technologie de la génération, sous le
+    // même verrou d'écriture que le catalogue par défaut.
+    let technologies = cached_journey_index(state).technologies();
+    let mut by_technology = BTreeMap::new();
+    for technology in technologies {
+        let query = SessionsCatalogQuery {
+            technologies: Some(technology.clone()),
+            ..SessionsCatalogQuery::default()
+        };
+        let body = sessions_catalog_body(state, &query);
+        bytes += serde_json::to_vec(&body).map(|bytes| bytes.len()).unwrap_or(0);
+        by_technology.insert(technology, body);
+    }
+    let technology_count = by_technology.len();
+    if let Ok(mut slot) = state.inner.catalog_by_technology.write() {
+        *slot = Some(Arc::new(by_technology));
     }
     eprintln!(
         "{}",
@@ -10405,6 +10463,7 @@ fn refresh_catalog_generation(state: &AppState, trigger: &str) {
             "trigger": trigger,
             "build_ms": started.elapsed().as_millis(),
             "bytes": bytes,
+            "technologies": technology_count,
         })
     );
 }
@@ -25716,12 +25775,15 @@ mod tests {
         close_cold_window_after_ready(&state, "publication");
         refresh_catalog_generation(&state, "publication");
         let builds = || state.inner.catalog_body_builds.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(builds(), 1, "one build in the prewarm");
+        // 2.66.4-r4 — le préchauffage construit aussi un catalogue par
+        // technologie de la génération.
+        let prewarm_builds = 1 + cached_journey_index(&state).technologies().len();
+        assert_eq!(builds(), prewarm_builds, "default + one per technology in the prewarm");
         let app = router(state.clone(), None);
         let get = || Request::builder().uri("/api/v1/sessions/catalog").body(Body::empty()).unwrap();
         let first = json_body(app.clone().oneshot(get()).await.unwrap()).await;
         let second = json_body(app.clone().oneshot(get()).await.unwrap()).await;
-        assert_eq!(builds(), 1, "no rebuild on the same generation");
+        assert_eq!(builds(), prewarm_builds, "no rebuild on the same generation");
         assert_eq!(first, second);
         // Pendant une publication : la génération courante, tout de suite.
         let release = hold_publication_write_2_59_29(&state);
@@ -25733,7 +25795,7 @@ mod tests {
         let during = json_body(during).await;
         release.send(()).unwrap();
         assert_eq!(during, first);
-        assert_eq!(builds(), 1);
+        assert_eq!(builds(), prewarm_builds);
         // Contenu identique à l'ancien calcul (même enveloppe `ok`).
         let legacy = json_body(
             ok(sessions_catalog_body(&state, &SessionsCatalogQuery::default())).into_response(),
@@ -33701,6 +33763,64 @@ mod tests {
         let (_, _, pruned) = prune_session_caches_to(&state, &BTreeSet::new());
         assert!(pruned >= 1);
         assert_eq!(state.inner.identity_hydration.status_of(&key), None, "forgotten once out of the generation");
+    }
+
+    /// 2.66.4-r4 (tableau ANR2 OIRAN-POLARIS #14 7599055934 : `/sessions/catalog`
+    /// jusqu'à +2,8 Go par appel, 199 appels pendant un cycle) — pendant une
+    /// publication (verrou d'écriture tenu), `GET /sessions/catalog?technologies=<t>`
+    /// est servi depuis la génération : 200, le même catalogue qu'un calcul
+    /// direct, et AUCUNE reconstruction (`catalog_body_builds` inchangé). Une
+    /// autre portée, qui relirait tous les call flows, rend 503 au lieu de
+    /// tourner pendant la publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_technology_catalog_is_served_from_the_generation_during_a_publication_2_66_4() {
+        let state = state();
+        tokio::task::block_in_place(|| {
+            let _gate = state.inner.capture_manager.heavy_memory_try_enter_exclusive().unwrap();
+            prewarm_session_filter_caches_locked(&state, "publication");
+        });
+        let technology = state
+            .inner
+            .flows
+            .values()
+            .next()
+            .map(|flow| flow.technology.clone())
+            .expect("the reference generation has a technology");
+        let mut direct = sessions_catalog_body(
+            &state,
+            &SessionsCatalogQuery { technologies: Some(technology.clone()), ..SessionsCatalogQuery::default() },
+        );
+        sanitize_value(&mut direct);
+        let manager = state.inner.capture_manager.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let publication = std::thread::spawn(move || {
+            let _write = manager.heavy_memory_enter();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        let builds = || state.inner.catalog_body_builds.load(std::sync::atomic::Ordering::SeqCst);
+        let before = builds();
+        let app = router(state.clone(), None);
+        let uri = format!("/api/v1/sessions/catalog?technologies={}", technology.replace(' ', "%20"));
+        for call in 0..5 {
+            let response = app.clone().oneshot(req(&uri, false)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "call {call}");
+            assert_eq!(json_body(response).await["data"], direct, "call {call}");
+        }
+        assert_eq!(builds(), before, "no catalog rebuilt during the publication");
+        let response = app.clone().oneshot(req("/api/v1/sessions/catalog?run_id=any-run", false)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(builds(), before);
+        let response = app
+            .clone()
+            .oneshot(req("/api/v1/sessions/catalog/param?interface=N2&protocol=NGAP&message=InitialUEMessage&param_path=Cause", false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "catalog/param never rebuilds the tree during a publication");
+        release_tx.send(()).unwrap();
+        publication.join().unwrap();
     }
 
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
