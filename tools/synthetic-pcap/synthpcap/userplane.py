@@ -31,12 +31,13 @@ def udp(src: str, dst: str, sport: int, dport: int, data: bytes, ident: int) -> 
     return inner_ipv4(src, dst, 17, segment, ident)
 
 
-TCP_SYN, TCP_ACK, TCP_PSH, TCP_FIN = 0x02, 0x10, 0x08, 0x01
+TCP_SYN, TCP_ACK, TCP_PSH, TCP_FIN, TCP_RST = 0x02, 0x10, 0x08, 0x01, 0x04
 
 
-def tcp(src: str, dst: str, sport: int, dport: int, seq: int, ack: int, flags: int, data: bytes, ident: int) -> bytes:
+def tcp(src: str, dst: str, sport: int, dport: int, seq: int, ack: int, flags: int, data: bytes, ident: int,
+        window: int = 65535) -> bytes:
     segment = struct.pack('!HHIIBBHHH', sport, dport, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF, 5 << 4, flags,
-                          65535, 0, 0) + data
+                          window, 0, 0) + data
     checksum = _checksum(_pseudo(src, dst, 6, len(segment)) + segment)
     segment = segment[:16] + struct.pack('!H', checksum) + segment[18:]
     return inner_ipv4(src, dst, 6, segment, ident)

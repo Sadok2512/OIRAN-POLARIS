@@ -493,6 +493,29 @@ class GapScenarios(unittest.TestCase):
         self.assertEqual(doc['expected']['analyzer_sessions'], 2 * UES)
 
 
+
+class TcpImpaired(unittest.TestCase):
+    """0.7.1 — `n6-tcp-impaired` (cœur 7583734280)."""
+
+    def test_kpi_values_follow_the_probe_rule_and_the_truth_is_declared(self):
+        _, doc = _generated('n6-tcp-impaired')
+        tcp = doc['expected']['tcp']
+        per_ue = {'flows': 7, 'syn_flows': 7, 'established': 5, 'data_segments': 35}
+        for key, value in per_ue.items():
+            self.assertEqual(tcp[key], value * UES, key)
+        kpi = tcp['kpi']
+        self.assertEqual(kpi['TRP-002']['value_ms'], 40.0)
+        self.assertEqual(kpi['TRP-003']['value_ms'], 25.0)
+        # Règle de la sonde : 2 retransmissions réelles + le segment qui comble un trou.
+        self.assertEqual((kpi['TRP-004']['numerator'], kpi['TRP-004']['denominator']), (3 * UES, 35 * UES))
+        self.assertEqual(tcp['truth']['TRP-004']['numerator'], 2 * UES)
+        self.assertEqual(kpi['TRP-005']['numerator'], UES)
+        self.assertEqual(kpi['TRP-006']['zero_window_segments'], 2 * UES)
+        self.assertEqual((kpi['TRP-007']['numerator'], kpi['TRP-008']['numerator']), (2 * UES, 5 * UES))
+        self.assertEqual(set(tcp['families']), {'loss', 'out_of_order', 'duplicate_ack', 'zero_window', 'rst',
+                                                'syn_unanswered', 'syn_rst'})
+
+
 NAS_MM_NAMES = {0x41: 'Registration Request', 0x42: 'Registration Accept', 0x43: 'Registration Complete',
                 0x44: 'Registration Reject', 0x45: 'Deregistration Request', 0x46: 'Deregistration Accept',
                 0x47: 'Deregistration Request', 0x48: 'Deregistration Accept',
@@ -619,8 +642,19 @@ class TsharkOracle(unittest.TestCase):
                 self.assertEqual(dict(gtpv2), doc['expected']['gtpv2_messages'], scenario_id)
                 self.assertEqual({k: dict(v) for k, v in n6.items()}, doc['expected']['n6'], scenario_id)
                 self.assertEqual(dict(sip), doc['expected']['sip_messages'], scenario_id)
+                if 'tcp' in doc['expected']:
+                    self.assertEqual(self._tcp_from_tshark(tmp, scenario_id, pcaps), doc['expected']['tcp']['tshark'],
+                                     scenario_id)
         finally:
             shutil.rmtree(tmp)
+
+    def _tcp_from_tshark(self, tmp, scenario_id, pcaps):
+        """0.7.1 — compteurs d'analyse TCP de tshark sur le fichier N3."""
+        path = os.path.join(tmp, f'{scenario_id}-N3.pcap')
+        fields = {'retransmission': 'tcp.analysis.retransmission', 'out_of_order': 'tcp.analysis.out_of_order',
+                  'duplicate_ack': 'tcp.analysis.duplicate_ack', 'zero_window': 'tcp.analysis.zero_window',
+                  'window_update': 'tcp.analysis.window_update', 'reset': 'tcp.flags.reset == 1'}
+        return {name: len(self._fields(path, 'frame.number', display_filter=flt)) for name, flt in fields.items()}
 
     def _n6_from_tshark(self, path):
         """Volumes N6 relus par tshark : sens d'après l'IP externe (vers l'UPF

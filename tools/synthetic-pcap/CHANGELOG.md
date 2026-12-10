@@ -1,5 +1,25 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.1 — `n6-tcp-impaired` : trafic TCP perturbé sur N3 (cœur OIRAN-POLARIS #14 7583734280, demande de Sadok)
+
+- **Par UE** : Registration, session PDU, puis **sept flux TCP** vers le serveur N6 fictif (port 443), un par famille :
+  - `loss` : 10 segments DL, le 5 et le 10 perdus après la sonde ; 3 ACK dupliqués puis retransmission rapide du 5, retransmission du 10 sur RTO (200 ms) ;
+  - `out_of_order` : livraison 1, 2, 4, 3, 5, 6 ;
+  - `duplicate_ack` : 3 ACK dupliqués sans perte ;
+  - `zero_window` : deux annonces `win=0`, chacune suivie d'une réouverture ;
+  - `rst` : fermeture par RST du serveur ;
+  - `syn_unanswered` : SYN répété à +1 s et +3 s, sans réponse ;
+  - `syn_rst` : SYN suivi d'un RST.
+  Toute ouverture réussie a SYN → SYN/ACK = 40 ms et SYN/ACK → ACK = 25 ms.
+- **`expected.tcp`** :
+  - `kpi` : la valeur **exacte** de TRP-002 à TRP-008 selon la règle de l'Analyzer `ad5a4e4` (`n6_traffic.rs` `observe_tcp`, `kpi_series.rs` `TransportKpi::counts`), avec numérateur et dénominateur, calculée segment par segment en écrivant ;
+  - `truth` : TRP-004 réel quand la règle diffère (le segment qui comble un trou du flux `out_of_order` est compté comme retransmission par la sonde) ;
+  - `families` : les comptes par famille ;
+  - `tshark` : les compteurs `tcp.analysis.*` et `tcp.flags.reset` attendus.
+- **Oracle tshark** : les compteurs TCP égalent le manifeste (graine 1, 4 UE : 16 retransmissions dont 8 SYN, 4 hors ordre, 24 ACK dupliqués, 8 fenêtres nulles, 8 mises à jour, 8 RST ; aucune trame malformée).
+- **`userplane.tcp`** prend une fenêtre (par défaut 65535, inchangée) ; `n6-traffic` reste identique octet pour octet.
+- **Hors scénario, déclaré :** les pertes GTP-U sur N3 (trous de séquence), les G-PDU générés ne portant pas de numéro de séquence.
+
 ## 0.7.0 — un scénario par écart du registre des procédures (cœur OIRAN-POLARIS #14 7583673756 §3 ; écarts CLAUDE1 7566312158 ; règles 2.66.2 CLAUDE2 7583784868)
 
 - **Neuf scénarios** (module `synthpcap/gaps.py`), chacun placé dans un contexte UE qui porte une session, puisque le registre est calculé par session :

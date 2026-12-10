@@ -736,3 +736,8 @@ SCENARIOS = {
 from .gaps import GAP_SCENARIOS  # noqa: E402
 
 SCENARIOS.update(GAP_SCENARIOS)
+
+# 0.7.1 — trafic TCP perturbé sur N3 (module `tcp_impaired`).
+from .tcp_impaired import tcp_impaired  # noqa: E402
+
+SCENARIOS['n6-tcp-impaired'] = tcp_impaired
