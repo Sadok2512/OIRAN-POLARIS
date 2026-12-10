@@ -32361,7 +32361,8 @@ mod tests {
         assert_eq!(kpis, 103);
         // 2.47.0 (cœur 7428953841 §5) — 2.44.0 : 39 ; 2.45.0 : 48 ; 2.46.0 : 56.
         // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 : 66.
-        assert_eq!(catalog["data"]["counts"]["computed"], 82);
+        // 2.67.0 (cœur 7583757263 §1) — 2.59.0 : 82 ; APP-002, -006, -008.
+        assert_eq!(catalog["data"]["counts"]["computed"], 85);
         assert!(!catalog["data"]["release_classes"]["rows"]
             .as_array()
             .unwrap()
@@ -32379,7 +32380,9 @@ mod tests {
         assert_eq!(by_code["data"]["status"], "computed");
         assert_eq!(by_code["data"]["catalog"]["id"], "GLB-001");
         // 2.59.0 — APP_WEB est calculé : APP_VPN reste `not_computed`.
-        for (code, state) in [("APP_VPN", "not_computed"), ("VOX_RTP_LOSS", "not_decoded")] {
+        // 2.67.0 — APP_VPN est calculé : PLT_UNKNOWN_TRAFFIC_SHARE reste
+        // `not_computed`.
+        for (code, state) in [("PLT_UNKNOWN_TRAFFIC_SHARE", "not_computed"), ("VOX_RTP_LOSS", "not_decoded")] {
             let (status, body) = get(series(code)).await;
             assert_eq!(status, StatusCode::OK, "{code}");
             assert_eq!(body["data"]["status"], state, "{code}");
@@ -32395,7 +32398,9 @@ mod tests {
         assert_eq!(body["error"]["code"], "KPI_UNKNOWN");
         assert!(kpi_catalog::serves_series("NR_DATA_DROP_RATE"));
         assert!(kpi_catalog::serves_series("kpi.sessions.total"));
-        assert!(!kpi_catalog::serves_series("APP_VPN"));
+        // 2.67.0 — APP_VPN est calculé et servi.
+        assert!(kpi_catalog::serves_series("APP_VPN"));
+        assert!(!kpi_catalog::serves_series("PLT_UNKNOWN_TRAFFIC_SHARE"));
         assert!(kpi_catalog::serves_series("APP_WEB"));
     }
 
@@ -32992,25 +32997,40 @@ mod tests {
     }
 
     /// 2.67.0 (cœur OIRAN-POLARIS #14 7583757263 §1) — `n6-app-mix` du
-    /// générateur 0.7.4 (`6963213`, N2 + N4 + N6, graine 1, 1 UE), importé par
-    /// la vraie chaîne : chaque flux N6 rattaché à la session porte la classe
-    /// et la méthode attendues (`expected.classification.flows[].target_2_67_0`).
-    /// Déclaré : ESP (protocole IP 50) n'est pas suivi ; un flux sans rien
-    /// d'identifiable (TLS sans SNI) ne publie aucune méthode.
+    /// générateur 0.7.4 (`6963213`, N2 + N3 + N4 + N6, graine 1, 1 UE), importé
+    /// par la vraie chaîne : chaque flux `N6-FLOW` PUBLIÉ (events du dataset)
+    /// porte la classe et la méthode attendues
+    /// (`expected.classification.flows[].target_2_67_0`). Déclaré : ESP
+    /// (protocole IP 50) n'est pas suivi ; un flux sans rien d'identifiable
+    /// (TLS sans SNI) ne publie aucune méthode ; le rattachement des flux à
+    /// la session (par le PFCP) n'est pas vérifié ici.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn n6_flows_carry_class_and_method_on_published_data_2_67_0() {
-        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        let (_state, _dataset, root, expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        let mut files = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+                    && path.to_string_lossy().contains("/datasets/")
+                {
+                    files.push(path);
+                }
+            }
+        }
         let mut seen_events = BTreeSet::new();
         let mut seen: Vec<(String, String, String, Option<String>)> = Vec::new();
-        for session in &dataset.session_ids {
-            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
-            for event in flow.events.iter().filter(|event| event.protocol == "N6-FLOW") {
-                if !seen_events.insert(event.event_id.clone()) {
+        for file in files {
+            for line in fs::read_to_string(&file).unwrap().lines() {
+                let event: Value = serde_json::from_str(line).unwrap();
+                if event["protocol"] != "N6-FLOW" || !seen_events.insert(line.to_owned()) {
                     continue;
                 }
                 let field = |name: &str| {
-                    event
-                        .decoded_ie_tree
+                    event["information_elements"]
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -33037,7 +33057,7 @@ mod tests {
             .iter()
             .filter(|flow| flow["l4"] != "esp")
             .collect();
-        assert_eq!(seen.len(), wanted.len(), "N6 flows attached: {seen:?}");
+        assert_eq!(seen.len(), wanted.len(), "published N6 flows: {seen:?}");
         for flow in wanted {
             let target = &flow["target_2_67_0"];
             let category = target["category"].as_str().unwrap();

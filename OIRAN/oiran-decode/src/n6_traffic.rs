@@ -224,11 +224,11 @@ fn is_wireguard_initiation(payload: &[u8]) -> bool {
     payload.len() == 148 && payload[0] == 1 && payload[1..4] == [0, 0, 0]
 }
 
-/// Catégorie d'application lue dans la question d'une requête DNS (UDP).
+/// Catégorie d'application lue dans la question d'une requête DNS (UDP). Le
+/// QNAME est reconstruit dans une variable locale, converti, puis abandonné.
 /// 0.17.0 — ne classe plus le flux DNS lui-même (infrastructure, par le
 /// port) ; gardée pour les gardes de lecture du nom.
-#[cfg_attr(not(test), allow(dead_code))] Le
-/// QNAME est reconstruit dans une variable locale, converti, puis abandonné.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn dns_query_app_category(payload: &[u8]) -> Option<&'static str> {
     let mut reader = Reader::new(payload);
     reader.skip(2)?;
@@ -1421,7 +1421,11 @@ pub(crate) mod tests {
         };
         assert_eq!(value("ul_bytes").as_deref(), Some("70"));
         assert_eq!(value("dl_bytes").as_deref(), Some("120"));
-        assert_eq!(value("app_category").as_deref(), Some("Social"));
+        // 0.17.0 (Analyzer 2.67.0, décision cœur 7585466302 §3 (b)) — le flux
+        // DNS lui-même est de l'infrastructure, par le port ; le nom demandé
+        // ne classe plus que les flux suivants (avant : « Social »).
+        assert_eq!(value("app_category").as_deref(), Some("System"));
+        assert_eq!(value("classification_method").as_deref(), Some("port"));
         assert_eq!(
             events[0].session_identifiers[0].value,
             pseudonym_ip_text(&key, "172.16.0.9").unwrap()

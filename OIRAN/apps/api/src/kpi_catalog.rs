@@ -394,10 +394,12 @@ mod tests {
         // 2.47.0 (cœur 7428953841 §5) — 2.46.0 : 56, 8, 16, 23.
         // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 à 2.58.3 :
         // 66, 8, 6, 23 ; 16 KPI passent de `not_computed` à `computed`.
-        assert_eq!(counts["computed"], 82);
+        // 2.67.0 (cœur 7583757263 §1) — APP-002, APP-006, APP-008 passent de
+        // `not_computed` (7) à `computed` (82).
+        assert_eq!(counts["computed"], 85);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);
-        assert_eq!(counts["not_computed"], 7);
+        assert_eq!(counts["not_computed"], 4);
         for section in catalog["sections"].as_array().unwrap() {
             for kpi in section["kpis"].as_array().unwrap() {
                 match kpi["status"].as_str().unwrap() {
