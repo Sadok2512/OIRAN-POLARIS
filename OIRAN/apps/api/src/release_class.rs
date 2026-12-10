@@ -14,7 +14,7 @@
 
 use serde_json::{json, Value};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ReleaseClass {
     Normal,
     Mobility,

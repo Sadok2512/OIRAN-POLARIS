@@ -202,7 +202,7 @@ const PSEUDONYM_IE_NAMES: &[&str] = &[
     "ue_identity_pseudonym",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SessionFilterEntry {
     pub interfaces: Vec<String>,
     pub messages: BTreeSet<(String, String)>, // (interface, message_name)
@@ -253,7 +253,7 @@ pub(crate) type SessionKey = (String, String);
 /// (`BTreeMap<SessionKey, SessionFilterEntry>`) ; `SessionFilterEntry: Clone`
 /// était déjà posé depuis 2.10.0. Sur 327 sessions prod (ANR2 7014844628),
 /// un clone ≈ 0,8 MB, exécuté une fois par cycle de publication réussi.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct EventOwners {
     sessions: Vec<SessionKey>,
     by_hash: std::collections::HashMap<u64, u32>,
@@ -289,8 +289,9 @@ impl EventOwners {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionFilterIndex {
+    #[serde(with = "crate::generation_snapshot::as_seq")]
     sessions: BTreeMap<SessionKey, SessionFilterEntry>,
     session_game_counts: BTreeMap<String, usize>,
     pagination_anchors: BTreeMap<String, (String, u64)>,
@@ -320,6 +321,30 @@ pub struct SessionFilterIndex {
 }
 
 impl SessionFilterIndex {
+    /// 2.66.5 — retraduit les identifiants internés des KPI utilisateur d'un
+    /// index relu d'un instantané (`user_kpis::translation`). `false` si un
+    /// identifiant sort des tables écrites : l'instantané est alors ignoré.
+    pub(crate) fn translate_user_kpi_ids(&mut self, main: &[u32], dimensions: &[u32]) -> bool {
+        for entry in self.sessions.values_mut() {
+            let Some(rows) =
+                crate::user_kpis::translate_rows(&entry.user_kpi_occurrences, main, dimensions, false)
+            else {
+                return false;
+            };
+            let Some(dimension_rows) = crate::user_kpis::translate_rows(
+                &entry.user_kpi_dimension_occurrences,
+                main,
+                dimensions,
+                true,
+            ) else {
+                return false;
+            };
+            entry.user_kpi_occurrences = rows;
+            entry.user_kpi_dimension_occurrences = dimension_rows;
+        }
+        true
+    }
+
     /// 2.21.85 — somme octets lower-bound du contenu de l'index.
     /// Chaque `SessionFilterEntry` contient `interfaces`,
     /// `messages`, `causes`, `pseudonyms`, `anchor_capture_id`

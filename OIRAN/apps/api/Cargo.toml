@@ -27,7 +27,8 @@ decoder-diameter = { path = "../../decoder-diameter" }
 decoder-sbi = { path = "../../decoder-sbi" }
 correlation-engine = { path = "../../correlation-engine" }
 session-engine = { path = "../../session-engine" }
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
+flate2 = "1"
 serde_json = "1.0"
 # 2.20.0 — polaris.toml (multi-sonde config, iso-comportement si absent)
 toml = "0.8"

@@ -720,6 +720,7 @@ dependencies = [
  "decoder-sbi",
  "disk-safety",
  "event-schema",
+ "flate2",
  "http-body-util",
  "hyper-util",
  "libc",
