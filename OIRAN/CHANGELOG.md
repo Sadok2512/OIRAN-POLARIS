@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.66.5-a1 — a leaf is refused by its content, not only by its name (cœur OIRAN-POLARIS #14 7603056860 §2)
+
+- 2.66.5-a refused an address only by the NAME of the path segment (accepted gap, cœur 7603056860). Now `for_each_exposable_leaf` (the only source of the catalog, the criteria, the examples, `/sessions/columns` `fields` and `/sessions/attribute-values`) also reads the VALUE: a value that reads as an IPv4 or IPv6 address (text, `address:port`, or the 4 or 16 octets of a `TransportLayerAddress`), or that holds a run of 14 to 16 digits, is never served, whatever the leaf name. A composite `key=value,…` value holding one is omitted whole; its sub-fields are judged one by one (a TEID stays served).
+- An omitted leaf of the requested path is counted: `redacted` per field and in `meta` on `/sessions/columns`, `meta.redacted` on `/sessions/attribute-values`.
+- Known cost, declared: a 4-part dotted version string or a 14–16 digit counter (for example a microsecond epoch) is omitted too.
+- Guards: `an_address_under_a_neutral_name_is_never_served_2_66_5_a1` (real router, both routes: an IPv4 under `NeutralLeaf` → absent, `redacted` 1, the address nowhere in either body; control leaf served; red on `90e13671`) and `sensitive_values_are_read_by_content_2_66_5_a1` (what is omitted and what is served). Addresses in the tests are built at run time from documentation ranges; no address literal in the source.
+
 ## oiran-api 2.66.5-a — `POST /sessions/attribute-values` (cœur OIRAN-POLARIS #14 7600615028 ordre 2 ; contrat 7555745590 §B, forme 7556226360)
 
 - The Web attribute columns (`useSessionAttributeValues.ts:26-29`) post `{interface, protocol, message, param_path, session_ids}` to `/sessions/attribute-values`. The route did not exist: the path fell under `GET /sessions/:id`, hence 405 (195 calls). It now answers, per requested session where the attribute is seen, `{values, distinct_total, occurrences, truncated}`: at most 5 distinct values in the canonical `(capture_id, seq)` order of their first appearance, the total of distinct values, every occurrence counted, `truncated = distinct_total > values.length`. A session without the attribute is absent.

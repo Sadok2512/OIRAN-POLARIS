@@ -935,6 +935,70 @@ fn for_each_exposable_leaf<F>(tree: &Value, visitor: &mut F)
 where
     F: FnMut(&[String], &Value, Option<&str>, bool),
 {
+    for_each_exposable_leaf_redacting(tree, visitor, &mut |_| {});
+}
+
+/// 2.66.5-a1 (cœur OIRAN-POLARIS #14 7603056860 §2) — le refus PAR CONTENU :
+/// une valeur qui se lit comme une adresse IPv4 ou IPv6 (texte, ou octets
+/// d'une `TransportLayerAddress` de 4 ou 16 octets), ou qui porte une suite de
+/// 14 à 16 chiffres, n'est jamais servie, quel que soit le nom de sa feuille.
+/// Une valeur composée `clé=valeur,…` qui en contient une est omise entière ;
+/// ses sous-champs sont jugés un par un. Chaque feuille omise est signalée à
+/// `redacted` avec son chemin.
+pub(crate) fn value_is_sensitive(leaf_name: &str, value: &Value) -> bool {
+    let text = match value {
+        Value::Null | Value::Bool(_) => return false,
+        Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+        Value::Number(number) => std::borrow::Cow::Owned(number.to_string()),
+        Value::Array(_) | Value::Object(_) => {
+            std::borrow::Cow::Owned(serde_json::to_string(value).unwrap_or_default())
+        }
+    };
+    text_holds_an_address(&text)
+        || text_holds_a_long_digit_run(&text)
+        || transport_address_octets(leaf_name, &text)
+}
+
+fn text_holds_an_address(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_hexdigit() || c == '.' || c == ':'))
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            let ipv6 = token.matches(':').count() >= 2
+                && token.parse::<std::net::Ipv6Addr>().is_ok();
+            ipv6 || token.split(':').any(|part| {
+                part.trim_matches('.').parse::<std::net::Ipv4Addr>().is_ok()
+            })
+        })
+}
+
+fn text_holds_a_long_digit_run(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_digit())
+        .any(|run| (14..=16).contains(&run.len()))
+}
+
+fn transport_address_octets(leaf_name: &str, text: &str) -> bool {
+    let name: String = leaf_name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if !name.contains("transportlayeraddress") {
+        return false;
+    }
+    let trimmed = text.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let digits: String = hex.chars().filter(|c| !matches!(c, ' ' | ':' | '-')).collect();
+    digits.chars().all(|c| c.is_ascii_hexdigit()) && matches!(digits.len(), 8 | 32)
+}
+
+fn for_each_exposable_leaf_redacting<F, R>(tree: &Value, visitor: &mut F, redacted: &mut R)
+where
+    F: FnMut(&[String], &Value, Option<&str>, bool),
+    R: FnMut(&[String]),
+{
     walk_ie_tree(tree, Vec::new(), &mut |path, map| {
         if !path.iter().all(|segment| segment_is_exposable(segment)) {
             return;
@@ -951,8 +1015,12 @@ where
             .and_then(Value::as_str)
             .map(|s| s == "DECODED")
             .unwrap_or(false);
-        visitor(path, &value, None, decoded);
         let ie_name = path.last().map(String::as_str).unwrap_or("");
+        if value_is_sensitive(ie_name, &value) {
+            redacted(path);
+        } else {
+            visitor(path, &value, None, decoded);
+        }
         let Some(fields) = value
             .as_str()
             .and_then(|text| crate::ie_tree::parse_fields_for(ie_name, text))
@@ -969,6 +1037,10 @@ where
             let mut sub_path = path.to_vec();
             sub_path.push(name.to_owned());
             let sub_value = field.get("value").cloned().unwrap_or(Value::Null);
+            if value_is_sensitive(name, &sub_value) {
+                redacted(&sub_path);
+                continue;
+            }
             visitor(
                 &sub_path,
                 &sub_value,
@@ -1177,6 +1249,8 @@ pub struct ColumnFieldResult {
     /// `null` sans libellé connu et pour `count`.
     pub label: Value,
     pub proof: Vec<CriterionHit>,
+    /// 2.66.5-a1 — feuilles du chemin demandé omises par leur contenu.
+    pub redacted: usize,
 }
 
 pub fn evaluate_field_on_session(
@@ -1190,6 +1264,7 @@ pub fn evaluate_field_on_session(
         .filter(|s| !s.is_empty())
         .collect();
     let mut hits: Vec<(String, u64, String, Value, Value)> = Vec::new();
+    let mut redacted = 0usize;
     for event in events {
         if event.interface != field.interface || event.protocol != field.protocol {
             continue;
@@ -1199,7 +1274,7 @@ pub fn evaluate_field_on_session(
                 continue;
             }
         }
-        for_each_exposable_leaf(
+        for_each_exposable_leaf_redacting(
             &served_ie_tree(event),
             &mut |ie_path, value, label, _decoded| {
                 if ie_path == path_segments.as_slice() {
@@ -1217,10 +1292,16 @@ pub fn evaluate_field_on_session(
                     ));
                 }
             },
+            &mut |ie_path| {
+                if ie_path == path_segments.as_slice() {
+                    redacted += 1;
+                }
+            },
         );
     }
     if hits.is_empty() {
         return Some(ColumnFieldResult {
+            redacted,
             value: Value::Null,
             label: Value::Null,
             proof: Vec::new(),
@@ -1236,11 +1317,13 @@ pub fn evaluate_field_on_session(
     };
     let result = match field.mode.as_str() {
         "last" => ColumnFieldResult {
+            redacted,
             value: hits.last().map(|h| h.3.clone()).unwrap_or(Value::Null),
             label: hits.last().map(|h| h.4.clone()).unwrap_or(Value::Null),
             proof: vec![pick_proof(hits.len() - 1)],
         },
         "first" => ColumnFieldResult {
+            redacted,
             value: hits.first().map(|h| h.3.clone()).unwrap_or(Value::Null),
             label: hits.first().map(|h| h.4.clone()).unwrap_or(Value::Null),
             proof: vec![pick_proof(0)],
@@ -1250,6 +1333,7 @@ pub fn evaluate_field_on_session(
             let labels: Vec<Value> = hits.iter().map(|h| h.4.clone()).collect();
             let proofs: Vec<CriterionHit> = (0..hits.len()).map(pick_proof).collect();
             ColumnFieldResult {
+                redacted,
                 value: Value::Array(values),
                 label: Value::Array(labels),
                 proof: proofs,
@@ -1268,17 +1352,20 @@ pub fn evaluate_field_on_session(
                 }
             }
             ColumnFieldResult {
+                redacted,
                 value: Value::Array(values),
                 label: Value::Array(labels),
                 proof: (0..hits.len()).map(pick_proof).collect(),
             }
         }
         "count" => ColumnFieldResult {
+            redacted,
             value: Value::from(hits.len()),
             label: Value::Null,
             proof: (0..hits.len()).map(pick_proof).collect(),
         },
         _ => ColumnFieldResult {
+            redacted,
             value: Value::Null,
             label: Value::Null,
             proof: Vec::new(),
@@ -1346,9 +1433,10 @@ pub fn attribute_values_on_session(
     protocol: &str,
     message: &str,
     param_path: &str,
-) -> Option<Value> {
+) -> (Option<Value>, usize) {
     let path_segments: Vec<&str> = param_path.split('/').filter(|s| !s.is_empty()).collect();
     let mut hits: Vec<(&str, u64, &str, Value)> = Vec::new();
+    let mut redacted = 0usize;
     for event in events {
         if event.interface != interface
             || event.protocol != protocol
@@ -1361,16 +1449,26 @@ pub fn attribute_values_on_session(
             .first()
             .map(|reference| reference.packet_number)
             .unwrap_or(0);
-        for_each_exposable_leaf(&served_ie_tree(event), &mut |ie_path, value, _label, _decoded| {
-            if ie_path.len() == path_segments.len()
+        let wanted = |ie_path: &[String]| {
+            ie_path.len() == path_segments.len()
                 && ie_path.iter().zip(&path_segments).all(|(a, b)| a == b)
-            {
-                hits.push((event.capture_id.as_str(), seq, event.event_id.as_str(), value.clone()));
-            }
-        });
+        };
+        for_each_exposable_leaf_redacting(
+            &served_ie_tree(event),
+            &mut |ie_path, value, _label, _decoded| {
+                if wanted(ie_path) {
+                    hits.push((event.capture_id.as_str(), seq, event.event_id.as_str(), value.clone()));
+                }
+            },
+            &mut |ie_path| {
+                if wanted(ie_path) {
+                    redacted += 1;
+                }
+            },
+        );
     }
     if hits.is_empty() {
-        return None;
+        return (None, redacted);
     }
     // Ordre canonique (capture_id, seq), event_id pour départager.
     hits.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
@@ -1383,12 +1481,13 @@ pub fn attribute_values_on_session(
         }
     }
     let distinct_total = seen.len();
-    Some(serde_json::json!({
+    let body = serde_json::json!({
         "values": values,
         "distinct_total": distinct_total,
         "occurrences": occurrences,
         "truncated": distinct_total > values.len(),
-    }))
+    });
+    (Some(body), redacted)
 }
 
 pub fn validate_fields(fields: &[ColumnField]) -> Result<(), String> {
@@ -1722,6 +1821,7 @@ pub fn field_result_to_json(field: &ColumnField, result: &ColumnFieldResult) -> 
         "value": result.value,
         "label": result.label,
         "proof": proof,
+        "redacted": result.redacted,
     })
 }
 
@@ -2141,10 +2241,11 @@ mod tests {
             mk_event("x", "N2", "NGAP", "InitialUEMessage",
                 json!([{"name": "Cause", "value": "99", "status": "DECODED"}]), "cap-a", 1),
         ];
-        let body = attribute_values_on_session(
+        let (body, redacted) = attribute_values_on_session(
             &events, "N2", "NGAP", "PDUSessionResourceSetupResponse", "Cause",
-        )
-        .expect("attribute seen");
+        );
+        let body = body.expect("attribute seen");
+        assert_eq!(redacted, 0);
         assert_eq!(body["values"], json!(["1", "2", "3", "4", "5"]));
         assert_eq!(body["distinct_total"], 8);
         assert_eq!(body["occurrences"], 9);
@@ -2152,11 +2253,74 @@ mod tests {
         assert!(attribute_values_on_session(
             &events, "N2", "NGAP", "PDUSessionResourceSetupResponse", "NoSuchParam",
         )
+        .0
         .is_none());
         for refused in ["TransportLayerAddress", "IE/ipv4_address", "UE-IP", "IMEISV", "SUCI", "OPc", "RES*"] {
             assert!(!attribute_is_displayable(refused), "{refused} must be refused");
         }
         assert!(attribute_is_displayable("Cause"));
+    }
+
+    /// 2.66.5-a1 (cœur #14 7603056860 §2) — ce que le refus par contenu
+    /// omet, et ce qu'il laisse passer. Adresses construites à l'exécution.
+    #[test]
+    fn sensitive_values_are_read_by_content_2_66_5_a1() {
+        let ipv4 = std::net::Ipv4Addr::new(192, 0, 2, 41).to_string();
+        let ipv6 = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x29).to_string();
+        let digits15 = "1".repeat(15);
+        let hex = |octets: &[u8]| octets.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let ipv4_octets = hex(&std::net::Ipv4Addr::new(192, 0, 2, 42).octets());
+        let ipv6_octets = format!(
+            "0x{}",
+            hex(&std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x29).octets())
+        );
+        let sensitive = [
+            ("NeutralLeaf", json!(ipv4)),
+            ("NeutralLeaf", json!(ipv6)),
+            ("NeutralLeaf", json!(format!("{ipv4}:2152"))),
+            ("NeutralLeaf", json!(format!("erab_id=5,transport_layer_address={ipv4},erab_teid=0x01020304"))),
+            ("NeutralLeaf", json!(digits15)),
+            ("NeutralLeaf", json!(format!("id={}", "2".repeat(14)))),
+            ("TransportLayerAddress", json!(ipv4_octets)),
+            ("transportLayerAddress", json!(ipv6_octets)),
+        ];
+        for (name, value) in &sensitive {
+            assert!(value_is_sensitive(name, value), "{name}={value} must be omitted");
+        }
+        let served = [
+            ("gTP-TEID", json!("0x01020304")),
+            ("NeutralLeaf", json!(ipv4_octets)),
+            ("NeutralLeaf", json!("2.66.5")),
+            ("NeutralLeaf", json!("1".repeat(13))),
+            ("NeutralLeaf", json!("1".repeat(19))),
+            ("NeutralLeaf", json!("12:34:56")),
+            ("Cause", json!(42)),
+            ("NeutralLeaf", json!("radioNetwork=user-inactivity")),
+        ];
+        for (name, value) in &served {
+            assert!(!value_is_sensitive(name, value), "{name}={value} must be served");
+        }
+        // La feuille omise est comptée sur le chemin demandé, jamais servie.
+        let event = mk_event(
+            "e1", "N2", "NGAP", "GuardMessageA1",
+            json!([{"name": "NeutralLeaf", "value": ipv4, "status": "DECODED"}]),
+            "cap-a", 1,
+        );
+        let (body, redacted) = attribute_values_on_session(
+            std::slice::from_ref(&event), "N2", "NGAP", "GuardMessageA1", "NeutralLeaf",
+        );
+        assert!(body.is_none());
+        assert_eq!(redacted, 1);
+        let field = ColumnField {
+            interface: "N2".into(),
+            protocol: "NGAP".into(),
+            message: Some("GuardMessageA1".into()),
+            param_path: "NeutralLeaf".into(),
+            mode: "last".into(),
+        };
+        let result = evaluate_field_on_session(std::slice::from_ref(&event), &field).unwrap();
+        assert!(result.value.is_null());
+        assert_eq!(result.redacted, 1);
     }
 
     #[test]
