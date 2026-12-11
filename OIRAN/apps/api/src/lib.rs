@@ -26182,6 +26182,147 @@ mod tests {
         assert_eq!(traced_route_template("/api/v1/kpis/series").as_deref(), Some("/kpis/series"));
     }
 
+    /// 2.67.15 (cœur OIRAN-POLARIS #14 7632271982) — MESURE locale, dans un
+    /// PROCESSUS SÉPARÉ, du pic du préchauffage qui suit une publication :
+    /// jeu continu de `SESSIONS` sessions, préchauffage à froid (comme au
+    /// démarrage), puis `commit_seq` incrémenté (comme une publication : toutes
+    /// les lignes recalculées, l'ancienne génération servie pendant ce temps),
+    /// pic `VmHWM` remis à zéro, second préchauffage. Le test imprime les deux
+    /// incréments ; il ne compare rien (la garde est
+    /// `the_served_generation_shares_index_and_rows_2_67_15`). Les mêmes noms
+    /// existent à `388d6e30` : la ligne se compare entre la base et la tête.
+    #[test]
+    fn prewarm_after_publication_peak_is_reported_2_67_15() {
+        const SESSIONS: usize = 20_000;
+        fn hwm_kib() -> u64 {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+            line.split_whitespace().nth(1).unwrap().parse().unwrap()
+        }
+        if std::env::var_os("OIRAN_PREWARM_PEAK_CHILD_2_67_15").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::prewarm_after_publication_peak_is_reported_2_67_15", "--nocapture", "--test-threads=1"])
+                .env("OIRAN_PREWARM_PEAK_CHILD_2_67_15", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let line = stdout
+                .lines()
+                .find(|line| line.contains("prewarm_peak_child "))
+                .unwrap_or_else(|| panic!("child did not report: {stdout} {}", String::from_utf8_lossy(&output.stderr)));
+            println!("{line}");
+            assert!(line.contains(&format!("generation_rows={SESSIONS} ")), "{line}");
+            return;
+        }
+        use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let suffix = format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+        let capture_root_guard =
+            AutoRemoveDir::new(workspace.join("runtime").join(format!("api-prewarm-peak-2-67-15-{suffix}")));
+        let capture_root = capture_root_guard.as_pathbuf();
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let dataset_dir = base.join("dataset");
+        let generation_name = format!("generation-{}-0", epoch_seconds());
+        let callflows_dir = dataset_dir.join("callflow-generations").join(&generation_name);
+        fs::create_dir_all(&callflows_dir).unwrap();
+        fs::create_dir_all(base.join("pcap")).unwrap();
+        let mut jsonl = std::io::BufWriter::new(fs::File::create(dataset_dir.join("oiran_events.jsonl")).unwrap());
+        let mut session_ids = Vec::with_capacity(SESSIONS);
+        for n in 0..SESSIONS {
+            let session_id = format!("5g-session-{n:016x}");
+            let event_id = format!("evt-nas-{n}");
+            let subscriber = format!("sha256-{n:016x}subscriber");
+            let tmsi = format!("sha256-tmsi-{n:08x}");
+            let event = json!({
+                "event_id": event_id, "timestamp": "", "timestamp_ns": "0", "interface": "N1", "protocol": "NAS-5GS-MM",
+                "message_name": "Registration Request", "source_participant": "UE", "destination_participant": "AMF",
+                "direction": "RAN_TO_CORE",
+                "decoded_ie_tree": [
+                    {"name": "subscriber_pseudonym", "value": subscriber, "source": "session_identifiers", "pseudonymized": true},
+                    {"name": "tmsi_pseudonym", "value": tmsi, "source": "session_identifiers", "pseudonymized": true},
+                ],
+                "decoding_status": "DECODED", "semantic_status": "EXACT", "association": "SESSION",
+                "procedure_group": "5GMM Registration",
+                "packet_references": [{"source_file": "N1.pcap-stub", "packet_number": n + 1, "byte_offset": 0, "interface_id": 0, "captured_length": 1, "original_length": 1}],
+                "capture_id": "sha256:continuous", "decoder_name": "decoder-nas", "decoder_version": "0.4.1",
+                "raw_payload_reference": "sha256:stub", "errors": []
+            });
+            let callflow = json!({
+                "callflow_id": format!("cf-{session_id}"), "session_id": session_id, "technology": "5G SA",
+                "start_timestamp": "", "end_timestamp": "", "participants": [], "interfaces": ["N1"], "procedures": [],
+                "events": [event], "correlation_edges": [], "correlation_status": {},
+                "decoder_versions": {"decoder-nas": "0.4.1"}, "schema_version": "1.5.0",
+                "capture_references": ["sha256:continuous"],
+                "accounting": {"source_events": 1, "session_events": 1, "background_events": 0, "unmatched_events": 0, "duplicate_events": 0, "extra_events": 0},
+                "unresolved_fields": 0
+            });
+            fs::write(callflows_dir.join(format!("{session_id}.json")), serde_json::to_vec(&callflow).unwrap()).unwrap();
+            fs::write(callflows_dir.join(format!("{session_id}.html")), b"<html/>").unwrap();
+            let raw = json!({
+                "event_id": event_id, "parent_event_id": null, "capture_id": "sha256:continuous", "capture_point_id": "N1",
+                "timestamp": {"seconds": 1794673477i64, "nanoseconds": 0u64, "raw_ticks": 1794673477000000000u64, "display": "1794673477.000000000Z"},
+                "interface": "N1", "protocol": "NAS-5GS-MM", "message_name": "Registration Request", "message_type": 65, "procedure_code": null,
+                "source_endpoint": {"address": "ue-endpoint", "port": 0u16, "network_function": "UE"},
+                "destination_endpoint": {"address": "amf-endpoint", "port": 0u16, "network_function": "AMF"},
+                "direction": "RAN_TO_CORE",
+                "session_identifiers": [
+                    {"name": "subscriber_pseudonym", "value": subscriber, "pseudonymized": true},
+                    {"name": "tmsi_pseudonym", "value": tmsi, "pseudonymized": true},
+                ],
+                "information_elements": [], "decoding_status": "DECODED", "decoder_name": "decoder-nas", "decoder_version": "0.4.1",
+                "raw_payload_reference": "sha256:stub",
+                "packet_references": [{"source_file": "N1.pcap-stub", "packet_number": (n + 1) as u64, "byte_offset": 0u64, "interface_id": 0u32, "captured_length": 1u32, "original_length": 1u32}],
+                "errors": [],
+            });
+            writeln!(jsonl, "{}", serde_json::to_string(&raw).unwrap()).unwrap();
+            session_ids.push(session_id);
+        }
+        drop(jsonl);
+        let manifest = json!({
+            "dataset_id": CONTINUOUS_DATASET_ID, "capture_id": CONTINUOUS_CAPTURE_ID,
+            "path": "runtime/live-captures/continuous-lab-import/dataset", "event_count": SESSIONS,
+            "session_ids": session_ids, "decode_reports": {}, "checksums": {}, "state": "PARTIAL",
+            "callflows_path": format!("callflow-generations/{generation_name}"),
+        });
+        fs::write(dataset_dir.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let manager =
+            CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, base.join(".oiran-pseudonym.key")).unwrap();
+        manager.recover_continuous_dataset_from_disk(&base).expect("recover continuous dataset");
+        let mut config = test_config(workspace, &format!("prewarm-peak-2-67-15-{suffix}"));
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let state = runtime.block_on(async {
+            let state = AppState::load_with_capture_manager(config, manager).unwrap();
+            wait_for_compact_index_ready(&state, std::time::Duration::from_secs(120)).await;
+            state
+        });
+        let _guard = runtime.enter();
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before_cold = hwm_kib();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-15-cold");
+        }
+        let cold = hwm_kib();
+        live_probe::commit_seq::bump_and_write(&dataset_dir).unwrap();
+        live_probe::release_publication_heap_pages();
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before_after_publication = hwm_kib();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-15-after-publication");
+        }
+        let after_publication = hwm_kib();
+        let generation_rows = state.inner.generation_slot.read().unwrap().as_ref().map_or(0, |g| g.list_rows.len());
+        println!(
+            "prewarm_peak_child sessions={SESSIONS} generation_rows={generation_rows} cold_increment_kib={} after_publication_increment_kib={} cold_hwm_kib={cold} after_publication_hwm_kib={after_publication}",
+            cold.saturating_sub(before_cold),
+            after_publication.saturating_sub(before_after_publication),
+        );
+    }
+
     #[tokio::test]
     async fn session_caches_are_bounded_to_the_active_generation_2_59_27() {
         use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
