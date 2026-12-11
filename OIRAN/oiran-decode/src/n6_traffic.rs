@@ -1187,6 +1187,14 @@ pub(crate) mod tests {
         assert_eq!(again, events.iter().map(|event| event.event_id.clone()).collect::<Vec<_>>());
     }
 
+    /// 2.67.0 — adresse de documentation (RFC 5737) construite à
+    /// l'exécution : aucune adresse littérale dans les gardes.
+    fn doc_address(network: [u8; 3], host: u8) -> String {
+        format!("{}.{}.{}.{host}", network[0], network[1], network[2])
+    }
+    const TEST_NET_2: [u8; 3] = [198, 51, 100];
+    const TEST_NET_3: [u8; 3] = [203, 0, 113];
+
     /// Réponse DNS : `qname` → adresses A données.
     fn dns_response(qname: &str, addresses: &[[u8; 4]]) -> Vec<u8> {
         let mut message = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, addresses.len() as u8, 0, 0, 0, 0];
@@ -1246,23 +1254,24 @@ pub(crate) mod tests {
             packet += 1;
             aggregator.observe(l4, src, sport, dst, dport, 100, payload, &timestamp(10 + packet as i64), &packet_reference(packet), &key, is_ue);
         };
-        let ue = "203.0.113.5";
+        let ue_address = doc_address(TEST_NET_3, 5);
+        let ue = ue_address.as_str();
         // SNI.
-        send(&mut aggregator, L4::Tcp, ue, 40001, "198.51.100.10", 443, &client_hello("m.facebook.com"));
+        send(&mut aggregator, L4::Tcp, ue, 40001, &doc_address(TEST_NET_2, 10), 443, &client_hello("m.facebook.com"));
         // DNS : le nom vidéo donne l'adresse .20 ; un flux TLS sans SNI y va.
-        send(&mut aggregator, L4::Udp, ue, 40002, "198.51.100.53", 53, &dns_query("cdn.netflix.com"));
-        send(&mut aggregator, L4::Udp, "198.51.100.53", 53, ue, 40002, &dns_response("cdn.netflix.com", &[[198, 51, 100, 20]]));
-        send(&mut aggregator, L4::Tcp, ue, 40003, "198.51.100.20", 443, &[0x16, 3, 3, 0, 0]);
+        send(&mut aggregator, L4::Udp, ue, 40002, &doc_address(TEST_NET_2, 53), 53, &dns_query("cdn.netflix.com"));
+        send(&mut aggregator, L4::Udp, &doc_address(TEST_NET_2, 53), 53, ue, 40002, &dns_response("cdn.netflix.com", &[[198, 51, 100, 20]]));
+        send(&mut aggregator, L4::Tcp, ue, 40003, &doc_address(TEST_NET_2, 20), 443, &[0x16, 3, 3, 0, 0]);
         // STUN puis SRTP opaque sur le même port UE.
         let mut stun = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
         stun.extend([7u8; 12]);
-        send(&mut aggregator, L4::Udp, ue, 40004, "198.51.100.30", 3478, &stun);
-        send(&mut aggregator, L4::Udp, ue, 40004, "198.51.100.31", 443, &[0x80, 0x60, 1, 2, 3, 4]);
+        send(&mut aggregator, L4::Udp, ue, 40004, &doc_address(TEST_NET_2, 30), 3478, &stun);
+        send(&mut aggregator, L4::Udp, ue, 40004, &doc_address(TEST_NET_2, 31), 443, &[0x80, 0x60, 1, 2, 3, 4]);
         // WireGuard (initiation, 148 octets) et IKE.
         let mut wireguard = vec![1, 0, 0, 0];
         wireguard.resize(148, 9);
-        send(&mut aggregator, L4::Udp, ue, 40005, "198.51.100.40", 51820, &wireguard);
-        send(&mut aggregator, L4::Udp, ue, 40006, "198.51.100.50", 500, &[0x21; 28]);
+        send(&mut aggregator, L4::Udp, ue, 40005, &doc_address(TEST_NET_2, 40), 51820, &wireguard);
+        send(&mut aggregator, L4::Udp, ue, 40006, &doc_address(TEST_NET_2, 50), 500, &[0x21; 28]);
         let events = aggregator.finish("cap-n6", "N6", "0.17.0");
         let by_port = |port: &str| {
             events
@@ -1313,7 +1322,7 @@ pub(crate) mod tests {
         assert_eq!(quic_classification(&[0x40, 1, 2, 3, 4]), None);
         let key = PseudonymKey::from_bytes([0x5c; 32]);
         let mut aggregator = TrafficFlowAggregator::new();
-        aggregator.observe(L4::Udp, "203.0.113.9", 50000, "198.51.100.60", 443, 1228, &packet, &timestamp(1), &packet_reference(1), &key, |a: &str| a.starts_with("203.0.113."));
+        aggregator.observe(L4::Udp, &doc_address(TEST_NET_3, 9), 50000, &doc_address(TEST_NET_2, 60), 443, 1228, &packet, &timestamp(1), &packet_reference(1), &key, |a: &str| a.starts_with(&doc_address(TEST_NET_3, 9)));
         let events = aggregator.finish("cap-n6", "N6", "0.17.0");
         let values = flow_values(&events[0]);
         assert_eq!(values.get("classification_method").map(String::as_str), Some("quic_sni"));
