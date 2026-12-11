@@ -35580,6 +35580,118 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.0-b (cœur OIRAN-POLARIS #14 7613887163 ; audit DEV 7614131924) —
+    /// `n6-app-mix` importé par la vraie chaîne, lu par le vrai routeur
+    /// (`/api/v1/kpi/series`) : la ventilation de TRP-001 par
+    /// `category,method` donne, pour chaque couple, le nombre de flux et les
+    /// octets (UL + DL) des flux attendus avec ce couple
+    /// (`expected.classification.flows[].target_2_67_0`) ; la somme des
+    /// sous-séries égale la série totale ; APP-008 par `method` donne les
+    /// flux Vpn par méthode ; `technology` vaut la technologie 5G de la
+    /// session sur tous les flux ; une dimension inconnue, ou une dimension
+    /// sur un KPI qui n'est pas de volume N6, rend 400.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kpi_volume_series_split_by_technology_method_category_2_67_0_b() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        // L'index des sessions lu par la route, construit par la fonction de
+        // production (`SessionFilterIndex::upsert_flow`, comme
+        // `refresh_session_filter_index`) sur les callflows du dataset
+        // importé (la liste `datasets()` du gestionnaire ne le porte pas).
+        {
+            let mut index = session_filters::SessionFilterIndex::empty();
+            for session in &dataset.session_ids {
+                let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+                index.upsert_flow(&dataset.dataset_id, &flow);
+            }
+            *state.inner.session_filter_index.write().unwrap() = index;
+        }
+        assert!(state.inner.generation_slot.read().unwrap().is_none());
+        let day = kpi_series::DAY_NS;
+        // base_epoch_utc du scénario : 2026-01-01T00:00:00Z.
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + day;
+        let app = router(state.clone(), None);
+        let get = |query: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(req(&format!("/api/v1/kpi/series?{query}&from={from}&to={to}&granularity=1d"), false))
+                    .await
+                    .unwrap();
+                (response.status(), json_body(response).await)
+            }
+        };
+        let sum = |points: &Value, field: &str| -> u64 {
+            points.as_array().unwrap().iter().map(|point| point[field].as_u64().unwrap_or(0)).sum()
+        };
+        // Attendu : (catégorie, méthode) → (flux, octets).
+        let mut wanted: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+        for flow in expected["classification"]["flows"].as_array().unwrap() {
+            let target = &flow["target_2_67_0"];
+            let slot = wanted
+                .entry((target["category"].as_str().unwrap().to_owned(), target["method"].as_str().unwrap().to_owned()))
+                .or_default();
+            slot.0 += flow["flows"].as_u64().unwrap();
+            slot.1 += flow["ul_bytes"].as_u64().unwrap() + flow["dl_bytes"].as_u64().unwrap();
+        }
+        let (status, body) = get("kpi=TRP_PROTOCOL_SHARE&dimensions=category,method".into()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["dimensions"], json!(["category", "method"]));
+        let mut served: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+        let (mut flows, mut bytes) = (0, 0);
+        for series in body["data"]["series"].as_array().unwrap() {
+            let key = (
+                series["key"]["category"].as_str().unwrap_or("null").to_owned(),
+                series["key"]["method"].as_str().unwrap_or("null").to_owned(),
+            );
+            let value = (sum(&series["points"], "flows"), sum(&series["points"], "value"));
+            flows += value.0;
+            bytes += value.1;
+            assert!(served.insert(key, value).is_none(), "one series per key");
+        }
+        assert_eq!(served, wanted, "TRP-001 by category and method");
+        assert_eq!(flows, sum(&body["data"]["points"], "flows"), "series flows sum to the total");
+        assert_eq!(bytes, sum(&body["data"]["points"], "value"), "series bytes sum to the total");
+        assert_eq!(flows, 18);
+        // APP-008 (Vpn) par méthode.
+        let (status, body) = get("kpi=APP_VPN&dimensions=method".into()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let by_method: BTreeMap<String, u64> = body["data"]["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|series| (series["key"]["method"].as_str().unwrap_or("null").to_owned(), sum(&series["points"], "flows")))
+            .collect();
+        let vpn: BTreeMap<String, u64> = wanted
+            .iter()
+            .filter(|((category, _), _)| category == "Vpn")
+            .fold(BTreeMap::new(), |mut out, ((_, method), (count, _))| {
+                *out.entry(method.clone()).or_default() += count;
+                out
+            });
+        assert_eq!(by_method, vpn, "APP-008 by method");
+        // Technologie : une seule valeur, celle de la session 5G, sur les 18 flux.
+        let (status, body) = get("kpi=TRP_PROTOCOL_SHARE&dimensions=technology".into()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let series = body["data"]["series"].as_array().unwrap();
+        assert_eq!(series.len(), 1, "{series:?}");
+        let technology = series[0]["key"]["technology"].as_str().expect("technology served");
+        assert!(technology.contains("5G"), "{technology}");
+        assert_eq!(sum(&series[0]["points"], "flows"), 18);
+        // Refus.
+        for query in [
+            "kpi=TRP_PROTOCOL_SHARE&dimensions=cell_id",
+            "kpi=TRP_PROTOCOL_SHARE&dimensions=method,method",
+            "kpi=TRP_PROTOCOL_SHARE&dimensions=method,category,technology",
+            "kpi=kpi.sessions.total&dimensions=method",
+        ] {
+            let (status, body) = get(query.into()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+            assert_eq!(body["error"]["code"], "KPI_DIMENSIONS_UNSUPPORTED", "{query}: {body}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
