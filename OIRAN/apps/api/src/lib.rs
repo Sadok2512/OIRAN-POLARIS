@@ -35292,6 +35292,53 @@ mod tests {
         }
     }
 
+    /// 2.66.6-b (cœur OIRAN-POLARIS #14 7610825909 ; session-engine 0.5.46) —
+    /// un `UEContextReleaseCommand` qui ne porte que le `mme` rejoint le
+    /// contexte UNIQUE et OUVERT de ce `mme` à son instant : sur les
+    /// scénarios 0.7.6, les sessions publiées portent TOUS les
+    /// `UEContextReleaseCommand` du manifeste (`expected.s1ap_messages`), et le
+    /// nombre de sessions ne bouge pas (20 / 10 / 10).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mme_only_release_commands_join_their_ue_2_66_6_b() {
+        for (scenario, sessions) in [("4g-mme-id-reuse", 20), ("4g-attach-ho-detach", 10), ("4g-x2-path-switch", 10)] {
+            let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3(scenario);
+            assert_eq!(dataset.session_ids.len() as u64, sessions, "{scenario}: sessions");
+            let wanted = expected["s1ap_messages"]["UEContextReleaseCommand"].as_u64().unwrap_or(0);
+            let mut published = BTreeSet::new();
+            for session in &dataset.session_ids {
+                let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+                for event in flow.events.iter().filter(|event| event.message_name == "UEContextReleaseCommand") {
+                    published.insert(event.event_id.clone());
+                }
+            }
+            assert_eq!(published.len() as u64, wanted, "{scenario}: UEContextReleaseCommand in published sessions");
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    /// 2.66.6-b (diagnostic DEV 7611692991 ; decoder-s1ap 0.7.2) — le
+    /// `ModifyBearerRequest` S11 qui suit un handover porte le TEID de l'eNB
+    /// cible, celui des listes E-RAB du `PathSwitchRequest` (IE 22) ou du
+    /// `HandoverRequestAcknowledge` (IE 18), désormais décodées : sur les
+    /// scénarios 0.7.6, les sessions publiées portent TOUS les
+    /// `ModifyBearerRequest` du manifeste (`expected.gtpv2_messages`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handover_modify_bearer_requests_join_their_session_2_66_6_b() {
+        for scenario in ["4g-mme-id-reuse", "4g-attach-ho-detach", "4g-x2-path-switch"] {
+            let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3(scenario);
+            let wanted = expected["gtpv2_messages"]["ModifyBearerRequest"].as_u64().unwrap_or(0);
+            let mut published = BTreeSet::new();
+            for session in &dataset.session_ids {
+                let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+                for event in flow.events.iter().filter(|event| event.message_name == "ModifyBearerRequest") {
+                    published.insert(event.event_id.clone());
+                }
+            }
+            assert_eq!(published.len() as u64, wanted, "{scenario}: ModifyBearerRequest in published sessions");
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
