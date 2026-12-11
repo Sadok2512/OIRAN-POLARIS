@@ -418,3 +418,14 @@ def pdu_session_resource_modify_confirm(amf_id, ran_id, psi, upf_ip, ul_teid) ->
         _ie(62, 'ignore', 'PDUSessionResourceModifyListModCfm',
             [{'pDUSessionID': psi, 'pDUSessionResourceModifyConfirmTransfer': transfer}]),
     ]))
+
+
+# ---- 0.7.11 — Paging (cœur OIRAN-POLARIS #14 7621435460, lot Paging) ----
+
+def paging(amf_set: int, amf_pointer: int, tmsi: int) -> bytes:
+    """AMF -> gNB, code 24, non associé à un UE : 5G-S-TMSI (IE 115) et TA (IE 103)."""
+    return encode_pdu(_initiating(24, 'Paging', [
+        _ie(115, 'ignore', 'UEPagingIdentity', ('fiveG-S-TMSI', {
+            'aMFSetID': (amf_set, 10), 'aMFPointer': (amf_pointer, 6), 'fiveG-TMSI': tmsi.to_bytes(4, 'big')})),
+        _ie(103, 'ignore', 'TAIListForPaging', [{'tAI': _tai()}]),
+    ], crit='ignore'))

@@ -797,6 +797,18 @@ class PduModify(unittest.TestCase):
             self.assertEqual(ngap[name], UES, name)
 
 
+class Paging(unittest.TestCase):
+    """0.7.11 — `5g-paging` (cœur 7621435460, lot Paging de l'Analyzer 2.67.5)."""
+
+    def test_even_ues_answer_the_paging(self):
+        pcaps, doc = _generated('5g-paging')
+        self.assertEqual(check.check_pcap(pcaps['N2'], 'N2'), [])
+        expected = doc['expected']
+        self.assertEqual(expected['paging'], {'answered': (UES + 1) // 2, 'unanswered': UES // 2})
+        self.assertEqual(expected['ngap_messages']['Paging'], UES)
+        self.assertEqual(expected['nas_messages']['Service Request'], (UES + 1) // 2)
+
+
 class RtpImpaired(unittest.TestCase):
     """0.7.5 — `ims-rtp-impaired` (cœur 7598261662 point 5)."""
 

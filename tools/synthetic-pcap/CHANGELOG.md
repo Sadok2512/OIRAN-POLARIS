@@ -1,5 +1,11 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.11 — `5g-paging` : Paging NGAP et réponse de l'UE (cœur OIRAN-POLARIS #14 7621435460, lot Paging de l'Analyzer 2.67.5)
+
+- **Scénario `5g-paging`** (module `synthpcap/paging.py`, fichier `N2.pcap`) : par UE, Registration et session PDU, libération pour inactivité, puis un Paging (code 24 ; IE 115 `UEPagingIdentity` avec le 5G-S-TMSI de l'UE, IE 103 `TAIListForPaging`). Les UE pairs répondent par un Service Request (InitialUEMessage, IE 26 portant le même 5G-S-TMSI, cause `mt-Access`) puis Initial Context Setup qui reporte la PDU ; les UE impairs ne répondent pas. Constructeur `ngap.paging` (pycrate, ASN.1 TS 38.413 V17.4.0).
+- **Manifeste** : `paging` (`answered`, `unanswered`), `analyzer_sessions = UE + répondants`.
+- **Les autres scénarios sont identiques octet pour octet à la 0.7.10.** Fiction inchangée ; `--check` vert. Garde `Paging`.
+
 ## 0.7.10 — `5g-pdu-modify` : modification de session PDU (cœur OIRAN-POLARIS #14 7619243151, lot NGAP-2 de l'Analyzer 2.67.4)
 
 - **Scénario `5g-pdu-modify`** (module `synthpcap/pdu_modify.py`, fichier `N2.pcap`) : par UE, Registration et session PDU ; puis PDU Session Resource Modify initiée par l'AMF (code 26), réussie pour les UE pairs (IE 65), en échec pour les impairs (IE 54, transfer `PDUSessionResourceModifyUnsuccessfulTransfer`, cause radioNetwork unspecified) ; puis PDU Session Resource Modify Indication du NG-RAN (27, tunnel descendant, flux QoS 1), confirmée (IE 62) pour tous. Constructeurs ajoutés à `synthpcap/ngap.py` (pycrate, ASN.1 TS 38.413 V17.4.0).

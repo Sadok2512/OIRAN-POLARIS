@@ -818,3 +818,8 @@ SCENARIOS['5g-node-messages'] = node_messages
 from .pdu_modify import pdu_modify  # noqa: E402
 
 SCENARIOS['5g-pdu-modify'] = pdu_modify
+
+# 0.7.11 — Paging et réponse de l'UE (module `paging`).
+from .paging import paging_scenario  # noqa: E402
+
+SCENARIOS['5g-paging'] = paging_scenario
