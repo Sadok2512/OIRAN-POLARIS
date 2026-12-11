@@ -35099,6 +35099,55 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.66.5 (écart CLAUDE1 7596164163 ; décision cœur 7596445963) — une
+    /// session encore servie dont le call flow a été ramassé finit dans l'état
+    /// FINAL `unavailable/callflow_missing` (avant : `deferred/source_changed`
+    /// pour toujours), n'est plus remise en file à chaque lecture de liste, et
+    /// son état est oublié quand elle sort de la génération.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_call_flow_ends_in_a_final_hydration_state_then_is_pruned_2_66_5() {
+        let state = state();
+        let key: session_filters::SessionKey = ("dataset-without-files".into(), "5g-session-ramassee".into());
+        tokio::task::block_in_place(|| {
+            schedule_identity_hydration(&state, &key);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while state.inner.identity_hydration.status_of(&key) != Some(Hydration::Unavailable("callflow_missing")) {
+                assert!(std::time::Instant::now() < deadline, "{:?}", state.inner.identity_hydration.status_of(&key));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        assert_eq!(
+            identities_status_for_key(&state, &key),
+            json!({"status": "unavailable", "reason": "callflow_missing"})
+        );
+        schedule_identity_hydration(&state, &key);
+        assert_eq!(state.inner.identity_hydration.queued(), 0, "a final state is not queued again");
+        let _ = prune_session_caches_to(&state, &BTreeSet::new());
+        assert_eq!(state.inner.identity_hydration.status_of(&key), None, "forgotten once out of the generation");
+    }
+
+    /// 2.66.5-b3b — l'élagage des états d'hydratation borne leur nombre : 10
+    /// sessions avec un état et une place en file, la génération n'en garde
+    /// que 2 → il reste 2 états et au plus 2 entrées en file.
+    #[test]
+    fn hydration_states_are_pruned_to_the_served_generation_2_66_5_b3b() {
+        let state = state();
+        let keys: Vec<session_filters::SessionKey> = (0..10)
+            .map(|index| ("dataset-b3b".to_owned(), format!("5g-session-b3b-{index}")))
+            .collect();
+        for key in &keys {
+            state.inner.identity_hydration.record(key, Hydration::Deferred("hydration_requested"), "source");
+            state.inner.identity_hydration.enqueue(key);
+        }
+        let active: BTreeSet<session_filters::SessionKey> = keys[..2].iter().cloned().collect();
+        let _ = prune_session_caches_to(&state, &active);
+        let status = state.inner.identity_hydration.status.lock().unwrap();
+        assert_eq!(status.len(), 2);
+        assert!(status.keys().all(|key| active.contains(key)));
+        drop(status);
+        assert!(state.inner.identity_hydration.queued() <= 2);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
