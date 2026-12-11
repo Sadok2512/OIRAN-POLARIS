@@ -3945,6 +3945,35 @@ mod pfcp_interface_guard_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Preuve 2.67.17 (base `71d4fad1`, noms de la base) — un fragment ajouté
+    /// à la liste : l'index déjà bâti des fragments inchangés devrait être
+    /// repris (même `Arc`). Attendue rouge à la base (index neufs).
+    #[test]
+    fn unchanged_shards_keep_their_compact_index_2_67_17() {
+        let dir = std::env::temp_dir().join(format!("rtp-reuse-proof-2-67-17-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("event-shards")).unwrap();
+        let shard = |name: &str, id: &str| {
+            let path = dir.join("event-shards").join(name);
+            std::fs::write(&path, format!("{}\n", json!({"event_id": id, "protocol": "NGAP"}))).unwrap();
+            path
+        };
+        let (a, b) = (shard("a.jsonl", "evt-a"), shard("b.jsonl", "evt-b"));
+        let registry = CompactJsonlIndexRegistry::new(Arc::new(PatchCounters::default()));
+        let first = registry.ensure_tracking_for(&dir, &[a.clone(), b.clone()]);
+        for index in &first.shards {
+            index.build_initial().unwrap();
+        }
+        let find = |bundle: &DatasetIndexes, path: &std::path::Path| {
+            bundle.shards.iter().find(|index| index.path() == path).cloned().expect("tracked")
+        };
+        let c = shard("c.jsonl", "evt-c");
+        let second = registry.ensure_tracking_for(&dir, &[a.clone(), b.clone(), c]);
+        assert!(Arc::ptr_eq(&find(&first, &a), &find(&second, &a)), "unchanged shard A re-created");
+        assert!(Arc::ptr_eq(&find(&first, &b), &find(&second, &b)), "unchanged shard B re-created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pfcp_heartbeat_sharing_the_sequence_is_never_pulled_into_a_session() {
         let dir = std::env::temp_dir().join(format!("rtp-hb-{}", std::process::id()));
