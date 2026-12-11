@@ -6,47 +6,57 @@
 
 ## 7.1 Classification d'un flux
 
-- **Définition :** chaque flux N6 reçoit une classe d'usage : vidéo, messagerie, réseau social, web, jeux, infrastructure ou non classé.
-- **Calcul :** dans cet ordre.
-  1. Un flux DNS (port 53) ou NTP (port 123) est **Infrastructure**.
-  2. Sinon, la catégorie lue dans le nom du serveur (SNI TLS) ou dans la requête DNS du flux décide.
-  3. Un nom lu mais absent de la table donne **Web** ; le HTTP en clair (TCP 80 et 8080) aussi.
-  4. Le reste, par exemple du TLS ou du QUIC sans nom lisible, est **Non classé**.
-- **Exemple :** une connexion TLS dont le nom finit par `googlevideo.com` est classée Video.
-- **Limites :** voir [7.4](#limites).
-- **Référence 3GPP :** — (RFC 6066 pour le SNI TLS ; RFC 1035 pour le DNS).
+- **Définition :** chaque flux N6 reçoit une catégorie, une application quand la table la connaît, une méthode et une confiance. Aucun nom de domaine ni aucune adresse n'est publié.
+- **Calcul :** la première méthode qui répond décide.
 
-*Source : `sni_app_category` (`oiran-decode/src/n6_traffic.rs:120`) ; `dns_query_app_category` (`oiran-decode/src/n6_traffic.rs:169`) ; `traffic_category_of` (`oiran-decode/src/n6_traffic.rs:104`) ; `AppClass::of` (`procedure_kpis.rs:278`).*
+| Ordre | Méthode | Ce qui est lu | Confiance |
+|---|---|---|---|
+| 1 | `sni` | nom du serveur dans un ClientHello TLS, sur tout port TCP | haute |
+| 2 | `quic_sni` | nom du serveur dans le premier paquet Initial QUIC du client | haute |
+| 3 | `heuristic` | message STUN (cookie magique) ou poignée de main WireGuard | moyenne |
+| 4 | `dns` | adresse du serveur donnée par une réponse DNS d'un nom de la table, pour un flux sans nom lisible | moyenne |
+| 5 | `heuristic` | même port UE qu'un flux STUN : SRTP opaque | moyenne |
+| 6 | `port` | port du serveur : DNS et NTP, HTTP en clair, 3478, IKE, OpenVPN, WireGuard | basse |
+
+- **Classe d'usage :** un flux DNS ou NTP est **Infrastructure**. Sinon la catégorie décide. Un nom lu mais absent de la table donne **Web**, en TLS comme en QUIC. Un flux sans rien d'identifiable est **Non classé**, sans méthode.
+- **QUIC :** les clés du paquet Initial sont dérivées de l'identifiant de connexion que le client envoie en clair. Elles sont publiques par construction.
+- **Exemple :** un flux TLS sans nom vers l'adresse qu'une réponse DNS a donnée pour un nom vidéo est classé Video, méthode `dns`, confiance moyenne.
+- **Limites :** voir [7.4](#limites).
+- **Référence 3GPP :** — (RFC 6066 pour le SNI TLS ; RFC 9000 et RFC 9001 pour QUIC ; RFC 8489 pour STUN ; RFC 1035 pour le DNS).
+
+*Source : `TrafficFlowAggregator::observe_with` et `finish` (`oiran-decode/src/n6_traffic.rs`) ; `initial_client_hello` (`oiran-decode/src/quic.rs`) ; `AppClass::of` (`apps/api/src/procedure_kpis.rs`).*
 
 ## 7.2 Table des catégories
 
-Un nom est reconnu s'il est égal à un suffixe de la table ou s'il finit par « . » suivi de ce suffixe. La comparaison ignore la casse. Aucun nom n'est publié : seule la catégorie l'est.
+Un nom est reconnu s'il est égal à un suffixe de la table, ou s'il finit par « . » suivi de ce suffixe. Le suffixe le plus long l'emporte. La comparaison ignore la casse.
 
-| Catégorie | Suffixes |
-|---|---|
-| Video | youtube.com, googlevideo.com, ytimg.com, netflix.com, nflxvideo.net, twitch.tv, dailymotion.com, vimeo.com |
-| Social | facebook.com, fbcdn.net, instagram.com, cdninstagram.com, tiktok.com, tiktokcdn.com, twitter.com, x.com, twimg.com, snapchat.com, linkedin.com |
-| Messaging | whatsapp.net, whatsapp.com, telegram.org, signal.org, messenger.com |
-| Web | google.com, bing.com, wikipedia.org, duckduckgo.com |
-| System (classe Infrastructure) | apple.com, icloud.com, mzstatic.com, microsoft.com, windowsupdate.com, android.com, gstatic.com, googleapis.com |
-| Gaming | steampowered.com, epicgames.com, xboxlive.com, playstation.net |
+| Catégorie | Classe | Applications (suffixes) |
+|---|---|---|
+| Video | Video | YouTube (youtube.com, googlevideo.com, ytimg.com), Netflix (netflix.com, nflxvideo.net), Twitch, Dailymotion, Vimeo |
+| Social | Social | Facebook (facebook.com, fbcdn.net), Instagram (instagram.com, cdninstagram.com), TikTok (tiktok.com, tiktokcdn.com), X (twitter.com, x.com, twimg.com), Snapchat, LinkedIn |
+| Messaging | Messaging | WhatsApp (whatsapp.net, whatsapp.com), Telegram, Signal, Messenger |
+| Web | Web | Google (google.com), Bing, Wikipedia, DuckDuckGo |
+| System | Infrastructure | Apple (apple.com), iCloud (icloud.com), Microsoft (microsoft.com), Android, Google (gstatic.com, googleapis.com) |
+| Gaming | Gaming | Steam (steampowered.com), Epic Games, Xbox, PlayStation |
+| VoiceVideo | Voix et visio OTT | Zoom (zoom.us, zoom.com), Teams (teams.microsoft.com, teams.live.com), Meet (meet.google.com), FaceTime (facetime.apple.com), Webex |
+| Download | Téléchargement et cloud | Windows Update (windowsupdate.com), App Store (mzstatic.com), Apple Update (swcdn.apple.com), Google Play (play.googleapis.com), Google (dl.google.com), Dropbox, Google Drive (drive.google.com), OneDrive (onedrive.live.com), iCloud (icloud-content.com), Steam (steamcontent.com) |
 
-La table est versionnée : chaque modification change sa version.
+La table est versionnée (version 2) : chaque modification change sa version.
 
-*Source : `APP_CATEGORY_SUFFIXES` (`oiran-decode/src/n6_traffic.rs:38`) ; `APP_CATEGORY_TABLE_VERSION` (`oiran-decode/src/n6_traffic.rs:27`).*
+*Source : `APP_TABLE` et `classify_name` (`oiran-decode/src/n6_traffic.rs`) ; `APP_CATEGORY_TABLE_VERSION`.*
 
 ## 7.3 KPI APP
 
 | KPI | Classe | État |
 |---|---|---|
 | [APP-001](kpi.md#app-video-streaming) | Video | calculé |
-| [APP-002](kpi.md#app-ott-voice-video) | Voix et visio OTT | non calculé |
+| [APP-002](kpi.md#app-ott-voice-video) | Voix et visio OTT | calculé |
 | [APP-003](kpi.md#app-messaging) | Messaging | calculé |
 | [APP-004](kpi.md#app-social) | Social | calculé |
 | [APP-005](kpi.md#app-web) | Web | calculé |
-| [APP-006](kpi.md#app-download-cloud) | Téléchargement et cloud | non calculé |
+| [APP-006](kpi.md#app-download-cloud) | Téléchargement et cloud | calculé |
 | [APP-007](kpi.md#app-gaming) | Gaming | calculé |
-| [APP-008](kpi.md#app-vpn) | VPN et tunnel | non calculé |
+| [APP-008](kpi.md#app-vpn) | VPN et tunnel | calculé |
 | [APP-009](kpi.md#app-infra) | Infrastructure | calculé |
 | [APP-010](kpi.md#app-unclassified) | Non classé | calculé |
 
@@ -63,9 +73,11 @@ La table est versionnée : chaque modification change sa version.
 
 | Limite | Effet |
 |---|---|
-| Voix et visio OTT, téléchargement, VPN | aucune catégorie dans la table : APP-002, APP-006 et APP-008 restent `null`. |
-| Nom lu dans une requête DNS | le flux DNS reste Infrastructure ; la catégorie n'est pas reportée sur les flux suivants. |
-| QUIC | le nom du serveur n'est pas lu : un flux QUIC est Non classé. |
+| Trafic de N3 | seule une capture N6 produit des flux ; le trafic des tunnels N3 n'est pas encore regroupé. |
+| QUIC | seul le premier paquet Initial est lu ; un ClientHello sur plusieurs paquets laisse le flux sans nom. L'étiquette d'authentification n'est pas vérifiée. |
+| ESP | les flux IPsec (protocole IP 50) ne sont pas suivis : seuls TCP et UDP le sont. |
+| Ports seuls | IKE, OpenVPN, 3478 et WireGuard par port ont une confiance basse : un autre service sur ce port serait mal classé. |
+| Adresses apprises par DNS | gardées pour la durée de la capture, en nombre borné ; une adresse partagée par plusieurs services prend la catégorie du nom résolu. |
 | Rattachement | un flux N6 n'est compté que s'il est rattaché à une session par l'adresse UE vue dans le PFCP. |
 
 Ces limites sont aussi listées au chapitre [10. Limites connues](limites.md#trafic).

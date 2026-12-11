@@ -823,13 +823,13 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 | KPI | Nom | État |
 |---|---|---|
 | [APP-001](#app-video-streaming) | Streaming vidéo | calculé |
-| [APP-002](#app-ott-voice-video) | Voix/visio OTT | non calculé |
+| [APP-002](#app-ott-voice-video) | Voix/visio OTT | calculé |
 | [APP-003](#app-messaging) | Messagerie | calculé |
 | [APP-004](#app-social) | Réseaux sociaux | calculé |
 | [APP-005](#app-web) | Web / navigation | calculé |
-| [APP-006](#app-download-cloud) | Téléchargement / cloud | non calculé |
+| [APP-006](#app-download-cloud) | Téléchargement / cloud | calculé |
 | [APP-007](#app-gaming) | Jeux | calculé |
-| [APP-008](#app-vpn) | VPN / tunnel | non calculé |
+| [APP-008](#app-vpn) | VPN / tunnel | calculé |
 | [APP-009](#app-infra) | Infrastructure | calculé |
 | [APP-010](#app-unclassified) | Non classé | calculé |
 
@@ -848,9 +848,9 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 ### 6.7.2 APP-002 · Voix/visio OTT
 
 - **Définition :** WebRTC, SRTP.
-- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **non calculé**.
-- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
-- **Limites :** Aucune catégorie voix/visio OTT dans la table de catégories d'oiran-decode. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_OTT_VOICE_VIDEO`.
+- **Exemple :** un appel par STUN puis SRTP sur le même port UE compte comme un flux voix et visio.
+- **Limites :** catégorie VoiceVideo : nom du serveur (TLS ou QUIC) des domaines de la table, STUN puis SRTP du même port UE, ou port 3478. Voir [7. Classification](classification.md#limites).
 - **Référence 3GPP :** —
 
 *Source : `kpi_catalog.rs:197`*
@@ -892,9 +892,9 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 ### 6.7.6 APP-006 · Téléchargement / cloud
 
 - **Définition :** Stockage, mises à jour.
-- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **non calculé**.
-- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
-- **Limites :** Aucune catégorie téléchargement/cloud dans la table de catégories d'oiran-decode. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_DOWNLOAD_CLOUD`.
+- **Exemple :** une mise à jour du système téléchargée depuis un domaine de mises à jour compte ici.
+- **Limites :** catégorie Download : magasins, mises à jour et stockage de la table, par le nom du serveur ou l'adresse apprise par DNS. Voir [7. Classification](classification.md#limites).
 - **Référence 3GPP :** —
 
 *Source : `kpi_catalog.rs:201`*
@@ -914,9 +914,9 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 ### 6.7.8 APP-008 · VPN / tunnel
 
 - **Définition :** IPsec, WireGuard, OpenVPN.
-- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **non calculé**.
-- **Exemple :** La valeur reste `null` tant que le KPI n'est pas calculé.
-- **Limites :** Aucune heuristique IPsec (500, 4500), WireGuard (51820) ni OpenVPN (1194) dans oiran-decode. Voir [10. Limites connues](limites.md#kpi-non-calcules).
+- **Calcul :** _VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG (compte, durée ou répartition, sans dénominateur). État : **calculé**, code `APP_VPN`.
+- **Exemple :** un tunnel WireGuard reconnu à sa poignée de main compte ici.
+- **Limites :** IKE (UDP 500, 4500) et OpenVPN (1194) par le port ; WireGuard par sa poignée de main ou le port 51820. ESP n'est pas suivi. Voir [7. Classification](classification.md#limites).
 - **Référence 3GPP :** —
 
 *Source : `kpi_catalog.rs:203`*

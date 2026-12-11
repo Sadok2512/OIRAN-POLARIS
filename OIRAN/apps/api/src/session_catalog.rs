@@ -299,6 +299,8 @@ pub fn columns_catalog() -> Vec<Value> {
             "Main traffic category (port heuristic)",
         ),
         col("app_main", "string", historical_live, false, "Main application category (SNI or DNS)"),
+        // 2.67.0 (cœur OIRAN-POLARIS #14 7583757263 §1) — toutes les catégories.
+        col("app_categories", "array", historical_live, false, "Application categories seen in the session (table v2)"),
         // 2.63.1 (CLAUDE1 OIRAN-POLARIS #14 7566486085 ; cœur 7566581403 §3)
         // — les 13 clés posées par `add_session_investigation` (2.60.0), qui
         // manquaient au catalogue : chacune absente quand la donnée n'a pas

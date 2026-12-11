@@ -150,12 +150,12 @@ Un message non nommé est gardé sous un nom générique, par exemple `UnknownNG
 ## 8.13 Flux N6
 
 - **Définition :** le trafic de données d'un UE vers un serveur, regroupé par adresses et ports.
-- **Comment c'est lu :** sur une capture N6. Chaque flux donne ses volumes, la qualité TCP (ouverture, retransmissions, hors ordre, fenêtres nulles, RST), les réponses DNS et sa catégorie d'usage.
+- **Comment c'est lu :** sur une capture N6. Chaque flux donne ses volumes, la qualité TCP (ouverture, retransmissions, hors ordre, fenêtres nulles, RST), les réponses DNS et sa classification : catégorie, application, méthode et confiance. Les méthodes sont décrites au [chapitre 7](classification.md).
 - **Exemple :** un flux TLS vers un serveur vidéo donne la catégorie Video et 2 Mo descendants.
 - **Limites :** un flux n'est rattaché à une session que par l'adresse UE vue dans le PFCP. Voir [10. Limites connues](limites.md#trafic).
 - **Référence 3GPP :** RFC 9293 (TCP) ; RFC 1035 (DNS).
 
-*Source : `APP_CATEGORY_SUFFIXES` (`oiran-decode/src/n6_traffic.rs:38`) ; `traffic_category_of` (`oiran-decode/src/n6_traffic.rs:104`).*
+*Source : `APP_TABLE` et `TrafficFlowAggregator` (`oiran-decode/src/n6_traffic.rs`) ; `initial_client_hello` (`oiran-decode/src/quic.rs`) ; `traffic_category_of` (`oiran-decode/src/n6_traffic.rs`).*
 
 <a id="manques"></a>
 ## 8.14 Interfaces sans décodeur

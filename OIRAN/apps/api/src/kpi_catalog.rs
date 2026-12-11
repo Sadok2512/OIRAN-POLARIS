@@ -194,13 +194,13 @@ pub(crate) const SECTIONS: &[Section] = &[
         name: "Services & Usages",
         kpis: &[
             kpi("APP-001", "APP_VIDEO_STREAMING", "Streaming vidéo", "CDN vidéo, DASH/HLS", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.video"), Some("catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)")),
-            kpi("APP-002", "APP_OTT_VOICE_VIDEO", "Voix/visio OTT", "WebRTC, SRTP", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed("aucune catégorie voix/visio OTT dans la table de catégories d'oiran-decode"), None),
+            kpi("APP-002", "APP_OTT_VOICE_VIDEO", "Voix/visio OTT", "WebRTC, SRTP", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.ott_voice_video"), Some("SNI ou QUIC des domaines voix/visio de la table version 2, STUN puis SRTP du même port UE, port 3478")),
             kpi("APP-003", "APP_MESSAGING", "Messagerie", "Messagerie, push", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.messaging"), Some("catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)")),
             kpi("APP-004", "APP_SOCIAL", "Réseaux sociaux", "Domaines sociaux (catégorie)", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.social"), Some("catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode)")),
             kpi("APP-005", "APP_WEB", "Web / navigation", "HTTPS générique", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.web"), Some("SNI « Web », SNI hors table (HTTPS générique) et HTTP en clair (TCP 80, 8080)")),
-            kpi("APP-006", "APP_DOWNLOAD_CLOUD", "Téléchargement / cloud", "Stockage, mises à jour", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed("aucune catégorie téléchargement/cloud dans la table de catégories d'oiran-decode"), None),
+            kpi("APP-006", "APP_DOWNLOAD_CLOUD", "Téléchargement / cloud", "Stockage, mises à jour", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.download"), Some("SNI ou QUIC des domaines de magasins, mises à jour et stockage de la table version 2, ou adresse apprise par DNS")),
             kpi("APP-007", "APP_GAMING", "Jeux", "UDP petits paquets réguliers", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.gaming"), Some("catégorie lue dans le SNI TLS ou la requête DNS (table versionnée d'oiran-decode) ; pas d'heuristique « petits paquets UDP »")),
-            kpi("APP-008", "APP_VPN", "VPN / tunnel", "IPsec, WireGuard, OpenVPN", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, NotComputed("aucune heuristique IPsec (500, 4500), WireGuard (51820) ni OpenVPN (1194) dans oiran-decode"), None),
+            kpi("APP-008", "APP_VPN", "VPN / tunnel", "IPsec, WireGuard, OpenVPN", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.vpn"), Some("IKE (UDP 500, 4500), OpenVPN (1194), WireGuard (signature ou 51820) ; ESP (protocole IP 50) non suivi")),
             kpi("APP-009", "APP_INFRA", "Infrastructure", "DNS, NTP", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.infrastructure"), Some("DNS (53), NTP (123) et domaines « System »")),
             kpi("APP-010", "APP_UNCLASSIFIED", "Non classé", "Chiffré sans SNI lisible", "_VOL_DL, _VOL_UL, _SESSIONS, _TPUT_AVG", None, NO_REF, Computed("kpi.app.unclassified"), Some("TLS ou QUIC sans SNI lisible, ports hors heuristique")),
         ],
@@ -394,10 +394,12 @@ mod tests {
         // 2.47.0 (cœur 7428953841 §5) — 2.46.0 : 56, 8, 16, 23.
         // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 à 2.58.3 :
         // 66, 8, 6, 23 ; 16 KPI passent de `not_computed` à `computed`.
-        assert_eq!(counts["computed"], 82);
+        // 2.67.0 (cœur 7583757263 §1) — APP-002, APP-006, APP-008 passent de
+        // `not_computed` (7) à `computed` (82).
+        assert_eq!(counts["computed"], 85);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);
-        assert_eq!(counts["not_computed"], 7);
+        assert_eq!(counts["not_computed"], 4);
         for section in catalog["sections"].as_array().unwrap() {
             for kpi in section["kpis"].as_array().unwrap() {
                 match kpi["status"].as_str().unwrap() {

@@ -65,6 +65,7 @@ Le menu « Colonnes » du Web propose les clés du catalogue de colonnes. Une cl
 | [`traffic`](#traffic) | liste | 5G, live |
 | [`traffic_main`](#traffic_main) | texte | 5G, live |
 | [`app_main`](#app_main) | texte | 5G, live |
+| [`app_categories`](#app_categories) | liste | 5G, live |
 | [`user_plane_packets`](#user_plane_packets) | entier | LTE |
 | [`limitations`](#limitations) | liste | LTE |
 | [`core_type`](#core_type) | texte | 5G, live |
@@ -534,6 +535,17 @@ Le menu « Colonnes » du Web propose les clés du catalogue de colonnes. Une cl
 - **Référence 3GPP :** —
 
 *Source : `add_session_xdr` (`lib.rs:5905`)*
+
+<a id="app_categories"></a>
+### 3.4.41.1 `app_categories`
+
+- **Définition :** catégories d'usage vues dans les flux de la session.
+- **Calcul :** liste, publiée par : 5G, live. Triée par nom, sans doublon. Voir [7. Classification](classification.md).
+- **Exemple :** `["Video", "Web"]`
+- **Limites :** absente quand aucun flux n'est classé ; voir aussi [10. Limites connues](limites.md#colonnes).
+- **Référence 3GPP :** —
+
+*Source : `session_traffic` et `add_session_xdr` (`apps/api/src/lib.rs`)*
 
 <a id="user_plane_packets"></a>
 ### 3.4.42 `user_plane_packets`

@@ -106,6 +106,10 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.app.gaming",
     "kpi.app.infrastructure",
     "kpi.app.unclassified",
+    // 2.67.0 (cœur OIRAN-POLARIS #14 7583757263 §1) — APP-002, -006, -008.
+    "kpi.app.ott_voice_video",
+    "kpi.app.download",
+    "kpi.app.vpn",
     "kpi.sessions.distinct_ue",
     "kpi.sessions.rat_share",
     "kpi.handover.lte.success_ratio",
@@ -416,6 +420,9 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
                 "kpi.app.gaming" => AppClass::Gaming,
                 "kpi.app.infrastructure" => AppClass::Infrastructure,
                 "kpi.app.unclassified" => AppClass::Unclassified,
+                "kpi.app.ott_voice_video" => AppClass::VoiceVideo,
+                "kpi.app.download" => AppClass::Download,
+                "kpi.app.vpn" => AppClass::Vpn,
                 _ => return None,
             };
             ProcedureKpi {
@@ -426,6 +433,8 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
                     AppClass::Infrastructure => "DNS (port 53), NTP (port 123) et domaines « System » de la table de catégories ; rangé au début du flux",
                     AppClass::Web => "SNI de la table « Web », SNI lu hors table (HTTPS générique) et HTTP en clair (TCP 80, 8080) ; rangé au début du flux",
                     AppClass::Unclassified => "TLS ou QUIC sans SNI lisible et ports hors heuristique ; rangé au début du flux",
+                    AppClass::VoiceVideo => "SNI des domaines voix et visio OTT de la table version 2, STUN (cookie magique) puis SRTP du même port UE, ou port 3478 ; rangé au début du flux",
+                    AppClass::Vpn => "IKE (UDP 500, 4500), OpenVPN (1194), WireGuard (signature d'initiation ou UDP 51820) ; ESP (protocole IP 50) non suivi ; rangé au début du flux",
                     _ => "catégorie lue dans le SNI TLS ou la requête DNS du flux par la table versionnée d'`oiran-decode` (`app_category_table_version`) ; rangé au début du flux",
                 }),
                 coverage: Some("n6-flows-linked-to-session"),

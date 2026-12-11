@@ -5920,6 +5920,9 @@ pub(crate) struct SessionTraffic {
     pub main: String,
     /// La catégorie d'application (SNI ou DNS) au plus gros volume, s'il y en a.
     pub app_main: Option<String>,
+    /// 2.67.0 (cœur OIRAN-POLARIS #14 7583757263 §1) — les catégories
+    /// d'application vues dans la session, triées par nom, sans doublon.
+    pub app_categories: Vec<String>,
 }
 
 /// 2.39.0 (cœur OIRAN-POLARIS #13 7414599129 §2 ; contrat CLAUDE2 7414640873) —
@@ -5986,6 +5989,11 @@ pub(crate) fn session_traffic(events: &[callflow_schema::CallFlowEvent]) -> Opti
             .collect(),
         main,
         app_main: by_app.first().map(|(name, _)| name.clone()),
+        app_categories: {
+            let mut names: Vec<String> = by_app.iter().map(|(name, _)| name.clone()).collect();
+            names.sort();
+            names
+        },
     })
 }
 
@@ -6015,6 +6023,9 @@ fn add_session_xdr(summary: &mut Value, events: &[callflow_schema::CallFlowEvent
         summary["traffic_main"] = json!(traffic.main);
         if let Some(app) = traffic.app_main {
             summary["app_main"] = json!(app);
+        }
+        if !traffic.app_categories.is_empty() {
+            summary["app_categories"] = json!(traffic.app_categories);
         }
     }
     let failure = session_filters::session_failure(events);
@@ -34152,7 +34163,8 @@ mod tests {
         assert_eq!(kpis, 103);
         // 2.47.0 (cœur 7428953841 §5) — 2.44.0 : 39 ; 2.45.0 : 48 ; 2.46.0 : 56.
         // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 : 66.
-        assert_eq!(catalog["data"]["counts"]["computed"], 82);
+        // 2.67.0 (cœur 7583757263 §1) — 2.59.0 : 82 ; APP-002, -006, -008.
+        assert_eq!(catalog["data"]["counts"]["computed"], 85);
         assert!(!catalog["data"]["release_classes"]["rows"]
             .as_array()
             .unwrap()
@@ -34170,7 +34182,9 @@ mod tests {
         assert_eq!(by_code["data"]["status"], "computed");
         assert_eq!(by_code["data"]["catalog"]["id"], "GLB-001");
         // 2.59.0 — APP_WEB est calculé : APP_VPN reste `not_computed`.
-        for (code, state) in [("APP_VPN", "not_computed"), ("VOX_RTP_LOSS", "not_decoded")] {
+        // 2.67.0 — APP_VPN est calculé : PLT_UNKNOWN_TRAFFIC_SHARE reste
+        // `not_computed`.
+        for (code, state) in [("PLT_UNKNOWN_TRAFFIC_SHARE", "not_computed"), ("VOX_RTP_LOSS", "not_decoded")] {
             let (status, body) = get(series(code)).await;
             assert_eq!(status, StatusCode::OK, "{code}");
             assert_eq!(body["data"]["status"], state, "{code}");
@@ -34186,7 +34200,9 @@ mod tests {
         assert_eq!(body["error"]["code"], "KPI_UNKNOWN");
         assert!(kpi_catalog::serves_series("NR_DATA_DROP_RATE"));
         assert!(kpi_catalog::serves_series("kpi.sessions.total"));
-        assert!(!kpi_catalog::serves_series("APP_VPN"));
+        // 2.67.0 — APP_VPN est calculé et servi.
+        assert!(kpi_catalog::serves_series("APP_VPN"));
+        assert!(!kpi_catalog::serves_series("PLT_UNKNOWN_TRAFFIC_SHARE"));
         assert!(kpi_catalog::serves_series("APP_WEB"));
     }
 
@@ -35469,6 +35485,86 @@ mod tests {
             }
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    /// 2.67.0 (cœur OIRAN-POLARIS #14 7583757263 §1) — `n6-app-mix` du
+    /// générateur 0.7.4 (`6963213`, N2 + N3 + N4 + N6, graine 1, 1 UE), importé
+    /// par la vraie chaîne : chaque flux `N6-FLOW` PUBLIÉ (events du dataset)
+    /// porte la classe et la méthode attendues
+    /// (`expected.classification.flows[].target_2_67_0`). Déclaré : ESP
+    /// (protocole IP 50) n'est pas suivi ; un flux sans rien d'identifiable
+    /// (TLS sans SNI) ne publie aucune méthode ; le rattachement des flux à
+    /// la session (par le PFCP) n'est pas vérifié ici.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n6_flows_carry_class_and_method_on_published_data_2_67_0() {
+        let (_state, _dataset, root, expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        let mut files = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+                    && path.to_string_lossy().contains("/datasets/")
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let mut seen_events = BTreeSet::new();
+        let mut seen: Vec<(String, String, String, Option<String>)> = Vec::new();
+        for file in files {
+            for line in fs::read_to_string(&file).unwrap().lines() {
+                let event: Value = serde_json::from_str(line).unwrap();
+                if event["protocol"] != "N6-FLOW" || !seen_events.insert(line.to_owned()) {
+                    continue;
+                }
+                let field = |name: &str| {
+                    event["information_elements"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|ie| ie["name"] == name)
+                        .and_then(|ie| ie["value"].as_str())
+                        .map(str::to_owned)
+                };
+                let class = crate::procedure_kpis::AppClass::of(
+                    field("app_category").as_deref(),
+                    field("app_category_source").as_deref(),
+                    field("traffic_category").as_deref(),
+                );
+                seen.push((
+                    field("l4").unwrap_or_default(),
+                    field("server_port").unwrap_or_default(),
+                    format!("{class:?}"),
+                    field("classification_method"),
+                ));
+            }
+        }
+        let wanted: Vec<&Value> = expected["classification"]["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|flow| flow["l4"] != "esp")
+            .collect();
+        assert_eq!(seen.len(), wanted.len(), "published N6 flows: {seen:?}");
+        for flow in wanted {
+            let target = &flow["target_2_67_0"];
+            let category = target["category"].as_str().unwrap();
+            let port = flow["server_port"].to_string();
+            let position = seen
+                .iter()
+                .position(|(l4, server_port, class, method)| {
+                    l4 == flow["l4"].as_str().unwrap()
+                        && *server_port == port
+                        && class == category
+                        && (category == "Unclassified" || method.as_deref() == target["method"].as_str())
+                })
+                .unwrap_or_else(|| panic!("{} not found as {target} in {seen:?}", flow["flow"]));
+            seen.remove(position);
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {

@@ -3,6 +3,7 @@
 pub mod lte_fixture;
 /// 0.14.0 — trafic utilisateur du plan N6, agrégé par flux.
 pub mod n6_traffic;
+pub(crate) mod quic;
 
 use capture_pcap::{
     transport_view, visit_capture, visit_capture_from, CapturePacket, TransportProtocol, TransportView,

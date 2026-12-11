@@ -1101,7 +1101,9 @@ mod tests {
         // `not_computed` ne sert aucune valeur : refusé.
         let mut not_computed = body("x", "private");
         // 2.59.0 — APP_WEB est calculé : APP_VPN reste `not_computed`.
-        not_computed["widgets"][0]["kpi"] = json!("APP_VPN");
+        // 2.67.0 — APP_VPN est calculé : PLT_UNKNOWN_TRAFFIC_SHARE reste
+        // `not_computed`.
+        not_computed["widgets"][0]["kpi"] = json!("PLT_UNKNOWN_TRAFFIC_SHARE");
         assert_eq!(code(not_computed), "KPI_UNKNOWN");
         let mut unknown_key = body("x", "private");
         unknown_key["owner_role"] = json!("administrator");
