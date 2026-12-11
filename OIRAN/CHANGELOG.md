@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.67.16 — a list row is rebuilt only when its call flow changes: signature (length, mtime, content fingerprint) instead of (length, mtime, commit_seq) (cœur OIRAN-POLARIS #14 7632271982 (c) ; audit DEV 7631909081)
+
+- **Before:** the row signature carried `commit_seq`, which every publication bumps: ALL rows were rebuilt after each publication (call flow re-read and re-parsed), even for unchanged call flows, and the old generation kept its own rows meanwhile.
+- **Now:** `ListRowCache` entries are `((length, mtime, content fingerprint), verified commit_seq, row)`. Same length and mtime at the same `commit_seq`: served without reading the file (as before). `commit_seq` moved (a publication): the fingerprint (first 8 bytes of the SHA-256 of the call flow file, `callflow_content_fingerprint`) is computed once; equal → the row is kept, the same `Arc`, hence shared with the old generation (2.67.15); different → rebuilt, **even with the same length and mtime** (slow mtime on tmpfs / NFS, the reason of 2.21.3). A rebuilt row stores the fingerprint of the file.
+- **Route metrics:** the third miss reason is now the content fingerprint: `cache_miss_commit_seq` → `cache_miss_content`, trace key `miss_reasons.commit_seq` → `miss_reasons.content` (declared; readers: `route_metrics.rs` only, its test adapted).
+- **Guard** `rows_are_rebuilt_only_when_their_call_flow_changes_2_67_16` (fixture of 2.59.27): after a `commit_seq` bump with the call flow unchanged, 0 rebuild (`list_row_cache_builds`) and the served row is the same `Arc` as in the old generation; after changing the call flow with the same length and the mtime restored, exactly 1 rebuild and the new row is served. Data lot: red proof on 2.67.15 and mutation « fingerprint ignored » (stale row served) in separate trees.
+
 ## oiran-api 2.67.15 — the served filter generation shares the filter index and the list rows instead of deep-copying them (cœur OIRAN-POLARIS #14 7632271982 ; audit DEV 7631909081 (a) + (b))
 
 - Built on `388d6e30` (the head deployed at pose 1, rolled back at 19:05Z for the post-publication prewarm peak), for a direct pose; to be merged into the 2.67.x line afterwards.

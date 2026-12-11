@@ -6660,12 +6660,31 @@ fn journey_signature_with(state: &AppState, reads: &SourceReads) -> Vec<String> 
 /// ne se propage, donc les UI reçoivent les sessions « en cours »
 /// dans la foulée de la publication, sans attendre le rafraîchissement
 /// mtime. Un `commit_seq.txt` absent → 0, comportement iso-2.20.x.
+/// 2.67.16 (cœur OIRAN-POLARIS #14 7632271982 (c) ; audit DEV 7631909081) —
+/// `(longueur, mtime, empreinte du contenu)` du call flow. Avant :
+/// `(longueur, mtime, commit_seq)`, qui invalidait TOUTES les lignes à chaque
+/// publication, même celles d'un call flow inchangé.
 type ListRowCacheSignature = (u64, u128, u64);
 /// 2.67.15 (cœur OIRAN-POLARIS #14 7632271982, audit DEV 7631909081 (a)) —
 /// la ligne est partagée par `Arc` entre le cache et la génération servie :
 /// la bascule prend l'`Arc` au lieu d'une copie profonde des deux `Value`.
 type ListRow = Arc<(Value, Value)>;
-type ListRowCache = std::collections::HashMap<(String, String), (ListRowCacheSignature, ListRow)>;
+/// 2.67.16 — `(signature, commit_seq auquel l'empreinte a été vérifiée,
+/// ligne)`. Tant que `commit_seq` ne bouge pas et que longueur et mtime sont
+/// égaux, la ligne est servie sans relire le fichier (comportement d'avant) ;
+/// quand `commit_seq` bouge (une publication), l'empreinte est recalculée une
+/// fois : égale, la ligne est gardée (et partagée avec l'ancienne génération) ;
+/// différente, elle est recalculée — même si longueur et mtime n'ont pas
+/// bougé (mtime lent à se propager, tmpfs / NFS : la raison de 2.21.3).
+type ListRowCache = std::collections::HashMap<(String, String), (ListRowCacheSignature, u64, ListRow)>;
+
+/// 2.67.16 — empreinte du contenu d'un call flow : les 8 premiers octets de
+/// son SHA-256. `None` si le fichier ne se lit pas.
+fn callflow_content_fingerprint(state: &AppState, dataset_id: &str, session_id: &str) -> Option<u64> {
+    let path = state.inner.capture_manager.callflow_file_path(dataset_id, session_id)?;
+    let bytes = fs::read(path).ok()?;
+    u64::from_str_radix(&sha256_hex(&bytes)[..16], 16).ok()
+}
 type JourneyCache = Option<(Vec<String>, std::sync::Arc<subscriber_journey::JourneyIndex>)>;
 
 #[derive(Default)]
@@ -7336,7 +7355,7 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
                 Ok(cache) => cache
                     .iter()
                     .filter(|(k, _)| active.contains(*k))
-                    .map(|(k, (_sig, row))| (k.clone(), Arc::clone(row)))
+                    .map(|(k, (_sig, _verified, row))| (k.clone(), Arc::clone(row)))
                     .collect(),
                 Err(_) => {
                     record_swap_refused(
@@ -8304,15 +8323,17 @@ fn cached_live_list_row_base_with(
     // deux valeurs avec `journey_signature` au lieu de les relire.
     let file_sig = reads.callflow_file_signature(&dataset.dataset_id, session_id);
     let commit_seq = reads.commit_seq(&dataset.dataset_id);
-    let signature: Option<ListRowCacheSignature> = file_sig.map(|(len, mtime)| (len, mtime, commit_seq));
+    // 2.67.16 — une ligne de même longueur et même mtime, vérifiée à un autre
+    // `commit_seq` : son empreinte est recalculée ici, hors verrou.
+    let mut verify: Option<(ListRowCacheSignature, ListRow)> = None;
     // 2.41.3 — même lecture qu'avant ; chaque résultat (hit, motif du miss,
     // attente du verrou) est compté pour la requête mesurée en cours.
-    let cached = match signature {
+    let cached = match file_sig {
         None => {
             route_metrics::record_cache_miss(None, None);
             None
         }
-        Some(signature) => {
+        Some((len, mtime)) => {
             let lock_started = std::time::Instant::now();
             match state.inner.list_row_cache.lock() {
                 Err(_) => {
@@ -8327,14 +8348,20 @@ fn cached_live_list_row_base_with(
                         stats.lock_wait_ns += route_metrics::elapsed_ns(lock_started)
                     });
                     match cache.get(&key) {
-                        Some(entry) if entry.0 == signature => {
-                            route_metrics::record(|stats| stats.cache_hits += 1);
-                            Some((entry.1 .0.clone(), entry.1 .1.clone()))
+                        Some((signature, verified, row)) if signature.0 == len && signature.1 == mtime => {
+                            if *verified == commit_seq {
+                                route_metrics::record(|stats| stats.cache_hits += 1);
+                                Some((row.0.clone(), row.1.clone()))
+                            } else {
+                                verify = Some((*signature, Arc::clone(row)));
+                                None
+                            }
                         }
                         entry => {
+                            let previous = entry.map(|entry| entry.0);
                             route_metrics::record_cache_miss(
-                                entry.map(|entry| entry.0),
-                                Some(signature),
+                                previous,
+                                Some((len, mtime, previous.map_or(0, |previous| previous.2))),
                             );
                             None
                         }
@@ -8342,6 +8369,34 @@ fn cached_live_list_row_base_with(
                 }
             }
         }
+    };
+    // 2.67.16 — empreinte égale : la ligne est gardée, telle quelle (le même
+    // `Arc`, donc partagée avec la génération qui la sert déjà), et vérifiée
+    // à ce `commit_seq`. Différente : la ligne est recalculée.
+    let mut fingerprint = None;
+    let cached = match (cached, verify) {
+        (Some(hit), _) => Some(hit),
+        (None, Some((signature, row))) => {
+            fingerprint = callflow_content_fingerprint(state, &dataset.dataset_id, session_id);
+            if fingerprint == Some(signature.2) {
+                if let Ok(mut cache) = state.inner.list_row_cache.lock() {
+                    if let Some(entry) = cache.get_mut(&key) {
+                        if Arc::ptr_eq(&entry.2, &row) {
+                            entry.1 = commit_seq;
+                        }
+                    }
+                }
+                route_metrics::record(|stats| stats.cache_hits += 1);
+                Some((row.0.clone(), row.1.clone()))
+            } else {
+                route_metrics::record_cache_miss(
+                    Some(signature),
+                    Some((signature.0, signature.1, fingerprint.unwrap_or(0))),
+                );
+                None
+            }
+        }
+        (None, None) => None,
     };
     if let Some(hit) = cached {
         if audit {
@@ -8370,9 +8425,15 @@ fn cached_live_list_row_base_with(
     let (summary, events_identities, cacheable) =
         live_list_row(state, dataset, &flow);
     let build_ms = build_started.elapsed().as_millis();
-    if let (Some(signature), true) = (signature, cacheable) {
+    // 2.67.16 — l'empreinte du fichier lu (déjà calculée si la ligne vient
+    // d'échouer à la vérification) entre dans la signature.
+    let fingerprint = fingerprint.or_else(|| callflow_content_fingerprint(state, &dataset.dataset_id, session_id));
+    if let (Some((len, mtime)), Some(fingerprint), true) = (file_sig, fingerprint, cacheable) {
         if let Ok(mut cache) = state.inner.list_row_cache.lock() {
-            cache.insert(key, (signature, Arc::new((summary.clone(), events_identities.clone()))));
+            cache.insert(
+                key,
+                ((len, mtime, fingerprint), commit_seq, Arc::new((summary.clone(), events_identities.clone()))),
+            );
         }
     }
     if audit {
@@ -26366,7 +26427,7 @@ mod tests {
                 let mut identities = state.inner.identity_cache.lock().unwrap();
                 for gone in 0..10 {
                     let key = (CONTINUOUS_DATASET_ID.to_owned(), format!("5g-session-gone-{round}-{gone}"));
-                    rows.insert(key.clone(), ((0, 0, 0), Arc::new((json!({"session_id": key.1}), json!({})))));
+                    rows.insert(key.clone(), ((0, 0, 0), 0, Arc::new((json!({"session_id": key.1}), json!({})))));
                     identities.insert(key, IdentityCacheEntry { signature: "gone".into(), observations: Vec::new() });
                 }
             }
@@ -26725,7 +26786,7 @@ mod tests {
             let cache = state.inner.list_row_cache.lock().unwrap();
             assert!(!generation.list_rows.is_empty());
             for (key, row) in generation.list_rows.iter() {
-                let (_, cached) = cache.get(key).expect("row in the cache");
+                let (_, _, cached) = cache.get(key).expect("row in the cache");
                 assert!(Arc::ptr_eq(row, cached), "row {key:?} deep-cloned at the swap");
             }
             generation.list_rows.len()
@@ -26741,6 +26802,225 @@ mod tests {
         let (served, statuses) = stable_rows(body);
         assert_eq!(served, reference, "/sessions/filter changed");
         assert!(statuses.iter().all(|status| known_status(status)), "{statuses:?}");
+    }
+
+    /// 2.67.16 (cœur OIRAN-POLARIS #14 7632271982 (c) ; audit DEV 7631909081)
+    /// — la signature d'une ligne est `(longueur, mtime, empreinte du contenu)`,
+    /// sans `commit_seq` quand le fichier est identique : une publication qui
+    /// ne change pas le call flow ne recalcule pas sa ligne (0 recalcul, ligne
+    /// partagée avec l'ancienne génération) ; un call flow modifié en gardant
+    /// longueur et mtime est recalculé grâce à l'empreinte.
+    #[tokio::test]
+    async fn rows_are_rebuilt_only_when_their_call_flow_changes_2_67_16() {
+        use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let capture_root_guard = AutoRemoveDir::new(
+            workspace
+                .join("runtime")
+                .join(format!("api-row-fingerprint-2-67-16-{suffix}")),
+        );
+        let capture_root = capture_root_guard.as_pathbuf();
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let dataset_dir = base.join("dataset");
+        let generation_name = format!("generation-{}-0", epoch_seconds());
+        let callflows_dir = dataset_dir
+            .join("callflow-generations")
+            .join(&generation_name);
+        let pcap_dir = base.join("pcap");
+        fs::create_dir_all(&callflows_dir).unwrap();
+        fs::create_dir_all(&pcap_dir).unwrap();
+
+        let session_id = "5g-session-c330d205adafa233";
+        let subscriber_pseudo = "sha256-c330d205adafa233subscriber";
+        let tmsi_pseudo = "sha256-tmsi-abcd1234";
+        let imei_pseudo = "sha256-imei-ef5678";
+
+        // Un event NAS 5G avec identifiers pseudonymisés (shape alignée
+        // sur `decoded_tree_with_identifiers` : union de
+        // `information_elements` et `identifiers`).
+        let nas_event = json!({
+            "event_id":"evt-nas-registration",
+            "timestamp":"","timestamp_ns":"0","interface":"N1","protocol":"NAS-5GS-MM",
+            "message_name":"Registration Request","source_participant":"UE","destination_participant":"AMF",
+            "direction":"RAN_TO_CORE",
+            "decoded_ie_tree":[
+                {"name":"identity_pseudonym","value":imei_pseudo,"pseudonymized":true},
+                {"name":"subscriber_pseudonym","value":subscriber_pseudo,"source":"session_identifiers","pseudonymized":true},
+                {"name":"eps_mobile_type_code","value":"3","source":"session_identifiers","pseudonymized":false},
+                {"name":"tmsi_pseudonym","value":tmsi_pseudo,"source":"session_identifiers","pseudonymized":true},
+            ],
+            "decoding_status":"DECODED","semantic_status":"EXACT",
+            "association":"SESSION","procedure_group":"5GMM Registration",
+            "packet_references":[{"source_file":"N1.pcap-stub","packet_number":1,"byte_offset":0,"interface_id":0,"captured_length":1,"original_length":1}],
+            "capture_id":"sha256:continuous","decoder_name":"decoder-nas","decoder_version":"0.4.1",
+            "raw_payload_reference":"sha256:stub","errors":[]
+        });
+        let callflow = json!({
+            "callflow_id":format!("cf-{session_id}"),
+            "session_id":session_id,
+            "technology":"5G SA",
+            "start_timestamp":"","end_timestamp":"",
+            "participants":[],
+            "interfaces":["N1"],
+            "procedures":[],
+            "events":[nas_event],
+            "correlation_edges":[],
+            "correlation_status":{},
+            "decoder_versions":{"decoder-nas":"0.4.1"},
+            "schema_version":"1.5.0",
+            "capture_references":["sha256:continuous"],
+            "accounting":{"source_events":1,"session_events":1,"background_events":0,"unmatched_events":0,"duplicate_events":0,"extra_events":0},
+            "unresolved_fields":0
+        });
+        fs::write(
+            callflows_dir.join(format!("{session_id}.json")),
+            serde_json::to_vec_pretty(&callflow).unwrap(),
+        )
+        .unwrap();
+        fs::write(callflows_dir.join(format!("{session_id}.html")), b"<html/>").unwrap();
+
+        // Un JSONL raw minimal (même event NAS) pour que le
+        // read_time_patch index soit construit depuis un shard réel.
+        let jsonl_path = dataset_dir.join("oiran_events.jsonl");
+        let mut jsonl = fs::File::create(&jsonl_path).unwrap();
+        let raw_event = json!({
+            "event_id":"evt-nas-registration","parent_event_id":null,
+            "capture_id":"sha256:continuous","capture_point_id":"N1",
+            "timestamp":{"seconds":1794673477i64,"nanoseconds":0u64,"raw_ticks":1794673477000000000u64,"display":"1794673477.000000000Z"},
+            "interface":"N1","protocol":"NAS-5GS-MM",
+            "message_name":"Registration Request","message_type":65,"procedure_code":null,
+            "source_endpoint":{"address":"ue-endpoint","port":0u16,"network_function":"UE"},
+            "destination_endpoint":{"address":"amf-endpoint","port":0u16,"network_function":"AMF"},
+            "direction":"RAN_TO_CORE",
+            "session_identifiers":[
+                {"name":"subscriber_pseudonym","value":subscriber_pseudo,"pseudonymized":true},
+                {"name":"eps_mobile_type_code","value":"3","pseudonymized":false},
+                {"name":"tmsi_pseudonym","value":tmsi_pseudo,"pseudonymized":true},
+            ],
+            "information_elements":[
+                {"name":"identity_pseudonym","value":imei_pseudo,"pseudonymized":true},
+            ],
+            "decoding_status":"DECODED","decoder_name":"decoder-nas","decoder_version":"0.4.1",
+            "raw_payload_reference":"sha256:stub",
+            "packet_references":[{"source_file":"N1.pcap-stub","packet_number":1u64,"byte_offset":0u64,"interface_id":0u32,"captured_length":1u32,"original_length":1u32}],
+            "errors":[],
+        });
+        writeln!(jsonl, "{}", serde_json::to_string(&raw_event).unwrap()).unwrap();
+        drop(jsonl);
+
+        let manifest = json!({
+            "dataset_id": CONTINUOUS_DATASET_ID,
+            "capture_id": CONTINUOUS_CAPTURE_ID,
+            "path": "runtime/live-captures/continuous-lab-import/dataset",
+            "event_count": 1,
+            "session_ids": [session_id],
+            "decode_reports": {},
+            "checksums": {},
+            "state": "PARTIAL",
+            "callflows_path": format!("callflow-generations/{generation_name}"),
+        });
+        fs::write(
+            dataset_dir.join("dataset_manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let pseudonym_key_path = base.join(".oiran-pseudonym.key");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            capture_root.clone(),
+            false,
+            pseudonym_key_path,
+        )
+        .unwrap();
+        manager
+            .recover_continuous_dataset_from_disk(&base)
+            .expect("recover continuous dataset from on-disk manifest");
+
+        let mut config = test_config(workspace, &format!("row-fingerprint-2-67-16-{suffix}"));
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        wait_for_compact_index_ready(&state, std::time::Duration::from_secs(10)).await;
+
+        let active = queryable_session_keys(&state);
+        assert_eq!(active.len(), 1, "fixture: one queryable session");
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-16-first");
+        }
+        // 2.66.1 (CLAUDE2 OIRAN-POLARIS #14 7570076650, accord CLAUDE1
+        // 7570095310) — `identities_status` suit le fil d'hydratation de
+        // FOND (`deferred` puis `complete`, à son rythme) : il est comparé à
+        // part (valeur connue), le reste de la ligne octet pour octet. Avant,
+        // le test était rouge 2 fois sur 6 selon l'instant de l'hydratation.
+        fn stable_rows(mut body: Value) -> (Vec<u8>, Vec<Value>) {
+            let mut statuses = Vec::new();
+            for row in body["data"].as_array_mut().into_iter().flatten() {
+                if let Some(map) = row.as_object_mut() {
+                    statuses.push(map.remove("identities_status").unwrap_or(Value::Null));
+                }
+            }
+            (serde_json::to_vec(&body).unwrap(), statuses)
+        }
+        let known_status = |status: &Value| {
+            status["status"] == "complete" || (status["status"] == "deferred" && status["reason"].is_string())
+        };
+        let (status, reference) = post_sessions_filter(&state, json!({"limit": 100}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (reference, reference_statuses) = stable_rows(reference);
+        assert!(reference_statuses.iter().all(|status| known_status(status)), "{reference_statuses:?}");
+        // 2.67.16 — une publication (commit_seq) sans changement du call flow :
+        // AUCUN recalcul, et la ligne servie est le même `Arc` que dans
+        // l'ancienne génération.
+        let builds = || state.inner.list_row_cache_builds.load(std::sync::atomic::Ordering::SeqCst);
+        let served_row = |state: &AppState| {
+            let slot = state.inner.generation_slot.read().unwrap();
+            let generation = slot.as_ref().expect("a generation is served");
+            let (_, row) = generation.list_rows.iter().next().expect("one row");
+            Arc::clone(row)
+        };
+        let before = (builds(), served_row(&state));
+        live_probe::commit_seq::bump_and_write(&dataset_dir).unwrap();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-16-unchanged");
+        }
+        assert_eq!(builds(), before.0, "an unchanged call flow was rebuilt after a publication");
+        assert!(Arc::ptr_eq(&served_row(&state), &before.1), "the unchanged row is not shared with the old generation");
+        // 2.67.16 — le call flow change SANS changer de longueur ni de mtime
+        // (mtime lent, tmpfs / NFS) : l'empreinte du contenu force le recalcul.
+        let path = callflows_dir.join(format!("{session_id}.json"));
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("0.4.1"));
+        let changed = text.replacen("0.4.1", "0.4.9", 1);
+        assert_eq!(changed.len(), text.len());
+        fs::write(&path, &changed).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        live_probe::commit_seq::bump_and_write(&dataset_dir).unwrap();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-16-changed");
+        }
+        assert_eq!(builds(), before.0 + 1, "a changed call flow (same length and mtime) was not rebuilt");
+        assert!(!Arc::ptr_eq(&served_row(&state), &before.1), "the stale row is still served");
+        let (status, body) = post_sessions_filter(&state, json!({"limit": 100}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(stable_rows(body).1.iter().all(|status| known_status(status)));
     }
 
     async fn post_sessions_filter(
