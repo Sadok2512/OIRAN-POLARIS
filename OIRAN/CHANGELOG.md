@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.15 — the served filter generation shares the filter index and the list rows instead of deep-copying them (cœur OIRAN-POLARIS #14 7632271982 ; audit DEV 7631909081 (a) + (b))
+
+- Built on `388d6e30` (the head deployed at pose 1, rolled back at 19:05Z for the post-publication prewarm peak), for a direct pose; to be merged into the 2.67.x line afterwards.
+- **(b)** `session_filter_index: RwLock<Arc<SessionFilterIndex>>`: the generation takes the `Arc` at the swap (before: `Arc::new((*guard).clone())`, a deep clone of the whole index); the refresh replaces the `Arc`.
+- **(a)** list rows are `Arc<(Value, Value)>` in `ListRowCache` and in `FilterGeneration::list_rows`: the swap takes `Arc::clone` of each row (before: `(summary.clone(), extra.clone())`, a third full copy of every row made while the old generation was still served). Served answers unchanged.
+- **Guard** `the_served_generation_shares_index_and_rows_2_67_15` (fixture of 2.59.27, two prewarms): `Arc::ptr_eq` between the generation and the caches for the index and for every row (0 deep clone at the swap), `/sessions/filter` byte-identical. A pointer-equality check instead of a counter (declared): it proves the absence of copy directly.
+- **Local measurement** `prewarm_after_publication_peak_is_reported_2_67_15` (child process, continuous data set of 20 000 sessions; cold prewarm, then `commit_seq` bumped like a publication, peak reset, prewarm again), same test on the base (`measure/oiran-2.67.15-base-388d6e30`), 3 runs each: VmHWM increment of the post-publication prewarm **353 228 – 354 080 KiB at `388d6e30` → 237 596 – 237 860 KiB here (−33 %)**; absolute VmHWM ≈ 995 MB → ≈ 688 MB; cold prewarm increment 284 824 – 285 408 → 92 784 – 93 300 KiB. A local measurement, not the lab target (< 6 G at the lab, guard M). All rows are still rebuilt after each publication: that is lot 2.67.16 (c).
+
 ## oiran-api 2.66.5-a2 — `/sessions/attribute-values` accepts an optional `dataset_id` (cœur OIRAN-POLARIS #14 7606145034 §2 ; gap 3 of DEV 7605579207)
 
 - Without a dataset, `resolve_session_owner` leaves out the synthetic datasets (2.62.0), so a `SYNTH-*` session was never found by `attribute-values` (absent from the answer).
