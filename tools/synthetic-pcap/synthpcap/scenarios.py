@@ -808,3 +808,8 @@ SCENARIOS['5g-registration-only'] = registration_only
 from .app_mix_4g import lte_app_mix  # noqa: E402
 
 SCENARIOS['4g-app-mix'] = lte_app_mix
+
+# 0.7.9 — messages de nœud NGAP (module `node_messages`).
+from .node_messages import node_messages  # noqa: E402
+
+SCENARIOS['5g-node-messages'] = node_messages

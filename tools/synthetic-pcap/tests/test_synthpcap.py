@@ -767,6 +767,21 @@ class LteAppMix(unittest.TestCase):
         self.assertEqual(hashlib.sha256(pcaps['N3']).hexdigest(), hashlib.sha256(again['N3']).hexdigest())
 
 
+class NodeMessages(unittest.TestCase):
+    """0.7.9 — `5g-node-messages` (cœur 7619243151, lot NGAP-1 de l'Analyzer 2.67.3)."""
+
+    def test_node_messages_carry_no_ue_identity(self):
+        pcaps, doc = _generated('5g-node-messages')
+        self.assertEqual(check.check_pcap(pcaps['N2'], 'N2'), [])
+        expected = doc['expected']
+        self.assertEqual(expected['node_message_count'], 8)
+        for name, count in expected['node_messages'].items():
+            self.assertEqual(expected['ngap_messages'][name], count, name)
+        names = [name for name, _ in _ngap_pdus(pcaps['N2'])]
+        for name in expected['node_messages']:
+            self.assertIn(name, names)
+
+
 class RtpImpaired(unittest.TestCase):
     """0.7.5 — `ims-rtp-impaired` (cœur 7598261662 point 5)."""
 

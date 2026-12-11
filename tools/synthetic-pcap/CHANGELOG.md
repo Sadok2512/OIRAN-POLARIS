@@ -1,5 +1,11 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.9 — `5g-node-messages` : messages de nœud NGAP (cœur OIRAN-POLARIS #14 7619243151, lot NGAP-1 de l'Analyzer 2.67.3)
+
+- **Scénario `5g-node-messages`** (module `synthpcap/node_messages.py`, fichier `N2.pcap`) : NG Setup (Response avec `RelativeAMFCapacity`, IE 86), puis AMF Configuration Update (code 0, avec l'IE 86) et son accusé, RAN Configuration Update (code 35) et son accusé, Overload Start (22, `OverloadResponse`) et Overload Stop (23) ; pour chaque UE, Registration et session PDU ; à la fin, NG Reset (20, `ResetType` reset-all, cause misc om-intervention) et son accusé. Constructeurs ajoutés à `synthpcap/ngap.py`, encodés par pycrate (ASN.1 TS 38.413 V17.4.0, `38413-h40`).
+- **Manifeste** : `node_messages` (8 noms, 1 chacun), `node_message_count`, `relative_amf_capacity_ies = 2`, `analyzer_sessions = UE`.
+- **Les autres scénarios sont identiques octet pour octet à la 0.7.8.** Fiction inchangée ; `--check` vert. Garde `NodeMessages`.
+
 ## 0.7.8 — `4g-app-mix` : les flux de `n6-app-mix` sur S1-U, après un attach LTE (cœur OIRAN-POLARIS #14 7617382611, Ordre 11 de l'Analyzer 2.67.2)
 
 - **Scénario `4g-app-mix`** (module `synthpcap/app_mix_4g.py`, fichiers `S1-MME.pcap`, `S11.pcap`, `S1-U.pcap`) : par UE, attach LTE réussi (`gaps._lte_attach` : F-TEID S1-U du SGW-U dans la Create Session Response, de l'eNB dans l'Initial Context Setup Response et la Modify Bearer Request), puis **les 18 flux de `n6-app-mix`** (mêmes paquets IP internes) en **G-PDU LTE** (`userplane.gtpu_gpdu_plain` : en-tête de 8 octets, sans PDU Session Container) entre eNB-1 et SGW-U ; TEID montant = SGW-U, descendant = eNB (`Trace.s1u_user_plane`).

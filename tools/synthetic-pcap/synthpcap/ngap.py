@@ -100,6 +100,57 @@ def ng_setup_response(sst: int) -> bytes:
     ]))
 
 
+
+# ---- 0.7.9 — messages de nœud (cœur OIRAN-POLARIS #14 7619243151, lot NGAP-1) ----
+
+def amf_configuration_update(capacity: int) -> bytes:
+    """AMF -> gNB, code 0 : nom de l'AMF et capacité relative (IE 86)."""
+    return encode_pdu(_initiating(0, 'AMFConfigurationUpdate', [
+        _ie(1, 'reject', 'AMFName', AMF_NAME),
+        _ie(86, 'ignore', 'RelativeAMFCapacity', capacity),
+    ]))
+
+
+def amf_configuration_update_acknowledge() -> bytes:
+    return encode_pdu(_successful(0, 'AMFConfigurationUpdateAcknowledge', []))
+
+
+def ran_configuration_update(gnb_name: str) -> bytes:
+    """gNB -> AMF, code 35 : nom du nœud RAN et TA servie."""
+    return encode_pdu(_initiating(35, 'RANConfigurationUpdate', [
+        _ie(82, 'ignore', 'RANNodeName', gnb_name),
+        _ie(102, 'reject', 'SupportedTAList', [{'tAC': TAC, 'broadcastPLMNList': [
+            {'pLMNIdentity': TEST_PLMN_BYTES, 'tAISliceSupportList': [{'s-NSSAI': _snssai(1)}]}]}]),
+    ]))
+
+
+def ran_configuration_update_acknowledge() -> bytes:
+    return encode_pdu(_successful(35, 'RANConfigurationUpdateAcknowledge', []))
+
+
+def ng_reset() -> bytes:
+    """gNB -> AMF, code 20 : remise à zéro de toute l'interface NG."""
+    return encode_pdu(_initiating(20, 'NGReset', [
+        _ie(15, 'ignore', 'Cause', ('misc', 'om-intervention')),
+        _ie(88, 'reject', 'ResetType', ('nG-Interface', 'reset-all')),
+    ]))
+
+
+def ng_reset_acknowledge() -> bytes:
+    return encode_pdu(_successful(20, 'NGResetAcknowledge', []))
+
+
+def overload_start() -> bytes:
+    """AMF -> gNB, code 22 (criticité ignore, TS 38.413 §8.7.6)."""
+    return encode_pdu(_initiating(22, 'OverloadStart', [
+        _ie(2, 'reject', 'OverloadResponse', ('overloadAction', 'reject-non-emergency-mo-dt')),
+    ], crit='ignore'))
+
+
+def overload_stop() -> bytes:
+    """AMF -> gNB, code 23, sans IE."""
+    return encode_pdu(_initiating(23, 'OverloadStop', [], crit='reject'))
+
 # ---- associés à un UE ----
 
 def initial_ue_message(ran_id: int, nas: bytes, nci: int, cause: str, s_tmsi=None) -> bytes:
