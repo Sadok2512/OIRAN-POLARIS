@@ -33788,8 +33788,31 @@ mod tests {
     /// republication qui ne change QUE `commit_seq` (taille et `mtime` du
     /// callflow identiques) reconstruit toujours les lignes à la requête
     /// suivante.
+    /// 2.67.16 — réécrit le call flow de la première session du jeu continu
+    /// en changeant son contenu SANS changer sa longueur, puis lui rend son
+    /// mtime : un changement invisible à `stat` (mtime lent, tmpfs / NFS).
+    fn rewrite_first_call_flow_with_same_stat_2_67_16(state: &AppState) {
+        let dataset = state.inner.capture_manager.datasets().into_iter().next().expect("one dataset");
+        let session = dataset.session_ids.first().expect("one session");
+        let path = state.inner.capture_manager.callflow_file_path(&dataset.dataset_id, session).expect("call flow path");
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let changed = text.replacen("\"decoding_status\":\"DECODED\"", "\"decoding_status\":\"PARTIAL\"", 1);
+        assert_ne!(changed, text, "the fixture call flow has a DECODED event");
+        assert_eq!(changed.len(), text.len());
+        fs::write(&path, &changed).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+    }
+
+    /// 2.67.16 (cœur OIRAN-POLARIS #14 7632271982 (c)) — garde migrée
+    /// (déclarée) : la signature d'une ligne n'est plus `commit_seq` mais
+    /// l'empreinte du contenu. Un `commit_seq` seul, contenu identique, ne
+    /// reconstruit plus rien ; un contenu changé à `stat` identique (l'objet de
+    /// 2.21.3 et 2.21.165) reconstruit sa ligne, et elle seule. Avant :
+    /// `a_commit_seq_bump_alone_still_rebuilds_the_rows_2_21_165` (3
+    /// reconstructions au seul changement de `commit_seq`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_commit_seq_bump_alone_still_rebuilds_the_rows_2_21_165() {
+    async fn a_commit_seq_bump_rebuilds_only_the_changed_rows_2_21_165() {
         let (state, capture_root, commit_seq_path) = continuous_sessions_fixture_2_21_165("sessions-commit-seq-bump-2-21-165", 3);
         let app = router(state.clone(), None);
         let builds = || state.inner.list_row_cache_builds.load(std::sync::atomic::Ordering::SeqCst);
@@ -33811,14 +33834,20 @@ mod tests {
             }
         }
         let steady = builds();
-        // Republication sub-seconde : seul `commit_seq` change (taille et
-        // `mtime` des callflows identiques).
+        // Republication sub-seconde : seul `commit_seq` change, contenu des
+        // callflows identique : aucune reconstruction (2.67.16).
         fs::write(&commit_seq_path, b"8\n").unwrap();
         let _ = json_body(app.clone().oneshot(req("/api/v1/sessions", false)).await.unwrap()).await;
-        assert_eq!(builds(), steady + 3, "chaque ligne reconstruite après le seul changement de commit_seq");
+        assert_eq!(builds(), steady, "an unchanged call flow is not rebuilt after a commit_seq-only bump");
+        // Un callflow change à taille et mtime identiques : sa ligne, et elle
+        // seule, est reconstruite grâce à l'empreinte.
+        rewrite_first_call_flow_with_same_stat_2_67_16(&state);
+        fs::write(&commit_seq_path, b"9\n").unwrap();
+        let _ = json_body(app.clone().oneshot(req("/api/v1/sessions", false)).await.unwrap()).await;
+        assert_eq!(builds(), steady + 1, "the call flow changed with the same stat is rebuilt, alone");
         // Et le cache se reforme sous la nouvelle signature.
         let _ = json_body(app.clone().oneshot(req("/api/v1/sessions", false)).await.unwrap()).await;
-        assert_eq!(builds(), steady + 3, "aucune reconstruction de plus une fois la nouvelle signature en cache");
+        assert_eq!(builds(), steady + 1, "aucune reconstruction de plus une fois la nouvelle signature en cache");
         fs::remove_dir_all(capture_root).ok();
     }
 
@@ -33827,6 +33856,9 @@ mod tests {
     /// `list_row_cache` (3 hits) ; après un seul changement de `commit_seq`,
     /// la requête suivante compte 3 miss de motif `commit_seq` et aucun hit,
     /// puis le cache se reforme (3 hits).
+    /// 2.67.16 (cœur OIRAN-POLARIS #14 7632271982 (c)) — garde migrée
+    /// (déclarée) : un `commit_seq` seul, contenu identique, compte 3 hits ;
+    /// un callflow changé à `stat` identique compte 1 miss de motif `content`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_route_metrics_count_cache_hits_and_miss_reasons_2_41_3() {
         let (state, capture_root, commit_seq_path) =
@@ -33875,13 +33907,25 @@ mod tests {
         )
         .await;
         let bumped = last();
-        assert_eq!(bumped["list_row_cache"]["hits"], 0);
+        assert_eq!(bumped["list_row_cache"]["hits"], 3, "commit_seq-only bump, unchanged content: 3 hits");
+        assert_eq!(bumped["list_row_cache"]["misses"], 0);
+        rewrite_first_call_flow_with_same_stat_2_67_16(&state);
+        fs::write(&commit_seq_path, b"9\n").unwrap();
+        let _ = json_body(
+            app.clone()
+                .oneshot(req("/api/v1/sessions", false))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let changed = last();
+        assert_eq!(changed["list_row_cache"]["hits"], 2);
         assert_eq!(
-            bumped["list_row_cache"]["misses"], 3,
+            changed["list_row_cache"]["misses"], 1,
             "hits + misses = les 3 lignes passées par le cache"
         );
-        let reasons = &bumped["list_row_cache"]["miss_reasons"];
-        assert_eq!(reasons["commit_seq"], 3);
+        let reasons = &changed["list_row_cache"]["miss_reasons"];
+        assert_eq!(reasons["content"], 1);
         assert_eq!(reasons["len"], 0);
         assert_eq!(reasons["mtime"], 0);
         assert_eq!(reasons["absent"], 0);
