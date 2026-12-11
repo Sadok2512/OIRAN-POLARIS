@@ -28839,6 +28839,37 @@ mod tests {
         assert_eq!(obtained, wanted, "published NAS messages of n6-app-mix");
     }
 
+    /// 2.66.5-b2 PREUVE (sur `388d6e30`, noms de la base seulement) — après un
+    /// préchauffage sur une racine de capture, un NOUVEL état sur la même racine
+    /// (redémarrage) doit servir sans recalculer le catalogue ni rouvrir la
+    /// fenêtre froide. Rouge attendu sur la base : aucun instantané, le
+    /// démarrage refait tout le préchauffage.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_reuses_the_served_generation_without_prewarm_2_66_5_b2() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let root = AutoRemoveDir::new(workspace.join("runtime").join(format!(
+            "api-snapshot-proof-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        let config = || {
+            let mut config = test_config(workspace, "snapshot-proof-2-66-5-b2");
+            config.capture_root = root.as_pathbuf();
+            config.continuous_import_enabled = false;
+            config
+        };
+        let first = AppState::load(config()).unwrap();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&first));
+        assert!(first.inner.generation_slot.read().unwrap().is_some(), "the first start installs a generation");
+        let second = AppState::load(config()).unwrap();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&second));
+        assert_eq!(
+            second.inner.catalog_body_builds.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a restart rebuilt the catalog (no snapshot)"
+        );
+    }
+
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sessions_columns_answers_503_while_continuous_publication_holds_memory_gate() {
