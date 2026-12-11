@@ -168,12 +168,18 @@ struct Inner {
     packet_session_cache: std::sync::Mutex<PacketSessionCache>,
     /// 2.59.30 (cœur OIRAN-POLARIS #14 7555985469 §1) — catalogue par défaut
     /// de la génération courante, construit dans le préchauffage.
-    catalog_generation: std::sync::RwLock<Option<Arc<Value>>>,
+    /// 2.66.5-b1c (cœur #14 7606145034 §1) — conservé SÉRIALISÉ (corps `data`
+    /// déjà nettoyé, une fois à l'installation) : servi sans clone ni
+    /// resérialisation par requête.
+    catalog_generation: std::sync::RwLock<Option<axum::body::Bytes>>,
     /// 2.66.4-r4 (cœur OIRAN-POLARIS #14 ; tableau ANR2 7599055934) — un
     /// catalogue par technologie de la génération, construit au préchauffage.
-    catalog_by_technology: std::sync::RwLock<Option<Arc<BTreeMap<String, Value>>>>,
+    catalog_by_technology: std::sync::RwLock<Option<Arc<BTreeMap<String, axum::body::Bytes>>>>,
     /// 2.59.30 — nombre de calculs complets du catalogue (garde).
     catalog_body_builds: std::sync::atomic::AtomicUsize,
+    /// 2.66.5-b1c — catalogues de génération rematérialisés en `Value`.
+    #[cfg(test)]
+    catalog_value_materializations: std::sync::atomic::AtomicUsize,
     live_traces: live_trace::LiveTraceRegistry,
     /// 2.21.78 (ordre #9 7013448739) — registre des flux SSE de débit
     /// par session. Partagé avec le lecteur unique de `live_trace`
@@ -1068,6 +1074,8 @@ impl AppState {
                 catalog_generation: std::sync::RwLock::new(None),
                 catalog_by_technology: std::sync::RwLock::new(None),
                 catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                catalog_value_materializations: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters: read_time_patch_counters.clone(),
@@ -1225,6 +1233,8 @@ impl AppState {
                 catalog_generation: std::sync::RwLock::new(None),
                 catalog_by_technology: std::sync::RwLock::new(None),
                 catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                catalog_value_materializations: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters,
@@ -10233,7 +10243,7 @@ async fn sessions_catalog_param(
     let heavy_memory_gate = state.inner.capture_manager.heavy_memory_try_enter();
     let stale = heavy_memory_gate.is_none();
     let detail = if stale {
-        let Some(catalog) = current_generation_catalog(&state) else {
+        let Some(catalog) = generation_catalog_value(&state) else {
             return heavy_work_in_progress();
         };
         generation_param_detail(&catalog, &query)
@@ -10376,16 +10386,16 @@ async fn sessions_catalog(
 ) -> Response {
     tokio::task::spawn_blocking(move || {
         if catalog_query_is_default(&query) {
-            if let Some(body) = current_generation_catalog(&state) {
-                return ok_with_generation(&state, (*body).clone());
+            if let Some(data) = generation_catalog_bytes(&state) {
+                return catalog_bytes_response(&state, data);
             }
         }
         // 2.66.4-r4 (tableau ANR2 7599055934 : `/sessions/catalog` +2,8 Go
         // par appel, 199 appels pendant un cycle) — le Web envoie
         // `technologies=<une technologie>` : servi depuis la génération, sans
         // relire un seul call flow.
-        if let Some(body) = generation_catalog_for_technology(&state, &query) {
-            return ok_with_generation(&state, body);
+        if let Some(data) = generation_catalog_for_technology(&state, &query) {
+            return catalog_bytes_response(&state, data);
         }
         // Les autres portées relisent tous les call flows : jamais pendant
         // une publication (verrou mémoire en lecture, 503 sinon), comme
@@ -10427,7 +10437,10 @@ fn catalog_query_is_default(query: &SessionsCatalogQuery) -> bool {
 
 /// 2.66.4-r4 — une portée faite de la seule `technologies` (une valeur) :
 /// le catalogue de cette technologie construit au préchauffage.
-fn generation_catalog_for_technology(state: &AppState, query: &SessionsCatalogQuery) -> Option<Value> {
+fn generation_catalog_for_technology(
+    state: &AppState,
+    query: &SessionsCatalogQuery,
+) -> Option<axum::body::Bytes> {
     let only_technologies = [&query.interfaces, &query.from, &query.to, &query.run_id]
         .iter()
         .all(|value| value.as_deref().map(str::trim).unwrap_or("").is_empty());
@@ -10439,6 +10452,7 @@ fn generation_catalog_for_technology(state: &AppState, query: &SessionsCatalogQu
         return None;
     };
     let catalogs = state.inner.catalog_by_technology.read().ok()?.clone()?;
+    // `Bytes::clone` : un compteur de références, pas une copie.
     catalogs.get(technology.as_str()).cloned()
 }
 
@@ -10456,15 +10470,16 @@ fn generation_catalog_for_interfaces(state: &AppState, query: &SessionsCatalogQu
     if !only_interfaces || interfaces.is_empty() {
         return None;
     }
-    let catalog = current_generation_catalog(state)?;
-    let tree = session_catalog::scoped_protocol_tree(&catalog["protocol_tree"], &interfaces)?;
-    let mut body = (*catalog).clone();
+    let mut body = generation_catalog_value(state)?;
+    let tree = session_catalog::scoped_protocol_tree(&body["protocol_tree"], &interfaces)?;
     body["protocol_tree"] = tree;
     body["scope"]["interfaces"] = json!(query.interfaces);
     Some(body)
 }
 
-fn current_generation_catalog(state: &AppState) -> Option<Arc<Value>> {
+/// 2.66.5-b1c — le catalogue par défaut sérialisé (`Bytes::clone` : compteur
+/// de références).
+fn generation_catalog_bytes(state: &AppState) -> Option<axum::body::Bytes> {
     state
         .inner
         .catalog_generation
@@ -10473,15 +10488,57 @@ fn current_generation_catalog(state: &AppState) -> Option<Arc<Value>> {
         .and_then(|slot| slot.clone())
 }
 
+/// 2.66.5-b1c — le catalogue par défaut relu en `Value`, pour les seules
+/// réponses dérivées pendant une publication (`interfaces=`, `catalog/param`).
+fn generation_catalog_value(state: &AppState) -> Option<Value> {
+    #[cfg(test)]
+    state
+        .inner
+        .catalog_value_materializations
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    serde_json::from_slice(&generation_catalog_bytes(state)?).ok()
+}
+
+/// 2.66.5-b1c (cœur #14 7606145034 §1) — `{"data": <catalogue sérialisé>,
+/// "meta": {…}}` sans copier le catalogue : le corps est une suite de
+/// morceaux `Bytes`, dont le catalogue partagé ; seul `meta` est sérialisé
+/// par requête. Même enveloppe que `ok_with_generation`.
+fn catalog_bytes_response(state: &AppState, data: axum::body::Bytes) -> Response {
+    let meta = serde_json::to_vec(&json!({
+        "api_version": API_VERSION,
+        "generation": installed_generation_id(state),
+        "stale": publication_in_progress(state),
+    }))
+    .unwrap_or_else(|_| b"{}".to_vec());
+    let chunks: Vec<Result<axum::body::Bytes, std::convert::Infallible>> = vec![
+        Ok(axum::body::Bytes::from_static(b"{\"data\":")),
+        Ok(data),
+        Ok(axum::body::Bytes::from_static(b",\"meta\":")),
+        Ok(axum::body::Bytes::from(meta)),
+        Ok(axum::body::Bytes::from_static(b"}")),
+    ];
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from_stream(tokio_stream::iter(chunks)),
+    )
+        .into_response()
+}
+
+/// 2.66.5-b1c — un corps de catalogue nettoyé puis sérialisé une fois.
+fn serialized_catalog(mut body: Value) -> axum::body::Bytes {
+    sanitize_value(&mut body);
+    axum::body::Bytes::from(serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec()))
+}
+
 /// 2.59.30 — UNE construction du catalogue par défaut par génération, dans
 /// le préchauffage (verrou d'écriture tenu). Trace
 /// `SESSIONS_CATALOG_GENERATION_READY` (durée, octets).
 fn refresh_catalog_generation(state: &AppState, trigger: &str) {
     let started = std::time::Instant::now();
-    let body = sessions_catalog_body(state, &SessionsCatalogQuery::default());
-    let mut bytes = serde_json::to_vec(&body).map(|bytes| bytes.len()).unwrap_or(0);
+    let body = serialized_catalog(sessions_catalog_body(state, &SessionsCatalogQuery::default()));
+    let mut bytes = body.len();
     if let Ok(mut slot) = state.inner.catalog_generation.write() {
-        *slot = Some(Arc::new(body));
+        *slot = Some(body);
     }
     // 2.66.4-r4 — un catalogue par technologie de la génération, sous le
     // même verrou d'écriture que le catalogue par défaut.
@@ -10492,8 +10549,8 @@ fn refresh_catalog_generation(state: &AppState, trigger: &str) {
             technologies: Some(technology.clone()),
             ..SessionsCatalogQuery::default()
         };
-        let body = sessions_catalog_body(state, &query);
-        bytes += serde_json::to_vec(&body).map(|bytes| bytes.len()).unwrap_or(0);
+        let body = serialized_catalog(sessions_catalog_body(state, &query));
+        bytes += body.len();
         by_technology.insert(technology, body);
     }
     let technology_count = by_technology.len();
@@ -28607,6 +28664,57 @@ mod tests {
             );
             fs::remove_dir_all(root).ok();
         }
+    }
+
+    /// 2.66.5-b1c (cœur OIRAN-POLARIS #14 7606145034 §1) — le catalogue par
+    /// défaut et ceux par technologie sont servis depuis leur corps sérialisé
+    /// une fois à l'installation : sur 5 requêtes chacun, 0 catalogue
+    /// rematérialisé en `Value`, 0 catalogue recalculé, et un `data` égal au
+    /// calcul direct passé par l'enveloppe `ok` (nettoyage compris), hors et
+    /// pendant une publication (`meta.stale`).
+    /// Mutation : clone rétabli (le catalogue relu en `Value` à chaque
+    /// requête) → rouge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn generation_catalogs_are_served_without_a_clone_2_66_5_b1c() {
+        use std::sync::atomic::Ordering;
+        let state = state();
+        close_cold_window_after_ready(&state, "publication");
+        refresh_catalog_generation(&state, "test-2-66-5-b1c");
+        let technology = cached_journey_index(&state).technologies().into_iter().next()
+            .expect("a technology in the reference flows");
+        let direct = |query: SessionsCatalogQuery| {
+            let mut body = sessions_catalog_body(&state, &query);
+            sanitize_value(&mut body);
+            body
+        };
+        let expected_default = direct(SessionsCatalogQuery::default());
+        let expected_technology = direct(SessionsCatalogQuery {
+            technologies: Some(technology.clone()),
+            ..SessionsCatalogQuery::default()
+        });
+        let app = router(state.clone(), None);
+        let technology_uri = format!("/api/v1/sessions/catalog?technologies={}", technology.replace(' ', "%20"));
+        let builds = state.inner.catalog_body_builds.load(Ordering::SeqCst);
+        let materialized = state.inner.catalog_value_materializations.load(Ordering::SeqCst);
+        for publication in [false, true] {
+            let release = publication.then(|| hold_publication_write_2_59_29(&state));
+            for call in 0..5 {
+                for (uri, expected) in [("/api/v1/sessions/catalog", &expected_default), (technology_uri.as_str(), &expected_technology)] {
+                    let response = app.clone().oneshot(req(uri, false)).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK, "{uri} call {call}");
+                    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+                    let body = json_body(response).await;
+                    assert_eq!(&body["data"], expected, "{uri} call {call}");
+                    assert_eq!(body["meta"]["api_version"], API_VERSION);
+                    assert_eq!(body["meta"]["stale"], publication, "{uri} call {call}");
+                }
+            }
+            if let Some(release) = release {
+                release.send(()).unwrap();
+            }
+        }
+        assert_eq!(state.inner.catalog_value_materializations.load(Ordering::SeqCst), materialized, "no catalog materialized");
+        assert_eq!(state.inner.catalog_body_builds.load(Ordering::SeqCst), builds, "no catalog rebuilt");
     }
 
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.

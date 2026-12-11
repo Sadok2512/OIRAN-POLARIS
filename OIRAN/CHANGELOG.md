@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.66.5-b1c — the generation catalogs are kept serialized and served without a clone (cœur OIRAN-POLARIS #14 7606145034 §1 ; gap 4 of DEV 7605579207)
+
+- Since 2.59.30 the default catalog of the generation was kept as a `Value` and cloned at each request (`ok((*body).clone())`), then cleaned and serialized again; the per-technology catalogs (2.66.4-r4) likewise (`catalogs.get(t).cloned()`).
+- Now each catalog is cleaned (`sanitize_value`) and serialized ONCE when the generation is installed (`refresh_catalog_generation` → `serialized_catalog`) and kept as `Bytes`. The default and per-technology answers are a body of `Bytes` chunks — `{"data":` + the shared catalog + `,"meta":` + the meta serialized for this request + `}` (`catalog_bytes_response`): no copy of the catalog, same envelope and content type as before.
+- The two answers derived from the catalog during a publication (`interfaces=` and `catalog/param`, 2.66.5-b1) parse the serialized catalog when they need it (`generation_catalog_value`).
+- Memory: the catalog is held once, serialized, instead of as a `Value` plus one clone per concurrent request.
+- Guard: `generation_catalogs_are_served_without_a_clone_2_66_5_b1c` (real router, default and one technology, 5 calls each, outside and during a publication: 0 catalog materialized as a `Value`, 0 rebuilt, `data` equal to the direct computation passed through `sanitize_value`, `meta.stale` false then true). Mutation: the clone restored → red.
+
 ## oiran-api 2.66.5-b1 — during a publication, the catalogs serve the installed generation; a running call-flow reader stops on the publication signal (cœur OIRAN-POLARIS #14 7604492019 ordre 6, contre-ordre 7604906588 ; audit DEV 7604630766)
 
 - Publication signal (audit point 4): `heavy_memory_write_requested` falls back to 0 as soon as the publication HOLDS the write lock (`live-probe` `heavy_memory_enter`). `publication_signal` is true from the request AND while the lock is held (`heavy_memory_write_requested() || heavy_memory_try_enter().is_none()`). `/sessions/filter` with call-flow criteria (r3), `/sessions/columns` and `/sessions/attribute-values` check it before each call-flow read and answer `503 HEAVY_WORK_IN_PROGRESS`; outside a publication they still take the memory lock for reading, and still answer 503 during a publication (contre-ordre 7604906588: reopened only with LAB2 figures, lot b1b).
