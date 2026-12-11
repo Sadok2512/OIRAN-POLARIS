@@ -35891,6 +35891,63 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.3 (lot NGAP-1, cœur OIRAN-POLARIS #14 7619243151 ; audit DEV
+    /// 7618915318) — `5g-node-messages` du générateur 0.7.9 (N2, graine 1,
+    /// 2 UE ; AMF/RAN Configuration Update, NG Reset, Overload Start/Stop),
+    /// importé par la vraie chaîne : aucun event `UnknownNGAPProcedure` ;
+    /// chaque message de nœud attendu est publié sous son nom ; la
+    /// publication est `COMPLETED` (aucun non rattaché : ces messages sont de
+    /// l'arrière-plan) avec les 2 sessions PDU ; l'IE 86 (NGSetupResponse,
+    /// AMFConfigurationUpdate) et les listes 80, 96, 102 sont `DECODED`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ngap_node_messages_are_named_and_background_2_67_3() {
+        let (_state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-node-messages");
+        assert_eq!(dataset.state, "COMPLETED", "no unmatched event");
+        assert_eq!(dataset.session_ids.len() as u64, expected["analyzer_sessions"].as_u64().unwrap());
+        let mut files = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+                    && path.to_string_lossy().contains("/datasets/")
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let mut names: BTreeMap<String, u64> = BTreeMap::new();
+        let mut ie_status: BTreeMap<(u64, String), BTreeSet<String>> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for file in files {
+            for line in fs::read_to_string(&file).unwrap().lines() {
+                let event: Value = serde_json::from_str(line).unwrap();
+                if event["protocol"] != "NGAP" || !seen.insert(event["event_id"].to_string()) {
+                    continue;
+                }
+                let name = event["message_name"].as_str().unwrap().to_owned();
+                *names.entry(name.clone()).or_default() += 1;
+                for ie in event["information_elements"].as_array().into_iter().flatten() {
+                    if let Some(id @ (80 | 86 | 96 | 102)) = ie["id"].as_u64() {
+                        ie_status.entry((id, name.clone())).or_default().insert(ie["status"].as_str().unwrap_or("").to_owned());
+                    }
+                }
+            }
+        }
+        assert_eq!(names.get("UnknownNGAPProcedure"), None, "{names:?}");
+        for (name, count) in expected["node_messages"].as_object().unwrap() {
+            assert_eq!(names.get(name).copied(), count.as_u64(), "{name}: {names:?}");
+        }
+        assert!(ie_status.contains_key(&(86, "NGSetupResponse".to_owned())), "{ie_status:?}");
+        assert!(ie_status.contains_key(&(86, "AMFConfigurationUpdate".to_owned())), "{ie_status:?}");
+        for ((id, name), statuses) in &ie_status {
+            assert_eq!(statuses, &BTreeSet::from(["DECODED".to_owned()]), "IE {id} in {name}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
