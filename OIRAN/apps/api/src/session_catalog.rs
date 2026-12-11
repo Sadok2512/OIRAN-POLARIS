@@ -1502,6 +1502,10 @@ pub struct AttributeValuesRequest {
     pub param_path: String,
     #[serde(default)]
     pub session_ids: Vec<String>,
+    /// 2.66.5-a2 (cœur #14 7606145034 §2) — jeu des sessions demandées,
+    /// facultatif ; nécessaire pour un jeu fictif `SYNTH-*`, exclu par défaut.
+    #[serde(default)]
+    pub dataset_id: Option<String>,
 }
 
 /// Segment d'un chemin qui nomme une adresse IP : jamais servi en colonne

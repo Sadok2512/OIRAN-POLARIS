@@ -10922,6 +10922,20 @@ fn sessions_attribute_values_blocking(
     let Some(_heavy_memory_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
         return heavy_work_in_progress();
     };
+    // 2.66.5-a2 (cœur #14 7606145034 §2 ; écart 3 de DEV 7605579207) — un
+    // `dataset_id` facultatif est passé à `resolve_session_owner` : les sessions
+    // d'un jeu fictif `SYNTH-*` ne sont trouvées que si leur jeu est demandé
+    // (règle 2.63.1). Un jeu inconnu est refusé (404), jamais ignoré.
+    let requested_dataset = request.dataset_id.as_deref();
+    if let Some(dataset_id) = requested_dataset {
+        match session_owners(&state, "", Some(dataset_id)) {
+            Ok((_, true)) => {}
+            Ok((_, false)) => {
+                return api_error(StatusCode::NOT_FOUND, "DATASET_NOT_FOUND", "unknown dataset id");
+            }
+            Err(response) => return response,
+        }
+    }
     let mut data = serde_json::Map::new();
     let mut redacted = 0usize;
     for session_id in &request.session_ids {
@@ -10938,7 +10952,7 @@ fn sessions_attribute_values_blocking(
         if publication_signal(&state) {
             return heavy_work_in_progress();
         }
-        let owner = match resolve_session_owner(&state, session_id, None) {
+        let owner = match resolve_session_owner(&state, session_id, requested_dataset) {
             Ok(owner) => owner,
             Err(error) if error.status() == StatusCode::NOT_FOUND => continue,
             Err(error) => return error,
@@ -28715,6 +28729,73 @@ mod tests {
         }
         assert_eq!(state.inner.catalog_value_materializations.load(Ordering::SeqCst), materialized, "no catalog materialized");
         assert_eq!(state.inner.catalog_body_builds.load(Ordering::SeqCst), builds, "no catalog rebuilt");
+    }
+
+    /// 2.66.5-a2 (cœur OIRAN-POLARIS #14 7606145034 §2) — `attribute-values`
+    /// sur une session du jeu fictif `n6-app-mix` (import par la vraie chaîne),
+    /// par le vrai routeur :
+    /// - avec `dataset_id` : session présente, corps égal au calcul direct sur
+    ///   son callflow publié ;
+    /// - sans `dataset_id` : session absente (jeux fictifs exclus par défaut,
+    ///   2.62.0), 200 ;
+    /// - `dataset_id` inconnu : 404 `DATASET_NOT_FOUND`.
+    /// Rouge sur `a060cf57` : `dataset_id` ignoré, session absente.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attribute_values_find_synthetic_sessions_with_their_dataset_2_66_5_a2() {
+        let (state, dataset, root, _expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        let session_id = dataset.session_ids.first().expect("a synthetic session").clone();
+        let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, &session_id).expect("published call flow");
+        let mut builder = session_catalog::ProtocolTreeBuilder::new();
+        for event in &flow.events {
+            builder.observe_event(event);
+        }
+        builder.end_session();
+        let mut picked = None;
+        'search: for interface in builder.to_protocol_tree_json().as_array().unwrap() {
+            for protocol in interface["protocols"].as_array().unwrap() {
+                for message in protocol["messages"].as_array().unwrap() {
+                    for param in message["detail"]["params"].as_array().into_iter().flatten() {
+                        let path = param["param_path"].as_str().unwrap_or_default();
+                        if param["occurrences"].as_u64().unwrap_or(0) > 0
+                            && session_catalog::attribute_is_displayable(path)
+                        {
+                            picked = Some((
+                                interface["interface"].as_str().unwrap().to_owned(),
+                                protocol["protocol"].as_str().unwrap().to_owned(),
+                                message["message"].as_str().unwrap().to_owned(),
+                                path.to_owned(),
+                            ));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        let (interface, protocol, message, path) = picked.expect("an attribute in the synthetic call flow");
+        let (direct, _) = session_catalog::attribute_values_on_session(&flow.events, &interface, &protocol, &message, &path);
+        let direct = direct.expect("attribute seen in the synthetic session");
+        let app = router(state.clone(), None);
+        let post = |dataset_id: Option<&str>| {
+            let mut body = json!({"interface": interface, "protocol": protocol, "message": message,
+                "param_path": path, "session_ids": [session_id.clone()]});
+            if let Some(dataset_id) = dataset_id {
+                body["dataset_id"] = json!(dataset_id);
+            }
+            Request::builder().method("POST").uri("/api/v1/sessions/attribute-values")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())).unwrap()
+        };
+        let with = app.clone().oneshot(post(Some(&dataset.dataset_id))).await.unwrap();
+        assert_eq!(with.status(), StatusCode::OK);
+        let with = json_body(with).await;
+        assert_eq!(with["data"][&session_id], direct, "synthetic session found with its dataset: {with}");
+        let without = app.clone().oneshot(post(None)).await.unwrap();
+        assert_eq!(without.status(), StatusCode::OK);
+        assert!(json_body(without).await["data"].get(&session_id).is_none(), "synthetic session excluded by default");
+        let unknown = app.oneshot(post(Some("SYNTH-no-such-dataset"))).await.unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_body(unknown).await["error"]["code"], "DATASET_NOT_FOUND");
+        fs::remove_dir_all(root).ok();
     }
 
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.

@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.66.5-a2 — `/sessions/attribute-values` accepts an optional `dataset_id` (cœur OIRAN-POLARIS #14 7606145034 §2 ; gap 3 of DEV 7605579207)
+
+- Without a dataset, `resolve_session_owner` leaves out the synthetic datasets (2.62.0), so a `SYNTH-*` session was never found by `attribute-values` (absent from the answer).
+- The body now takes an optional `dataset_id`, passed to `resolve_session_owner` (the 2.63.1 rule: a synthetic session answers when its dataset is asked for explicitly). An unknown `dataset_id` → `404 DATASET_NOT_FOUND`, never ignored. Without `dataset_id`, unchanged: synthetic sessions stay absent.
+- Guard: `attribute_values_find_synthetic_sessions_with_their_dataset_2_66_5_a2` (real router, the `n6-app-mix` synthetic import by the real chain: with `dataset_id` the session is served with the body of a direct computation on its published call flow; without, absent; unknown dataset → 404; red on `a060cf57`).
+
 ## oiran-api 2.66.5-b1c — the generation catalogs are kept serialized and served without a clone (cœur OIRAN-POLARIS #14 7606145034 §1 ; gap 4 of DEV 7605579207)
 
 - Since 2.59.30 the default catalog of the generation was kept as a `Value` and cloned at each request (`ok((*body).clone())`), then cleaned and serialized again; the per-technology catalogs (2.66.4-r4) likewise (`catalogs.get(t).cloned()`).
