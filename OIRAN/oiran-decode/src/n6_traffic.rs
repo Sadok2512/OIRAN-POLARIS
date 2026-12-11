@@ -640,6 +640,11 @@ struct FlowState {
     classification: Option<Classification>,
     /// 0.15.0 — qualité de transport (TCP, TLS, DNS).
     transport: TransportQuality,
+    /// 0.18.0 (Analyzer 2.67.2, Ordre 11 cœur 7617382611) — les TEID des
+    /// G-PDU qui portaient ce flux sur S1-U (au plus 2 : montant et
+    /// descendant). Vide sur N6. Publiés comme identifiant `teid` : la session
+    /// LTE de l'UE rattache le flux par sa règle S1-U.
+    tunnel_teids: Vec<u32>,
     /// 0.15.0 — un segment TCP a été lu avec son en-tête.
     tcp_seen: bool,
 }
@@ -799,6 +804,7 @@ impl TrafficFlowAggregator {
                     classification: None,
                     transport: TransportQuality::default(),
                     tcp_seen: false,
+                    tunnel_teids: Vec::new(),
                 },
             );
             opened = true;
@@ -850,6 +856,41 @@ impl TrafficFlowAggregator {
             };
         }
         opened
+    }
+
+    /// 0.18.0 (Analyzer 2.67.2) — note le TEID du G-PDU qui portait ce
+    /// paquet (S1-U) sur son flux, déjà ouvert par `observe_with` avec les
+    /// mêmes adresses et ports, dans l'un ou l'autre sens. Au plus 2 TEID par
+    /// flux. Rien si le flux n'existe pas (paquet non orienté).
+    pub fn note_tunnel_teid(
+        &mut self,
+        l4: L4,
+        source_ip: &str,
+        source_port: u16,
+        destination_ip: &str,
+        destination_port: u16,
+        teid: u32,
+    ) {
+        let forward = FlowKey {
+            ue_ip: source_ip.to_owned(),
+            ue_port: source_port,
+            server_ip: destination_ip.to_owned(),
+            server_port: destination_port,
+            l4,
+        };
+        let backward = FlowKey {
+            ue_ip: destination_ip.to_owned(),
+            ue_port: destination_port,
+            server_ip: source_ip.to_owned(),
+            server_port: source_port,
+            l4,
+        };
+        let key = if self.flows.contains_key(&forward) { forward } else { backward };
+        if let Some(state) = self.flows.get_mut(&key) {
+            if state.tunnel_teids.len() < 2 && !state.tunnel_teids.contains(&teid) {
+                state.tunnel_teids.push(teid);
+            }
+        }
     }
 
     /// Paquets ignorés faute d'orientation sûre (ni pool UE, ni port serveur
@@ -1003,11 +1044,18 @@ impl TrafficFlowAggregator {
                     network_function: Some("DN".into()),
                 },
                 direction: Direction::Unknown,
-                session_identifiers: vec![NamedValue {
+                session_identifiers: std::iter::once(NamedValue {
                     name: "ue_ip".into(),
                     value: ue_pseudonym,
                     pseudonymized: true,
-                }],
+                })
+                // 0.18.0 — les TEID S1-U, au format de `decoder-gtpu`.
+                .chain(state.tunnel_teids.iter().map(|teid| NamedValue {
+                    name: "teid".into(),
+                    value: format!("0x{teid:08x}"),
+                    pseudonymized: false,
+                }))
+                .collect(),
                 information_elements: ies,
                 decoder_name: DECODER_NAME.into(),
                 decoder_version: decoder_version.into(),

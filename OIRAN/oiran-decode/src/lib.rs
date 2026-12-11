@@ -670,7 +670,7 @@ where
                     view.destination_port.unwrap_or(0),
                 );
                 if let Some(route) = udp_route(&config.interface, ports.0, ports.1) {
-                    let (decoded, rtp_flow) = routed_udp_events(
+                    let (decoded, rtp_flow, media) = routed_udp_events(
                         &packet,
                         &view,
                         config,
@@ -686,6 +686,16 @@ where
                         }
                     }
                     emit_events(decoded, config, &mut state.key_ordinals, &mut sink, &mut event_count, &mut sink_error);
+                    // 0.18.0 (Analyzer 2.67.2, Ordre 11 cœur 7617382611) — le
+                    // paquet IP porté par un G-PDU S1-U nourrit l'agrégateur
+                    // de flux, tel quel (classification de la 2.67.0-a).
+                    if matches!(route, UdpRoute::S1uGtpu)
+                        && !media
+                        && observe_s1u_gpdu(&mut state.traffic, &packet, &view, config, pseudonym_key)
+                        && incremental
+                    {
+                        state.retain_current_packet = true;
+                    }
                 } else if carries_ims_media(&config.interface) {
                     // 2.11.0 : paquet UDP IMS en dehors du port SIP 5060 → tenter
                     // RTP/RTCP sur un flux déjà enregistré par un SDP.
@@ -1298,7 +1308,7 @@ fn routed_udp_events(
     pseudonym_key: &PseudonymKey,
     route: UdpRoute,
     rtp_aggregator: &mut RtpFlowAggregator,
-) -> (Vec<NormalizedEvent>, Option<TunnelRtpFlow>) {
+) -> (Vec<NormalizedEvent>, Option<TunnelRtpFlow>, bool) {
     let (decoder, interface): (&dyn ProtocolDecoder, &str) = match route {
         UdpRoute::N3Gtpu => (&GtpuDecoder, "N3"),
         UdpRoute::N4Pfcp => (&PfcpDecoder, "N4"),
@@ -1336,11 +1346,14 @@ fn routed_udp_events(
     // captures voient le même message (priorité à la source,
     // voir CHANGELOG).
     let mut rtp_flow = None;
+    // 0.18.0 — le paquet interne est de la voix (SIP, ou RTP/RTCP d'un flux
+    // négocié) : il n'entre pas dans les flux de trafic, comme sur N6.
+    let mut media = false;
     if matches!(
         route,
         UdpRoute::N3Gtpu | UdpRoute::S1uGtpu | UdpRoute::S5uGtpu
     ) {
-        rtp_flow = route_inner_udp_after_gtpu(
+        (rtp_flow, media) = route_inner_udp_after_gtpu_media(
             packet,
             view,
             config,
@@ -1350,7 +1363,85 @@ fn routed_udp_events(
             &mut decoded,
         );
     }
-    (decoded, rtp_flow)
+    (decoded, rtp_flow, media)
+}
+
+/// 0.18.0 (Analyzer 2.67.2, Ordre 11 cœur 7617382611, audit DEV 7617486629)
+/// — le trafic utilisateur LTE : le paquet IPv4 interne d'un G-PDU S1-U (TCP,
+/// UDP ou ESP) passe par `TrafficFlowAggregator::observe_with`, le même
+/// classifieur que N6 (aucune copie), puis le TEID du G-PDU est noté sur le
+/// flux. Rend `true` si le paquet ouvre un flux.
+fn observe_s1u_gpdu(
+    traffic: &mut n6_traffic::TrafficFlowAggregator,
+    packet: &CapturePacket,
+    view: &TransportView,
+    config: &DecodeConfig,
+    pseudonym_key: &PseudonymKey,
+) -> bool {
+    let gtpu = packet_payload_slice(packet, view);
+    let Ok(header) = decoder_gtpu::parse(gtpu) else {
+        return false;
+    };
+    if header.message_type != 255 {
+        return false;
+    }
+    let Some(inner) = gtpu.get(header.payload_offset..header.payload_offset + header.payload_length) else {
+        return false;
+    };
+    if inner.len() < 20 || inner[0] >> 4 != 4 {
+        return false;
+    }
+    let ihl = usize::from(inner[0] & 0x0f) * 4;
+    let total = usize::from(u16::from_be_bytes([inner[2], inner[3]])).min(inner.len());
+    if ihl < 20 || ihl > total {
+        return false;
+    }
+    let address = |bytes: &[u8]| format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
+    let (source_ip, destination_ip) = (address(&inner[12..16]), address(&inner[16..20]));
+    let segment = &inner[ihl..total];
+    let (l4, source_port, destination_port, payload, tcp) = match inner[9] {
+        6 if segment.len() >= 20 => {
+            let header_len = usize::from(segment[12] >> 4) * 4;
+            (
+                n6_traffic::L4::Tcp,
+                u16::from_be_bytes([segment[0], segment[1]]),
+                u16::from_be_bytes([segment[2], segment[3]]),
+                segment.get(header_len..).unwrap_or(&[]),
+                n6_traffic::TcpSegment::parse(segment),
+            )
+        }
+        17 if segment.len() >= 8 => (
+            n6_traffic::L4::Udp,
+            u16::from_be_bytes([segment[0], segment[1]]),
+            u16::from_be_bytes([segment[2], segment[3]]),
+            &segment[8..],
+            None,
+        ),
+        50 => (n6_traffic::L4::Esp, 0, 0, &[][..], None),
+        _ => return false,
+    };
+    // Le SIP (port 5060, comme sur N6) n'est pas un flux de trafic.
+    if source_port == SIP_DEFAULT_PORT || destination_port == SIP_DEFAULT_PORT {
+        return false;
+    }
+    let ts = build_timestamp(packet);
+    let packet_ref = build_packet_reference(packet, config);
+    let opened = traffic.observe_with(
+        l4,
+        &source_ip,
+        source_port,
+        &destination_ip,
+        destination_port,
+        total as u64,
+        payload,
+        tcp,
+        &ts,
+        &packet_ref,
+        pseudonym_key,
+        decoder_gtpu::is_ue_address,
+    );
+    traffic.note_tunnel_teid(l4, &source_ip, source_port, &destination_ip, destination_port, header.teid);
+    opened
 }
 
 /// X1b (chantier X) — un message GTP-U classé sans décodage complet.
@@ -1473,7 +1564,7 @@ impl PacketDecoder {
         ) else {
             return Ok(());
         };
-        let (decoded, rtp_flow) = routed_udp_events(
+        let (decoded, rtp_flow, _media) = routed_udp_events(
             packet,
             &view,
             &self.config,
@@ -1579,14 +1670,29 @@ fn route_inner_udp_after_gtpu(
     rtp_aggregator: &mut decoder_rtp::RtpFlowAggregator,
     decoded: &mut Vec<NormalizedEvent>,
 ) -> Option<(String, u16, String, u16, u32)> {
+    route_inner_udp_after_gtpu_media(packet, view, config, pseudonym_key, sip, rtp_aggregator, decoded).0
+}
+
+/// 0.18.0 — comme `route_inner_udp_after_gtpu`, et dit si le paquet interne
+/// a été lu comme de la voix : SIP (port 5060), RTP ou RTCP d'un flux négocié.
+#[allow(clippy::too_many_arguments)]
+fn route_inner_udp_after_gtpu_media(
+    packet: &CapturePacket,
+    view: &TransportView,
+    config: &DecodeConfig,
+    pseudonym_key: &PseudonymKey,
+    sip: &decoder_sip::SipDecoder,
+    rtp_aggregator: &mut decoder_rtp::RtpFlowAggregator,
+    decoded: &mut Vec<NormalizedEvent>,
+) -> (Option<(String, u16, String, u16, u32)>, bool) {
     let gtpu_payload = packet_payload_slice(packet, view);
     let Some(inner) = decoder_gtpu::extract_inner_udp(gtpu_payload) else {
-        return None;
+        return (None, false);
     };
     let inner_start = inner.udp_payload_offset;
     let inner_end = inner_start + inner.udp_payload_length;
     if inner_end > gtpu_payload.len() {
-        return None;
+        return (None, false);
     }
     let inner_payload = &gtpu_payload[inner_start..inner_end];
     let ts = &packet.metadata.timestamp;
@@ -1619,7 +1725,7 @@ fn route_inner_udp_after_gtpu(
             register_sdp_flows_from_sip(&sip_output.events, rtp_aggregator);
         }
         decoded.extend(sip_output.events);
-        None
+        (None, true)
     } else {
         let accepted = rtp_aggregator.observe_rtp(
             &inner.source_ip,
@@ -1631,7 +1737,7 @@ fn route_inner_udp_after_gtpu(
             &packet_ref,
             ts,
         );
-        let _ = rtp_aggregator.observe_rtcp(
+        let rtcp = rtp_aggregator.observe_rtcp(
             &inner.source_ip,
             inner.source_port,
             &inner.destination_ip,
@@ -1640,7 +1746,7 @@ fn route_inner_udp_after_gtpu(
         );
         // 0.10.0 — flux RTP auquel ce paquet a été agrégé : la reprise
         // à l'offset garde l'ordinal du paquet qui ouvre le flux.
-        if accepted {
+        let flow = if accepted {
             decoder_rtp::parse_rtp_header(inner_payload).map(|header| {
                 (
                     inner.source_ip.clone(),
@@ -1652,7 +1758,8 @@ fn route_inner_udp_after_gtpu(
             })
         } else {
             None
-        }
+        };
+        (flow, accepted || rtcp)
     }
 }
 

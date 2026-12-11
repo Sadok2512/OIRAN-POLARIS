@@ -744,6 +744,9 @@ pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
                 && protocol_is_any(event, &[
                     "S1AP", "NAS-EPS-MM", "NAS-EPS-SM", "GTPv2-C",
                     "GTP-U", "PFCP", "DIAMETER",
+                    // 0.5.49 (Analyzer 2.67.2, Ordre 11) — les flux
+                    // utilisateur LTE (S1-U), rattachés par leur `teid`.
+                    "N6-FLOW",
                 ])
         })
         .collect::<Vec<_>>();
@@ -1260,7 +1263,9 @@ pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
         associated.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
         associated.dedup_by(|left, right| left.event_id == right.event_id);
         let mut tunnel_map: BTreeMap<String, LteTunnelCounters> = BTreeMap::new();
-        for event in &s1u {
+        // 0.5.49 — un flux `N6-FLOW` est dans la session, pas dans les
+        // compteurs de paquets du tunnel.
+        for event in s1u.iter().filter(|event| !protocol_is(event, "N6-FLOW")) {
             let teid = event.first_identifier("teid").unwrap();
             let counters = tunnel_map
                 .entry(teid.to_owned())

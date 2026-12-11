@@ -1,0 +1,398 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": 2,
+    "causes": [],
+    "classification": {
+      "flows": [
+        {
+          "active_ms": 220,
+          "dl_bytes": 10320,
+          "flow": "video_sni",
+          "flows": 2,
+          "l4": "tcp",
+          "server_port": 443,
+          "target_2_67_0": {
+            "category": "Video",
+            "method": "sni"
+          },
+          "ul_bytes": 1094
+        },
+        {
+          "active_ms": 220,
+          "dl_bytes": 10320,
+          "flow": "messaging_sni",
+          "flows": 2,
+          "l4": "tcp",
+          "server_port": 443,
+          "target_2_67_0": {
+            "category": "Messaging",
+            "method": "sni"
+          },
+          "ul_bytes": 1088
+        },
+        {
+          "active_ms": 220,
+          "dl_bytes": 10320,
+          "flow": "social_sni",
+          "flows": 2,
+          "l4": "tcp",
+          "server_port": 443,
+          "target_2_67_0": {
+            "category": "Social",
+            "method": "sni"
+          },
+          "ul_bytes": 1090
+        },
+        {
+          "active_ms": 220,
+          "dl_bytes": 10320,
+          "flow": "web_sni",
+          "flows": 2,
+          "l4": "tcp",
+          "server_port": 443,
+          "target_2_67_0": {
+            "category": "Web",
+            "method": "sni"
+          },
+          "ul_bytes": 1090
+        },
+        {
+          "active_ms": 220,
+          "dl_bytes": 10320,
+          "flow": "gaming_sni",
+          "flows": 2,
+          "l4": "tcp",
+          "server_port": 443,
+          "target_2_67_0": {
+            "category": "Gaming",
+            "method": "sni"
+          },
+          "ul_bytes": 1096
+        },
+        {
+          "active_ms": 220,
+          "dl_bytes": 10320,
+          "flow": "system_sni",
+          "flows": 2,
+          "l4": "tcp",
+          "server_port": 443,
+          "target_2_67_0": {
+            "category": "Infrastructure",
+            "method": "sni"
+          },
+          "ul_bytes": 1084
+        },
+        {
+          "active_ms": 220,
+          "dl_bytes": 10320,
+          "flow": "sni_out_of_table",
+          "flows": 2,
+          "l4": "tcp",
+          "server_port": 443,
+          "target_2_67_0": {
+            "category": "Web",
+            "method": "sni"
+          },
+          "ul_bytes": 1078
+        },
+        {
+          "active_ms": 220,
+          "dl_bytes": 10320,
+          "flow": "tls_without_sni",
+          "flows": 2,
+          "l4": "tcp",
+          "server_port": 443,
+          "target_2_67_0": {
+            "category": "Unclassified",
+            "method": "heuristic"
+          },
+          "ul_bytes": 1034
+        },
+        {
+          "active_ms": 160,
+          "dl_bytes": 4320,
+          "flow": "http_clear",
+          "flows": 2,
+          "l4": "tcp",
+          "server_port": 80,
+          "target_2_67_0": {
+            "category": "Web",
+            "method": "port"
+          },
+          "ul_bytes": 478
+        },
+        {
+          "active_ms": 20,
+          "dl_bytes": 166,
+          "flow": "dns_video_name",
+          "flows": 2,
+          "l4": "udp",
+          "server_port": 53,
+          "target_2_67_0": {
+            "category": "Infrastructure",
+            "method": "port"
+          },
+          "ul_bytes": 134
+        },
+        {
+          "active_ms": 220,
+          "dl_bytes": 10320,
+          "flow": "dns_resolved_no_sni",
+          "flows": 2,
+          "l4": "tcp",
+          "server_port": 443,
+          "target_2_67_0": {
+            "category": "Video",
+            "method": "dns"
+          },
+          "ul_bytes": 1034
+        },
+        {
+          "active_ms": 20,
+          "dl_bytes": 152,
+          "flow": "ntp",
+          "flows": 2,
+          "l4": "udp",
+          "server_port": 123,
+          "target_2_67_0": {
+            "category": "Infrastructure",
+            "method": "port"
+          },
+          "ul_bytes": 152
+        },
+        {
+          "active_ms": 60,
+          "dl_bytes": 7368,
+          "flow": "quic",
+          "flows": 2,
+          "l4": "udp",
+          "server_port": 443,
+          "target_2_67_0": {
+            "category": "Video",
+            "method": "quic_sni"
+          },
+          "ul_bytes": 2456
+        },
+        {
+          "active_ms": 450,
+          "dl_bytes": 2096,
+          "flow": "stun_srtp",
+          "flows": 2,
+          "l4": "udp",
+          "server_port": 3478,
+          "target_2_67_0": {
+            "category": "VoiceVideo",
+            "method": "heuristic"
+          },
+          "ul_bytes": 2096
+        },
+        {
+          "active_ms": 20,
+          "dl_bytes": 112,
+          "flow": "ike_500",
+          "flows": 2,
+          "l4": "udp",
+          "server_port": 500,
+          "target_2_67_0": {
+            "category": "Vpn",
+            "method": "port"
+          },
+          "ul_bytes": 112
+        },
+        {
+          "active_ms": 20,
+          "dl_bytes": 120,
+          "flow": "ike_nat_t_4500",
+          "flows": 2,
+          "l4": "udp",
+          "server_port": 4500,
+          "target_2_67_0": {
+            "category": "Vpn",
+            "method": "port"
+          },
+          "ul_bytes": 120
+        },
+        {
+          "active_ms": 60,
+          "dl_bytes": 1096,
+          "flow": "wireguard",
+          "flows": 2,
+          "l4": "udp",
+          "server_port": 51820,
+          "target_2_67_0": {
+            "category": "Vpn",
+            "method": "heuristic"
+          },
+          "ul_bytes": 648
+        },
+        {
+          "active_ms": 70,
+          "dl_bytes": 1824,
+          "flow": "esp",
+          "flows": 2,
+          "l4": "esp",
+          "server_port": null,
+          "target_2_67_0": {
+            "category": "Vpn",
+            "method": "port"
+          },
+          "ul_bytes": 1184
+        }
+      ],
+      "notes": [
+        "same inner packets as n6-app-mix, carried in LTE G-PDUs (no PDU Session Container) on S1-U",
+        "technology LTE: every flow belongs to the LTE session of its UE, joined by the S1-U TEID"
+      ],
+      "table": "OIRAN/oiran-decode/src/n6_traffic.rs APP_TABLE, APP_CATEGORY_TABLE_VERSION 2"
+    },
+    "gtpu_packets": 326,
+    "gtpv2_messages": {
+      "CreateSessionRequest": 2,
+      "CreateSessionResponse": 2,
+      "ModifyBearerRequest": 2,
+      "ModifyBearerResponse": 2
+    },
+    "handover_count": {
+      "n2": 0,
+      "xn": 0
+    },
+    "lte_flows": 36,
+    "n6": {
+      "esp": {
+        "dl_bytes": 1824,
+        "dl_packets": 8,
+        "ul_bytes": 1184,
+        "ul_packets": 8
+      },
+      "tcp": {
+        "dl_bytes": 97200,
+        "dl_packets": 116,
+        "ul_bytes": 10166,
+        "ul_packets": 118
+      },
+      "udp": {
+        "dl_bytes": 11110,
+        "dl_packets": 40,
+        "ul_bytes": 5718,
+        "ul_packets": 36
+      }
+    },
+    "nas_messages": {
+      "Activate Default EPS Bearer Context Accept": 2,
+      "Activate Default EPS Bearer Context Request": 2,
+      "Attach Accept": 2,
+      "Attach Complete": 2,
+      "Attach Request": 2,
+      "PDN Connectivity Request": 2
+    },
+    "ngap_messages": {},
+    "pfcp_messages": {},
+    "procedure_groups": {
+      "E-RAB and Context": [
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse"
+      ],
+      "LTE User Plane": [
+        "G-PDU"
+      ],
+      "S1 Signalling": [
+        "InitialUEMessage",
+        "S1SetupRequest",
+        "S1SetupResponse",
+        "UplinkNASTransport"
+      ],
+      "S11 Bearer Control": [
+        "CreateSessionRequest",
+        "CreateSessionResponse",
+        "ModifyBearerRequest",
+        "ModifyBearerResponse"
+      ]
+    },
+    "procedures": {
+      "attach": 2
+    },
+    "results": {
+      "failure": 0,
+      "success": 2
+    },
+    "s1ap_messages": {
+      "InitialContextSetupRequest": 2,
+      "InitialContextSetupResponse": 2,
+      "InitialUEMessage": 2,
+      "S1SetupRequest": 1,
+      "S1SetupResponse": 1,
+      "UplinkNASTransport": 2
+    },
+    "setup_ms": {
+      "attach_setup_ms": 50,
+      "create_session_ms": 20
+    },
+    "sip_messages": {},
+    "ue_count": 2
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "S1-MME"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:40.180000Z",
+      "packet_count": 10,
+      "path": "S1-MME.pcap",
+      "sha256": "1ebe63ba9d0497a8ce1fc2990533a57053a1f88ca84b7a3083e3b9b7ac05c911",
+      "size_bytes": 1532
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.600000Z",
+      "interfaces": [
+        "S1-U"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:01:14.635000Z",
+      "packet_count": 326,
+      "path": "S1-U.pcap",
+      "sha256": "390d5c424c7e8899943018d4034163c5fabf3139f81190094e5dcb0912ea36e5",
+      "size_bytes": 148742
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.110000Z",
+      "interfaces": [
+        "S11"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:40.195000Z",
+      "packet_count": 8,
+      "path": "S11.pcap",
+      "sha256": "7be8aeff87957a9bfe824a808ed93e25a734e5e66bd6ab0c8988f5dec9f5064c",
+      "size_bytes": 938
+    }
+  ],
+  "generator_version": "0.7.8",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "none (security header 0, null integrity)",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": null,
+    "mean_pdu_setup_ms": null,
+    "mean_registration_setup_ms": null,
+    "n6_dl_bytes": 110134,
+    "n6_ul_bytes": 17068,
+    "pdu_session_success_rate": 0.0,
+    "registration_success_rate": 0.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "4g-app-mix",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "LTE"
+}

@@ -35815,6 +35815,82 @@ mod tests {
         assert_eq!(body["error"]["code"], "INVALID_SESSION_TYPE");
     }
 
+    /// 2.67.2 (Ordre 11, cœur OIRAN-POLARIS #14 7617382611 ; audit DEV
+    /// 7617486629) — `4g-app-mix` du générateur 0.7.8 (S1-MME, S11, S1-U,
+    /// graine 1, 2 UE ; les 18 flux de `n6-app-mix` portés en G-PDU LTE),
+    /// importé par la vraie chaîne : chaque session LTE porte les 18 flux de
+    /// son UE (rattachés par leur TEID S1-U), avec la catégorie, la méthode et
+    /// la confiance de `target_2_67_0` et `technology = LTE` dans le registre ;
+    /// TRP-001 par `technology` donne une seule valeur `LTE` (36 flux), la
+    /// somme des sous-séries égale le total.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lte_user_flows_are_classified_and_join_their_session_2_67_2() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("4g-app-mix");
+        let ues = expected["ue_count"].as_u64().unwrap();
+        let lte_sessions: Vec<&String> = dataset.session_ids.iter().filter(|id| id.starts_with("lte-session-")).collect();
+        assert_eq!(lte_sessions.len() as u64, ues, "sessions: {:?}", dataset.session_ids);
+        let confidence = |category: &str, method: &str| match (method, category) {
+            ("sni" | "quic_sni", _) => "high",
+            ("heuristic", "Unclassified") | ("port", _) => "low",
+            _ => "medium",
+        };
+        let mut wanted: Vec<(String, String, String)> = expected["classification"]["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|flow| {
+                let category = flow["target_2_67_0"]["category"].as_str().unwrap();
+                let method = flow["target_2_67_0"]["method"].as_str().unwrap();
+                (category.to_owned(), method.to_owned(), confidence(category, method).to_owned())
+            })
+            .collect();
+        wanted.sort();
+        let mut index = session_filters::SessionFilterIndex::empty();
+        for session in &lte_sessions {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            assert_eq!(flow.technology, "LTE", "{session}");
+            let ledger = crate::procedure_kpis::build_ledger(&flow.events).with_technology(&flow.technology);
+            let mut seen: Vec<(String, String, String)> = ledger
+                .transport
+                .iter()
+                .map(|record| {
+                    let text = |value: Value| value.as_str().unwrap_or("null").to_owned();
+                    assert_eq!(record.technology, Some(crate::procedure_kpis::FlowTechnology::Lte));
+                    (
+                        text(json!(record.app)),
+                        text(json!(record.method)),
+                        text(json!(record.confidence)),
+                    )
+                })
+                .collect();
+            seen.sort();
+            assert_eq!(seen, wanted, "{session}: LTE flows of the UE");
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        *state.inner.session_filter_index.write().unwrap() = index;
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        let response = router(state.clone(), None)
+            .oneshot(req(
+                &format!("/api/v1/kpi/series?kpi=TRP_PROTOCOL_SHARE&dimensions=technology&from={from}&to={to}&granularity=1d"),
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let sum = |points: &Value, field: &str| -> u64 {
+            points.as_array().unwrap().iter().map(|point| point[field].as_u64().unwrap_or(0)).sum()
+        };
+        let series = body["data"]["series"].as_array().unwrap();
+        assert_eq!(series.len(), 1, "{series:?}");
+        assert_eq!(series[0]["key"]["technology"], "LTE");
+        assert_eq!(sum(&series[0]["points"], "flows"), expected["lte_flows"].as_u64().unwrap());
+        assert_eq!(sum(&series[0]["points"], "flows"), sum(&body["data"]["points"], "flows"));
+        assert_eq!(sum(&series[0]["points"], "value"), sum(&body["data"]["points"], "value"));
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
