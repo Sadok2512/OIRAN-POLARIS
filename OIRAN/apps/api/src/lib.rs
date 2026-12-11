@@ -28798,6 +28798,47 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
 
+    /// Cœur OIRAN-POLARIS #14 7606553261 §2 (mesure ordonnée avant b3) — le
+    /// callflow PUBLIÉ de `SYNTH-n6-app-mix` (import par la vraie chaîne) porte
+    /// chacun des messages NAS de `expected.nas_messages`, autant de fois
+    /// qu'attendu, et aucun autre NAS. Imprime `N6_NAS` (obtenu / attendu).
+    /// Un NAS porté par un message NGAP est publié sous un nom composé
+    /// `<procédure NGAP> · <message NAS>` (règle « vu » du catalogue 2.65.0) :
+    /// le message NAS est la partie après le dernier ` · `.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n6_app_mix_publishes_its_expected_nas_messages() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        let wanted: BTreeMap<String, u64> = expected["nas_messages"]
+            .as_object()
+            .expect("expected.nas_messages")
+            .iter()
+            .map(|(name, count)| (name.clone(), count.as_u64().unwrap()))
+            .collect();
+        assert_eq!(wanted.len(), 7, "seven NAS messages expected");
+        let mut obtained: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_protocol: BTreeMap<String, u64> = BTreeMap::new();
+        for session_id in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session_id)
+                .expect("published call flow");
+            for event in flow.events.iter().filter(|event| event.protocol.starts_with("NAS")) {
+                let nas = event.message_name.rsplit(" · ").next().unwrap_or_default();
+                println!("N6_NAS published={:?} nas={nas:?}", event.message_name);
+                *obtained.entry(nas.to_owned()).or_default() += 1;
+                *by_protocol.entry(format!("{}/{}", event.interface, event.protocol)).or_default() += 1;
+            }
+        }
+        for name in wanted.keys().chain(obtained.keys()).collect::<BTreeSet<_>>() {
+            println!(
+                "N6_NAS message={name} obtained={} expected={}",
+                obtained.get(name).copied().unwrap_or(0),
+                wanted.get(name).copied().unwrap_or(0)
+            );
+        }
+        println!("N6_NAS sessions={} by_protocol={by_protocol:?}", dataset.session_ids.len());
+        fs::remove_dir_all(root).ok();
+        assert_eq!(obtained, wanted, "published NAS messages of n6-app-mix");
+    }
+
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sessions_columns_answers_503_while_continuous_publication_holds_memory_gate() {
