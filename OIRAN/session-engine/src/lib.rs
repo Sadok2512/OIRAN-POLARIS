@@ -415,6 +415,11 @@ pub struct DiscoveryResult {
     /// session (`sgnb_additions_outside_session`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sgnb_additions_outside_session: Vec<SgnbAdditionOutsideSession>,
+    /// 0.5.57 (Analyzer 2.67.14, cœur 7629103213) — les `SgNBAdditionRequest`
+    /// non rattachés de raison `SGNB_ADDITION_WITHOUT_UNIQUE_CONTEXT`
+    /// (comptés dans la trace `PARTIAL`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sgnb_addition_without_unique_context_event_ids: Vec<String>,
     pub duplicate_observations: Vec<String>,
     pub event_accounting: BTreeMap<String, usize>,
 }
@@ -804,7 +809,10 @@ fn attach_mme_only_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventR
 ///   `HandoverCancel` ou `HandoverPreparationFailure`.
 /// - Jamais par l'ID X2AP seul : un ID réutilisé par un autre UE n'est
 ///   rattaché qu'à travers son propre `HandoverRequest`.
-fn attach_x2_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventRecord]) {
+/// 0.5.57 (Analyzer 2.67.14) — rend les `SgNBAdditionRequest` avec TEID
+/// S1-U sans contexte LTE unique (`SGNB_ADDITION_WITHOUT_UNIQUE_CONTEXT`).
+fn attach_x2_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventRecord]) -> Vec<String> {
+    let mut without_unique_context = Vec::new();
     type Association = (String, String, String);
     let association = |event: &EventRecord| -> Association {
         let (a, b) = (event.source_address.as_str(), event.destination_address.as_str());
@@ -851,7 +859,10 @@ fn attach_x2_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventRecord]
                     })
                     .map(|(index, _)| index)
                     .collect();
-                let [owner] = owners[..] else { continue };
+                let [owner] = owners[..] else {
+                    without_unique_context.push(event.event_id.clone());
+                    continue;
+                };
                 endc.insert(key.clone(), (owner, None));
                 owner
             } else {
@@ -918,6 +929,7 @@ fn attach_x2_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventRecord]
             open.remove(&key);
         }
     }
+    without_unique_context
 }
 
 fn normalized_lte_teid(value: &str) -> Option<String> {
@@ -986,6 +998,28 @@ fn same_gtpv2c_transaction(left: &EventRecord, right: &EventRecord) -> bool {
 /// and does not claim an S1AP/S11 bridge until an explicit bearer identifier is
 /// emitted by both decoders.
 pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
+    discover_lte(events).0
+}
+
+/// 0.5.57 (Analyzer 2.67.14, cœur OIRAN-POLARIS #14 7629103213) — les
+/// `SgNBAdditionRequest` X2AP qui portent un TEID S1-U (PDCP au SgNB) mais ne
+/// trouvent pas de contexte LTE UNIQUE (aucun, ou plusieurs avec ce TEID) :
+/// non rattachés, raison `SGNB_ADDITION_WITHOUT_UNIQUE_CONTEXT`. La
+/// découverte LTE n'est refaite que si le jeu contient un tel message.
+pub fn sgnb_additions_without_unique_context(events: &[EventRecord]) -> Vec<String> {
+    let any = events.iter().any(|event| {
+        protocol_is(event, "X2AP")
+            && event.message_name == "SgNBAdditionRequest"
+            && event.first_identifier("sgnb_s1_ul_teid").is_some()
+    });
+    if any {
+        discover_lte(events).1
+    } else {
+        Vec::new()
+    }
+}
+
+fn discover_lte(events: &[EventRecord]) -> (Vec<LteSession>, Vec<String>) {
     let mut lte = events
         .iter()
         .filter(|event| {
@@ -1134,7 +1168,7 @@ pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
     attach_mme_only_events(&mut lte_contexts, &lte);
     // 0.5.55 (Analyzer 2.67.12, lot X2-1) — les messages X2AP du handover X2,
     // après la fusion source + cible (2.66.6) : voir `attach_x2_events`.
-    attach_x2_events(&mut lte_contexts, &lte);
+    let sgnb_without_unique_context = attach_x2_events(&mut lte_contexts, &lte);
 
     // An S11 event crosses capture provenance when its bearer TEID set
     // uniquely matches one S1 context's E-RAB TEIDs inside the cross-plane
@@ -1610,7 +1644,7 @@ pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
         });
     }
     sessions.sort_by(|left, right| left.session_id.cmp(&right.session_id));
-    sessions
+    (sessions, sgnb_without_unique_context)
 }
 
 pub fn load_jsonl<R: BufRead>(reader: R) -> Result<Vec<EventRecord>, String> {
@@ -3787,6 +3821,15 @@ pub fn discover_sessions_with_progress(
     );
     paging_without_response.retain(|paging| unmatched_set.contains(&paging.event_id));
     event_accounting.insert(format!("unmatched_{PAGING_WITHOUT_RESPONSE}"), paging_without_response.len());
+    // 0.5.57 (Analyzer 2.67.14, cœur OIRAN-POLARIS #14 7629103213) — ajouts de
+    // SgNB avec TEID sans contexte LTE unique : non rattachés, comptés.
+    let sgnb_addition_without_unique_context_event_ids = sgnb_additions_without_unique_context(events);
+    let sgnb_additions_outside_session =
+        sgnb_additions_outside_session(events, &sgnb_addition_without_unique_context_event_ids);
+    event_accounting.insert(
+        format!("unmatched_{SGNB_ADDITION_WITHOUT_UNIQUE_CONTEXT}"),
+        sgnb_addition_without_unique_context_event_ids.len(),
+    );
     event_accounting.insert("sbi_attached_exact_key".into(), sbi_counters.by_exact_key);
     event_accounting.insert("sbi_attached_time_window".into(), sbi_counters.by_time_window);
     event_accounting.insert(
@@ -3817,7 +3860,8 @@ pub fn discover_sessions_with_progress(
         unmatched_event_ids,
         context_opened_before_capture_event_ids,
         paging_without_response,
-        sgnb_additions_outside_session: sgnb_additions_outside_session(events),
+        sgnb_additions_outside_session,
+        sgnb_addition_without_unique_context_event_ids,
         duplicate_observations,
         event_accounting,
     }
@@ -4843,18 +4887,38 @@ pub struct SgnbAdditionOutsideSession {
     pub event_id: String,
     pub timestamp_ns: i128,
     pub success: bool,
+    /// 0.5.57 (Analyzer 2.67.14) — `SGNB_ADDITION_WITHOUT_S1_KEY` (PDCP au
+    /// MeNB) ou `SGNB_ADDITION_WITHOUT_UNIQUE_CONTEXT` (TEID sans contexte
+    /// LTE unique).
+    #[serde(default)]
+    pub reason: String,
 }
+
+/// 0.5.57 (Analyzer 2.67.14) — raison d'un ajout de SgNB hors session : aucun
+/// E-RAB en PDCP au SgNB, donc aucune clé S1.
+pub const SGNB_ADDITION_WITHOUT_S1_KEY: &str = "sgnb_addition_without_s1_key";
+
+/// 0.5.57 (Analyzer 2.67.14, cœur OIRAN-POLARIS #14 7629103213) — raison d'un
+/// ajout de SgNB non rattaché : il porte un TEID S1-U, mais aucun contexte
+/// LTE unique ne le porte (aucun, ou plusieurs).
+pub const SGNB_ADDITION_WITHOUT_UNIQUE_CONTEXT: &str = "sgnb_addition_without_unique_context";
 
 /// 0.5.56 (Analyzer 2.67.13, lot X2-2, cœur OIRAN-POLARIS #14 7628065279) —
 /// les `SgNBAdditionRequest` X2AP sans aucun `sgnb_s1_ul_teid` (tous leurs
 /// E-RAB en PDCP au MeNB : aucune clé S1, aucune session LTE), réglés par
 /// l'`Acknowledge` ou le `Reject` de la même paire (association X2, MeNB UE
 /// X2AP ID), en ordre canonique. Une requête sans réponse n'est pas rendue.
-pub fn sgnb_additions_outside_session(events: &[EventRecord]) -> Vec<SgnbAdditionOutsideSession> {
+/// 0.5.57 (Analyzer 2.67.14) — et ceux qui portent un TEID sans contexte
+/// LTE unique (`without_unique_context`, ids d'event), même règlement.
+pub fn sgnb_additions_outside_session(
+    events: &[EventRecord],
+    without_unique_context: &[String],
+) -> Vec<SgnbAdditionOutsideSession> {
+    let ambiguous: BTreeSet<&str> = without_unique_context.iter().map(String::as_str).collect();
     let mut x2: Vec<&EventRecord> =
         events.iter().filter(|event| protocol_is(event, "X2AP") && event.interface == "X2").collect();
     x2.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
-    let mut open: BTreeMap<(String, String, String, String), (String, i128)> = BTreeMap::new();
+    let mut open: BTreeMap<(String, String, String, String), (String, i128, &'static str)> = BTreeMap::new();
     let mut outside = Vec::new();
     for event in x2 {
         let Some(menb) = event.first_identifier("menb_ue_x2ap_id") else { continue };
@@ -4864,15 +4928,18 @@ pub fn sgnb_additions_outside_session(events: &[EventRecord]) -> Vec<SgnbAdditio
             "SgNBAdditionRequest" => {
                 open.remove(&key);
                 if event.first_identifier("sgnb_s1_ul_teid").is_none() {
-                    open.insert(key, (event.event_id.clone(), event.timestamp_ns));
+                    open.insert(key, (event.event_id.clone(), event.timestamp_ns, SGNB_ADDITION_WITHOUT_S1_KEY));
+                } else if ambiguous.contains(event.event_id.as_str()) {
+                    open.insert(key, (event.event_id.clone(), event.timestamp_ns, SGNB_ADDITION_WITHOUT_UNIQUE_CONTEXT));
                 }
             }
             "SgNBAdditionRequestAcknowledge" | "SgNBAdditionRequestReject" => {
-                if let Some((event_id, timestamp_ns)) = open.remove(&key) {
+                if let Some((event_id, timestamp_ns, reason)) = open.remove(&key) {
                     outside.push(SgnbAdditionOutsideSession {
                         event_id,
                         timestamp_ns,
                         success: event.message_name == "SgNBAdditionRequestAcknowledge",
+                        reason: reason.into(),
                     });
                 }
             }

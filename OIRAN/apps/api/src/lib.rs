@@ -36516,6 +36516,55 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.14 (cœur OIRAN-POLARIS #14 7629103213) — `4g-endc-sgnb-teid-
+    /// ambiguous` du générateur 0.7.18 : deux contextes LTE portent le même
+    /// TEID S1-U ; l'ajout de SgNB qui le porte n'a pas de contexte unique. Il
+    /// n'entre dans aucune session, il est non rattaché avec la raison
+    /// constante `sgnb_addition_without_unique_context` (comptée dans
+    /// `event_accounting`, lue par la trace `PARTIAL`), et entre au registre
+    /// hors session avec cette raison ; par le vrai routeur, LTE-015 le compte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sgnb_addition_without_unique_context_is_counted_2_67_14() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("4g-endc-sgnb-teid-ambiguous");
+        let ues = expected["ue_count"].as_u64().unwrap();
+        assert_eq!(dataset.session_ids.len() as u64, ues, "sessions: {:?}", dataset.session_ids);
+        let mut index = session_filters::SessionFilterIndex::empty();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            let x2: Vec<_> = flow.events.iter().filter(|event| event.protocol == "X2AP").map(|event| event.message_name.as_str()).collect();
+            assert!(x2.is_empty(), "{session}: {x2:?}");
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        let discovery = dataset.discovery.as_deref().unwrap();
+        let wanted = expected["sgnb_addition_without_unique_context"].as_u64().unwrap();
+        assert_eq!(discovery.sgnb_addition_without_unique_context_event_ids.len() as u64, wanted);
+        assert_eq!(
+            discovery.event_accounting.get(&format!("unmatched_{}", session_engine::SGNB_ADDITION_WITHOUT_UNIQUE_CONTEXT)).copied(),
+            Some(wanted as usize)
+        );
+        let registered: Vec<_> = discovery
+            .sgnb_additions_outside_session
+            .iter()
+            .filter(|addition| addition.reason == session_engine::SGNB_ADDITION_WITHOUT_UNIQUE_CONTEXT)
+            .collect();
+        assert_eq!(registered.len() as u64, wanted);
+        assert!(registered.iter().all(|addition| discovery.sgnb_addition_without_unique_context_event_ids.contains(&addition.event_id)));
+        index.add_sgnb_additions_outside_session(&discovery.sgnb_additions_outside_session);
+        *state.inner.session_filter_index.write().unwrap() = index;
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        let response = router(state.clone(), None)
+            .oneshot(req(&format!("/api/v1/kpi/series?kpi=LTE_ENDC_SGNB_ADD_SR&from={from}&to={to}&granularity=1d"), false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let point = json_body(response).await["data"]["points"][0].clone();
+        let addition = &expected["endc_sgnb"]["addition"];
+        let (success, failure) = (addition["success"].as_u64().unwrap(), addition["failure"].as_u64().unwrap());
+        assert_eq!((point["numerator"].as_u64(), point["denominator"].as_u64()), (Some(success), Some(success + failure)), "{point}");
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");

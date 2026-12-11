@@ -9360,6 +9360,10 @@ impl CaptureManager {
             .iter()
             .map(|paging| paging.event_id.clone())
             .collect();
+        // 2.67.14 (cœur OIRAN-POLARIS #14 7629103213) — ajouts de SgNB avec
+        // TEID sans contexte LTE unique, comptés à part.
+        let sgnb_without_unique_context: BTreeSet<String> =
+            discovery.sgnb_addition_without_unique_context_event_ids.iter().cloned().collect();
         let mut published_unmatched: BTreeSet<String> = BTreeSet::new();
         // L'étiquette (interface, protocole, message) de chaque event non
         // rattaché : la trace `PARTIAL` compte les restants par étiquette,
@@ -10070,6 +10074,10 @@ impl CaptureManager {
                             .filter(|event_id| !published_unmatched.contains(*event_id))
                             .count(),
                         (session_engine::PAGING_WITHOUT_RESPONSE): paging_without_response
+                            .iter()
+                            .filter(|event_id| !published_unmatched.contains(*event_id))
+                            .count(),
+                        (session_engine::SGNB_ADDITION_WITHOUT_UNIQUE_CONTEXT): sgnb_without_unique_context
                             .iter()
                             .filter(|event_id| !published_unmatched.contains(*event_id))
                             .count(),

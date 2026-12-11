@@ -16,6 +16,10 @@
 //! 32) ; MeNB / SgNB UE X2AP ID (111, 207) ; IE 205 lue jusqu'au TEID S1-U
 //! montant des E-RAB en PDCP au SgNB ; IE 203 `SgNBSecurityKey` (S-KgNB, clé
 //! dérivée) jamais lue, publiée retenue.
+//!
+//! 0.3.0 (Analyzer 2.67.14, lot X2-3) — les 107 messages des 59 procédures
+//! de TS 36.423 V17.4.0 sont nommés ; seuls ceux du handover X2 et de l'EN-DC
+//! ont des IE lues.
 
 use event_schema::{
     is_withheld_key_material, sha256_hex, DecodeStatus, Direction, EvidenceReference, EvidenceState,
@@ -82,6 +86,97 @@ pub const MESSAGES: &[(u8, PduKind, &str)] = &[
     (31, PduKind::UnsuccessfulOutcome, "SgNBReleaseRequestReject"),
     (32, PduKind::Initiating, "SgNBReleaseRequired"),
     (32, PduKind::SuccessfulOutcome, "SgNBReleaseConfirm"),
+    // 0.3.0 (Analyzer 2.67.14, lot X2-3 « noms seuls », cœur OIRAN-POLARIS
+    // #14 7626289512 et 7629103213) — tous les autres messages de TS 36.423
+    // V17.4.0 (`X2AP_ELEMENTARY_PROCEDURES` de pycrate 0.7.8, copiés par
+    // programme) : X2 Setup, Reset, configuration, charge, mobilité, SeNB,
+    // EN-DC Setup et configuration, trace, MBS, CHO… Noms seulement : leurs IE
+    // gardent le conteneur générique. Avant : `UnknownX2APProcedure`.
+    (2, PduKind::Initiating, "LoadInformation"),
+    (6, PduKind::Initiating, "X2SetupRequest"),
+    (6, PduKind::SuccessfulOutcome, "X2SetupResponse"),
+    (6, PduKind::UnsuccessfulOutcome, "X2SetupFailure"),
+    (7, PduKind::Initiating, "ResetRequest"),
+    (7, PduKind::SuccessfulOutcome, "ResetResponse"),
+    (8, PduKind::Initiating, "ENBConfigurationUpdate"),
+    (8, PduKind::SuccessfulOutcome, "ENBConfigurationUpdateAcknowledge"),
+    (8, PduKind::UnsuccessfulOutcome, "ENBConfigurationUpdateFailure"),
+    (9, PduKind::Initiating, "ResourceStatusRequest"),
+    (9, PduKind::SuccessfulOutcome, "ResourceStatusResponse"),
+    (9, PduKind::UnsuccessfulOutcome, "ResourceStatusFailure"),
+    (10, PduKind::Initiating, "ResourceStatusUpdate"),
+    (11, PduKind::Initiating, "PrivateMessage"),
+    (12, PduKind::Initiating, "MobilityChangeRequest"),
+    (12, PduKind::SuccessfulOutcome, "MobilityChangeAcknowledge"),
+    (12, PduKind::UnsuccessfulOutcome, "MobilityChangeFailure"),
+    (13, PduKind::Initiating, "RLFIndication"),
+    (14, PduKind::Initiating, "HandoverReport"),
+    (15, PduKind::Initiating, "CellActivationRequest"),
+    (15, PduKind::SuccessfulOutcome, "CellActivationResponse"),
+    (15, PduKind::UnsuccessfulOutcome, "CellActivationFailure"),
+    (16, PduKind::Initiating, "X2Release"),
+    (17, PduKind::Initiating, "X2APMessageTransfer"),
+    (18, PduKind::Initiating, "X2RemovalRequest"),
+    (18, PduKind::SuccessfulOutcome, "X2RemovalResponse"),
+    (18, PduKind::UnsuccessfulOutcome, "X2RemovalFailure"),
+    (19, PduKind::Initiating, "SeNBAdditionRequest"),
+    (19, PduKind::SuccessfulOutcome, "SeNBAdditionRequestAcknowledge"),
+    (19, PduKind::UnsuccessfulOutcome, "SeNBAdditionRequestReject"),
+    (20, PduKind::Initiating, "SeNBReconfigurationComplete"),
+    (21, PduKind::Initiating, "SeNBModificationRequest"),
+    (21, PduKind::SuccessfulOutcome, "SeNBModificationRequestAcknowledge"),
+    (21, PduKind::UnsuccessfulOutcome, "SeNBModificationRequestReject"),
+    (22, PduKind::Initiating, "SeNBModificationRequired"),
+    (22, PduKind::SuccessfulOutcome, "SeNBModificationConfirm"),
+    (22, PduKind::UnsuccessfulOutcome, "SeNBModificationRefuse"),
+    (23, PduKind::Initiating, "SeNBReleaseRequest"),
+    (24, PduKind::Initiating, "SeNBReleaseRequired"),
+    (24, PduKind::SuccessfulOutcome, "SeNBReleaseConfirm"),
+    (25, PduKind::Initiating, "SeNBCounterCheckRequest"),
+    (26, PduKind::Initiating, "RetrieveUEContextRequest"),
+    (26, PduKind::SuccessfulOutcome, "RetrieveUEContextResponse"),
+    (26, PduKind::UnsuccessfulOutcome, "RetrieveUEContextFailure"),
+    (33, PduKind::Initiating, "SgNBCounterCheckRequest"),
+    (34, PduKind::Initiating, "SgNBChangeRequired"),
+    (34, PduKind::SuccessfulOutcome, "SgNBChangeConfirm"),
+    (34, PduKind::UnsuccessfulOutcome, "SgNBChangeRefuse"),
+    (35, PduKind::Initiating, "RRCTransfer"),
+    (36, PduKind::Initiating, "ENDCX2SetupRequest"),
+    (36, PduKind::SuccessfulOutcome, "ENDCX2SetupResponse"),
+    (36, PduKind::UnsuccessfulOutcome, "ENDCX2SetupFailure"),
+    (37, PduKind::Initiating, "ENDCConfigurationUpdate"),
+    (37, PduKind::SuccessfulOutcome, "ENDCConfigurationUpdateAcknowledge"),
+    (37, PduKind::UnsuccessfulOutcome, "ENDCConfigurationUpdateFailure"),
+    (38, PduKind::Initiating, "SecondaryRATDataUsageReport"),
+    (39, PduKind::Initiating, "ENDCCellActivationRequest"),
+    (39, PduKind::SuccessfulOutcome, "ENDCCellActivationResponse"),
+    (39, PduKind::UnsuccessfulOutcome, "ENDCCellActivationFailure"),
+    (40, PduKind::Initiating, "ENDCPartialResetRequired"),
+    (40, PduKind::SuccessfulOutcome, "ENDCPartialResetConfirm"),
+    (41, PduKind::Initiating, "EUTRANRCellResourceCoordinationRequest"),
+    (41, PduKind::SuccessfulOutcome, "EUTRANRCellResourceCoordinationResponse"),
+    (42, PduKind::Initiating, "SgNBActivityNotification"),
+    (43, PduKind::Initiating, "ENDCX2RemovalRequest"),
+    (43, PduKind::SuccessfulOutcome, "ENDCX2RemovalResponse"),
+    (43, PduKind::UnsuccessfulOutcome, "ENDCX2RemovalFailure"),
+    (44, PduKind::Initiating, "DataForwardingAddressIndication"),
+    (45, PduKind::Initiating, "GNBStatusIndication"),
+    (46, PduKind::Initiating, "DeactivateTrace"),
+    (47, PduKind::Initiating, "TraceStart"),
+    (48, PduKind::Initiating, "ENDCConfigurationTransfer"),
+    (49, PduKind::Initiating, "HandoverSuccess"),
+    (50, PduKind::Initiating, "ConditionalHandoverCancel"),
+    (51, PduKind::Initiating, "EarlyStatusTransfer"),
+    (52, PduKind::Initiating, "CellTrafficTrace"),
+    (53, PduKind::Initiating, "ENDCResourceStatusUpdate"),
+    (54, PduKind::Initiating, "ENDCResourceStatusRequest"),
+    (54, PduKind::SuccessfulOutcome, "ENDCResourceStatusResponse"),
+    (54, PduKind::UnsuccessfulOutcome, "ENDCResourceStatusFailure"),
+    (55, PduKind::Initiating, "F1CTrafficTransfer"),
+    (56, PduKind::Initiating, "UERadioCapabilityIDMappingRequest"),
+    (56, PduKind::SuccessfulOutcome, "UERadioCapabilityIDMappingResponse"),
+    (57, PduKind::Initiating, "AccessAndMobilityIndication"),
+    (59, PduKind::Initiating, "CPC-cancel"),
 ];
 
 pub const UNKNOWN_PROCEDURE: &str = "UnknownX2APProcedure";
@@ -632,7 +727,9 @@ mod tests {
         .collect();
         assert_eq!(names, ["HandoverRequestAcknowledge", "HandoverPreparationFailure", "SNStatusTransfer", "UEContextRelease"]);
         assert_eq!(decode_x2ap_id("old_enb_ue_x2ap_id", &[0, 7]).0.as_deref(), Some("old_enb_ue_x2ap_id=7"));
-        assert_eq!(message_name(36, PduKind::Initiating), UNKNOWN_PROCEDURE);
+        // 0.3.0 (lot X2-3) — 36 est nommé ; seul le code 58 n'a pas de
+        // procédure dans TS 36.423 V17.4.0 (adaptation déclarée).
+        assert_eq!(message_name(58, PduKind::Initiating), UNKNOWN_PROCEDURE);
         assert!(parse(&[0, 0]).is_err());
     }
 
@@ -717,6 +814,130 @@ mod tests {
         for (name, value) in [("menb_ue_x2ap_id", "3"), ("sgnb_s1_ul_teid", "0x01020304")] {
             assert!(event.session_identifiers.iter().any(|id| id.name == name && id.value == value), "{name}");
         }
+    }
+
+    /// 0.3.0 (lot X2-3) — la table `MESSAGES` contient les 107 messages des
+    /// 59 procédures de TS 36.423 V17.4.0, recopiés par programme de
+    /// `X2AP_ELEMENTARY_PROCEDURES` (pycrate 0.7.8), et rien d'autre ; aucun
+    /// code de procédure de l'ASN.1 ne sort plus `UnknownX2APProcedure`.
+    #[test]
+    fn every_x2ap_message_of_the_asn1_is_named_0_3_0() {
+        const SPEC: &[(u8, PduKind, &str)] = &[
+        (0, PduKind::Initiating, "HandoverRequest"),
+        (0, PduKind::SuccessfulOutcome, "HandoverRequestAcknowledge"),
+        (0, PduKind::UnsuccessfulOutcome, "HandoverPreparationFailure"),
+        (1, PduKind::Initiating, "HandoverCancel"),
+        (2, PduKind::Initiating, "LoadInformation"),
+        (3, PduKind::Initiating, "ErrorIndication"),
+        (4, PduKind::Initiating, "SNStatusTransfer"),
+        (5, PduKind::Initiating, "UEContextRelease"),
+        (6, PduKind::Initiating, "X2SetupRequest"),
+        (6, PduKind::SuccessfulOutcome, "X2SetupResponse"),
+        (6, PduKind::UnsuccessfulOutcome, "X2SetupFailure"),
+        (7, PduKind::Initiating, "ResetRequest"),
+        (7, PduKind::SuccessfulOutcome, "ResetResponse"),
+        (8, PduKind::Initiating, "ENBConfigurationUpdate"),
+        (8, PduKind::SuccessfulOutcome, "ENBConfigurationUpdateAcknowledge"),
+        (8, PduKind::UnsuccessfulOutcome, "ENBConfigurationUpdateFailure"),
+        (9, PduKind::Initiating, "ResourceStatusRequest"),
+        (9, PduKind::SuccessfulOutcome, "ResourceStatusResponse"),
+        (9, PduKind::UnsuccessfulOutcome, "ResourceStatusFailure"),
+        (10, PduKind::Initiating, "ResourceStatusUpdate"),
+        (11, PduKind::Initiating, "PrivateMessage"),
+        (12, PduKind::Initiating, "MobilityChangeRequest"),
+        (12, PduKind::SuccessfulOutcome, "MobilityChangeAcknowledge"),
+        (12, PduKind::UnsuccessfulOutcome, "MobilityChangeFailure"),
+        (13, PduKind::Initiating, "RLFIndication"),
+        (14, PduKind::Initiating, "HandoverReport"),
+        (15, PduKind::Initiating, "CellActivationRequest"),
+        (15, PduKind::SuccessfulOutcome, "CellActivationResponse"),
+        (15, PduKind::UnsuccessfulOutcome, "CellActivationFailure"),
+        (16, PduKind::Initiating, "X2Release"),
+        (17, PduKind::Initiating, "X2APMessageTransfer"),
+        (18, PduKind::Initiating, "X2RemovalRequest"),
+        (18, PduKind::SuccessfulOutcome, "X2RemovalResponse"),
+        (18, PduKind::UnsuccessfulOutcome, "X2RemovalFailure"),
+        (19, PduKind::Initiating, "SeNBAdditionRequest"),
+        (19, PduKind::SuccessfulOutcome, "SeNBAdditionRequestAcknowledge"),
+        (19, PduKind::UnsuccessfulOutcome, "SeNBAdditionRequestReject"),
+        (20, PduKind::Initiating, "SeNBReconfigurationComplete"),
+        (21, PduKind::Initiating, "SeNBModificationRequest"),
+        (21, PduKind::SuccessfulOutcome, "SeNBModificationRequestAcknowledge"),
+        (21, PduKind::UnsuccessfulOutcome, "SeNBModificationRequestReject"),
+        (22, PduKind::Initiating, "SeNBModificationRequired"),
+        (22, PduKind::SuccessfulOutcome, "SeNBModificationConfirm"),
+        (22, PduKind::UnsuccessfulOutcome, "SeNBModificationRefuse"),
+        (23, PduKind::Initiating, "SeNBReleaseRequest"),
+        (24, PduKind::Initiating, "SeNBReleaseRequired"),
+        (24, PduKind::SuccessfulOutcome, "SeNBReleaseConfirm"),
+        (25, PduKind::Initiating, "SeNBCounterCheckRequest"),
+        (26, PduKind::Initiating, "RetrieveUEContextRequest"),
+        (26, PduKind::SuccessfulOutcome, "RetrieveUEContextResponse"),
+        (26, PduKind::UnsuccessfulOutcome, "RetrieveUEContextFailure"),
+        (27, PduKind::Initiating, "SgNBAdditionRequest"),
+        (27, PduKind::SuccessfulOutcome, "SgNBAdditionRequestAcknowledge"),
+        (27, PduKind::UnsuccessfulOutcome, "SgNBAdditionRequestReject"),
+        (28, PduKind::Initiating, "SgNBReconfigurationComplete"),
+        (29, PduKind::Initiating, "SgNBModificationRequest"),
+        (29, PduKind::SuccessfulOutcome, "SgNBModificationRequestAcknowledge"),
+        (29, PduKind::UnsuccessfulOutcome, "SgNBModificationRequestReject"),
+        (30, PduKind::Initiating, "SgNBModificationRequired"),
+        (30, PduKind::SuccessfulOutcome, "SgNBModificationConfirm"),
+        (30, PduKind::UnsuccessfulOutcome, "SgNBModificationRefuse"),
+        (31, PduKind::Initiating, "SgNBReleaseRequest"),
+        (31, PduKind::SuccessfulOutcome, "SgNBReleaseRequestAcknowledge"),
+        (31, PduKind::UnsuccessfulOutcome, "SgNBReleaseRequestReject"),
+        (32, PduKind::Initiating, "SgNBReleaseRequired"),
+        (32, PduKind::SuccessfulOutcome, "SgNBReleaseConfirm"),
+        (33, PduKind::Initiating, "SgNBCounterCheckRequest"),
+        (34, PduKind::Initiating, "SgNBChangeRequired"),
+        (34, PduKind::SuccessfulOutcome, "SgNBChangeConfirm"),
+        (34, PduKind::UnsuccessfulOutcome, "SgNBChangeRefuse"),
+        (35, PduKind::Initiating, "RRCTransfer"),
+        (36, PduKind::Initiating, "ENDCX2SetupRequest"),
+        (36, PduKind::SuccessfulOutcome, "ENDCX2SetupResponse"),
+        (36, PduKind::UnsuccessfulOutcome, "ENDCX2SetupFailure"),
+        (37, PduKind::Initiating, "ENDCConfigurationUpdate"),
+        (37, PduKind::SuccessfulOutcome, "ENDCConfigurationUpdateAcknowledge"),
+        (37, PduKind::UnsuccessfulOutcome, "ENDCConfigurationUpdateFailure"),
+        (38, PduKind::Initiating, "SecondaryRATDataUsageReport"),
+        (39, PduKind::Initiating, "ENDCCellActivationRequest"),
+        (39, PduKind::SuccessfulOutcome, "ENDCCellActivationResponse"),
+        (39, PduKind::UnsuccessfulOutcome, "ENDCCellActivationFailure"),
+        (40, PduKind::Initiating, "ENDCPartialResetRequired"),
+        (40, PduKind::SuccessfulOutcome, "ENDCPartialResetConfirm"),
+        (41, PduKind::Initiating, "EUTRANRCellResourceCoordinationRequest"),
+        (41, PduKind::SuccessfulOutcome, "EUTRANRCellResourceCoordinationResponse"),
+        (42, PduKind::Initiating, "SgNBActivityNotification"),
+        (43, PduKind::Initiating, "ENDCX2RemovalRequest"),
+        (43, PduKind::SuccessfulOutcome, "ENDCX2RemovalResponse"),
+        (43, PduKind::UnsuccessfulOutcome, "ENDCX2RemovalFailure"),
+        (44, PduKind::Initiating, "DataForwardingAddressIndication"),
+        (45, PduKind::Initiating, "GNBStatusIndication"),
+        (46, PduKind::Initiating, "DeactivateTrace"),
+        (47, PduKind::Initiating, "TraceStart"),
+        (48, PduKind::Initiating, "ENDCConfigurationTransfer"),
+        (49, PduKind::Initiating, "HandoverSuccess"),
+        (50, PduKind::Initiating, "ConditionalHandoverCancel"),
+        (51, PduKind::Initiating, "EarlyStatusTransfer"),
+        (52, PduKind::Initiating, "CellTrafficTrace"),
+        (53, PduKind::Initiating, "ENDCResourceStatusUpdate"),
+        (54, PduKind::Initiating, "ENDCResourceStatusRequest"),
+        (54, PduKind::SuccessfulOutcome, "ENDCResourceStatusResponse"),
+        (54, PduKind::UnsuccessfulOutcome, "ENDCResourceStatusFailure"),
+        (55, PduKind::Initiating, "F1CTrafficTransfer"),
+        (56, PduKind::Initiating, "UERadioCapabilityIDMappingRequest"),
+        (56, PduKind::SuccessfulOutcome, "UERadioCapabilityIDMappingResponse"),
+        (57, PduKind::Initiating, "AccessAndMobilityIndication"),
+        (59, PduKind::Initiating, "CPC-cancel"),
+        ];
+        assert_eq!(SPEC.len(), 107);
+        for (code, kind, name) in SPEC {
+            assert_eq!(message_name(*code, *kind), *name, "code {code} {kind:?}");
+        }
+        assert!(MESSAGES.iter().all(|entry| SPEC.contains(entry)), "no entry outside the ASN.1");
+        assert_eq!(MESSAGES.len(), SPEC.len());
+        assert_eq!(message_name(58, PduKind::Initiating), UNKNOWN_PROCEDURE, "code 58 is not allocated");
     }
 
     /// L'IE 14 porte KeNB* : publiée retenue, sans valeur ni empreinte, par

@@ -534,7 +534,7 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
         "kpi.endc.sgnb_addition.success_ratio" => ratio(
             "SgNBAdditionRequest X2AP fermés par un Acknowledge / fermés (Acknowledge ou Reject)",
             "TS 36.423 V17.4.0 §8.7.4",
-            Some("ajout en PDCP au SgNB : dans la session LTE de l'UE (TEID S1-U) ; en PDCP au MeNB (aucune clé S1) : registre hors session ; une requête avec TEID sans contexte unique n'est comptée nulle part (déclaré)"),
+            Some("ajout en PDCP au SgNB : dans la session LTE de l'UE (TEID S1-U) ; en PDCP au MeNB (aucune clé S1) ou avec un TEID sans contexte LTE unique (2.67.14) : registre hors session"),
             None,
             &["SgNBAdditionRequest"],
         ),

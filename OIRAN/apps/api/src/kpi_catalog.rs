@@ -148,7 +148,7 @@ pub(crate) const SECTIONS: &[Section] = &[
             // 2.67.12 (lot X2-1, cœur OIRAN-POLARIS #14 7626289512).
             kpi("LTE-014", "LTE_X2_HO_PREP_SR", "Taux de préparation handover X2", "HandoverRequestAcknowledge / HandoverRequest X2AP fermés", "HandoverRequest X2AP fermés par un HandoverRequestAcknowledge", Some("HandoverRequest X2AP fermés (Acknowledge ou HandoverPreparationFailure)"), "TS 36.423 V17.4.0 §8.2.1", Computed("kpi.handover.x2.preparation_ratio"), Some("vu sur X2-C dans la session LTE de l'UE ; une requête sans réponse reste en attente, hors du taux")),
             // 2.67.13 (lot X2-2 EN-DC, cœur OIRAN-POLARIS #14 7628065279).
-            kpi("LTE-015", "LTE_ENDC_SGNB_ADD_SR", "Taux de succès d'ajout du SgNB (EN-DC)", "SgNBAdditionRequestAcknowledge / SgNBAdditionRequest fermés", "SgNBAdditionRequest fermés par un Acknowledge", Some("SgNBAdditionRequest fermés (Acknowledge ou Reject)"), "TS 36.423 V17.4.0 §8.7.4", Computed("kpi.endc.sgnb_addition.success_ratio"), Some("PDCP au SgNB : dans la session LTE (TEID S1-U) ; PDCP au MeNB : registre hors session ; requête avec TEID sans contexte unique : comptée nulle part")),
+            kpi("LTE-015", "LTE_ENDC_SGNB_ADD_SR", "Taux de succès d'ajout du SgNB (EN-DC)", "SgNBAdditionRequestAcknowledge / SgNBAdditionRequest fermés", "SgNBAdditionRequest fermés par un Acknowledge", Some("SgNBAdditionRequest fermés (Acknowledge ou Reject)"), "TS 36.423 V17.4.0 §8.7.4", Computed("kpi.endc.sgnb_addition.success_ratio"), Some("PDCP au SgNB : dans la session LTE (TEID S1-U) ; PDCP au MeNB, ou TEID sans contexte LTE unique (2.67.14) : registre hors session")),
         ],
     },
     Section {

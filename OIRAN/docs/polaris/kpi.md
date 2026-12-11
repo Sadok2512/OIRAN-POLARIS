@@ -467,7 +467,7 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 - **Définition :** SgNBAdditionRequestAcknowledge / SgNBAdditionRequest fermés
 - **Calcul :** Numérateur : SgNBAdditionRequest X2AP fermés par un Acknowledge ; dénominateur : SgNBAdditionRequest fermés (Acknowledge ou Reject). État : **calculé**, code `LTE_ENDC_SGNB_ADD_SR`.
 - **Exemple :** un ajout accepté et un refusé donnent 0,5, soit 50 %.
-- **Limites :** ajout en PDCP au SgNB rattaché à la session LTE par le TEID S1-U montant (IE 205) ; en PDCP au MeNB (aucune clé S1), compté par le registre hors session ; une requête avec TEID sans contexte LTE unique n'est comptée nulle part.
+- **Limites :** ajout en PDCP au SgNB rattaché à la session LTE par le TEID S1-U montant (IE 205) ; en PDCP au MeNB (aucune clé S1), ou avec un TEID qu'aucun contexte LTE unique ne porte (raison `sgnb_addition_without_unique_context`, 2.67.14), compté par le registre hors session.
 - **Référence 3GPP :** TS 36.423 V17.4.0 §8.7.4
 
 *Source : `kpi_catalog.rs:151`*
