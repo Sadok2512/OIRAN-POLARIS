@@ -510,7 +510,8 @@ impl SessionFilterIndex {
             last_timestamp_ns,
             anchor_capture_id,
             first_packet_number,
-            procedures: crate::procedure_kpis::build_ledger(&flow.events),
+            procedures: crate::procedure_kpis::build_ledger(&flow.events)
+                .with_technology(&flow.technology),
             user_kpi_occurrences: crate::user_kpis::no_occurrences(),
             user_kpi_dimension_occurrences: crate::user_kpis::no_occurrences(),
         };

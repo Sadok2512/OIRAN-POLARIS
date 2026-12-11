@@ -422,6 +422,102 @@ pub struct TransportRecord {
     pub dl_bytes: u64,
     pub active_ns: i128,
     pub app: Option<AppClass>,
+    /// 2.67.0-b (cœur OIRAN-POLARIS #14 7613887163 ; audit DEV 7614131924) —
+    /// la méthode et la confiance publiées par `oiran-decode` 0.17.0
+    /// (`classification_method`, `classification_confidence`) et la
+    /// technologie de la session (`CallFlow::technology`). Un registre
+    /// d'avant 2.67.0-b se relit sans elles (`None`), jamais inventées.
+    /// Cœur 7614538135 : un octet chacun (enum `u8`, `Option` par niche),
+    /// jamais une `String` — un `TransportRecord` par flux au lab.
+    #[serde(default)]
+    pub method: Option<FlowMethod>,
+    #[serde(default)]
+    pub confidence: Option<FlowConfidence>,
+    #[serde(default)]
+    pub technology: Option<FlowTechnology>,
+}
+
+/// 2.67.0-b — `classification_method` d'un flux (`oiran-decode` 0.17.0,
+/// doc 7.2). Une valeur inconnue se lit `None`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowMethod {
+    Sni,
+    QuicSni,
+    Dns,
+    Port,
+    Heuristic,
+}
+
+impl FlowMethod {
+    fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "sni" => FlowMethod::Sni,
+            "quic_sni" => FlowMethod::QuicSni,
+            "dns" => FlowMethod::Dns,
+            "port" => FlowMethod::Port,
+            "heuristic" => FlowMethod::Heuristic,
+            _ => return None,
+        })
+    }
+}
+
+/// 2.67.0-b — `classification_confidence` d'un flux (doc 7.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "lowercase")]
+pub enum FlowConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl FlowConfidence {
+    fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "high" => FlowConfidence::High,
+            "medium" => FlowConfidence::Medium,
+            "low" => FlowConfidence::Low,
+            _ => return None,
+        })
+    }
+}
+
+/// 2.67.0-b — la technologie de la session (`CallFlow::technology`), telle
+/// qu'elle est publiée (« 5G SA », « LTE », « 5G »). Une autre valeur se lit
+/// `None`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum FlowTechnology {
+    #[serde(rename = "5G SA")]
+    FiveGSa,
+    #[serde(rename = "LTE")]
+    Lte,
+    #[serde(rename = "5G")]
+    FiveG,
+}
+
+impl FlowTechnology {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "5G SA" => FlowTechnology::FiveGSa,
+            "LTE" => FlowTechnology::Lte,
+            "5G" => FlowTechnology::FiveG,
+            _ => return None,
+        })
+    }
+}
+
+impl ProcedureLedger {
+    /// 2.67.0-b — la technologie de la session sur chaque flux du registre.
+    pub(crate) fn with_technology(mut self, technology: &str) -> Self {
+        let technology = FlowTechnology::parse(technology);
+        for record in &mut self.transport {
+            record.technology = technology;
+        }
+        self
+    }
 }
 
 /// 2.47.0 — l'enregistrement d'un event `N6-FLOW`, ou `None` s'il ne porte
@@ -481,6 +577,9 @@ fn transport_record(event: &CallFlowEvent, at: i128) -> Option<TransportRecord> 
         dns_ok: count("dns_ok"),
         dns_answered: count("dns_answered"),
         dns_response_time_ns: number("dns_response_time_ns").unwrap_or(0),
+        method: ie_value(event, "classification_method").and_then(FlowMethod::parse),
+        confidence: ie_value(event, "classification_confidence").and_then(FlowConfidence::parse),
+        technology: None,
     })
 }
 
@@ -1646,6 +1745,40 @@ fn release_context(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// 2.67.0-b — un flux du registre écrit avant 2.67.0-b (instantané de
+    /// génération, JSON sans `method`, `confidence`, `technology`) se relit
+    /// avec ces champs à `None`, jamais inventés ; `with_technology` pose la
+    /// technologie de la session sur chaque flux.
+    #[test]
+    fn transport_record_reads_old_ledgers_and_takes_the_session_technology_2_67_0_b() {
+        let mut old = serde_json::to_value(TransportRecord { ul_bytes: 7, ..TransportRecord::default() }).unwrap();
+        for field in ["method", "confidence", "technology"] {
+            assert!(old.as_object_mut().unwrap().remove(field).is_some(), "{field}");
+        }
+        let record: TransportRecord = serde_json::from_value(old).unwrap();
+        assert_eq!((record.ul_bytes, record.method, record.confidence, record.technology), (7, None, None, None));
+        let ledger = ProcedureLedger {
+            transport: vec![TransportRecord::default(), TransportRecord::default()],
+            ..ProcedureLedger::default()
+        }
+        .with_technology("5G SA");
+        assert!(ledger.transport.iter().all(|record| record.technology == Some(FlowTechnology::FiveGSa)));
+        // Cœur 7614538135 : un octet par champ ajouté. Avant 2.67.0-b
+        // (`97d4571f`) : 224 octets (`size_of::<TransportRecord>()`, mesuré
+        // sur l'arbre de preuve) ; après : 240, la taille restant un multiple
+        // de l'alignement du type (16, champs `i128`).
+        assert_eq!(std::mem::size_of::<Option<FlowMethod>>(), 1);
+        assert_eq!(std::mem::size_of::<Option<FlowConfidence>>(), 1);
+        assert_eq!(std::mem::size_of::<Option<FlowTechnology>>(), 1);
+        assert_eq!(std::mem::align_of::<TransportRecord>(), 16);
+        assert_eq!(std::mem::size_of::<TransportRecord>(), 240);
+        assert!(ProcedureLedger { transport: vec![TransportRecord::default()], ..ProcedureLedger::default() }
+            .with_technology("")
+            .transport[0]
+            .technology
+            .is_none());
+    }
     use serde_json::json;
 
     pub(crate) const SECOND: i128 = 1_000_000_000;

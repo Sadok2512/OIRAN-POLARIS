@@ -983,6 +983,7 @@ fn volume_series<'a>(
     entries: impl Iterator<Item = &'a SessionFilterEntry>,
     kind: VolumeKpi,
     buckets: &Buckets,
+    keep: &dyn Fn(&crate::procedure_kpis::TransportRecord) -> bool,
 ) -> Vec<Value> {
     #[derive(Clone, Default)]
     struct Tally {
@@ -1006,6 +1007,9 @@ fn volume_series<'a>(
                 if record.app != Some(class) {
                     continue;
                 }
+            }
+            if !keep(record) {
+                continue;
             }
             let Some(index) = buckets.slot(record.at_ns) else {
                 continue;
@@ -1461,6 +1465,114 @@ pub(crate) fn null_series(
     Ok(out)
 }
 
+/// 2.67.0-b (cœur OIRAN-POLARIS #14 7613887163 ; audit DEV 7614131924) —
+/// une dimension de ventilation des KPI de volume N6 (APP-001 à APP-010,
+/// TRP-001), lue sur le registre de la session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FlowDimension {
+    Technology,
+    Method,
+    Category,
+}
+
+impl FlowDimension {
+    fn name(self) -> &'static str {
+        match self {
+            FlowDimension::Technology => "technology",
+            FlowDimension::Method => "method",
+            FlowDimension::Category => "category",
+        }
+    }
+
+    /// La valeur d'un flux : `null` quand le registre ne la porte pas.
+    fn value(self, record: &crate::procedure_kpis::TransportRecord) -> Value {
+        match self {
+            FlowDimension::Technology => json!(record.technology),
+            FlowDimension::Method => json!(record.method),
+            FlowDimension::Category => record.app.map_or(Value::Null, |class| json!(class)),
+        }
+    }
+}
+
+/// `technology`, `method`, `category`, une ou deux, distinctes.
+pub(crate) fn flow_dimensions(text: &str) -> Result<Vec<FlowDimension>, &'static str> {
+    let mut out = Vec::new();
+    for field in text.split(',') {
+        let dimension = match field {
+            "technology" => FlowDimension::Technology,
+            "method" => FlowDimension::Method,
+            "category" => FlowDimension::Category,
+            _ => return Err("KPI_DIMENSIONS_UNSUPPORTED"),
+        };
+        if out.contains(&dimension) {
+            return Err("KPI_DIMENSIONS_UNSUPPORTED");
+        }
+        out.push(dimension);
+    }
+    if out.is_empty() || out.len() > 2 {
+        return Err("KPI_DIMENSIONS_UNSUPPORTED");
+    }
+    Ok(out)
+}
+
+/// 2.67.0-b — la série totale d'un KPI de volume N6, plus une sous-série par
+/// valeur des dimensions demandées (mêmes tranches). Chaque flux tombe dans
+/// une seule sous-série : la somme des sous-séries égale la série totale en
+/// flux et en octets (pas en sessions : une session peut porter plusieurs
+/// valeurs). Un KPI qui n'est pas de volume N6 : `KPI_DIMENSIONS_UNSUPPORTED`.
+pub(crate) fn kpi_series_with_dimensions<'a>(
+    entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    kpi: &str,
+    from_ns: i128,
+    to_ns: i128,
+    bucketing: Bucketing,
+    dimensions: &[FlowDimension],
+) -> Result<Value, &'static str> {
+    let Some(ProcedureKpi { mode: Mode::Volume(kind), .. }) = procedure_kpi(kpi) else {
+        return Err("KPI_DIMENSIONS_UNSUPPORTED");
+    };
+    let entries: Vec<&SessionFilterEntry> = entries.collect();
+    let mut out = kpi_series_with(entries.iter().copied(), kpi, from_ns, to_ns, bucketing)?;
+    let buckets = validated_buckets(from_ns, to_ns, bucketing)?;
+    let key_of = |record: &crate::procedure_kpis::TransportRecord| {
+        dimensions.iter().map(|dimension| dimension.value(record)).collect::<Vec<Value>>()
+    };
+    // Les valeurs présentes dans la fenêtre, dans un ordre stable.
+    let mut keys: Vec<Vec<Value>> = Vec::new();
+    for entry in &entries {
+        for record in &entry.procedures.transport {
+            if record.protocol.is_none() || buckets.slot(record.at_ns).is_none() {
+                continue;
+            }
+            if let VolumeKpi::App(class) = kind {
+                if record.app != Some(class) {
+                    continue;
+                }
+            }
+            let key = key_of(record);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys.sort_by_key(|key| serde_json::to_string(key).unwrap_or_default());
+    let series: Vec<Value> = keys
+        .into_iter()
+        .map(|key| {
+            let points = volume_series(entries.iter().copied(), kind, &buckets, &|record| key_of(record) == key);
+            let labels: serde_json::Map<String, Value> = dimensions
+                .iter()
+                .zip(key)
+                .map(|(dimension, value)| (dimension.name().to_owned(), value))
+                .collect();
+            json!({"key": labels, "points": points})
+        })
+        .collect();
+    out["dimensions"] = json!(dimensions.iter().map(|dimension| dimension.name()).collect::<Vec<_>>());
+    out["series"] = Value::Array(series);
+    Ok(out)
+}
+
 /// 2.43.0 — la même série, par pas fixe ou par granularité calendaire UTC.
 pub(crate) fn kpi_series_with<'a>(
     entries: impl Iterator<Item = &'a SessionFilterEntry>,
@@ -1481,7 +1593,7 @@ pub(crate) fn kpi_series_with<'a>(
                 out["releases_by_cause"] = release_causes(entries, plane, &buckets);
             }
             Mode::Volume(kind) => {
-                out["points"] = Value::Array(volume_series(entries, kind, &buckets));
+                out["points"] = Value::Array(volume_series(entries, kind, &buckets, &|_| true));
             }
             Mode::EpsFallback => {
                 out["points"] = Value::Array(eps_fallback_series(entries, &buckets));
