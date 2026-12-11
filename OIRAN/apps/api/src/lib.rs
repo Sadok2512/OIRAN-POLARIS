@@ -28132,6 +28132,265 @@ mod tests {
         assert_eq!(columns["meta"]["redacted"], 1, "{columns}");
     }
 
+    /// 2.66.5-b1 (cœur OIRAN-POLARIS #14 7604492019 ordre 6, contre-ordre
+    /// 7604906588) — par le vrai routeur, un vrai fil tenant le verrou mémoire
+    /// en écriture, sur les sessions de référence avec une génération
+    /// construite par le vrai préchauffage :
+    /// 1. catalogues servis depuis la génération installée, 200, `meta.stale`
+    ///    vrai, `meta.generation` = l'ancienne : par défaut et `interfaces=<i>`
+    ///    égaux au calcul direct fait avant la publication ; `catalog/param`
+    ///    égal à avant, `example_sessions` vide ;
+    /// 2. aucune relecture par `attribute-values` (preuve : le compteur
+    ///    d'arbres n'existe pas à `420b7a82`) ;
+    /// 3. `/sessions/filter` à critère, `/sessions/columns` et
+    ///    `/sessions/attribute-values` : 503 `HEAVY_WORK_IN_PROGRESS` ;
+    /// 4. après le préchauffage suivant, la nouvelle génération est servie
+    ///    (`meta.stale` faux).
+    /// Rouge sur `420b7a82` : les catalogues `interfaces=` et `catalog/param`
+    /// rendent 503 pendant la publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catalogs_serve_the_installed_generation_during_a_publication_2_66_5_b1() {
+        use std::sync::atomic::Ordering;
+        let state = state();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&state));
+        tokio::task::block_in_place(|| {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-66-5-b1-first");
+        });
+        let first = state.inner.generation_slot.read().unwrap().as_ref().map(|g| g.generation)
+            .expect("an installed generation");
+        let app = router(state.clone(), None);
+        let (interface, protocol, message, path, value) = b1_plain_attribute(&state);
+        let session_ids: Vec<String> = state.inner.flows.keys().cloned().collect();
+        let encode = |text: &str| text.replace(' ', "%20");
+        let param_uri = format!(
+            "/api/v1/sessions/catalog/param?interface={}&protocol={}&message={}&param_path={}",
+            encode(&interface), encode(&protocol), encode(&message), encode(&path)
+        );
+        let interfaces_uri = format!("/api/v1/sessions/catalog?interfaces={}", encode(&interface));
+        let post = |uri: &'static str, body: Value| {
+            Request::builder().method("POST").uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())).unwrap()
+        };
+        let catalogs = || -> Vec<(&'static str, Request<Body>)> {
+            vec![
+                ("catalog", req("/api/v1/sessions/catalog", false)),
+                ("catalog?interfaces", req(&interfaces_uri, false)),
+                ("catalog/param", req(&param_uri, false)),
+            ]
+        };
+        let readers = || -> Vec<(&'static str, Request<Body>)> {
+            vec![
+                ("filter", post("/api/v1/sessions/filter", json!({"limit": 50, "criteria": [
+                    {"interface": interface, "protocol": protocol, "message": message,
+                     "param_path": path, "op": "eq", "value": value}]}))),
+                ("columns", post("/api/v1/sessions/columns", json!({
+                    "session_ids": session_ids, "columns": ["state"],
+                    "fields": [{"interface": interface, "protocol": protocol, "message": message,
+                                "param_path": path, "mode": "last"}]}))),
+                ("attribute-values", post("/api/v1/sessions/attribute-values", json!({
+                    "interface": interface, "protocol": protocol, "message": message,
+                    "param_path": path, "session_ids": session_ids}))),
+            ]
+        };
+
+        // Avant : calcul direct (verrou libre).
+        let mut before = BTreeMap::new();
+        for (name, request) in catalogs() {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name} before");
+            let body = json_body(response).await;
+            before.insert(name, body["data"].clone());
+        }
+        assert!(before["catalog?interfaces"]["protocol_tree"].as_array().is_some_and(|tree| !tree.is_empty()));
+        for (name, request) in readers() {
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::OK, "{name} before");
+        }
+
+        // Publication : un vrai fil tient l'écriture.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let manager = state.inner.capture_manager.clone();
+        let holder = std::thread::spawn(move || {
+            let _publication = manager.heavy_memory_enter();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        assert!(state.inner.capture_manager.heavy_memory_try_enter().is_none(), "write lock held");
+        state.inner.attribute_values_flow_reads.store(0, Ordering::SeqCst);
+        let mut statuses = Vec::new();
+        for (name, request) in catalogs() {
+            statuses.push((name, app.clone().oneshot(request).await.unwrap().status().as_u16()));
+        }
+        assert!(statuses.iter().all(|(_, status)| *status == 200), "catalogs during the publication: {statuses:?}");
+        for (name, request) in catalogs() {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name} during the publication");
+            let body = json_body(response).await;
+            assert_eq!(body["meta"]["stale"], true, "{name} during: {}", body["meta"]);
+            assert_eq!(body["meta"]["generation"], first, "{name} during: {}", body["meta"]);
+            let mut expected = before[name].clone();
+            if name == "catalog/param" {
+                assert_eq!(body["data"]["example_sessions"], json!([]), "no example during the publication");
+                expected["example_sessions"] = json!([]);
+            }
+            assert_eq!(body["data"], expected, "{name}: differs from the direct computation");
+        }
+        for (name, request) in readers() {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{name} during the publication");
+            assert_eq!(json_body(response).await["error"]["code"], "HEAVY_WORK_IN_PROGRESS", "{name}");
+        }
+        assert_eq!(state.inner.attribute_values_flow_reads.load(Ordering::SeqCst), 0, "no call flow read");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Génération suivante.
+        tokio::task::block_in_place(|| {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-66-5-b1-next");
+        });
+        let next = state.inner.generation_slot.read().unwrap().as_ref().map(|g| g.generation).unwrap();
+        assert!(next > first, "a new generation is installed ({first} → {next})");
+        for (name, request) in catalogs() {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name} after");
+            let body = json_body(response).await;
+            assert_eq!(body["meta"]["generation"], next, "{name} after: {}", body["meta"]);
+            assert_eq!(body["meta"]["stale"], false, "{name} after: {}", body["meta"]);
+        }
+    }
+
+    /// 2.66.5-b1 — un attribut des callflows de référence : noms ASCII simples,
+    /// affichable, avec une valeur texte observée.
+    fn b1_plain_attribute(state: &AppState) -> (String, String, String, String, String) {
+        let mut builder = session_catalog::ProtocolTreeBuilder::new();
+        for flow in state.inner.flows.values() {
+            for event in &flow.events {
+                builder.observe_event(event);
+            }
+            builder.end_session();
+        }
+        let plain = |text: &str| text.chars().all(|c| c.is_ascii_alphanumeric() || "-_ ".contains(c));
+        for interface in builder.to_protocol_tree_json().as_array().unwrap() {
+            for protocol in interface["protocols"].as_array().unwrap() {
+                for message in protocol["messages"].as_array().unwrap() {
+                    for param in message["detail"]["params"].as_array().into_iter().flatten() {
+                        let path = param["param_path"].as_str().unwrap_or_default();
+                        let Some(value) = param["observed_values"][0]["value"].as_str() else { continue };
+                        let names = [interface["interface"].as_str(), protocol["protocol"].as_str(), message["message"].as_str()];
+                        if session_catalog::attribute_is_displayable(path)
+                            && plain(path)
+                            && names.iter().all(|name| name.is_some_and(plain))
+                        {
+                            return (
+                                interface["interface"].as_str().unwrap().to_owned(),
+                                protocol["protocol"].as_str().unwrap().to_owned(),
+                                message["message"].as_str().unwrap().to_owned(),
+                                path.to_owned(),
+                                value.to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        panic!("no plain attribute in the reference flows");
+    }
+
+    /// 2.66.5-b1 (cœur #14 7604492019, mesure locale) — pic VmRSS d'une
+    /// publication (import fictif `n6-app-mix`, la plus grosse fixture du
+    /// dépôt, par la vraie chaîne), sans puis avec une lecture concurrente des
+    /// 5 routes en boucle. Le pic du processus est remis à zéro
+    /// (`/proc/self/clear_refs` = 5) avant chaque import ; le test imprime
+    /// `B1_PEAK` et les statuts lus. À lancer seul (un processus) :
+    /// `cargo test -p oiran-api --lib publication_peak_ -- --nocapture --test-threads=1`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publication_peak_with_and_without_concurrent_reads_2_66_5_b1() {
+        fn status_kb(name: &str) -> u64 {
+            fs::read_to_string("/proc/self/status").unwrap_or_default().lines()
+                .find_map(|line| line.strip_prefix(name))
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(|value| value.parse().ok()).unwrap_or(0)
+        }
+        for concurrent in [false, true] {
+            // État de référence + génération installée, puis import fictif.
+            let state = state();
+            tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&state));
+            tokio::task::block_in_place(|| {
+                let _gate = state.inner.capture_manager.heavy_memory_enter();
+                prewarm_session_filter_caches_locked(&state, "b1-peak");
+            });
+            let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic/n6-app-mix");
+            let root = temporary_directory(&format!("b1-peak-{concurrent}"));
+            let inbox = root.join("inbox").join("n6-app-mix");
+            fs::create_dir_all(&inbox).unwrap();
+            for entry in fs::read_dir(&fixture).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if let Some(pcap) = name.strip_suffix(".hex") {
+                    let hex: String = fs::read_to_string(&path).unwrap().split_whitespace().collect();
+                    let bytes: Vec<u8> = (0..hex.len()).step_by(2)
+                        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap()).collect();
+                    fs::write(inbox.join(pcap), bytes).unwrap();
+                } else {
+                    fs::copy(&path, inbox.join(&name)).unwrap();
+                }
+            }
+            state.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+            let session_ids: Vec<String> = state.inner.flows.keys().cloned().collect();
+            let app = router(state.clone(), None);
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let (app, done, session_ids) = (app.clone(), done.clone(), session_ids.clone());
+                tokio::spawn(async move {
+                    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+                    while concurrent && !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        let bodies = [
+                            ("GET", "/api/v1/sessions/catalog", Value::Null),
+                            ("POST", "/api/v1/sessions/filter", json!({"limit": 50, "criteria": [
+                                {"interface": "N2", "protocol": "NGAP", "message": "DownlinkNASTransport",
+                                 "param_path": "AMF-UE-NGAP-ID", "op": "ne", "value": "none"}]})),
+                            ("POST", "/api/v1/sessions/columns", json!({"session_ids": session_ids, "columns": ["state"],
+                                "fields": [{"interface": "N2", "protocol": "NGAP", "message": "DownlinkNASTransport",
+                                            "param_path": "AMF-UE-NGAP-ID", "mode": "last"}]})),
+                            ("POST", "/api/v1/sessions/attribute-values", json!({"interface": "N2", "protocol": "NGAP",
+                                "message": "DownlinkNASTransport", "param_path": "AMF-UE-NGAP-ID", "session_ids": session_ids})),
+                        ];
+                        for (method, uri, body) in bodies {
+                            let request = Request::builder().method(method).uri(uri)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(if body.is_null() { Body::empty() } else { Body::from(body.to_string()) }).unwrap();
+                            let response = app.clone().oneshot(request).await.unwrap();
+                            let status = response.status().as_u16();
+                            let stale = json_body(response).await["meta"]["stale"] == true;
+                            *seen.entry(format!("{uri}:{status}:stale={stale}")).or_default() += 1;
+                        }
+                    }
+                    seen
+                })
+            };
+            let before_rss = status_kb("VmRSS:");
+            fs::write("/proc/self/clear_refs", "5").unwrap();
+            let manager = state.inner.capture_manager.clone();
+            let started = std::time::Instant::now();
+            let imported = tokio::task::spawn_blocking(move || manager.import_synthetic_dataset("n6-app-mix"))
+                .await.unwrap();
+            let elapsed_ms = started.elapsed().as_millis();
+            let peak = status_kb("VmHWM:");
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            let seen = reader.await.unwrap();
+            assert!(imported.is_ok(), "{imported:?}");
+            println!(
+                "B1_PEAK concurrent={concurrent} vmrss_before_kb={before_rss} vmhwm_during_import_kb={peak} delta_kb={} import_ms={elapsed_ms} reads={seen:?}",
+                peak.saturating_sub(before_rss)
+            );
+            fs::remove_dir_all(root).ok();
+        }
+    }
+
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sessions_columns_answers_503_while_continuous_publication_holds_memory_gate() {
