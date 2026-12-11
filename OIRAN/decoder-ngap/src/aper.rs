@@ -116,6 +116,25 @@ impl<'a> AperReader<'a> {
 
     /// Semi-constrained length determinant used by OCTET/BIT STRING without a
     /// SIZE constraint. The determinant is 1 or 2 aligned octets.
+    /// 0.15.0 (Analyzer 2.67.9, lot 6) — entier contraint dont l'étendue
+    /// dépasse 64 Kio (X.691 §10.5.7.4, cas « indefinite length » en PER
+    /// aligné) : le nombre d'octets L, 1 ≤ L ≤ `max_octets`, codé `L − 1` sur
+    /// le nombre de bits minimal, puis alignement, puis L octets. Sert à
+    /// `INTEGER (0..18446744073709551615)` (`max_octets` = 8), les compteurs
+    /// de volume de TS 38.413 §9.3.1.115.
+    pub fn read_large_constrained_whole(&mut self, max_octets: u64) -> Result<u64, AperError> {
+        let octets = self.read_constrained_whole(max_octets)? + 1;
+        if octets > 8 {
+            return Err(AperError::Unsupported(format!("constrained whole number on {octets} octets")));
+        }
+        self.align();
+        let mut v = 0u64;
+        for _ in 0..octets {
+            v = (v << 8) | u64::from(self.read_octet()?);
+        }
+        Ok(v)
+    }
+
     pub fn read_length_determinant(&mut self) -> Result<usize, AperError> {
         self.align();
         let first = self.read_octet()?;

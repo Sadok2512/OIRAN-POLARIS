@@ -1843,6 +1843,10 @@ const NGAP_RAN_INITIATED: &[&str] = &[
     // 0.18.5 (lot NGAP-5) — le gNB source envoie l'Uplink RAN Status
     // Transfer, le gNB cible le Handover Success ; l'AMF le Downlink.
     "UplinkRANStatusTransfer", "HandoverSuccess",
+    // 0.18.6 (lot 6) — NAS Non Delivery, PDU Session Resource Notify et
+    // Secondary RAT Data Usage Report sont émis par le NG-RAN (TS 38.413
+    // §8.6.3, §8.2.4, §8.2.5) ; Error Indication reste des deux côtés.
+    "NASNonDeliveryIndication", "PDUSessionResourceNotify", "SecondaryRATDataUsageReport",
 ];
 /// 0.16.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7569798378) — TOUTES les
 /// procédures S1AP initiées par l'eNB (TS 36.413 §9.1), pas seulement 9.
@@ -2098,6 +2102,8 @@ mod tests {
             "UEContextResumeRequest", "UEContextSuspendRequest", "RRCInactiveTransitionReport",
             // 0.18.5 (lot NGAP-5).
             "UplinkRANStatusTransfer", "HandoverSuccess",
+            // 0.18.6 (lot 6).
+            "NASNonDeliveryIndication", "PDUSessionResourceNotify", "SecondaryRATDataUsageReport",
         ];
         const NGAP_CORE: &[&str] = &[
             "DownlinkNASTransport", "HandoverRequest", "InitialContextSetupRequest",
@@ -2168,7 +2174,9 @@ mod tests {
         // 0.18.4 (lot NGAP-3) — 27 : + Modification, Resume, Suspend, RRC
         // Inactive Transition Report.
         // 0.18.5 (lot NGAP-5) — 30 : + RAN Status Transfer (2), Handover Success.
-        assert_eq!(checked, 30 + 64, "every initiating entry of both tables is checked");
+        // 0.18.6 (lot 6) — 34 : + Error Indication (des deux côtés), NAS Non
+        // Delivery, PDU Session Resource Notify, Secondary RAT Data Usage.
+        assert_eq!(checked, 34 + 64, "every initiating entry of both tables is checked");
     }
 
     /// 0.16.0 (OIRAN 2.66.0) — deux côtés au port 38412 (ou 36412) : le rôle

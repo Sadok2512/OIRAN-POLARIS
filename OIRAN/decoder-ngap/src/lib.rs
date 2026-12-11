@@ -249,6 +249,21 @@ fn decode_ie(ie: &NgapIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
         // d'échec de Resume (229, 230) portent une Cause au lieu d'un
         // transfer : nommées, non lues (déclaré).
         231 | 232 | 233 => decode_pdu_modify_list(ie.id, &ie.value),
+        // 0.15.0 (lot 6) — IE 66 `PDUSessionResourceNotifyList` : même forme
+        // `{ pDUSessionID, <transfer>, iE-Extensions, ... }` (avant : lue par
+        // le parcours des listes de setup, qui n'a pas cette forme). Le
+        // transfer (flux QoS notifiés ou libérés) n'est pas lu (déclaré).
+        66 => decode_pdu_modify_list(ie.id, &ie.value),
+        // 0.15.0 (lot 6) — IE 142, volumes du RAT secondaire (EN-DC, NR-DC).
+        142 => decode_secondary_rat_usage_list(&ie.value),
+        // 0.15.0 (lot 6) — `HandoverFlag ::= ENUMERATED {
+        // handover-preparation, ... }` : bit d'extension, aucune autre
+        // valeur racine.
+        143 => match ie.value.as_slice() {
+            [byte] if byte & 0x80 == 0 => (Some("handover_flag=handover-preparation".into()), DecodeStatus::Decoded, false),
+            [_] => unsupported(),
+            _ => malformed(),
+        },
         // `RRCState ::= ENUMERATED { inactive, connected, ... }`.
         92 => match ie.value.as_slice() {
             [byte] if byte & 0x80 == 0 => (
@@ -932,6 +947,133 @@ fn decode_pdu_modify_list(id: u16, v: &[u8]) -> (Option<String>, DecodeStatus, b
             let length = reader.read_length_determinant()?;
             reader.read_octets(length)?;
             value.push_str(&format!(",item_{index}_transfer_length={length}"));
+            if present & 1 != 0 {
+                skip_protocol_extensions(reader)?;
+            }
+        }
+        Ok(Some(value))
+    };
+    match walk(&mut reader) {
+        Ok(Some(value)) if fully_read(&mut reader) => (Some(value), DecodeStatus::Decoded, false),
+        Ok(_) => (Some(format!("nested_list_sha256={}", sha256_hex(v))), DecodeStatus::Partial, false),
+        Err(_) => malformed(),
+    }
+}
+
+/// 0.15.0 (Analyzer 2.67.9, lot 6, cœur OIRAN-POLARIS #14 7623258915) —
+/// IE 142 `PDUSessionResourceSecondaryRATUsageList ::= SEQUENCE (SIZE(1..
+/// maxnoofPDUSessions=256)) OF Item`, `Item ::= SEQUENCE { pDUSessionID,
+/// secondaryRATDataUsageReportTransfer OCTET STRING (CONTAINING
+/// SecondaryRATDataUsageReportTransfer), iE-Extensions OPTIONAL, ... }`
+/// (TS 38.413 V17.4.0 §9.3.4.23). Chaque transfer est lu en APER exact :
+/// `SecondaryRATUsageInformation { pDUSessionUsageReport { rATType,
+/// pDUSessionTimedReportList }, qosFlowsUsageReportList }` ; chaque période
+/// `VolumeTimedReport-Item` porte `usageCountUL` et `usageCountDL`
+/// (`INTEGER (0..2^64−1)`, en octets). Publie par élément : le RAT (`nr`,
+/// `eutra`, et les deux valeurs d'extension), les volumes montant et
+/// descendant de la session PDU (somme des périodes), le nombre de rapports
+/// de flux QoS. Les horodatages de période sont lus, non publiés.
+fn decode_secondary_rat_usage_list(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
+    if v.is_empty() {
+        return malformed();
+    }
+    fn rat_type(reader: &mut aper::AperReader) -> Result<&'static str, aper::AperError> {
+        if reader.read_bit()? {
+            return Ok(match reader.read_normally_small_non_negative_whole_number()? {
+                0 => "nr-unlicensed",
+                1 => "e-utra-unlicensed",
+                _ => "unknown-extension",
+            });
+        }
+        Ok(if reader.read_bit()? { "eutra" } else { "nr" })
+    }
+    /// `VolumeTimedReportList ::= SEQUENCE (SIZE(1..maxnoofTimePeriods=2))`.
+    fn timed_reports(reader: &mut aper::AperReader) -> Result<Option<(u128, u128)>, aper::AperError> {
+        let count = reader.read_constrained_whole(2)? + 1;
+        let (mut ul, mut dl) = (0u128, 0u128);
+        for _ in 0..count {
+            let (extended, present) = sequence_preamble(reader, 1)?;
+            if extended {
+                return Ok(None);
+            }
+            reader.read_aligned_fixed_octet_string(4)?;
+            reader.read_aligned_fixed_octet_string(4)?;
+            ul += u128::from(reader.read_large_constrained_whole(8)?);
+            dl += u128::from(reader.read_large_constrained_whole(8)?);
+            if present & 1 != 0 {
+                skip_protocol_extensions(reader)?;
+            }
+        }
+        Ok(Some((ul, dl)))
+    }
+    fn transfer(bytes: &[u8], index: u64, value: &mut String) -> Result<bool, aper::AperError> {
+        let mut reader = aper::AperReader::new(bytes);
+        let (extended, present) = sequence_preamble(&mut reader, 2)?;
+        if extended {
+            return Ok(false);
+        }
+        if present & 0b10 != 0 {
+            let (extended, info) = sequence_preamble(&mut reader, 3)?;
+            if extended {
+                return Ok(false);
+            }
+            if info & 0b100 != 0 {
+                let (extended, report) = sequence_preamble(&mut reader, 1)?;
+                if extended {
+                    return Ok(false);
+                }
+                let rat = rat_type(&mut reader)?;
+                let Some((ul, dl)) = timed_reports(&mut reader)? else { return Ok(false) };
+                value.push_str(&format!(
+                    ",item_{index}_rat_type={rat},item_{index}_usage_ul_octets={ul},item_{index}_usage_dl_octets={dl}"
+                ));
+                if report & 1 != 0 {
+                    skip_protocol_extensions(&mut reader)?;
+                }
+            }
+            if info & 0b010 != 0 {
+                let flows = reader.read_constrained_whole(64)? + 1;
+                for _ in 0..flows {
+                    let (extended, present) = sequence_preamble(&mut reader, 1)?;
+                    // qosFlowIdentifier INTEGER (0..63, ...) : bit d'extension.
+                    if extended || reader.read_bit()? {
+                        return Ok(false);
+                    }
+                    reader.read_bits(6)?;
+                    rat_type(&mut reader)?;
+                    if timed_reports(&mut reader)?.is_none() {
+                        return Ok(false);
+                    }
+                    if present & 1 != 0 {
+                        skip_protocol_extensions(&mut reader)?;
+                    }
+                }
+                value.push_str(&format!(",item_{index}_qos_flow_reports={flows}"));
+            }
+            if info & 0b001 != 0 {
+                skip_protocol_extensions(&mut reader)?;
+            }
+        }
+        if present & 0b01 != 0 {
+            skip_protocol_extensions(&mut reader)?;
+        }
+        Ok(fully_read(&mut reader))
+    }
+    let mut reader = aper::AperReader::new(v);
+    let walk = |reader: &mut aper::AperReader| -> Result<Option<String>, aper::AperError> {
+        let count = reader.read_constrained_whole(256)? + 1;
+        let mut value = format!("pdu_item_count={count},nested_list_sha256={}", sha256_hex(v));
+        for index in 0..count {
+            let (extended, present) = sequence_preamble(reader, 1)?;
+            if extended {
+                return Ok(None);
+            }
+            let pdu_session_id = reader.read_constrained_whole(256)?;
+            value.push_str(&format!(",item_{index}_pdu_session_id={pdu_session_id}"));
+            let length = reader.read_length_determinant()?;
+            if !transfer(reader.read_octets(length)?, index, &mut value)? {
+                return Ok(None);
+            }
             if present & 1 != 0 {
                 skip_protocol_extensions(reader)?;
             }
@@ -2230,6 +2372,15 @@ pub const MESSAGES: &[(u8, PduKind, &str)] = &[
     // 7622803491) — handover N2 complet (TS 38.413 V17.4.0 §8.4) : transferts
     // d'état PDCP et Handover Success.
     (7, PduKind::Initiating, "DownlinkRANStatusTransfer"),
+    // 0.15.0 (Analyzer 2.67.9, lot 6 « erreurs et qualité », cœur
+    // OIRAN-POLARIS #14 7623258915 ; audit 7618915318 point 6) — TS 38.413
+    // V17.4.0 §8.7.5 Error Indication, §8.6.3 NAS Non Delivery Indication,
+    // §8.2.4 PDU Session Resource Notify, §8.2.5 Secondary RAT Data Usage
+    // Report. Avant : `UnknownNGAPProcedure`.
+    (9, PduKind::Initiating, "ErrorIndication"),
+    (19, PduKind::Initiating, "NASNonDeliveryIndication"),
+    (30, PduKind::Initiating, "PDUSessionResourceNotify"),
+    (52, PduKind::Initiating, "SecondaryRATDataUsageReport"),
     (49, PduKind::Initiating, "UplinkRANStatusTransfer"),
     (61, PduKind::Initiating, "HandoverSuccess"),
     // 0.8.3 (Analyzer 2.59.0, Sadok OIRAN-POLARIS #14 7464719033 §5,
@@ -2354,7 +2505,11 @@ pub const IES: &[(u16, &str)] = &[
     (115, "UEPagingIdentity"),
     (55, "PDUSessionResourceFailedToSetupListCxtRes"),
     (60, "PDUSessionResourceListCxtRelCpl"),
+    (66, "PDUSessionResourceNotifyList"),
     (67, "PDUSessionResourceReleasedListNot"),
+    // 0.15.0 (lot 6).
+    (142, "PDUSessionResourceSecondaryRATUsageList"),
+    (143, "HandoverFlag"),
     (70, "PDUSessionResourceReleasedListRelRes"),
     (71, "PDUSessionResourceSetupListCxtReq"),
     (72, "PDUSessionResourceSetupListCxtRes"),
@@ -3060,6 +3215,41 @@ fn handover_n2_messages_are_named_0_14_0() {
     let (value, status, _) = decode_ie(&ie, &key);
     assert_eq!(status, DecodeStatus::Partial);
     assert!(value.unwrap().starts_with("drb_count=1,"));
+}
+
+/// 0.15.0 (lot 6) — vecteurs encodés par pycrate 0.7.8 (générateur
+/// 0.7.15) : IE 142 avec deux périodes (UL 1 000 000 + 234 567, DL
+/// 4 000 000 000 + 5 876 543 210, ce dernier sur 5 octets), RAT `eutra`, un
+/// rapport de flux QoS ; IE 66 ; IE 143.
+#[test]
+fn errors_and_quality_messages_are_named_and_read_0_15_0() {
+    assert_eq!(message_name(9, PduKind::Initiating), "ErrorIndication");
+    assert_eq!(message_name(19, PduKind::Initiating), "NASNonDeliveryIndication");
+    assert_eq!(message_name(30, PduKind::Initiating), "PDUSessionResourceNotify");
+    assert_eq!(message_name(52, PduKind::Initiating), "SecondaryRATDataUsageReport");
+    let key = PseudonymKey::from_bytes([7; 32]);
+    let read = |id: u16, hex: &str| decode_ie(&NgapIe { id, criticality: 0, value: hex_bytes(hex), known_name: ie_name(id) }, &key);
+    let (value, status, _) = read(
+        142,
+        "0000014d4c30000003e800000424400f424060ee6b280000000003e9000004254003944780015e44eeea0002c0000003e800000424400f424060ee6b280000000003e9000004254003944780015e44eeea",
+    );
+    assert_eq!(status, DecodeStatus::Decoded, "{value:?}");
+    let value = value.unwrap();
+    for part in [
+        "pdu_item_count=1",
+        "item_0_pdu_session_id=1",
+        "item_0_rat_type=eutra",
+        "item_0_usage_ul_octets=1234567",
+        "item_0_usage_dl_octets=9876543210",
+        "item_0_qos_flow_reports=1",
+    ] {
+        assert!(value.contains(part), "{part} in {value}");
+    }
+    let (value, status, _) = read(66, "00000103400028");
+    assert_eq!(status, DecodeStatus::Decoded);
+    assert!(value.unwrap().contains("item_0_pdu_session_id=1"));
+    assert_eq!(read(143, "00").0.as_deref(), Some("handover_flag=handover-preparation"));
+    assert_eq!(read(142, "").1, DecodeStatus::Malformed);
 }
 
 #[test]

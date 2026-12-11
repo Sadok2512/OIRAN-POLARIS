@@ -36284,6 +36284,47 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.9 (lot 6 « erreurs et qualité », cœur OIRAN-POLARIS #14
+    /// 7623258915) — `5g-errors-quality` du générateur 0.7.15 (N2, graine 1,
+    /// 2 UE), importé par la vraie chaîne : aucun `UnknownNGAPProcedure` ;
+    /// Error Indication, NAS Non Delivery, PDU Session Resource Notify et
+    /// Secondary RAT Data Usage Report publiés sous leur nom, dans la session
+    /// de leur UE ; volumes du RAT secondaire (IE 142) égaux au manifeste.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn error_and_quality_messages_are_named_2_67_9() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-errors-quality");
+        let wanted = &expected["errors_quality"];
+        let ues = expected["ue_count"].as_u64().unwrap();
+        assert_eq!(dataset.session_ids.len() as u64, ues, "sessions: {:?}", dataset.session_ids);
+        let mut names: BTreeMap<String, u64> = BTreeMap::new();
+        let mut volumes = Vec::new();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            for event in flow.events.iter().filter(|event| event.protocol == "NGAP") {
+                *names.entry(event.message_name.clone()).or_default() += 1;
+                if event.message_name == "SecondaryRATDataUsageReport" {
+                    volumes.push(event.decoded_ie_tree.to_string());
+                }
+            }
+        }
+        assert_eq!(names.get("UnknownNGAPProcedure"), None, "{names:?}");
+        for (name, key) in [
+            ("ErrorIndication", "error_indication"),
+            ("NASNonDeliveryIndication", "nas_non_delivery"),
+            ("PDUSessionResourceNotify", "pdu_session_resource_notify"),
+            ("SecondaryRATDataUsageReport", "secondary_rat_reports"),
+        ] {
+            assert_eq!(names.get(name).copied(), wanted[key].as_u64(), "{name}: {names:?}");
+        }
+        let (ul, dl) = (wanted["usage_ul_octets_per_report"].as_u64().unwrap(), wanted["usage_dl_octets_per_report"].as_u64().unwrap());
+        assert_eq!(volumes.len() as u64, ues);
+        for value in &volumes {
+            assert!(value.contains(&format!("item_0_usage_ul_octets={ul},")), "{value}");
+            assert!(value.contains(&format!("item_0_usage_dl_octets={dl},")), "{value}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");

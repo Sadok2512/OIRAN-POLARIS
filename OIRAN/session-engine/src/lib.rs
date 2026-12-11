@@ -2490,7 +2490,10 @@ fn is_ledger_ie(protocol: &str, item: &Value) -> bool {
         // 0.5.51 (Analyzer 2.67.4, lot NGAP-2) — et les listes de la
         // modification de session PDU, lues par le registre : 54, 62, 63, 64,
         // 65 et 131.
-        "NGAP" => matches!(id, Some(54 | 55 | 58 | 62 | 63 | 64 | 65 | 71 | 72 | 74 | 75 | 79 | 131)),
+        // 0.5.54 (Analyzer 2.67.9, lot 6, cœur #14 7623258915) — et l'IE
+        // 142, volumes du RAT secondaire (EN-DC, NR-DC) du Secondary RAT Data
+        // Usage Report : sans elle, la publication les retirait.
+        "NGAP" => matches!(id, Some(54 | 55 | 58 | 62 | 63 | 64 | 65 | 71 | 72 | 74 | 75 | 79 | 131 | 142)),
         "S1AP" => matches!(id, Some(16 | 24 | 28 | 29 | 48)),
         "NAS-5GMM" | "NAS-5GS-MM" | "NAS-5GS" => item
             .get("value")

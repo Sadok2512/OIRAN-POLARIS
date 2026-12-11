@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.9 / decoder-ngap 0.15.0 / oiran-decode 0.18.6 / session-engine 0.5.54 — lot 6 « erreurs et qualité » : Error Indication, NAS Non Delivery, PDU Session Resource Notify, Secondary RAT Data Usage Report (cœur OIRAN-POLARIS #14 7623258915 ; audit 7618915318 point 6)
+
+- **decoder-ngap 0.15.0:** names for codes 9 `ErrorIndication`, 19 `NASNonDeliveryIndication`, 30 `PDUSessionResourceNotify`, 52 `SecondaryRATDataUsageReport` (TS 38.413 V17.4.0) — before `UnknownNGAPProcedure`. IE 66 `PDUSessionResourceNotifyList` read in exact APER by the `{ pDUSessionID, transfer }` walker (before: the setup-list walker, wrong shape); its transfer (notified / released QoS flows) is not read (declared open). IE 142 `PDUSessionResourceSecondaryRATUsageList` read in exact APER down to the volumes: RAT type, UL and DL octets of the PDU session (sum of the timed periods, 64-bit counters, `AperReader::read_large_constrained_whole`), number of QoS-flow reports. IE 143 `HandoverFlag` read.
+- **oiran-decode 0.18.6:** NAS Non Delivery, PDU Session Resource Notify and Secondary RAT Data Usage Report are initiated by the NG-RAN; Error Indication stays bidirectional. Direction test count `30 + 64` → `34 + 64` (adapted, declared).
+- **session-engine 0.5.54:** `is_ledger_ie` keeps NGAP IE 142, otherwise publication removed the volumes (measured by the guard).
+- **Generator 0.7.15** `5g-errors-quality` (fixture, seed 1, 2 UE; DL volume above 2^32). Guard `error_and_quality_messages_are_named_2_67_9`: one session per UE, no `UnknownNGAPProcedure`, each message published under its name, IE 142 volumes equal to the manifest. Unit test `errors_and_quality_messages_are_named_and_read_0_15_0` on pycrate vectors.
+- **Not in this lot (to be ordered):** KPIs on these messages (Error Indication count, NAS non-delivery rate, secondary-RAT volumes UL/DL by RAT). Code-only lot (7622408817). vtap lock updated.
+
 ## oiran-api 2.67.8 / session-engine 0.5.53 — N2 handover continuity: one 5G session per UE across an N2 handover; KPI NR-023 (cœur OIRAN-POLARIS #14 7623258915 ; found by the NGAP-5 guard, DEV 7623173227)
 
 - **Before (measured on `5g-handover-n2-full`, generator 0.7.13):** an N2 handover split the UE into two 5G contexts and two sessions — source (Required, Command, Uplink Status Transfer; attempt `handover-nr` Pending forever) and target (Request, Acknowledge, Downlink Status Transfer, Success, Notify; no attempt): 0 of 2 handovers counted successful, NR-010 in 5G only saw Xn.

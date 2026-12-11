@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-ngap"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "decoder-nas",
  "decoder-s1ap",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.18.5"
+version = "0.18.6"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",
