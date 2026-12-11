@@ -1847,6 +1847,18 @@ const NGAP_RAN_INITIATED: &[&str] = &[
     // Secondary RAT Data Usage Report sont émis par le NG-RAN (TS 38.413
     // §8.6.3, §8.2.4, §8.2.5) ; Error Indication reste des deux côtés.
     "NASNonDeliveryIndication", "PDUSessionResourceNotify", "SecondaryRATDataUsageReport",
+    // 0.18.7 (lot 7 « noms seuls ») — messages initiés par le NG-RAN parmi les
+    // codes nommés par decoder-ngap 0.16.0 (même partage que S1AP pour les
+    // équivalents : trace, rapports de localisation, PWS, transferts
+    // montants, relocation CP ; MBS : Distribution Setup/Release et Broadcast
+    // Session Release Required). Les autres sont initiés par l'AMF ;
+    // PrivateMessage reste des deux côtés.
+    "CellTrafficTrace", "LocationReportingFailureIndication", "LocationReport",
+    "PWSFailureIndication", "PWSRestartIndication", "TraceFailureIndication",
+    "UplinkNonUEAssociatedNRPPaTransport", "UplinkUEAssociatedNRPPaTransport", "UplinkRANConfigurationTransfer",
+    "UplinkRIMInformationTransfer", "RetrieveUEInformation", "RANCPRelocationIndication",
+    "UERadioCapabilityIDMappingRequest", "UplinkRANEarlyStatusTransfer",
+    "DistributionSetupRequest", "DistributionReleaseRequest", "BroadcastSessionReleaseRequired",
 ];
 /// 0.16.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7569798378) — TOUTES les
 /// procédures S1AP initiées par l'eNB (TS 36.413 §9.1), pas seulement 9.
@@ -2104,6 +2116,13 @@ mod tests {
             "UplinkRANStatusTransfer", "HandoverSuccess",
             // 0.18.6 (lot 6).
             "NASNonDeliveryIndication", "PDUSessionResourceNotify", "SecondaryRATDataUsageReport",
+            // 0.18.7 (lot 7).
+            "CellTrafficTrace", "LocationReportingFailureIndication", "LocationReport",
+            "PWSFailureIndication", "PWSRestartIndication", "TraceFailureIndication",
+            "UplinkNonUEAssociatedNRPPaTransport", "UplinkUEAssociatedNRPPaTransport", "UplinkRANConfigurationTransfer",
+            "UplinkRIMInformationTransfer", "RetrieveUEInformation", "RANCPRelocationIndication",
+            "UERadioCapabilityIDMappingRequest", "UplinkRANEarlyStatusTransfer",
+            "DistributionSetupRequest", "DistributionReleaseRequest", "BroadcastSessionReleaseRequired",
         ];
         const NGAP_CORE: &[&str] = &[
             "DownlinkNASTransport", "HandoverRequest", "InitialContextSetupRequest",
@@ -2118,6 +2137,15 @@ mod tests {
             "UEContextModificationRequest",
             // 0.18.5 (lot NGAP-5).
             "DownlinkRANStatusTransfer",
+            // 0.18.7 (lot 7).
+            "AMFStatusIndication", "DeactivateTrace", "TraceStart", "LocationReportingControl",
+            "DownlinkNonUEAssociatedNRPPaTransport", "DownlinkUEAssociatedNRPPaTransport",
+            "DownlinkRANConfigurationTransfer", "DownlinkRIMInformationTransfer", "DownlinkRANEarlyStatusTransfer",
+            "PWSCancelRequest", "WriteReplaceWarningRequest", "RerouteNASRequest", "UERadioCapabilityCheckRequest",
+            "UETNLABindingReleaseRequest", "UEInformationTransfer", "AMFCPRelocationIndication",
+            "ConnectionEstablishmentIndication", "BroadcastSessionSetupRequest", "BroadcastSessionModificationRequest",
+            "BroadcastSessionReleaseRequest", "MulticastSessionActivationRequest", "MulticastSessionDeactivationRequest",
+            "MulticastSessionUpdateRequest", "MulticastGroupPaging",
         ];
         const S1AP_RAN: &[&str] = &[
             "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired", "HandoverNotify",
@@ -2176,7 +2204,8 @@ mod tests {
         // 0.18.5 (lot NGAP-5) — 30 : + RAN Status Transfer (2), Handover Success.
         // 0.18.6 (lot 6) — 34 : + Error Indication (des deux côtés), NAS Non
         // Delivery, PDU Session Resource Notify, Secondary RAT Data Usage.
-        assert_eq!(checked, 34 + 64, "every initiating entry of both tables is checked");
+        // 0.18.7 (lot 7) — 76 : les 76 procédures de TS 38.413 V17.4.0.
+        assert_eq!(checked, 76 + 64, "every initiating entry of both tables is checked");
     }
 
     /// 0.16.0 (OIRAN 2.66.0) — deux côtés au port 38412 (ou 36412) : le rôle
