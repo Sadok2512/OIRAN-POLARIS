@@ -915,6 +915,44 @@ pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
         }
     }
 
+    // 0.5.47 (Analyzer 2.66.6-c, cœur OIRAN-POLARIS #14 7612625591 §3) — un
+    // message S11 sans F-TEID (DeleteSessionRequest) est désigné par son TEID
+    // d'en-tête : celui que le pair a annoncé comme F-TEID de contrôle dans
+    // la CreateSession du contexte (le SGW dans sa CreateSessionResponse pour
+    // une requête du MME). Propriétaire UNIQUE, sinon non rattaché. La
+    // réponse suit par la règle de transaction ci-dessous.
+    for event in lte.iter().copied().filter(|event| event.interface == "S11") {
+        if !event.identifier_values("f_teid").is_empty()
+            || !event.identifier_values("bearer_f_teid").is_empty()
+            || lte_contexts
+                .iter()
+                .any(|context| context.s11_events.iter().any(|owned| owned.event_id == event.event_id))
+        {
+            continue;
+        }
+        let Some(header) = event.first_identifier("gtpv2c_teid").and_then(normalized_lte_teid) else {
+            continue;
+        };
+        let owners = lte_contexts
+            .iter()
+            .enumerate()
+            .filter(|(_, context)| {
+                context.s11_events.iter().any(|owned| {
+                    owned.message_name.to_ascii_lowercase().replace(' ', "").contains("createsession")
+                        && owned
+                            .identifier_values("f_teid")
+                            .into_iter()
+                            .filter_map(normalized_lte_teid)
+                            .any(|teid| teid == header)
+                })
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if let [owner] = owners.as_slice() {
+            lte_contexts[*owner].s11_events.push(event);
+        }
+    }
+
     // 0.5.43 (Analyzer 2.66.3, cœur OIRAN-POLARIS #14 7585466302 §2) — the
     // S11 Create Session Request carries the MME control F-TEID only, never
     // the E-RAB TEID that owns its response: it stayed out of the LTE
@@ -2177,6 +2215,10 @@ fn compact_publication_event(event: &mut EventRecord) {
         "ebi",
         "bearer_ebi",
         "gtpv2c_sequence",
+        // 0.5.47 (Analyzer 2.66.6-c, cœur #14 7612625591 §3) — le TEID d'en-tête
+        // GTPv2-C (decoder-gtpv2c l'expose déjà) : il désigne la
+        // DeleteSessionRequest et la réponse d'une transaction sans F-TEID.
+        "gtpv2c_teid",
         "pfcp_sequence",
         "ran_ue_ngap_id",
         "amf_ue_ngap_id",
@@ -2369,6 +2411,8 @@ fn publication_semantic_key(event: &EventRecord) -> String {
         "sm_context_reference",
         "subscriber_pseudonym",
         "imsi_pseudonym",
+        // 0.5.47 (Analyzer 2.66.6-c) — voir `STABLE_IDENTIFIERS`.
+        "gtpv2c_teid",
     ];
     let identifiers = event
         .identifiers
@@ -2433,7 +2477,13 @@ fn publication_semantic_key(event: &EventRecord) -> String {
     // Reject, ou deux flux N6 d'un UE, ne partagent plus un représentant.
     let preserve_occurrence = protocol_is(event, "NGAP")
         || protocol_is_any(event, &["NAS-5GMM", "NAS-5GSM", "NAS-EPS-MM", "NAS-EPS-SM", "S1AP", "N6-FLOW"])
-        || (protocol_is(event, "GTPv2-C") && procedure.contains("createsession"))
+        // 0.5.47 (Analyzer 2.66.6-c, audit DEV 7612774557) — TOUT message
+        // GTPv2-C hors Echo est une procédure : ModifyBearerResponse,
+        // DeleteSessionRequest et DeleteSessionResponse ne portent pas de
+        // F-TEID ; avant, toutes celles d'une capture au même `ebi` se
+        // repliaient en un représentant, sans être comptées perdues. Les Echo
+        // (battements) restent repliés (coût mémoire, 2.11.12).
+        || (protocol_is(event, "GTPv2-C") && !procedure.starts_with("echo"))
         || (protocol_is(event, "PFCP") && procedure.contains("sessionestablishment"))
         || protocol_is(event, "SBI-HTTP2");
     let distinct_procedure_occurrence = preserve_occurrence

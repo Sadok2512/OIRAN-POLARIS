@@ -35431,6 +35431,46 @@ mod tests {
         }
     }
 
+    /// 2.66.6-c (cœur OIRAN-POLARIS #14 7612625591 §3 ; audit DEV 7612774557)
+    /// — les messages GTPv2-C sans F-TEID (`ModifyBearerResponse`,
+    /// `DeleteSessionRequest`, `DeleteSessionResponse`) ne se replient plus à
+    /// la publication et rejoignent leur session : sur les 3 scénarios 0.7.6,
+    /// leurs nombres publiés égalent `expected.gtpv2_messages` (avant : 1, 0,
+    /// 0), chaque `DeleteSession` est dans une session qui porte sa
+    /// `CreateSession`, et aucune session n'a plus de `DeleteSessionRequest`
+    /// que de `CreateSessionRequest`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gtpv2_transactions_without_f_teid_are_not_folded_2_66_6_c() {
+        for (scenario, sessions) in [("4g-mme-id-reuse", 20), ("4g-attach-ho-detach", 10), ("4g-x2-path-switch", 10)] {
+            let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3(scenario);
+            assert_eq!(dataset.session_ids.len() as u64, sessions, "{scenario}: sessions");
+            let mut published: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for session in &dataset.session_ids {
+                let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+                let count = |name: &str| flow.events.iter().filter(|event| event.message_name == name).count();
+                assert!(
+                    count("DeleteSessionRequest") <= count("CreateSessionRequest"),
+                    "{scenario} {session}: more DeleteSessionRequest than CreateSessionRequest"
+                );
+                if count("DeleteSessionRequest") + count("DeleteSessionResponse") > 0 {
+                    assert!(count("CreateSessionRequest") > 0, "{scenario} {session}: DeleteSession without its CreateSession");
+                }
+                for event in flow.events.iter().filter(|event| event.protocol.contains("GTP") && event.interface == "S11") {
+                    published.entry(event.message_name.clone()).or_default().insert(event.event_id.clone());
+                }
+            }
+            for name in ["ModifyBearerResponse", "DeleteSessionRequest", "DeleteSessionResponse"] {
+                let wanted = expected["gtpv2_messages"][name].as_u64().unwrap_or(0);
+                assert_eq!(
+                    published.get(name).map_or(0, BTreeSet::len) as u64,
+                    wanted,
+                    "{scenario}: {name} published"
+                );
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");

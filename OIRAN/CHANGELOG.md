@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.66.6-c / session-engine 0.5.47 — GTPv2-C transactions without F-TEID are no longer folded away at publication, and `DeleteSession` joins its UE (cœur OIRAN-POLARIS #14 7612625591 §3 ; audit DEV 7612774557)
+
+- Measured at `1289c39c` (generator 0.7.6 scenarios, real chain): `ModifyBearerResponse` 30 → 1, 20 → 1, 20 → 1 published; `DeleteSessionRequest` / `Response` 10 → 0 and 20 → 0 (+1 unmatched representative). These messages carry no F-TEID; the publication semantic key ignored both the GTPv2-C header TEID and the transaction sequence, so every one of them in a capture with the same `ebi` folded into a single representative — silently: the folded duplicates were neither published nor counted unmatched (`4g-x2-path-switch` was `COMPLETED` with 19 of 20 `ModifyBearerResponse` gone).
+- session-engine 0.5.47: every GTPv2-C message except Echo keeps its own occurrence in the semantic key (`preserve_occurrence`, as `CreateSession` since 2.66.3); Echo heartbeats stay folded (memory, 2.11.12). The header TEID `gtpv2c_teid` — already exposed by decoder-gtpv2c — is kept through the compaction (`STABLE_IDENTIFIERS`) and is part of the semantic key.
+- An S11 message without F-TEID (`DeleteSessionRequest`) joins the context whose `CreateSession` announced its header TEID as a control F-TEID; UNIQUE owner, otherwise not attached. Its response follows by the existing GTPv2-C transaction rule.
+- Measured after: events kept after deduplication = events read (326/326, 382/382, 176/176; before 279, 325, 157); `ModifyBearerResponse` 30 / 20 / 20, `DeleteSessionRequest` and `Response` 10 / 20 / 0 published, equal to each manifest; the three publications `COMPLETED`. Memory cost to watch at the lab (garde M): non-Echo GTPv2-C messages are no longer folded.
+- No decoder change (the header TEID was already exposed); vtap lock unchanged.
+- Guard: `gtpv2_transactions_without_f_teid_are_not_folded_2_66_6_c` (published counts equal `expected.gtpv2_messages`, every `DeleteSession` in a session holding its `CreateSession`, never more `DeleteSessionRequest` than `CreateSessionRequest`; sessions 20 / 10 / 10).
+
 ## oiran-api 2.66.6-b / decoder-s1ap 0.7.2 / oiran-decode 0.16.3 / session-engine 0.5.46 — the release command and the post-handover Modify Bearer join their LTE session (cœur OIRAN-POLARIS #14 7610825909 ; retraction DEV 7611637099 ; S11 diagnosis DEV 7611692991)
 
 - decoder-s1ap 0.7.2 decodes IE 99 `UE-S1AP-IDs` (TS 36.413 §9.2.3.18), carried by `UEContextReleaseCommand`: the pair gives `mme_ue_s1ap_id` and `enb_ue_s1ap_id`, the `mME-UE-S1AP-ID` choice gives `mme_ue_s1ap_id`, each integer in the same form as IE 0 and 8 (the APER length octet and the integer octets, folded) so identifiers compare across messages. Before, IE 99 was named but not decoded: the command carried no S1AP identifier and, since 2.66.6, joined no session.
