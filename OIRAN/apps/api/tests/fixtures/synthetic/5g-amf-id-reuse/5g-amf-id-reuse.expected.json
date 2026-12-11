@@ -1,0 +1,122 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": 4,
+    "causes": [
+      {
+        "count": 4,
+        "domain": "NGAP",
+        "kind": "radioNetwork",
+        "value": "user-inactivity"
+      }
+    ],
+    "gtpu_packets": 0,
+    "gtpv2_messages": {},
+    "handover_count": {
+      "n2": 0,
+      "xn": 0
+    },
+    "n6": {},
+    "nas_messages": {
+      "DL NAS Transport": 4,
+      "PDU Session Establishment Accept": 4,
+      "PDU Session Establishment Request": 4,
+      "Registration Accept": 4,
+      "Registration Complete": 4,
+      "Registration Request": 4,
+      "UL NAS Transport": 4
+    },
+    "ngap_messages": {
+      "InitialContextSetupRequest": 4,
+      "InitialContextSetupResponse": 4,
+      "InitialUEMessage": 4,
+      "NGSetupRequest": 2,
+      "NGSetupResponse": 2,
+      "PDUSessionResourceSetupRequest": 4,
+      "PDUSessionResourceSetupResponse": 4,
+      "UEContextReleaseCommand": 2,
+      "UEContextReleaseComplete": 2,
+      "UEContextReleaseRequest": 2,
+      "UplinkNASTransport": 8
+    },
+    "pfcp_messages": {},
+    "procedure_groups": {
+      "Background / Lifecycle": [
+        "UEContextReleaseCommand",
+        "UEContextReleaseComplete",
+        "UEContextReleaseRequest"
+      ],
+      "PDU Session Resource Setup": [
+        "PDUSessionResourceSetupRequest",
+        "PDUSessionResourceSetupResponse"
+      ],
+      "UE Registration and Context": [
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse",
+        "InitialUEMessage",
+        "NGSetupRequest",
+        "NGSetupResponse",
+        "UplinkNASTransport"
+      ]
+    },
+    "procedures": {
+      "pdu_session_establishment": 4,
+      "registration": 4,
+      "ue_context_release": 2
+    },
+    "results": {
+      "failure": 0,
+      "success": 4
+    },
+    "reused_amf_ue_ngap_ids": 2,
+    "s1ap_messages": {},
+    "setup_ms": {
+      "pdu_setup_ms": 120,
+      "registration_setup_ms": 40
+    },
+    "sip_messages": {},
+    "ue_count": 4
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "N2"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:23.490000Z",
+      "packet_count": 38,
+      "path": "N2.pcap",
+      "sha256": "26e300e8713e081e3e7a6be662bd8fbec8434514e8f4d42b4a12f5e27705aaac",
+      "size_bytes": 5404
+    }
+  ],
+  "generator_version": "0.7.14",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "none (security header 0, null integrity)",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": null,
+    "mean_pdu_setup_ms": 120,
+    "mean_registration_setup_ms": 40,
+    "n6_dl_bytes": 0,
+    "n6_ul_bytes": 0,
+    "pdu_session_success_rate": 1.0,
+    "registration_success_rate": 1.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "5g-amf-id-reuse",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "5G_SA"
+}

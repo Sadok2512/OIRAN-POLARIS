@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.8 / session-engine 0.5.53 — N2 handover continuity: one 5G session per UE across an N2 handover; KPI NR-023 (cœur OIRAN-POLARIS #14 7623258915 ; found by the NGAP-5 guard, DEV 7623173227)
+
+- **Before (measured on `5g-handover-n2-full`, generator 0.7.13):** an N2 handover split the UE into two 5G contexts and two sessions — source (Required, Command, Uplink Status Transfer; attempt `handover-nr` Pending forever) and target (Request, Acknowledge, Downlink Status Transfer, Success, Notify; no attempt): 0 of 2 handovers counted successful, NR-010 in 5G only saw Xn.
+- **session-engine 0.5.53 (`merge_n2_handover_contexts`), same rule as 2.66.6 in LTE:** the target context is linked to its source ONLY by the sequence, in canonical order `(capture_id, seq)`: the source carries `HandoverRequired` (AMF-UE-NGAP-ID X), the target carries later `HandoverRequest` with X, then `HandoverNotify`; the source is still open at the `HandoverRequired` (no `UEContextRelease*` before); the source is UNIQUE among the groups already linked (union-find), otherwise no merge. Never by the AMF-UE-NGAP-ID alone. The linked contexts are merged into the source (events, bounds); their PDU events then form one session.
+- **KPI NR-023 `NR_HO_T`** (`kpi.handover.nr.setup_ms`): mean Required (or PathSwitchRequest) → Notify (or Acknowledge) of the successful NR handovers, ms; doc `kpi.md` 6.5.23. Catalog counts adapted (declared): 109 → 110 rows, NR 22 → 23, computed 91 → 92.
+- **Generator 0.7.14:** `5g-handover-n2` and `5g-handover-n2-full` manifests give `analyzer_sessions = UE` (no pcap changes); new scenario `5g-amf-id-reuse` (an AMF-UE-NGAP-ID reused after release on another gNB, without handover).
+- **Guards:** `n2_handover_keeps_one_session_per_ue_2_67_8` (2 sessions for 2 UE, each with Required, Request, Notify and one successful `handover-nr`; NR-010 2 / 2 and NR-023 = 55 ms over 2 samples through the real router), `reused_amf_id_without_handover_keeps_its_sessions_2_67_8` (4 sessions for 4 subscribers).
+
 ## oiran-api 2.67.7 / decoder-ngap 0.14.0 / oiran-decode 0.18.5 — lot NGAP-5 (a): full N2 handover messages named (cœur OIRAN-POLARIS #14 7622803491 ; option (a) 7623258915)
 
 - **decoder-ngap 0.14.0:** names for codes 7 `DownlinkRANStatusTransfer`, 49 `UplinkRANStatusTransfer`, 61 `HandoverSuccess` (TS 38.413 V17.4.0 §8.4) — before `UnknownNGAPProcedure`. IE 84 `RANStatusTransfer-TransparentContainer` named; its DRB count is read, the PDCP counters of each DRB are not (`Partial`, declared open).

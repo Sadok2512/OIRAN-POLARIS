@@ -478,6 +478,113 @@ struct LteContext<'a> {
 /// handover, ne fusionne rien (`4g-mme-id-reuse`). La session fusionnée garde
 /// l'`enb` (donc le `session_id`) de la source ; events S1 et TEID E-RAB sont
 /// unis.
+/// 0.5.53 (Analyzer 2.67.8, cœur OIRAN-POLARIS #14 7623258915) — relie le
+/// contexte 5G cible d'un handover N2 à son contexte source, puis les fond.
+/// Lien SEULEMENT par la suite, en ordre canonique `(capture_id, seq)` :
+/// la source porte `HandoverRequired` (son AMF-UE-NGAP-ID vaut X) ; la cible
+/// porte, après lui, `HandoverRequest` avec l'AMF-UE-NGAP-ID X, puis
+/// `HandoverNotify`. La source est encore ouverte au `HandoverRequired` (aucun
+/// `UEContextRelease*` avant) et UNIQUE au sens des groupes déjà reliés
+/// (union-find) ; sinon aucune fusion. Jamais par l'AMF-UE-NGAP-ID seul : un
+/// identifiant réutilisé sans cette suite ne relie rien.
+fn merge_n2_handover_contexts(
+    contexts: &mut Vec<DiscoveredUeContext>,
+    event_context: &mut BTreeMap<String, String>,
+    event_by_id: &BTreeMap<String, &EventRecord>,
+) {
+    let events_of = |context: &DiscoveredUeContext| -> Vec<&EventRecord> {
+        let mut events: Vec<&EventRecord> = context
+            .event_ids
+            .iter()
+            .filter_map(|id| event_by_id.get(id).copied())
+            .filter(|event| protocol_is(event, "NGAP"))
+            .collect();
+        events.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+        events
+    };
+    let per_context: Vec<Vec<&EventRecord>> = contexts.iter().map(events_of).collect();
+    fn first<'e>(events: &[&'e EventRecord], name: &str) -> Option<&'e EventRecord> {
+        events.iter().find(|event| event.message_name == name).copied()
+    }
+    // (instant du Notify, cible, sources candidates)
+    let mut links = Vec::new();
+    for (target, events) in per_context.iter().enumerate() {
+        let (Some(request), Some(notify)) = (first(events, "HandoverRequest"), first(events, "HandoverNotify")) else {
+            continue;
+        };
+        let Some(amf) = request.first_identifier("amf_ue_ngap_id") else {
+            continue;
+        };
+        if canonical_sort_key(notify) < canonical_sort_key(request) {
+            continue;
+        }
+        let candidates: Vec<usize> = per_context
+            .iter()
+            .enumerate()
+            .filter(|(index, source)| {
+                *index != target
+                    && source.iter().any(|required| {
+                        required.message_name == "HandoverRequired"
+                            && required.first_identifier("amf_ue_ngap_id") == Some(amf)
+                            && canonical_sort_key(required) < canonical_sort_key(request)
+                            && !source.iter().any(|release| {
+                                release.message_name.starts_with("UEContextRelease")
+                                    && canonical_sort_key(release) < canonical_sort_key(required)
+                            })
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        links.push((canonical_sort_key(notify), target, candidates));
+    }
+    links.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut parent: Vec<usize> = (0..contexts.len()).collect();
+    fn root(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+    for (_, target, candidates) in links {
+        let target_root = root(&mut parent, target);
+        let mut groups: Vec<usize> = candidates
+            .into_iter()
+            .map(|index| root(&mut parent, index))
+            .filter(|group| *group != target_root)
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+        if let [source_root] = groups.as_slice() {
+            parent[target_root] = *source_root;
+        }
+    }
+    // Fusion : chaque contexte rejoint la racine de son groupe (la source).
+    let roots: Vec<usize> = (0..contexts.len()).map(|index| root(&mut parent, index)).collect();
+    let ids: Vec<String> = contexts.iter().map(|context| context.context_id.clone()).collect();
+    for index in 0..contexts.len() {
+        let group = roots[index];
+        if group == index {
+            continue;
+        }
+        let moved = std::mem::take(&mut contexts[index].event_ids);
+        let (first, last) = (contexts[index].first_timestamp_ns, contexts[index].last_timestamp_ns);
+        for event_id in &moved {
+            event_context.insert(event_id.clone(), ids[group].clone());
+        }
+        let source = &mut contexts[group];
+        source.event_ids.extend(moved);
+        source.first_timestamp_ns = source.first_timestamp_ns.min(first);
+        source.last_timestamp_ns = source.last_timestamp_ns.max(last);
+    }
+    let mut index = 0;
+    contexts.retain(|_| {
+        let keep = roots[index] == index;
+        index += 1;
+        keep
+    });
+}
+
 fn merge_lte_handover_contexts<'a>(
     contexts: Vec<LteContext<'a>>,
     lte: &[&'a EventRecord],
@@ -3324,6 +3431,11 @@ pub fn discover_sessions_with_progress(
             }
         }
     }
+    // 0.5.53 (Analyzer 2.67.8, lot « continuité HO N2 », cœur OIRAN-POLARIS
+    // #14 7623258915) — un handover N2 coupe l'UE en deux contextes 5G
+    // (source et cible, autre association SCTP, autre RAN-UE-NGAP-ID). Même
+    // règle que la 2.66.6 en LTE (`merge_lte_handover_contexts`).
+    merge_n2_handover_contexts(&mut contexts, &mut event_context, &event_by_id);
     let mut pdu_sessions = Vec::new();
     // 0.5.48 (Analyzer 2.67.1, lot B1 — cœur OIRAN-POLARIS #14 7615289108,
     // audit DEV 7615119069) : un contexte UE 5G SANS aucune PDU devient une

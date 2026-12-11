@@ -46,6 +46,8 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.call.setup_success_ratio",
     "kpi.registration.setup_ms",
     "kpi.pdu.setup_ms",
+    // 2.67.8 (continuité HO N2) — temps de handover NR (NR-023).
+    "kpi.handover.nr.setup_ms",
     "kpi.call.setup_ms",
     // 2.44.0 (catalogue KPI POLARIS) — servis par leur code (`kpi_catalog`).
     "kpi.sessions.success_ratio",
@@ -724,6 +726,7 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
         }
         "kpi.registration.setup_ms"
         | "kpi.pdu.setup_ms"
+        | "kpi.handover.nr.setup_ms"
         | "kpi.call.setup_ms"
         | "kpi.attach.setup_ms" => ProcedureKpi {
             mode: Mode::MeanSetupMs,
@@ -738,6 +741,8 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             proof_messages: match kpi {
                 "kpi.registration.setup_ms" => &["Registration Request"],
                 "kpi.pdu.setup_ms" => &["PDUSessionResourceSetupRequest"],
+                // 2.67.8 — Required (ou PathSwitchRequest) → Notify (ou Acknowledge).
+                "kpi.handover.nr.setup_ms" => &["HandoverRequired", "PathSwitchRequest"],
                 "kpi.attach.setup_ms" => &["Attach Request"],
                 _ => &["INVITE"],
             },
@@ -838,7 +843,7 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
         "kpi.pfcp.modification.success_ratio" => kind == ProcedureKind::PfcpModification,
         "kpi.ims.registration.success_ratio" => kind == ProcedureKind::ImsRegistration,
         "kpi.handover.lte.success_ratio" => kind == ProcedureKind::HandoverLte,
-        "kpi.handover.nr.success_ratio" => kind == ProcedureKind::HandoverNr,
+        "kpi.handover.nr.success_ratio" | "kpi.handover.nr.setup_ms" => kind == ProcedureKind::HandoverNr,
         _ => false,
     }
 }

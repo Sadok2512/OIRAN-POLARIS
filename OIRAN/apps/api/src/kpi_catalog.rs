@@ -175,6 +175,8 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("NR-020", "NR_UE_CTX_MOD_SR", "Taux de succès UE Context Modification", "UEContextModificationResponse / UEContextModificationRequest fermées", "UEContextModificationRequest fermées en succès (UEContextModificationResponse)", Some("UEContextModificationRequest fermées (UEContextModificationResponse ou UEContextModificationFailure)"), "TS 38.413 V17.4.0 §8.3.4", Computed("kpi.ue_context.modification.success_ratio"), Some("une requête sans réponse dans la session reste en attente, hors du taux")),
             kpi("NR-021", "NR_UE_CTX_SUSPEND_SR", "Taux de succès UE Context Suspend", "UEContextSuspendResponse / UEContextSuspendRequest fermées", "UEContextSuspendRequest fermées en succès (UEContextSuspendResponse)", Some("UEContextSuspendRequest fermées (UEContextSuspendResponse ou UEContextSuspendFailure)"), "TS 38.413 V17.4.0 §8.3.7", Computed("kpi.ue_context.suspend.success_ratio"), Some("une requête sans réponse dans la session reste en attente, hors du taux")),
             kpi("NR-022", "NR_UE_CTX_RESUME_SR", "Taux de succès UE Context Resume", "UEContextResumeResponse / UEContextResumeRequest fermées", "UEContextResumeRequest fermées en succès (UEContextResumeResponse)", Some("UEContextResumeRequest fermées (UEContextResumeResponse ou UEContextResumeFailure)"), "TS 38.413 V17.4.0 §8.3.6", Computed("kpi.ue_context.resume.success_ratio"), Some("une requête sans réponse dans la session reste en attente, hors du taux")),
+            // 2.67.8 (continuité HO N2, cœur OIRAN-POLARIS #14 7623258915).
+            kpi("NR-023", "NR_HO_T", "Temps de handover NR", "HandoverRequired (ou PathSwitchRequest) → HandoverNotify (ou Acknowledge), ms", "Σ (fin − début) des handovers réussis", Some("handovers NR réussis"), "TS 38.413 V17.4.0 §8.4", Computed("kpi.handover.nr.setup_ms"), Some("handovers réussis seulement ; N2 : Required → Notify ; Xn : PathSwitchRequest → Acknowledge")),
             kpi("NR-016", "NR_DATA_DROP_RATE", "Data Drop Rate NR", "Sessions PDU (data, hors IMS) libérées en classe anormale / (normales + anormales)", "PDU sessions libérées en classe anormale (radio + réseau)", Some("PDU sessions libérées en classe normale ou anormale"), KPI_NR, Computed("kpi.release.nr.data.drop_ratio"), Some("PDU session IMS = un flux QoS demandé en 5QI 1, 2 ou 5 (IE 74 ou 71), exclue ; une Release Command retire un ID établi arbitraire")),
         ],
     },
@@ -377,7 +379,8 @@ mod tests {
                 // 2.67.4 (lot NGAP-2) — 16 → 18 : NR-017, NR-018.
                 // 2.67.5 (lot Paging) — 18 → 19 : NR-019.
                 // 2.67.6 (lot NGAP-3) — 19 → 22 : NR-020 à NR-022.
-                ("NR", 22),
+                // 2.67.8 — 22 → 23 : NR-023.
+                ("NR", 23),
                 ("VOX", 14),
                 ("APP", 10),
                 ("TRP", 14),
@@ -411,7 +414,8 @@ mod tests {
         // 2.67.4 (lot NGAP-2) — 85 → 87 : NR-017 et NR-018 (modification PDU).
         // 2.67.5 (lot Paging) — 87 → 88 : NR-019.
         // 2.67.6 (lot NGAP-3) — 88 → 91 : NR-020 à NR-022.
-        assert_eq!(counts["computed"], 91);
+        // 2.67.8 — 91 → 92 : NR-023.
+        assert_eq!(counts["computed"], 92);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);
         assert_eq!(counts["not_computed"], 4);

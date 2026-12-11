@@ -474,6 +474,7 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 | [NR-020](#nr-ue-ctx-mod-sr) | Taux de succès UE Context Modification | calculé |
 | [NR-021](#nr-ue-ctx-suspend-sr) | Taux de succès UE Context Suspend | calculé |
 | [NR-022](#nr-ue-ctx-resume-sr) | Taux de succès UE Context Resume | calculé |
+| [NR-023](#nr-ho-t) | Temps de handover NR | calculé |
 
 <a id="nr-total-sessions"></a>
 ### 6.5.1 NR-001 · Sessions NR totales
@@ -716,6 +717,17 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 - **Référence 3GPP :** TS 38.413 V17.4.0 §8.3.6
 
 *Source : `kpi_catalog.rs:177`*
+
+<a id="nr-ho-t"></a>
+### 6.5.23 NR-023 · Temps de handover NR
+
+- **Définition :** HandoverRequired (ou PathSwitchRequest) → HandoverNotify (ou Acknowledge), ms
+- **Calcul :** moyenne de (fin − début) des handovers NR réussis, en ms. État : **calculé**, code `NR_HO_T`.
+- **Exemple :** deux handovers de 50 et 60 ms donnent 55 ms.
+- **Limites :** handovers réussis seulement ; N2 : Required → Notify ; Xn : PathSwitchRequest → Acknowledge.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.4
+
+*Source : `kpi_catalog.rs:179`*
 
 ## 6.6 VOX — Voix & IMS
 
