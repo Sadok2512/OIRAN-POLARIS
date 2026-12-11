@@ -1,5 +1,11 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.17 — `4g-endc-sgnb` : EN-DC, ajout du SgNB sur X2-C (lot X2-2 de l'Analyzer 2.67.13 ; cœur OIRAN-POLARIS #14 7628065279)
+
+- `synthpcap/x2ap.py` : SgNB Addition Request (IE 111, 248, 203 `SgNBSecurityKey` nulle fictive, 204, 205 en PDCP au SgNB avec `s1-UL-GTPtunnelEndpoint` ou en PDCP au MeNB, 206, 279 ; variante `full` avec tous les champs optionnels de la branche), Acknowledge, Reject, Reconfiguration Complete, Release Request et Acknowledge.
+- Scénario `4g-endc-sgnb` (module `synthpcap/endc_sgnb.py`) : attach sur le MeNB ; UE pairs : ajout en PDCP au SgNB (TEID S1-U montant du SGW), Acknowledge, Reconfiguration Complete, puis Release ; UE impairs : ajout en PDCP au MeNB et Reject, hors session. **MeNB et SgNB UE X2AP ID réutilisés.** Fichiers `X2.pcap`, `S1-MME.pcap`, `S11.pcap`.
+- **Aucun pcap existant ne change.** Garde `EndcSgnb`.
+
 ## 0.7.16 — `4g-handover-x2ap` : handover X2 vu sur X2-C (lot X2-1 de l'Analyzer ; cœur OIRAN-POLARIS #14 7626289512)
 
 - Module `synthpcap/x2ap.py` (TS 36.423 V17.4.0, pycrate `X2AP`) : HandoverRequest (IE 10, 5, 11, 23, 14 `UE-ContextInformation` avec `mME-UE-S1AP-ID` et une clé KeNB* nulle fictive, 15), HandoverRequestAcknowledge, HandoverPreparationFailure, SNStatusTransfer, UEContextRelease.

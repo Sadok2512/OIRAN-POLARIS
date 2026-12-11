@@ -1067,6 +1067,18 @@ class HandoverX2ap(unittest.TestCase):
         self.assertEqual(x2.get('HandoverRequestAcknowledge', 0), prep['success'])
         self.assertEqual(x2.get('HandoverPreparationFailure', 0), prep['failure'])
 
+class EndcSgnb(unittest.TestCase):
+    """0.7.17 — `4g-endc-sgnb` (cœur 7628065279, lot X2-2 de l'Analyzer)."""
+
+    def test_sgnb_addition_with_and_without_s1_key(self):
+        pcaps, doc = _generated('4g-endc-sgnb')
+        for interface in ('X2', 'S1-MME', 'S11'):
+            self.assertEqual(check.check_pcap(pcaps[interface], interface), [], interface)
+        endc = doc['expected']['endc_sgnb']
+        self.assertEqual(endc['addition']['success'] + endc['addition']['failure'], UES)
+        self.assertEqual(doc['expected']['x2ap_messages']['SgNBAdditionRequest'], UES)
+        self.assertEqual(len(endc['x2ap_messages_in_session']), endc['addition']['success'])
+
 
 if __name__ == '__main__':
     unittest.main()

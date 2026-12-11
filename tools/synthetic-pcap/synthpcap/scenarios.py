@@ -850,3 +850,8 @@ SCENARIOS['5g-errors-quality'] = errors_quality
 from .handover_x2ap import handover_x2ap  # noqa: E402
 
 SCENARIOS['4g-handover-x2ap'] = handover_x2ap
+
+# 0.7.17 — EN-DC, ajout du SgNB sur X2-C (module `endc_sgnb`).
+from .endc_sgnb import endc_sgnb  # noqa: E402
+
+SCENARIOS['4g-endc-sgnb'] = endc_sgnb

@@ -112,3 +112,102 @@ def ue_context_release(old_x2_id, new_x2_id) -> bytes:
         _ie(10, 'reject', 'UE-X2AP-ID', old_x2_id),
         _ie(9, 'reject', 'UE-X2AP-ID', new_x2_id),
     ], 'ignore'))
+
+
+# 0.7.17 — EN-DC (lot X2-2 de l'Analyzer, cœur OIRAN-POLARIS #14 7628065279) :
+# ajout, reconfiguration et libération du SgNB (TS 36.423 V17.4.0 §8.7.4 à
+# §8.7.10). Clé S-KgNB nulle (fictive, jamais lue par l'Analyzer).
+def _arp() -> dict:
+    return {'priorityLevel': 8, 'pre-emptionCapability': 'shall-not-trigger-pre-emption',
+            'pre-emptionVulnerability': 'not-pre-emptable'}
+
+
+def _gbr() -> dict:
+    return {'e-RAB-MaximumBitrateDL': 10_000_000, 'e-RAB-MaximumBitrateUL': 5_000_000,
+            'e-RAB-GuaranteedBitrateDL': 1_000_000, 'e-RAB-GuaranteedBitrateUL': 500_000}
+
+
+def sgnb_addition_request(menb_id, ebi, qci, pdcp_at_sgnb: bool, sgw_ip, ul_teid, menb_ip, menb_teid,
+                          eci, full: bool = False) -> bytes:
+    """MeNB -> en-gNB, code 27. PDCP au SgNB : la branche `sgNBPDCPpresent`
+    porte `s1-UL-GTPtunnelEndpoint` (TEID S1-U montant du SGW) ; PDCP au
+    MeNB : `sgNBPDCPnotpresent`, sans aucune clé S1. `full` : tous les
+    champs optionnels de la branche (garde du décodeur)."""
+    if pdcp_at_sgnb:
+        present = {'full-E-RAB-Level-QoS-Parameters': {'qCI': qci, 'allocationAndRetentionPriority': _arp()},
+                   's1-UL-GTPtunnelEndpoint': _tunnel(sgw_ip, ul_teid)}
+        if full:
+            present['full-E-RAB-Level-QoS-Parameters']['gbrQosInformation'] = _gbr()
+            present['max-MCG-admit-E-RAB-Level-QoS-Parameters'] = _gbr()
+            present['dL-Forwarding'] = 'dL-forwardingProposed'
+            present['meNB-DL-GTP-TEIDatMCG'] = _tunnel(menb_ip, menb_teid)
+        config = ('sgNBPDCPpresent', present)
+        resources = {'pDCPatSgNB': 'present', 'mCGresources': 'not-present', 'sCGresources': 'present'}
+    else:
+        config = ('sgNBPDCPnotpresent', {
+            'requested-SCG-E-RAB-Level-QoS-Parameters': {'qCI': qci, 'allocationAndRetentionPriority': _arp()},
+            'meNB-UL-GTP-TEIDatPDCP': _tunnel(menb_ip, menb_teid), 'rlc-Mode': 'rlc-am'})
+        resources = {'pDCPatSgNB': 'not-present', 'mCGresources': 'present', 'sCGresources': 'present'}
+    item = {'e-RAB-ID': ebi, 'drb-ID': 1, 'en-DC-ResourceConfiguration': resources, 'resource-configuration': config}
+    return encode_pdu(_initiating(27, 'SgNBAdditionRequest', [
+        _ie(111, 'reject', 'UE-X2AP-ID', menb_id),
+        _ie(248, 'reject', 'NRUESecurityCapabilities', {'nRencryptionAlgorithms': (0, 16),
+                                                        'nRintegrityProtectionAlgorithms': (0, 16)}),
+        _ie(203, 'reject', 'SgNBSecurityKey', (0, 256)),
+        _ie(204, 'reject', 'UEAggregateMaximumBitRate', {'uEaggregateMaximumBitRateDownlink': 100_000_000,
+                                                         'uEaggregateMaximumBitRateUplink': 50_000_000}),
+        _ie(205, 'reject', 'E-RABs-ToBeAdded-SgNBAddReqList', [{'id': 209, 'criticality': 'reject', 'value': (
+            'E-RABs-ToBeAdded-SgNBAddReq-Item', item)}]),
+        _ie(206, 'reject', 'MeNBtoSgNBContainer', b'\x00'),
+        _ie(279, 'reject', 'ECGI', _ecgi(eci)),
+    ]))
+
+
+def sgnb_addition_request_acknowledge(menb_id, sgnb_id, ebi, gnb_ip, dl_teid) -> bytes:
+    """en-gNB -> MeNB, code 27 (succès)."""
+    item = {'e-RAB-ID': ebi, 'en-DC-ResourceConfiguration': {
+        'pDCPatSgNB': 'present', 'mCGresources': 'not-present', 'sCGresources': 'present'},
+        'resource-configuration': ('sgNBPDCPpresent', {
+            's1-DL-GTPtunnelEndpoint': _tunnel(gnb_ip, dl_teid)})}
+    return encode_pdu(_successful(27, 'SgNBAdditionRequestAcknowledge', [
+        _ie(111, 'ignore', 'UE-X2AP-ID', menb_id),
+        _ie(207, 'ignore', 'SgNB-UE-X2AP-ID', sgnb_id),
+        _ie(210, 'ignore', 'E-RABs-Admitted-ToBeAdded-SgNBAddReqAckList', [{'id': 213, 'criticality': 'ignore',
+                                                                            'value': ('E-RABs-Admitted-ToBeAdded-SgNBAddReqAck-Item', item)}]),
+        _ie(211, 'reject', 'SgNBtoMeNBContainer', b'\x00'),
+    ]))
+
+
+def sgnb_addition_request_reject(menb_id, cause) -> bytes:
+    """en-gNB -> MeNB, code 27 (échec)."""
+    return encode_pdu(_unsuccessful(27, 'SgNBAdditionRequestReject', [
+        _ie(111, 'ignore', 'UE-X2AP-ID', menb_id),
+        _ie(5, 'ignore', 'Cause', cause),
+    ]))
+
+
+def sgnb_reconfiguration_complete(menb_id, sgnb_id) -> bytes:
+    """MeNB -> en-gNB, code 28."""
+    return encode_pdu(_initiating(28, 'SgNBReconfigurationComplete', [
+        _ie(111, 'reject', 'UE-X2AP-ID', menb_id),
+        _ie(207, 'reject', 'SgNB-UE-X2AP-ID', sgnb_id),
+        _ie(214, 'ignore', 'ResponseInformationSgNBReconfComp',
+            ('success-SgNBReconfComp', {'meNBtoSgNBContainer': b'\x00'})),
+    ], 'ignore'))
+
+
+def sgnb_release_request(menb_id, sgnb_id, cause) -> bytes:
+    """MeNB -> en-gNB, code 31."""
+    return encode_pdu(_initiating(31, 'SgNBReleaseRequest', [
+        _ie(111, 'reject', 'UE-X2AP-ID', menb_id),
+        _ie(207, 'reject', 'SgNB-UE-X2AP-ID', sgnb_id),
+        _ie(5, 'ignore', 'Cause', cause),
+    ]))
+
+
+def sgnb_release_request_acknowledge(menb_id, sgnb_id) -> bytes:
+    """en-gNB -> MeNB, code 31 (succès)."""
+    return encode_pdu(_successful(31, 'SgNBReleaseRequestAcknowledge', [
+        _ie(111, 'ignore', 'UE-X2AP-ID', menb_id),
+        _ie(207, 'ignore', 'SgNB-UE-X2AP-ID', sgnb_id),
+    ]))
