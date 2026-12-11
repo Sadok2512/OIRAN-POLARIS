@@ -36384,6 +36384,66 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.12 (lot X2-1, cœur OIRAN-POLARIS #14 7626289512) —
+    /// `4g-handover-x2ap` du générateur 0.7.16 (X2 + S1-MME + S11, graine 1,
+    /// 2 UE), importé par la vraie chaîne : UNE session LTE par UE de bout en
+    /// bout ; les messages X2AP de chaque session sont ceux de SON UE (les
+    /// Old/New eNB UE X2AP ID sont réutilisés d'un UE à l'autre : seul le
+    /// `mME-UE-S1AP-ID` du HandoverRequest et l'ordre les séparent) ; aucun
+    /// `UnknownX2APProcedure` ; l'IE 14 (KeNB*) est publiée retenue ; par le
+    /// vrai routeur, LTE-014 = préparations acceptées / fermées du manifeste.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn x2_handover_joins_the_lte_session_of_its_ue_2_67_12() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("4g-handover-x2ap");
+        let ues = expected["ue_count"].as_u64().unwrap();
+        let wanted = &expected["handover_x2ap"];
+        assert_eq!(dataset.session_ids.len() as u64, ues, "sessions: {:?}", dataset.session_ids);
+        let mut lists: Vec<Vec<String>> = Vec::new();
+        let mut index = session_filters::SessionFilterIndex::empty();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            let x2: Vec<_> = flow.events.iter().filter(|event| event.protocol == "X2AP").collect();
+            for event in &x2 {
+                assert_ne!(event.message_name, "UnknownX2APProcedure");
+                let tree = event.decoded_ie_tree.to_string();
+                if event.message_name == "HandoverRequest" {
+                    // KeNB* : l'IE 14, si elle est publiée, l'est retenue.
+                    if let Some(context) = event.decoded_ie_tree.as_array().unwrap().iter().find(|ie| ie["id"] == 14) {
+                        assert_eq!(context["value"], event_schema::KEY_MATERIAL_WITHHELD_IE_VALUE, "{tree}");
+                        assert!(context["raw_sha256"].is_null(), "{tree}");
+                    }
+                }
+            }
+            assert!(flow.events.iter().any(|event| event.protocol == "S1AP"), "{session}");
+            lists.push(x2.iter().map(|event| event.message_name.clone()).collect());
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        let mut wanted_lists: Vec<Vec<String>> = wanted["x2ap_messages_per_ue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|list| list.as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()).collect())
+            .collect();
+        lists.sort();
+        wanted_lists.sort();
+        assert_eq!(lists, wanted_lists);
+        *state.inner.session_filter_index.write().unwrap() = index;
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        let response = router(state.clone(), None)
+            .oneshot(req(&format!("/api/v1/kpi/series?kpi=LTE_X2_HO_PREP_SR&from={from}&to={to}&granularity=1d"), false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let point = json_body(response).await["data"]["points"][0].clone();
+        let (success, failure) = (
+            wanted["preparation"]["success"].as_u64().unwrap(),
+            wanted["preparation"]["failure"].as_u64().unwrap(),
+        );
+        assert_eq!((point["numerator"].as_u64(), point["denominator"].as_u64()), (Some(success), Some(success + failure)), "{point}");
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");

@@ -1,0 +1,189 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": 2,
+    "causes": [
+      {
+        "count": 2,
+        "domain": "S1AP",
+        "kind": "nas",
+        "value": "detach"
+      }
+    ],
+    "gtpu_packets": 0,
+    "gtpv2_messages": {
+      "CreateSessionRequest": 2,
+      "CreateSessionResponse": 2,
+      "DeleteSessionRequest": 2,
+      "DeleteSessionResponse": 2,
+      "ModifyBearerRequest": 3,
+      "ModifyBearerResponse": 3
+    },
+    "handover_count": {
+      "s1": 0,
+      "x2": 1
+    },
+    "handover_x2ap": {
+      "mme_ue_s1ap_ids": [
+        5000,
+        5001
+      ],
+      "preparation": {
+        "failure": 1,
+        "success": 1
+      },
+      "reused_x2ap_ids": {
+        "new": 9,
+        "old": 7
+      },
+      "x2ap_messages_per_ue": [
+        [
+          "HandoverRequest",
+          "HandoverRequestAcknowledge",
+          "SNStatusTransfer",
+          "UEContextRelease"
+        ],
+        [
+          "HandoverRequest",
+          "HandoverPreparationFailure"
+        ]
+      ]
+    },
+    "n6": {},
+    "nas_messages": {
+      "Activate Default EPS Bearer Context Accept": 2,
+      "Activate Default EPS Bearer Context Request": 2,
+      "Attach Accept": 2,
+      "Attach Complete": 2,
+      "Attach Request": 2,
+      "Detach Accept": 2,
+      "Detach Request": 2,
+      "PDN Connectivity Request": 2
+    },
+    "ngap_messages": {},
+    "pfcp_messages": {},
+    "procedure_groups": {
+      "E-RAB and Context": [
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse"
+      ],
+      "EPS Release": [
+        "UEContextReleaseCommand",
+        "UEContextReleaseComplete"
+      ],
+      "S1 Signalling": [
+        "DownlinkNASTransport",
+        "InitialUEMessage",
+        "PathSwitchRequest",
+        "PathSwitchRequestAcknowledge",
+        "S1SetupRequest",
+        "S1SetupResponse",
+        "UplinkNASTransport"
+      ],
+      "S11 Bearer Control": [
+        "CreateSessionRequest",
+        "CreateSessionResponse",
+        "DeleteSessionRequest",
+        "DeleteSessionResponse",
+        "ModifyBearerRequest",
+        "ModifyBearerResponse"
+      ]
+    },
+    "procedures": {
+      "attach": 2,
+      "detach": 2,
+      "handover_x2": 1
+    },
+    "results": {
+      "failure": 0,
+      "success": 2
+    },
+    "s1ap_messages": {
+      "DownlinkNASTransport": 2,
+      "InitialContextSetupRequest": 2,
+      "InitialContextSetupResponse": 2,
+      "InitialUEMessage": 2,
+      "PathSwitchRequest": 1,
+      "PathSwitchRequestAcknowledge": 1,
+      "S1SetupRequest": 2,
+      "S1SetupResponse": 2,
+      "UEContextReleaseCommand": 2,
+      "UEContextReleaseComplete": 2,
+      "UplinkNASTransport": 4
+    },
+    "setup_ms": {},
+    "sip_messages": {},
+    "ue_count": 2,
+    "x2ap_messages": {
+      "HandoverPreparationFailure": 1,
+      "HandoverRequest": 2,
+      "HandoverRequestAcknowledge": 1,
+      "SNStatusTransfer": 1,
+      "UEContextRelease": 1
+    }
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "S1-MME"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:18.145000Z",
+      "packet_count": 22,
+      "path": "S1-MME.pcap",
+      "sha256": "9bf60d38a932c91a7252aa03f12041611f06483502fa365844f8176b2dabeb50",
+      "size_bytes": 2968
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.110000Z",
+      "interfaces": [
+        "S11"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:18.125000Z",
+      "packet_count": 14,
+      "path": "S11.pcap",
+      "sha256": "0ede40ecefed79ecb3b61212aca1163871c6ddfc11a26448403774aeb32cf5eb",
+      "size_bytes": 1423
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:02.100000Z",
+      "interfaces": [
+        "X2"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:12.112000Z",
+      "packet_count": 6,
+      "path": "X2.pcap",
+      "sha256": "c6661764473afbbe4c5ccb4c5c908e501b77de8a7f486b6b59e5b17637793ca0",
+      "size_bytes": 892
+    }
+  ],
+  "generator_version": "0.7.16",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "none (security header 0, null integrity)",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": 1.0,
+    "mean_pdu_setup_ms": null,
+    "mean_registration_setup_ms": null,
+    "n6_dl_bytes": 0,
+    "n6_ul_bytes": 0,
+    "pdu_session_success_rate": 0.0,
+    "registration_success_rate": 0.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "4g-handover-x2ap",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "5G_SA"
+}
