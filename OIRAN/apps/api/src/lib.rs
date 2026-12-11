@@ -228,7 +228,10 @@ struct Inner {
     /// manager publie une nouvelle version du dataset continu.
     /// Verrouillé par `RwLock` : lecteurs multiples (handlers HTTP)
     /// + rare upsert sous `write`.
-    session_filter_index: std::sync::RwLock<session_filters::SessionFilterIndex>,
+    /// 2.67.15 (cœur OIRAN-POLARIS #14 7632271982, audit DEV 7631909081 (b)) —
+    /// partagé par `Arc` : la génération servie prend l'`Arc` au lieu d'un
+    /// clone profond de l'index (avant : `Arc::new((*guard).clone())`).
+    session_filter_index: std::sync::RwLock<Arc<session_filters::SessionFilterIndex>>,
     /// 2.18.12 — signature des sources de l'index de filtrage (rebuild
     /// seulement si elle change) et index de parcours abonné en cache.
     session_filter_signature: std::sync::Mutex<Option<Vec<String>>>,
@@ -1160,7 +1163,7 @@ impl AppState {
                 journey_index_rebuilds: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 list_row_cache_builds: std::sync::atomic::AtomicUsize::new(0),
-                session_filter_index: std::sync::RwLock::new(session_filter_index),
+                session_filter_index: std::sync::RwLock::new(Arc::new(session_filter_index)),
             }),
         })
     }
@@ -1318,9 +1321,9 @@ impl AppState {
                 journey_index_rebuilds: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 list_row_cache_builds: std::sync::atomic::AtomicUsize::new(0),
-                session_filter_index: std::sync::RwLock::new(
+                session_filter_index: std::sync::RwLock::new(Arc::new(
                     session_filters::SessionFilterIndex::empty(),
-                ),
+                )),
             }),
         })
     }
@@ -1405,7 +1408,7 @@ impl AppState {
         }
         if let Ok(mut last) = self.inner.session_filter_signature.lock() {
             if let Ok(mut guard) = self.inner.session_filter_index.write() {
-                *guard = index;
+                *guard = Arc::new(index);
                 *last = Some(signature);
             }
         }
@@ -2098,12 +2101,20 @@ fn resolve_published_seed(state: &AppState, pseudonyms: &[String]) -> live_trace
     live_trace::PublishedSeed { events, stats }
 }
 
-fn compact_event_paths(root: &FsPath, shards: &[live_probe::EventShard]) -> Vec<PathBuf> {
+/// 2.67.17 (A) — chaque fichier à indexer avec son identité au manifeste :
+/// `(octets, sha256)` d'un fragment ; aucune pour le JSONL plat.
+fn compact_event_paths(root: &FsPath, shards: &[live_probe::EventShard]) -> Vec<read_time_patch::IndexSource> {
     if shards.is_empty() {
         let flat = root.join("oiran_events.jsonl");
-        return flat.is_file().then_some(flat).into_iter().collect();
+        return flat.is_file().then_some(flat).into_iter().map(read_time_patch::IndexSource::from).collect();
     }
-    shards.iter().map(|shard| root.join(&shard.path)).collect()
+    shards
+        .iter()
+        .map(|shard| read_time_patch::IndexSource {
+            path: root.join(&shard.path),
+            identity: Some((shard.bytes, shard.sha256.clone())),
+        })
+        .collect()
 }
 
 fn apply_read_time_patch(
@@ -6713,9 +6724,36 @@ fn journey_signature_with(state: &AppState, reads: &SourceReads) -> Vec<String> 
 /// ne se propage, donc les UI reçoivent les sessions « en cours »
 /// dans la foulée de la publication, sans attendre le rafraîchissement
 /// mtime. Un `commit_seq.txt` absent → 0, comportement iso-2.20.x.
+/// 2.67.16 (cœur OIRAN-POLARIS #14 7632271982 (c) ; audit DEV 7631909081) —
+/// `(longueur, mtime, empreinte du contenu)` du call flow. Avant :
+/// `(longueur, mtime, commit_seq)`, qui invalidait TOUTES les lignes à chaque
+/// publication, même celles d'un call flow inchangé.
 type ListRowCacheSignature = (u64, u128, u64);
-type ListRowCache =
-    std::collections::HashMap<(String, String), (ListRowCacheSignature, Value, Value)>;
+/// 2.67.15 (cœur OIRAN-POLARIS #14 7632271982, audit DEV 7631909081 (a)) —
+/// la ligne est partagée par `Arc` entre le cache et la génération servie :
+/// la bascule prend l'`Arc` au lieu d'une copie profonde des deux `Value`.
+type ListRow = Arc<(Value, Value)>;
+/// 2.67.16 — `(signature, commit_seq auquel l'empreinte a été vérifiée,
+/// ligne)`. Tant que `commit_seq` ne bouge pas et que longueur et mtime sont
+/// égaux, la ligne est servie sans relire le fichier (comportement d'avant) ;
+/// quand `commit_seq` bouge (une publication), l'empreinte est recalculée une
+/// fois : égale, la ligne est gardée (et partagée avec l'ancienne génération) ;
+/// différente, elle est recalculée — même si longueur et mtime n'ont pas
+/// bougé (mtime lent à se propager, tmpfs / NFS : la raison de 2.21.3).
+type ListRowCache = std::collections::HashMap<(String, String), (ListRowCacheSignature, u64, ListRow)>;
+
+/// 2.67.18 (fusion) — empreinte inconnue (ligne restaurée d'un instantané de
+/// génération) : ne correspond à aucun fichier, la ligne sera recalculée à la
+/// première vérification.
+const UNKNOWN_CONTENT_FINGERPRINT: u64 = u64::MAX;
+
+/// 2.67.16 — empreinte du contenu d'un call flow : les 8 premiers octets de
+/// son SHA-256. `None` si le fichier ne se lit pas.
+fn callflow_content_fingerprint(state: &AppState, dataset_id: &str, session_id: &str) -> Option<u64> {
+    let path = state.inner.capture_manager.callflow_file_path(dataset_id, session_id)?;
+    let bytes = fs::read(path).ok()?;
+    u64::from_str_radix(&sha256_hex(&bytes)[..16], 16).ok()
+}
 type JourneyCache = Option<(Vec<String>, std::sync::Arc<subscriber_journey::JourneyIndex>)>;
 
 #[derive(Default)]
@@ -6781,7 +6819,7 @@ pub(crate) struct FilterGeneration {
     /// de la génération sont présentes ici. La route interroge cette
     /// HashMap et NE FAIT JAMAIS d'accès disque via
     /// `capture_manager.callflow(...)`.
-    pub list_rows: Arc<std::collections::HashMap<(String, String), (Value, Value)>>,
+    pub list_rows: Arc<std::collections::HashMap<(String, String), ListRow>>,
     /// Lower-bound de la taille mémoire de la génération, exposée en
     /// trace `SESSIONS_FILTER_GENERATION_SWAP bytes_estimate=…`.
     pub bytes_estimate: u64,
@@ -7339,8 +7377,9 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         // silencieux empty()/default()/unwrap_or_default(). Un verrou qui
         // échoue ou un cache non construit sont des écarts réels : on refuse
         // explicitement la bascule et on sert l'ancienne génération.
+        // 2.67.15 (b) — l'index partagé, sans clone profond.
         let filter_index_arc = match state.inner.session_filter_index.read() {
-            Ok(guard) => Arc::new((*guard).clone()),
+            Ok(guard) => Arc::clone(&*guard),
             Err(_) => {
                 record_swap_refused(
                     state,
@@ -7385,14 +7424,13 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         // complète du cache, entrées périmées comprises).
         let active = queryable_session_keys(state);
         let (pruned_rows, pruned_identities, pruned_hydration) = prune_session_caches_to(state, &active);
-        let list_rows_map: std::collections::HashMap<(String, String), (Value, Value)> =
+        // 2.67.15 (a) — `Arc::clone` de chaque ligne, sans copie profonde.
+        let list_rows_map: std::collections::HashMap<(String, String), ListRow> =
             match state.inner.list_row_cache.lock() {
                 Ok(cache) => cache
                     .iter()
                     .filter(|(k, _)| active.contains(*k))
-                    .map(|(k, (_sig, summary, extra))| {
-                        (k.clone(), (summary.clone(), extra.clone()))
-                    })
+                    .map(|(k, (_sig, _verified, row))| (k.clone(), Arc::clone(row)))
                     .collect(),
                 Err(_) => {
                     record_swap_refused(
@@ -7410,7 +7448,7 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         let bytes_journey = (list_rows_arc.len() * std::mem::size_of::<(String, String)>()) as u64
             + list_rows_arc
                 .iter()
-                .map(|(_, (a, b))| (a.to_string().len() + b.to_string().len()) as u64)
+                .map(|(_, row)| (row.0.to_string().len() + row.1.to_string().len()) as u64)
                 .sum::<u64>();
         // bytes_journey = estimation combinée journey + list_rows ; le
         // journey_index lui-même est Arc partagé donc son footprint
@@ -7668,8 +7706,9 @@ fn install_snapshot_generation(
     packet_index: Option<PacketIndexGeneration>,
 ) {
     let signature = generation.signature.clone();
+    // 2.67.18 (fusion) — l'index restauré est partagé (2.67.15), pas copié.
     if let Ok(mut index) = state.inner.session_filter_index.write() {
-        *index = (*generation.filter_index).clone();
+        *index = Arc::clone(&generation.filter_index);
     }
     if let Ok(mut last) = state.inner.session_filter_signature.lock() {
         *last = Some(signature.clone());
@@ -7679,11 +7718,16 @@ fn install_snapshot_generation(
     }
     let reads = SourceReads::new(state);
     if let Ok(mut cache) = state.inner.list_row_cache.lock() {
-        for ((dataset_id, session_id), (summary, extra)) in generation.list_rows.iter() {
+        // 2.67.18 (fusion) — la ligne restaurée est partagée (2.67.15) ; son
+        // empreinte de contenu (2.67.16) n'est pas dans l'instantané :
+        // `UNKNOWN_CONTENT_FINGERPRINT`. Elle est servie tant que `commit_seq`
+        // ne bouge pas ; à la publication suivante, la vérification échoue et
+        // la ligne est recalculée une fois (comportement d'avant 2.67.16).
+        for ((dataset_id, session_id), row) in generation.list_rows.iter() {
             if let Some((len, mtime)) = reads.callflow_file_signature(dataset_id, session_id) {
                 cache.insert(
                     (dataset_id.clone(), session_id.clone()),
-                    ((len, mtime, reads.commit_seq(dataset_id)), summary.clone(), extra.clone()),
+                    ((len, mtime, UNKNOWN_CONTENT_FINGERPRINT), reads.commit_seq(dataset_id), Arc::clone(row)),
                 );
             }
         }
@@ -8436,15 +8480,17 @@ fn cached_live_list_row_base_with(
     // deux valeurs avec `journey_signature` au lieu de les relire.
     let file_sig = reads.callflow_file_signature(&dataset.dataset_id, session_id);
     let commit_seq = reads.commit_seq(&dataset.dataset_id);
-    let signature: Option<ListRowCacheSignature> = file_sig.map(|(len, mtime)| (len, mtime, commit_seq));
+    // 2.67.16 — une ligne de même longueur et même mtime, vérifiée à un autre
+    // `commit_seq` : son empreinte est recalculée ici, hors verrou.
+    let mut verify: Option<(ListRowCacheSignature, ListRow)> = None;
     // 2.41.3 — même lecture qu'avant ; chaque résultat (hit, motif du miss,
     // attente du verrou) est compté pour la requête mesurée en cours.
-    let cached = match signature {
+    let cached = match file_sig {
         None => {
             route_metrics::record_cache_miss(None, None);
             None
         }
-        Some(signature) => {
+        Some((len, mtime)) => {
             let lock_started = std::time::Instant::now();
             match state.inner.list_row_cache.lock() {
                 Err(_) => {
@@ -8459,14 +8505,20 @@ fn cached_live_list_row_base_with(
                         stats.lock_wait_ns += route_metrics::elapsed_ns(lock_started)
                     });
                     match cache.get(&key) {
-                        Some(entry) if entry.0 == signature => {
-                            route_metrics::record(|stats| stats.cache_hits += 1);
-                            Some((entry.1.clone(), entry.2.clone()))
+                        Some((signature, verified, row)) if signature.0 == len && signature.1 == mtime => {
+                            if *verified == commit_seq {
+                                route_metrics::record(|stats| stats.cache_hits += 1);
+                                Some((row.0.clone(), row.1.clone()))
+                            } else {
+                                verify = Some((*signature, Arc::clone(row)));
+                                None
+                            }
                         }
                         entry => {
+                            let previous = entry.map(|entry| entry.0);
                             route_metrics::record_cache_miss(
-                                entry.map(|entry| entry.0),
-                                Some(signature),
+                                previous,
+                                Some((len, mtime, previous.map_or(0, |previous| previous.2))),
                             );
                             None
                         }
@@ -8474,6 +8526,34 @@ fn cached_live_list_row_base_with(
                 }
             }
         }
+    };
+    // 2.67.16 — empreinte égale : la ligne est gardée, telle quelle (le même
+    // `Arc`, donc partagée avec la génération qui la sert déjà), et vérifiée
+    // à ce `commit_seq`. Différente : la ligne est recalculée.
+    let mut fingerprint = None;
+    let cached = match (cached, verify) {
+        (Some(hit), _) => Some(hit),
+        (None, Some((signature, row))) => {
+            fingerprint = callflow_content_fingerprint(state, &dataset.dataset_id, session_id);
+            if fingerprint == Some(signature.2) {
+                if let Ok(mut cache) = state.inner.list_row_cache.lock() {
+                    if let Some(entry) = cache.get_mut(&key) {
+                        if Arc::ptr_eq(&entry.2, &row) {
+                            entry.1 = commit_seq;
+                        }
+                    }
+                }
+                route_metrics::record(|stats| stats.cache_hits += 1);
+                Some((row.0.clone(), row.1.clone()))
+            } else {
+                route_metrics::record_cache_miss(
+                    Some(signature),
+                    Some((signature.0, signature.1, fingerprint.unwrap_or(0))),
+                );
+                None
+            }
+        }
+        (None, None) => None,
     };
     if let Some(hit) = cached {
         if audit {
@@ -8502,9 +8582,15 @@ fn cached_live_list_row_base_with(
     let (summary, events_identities, cacheable) =
         live_list_row(state, dataset, &flow);
     let build_ms = build_started.elapsed().as_millis();
-    if let (Some(signature), true) = (signature, cacheable) {
+    // 2.67.16 — l'empreinte du fichier lu (déjà calculée si la ligne vient
+    // d'échouer à la vérification) entre dans la signature.
+    let fingerprint = fingerprint.or_else(|| callflow_content_fingerprint(state, &dataset.dataset_id, session_id));
+    if let (Some((len, mtime)), Some(fingerprint), true) = (file_sig, fingerprint, cacheable) {
         if let Ok(mut cache) = state.inner.list_row_cache.lock() {
-            cache.insert(key, (signature, summary.clone(), events_identities.clone()));
+            cache.insert(
+                key,
+                ((len, mtime, fingerprint), commit_seq, Arc::new((summary.clone(), events_identities.clone()))),
+            );
         }
     }
     if audit {
@@ -9273,7 +9359,7 @@ fn kpi_series_blocking(
             state.inner.session_filter_index.read().expect("session_filter_index poisoned")
         });
         let index = generation.as_ref().map(|value| value.filter_index.as_ref())
-            .or_else(|| index_guard.as_deref()).expect("filter index available");
+            .or_else(|| index_guard.as_deref().map(|index| index.as_ref())).expect("filter index available");
         let truncated = index.user_kpi_truncated()
             || query.dimensions.is_some() && index.user_kpi_dimensions_truncated();
         let result = match query.dimensions.as_deref() {
@@ -9785,9 +9871,9 @@ fn sessions_filter_blocking(
     let lte_summaries = std::cell::OnceCell::new();
     let resolve_summary = |key: &SessionKey| -> Option<Value> {
         let (dataset_id, session_id) = key;
-        if let Some((summary, identities)) = generation.as_ref().and_then(|gen| gen.list_rows.get(key)) {
+        if let Some(row) = generation.as_ref().and_then(|gen| gen.list_rows.get(key)) {
             route_metrics::record(|stats| stats.generation_rows += 1);
-            return Some(decorate_live(summary.clone(), identities.clone(), key));
+            return Some(decorate_live(row.0.clone(), row.1.clone(), key));
         }
         if dataset_id == state.reference_filter_dataset_id() {
             if let Some(flow) = state.inner.flows.get(session_id) {
@@ -16808,7 +16894,7 @@ mod tests {
         config.reference_dataset_enabled = true;
         let state = AppState::load(config).unwrap();
         let registry = &state.inner.compact_index_registry;
-        let bundle = registry.ensure_tracking_for(&root, &[path]);
+        let bundle = registry.ensure_tracking_for(&root, &[path.into()]);
         let flat = bundle.flat.as_ref().unwrap();
         assert!(flat.claim_build());
         flat.build_initial().unwrap();
@@ -26604,7 +26690,7 @@ mod tests {
                 let mut identities = state.inner.identity_cache.lock().unwrap();
                 for gone in 0..10 {
                     let key = (CONTINUOUS_DATASET_ID.to_owned(), format!("5g-session-gone-{round}-{gone}"));
-                    rows.insert(key.clone(), ((0, 0, 0), json!({"session_id": key.1}), json!({})));
+                    rows.insert(key.clone(), ((0, 0, 0), 0, Arc::new((json!({"session_id": key.1}), json!({})))));
                     identities.insert(key, IdentityCacheEntry { signature: "gone".into(), observations: Vec::new() });
                 }
             }
@@ -26633,6 +26719,723 @@ mod tests {
             assert_eq!(statuses.len(), reference_statuses.len(), "round {round}: same rows");
             assert!(statuses.iter().all(|status| known_status(status)), "round {round}: {statuses:?}");
         }
+    }
+
+    /// 2.67.15 (cœur OIRAN-POLARIS #14 7632271982) — MESURE locale, dans un
+    /// PROCESSUS SÉPARÉ, du pic du préchauffage qui suit une publication :
+    /// jeu continu de `SESSIONS` sessions, préchauffage à froid (comme au
+    /// démarrage), puis `commit_seq` incrémenté (comme une publication : toutes
+    /// les lignes recalculées, l'ancienne génération servie pendant ce temps),
+    /// pic `VmHWM` remis à zéro, second préchauffage. Le test imprime les deux
+    /// incréments ; il ne compare rien (la garde est
+    /// `the_served_generation_shares_index_and_rows_2_67_15`). Les mêmes noms
+    /// existent à `388d6e30` : la ligne se compare entre la base et la tête.
+    #[test]
+    fn prewarm_after_publication_peak_is_reported_2_67_15() {
+        const SESSIONS: usize = 20_000;
+        fn hwm_kib() -> u64 {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+            line.split_whitespace().nth(1).unwrap().parse().unwrap()
+        }
+        if std::env::var_os("OIRAN_PREWARM_PEAK_CHILD_2_67_15").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::prewarm_after_publication_peak_is_reported_2_67_15", "--nocapture", "--test-threads=1"])
+                .env("OIRAN_PREWARM_PEAK_CHILD_2_67_15", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let line = stdout
+                .lines()
+                .find(|line| line.contains("prewarm_peak_child "))
+                .unwrap_or_else(|| panic!("child did not report: {stdout} {}", String::from_utf8_lossy(&output.stderr)));
+            println!("{line}");
+            assert!(line.contains(&format!("generation_rows={SESSIONS} ")), "{line}");
+            return;
+        }
+        use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let suffix = format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+        let capture_root_guard =
+            AutoRemoveDir::new(workspace.join("runtime").join(format!("api-prewarm-peak-2-67-15-{suffix}")));
+        let capture_root = capture_root_guard.as_pathbuf();
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let dataset_dir = base.join("dataset");
+        let generation_name = format!("generation-{}-0", epoch_seconds());
+        let callflows_dir = dataset_dir.join("callflow-generations").join(&generation_name);
+        fs::create_dir_all(&callflows_dir).unwrap();
+        fs::create_dir_all(base.join("pcap")).unwrap();
+        let mut jsonl = std::io::BufWriter::new(fs::File::create(dataset_dir.join("oiran_events.jsonl")).unwrap());
+        let mut session_ids = Vec::with_capacity(SESSIONS);
+        for n in 0..SESSIONS {
+            let session_id = format!("5g-session-{n:016x}");
+            let event_id = format!("evt-nas-{n}");
+            let subscriber = format!("sha256-{n:016x}subscriber");
+            let tmsi = format!("sha256-tmsi-{n:08x}");
+            let event = json!({
+                "event_id": event_id, "timestamp": "", "timestamp_ns": "0", "interface": "N1", "protocol": "NAS-5GS-MM",
+                "message_name": "Registration Request", "source_participant": "UE", "destination_participant": "AMF",
+                "direction": "RAN_TO_CORE",
+                "decoded_ie_tree": [
+                    {"name": "subscriber_pseudonym", "value": subscriber, "source": "session_identifiers", "pseudonymized": true},
+                    {"name": "tmsi_pseudonym", "value": tmsi, "source": "session_identifiers", "pseudonymized": true},
+                ],
+                "decoding_status": "DECODED", "semantic_status": "EXACT", "association": "SESSION",
+                "procedure_group": "5GMM Registration",
+                "packet_references": [{"source_file": "N1.pcap-stub", "packet_number": n + 1, "byte_offset": 0, "interface_id": 0, "captured_length": 1, "original_length": 1}],
+                "capture_id": "sha256:continuous", "decoder_name": "decoder-nas", "decoder_version": "0.4.1",
+                "raw_payload_reference": "sha256:stub", "errors": []
+            });
+            let callflow = json!({
+                "callflow_id": format!("cf-{session_id}"), "session_id": session_id, "technology": "5G SA",
+                "start_timestamp": "", "end_timestamp": "", "participants": [], "interfaces": ["N1"], "procedures": [],
+                "events": [event], "correlation_edges": [], "correlation_status": {},
+                "decoder_versions": {"decoder-nas": "0.4.1"}, "schema_version": "1.5.0",
+                "capture_references": ["sha256:continuous"],
+                "accounting": {"source_events": 1, "session_events": 1, "background_events": 0, "unmatched_events": 0, "duplicate_events": 0, "extra_events": 0},
+                "unresolved_fields": 0
+            });
+            fs::write(callflows_dir.join(format!("{session_id}.json")), serde_json::to_vec(&callflow).unwrap()).unwrap();
+            fs::write(callflows_dir.join(format!("{session_id}.html")), b"<html/>").unwrap();
+            let raw = json!({
+                "event_id": event_id, "parent_event_id": null, "capture_id": "sha256:continuous", "capture_point_id": "N1",
+                "timestamp": {"seconds": 1794673477i64, "nanoseconds": 0u64, "raw_ticks": 1794673477000000000u64, "display": "1794673477.000000000Z"},
+                "interface": "N1", "protocol": "NAS-5GS-MM", "message_name": "Registration Request", "message_type": 65, "procedure_code": null,
+                "source_endpoint": {"address": "ue-endpoint", "port": 0u16, "network_function": "UE"},
+                "destination_endpoint": {"address": "amf-endpoint", "port": 0u16, "network_function": "AMF"},
+                "direction": "RAN_TO_CORE",
+                "session_identifiers": [
+                    {"name": "subscriber_pseudonym", "value": subscriber, "pseudonymized": true},
+                    {"name": "tmsi_pseudonym", "value": tmsi, "pseudonymized": true},
+                ],
+                "information_elements": [], "decoding_status": "DECODED", "decoder_name": "decoder-nas", "decoder_version": "0.4.1",
+                "raw_payload_reference": "sha256:stub",
+                "packet_references": [{"source_file": "N1.pcap-stub", "packet_number": (n + 1) as u64, "byte_offset": 0u64, "interface_id": 0u32, "captured_length": 1u32, "original_length": 1u32}],
+                "errors": [],
+            });
+            writeln!(jsonl, "{}", serde_json::to_string(&raw).unwrap()).unwrap();
+            session_ids.push(session_id);
+        }
+        drop(jsonl);
+        let manifest = json!({
+            "dataset_id": CONTINUOUS_DATASET_ID, "capture_id": CONTINUOUS_CAPTURE_ID,
+            "path": "runtime/live-captures/continuous-lab-import/dataset", "event_count": SESSIONS,
+            "session_ids": session_ids, "decode_reports": {}, "checksums": {}, "state": "PARTIAL",
+            "callflows_path": format!("callflow-generations/{generation_name}"),
+        });
+        fs::write(dataset_dir.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let manager =
+            CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, base.join(".oiran-pseudonym.key")).unwrap();
+        manager.recover_continuous_dataset_from_disk(&base).expect("recover continuous dataset");
+        let mut config = test_config(workspace, &format!("prewarm-peak-2-67-15-{suffix}"));
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let state = runtime.block_on(async {
+            let state = AppState::load_with_capture_manager(config, manager).unwrap();
+            wait_for_compact_index_ready(&state, std::time::Duration::from_secs(120)).await;
+            state
+        });
+        let _guard = runtime.enter();
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before_cold = hwm_kib();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-15-cold");
+        }
+        let cold = hwm_kib();
+        live_probe::commit_seq::bump_and_write(&dataset_dir).unwrap();
+        live_probe::release_publication_heap_pages();
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before_after_publication = hwm_kib();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-15-after-publication");
+        }
+        let after_publication = hwm_kib();
+        let generation_rows = state.inner.generation_slot.read().unwrap().as_ref().map_or(0, |g| g.list_rows.len());
+        println!(
+            "prewarm_peak_child sessions={SESSIONS} generation_rows={generation_rows} cold_increment_kib={} after_publication_increment_kib={} cold_hwm_kib={cold} after_publication_hwm_kib={after_publication}",
+            cold.saturating_sub(before_cold),
+            after_publication.saturating_sub(before_after_publication),
+        );
+    }
+
+    /// 2.67.15 (cœur OIRAN-POLARIS #14 7632271982 ; audit DEV 7631909081 (a)
+    /// et (b)) — après un préchauffage, puis un second (rotation), la
+    /// génération servie partage par `Arc` l'index des filtres et chaque ligne
+    /// de liste avec les caches (`Arc::ptr_eq` : 0 clone profond à la
+    /// bascule), et `/sessions/filter` sert la même réponse.
+    #[tokio::test]
+    async fn the_served_generation_shares_index_and_rows_2_67_15() {
+        use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let capture_root_guard = AutoRemoveDir::new(
+            workspace
+                .join("runtime")
+                .join(format!("api-shared-generation-2-67-15-{suffix}")),
+        );
+        let capture_root = capture_root_guard.as_pathbuf();
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let dataset_dir = base.join("dataset");
+        let generation_name = format!("generation-{}-0", epoch_seconds());
+        let callflows_dir = dataset_dir
+            .join("callflow-generations")
+            .join(&generation_name);
+        let pcap_dir = base.join("pcap");
+        fs::create_dir_all(&callflows_dir).unwrap();
+        fs::create_dir_all(&pcap_dir).unwrap();
+
+        let session_id = "5g-session-c330d205adafa233";
+        let subscriber_pseudo = "sha256-c330d205adafa233subscriber";
+        let tmsi_pseudo = "sha256-tmsi-abcd1234";
+        let imei_pseudo = "sha256-imei-ef5678";
+
+        // Un event NAS 5G avec identifiers pseudonymisés (shape alignée
+        // sur `decoded_tree_with_identifiers` : union de
+        // `information_elements` et `identifiers`).
+        let nas_event = json!({
+            "event_id":"evt-nas-registration",
+            "timestamp":"","timestamp_ns":"0","interface":"N1","protocol":"NAS-5GS-MM",
+            "message_name":"Registration Request","source_participant":"UE","destination_participant":"AMF",
+            "direction":"RAN_TO_CORE",
+            "decoded_ie_tree":[
+                {"name":"identity_pseudonym","value":imei_pseudo,"pseudonymized":true},
+                {"name":"subscriber_pseudonym","value":subscriber_pseudo,"source":"session_identifiers","pseudonymized":true},
+                {"name":"eps_mobile_type_code","value":"3","source":"session_identifiers","pseudonymized":false},
+                {"name":"tmsi_pseudonym","value":tmsi_pseudo,"source":"session_identifiers","pseudonymized":true},
+            ],
+            "decoding_status":"DECODED","semantic_status":"EXACT",
+            "association":"SESSION","procedure_group":"5GMM Registration",
+            "packet_references":[{"source_file":"N1.pcap-stub","packet_number":1,"byte_offset":0,"interface_id":0,"captured_length":1,"original_length":1}],
+            "capture_id":"sha256:continuous","decoder_name":"decoder-nas","decoder_version":"0.4.1",
+            "raw_payload_reference":"sha256:stub","errors":[]
+        });
+        let callflow = json!({
+            "callflow_id":format!("cf-{session_id}"),
+            "session_id":session_id,
+            "technology":"5G SA",
+            "start_timestamp":"","end_timestamp":"",
+            "participants":[],
+            "interfaces":["N1"],
+            "procedures":[],
+            "events":[nas_event],
+            "correlation_edges":[],
+            "correlation_status":{},
+            "decoder_versions":{"decoder-nas":"0.4.1"},
+            "schema_version":"1.5.0",
+            "capture_references":["sha256:continuous"],
+            "accounting":{"source_events":1,"session_events":1,"background_events":0,"unmatched_events":0,"duplicate_events":0,"extra_events":0},
+            "unresolved_fields":0
+        });
+        fs::write(
+            callflows_dir.join(format!("{session_id}.json")),
+            serde_json::to_vec_pretty(&callflow).unwrap(),
+        )
+        .unwrap();
+        fs::write(callflows_dir.join(format!("{session_id}.html")), b"<html/>").unwrap();
+
+        // Un JSONL raw minimal (même event NAS) pour que le
+        // read_time_patch index soit construit depuis un shard réel.
+        let jsonl_path = dataset_dir.join("oiran_events.jsonl");
+        let mut jsonl = fs::File::create(&jsonl_path).unwrap();
+        let raw_event = json!({
+            "event_id":"evt-nas-registration","parent_event_id":null,
+            "capture_id":"sha256:continuous","capture_point_id":"N1",
+            "timestamp":{"seconds":1794673477i64,"nanoseconds":0u64,"raw_ticks":1794673477000000000u64,"display":"1794673477.000000000Z"},
+            "interface":"N1","protocol":"NAS-5GS-MM",
+            "message_name":"Registration Request","message_type":65,"procedure_code":null,
+            "source_endpoint":{"address":"ue-endpoint","port":0u16,"network_function":"UE"},
+            "destination_endpoint":{"address":"amf-endpoint","port":0u16,"network_function":"AMF"},
+            "direction":"RAN_TO_CORE",
+            "session_identifiers":[
+                {"name":"subscriber_pseudonym","value":subscriber_pseudo,"pseudonymized":true},
+                {"name":"eps_mobile_type_code","value":"3","pseudonymized":false},
+                {"name":"tmsi_pseudonym","value":tmsi_pseudo,"pseudonymized":true},
+            ],
+            "information_elements":[
+                {"name":"identity_pseudonym","value":imei_pseudo,"pseudonymized":true},
+            ],
+            "decoding_status":"DECODED","decoder_name":"decoder-nas","decoder_version":"0.4.1",
+            "raw_payload_reference":"sha256:stub",
+            "packet_references":[{"source_file":"N1.pcap-stub","packet_number":1u64,"byte_offset":0u64,"interface_id":0u32,"captured_length":1u32,"original_length":1u32}],
+            "errors":[],
+        });
+        writeln!(jsonl, "{}", serde_json::to_string(&raw_event).unwrap()).unwrap();
+        drop(jsonl);
+
+        let manifest = json!({
+            "dataset_id": CONTINUOUS_DATASET_ID,
+            "capture_id": CONTINUOUS_CAPTURE_ID,
+            "path": "runtime/live-captures/continuous-lab-import/dataset",
+            "event_count": 1,
+            "session_ids": [session_id],
+            "decode_reports": {},
+            "checksums": {},
+            "state": "PARTIAL",
+            "callflows_path": format!("callflow-generations/{generation_name}"),
+        });
+        fs::write(
+            dataset_dir.join("dataset_manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let pseudonym_key_path = base.join(".oiran-pseudonym.key");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            capture_root.clone(),
+            false,
+            pseudonym_key_path,
+        )
+        .unwrap();
+        manager
+            .recover_continuous_dataset_from_disk(&base)
+            .expect("recover continuous dataset from on-disk manifest");
+
+        let mut config = test_config(workspace, &format!("shared-generation-2-67-15-{suffix}"));
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        wait_for_compact_index_ready(&state, std::time::Duration::from_secs(10)).await;
+
+        let active = queryable_session_keys(&state);
+        assert_eq!(active.len(), 1, "fixture: one queryable session");
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-15-first");
+        }
+        // 2.66.1 (CLAUDE2 OIRAN-POLARIS #14 7570076650, accord CLAUDE1
+        // 7570095310) — `identities_status` suit le fil d'hydratation de
+        // FOND (`deferred` puis `complete`, à son rythme) : il est comparé à
+        // part (valeur connue), le reste de la ligne octet pour octet. Avant,
+        // le test était rouge 2 fois sur 6 selon l'instant de l'hydratation.
+        fn stable_rows(mut body: Value) -> (Vec<u8>, Vec<Value>) {
+            let mut statuses = Vec::new();
+            for row in body["data"].as_array_mut().into_iter().flatten() {
+                if let Some(map) = row.as_object_mut() {
+                    statuses.push(map.remove("identities_status").unwrap_or(Value::Null));
+                }
+            }
+            (serde_json::to_vec(&body).unwrap(), statuses)
+        }
+        let known_status = |status: &Value| {
+            status["status"] == "complete" || (status["status"] == "deferred" && status["reason"].is_string())
+        };
+        let (status, reference) = post_sessions_filter(&state, json!({"limit": 100}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (reference, reference_statuses) = stable_rows(reference);
+        assert!(reference_statuses.iter().all(|status| known_status(status)), "{reference_statuses:?}");
+        // 2.67.15 — la génération servie PARTAGE l'index et chaque ligne avec
+        // les caches : aucune copie profonde à la bascule.
+        let shares = |state: &AppState| {
+            let slot = state.inner.generation_slot.read().unwrap();
+            let generation = slot.as_ref().expect("a generation is served");
+            let index = state.inner.session_filter_index.read().unwrap();
+            assert!(Arc::ptr_eq(&generation.filter_index, &*index), "filter index deep-cloned at the swap");
+            let cache = state.inner.list_row_cache.lock().unwrap();
+            assert!(!generation.list_rows.is_empty());
+            for (key, row) in generation.list_rows.iter() {
+                let (_, _, cached) = cache.get(key).expect("row in the cache");
+                assert!(Arc::ptr_eq(row, cached), "row {key:?} deep-cloned at the swap");
+            }
+            generation.list_rows.len()
+        };
+        let rows = shares(&state);
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-15-second");
+        }
+        assert_eq!(shares(&state), rows);
+        let (status, body) = post_sessions_filter(&state, json!({"limit": 100}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (served, statuses) = stable_rows(body);
+        assert_eq!(served, reference, "/sessions/filter changed");
+        assert!(statuses.iter().all(|status| known_status(status)), "{statuses:?}");
+    }
+
+    /// 2.67.16 (cœur OIRAN-POLARIS #14 7632271982 (c) ; audit DEV 7631909081)
+    /// — la signature d'une ligne est `(longueur, mtime, empreinte du contenu)`,
+    /// sans `commit_seq` quand le fichier est identique : une publication qui
+    /// ne change pas le call flow ne recalcule pas sa ligne (0 recalcul, ligne
+    /// partagée avec l'ancienne génération) ; un call flow modifié en gardant
+    /// longueur et mtime est recalculé grâce à l'empreinte.
+    #[tokio::test]
+    async fn rows_are_rebuilt_only_when_their_call_flow_changes_2_67_16() {
+        use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let capture_root_guard = AutoRemoveDir::new(
+            workspace
+                .join("runtime")
+                .join(format!("api-row-fingerprint-2-67-16-{suffix}")),
+        );
+        let capture_root = capture_root_guard.as_pathbuf();
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let dataset_dir = base.join("dataset");
+        let generation_name = format!("generation-{}-0", epoch_seconds());
+        let callflows_dir = dataset_dir
+            .join("callflow-generations")
+            .join(&generation_name);
+        let pcap_dir = base.join("pcap");
+        fs::create_dir_all(&callflows_dir).unwrap();
+        fs::create_dir_all(&pcap_dir).unwrap();
+
+        let session_id = "5g-session-c330d205adafa233";
+        let subscriber_pseudo = "sha256-c330d205adafa233subscriber";
+        let tmsi_pseudo = "sha256-tmsi-abcd1234";
+        let imei_pseudo = "sha256-imei-ef5678";
+
+        // Un event NAS 5G avec identifiers pseudonymisés (shape alignée
+        // sur `decoded_tree_with_identifiers` : union de
+        // `information_elements` et `identifiers`).
+        let nas_event = json!({
+            "event_id":"evt-nas-registration",
+            "timestamp":"","timestamp_ns":"0","interface":"N1","protocol":"NAS-5GS-MM",
+            "message_name":"Registration Request","source_participant":"UE","destination_participant":"AMF",
+            "direction":"RAN_TO_CORE",
+            "decoded_ie_tree":[
+                {"name":"identity_pseudonym","value":imei_pseudo,"pseudonymized":true},
+                {"name":"subscriber_pseudonym","value":subscriber_pseudo,"source":"session_identifiers","pseudonymized":true},
+                {"name":"eps_mobile_type_code","value":"3","source":"session_identifiers","pseudonymized":false},
+                {"name":"tmsi_pseudonym","value":tmsi_pseudo,"source":"session_identifiers","pseudonymized":true},
+            ],
+            "decoding_status":"DECODED","semantic_status":"EXACT",
+            "association":"SESSION","procedure_group":"5GMM Registration",
+            "packet_references":[{"source_file":"N1.pcap-stub","packet_number":1,"byte_offset":0,"interface_id":0,"captured_length":1,"original_length":1}],
+            "capture_id":"sha256:continuous","decoder_name":"decoder-nas","decoder_version":"0.4.1",
+            "raw_payload_reference":"sha256:stub","errors":[]
+        });
+        let callflow = json!({
+            "callflow_id":format!("cf-{session_id}"),
+            "session_id":session_id,
+            "technology":"5G SA",
+            "start_timestamp":"","end_timestamp":"",
+            "participants":[],
+            "interfaces":["N1"],
+            "procedures":[],
+            "events":[nas_event],
+            "correlation_edges":[],
+            "correlation_status":{},
+            "decoder_versions":{"decoder-nas":"0.4.1"},
+            "schema_version":"1.5.0",
+            "capture_references":["sha256:continuous"],
+            "accounting":{"source_events":1,"session_events":1,"background_events":0,"unmatched_events":0,"duplicate_events":0,"extra_events":0},
+            "unresolved_fields":0
+        });
+        fs::write(
+            callflows_dir.join(format!("{session_id}.json")),
+            serde_json::to_vec_pretty(&callflow).unwrap(),
+        )
+        .unwrap();
+        fs::write(callflows_dir.join(format!("{session_id}.html")), b"<html/>").unwrap();
+
+        // Un JSONL raw minimal (même event NAS) pour que le
+        // read_time_patch index soit construit depuis un shard réel.
+        let jsonl_path = dataset_dir.join("oiran_events.jsonl");
+        let mut jsonl = fs::File::create(&jsonl_path).unwrap();
+        let raw_event = json!({
+            "event_id":"evt-nas-registration","parent_event_id":null,
+            "capture_id":"sha256:continuous","capture_point_id":"N1",
+            "timestamp":{"seconds":1794673477i64,"nanoseconds":0u64,"raw_ticks":1794673477000000000u64,"display":"1794673477.000000000Z"},
+            "interface":"N1","protocol":"NAS-5GS-MM",
+            "message_name":"Registration Request","message_type":65,"procedure_code":null,
+            "source_endpoint":{"address":"ue-endpoint","port":0u16,"network_function":"UE"},
+            "destination_endpoint":{"address":"amf-endpoint","port":0u16,"network_function":"AMF"},
+            "direction":"RAN_TO_CORE",
+            "session_identifiers":[
+                {"name":"subscriber_pseudonym","value":subscriber_pseudo,"pseudonymized":true},
+                {"name":"eps_mobile_type_code","value":"3","pseudonymized":false},
+                {"name":"tmsi_pseudonym","value":tmsi_pseudo,"pseudonymized":true},
+            ],
+            "information_elements":[
+                {"name":"identity_pseudonym","value":imei_pseudo,"pseudonymized":true},
+            ],
+            "decoding_status":"DECODED","decoder_name":"decoder-nas","decoder_version":"0.4.1",
+            "raw_payload_reference":"sha256:stub",
+            "packet_references":[{"source_file":"N1.pcap-stub","packet_number":1u64,"byte_offset":0u64,"interface_id":0u32,"captured_length":1u32,"original_length":1u32}],
+            "errors":[],
+        });
+        writeln!(jsonl, "{}", serde_json::to_string(&raw_event).unwrap()).unwrap();
+        drop(jsonl);
+
+        let manifest = json!({
+            "dataset_id": CONTINUOUS_DATASET_ID,
+            "capture_id": CONTINUOUS_CAPTURE_ID,
+            "path": "runtime/live-captures/continuous-lab-import/dataset",
+            "event_count": 1,
+            "session_ids": [session_id],
+            "decode_reports": {},
+            "checksums": {},
+            "state": "PARTIAL",
+            "callflows_path": format!("callflow-generations/{generation_name}"),
+        });
+        fs::write(
+            dataset_dir.join("dataset_manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let pseudonym_key_path = base.join(".oiran-pseudonym.key");
+        let manager = CaptureManager::with_pseudonym_key_path(
+            capture_root.clone(),
+            false,
+            pseudonym_key_path,
+        )
+        .unwrap();
+        manager
+            .recover_continuous_dataset_from_disk(&base)
+            .expect("recover continuous dataset from on-disk manifest");
+
+        let mut config = test_config(workspace, &format!("row-fingerprint-2-67-16-{suffix}"));
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        wait_for_compact_index_ready(&state, std::time::Duration::from_secs(10)).await;
+
+        let active = queryable_session_keys(&state);
+        assert_eq!(active.len(), 1, "fixture: one queryable session");
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-16-first");
+        }
+        // 2.66.1 (CLAUDE2 OIRAN-POLARIS #14 7570076650, accord CLAUDE1
+        // 7570095310) — `identities_status` suit le fil d'hydratation de
+        // FOND (`deferred` puis `complete`, à son rythme) : il est comparé à
+        // part (valeur connue), le reste de la ligne octet pour octet. Avant,
+        // le test était rouge 2 fois sur 6 selon l'instant de l'hydratation.
+        fn stable_rows(mut body: Value) -> (Vec<u8>, Vec<Value>) {
+            let mut statuses = Vec::new();
+            for row in body["data"].as_array_mut().into_iter().flatten() {
+                if let Some(map) = row.as_object_mut() {
+                    statuses.push(map.remove("identities_status").unwrap_or(Value::Null));
+                }
+            }
+            (serde_json::to_vec(&body).unwrap(), statuses)
+        }
+        let known_status = |status: &Value| {
+            status["status"] == "complete" || (status["status"] == "deferred" && status["reason"].is_string())
+        };
+        let (status, reference) = post_sessions_filter(&state, json!({"limit": 100}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (reference, reference_statuses) = stable_rows(reference);
+        assert!(reference_statuses.iter().all(|status| known_status(status)), "{reference_statuses:?}");
+        // 2.67.16 — une publication (commit_seq) sans changement du call flow :
+        // AUCUN recalcul, et la ligne servie est le même `Arc` que dans
+        // l'ancienne génération.
+        let builds = || state.inner.list_row_cache_builds.load(std::sync::atomic::Ordering::SeqCst);
+        let served_row = |state: &AppState| {
+            let slot = state.inner.generation_slot.read().unwrap();
+            let generation = slot.as_ref().expect("a generation is served");
+            let (_, row) = generation.list_rows.iter().next().expect("one row");
+            Arc::clone(row)
+        };
+        let before = (builds(), served_row(&state));
+        live_probe::commit_seq::bump_and_write(&dataset_dir).unwrap();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-16-unchanged");
+        }
+        assert_eq!(builds(), before.0, "an unchanged call flow was rebuilt after a publication");
+        assert!(Arc::ptr_eq(&served_row(&state), &before.1), "the unchanged row is not shared with the old generation");
+        // 2.67.16 — le call flow change SANS changer de longueur ni de mtime
+        // (mtime lent, tmpfs / NFS) : l'empreinte du contenu force le recalcul.
+        let path = callflows_dir.join(format!("{session_id}.json"));
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("0.4.1"));
+        let changed = text.replacen("0.4.1", "0.4.9", 1);
+        assert_eq!(changed.len(), text.len());
+        fs::write(&path, &changed).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        live_probe::commit_seq::bump_and_write(&dataset_dir).unwrap();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-16-changed");
+        }
+        assert_eq!(builds(), before.0 + 1, "a changed call flow (same length and mtime) was not rebuilt");
+        assert!(!Arc::ptr_eq(&served_row(&state), &before.1), "the stale row is still served");
+        let (status, body) = post_sessions_filter(&state, json!({"limit": 100}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(stable_rows(body).1.iter().all(|status| known_status(status)));
+    }
+
+    /// 2.67.17 (cœur OIRAN-POLARIS #14 7634873672) — MESURE locale, dans un
+    /// PROCESSUS SÉPARÉ, de la publication puis du préchauffage sur un jeu
+    /// continu de `SHARDS` fragments : préchauffage à froid (tous les index
+    /// bâtis), puis une publication (un fragment de plus, manifeste réécrit et
+    /// relu, `commit_seq` incrémenté), pic `VmHWM` remis à zéro, préchauffage.
+    /// Imprime l'incrément et la durée ; ne compare rien (les gardes sont
+    /// `unchanged_shards_keep_their_compact_index_2_67_17` et
+    /// `a_shared_pfcp_index_is_layered_not_cloned_2_67_17`). Les mêmes noms
+    /// existent à `71d4fad1` : la ligne se compare entre la base et la tête.
+    #[test]
+    fn publication_then_prewarm_over_many_shards_is_reported_2_67_17() {
+        const SHARDS: usize = 400;
+        const LINES: usize = 2_000;
+        const SESSIONS: usize = 200;
+        fn hwm_kib() -> u64 {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+            line.split_whitespace().nth(1).unwrap().parse().unwrap()
+        }
+        if std::env::var_os("OIRAN_SHARD_PREWARM_CHILD_2_67_17").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::publication_then_prewarm_over_many_shards_is_reported_2_67_17", "--nocapture", "--test-threads=1"])
+                .env("OIRAN_SHARD_PREWARM_CHILD_2_67_17", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let line = stdout
+                .lines()
+                .find(|line| line.contains("shard_prewarm_child "))
+                .unwrap_or_else(|| panic!("child did not report: {stdout} {}", String::from_utf8_lossy(&output.stderr)));
+            println!("{line}");
+            assert!(line.contains(&format!("generation_rows={SESSIONS} ")), "{line}");
+            return;
+        }
+        use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let suffix = format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+        let capture_root_guard =
+            AutoRemoveDir::new(workspace.join("runtime").join(format!("api-shard-prewarm-2-67-17-{suffix}")));
+        let capture_root = capture_root_guard.as_pathbuf();
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let dataset_dir = base.join("dataset");
+        let generation_name = format!("generation-{}-0", epoch_seconds());
+        let callflows_dir = dataset_dir.join("callflow-generations").join(&generation_name);
+        fs::create_dir_all(&callflows_dir).unwrap();
+        fs::create_dir_all(dataset_dir.join("event-shards")).unwrap();
+        fs::create_dir_all(base.join("pcap")).unwrap();
+        let raw_event = |id: &str| {
+            json!({
+                "event_id": id, "parent_event_id": null, "capture_id": "sha256:continuous", "capture_point_id": "N1",
+                "timestamp": {"seconds": 1794673477i64, "nanoseconds": 0u64, "raw_ticks": 1794673477000000000u64, "display": "1794673477.000000000Z"},
+                "interface": "N1", "protocol": "NAS-5GS-MM", "message_name": "Registration Request", "message_type": 65, "procedure_code": null,
+                "source_endpoint": {"address": "ue-endpoint", "port": 0u16, "network_function": "UE"},
+                "destination_endpoint": {"address": "amf-endpoint", "port": 0u16, "network_function": "AMF"},
+                "direction": "RAN_TO_CORE", "session_identifiers": [], "information_elements": [],
+                "decoding_status": "DECODED", "decoder_name": "decoder-nas", "decoder_version": "0.4.1",
+                "raw_payload_reference": "sha256:stub",
+                "packet_references": [{"source_file": "N1.pcap-stub", "packet_number": 1u64, "byte_offset": 0u64, "interface_id": 0u32, "captured_length": 1u32, "original_length": 1u32}],
+                "errors": [],
+            })
+        };
+        let write_shard = |shard: usize| -> Value {
+            let relative = format!("event-shards/shard-{shard:04}.jsonl");
+            let path = dataset_dir.join(&relative);
+            let mut file = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+            for line in 0..LINES {
+                writeln!(file, "{}", raw_event(&format!("evt-{shard}-{line}"))).unwrap();
+            }
+            drop(file);
+            let bytes = fs::read(&path).unwrap();
+            json!({"path": relative, "sha256": sha256_hex(&bytes), "bytes": bytes.len(), "event_count": LINES})
+        };
+        let mut shards: Vec<Value> = (0..SHARDS).map(write_shard).collect();
+        let mut session_ids = Vec::new();
+        for n in 0..SESSIONS {
+            let session_id = format!("5g-session-{n:016x}");
+            let event = json!({
+                "event_id": format!("evt-{}-0", n % SHARDS), "timestamp": "", "timestamp_ns": "0", "interface": "N1",
+                "protocol": "NAS-5GS-MM", "message_name": "Registration Request", "source_participant": "UE",
+                "destination_participant": "AMF", "direction": "RAN_TO_CORE", "decoded_ie_tree": [],
+                "decoding_status": "DECODED", "semantic_status": "EXACT", "association": "SESSION",
+                "procedure_group": "5GMM Registration",
+                "packet_references": [{"source_file": "N1.pcap-stub", "packet_number": 1, "byte_offset": 0, "interface_id": 0, "captured_length": 1, "original_length": 1}],
+                "capture_id": "sha256:continuous", "decoder_name": "decoder-nas", "decoder_version": "0.4.1",
+                "raw_payload_reference": "sha256:stub", "errors": []
+            });
+            let callflow = json!({
+                "callflow_id": format!("cf-{session_id}"), "session_id": session_id, "technology": "5G SA",
+                "start_timestamp": "", "end_timestamp": "", "participants": [], "interfaces": ["N1"], "procedures": [],
+                "events": [event], "correlation_edges": [], "correlation_status": {},
+                "decoder_versions": {"decoder-nas": "0.4.1"}, "schema_version": "1.5.0",
+                "capture_references": ["sha256:continuous"],
+                "accounting": {"source_events": 1, "session_events": 1, "background_events": 0, "unmatched_events": 0, "duplicate_events": 0, "extra_events": 0},
+                "unresolved_fields": 0
+            });
+            fs::write(callflows_dir.join(format!("{session_id}.json")), serde_json::to_vec(&callflow).unwrap()).unwrap();
+            fs::write(callflows_dir.join(format!("{session_id}.html")), b"<html/>").unwrap();
+            session_ids.push(session_id);
+        }
+        let write_manifest = |shards: &[Value]| {
+            let manifest = json!({
+                "dataset_id": CONTINUOUS_DATASET_ID, "capture_id": CONTINUOUS_CAPTURE_ID,
+                "path": "runtime/live-captures/continuous-lab-import/dataset", "event_count": shards.len() * LINES,
+                "session_ids": session_ids, "decode_reports": {}, "checksums": {}, "state": "PARTIAL",
+                "callflows_path": format!("callflow-generations/{generation_name}"), "event_shards": shards,
+            });
+            fs::write(dataset_dir.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        };
+        write_manifest(&shards);
+        let manager =
+            CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, base.join(".oiran-pseudonym.key")).unwrap();
+        manager.recover_continuous_dataset_from_disk(&base).expect("recover continuous dataset");
+        let mut config = test_config(workspace, &format!("shard-prewarm-2-67-17-{suffix}"));
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let state = runtime.block_on(async { AppState::load_with_capture_manager(config, manager).unwrap() });
+        let _guard = runtime.enter();
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before_cold = hwm_kib();
+        let started = std::time::Instant::now();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-17-cold");
+        }
+        let cold_ms = started.elapsed().as_millis();
+        let cold = hwm_kib();
+        // Une publication : un fragment de plus, manifeste relu, commit_seq.
+        shards.push(write_shard(SHARDS));
+        write_manifest(&shards);
+        state.inner.capture_manager.recover_continuous_dataset_from_disk(&base).expect("re-register");
+        live_probe::commit_seq::bump_and_write(&dataset_dir).unwrap();
+        live_probe::release_publication_heap_pages();
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before_after_publication = hwm_kib();
+        let started = std::time::Instant::now();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-17-after-publication");
+        }
+        let after_publication_ms = started.elapsed().as_millis();
+        let after_publication = hwm_kib();
+        let generation_rows = state.inner.generation_slot.read().unwrap().as_ref().map_or(0, |g| g.list_rows.len());
+        println!(
+            "shard_prewarm_child shards={} lines_per_shard={LINES} generation_rows={generation_rows} cold_increment_kib={} cold_ms={cold_ms} after_publication_increment_kib={} after_publication_ms={after_publication_ms} after_publication_hwm_kib={after_publication}",
+            SHARDS + 1,
+            cold.saturating_sub(before_cold),
+            after_publication.saturating_sub(before_after_publication),
+        );
     }
 
     async fn post_sessions_filter(
@@ -33721,8 +34524,31 @@ mod tests {
     /// republication qui ne change QUE `commit_seq` (taille et `mtime` du
     /// callflow identiques) reconstruit toujours les lignes à la requête
     /// suivante.
+    /// 2.67.16 — réécrit le call flow de la première session du jeu continu
+    /// en changeant son contenu SANS changer sa longueur, puis lui rend son
+    /// mtime : un changement invisible à `stat` (mtime lent, tmpfs / NFS).
+    fn rewrite_first_call_flow_with_same_stat_2_67_16(state: &AppState) {
+        let dataset = state.inner.capture_manager.datasets().into_iter().next().expect("one dataset");
+        let session = dataset.session_ids.first().expect("one session");
+        let path = state.inner.capture_manager.callflow_file_path(&dataset.dataset_id, session).expect("call flow path");
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let changed = text.replacen("\"decoding_status\":\"DECODED\"", "\"decoding_status\":\"PARTIAL\"", 1);
+        assert_ne!(changed, text, "the fixture call flow has a DECODED event");
+        assert_eq!(changed.len(), text.len());
+        fs::write(&path, &changed).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+    }
+
+    /// 2.67.16 (cœur OIRAN-POLARIS #14 7632271982 (c)) — garde migrée
+    /// (déclarée) : la signature d'une ligne n'est plus `commit_seq` mais
+    /// l'empreinte du contenu. Un `commit_seq` seul, contenu identique, ne
+    /// reconstruit plus rien ; un contenu changé à `stat` identique (l'objet de
+    /// 2.21.3 et 2.21.165) reconstruit sa ligne, et elle seule. Avant :
+    /// `a_commit_seq_bump_alone_still_rebuilds_the_rows_2_21_165` (3
+    /// reconstructions au seul changement de `commit_seq`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_commit_seq_bump_alone_still_rebuilds_the_rows_2_21_165() {
+    async fn a_commit_seq_bump_rebuilds_only_the_changed_rows_2_21_165() {
         let (state, capture_root, commit_seq_path) = continuous_sessions_fixture_2_21_165("sessions-commit-seq-bump-2-21-165", 3);
         let app = router(state.clone(), None);
         let builds = || state.inner.list_row_cache_builds.load(std::sync::atomic::Ordering::SeqCst);
@@ -33744,14 +34570,20 @@ mod tests {
             }
         }
         let steady = builds();
-        // Republication sub-seconde : seul `commit_seq` change (taille et
-        // `mtime` des callflows identiques).
+        // Republication sub-seconde : seul `commit_seq` change, contenu des
+        // callflows identique : aucune reconstruction (2.67.16).
         fs::write(&commit_seq_path, b"8\n").unwrap();
         let _ = json_body(app.clone().oneshot(req("/api/v1/sessions", false)).await.unwrap()).await;
-        assert_eq!(builds(), steady + 3, "chaque ligne reconstruite après le seul changement de commit_seq");
+        assert_eq!(builds(), steady, "an unchanged call flow is not rebuilt after a commit_seq-only bump");
+        // Un callflow change à taille et mtime identiques : sa ligne, et elle
+        // seule, est reconstruite grâce à l'empreinte.
+        rewrite_first_call_flow_with_same_stat_2_67_16(&state);
+        fs::write(&commit_seq_path, b"9\n").unwrap();
+        let _ = json_body(app.clone().oneshot(req("/api/v1/sessions", false)).await.unwrap()).await;
+        assert_eq!(builds(), steady + 1, "the call flow changed with the same stat is rebuilt, alone");
         // Et le cache se reforme sous la nouvelle signature.
         let _ = json_body(app.clone().oneshot(req("/api/v1/sessions", false)).await.unwrap()).await;
-        assert_eq!(builds(), steady + 3, "aucune reconstruction de plus une fois la nouvelle signature en cache");
+        assert_eq!(builds(), steady + 1, "aucune reconstruction de plus une fois la nouvelle signature en cache");
         fs::remove_dir_all(capture_root).ok();
     }
 
@@ -33760,6 +34592,9 @@ mod tests {
     /// `list_row_cache` (3 hits) ; après un seul changement de `commit_seq`,
     /// la requête suivante compte 3 miss de motif `commit_seq` et aucun hit,
     /// puis le cache se reforme (3 hits).
+    /// 2.67.16 (cœur OIRAN-POLARIS #14 7632271982 (c)) — garde migrée
+    /// (déclarée) : un `commit_seq` seul, contenu identique, compte 3 hits ;
+    /// un callflow changé à `stat` identique compte 1 miss de motif `content`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_route_metrics_count_cache_hits_and_miss_reasons_2_41_3() {
         let (state, capture_root, commit_seq_path) =
@@ -33808,13 +34643,25 @@ mod tests {
         )
         .await;
         let bumped = last();
-        assert_eq!(bumped["list_row_cache"]["hits"], 0);
+        assert_eq!(bumped["list_row_cache"]["hits"], 3, "commit_seq-only bump, unchanged content: 3 hits");
+        assert_eq!(bumped["list_row_cache"]["misses"], 0);
+        rewrite_first_call_flow_with_same_stat_2_67_16(&state);
+        fs::write(&commit_seq_path, b"9\n").unwrap();
+        let _ = json_body(
+            app.clone()
+                .oneshot(req("/api/v1/sessions", false))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let changed = last();
+        assert_eq!(changed["list_row_cache"]["hits"], 2);
         assert_eq!(
-            bumped["list_row_cache"]["misses"], 3,
+            changed["list_row_cache"]["misses"], 1,
             "hits + misses = les 3 lignes passées par le cache"
         );
-        let reasons = &bumped["list_row_cache"]["miss_reasons"];
-        assert_eq!(reasons["commit_seq"], 3);
+        let reasons = &changed["list_row_cache"]["miss_reasons"];
+        assert_eq!(reasons["content"], 1);
         assert_eq!(reasons["len"], 0);
         assert_eq!(reasons["mtime"], 0);
         assert_eq!(reasons["absent"], 0);
@@ -35686,7 +36533,7 @@ mod tests {
                 let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
                 index.upsert_flow(&dataset.dataset_id, &flow);
             }
-            *state.inner.session_filter_index.write().unwrap() = index;
+            *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
         }
         assert!(state.inner.generation_slot.read().unwrap().is_none());
         let day = kpi_series::DAY_NS;
@@ -35901,7 +36748,7 @@ mod tests {
             assert_eq!(seen, wanted, "{session}: LTE flows of the UE");
             index.upsert_flow(&dataset.dataset_id, &flow);
         }
-        *state.inner.session_filter_index.write().unwrap() = index;
+        *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
         let from: i128 = 1_767_225_600 * 1_000_000_000;
         let to = from + kpi_series::DAY_NS;
         let response = router(state.clone(), None)
@@ -36024,7 +36871,7 @@ mod tests {
             }
             assert_eq!(counts.get(&(kind, "pending")), None, "{kind}: {counts:?}");
         }
-        *state.inner.session_filter_index.write().unwrap() = index;
+        *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
         let from: i128 = 1_767_225_600 * 1_000_000_000;
         let to = from + kpi_series::DAY_NS;
         for (code, numerator, denominator) in [("NR_PDU_MOD_SR", 1, 2), ("NR_PDU_MOD_IND_SR", 2, 2)] {
@@ -36106,7 +36953,7 @@ mod tests {
         }
         assert!(tokens >= 1, "IE 115 published as a token");
         index.add_paging_without_response(&discovery.paging_without_response);
-        *state.inner.session_filter_index.write().unwrap() = index;
+        *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
         let from: i128 = 1_767_225_600 * 1_000_000_000;
         let to = from + kpi_series::DAY_NS;
         let response = router(state.clone(), None)
@@ -36180,7 +37027,7 @@ mod tests {
             }
             assert_eq!(counts.get(&(kind, "pending")), None, "{kind}: {counts:?}");
         }
-        *state.inner.session_filter_index.write().unwrap() = index;
+        *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
         let from: i128 = 1_767_225_600 * 1_000_000_000;
         let to = from + kpi_series::DAY_NS;
         for (code, kind) in [("NR_UE_CTX_MOD_SR", "ue_context_modification"), ("NR_UE_CTX_SUSPEND_SR", "ue_context_suspend"), ("NR_UE_CTX_RESUME_SR", "ue_context_resume")] {
@@ -36252,7 +37099,7 @@ mod tests {
             assert_eq!(handovers[0].outcome, Outcome::Success, "{session}");
             index.upsert_flow(&dataset.dataset_id, &flow);
         }
-        *state.inner.session_filter_index.write().unwrap() = index;
+        *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
         let from: i128 = 1_767_225_600 * 1_000_000_000;
         let to = from + kpi_series::DAY_NS;
         let get = |code: &str| {
@@ -36356,7 +37203,7 @@ mod tests {
             index.upsert_flow(&dataset.dataset_id, &flow);
         }
         assert!(downlink_nas > 0);
-        *state.inner.session_filter_index.write().unwrap() = index;
+        *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
         let from: i128 = 1_767_225_600 * 1_000_000_000;
         let to = from + kpi_series::DAY_NS;
         let get = |code: &str| {
@@ -36433,7 +37280,7 @@ mod tests {
         lists.sort();
         wanted_lists.sort();
         assert_eq!(lists, wanted_lists);
-        *state.inner.session_filter_index.write().unwrap() = index;
+        *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
         let from: i128 = 1_767_225_600 * 1_000_000_000;
         let to = from + kpi_series::DAY_NS;
         let response = router(state.clone(), None)
@@ -36499,7 +37346,7 @@ mod tests {
         let refused = outside.iter().filter(|list| list.iter().any(|name| name == "SgNBAdditionRequestReject")).count();
         assert_eq!(discovery.sgnb_additions_outside_session.iter().filter(|addition| !addition.success).count(), refused);
         index.add_sgnb_additions_outside_session(&discovery.sgnb_additions_outside_session);
-        *state.inner.session_filter_index.write().unwrap() = index;
+        *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
         let from: i128 = 1_767_225_600 * 1_000_000_000;
         let to = from + kpi_series::DAY_NS;
         let response = router(state.clone(), None)
@@ -36550,7 +37397,7 @@ mod tests {
         assert_eq!(registered.len() as u64, wanted);
         assert!(registered.iter().all(|addition| discovery.sgnb_addition_without_unique_context_event_ids.contains(&addition.event_id)));
         index.add_sgnb_additions_outside_session(&discovery.sgnb_additions_outside_session);
-        *state.inner.session_filter_index.write().unwrap() = index;
+        *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
         let from: i128 = 1_767_225_600 * 1_000_000_000;
         let to = from + kpi_series::DAY_NS;
         let response = router(state.clone(), None)

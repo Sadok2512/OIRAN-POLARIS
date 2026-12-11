@@ -182,7 +182,9 @@ struct Header {
     validity: Validity,
 }
 
-type ListRows = HashMap<(String, String), (Value, Value)>;
+/// 2.67.18 (fusion) — les lignes sont partagées par `Arc` (2.67.15) ; avec
+/// la fonction `rc` de serde, le format sérialisé est inchangé.
+type ListRows = HashMap<(String, String), Arc<(Value, Value)>>;
 
 struct SeqRef<'a, M>(&'a M);
 

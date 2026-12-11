@@ -2,7 +2,7 @@
 //! `/sessions` et `/sessions/filter`, servie sur `/metrics` (Operator et
 //! plus) : d'où vient chaque ligne servie (génération, cache de lignes,
 //! recalcul), pourquoi le cache de lignes rate (entrée absente, signature
-//! absente, taille, mtime, `commit_seq`), et le temps passé par étage.
+//! absente, taille, mtime, empreinte du contenu — `commit_seq` avant 2.67.16), et le temps passé par étage.
 //!
 //! **Aucun changement de sortie** : un collecteur par requête vit dans un
 //! thread-local, posé par le handler autour de son travail synchrone
@@ -38,7 +38,7 @@ pub(crate) struct RequestStats {
     /// motifs, chacun est compté.
     pub cache_miss_len: u64,
     pub cache_miss_mtime: u64,
-    pub cache_miss_commit_seq: u64,
+    pub cache_miss_content: u64,
     /// Lignes recalculées sans cache (jeu de référence).
     pub recomputed_rows: u64,
     /// Lignes LTE (magasin de preuves).
@@ -69,7 +69,7 @@ impl RequestStats {
         self.cache_miss_unsigned += other.cache_miss_unsigned;
         self.cache_miss_len += other.cache_miss_len;
         self.cache_miss_mtime += other.cache_miss_mtime;
-        self.cache_miss_commit_seq += other.cache_miss_commit_seq;
+        self.cache_miss_content += other.cache_miss_content;
         self.recomputed_rows += other.recomputed_rows;
         self.lte_rows += other.lte_rows;
         self.lock_wait_ns += other.lock_wait_ns;
@@ -95,7 +95,7 @@ impl RequestStats {
                     "unsigned": self.cache_miss_unsigned,
                     "len": self.cache_miss_len,
                     "mtime": self.cache_miss_mtime,
-                    "commit_seq": self.cache_miss_commit_seq,
+                    "content": self.cache_miss_content,
                 },
             },
             "recomputed_rows": self.recomputed_rows,
@@ -125,7 +125,7 @@ pub(crate) fn record(update: impl FnOnce(&mut RequestStats)) {
     });
 }
 
-/// Signature d'une ligne de `list_row_cache` : (taille, mtime, `commit_seq`).
+/// Signature d'une ligne de `list_row_cache` : (taille, mtime, empreinte du contenu) depuis 2.67.16 (avant : `commit_seq`).
 pub(crate) type CacheSignature = (u64, u128, u64);
 
 /// 2.41.3-r2 — une ligne manquée : `missed_rows` + 1, et chaque motif qui
@@ -145,7 +145,7 @@ pub(crate) fn record_cache_miss(previous: Option<CacheSignature>, current: Optio
                     stats.cache_miss_mtime += 1;
                 }
                 if previous.2 != current.2 {
-                    stats.cache_miss_commit_seq += 1;
+                    stats.cache_miss_content += 1;
                 }
             }
         }
@@ -240,7 +240,7 @@ mod tests {
         record(|stats| stats.cache_hits += 1);
         // 2.41.3-r3 (ANR1 7421081346, CLAUDE1 7421095573) — un miss passe
         // par `record_cache_miss`, comme en production : une ligne manquée
-        // par appel, motif `commit_seq`.
+        // par appel, motif `content` (avant 2.67.16 : `commit_seq`).
         record_cache_miss(Some((10, 1, 7)), Some((10, 1, 8)));
         record_cache_miss(Some((10, 1, 7)), Some((10, 1, 8)));
         let first = metrics.finish(measured);
@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(json["last_request"]["list_row_cache"]["hits"], 3);
         assert_eq!(json["cumulative"]["list_row_cache"]["misses"], 2);
         assert_eq!(
-            json["cumulative"]["list_row_cache"]["miss_reasons"]["commit_seq"],
+            json["cumulative"]["list_row_cache"]["miss_reasons"]["content"],
             2
         );
         record(|stats| stats.cache_hits += 7);
@@ -277,7 +277,7 @@ mod tests {
             (
                 stats.cache_miss_len,
                 stats.cache_miss_mtime,
-                stats.cache_miss_commit_seq,
+                stats.cache_miss_content,
                 stats.cache_miss_absent,
                 stats.cache_miss_unsigned,
             ),

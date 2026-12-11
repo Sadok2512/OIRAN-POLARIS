@@ -1035,8 +1035,27 @@ impl PatchStatus {
 /// Index compact d'un fichier `*.jsonl` : hash(event_id) → byte offset
 /// de la ligne source. Construit en flux au démarrage (en arrière-plan),
 /// étendu de manière incrémentale depuis `last_offset` (append-only).
+/// 2.67.17 (cœur OIRAN-POLARIS #14 7634873672 (A) ; audit DEV 7634097432) —
+/// un fichier à indexer et son identité au manifeste : `(octets, sha256)`
+/// d'un fragment, `None` pour le JSONL plat (en ajout seul).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexSource {
+    pub path: PathBuf,
+    pub identity: Option<(u64, String)>,
+}
+
+impl From<PathBuf> for IndexSource {
+    fn from(path: PathBuf) -> Self {
+        Self { path, identity: None }
+    }
+}
+
 pub struct CompactJsonlIndex {
     path: PathBuf,
+    /// 2.67.17 (A) — identité du fichier au moment de la création.
+    identity: Option<(u64, String)>,
+    /// 2.67.17 — nombre de `build_initial` exécutés sur CET index.
+    builds: AtomicU64,
     by_hash: Mutex<HashMap<u64, u64>>,
     last_offset: AtomicU64,
     ready: AtomicBool,
@@ -1055,8 +1074,15 @@ impl CompactJsonlIndex {
     pub const MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
     pub fn new(path: PathBuf) -> Self {
+        Self::with_identity(path, None)
+    }
+
+    /// 2.67.17 (A) — index d'un fichier d'identité connue (fragment).
+    pub fn with_identity(path: PathBuf, identity: Option<(u64, String)>) -> Self {
         Self {
             path,
+            identity,
+            builds: AtomicU64::new(0),
             by_hash: Mutex::new(HashMap::new()),
             last_offset: AtomicU64::new(0),
             ready: AtomicBool::new(false),
@@ -1080,6 +1106,16 @@ impl CompactJsonlIndex {
 
     pub fn path(&self) -> &Path {
         self.path.as_path()
+    }
+
+    /// 2.67.17 — identité du fichier indexé (`None` : JSONL plat).
+    pub fn identity(&self) -> Option<&(u64, String)> {
+        self.identity.as_ref()
+    }
+
+    /// 2.67.17 — nombre de constructions initiales de cet index.
+    pub fn build_count(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
     }
 
     pub fn is_ready(&self) -> bool {
@@ -1106,6 +1142,7 @@ impl CompactJsonlIndex {
     /// fin ; `build_ms` est la durée totale. Non bloquant côté
     /// serving : appelé par un worker background.
     pub fn build_initial(&self) -> Result<(), String> {
+        self.builds.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         self.extend_from_offset(0)?;
         let elapsed = started.elapsed().as_millis() as u64;
@@ -1341,38 +1378,58 @@ impl CompactJsonlIndexRegistry {
     /// fichiers — un shard écrit par une publication ultérieure, ou un
     /// shard retiré —, il est REMPLACÉ par un jeu neuf sur ces fichiers, qui
     /// se construit alors à froid (`all_ready() == false` jusque-là).
-    pub fn ensure_tracking_for(&self, dataset_root: &Path, expected: &[PathBuf]) -> Arc<DatasetIndexes> {
+    /// 2.67.17 (cœur OIRAN-POLARIS #14 7634873672 (A)) — quand la liste des
+    /// fichiers change (chaque publication), le nouveau jeu REPREND l'index
+    /// déjà bâti de chaque fichier inchangé : même chemin et même identité
+    /// (`(octets, sha256)` du manifeste ; le JSONL plat, en ajout seul, est
+    /// repris tel quel et prolongé par `extend_from_tail`). Seuls les
+    /// fichiers nouveaux, ou modifiés (identité différente, même à taille
+    /// égale), reçoivent un index neuf. Avant : un index neuf par fichier, tous
+    /// relus depuis l'octet 0.
+    pub fn ensure_tracking_for(&self, dataset_root: &Path, expected: &[IndexSource]) -> Arc<DatasetIndexes> {
         let key = dataset_root
             .canonicalize()
             .unwrap_or_else(|_| dataset_root.to_path_buf());
-        let mut wanted: Vec<PathBuf> = expected.to_vec();
-        wanted.sort();
+        let mut wanted: Vec<IndexSource> = expected.to_vec();
+        wanted.sort_by(|a, b| a.path.cmp(&b.path));
         let covers = |bundle: &DatasetIndexes| {
-            let mut tracked: Vec<PathBuf> = bundle
+            let mut tracked: Vec<(PathBuf, Option<(u64, String)>)> = bundle
                 .flat
                 .iter()
                 .chain(bundle.shards.iter())
-                .map(|index| index.path().to_path_buf())
+                .map(|index| (index.path().to_path_buf(), index.identity().cloned()))
                 .collect();
-            tracked.sort();
-            tracked == wanted
+            tracked.sort_by(|a, b| a.0.cmp(&b.0));
+            tracked.len() == wanted.len()
+                && tracked.iter().zip(&wanted).all(|(tracked, wanted)| tracked.0 == wanted.path && tracked.1 == wanted.identity)
         };
-        {
+        let previous = {
             let guard = self.tracked.lock().unwrap();
-            if let Some(existing) = guard.get(&key) {
-                if covers(existing) {
-                    return existing.clone();
-                }
+            match guard.get(&key) {
+                Some(existing) if covers(existing) => return existing.clone(),
+                Some(existing) => Some(existing.clone()),
+                None => None,
             }
-        }
+        };
+        let reusable = |source: &IndexSource| -> Option<Arc<CompactJsonlIndex>> {
+            let previous = previous.as_ref()?;
+            previous
+                .flat
+                .iter()
+                .chain(previous.shards.iter())
+                .find(|index| index.path() == source.path && index.identity() == source.identity.as_ref())
+                .cloned()
+        };
         let flat_path = dataset_root.join("oiran_events.jsonl");
         let mut flat = None;
         let mut shards = Vec::new();
-        for path in wanted.clone() {
-            if path == flat_path {
-                flat = Some(Arc::new(CompactJsonlIndex::new(path)));
+        for source in wanted.clone() {
+            let index = reusable(&source)
+                .unwrap_or_else(|| Arc::new(CompactJsonlIndex::with_identity(source.path.clone(), source.identity.clone())));
+            if source.path == flat_path {
+                flat = Some(index);
             } else {
-                shards.push(Arc::new(CompactJsonlIndex::new(path)));
+                shards.push(index);
             }
         }
         let bundle = Arc::new(DatasetIndexes { flat, shards });
@@ -1947,6 +2004,11 @@ impl<'a> PfcpSiblingEvidence<'a> {
 /// quelques lignes qui correspondent sont relues sur disque à la demande.
 #[derive(Clone)]
 pub struct PfcpIndex {
+    /// 2.67.17 (cœur OIRAN-POLARIS #14 7634873672 (C)) — couche précédente,
+    /// encore partagée : la nouvelle couche ne porte que les entrées ajoutées
+    /// et la consulte en lecture (avant : clone profond de l'index partagé).
+    base: Option<std::sync::Arc<PfcpIndex>>,
+    depth: usize,
     files: Vec<PathBuf>,
     by_key: std::collections::HashMap<String, Vec<(u32, u64)>>,
     entries: usize,
@@ -2056,19 +2118,36 @@ pub fn cached_pfcp_index_for_shards(
     // JSONL). Désormais on reprend l'index précédent et on n'indexe que
     // les octets ajoutés ; reconstruction complète seulement si un
     // fichier a rétréci (rotation / réécriture).
+    // 2.67.17 (C) — l'index précédent n'est plus cloné quand il est
+    // partagé : une couche neuve le référence et n'indexe que l'ajout. Au-delà
+    // de `MAX_PFCP_LAYERS` couches, reconstruction complète depuis le disque.
     let previous = PFCP_EVENT_CACHE
         .lock()
         .ok()
         .and_then(|mut cache| cache.remove(dataset_root))
-        .map(|(_, index)| std::sync::Arc::try_unwrap(index).unwrap_or_else(|shared| (*shared).clone()));
+        .map(|(_, index)| index);
+    let empty = || PfcpIndex {
+        base: None,
+        depth: 0,
+        files: Vec::new(),
+        by_key: std::collections::HashMap::new(),
+        entries: 0,
+        scanned: Vec::new(),
+    };
     let mut index = match previous {
-        Some(previous) if pfcp_index_can_extend(&previous, &signature) => previous,
-        _ => PfcpIndex {
-            files: Vec::new(),
-            by_key: std::collections::HashMap::new(),
-            entries: 0,
-            scanned: Vec::new(),
+        Some(previous) if pfcp_index_can_extend(&previous, &signature) => match std::sync::Arc::try_unwrap(previous) {
+            Ok(owned) => owned,
+            Err(shared) if shared.depth < MAX_PFCP_LAYERS => PfcpIndex {
+                depth: shared.depth + 1,
+                files: shared.files.clone(),
+                scanned: shared.scanned.clone(),
+                entries: shared.entries,
+                by_key: std::collections::HashMap::new(),
+                base: Some(shared),
+            },
+            Err(_) => empty(),
         },
+        _ => empty(),
     };
     for (path, _, _) in &signature {
         let file_idx = match index.files.iter().position(|known| known == path) {
@@ -2090,6 +2169,9 @@ pub fn cached_pfcp_index_for_shards(
     }
     Ok(index)
 }
+
+/// 2.67.17 (C) — profondeur maximale des couches de l'index PFCP.
+pub const MAX_PFCP_LAYERS: usize = 8;
 
 /// Un index peut être étendu si aucun fichier déjà indexé n'a rétréci
 /// ni disparu.
@@ -2181,9 +2263,14 @@ fn advise_read_range(_file: &std::fs::File, _offset: u64, _len: u64) {}
 fn pfcp_events_for_keys(index: &PfcpIndex, keys: &BTreeSet<String>) -> Result<Vec<Value>, String> {
     use std::io::{Seek, SeekFrom};
     let mut positions: BTreeSet<(u32, u64)> = BTreeSet::new();
+    // 2.67.17 (C) — toutes les couches : la plus récente, puis ses bases.
     for key in keys {
-        if let Some(found) = index.by_key.get(key) {
-            positions.extend(found.iter().copied());
+        let mut layer = Some(index);
+        while let Some(current) = layer {
+            if let Some(found) = current.by_key.get(key) {
+                positions.extend(found.iter().copied());
+            }
+            layer = current.base.as_deref();
         }
     }
     let mut out = Vec::new();
@@ -3942,6 +4029,86 @@ mod pfcp_interface_guard_tests {
         let third = cached_pfcp_index(&dir).unwrap();
         assert_eq!(third.entries(), 1);
         assert_eq!(pfcp_events_for_keys(&third, &["seq:9".to_string()].into_iter().collect()).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.67.17 (cœur OIRAN-POLARIS #14 7634873672 (A)) — quand la liste des
+    /// fragments change, l'index de chaque fragment inchangé (même chemin,
+    /// même `(octets, sha256)`) est REPRIS : même `Arc`, aucune construction de
+    /// plus ; un fragment ajouté reçoit seul un index neuf ; un fragment
+    /// modifié à taille égale (autre sha256) est réindexé.
+    #[test]
+    fn unchanged_shards_keep_their_compact_index_2_67_17() {
+        let dir = std::env::temp_dir().join(format!("rtp-reuse-2-67-17-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("event-shards")).unwrap();
+        let shard = |name: &str, id: &str| {
+            let path = dir.join("event-shards").join(name);
+            std::fs::write(&path, format!("{}\n", json!({"event_id": id, "protocol": "NGAP"}))).unwrap();
+            let bytes = std::fs::metadata(&path).unwrap().len();
+            IndexSource { path, identity: Some((bytes, format!("sha-{name}"))) }
+        };
+        let (a, b) = (shard("a.jsonl", "evt-a"), shard("b.jsonl", "evt-b"));
+        let registry = CompactJsonlIndexRegistry::new(Arc::new(PatchCounters::default()));
+        let first = registry.ensure_tracking_for(&dir, &[a.clone(), b.clone()]);
+        for index in &first.shards {
+            index.build_initial().unwrap();
+        }
+        let find = |bundle: &DatasetIndexes, source: &IndexSource| {
+            bundle.shards.iter().find(|index| index.path() == source.path).cloned().expect("tracked")
+        };
+        // Un fragment ajouté : A et B repris, C seul neuf.
+        let c = shard("c.jsonl", "evt-c");
+        let second = registry.ensure_tracking_for(&dir, &[a.clone(), b.clone(), c.clone()]);
+        assert!(Arc::ptr_eq(&find(&first, &a), &find(&second, &a)), "unchanged shard A re-created");
+        assert!(Arc::ptr_eq(&find(&first, &b), &find(&second, &b)), "unchanged shard B re-created");
+        assert_eq!(find(&second, &a).build_count(), 1);
+        assert_eq!(find(&second, &b).build_count(), 1);
+        assert_eq!(find(&second, &c).build_count(), 0, "only the new shard waits for its build");
+        assert!(!find(&second, &c).is_ready());
+        find(&second, &c).build_initial().unwrap();
+        // B modifié à taille égale : autre sha256, réindexé ; A et C repris.
+        let b_changed = IndexSource { identity: Some((b.identity.as_ref().unwrap().0, "sha-b-changed".into())), ..b.clone() };
+        let third = registry.ensure_tracking_for(&dir, &[a.clone(), b_changed.clone(), c.clone()]);
+        assert!(Arc::ptr_eq(&find(&second, &a), &find(&third, &a)));
+        assert!(Arc::ptr_eq(&find(&second, &c), &find(&third, &c)));
+        assert!(!Arc::ptr_eq(&find(&second, &b), &find(&third, &b_changed)), "a modified shard kept its stale index");
+        assert_eq!(find(&third, &b_changed).build_count(), 0);
+        // Même liste : le même jeu est rendu.
+        assert!(Arc::ptr_eq(&third, &registry.ensure_tracking_for(&dir, &[a, b_changed, c])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.67.17 (C) — l'index PFCP encore partagé n'est plus cloné : la
+    /// couche neuve le référence (`Arc::ptr_eq`) et n'indexe que l'ajout ; la
+    /// recherche trouve les events des deux couches.
+    #[test]
+    fn a_shared_pfcp_index_is_layered_not_cloned_2_67_17() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("rtp-layer-2-67-17-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oiran_events.jsonl");
+        let line = |id: &str, seq: &str| {
+            json!({"event_id":id,"protocol":"PFCP","interface":"N4","message_name":"PFCP Session Establishment Request",
+                "pfcp_sequence":seq}).to_string()
+        };
+        std::fs::write(&path, format!("{}\n", line("e1", "1"))).unwrap();
+        let first = cached_pfcp_index(&dir).unwrap();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", line("e2", "2")).unwrap();
+        drop(file);
+        // `first` est encore tenu : l'index précédent est partagé.
+        let second = cached_pfcp_index(&dir).unwrap();
+        let base = second.base.as_ref().expect("a layer over the shared index");
+        assert!(Arc::ptr_eq(base, &first), "the shared PFCP index was cloned");
+        assert_eq!(second.by_key.len(), 1, "the new layer indexes only the appended line");
+        assert_eq!(second.entries(), 2);
+        for (key, id) in [("seq:1", "e1"), ("seq:2", "e2")] {
+            let found = pfcp_events_for_keys(&second, &[key.to_string()].into_iter().collect()).unwrap();
+            assert_eq!(found.len(), 1, "{key}");
+            assert_eq!(found[0]["event_id"], id);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
