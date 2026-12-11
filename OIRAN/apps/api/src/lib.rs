@@ -35339,6 +35339,98 @@ mod tests {
         }
     }
 
+    /// 2.66.6-b (cœur OIRAN-POLARIS #14 7612021876) — `transport_layer_address`
+    /// des listes E-RAB (désormais décodées pour le handover) est un
+    /// identifiant interne, jamais servi en clair : sur chaque scénario LTE
+    /// 0.7.6, `/sessions/columns` de toutes ses sessions (toutes les colonnes,
+    /// puis chaque champ S1AP de ces listes, seul) ne sert AUCUNE IPv4 dans un
+    /// champ (refus par contenu de 2.66.5-a1). Les seules adresses tolérées
+    /// sont celles des colonnes de nœud de 2.60.0 (`core_node`, `serving_node`,
+    /// `serving_ran_node` : eNB, MME, SGW, jamais un abonné), en attente de la
+    /// décision du cœur.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lte_session_columns_never_serve_an_address_2_66_6_b() {
+        for scenario in ["4g-mme-id-reuse", "4g-attach-ho-detach", "4g-x2-path-switch"] {
+            let (state, dataset, root, _expected) = import_synthetic_fixture_2_66_3(scenario);
+            let mut fields = Vec::new();
+            for (message, path) in [
+                ("InitialContextSetupRequest", "E-RABToBeSetupListCtxtSUReq"),
+                ("InitialContextSetupResponse", "E-RABSetupListCtxtSURes"),
+                ("PathSwitchRequest", "E-RABToBeSwitchedDLList"),
+                ("HandoverRequestAcknowledge", "E-RABAdmittedList"),
+            ] {
+                for sub in ["", "/transport_layer_address", "/tunnel_endpoint_ip"] {
+                    fields.push(json!({"interface": "S1-MME", "protocol": "S1AP", "message": message,
+                        "param_path": format!("{path}{sub}"), "mode": "all"}));
+                }
+            }
+            let columns: Vec<String> = session_catalog::known_column_names().into_iter().collect();
+            let app = router(state.clone(), None);
+            // Toutes les colonnes, puis chaque champ S1AP seul : un champ refusé
+            // (`FIELD_NOT_EXPOSABLE`) n'est pas servi ; un champ servi ne porte
+            // aucune IPv4.
+            let mut served = 0;
+            for field in std::iter::once(None).chain(fields.iter().map(Some)) {
+                let body = json!({
+                    "session_ids": dataset.session_ids, "dataset_id": dataset.dataset_id,
+                    "columns": columns, "fields": field.map(|field| vec![field.clone()]).unwrap_or_default(),
+                });
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions/columns")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = json_body(response).await;
+                if status == StatusCode::BAD_REQUEST && body["error"]["code"] == "FIELD_NOT_EXPOSABLE" {
+                    continue;
+                }
+                assert_eq!(status, StatusCode::OK, "{scenario} {field:?}: {}", body["error"]);
+                assert_eq!(body["data"].as_array().map(Vec::len), Some(dataset.session_ids.len()), "{scenario}: every session served");
+                // Où se trouvent les IPv4 du corps : chemin JSON de chaque valeur.
+                fn walk(value: &Value, path: &str, out: &mut BTreeSet<String>) {
+                    match value {
+                        Value::Object(map) => {
+                            for (key, inner) in map {
+                                walk(inner, &format!("{path}.{key}"), out);
+                            }
+                        }
+                        Value::Array(items) => {
+                            for item in items {
+                                walk(item, &format!("{path}[]"), out);
+                            }
+                        }
+                        Value::String(text)
+                            if text
+                                .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                                .any(|token| token.trim_matches('.').parse::<std::net::Ipv4Addr>().is_ok()) =>
+                        {
+                            out.insert(path.to_owned());
+                        }
+                        _ => {}
+                    }
+                }
+                let mut paths = BTreeSet::new();
+                walk(&body["data"], "data", &mut paths);
+                // Les colonnes de nœud de 2.60.0 (adresse d'un eNB, MME ou SGW,
+                // jamais d'un abonné) sont les seules à porter une adresse ;
+                // leur maintien attend la décision du cœur (DEV, 2.66.6-b).
+                // Aucun champ E-RAB (transport_layer_address) n'en porte.
+                let node_columns = ["data[].core_node", "data[].serving_node", "data[].serving_ran_node"];
+                assert!(
+                    paths.iter().all(|path| node_columns.contains(&path.as_str())),
+                    "{scenario} {field:?}: an IPv4 address outside the node columns: {paths:?}"
+                );
+                assert!(!paths.iter().any(|path| path.contains("fields")), "{scenario} {field:?}: an IPv4 in a field");
+                served += 1;
+            }
+            assert!(served >= 1 + fields.len() / 2, "{scenario}: most requests served ({served})");
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
