@@ -722,6 +722,25 @@ class MmeIdReuse(unittest.TestCase):
                          hashlib.sha256(_generated('4g-detach')[0]['S1-MME']).hexdigest())
 
 
+class RegistrationOnly(unittest.TestCase):
+    """0.7.7 — `5g-registration-only` (cœur 7615289108, lot B1 de l'Analyzer 2.67.1)."""
+
+    def test_no_context_opens_a_pdu_session(self):
+        pcaps, doc = _generated('5g-registration-only')
+        self.assertEqual(check.check_pcap(pcaps['N2'], 'N2'), [])
+        expected = doc['expected']
+        self.assertEqual(expected['analyzer_sessions'], UES)
+        self.assertEqual(expected['signalling_sessions'], UES)
+        self.assertEqual(expected['analyzer_sessions_before_b1'], 0)
+        ngap = expected['ngap_messages']
+        self.assertFalse(any(name.startswith('PDUSession') for name in ngap))
+        self.assertNotIn('PDU Session Establishment Request', expected['nas_messages'])
+        # Chaque contexte porte exactement les messages NGAP de son chemin.
+        per_context = sum(context['ngap_messages'] for context in expected['signalling_contexts'])
+        self.assertEqual(per_context, sum(ngap.values()) - ngap['NGSetupRequest'] - ngap['NGSetupResponse'])
+        self.assertEqual(expected['nas_messages']['Registration Reject'], UES // 2)
+
+
 class RtpImpaired(unittest.TestCase):
     """0.7.5 — `ims-rtp-impaired` (cœur 7598261662 point 5)."""
 

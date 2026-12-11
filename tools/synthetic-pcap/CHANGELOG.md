@@ -1,5 +1,13 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.7 — `5g-registration-only` : contextes UE 5G sans session PDU (cœur OIRAN-POLARIS #14 7615289108, lot B1 de l'Analyzer 2.67.1)
+
+- **Scénario `5g-registration-only`** (module `synthpcap/registration_only.py`, fichier `N2.pcap`) : UE pairs, Registration acceptée (Initial Context Setup, Registration Complete) puis Deregistration à l'initiative de l'UE et UE Context Release (`nas`, `deregister`) ; UE impairs, Registration Reject 5GMM #7 et UE Context Release (`nas`, `unspecified`). **Aucune session PDU.**
+- **Manifeste** : `analyzer_sessions = UE` (une session de signalisation par contexte, Analyzer 2.67.1), `signalling_sessions = UE`, `analyzer_sessions_before_b1 = 0` ; `signalling_contexts[]` donne, par UE, son chemin et le nombre de messages NGAP que sa session doit porter (8 acceptés, 4 rejetés).
+- Fiction inchangée : PLMN 001/01, IMSI 00101…, adresses RFC 5737 ; `--check` vert.
+- **Les 20 autres scénarios sont identiques octet pour octet à la 0.7.6** (graine 1, 10 UE, 36 pcap comparés par `cmp`).
+- Garde `RegistrationOnly`.
+
 ## 0.7.6 — `4g-mme-id-reuse` : identifiant MME réutilisé après libération (cœur OIRAN-POLARIS #14 7599102717 §6)
 
 - **Scénario `4g-mme-id-reuse`** (`synthpcap/gaps.py`) : pour chaque i, un abonné fait attach, detach (UE) et UE Context Release ; 3 s plus tard, un **autre** abonné fait attach et detach avec le **même `mme_ue_s1ap_id`** (5000 + i) et un autre `enb_ue_s1ap_id` (100 + i, puis 400 + i), **sans aucune procédure de mobilité** (ni Path Switch ni Handover). Preuve pcap de la garde de l'Analyzer 2.66.6 (`lte-handover-continuity`, cœur 7598701347) : jamais de lien par l'identifiant MME seul.

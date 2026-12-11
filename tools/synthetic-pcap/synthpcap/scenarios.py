@@ -781,3 +781,8 @@ SCENARIOS['n6-app-mix'] = app_mix
 from .rtp_impaired import rtp_impaired  # noqa: E402
 
 SCENARIOS['ims-rtp-impaired'] = rtp_impaired
+
+# 0.7.7 — contextes UE 5G sans session PDU (module `registration_only`).
+from .registration_only import registration_only  # noqa: E402
+
+SCENARIOS['5g-registration-only'] = registration_only
