@@ -166,6 +166,9 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("NR-013", "NR_PDU_SETUP_T", "Temps d'établissement PDU", "PDU Request → Accept (ms)", "Σ (établissement − demande)", Some("PDU sessions établies"), KPI_NR, Computed("kpi.pdu.setup_ms"), None),
             kpi("NR-014", "NR_SBI_SR", "Taux de succès SBI", "Réponses 2xx / requêtes, par NF", "réponses 2xx", Some("requêtes"), KPI_NR, NotDecoded("HTTP/2 SBI non apparié requête / réponse dans les sessions"), None),
             kpi("NR-015", "NR_UE_CTX_RELEASE_BY_CAUSE", "Libérations par cause", "Libérations contexte UE NGAP par classe et cause", "bearers libérés par (classe, cause)", None, REL_NR, Computed("kpi.release.nr.by_cause"), Some("bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues")),
+            // 2.67.4 (lot NGAP-2, cœur OIRAN-POLARIS #14 7619243151).
+            kpi("NR-017", "NR_PDU_MOD_SR", "Taux de succès modification PDU", "PDU Session Resource Modify Response : sessions modifiées / demandées (initiée par l'AMF)", "PDU sessions modifiées (IE 65)", Some("PDU sessions demandées en modification et réglées (IE 64)"), "TS 38.413 V17.4.0 §8.2.3", Computed("kpi.pdu.modify.success_ratio"), Some("une PDU absente de la Response (ni IE 65 ni IE 54) compte en échec")),
+            kpi("NR-018", "NR_PDU_MOD_IND_SR", "Taux de succès modification PDU demandée par le NG-RAN", "PDU Session Resource Modify Confirm : sessions confirmées / demandées par la Modify Indication", "PDU sessions confirmées (IE 62)", Some("PDU sessions demandées par le NG-RAN et réglées (IE 63)"), "TS 38.413 V17.4.0 §8.2.5", Computed("kpi.pdu.modify_indication.success_ratio"), Some("une PDU absente du Confirm (ni IE 62 ni IE 131) compte en échec")),
             kpi("NR-016", "NR_DATA_DROP_RATE", "Data Drop Rate NR", "Sessions PDU (data, hors IMS) libérées en classe anormale / (normales + anormales)", "PDU sessions libérées en classe anormale (radio + réseau)", Some("PDU sessions libérées en classe normale ou anormale"), KPI_NR, Computed("kpi.release.nr.data.drop_ratio"), Some("PDU session IMS = un flux QoS demandé en 5QI 1, 2 ou 5 (IE 74 ou 71), exclue ; une Release Command retire un ID établi arbitraire")),
         ],
     },
@@ -365,7 +368,8 @@ mod tests {
                 ("PLT", 13),
                 ("GLB", 8),
                 ("LTE", 13),
-                ("NR", 16),
+                // 2.67.4 (lot NGAP-2) — 16 → 18 : NR-017, NR-018.
+                ("NR", 18),
                 ("VOX", 14),
                 ("APP", 10),
                 ("TRP", 14),
@@ -375,7 +379,7 @@ mod tests {
             .map(|(_, n)| n)
             .sum::<usize>(),
             ids.len(),
-            "les 103 lignes du prompt"
+            "les 103 lignes du prompt, plus NR-017 et NR-018 (2.67.4)"
         );
         let catalog = catalog_json();
         let counts = &catalog["counts"];
@@ -396,7 +400,8 @@ mod tests {
         // 66, 8, 6, 23 ; 16 KPI passent de `not_computed` à `computed`.
         // 2.67.0 (cœur 7583757263 §1) — APP-002, APP-006, APP-008 passent de
         // `not_computed` (7) à `computed` (82).
-        assert_eq!(counts["computed"], 85);
+        // 2.67.4 (lot NGAP-2) — 85 → 87 : NR-017 et NR-018 (modification PDU).
+        assert_eq!(counts["computed"], 87);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);
         assert_eq!(counts["not_computed"], 4);

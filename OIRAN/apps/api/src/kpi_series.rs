@@ -30,6 +30,9 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.service_request.success_ratio",
     "kpi.ics.success_ratio",
     "kpi.pdu.drop_ratio",
+    // 2.67.4 (lot NGAP-2) — modification de session PDU (NR-017, NR-018).
+    "kpi.pdu.modify.success_ratio",
+    "kpi.pdu.modify_indication.success_ratio",
     "kpi.attach.success_ratio",
     "kpi.erab.ics.success_ratio",
     "kpi.erab.add.success_ratio",
@@ -335,6 +338,21 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             None,
             None,
             &["PDUSessionResourceSetupRequest", "InitialContextSetupRequest"],
+        ),
+        // 2.67.4 (lot NGAP-2, cœur OIRAN-POLARIS #14 7619243151).
+        "kpi.pdu.modify.success_ratio" => ratio(
+            "PDU sessions demandées en modification (IE 64 de la PDUSessionResourceModifyRequest) modifiées (IE 65 de la Response) / réglées (IE 65, IE 54 ou absentes de la Response)",
+            "TS 38.413 V17.4.0 §8.2.3",
+            None,
+            None,
+            &["PDUSessionResourceModifyRequest"],
+        ),
+        "kpi.pdu.modify_indication.success_ratio" => ratio(
+            "PDU sessions dont le NG-RAN demande la modification (IE 63 de la PDUSessionResourceModifyIndication) confirmées (IE 62 du Confirm) / réglées (IE 62, IE 131 ou absentes du Confirm)",
+            "TS 38.413 V17.4.0 §8.2.5",
+            None,
+            None,
+            &["PDUSessionResourceModifyIndication"],
         ),
         "kpi.attach.success_ratio" => ratio(
             "Attach Request fermées en succès / fermées",
@@ -756,6 +774,8 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
         "kpi.service_request.success_ratio" => kind == ProcedureKind::ServiceRequest,
         "kpi.ics.success_ratio" => kind == ProcedureKind::Ics5g,
         "kpi.pdu.success_ratio" | "kpi.pdu.setup_ms" => kind == ProcedureKind::PduSession,
+        "kpi.pdu.modify.success_ratio" => kind == ProcedureKind::PduSessionModify,
+        "kpi.pdu.modify_indication.success_ratio" => kind == ProcedureKind::PduSessionModifyIndication,
         "kpi.attach.success_ratio" => kind == ProcedureKind::Attach,
         "kpi.erab.ics.success_ratio" => kind == ProcedureKind::IcsLte,
         "kpi.erab.add.success_ratio" => kind == ProcedureKind::ErabSetup,

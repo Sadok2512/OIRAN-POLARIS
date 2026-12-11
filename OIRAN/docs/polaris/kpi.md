@@ -468,6 +468,8 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 | [NR-014](#nr-sbi-sr) | Taux de succès SBI | non décodé |
 | [NR-015](#nr-ue-ctx-release-by-cause) | Libérations par cause | calculé |
 | [NR-016](#nr-data-drop-rate) | Data Drop Rate NR | calculé |
+| [NR-017](#nr-pdu-mod-sr) | Taux de succès modification PDU | calculé |
+| [NR-018](#nr-pdu-mod-ind-sr) | Taux de succès modification PDU demandée par le NG-RAN | calculé |
 
 <a id="nr-total-sessions"></a>
 ### 6.5.1 NR-001 · Sessions NR totales
@@ -644,6 +646,28 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 - **Référence 3GPP :** TS 28.552 (§ à confirmer au texte)
 
 *Source : `kpi_catalog.rs:169`*
+
+<a id="nr-pdu-mod-sr"></a>
+### 6.5.17 NR-017 · Taux de succès modification PDU
+
+- **Définition :** PDU Session Resource Modify Response : sessions modifiées / demandées (initiée par l'AMF)
+- **Calcul :** Numérateur : PDU sessions modifiées (IE 65) ; dénominateur : PDU sessions demandées en modification et réglées (IE 64). État : **calculé**, code `NR_PDU_MOD_SR`.
+- **Exemple :** 9 sessions modifiées sur 10 demandées donnent 0,9, soit 90 %.
+- **Limites :** une PDU absente de la Response (ni IE 65 ni IE 54) compte en échec ; le contenu des transfers n'est pas lu.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.2.3
+
+*Source : `kpi_catalog.rs:170`*
+
+<a id="nr-pdu-mod-ind-sr"></a>
+### 6.5.18 NR-018 · Taux de succès modification PDU demandée par le NG-RAN
+
+- **Définition :** PDU Session Resource Modify Confirm : sessions confirmées / demandées par la Modify Indication
+- **Calcul :** Numérateur : PDU sessions confirmées (IE 62) ; dénominateur : PDU sessions demandées par le NG-RAN et réglées (IE 63). État : **calculé**, code `NR_PDU_MOD_IND_SR`.
+- **Exemple :** 1 session confirmée sur 1 demandée donne 1, soit 100 %.
+- **Limites :** une PDU absente du Confirm (ni IE 62 ni IE 131) compte en échec.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.2.5
+
+*Source : `kpi_catalog.rs:171`*
 
 ## 6.6 VOX — Voix & IMS
 

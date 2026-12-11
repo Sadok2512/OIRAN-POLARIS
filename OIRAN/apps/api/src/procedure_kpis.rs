@@ -71,17 +71,29 @@ pub enum ProcedureKind {
     /// 2.64.0 — NAS EMM Detach Request ouvre, Detach Accept réussit (même
     /// règle).
     Detach,
+    /// 2.67.4 (lot NGAP-2, cœur OIRAN-POLARIS #14 7619243151) — PDU Session
+    /// Resource Modify, initiée par l'AMF (TS 38.413 V17.4.0 §8.2.3) : chaque
+    /// PDU de l'IE 64 de la Request ouvre ; la Response la règle — en succès
+    /// si elle est dans l'IE 65 (`…ModifyListModRes`), en échec si elle est
+    /// dans l'IE 54 (`…FailedToModifyListModRes`) ou absente des deux.
+    PduSessionModify,
+    /// 2.67.4 — PDU Session Resource Modify Indication, demandée par le
+    /// NG-RAN (§8.2.5) : chaque PDU de l'IE 63 ouvre ; le Confirm la règle —
+    /// succès dans l'IE 62, échec dans l'IE 131 ou absente des deux.
+    PduSessionModifyIndication,
 }
 
 impl ProcedureKind {
     /// 2.64.0 — toutes les procédures du registre, dans l'ordre de
     /// `GET /sessions/available_procedures`.
-    pub(crate) const ALL: [ProcedureKind; 20] = [
+    pub(crate) const ALL: [ProcedureKind; 22] = [
         ProcedureKind::Registration { initial: true },
         ProcedureKind::Registration { initial: false },
         ProcedureKind::ServiceRequest,
         ProcedureKind::Ics5g,
         ProcedureKind::PduSession,
+        ProcedureKind::PduSessionModify,
+        ProcedureKind::PduSessionModifyIndication,
         ProcedureKind::HandoverNr,
         ProcedureKind::Deregistration,
         ProcedureKind::Attach,
@@ -123,6 +135,8 @@ impl ProcedureKind {
             ProcedureKind::HandoverNr => "handover-nr",
             ProcedureKind::Deregistration => "deregistration",
             ProcedureKind::Detach => "detach",
+            ProcedureKind::PduSessionModify => "pdu-session-modify",
+            ProcedureKind::PduSessionModifyIndication => "pdu-session-modify-indication",
         }
     }
 
@@ -966,6 +980,9 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     let mut ics5g_pdu_requested_at: Option<i128> = None;
     let mut ics5g_pdu_ids: BTreeSet<String> = BTreeSet::new();
     let mut setup_pdu_ids: BTreeSet<String> = BTreeSet::new();
+    // 2.67.4 (lot NGAP-2) — modifications ouvertes, par ID de PDU.
+    let mut modify_open: BTreeMap<String, usize> = BTreeMap::new();
+    let mut modify_indication_open: BTreeMap<String, usize> = BTreeMap::new();
     let mut lte_established: u64 = 0;
     let mut release_requested = [false, false];
     let mut calls_open: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -1280,6 +1297,46 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                     at,
                     "ics-failure",
                 );
+            }
+            // 2.67.4 (lot NGAP-2) — modification de session PDU (26 : AMF,
+            // 27 : NG-RAN). Une réponse règle les ID ouverts : succès dans sa
+            // liste de succès, échec dans sa liste d'échecs ou absent.
+            for (request, response, requested_ie, ok_ie, ko_ie, kind, open_map, by) in [
+                (
+                    "PDUSessionResourceModifyRequest",
+                    "PDUSessionResourceModifyResponse",
+                    64,
+                    65,
+                    54,
+                    ProcedureKind::PduSessionModify,
+                    &mut modify_open,
+                    "pdu-session-resource-modify-response",
+                ),
+                (
+                    "PDUSessionResourceModifyIndication",
+                    "PDUSessionResourceModifyConfirm",
+                    63,
+                    62,
+                    131,
+                    ProcedureKind::PduSessionModifyIndication,
+                    &mut modify_indication_open,
+                    "pdu-session-resource-modify-confirm",
+                ),
+            ] {
+                if has_part(event, request) {
+                    for id in pdu_session_ids(event, requested_ie) {
+                        let attempt = open(&mut ledger, kind, at);
+                        open_map.insert(id, attempt);
+                    }
+                }
+                if has_part(event, response) {
+                    let succeeded = pdu_session_ids(event, ok_ie);
+                    let _failed = pdu_session_ids(event, ko_ie);
+                    for (id, attempt) in std::mem::take(open_map) {
+                        let outcome = if succeeded.contains(&id) { Outcome::Success } else { Outcome::Failure };
+                        close_attempt(&mut ledger, attempt, outcome, at, by);
+                    }
+                }
             }
             if has_part(event, "PDUSessionResourceSetupRequest") {
                 setup_pdu_ids = pdu_session_ids(event, 74);

@@ -218,6 +218,13 @@ fn decode_ie(ie: &NgapIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
         // transfer) } ; les autres (notamment 74/75 et 53/55) gardent le
         // walker setup historique.
         60 | 67 | 70 | 79 | 133 => decode_pdu_session_release_list(ie.id, &ie.value),
+        // 0.11.0 (lot NGAP-2) — listes de la modification, en APER exact.
+        54 | 62 | 63 | 64 | 65 | 131 => decode_pdu_modify_list(ie.id, &ie.value),
+        83 => match ie.value.as_slice() {
+            // `RANPagingPriority ::= INTEGER (1..256)` : un octet, valeur − 1.
+            [priority] => (Some(format!("ran_paging_priority={}", u16::from(*priority) + 1)), DecodeStatus::Decoded, false),
+            _ => malformed(),
+        },
         53..=79 => decode_pdu_session_list(ie.id, &ie.value),
         // 2.21.66 — IE 19 CriticalityDiagnostics (TS 38.413 §9.3.1.19),
         // présent dans NGSetupResponse / NGSetupFailure / Release*. Décodé
@@ -768,6 +775,51 @@ fn decode_supported_ta_list(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
     match walk(&mut reader) {
         Ok(Some(value)) if fully_read(&mut reader) => (Some(value), DecodeStatus::Decoded, false),
         Ok(_) => (Some(format!("supported_ta_list_sha256={}", sha256_hex(v))), DecodeStatus::Partial, false),
+        Err(_) => malformed(),
+    }
+}
+
+/// 0.11.0 (Analyzer 2.67.4, lot NGAP-2) — les listes de la modification de
+/// session PDU, en APER exact (TS 38.413 V17.4.0) : `SEQUENCE (SIZE(1..
+/// maxnoofPDUSessions=256)) OF Item`, chaque `Item ::= SEQUENCE {
+/// pDUSessionID INTEGER (0..255), [nAS-PDU OPTIONAL — IE 64 seulement,]
+/// <transfer> OCTET STRING, iE-Extensions OPTIONAL, ... }`. Publie
+/// `item_<i>_pdu_session_id` (lu par le registre) et la longueur du
+/// transfer ; le contenu du transfer (flux QoS, cause d'échec) n'est pas
+/// lu. `Decoded` seulement si toute l'IE est lue.
+fn decode_pdu_modify_list(id: u16, v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
+    if v.is_empty() {
+        return malformed();
+    }
+    let with_nas = id == 64;
+    let mut reader = aper::AperReader::new(v);
+    let walk = |reader: &mut aper::AperReader| -> Result<Option<String>, aper::AperError> {
+        let count = reader.read_constrained_whole(256)? + 1;
+        let mut value = format!("pdu_item_count={count},nested_list_sha256={}", sha256_hex(v));
+        for index in 0..count {
+            let (extended, present) = sequence_preamble(reader, if with_nas { 2 } else { 1 })?;
+            if extended {
+                return Ok(None);
+            }
+            let pdu_session_id = reader.read_constrained_whole(256)?;
+            value.push_str(&format!(",item_{index}_pdu_session_id={pdu_session_id}"));
+            if with_nas && present & 0b10 != 0 {
+                let length = reader.read_length_determinant()?;
+                reader.read_octets(length)?;
+                value.push_str(&format!(",item_{index}_nas_pdu_length={length}"));
+            }
+            let length = reader.read_length_determinant()?;
+            reader.read_octets(length)?;
+            value.push_str(&format!(",item_{index}_transfer_length={length}"));
+            if present & 1 != 0 {
+                skip_protocol_extensions(reader)?;
+            }
+        }
+        Ok(Some(value))
+    };
+    match walk(&mut reader) {
+        Ok(Some(value)) if fully_read(&mut reader) => (Some(value), DecodeStatus::Decoded, false),
+        Ok(_) => (Some(format!("nested_list_sha256={}", sha256_hex(v))), DecodeStatus::Partial, false),
         Err(_) => malformed(),
     }
 }
@@ -2085,6 +2137,13 @@ pub const MESSAGES: &[(u8, PduKind, &str)] = &[
     (29, PduKind::Initiating, "PDUSessionResourceSetupRequest"),
     (29, PduKind::SuccessfulOutcome, "PDUSessionResourceSetupResponse"),
     (29, PduKind::UnsuccessfulOutcome, "PDUSessionResourceSetupFailure"),
+    // 0.11.0 (Analyzer 2.67.4, lot NGAP-2, cœur OIRAN-POLARIS #14
+    // 7619243151) — modification de session PDU (TS 38.413 V17.4.0 §8.2.3,
+    // §8.2.5) : initiée par l'AMF (26) ou demandée par le NG-RAN (27).
+    (26, PduKind::Initiating, "PDUSessionResourceModifyRequest"),
+    (26, PduKind::SuccessfulOutcome, "PDUSessionResourceModifyResponse"),
+    (27, PduKind::Initiating, "PDUSessionResourceModifyIndication"),
+    (27, PduKind::SuccessfulOutcome, "PDUSessionResourceModifyConfirm"),
     (35, PduKind::Initiating, "RANConfigurationUpdate"),
     (35, PduKind::SuccessfulOutcome, "RANConfigurationUpdateAcknowledge"),
     (35, PduKind::UnsuccessfulOutcome, "RANConfigurationUpdateFailure"),
@@ -2127,6 +2186,14 @@ pub const IES: &[(u16, &str)] = &[
     (21, "DefaultPagingDRX"),
     (34, "identity_pseudonym"),
     (53, "PDUSessionResourceAdmittedList"),
+    // 0.11.0 (lot NGAP-2) — listes de la modification de session PDU.
+    (54, "PDUSessionResourceFailedToModifyListModRes"),
+    (62, "PDUSessionResourceModifyListModCfm"),
+    (63, "PDUSessionResourceModifyListModInd"),
+    (64, "PDUSessionResourceModifyListModReq"),
+    (65, "PDUSessionResourceModifyListModRes"),
+    (83, "RANPagingPriority"),
+    (131, "PDUSessionResourceFailedToModifyListModCfm"),
     (55, "PDUSessionResourceFailedToSetupListCxtRes"),
     (60, "PDUSessionResourceListCxtRelCpl"),
     (67, "PDUSessionResourceReleasedListNot"),
@@ -2748,6 +2815,29 @@ fn served_guami_list_is_read_in_exact_aper_0_10_0() {
     assert!(text.contains("item_1_amf_pointer=63"), "{text}");
     // Tronqué : jamais `Decoded`.
     assert_ne!(decode_served_guami_list(&hex_bytes("010000f110020040")).1, DecodeStatus::Decoded);
+}
+
+/// 0.11.0 (Analyzer 2.67.4, lot NGAP-2) — listes de la modification de
+/// session PDU, vecteurs encodés par pycrate 0.7.8 (TS 38.413 V17.4.0).
+#[test]
+fn pdu_modify_lists_are_read_in_exact_aper_0_11_0() {
+    // IE 64 : PDU 1 (transfer de 3 octets), PDU 5 (NAS de 2 octets, transfer de 1).
+    let (text, status, _) = decode_pdu_modify_list(64, &hex_bytes("010001030001024005027e0001aa"));
+    assert_eq!(status, DecodeStatus::Decoded);
+    let text = text.unwrap();
+    assert!(text.contains("pdu_item_count=2"), "{text}");
+    assert!(text.contains("item_0_pdu_session_id=1,item_0_transfer_length=3"), "{text}");
+    assert!(text.contains("item_1_pdu_session_id=5,item_1_nas_pdu_length=2,item_1_transfer_length=1"), "{text}");
+    let (text, status, _) = decode_pdu_modify_list(65, &hex_bytes("0000010100"));
+    assert_eq!(status, DecodeStatus::Decoded);
+    assert!(text.unwrap().contains("item_0_pdu_session_id=1"));
+    let (text, status, _) = decode_pdu_modify_list(54, &hex_bytes("000002020000"));
+    assert_eq!(status, DecodeStatus::Decoded);
+    assert!(text.unwrap().contains("item_0_pdu_session_id=2,item_0_transfer_length=2"));
+    // Tronqué : jamais `Decoded`.
+    assert_ne!(decode_pdu_modify_list(54, &hex_bytes("0000020200")).1, DecodeStatus::Decoded);
+    assert_eq!(message_name(26, PduKind::Initiating), "PDUSessionResourceModifyRequest");
+    assert_eq!(message_name(27, PduKind::SuccessfulOutcome), "PDUSessionResourceModifyConfirm");
 }
 
 #[test]

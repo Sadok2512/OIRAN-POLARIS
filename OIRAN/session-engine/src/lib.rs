@@ -2358,7 +2358,8 @@ fn is_ledger_protocol(event: &EventRecord) -> bool {
 /// en mémoire, sont construits depuis ces représentants). Liste fermée,
 /// relevée sur les lecteurs de l'Analyzer 2.66.2 :
 /// - toute cause (nom qui finit par `cause`, hors cause d'établissement RRC) ;
-/// - NGAP : listes de PDU sessions 55, 58, 71, 72, 74, 75 et 79 ;
+/// - NGAP : listes de PDU sessions 55, 58, 71, 72, 74, 75 et 79 (0.5.51 :
+///   et 54, 62, 63, 64, 65, 131, modification de session PDU) ;
 /// - S1AP : listes d'E-RAB 16, 24, 28, 29 et 48 ;
 /// - NAS 5GMM : le type d'enregistrement (`registration_type=`) ;
 /// - NAS EMM : le corps du Service Request court.
@@ -2371,7 +2372,10 @@ fn is_ledger_ie(protocol: &str, item: &Value) -> bool {
     let id = item.get("id").and_then(Value::as_u64);
     let protocol = protocol.to_ascii_uppercase();
     match protocol.as_str() {
-        "NGAP" => matches!(id, Some(55 | 58 | 71 | 72 | 74 | 75 | 79)),
+        // 0.5.51 (Analyzer 2.67.4, lot NGAP-2) — et les listes de la
+        // modification de session PDU, lues par le registre : 54, 62, 63, 64,
+        // 65 et 131.
+        "NGAP" => matches!(id, Some(54 | 55 | 58 | 62 | 63 | 64 | 65 | 71 | 72 | 74 | 75 | 79 | 131)),
         "S1AP" => matches!(id, Some(16 | 24 | 28 | 29 | 48)),
         "NAS-5GMM" | "NAS-5GS-MM" | "NAS-5GS" => item
             .get("value")

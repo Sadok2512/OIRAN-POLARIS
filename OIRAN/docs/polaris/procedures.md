@@ -81,6 +81,34 @@ Les écarts connus de ces règles sont au chapitre [10. Limites connues](limites
 
 *Source : `settle_pdu` (`procedure_kpis.rs:1517`) ; `ims_pdu_session_ids` (`procedure_kpis.rs:580`) ; `pdu_session_ids` (`procedure_kpis.rs:613`).*
 
+<a id="pdu-session-modify"></a>
+### 5.2.4.1 Modification de session PDU (demandée par l'AMF)
+
+- **Définition :** la modification d'une session PDU établie, initiée par l'AMF. Une tentative par identifiant de session.
+- **Calcul :**
+  - ouverture : l'identifiant figure dans `PDUSessionResourceModifyRequest` (IE 64) ;
+  - succès : il figure dans la liste des sessions modifiées de la réponse (IE 65) ;
+  - échec : il figure dans la liste des échecs (IE 54), ou il est absent de la réponse.
+- **Exemple :** deux sessions à modifier, une modifiée et une en échec : un succès et un échec.
+- **Limites :** le contenu des transfers (flux QoS, cause d'échec) n'est pas lu.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.2.3.
+
+*Source : `build_ledger` (`procedure_kpis.rs:1304`).*
+
+<a id="pdu-session-modify-indication"></a>
+### 5.2.4.2 Modification de session PDU (demandée par le NG-RAN)
+
+- **Définition :** la modification d'une session PDU demandée par le NG-RAN et confirmée par l'AMF. Une tentative par identifiant de session.
+- **Calcul :**
+  - ouverture : l'identifiant figure dans `PDUSessionResourceModifyIndication` (IE 63) ;
+  - succès : il figure dans la liste confirmée du `PDUSessionResourceModifyConfirm` (IE 62) ;
+  - échec : il figure dans la liste des échecs (IE 131), ou il est absent du Confirm.
+- **Exemple :** une session demandée et confirmée : un succès.
+- **Limites :** le contenu des transfers n'est pas lu.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.2.5.
+
+*Source : `build_ledger` (`procedure_kpis.rs:1304`).*
+
 <a id="handover-nr"></a>
 ### 5.2.5 Handover NR (N2 et Xn)
 

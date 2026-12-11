@@ -1834,6 +1834,9 @@ const NGAP_RAN_INITIATED: &[&str] = &[
     // Configuration Update (0) et Overload Start/Stop (22, 23) le sont par
     // l'AMF (règle par défaut) ; NG Reset (20) des deux côtés.
     "RANConfigurationUpdate",
+    // 0.18.2 (lot NGAP-2) — Modify Indication (27) est demandée par le
+    // NG-RAN ; Modify Request (26) par l'AMF (règle par défaut).
+    "PDUSessionResourceModifyIndication",
 ];
 /// 0.16.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7569798378) — TOUTES les
 /// procédures S1AP initiées par l'eNB (TS 36.413 §9.1), pas seulement 9.
@@ -2083,12 +2086,16 @@ mod tests {
             "PathSwitchRequest", "UEContextReleaseRequest", "UERadioCapabilityInfoIndication", "UplinkNASTransport",
             // 0.18.1 (lot NGAP-1).
             "RANConfigurationUpdate",
+            // 0.18.2 (lot NGAP-2).
+            "PDUSessionResourceModifyIndication",
         ];
         const NGAP_CORE: &[&str] = &[
             "DownlinkNASTransport", "HandoverRequest", "InitialContextSetupRequest",
             "PDUSessionResourceReleaseCommand", "PDUSessionResourceSetupRequest", "UEContextReleaseCommand",
             // 0.18.1 (lot NGAP-1).
             "AMFConfigurationUpdate", "OverloadStart", "OverloadStop",
+            // 0.18.2 (lot NGAP-2).
+            "PDUSessionResourceModifyRequest",
         ];
         const S1AP_RAN: &[&str] = &[
             "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired", "HandoverNotify",
@@ -2140,7 +2147,8 @@ mod tests {
         // 0.18.1 (Analyzer 2.67.3, lot NGAP-1) — avant : `15 + 64`. Cinq
         // messages initiaux NGAP de plus (AMFConfigurationUpdate, NGReset,
         // OverloadStart, OverloadStop, RANConfigurationUpdate).
-        assert_eq!(checked, 20 + 64, "every initiating entry of both tables is checked");
+        // 0.18.2 (lot NGAP-2) — 22 : + Modify Request et Modify Indication.
+        assert_eq!(checked, 22 + 64, "every initiating entry of both tables is checked");
     }
 
     /// 0.16.0 (OIRAN 2.66.0) — deux côtés au port 38412 (ou 36412) : le rôle

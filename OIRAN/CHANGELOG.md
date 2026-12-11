@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.67.4 / decoder-ngap 0.11.0 / oiran-decode 0.18.2 / session-engine 0.5.51 — lot NGAP-2: PDU Session Resource Modify (26) and Modify Indication (27), KPI NR-017 and NR-018 (cœur OIRAN-POLARIS #14 7619243151)
+
+- **decoder-ngap 0.11.0:** names `PDUSessionResourceModifyRequest` / `Response` (code 26) and `PDUSessionResourceModifyIndication` / `Confirm` (code 27) — before `UnknownNGAPProcedure`; IE names 54, 62, 63, 64, 65, 131 (the modify lists) and 83 `RANPagingPriority` (decoded, `INTEGER (1..256)`). The six lists are read in exact APER (`decode_pdu_modify_list`, TS 38.413 V17.4.0): `item_<i>_pdu_session_id`, NAS PDU and transfer lengths; the transfers themselves (QoS flows, failure cause) are not read, declared.
+- **oiran-decode 0.18.2:** `PDUSessionResourceModifyIndication` is initiated by the NG-RAN (`NGAP_RAN_INITIATED`); `…ModifyRequest` by the AMF (default). The direction test's checked count goes from `20 + 64` to `22 + 64` (adapted, declared).
+- **session-engine 0.5.51:** the publication compaction (`is_ledger_ie`, 2.66.3) also keeps NGAP IEs 54, 62, 63, 64, 65 and 131 — without it the register would see no modification (found by the guard: 0 attempts).
+- **Register:** `ProcedureKind::PduSessionModify` (`pdu-session-modify`: Request IE 64 opens per PDU; Response: success if in IE 65, failure if in IE 54 or absent) and `PduSessionModifyIndication` (`pdu-session-modify-indication`: Indication IE 63; Confirm: success in IE 62, failure in IE 131 or absent). `ALL` 20 → 22. Doc: `procedures.md` 5.2.4.1 and 5.2.4.2.
+- **KPI:** `kpi.pdu.modify.success_ratio` — catalog **NR-017 `NR_PDU_MOD_SR`** — and `kpi.pdu.modify_indication.success_ratio` — **NR-018 `NR_PDU_MOD_IND_SR`**, computed; doc `kpi.md` 6.5.17, 6.5.18. Catalog counts adapted (declared): 103 → 105 rows, NR 16 → 18, computed 85 → 87 (`catalog_rows_are_unique_and_computed_rows_are_served_2_44_0`, `kpi_catalog_and_series_by_code_2_44_0`).
+- **Generator 0.7.10** `5g-pdu-modify` (fixture, seed 1, 2 UE). Guard `pdu_session_modify_is_counted_and_served_2_67_4`: the register counts equal `expected.pdu_modify` (1 success, 1 failure) and `expected.pdu_modify_indication` (2 successes), none pending; through the real router NR-017 gives 1 / 2 and NR-018 2 / 2. vtap lock updated.
+
 ## oiran-api 2.67.3 / decoder-ngap 0.10.0 / oiran-decode 0.18.1 / session-engine 0.5.50 — lot NGAP-1: node messages named and background, IE 86, exact APER for IE 80/96/102 and 71/72 (cœur OIRAN-POLARIS #14 7619243151 ; audit DEV 7618915318)
 
 - **Reference:** NGAP ASN.1 of pycrate 0.7.8, source `38413-h40` (TS 38.413 V17.4.0), 76 elementary procedures.
