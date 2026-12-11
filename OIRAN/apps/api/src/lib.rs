@@ -35710,6 +35710,75 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.1 (lot B1, cœur OIRAN-POLARIS #14 7615289108 ; audit DEV
+    /// 7615119069) — `5g-registration-only` du générateur 0.7.7 (N2, graine
+    /// 1, 10 UE, aucune session PDU), importé par la vraie chaîne : une
+    /// session `5g-signalling-…` par contexte UE (avant : aucune, les events
+    /// comptés « rattachés » sans session) ; chaque session porte tous les
+    /// messages NGAP de son contexte (8 pour un UE accepté puis désenregistré,
+    /// 4 pour un UE rejeté, `expected.signalling_contexts`) ; aucun NGAP hors
+    /// NGSetup n'est sans session ; le résumé servi dit `SIGNALLING` et le
+    /// filtre `session_types` le sert ou l'écarte ; un second import du même
+    /// scénario donne les mêmes `session_id` (clé stable).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signalling_only_contexts_become_sessions_2_67_1() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-registration-only");
+        let wanted = expected["signalling_sessions"].as_u64().unwrap();
+        assert_eq!(dataset.session_ids.len() as u64, wanted, "sessions: {:?}", dataset.session_ids);
+        assert!(dataset.session_ids.iter().all(|id| id.starts_with("5g-signalling-")), "{:?}", dataset.session_ids);
+        let mut ngap_per_session: Vec<u64> = Vec::new();
+        let mut ngap_in_sessions = 0u64;
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            let ngap = flow.events.iter().filter(|event| event.protocol == "NGAP").count() as u64;
+            ngap_per_session.push(ngap);
+            ngap_in_sessions += ngap;
+            let summary = session_summary(&state, &flow);
+            assert_eq!(summary["session_type"], "SIGNALLING", "{session}");
+        }
+        let mut wanted_per_context: Vec<u64> = expected["signalling_contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|context| context["ngap_messages"].as_u64().unwrap())
+            .collect();
+        ngap_per_session.sort_unstable();
+        wanted_per_context.sort_unstable();
+        assert_eq!(ngap_per_session, wanted_per_context, "NGAP messages per signalling session");
+        let ngap = &expected["ngap_messages"];
+        let outside_setup: u64 = ngap.as_object().unwrap().values().map(|count| count.as_u64().unwrap()).sum::<u64>()
+            - ngap["NGSetupRequest"].as_u64().unwrap()
+            - ngap["NGSetupResponse"].as_u64().unwrap();
+        assert_eq!(ngap_in_sessions, outside_setup, "every UE NGAP message is in a session");
+        let first: BTreeSet<String> = dataset.session_ids.iter().cloned().collect();
+        let _ = fs::remove_dir_all(root);
+        // Clé stable d'une génération à l'autre : second import, mêmes ids.
+        let (_state, again, root, _) = import_synthetic_fixture_2_66_3("5g-registration-only");
+        assert_eq!(again.session_ids.iter().cloned().collect::<BTreeSet<String>>(), first);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.1 (B1) — les sessions PDU des scénarios 5G existants ne changent
+    /// pas (même nombre de `5g-session-…` que `expected.analyzer_sessions`) ;
+    /// les sessions de signalisation ajoutées sont comptées à part ; un
+    /// `session_types` inconnu est refusé (400).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pdu_sessions_are_unchanged_by_signalling_sessions_2_67_1() {
+        for scenario in ["5g-service-request", "5g-pdu-release-second", "5g-timestamps-inverted", "5g-ics-before-registration-reject"] {
+            let (_state, dataset, root, expected) = import_synthetic_fixture_2_66_3(scenario);
+            let pdu = dataset.session_ids.iter().filter(|id| id.starts_with("5g-session-")).count() as u64;
+            let signalling = dataset.session_ids.iter().filter(|id| id.starts_with("5g-signalling-")).count();
+            eprintln!("B1_SESSIONS scenario={scenario} pdu={pdu} signalling={signalling} expected={}", expected["analyzer_sessions"]);
+            if let Some(wanted) = expected["analyzer_sessions"].as_u64() {
+                assert_eq!(pdu, wanted, "{scenario}: PDU sessions");
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+        let (status, body) = post_sessions_filter(&state(), json!({"session_types": ["VOICE"]}), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "INVALID_SESSION_TYPE");
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
