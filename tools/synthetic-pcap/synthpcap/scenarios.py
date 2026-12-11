@@ -828,3 +828,8 @@ SCENARIOS['5g-paging'] = paging_scenario
 from .ue_context import ue_context  # noqa: E402
 
 SCENARIOS['5g-ue-context'] = ue_context
+
+# 0.7.13 — handover N2 complet (module `handover_n2_full`).
+from .handover_n2_full import handover_n2_full  # noqa: E402
+
+SCENARIOS['5g-handover-n2-full'] = handover_n2_full

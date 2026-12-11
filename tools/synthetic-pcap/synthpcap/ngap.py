@@ -485,3 +485,31 @@ def ue_context_resume_response(amf_id, ran_id, psi) -> bytes:
         _ie(233, 'ignore', 'PDUSessionResourceResumeListRESRes',
             [{'pDUSessionID': psi, 'uEContextResumeResponseTransfer': transfer}]),
     ]))
+
+
+# ---- 0.7.13 — handover N2 complet (cœur OIRAN-POLARIS #14 7622803491, lot NGAP-5) ----
+
+def _ran_status_container() -> tuple:
+    return ('RANStatusTransfer-TransparentContainer', {'dRBsSubjectToStatusTransferList': [{
+        'dRB-ID': 1,
+        'dRBStatusUL': ('dRBStatusUL12', {'uL-COUNTValue': {'pDCP-SN12': 5, 'hFN-PDCP-SN12': 0}}),
+        'dRBStatusDL': ('dRBStatusDL12', {'dL-COUNTValue': {'pDCP-SN12': 7, 'hFN-PDCP-SN12': 0}})}]})
+
+
+def uplink_ran_status_transfer(amf_id, ran_id) -> bytes:
+    """gNB source -> AMF, code 49 : état PDCP (IE 84)."""
+    name, value = _ran_status_container()
+    return encode_pdu(_initiating(49, 'UplinkRANStatusTransfer', _ids(amf_id, ran_id) + [
+        _ie(84, 'reject', name, value)], crit='ignore'))
+
+
+def downlink_ran_status_transfer(amf_id, ran_id) -> bytes:
+    """AMF -> gNB cible, code 7 : état PDCP (IE 84)."""
+    name, value = _ran_status_container()
+    return encode_pdu(_initiating(7, 'DownlinkRANStatusTransfer', _ids(amf_id, ran_id) + [
+        _ie(84, 'reject', name, value)], crit='ignore'))
+
+
+def handover_success(amf_id, ran_id) -> bytes:
+    """gNB cible -> AMF, code 61 (handover conditionnel ou DAPS)."""
+    return encode_pdu(_initiating(61, 'HandoverSuccess', _ids(amf_id, ran_id)))

@@ -1,5 +1,11 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.13 — `5g-handover-n2-full` : handover N2 complet (cœur OIRAN-POLARIS #14 7622803491, lot NGAP-5 de l'Analyzer 2.67.7)
+
+- **Scénario `5g-handover-n2-full`** (module `synthpcap/handover_n2_full.py`, fichier `N2.pcap`) : comme `5g-handover-n2`, avec en plus Uplink RAN Status Transfer (49, gNB source) et Downlink RAN Status Transfer (7, gNB cible) après le Command, et Handover Success (61, gNB cible) avant le Notify. Constructeurs ajoutés à `synthpcap/ngap.py` (IE 84 avec un DRB, compteurs PDCP sur 12 bits ; pycrate, TS 38.413 V17.4.0).
+- **Manifeste** : `handover_n2_full` (succès, temps moyen Required → Notify = `HO_PREP_MS + HO_EXEC_MS`, transferts d'état, Handover Success).
+- **Les autres scénarios sont identiques octet pour octet à la 0.7.12.** `--check` vert. Garde `HandoverN2Full`.
+
 ## 0.7.12 — `5g-ue-context` : procédures du contexte UE (cœur OIRAN-POLARIS #14 7619243151, lot NGAP-3 de l'Analyzer 2.67.6)
 
 - **Scénario `5g-ue-context`** (module `synthpcap/ue_context.py`, fichier `N2.pcap`) : par UE, Registration et session PDU ; UE Context Modification (code 40) réussie pour les UE pairs, en échec pour les impairs (cause radioNetwork unspecified) ; RRC Inactive Transition Report (37, `inactive`) ; UE Context Suspend (59) ; UE Context Resume (58, cause mt-Access) ; RRC Inactive Transition Report (`connected`). Constructeurs ajoutés à `synthpcap/ngap.py` (pycrate, TS 38.413 V17.4.0).

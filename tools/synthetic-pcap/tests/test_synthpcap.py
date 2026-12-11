@@ -824,6 +824,17 @@ class UeContext(unittest.TestCase):
             self.assertEqual(ngap[name], UES, name)
 
 
+class HandoverN2Full(unittest.TestCase):
+    """0.7.13 — `5g-handover-n2-full` (cœur 7622803491, lot NGAP-5 de l'Analyzer 2.67.7)."""
+
+    def test_status_transfers_and_success_are_present(self):
+        pcaps, doc = _generated('5g-handover-n2-full')
+        self.assertEqual(check.check_pcap(pcaps['N2'], 'N2'), [])
+        ngap = doc['expected']['ngap_messages']
+        for name in ('UplinkRANStatusTransfer', 'DownlinkRANStatusTransfer', 'HandoverSuccess', 'HandoverNotify'):
+            self.assertEqual(ngap[name], UES, name)
+
+
 class RtpImpaired(unittest.TestCase):
     """0.7.5 — `ims-rtp-impaired` (cœur 7598261662 point 5)."""
 
