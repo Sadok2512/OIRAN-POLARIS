@@ -27023,6 +27023,158 @@ mod tests {
         assert!(stable_rows(body).1.iter().all(|status| known_status(status)));
     }
 
+    /// 2.67.17 (cœur OIRAN-POLARIS #14 7634873672) — MESURE locale, dans un
+    /// PROCESSUS SÉPARÉ, de la publication puis du préchauffage sur un jeu
+    /// continu de `SHARDS` fragments : préchauffage à froid (tous les index
+    /// bâtis), puis une publication (un fragment de plus, manifeste réécrit et
+    /// relu, `commit_seq` incrémenté), pic `VmHWM` remis à zéro, préchauffage.
+    /// Imprime l'incrément et la durée ; ne compare rien (les gardes sont
+    /// `unchanged_shards_keep_their_compact_index_2_67_17` et
+    /// `compact_index_builds_run_two_at_a_time_2_67_17`). Les mêmes noms
+    /// existent à `71d4fad1` : la ligne se compare entre la base et la tête.
+    #[test]
+    fn publication_then_prewarm_over_many_shards_is_reported_2_67_17() {
+        const SHARDS: usize = 400;
+        const LINES: usize = 2_000;
+        const SESSIONS: usize = 200;
+        fn hwm_kib() -> u64 {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+            line.split_whitespace().nth(1).unwrap().parse().unwrap()
+        }
+        if std::env::var_os("OIRAN_SHARD_PREWARM_CHILD_2_67_17").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::publication_then_prewarm_over_many_shards_is_reported_2_67_17", "--nocapture", "--test-threads=1"])
+                .env("OIRAN_SHARD_PREWARM_CHILD_2_67_17", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let line = stdout
+                .lines()
+                .find(|line| line.contains("shard_prewarm_child "))
+                .unwrap_or_else(|| panic!("child did not report: {stdout} {}", String::from_utf8_lossy(&output.stderr)));
+            println!("{line}");
+            assert!(line.contains(&format!("generation_rows={SESSIONS} ")), "{line}");
+            return;
+        }
+        use live_probe::{CaptureManager, CONTINUOUS_CAPTURE_ID, CONTINUOUS_DATASET_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let suffix = format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+        let capture_root_guard =
+            AutoRemoveDir::new(workspace.join("runtime").join(format!("api-shard-prewarm-2-67-17-{suffix}")));
+        let capture_root = capture_root_guard.as_pathbuf();
+        let base = capture_root.join(CONTINUOUS_CAPTURE_ID);
+        let dataset_dir = base.join("dataset");
+        let generation_name = format!("generation-{}-0", epoch_seconds());
+        let callflows_dir = dataset_dir.join("callflow-generations").join(&generation_name);
+        fs::create_dir_all(&callflows_dir).unwrap();
+        fs::create_dir_all(dataset_dir.join("event-shards")).unwrap();
+        fs::create_dir_all(base.join("pcap")).unwrap();
+        let raw_event = |id: &str| {
+            json!({
+                "event_id": id, "parent_event_id": null, "capture_id": "sha256:continuous", "capture_point_id": "N1",
+                "timestamp": {"seconds": 1794673477i64, "nanoseconds": 0u64, "raw_ticks": 1794673477000000000u64, "display": "1794673477.000000000Z"},
+                "interface": "N1", "protocol": "NAS-5GS-MM", "message_name": "Registration Request", "message_type": 65, "procedure_code": null,
+                "source_endpoint": {"address": "ue-endpoint", "port": 0u16, "network_function": "UE"},
+                "destination_endpoint": {"address": "amf-endpoint", "port": 0u16, "network_function": "AMF"},
+                "direction": "RAN_TO_CORE", "session_identifiers": [], "information_elements": [],
+                "decoding_status": "DECODED", "decoder_name": "decoder-nas", "decoder_version": "0.4.1",
+                "raw_payload_reference": "sha256:stub",
+                "packet_references": [{"source_file": "N1.pcap-stub", "packet_number": 1u64, "byte_offset": 0u64, "interface_id": 0u32, "captured_length": 1u32, "original_length": 1u32}],
+                "errors": [],
+            })
+        };
+        let write_shard = |shard: usize| -> Value {
+            let relative = format!("event-shards/shard-{shard:04}.jsonl");
+            let path = dataset_dir.join(&relative);
+            let mut file = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+            for line in 0..LINES {
+                writeln!(file, "{}", raw_event(&format!("evt-{shard}-{line}"))).unwrap();
+            }
+            drop(file);
+            let bytes = fs::read(&path).unwrap();
+            json!({"path": relative, "sha256": sha256_hex(&bytes), "bytes": bytes.len(), "event_count": LINES})
+        };
+        let mut shards: Vec<Value> = (0..SHARDS).map(write_shard).collect();
+        let mut session_ids = Vec::new();
+        for n in 0..SESSIONS {
+            let session_id = format!("5g-session-{n:016x}");
+            let event = json!({
+                "event_id": format!("evt-{}-0", n % SHARDS), "timestamp": "", "timestamp_ns": "0", "interface": "N1",
+                "protocol": "NAS-5GS-MM", "message_name": "Registration Request", "source_participant": "UE",
+                "destination_participant": "AMF", "direction": "RAN_TO_CORE", "decoded_ie_tree": [],
+                "decoding_status": "DECODED", "semantic_status": "EXACT", "association": "SESSION",
+                "procedure_group": "5GMM Registration",
+                "packet_references": [{"source_file": "N1.pcap-stub", "packet_number": 1, "byte_offset": 0, "interface_id": 0, "captured_length": 1, "original_length": 1}],
+                "capture_id": "sha256:continuous", "decoder_name": "decoder-nas", "decoder_version": "0.4.1",
+                "raw_payload_reference": "sha256:stub", "errors": []
+            });
+            let callflow = json!({
+                "callflow_id": format!("cf-{session_id}"), "session_id": session_id, "technology": "5G SA",
+                "start_timestamp": "", "end_timestamp": "", "participants": [], "interfaces": ["N1"], "procedures": [],
+                "events": [event], "correlation_edges": [], "correlation_status": {},
+                "decoder_versions": {"decoder-nas": "0.4.1"}, "schema_version": "1.5.0",
+                "capture_references": ["sha256:continuous"],
+                "accounting": {"source_events": 1, "session_events": 1, "background_events": 0, "unmatched_events": 0, "duplicate_events": 0, "extra_events": 0},
+                "unresolved_fields": 0
+            });
+            fs::write(callflows_dir.join(format!("{session_id}.json")), serde_json::to_vec(&callflow).unwrap()).unwrap();
+            fs::write(callflows_dir.join(format!("{session_id}.html")), b"<html/>").unwrap();
+            session_ids.push(session_id);
+        }
+        let write_manifest = |shards: &[Value]| {
+            let manifest = json!({
+                "dataset_id": CONTINUOUS_DATASET_ID, "capture_id": CONTINUOUS_CAPTURE_ID,
+                "path": "runtime/live-captures/continuous-lab-import/dataset", "event_count": shards.len() * LINES,
+                "session_ids": session_ids, "decode_reports": {}, "checksums": {}, "state": "PARTIAL",
+                "callflows_path": format!("callflow-generations/{generation_name}"), "event_shards": shards,
+            });
+            fs::write(dataset_dir.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        };
+        write_manifest(&shards);
+        let manager =
+            CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, base.join(".oiran-pseudonym.key")).unwrap();
+        manager.recover_continuous_dataset_from_disk(&base).expect("recover continuous dataset");
+        let mut config = test_config(workspace, &format!("shard-prewarm-2-67-17-{suffix}"));
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let state = runtime.block_on(async { AppState::load_with_capture_manager(config, manager).unwrap() });
+        let _guard = runtime.enter();
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before_cold = hwm_kib();
+        let started = std::time::Instant::now();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-17-cold");
+        }
+        let cold_ms = started.elapsed().as_millis();
+        let cold = hwm_kib();
+        // Une publication : un fragment de plus, manifeste relu, commit_seq.
+        shards.push(write_shard(SHARDS));
+        write_manifest(&shards);
+        state.inner.capture_manager.recover_continuous_dataset_from_disk(&base).expect("re-register");
+        live_probe::commit_seq::bump_and_write(&dataset_dir).unwrap();
+        live_probe::release_publication_heap_pages();
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before_after_publication = hwm_kib();
+        let started = std::time::Instant::now();
+        {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-67-17-after-publication");
+        }
+        let after_publication_ms = started.elapsed().as_millis();
+        let after_publication = hwm_kib();
+        let generation_rows = state.inner.generation_slot.read().unwrap().as_ref().map_or(0, |g| g.list_rows.len());
+        println!(
+            "shard_prewarm_child shards={} lines_per_shard={LINES} generation_rows={generation_rows} cold_increment_kib={} cold_ms={cold_ms} after_publication_increment_kib={} after_publication_ms={after_publication_ms} after_publication_hwm_kib={after_publication}",
+            SHARDS + 1,
+            cold.saturating_sub(before_cold),
+            after_publication.saturating_sub(before_after_publication),
+        );
+    }
+
     async fn post_sessions_filter(
         app_state: &AppState,
         body: Value,
