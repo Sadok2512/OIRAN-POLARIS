@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-ngap"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "decoder-nas",
  "decoder-s1ap",
@@ -189,6 +189,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "decoder-xnap"
+version = "0.1.0"
+dependencies = [
+ "event-schema",
+ "plugin-runtime",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -196,7 +204,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "event-schema"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -291,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",
@@ -305,6 +313,7 @@ dependencies = [
  "decoder-sbi",
  "decoder-sip",
  "decoder-x2ap",
+ "decoder-xnap",
  "event-schema",
  "plugin-runtime",
  "serde",

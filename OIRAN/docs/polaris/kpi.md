@@ -503,6 +503,7 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 | [NR-025](#nr-nas-ndlv-rate) | Taux de non-remise NAS | calculé |
 | [NR-026](#nr-srat-vol-ul) | Volume montant du RAT secondaire | calculé |
 | [NR-027](#nr-srat-vol-dl) | Volume descendant du RAT secondaire | calculé |
+| [NR-028](#nr-xn-ho-prep-sr) | Taux de préparation handover Xn | calculé |
 
 <a id="nr-total-sessions"></a>
 ### 6.5.1 NR-001 · Sessions NR totales
@@ -800,6 +801,17 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 - **Référence 3GPP :** TS 38.413 V17.4.0 §8.2.5, §9.3.1.115
 
 *Source : `kpi_catalog.rs:184`*
+
+<a id="nr-xn-ho-prep-sr"></a>
+### 6.5.28 NR-028 · Taux de préparation handover Xn
+
+- **Définition :** HandoverRequestAcknowledge / HandoverRequest XnAP fermés
+- **Calcul :** Numérateur : HandoverRequest XnAP fermés par un HandoverRequestAcknowledge ; dénominateur : HandoverRequest XnAP fermés (Acknowledge ou HandoverPreparationFailure). État : **calculé**, code `NR_XN_HO_PREP_SR`.
+- **Exemple :** une préparation acceptée et une refusée donnent 0,5, soit 50 %.
+- **Limites :** vu sur Xn-C dans la session 5G de l'UE (rattachement par le `ng-c-UE-reference` du HandoverRequest, puis la paire d'ID XnAP) ; une requête sans réponse reste en attente, hors du taux.
+- **Référence 3GPP :** TS 38.423 V17.4.0 §8.2.1
+
+*Source : `kpi_catalog.rs:190`*
 
 ## 6.6 VOX — Voix & IMS
 

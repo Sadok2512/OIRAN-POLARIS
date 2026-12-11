@@ -35083,7 +35083,8 @@ mod tests {
         // 2.67.11 (KPI du lot 6) — 110 → 114 : NR-024 à NR-027.
         // 2.67.12 (lot X2-1) — 114 → 115 : LTE-014.
         // 2.67.13 (lot X2-2) — 115 → 116 : LTE-015.
-        assert_eq!(kpis, 116);
+        // 2.67.19 (lot Xn-1) — 116 → 117 : NR-028.
+        assert_eq!(kpis, 117);
         // 2.47.0 (cœur 7428953841 §5) — 2.44.0 : 39 ; 2.45.0 : 48 ; 2.46.0 : 56.
         // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 : 66.
         // 2.67.0 (cœur 7583757263 §1) — 2.59.0 : 82 ; APP-002, -006, -008.
@@ -35094,7 +35095,8 @@ mod tests {
         // 2.67.11 — 92 → 96.
         // 2.67.12 — 96 → 97.
         // 2.67.13 — 97 → 98.
-        assert_eq!(catalog["data"]["counts"]["computed"], 98);
+        // 2.67.19 — 98 → 99.
+        assert_eq!(catalog["data"]["counts"]["computed"], 99);
         assert!(!catalog["data"]["release_classes"]["rows"]
             .as_array()
             .unwrap()
@@ -37408,6 +37410,70 @@ mod tests {
         let point = json_body(response).await["data"]["points"][0].clone();
         let addition = &expected["endc_sgnb"]["addition"];
         let (success, failure) = (addition["success"].as_u64().unwrap(), addition["failure"].as_u64().unwrap());
+        assert_eq!((point["numerator"].as_u64(), point["denominator"].as_u64()), (Some(success), Some(success + failure)), "{point}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.19 (lot Xn-1, cœur OIRAN-POLARIS #14 7637524716) —
+    /// `5g-handover-xnap` du générateur 0.7.19 (N2 + Xn, graine 1, 2 UE),
+    /// importé par la vraie chaîne : UNE session 5G par UE ; la session de
+    /// l'UE passé en Xn porte à la fois sa session PDU (source) et le
+    /// PathSwitchRequest du gNB cible (continuité Xn par l'IE 100) ; les
+    /// messages XnAP de chaque session sont ceux de SON UE (ID XnAP réutilisés
+    /// d'un UE à l'autre) ; aucun `UnknownXnAPProcedure` ; l'IE 83 (KgNB*) est
+    /// retenue si elle est publiée ; par le vrai routeur, NR-028 = préparations
+    /// acceptées / fermées du manifeste.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn xn_handover_keeps_one_5g_session_per_ue_2_67_19() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-handover-xnap");
+        let ues = expected["ue_count"].as_u64().unwrap();
+        let wanted = &expected["handover_xnap"];
+        assert_eq!(dataset.session_ids.len() as u64, ues, "sessions: {:?}", dataset.session_ids);
+        let mut lists: Vec<Vec<String>> = Vec::new();
+        let mut switched = 0u64;
+        let mut index = session_filters::SessionFilterIndex::empty();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            let names: Vec<&str> = flow.events.iter().filter(|event| event.protocol == "NGAP").map(|event| event.message_name.as_str()).collect();
+            if names.contains(&"PathSwitchRequest") {
+                switched += 1;
+                assert!(names.contains(&"PDUSessionResourceSetupRequest"), "{session}: source and target in one session: {names:?}");
+                assert!(names.contains(&"PathSwitchRequestAcknowledge"), "{session}: {names:?}");
+            }
+            let xn: Vec<_> = flow.events.iter().filter(|event| event.protocol == "XnAP").collect();
+            for event in &xn {
+                assert_ne!(event.message_name, "UnknownXnAPProcedure");
+                if let Some(context) = event.decoded_ie_tree.as_array().unwrap().iter().find(|ie| ie["id"] == 83) {
+                    assert_eq!(context["value"], event_schema::KEY_MATERIAL_WITHHELD_IE_VALUE, "{context}");
+                    assert!(context["raw_sha256"].is_null(), "{context}");
+                }
+            }
+            lists.push(xn.iter().map(|event| event.message_name.clone()).collect());
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        assert_eq!(switched, wanted["path_switch"].as_u64().unwrap());
+        let mut wanted_lists: Vec<Vec<String>> = wanted["xnap_messages_per_ue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|list| list.as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()).collect())
+            .collect();
+        lists.sort();
+        wanted_lists.sort();
+        assert_eq!(lists, wanted_lists);
+        *state.inner.session_filter_index.write().unwrap() = Arc::new(index);
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        let response = router(state.clone(), None)
+            .oneshot(req(&format!("/api/v1/kpi/series?kpi=NR_XN_HO_PREP_SR&from={from}&to={to}&granularity=1d"), false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let point = json_body(response).await["data"]["points"][0].clone();
+        let (success, failure) = (
+            wanted["preparation"]["success"].as_u64().unwrap(),
+            wanted["preparation"]["failure"].as_u64().unwrap(),
+        );
         assert_eq!((point["numerator"].as_u64(), point["denominator"].as_u64()), (Some(success), Some(success + failure)), "{point}");
         let _ = fs::remove_dir_all(root);
     }

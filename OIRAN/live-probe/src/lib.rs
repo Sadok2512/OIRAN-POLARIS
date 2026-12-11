@@ -16164,6 +16164,15 @@ pub fn import_interface_specs() -> Vec<CaptureInterface> {
         "X2-C between eNBs",
         "sctp port 36422",
     ));
+    // 0.9.6 (oiran-api 2.67.19, lot Xn-1, cœur OIRAN-POLARIS #14
+    // 7637524716) — Xn-C (XnAP sur SCTP, port 38422), en import seulement.
+    specs.push(spec(
+        "Xn",
+        "br-oiran-xn",
+        "XnAP / SCTP",
+        "Xn-C between gNBs",
+        "sctp port 38422",
+    ));
     specs
 }
 
@@ -16186,6 +16195,8 @@ fn canonical_interface_for_plane(plane: &str) -> Option<&'static str> {
         "ims" | "ims_vonr" | "ims-vonr" => Some("IMS"),
         // 0.9.4 (lot X2-1).
         "x2" => Some("X2"),
+        // 0.9.6 (lot Xn-1).
+        "xn" => Some("Xn"),
         _ => None,
     }
 }

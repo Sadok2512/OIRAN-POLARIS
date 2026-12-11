@@ -15,6 +15,7 @@ members = [
     "decoder-ngap",
     "decoder-s1ap",
     "decoder-x2ap",
+    "decoder-xnap",
     "decoder-nas",
     "decoder-sbi",
     "decoder-pfcp",

@@ -155,6 +155,20 @@ fn decode_ie(ie: &NgapIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
                 )
             }
         }
+        // 0.17.0 (lot Xn-1) — même lecture que l'IE 10 : les deux valeurs se
+        // comparent telles quelles. Publiée sous un autre nom, comme l'IE 88
+        // S1AP : elle désigne le contexte SOURCE, pas celui de ce message.
+        100 => {
+            if ie.value.is_empty() || ie.value.len() > 8 {
+                (None, DecodeStatus::Malformed, false)
+            } else {
+                (
+                    Some(format!("source_amf_ue_ngap_id={}", unsigned(&ie.value))),
+                    DecodeStatus::Decoded,
+                    false,
+                )
+            }
+        }
         85 => {
             if ie.value.is_empty() || ie.value.len() > 8 {
                 (None, DecodeStatus::Malformed, false)
@@ -2058,6 +2072,8 @@ impl ProtocolDecoder for NgapDecoder {
                                     "amf_ue_ngap_id" | "ran_ue_ngap_id" | "subscriber_pseudonym"
                                         // 0.12.0 (lot Paging) — jeton canonique de 5G-S-TMSI.
                                         | "s_tmsi_token"
+                                        // 0.17.0 (lot Xn-1) — IE 100 du PathSwitchRequest.
+                                        | "source_amf_ue_ngap_id"
                                 ) || matches!(
                                     key,
                                     "pdu_session_id" | "sst" | "sd" | "nr_cell_id" | "tac" | "plmn"
@@ -2532,6 +2548,10 @@ pub const IES: &[(u16, &str)] = &[
     (86, "RelativeAMFCapacity"),
     (88, "ResetType"),
     (10, "AMF-UE-NGAP-ID"),
+    // 0.17.0 (Analyzer 2.67.19, lot Xn-1, cœur OIRAN-POLARIS #14 7637524716) —
+    // l'AMF-UE-NGAP-ID de l'UE chez le gNB source, porté par le
+    // PathSwitchRequest du gNB cible (TS 38.413 V17.4.0 §9.2.3.8).
+    (100, "SourceAMF-UE-NGAP-ID"),
     (15, "Cause"),
     // 2.21.66 (ordre #9 7004955176) — IE id 19 et 107 : noms exposés
     // pour que les events ne portent plus `errors += "unknown NGAP IE
@@ -3323,6 +3343,22 @@ fn errors_and_quality_messages_are_named_and_read_0_15_0() {
 /// `message_name` les rend tous ; aucun code de 0 à 75 ne sort plus
 /// `UnknownNGAPProcedure` en message initial. Les deux entrées hors ASN.1,
 /// `(28|29, UnsuccessfulOutcome)`, sont un écart ouvert déclaré.
+/// 0.17.0 (lot Xn-1) — PathSwitchRequest encodé par pycrate 0.7.8
+/// (générateur 0.7.19, `SourceAMF-UE-NGAP-ID` 1000) : l'IE 100 est nommée et
+/// publiée `source_amf_ue_ngap_id`, sous la forme repliée de l'IE 10
+/// (`20 03 e8` → 2098152), pas sous `amf_ue_ngap_id`.
+#[test]
+fn path_switch_source_amf_ue_ngap_id_is_read_0_17_0() {
+    let pdu = parse(&hex_bytes("00190045000005005500034007d1006400032003e80079400f4000f110000008001000f11000000100774009000000000000000000004c00100000010c001fc0000216000000550002")).unwrap();
+    assert_eq!(pdu.message_name, "PathSwitchRequest");
+    let key = PseudonymKey::from_bytes([7; 32]);
+    let ie = pdu.ies.iter().find(|ie| ie.id == 100).expect("IE 100");
+    assert_eq!(ie_name(100), Some("SourceAMF-UE-NGAP-ID"));
+    let (value, status, _) = decode_ie(ie, &key);
+    assert_eq!(status, DecodeStatus::Decoded);
+    assert_eq!(value.as_deref(), Some("source_amf_ue_ngap_id=2098152"));
+}
+
 #[test]
 fn every_ngap_message_of_the_asn1_is_named_0_16_0() {
     const SPEC: &[(u8, PduKind, &str)] = &[

@@ -72,6 +72,11 @@ pub enum ProcedureKind {
     /// au MeNB) n'est dans aucune session : il vient du registre hors session
     /// (`sgnb_addition_outside_session_attempt`).
     EndcSgnbAddition,
+    /// 2.67.19 (lot Xn-1, cœur OIRAN-POLARIS #14 7637524716) — préparation
+    /// du handover Xn (TS 38.423 V17.4.0 §8.2.1) : le `HandoverRequest` XnAP
+    /// ouvre, son `HandoverRequestAcknowledge` réussit, la
+    /// `HandoverPreparationFailure` échoue.
+    HandoverXnPreparation,
     /// 2.59.0 (NR-010) — handover N2 (comme S1) et Xn (PathSwitchRequest,
     /// fermé par son Acknowledge ou sa Failure).
     HandoverNr,
@@ -114,7 +119,7 @@ pub enum ProcedureKind {
 impl ProcedureKind {
     /// 2.64.0 — toutes les procédures du registre, dans l'ordre de
     /// `GET /sessions/available_procedures`.
-    pub(crate) const ALL: [ProcedureKind; 28] = [
+    pub(crate) const ALL: [ProcedureKind; 29] = [
         ProcedureKind::Registration { initial: true },
         ProcedureKind::Registration { initial: false },
         ProcedureKind::ServiceRequest,
@@ -127,6 +132,7 @@ impl ProcedureKind {
         ProcedureKind::UeContextSuspend,
         ProcedureKind::UeContextResume,
         ProcedureKind::HandoverNr,
+        ProcedureKind::HandoverXnPreparation,
         ProcedureKind::Deregistration,
         ProcedureKind::Attach,
         ProcedureKind::ServiceRequestLte,
@@ -168,6 +174,7 @@ impl ProcedureKind {
             ProcedureKind::HandoverLte => "handover-lte",
             ProcedureKind::HandoverX2Preparation => "handover-x2-preparation",
             ProcedureKind::EndcSgnbAddition => "endc-sgnb-addition",
+            ProcedureKind::HandoverXnPreparation => "handover-xn-preparation",
             ProcedureKind::HandoverNr => "handover-nr",
             ProcedureKind::Deregistration => "deregistration",
             ProcedureKind::Detach => "detach",
@@ -1129,6 +1136,8 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     let mut x2_preparation_open: Option<usize> = None;
     // 2.67.13 (lot X2-2) — ajout de SgNB ouvert.
     let mut sgnb_addition_open: Option<usize> = None;
+    // 2.67.19 (lot Xn-1) — préparation Xn ouverte.
+    let mut xn_preparation_open: Option<usize> = None;
     // 2.67.6 (lot NGAP-3) — procédures du contexte UE ouvertes, par type.
     let mut ue_context_open: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut lte_established: u64 = 0;
@@ -1403,6 +1412,25 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                             (Outcome::Success, "x2-handover-ack")
                         } else {
                             (Outcome::Failure, "x2-handover-preparation-failure")
+                        };
+                        close_attempt(&mut ledger, attempt, outcome, at, label);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // --- XnAP (2.67.19, lot Xn-1) ----------------------------------
+        if protocol == "XnAP" {
+            match event.message_name.as_str() {
+                "HandoverRequest" => {
+                    xn_preparation_open = Some(open(&mut ledger, ProcedureKind::HandoverXnPreparation, at));
+                }
+                "HandoverRequestAcknowledge" | "HandoverPreparationFailure" => {
+                    if let Some(attempt) = xn_preparation_open.take() {
+                        let (outcome, label) = if event.message_name == "HandoverRequestAcknowledge" {
+                            (Outcome::Success, "xn-handover-ack")
+                        } else {
+                            (Outcome::Failure, "xn-handover-preparation-failure")
                         };
                         close_attempt(&mut ledger, attempt, outcome, at, label);
                     }

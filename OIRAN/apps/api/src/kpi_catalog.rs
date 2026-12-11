@@ -186,6 +186,8 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("NR-025", "NR_NAS_NDLV_RATE", "Taux de non-remise NAS", "NASNonDeliveryIndication / DownlinkNASTransport", "NASNonDeliveryIndication", Some("DownlinkNASTransport"), "TS 38.413 V17.4.0 §8.6.2, §8.6.3", Computed("kpi.nas.non_delivery_ratio"), Some("dénominateur : les seuls DownlinkNASTransport, pas les NAS portés par d'autres messages NGAP")),
             kpi("NR-026", "NR_SRAT_VOL_UL", "Volume montant du RAT secondaire", "Octets montants déclarés par les Secondary RAT Data Usage Report, par RAT (EN-DC, NR-DC)", "Σ usageCountUL des périodes du rapport de session PDU", None, "TS 38.413 V17.4.0 §8.2.5, §9.3.1.115", Computed("kpi.secondary_rat.volume_ul_octets"), Some("rangé à l'instant du rapport ; rapports par flux QoS non additionnés")),
             kpi("NR-027", "NR_SRAT_VOL_DL", "Volume descendant du RAT secondaire", "Octets descendants déclarés par les Secondary RAT Data Usage Report, par RAT (EN-DC, NR-DC)", "Σ usageCountDL des périodes du rapport de session PDU", None, "TS 38.413 V17.4.0 §8.2.5, §9.3.1.115", Computed("kpi.secondary_rat.volume_dl_octets"), Some("rangé à l'instant du rapport ; rapports par flux QoS non additionnés")),
+            // 2.67.19 (lot Xn-1, cœur OIRAN-POLARIS #14 7637524716).
+            kpi("NR-028", "NR_XN_HO_PREP_SR", "Taux de préparation handover Xn", "HandoverRequestAcknowledge / HandoverRequest XnAP fermés", "HandoverRequest XnAP fermés par un HandoverRequestAcknowledge", Some("HandoverRequest XnAP fermés (Acknowledge ou HandoverPreparationFailure)"), "TS 38.423 V17.4.0 §8.2.1", Computed("kpi.handover.xn.preparation_ratio"), Some("vu sur Xn-C dans la session 5G de l'UE ; une requête sans réponse reste en attente, hors du taux")),
             kpi("NR-016", "NR_DATA_DROP_RATE", "Data Drop Rate NR", "Sessions PDU (data, hors IMS) libérées en classe anormale / (normales + anormales)", "PDU sessions libérées en classe anormale (radio + réseau)", Some("PDU sessions libérées en classe normale ou anormale"), KPI_NR, Computed("kpi.release.nr.data.drop_ratio"), Some("PDU session IMS = un flux QoS demandé en 5QI 1, 2 ou 5 (IE 74 ou 71), exclue ; une Release Command retire un ID établi arbitraire")),
         ],
     },
@@ -392,7 +394,8 @@ mod tests {
                 // 2.67.6 (lot NGAP-3) — 19 → 22 : NR-020 à NR-022.
                 // 2.67.8 — 22 → 23 : NR-023.
                 // 2.67.11 (KPI du lot 6) — 23 → 27 : NR-024 à NR-027.
-                ("NR", 27),
+                // 2.67.19 (lot Xn-1) — 27 → 28 : NR-028.
+                ("NR", 28),
                 ("VOX", 14),
                 ("APP", 10),
                 ("TRP", 14),
@@ -430,7 +433,8 @@ mod tests {
         // 2.67.11 (KPI du lot 6) — 92 → 96 : NR-024 à NR-027.
         // 2.67.12 (lot X2-1) — 96 → 97 : LTE-014.
         // 2.67.13 (lot X2-2) — 97 → 98 : LTE-015.
-        assert_eq!(counts["computed"], 98);
+        // 2.67.19 (lot Xn-1) — 98 → 99 : NR-028.
+        assert_eq!(counts["computed"], 99);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);
         assert_eq!(counts["not_computed"], 4);

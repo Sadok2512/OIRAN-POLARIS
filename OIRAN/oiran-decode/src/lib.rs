@@ -18,6 +18,7 @@ pub use decoder_rtp::epoch_boundary::{BoundaryCounters, EpochBoundaries};
 pub use decoder_rtp::SdpTable;
 use decoder_s1ap::S1apDecoder;
 use decoder_x2ap::X2apDecoder;
+use decoder_xnap::XnapDecoder;
 use decoder_sbi::{decode_connections, decode_connections_with_carry, SbiDecodeReport};
 pub use decoder_sbi::{SbiCarryContext, SbiCarryMetrics, DEFAULT_HPACK_CARRY_MAX_CONNECTIONS};
 use decoder_sip::{SipDecoder, SIP_DEFAULT_PORT};
@@ -152,6 +153,9 @@ fn sctp_route(interface: &str, ppid: u32) -> Option<&'static str> {
         // 0.19.0 (oiran-api 2.67.12, lot X2-1, cœur OIRAN-POLARIS #14
         // 7626289512) — X2-C : X2AP, PPID 27 strict (TS 36.422 §7).
         ("X2", 27) => Some("X2"),
+        // 0.20.0 (oiran-api 2.67.19, lot Xn-1, cœur OIRAN-POLARIS #14
+        // 7637524716) — Xn-C : XnAP, PPID 61 strict (valeur IANA ; TS 38.422).
+        ("Xn", 61) => Some("Xn"),
         ("S6a", _) => Some("S6a"),
         _ => None,
     }
@@ -615,6 +619,7 @@ where
     let ngap = NgapDecoder;
     let s1ap = S1apDecoder;
     let x2ap = X2apDecoder;
+    let xnap = XnapDecoder;
     let diameter = DiameterDecoder;
     let mut event_count = 0usize;
     let mut transport_errors = 0usize;
@@ -806,6 +811,7 @@ where
                     let decoded = match interface {
                         "S1-MME" => s1ap.decode(&input).events,
                         "X2" => x2ap.decode(&input).events,
+                        "Xn" => xnap.decode(&input).events,
                         "S6a" => diameter.decode(&input).events,
                         _ => ngap.decode(&input).events,
                     };
@@ -1294,9 +1300,11 @@ fn validate_config(config: &DecodeConfig) -> Result<(), String> {
             | "N6"
             // 0.19.0 (lot X2-1) : X2-C, X2AP.
             | "X2"
+            // 0.20.0 (lot Xn-1) : Xn-C, XnAP.
+            | "Xn"
     ) {
         return Err(
-            "interface must be N2, N3, N4, N6, SBI, S1-MME, S1-U, S11, S5-C, S5-U, S6a, Sxab, IMS or X2"
+            "interface must be N2, N3, N4, N6, SBI, S1-MME, S1-U, S11, S5-C, S5-U, S6a, Sxab, IMS, X2 or Xn"
                 .into(),
         );
     }
@@ -1941,6 +1949,15 @@ pub fn infer_sctp_network_function_with_payload(
         for endpoint in [source, destination] {
             if endpoint.network_function.is_none() {
                 endpoint.network_function = Some("eNB".into());
+            }
+        }
+        return;
+    }
+    // 0.20.0 (lot Xn-1) — Xn-C relie deux gNB (port 38422 des deux côtés).
+    if interface == "Xn" {
+        for endpoint in [source, destination] {
+            if endpoint.network_function.is_none() {
+                endpoint.network_function = Some("gNB".into());
             }
         }
         return;

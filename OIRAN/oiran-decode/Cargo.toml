@@ -1,6 +1,6 @@
 [package]
 name = "oiran-decode"
-version = "0.19.0"
+version = "0.20.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ transport-tcp = { path = "../transport-tcp" }
 decoder-ngap = { path = "../decoder-ngap" }
 decoder-s1ap = { path = "../decoder-s1ap" }
 decoder-x2ap = { path = "../decoder-x2ap" }
+decoder-xnap = { path = "../decoder-xnap" }
 decoder-nas = { path = "../decoder-nas" }
 decoder-pfcp = { path = "../decoder-pfcp" }
 decoder-gtpu = { path = "../decoder-gtpu" }

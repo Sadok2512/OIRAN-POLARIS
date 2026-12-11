@@ -133,6 +133,8 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.handover.x2.preparation_ratio",
     // 2.67.13 (lot X2-2 EN-DC, cœur OIRAN-POLARIS #14 7628065279).
     "kpi.endc.sgnb_addition.success_ratio",
+    // 2.67.19 (lot Xn-1, cœur OIRAN-POLARIS #14 7637524716).
+    "kpi.handover.xn.preparation_ratio",
     "kpi.handover.nr.success_ratio",
     "kpi.call.eps_fallback_ratio",
     "kpi.decode.success_ratio",
@@ -538,6 +540,13 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             None,
             &["SgNBAdditionRequest"],
         ),
+        "kpi.handover.xn.preparation_ratio" => ratio(
+            "HandoverRequest XnAP fermés par un HandoverRequestAcknowledge / fermés (Acknowledge ou HandoverPreparationFailure)",
+            "TS 38.423 V17.4.0 §8.2.1",
+            Some("vu sur Xn-C, dans la session 5G de l'UE (rattachement 2.67.19) ; une requête sans réponse reste en attente, hors dénominateur"),
+            None,
+            &["HandoverRequest"],
+        ),
         "kpi.handover.nr.success_ratio" => ratio(
             "handovers N2 (HandoverRequired fermés par HandoverNotify / par Notify, HandoverPreparationFailure ou HandoverCancel) et Xn (PathSwitchRequest fermés par leur Acknowledge / par Acknowledge ou Failure)",
             "TS 38.413 §8.4 ; TS 28.552 (§ à confirmer au texte)",
@@ -905,6 +914,7 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
         "kpi.handover.lte.success_ratio" => kind == ProcedureKind::HandoverLte,
         "kpi.handover.x2.preparation_ratio" => kind == ProcedureKind::HandoverX2Preparation,
         "kpi.endc.sgnb_addition.success_ratio" => kind == ProcedureKind::EndcSgnbAddition,
+        "kpi.handover.xn.preparation_ratio" => kind == ProcedureKind::HandoverXnPreparation,
         "kpi.handover.nr.success_ratio" | "kpi.handover.nr.setup_ms" => kind == ProcedureKind::HandoverNr,
         _ => false,
     }

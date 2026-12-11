@@ -163,7 +163,7 @@ Un message non nommé est gardé sous un nom générique, par exemple `UnknownNG
 | Interface | Manque | Effet |
 |---|---|---|
 | X2AP (X2-C) | `decoder-x2ap` 0.3.0 (2.67.14, lot X2-3) : les 107 messages des 59 procédures de TS 36.423 V17.4.0 sont nommés ; IE lues seulement pour le handover X2 et l'EN-DC ; IE 14 (KeNB*) et IE 203 (S-KgNB) retenues | les procédures hors handover et EN-DC (X2 Setup, charge, SeNB, MBS…) gardent le conteneur d'IE générique |
-| XnAP (Xn-C) | aucun décodeur | le handover Xn n'est vu que par le Path Switch NGAP |
+| XnAP (Xn-C) | `decoder-xnap` 0.1.0 (2.67.19, lot Xn-1) : seul le handover Xn est nommé (codes 0, 1, 2, 6, 21) ; IE 83 retenue (KgNB*), seul son `ng-c-UE-reference` est lu | les autres procédures (dual connectivity, Xn Setup…) sortent `UnknownXnAPProcedure` jusqu'aux lots Xn-2 et Xn-3 |
 | Diameter Gx et Rx | non routés | pas de contrôle de politique ni de session IMS côté PCRF |
 | NGAP, procédures | Paging, NGReset, ErrorIndication, mises à jour de configuration | messages publiés sous un nom générique |
 | N6 applicatif | pas de lecture HTTP au-delà du nom du serveur | la classification s'arrête au nom et au port |

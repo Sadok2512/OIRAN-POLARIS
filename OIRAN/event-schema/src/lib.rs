@@ -57,6 +57,9 @@ pub enum Protocol {
     /// 1.20.0 (oiran-api 2.67.12, lot X2-1, cœur OIRAN-POLARIS #14
     /// 7626289512) — X2AP (TS 36.423), eNB ↔ eNB, `decoder-x2ap`.
     X2ap,
+    /// 1.22.0 (oiran-api 2.67.19, lot Xn-1, cœur OIRAN-POLARIS #14
+    /// 7637524716) — XnAP (TS 38.423), gNB ↔ gNB, `decoder-xnap`.
+    Xnap,
     Unknown,
 }
 impl Protocol {
@@ -80,6 +83,7 @@ impl Protocol {
             Self::Rtcp => "RTCP",
             Self::TrafficFlow => "N6-FLOW",
             Self::X2ap => "X2AP",
+            Self::Xnap => "XnAP",
             Self::Unknown => "UNKNOWN",
         }
     }
@@ -291,6 +295,10 @@ pub fn is_withheld_key_material(decoder: &str, ie_id: u16) -> bool {
         // 1.21.0 (lot X2-2) — X2AP IE 203 `SgNBSecurityKey` (S-KgNB, clé
         // dérivée) : jamais lue.
         ("decoder-x2ap", 203) => true,
+        // 1.22.0 (lot Xn-1) — XnAP IE 83 `UEContextInfoHORequest` : porte
+        // `securityInformation` (KgNB*, clé dérivée). Seul son premier champ,
+        // `ng-c-UE-reference`, est lu par `decoder-xnap`.
+        ("decoder-xnap", 83) => true,
         // 1.19.0 (Analyzer 2.58.3, Sadok OIRAN-POLARIS #14 7464719033 §2 ;
         // CLAUDE2 7457869049) — RAND (1447) et AUTN (1449) retenus aussi :
         // plus aucune empreinte d'un vecteur d'authentification sur disque.

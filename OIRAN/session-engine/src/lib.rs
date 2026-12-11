@@ -548,6 +548,44 @@ fn merge_n2_handover_contexts(
             .collect();
         links.push((canonical_sort_key(notify), target, candidates));
     }
+    // 0.5.58 (Analyzer 2.67.19, lot Xn-1, cœur OIRAN-POLARIS #14 7637524716) —
+    // continuité à travers un handover Xn, même règle que le X2 de la 2.66.6 :
+    // le PathSwitchRequest du contexte cible porte l'IE 100
+    // `source_amf_ue_ngap_id` ÉGAL à l'AMF-UE-NGAP-ID X de la source, et l'AMF
+    // y répond (Acknowledge ou Failure) avec X, après lui. La source porte X
+    // avant le PathSwitchRequest et n'a aucun `UEContextRelease*` avant lui ;
+    // elle est UNIQUE au sens des groupes déjà reliés. Jamais par X seul.
+    for (target, events) in per_context.iter().enumerate() {
+        let Some(switch) = events.iter().find(|event| {
+            event.message_name == "PathSwitchRequest" && event.first_identifier("source_amf_ue_ngap_id").is_some()
+        }) else {
+            continue;
+        };
+        let amf = switch.first_identifier("source_amf_ue_ngap_id").unwrap_or_default();
+        let at = canonical_sort_key(switch);
+        let Some(answer) = events.iter().find(|event| {
+            matches!(event.message_name.as_str(), "PathSwitchRequestAcknowledge" | "PathSwitchRequestFailure")
+                && event.first_identifier("amf_ue_ngap_id") == Some(amf)
+                && canonical_sort_key(event) > at
+        }) else {
+            continue;
+        };
+        let candidates: Vec<usize> = per_context
+            .iter()
+            .enumerate()
+            .filter(|(index, source)| {
+                *index != target
+                    && source.iter().any(|known| {
+                        known.first_identifier("amf_ue_ngap_id") == Some(amf) && canonical_sort_key(known) < at
+                    })
+                    && !source.iter().any(|release| {
+                        release.message_name.starts_with("UEContextRelease") && canonical_sort_key(release) < at
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        links.push((canonical_sort_key(answer), target, candidates));
+    }
     links.sort_by(|a, b| a.0.cmp(&b.0));
     let mut parent: Vec<usize> = (0..contexts.len()).collect();
     fn root(parent: &mut [usize], mut index: usize) -> usize {
@@ -594,6 +632,100 @@ fn merge_n2_handover_contexts(
         index += 1;
         keep
     });
+}
+
+/// 0.5.58 (Analyzer 2.67.19, lot Xn-1, cœur OIRAN-POLARIS #14 7637524716) —
+/// rattache les messages XnAP d'un handover Xn au contexte 5G de l'UE, comme
+/// `attach_x2_events` le fait pour X2 en LTE.
+/// - Le `HandoverRequest` porte, dans `UEContextInfoHORequest`, le
+///   `ng-c-UE-reference` de l'UE (`xn_amf_ue_ngap_id`, même forme que l'IE 10
+///   NGAP). Il rejoint le contexte 5G UNIQUE dont un event NGAP porte cet
+///   AMF-UE-NGAP-ID ; dans la même capture, ce contexte doit avoir un event
+///   NGAP avant lui et aucun `UEContextRelease*` avant lui. Entre deux
+///   captures, seule l'unicité est vérifiée.
+/// - Les messages suivants rejoignent le même contexte par la paire d'ID XnAP
+///   source / cible dans la MÊME association Xn, en ordre canonique ; la paire
+///   est fermée par `UEContextRelease`, `HandoverCancel` ou
+///   `HandoverPreparationFailure`.
+/// - Jamais par l'ID XnAP seul.
+fn attach_xn_events(
+    contexts: &mut [DiscoveredUeContext],
+    event_context: &mut BTreeMap<String, String>,
+    event_by_id: &BTreeMap<String, &EventRecord>,
+) {
+    let mut xn: Vec<&EventRecord> = event_by_id
+        .values()
+        .copied()
+        .filter(|event| protocol_is(event, "XnAP") && event.interface == "Xn")
+        .collect();
+    if xn.is_empty() {
+        return;
+    }
+    xn.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+    let ngap_of: Vec<Vec<&EventRecord>> = contexts
+        .iter()
+        .map(|context| {
+            context
+                .event_ids
+                .iter()
+                .filter_map(|id| event_by_id.get(id).copied())
+                .filter(|event| protocol_is(event, "NGAP"))
+                .collect()
+        })
+        .collect();
+    type Association = (String, String, String);
+    let association = |event: &EventRecord| -> Association {
+        let (a, b) = (event.source_address.as_str(), event.destination_address.as_str());
+        (event.capture_id.clone(), a.min(b).to_owned(), a.max(b).to_owned())
+    };
+    let mut open: BTreeMap<(Association, String), (usize, Option<String>)> = BTreeMap::new();
+    let mut attached: Vec<(usize, String)> = Vec::new();
+    for event in xn {
+        let Some(source_id) = event.first_identifier("source_ng_ran_ue_xnap_id") else { continue };
+        let key = (association(event), source_id.to_owned());
+        let owner = if event.message_name == "HandoverRequest" {
+            open.remove(&key);
+            let Some(amf) = event.first_identifier("xn_amf_ue_ngap_id") else { continue };
+            let at = canonical_sort_key(event);
+            let owners: Vec<usize> = ngap_of
+                .iter()
+                .enumerate()
+                .filter(|(_, ngap)| {
+                    let carries = ngap.iter().any(|known| known.first_identifier("amf_ue_ngap_id") == Some(amf));
+                    let same_capture = ngap.iter().any(|known| known.capture_id == event.capture_id);
+                    carries
+                        && (!same_capture
+                            || (ngap.iter().any(|known| canonical_sort_key(known) < at)
+                                && !ngap.iter().any(|known| {
+                                    known.message_name.starts_with("UEContextRelease") && canonical_sort_key(known) < at
+                                })))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let [owner] = owners[..] else { continue };
+            open.insert(key.clone(), (owner, None));
+            owner
+        } else {
+            let Some((owner, known_target)) = open.get_mut(&key) else { continue };
+            match (known_target.as_deref(), event.first_identifier("target_ng_ran_ue_xnap_id")) {
+                (Some(known), Some(target)) if known != target => continue,
+                (None, Some(target)) => *known_target = Some(target.to_owned()),
+                _ => {}
+            }
+            *owner
+        };
+        attached.push((owner, event.event_id.clone()));
+        if matches!(event.message_name.as_str(), "UEContextRelease" | "HandoverCancel" | "HandoverPreparationFailure") {
+            open.remove(&key);
+        }
+    }
+    for (owner, event_id) in attached {
+        let context = &mut contexts[owner];
+        if !context.event_ids.contains(&event_id) {
+            event_context.insert(event_id.clone(), context.context_id.clone());
+            context.event_ids.push(event_id);
+        }
+    }
 }
 
 fn merge_lte_handover_contexts<'a>(
@@ -2512,6 +2644,13 @@ fn compact_publication_event(event: &mut EventRecord) {
         // 0.5.45 (Analyzer 2.66.6) — l'IE 88 d'un PathSwitchRequest (decoder-s1ap
         // 0.7.1) : la continuité X2 la lit après la compaction.
         "source_mme_ue_s1ap_id",
+        // 0.5.58 (Analyzer 2.67.19, lot Xn-1) — l'IE 100 NGAP du
+        // PathSwitchRequest : la continuité Xn la lit après la compaction.
+        "source_amf_ue_ngap_id",
+        // 0.5.58 (lot Xn-1) — les clés du rattachement Xn (`attach_xn_events`).
+        "source_ng_ran_ue_xnap_id",
+        "target_ng_ran_ue_xnap_id",
+        "xn_amf_ue_ngap_id",
         // 0.5.55 (Analyzer 2.67.12, lot X2-1) — les clés du rattachement X2
         // (`attach_x2_events`), lues après la compaction.
         "old_enb_ue_x2ap_id",
@@ -2802,6 +2941,8 @@ fn publication_semantic_key(event: &EventRecord) -> String {
         // X2, Old/New eNB UE X2AP ID réutilisés d'un UE à l'autre ; chaque
         // occurrence est préservée.
         || protocol_is(event, "X2AP")
+        // 0.5.58 (Analyzer 2.67.19, lot Xn-1) — de même pour XnAP.
+        || protocol_is(event, "XnAP")
         // 0.5.47 (Analyzer 2.66.6-c, audit DEV 7612774557) — TOUT message
         // GTPv2-C hors Echo est une procédure : ModifyBearerResponse,
         // DeleteSessionRequest et DeleteSessionResponse ne portent pas de
@@ -3632,6 +3773,9 @@ pub fn discover_sessions_with_progress(
     // (source et cible, autre association SCTP, autre RAN-UE-NGAP-ID). Même
     // règle que la 2.66.6 en LTE (`merge_lte_handover_contexts`).
     merge_n2_handover_contexts(&mut contexts, &mut event_context, &event_by_id);
+    // 0.5.58 (Analyzer 2.67.19, lot Xn-1) — les messages XnAP du handover Xn,
+    // après la fusion source + cible : voir `attach_xn_events`.
+    attach_xn_events(&mut contexts, &mut event_context, &event_by_id);
     let mut pdu_sessions = Vec::new();
     // 0.5.48 (Analyzer 2.67.1, lot B1 — cœur OIRAN-POLARIS #14 7615289108,
     // audit DEV 7615119069) : un contexte UE 5G SANS aucune PDU devient une
