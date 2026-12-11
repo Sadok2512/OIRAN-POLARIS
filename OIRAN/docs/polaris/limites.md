@@ -32,6 +32,9 @@ Leur valeur est `null`, jamais 0.
 | [VOX-007](kpi.md#vox-rtp-loss) | Perte RTP | non décodé | Perte et gigue RTP non décodées. |
 | [VOX-008](kpi.md#vox-rtp-jitter) | Gigue RTP | non décodé | Perte et gigue RTP non décodées. |
 | [VOX-009](kpi.md#vox-mos-est) | MOS estimé | non décodé | Perte et gigue RTP non décodées. |
+| [APP-002](kpi.md#app-ott-voice-video) | Voix/visio OTT | non calculé | Aucune catégorie voix/visio OTT dans la table de catégories d'oiran-decode. |
+| [APP-006](kpi.md#app-download-cloud) | Téléchargement / cloud | non calculé | Aucune catégorie téléchargement/cloud dans la table de catégories d'oiran-decode. |
+| [APP-008](kpi.md#app-vpn) | VPN / tunnel | non calculé | Aucune heuristique IPsec (500, 4500), WireGuard (51820) ni OpenVPN (1194) dans oiran-decode. |
 | [TRP-014](kpi.md#trp-volume-by-qos) | Volume par QoS | non calculé | N6 ne porte pas de QFI ; le QFI du GTP-U N3 n'est pas rattaché aux flux. |
 | [REL-014](kpi.md#rel-vox-abn-radio) | Fins d'appel anormales radio | non décodé | Perte et gigue RTP non décodées. |
 
@@ -53,9 +56,10 @@ Les écarts entre la définition et le calcul des KPI calculés sont donnés dan
 |---|---|
 | Rattachement des flux N6 | un flux n'est compté que s'il est relié à une session par l'adresse de l'UE vue dans le PFCP. |
 | Trafic de N3 | le trafic de l'UE vu dans les tunnels N3 ne produit pas de flux N6. |
-| QUIC | seul le premier paquet Initial est lu ; un ClientHello sur plusieurs paquets laisse le flux sans nom. |
-| ESP | les flux IPsec (protocole IP 50) ne sont pas suivis. |
-| Ports seuls | IKE, OpenVPN, 3478 et WireGuard par port ont une confiance basse. |
+| QUIC sur deux paquets | un ClientHello réparti sur deux paquets Initial donne « sans nom ». |
+| Réponse DNS | elle ne classe que les flux du même UE dans la même capture ; la table est bornée. |
+| Ports seuls | IKE, OpenVPN et ESP sont classés par le port, avec une confiance `low`. |
+| TLS sans nom | sans réponse DNS ni signature, le flux reste Non classé. |
 
 <a id="donnees-fictives"></a>
 ## 10.5 Données fictives
@@ -91,7 +95,7 @@ Les interfaces sans décodeur sont listées en [8.14](decodeurs.md#manques).
 | 2.66.2 | Règles de procédures : ordre de capture, appariement par identifiant, échecs E-RAB, libération par IE 79. |
 | 2.66.3 | La publication garde les paramètres lus par le registre ; Create Session rattachée à la session LTE. |
 | 2.66.4 | Chaque flux N6 a son identifiant et rejoint sa session par le PFCP. |
-| 2.67.0 | Classification du trafic : méthode et confiance par flux, table version 2, nom QUIC, voix et visio OTT, téléchargement, VPN, colonne `app_categories`. |
+| 2.67.0 | Classification par flux : catégorie, application, méthode et confiance ; QUIC, DNS, STUN et VPN ; APP-002, APP-006 et APP-008 calculés. |
 
 ### Générateur de données fictives
 
