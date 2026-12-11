@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.6 / decoder-ngap 0.13.0 / oiran-decode 0.18.4 — lot NGAP-3: UE context procedures, KPI NR-020 to NR-022 (cœur OIRAN-POLARIS #14 7619243151 ; light process 7622408817)
+
+- **decoder-ngap 0.13.0:** names for codes 37 `RRCInactiveTransitionReport`, 40 `UEContextModificationRequest` / `Response` / `Failure`, 58 `UEContextResume…`, 59 `UEContextSuspend…` (TS 38.413 V17.4.0 §8.3) — before `UnknownNGAPProcedure`. IE 92 `RRCState` (`rrc_state=inactive|connected`), 237 `RRCEstablishmentCause` decoded; IE 231, 232, 233 (Suspend / Resume PDU lists) read in exact APER like the modify lists; IE 229, 230 (failed-to-resume lists, a Cause instead of a transfer) named, not read — declared.
+- **oiran-decode 0.18.4:** Resume, Suspend and RRC Inactive Transition Report are initiated by the NG-RAN; UE Context Modification by the AMF. Direction test count `23 + 64` → `27 + 64` (adapted, declared).
+- **Register:** `ue-context-modification`, `ue-context-suspend`, `ue-context-resume` (request opens, response succeeds, failure fails); `ALL` 23 → 26; doc `procedures.md` 5.2.4.4 to 5.2.4.6.
+- **KPI:** NR-020 `NR_UE_CTX_MOD_SR`, NR-021 `NR_UE_CTX_SUSPEND_SR`, NR-022 `NR_UE_CTX_RESUME_SR`, computed; doc `kpi.md` 6.5.20 to 6.5.22. Catalog counts adapted (declared): 106 → 109 rows, NR 19 → 22, computed 88 → 91.
+- **Generator 0.7.12** `5g-ue-context` (fixture, seed 1, 2 UE). Guard `ue_context_procedures_are_counted_and_served_2_67_6`: register counts equal to the manifest (modification 1 / 1, suspend 2 / 0, resume 2 / 0), none pending, no `UnknownNGAPProcedure`, 4 RRC reports; NR-020 1 / 2, NR-021 2 / 2, NR-022 2 / 2 through the real router. Code-only lot: no separate red proof nor mutation (7622408817). vtap lock updated.
+
 ## oiran-api 2.67.5 / decoder-ngap 0.12.0 / oiran-decode 0.18.3 / session-engine 0.5.52 — lot Paging: Paging (24) attached by a canonical 5G-S-TMSI token, off-session register, KPI NR-019 (cœur OIRAN-POLARIS #14 7621435460, option (d1) ; audit DEV 7621200932)
 
 - **decoder-ngap 0.12.0:** name `Paging` (code 24, initiated by the AMF; `oiran-decode` 0.18.3 direction list, checked count `22 + 64` → `23 + 64`, adapted, declared). IE 115 `UEPagingIdentity` and IE 103 `TAIListForPaging` named and read in exact APER. **Canonical 5G-S-TMSI token** `s_tmsi_token=psn-…`: the domain pseudonym (`S_TMSI_TOKEN_DOMAIN`) of the 6 decoded bytes (AMF Set ID, AMF Pointer, 5G-TMSI), published on IE 115 of the Paging and on IE 26 of the InitialUEMessage — their APER bytes differ by one bit (the CHOICE extension bit of IE 115), so the raw-byte pseudonyms never matched. The historical `subscriber_pseudonym` of IE 26 is unchanged. **The decoded fields are never published.** `s_tmsi_token` is a session identifier.

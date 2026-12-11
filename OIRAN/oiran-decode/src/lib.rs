@@ -1837,6 +1837,9 @@ const NGAP_RAN_INITIATED: &[&str] = &[
     // 0.18.2 (lot NGAP-2) — Modify Indication (27) est demandée par le
     // NG-RAN ; Modify Request (26) par l'AMF (règle par défaut).
     "PDUSessionResourceModifyIndication",
+    // 0.18.4 (lot NGAP-3) — Resume, Suspend et RRC Inactive Transition
+    // Report sont initiés par le NG-RAN ; UE Context Modification par l'AMF.
+    "UEContextResumeRequest", "UEContextSuspendRequest", "RRCInactiveTransitionReport",
 ];
 /// 0.16.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7569798378) — TOUTES les
 /// procédures S1AP initiées par l'eNB (TS 36.413 §9.1), pas seulement 9.
@@ -2088,6 +2091,8 @@ mod tests {
             "RANConfigurationUpdate",
             // 0.18.2 (lot NGAP-2).
             "PDUSessionResourceModifyIndication",
+            // 0.18.4 (lot NGAP-3).
+            "UEContextResumeRequest", "UEContextSuspendRequest", "RRCInactiveTransitionReport",
         ];
         const NGAP_CORE: &[&str] = &[
             "DownlinkNASTransport", "HandoverRequest", "InitialContextSetupRequest",
@@ -2098,6 +2103,8 @@ mod tests {
             "PDUSessionResourceModifyRequest",
             // 0.18.3 (lot Paging) — Paging, émis par l'AMF.
             "Paging",
+            // 0.18.4 (lot NGAP-3).
+            "UEContextModificationRequest",
         ];
         const S1AP_RAN: &[&str] = &[
             "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired", "HandoverNotify",
@@ -2151,7 +2158,9 @@ mod tests {
         // OverloadStart, OverloadStop, RANConfigurationUpdate).
         // 0.18.2 (lot NGAP-2) — 22 : + Modify Request et Modify Indication.
         // 0.18.3 (lot Paging) — 23 : + Paging.
-        assert_eq!(checked, 23 + 64, "every initiating entry of both tables is checked");
+        // 0.18.4 (lot NGAP-3) — 27 : + Modification, Resume, Suspend, RRC
+        // Inactive Transition Report.
+        assert_eq!(checked, 27 + 64, "every initiating entry of both tables is checked");
     }
 
     /// 0.16.0 (OIRAN 2.66.0) — deux côtés au port 38412 (ou 36412) : le rôle

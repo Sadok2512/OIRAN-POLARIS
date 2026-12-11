@@ -171,6 +171,10 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("NR-018", "NR_PDU_MOD_IND_SR", "Taux de succès modification PDU demandée par le NG-RAN", "PDU Session Resource Modify Confirm : sessions confirmées / demandées par la Modify Indication", "PDU sessions confirmées (IE 62)", Some("PDU sessions demandées par le NG-RAN et réglées (IE 63)"), "TS 38.413 V17.4.0 §8.2.5", Computed("kpi.pdu.modify_indication.success_ratio"), Some("une PDU absente du Confirm (ni IE 62 ni IE 131) compte en échec")),
             // 2.67.5 (lot Paging, cœur OIRAN-POLARIS #14 7621435460, option (d1)).
             kpi("NR-019", "NR_PAGING_RESPONSE_RATE", "Taux de réponse au paging", "Paging suivis d'une réponse de l'UE / Paging", "Paging suivis d'un InitialUEMessage du même 5G-S-TMSI", Some("Paging NGAP (sessions et registre hors session)"), "TS 38.413 V17.4.0 §8.5.1", Computed("kpi.paging.response_ratio"), Some("réponse cherchée en ordre de capture, sans horloge (pas de T3513) ; un Paging sans réponse n'est dans aucune session et vient du registre hors session")),
+            // 2.67.6 (lot NGAP-3, cœur OIRAN-POLARIS #14 7619243151).
+            kpi("NR-020", "NR_UE_CTX_MOD_SR", "Taux de succès UE Context Modification", "UEContextModificationResponse / UEContextModificationRequest fermées", "UEContextModificationRequest fermées en succès (UEContextModificationResponse)", Some("UEContextModificationRequest fermées (UEContextModificationResponse ou UEContextModificationFailure)"), "TS 38.413 V17.4.0 §8.3.4", Computed("kpi.ue_context.modification.success_ratio"), Some("une requête sans réponse dans la session reste en attente, hors du taux")),
+            kpi("NR-021", "NR_UE_CTX_SUSPEND_SR", "Taux de succès UE Context Suspend", "UEContextSuspendResponse / UEContextSuspendRequest fermées", "UEContextSuspendRequest fermées en succès (UEContextSuspendResponse)", Some("UEContextSuspendRequest fermées (UEContextSuspendResponse ou UEContextSuspendFailure)"), "TS 38.413 V17.4.0 §8.3.7", Computed("kpi.ue_context.suspend.success_ratio"), Some("une requête sans réponse dans la session reste en attente, hors du taux")),
+            kpi("NR-022", "NR_UE_CTX_RESUME_SR", "Taux de succès UE Context Resume", "UEContextResumeResponse / UEContextResumeRequest fermées", "UEContextResumeRequest fermées en succès (UEContextResumeResponse)", Some("UEContextResumeRequest fermées (UEContextResumeResponse ou UEContextResumeFailure)"), "TS 38.413 V17.4.0 §8.3.6", Computed("kpi.ue_context.resume.success_ratio"), Some("une requête sans réponse dans la session reste en attente, hors du taux")),
             kpi("NR-016", "NR_DATA_DROP_RATE", "Data Drop Rate NR", "Sessions PDU (data, hors IMS) libérées en classe anormale / (normales + anormales)", "PDU sessions libérées en classe anormale (radio + réseau)", Some("PDU sessions libérées en classe normale ou anormale"), KPI_NR, Computed("kpi.release.nr.data.drop_ratio"), Some("PDU session IMS = un flux QoS demandé en 5QI 1, 2 ou 5 (IE 74 ou 71), exclue ; une Release Command retire un ID établi arbitraire")),
         ],
     },
@@ -372,7 +376,8 @@ mod tests {
                 ("LTE", 13),
                 // 2.67.4 (lot NGAP-2) — 16 → 18 : NR-017, NR-018.
                 // 2.67.5 (lot Paging) — 18 → 19 : NR-019.
-                ("NR", 19),
+                // 2.67.6 (lot NGAP-3) — 19 → 22 : NR-020 à NR-022.
+                ("NR", 22),
                 ("VOX", 14),
                 ("APP", 10),
                 ("TRP", 14),
@@ -405,7 +410,8 @@ mod tests {
         // `not_computed` (7) à `computed` (82).
         // 2.67.4 (lot NGAP-2) — 85 → 87 : NR-017 et NR-018 (modification PDU).
         // 2.67.5 (lot Paging) — 87 → 88 : NR-019.
-        assert_eq!(counts["computed"], 88);
+        // 2.67.6 (lot NGAP-3) — 88 → 91 : NR-020 à NR-022.
+        assert_eq!(counts["computed"], 91);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);
         assert_eq!(counts["not_computed"], 4);

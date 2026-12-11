@@ -34229,13 +34229,15 @@ mod tests {
             .sum();
         // 2.67.4 (lot NGAP-2) — 103 → 105 : NR-017, NR-018.
         // 2.67.5 (lot Paging) — 105 → 106 : NR-019.
-        assert_eq!(kpis, 106);
+        // 2.67.6 (lot NGAP-3) — 106 → 109 : NR-020 à NR-022.
+        assert_eq!(kpis, 109);
         // 2.47.0 (cœur 7428953841 §5) — 2.44.0 : 39 ; 2.45.0 : 48 ; 2.46.0 : 56.
         // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 : 66.
         // 2.67.0 (cœur 7583757263 §1) — 2.59.0 : 82 ; APP-002, -006, -008.
         // 2.67.4 (lot NGAP-2) — 85 → 87 : NR-017, NR-018.
         // 2.67.5 (lot Paging) — 87 → 88 : NR-019.
-        assert_eq!(catalog["data"]["counts"]["computed"], 88);
+        // 2.67.6 (lot NGAP-3) — 88 → 91.
+        assert_eq!(catalog["data"]["counts"]["computed"], 91);
         assert!(!catalog["data"]["release_classes"]["rows"]
             .as_array()
             .unwrap()
@@ -36121,6 +36123,70 @@ mod tests {
         assert_eq!(index.orphan_attempts().len(), session_filters::MAX_ORPHAN_ATTEMPTS);
         assert!(index.orphan_attempts_truncated());
         assert!(session_filters::SessionFilterIndex::empty().orphan_attempts().is_empty());
+    }
+
+    /// 2.67.6 (lot NGAP-3, cœur OIRAN-POLARIS #14 7619243151) —
+    /// `5g-ue-context` du générateur 0.7.12 (N2, graine 1, 2 UE), importé
+    /// par la vraie chaîne : le registre compte UE Context Modification (1
+    /// succès, 1 échec), Suspend et Resume (2 succès chacun), égaux à
+    /// l'attendu, aucune tentative en attente ; aucun `UnknownNGAPProcedure` ;
+    /// par le vrai routeur, NR-020 1 / 2, NR-021 2 / 2, NR-022 2 / 2.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ue_context_procedures_are_counted_and_served_2_67_6() {
+        use crate::procedure_kpis::{Outcome, ProcedureKind};
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-ue-context");
+        assert_eq!(dataset.session_ids.len() as u64, expected["analyzer_sessions"].as_u64().unwrap());
+        let mut counts: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+        let mut index = session_filters::SessionFilterIndex::empty();
+        let mut reports = 0u64;
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            assert!(flow.events.iter().all(|event| event.message_name != "UnknownNGAPProcedure"));
+            reports += flow.events.iter().filter(|event| event.message_name == "RRCInactiveTransitionReport").count() as u64;
+            for attempt in crate::procedure_kpis::build_ledger(&flow.events).attempts {
+                let kind = match attempt.kind {
+                    ProcedureKind::UeContextModification => "ue_context_modification",
+                    ProcedureKind::UeContextSuspend => "ue_context_suspend",
+                    ProcedureKind::UeContextResume => "ue_context_resume",
+                    _ => continue,
+                };
+                let outcome = match attempt.outcome {
+                    Outcome::Success => "success",
+                    Outcome::Failure => "failure",
+                    _ => "pending",
+                };
+                *counts.entry((kind, outcome)).or_default() += 1;
+            }
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        assert_eq!(reports, expected["rrc_inactive_transition_reports"].as_u64().unwrap());
+        for kind in ["ue_context_modification", "ue_context_suspend", "ue_context_resume"] {
+            for outcome in ["success", "failure"] {
+                assert_eq!(
+                    counts.get(&(kind, outcome)).copied().unwrap_or(0),
+                    expected[kind][outcome].as_u64().unwrap(),
+                    "{kind} {outcome}: {counts:?}"
+                );
+            }
+            assert_eq!(counts.get(&(kind, "pending")), None, "{kind}: {counts:?}");
+        }
+        *state.inner.session_filter_index.write().unwrap() = index;
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        for (code, kind) in [("NR_UE_CTX_MOD_SR", "ue_context_modification"), ("NR_UE_CTX_SUSPEND_SR", "ue_context_suspend"), ("NR_UE_CTX_RESUME_SR", "ue_context_resume")] {
+            let response = router(state.clone(), None)
+                .oneshot(req(&format!("/api/v1/kpi/series?kpi={code}&from={from}&to={to}&granularity=1d"), false))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{code}");
+            let body = json_body(response).await;
+            let points = body["data"]["points"].as_array().unwrap();
+            let sum = |field: &str| points.iter().map(|point| point[field].as_u64().unwrap_or(0)).sum::<u64>();
+            let success = expected[kind]["success"].as_u64().unwrap();
+            let failure = expected[kind]["failure"].as_u64().unwrap();
+            assert_eq!((sum("numerator"), sum("denominator")), (success, success + failure), "{code}: {points:?}");
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {

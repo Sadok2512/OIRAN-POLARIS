@@ -471,6 +471,9 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 | [NR-017](#nr-pdu-mod-sr) | Taux de succès modification PDU | calculé |
 | [NR-018](#nr-pdu-mod-ind-sr) | Taux de succès modification PDU demandée par le NG-RAN | calculé |
 | [NR-019](#nr-paging-response-rate) | Taux de réponse au paging | calculé |
+| [NR-020](#nr-ue-ctx-mod-sr) | Taux de succès UE Context Modification | calculé |
+| [NR-021](#nr-ue-ctx-suspend-sr) | Taux de succès UE Context Suspend | calculé |
+| [NR-022](#nr-ue-ctx-resume-sr) | Taux de succès UE Context Resume | calculé |
 
 <a id="nr-total-sessions"></a>
 ### 6.5.1 NR-001 · Sessions NR totales
@@ -680,6 +683,39 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 - **Référence 3GPP :** TS 38.413 V17.4.0 §8.5.1
 
 *Source : `kpi_catalog.rs:173`*
+
+<a id="nr-ue-ctx-mod-sr"></a>
+### 6.5.20 NR-020 · Taux de succès UE Context Modification
+
+- **Définition :** UEContextModificationResponse / UEContextModificationRequest fermées
+- **Calcul :** Numérateur : UEContextModificationRequest fermées en succès (UEContextModificationResponse) ; dénominateur : UEContextModificationRequest fermées (UEContextModificationResponse ou UEContextModificationFailure). État : **calculé**, code `NR_UE_CTX_MOD_SR`.
+- **Exemple :** 9 succès sur 10 requêtes fermées donnent 0,9, soit 90 %.
+- **Limites :** une requête sans réponse dans la session reste en attente, hors du taux.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.3.4
+
+*Source : `kpi_catalog.rs:175`*
+
+<a id="nr-ue-ctx-suspend-sr"></a>
+### 6.5.21 NR-021 · Taux de succès UE Context Suspend
+
+- **Définition :** UEContextSuspendResponse / UEContextSuspendRequest fermées
+- **Calcul :** Numérateur : UEContextSuspendRequest fermées en succès (UEContextSuspendResponse) ; dénominateur : UEContextSuspendRequest fermées (UEContextSuspendResponse ou UEContextSuspendFailure). État : **calculé**, code `NR_UE_CTX_SUSPEND_SR`.
+- **Exemple :** 9 succès sur 10 requêtes fermées donnent 0,9, soit 90 %.
+- **Limites :** une requête sans réponse dans la session reste en attente, hors du taux.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.3.7
+
+*Source : `kpi_catalog.rs:176`*
+
+<a id="nr-ue-ctx-resume-sr"></a>
+### 6.5.22 NR-022 · Taux de succès UE Context Resume
+
+- **Définition :** UEContextResumeResponse / UEContextResumeRequest fermées
+- **Calcul :** Numérateur : UEContextResumeRequest fermées en succès (UEContextResumeResponse) ; dénominateur : UEContextResumeRequest fermées (UEContextResumeResponse ou UEContextResumeFailure). État : **calculé**, code `NR_UE_CTX_RESUME_SR`.
+- **Exemple :** 9 succès sur 10 requêtes fermées donnent 0,9, soit 90 %.
+- **Limites :** une requête sans réponse dans la session reste en attente, hors du taux.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.3.6
+
+*Source : `kpi_catalog.rs:177`*
 
 ## 6.6 VOX — Voix & IMS
 

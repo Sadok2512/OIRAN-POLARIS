@@ -89,12 +89,21 @@ pub enum ProcedureKind {
     /// entre en échec par le registre hors session de l'index
     /// (`paging_without_response_attempt`).
     Paging,
+    /// 2.67.6 (lot NGAP-3) — `UEContextModificationRequest` ouvre ; `UEContextModificationResponse` réussit ; `UEContextModificationFailure` échoue
+    /// (TS 38.413 V17.4.0 §8.3.4).
+    UeContextModification,
+    /// 2.67.6 (lot NGAP-3) — `UEContextSuspendRequest` ouvre ; `UEContextSuspendResponse` réussit ; `UEContextSuspendFailure` échoue
+    /// (TS 38.413 V17.4.0 §8.3.7).
+    UeContextSuspend,
+    /// 2.67.6 (lot NGAP-3) — `UEContextResumeRequest` ouvre ; `UEContextResumeResponse` réussit ; `UEContextResumeFailure` échoue
+    /// (TS 38.413 V17.4.0 §8.3.6).
+    UeContextResume,
 }
 
 impl ProcedureKind {
     /// 2.64.0 — toutes les procédures du registre, dans l'ordre de
     /// `GET /sessions/available_procedures`.
-    pub(crate) const ALL: [ProcedureKind; 23] = [
+    pub(crate) const ALL: [ProcedureKind; 26] = [
         ProcedureKind::Registration { initial: true },
         ProcedureKind::Registration { initial: false },
         ProcedureKind::ServiceRequest,
@@ -103,6 +112,9 @@ impl ProcedureKind {
         ProcedureKind::PduSessionModify,
         ProcedureKind::PduSessionModifyIndication,
         ProcedureKind::Paging,
+        ProcedureKind::UeContextModification,
+        ProcedureKind::UeContextSuspend,
+        ProcedureKind::UeContextResume,
         ProcedureKind::HandoverNr,
         ProcedureKind::Deregistration,
         ProcedureKind::Attach,
@@ -147,6 +159,9 @@ impl ProcedureKind {
             ProcedureKind::PduSessionModify => "pdu-session-modify",
             ProcedureKind::PduSessionModifyIndication => "pdu-session-modify-indication",
             ProcedureKind::Paging => "paging",
+            ProcedureKind::UeContextModification => "ue-context-modification",
+            ProcedureKind::UeContextSuspend => "ue-context-suspend",
+            ProcedureKind::UeContextResume => "ue-context-resume",
         }
     }
 
@@ -1012,6 +1027,8 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     let mut modify_indication_open: BTreeMap<String, usize> = BTreeMap::new();
     // 2.67.5 (lot Paging) — Paging ouvert, réglé par l'InitialUEMessage suivant.
     let mut paging_open: Option<usize> = None;
+    // 2.67.6 (lot NGAP-3) — procédures du contexte UE ouvertes, par type.
+    let mut ue_context_open: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut lte_established: u64 = 0;
     let mut release_requested = [false, false];
     let mut calls_open: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -1326,6 +1343,24 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                     at,
                     "ics-failure",
                 );
+            }
+            // 2.67.6 (lot NGAP-3) — contexte UE : la requête ouvre, la réponse
+            // réussit, l'échec échoue (une procédure ouverte par type).
+            if protocol == "NGAP" {
+                for (request, success, failure, kind, label) in [
+                ("UEContextModificationRequest", "UEContextModificationResponse", "UEContextModificationFailure", ProcedureKind::UeContextModification, "ue-context-modification"),
+                ("UEContextSuspendRequest", "UEContextSuspendResponse", "UEContextSuspendFailure", ProcedureKind::UeContextSuspend, "ue-context-suspend"),
+                ("UEContextResumeRequest", "UEContextResumeResponse", "UEContextResumeFailure", ProcedureKind::UeContextResume, "ue-context-resume"),
+                ] {
+                    if event.message_name == request {
+                        ue_context_open.insert(label, open(&mut ledger, kind, at));
+                    } else if event.message_name == success || event.message_name == failure {
+                        if let Some(attempt) = ue_context_open.remove(label) {
+                            let outcome = if event.message_name == success { Outcome::Success } else { Outcome::Failure };
+                            close_attempt(&mut ledger, attempt, outcome, at, label);
+                        }
+                    }
+                }
             }
             // 2.67.5 (lot Paging) — le Paging de la session ouvre ; le premier
             // InitialUEMessage qui le suit (ordre canonique) le règle.

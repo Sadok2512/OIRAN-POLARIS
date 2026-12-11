@@ -244,6 +244,22 @@ fn decode_ie(ie: &NgapIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
         60 | 67 | 70 | 79 | 133 => decode_pdu_session_release_list(ie.id, &ie.value),
         // 0.11.0 (lot NGAP-2) — listes de la modification, en APER exact.
         54 | 62 | 63 | 64 | 65 | 131 => decode_pdu_modify_list(ie.id, &ie.value),
+        // 0.13.0 (lot NGAP-3) — listes de Suspend et Resume : même forme
+        // `{ pDUSessionID, <transfer>, iE-Extensions, ... }`. Les listes
+        // d'échec de Resume (229, 230) portent une Cause au lieu d'un
+        // transfer : nommées, non lues (déclaré).
+        231 | 232 | 233 => decode_pdu_modify_list(ie.id, &ie.value),
+        // `RRCState ::= ENUMERATED { inactive, connected, ... }`.
+        92 => match ie.value.as_slice() {
+            [byte] if byte & 0x80 == 0 => (
+                Some(format!("rrc_state={}", if byte & 0x40 == 0 { "inactive" } else { "connected" })),
+                DecodeStatus::Decoded,
+                false,
+            ),
+            [_] => unsupported(),
+            _ => malformed(),
+        },
+        237 => decode_rrc_establishment_cause(&ie.value),
         83 => match ie.value.as_slice() {
             // `RANPagingPriority ::= INTEGER (1..256)` : un octet, valeur − 1.
             [priority] => (Some(format!("ran_paging_priority={}", u16::from(*priority) + 1)), DecodeStatus::Decoded, false),
@@ -2219,6 +2235,19 @@ pub const MESSAGES: &[(u8, PduKind, &str)] = &[
     // 0.12.0 (Analyzer 2.67.5, lot Paging, cœur OIRAN-POLARIS #14
     // 7621435460) — Paging (TS 38.413 V17.4.0 §8.5.1), non associé à un UE.
     (24, PduKind::Initiating, "Paging"),
+    // 0.13.0 (Analyzer 2.67.6, lot NGAP-3, cœur OIRAN-POLARIS #14 7619243151)
+    // — contexte UE : RRC Inactive Transition Report (37, §8.3.5), UE Context
+    // Modification (40, §8.3.4), UE Context Resume (58) et Suspend (59).
+    (37, PduKind::Initiating, "RRCInactiveTransitionReport"),
+    (40, PduKind::Initiating, "UEContextModificationRequest"),
+    (40, PduKind::SuccessfulOutcome, "UEContextModificationResponse"),
+    (40, PduKind::UnsuccessfulOutcome, "UEContextModificationFailure"),
+    (58, PduKind::Initiating, "UEContextResumeRequest"),
+    (58, PduKind::SuccessfulOutcome, "UEContextResumeResponse"),
+    (58, PduKind::UnsuccessfulOutcome, "UEContextResumeFailure"),
+    (59, PduKind::Initiating, "UEContextSuspendRequest"),
+    (59, PduKind::SuccessfulOutcome, "UEContextSuspendResponse"),
+    (59, PduKind::UnsuccessfulOutcome, "UEContextSuspendFailure"),
     (25, PduKind::Initiating, "PathSwitchRequest"),
     (25, PduKind::SuccessfulOutcome, "PathSwitchRequestAcknowledge"),
     (25, PduKind::UnsuccessfulOutcome, "PathSwitchRequestFailure"),
@@ -2289,6 +2318,14 @@ pub const IES: &[(u16, &str)] = &[
     (131, "PDUSessionResourceFailedToModifyListModCfm"),
     // 0.12.0 (lot Paging).
     (103, "TAIListForPaging"),
+    // 0.13.0 (lot NGAP-3) — IE du contexte UE.
+    (92, "RRCState"),
+    (229, "PDUSessionResourceFailedToResumeListRESReq"),
+    (230, "PDUSessionResourceFailedToResumeListRESRes"),
+    (231, "PDUSessionResourceSuspendListSUSReq"),
+    (232, "PDUSessionResourceResumeListRESReq"),
+    (233, "PDUSessionResourceResumeListRESRes"),
+    (237, "RRCEstablishmentCause"),
     (115, "UEPagingIdentity"),
     (55, "PDUSessionResourceFailedToSetupListCxtRes"),
     (60, "PDUSessionResourceListCxtRelCpl"),
@@ -2967,6 +3004,23 @@ fn paging_and_initial_ue_message_share_one_canonical_s_tmsi_token_0_12_0() {
     let tai = tai.unwrap();
     assert!(tai.contains("tai_item_count=2,item_0_plmn=001-01,item_0_tac=1,item_1_plmn=001-01,item_1_tac=12345"), "{tai}");
     assert_eq!(message_name(24, PduKind::Initiating), "Paging");
+}
+
+/// 0.13.0 (Analyzer 2.67.6, lot NGAP-3) — noms du contexte UE et IE 92,
+/// 231 ; vecteurs encodés par pycrate 0.7.8 (TS 38.413 V17.4.0).
+#[test]
+fn ue_context_procedures_are_named_and_read_0_13_0() {
+    assert_eq!(message_name(40, PduKind::UnsuccessfulOutcome), "UEContextModificationFailure");
+    assert_eq!(message_name(58, PduKind::Initiating), "UEContextResumeRequest");
+    assert_eq!(message_name(59, PduKind::SuccessfulOutcome), "UEContextSuspendResponse");
+    assert_eq!(message_name(37, PduKind::Initiating), "RRCInactiveTransitionReport");
+    let key = PseudonymKey::from_bytes([7; 32]);
+    let ie = |id: u16, hex: &str| NgapIe { id, criticality: 1, value: hex_bytes(hex), known_name: ie_name(id) };
+    assert_eq!(decode_ie(&ie(92, "00"), &key).0.as_deref(), Some("rrc_state=inactive"));
+    assert_eq!(decode_ie(&ie(92, "40"), &key).0.as_deref(), Some("rrc_state=connected"));
+    let (list, status, _) = decode_ie(&ie(231, "0000010100"), &key);
+    assert_eq!(status, DecodeStatus::Decoded);
+    assert!(list.unwrap().contains("item_0_pdu_session_id=1"));
 }
 
 #[test]

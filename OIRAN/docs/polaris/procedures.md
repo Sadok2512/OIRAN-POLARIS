@@ -123,6 +123,39 @@ Les écarts connus de ces règles sont au chapitre [10. Limites connues](limites
 
 *Source : `build_ledger` (`procedure_kpis.rs:1332`).*
 
+<a id="ue-context-modification"></a>
+### 5.2.4.4 UEContextModification
+
+- **Définition :** la procédure NGAP `UEContextModification` (TS 38.413 V17.4.0 §8.3.4). Une tentative par requête.
+- **Calcul :** ouverture : `UEContextModificationRequest` ; succès : `UEContextModificationResponse` ; échec : `UEContextModificationFailure`.
+- **Exemple :** une requête suivie de sa réponse : un succès.
+- **Limites :** une requête sans réponse dans la session reste en attente, hors du taux.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.3.4.
+
+*Source : `build_ledger` (`procedure_kpis.rs:1347`).*
+
+<a id="ue-context-suspend"></a>
+### 5.2.4.5 UEContextSuspend
+
+- **Définition :** la procédure NGAP `UEContextSuspend` (TS 38.413 V17.4.0 §8.3.7). Une tentative par requête.
+- **Calcul :** ouverture : `UEContextSuspendRequest` ; succès : `UEContextSuspendResponse` ; échec : `UEContextSuspendFailure`.
+- **Exemple :** une requête suivie de sa réponse : un succès.
+- **Limites :** une requête sans réponse dans la session reste en attente, hors du taux.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.3.7.
+
+*Source : `build_ledger` (`procedure_kpis.rs:1347`).*
+
+<a id="ue-context-resume"></a>
+### 5.2.4.6 UEContextResume
+
+- **Définition :** la procédure NGAP `UEContextResume` (TS 38.413 V17.4.0 §8.3.6). Une tentative par requête.
+- **Calcul :** ouverture : `UEContextResumeRequest` ; succès : `UEContextResumeResponse` ; échec : `UEContextResumeFailure`.
+- **Exemple :** une requête suivie de sa réponse : un succès.
+- **Limites :** une requête sans réponse dans la session reste en attente, hors du taux.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.3.6.
+
+*Source : `build_ledger` (`procedure_kpis.rs:1347`).*
+
 <a id="handover-nr"></a>
 ### 5.2.5 Handover NR (N2 et Xn)
 

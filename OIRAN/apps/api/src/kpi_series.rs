@@ -35,6 +35,10 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.pdu.modify_indication.success_ratio",
     // 2.67.5 (lot Paging) — taux de réponse au paging (NR-019).
     "kpi.paging.response_ratio",
+    // 2.67.6 (lot NGAP-3) — contexte UE (NR-020 à NR-022).
+    "kpi.ue_context.modification.success_ratio",
+    "kpi.ue_context.suspend.success_ratio",
+    "kpi.ue_context.resume.success_ratio",
     "kpi.attach.success_ratio",
     "kpi.erab.ics.success_ratio",
     "kpi.erab.add.success_ratio",
@@ -348,6 +352,28 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             None,
             None,
             &["PDUSessionResourceModifyRequest"],
+        ),
+        // 2.67.6 (lot NGAP-3).
+        "kpi.ue_context.modification.success_ratio" => ratio(
+            "UEContextModificationRequest fermées en succès (UEContextModificationResponse) / fermées (UEContextModificationResponse ou UEContextModificationFailure)",
+            "TS 38.413 V17.4.0 §8.3.4",
+            None,
+            None,
+            &["UEContextModificationRequest"],
+        ),
+        "kpi.ue_context.suspend.success_ratio" => ratio(
+            "UEContextSuspendRequest fermées en succès (UEContextSuspendResponse) / fermées (UEContextSuspendResponse ou UEContextSuspendFailure)",
+            "TS 38.413 V17.4.0 §8.3.7",
+            None,
+            None,
+            &["UEContextSuspendRequest"],
+        ),
+        "kpi.ue_context.resume.success_ratio" => ratio(
+            "UEContextResumeRequest fermées en succès (UEContextResumeResponse) / fermées (UEContextResumeResponse ou UEContextResumeFailure)",
+            "TS 38.413 V17.4.0 §8.3.6",
+            None,
+            None,
+            &["UEContextResumeRequest"],
         ),
         // 2.67.5 (lot Paging, option (d1)).
         "kpi.paging.response_ratio" => ratio(
@@ -787,6 +813,9 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
         "kpi.pdu.modify.success_ratio" => kind == ProcedureKind::PduSessionModify,
         "kpi.pdu.modify_indication.success_ratio" => kind == ProcedureKind::PduSessionModifyIndication,
         "kpi.paging.response_ratio" => kind == ProcedureKind::Paging,
+        "kpi.ue_context.modification.success_ratio" => kind == ProcedureKind::UeContextModification,
+        "kpi.ue_context.suspend.success_ratio" => kind == ProcedureKind::UeContextSuspend,
+        "kpi.ue_context.resume.success_ratio" => kind == ProcedureKind::UeContextResume,
         "kpi.attach.success_ratio" => kind == ProcedureKind::Attach,
         "kpi.erab.ics.success_ratio" => kind == ProcedureKind::IcsLte,
         "kpi.erab.add.success_ratio" => kind == ProcedureKind::ErabSetup,
