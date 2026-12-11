@@ -1368,6 +1368,10 @@ impl AppState {
                     index.upsert_flow(&dataset.dataset_id, &flow);
                 }
             }
+            // 2.67.5 (lot Paging, option (d1)) — registre hors session.
+            if let Some(discovery) = dataset.discovery.as_deref() {
+                index.add_paging_without_response(&discovery.paging_without_response);
+            }
         }
         // 2.15.7 — /sessions lists the LTE evidence store too; the filter
         // index did not, so « Afficher toutes les sessions » (POST
@@ -9331,7 +9335,14 @@ fn kpi_series_blocking(
             Some(dimensions) => kpi_series::kpi_series_with_dimensions(
                 generation.filter_index.entries(), kpi, from, to, bucketing, dimensions,
             ),
-            None => kpi_series::kpi_series_with(generation.filter_index.entries(), kpi, from, to, bucketing),
+            None => kpi_series::kpi_series_with_orphans(
+                generation.filter_index.entries(),
+                generation.filter_index.orphan_attempts(),
+                kpi,
+                from,
+                to,
+                bucketing,
+            ),
         },
         None => {
             let index = state
@@ -9343,7 +9354,14 @@ fn kpi_series_blocking(
                 Some(dimensions) => kpi_series::kpi_series_with_dimensions(
                     index.entries(), kpi, from, to, bucketing, dimensions,
                 ),
-                None => kpi_series::kpi_series_with(index.entries(), kpi, from, to, bucketing),
+                None => kpi_series::kpi_series_with_orphans(
+                    index.entries(),
+                    index.orphan_attempts(),
+                    kpi,
+                    from,
+                    to,
+                    bucketing,
+                ),
             }
         }
     };
@@ -34210,12 +34228,14 @@ mod tests {
             .map(|section| section["kpis"].as_array().unwrap().len())
             .sum();
         // 2.67.4 (lot NGAP-2) — 103 → 105 : NR-017, NR-018.
-        assert_eq!(kpis, 105);
+        // 2.67.5 (lot Paging) — 105 → 106 : NR-019.
+        assert_eq!(kpis, 106);
         // 2.47.0 (cœur 7428953841 §5) — 2.44.0 : 39 ; 2.45.0 : 48 ; 2.46.0 : 56.
         // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 : 66.
         // 2.67.0 (cœur 7583757263 §1) — 2.59.0 : 82 ; APP-002, -006, -008.
         // 2.67.4 (lot NGAP-2) — 85 → 87 : NR-017, NR-018.
-        assert_eq!(catalog["data"]["counts"]["computed"], 87);
+        // 2.67.5 (lot Paging) — 87 → 88 : NR-019.
+        assert_eq!(catalog["data"]["counts"]["computed"], 88);
         assert!(!catalog["data"]["release_classes"]["rows"]
             .as_array()
             .unwrap()
@@ -36008,6 +36028,99 @@ mod tests {
             assert_eq!((sum("numerator"), sum("denominator")), (numerator, denominator), "{code}: {points:?}");
         }
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.5 (lot Paging, cœur OIRAN-POLARIS #14 7621435460, option (d1))
+    /// — `5g-paging` du générateur 0.7.11 (N2, graine 1, 2 UE : l'UE pair
+    /// répond au Paging par un Service Request, l'impair non), importé par la
+    /// vraie chaîne : le Paging répondu est dans la session de son UE, avant
+    /// son InitialUEMessage ; le Paging sans réponse est non rattaché, raison
+    /// `paging_without_response` ; le 5G-S-TMSI n'est publié que sous forme
+    /// de jeton `psn-…` ; par le vrai routeur, NR-019 donne 1 / 2 (le
+    /// dénominateur lit le registre hors session).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paging_is_attached_by_its_token_and_counted_with_the_off_session_register_2_67_5() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-paging");
+        assert_eq!(dataset.session_ids.len() as u64, expected["analyzer_sessions"].as_u64().unwrap());
+        let answered = expected["paging"]["answered"].as_u64().unwrap();
+        let unanswered = expected["paging"]["unanswered"].as_u64().unwrap();
+        let discovery = dataset.discovery.as_deref().expect("discovery");
+        assert_eq!(discovery.paging_without_response.len() as u64, unanswered);
+        assert!(discovery.unmatched_event_ids.contains(&discovery.paging_without_response[0].event_id));
+        assert_eq!(dataset.state, "PARTIAL", "the unanswered Paging is counted unmatched");
+        let mut in_sessions = 0;
+        let mut index = session_filters::SessionFilterIndex::empty();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            let names: Vec<&str> = flow.events.iter().map(|event| event.message_name.as_str()).collect();
+            if let Some(position) = names.iter().position(|name| *name == "Paging") {
+                in_sessions += 1;
+                assert!(
+                    names[position + 1..].iter().any(|name| name.split(" · ").any(|part| part == "InitialUEMessage")),
+                    "{session}: the answer follows the Paging: {names:?}"
+                );
+            }
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        assert_eq!(in_sessions, answered);
+        // Le 5G-S-TMSI : seulement un jeton pseudonymisé, aucun champ en clair.
+        let mut files = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+                    && path.to_string_lossy().contains("/datasets/")
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let mut tokens = 0;
+        for file in files {
+            for line in fs::read_to_string(&file).unwrap().lines() {
+                let event: Value = serde_json::from_str(line).unwrap();
+                for ie in event["information_elements"].as_array().into_iter().flatten() {
+                    if ie["id"] == 115 {
+                        let value = ie["value"].as_str().unwrap_or("");
+                        let token = value.strip_prefix("s_tmsi_token=psn-").expect("only the token");
+                        assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{value}");
+                        tokens += 1;
+                    }
+                }
+            }
+        }
+        assert!(tokens >= 1, "IE 115 published as a token");
+        index.add_paging_without_response(&discovery.paging_without_response);
+        *state.inner.session_filter_index.write().unwrap() = index;
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        let response = router(state.clone(), None)
+            .oneshot(req(&format!("/api/v1/kpi/series?kpi=NR_PAGING_RESPONSE_RATE&from={from}&to={to}&granularity=1d"), false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let points = body["data"]["points"].as_array().unwrap();
+        let sum = |field: &str| points.iter().map(|point| point[field].as_u64().unwrap_or(0)).sum::<u64>();
+        assert_eq!((sum("numerator"), sum("denominator")), (answered, answered + unanswered), "{points:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.5 (lot Paging) — le registre hors session est borné
+    /// (`MAX_ORPHAN_ATTEMPTS`) et marque la troncature.
+    #[test]
+    fn off_session_register_is_bounded_2_67_5() {
+        let mut index = session_filters::SessionFilterIndex::empty();
+        let pagings: Vec<session_engine::PagingWithoutResponse> = (0..session_filters::MAX_ORPHAN_ATTEMPTS + 5)
+            .map(|i| session_engine::PagingWithoutResponse { event_id: format!("p{i}"), timestamp_ns: i as i128 })
+            .collect();
+        index.add_paging_without_response(&pagings);
+        assert_eq!(index.orphan_attempts().len(), session_filters::MAX_ORPHAN_ATTEMPTS);
+        assert!(index.orphan_attempts_truncated());
+        assert!(session_filters::SessionFilterIndex::empty().orphan_attempts().is_empty());
     }
 
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {

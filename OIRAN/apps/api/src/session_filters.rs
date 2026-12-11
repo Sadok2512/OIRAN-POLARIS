@@ -293,6 +293,15 @@ impl EventOwners {
 pub struct SessionFilterIndex {
     #[serde(with = "crate::generation_snapshot::as_seq")]
     sessions: BTreeMap<SessionKey, SessionFilterEntry>,
+    /// 2.67.5 (lot Paging, cœur OIRAN-POLARIS #14 7621435460, option (d1)) —
+    /// registre HORS SESSION : les tentatives qui n'appartiennent à aucune
+    /// session (Paging sans réponse), par génération, au plus
+    /// `MAX_ORPHAN_ATTEMPTS`. Ajoutées au dénominateur de NR-019 ; jamais
+    /// une session.
+    #[serde(default)]
+    orphan_attempts: Vec<crate::procedure_kpis::ProcedureAttempt>,
+    #[serde(default)]
+    orphan_attempts_truncated: bool,
     session_game_counts: BTreeMap<String, usize>,
     pagination_anchors: BTreeMap<String, (String, u64)>,
     event_owners: std::sync::Arc<EventOwners>,
@@ -406,9 +415,37 @@ impl SessionFilterIndex {
 // `overlaps_time_window`, etc.) ; les méthodes ci-dessus s'ajoutent
 // sans toucher à ces signatures.
 
+/// 2.67.5 (lot Paging) — borne du registre hors session, par génération.
+pub const MAX_ORPHAN_ATTEMPTS: usize = 100_000;
+
 impl SessionFilterIndex {
+    /// 2.67.5 (lot Paging, option (d1)) — les Paging sans réponse d'un
+    /// dataset (`DiscoveryResult::paging_without_response`) entrent au
+    /// registre hors session, une tentative en échec chacun, dans la borne.
+    pub fn add_paging_without_response(&mut self, pagings: &[session_engine::PagingWithoutResponse]) {
+        for paging in pagings {
+            if self.orphan_attempts.len() >= MAX_ORPHAN_ATTEMPTS {
+                self.orphan_attempts_truncated = true;
+                return;
+            }
+            self.orphan_attempts
+                .push(crate::procedure_kpis::paging_without_response_attempt(paging.timestamp_ns));
+        }
+    }
+
+    /// 2.67.5 — le registre hors session (lu par `/kpi/series`).
+    pub fn orphan_attempts(&self) -> &[crate::procedure_kpis::ProcedureAttempt] {
+        &self.orphan_attempts
+    }
+
+    pub fn orphan_attempts_truncated(&self) -> bool {
+        self.orphan_attempts_truncated
+    }
+
     pub fn empty() -> Self {
         Self {
+            orphan_attempts: Vec::new(),
+            orphan_attempts_truncated: false,
             sessions: BTreeMap::new(),
             session_game_counts: BTreeMap::new(),
             pagination_anchors: BTreeMap::new(),

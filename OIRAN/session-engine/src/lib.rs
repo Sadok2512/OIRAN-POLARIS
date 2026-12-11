@@ -403,6 +403,12 @@ pub struct DiscoveryResult {
     /// dans la capture (raison `CONTEXT_OPENED_BEFORE_CAPTURE`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_opened_before_capture_event_ids: Vec<String>,
+    /// 0.5.52 (Analyzer 2.67.5, lot Paging, option (d1)) — parmi
+    /// `unmatched_event_ids`, les Paging NGAP sans réponse de l'UE (raison
+    /// `PAGING_WITHOUT_RESPONSE`), avec leur instant : le registre hors
+    /// session de l'Analyzer les ajoute au dénominateur de NR-019.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paging_without_response: Vec<PagingWithoutResponse>,
     pub duplicate_observations: Vec<String>,
     pub event_accounting: BTreeMap<String, usize>,
 }
@@ -2212,6 +2218,8 @@ where
 
 fn compact_publication_event(event: &mut EventRecord) {
     const STABLE_IDENTIFIERS: &[&str] = &[
+        // 0.5.52 (lot Paging) — jeton canonique de 5G-S-TMSI (pseudonyme).
+        "s_tmsi_token",
         "enb_ue_s1ap_id",
         "mme_ue_s1ap_id",
         // 0.5.45 (Analyzer 2.66.6) — l'IE 88 d'un PathSwitchRequest (decoder-s1ap
@@ -3265,6 +3273,57 @@ pub fn discover_sessions_with_progress(
         .map(|event| (event.event_id.clone(), event))
         .collect();
     progress("event-index");
+    // 0.5.52 (Analyzer 2.67.5, lot Paging, cœur OIRAN-POLARIS #14 7621435460,
+    // option (d1)) — un Paging NGAP n'a aucun identifiant d'UE NGAP. Il
+    // rejoint le contexte 5G dont l'`InitialUEMessage` porte le même jeton
+    // canonique de 5G-S-TMSI (`s_tmsi_token`, decoder-ngap 0.12.0) : le
+    // premier, en ordre canonique `(capture_id, seq)`, APRÈS le Paging et
+    // AVANT le Paging suivant du même jeton. Aucune horloge. Sans réponse :
+    // non rattaché, raison `PAGING_WITHOUT_RESPONSE`, listé avec son instant
+    // pour le registre hors session (NR-019).
+    let mut paging_without_response: Vec<PagingWithoutResponse> = Vec::new();
+    {
+        let token = |event: &EventRecord| event.first_identifier("s_tmsi_token").map(str::to_owned);
+        let mut pagings: Vec<&EventRecord> = events
+            .iter()
+            .filter(|event| protocol_is(event, "NGAP") && event.message_name == "Paging")
+            .collect();
+        pagings.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+        let mut answers: Vec<&EventRecord> = events
+            .iter()
+            .filter(|event| {
+                protocol_is(event, "NGAP")
+                    && event.message_name.split(" · ").any(|part| part == "InitialUEMessage")
+                    && token(event).is_some()
+            })
+            .collect();
+        answers.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+        for (index, paging) in pagings.iter().enumerate() {
+            let owner = token(paging).and_then(|paging_token| {
+                let next_paging = pagings[index + 1..]
+                    .iter()
+                    .find(|other| token(other).as_deref() == Some(paging_token.as_str()));
+                answers
+                    .iter()
+                    .find(|answer| {
+                        token(answer).as_deref() == Some(paging_token.as_str())
+                            && canonical_sort_key(answer) > canonical_sort_key(paging)
+                            && next_paging.is_none_or(|next| canonical_sort_key(answer) < canonical_sort_key(next))
+                    })
+                    .and_then(|answer| event_context.get(&answer.event_id).cloned())
+            });
+            match owner.and_then(|context_id| contexts.iter_mut().find(|context| context.context_id == context_id)) {
+                Some(context) => {
+                    context.event_ids.push(paging.event_id.clone());
+                    event_context.insert(paging.event_id.clone(), context.context_id.clone());
+                }
+                None => paging_without_response.push(PagingWithoutResponse {
+                    event_id: paging.event_id.clone(),
+                    timestamp_ns: paging.timestamp_ns,
+                }),
+            }
+        }
+    }
     let mut pdu_sessions = Vec::new();
     // 0.5.48 (Analyzer 2.67.1, lot B1 — cœur OIRAN-POLARIS #14 7615289108,
     // audit DEV 7615119069) : un contexte UE 5G SANS aucune PDU devient une
@@ -3452,6 +3511,8 @@ pub fn discover_sessions_with_progress(
         format!("unmatched_{CONTEXT_OPENED_BEFORE_CAPTURE}"),
         context_opened_before_capture_event_ids.len(),
     );
+    paging_without_response.retain(|paging| unmatched_set.contains(&paging.event_id));
+    event_accounting.insert(format!("unmatched_{PAGING_WITHOUT_RESPONSE}"), paging_without_response.len());
     event_accounting.insert("sbi_attached_exact_key".into(), sbi_counters.by_exact_key);
     event_accounting.insert("sbi_attached_time_window".into(), sbi_counters.by_time_window);
     event_accounting.insert(
@@ -3481,6 +3542,7 @@ pub fn discover_sessions_with_progress(
         background_event_ids,
         unmatched_event_ids,
         context_opened_before_capture_event_ids,
+        paging_without_response,
         duplicate_observations,
         event_accounting,
     }
@@ -4484,6 +4546,18 @@ impl DiscoveredPfcpSession {
         let id = stable_id("pfcp-tunnel", &format!("{teid}|{:?}", Some(endpoint)));
         self.tunnel_ids.contains(&id)
     }
+}
+
+/// 0.5.52 (Analyzer 2.67.5, lot Paging) — raison d'un Paging NGAP non
+/// rattaché : aucun `InitialUEMessage` du même jeton de 5G-S-TMSI ne le suit
+/// avant le Paging suivant de ce jeton.
+pub const PAGING_WITHOUT_RESPONSE: &str = "paging_without_response";
+
+/// 0.5.52 — un Paging sans réponse et son instant (registre hors session).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PagingWithoutResponse {
+    pub event_id: String,
+    pub timestamp_ns: i128,
 }
 
 /// 0.5.48 (Analyzer 2.67.1, option (b) du cœur 7616015300) — raison d'un

@@ -9354,6 +9354,12 @@ impl CaptureManager {
             .iter()
             .cloned()
             .collect();
+        // 2.67.5 (lot Paging) — Paging sans réponse, comptés à part.
+        let paging_without_response: BTreeSet<String> = discovery
+            .paging_without_response
+            .iter()
+            .map(|paging| paging.event_id.clone())
+            .collect();
         let mut published_unmatched: BTreeSet<String> = BTreeSet::new();
         // L'étiquette (interface, protocole, message) de chaque event non
         // rattaché : la trace `PARTIAL` compte les restants par étiquette,
@@ -10060,6 +10066,10 @@ impl CaptureManager {
                         }),
                     "unmatched_reasons": {
                         (session_engine::CONTEXT_OPENED_BEFORE_CAPTURE): opened_before_capture
+                            .iter()
+                            .filter(|event_id| !published_unmatched.contains(*event_id))
+                            .count(),
+                        (session_engine::PAGING_WITHOUT_RESPONSE): paging_without_response
                             .iter()
                             .filter(|event_id| !published_unmatched.contains(*event_id))
                             .count(),

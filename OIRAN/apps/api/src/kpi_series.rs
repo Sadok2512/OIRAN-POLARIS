@@ -33,6 +33,8 @@ pub(crate) const KPI_IDS: &[&str] = &[
     // 2.67.4 (lot NGAP-2) — modification de session PDU (NR-017, NR-018).
     "kpi.pdu.modify.success_ratio",
     "kpi.pdu.modify_indication.success_ratio",
+    // 2.67.5 (lot Paging) — taux de réponse au paging (NR-019).
+    "kpi.paging.response_ratio",
     "kpi.attach.success_ratio",
     "kpi.erab.ics.success_ratio",
     "kpi.erab.add.success_ratio",
@@ -346,6 +348,14 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             None,
             None,
             &["PDUSessionResourceModifyRequest"],
+        ),
+        // 2.67.5 (lot Paging, option (d1)).
+        "kpi.paging.response_ratio" => ratio(
+            "Paging NGAP suivis d'une réponse de l'UE (InitialUEMessage du même 5G-S-TMSI, avant le Paging suivant de ce 5G-S-TMSI) / Paging",
+            "TS 38.413 V17.4.0 §8.5.1",
+            Some("réponse cherchée en ordre de capture, sans horloge (pas de T3513) ; les Paging sans réponse viennent du registre hors session de la génération"),
+            None,
+            &["Paging"],
         ),
         "kpi.pdu.modify_indication.success_ratio" => ratio(
             "PDU sessions dont le NG-RAN demande la modification (IE 63 de la PDUSessionResourceModifyIndication) confirmées (IE 62 du Confirm) / réglées (IE 62, IE 131 ou absentes du Confirm)",
@@ -776,6 +786,7 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
         "kpi.pdu.success_ratio" | "kpi.pdu.setup_ms" => kind == ProcedureKind::PduSession,
         "kpi.pdu.modify.success_ratio" => kind == ProcedureKind::PduSessionModify,
         "kpi.pdu.modify_indication.success_ratio" => kind == ProcedureKind::PduSessionModifyIndication,
+        "kpi.paging.response_ratio" => kind == ProcedureKind::Paging,
         "kpi.attach.success_ratio" => kind == ProcedureKind::Attach,
         "kpi.erab.ics.success_ratio" => kind == ProcedureKind::IcsLte,
         "kpi.erab.add.success_ratio" => kind == ProcedureKind::ErabSetup,
@@ -807,6 +818,7 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
 /// tranche de SA requête, chaque libération dans celle de son instant.
 fn procedure_series<'a>(
     entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    orphans: &[crate::procedure_kpis::ProcedureAttempt],
     kpi: &str,
     spec: &ProcedureKpi,
     buckets: &Buckets,
@@ -947,6 +959,24 @@ fn procedure_series<'a>(
                         _ => {}
                     }
                 }
+            }
+        }
+    }
+    // 2.67.5 (lot Paging, option (d1)) — le registre hors session (Paging sans
+    // réponse) : ses tentatives comptent dans un taux comme celles des
+    // sessions, à l'instant de leur requête.
+    if spec.mode == Mode::Ratio {
+        for attempt in orphans.iter().filter(|attempt| selects(kpi, attempt.kind)) {
+            let Some(index) = slot(attempt.request_ns) else {
+                continue;
+            };
+            match attempt.outcome {
+                Outcome::Success => {
+                    counts[index].0 += 1;
+                    counts[index].1 += 1;
+                }
+                Outcome::Failure => counts[index].1 += 1,
+                _ => {}
             }
         }
     }
@@ -1601,6 +1631,19 @@ pub(crate) fn kpi_series_with<'a>(
     to_ns: i128,
     bucketing: Bucketing,
 ) -> Result<Value, &'static str> {
+    kpi_series_with_orphans(entries, &[], kpi, from_ns, to_ns, bucketing)
+}
+
+/// 2.67.5 (lot Paging, option (d1)) — la même série, avec le registre hors
+/// session de l'index (Paging sans réponse) pour les taux qui le lisent.
+pub(crate) fn kpi_series_with_orphans<'a>(
+    entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    orphans: &[crate::procedure_kpis::ProcedureAttempt],
+    kpi: &str,
+    from_ns: i128,
+    to_ns: i128,
+    bucketing: Bucketing,
+) -> Result<Value, &'static str> {
     if !KPI_IDS.contains(&kpi) {
         return Err("KPI_UNKNOWN");
     }
@@ -1622,7 +1665,7 @@ pub(crate) fn kpi_series_with<'a>(
                 out["points"] = Value::Array(decode_series(entries, &buckets));
             }
             _ => {
-                out["points"] = Value::Array(procedure_series(entries, kpi, &spec, &buckets));
+                out["points"] = Value::Array(procedure_series(entries, orphans, kpi, &spec, &buckets));
             }
         }
         let mut proof_messages = Vec::new();

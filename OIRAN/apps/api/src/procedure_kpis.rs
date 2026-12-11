@@ -81,12 +81,20 @@ pub enum ProcedureKind {
     /// NG-RAN (§8.2.5) : chaque PDU de l'IE 63 ouvre ; le Confirm la règle —
     /// succès dans l'IE 62, échec dans l'IE 131 ou absente des deux.
     PduSessionModifyIndication,
+    /// 2.67.5 (lot Paging, cœur OIRAN-POLARIS #14 7621435460, option (d1)) —
+    /// Paging NGAP (TS 38.413 V17.4.0 §8.5.1) : le Paging rattaché à la
+    /// session de l'UE (session-engine 0.5.52, par le jeton canonique de
+    /// 5G-S-TMSI) ouvre ; l'`InitialUEMessage` qui suit dans la session le
+    /// règle en succès. Un Paging sans réponse n'est dans aucune session : il
+    /// entre en échec par le registre hors session de l'index
+    /// (`paging_without_response_attempt`).
+    Paging,
 }
 
 impl ProcedureKind {
     /// 2.64.0 — toutes les procédures du registre, dans l'ordre de
     /// `GET /sessions/available_procedures`.
-    pub(crate) const ALL: [ProcedureKind; 22] = [
+    pub(crate) const ALL: [ProcedureKind; 23] = [
         ProcedureKind::Registration { initial: true },
         ProcedureKind::Registration { initial: false },
         ProcedureKind::ServiceRequest,
@@ -94,6 +102,7 @@ impl ProcedureKind {
         ProcedureKind::PduSession,
         ProcedureKind::PduSessionModify,
         ProcedureKind::PduSessionModifyIndication,
+        ProcedureKind::Paging,
         ProcedureKind::HandoverNr,
         ProcedureKind::Deregistration,
         ProcedureKind::Attach,
@@ -137,6 +146,7 @@ impl ProcedureKind {
             ProcedureKind::Detach => "detach",
             ProcedureKind::PduSessionModify => "pdu-session-modify",
             ProcedureKind::PduSessionModifyIndication => "pdu-session-modify-indication",
+            ProcedureKind::Paging => "paging",
         }
     }
 
@@ -184,6 +194,23 @@ pub struct ProcedureAttempt {
     /// qui a fermé la tentative (`registration-accept`, `ics-response`…) ;
     /// `None` tant qu'elle est en attente.
     pub closed_by: Option<&'static str>,
+}
+
+/// 2.67.5 (lot Paging, option (d1)) — un Paging sans réponse (session-engine
+/// `PagingWithoutResponse`), hors de toute session : une tentative `Paging`
+/// en échec, à l'instant du Paging, pour le registre hors session de l'index.
+pub(crate) fn paging_without_response_attempt(at: i128) -> ProcedureAttempt {
+    ProcedureAttempt {
+        kind: ProcedureKind::Paging,
+        request_ns: at,
+        outcome: Outcome::Failure,
+        setup_ns: None,
+        status: None,
+        ringing_ns: None,
+        ended_ns: None,
+        end_class: None,
+        closed_by: Some("paging-without-response"),
+    }
 }
 
 /// 2.66.5 — forme relue d'un `ProcedureAttempt` (instantané de génération) :
@@ -983,6 +1010,8 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     // 2.67.4 (lot NGAP-2) — modifications ouvertes, par ID de PDU.
     let mut modify_open: BTreeMap<String, usize> = BTreeMap::new();
     let mut modify_indication_open: BTreeMap<String, usize> = BTreeMap::new();
+    // 2.67.5 (lot Paging) — Paging ouvert, réglé par l'InitialUEMessage suivant.
+    let mut paging_open: Option<usize> = None;
     let mut lte_established: u64 = 0;
     let mut release_requested = [false, false];
     let mut calls_open: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -1297,6 +1326,16 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                     at,
                     "ics-failure",
                 );
+            }
+            // 2.67.5 (lot Paging) — le Paging de la session ouvre ; le premier
+            // InitialUEMessage qui le suit (ordre canonique) le règle.
+            if protocol == "NGAP" && event.message_name == "Paging" {
+                paging_open = Some(open(&mut ledger, ProcedureKind::Paging, at));
+            }
+            if has_part(event, "InitialUEMessage") {
+                if let Some(attempt) = paging_open.take() {
+                    close_attempt(&mut ledger, attempt, Outcome::Success, at, "initial-ue-message");
+                }
             }
             // 2.67.4 (lot NGAP-2) — modification de session PDU (26 : AMF,
             // 27 : NG-RAN). Une réponse règle les ID ouverts : succès dans sa

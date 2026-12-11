@@ -470,6 +470,7 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 | [NR-016](#nr-data-drop-rate) | Data Drop Rate NR | calculé |
 | [NR-017](#nr-pdu-mod-sr) | Taux de succès modification PDU | calculé |
 | [NR-018](#nr-pdu-mod-ind-sr) | Taux de succès modification PDU demandée par le NG-RAN | calculé |
+| [NR-019](#nr-paging-response-rate) | Taux de réponse au paging | calculé |
 
 <a id="nr-total-sessions"></a>
 ### 6.5.1 NR-001 · Sessions NR totales
@@ -668,6 +669,17 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 - **Référence 3GPP :** TS 38.413 V17.4.0 §8.2.5
 
 *Source : `kpi_catalog.rs:171`*
+
+<a id="nr-paging-response-rate"></a>
+### 6.5.19 NR-019 · Taux de réponse au paging
+
+- **Définition :** Paging suivis d'une réponse de l'UE / Paging
+- **Calcul :** Numérateur : Paging suivis d'un InitialUEMessage du même 5G-S-TMSI ; dénominateur : Paging NGAP (sessions et registre hors session). État : **calculé**, code `NR_PAGING_RESPONSE_RATE`.
+- **Exemple :** 9 Paging suivis d'une réponse sur 10 donnent 0,9, soit 90 %.
+- **Limites :** la réponse est cherchée en ordre de capture, avant le Paging suivant du même 5G-S-TMSI, sans horloge (pas de T3513) ; un Paging sans réponse n'est dans aucune session : il vient du registre hors session de la génération, borné à 100 000 tentatives. Le 5G-S-TMSI n'est lu que sous forme de jeton pseudonymisé.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.5.1
+
+*Source : `kpi_catalog.rs:173`*
 
 ## 6.6 VOX — Voix & IMS
 

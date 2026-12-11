@@ -2096,6 +2096,8 @@ mod tests {
             "AMFConfigurationUpdate", "OverloadStart", "OverloadStop",
             // 0.18.2 (lot NGAP-2).
             "PDUSessionResourceModifyRequest",
+            // 0.18.3 (lot Paging) — Paging, émis par l'AMF.
+            "Paging",
         ];
         const S1AP_RAN: &[&str] = &[
             "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired", "HandoverNotify",
@@ -2148,7 +2150,8 @@ mod tests {
         // messages initiaux NGAP de plus (AMFConfigurationUpdate, NGReset,
         // OverloadStart, OverloadStop, RANConfigurationUpdate).
         // 0.18.2 (lot NGAP-2) — 22 : + Modify Request et Modify Indication.
-        assert_eq!(checked, 22 + 64, "every initiating entry of both tables is checked");
+        // 0.18.3 (lot Paging) — 23 : + Paging.
+        assert_eq!(checked, 23 + 64, "every initiating entry of both tables is checked");
     }
 
     /// 0.16.0 (OIRAN 2.66.0) — deux côtés au port 38412 (ou 36412) : le rôle

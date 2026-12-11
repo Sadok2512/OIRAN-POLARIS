@@ -193,14 +193,38 @@ fn decode_ie(ie: &NgapIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
                 true,
             )
         }
-        26 => (
-            Some(format!(
-                "subscriber_pseudonym={}",
-                pseudonym(pseudonym_key, "five-g-s-tmsi", &ie.value)
-            )),
-            DecodeStatus::Decoded,
-            true,
-        ),
+        // 0.12.0 (lot Paging) — `subscriber_pseudonym` (octets APER bruts)
+        // reste inchangé : le coffre et les liens d'identité en dépendent. Le
+        // jeton canonique `s_tmsi_token` s'y ajoute, le même que celui de
+        // l'IE 115 du Paging pour le même UE.
+        26 => {
+            let mut value = format!("subscriber_pseudonym={}", pseudonym(pseudonym_key, "five-g-s-tmsi", &ie.value));
+            let mut reader = aper::AperReader::new(&ie.value);
+            if let Ok(Some(canonical)) = read_five_g_s_tmsi(&mut reader) {
+                value.push_str(&format!(",s_tmsi_token={}", pseudonym(pseudonym_key, S_TMSI_TOKEN_DOMAIN, &canonical)));
+            }
+            (Some(value), DecodeStatus::Decoded, true)
+        }
+        // 0.12.0 (lot Paging) — `UEPagingIdentity ::= CHOICE { fiveG-S-TMSI,
+        // ... }` : bit d'extension du CHOICE (un seul choix, aucun index),
+        // puis le 5G-S-TMSI. Publié seulement en jeton canonique pseudonymisé.
+        115 => {
+            let mut reader = aper::AperReader::new(&ie.value);
+            match reader.read_bit() {
+                Ok(false) => match read_five_g_s_tmsi(&mut reader) {
+                    Ok(Some(canonical)) if fully_read(&mut reader) => (
+                        Some(format!("s_tmsi_token={}", pseudonym(pseudonym_key, S_TMSI_TOKEN_DOMAIN, &canonical))),
+                        DecodeStatus::Decoded,
+                        true,
+                    ),
+                    Ok(_) => unsupported(),
+                    Err(_) => malformed(),
+                },
+                Ok(true) => unsupported(),
+                Err(_) => malformed(),
+            }
+        }
+        103 => decode_tai_list_for_paging(&ie.value),
         15 => decode_cause(&ie.value),
         21 => decode_single_enum("default_paging_drx", &ie.value),
         27 => decode_global_ran_node_id(&ie.value),
@@ -648,6 +672,70 @@ fn fully_read(reader: &mut aper::AperReader) -> bool {
 /// IE 80 `PLMNSupportList ::= SEQUENCE (SIZE(1..maxnoofPLMNs=12)) OF
 /// PLMNSupportItem { pLMNIdentity, sliceSupportList, iE-Extensions OPTIONAL,
 /// ... }`.
+/// 0.12.0 (Analyzer 2.67.5, lot Paging, cœur 7621435460) — domaine du jeton
+/// canonique de 5G-S-TMSI : pseudonyme des 6 octets (AMF Set ID sur 10 bits,
+/// AMF Pointer sur 6 bits, 5G-TMSI sur 32 bits), quel que soit le message
+/// qui le porte (IE 26 de l'InitialUEMessage, IE 115 du Paging). Jamais les
+/// champs en clair.
+pub const S_TMSI_TOKEN_DOMAIN: &str = "5g-s-tmsi-canonical";
+
+/// `FiveG-S-TMSI ::= SEQUENCE { aMFSetID BIT STRING (SIZE(10)), aMFPointer
+/// BIT STRING (SIZE(6)), fiveG-TMSI OCTET STRING (SIZE(4)), iE-Extensions
+/// OPTIONAL, ... }` → les 6 octets canoniques. `None` si une extension est
+/// présente.
+fn read_five_g_s_tmsi(reader: &mut aper::AperReader) -> Result<Option<[u8; 6]>, aper::AperError> {
+    let (extended, present) = sequence_preamble(reader, 1)?;
+    if extended {
+        return Ok(None);
+    }
+    let set = reader.read_bits(10)? as u16;
+    let pointer = reader.read_bits(6)? as u16;
+    let tmsi = reader.read_aligned_fixed_octet_string(4)?;
+    if present & 1 != 0 {
+        skip_protocol_extensions(reader)?;
+    }
+    let both = (set << 6) | pointer;
+    Ok(Some([(both >> 8) as u8, both as u8, tmsi[0], tmsi[1], tmsi[2], tmsi[3]]))
+}
+
+/// IE 103 `TAIListForPaging ::= SEQUENCE (SIZE(1..maxnoofTAIforPaging=16))
+/// OF TAIListForPagingItem { tAI TAI, iE-Extensions OPTIONAL, ... }` ;
+/// `TAI ::= SEQUENCE { pLMNIdentity, tAC OCTET STRING (SIZE(3)),
+/// iE-Extensions OPTIONAL, ... }`.
+fn decode_tai_list_for_paging(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
+    if v.is_empty() {
+        return malformed();
+    }
+    let mut reader = aper::AperReader::new(v);
+    let walk = |reader: &mut aper::AperReader| -> Result<Option<String>, aper::AperError> {
+        let count = reader.read_constrained_whole(16)? + 1;
+        let mut value = format!("tai_item_count={count}");
+        for index in 0..count {
+            let (extended, present) = sequence_preamble(reader, 1)?;
+            let (tai_extended, tai_present) = sequence_preamble(reader, 1)?;
+            if extended || tai_extended {
+                return Ok(None);
+            }
+            let plmn = decode_plmn(&reader.read_aligned_fixed_octet_string(3)?);
+            let tac = reader.read_aligned_fixed_octet_string(3)?;
+            let tac = (u32::from(tac[0]) << 16) | (u32::from(tac[1]) << 8) | u32::from(tac[2]);
+            if tai_present & 1 != 0 {
+                skip_protocol_extensions(reader)?;
+            }
+            if present & 1 != 0 {
+                skip_protocol_extensions(reader)?;
+            }
+            value.push_str(&format!(",item_{index}_plmn={plmn},item_{index}_tac={tac}"));
+        }
+        Ok(Some(value))
+    };
+    match walk(&mut reader) {
+        Ok(Some(value)) if fully_read(&mut reader) => (Some(value), DecodeStatus::Decoded, false),
+        Ok(_) => (None, DecodeStatus::Partial, false),
+        Err(_) => malformed(),
+    }
+}
+
 fn decode_plmn_support_list(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
     if v.is_empty() {
         return malformed();
@@ -1793,6 +1881,8 @@ impl ProtocolDecoder for NgapDecoder {
                                 if matches!(
                                     key,
                                     "amf_ue_ngap_id" | "ran_ue_ngap_id" | "subscriber_pseudonym"
+                                        // 0.12.0 (lot Paging) — jeton canonique de 5G-S-TMSI.
+                                        | "s_tmsi_token"
                                 ) || matches!(
                                     key,
                                     "pdu_session_id" | "sst" | "sd" | "nr_cell_id" | "tac" | "plmn"
@@ -2126,6 +2216,9 @@ pub const MESSAGES: &[(u8, PduKind, &str)] = &[
     (20, PduKind::SuccessfulOutcome, "NGResetAcknowledge"),
     (22, PduKind::Initiating, "OverloadStart"),
     (23, PduKind::Initiating, "OverloadStop"),
+    // 0.12.0 (Analyzer 2.67.5, lot Paging, cœur OIRAN-POLARIS #14
+    // 7621435460) — Paging (TS 38.413 V17.4.0 §8.5.1), non associé à un UE.
+    (24, PduKind::Initiating, "Paging"),
     (25, PduKind::Initiating, "PathSwitchRequest"),
     (25, PduKind::SuccessfulOutcome, "PathSwitchRequestAcknowledge"),
     (25, PduKind::UnsuccessfulOutcome, "PathSwitchRequestFailure"),
@@ -2194,6 +2287,9 @@ pub const IES: &[(u16, &str)] = &[
     (65, "PDUSessionResourceModifyListModRes"),
     (83, "RANPagingPriority"),
     (131, "PDUSessionResourceFailedToModifyListModCfm"),
+    // 0.12.0 (lot Paging).
+    (103, "TAIListForPaging"),
+    (115, "UEPagingIdentity"),
     (55, "PDUSessionResourceFailedToSetupListCxtRes"),
     (60, "PDUSessionResourceListCxtRelCpl"),
     (67, "PDUSessionResourceReleasedListNot"),
@@ -2838,6 +2934,39 @@ fn pdu_modify_lists_are_read_in_exact_aper_0_11_0() {
     assert_ne!(decode_pdu_modify_list(54, &hex_bytes("0000020200")).1, DecodeStatus::Decoded);
     assert_eq!(message_name(26, PduKind::Initiating), "PDUSessionResourceModifyRequest");
     assert_eq!(message_name(27, PduKind::SuccessfulOutcome), "PDUSessionResourceModifyConfirm");
+}
+
+/// 0.12.0 (Analyzer 2.67.5, lot Paging, cœur 7621435460) — le même UE (AMF
+/// Set 1, Pointer 0, 5G-TMSI c0ffee01) a le MÊME jeton canonique dans l'IE
+/// 115 du Paging et dans l'IE 26 de son InitialUEMessage, alors que leurs
+/// octets APER diffèrent (décalage d'un bit du CHOICE). Aucun champ décodé
+/// n'est publié en clair. Vecteurs encodés par pycrate 0.7.8.
+#[test]
+fn paging_and_initial_ue_message_share_one_canonical_s_tmsi_token_0_12_0() {
+    let key = PseudonymKey::from_bytes([7; 32]);
+    let ie = |id: u16, hex: &str| NgapIe { id, criticality: 1, value: hex_bytes(hex), known_name: ie_name(id) };
+    let (paging, status, sensitive) = decode_ie(&ie(115, "000800c0ffee01"), &key);
+    assert_eq!((status, sensitive), (DecodeStatus::Decoded, true));
+    let (initial, status, _) = decode_ie(&ie(26, "001000c0ffee01"), &key);
+    assert_eq!(status, DecodeStatus::Decoded);
+    let token = |value: &str| value.split(',').find_map(|part| part.strip_prefix("s_tmsi_token=")).map(str::to_owned);
+    let (paging, initial) = (paging.unwrap(), initial.unwrap());
+    assert!(token(&paging).unwrap().starts_with("psn-"), "{paging}");
+    assert_eq!(token(&paging), token(&initial));
+    // Le pseudonyme historique de l'IE 26 (octets bruts) est inchangé.
+    assert!(initial.starts_with(&format!("subscriber_pseudonym={}", pseudonym(&key, "five-g-s-tmsi", &hex_bytes("001000c0ffee01")))));
+    // Aucun champ en clair : ni le TMSI, ni le Set ID.
+    for text in [&paging, &initial] {
+        assert!(!text.contains("c0ffee") && !text.contains("3237998081") && !text.contains("set"), "{text}");
+    }
+    // Un autre TMSI : un autre jeton.
+    let (other, _, _) = decode_ie(&ie(115, "000800c0ffee02"), &key);
+    assert_ne!(token(&other.unwrap()), token(&paging));
+    let (tai, status, _) = decode_tai_list_for_paging(&hex_bytes("1000f1100000010000f110003039"));
+    assert_eq!(status, DecodeStatus::Decoded);
+    let tai = tai.unwrap();
+    assert!(tai.contains("tai_item_count=2,item_0_plmn=001-01,item_0_tac=1,item_1_plmn=001-01,item_1_tac=12345"), "{tai}");
+    assert_eq!(message_name(24, PduKind::Initiating), "Paging");
 }
 
 #[test]

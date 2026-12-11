@@ -109,6 +109,20 @@ Les écarts connus de ces règles sont au chapitre [10. Limites connues](limites
 
 *Source : `build_ledger` (`procedure_kpis.rs:1304`).*
 
+<a id="paging"></a>
+### 5.2.4.3 Paging
+
+- **Définition :** la recherche d'un UE en veille par l'AMF, et sa réponse. Une tentative par Paging.
+- **Calcul :**
+  - rattachement : un Paging (sans identifiant d'UE NGAP) rejoint la session dont l'`InitialUEMessage` porte le même 5G-S-TMSI, sous forme de jeton canonique pseudonymisé : le premier en ordre de capture après le Paging et avant le Paging suivant du même 5G-S-TMSI ;
+  - succès : l'`InitialUEMessage` qui suit le Paging dans la session ;
+  - échec : un Paging sans réponse, hors de toute session, compté par le registre hors session de l'index (et non rattaché, raison `paging_without_response`).
+- **Exemple :** deux UE appelés, un seul répond : un succès et un échec.
+- **Limites :** aucune horloge (pas de T3513) ; registre hors session borné à 100 000 tentatives par génération.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.5.1.
+
+*Source : `build_ledger` (`procedure_kpis.rs:1332`).*
+
 <a id="handover-nr"></a>
 ### 5.2.5 Handover NR (N2 et Xn)
 

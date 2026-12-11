@@ -169,6 +169,8 @@ pub(crate) const SECTIONS: &[Section] = &[
             // 2.67.4 (lot NGAP-2, cœur OIRAN-POLARIS #14 7619243151).
             kpi("NR-017", "NR_PDU_MOD_SR", "Taux de succès modification PDU", "PDU Session Resource Modify Response : sessions modifiées / demandées (initiée par l'AMF)", "PDU sessions modifiées (IE 65)", Some("PDU sessions demandées en modification et réglées (IE 64)"), "TS 38.413 V17.4.0 §8.2.3", Computed("kpi.pdu.modify.success_ratio"), Some("une PDU absente de la Response (ni IE 65 ni IE 54) compte en échec")),
             kpi("NR-018", "NR_PDU_MOD_IND_SR", "Taux de succès modification PDU demandée par le NG-RAN", "PDU Session Resource Modify Confirm : sessions confirmées / demandées par la Modify Indication", "PDU sessions confirmées (IE 62)", Some("PDU sessions demandées par le NG-RAN et réglées (IE 63)"), "TS 38.413 V17.4.0 §8.2.5", Computed("kpi.pdu.modify_indication.success_ratio"), Some("une PDU absente du Confirm (ni IE 62 ni IE 131) compte en échec")),
+            // 2.67.5 (lot Paging, cœur OIRAN-POLARIS #14 7621435460, option (d1)).
+            kpi("NR-019", "NR_PAGING_RESPONSE_RATE", "Taux de réponse au paging", "Paging suivis d'une réponse de l'UE / Paging", "Paging suivis d'un InitialUEMessage du même 5G-S-TMSI", Some("Paging NGAP (sessions et registre hors session)"), "TS 38.413 V17.4.0 §8.5.1", Computed("kpi.paging.response_ratio"), Some("réponse cherchée en ordre de capture, sans horloge (pas de T3513) ; un Paging sans réponse n'est dans aucune session et vient du registre hors session")),
             kpi("NR-016", "NR_DATA_DROP_RATE", "Data Drop Rate NR", "Sessions PDU (data, hors IMS) libérées en classe anormale / (normales + anormales)", "PDU sessions libérées en classe anormale (radio + réseau)", Some("PDU sessions libérées en classe normale ou anormale"), KPI_NR, Computed("kpi.release.nr.data.drop_ratio"), Some("PDU session IMS = un flux QoS demandé en 5QI 1, 2 ou 5 (IE 74 ou 71), exclue ; une Release Command retire un ID établi arbitraire")),
         ],
     },
@@ -369,7 +371,8 @@ mod tests {
                 ("GLB", 8),
                 ("LTE", 13),
                 // 2.67.4 (lot NGAP-2) — 16 → 18 : NR-017, NR-018.
-                ("NR", 18),
+                // 2.67.5 (lot Paging) — 18 → 19 : NR-019.
+                ("NR", 19),
                 ("VOX", 14),
                 ("APP", 10),
                 ("TRP", 14),
@@ -401,7 +404,8 @@ mod tests {
         // 2.67.0 (cœur 7583757263 §1) — APP-002, APP-006, APP-008 passent de
         // `not_computed` (7) à `computed` (82).
         // 2.67.4 (lot NGAP-2) — 85 → 87 : NR-017 et NR-018 (modification PDU).
-        assert_eq!(counts["computed"], 87);
+        // 2.67.5 (lot Paging) — 87 → 88 : NR-019.
+        assert_eq!(counts["computed"], 88);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);
         assert_eq!(counts["not_computed"], 4);
