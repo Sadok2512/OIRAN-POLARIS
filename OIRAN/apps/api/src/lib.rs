@@ -36446,6 +36446,73 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.13 (lot X2-2 EN-DC, cœur OIRAN-POLARIS #14 7628065279) —
+    /// `4g-endc-sgnb` du générateur 0.7.17 (X2 + S1-MME + S11, graine 1, 2 UE),
+    /// importé par la vraie chaîne : UNE session LTE par UE ; l'ajout du SgNB
+    /// en PDCP au SgNB entre dans la session de SON UE par le TEID S1-U (MeNB
+    /// et SgNB UE X2AP ID réutilisés d'un UE à l'autre) ; l'ajout en PDCP au
+    /// MeNB (aucune clé S1) n'est dans aucune session et entre au registre
+    /// hors session ; l'IE 203 (S-KgNB) est retenue si elle est publiée ; par
+    /// le vrai routeur, LTE-015 = ajouts acceptés / réglés du manifeste.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endc_sgnb_addition_joins_its_lte_session_or_the_register_2_67_13() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("4g-endc-sgnb");
+        let ues = expected["ue_count"].as_u64().unwrap();
+        let wanted = &expected["endc_sgnb"];
+        assert_eq!(dataset.session_ids.len() as u64, ues, "sessions: {:?}", dataset.session_ids);
+        let mut lists: Vec<Vec<String>> = Vec::new();
+        let mut index = session_filters::SessionFilterIndex::empty();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            let x2: Vec<_> = flow.events.iter().filter(|event| event.protocol == "X2AP").collect();
+            for event in &x2 {
+                assert_ne!(event.message_name, "UnknownX2APProcedure");
+                if let Some(key) = event.decoded_ie_tree.as_array().unwrap().iter().find(|ie| ie["id"] == 203) {
+                    assert_eq!(key["value"], event_schema::KEY_MATERIAL_WITHHELD_IE_VALUE, "{key}");
+                    assert!(key["raw_sha256"].is_null(), "{key}");
+                }
+            }
+            if !x2.is_empty() {
+                lists.push(x2.iter().map(|event| event.message_name.clone()).collect());
+            }
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        let as_lists = |value: &Value| -> Vec<Vec<String>> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|list| list.as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()).collect())
+                .collect()
+        };
+        let mut wanted_lists = as_lists(&wanted["x2ap_messages_in_session"]);
+        lists.sort();
+        wanted_lists.sort();
+        assert_eq!(lists, wanted_lists);
+        // Preuve (base 4cc6eb5a) : `sgnb_additions_outside_session` et
+        // `add_sgnb_additions_outside_session` n'existent pas encore ; le
+        // registre est lu par serde_json, l'ajout à l'index est omis.
+        let discovery = serde_json::to_value(dataset.discovery.as_deref().unwrap()).unwrap();
+        let outside = as_lists(&wanted["x2ap_messages_outside_session"]);
+        let registered = discovery["sgnb_additions_outside_session"].as_array().map_or(0, Vec::len);
+        assert_eq!(registered, outside.len());
+        *state.inner.session_filter_index.write().unwrap() = index;
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        let response = router(state.clone(), None)
+            .oneshot(req(&format!("/api/v1/kpi/series?kpi=LTE_ENDC_SGNB_ADD_SR&from={from}&to={to}&granularity=1d"), false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let point = json_body(response).await["data"]["points"][0].clone();
+        let (success, failure) = (
+            wanted["addition"]["success"].as_u64().unwrap(),
+            wanted["addition"]["failure"].as_u64().unwrap(),
+        );
+        assert_eq!((point["numerator"].as_u64(), point["denominator"].as_u64()), (Some(success), Some(success + failure)), "{point}");
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
