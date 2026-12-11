@@ -1051,6 +1051,22 @@ class ErrorsQuality(unittest.TestCase):
         reports = [value for name, value in _ngap_pdus(pcaps['N2']) if name == 'SecondaryRATDataUsageReport']
         self.assertEqual(len(reports), UES)
 
+class HandoverX2ap(unittest.TestCase):
+    """0.7.16 — `4g-handover-x2ap` (cœur 7626289512, lot X2-1 de l'Analyzer)."""
+
+    def test_x2ap_messages_and_reused_ids(self):
+        pcaps, doc = _generated('4g-handover-x2ap')
+        for interface in ('X2', 'S1-MME', 'S11'):
+            self.assertEqual(check.check_pcap(pcaps[interface], interface), [], interface)
+        expected = doc['expected']
+        self.assertEqual(expected['analyzer_sessions'], UES)
+        x2 = expected['x2ap_messages']
+        self.assertEqual(x2['HandoverRequest'], UES)
+        prep = expected['handover_x2ap']['preparation']
+        self.assertEqual(prep['success'] + prep['failure'], UES)
+        self.assertEqual(x2.get('HandoverRequestAcknowledge', 0), prep['success'])
+        self.assertEqual(x2.get('HandoverPreparationFailure', 0), prep['failure'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -36,7 +36,7 @@
           "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
           "size_bytes": {"type": "integer", "minimum": 24},
           "packet_count": {"type": "integer", "minimum": 1},
-          "interfaces": {"type": "array", "items": {"enum": ["N2", "N3", "N4", "N6", "S1-MME", "S11", "S1-U", "Gm", "IMS"]}},
+          "interfaces": {"type": "array", "items": {"enum": ["N2", "N3", "N4", "N6", "S1-MME", "S11", "S1-U", "Gm", "IMS", "X2"]}},
           "first_timestamp_utc": {"type": "string"},
           "last_timestamp_utc": {"type": "string"}
         }
@@ -79,6 +79,7 @@
         "gtpu_packets": {"type": "integer", "minimum": 0},
         "sip_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
         "s1ap_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "x2ap_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
         "gtpv2_messages": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
         "ims": {
           "type": "object",

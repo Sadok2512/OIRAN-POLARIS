@@ -845,3 +845,8 @@ SCENARIOS['5g-amf-id-reuse'] = amf_id_reuse
 from .errors_quality import errors_quality  # noqa: E402
 
 SCENARIOS['5g-errors-quality'] = errors_quality
+
+# 0.7.16 — handover X2 vu sur X2-C (module `handover_x2ap`).
+from .handover_x2ap import handover_x2ap  # noqa: E402
+
+SCENARIOS['4g-handover-x2ap'] = handover_x2ap

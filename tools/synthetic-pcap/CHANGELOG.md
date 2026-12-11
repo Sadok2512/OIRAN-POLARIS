@@ -1,5 +1,11 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.16 — `4g-handover-x2ap` : handover X2 vu sur X2-C (lot X2-1 de l'Analyzer ; cœur OIRAN-POLARIS #14 7626289512)
+
+- Module `synthpcap/x2ap.py` (TS 36.423 V17.4.0, pycrate `X2AP`) : HandoverRequest (IE 10, 5, 11, 23, 14 `UE-ContextInformation` avec `mME-UE-S1AP-ID` et une clé KeNB* nulle fictive, 15), HandoverRequestAcknowledge, HandoverPreparationFailure, SNStatusTransfer, UEContextRelease.
+- Scénario `4g-handover-x2ap` (module `synthpcap/handover_x2ap.py`) : attach sur eNB-1 ; UE pairs : HO X2 réussi (X2 Request, Ack, SN Status Transfer, Path Switch S1AP, Modify Bearer, X2 UE Context Release) ; UE impairs : Handover Preparation Failure. **Old et New eNB UE X2AP ID réutilisés** pour tous les UE sur la même association : seuls le `mME-UE-S1AP-ID` et l'ordre distinguent les UE. Fichiers `X2.pcap` (SCTP PPID 27, port 36422), `S1-MME.pcap`, `S11.pcap` ; `analyzer_sessions = UE`.
+- `check.py` vérifie X2AP (décodable, RFC 5737, PLMN 001/01). **Aucun pcap existant ne change.** Garde `HandoverX2ap`.
+
 ## 0.7.15 — `5g-errors-quality` : Error Indication, NAS Non Delivery, PDU Session Resource Notify, Secondary RAT Data Usage Report (lot 6 de l'Analyzer 2.67.9 ; cœur OIRAN-POLARIS #14 7623258915)
 
 - Constructeurs `ngap.py` : `error_indication` (code 9), `nas_non_delivery_indication` (19), `pdu_session_resource_notify` (30, IE 66), `secondary_rat_data_usage_report` (52, IE 142 avec rapport de session PDU et de flux QoS, deux périodes, IE 143).
