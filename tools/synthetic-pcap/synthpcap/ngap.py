@@ -555,3 +555,38 @@ def secondary_rat_data_usage_report(amf_id, ran_id, psi, rat: str, volumes, qfi:
         _ie(142, 'ignore', 'PDUSessionResourceSecondaryRATUsageList',
             [{'pDUSessionID': psi, 'secondaryRATDataUsageReportTransfer': transfer}]),
         _ie(143, 'reject', 'HandoverFlag', 'handover-preparation')], 'ignore'))
+
+
+# 0.7.19 — HO Xn vu par l'AMF (lot Xn-1 de l'Analyzer 2.67.19, cœur
+# OIRAN-POLARIS #14 7637524716) : Path Switch Request du gNB cible, avec l'IE
+# 100 `SourceAMF-UE-NGAP-ID` (l'AMF-UE-NGAP-ID de l'UE chez la source), et son
+# Acknowledge.
+def path_switch_request(ran_id, source_amf_id, psi, gnb_ip, dl_teid, nci) -> bytes:
+    """gNB cible -> AMF, code 25."""
+    transfer = _encode_ie('PathSwitchRequestTransfer', {
+        'dL-NGU-UP-TNLInformation': _gtp_tunnel(gnb_ip, dl_teid),
+        'qosFlowAcceptedList': [{'qosFlowIdentifier': 1}]})
+    return encode_pdu(_initiating(25, 'PathSwitchRequest', [
+        _ie(85, 'reject', 'RAN-UE-NGAP-ID', ran_id),
+        _ie(100, 'reject', 'AMF-UE-NGAP-ID', source_amf_id),
+        _ie(121, 'ignore', 'UserLocationInformation', _uli(nci)),
+        _ie(119, 'ignore', 'UESecurityCapabilities', {
+            'nRencryptionAlgorithms': (0, 16), 'nRintegrityProtectionAlgorithms': (0, 16),
+            'eUTRAencryptionAlgorithms': (0, 16), 'eUTRAintegrityProtectionAlgorithms': (0, 16)}),
+        _ie(76, 'reject', 'PDUSessionResourceToBeSwitchedDLList', [{
+            'pDUSessionID': psi, 'pathSwitchRequestTransfer': transfer}]),
+    ]))
+
+
+def path_switch_request_acknowledge(amf_id, ran_id, psi, sst, upf_ip, ul_teid) -> bytes:
+    """AMF -> gNB cible, code 25 (succès)."""
+    transfer = _encode_ie('PathSwitchRequestAcknowledgeTransfer', {
+        'uL-NGU-UP-TNLInformation': _gtp_tunnel(upf_ip, ul_teid)})
+    return encode_pdu(_successful(25, 'PathSwitchRequestAcknowledge', [
+        _ie(10, 'ignore', 'AMF-UE-NGAP-ID', amf_id),
+        _ie(85, 'ignore', 'RAN-UE-NGAP-ID', ran_id),
+        _ie(93, 'reject', 'SecurityContext', {'nextHopChainingCount': 1, 'nextHopNH': (0, 256)}),
+        _ie(77, 'ignore', 'PDUSessionResourceSwitchedList', [{
+            'pDUSessionID': psi, 'pathSwitchRequestAcknowledgeTransfer': transfer}]),
+        _ie(0, 'reject', 'AllowedNSSAI', [{'s-NSSAI': _snssai(sst)}]),
+    ]))

@@ -1091,6 +1091,21 @@ class EndcSgnbTeidAmbiguous(unittest.TestCase):
         self.assertEqual(expected['endc_sgnb']['x2ap_messages_in_session'], [])
         self.assertEqual(expected['x2ap_messages']['SgNBAdditionRequest'], 1)
 
+class HandoverXnap(unittest.TestCase):
+    """0.7.19 — `5g-handover-xnap` (cœur 7637524716, lot Xn-1 de l'Analyzer 2.67.19)."""
+
+    def test_xnap_messages_path_switch_and_reused_ids(self):
+        pcaps, doc = _generated('5g-handover-xnap')
+        for interface in ('Xn', 'N2'):
+            self.assertEqual(check.check_pcap(pcaps[interface], interface), [], interface)
+        expected = doc['expected']
+        self.assertEqual(expected['analyzer_sessions'], UES)
+        xn = expected['xnap_messages']
+        self.assertEqual(xn['HandoverRequest'], UES)
+        prep = expected['handover_xnap']['preparation']
+        self.assertEqual(prep['success'] + prep['failure'], UES)
+        self.assertEqual(expected['ngap_messages'].get('PathSwitchRequest', 0), prep['success'])
+
 
 if __name__ == '__main__':
     unittest.main()

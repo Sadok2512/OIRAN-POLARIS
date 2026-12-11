@@ -860,3 +860,8 @@ SCENARIOS['4g-endc-sgnb'] = endc_sgnb
 from .endc_sgnb import endc_sgnb_teid_ambiguous  # noqa: E402
 
 SCENARIOS['4g-endc-sgnb-teid-ambiguous'] = endc_sgnb_teid_ambiguous
+
+# 0.7.19 — handover Xn vu sur Xn-C et par l'AMF (module `handover_xnap`).
+from .handover_xnap import handover_xnap  # noqa: E402
+
+SCENARIOS['5g-handover-xnap'] = handover_xnap

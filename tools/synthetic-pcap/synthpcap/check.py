@@ -11,15 +11,16 @@
 import re
 import struct
 
-from pycrate_asn1dir import NGAP, S1AP, X2AP
+from pycrate_asn1dir import NGAP, S1AP, X2AP, XnAP
 
 from .fiction import TEST_PLMN_BYTES, is_documentation_ip
-from .pcapw import SCTP_PPID_NGAP, SCTP_PPID_S1AP, SCTP_PPID_X2AP, UDP_PORT_GTPU, UDP_PORT_PFCP
+from .pcapw import SCTP_PPID_NGAP, SCTP_PPID_S1AP, SCTP_PPID_X2AP, SCTP_PPID_XNAP, UDP_PORT_GTPU, UDP_PORT_PFCP
 
 UDP_PORT_SIP = 5060
 UDP_PORT_GTPV2 = 2123
 _S1AP_PDU = S1AP.S1AP_PDU_Descriptions.S1AP_PDU
 _X2AP_PDU = X2AP.X2AP_PDU_Descriptions.X2AP_PDU
+_XNAP_PDU = XnAP.XnAP_PDU_Descriptions.XnAP_PDU
 _IPV4_TEXT = re.compile(rb'(?<![0-9.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9.])')
 _DIGITS_14 = re.compile(rb'\d{14,}')
 
@@ -294,6 +295,26 @@ def _check_x2ap(payload: bytes, where: str, errors: list):
             errors.append(f'{where}: PLMN outside 001/01')
 
 
+def _check_xnap(payload: bytes, where: str, errors: list):
+    """0.7.19 — XnAP (TS 38.423) : décodable, adresses RFC 5737, PLMN 001/01."""
+    try:
+        _XNAP_PDU.from_aper(payload)
+        value = _XNAP_PDU.get_val()
+    except Exception as exc:  # pycrate lève plusieurs types d'erreur
+        errors.append(f'{where}: XnAP undecodable ({type(exc).__name__})')
+        return
+    for path, item in _walk(value):
+        if not path:
+            continue
+        key = path[-1]
+        if key in ('tnl-address', 'endpointIPAddress') and isinstance(item, tuple):
+            bits, width = item
+            if width != 32 or not is_documentation_ip(_ip(bits.to_bytes(4, 'big'))):
+                errors.append(f'{where}: XnAP transport address outside RFC 5737')
+        elif key in ('plmn-id', 'plmn-ID') and item != TEST_PLMN_BYTES:
+            errors.append(f'{where}: PLMN outside 001/01')
+
+
 def _check_s1ap(payload: bytes, where: str, errors: list):
     try:
         _S1AP_PDU.from_aper(payload)
@@ -462,6 +483,8 @@ def check_pcap(data: bytes, interface: str = None) -> list:
                     _check_s1ap(body[off + 16:off + clen], where, errors)
                 elif ppid == SCTP_PPID_X2AP:
                     _check_x2ap(body[off + 16:off + clen], where, errors)
+                elif ppid == SCTP_PPID_XNAP:
+                    _check_xnap(body[off + 16:off + clen], where, errors)
                 else:
                     errors.append(f'{where}: SCTP PPID {ppid} not covered')
                 off += clen + ((-clen) % 4)

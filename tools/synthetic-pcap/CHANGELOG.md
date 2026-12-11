@@ -1,5 +1,12 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.19 — `5g-handover-xnap` : handover Xn vu sur Xn-C et par l'AMF (lot Xn-1 de l'Analyzer 2.67.19 ; cœur OIRAN-POLARIS #14 7637524716)
+
+- `synthpcap/ngap.py` : `path_switch_request` (code 25, IE 100 `SourceAMF-UE-NGAP-ID`) et `path_switch_request_acknowledge`.
+- Module `synthpcap/xnap.py` (TS 38.423 V17.4.0, pycrate `XnAP`) : HandoverRequest (IE 73, 7, 78, 15, 83 `UEContextInfoHORequest` avec `ng-c-UE-reference` et une clé KgNB* nulle fictive, 88), HandoverRequestAcknowledge, HandoverPreparationFailure, SNStatusTransfer, UEContextRelease.
+- Scénario `5g-handover-xnap` (module `synthpcap/handover_xnap.py`) : Registration et PDU sur gNB-1 ; UE pairs : HO Xn réussi (XnAP Request, Ack, SN Status Transfer, Path Switch NGAP du gNB-2, XnAP UE Context Release, libération sur gNB-2) ; UE impairs : Preparation Failure. **ID XnAP réutilisés.** Fichiers `N2.pcap` et `Xn.pcap` (SCTP PPID 61, port 38422). `check.py` vérifie XnAP ; schéma : interface `Xn`, `xnap_messages`.
+- **Aucun pcap existant ne change.** Garde `HandoverXnap`.
+
 ## 0.7.18 — `4g-endc-sgnb-teid-ambiguous` : un ajout de SgNB dont le TEID S1-U est porté par deux contextes (Analyzer 2.67.14 ; cœur OIRAN-POLARIS #14 7629103213)
 
 - `endc_sgnb(shared_teid=True)` : tous les UE reçoivent le même TEID S1-U montant du SGW ; seul l'UE 0 ajoute un SgNB (PDCP au SgNB, ce TEID, Acknowledge, Reconfiguration Complete, Release). Manifeste : `sgnb_addition_without_unique_context = 1`, aucun message EN-DC en session, l'ajout dans `x2ap_messages_outside_session`. Les blocs EN-DC passent dans `_sgnb` sans changer l'ordre des tirages.
