@@ -36010,6 +36010,24 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.5 preuve (lot Paging) — sur la base `c8ec43df`, avec les seuls
+    /// noms qui y existent : le Paging répondu de `5g-paging` (générateur
+    /// 0.7.11) doit être dans la session de son UE et nommé `Paging`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paging_is_attached_by_its_token_and_counted_with_the_off_session_register_2_67_5() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-paging");
+        let answered = expected["paging"]["answered"].as_u64().unwrap();
+        let mut in_sessions = 0;
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            if flow.events.iter().any(|event| event.message_name == "Paging") {
+                in_sessions += 1;
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+        assert_eq!(in_sessions, answered, "answered Paging in the session of its UE");
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
