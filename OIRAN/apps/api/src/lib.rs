@@ -2164,20 +2164,12 @@ fn spawn_compact_index_workers(
             // Build initial en blocking (une seule fois par fichier).
             let index_for_build = index.clone();
             let registry_for_build = registry_clone.clone();
-            // 2.67.17 (B) — au plus `MAX_CONCURRENT_INDEX_BUILDS` constructions
-            // à la fois dans le processus.
-            let permit = read_time_patch::INDEX_BUILD_PERMITS.acquire().await;
             let build_outcome = tokio::task::spawn_blocking(move || {
-                use std::sync::atomic::Ordering;
-                let running = read_time_patch::INDEX_BUILDS_RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
-                read_time_patch::INDEX_BUILDS_RUNNING_MAX.fetch_max(running, Ordering::SeqCst);
                 let outcome = index_for_build.build_initial();
-                read_time_patch::INDEX_BUILDS_RUNNING.fetch_sub(1, Ordering::SeqCst);
                 registry_for_build.snapshot_into_counters();
                 outcome
             })
             .await;
-            drop(permit);
             match build_outcome {
                 Ok(Ok(())) => {
                     eprintln!(
@@ -27189,43 +27181,6 @@ mod tests {
             cold.saturating_sub(before_cold),
             after_publication.saturating_sub(before_after_publication),
         );
-    }
-
-    /// 2.67.17 (cœur OIRAN-POLARIS #14 7634873672 (B)) — huit fragments à
-    /// indexer d'un coup : jamais plus de `MAX_CONCURRENT_INDEX_BUILDS` (2)
-    /// constructions initiales en même temps (jauge du processus ; le
-    /// sémaphore est global, la borne vaut quels que soient les autres tests).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn compact_index_builds_run_two_at_a_time_2_67_17() {
-        use std::io::Write as _;
-        let dir = temporary_directory("compact-index-permits-2-67-17");
-        fs::create_dir_all(dir.join("event-shards")).unwrap();
-        let mut sources = Vec::new();
-        for shard in 0..8 {
-            let path = dir.join("event-shards").join(format!("shard-{shard}.jsonl"));
-            let mut file = std::io::BufWriter::new(fs::File::create(&path).unwrap());
-            for line in 0..20_000 {
-                writeln!(file, "{}", json!({"event_id": format!("evt-{shard}-{line}"), "protocol": "NGAP"})).unwrap();
-            }
-            drop(file);
-            let bytes = fs::metadata(&path).unwrap().len();
-            sources.push(read_time_patch::IndexSource { path, identity: Some((bytes, format!("sha-{shard}"))) });
-        }
-        let registry = Arc::new(read_time_patch::CompactJsonlIndexRegistry::new(Arc::new(
-            read_time_patch::PatchCounters::default(),
-        )));
-        let bundle = registry.ensure_tracking_for(&dir, &sources);
-        spawn_compact_index_workers(&registry, &bundle, None);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        while !bundle.all_ready() {
-            assert!(std::time::Instant::now() < deadline, "index builds never finished");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let max = read_time_patch::INDEX_BUILDS_RUNNING_MAX.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(max >= 1, "no build observed");
-        assert!(max <= read_time_patch::MAX_CONCURRENT_INDEX_BUILDS as u64, "{max} concurrent index builds");
-        assert!(bundle.shards.iter().all(|index| index.build_count() == 1));
-        let _ = fs::remove_dir_all(dir);
     }
 
     async fn post_sessions_filter(

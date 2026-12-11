@@ -1050,15 +1050,6 @@ impl From<PathBuf> for IndexSource {
     }
 }
 
-/// 2.67.17 (B) — au plus 2 constructions initiales d'index à la fois, dans
-/// tout le processus (avant : une par fichier, toutes en parallèle).
-pub static INDEX_BUILD_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_INDEX_BUILDS));
-pub const MAX_CONCURRENT_INDEX_BUILDS: usize = 2;
-/// 2.67.17 (B) — constructions en cours et maximum observé (jauge).
-pub static INDEX_BUILDS_RUNNING: AtomicU64 = AtomicU64::new(0);
-pub static INDEX_BUILDS_RUNNING_MAX: AtomicU64 = AtomicU64::new(0);
-
 pub struct CompactJsonlIndex {
     path: PathBuf,
     /// 2.67.17 (A) — identité du fichier au moment de la création.
