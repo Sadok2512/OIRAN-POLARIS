@@ -11183,10 +11183,15 @@ fn sessions_attribute_values_blocking(
             "`param_path` names an identity, an address or key material",
         );
     }
-    if request.session_ids.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "SESSION_IDS_REQUIRED", "provide session_ids");
+    // 2.67.20 (lot `SESSION_AMBIGUOUS`, cœur #14 7638902340) — `session_ids`
+    // (avec un `dataset_id` facultatif) OU `pairs`, jamais les deux.
+    if (request.session_ids.is_empty() && request.pairs.is_empty())
+        || (!request.pairs.is_empty() && (!request.session_ids.is_empty() || request.dataset_id.is_some()))
+    {
+        return api_error(StatusCode::BAD_REQUEST, "SESSION_IDS_REQUIRED",
+            "provide session_ids with an optional dataset_id, or pairs");
     }
-    if request.session_ids.len() > session_catalog::ATTRIBUTE_VALUES_SESSION_LIMIT {
+    if request.session_ids.len().max(request.pairs.len()) > session_catalog::ATTRIBUTE_VALUES_SESSION_LIMIT {
         return api_error(
             StatusCode::BAD_REQUEST,
             "TOO_MANY_SESSION_IDS",
@@ -11204,7 +11209,10 @@ fn sessions_attribute_values_blocking(
     // d'un jeu fictif `SYNTH-*` ne sont trouvées que si leur jeu est demandé
     // (règle 2.63.1). Un jeu inconnu est refusé (404), jamais ignoré.
     let requested_dataset = request.dataset_id.as_deref();
-    if let Some(dataset_id) = requested_dataset {
+    // 2.67.20 — en mode `pairs`, chaque jeu nommé est vérifié de même (404,
+    // jamais ignoré), une seule fois par jeu.
+    let pair_datasets: BTreeSet<&str> = request.pairs.iter().map(|(dataset_id, _)| dataset_id.as_str()).collect();
+    for dataset_id in requested_dataset.into_iter().chain(pair_datasets) {
         match session_owners(&state, "", Some(dataset_id)) {
             Ok((_, true)) => {}
             Ok((_, false)) => {
@@ -11213,10 +11221,20 @@ fn sessions_attribute_values_blocking(
             Err(response) => return response,
         }
     }
+    let by_pairs = !request.pairs.is_empty();
+    let requested: Vec<(Option<&str>, &str)> = if by_pairs {
+        request.pairs.iter().map(|(dataset_id, id)| (Some(dataset_id.as_str()), id.as_str())).collect()
+    } else {
+        request.session_ids.iter().map(|id| (requested_dataset, id.as_str())).collect()
+    };
     let mut data = serde_json::Map::new();
+    // 2.67.20 — en mode `pairs`, une entrée `{dataset_id, session_id, values}`
+    // par paire : la même `session_id` peut revenir avec deux jeux.
+    let mut pair_rows: Vec<Value> = Vec::new();
+    let mut seen_pairs: BTreeSet<(Option<&str>, &str)> = BTreeSet::new();
     let mut redacted = 0usize;
-    for session_id in &request.session_ids {
-        if data.contains_key(session_id) {
+    for (requested_dataset, session_id) in requested {
+        if !seen_pairs.insert((requested_dataset, session_id)) {
             continue;
         }
         #[cfg(test)]
@@ -11258,12 +11276,16 @@ fn sessions_attribute_values_blocking(
         };
         redacted += omitted;
         if let Some(values) = values {
-            data.insert(session_id.clone(), values);
+            if by_pairs {
+                pair_rows.push(json!({"dataset_id": owner.dataset_id, "session_id": session_id, "values": values}));
+            } else {
+                data.insert(session_id.to_owned(), values);
+            }
         }
     }
     // 2.66.5-a1 — `meta.redacted` : feuilles du chemin demandé omises par
     // leur contenu (adresse, suite de 14 à 16 chiffres), jamais servies.
-    let mut data = Value::Object(data);
+    let mut data = if by_pairs { Value::Array(pair_rows) } else { Value::Object(data) };
     sanitize_value(&mut data);
     Json(json!({
         "data": data,
@@ -29843,6 +29865,96 @@ mod tests {
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
         assert_eq!(json_body(unknown).await["error"]["code"], "DATASET_NOT_FOUND");
         fs::remove_dir_all(root).ok();
+    }
+
+    /// 2.67.20 (lot `SESSION_AMBIGUOUS`, cœur OIRAN-POLARIS #14 7638902340 ;
+    /// audit DEV 7639001321) — un même `session_id` publié par deux jeux, avec
+    /// une valeur d'attribut DIFFÉRENTE dans chacun (l'ID ne porte ni capture
+    /// ni jeu). Par le vrai routeur : `session_ids` nus → 409
+    /// `SESSION_AMBIGUOUS` avec les deux candidats (inchangé) ; `pairs` → 200,
+    /// une entrée par paire avec la valeur de SON jeu ; `pairs` mêlées à
+    /// `session_ids` ou `dataset_id` → 400 ; jeu inconnu dans une paire → 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attribute_values_accept_pairs_for_a_session_shared_by_two_datasets_2_67_20() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "attribute-values-pairs-2-67-20");
+        config.reference_dataset_enabled = false;
+        config.capture_root = temporary_directory("attribute-values-pairs-2-67-20");
+        let mut flow: Value = serde_json::from_slice(&fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap()).unwrap();
+        let session_id = "5g-session-shared-2-67-20";
+        flow["session_id"] = json!(session_id);
+        let (interface, protocol) = (
+            flow["events"][0]["interface"].as_str().unwrap().to_owned(),
+            flow["events"][0]["protocol"].as_str().unwrap().to_owned(),
+        );
+        flow["events"][0]["message_name"] = json!("MarkerMessage");
+        for (capture_id, dataset_id) in [("capture-a", "dataset-a"), ("capture-b", "dataset-b")] {
+            flow["events"][0]["decoded_ie_tree"] = json!([{"name": "marker_value", "value": format!("value-{dataset_id}")}]);
+            let base = config.capture_root.join(capture_id);
+            let dataset = base.join("dataset");
+            fs::create_dir_all(dataset.join("callflows")).unwrap();
+            let job = json!({
+                "capture_id": capture_id, "probe_id": "fixture", "name": "fixture",
+                "profile": "fixture", "interfaces": [], "state": "COMPLETED",
+                "created_epoch_ms": 0, "owner": "fixture",
+                "metrics": live_probe::CaptureMetrics::default(),
+                "output_directory": base, "dataset_id": dataset_id,
+                "session_ids": [session_id], "process_ids": []
+            });
+            let manifest = json!({
+                "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset,
+                "event_count": 0, "session_ids": [session_id], "decode_reports": {},
+                "checksums": {}, "state": "PUBLISHED", "event_shards": []
+            });
+            fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+            fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            fs::write(dataset.join("callflows").join(format!("{session_id}.json")), serde_json::to_vec(&flow).unwrap()).unwrap();
+        }
+        let state = AppState::load(config).unwrap();
+        let mut direct = BTreeMap::new();
+        for dataset_id in ["dataset-a", "dataset-b"] {
+            let flow = state.inner.capture_manager.callflow(dataset_id, session_id).expect("published call flow");
+            let (values, _) = session_catalog::attribute_values_on_session(&flow.events, &interface, &protocol, "MarkerMessage", "marker_value");
+            direct.insert(dataset_id, values.expect("attribute seen"));
+        }
+        assert_ne!(direct["dataset-a"], direct["dataset-b"], "the two datasets hold different values: {direct:?}");
+        let app = router(state.clone(), None);
+        let post = |extra: Value| {
+            let mut body = json!({"interface": interface, "protocol": protocol, "message": "MarkerMessage", "param_path": "marker_value"});
+            for (key, value) in extra.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            Request::builder().method("POST").uri("/api/v1/sessions/attribute-values")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())).unwrap()
+        };
+        let bare = app.clone().oneshot(post(json!({"session_ids": [session_id]}))).await.unwrap();
+        assert_eq!(bare.status(), StatusCode::CONFLICT);
+        let bare = json_body(bare).await;
+        assert_eq!(bare["error"]["code"], "SESSION_AMBIGUOUS");
+        assert_eq!(bare["error"]["candidates"], json!(["dataset-a", "dataset-b"]), "{bare}");
+        let pairs = app.clone()
+            .oneshot(post(json!({"pairs": [["dataset-b", session_id], ["dataset-a", session_id], ["dataset-a", session_id]]})))
+            .await
+            .unwrap();
+        assert_eq!(pairs.status(), StatusCode::OK);
+        let pairs = json_body(pairs).await;
+        assert_eq!(pairs["data"], json!([
+            {"dataset_id": "dataset-b", "session_id": session_id, "values": direct["dataset-b"]},
+            {"dataset_id": "dataset-a", "session_id": session_id, "values": direct["dataset-a"]},
+        ]), "{pairs}");
+        for mixed in [
+            json!({"pairs": [["dataset-a", session_id]], "session_ids": [session_id]}),
+            json!({"pairs": [["dataset-a", session_id]], "dataset_id": "dataset-a"}),
+            json!({}),
+        ] {
+            let response = app.clone().oneshot(post(mixed.clone())).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{mixed}");
+            assert_eq!(json_body(response).await["error"]["code"], "SESSION_IDS_REQUIRED");
+        }
+        let unknown = app.oneshot(post(json!({"pairs": [["dataset-a", session_id], ["dataset-z", session_id]]}))).await.unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_body(unknown).await["error"]["code"], "DATASET_NOT_FOUND");
     }
 
     /// Cœur OIRAN-POLARIS #14 7606553261 §2 (mesure ordonnée avant b3) — le

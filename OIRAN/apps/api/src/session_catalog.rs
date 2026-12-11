@@ -1508,6 +1508,13 @@ pub struct AttributeValuesRequest {
     /// facultatif ; nécessaire pour un jeu fictif `SYNTH-*`, exclu par défaut.
     #[serde(default)]
     pub dataset_id: Option<String>,
+    /// 2.67.20 (lot `SESSION_AMBIGUOUS`, cœur OIRAN-POLARIS #14 7638902340 ;
+    /// audit DEV 7639001321) — paires `(dataset_id, session_id)`, comme
+    /// `SessionsColumnsRequest::pairs` : un `session_id` n'est pas unique entre
+    /// jeux, une sélection à cheval sur deux jeux s'exprime par paires.
+    /// Exclusif de `session_ids` et `dataset_id`.
+    #[serde(default)]
+    pub pairs: Vec<(String, String)>,
 }
 
 /// Segment d'un chemin qui nomme une adresse IP : jamais servi en colonne

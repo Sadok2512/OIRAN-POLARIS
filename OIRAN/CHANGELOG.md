@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.67.20 — lot `SESSION_AMBIGUOUS` (A) : `attribute-values` accepte des paires (cœur OIRAN-POLARIS #14 7638902340 ; audit DEV 7639001321)
+
+- **Cause (audit 7639001321) :** a `session_id` is not unique across datasets — it hashes the capture point, endpoints, RAN / AMF IDs, generation and PDU, with no capture nor dataset; measured: three distinct synthetic captures share 2 `session_id`. Without a dataset, a shared ID is answered `409 SESSION_AMBIGUOUS` (unchanged). `columns` already took `pairs`; **`attribute-values` only took one `dataset_id`**, so a selection spanning two datasets could not avoid the 409.
+- **`POST /sessions/attribute-values` accepts `pairs: [[dataset_id, session_id], …]`**, exclusive of `session_ids` and `dataset_id` (400 `SESSION_IDS_REQUIRED` otherwise, as `columns`); each dataset named is checked (404 `DATASET_NOT_FOUND`); the same 200 limit applies. In pairs mode, `data` is an array of `{dataset_id, session_id, values}`, one entry per distinct pair, in request order; the `session_ids` mode and its object `data` are unchanged.
+- **Guard** `attribute_values_accept_pairs_for_a_session_shared_by_two_datasets_2_67_20` (real router): one `session_id` in two datasets with different values; bare → 409 with both candidates; pairs → each dataset's own value; mixed → 400; unknown dataset → 404.
+- **Open:** (B) a `session_id` unique across datasets (capture in the session key) changes every stored ID — left to the core. The Web client calling these routes is not in the repository.
+
 ## oiran-api 2.67.19 / decoder-xnap 0.1.0 / decoder-ngap 0.17.0 / event-schema 1.22.0 / oiran-decode 0.20.0 / session-engine 0.5.58 / live-probe 0.9.6 — lot Xn-1 : handover Xn, continuité 5G par l'IE 100 et XnAP sur Xn-C, dans la session 5G de l'UE (cœur OIRAN-POLARIS #14 7637524716 ; audit DEV 7630072984)
 
 - **Before (measured at `89edddea`, decoded N2 of generator 0.7.19 `5g-handover-xnap`):** an Xn handover split the UE: 3 PDU sessions for 2 UE — the target context (PathSwitchRequest, Acknowledge, release) was a session of its own. `decoder-ngap` did not name IE 100 and `merge_n2_handover_contexts` linked N2 only.
