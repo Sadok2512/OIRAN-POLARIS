@@ -620,9 +620,16 @@ fn merge_lte_handover_contexts<'a>(
 }
 
 /// 0.5.45 (Analyzer 2.66.6) — un event S1AP qui ne porte que le `mme` (sans
-/// `enb`) rejoint le contexte UNIQUE de ce `mme` dans sa capture, après la
-/// fusion des handovers. Plusieurs contextes pour ce `mme` (identifiant
-/// réutilisé) : aucun rattachement (règle « ouvert » en 2.66.6b).
+/// `enb`) rejoint le contexte de ce `mme` dans sa capture, après la fusion des
+/// handovers.
+/// 0.5.46 (Analyzer 2.66.6-b, cœur OIRAN-POLARIS #14 7610825909) — le contexte
+/// doit être UNIQUE parmi ceux qui sont commencés et encore OUVERTS à
+/// l'instant de l'event (aucun `UEContextReleaseComplete`/`Command` avant lui,
+/// en ordre canonique `(capture_id, seq)`) : un `UEContextReleaseCommand` qui ne
+/// porte que le `mme` rejoint l'UE qui l'utilise à cet instant, même si le
+/// `mme` est réutilisé plus tard par un autre UE. Plusieurs contextes ouverts :
+/// ambiguïté, aucun rattachement. Les events sont traités dans l'ordre
+/// canonique : un `Command` rattaché ferme son contexte pour les suivants.
 fn attach_mme_only_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventRecord]) {
     for event in lte.iter().copied().filter(|event| {
         protocol_is(event, "S1AP")
@@ -630,6 +637,7 @@ fn attach_mme_only_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventR
             && event.first_identifier("enb_ue_s1ap_id").is_none()
     }) {
         let Some(mme) = event.first_identifier("mme_ue_s1ap_id") else { continue };
+        let at = canonical_sort_key(event);
         let owners: Vec<usize> = contexts
             .iter()
             .enumerate()
@@ -637,6 +645,11 @@ fn attach_mme_only_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventR
                 context.capture_id == event.capture_id
                     && context.enb.is_some()
                     && context.mme.as_deref() == Some(mme)
+                    && context.s1_events.iter().any(|known| canonical_sort_key(*known) < at)
+                    && !context.s1_events.iter().any(|known| {
+                        matches!(known.message_name.as_str(), "UEContextReleaseComplete" | "UEContextReleaseCommand")
+                            && canonical_sort_key(*known) < at
+                    })
             })
             .map(|(index, _)| index)
             .collect();
@@ -4767,6 +4780,33 @@ mod tests {
             s1("b5", "InitialContextSetupRequest", &[("enb_ue_s1ap_id", "300"), ("mme_ue_s1ap_id", "7")], 5),
         ];
         assert_eq!(discover_lte_sessions(&reuse).len(), 2, "mme reused without handover: two sessions");
+        // 0.5.46 (Analyzer 2.66.6-b) — un UEContextReleaseCommand qui ne porte
+        // que le `mme` rejoint le contexte UNIQUE et OUVERT de ce `mme` à son
+        // instant, même quand le `mme` est réutilisé ensuite par un autre UE.
+        let released_twice = vec![
+            s1("c1", "InitialUEMessage", &[("enb_ue_s1ap_id", "100")], 1),
+            s1("c2", "InitialContextSetupRequest", &[("enb_ue_s1ap_id", "100"), ("mme_ue_s1ap_id", "7")], 2),
+            s1("c3", "UEContextReleaseCommand", &[("mme_ue_s1ap_id", "7")], 3),
+            s1("c4", "UEContextReleaseComplete", &[("enb_ue_s1ap_id", "100"), ("mme_ue_s1ap_id", "7")], 4),
+            s1("c5", "InitialUEMessage", &[("enb_ue_s1ap_id", "300")], 5),
+            s1("c6", "InitialContextSetupRequest", &[("enb_ue_s1ap_id", "300"), ("mme_ue_s1ap_id", "7")], 6),
+            s1("c7", "UEContextReleaseCommand", &[("mme_ue_s1ap_id", "7")], 7),
+            s1("c8", "UEContextReleaseComplete", &[("enb_ue_s1ap_id", "300"), ("mme_ue_s1ap_id", "7")], 8),
+        ];
+        let sessions = discover_lte_sessions(&released_twice);
+        assert_eq!(sessions.len(), 2);
+        let owner_of = |id: &str| sessions.iter().position(|session| session.event_ids.iter().any(|event| event == id));
+        assert_eq!(owner_of("c3"), owner_of("c2"), "first command with the first UE");
+        assert_eq!(owner_of("c7"), owner_of("c6"), "second command with the second UE");
+        assert_ne!(owner_of("c2"), owner_of("c6"));
+        // Deux contextes OUVERTS avec ce `mme` : ambiguïté, aucun rattachement.
+        let ambiguous = vec![
+            s1("d1", "InitialContextSetupRequest", &[("enb_ue_s1ap_id", "100"), ("mme_ue_s1ap_id", "7")], 1),
+            s1("d2", "InitialContextSetupRequest", &[("enb_ue_s1ap_id", "300"), ("mme_ue_s1ap_id", "7")], 2),
+            s1("d3", "UEContextReleaseCommand", &[("mme_ue_s1ap_id", "7")], 3),
+        ];
+        let sessions = discover_lte_sessions(&ambiguous);
+        assert!(sessions.iter().all(|session| !session.event_ids.iter().any(|event| event == "d3")), "ambiguous: not attached");
     }
 
     #[test]

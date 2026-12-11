@@ -123,13 +123,19 @@ impl<'a> AperBits<'a> {
 }
 
 fn decode_erab_list(id: u16, value: &[u8]) -> Result<Vec<ErabTunnel>, String> {
-    // (item id, QoS present, NAS-PDU optional, NAS-PDU mandatory).
-    let (expected_item_id, request_with_qos, nas_optional, nas_mandatory) = match id {
-        24 => (52, true, true, false),   // E-RABToBeSetupListCtxtSUReq
-        51 => (50, false, false, false), // E-RABSetupListCtxtSURes
-        16 => (17, true, false, true),   // E-RABToBeSetupListBearerSUReq
-        28 => (39, false, false, false), // E-RABSetupListBearerSURes
-        _ => return Err(format!("S1AP IE {id} is not an E-RAB setup list")),
+    // (item id, QoS present, NAS-PDU optional, NAS-PDU mandatory, data
+    // forwarding optionals).
+    // 0.7.2 (Analyzer 2.66.6-b, diagnostic DEV 7611692991) — plus les listes
+    // du handover : leur TEID est celui de l'eNB CIBLE, que porte ensuite le
+    // ModifyBearerRequest S11.
+    let (expected_item_id, request_with_qos, nas_optional, nas_mandatory, forwarding) = match id {
+        24 => (52, true, true, false, false),   // E-RABToBeSetupListCtxtSUReq
+        51 => (50, false, false, false, false), // E-RABSetupListCtxtSURes
+        16 => (17, true, false, true, false),   // E-RABToBeSetupListBearerSUReq
+        28 => (39, false, false, false, false), // E-RABSetupListBearerSURes
+        22 => (23, false, false, false, false), // E-RABToBeSwitchedDLList (PathSwitchRequest)
+        18 => (20, false, false, false, true),  // E-RABAdmittedList (HandoverRequestAcknowledge)
+        _ => return Err(format!("S1AP IE {id} is not an E-RAB tunnel list")),
     };
     let mut bits = AperBits::new(value);
     let count = bits.read_bits(8)? as usize + 1;
@@ -149,7 +155,7 @@ fn decode_erab_list(id: u16, value: &[u8]) -> Result<Vec<ErabTunnel>, String> {
         bits.align();
         let item = bits.read_open_type()?;
         let item_start = item.as_ptr() as usize - value.as_ptr() as usize;
-        let mut tunnel = decode_erab_item(item, request_with_qos, nas_optional, nas_mandatory)?;
+        let mut tunnel = decode_erab_item(item, request_with_qos, nas_optional, nas_mandatory, forwarding)?;
         tunnel.nas_pdu = tunnel
             .nas_pdu
             .map(|(start, length)| (item_start + start, length));
@@ -212,12 +218,19 @@ fn decode_erab_item(
     request_with_qos: bool,
     nas_optional: bool,
     nas_mandatory: bool,
+    forwarding: bool,
 ) -> Result<ErabTunnel, String> {
     let mut bits = AperBits::new(value);
     if bits.read_bit()? {
         return Err("extended E-RAB item is unsupported".into());
     }
     let nas_present = if nas_optional { bits.read_bit()? } else { false };
+    // 0.7.2 — `E-RABAdmittedItem` (§9.1.5.5) : quatre champs facultatifs de
+    // transfert de données (DL/UL adresse et TEID) avant `iE-Extensions` ; ils
+    // suivent le `gTP-TEID` et ne sont pas lus.
+    if forwarding {
+        let _forwarding_present = bits.read_bits(4)?;
+    }
     if bits.read_bit()? {
         return Err("E-RAB item extension container is unsupported".into());
     }
@@ -422,6 +435,7 @@ fn decode_ie(ie: &S1apIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
         0 => decode_s1ap_id("mme_ue_s1ap_id", &ie.value),
         8 => decode_s1ap_id("enb_ue_s1ap_id", &ie.value),
         88 => decode_s1ap_id("source_mme_ue_s1ap_id", &ie.value),
+        99 => decode_ue_s1ap_ids(&ie.value),
         2 => decode_cause(&ie.value),
         26 => (
             Some(format!(
@@ -508,6 +522,46 @@ fn decode_s1ap_id(name: &str, v: &[u8]) -> (Option<String>, DecodeStatus, bool) 
         DecodeStatus::Decoded,
         false,
     )
+}
+
+/// 0.7.2 (Analyzer 2.66.6-b, rétractation DEV 7611637099) — IE 99
+/// `UE-S1AP-IDs` (TS 36.413 §9.2.3.18), CHOICE extensible : la paire
+/// `{mME-UE-S1AP-ID, eNB-UE-S1AP-ID}` ou le seul `mME-UE-S1AP-ID`. Porté par
+/// `UEContextReleaseCommand`. Chaque entier est rendu sous la MÊME forme que
+/// les IE 0 et 8 (`decode_s1ap_id` replie l'encodage APER de l'entier, octet
+/// de longueur compris) : l'octet de longueur `(n − 1) << 6` puis les `n`
+/// octets, pour que les identifiants se comparent d'un message à l'autre.
+fn decode_ue_s1ap_ids(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
+    fn integer(bits: &mut AperBits<'_>) -> Result<u64, String> {
+        let octets = bits.read_bits(2)? as usize + 1;
+        bits.align();
+        let value = bits.read_octets(octets)?;
+        if value.len() + 1 > 4 {
+            return Err("S1AP id wider than the IE 0/8 representation".into());
+        }
+        let length_octet = ((octets - 1) as u64) << 6;
+        Ok(value.iter().fold(length_octet, |a, b| (a << 8) | u64::from(*b)))
+    }
+    let decoded = (|| -> Result<String, String> {
+        let mut bits = AperBits::new(v);
+        if bits.read_bit()? {
+            return Err("UE-S1AP-IDs extension".into());
+        }
+        if bits.read_bit()? {
+            // mME-UE-S1AP-ID seul.
+            return Ok(format!("mme_ue_s1ap_id={}", integer(&mut bits)?));
+        }
+        // uE-S1AP-ID-pair : extension, iE-Extensions facultatives.
+        let _extension = bits.read_bit()?;
+        let _ie_extensions = bits.read_bit()?;
+        let mme = integer(&mut bits)?;
+        let enb = integer(&mut bits)?;
+        Ok(format!("mme_ue_s1ap_id={mme},enb_ue_s1ap_id={enb}"))
+    })();
+    match decoded {
+        Ok(value) => (Some(value), DecodeStatus::Decoded, false),
+        Err(_) => (None, DecodeStatus::Malformed, false),
+    }
 }
 
 fn decode_cause(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
@@ -798,6 +852,9 @@ pub const IES: &[(u16, &str)] = &[
     (2, "Cause"),
     (8, "eNB-UE-S1AP-ID"),
     (16, "E-RABToBeSetupListBearerSUReq"),
+    // 0.7.2 (Analyzer 2.66.6-b) — listes d'E-RAB du handover (TEID de l'eNB cible).
+    (18, "E-RABAdmittedList"),
+    (22, "E-RABToBeSwitchedDLList"),
     (24, "E-RABToBeSetupListCtxtSUReq"),
     (26, "NAS-PDU"),
     (28, "E-RABSetupListBearerSURes"),
@@ -911,7 +968,7 @@ impl ProtocolDecoder for S1apDecoder {
                             Err(error) => errors.push(error),
                         }
                     }
-                    let erab_list = matches!(ie.id, 16 | 24 | 28 | 51);
+                    let erab_list = matches!(ie.id, 16 | 18 | 22 | 24 | 28 | 51);
                     let (value, ie_status, sensitive) = if matches!(ie.id, 29 | 48) {
                         // 0.7.0 — E-RAB en échec : `erab_id=<n>,cause_category=<c>`
                         // par élément, séparés par `;`.
@@ -1405,6 +1462,19 @@ mod tests {
         // 0.7.1 — IE 88 SourceMME-UE-S1AP-ID (PathSwitchRequest), nommée.
         assert_eq!(decoded(88, &[0x00, 0x07]).0.as_deref(), Some("source_mme_ue_s1ap_id=7"));
         assert_eq!(ie_name(88), Some("SourceMME-UE-S1AP-ID"));
+        // 0.7.2 — IE 99 UE-S1AP-IDs : la paire (mme 0x1388 sur 2 octets, enb
+        // 100 sur 1 octet) et le mme seul, sous la forme des IE 0 et 8 (repli
+        // de l'octet de longueur et des octets de l'entier).
+        assert_eq!(
+            decoded(99, &[0x04, 0x13, 0x88, 0x00, 0x64]).0.as_deref(),
+            Some(format!("mme_ue_s1ap_id={},enb_ue_s1ap_id={}", 0x40_1388, 100).as_str())
+        );
+        assert_eq!(decoded(0, &[0x40, 0x13, 0x88]).0.as_deref(), Some(format!("mme_ue_s1ap_id={}", 0x40_1388).as_str()));
+        assert_eq!(decoded(8, &[0x00, 0x64]).0.as_deref(), Some("enb_ue_s1ap_id=100"));
+        assert_eq!(
+            decoded(99, &[0x50, 0x13, 0x88]).0.as_deref(),
+            Some(format!("mme_ue_s1ap_id={}", 0x40_1388).as_str())
+        );
         assert_eq!(decoded(87, &[0x0a]).0.as_deref(), Some("relative_mme_capacity=10"));
         assert_eq!(decoded(109, &[0x00]).0.as_deref(), Some("cn_domain=ps"));
         assert_eq!(decoded(109, &[0x80]).0.as_deref(), Some("cn_domain=cs"));
@@ -1503,6 +1573,33 @@ mod tests {
         bits.push_octets(&address);
         bits.push_octets(&teid.to_be_bytes());
         bits.finish()
+    }
+
+    /// 0.7.2 (Analyzer 2.66.6-b) — les listes d'E-RAB du handover rendent le
+    /// TEID de l'eNB cible : IE 22 `E-RABToBeSwitchedDLList` (item 23,
+    /// PathSwitchRequest) et IE 18 `E-RABAdmittedList` (item 20,
+    /// HandoverRequestAcknowledge, avec ses 4 champs facultatifs de transfert).
+    #[test]
+    fn handover_erab_lists_give_the_target_teid_0_7_2() {
+        let switched = erab_list(23, &erab_item(5, [192, 0, 2, 13], 0x0102_0304, false, false));
+        let tunnels = decode_erab_list(22, &switched).unwrap();
+        assert_eq!(tunnels.len(), 1);
+        assert_eq!((tunnels[0].erab_id, tunnels[0].teid), (5, 0x0102_0304));
+        let mut bits = TestBits::default();
+        bits.push_bit(false); // SEQUENCE extension marker
+        bits.push_bits(0, 4); // DL/UL forwarding address and TEID absent
+        bits.push_bit(false); // IE-Extensions absent
+        bits.push_bit(false); // E-RAB-ID root value
+        bits.push_bits(6, 4);
+        bits.push_bit(false); // TransportLayerAddress root length
+        bits.push_bits(31, 8);
+        bits.push_octets(&[192, 0, 2, 14]);
+        bits.push_octets(&0x0506_0708u32.to_be_bytes());
+        let admitted = erab_list(20, &bits.finish());
+        let tunnels = decode_erab_list(18, &admitted).unwrap();
+        assert_eq!((tunnels[0].erab_id, tunnels[0].teid), (6, 0x0506_0708));
+        assert_eq!(ie_name(18), Some("E-RABAdmittedList"));
+        assert_eq!(ie_name(22), Some("E-RABToBeSwitchedDLList"));
     }
 
     fn erab_list(item_id: u16, item: &[u8]) -> Vec<u8> {
