@@ -27038,7 +27038,7 @@ mod tests {
     /// relu, `commit_seq` incrémenté), pic `VmHWM` remis à zéro, préchauffage.
     /// Imprime l'incrément et la durée ; ne compare rien (les gardes sont
     /// `unchanged_shards_keep_their_compact_index_2_67_17` et
-    /// `compact_index_builds_run_two_at_a_time_2_67_17`). Les mêmes noms
+    /// `a_shared_pfcp_index_is_layered_not_cloned_2_67_17`). Les mêmes noms
     /// existent à `71d4fad1` : la ligne se compare entre la base et la tête.
     #[test]
     fn publication_then_prewarm_over_many_shards_is_reported_2_67_17() {
