@@ -1,0 +1,140 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": 2,
+    "causes": [
+      {
+        "count": 1,
+        "domain": "NGAP",
+        "kind": "misc",
+        "value": "om-intervention"
+      }
+    ],
+    "gtpu_packets": 0,
+    "gtpv2_messages": {},
+    "handover_count": {
+      "n2": 0,
+      "xn": 0
+    },
+    "n6": {},
+    "nas_messages": {
+      "DL NAS Transport": 2,
+      "PDU Session Establishment Accept": 2,
+      "PDU Session Establishment Request": 2,
+      "Registration Accept": 2,
+      "Registration Complete": 2,
+      "Registration Request": 2,
+      "UL NAS Transport": 2
+    },
+    "ngap_messages": {
+      "AMFConfigurationUpdate": 1,
+      "AMFConfigurationUpdateAcknowledge": 1,
+      "InitialContextSetupRequest": 2,
+      "InitialContextSetupResponse": 2,
+      "InitialUEMessage": 2,
+      "NGReset": 1,
+      "NGResetAcknowledge": 1,
+      "NGSetupRequest": 1,
+      "NGSetupResponse": 1,
+      "OverloadStart": 1,
+      "OverloadStop": 1,
+      "PDUSessionResourceSetupRequest": 2,
+      "PDUSessionResourceSetupResponse": 2,
+      "RANConfigurationUpdate": 1,
+      "RANConfigurationUpdateAcknowledge": 1,
+      "UplinkNASTransport": 4
+    },
+    "node_message_count": 8,
+    "node_messages": {
+      "AMFConfigurationUpdate": 1,
+      "AMFConfigurationUpdateAcknowledge": 1,
+      "NGReset": 1,
+      "NGResetAcknowledge": 1,
+      "OverloadStart": 1,
+      "OverloadStop": 1,
+      "RANConfigurationUpdate": 1,
+      "RANConfigurationUpdateAcknowledge": 1
+    },
+    "pfcp_messages": {},
+    "procedure_groups": {
+      "PDU Session Resource Setup": [
+        "PDUSessionResourceSetupRequest",
+        "PDUSessionResourceSetupResponse"
+      ],
+      "UE Registration and Context": [
+        "AMFConfigurationUpdate",
+        "AMFConfigurationUpdateAcknowledge",
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse",
+        "InitialUEMessage",
+        "NGReset",
+        "NGResetAcknowledge",
+        "NGSetupRequest",
+        "NGSetupResponse",
+        "OverloadStart",
+        "OverloadStop",
+        "RANConfigurationUpdate",
+        "RANConfigurationUpdateAcknowledge",
+        "UplinkNASTransport"
+      ]
+    },
+    "procedures": {
+      "pdu_session_establishment": 2,
+      "registration": 2
+    },
+    "relative_amf_capacity_ies": 2,
+    "results": {
+      "failure": 0,
+      "success": 2
+    },
+    "s1ap_messages": {},
+    "setup_ms": {
+      "pdu_setup_ms": 120,
+      "registration_setup_ms": 40
+    },
+    "sip_messages": {},
+    "ue_count": 2
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "N2"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:02.205000Z",
+      "packet_count": 24,
+      "path": "N2.pcap",
+      "sha256": "45136bab105d829337b6eed54c5d4f22c7f0e0347b9cc4a7d479fa0f0494e414",
+      "size_bytes": 3144
+    }
+  ],
+  "generator_version": "0.7.9",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "none (security header 0, null integrity)",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": null,
+    "mean_pdu_setup_ms": 120,
+    "mean_registration_setup_ms": 40,
+    "n6_dl_bytes": 0,
+    "n6_ul_bytes": 0,
+    "pdu_session_success_rate": 1.0,
+    "registration_success_rate": 1.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "5g-node-messages",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "5G_SA"
+}

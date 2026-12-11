@@ -229,7 +229,19 @@ fn decode_ie(ie: &NgapIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
         107 => decode_time_to_wait(&ie.value),
         80 => decode_plmn_support_list(&ie.value),
         82 => decode_printable("ran_node_name", &ie.value),
-        86 => decode_single_enum("relative_amf_capacity", &ie.value),
+        // 0.10.0 (lot NGAP-1) — `RelativeAMFCapacity ::= INTEGER (0..255)` :
+        // un octet aligné, la valeur elle-même (avant : lu comme un
+        // ENUMERATED, `v[0] >> 5`).
+        86 => match ie.value.as_slice() {
+            [capacity] => (Some(format!("relative_amf_capacity={capacity}")), DecodeStatus::Decoded, false),
+            _ => malformed(),
+        },
+        // 0.10.0 — `ResetType ::= CHOICE { nG-Interface ResetAll, partOfNG-
+        // Interface UE-associatedLogicalNG-connectionList, ... }`.
+        88 => decode_reset_type(&ie.value),
+        // 0.10.0 — `OverloadResponse ::= CHOICE { overloadAction
+        // OverloadAction, ... }`.
+        2 => decode_overload_response(&ie.value),
         90 => decode_rrc_establishment_cause(&ie.value),
         // 2.7.11: NGAP SecurityKey carries KgNB*/NH/NCC material. The raw
         // bytes stay inside the decoder — no fragment, no hash, no length
@@ -551,154 +563,213 @@ fn decode_guami(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
 /// §9.3.1.12). Liste APER de `PLMNSupportItem { pLMNIdentity,
 /// sliceSupportList }`. Aucune identité abonné. Décodage tolérant :
 /// extrait le compte d'éléments et le PLMN de chaque item si parsable.
+// 0.10.0 (Analyzer 2.67.3, lot NGAP-1, cœur OIRAN-POLARIS #14 7619243151) —
+// IE 80, 96 et 102 lues en APER EXACT (TS 38.413 V17.4.0, ASN.1 de pycrate
+// 0.7.8 `38413-h40`). Avant 0.10.0, le nombre d'éléments était lu comme
+// `v[0] & 0x7f` alors qu'APER code (n − 1) sur un champ de bits borné par
+// le SIZE de la liste : le compte était faux et l'IE sortait `PARTIAL`.
+// `Decoded` seulement si toute l'IE est lue, sans reste ; une extension
+// (ajout d'extension ou nom d'AMF de secours) → `Partial`, jamais inventée.
+
+/// Saute un `ProtocolExtensionContainer` (SEQUENCE (SIZE(1..65535)) OF
+/// { id INTEGER (0..65535), criticality ENUMERATED (3), extensionValue open
+/// type }).
+fn skip_protocol_extensions(reader: &mut aper::AperReader) -> Result<(), aper::AperError> {
+    let count = reader.read_constrained_whole(65_535)? + 1;
+    for _ in 0..count {
+        reader.read_constrained_whole(65_536)?;
+        reader.read_bits(2)?;
+        let length = reader.read_length_determinant()?;
+        reader.read_octets(length)?;
+    }
+    Ok(())
+}
+
+/// En-tête d'un SEQUENCE extensible : (bit d'extension, bits des OPTIONAL).
+fn sequence_preamble(reader: &mut aper::AperReader, optionals: usize) -> Result<(bool, u64), aper::AperError> {
+    let extended = reader.read_bit()?;
+    let present = reader.read_bits(optionals)?;
+    Ok((extended, present))
+}
+
+/// `S-NSSAI ::= SEQUENCE { sST OCTET STRING (SIZE(1)), sD OCTET STRING
+/// (SIZE(3)) OPTIONAL, iE-Extensions OPTIONAL, ... }` → `sst=1` ou
+/// `sst=1/sd=000007`. `None` si une extension est présente.
+fn read_snssai(reader: &mut aper::AperReader) -> Result<Option<String>, aper::AperError> {
+    let (extended, present) = sequence_preamble(reader, 2)?;
+    if extended {
+        return Ok(None);
+    }
+    let sst = reader.read_aligned_fixed_octet_string(1)?[0];
+    let mut text = format!("sst={sst}");
+    if present & 0b10 != 0 {
+        text.push_str(&format!("/sd={}", hex(&reader.read_aligned_fixed_octet_string(3)?)));
+    }
+    if present & 0b01 != 0 {
+        skip_protocol_extensions(reader)?;
+    }
+    Ok(Some(text))
+}
+
+/// `SliceSupportList ::= SEQUENCE (SIZE(1..1024)) OF SliceSupportItem
+/// { s-NSSAI, iE-Extensions OPTIONAL, ... }` → `sst=1;sst=2/sd=000007`.
+fn read_slice_support_list(reader: &mut aper::AperReader) -> Result<Option<String>, aper::AperError> {
+    let count = reader.read_constrained_whole(1_024)? + 1;
+    let mut slices = Vec::new();
+    for _ in 0..count {
+        let (extended, present) = sequence_preamble(reader, 1)?;
+        if extended {
+            return Ok(None);
+        }
+        let Some(slice) = read_snssai(reader)? else {
+            return Ok(None);
+        };
+        slices.push(slice);
+        if present & 1 != 0 {
+            skip_protocol_extensions(reader)?;
+        }
+    }
+    Ok(Some(slices.join(";")))
+}
+
+/// Toute l'IE a été lue : seul un bourrage d'alignement peut rester.
+fn fully_read(reader: &mut aper::AperReader) -> bool {
+    reader.align();
+    reader.remaining_bits() == 0
+}
+
+/// IE 80 `PLMNSupportList ::= SEQUENCE (SIZE(1..maxnoofPLMNs=12)) OF
+/// PLMNSupportItem { pLMNIdentity, sliceSupportList, iE-Extensions OPTIONAL,
+/// ... }`.
 fn decode_plmn_support_list(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
     if v.is_empty() {
         return malformed();
     }
-    // SEQUENCE OF APER : bit d'extension + length determinant (1-byte
-    // forme courte pour les listes ≤ 127 éléments). Le count réel est
-    // sur l'octet suivant le bit d'extension aligné à l'octet.
-    // Open5GS encode sous forme compacte : premier octet = count-1 (NR
-    // fractional encoding) ou directement count selon aligned/unaligned.
-    // Lecture tolérante : on considère que l'octet 0 code count (hors
-    // bit d'extension) et on parcourt tant qu'il reste du payload.
-    let count = v[0] as usize & 0x7f;
-    let mut value = format!(
-        "plmn_support_item_count={count},plmn_support_list_sha256={}",
-        sha256_hex(v)
-    );
-    // Chaque PLMNSupportItem commence par un PLMN (3 octets BCD) suivi
-    // d'une slice list. On extrait le PLMN de chaque item si on le
-    // trouve dans les 3 octets après `offset`. Format exact variable :
-    // on documente et on marque Decoded si on a pu lire au moins 1 PLMN.
-    let mut offset = 1usize;
-    let mut extracted = 0usize;
-    for index in 0..count {
-        if offset + 3 > v.len() {
-            break;
+    let mut reader = aper::AperReader::new(v);
+    let walk = |reader: &mut aper::AperReader| -> Result<Option<String>, aper::AperError> {
+        let count = reader.read_constrained_whole(12)? + 1;
+        let mut value = format!("plmn_support_item_count={count},plmn_support_list_sha256={}", sha256_hex(v));
+        for index in 0..count {
+            let (extended, present) = sequence_preamble(reader, 1)?;
+            if extended {
+                return Ok(None);
+            }
+            let plmn = decode_plmn(&reader.read_aligned_fixed_octet_string(3)?);
+            let Some(slices) = read_slice_support_list(reader)? else {
+                return Ok(None);
+            };
+            value.push_str(&format!(",item_{index}_plmn={plmn},item_{index}_slices={slices}"));
+            if present & 1 != 0 {
+                skip_protocol_extensions(reader)?;
+            }
         }
-        let plmn = decode_plmn(&v[offset..offset + 3]);
-        value.push_str(&format!(",item_{index}_plmn={plmn}"));
-        offset += 3;
-        extracted += 1;
-        // Skip conservativement la slice list APER : chaque S-NSSAI
-        // occupe 1 à 4 octets (SST + option SD). Lecture tolérante :
-        // on avance le curseur jusqu'au prochain PLMN plausible ou
-        // fin de buffer.
-        while offset < v.len() && !looks_like_plmn(&v[offset..]) {
-            offset += 1;
-        }
-    }
-    let status = if extracted > 0 && extracted == count {
-        DecodeStatus::Decoded
-    } else {
-        DecodeStatus::Partial
+        Ok(Some(value))
     };
-    (Some(value), status, false)
+    match walk(&mut reader) {
+        Ok(Some(value)) if fully_read(&mut reader) => (Some(value), DecodeStatus::Decoded, false),
+        Ok(_) => (Some(format!("plmn_support_list_sha256={}", sha256_hex(v))), DecodeStatus::Partial, false),
+        Err(_) => malformed(),
+    }
 }
 
-/// Heuristique : les 3 premiers octets d'un item PLMN de la fixture
-/// lab Open5GS commencent toujours par un demi-octet < 0xA (chiffre
-/// BCD valide), suivi d'un demi-octet du 2e chiffre. Détection
-/// conservatrice : les 4 bits de poids fort des deux premiers octets
-/// sont < 0xA.
-fn looks_like_plmn(v: &[u8]) -> bool {
-    v.len() >= 3
-        && (v[0] >> 4) <= 9
-        && (v[0] & 0x0f) <= 9
-        && (v[1] & 0x0f) <= 9
-}
-
-/// 2.21.43 (ordre #9 6972973040) — IE 96 `ServedGUAMIList` (TS 38.413
-/// §9.3.1.17). Liste APER de `ServedGUAMIItem { gUAMI, backupAMFName? }`.
-/// Chaque gUAMI occupe 7 octets (PLMN BCD + AMF region/set/pointer).
+/// IE 96 `ServedGUAMIList ::= SEQUENCE (SIZE(1..maxnoofServedGUAMIs=256))
+/// OF ServedGUAMIItem { gUAMI, backupAMFName OPTIONAL, iE-Extensions
+/// OPTIONAL, ... }` ; `GUAMI ::= SEQUENCE { pLMNIdentity, aMFRegionID BIT
+/// STRING (SIZE(8)), aMFSetID BIT STRING (SIZE(10)), aMFPointer BIT STRING
+/// (SIZE(6)), iE-Extensions OPTIONAL, ... }`. Un `backupAMFName` présent
+/// n'est pas lu : `Partial`.
 fn decode_served_guami_list(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
     if v.is_empty() {
         return malformed();
     }
-    let count = v[0] as usize & 0x7f;
-    let mut value = format!(
-        "served_guami_item_count={count},served_guami_list_sha256={}",
-        sha256_hex(v)
-    );
-    let mut offset = 1usize;
-    let mut extracted = 0usize;
-    for index in 0..count {
-        // gUAMI minimum 7 octets (TS 38.413 §9.3.3.2) : flags/ext + PLMN
-        // (3) + amf_region (1) + amf_set_id/pointer (2).
-        if offset + 7 > v.len() {
-            break;
+    let mut reader = aper::AperReader::new(v);
+    let walk = |reader: &mut aper::AperReader| -> Result<Option<String>, aper::AperError> {
+        let count = reader.read_constrained_whole(256)? + 1;
+        let mut value = format!("served_guami_item_count={count},served_guami_list_sha256={}", sha256_hex(v));
+        for index in 0..count {
+            let (extended, present) = sequence_preamble(reader, 2)?;
+            if extended || present & 0b10 != 0 {
+                return Ok(None);
+            }
+            let (guami_extended, guami_present) = sequence_preamble(reader, 1)?;
+            if guami_extended {
+                return Ok(None);
+            }
+            let plmn = decode_plmn(&reader.read_aligned_fixed_octet_string(3)?);
+            let region = reader.read_bits(8)?;
+            let set = reader.read_bits(10)?;
+            let pointer = reader.read_bits(6)?;
+            if guami_present & 1 != 0 {
+                skip_protocol_extensions(reader)?;
+            }
+            if present & 1 != 0 {
+                skip_protocol_extensions(reader)?;
+            }
+            value.push_str(&format!(
+                ",item_{index}_plmn={plmn},item_{index}_amf_region={region},\
+                 item_{index}_amf_set_id={set},item_{index}_amf_pointer={pointer}"
+            ));
         }
-        let plmn = decode_plmn(&v[offset + 1..offset + 4]);
-        let amf_region = v[offset + 4];
-        let amf_set = be16(&v[offset + 5..offset + 7]) >> 6;
-        let amf_pointer = be16(&v[offset + 5..offset + 7]) & 0x3f;
-        value.push_str(&format!(
-            ",item_{index}_plmn={plmn},item_{index}_amf_region={amf_region},\
-             item_{index}_amf_set_id={amf_set},item_{index}_amf_pointer={amf_pointer}"
-        ));
-        offset += 7;
-        extracted += 1;
-    }
-    let status = if extracted > 0 && extracted == count {
-        DecodeStatus::Decoded
-    } else {
-        DecodeStatus::Partial
+        Ok(Some(value))
     };
-    (Some(value), status, false)
+    match walk(&mut reader) {
+        Ok(Some(value)) if fully_read(&mut reader) => (Some(value), DecodeStatus::Decoded, false),
+        Ok(_) => (Some(format!("served_guami_list_sha256={}", sha256_hex(v))), DecodeStatus::Partial, false),
+        Err(_) => malformed(),
+    }
 }
 
-/// 2.21.43 (ordre #9 6972973040) — IE 102 `SupportedTAList` (TS 38.413
-/// §9.3.1.19). Liste APER de `SupportedTAItem { tAC, broadcastPLMNList }`.
-/// tAC = 3 octets big-endian (TS 38.413 §9.3.3.10).
+/// IE 102 `SupportedTAList ::= SEQUENCE (SIZE(1..maxnoofTACs=256)) OF
+/// SupportedTAItem { tAC OCTET STRING (SIZE(3)), broadcastPLMNList
+/// SEQUENCE (SIZE(1..12)) OF BroadcastPLMNItem { pLMNIdentity,
+/// tAISliceSupportList, iE-Extensions OPTIONAL, ... }, iE-Extensions
+/// OPTIONAL, ... }`.
 fn decode_supported_ta_list(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
     if v.is_empty() {
         return malformed();
     }
-    let count = v[0] as usize & 0x7f;
-    let mut value = format!(
-        "supported_ta_item_count={count},supported_ta_list_sha256={}",
-        sha256_hex(v)
-    );
-    let mut offset = 1usize;
-    let mut extracted = 0usize;
-    for index in 0..count {
-        if offset + 3 > v.len() {
-            break;
+    let mut reader = aper::AperReader::new(v);
+    let walk = |reader: &mut aper::AperReader| -> Result<Option<String>, aper::AperError> {
+        let count = reader.read_constrained_whole(256)? + 1;
+        let mut value = format!("supported_ta_item_count={count},supported_ta_list_sha256={}", sha256_hex(v));
+        for index in 0..count {
+            let (extended, present) = sequence_preamble(reader, 1)?;
+            if extended {
+                return Ok(None);
+            }
+            let tac = reader.read_aligned_fixed_octet_string(3)?;
+            let tac = (u32::from(tac[0]) << 16) | (u32::from(tac[1]) << 8) | u32::from(tac[2]);
+            value.push_str(&format!(",item_{index}_tac={tac}"));
+            let plmns = reader.read_constrained_whole(12)? + 1;
+            for plmn_index in 0..plmns {
+                let (plmn_extended, plmn_present) = sequence_preamble(reader, 1)?;
+                if plmn_extended {
+                    return Ok(None);
+                }
+                let plmn = decode_plmn(&reader.read_aligned_fixed_octet_string(3)?);
+                let Some(slices) = read_slice_support_list(reader)? else {
+                    return Ok(None);
+                };
+                // `item_<i>_plmn` : le premier PLMN diffusé (clé historique).
+                if plmn_index == 0 {
+                    value.push_str(&format!(",item_{index}_plmn={plmn}"));
+                }
+                value.push_str(&format!(",item_{index}_plmn_{plmn_index}={plmn},item_{index}_plmn_{plmn_index}_slices={slices}"));
+                if plmn_present & 1 != 0 {
+                    skip_protocol_extensions(reader)?;
+                }
+            }
+            if present & 1 != 0 {
+                skip_protocol_extensions(reader)?;
+            }
         }
-        let tac = (u32::from(v[offset]) << 16)
-            | (u32::from(v[offset + 1]) << 8)
-            | u32::from(v[offset + 2]);
-        value.push_str(&format!(",item_{index}_tac={tac}"));
-        offset += 3;
-        // broadcastPLMNList : au moins 1 PLMN (3 octets) + slice list.
-        // On capture le 1er PLMN si présent, puis on avance
-        // conservativement.
-        if offset + 3 <= v.len() {
-            let plmn = decode_plmn(&v[offset..offset + 3]);
-            value.push_str(&format!(",item_{index}_plmn={plmn}"));
-            offset += 3;
-        }
-        // Skip jusqu'au prochain TAC plausible (3 octets) ou fin.
-        while offset + 3 <= v.len() && !looks_like_tac_boundary(&v[offset..]) {
-            offset += 1;
-        }
-        extracted += 1;
-    }
-    let status = if extracted > 0 && extracted == count {
-        DecodeStatus::Decoded
-    } else {
-        DecodeStatus::Partial
+        Ok(Some(value))
     };
-    (Some(value), status, false)
-}
-
-/// Heuristique de borne : un nouvel item TA commence par un octet
-/// de poids fort du TAC (valeur quelconque, mais le compteur de
-/// slice précédent est typiquement zéro ou faible). On s'arrête
-/// simplement si on a dépassé la moitié du buffer restant.
-fn looks_like_tac_boundary(v: &[u8]) -> bool {
-    v.len() >= 3 && v[0] > 0
+    match walk(&mut reader) {
+        Ok(Some(value)) if fully_read(&mut reader) => (Some(value), DecodeStatus::Decoded, false),
+        Ok(_) => (Some(format!("supported_ta_list_sha256={}", sha256_hex(v))), DecodeStatus::Partial, false),
+        Err(_) => malformed(),
+    }
 }
 
 fn decode_pdu_session_list(id: u16, v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
@@ -741,8 +812,46 @@ fn decode_pdu_session_list(id: u16, v: &[u8]) -> (Option<String>, DecodeStatus, 
             }
             !list.errors.is_empty() || list.items.is_empty() || item_errors
         }
+        // 0.10.0 (Analyzer 2.67.3, lot NGAP-1) — IE 71 `…ListCxtReq` et 72
+        // `…ListCxtRes` : leurs éléments ont la forme exacte de ceux de 74 et
+        // 75 (TS 38.413 V17.4.0, `…ItemCxtReq` = `…ItemSUReq`, `…ItemCxtRes`
+        // = `…ItemSURes`) : lus par les mêmes parcours APER, avec les
+        // libellés directionnels (71 : tunnel montant côté UPF, 72 :
+        // descendant côté gNB). Les clés nues d'avant (`pdu_session_id`,
+        // `tunnel_endpoint_ip`, `gtp_teid`, `pdu_session_type`), lues par
+        // la corrélation (`correlation-engine` `tunnel_keys`), restent
+        // publiées à l'identique. Avant 0.10.0 : toujours `PARTIAL`.
+        71 | 72 => {
+            let mut item_errors = false;
+            let list_errors = if id == 71 {
+                let list = transfer::decode_pdu_session_resource_setup_list_su_req(v);
+                for (index, item) in list.items.iter().enumerate() {
+                    item_errors |= append_sureq_item_summary(&mut value, index, item, "tunnel_ip_ul", "gtp_teid_ul");
+                }
+                (list.errors, list.items.is_empty())
+            } else {
+                let list = transfer::decode_pdu_session_resource_setup_list_su_res(v);
+                for (index, item) in list.items.iter().enumerate() {
+                    item_errors |= append_sures_item_summary(&mut value, index, item, "tunnel_ip_dl", "gtp_teid_dl");
+                }
+                (list.errors, list.items.is_empty())
+            };
+            for e in &list_errors.0 {
+                value.push_str(&format!(",ngap_list_error={}", e.replace(',', ";")));
+            }
+            if !value.contains(",pdu_session_id=") {
+                value.push_str(&format!(",pdu_session_id={}", v[2]));
+            }
+            if let Some((ip, teid)) = decode_up_transport_tunnel(&v[3..]) {
+                value.push_str(&format!(",{ip_label}={ip},{teid_label}=0x{teid:x}"));
+            }
+            if let Some(session_type) = decode_pdu_session_type_marker(&v[3..]) {
+                value.push_str(&format!(",pdu_session_type={session_type}"));
+            }
+            !list_errors.0.is_empty() || list_errors.1 || item_errors
+        }
         _ => {
-            // 2.21.43 — IEs 71, 72, 133, … : schéma APER NON modélisé
+            // 2.21.43 — IEs 133, … : schéma APER NON modélisé
             // dans cette version. Déclarés OUVERTS dans le CHANGELOG.
             // Le scan heuristique reste pour conserver `pdu_session_id`
             // et le tunnel (corrélation SBI/N3 ne doit pas régresser),
@@ -935,6 +1044,46 @@ fn decode_rrc_establishment_cause(v: &[u8]) -> (Option<String>, DecodeStatus, bo
         DecodeStatus::Decoded,
         false,
     )
+}
+
+/// 0.10.0 (lot NGAP-1) — IE 88 `ResetType` : bit d'extension du CHOICE,
+/// index (1 bit, 2 choix), puis `ResetAll ::= ENUMERATED { reset-all, ... }`
+/// (bit d'extension, aucune valeur racine à coder). La liste
+/// `partOfNG-Interface` n'est pas lue : `Partial`.
+fn decode_reset_type(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
+    let Some(first) = v.first() else {
+        return malformed();
+    };
+    if first & 0x80 != 0 {
+        return unsupported();
+    }
+    if first & 0x40 == 0 {
+        if first & 0x20 != 0 || v.len() != 1 {
+            return unsupported();
+        }
+        (Some("reset_type=ng_interface_reset_all".into()), DecodeStatus::Decoded, false)
+    } else {
+        (Some("reset_type=part_of_ng_interface".into()), DecodeStatus::Partial, false)
+    }
+}
+
+/// 0.10.0 (lot NGAP-1) — IE 2 `OverloadResponse` : bit d'extension du CHOICE
+/// (un seul choix, aucun index), puis `OverloadAction ::= ENUMERATED` (bit
+/// d'extension, 2 bits).
+fn decode_overload_response(v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
+    let [first] = v else {
+        return malformed();
+    };
+    if first & 0xc0 != 0 {
+        return unsupported();
+    }
+    let action = match (first >> 4) & 0x03 {
+        0 => "reject-non-emergency-mo-dt",
+        1 => "reject-rrc-cr-signalling",
+        2 => "permit-emergency-sessions-and-mobile-terminated-services-only",
+        _ => "permit-high-priority-sessions-and-mobile-terminated-services-only",
+    };
+    (Some(format!("overload_action={action}")), DecodeStatus::Decoded, false)
 }
 
 fn decode_single_enum(name: &str, v: &[u8]) -> (Option<String>, DecodeStatus, bool) {
@@ -1894,6 +2043,13 @@ fn be16(v: &[u8]) -> u16 {
 /// — table des messages NGAP décodés `(procedureCode, type de PDU, nom)`,
 /// lue par `message_name` ET par le catalogue de l'Analyzer (nœuds décodables).
 pub const MESSAGES: &[(u8, PduKind, &str)] = &[
+    // 0.10.0 (Analyzer 2.67.3, lot NGAP-1, cœur OIRAN-POLARIS #14
+    // 7619243151) — messages de nœud (TS 38.413 V17.4.0 §8.7 ; codes de
+    // NGAP-Constants). Avant : `UnknownNGAPProcedure`, et `is_background`
+    // (session-engine) attendait des noms jamais produits.
+    (0, PduKind::Initiating, "AMFConfigurationUpdate"),
+    (0, PduKind::SuccessfulOutcome, "AMFConfigurationUpdateAcknowledge"),
+    (0, PduKind::UnsuccessfulOutcome, "AMFConfigurationUpdateFailure"),
     (4, PduKind::Initiating, "DownlinkNASTransport"),
     // 0.8.3 (Analyzer 2.59.0, Sadok OIRAN-POLARIS #14 7464719033 §5,
     // NR-010) — handover N2 et Xn (TS 38.413 §8.4 ; codes de procédure
@@ -1914,6 +2070,10 @@ pub const MESSAGES: &[(u8, PduKind, &str)] = &[
     (21, PduKind::Initiating, "NGSetupRequest"),
     (21, PduKind::SuccessfulOutcome, "NGSetupResponse"),
     (21, PduKind::UnsuccessfulOutcome, "NGSetupFailure"),
+    (20, PduKind::Initiating, "NGReset"),
+    (20, PduKind::SuccessfulOutcome, "NGResetAcknowledge"),
+    (22, PduKind::Initiating, "OverloadStart"),
+    (23, PduKind::Initiating, "OverloadStop"),
     (25, PduKind::Initiating, "PathSwitchRequest"),
     (25, PduKind::SuccessfulOutcome, "PathSwitchRequestAcknowledge"),
     (25, PduKind::UnsuccessfulOutcome, "PathSwitchRequestFailure"),
@@ -1925,6 +2085,9 @@ pub const MESSAGES: &[(u8, PduKind, &str)] = &[
     (29, PduKind::Initiating, "PDUSessionResourceSetupRequest"),
     (29, PduKind::SuccessfulOutcome, "PDUSessionResourceSetupResponse"),
     (29, PduKind::UnsuccessfulOutcome, "PDUSessionResourceSetupFailure"),
+    (35, PduKind::Initiating, "RANConfigurationUpdate"),
+    (35, PduKind::SuccessfulOutcome, "RANConfigurationUpdateAcknowledge"),
+    (35, PduKind::UnsuccessfulOutcome, "RANConfigurationUpdateFailure"),
     (41, PduKind::Initiating, "UEContextReleaseCommand"),
     (41, PduKind::SuccessfulOutcome, "UEContextReleaseComplete"),
     (42, PduKind::Initiating, "UEContextReleaseRequest"),
@@ -1944,6 +2107,10 @@ pub fn message_name(code: u8, kind: PduKind) -> &'static str {
 pub const IES: &[(u16, &str)] = &[
     (0, "AllowedNSSAI"),
     (1, "AMFName"),
+    // 0.10.0 (lot NGAP-1) — IE des messages de nœud.
+    (2, "OverloadResponse"),
+    (86, "RelativeAMFCapacity"),
+    (88, "ResetType"),
     (10, "AMF-UE-NGAP-ID"),
     (15, "Cause"),
     // 2.21.66 (ordre #9 7004955176) — IE id 19 et 107 : noms exposés
@@ -2530,55 +2697,77 @@ fn global_ran_node_id_decodes_global_gnb_id_with_plmn_and_gnb_bit_length() {
     assert_eq!(decode_global_ran_node_id(&[]).1, DecodeStatus::Malformed);
 }
 
-/// 2.21.43 — IE 80 `PLMNSupportList` : extrait le count + le PLMN de
-/// chaque item. Octets synthétisés spec (fixture lab ne contient pas).
+/// 0.10.0 (Analyzer 2.67.3, lot NGAP-1) — IE 80, 96 et 102 en APER exact.
+/// Les vecteurs sont encodés par pycrate 0.7.8 (ASN.1 TS 38.413 V17.4.0,
+/// `38413-h40`), le même encodeur que le générateur de données fictives.
+/// Avant 0.10.0, ces tests utilisaient des octets écrits à la main qui ne
+/// sont pas de l'APER (le premier octet pris pour le nombre d'éléments) ;
+/// remplacés, déclaré (CHANGELOG 2.67.3).
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+}
+
 #[test]
-fn plmn_support_list_extracts_count_and_plmn_per_item() {
-    // count=1 (0x01), item 0 : PLMN 001-01 (02 F8 10), slice list (SST=1).
-    let value = [0x01, 0x00, 0xF1, 0x10, 0x01];
-    let (text, status, _) = decode_plmn_support_list(&value);
+fn plmn_support_list_is_read_in_exact_aper_0_10_0() {
+    // 1 élément : PLMN 001-01, une slice SST 1.
+    let (text, status, _) = decode_plmn_support_list(&hex_bytes("0000f11000000008"));
     assert_eq!(status, DecodeStatus::Decoded);
-    let text = text.expect("some");
+    let text = text.unwrap();
     assert!(text.contains("plmn_support_item_count=1"), "{text}");
     assert!(text.contains("item_0_plmn=001-01"), "{text}");
-    // Preuve de mutation : count=0 → aucun item extrait → Partial
-    // (count != extracted).
-    let (_, status_empty, _) = decode_plmn_support_list(&[0x00]);
-    assert_ne!(status_empty, DecodeStatus::Decoded);
+    assert!(text.contains("item_0_slices=sst=1"), "{text}");
+    // 2 éléments : 001-01 (SST 1 ; SST 2 SD 000007), 002-02 (SST 3).
+    let (text, status, _) = decode_plmn_support_list(&hex_bytes("1000f1100001000880800000070000f22000000018"));
+    assert_eq!(status, DecodeStatus::Decoded);
+    let text = text.unwrap();
+    assert!(text.contains("plmn_support_item_count=2"), "{text}");
+    assert!(text.contains("item_0_slices=sst=1;sst=2/sd=000007"), "{text}");
+    assert!(text.contains("item_1_plmn=002-02"), "{text}");
+    assert!(text.contains("item_1_slices=sst=3"), "{text}");
+    // Un octet en trop : jamais `Decoded`.
+    assert_ne!(decode_plmn_support_list(&hex_bytes("0000f1100000000800")).1, DecodeStatus::Decoded);
+    assert_eq!(decode_plmn_support_list(&[]).1, DecodeStatus::Malformed);
 }
 
-/// 2.21.43 — IE 96 `ServedGUAMIList` : décode PLMN + AMF region/set/pointer.
 #[test]
-fn served_guami_list_extracts_plmn_region_set_pointer_per_item() {
-    // count=1, item 0 : flags(00) + PLMN 001-01 (02 F8 10) + region(0x01) +
-    // set_id/pointer (2 octets BE : be16>>6 = set_id, be16&0x3f = pointer)
-    // → bytes 0x00 0x40 → be16=0x0040 → set_id=1, pointer=0.
-    let value = [0x01, 0x00, 0x00, 0xF1, 0x10, 0x01, 0x00, 0x40];
-    let (text, status, _) = decode_served_guami_list(&value);
+fn served_guami_list_is_read_in_exact_aper_0_10_0() {
+    let (text, status, _) = decode_served_guami_list(&hex_bytes("000000f110020040"));
     assert_eq!(status, DecodeStatus::Decoded);
-    let text = text.expect("some");
+    let text = text.unwrap();
     assert!(text.contains("served_guami_item_count=1"), "{text}");
     assert!(text.contains("item_0_plmn=001-01"), "{text}");
-    assert!(text.contains("item_0_amf_region=1"), "{text}");
+    assert!(text.contains("item_0_amf_region=2"), "{text}");
     assert!(text.contains("item_0_amf_set_id=1"), "{text}");
     assert!(text.contains("item_0_amf_pointer=0"), "{text}");
-    // Preuve de mutation : payload tronqué (count=2 mais 1 seul item) → Partial.
-    let truncated = [0x02, 0x00, 0x00, 0xF1, 0x10, 0x01, 0x00, 0x40];
-    assert_eq!(decode_served_guami_list(&truncated).1, DecodeStatus::Partial);
+    let (text, status, _) = decode_served_guami_list(&hex_bytes("010000f1100200400000f110c8ffff"));
+    assert_eq!(status, DecodeStatus::Decoded);
+    let text = text.unwrap();
+    assert!(text.contains("served_guami_item_count=2"), "{text}");
+    assert!(text.contains("item_1_amf_region=200"), "{text}");
+    assert!(text.contains("item_1_amf_set_id=1023"), "{text}");
+    assert!(text.contains("item_1_amf_pointer=63"), "{text}");
+    // Tronqué : jamais `Decoded`.
+    assert_ne!(decode_served_guami_list(&hex_bytes("010000f110020040")).1, DecodeStatus::Decoded);
 }
 
-/// 2.21.43 — IE 102 `SupportedTAList` : décode TAC + PLMN broadcast.
 #[test]
-fn supported_ta_list_extracts_tac_and_broadcast_plmn_per_item() {
-    // count=1, item 0 : TAC = 0x000001 (3 octets BE), PLMN 001-01.
-    let value = [0x01, 0x00, 0x00, 0x01, 0x00, 0xF1, 0x10];
-    let (text, status, _) = decode_supported_ta_list(&value);
+fn supported_ta_list_is_read_in_exact_aper_0_10_0() {
+    let (text, status, _) = decode_supported_ta_list(&hex_bytes("00000000010000f11000000008"));
     assert_eq!(status, DecodeStatus::Decoded);
-    let text = text.expect("some");
+    let text = text.unwrap();
     assert!(text.contains("supported_ta_item_count=1"), "{text}");
     assert!(text.contains("item_0_tac=1"), "{text}");
     assert!(text.contains("item_0_plmn=001-01"), "{text}");
-    // Preuve de mutation : payload vide → Malformed.
+    assert!(text.contains("item_0_plmn_0_slices=sst=1"), "{text}");
+    let (text, status, _) = decode_supported_ta_list(&hex_bytes(
+        "01000000010000f110000000080030391000f110000010080000010000f22000000010",
+    ));
+    assert_eq!(status, DecodeStatus::Decoded);
+    let text = text.unwrap();
+    assert!(text.contains("supported_ta_item_count=2"), "{text}");
+    assert!(text.contains("item_1_tac=12345"), "{text}");
+    assert!(text.contains("item_1_plmn_0_slices=sst=1/sd=000001"), "{text}");
+    assert!(text.contains("item_1_plmn_1=002-02"), "{text}");
     assert_eq!(decode_supported_ta_list(&[]).1, DecodeStatus::Malformed);
 }
 

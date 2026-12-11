@@ -1829,6 +1829,11 @@ const NGAP_RAN_INITIATED: &[&str] = &[
     "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired",
     "HandoverNotify", "NGSetupRequest", "UEContextReleaseRequest",
     "UERadioCapabilityInfoIndication", "HandoverCancel",
+    // 0.18.1 (Analyzer 2.67.3, lot NGAP-1) — RAN Configuration Update (code
+    // 35, TS 38.413 V17.4.0 §8.7.2) est initié par le NG-RAN. AMF
+    // Configuration Update (0) et Overload Start/Stop (22, 23) le sont par
+    // l'AMF (règle par défaut) ; NG Reset (20) des deux côtés.
+    "RANConfigurationUpdate",
 ];
 /// 0.16.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7569798378) — TOUTES les
 /// procédures S1AP initiées par l'eNB (TS 36.413 §9.1), pas seulement 9.
@@ -2076,10 +2081,14 @@ mod tests {
         const NGAP_RAN: &[&str] = &[
             "HandoverCancel", "HandoverNotify", "HandoverRequired", "InitialUEMessage", "NGSetupRequest",
             "PathSwitchRequest", "UEContextReleaseRequest", "UERadioCapabilityInfoIndication", "UplinkNASTransport",
+            // 0.18.1 (lot NGAP-1).
+            "RANConfigurationUpdate",
         ];
         const NGAP_CORE: &[&str] = &[
             "DownlinkNASTransport", "HandoverRequest", "InitialContextSetupRequest",
             "PDUSessionResourceReleaseCommand", "PDUSessionResourceSetupRequest", "UEContextReleaseCommand",
+            // 0.18.1 (lot NGAP-1).
+            "AMFConfigurationUpdate", "OverloadStart", "OverloadStop",
         ];
         const S1AP_RAN: &[&str] = &[
             "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired", "HandoverNotify",
@@ -2128,7 +2137,10 @@ mod tests {
             assert_eq!(sctp_message_from_ran("S1-MME", &[0x20, *code, 0x00, 0x00]), want.map(|from_ran| !from_ran), "S1AP {name} outcome");
             checked += 1;
         }
-        assert_eq!(checked, 15 + 64, "every initiating entry of both tables is checked");
+        // 0.18.1 (Analyzer 2.67.3, lot NGAP-1) — avant : `15 + 64`. Cinq
+        // messages initiaux NGAP de plus (AMFConfigurationUpdate, NGReset,
+        // OverloadStart, OverloadStop, RANConfigurationUpdate).
+        assert_eq!(checked, 20 + 64, "every initiating entry of both tables is checked");
     }
 
     /// 0.16.0 (OIRAN 2.66.0) — deux côtés au port 38412 (ou 36412) : le rôle

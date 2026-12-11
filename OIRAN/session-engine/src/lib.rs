@@ -4436,6 +4436,13 @@ fn is_background(event: &EventRecord) -> bool {
         "AMFConfigurationUpdate",
         "ENBConfigurationUpdate",
         "MMEConfigurationUpdate",
+        // 0.5.50 (Analyzer 2.67.3, lot NGAP-1, cœur 7619243151) — noms que
+        // decoder-ngap 0.10.0 produit enfin (codes 20, 22, 23) ; les codes 0
+        // et 35 (`AMF`/`RANConfigurationUpdate…`) étaient listés plus haut
+        // mais sortaient `UnknownNGAPProcedure` : non rattachés au lab.
+        "NGReset",
+        "OverloadStart",
+        "OverloadStop",
     ];
     event.message_name.contains("Heartbeat")
         || event.message_name.contains("Association Setup")
