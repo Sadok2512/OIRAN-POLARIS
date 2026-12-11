@@ -855,3 +855,8 @@ SCENARIOS['4g-handover-x2ap'] = handover_x2ap
 from .endc_sgnb import endc_sgnb  # noqa: E402
 
 SCENARIOS['4g-endc-sgnb'] = endc_sgnb
+
+# 0.7.18 — EN-DC, TEID S1-U porté par deux contextes (module `endc_sgnb`).
+from .endc_sgnb import endc_sgnb_teid_ambiguous  # noqa: E402
+
+SCENARIOS['4g-endc-sgnb-teid-ambiguous'] = endc_sgnb_teid_ambiguous

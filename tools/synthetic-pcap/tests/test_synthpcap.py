@@ -1079,6 +1079,18 @@ class EndcSgnb(unittest.TestCase):
         self.assertEqual(doc['expected']['x2ap_messages']['SgNBAdditionRequest'], UES)
         self.assertEqual(len(endc['x2ap_messages_in_session']), endc['addition']['success'])
 
+class EndcSgnbTeidAmbiguous(unittest.TestCase):
+    """0.7.18 — `4g-endc-sgnb-teid-ambiguous` (cœur 7629103213, Analyzer 2.67.14)."""
+
+    def test_one_addition_whose_teid_two_contexts_share(self):
+        pcaps, doc = _generated('4g-endc-sgnb-teid-ambiguous')
+        for interface in ('X2', 'S1-MME', 'S11'):
+            self.assertEqual(check.check_pcap(pcaps[interface], interface), [], interface)
+        expected = doc['expected']
+        self.assertEqual(expected['sgnb_addition_without_unique_context'], 1)
+        self.assertEqual(expected['endc_sgnb']['x2ap_messages_in_session'], [])
+        self.assertEqual(expected['x2ap_messages']['SgNBAdditionRequest'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

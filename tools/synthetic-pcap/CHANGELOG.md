@@ -1,5 +1,10 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.18 — `4g-endc-sgnb-teid-ambiguous` : un ajout de SgNB dont le TEID S1-U est porté par deux contextes (Analyzer 2.67.14 ; cœur OIRAN-POLARIS #14 7629103213)
+
+- `endc_sgnb(shared_teid=True)` : tous les UE reçoivent le même TEID S1-U montant du SGW ; seul l'UE 0 ajoute un SgNB (PDCP au SgNB, ce TEID, Acknowledge, Reconfiguration Complete, Release). Manifeste : `sgnb_addition_without_unique_context = 1`, aucun message EN-DC en session, l'ajout dans `x2ap_messages_outside_session`. Les blocs EN-DC passent dans `_sgnb` sans changer l'ordre des tirages.
+- **Aucun pcap existant ne change** (`4g-endc-sgnb` octet pour octet identique à la 0.7.17). Garde `EndcSgnbTeidAmbiguous`.
+
 ## 0.7.17 — `4g-endc-sgnb` : EN-DC, ajout du SgNB sur X2-C (lot X2-2 de l'Analyzer 2.67.13 ; cœur OIRAN-POLARIS #14 7628065279)
 
 - `synthpcap/x2ap.py` : SgNB Addition Request (IE 111, 248, 203 `SgNBSecurityKey` nulle fictive, 204, 205 en PDCP au SgNB avec `s1-UL-GTPtunnelEndpoint` ou en PDCP au MeNB, 206, 279 ; variante `full` avec tous les champs optionnels de la branche), Acknowledge, Reject, Reconfiguration Complete, Release Request et Acknowledge.
