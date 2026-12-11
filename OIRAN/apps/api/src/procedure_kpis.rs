@@ -14,7 +14,7 @@ use callflow_schema::CallFlowEvent;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub enum ProcedureKind {
     /// NAS 5GMM Registration Request ; `initial` = type d'enregistrement 1
     /// (TS 24.501, « initial registration »).
@@ -138,7 +138,7 @@ impl ProcedureKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
     Success,
     Failure,
@@ -148,7 +148,7 @@ pub enum Outcome {
     Excluded,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct ProcedureAttempt {
     pub kind: ProcedureKind,
     pub request_ns: i128,
@@ -170,7 +170,45 @@ pub struct ProcedureAttempt {
     pub closed_by: Option<&'static str>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// 2.66.5 — forme relue d'un `ProcedureAttempt` (instantané de génération) :
+/// `closed_by` arrive en `String` et redevient un libellé `&'static str`
+/// (`generation_snapshot::static_label_of`).
+#[derive(serde::Deserialize)]
+struct ProcedureAttemptWire {
+    kind: ProcedureKind,
+    request_ns: i128,
+    outcome: Outcome,
+    setup_ns: Option<i128>,
+    status: Option<u16>,
+    ringing_ns: Option<i128>,
+    ended_ns: Option<i128>,
+    end_class: Option<crate::release_class::ReleaseClass>,
+    closed_by: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for ProcedureAttempt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <ProcedureAttemptWire as serde::Deserialize>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl From<ProcedureAttemptWire> for ProcedureAttempt {
+    fn from(wire: ProcedureAttemptWire) -> Self {
+        Self {
+            kind: wire.kind,
+            request_ns: wire.request_ns,
+            outcome: wire.outcome,
+            setup_ns: wire.setup_ns,
+            status: wire.status,
+            ringing_ns: wire.ringing_ns,
+            ended_ns: wire.ended_ns,
+            end_class: wire.end_class,
+            closed_by: wire.closed_by.map(crate::generation_snapshot::static_label_of),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Plane {
     FiveG,
     Lte,
@@ -180,7 +218,7 @@ pub enum Plane {
 
 /// Une libération de bearer (PDU session ou E-RAB), rangée à son instant ;
 /// `weight` = nombre de bearers libérés.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReleaseRecord {
     pub plane: Plane,
     pub at_ns: i128,
@@ -233,7 +271,7 @@ fn release_record(
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProcedureLedger {
     pub attempts: Vec<ProcedureAttempt>,
     pub releases: Vec<ReleaseRecord>,
@@ -253,7 +291,7 @@ pub struct ProcedureLedger {
 }
 
 /// 2.59.0 (PLT-008) — les events d'un protocole dans une minute.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DecodeTally {
     pub minute_ns: i128,
     pub protocol: String,
@@ -264,7 +302,7 @@ pub struct DecodeTally {
 /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5, TRP-001) — le protocole
 /// d'un flux N6 : QUIC = UDP vers le port 443 du serveur (heuristique de
 /// port, comme `traffic_category`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FlowProtocol {
     Tcp,
     Udp,
@@ -274,7 +312,7 @@ pub enum FlowProtocol {
 /// 2.59.0 (APP-001 à APP-010) — la catégorie d'usage d'un flux N6, lue sur
 /// `app_category` (SNI TLS ou requête DNS, table versionnée de
 /// `oiran-decode`) et `traffic_category` (port).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AppClass {
     Video,
     Messaging,
@@ -339,7 +377,7 @@ impl ProcedureLedger {
 /// 2.47.0 (cœur OIRAN-POLARIS #13 7428953841 §5) — la qualité de transport
 /// d'un flux N6 (`oiran-decode` 0.15.0, event `N6-FLOW`), rangée au début
 /// du flux. Des comptes et des durées seulement, jamais de domaine.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TransportRecord {
     pub at_ns: i128,
     /// Un flux TCP lu avec ses en-têtes.

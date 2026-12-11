@@ -134,6 +134,49 @@ fn id_of(text: &str) -> Option<u32> {
     lock(interner()).ids.get(text).copied()
 }
 
+/// 2.66.5 (cœur OIRAN-POLARIS #14 7591080190 §2) — les noms des deux tables
+/// d'internement, dans l'ordre des identifiants : l'instantané de génération
+/// les écrit pour qu'un autre processus retraduise ses identifiants. Les
+/// tables ne font que croître : les noms lus après une génération couvrent
+/// tous ses identifiants.
+pub(crate) fn interner_names() -> (Vec<Arc<str>>, Vec<Arc<str>>) {
+    (lock(interner()).names.clone(), lock(dimension_interner()).names.clone())
+}
+
+/// 2.66.5 — la table de traduction « identifiant écrit → identifiant de ce
+/// processus », en internant chaque nom écrit (la chaîne vide reste 0).
+pub(crate) fn translation(main: &[String], dimensions: &[String]) -> (Vec<u32>, Vec<u32>) {
+    (
+        main.iter().map(|name| intern_in(interner(), name)).collect(),
+        dimensions.iter().map(|name| intern_in(dimension_interner(), name)).collect(),
+    )
+}
+
+/// 2.66.5 — des lignes retraduites, retriées et fusionnées comme `freeze`
+/// (deux noms écrits peuvent devenir « (other) » ici). `dimension` : la
+/// valeur (4e champ) vient de la table des dimensions. Un identifiant hors
+/// table rend `None` : l'instantané est alors ignoré.
+pub(crate) fn translate_rows(
+    rows: &[Occurrence],
+    main: &[u32],
+    dimensions: &[u32],
+    dimension: bool,
+) -> Option<Arc<[Occurrence]>> {
+    let mut merged = BTreeMap::<(i64, u32, u32, u32), u32>::new();
+    for &(minute, message, attribute, value, count) in rows {
+        let message = *main.get(message as usize)?;
+        let attribute = *main.get(attribute as usize)?;
+        let value = if dimension {
+            *dimensions.get(value as usize)?
+        } else {
+            *main.get(value as usize)?
+        };
+        let slot = merged.entry((minute, message, attribute, value)).or_default();
+        *slot = slot.saturating_add(count);
+    }
+    Some(freeze(merged))
+}
+
 fn name_of(id: u32) -> Arc<str> {
     name_in(interner(), id)
 }

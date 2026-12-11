@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.66.5-a2"
+version = "2.66.5-b2"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -720,6 +720,7 @@ dependencies = [
  "decoder-sbi",
  "disk-safety",
  "event-schema",
+ "flate2",
  "http-body-util",
  "hyper-util",
  "libc",

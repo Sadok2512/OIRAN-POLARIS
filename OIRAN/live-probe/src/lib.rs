@@ -33612,6 +33612,27 @@ Content-Length: 0\r\n\
         let again = lab.manager.restore_from_archive_segment(&lab.segment).unwrap();
         assert_eq!(again.event_count_after, restored.event_count);
     }
+    /// Analyzer 2.66.5 (CLAUDE1 OIRAN-POLARIS #14 7590825830 point 5) — le
+    /// GC des générations de call flows ne parcourt que
+    /// `<jeu>/callflow-generations` : l'instantané de génération de l'API,
+    /// posé à la racine de capture (`.sessions-generation-snapshot.json.gz`),
+    /// sort intact d'un cycle de GC qui ramasse une orpheline.
+    #[test]
+    fn the_generation_gc_never_touches_the_api_generation_snapshot_2_66_5() {
+        let root = std::env::temp_dir().join(format!("oiran-gc-snapshot-{}-{}", std::process::id(), epoch_ms()));
+        let generations = root.join(CONTINUOUS_CAPTURE_ID).join("dataset").join("callflow-generations");
+        let orphan = generations.join("generation-1-orpheline");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join("5g-session-orpheline.json"), b"{}").unwrap();
+        let snapshot = root.join(".sessions-generation-snapshot.json.gz");
+        fs::write(&snapshot, b"snapshot bytes").unwrap();
+        let (removed, _) = remove_unreferenced_callflow_generations(&generations, &[], 0);
+        assert_eq!(removed, 1, "the orphan generation is collected");
+        assert!(!orphan.exists());
+        assert_eq!(fs::read(&snapshot).unwrap(), b"snapshot bytes", "the snapshot is untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// 2.21.149, revu en 2.21.150 (relectures ANR1 #10 7086184564 et
     /// 7086494861) — ce que laisse une interruption du commit, et ce
     /// qu'en fait le cycle suivant :

@@ -6,7 +6,7 @@
 
 use crate::session_filters::SessionKey;
 use callflow_schema::{CallFlow, CallFlowEvent};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +23,7 @@ const TEMPORARY_NAMES: &[&str] = &[
     "m_tmsi_pseudonym",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CanonicalRef {
     pub capture_id: String,
     pub packet_number: u64,
@@ -40,7 +40,7 @@ pub struct CanonicalRef {
     pub dataset_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JourneySession {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dataset_id: Option<String>,
@@ -82,7 +82,7 @@ pub struct SubscriberRecord {
     pub first_packet_number: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct SessionNode {
     session: JourneySession,
     /// Identités d'abonné de la session. Après `resolve` : les
@@ -92,8 +92,9 @@ struct SessionNode {
     presentations: BTreeMap<String, Vec<CanonicalRef>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JourneyIndex {
+    #[serde(with = "crate::generation_snapshot::as_seq")]
     nodes: BTreeMap<SessionKey, SessionNode>,
     sessions_by_subscriber: BTreeMap<String, BTreeSet<SessionKey>>,
     /// 2.21.155 — jeton d'abonné → représentant de son groupe d'alias.

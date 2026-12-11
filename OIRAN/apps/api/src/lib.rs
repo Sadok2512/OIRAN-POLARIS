@@ -19,6 +19,7 @@ mod polaris_docs {
 // 2.28.0-p0 (cœur #13 7360754030) — décodage d'un paquet sur liste blanche.
 mod decoded_view;
 mod enumerations;
+mod generation_snapshot;
 mod identity_vault;
 mod ie_tree;
 mod dashboards;
@@ -130,6 +131,7 @@ struct Inner {
     /// première publication continue. L'observateur de publication devient
     /// l'unique frontière de préchauffage dans ce mode.
     continuous_import_enabled: bool,
+    generation_snapshot: bool,
     probe_registry: ProbeRegistry,
     /// 2.41.0 — persistance des Dashboards.
     dashboards: dashboards::DashboardStore,
@@ -180,6 +182,10 @@ struct Inner {
     /// 2.66.5-b1c — catalogues de génération rematérialisés en `Value`.
     #[cfg(test)]
     catalog_value_materializations: std::sync::atomic::AtomicUsize,
+    /// 2.66.5 — préchauffages lancés (garde « 0 préchauffage » après
+    /// rechargement d'un instantané) et écritures d'instantané terminées.
+    prewarm_runs: std::sync::atomic::AtomicUsize,
+    snapshot_writes: std::sync::atomic::AtomicUsize,
     live_traces: live_trace::LiveTraceRegistry,
     /// 2.21.78 (ordre #9 7013448739) — registre des flux SSE de débit
     /// par session. Partagé avec le lecteur unique de `live_trace`
@@ -374,6 +380,11 @@ pub struct ApiConfig {
     pub operator_token_sha256: Option<String>,
     pub administrator_token_sha256: Option<String>,
     pub continuous_import_enabled: bool,
+    /// 2.66.5 — instantané de la génération servie (écriture après chaque
+    /// bascule, rechargement au démarrage). Actif en service, coupé par
+    /// `OIRAN_GENERATION_SNAPSHOT=0` ; coupé par défaut en test (racines
+    /// partagées entre tests), activé par ses seules gardes.
+    pub generation_snapshot: bool,
     pub continuous_native_capture: bool,
     pub continuous_import_source: Option<PathBuf>,
     pub continuous_historical_n2_bootstrap: Option<PathBuf>,
@@ -406,6 +417,8 @@ impl ApiConfig {
             dataset_dir: workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1"),
             callflow_json: workspace.join("OIRAN_5G_E2E_CALLFLOW.json"),
             callflow_html: workspace.join("OIRAN_5G_E2E_CALLFLOW.html"),
+            generation_snapshot: !cfg!(test)
+                && std::env::var("OIRAN_GENERATION_SNAPSHOT").map_or(true, |value| value.trim() != "0"),
             capture_root: std::env::var_os("OIRAN_CAPTURE_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| workspace.join("runtime/live-captures")),
@@ -1054,6 +1067,7 @@ impl AppState {
                 storage_path: workspace,
                 capture_manager,
                 continuous_import_enabled: config.continuous_import_enabled,
+                generation_snapshot: config.generation_snapshot,
                 probe_registry,
                 dashboards,
                 user_kpis,
@@ -1076,6 +1090,8 @@ impl AppState {
                 catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 catalog_value_materializations: std::sync::atomic::AtomicUsize::new(0),
+                prewarm_runs: std::sync::atomic::AtomicUsize::new(0),
+                snapshot_writes: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters: read_time_patch_counters.clone(),
@@ -1213,6 +1229,7 @@ impl AppState {
                 storage_path: workspace,
                 capture_manager,
                 continuous_import_enabled: config.continuous_import_enabled,
+                generation_snapshot: config.generation_snapshot,
                 probe_registry,
                 dashboards,
                 user_kpis,
@@ -1235,6 +1252,8 @@ impl AppState {
                 catalog_body_builds: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 catalog_value_materializations: std::sync::atomic::AtomicUsize::new(0),
+                prewarm_runs: std::sync::atomic::AtomicUsize::new(0),
+                snapshot_writes: std::sync::atomic::AtomicUsize::new(0),
                 live_traces: live_trace::LiveTraceRegistry::new(),
                 throughput: throughput::ThroughputRegistry::new(),
                 read_time_patch_counters,
@@ -1706,7 +1725,8 @@ const COLD_WINDOW_ROUTES: &[&str] = &[
 /// repli de démarrage quand l'import continu tourne : un premier cycle
 /// échoué ou tué laisse la fenêtre ouverte.
 fn cold_window_closes(trigger: &str, continuous_import_enabled: bool) -> bool {
-    trigger == "publication" || !continuous_import_enabled
+    // 2.66.5 — un instantané VALIDÉ et installé vaut un préchauffage prêt.
+    trigger == "publication" || trigger == "snapshot" || !continuous_import_enabled
 }
 
 fn close_cold_window_after_ready(state: &AppState, trigger: &str) {
@@ -7243,6 +7263,10 @@ fn prune_session_caches_to(
 }
 
 fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
+    state
+        .inner
+        .prewarm_runs
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     trace_session_filter_prewarm_rss(trigger, "before_heap_release");
     live_probe::release_publication_heap_pages();
     trace_session_filter_prewarm_rss(trigger, "after_heap_release");
@@ -7471,20 +7495,7 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         }
         // Match the registered datasets in this snapshot even if staging has
         // already advanced a marker on disk before its registry update.
-        let dataset_commit_seqs: BTreeMap<_, _> = state
-            .inner
-            .capture_manager
-            .datasets()
-            .into_iter()
-            .map(|dataset| {
-                let seq = state
-                    .inner
-                    .capture_manager
-                    .dataset_commit_seq_in_memory(&dataset.dataset_id)
-                    .unwrap_or(0);
-                (dataset.dataset_id, seq)
-            })
-            .collect();
+        let dataset_commit_seqs = registered_dataset_commit_seqs(state);
         let commit_seq = dataset_commit_seqs.values().copied().max().unwrap_or(0);
         let signature_now = journey_signature(state);
         let now_ms = std::time::SystemTime::now()
@@ -7550,6 +7561,8 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
         refresh_packet_index_generation(state);
         trace_session_filter_prewarm_rss(trigger, "after_packet_index");
         close_cold_window_after_ready(state, trigger);
+        // 2.66.5 — l'instantané de la génération, dans un fil à part.
+        generation_snapshot::spawn_write(state);
     }
     eprintln!(
         "{}",
@@ -7577,6 +7590,83 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
     // mémoire de travail du préchauffage.
     live_probe::release_publication_heap_pages();
     trace_session_filter_prewarm_rss(trigger, "after_prewarm_heap_release");
+}
+
+/// Le `commit_seq` en mémoire de chaque jeu enregistré (bascule et validité
+/// de l'instantané 2.66.5 : même calcul).
+fn registered_dataset_commit_seqs(state: &AppState) -> BTreeMap<String, u64> {
+    state
+        .inner
+        .capture_manager
+        .datasets()
+        .into_iter()
+        .map(|dataset| {
+            let seq = state
+                .inner
+                .capture_manager
+                .dataset_commit_seq_in_memory(&dataset.dataset_id)
+                .unwrap_or(0);
+            (dataset.dataset_id, seq)
+        })
+        .collect()
+}
+
+/// 2.66.5 — installe une génération relue d'un instantané validé : mêmes
+/// emplacements que le préchauffage (copie de travail de l'index des filtres
+/// et sa signature, cache du parcours, lignes de liste avec leur signature
+/// de fichier, disponibilité, génération servie, catalogue, index de
+/// paquets), puis ferme la fenêtre froide. Le verrou mémoire exclusif est
+/// tenu par l'appelant.
+fn install_snapshot_generation(
+    state: &AppState,
+    generation: FilterGeneration,
+    catalog: Option<axum::body::Bytes>,
+    catalog_by_technology: Option<BTreeMap<String, axum::body::Bytes>>,
+    packet_index: Option<PacketIndexGeneration>,
+) {
+    let signature = generation.signature.clone();
+    if let Ok(mut index) = state.inner.session_filter_index.write() {
+        *index = (*generation.filter_index).clone();
+    }
+    if let Ok(mut last) = state.inner.session_filter_signature.lock() {
+        *last = Some(signature.clone());
+    }
+    if let Ok(mut cache) = state.inner.journey_index_cache.lock() {
+        *cache = Some((signature.clone(), generation.journey_index.clone()));
+    }
+    let reads = SourceReads::new(state);
+    if let Ok(mut cache) = state.inner.list_row_cache.lock() {
+        for ((dataset_id, session_id), (summary, extra)) in generation.list_rows.iter() {
+            if let Some((len, mtime)) = reads.callflow_file_signature(dataset_id, session_id) {
+                cache.insert(
+                    (dataset_id.clone(), session_id.clone()),
+                    ((len, mtime, reads.commit_seq(dataset_id)), summary.clone(), extra.clone()),
+                );
+            }
+        }
+    }
+    if let Ok(mut readiness) = state.inner.session_filter_cache_readiness.lock() {
+        readiness.ready_generation = Some(signature);
+    }
+    if let Ok(mut slot) = state.inner.generation_slot.write() {
+        *slot = Some(Arc::new(generation));
+    }
+    if let Some(catalog) = catalog {
+        if let Ok(mut slot) = state.inner.catalog_generation.write() {
+            *slot = Some(catalog);
+        }
+    }
+    if let Some(catalogs) = catalog_by_technology {
+        if let Ok(mut slot) = state.inner.catalog_by_technology.write() {
+            *slot = Some(Arc::new(catalogs));
+        }
+    }
+    if let Some(packet_index) = packet_index {
+        if let Ok(mut slot) = state.inner.packet_index_generation.write() {
+            *slot = Some(Arc::new(packet_index));
+        }
+    }
+    close_cold_window_after_ready(state, "snapshot");
 }
 
 #[derive(Default)]
@@ -7687,6 +7777,11 @@ pub fn install_session_filter_cache_prewarm(state: &AppState) {
             prewarm_session_filter_caches_locked(&state, "publication");
         })));
 
+    // 2.66.5 — un instantané valide remplace le préchauffage de démarrage
+    // (et son repli) ; la publication suivante reconstruit comme avant.
+    if generation_snapshot::install_at_startup(state) {
+        return;
+    }
     if state.inner.continuous_import_enabled {
         eprintln!(
             "{}",
@@ -14158,6 +14253,7 @@ struct PacketIndexFlow {
 
 /// Une référence de paquet indexée (dédoublonnée dans sa session).
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PacketIndexEntry {
     capture: Arc<str>,
     packet_number: u64,
@@ -14171,6 +14267,7 @@ struct PacketIndexEntry {
 
 /// Index de paquets d'une génération : propriétaires (jeu, session) dans
 /// l'ordre d'énumération de `/packets`, entrées par session, ordre global.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PacketIndexGeneration {
     owners: Vec<(String, String)>,
     sessions: Vec<Arc<Vec<PacketIndexEntry>>>,
@@ -28839,6 +28936,61 @@ mod tests {
         assert_eq!(obtained, wanted, "published NAS messages of n6-app-mix");
     }
 
+    /// 2.66.5 (CLAUDE1 7590825830 point 1) — aucune identité en clair dans
+    /// l'instantané : le coffre porte un IMSI, un IMEI et un MSISDN en clair
+    /// (fabriqués), les routes d'écran les servent, et aucun n'apparaît dans
+    /// le fichier décompressé.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_cleartext_identity_reaches_the_snapshot_2_66_5() {
+        use std::io::Read as _;
+        let root = snapshot_capture_root_2_66_5("cleartext");
+        let state = AppState::load(snapshot_config_2_66_5(root.as_pathbuf().as_path())).unwrap();
+        let session_id = state.inner.primary_session_id.clone();
+        // 2.66.5-b2 — valeurs de forme IMSI (15 chiffres), IMEI (15) et
+        // MSISDN (11) construites à l'exécution : aucune suite de chiffres de
+        // cette longueur dans la source.
+        let digits = |head: &str, total: usize| format!("{head}{}", "7".repeat(total - head.len()));
+        let (imsi, imei, msisdn) = (digits("00101", 15), digits("35", 15), digits("33", 11));
+        let cleartexts = [imsi.as_str(), imei.as_str(), msisdn.as_str()];
+        for (kind, value, cleartext) in [
+            ("imsi", "imsi-REDACTED-pseudo-abc", Some(cleartexts[0])),
+            ("imei", cleartexts[1], None),
+            ("msisdn", cleartexts[2], None),
+        ] {
+            state
+                .inner
+                .identity_vault
+                .upsert(vec![IdentityObservation {
+                    dataset_id: Some(state.reference_filter_dataset_id().to_owned()),
+                    session_id: session_id.clone(),
+                    subscriber_pseudonym: Some("psn-null-scheme".into()),
+                    kind: kind.into(),
+                    value: value.into(),
+                    value_type: None,
+                    role: "presented".into(),
+                    event_id: format!("event-{kind}"),
+                    capture_id: "cap-null-scheme".into(),
+                    packet_number: 7,
+                    cleartext: cleartext.map(str::to_owned),
+                }])
+                .unwrap();
+        }
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&state));
+        let served = router(state.clone(), None).oneshot(req("/api/v1/sessions", true)).await.unwrap();
+        let served = json_body(served).await.to_string();
+        assert!(served.contains(cleartexts[0]), "the screen route serves the cleartext (test is meaningful)");
+        tokio::task::block_in_place(|| generation_snapshot::write(&state).unwrap());
+        let mut written = String::new();
+        flate2::read::GzDecoder::new(fs::File::open(generation_snapshot::path(&state.inner.filter_generation_root)).unwrap())
+            .read_to_string(&mut written)
+            .unwrap();
+        assert!(written.contains(&session_id), "the snapshot carries the session (test is meaningful)");
+        for cleartext in cleartexts {
+            assert!(!written.contains(cleartext), "cleartext {cleartext} in the snapshot");
+        }
+        assert!(!written.contains("_cleartext"), "no cleartext field in the snapshot");
+    }
+
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sessions_columns_answers_503_while_continuous_publication_holds_memory_gate() {
@@ -34449,6 +34601,196 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         publication.join().unwrap();
+    }
+
+    fn snapshot_config_2_66_5(capture_root: &FsPath) -> ApiConfig {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "snapshot-2-66-5");
+        config.capture_root = capture_root.to_path_buf();
+        config.generation_snapshot = true;
+        config.continuous_import_enabled = false;
+        config
+    }
+
+    fn snapshot_capture_root_2_66_5(label: &str) -> AutoRemoveDir {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        AutoRemoveDir::new(workspace.join("runtime").join(format!(
+            "api-snapshot-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        )))
+    }
+
+    /// Un état préchauffé dont l'instantané est écrit (synchrone).
+    fn snapshot_written_state_2_66_5(capture_root: &FsPath) -> AppState {
+        let state = AppState::load(snapshot_config_2_66_5(capture_root)).unwrap();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&state));
+        assert!(state.inner.generation_slot.read().unwrap().is_some(), "prewarm must swap a generation");
+        tokio::task::block_in_place(|| generation_snapshot::write(&state).unwrap());
+        assert!(generation_snapshot::path(&state.inner.filter_generation_root).is_file());
+        // L'écriture de fond lancée par la bascule doit être finie avant que
+        // le test touche au fichier (sinon elle peut remplacer un fichier en
+        // cours de réécriture par le test, qu'elle lit comme illisible).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while state.inner.snapshot_writes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "background snapshot write never finished");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        state
+    }
+
+    /// Les réponses des routes servies par la génération, sans `meta`.
+    /// 2.66.5-b2 — plus le catalogue d'une technologie (2.66.4-r4), et sans
+    /// `identities_status`, recalculé à chaque réponse par le fil
+    /// d'hydratation de fond (décision cœur 7596275764 §2).
+    async fn served_answers_2_66_5(state: &AppState) -> Vec<Value> {
+        fn without_identities_status(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    map.remove("identities_status");
+                    map.values_mut().for_each(without_identities_status);
+                }
+                Value::Array(items) => items.iter_mut().for_each(without_identities_status),
+                _ => {}
+            }
+        }
+        let app = router(state.clone(), None);
+        let technology = cached_journey_index(state).technologies().into_iter().next()
+            .expect("a technology in the reference flows");
+        let technology_uri = format!("/api/v1/sessions/catalog?technologies={}", technology.replace(' ', "%20"));
+        let mut answers = Vec::new();
+        for (method, uri, body) in [
+            ("POST", "/api/v1/sessions/filter", Some(json!({"limit": 100}))),
+            ("GET", "/api/v1/sessions/catalog", None),
+            ("GET", technology_uri.as_str(), None),
+            ("GET", "/api/v1/sessions/available_procedures", None),
+            ("GET", "/api/v1/packets?page=1&page_size=25", None),
+        ] {
+            let builder = Request::builder().method(method).uri(uri);
+            let request = match body {
+                Some(body) => builder
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string())),
+                None => builder.body(Body::empty()),
+            }
+            .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let mut body = json_body(response).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            if let Some(object) = body.as_object_mut() {
+                object.remove("meta");
+            }
+            without_identities_status(&mut body);
+            answers.push(body);
+        }
+        answers
+    }
+
+    fn rewrite_snapshot_header_2_66_5(file: &FsPath, edit: impl FnOnce(&mut Value)) {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let mut reader = std::io::BufReader::new(flate2::read::GzDecoder::new(fs::File::open(file).unwrap()));
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        let mut header: Value = serde_json::from_str(&line).unwrap();
+        edit(&mut header);
+        let mut encoder = flate2::write::GzEncoder::new(fs::File::create(file).unwrap(), flate2::Compression::fast());
+        serde_json::to_writer(&mut encoder, &header).unwrap();
+        encoder.write_all(b"\n").unwrap();
+        encoder.write_all(&rest).unwrap();
+        encoder.finish().unwrap();
+    }
+
+    /// 2.66.5 (cœur OIRAN-POLARIS #14 7591080190 §2 ; plan CLAUDE2 7590754126
+    /// §3 ; CLAUDE1 7590825830 point 6) — après un préchauffage et l'écriture
+    /// de l'instantané, un NOUVEL état sur la même racine sert, sans AUCUN
+    /// préchauffage ni reconstruction du catalogue, exactement les mêmes
+    /// réponses (`/sessions/filter`, `/sessions/catalog`,
+    /// `/sessions/available_procedures`, `/packets`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_valid_snapshot_serves_the_same_answers_without_any_prewarm_2_66_5() {
+        let root = snapshot_capture_root_2_66_5("same");
+        let first = snapshot_written_state_2_66_5(root.as_pathbuf().as_path());
+        let before = served_answers_2_66_5(&first).await;
+        let second = AppState::load(snapshot_config_2_66_5(root.as_pathbuf().as_path())).unwrap();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&second));
+        let builds = |state: &AppState| {
+            (
+                state.inner.prewarm_runs.load(std::sync::atomic::Ordering::SeqCst),
+                state.inner.catalog_body_builds.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        };
+        assert_eq!(builds(&second), (0, 0), "the snapshot replaces the startup prewarm");
+        assert!(!second.inner.cold_window_open.load(std::sync::atomic::Ordering::SeqCst));
+        let after = served_answers_2_66_5(&second).await;
+        assert_eq!(after, before);
+        assert_eq!(builds(&second), (0, 0), "no request rebuilt an index or the catalog");
+    }
+
+    /// 2.66.5 — un instantané dont une condition de validité ne tient plus est
+    /// ignoré (raison constante), et le démarrage reste celui d'avant : le
+    /// préchauffage tourne. Une mutation par condition.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invalid_snapshot_is_ignored_and_the_prewarm_runs_2_66_5() {
+        let cases: [(&str, fn(&mut Value)); 4] = [
+            ("api_version", |header| header["validity"]["api_version"] = json!("0.0.0")),
+            ("dataset_commit_seqs", |header| header["validity"]["dataset_commit_seqs"]["absent-dataset"] = json!(1)),
+            ("signature", |header| header["validity"]["signature"].as_array_mut().unwrap().push(json!("extra"))),
+            ("segment_missing", |header| header["validity"]["segments"] = json!({"absent-dataset/segment.pcap": 1})),
+        ];
+        for (reason, edit) in cases {
+            let root = snapshot_capture_root_2_66_5(reason);
+            let first = snapshot_written_state_2_66_5(root.as_pathbuf().as_path());
+            rewrite_snapshot_header_2_66_5(&generation_snapshot::path(&first.inner.filter_generation_root), edit);
+            let second = AppState::load(snapshot_config_2_66_5(root.as_pathbuf().as_path())).unwrap();
+            assert_eq!(generation_snapshot::install_locked(&second), Err(reason));
+            tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&second));
+            assert!(second.inner.prewarm_runs.load(std::sync::atomic::Ordering::SeqCst) >= 1, "{reason}");
+        }
+        let root = snapshot_capture_root_2_66_5("corrupt");
+        let first = snapshot_written_state_2_66_5(root.as_pathbuf().as_path());
+        fs::write(generation_snapshot::path(&first.inner.filter_generation_root), b"not a snapshot").unwrap();
+        let second = AppState::load(snapshot_config_2_66_5(root.as_pathbuf().as_path())).unwrap();
+        assert_eq!(generation_snapshot::install_locked(&second), Err("header_unreadable"));
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&second));
+        assert!(second.inner.prewarm_runs.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    /// 2.66.5 (CLAUDE1 7590825830 point 3) — une écriture lente d'une
+    /// génération plus ancienne n'écrase jamais l'instantané plus récent ; les
+    /// temporaires d'écritures interrompues sont supprimés au démarrage.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_generation_never_replaces_a_newer_snapshot_2_66_5() {
+        let root = snapshot_capture_root_2_66_5("older");
+        let state = snapshot_written_state_2_66_5(root.as_pathbuf().as_path());
+        let file = generation_snapshot::path(&state.inner.filter_generation_root);
+        let current = state.inner.generation_slot.read().unwrap().clone().unwrap();
+        let written = generation_snapshot::written_generation(&file).unwrap();
+        assert_eq!(written, current.generation);
+        let older = FilterGeneration {
+            generation: current.generation - 1,
+            commit_seq: current.commit_seq,
+            dataset_commit_seqs: current.dataset_commit_seqs.clone(),
+            signature: current.signature.clone(),
+            ready_since_ms: current.ready_since_ms,
+            filter_index: current.filter_index.clone(),
+            journey_index: current.journey_index.clone(),
+            list_rows: current.list_rows.clone(),
+            bytes_estimate: current.bytes_estimate,
+            session_count: current.session_count,
+        };
+        assert_eq!(
+            generation_snapshot::write_generation(&state.inner.filter_generation_root, &older, None, None, None, BTreeMap::new()),
+            Ok(None)
+        );
+        assert_eq!(generation_snapshot::written_generation(&file), Some(written));
+        let orphan = state.inner.filter_generation_root.join(".sessions-generation-snapshot.tmp-1-2-3");
+        fs::write(&orphan, b"interrupted").unwrap();
+        assert_eq!(generation_snapshot::remove_orphan_temporaries(&state.inner.filter_generation_root), 1);
+        assert!(!orphan.exists());
+        assert!(file.is_file(), "the snapshot itself is never an orphan");
     }
 
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
