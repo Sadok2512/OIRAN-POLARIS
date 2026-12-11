@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.67.17 — compact event indexes kept for unchanged shards, index builds bounded to 2 at a time, shared PFCP index layered instead of cloned (cœur OIRAN-POLARIS #14 7634873672 ; audit DEV 7634097432)
+
+- **Before (audit at `388d6e30`):** every publication changes the shard list, so `ensure_tracking_for` built a whole new bundle — a new `CompactJsonlIndex` per file, including unchanged shards, each re-read from byte 0 — and all builds ran in parallel without bound (one `spawn_blocking` per file), during the prewarm phase that climbs at the lab; the shared PFCP index was deep-cloned when extended.
+- **(A)** `ensure_tracking_for(root, &[IndexSource])`: each file comes with its manifest identity (`(bytes, sha256)` of a shard, none for the append-only flat JSONL). When the list changes, the index of every unchanged file (same path, same identity) is **reused** (same `Arc`, no new `build_initial`); only new or modified files (other identity, even at equal size) get a new index. `CompactJsonlIndex` keeps its identity and counts its `build_initial` (`build_count`).
+- **(B)** `INDEX_BUILD_PERMITS`: at most `MAX_CONCURRENT_INDEX_BUILDS` = 2 initial index builds at a time in the process (gauge `INDEX_BUILDS_RUNNING_MAX`).
+- **(C)** `PfcpIndex` gains a `base` layer: when the cached index is still shared, the new layer references it (`Arc`) and indexes only the appended bytes; lookups walk the layers (`pfcp_events_for_keys`). Unshared: extended in place as before. Beyond `MAX_PFCP_LAYERS` = 8 layers: full rebuild from disk (no clone).
+- **Guards:** `unchanged_shards_keep_their_compact_index_2_67_17` (added shard: A and B the same `Arc`, `build_count` 1, only C new; B modified at equal size: re-indexed; same list: same bundle), `compact_index_builds_run_two_at_a_time_2_67_17` (8 shards × 20 000 lines: gauge ≤ 2, each built once), `a_shared_pfcp_index_is_layered_not_cloned_2_67_17` (`Arc::ptr_eq` with the held index, the new layer holds only the appended entry, both events found).
+- **Local measurement** `publication_then_prewarm_over_many_shards_is_reported_2_67_17` (child process, 400 shards × 2 000 events, 200 sessions; cold prewarm, then a publication adding a shard, peak reset, prewarm), same test alone on `71d4fad1` (`measure/oiran-2.67.17-base-71d4fad1`): figures in the delivery. Data / memory lot: red proof on `71d4fad1`, mutation « (A) removed ».
+
 ## oiran-api 2.67.16 — a list row is rebuilt only when its call flow changes: signature (length, mtime, content fingerprint) instead of (length, mtime, commit_seq) (cœur OIRAN-POLARIS #14 7632271982 (c) ; audit DEV 7631909081)
 
 - **Before:** the row signature carried `commit_seq`, which every publication bumps: ALL rows were rebuilt after each publication (call flow re-read and re-parsed), even for unchanged call flows, and the old generation kept its own rows meanwhile.
