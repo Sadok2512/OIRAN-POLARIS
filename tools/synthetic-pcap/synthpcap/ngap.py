@@ -429,3 +429,59 @@ def paging(amf_set: int, amf_pointer: int, tmsi: int) -> bytes:
             'aMFSetID': (amf_set, 10), 'aMFPointer': (amf_pointer, 6), 'fiveG-TMSI': tmsi.to_bytes(4, 'big')})),
         _ie(103, 'ignore', 'TAIListForPaging', [{'tAI': _tai()}]),
     ], crit='ignore'))
+
+
+# ---- 0.7.12 — contexte UE (cœur OIRAN-POLARIS #14 7619243151, lot NGAP-3) ----
+
+def ue_context_modification_request(amf_id, ran_id) -> bytes:
+    """AMF -> gNB, code 40 ; identifiants seuls (toutes les autres IE sont optionnelles)."""
+    return encode_pdu(_initiating(40, 'UEContextModificationRequest', _ids(amf_id, ran_id)))
+
+
+def ue_context_modification_response(amf_id, ran_id) -> bytes:
+    return encode_pdu(_successful(40, 'UEContextModificationResponse', _ids(amf_id, ran_id, 'ignore')))
+
+
+def ue_context_modification_failure(amf_id, ran_id, cause) -> bytes:
+    return encode_pdu(('unsuccessfulOutcome', {'procedureCode': 40, 'criticality': 'reject', 'value': (
+        'UEContextModificationFailure', {'protocolIEs': _ids(amf_id, ran_id, 'ignore') + [
+            _ie(15, 'ignore', 'Cause', cause)]})}))
+
+
+def rrc_inactive_transition_report(amf_id, ran_id, state: str, nci: int) -> bytes:
+    """gNB -> AMF, code 37 : état RRC (`inactive` ou `connected`) et localisation."""
+    return encode_pdu(_initiating(37, 'RRCInactiveTransitionReport', _ids(amf_id, ran_id) + [
+        _ie(92, 'ignore', 'RRCState', state),
+        _ie(121, 'ignore', 'UserLocationInformation', _uli(nci)),
+    ], crit='ignore'))
+
+
+def ue_context_suspend_request(amf_id, ran_id, psi) -> bytes:
+    """gNB -> AMF, code 59 : la PDU à suspendre (IE 231), transfer sans IE."""
+    transfer = _encode_ie('UEContextSuspendRequestTransfer', {})
+    return encode_pdu(_initiating(59, 'UEContextSuspendRequest', _ids(amf_id, ran_id) + [
+        _ie(231, 'reject', 'PDUSessionResourceSuspendListSUSReq',
+            [{'pDUSessionID': psi, 'uEContextSuspendRequestTransfer': transfer}]),
+    ]))
+
+
+def ue_context_suspend_response(amf_id, ran_id) -> bytes:
+    return encode_pdu(_successful(59, 'UEContextSuspendResponse', _ids(amf_id, ran_id, 'ignore')))
+
+
+def ue_context_resume_request(amf_id, ran_id, psi) -> bytes:
+    """gNB -> AMF, code 58 : cause d'établissement RRC (IE 237) et PDU à reprendre (IE 232)."""
+    transfer = _encode_ie('UEContextResumeRequestTransfer', {})
+    return encode_pdu(_initiating(58, 'UEContextResumeRequest', _ids(amf_id, ran_id) + [
+        _ie(237, 'ignore', 'RRCEstablishmentCause', 'mt-Access'),
+        _ie(232, 'reject', 'PDUSessionResourceResumeListRESReq',
+            [{'pDUSessionID': psi, 'uEContextResumeRequestTransfer': transfer}]),
+    ]))
+
+
+def ue_context_resume_response(amf_id, ran_id, psi) -> bytes:
+    transfer = _encode_ie('UEContextResumeResponseTransfer', {})
+    return encode_pdu(_successful(58, 'UEContextResumeResponse', _ids(amf_id, ran_id, 'ignore') + [
+        _ie(233, 'ignore', 'PDUSessionResourceResumeListRESRes',
+            [{'pDUSessionID': psi, 'uEContextResumeResponseTransfer': transfer}]),
+    ]))

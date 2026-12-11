@@ -809,6 +809,21 @@ class Paging(unittest.TestCase):
         self.assertEqual(expected['nas_messages']['Service Request'], (UES + 1) // 2)
 
 
+class UeContext(unittest.TestCase):
+    """0.7.12 — `5g-ue-context` (cœur 7619243151, lot NGAP-3 de l'Analyzer 2.67.6)."""
+
+    def test_ue_context_procedures(self):
+        pcaps, doc = _generated('5g-ue-context')
+        self.assertEqual(check.check_pcap(pcaps['N2'], 'N2'), [])
+        expected = doc['expected']
+        self.assertEqual(expected['ue_context_modification'], {'success': (UES + 1) // 2, 'failure': UES // 2})
+        ngap = expected['ngap_messages']
+        self.assertEqual(ngap['RRCInactiveTransitionReport'], 2 * UES)
+        for name in ('UEContextSuspendRequest', 'UEContextSuspendResponse', 'UEContextResumeRequest',
+                     'UEContextResumeResponse', 'UEContextModificationRequest'):
+            self.assertEqual(ngap[name], UES, name)
+
+
 class RtpImpaired(unittest.TestCase):
     """0.7.5 — `ims-rtp-impaired` (cœur 7598261662 point 5)."""
 

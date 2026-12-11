@@ -823,3 +823,8 @@ SCENARIOS['5g-pdu-modify'] = pdu_modify
 from .paging import paging_scenario  # noqa: E402
 
 SCENARIOS['5g-paging'] = paging_scenario
+
+# 0.7.12 — procédures du contexte UE (module `ue_context`).
+from .ue_context import ue_context  # noqa: E402
+
+SCENARIOS['5g-ue-context'] = ue_context

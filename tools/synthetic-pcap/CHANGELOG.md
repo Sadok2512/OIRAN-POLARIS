@@ -1,5 +1,11 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.12 — `5g-ue-context` : procédures du contexte UE (cœur OIRAN-POLARIS #14 7619243151, lot NGAP-3 de l'Analyzer 2.67.6)
+
+- **Scénario `5g-ue-context`** (module `synthpcap/ue_context.py`, fichier `N2.pcap`) : par UE, Registration et session PDU ; UE Context Modification (code 40) réussie pour les UE pairs, en échec pour les impairs (cause radioNetwork unspecified) ; RRC Inactive Transition Report (37, `inactive`) ; UE Context Suspend (59) ; UE Context Resume (58, cause mt-Access) ; RRC Inactive Transition Report (`connected`). Constructeurs ajoutés à `synthpcap/ngap.py` (pycrate, TS 38.413 V17.4.0).
+- **Manifeste** : `ue_context_modification`, `ue_context_suspend`, `ue_context_resume` (succès, échecs), `rrc_inactive_transition_reports`.
+- **Les autres scénarios sont identiques octet pour octet à la 0.7.11.** `--check` vert. Garde `UeContext`.
+
 ## 0.7.11 — `5g-paging` : Paging NGAP et réponse de l'UE (cœur OIRAN-POLARIS #14 7621435460, lot Paging de l'Analyzer 2.67.5)
 
 - **Scénario `5g-paging`** (module `synthpcap/paging.py`, fichier `N2.pcap`) : par UE, Registration et session PDU, libération pour inactivité, puis un Paging (code 24 ; IE 115 `UEPagingIdentity` avec le 5G-S-TMSI de l'UE, IE 103 `TAIListForPaging`). Les UE pairs répondent par un Service Request (InitialUEMessage, IE 26 portant le même 5G-S-TMSI, cause `mt-Access`) puis Initial Context Setup qui reporte la PDU ; les UE impairs ne répondent pas. Constructeur `ngap.paging` (pycrate, ASN.1 TS 38.413 V17.4.0).
