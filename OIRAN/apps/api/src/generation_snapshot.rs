@@ -26,11 +26,13 @@
 //!   L'instantané est ignoré si l'un d'eux a disparu ou changé de taille
 //!   (rétention) ; un segment ARRIVÉ depuis ne l'invalide pas (la capture
 //!   continue en écrit sans cesse ; la publication suivante le prendra).
-//! - **GC** : le fichier est à la racine de capture, à côté du compteur
-//!   `.sessions-filter-generation` ; le GC des générations ne parcourt que
-//!   `callflow-generations` de chaque jeu et ne le lit jamais.
-//! - **Interrupteur** : `OIRAN_GENERATION_SNAPSHOT=0` coupe l'écriture et le
-//!   rechargement, sans redéploiement.
+//! - **Emplacement** (2.66.5-b2.1, cœur #14 7607368920 §1) : un répertoire
+//!   à lui, HORS de la racine de capture (`/var/lib/oiran/captures` reste
+//!   intouchable) : `OIRAN_GENERATION_SNAPSHOT_DIR`, sinon
+//!   `/var/lib/oiran/api-snapshot`, créé par le service. Le GC des générations
+//!   ne parcourt que `callflow-generations` de chaque jeu.
+//! - **Interrupteur** (2.66.5-b2.1) : éteint par défaut ;
+//!   `OIRAN_GENERATION_SNAPSHOT=1` allume l'écriture et le rechargement.
 
 use crate::session_filters::SessionFilterIndex;
 use crate::subscriber_journey::JourneyIndex;
@@ -306,7 +308,7 @@ pub(crate) fn write(state: &AppState) -> Result<Option<u64>, String> {
         .ok()
         .and_then(|slot| slot.clone());
     write_generation(
-        &state.inner.filter_generation_root,
+        &state.inner.generation_snapshot_dir,
         &generation,
         catalog.as_deref(),
         catalog_by_technology.as_deref(),
@@ -357,6 +359,8 @@ pub(crate) fn write_generation(
             segments,
         },
     };
+    // 2.66.5-b2.1 — le répertoire de l'instantané est créé par le service.
+    fs::create_dir_all(root).map_err(|error| format!("mkdir: {}", error.kind()))?;
     let temp = root.join(format!(
         "{TMP_PREFIX}{}-{}-{}",
         generation.generation,
@@ -497,7 +501,7 @@ pub(crate) fn install_locked(state: &AppState) -> Result<u64, &'static str> {
     if !enabled(state) {
         return Err("disabled");
     }
-    let root = &state.inner.filter_generation_root;
+    let root = &state.inner.generation_snapshot_dir;
     let file = path(root);
     if !file.exists() {
         return Err("absent");
@@ -562,7 +566,7 @@ pub(crate) fn install_at_startup(state: &AppState) -> bool {
     if !enabled(state) {
         return false;
     }
-    let removed = remove_orphan_temporaries(&state.inner.filter_generation_root);
+    let removed = remove_orphan_temporaries(&state.inner.generation_snapshot_dir);
     let started = std::time::Instant::now();
     let Some(_gate) = state
         .inner

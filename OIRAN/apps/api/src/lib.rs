@@ -132,6 +132,8 @@ struct Inner {
     /// l'unique frontière de préchauffage dans ce mode.
     continuous_import_enabled: bool,
     generation_snapshot: bool,
+    /// 2.66.5-b2.1 — répertoire de l'instantané (hors racine de capture).
+    generation_snapshot_dir: PathBuf,
     probe_registry: ProbeRegistry,
     /// 2.41.0 — persistance des Dashboards.
     dashboards: dashboards::DashboardStore,
@@ -381,10 +383,15 @@ pub struct ApiConfig {
     pub administrator_token_sha256: Option<String>,
     pub continuous_import_enabled: bool,
     /// 2.66.5 — instantané de la génération servie (écriture après chaque
-    /// bascule, rechargement au démarrage). Actif en service, coupé par
-    /// `OIRAN_GENERATION_SNAPSHOT=0` ; coupé par défaut en test (racines
-    /// partagées entre tests), activé par ses seules gardes.
+    /// bascule, rechargement au démarrage).
+    /// 2.66.5-b2.1 (cœur OIRAN-POLARIS #14 7607932222 §2) — ÉTEINT par défaut,
+    /// en service comme en test : allumé seulement par
+    /// `OIRAN_GENERATION_SNAPSHOT=1` (au lab, après la garde M, geste LAB1).
     pub generation_snapshot: bool,
+    /// 2.66.5-b2.1 (cœur #14 7607368920 §1, 7607932222 §1) — répertoire de
+    /// l'instantané, créé par le service, HORS de la racine de capture :
+    /// `OIRAN_GENERATION_SNAPSHOT_DIR`, sinon `/var/lib/oiran/api-snapshot`.
+    pub generation_snapshot_dir: PathBuf,
     pub continuous_native_capture: bool,
     pub continuous_import_source: Option<PathBuf>,
     pub continuous_historical_n2_bootstrap: Option<PathBuf>,
@@ -404,6 +411,13 @@ pub struct ApiConfig {
     pub cell_reference_root: PathBuf,
 }
 
+/// 2.66.5-b2.1 (cœur OIRAN-POLARIS #14 7607932222 §2) — l'instantané de
+/// génération n'est allumé que par `OIRAN_GENERATION_SNAPSHOT=1` ; absent ou
+/// toute autre valeur : éteint.
+fn generation_snapshot_switch(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "1")
+}
+
 impl ApiConfig {
     pub fn with_default_polaris_config(mut self) -> Self {
         self.polaris_config_path = polaris_config::PolarisConfig::resolve_default_path();
@@ -418,7 +432,10 @@ impl ApiConfig {
             callflow_json: workspace.join("OIRAN_5G_E2E_CALLFLOW.json"),
             callflow_html: workspace.join("OIRAN_5G_E2E_CALLFLOW.html"),
             generation_snapshot: !cfg!(test)
-                && std::env::var("OIRAN_GENERATION_SNAPSHOT").map_or(true, |value| value.trim() != "0"),
+                && generation_snapshot_switch(std::env::var("OIRAN_GENERATION_SNAPSHOT").ok().as_deref()),
+            generation_snapshot_dir: std::env::var_os("OIRAN_GENERATION_SNAPSHOT_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/lib/oiran/api-snapshot")),
             capture_root: std::env::var_os("OIRAN_CAPTURE_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| workspace.join("runtime/live-captures")),
@@ -1068,6 +1085,7 @@ impl AppState {
                 capture_manager,
                 continuous_import_enabled: config.continuous_import_enabled,
                 generation_snapshot: config.generation_snapshot,
+                generation_snapshot_dir: config.generation_snapshot_dir.clone(),
                 probe_registry,
                 dashboards,
                 user_kpis,
@@ -1230,6 +1248,7 @@ impl AppState {
                 capture_manager,
                 continuous_import_enabled: config.continuous_import_enabled,
                 generation_snapshot: config.generation_snapshot,
+                generation_snapshot_dir: config.generation_snapshot_dir.clone(),
                 probe_registry,
                 dashboards,
                 user_kpis,
@@ -7594,18 +7613,23 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
 
 /// Le `commit_seq` en mémoire de chaque jeu enregistré (bascule et validité
 /// de l'instantané 2.66.5 : même calcul).
+/// 2.66.5-b2.1 (garde `a_segment_added_after_the_snapshot_is_published`) —
+/// un jeu restauré au redémarrage par `recover_registry` n'a pas de valeur en
+/// mémoire (`remember_commit_seq` n'est appelé qu'à l'entrée par
+/// `register`/`upsert`) : sans repli, il valait 0 alors que son
+/// `commit_seq.txt` portait la vraie valeur, et un instantané valide était
+/// refusé à chaque redémarrage (`dataset_commit_seqs`, écrit 1, relu 0). Le
+/// repli lit ce même fichier (`dataset_commit_seq`), seulement quand la
+/// mémoire n'a rien.
 fn registered_dataset_commit_seqs(state: &AppState) -> BTreeMap<String, u64> {
-    state
-        .inner
-        .capture_manager
+    let manager = &state.inner.capture_manager;
+    manager
         .datasets()
         .into_iter()
         .map(|dataset| {
-            let seq = state
-                .inner
-                .capture_manager
+            let seq = manager
                 .dataset_commit_seq_in_memory(&dataset.dataset_id)
-                .unwrap_or(0);
+                .unwrap_or_else(|| manager.dataset_commit_seq(&dataset.dataset_id));
             (dataset.dataset_id, seq)
         })
         .collect()
@@ -28981,7 +29005,7 @@ mod tests {
         assert!(served.contains(cleartexts[0]), "the screen route serves the cleartext (test is meaningful)");
         tokio::task::block_in_place(|| generation_snapshot::write(&state).unwrap());
         let mut written = String::new();
-        flate2::read::GzDecoder::new(fs::File::open(generation_snapshot::path(&state.inner.filter_generation_root)).unwrap())
+        flate2::read::GzDecoder::new(fs::File::open(generation_snapshot::path(&state.inner.generation_snapshot_dir)).unwrap())
             .read_to_string(&mut written)
             .unwrap();
         assert!(written.contains(&session_id), "the snapshot carries the session (test is meaningful)");
@@ -28989,6 +29013,262 @@ mod tests {
             assert!(!written.contains(cleartext), "cleartext {cleartext} in the snapshot");
         }
         assert!(!written.contains("_cleartext"), "no cleartext field in the snapshot");
+    }
+
+    /// 2.66.5-b2.1 (cœur #14 7607932222 §1 et §2) — éteint par défaut, allumé
+    /// seulement par `OIRAN_GENERATION_SNAPSHOT=1` ; le répertoire par défaut
+    /// n'est pas sous `/var/lib/oiran/captures`.
+    #[test]
+    fn the_generation_snapshot_is_off_by_default_and_outside_the_captures_2_66_5_b2_1() {
+        for (value, on) in [(None, false), (Some("0"), false), (Some(""), false), (Some("true"), false), (Some("1"), true), (Some(" 1 "), true)] {
+            assert_eq!(generation_snapshot_switch(value), on, "{value:?}");
+        }
+        let default = PathBuf::from("/var/lib/oiran/api-snapshot");
+        assert!(!default.starts_with("/var/lib/oiran/captures"));
+        if std::env::var_os("OIRAN_GENERATION_SNAPSHOT_DIR").is_none() {
+            let config = ApiConfig::from_workspace(FsPath::new(env!("CARGO_MANIFEST_DIR")));
+            assert_eq!(config.generation_snapshot_dir, default);
+            assert!(!config.generation_snapshot, "off in tests and by default");
+        }
+    }
+
+    /// 2.66.5-b2.1 (cœur OIRAN-POLARIS #14 7607368920 §2, 7607932222 §3) — un
+    /// segment arrivé APRÈS l'instantané : l'instantané reste installable (un
+    /// segment ajouté ne l'invalide pas), mais la génération installée est en
+    /// retard ; l'import continu doit publier ce segment comme d'habitude.
+    /// Vraie chaîne : 1er démarrage avec le N2 (génération G1, instantané
+    /// écrit) ; redémarrage sur la même racine → instantané installé (G1, 0
+    /// préchauffage) ; puis le N4 arrive → `pending_segments` revient à 0 et
+    /// `/sessions/filter` sert une génération plus récente que G1.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_segment_added_after_the_snapshot_is_published_2_66_5_b2_1() {
+        use live_probe::{ContinuousImportConfig, CONTINUOUS_CAPTURE_ID};
+        use std::io::Write as _;
+        use std::sync::atomic::Ordering;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let label = "snapshot-segment-2-66-5-b2-1";
+        let base = AutoRemoveDir::new(temporary_directory(label));
+        let capture_root = base.as_pathbuf().join("captures");
+        let snapshot_dir = base.as_pathbuf().join("api-snapshot");
+        let source = base.as_pathbuf().join("source");
+        fs::create_dir_all(&capture_root).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        let copy_plane = |plane: &str| {
+            fs::create_dir_all(source.join(plane)).unwrap();
+            fs::write(
+                source.join(format!("{plane}/segment-0001.pcapng")),
+                redate_pcapng_to_now(
+                    &fs::read(workspace.join(format!("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/{plane}.pcapng")))
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+            let lower = plane.to_ascii_lowercase();
+            let mut closures = fs::OpenOptions::new().create(true).append(true).open(source.join("capture-rotation.jsonl")).unwrap();
+            writeln!(
+                closures,
+                r#"{{"timestamp":"2026-11-06T00:00:00Z","interface":"br-oiran-{lower}","plane":"{lower}","exit_code":0,"packets_captured":0,"packets_dropped":0}}"#
+            )
+            .unwrap();
+        };
+        let config = || {
+            let mut config = test_config(workspace, label);
+            config.reference_dataset_enabled = false;
+            config.capture_root = capture_root.clone();
+            config.continuous_import_enabled = true;
+            config.generation_snapshot = true;
+            config.generation_snapshot_dir = snapshot_dir.clone();
+            config
+        };
+        let import = || ContinuousImportConfig {
+            scan_interval: std::time::Duration::from_millis(200),
+            stable_age: std::time::Duration::from_millis(200),
+            max_owned_bytes: 128 * 1024 * 1024,
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segments: 8,
+            ..ContinuousImportConfig::bounded(source.clone())
+        };
+        let generation_of = |state: &AppState| {
+            state.inner.generation_slot.read().unwrap().as_ref().map(|generation| generation.generation)
+        };
+        let settled = |state: &AppState| {
+            state
+                .inner
+                .capture_manager
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| job.metrics.segments_ingested >= 1 && job.metrics.pending_segments == 0)
+        };
+        let manager = || {
+            CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, capture_root.join(".oiran-pseudonym.key"))
+                .unwrap()
+        };
+
+        // 1er démarrage : N2 publié, génération G1, instantané écrit.
+        copy_plane("N2");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let first = AppState::load_with_capture_manager(config(), manager()).unwrap();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&first));
+        first.inner.capture_manager.start_continuous_import(import()).unwrap();
+        let waiting = first.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| {
+                settled(&waiting)
+                    && generation_of(&waiting).is_some()
+                    && waiting.inner.snapshot_writes.load(Ordering::SeqCst) >= 1
+            })
+        })
+        .await
+        .unwrap();
+        first.inner.capture_manager.stop(CONTINUOUS_CAPTURE_ID, "operator").ok();
+        let g1 = generation_of(&first).unwrap();
+        assert_eq!(
+            generation_snapshot::written_generation(&generation_snapshot::path(&snapshot_dir)),
+            Some(g1),
+            "the snapshot carries G1"
+        );
+
+        // Redémarrage : l'instantané est installé, sans préchauffage.
+        let second = AppState::load_with_capture_manager(config(), manager()).unwrap();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&second));
+        assert_eq!(generation_of(&second), Some(g1), "the snapshot is installed at startup");
+        assert_eq!(second.inner.prewarm_runs.load(Ordering::SeqCst), 0, "no startup prewarm");
+
+        // Le N4 arrive après l'instantané : publié normalement.
+        copy_plane("N4");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        second.inner.capture_manager.start_continuous_import(import()).unwrap();
+        let waiting = second.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| settled(&waiting) && generation_of(&waiting).is_some_and(|generation| generation > g1))
+        })
+        .await
+        .unwrap();
+        let (status, body) = post_sessions_filter(&second, json!({"limit": 10}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["meta"]["generation"].as_u64().is_some_and(|generation| generation > g1), "{}", body["meta"]);
+        second.inner.capture_manager.stop(CONTINUOUS_CAPTURE_ID, "operator").ok();
+    }
+
+    /// 2.66.5-b2.1 (cœur OIRAN-POLARIS #14 7607932222 §4, mesure locale) — la
+    /// plus grosse fixture du dépôt (`n6-app-mix`, ses 4 plans N2/N3/N4/N6)
+    /// passée par l'import continu RÉEL, pour qu'elle entre dans la génération
+    /// servie et dans l'instantané. Imprime `B2_MEASURE` : taille du fichier,
+    /// pic VmHWM de l'écriture et du rechargement (`/proc/self/clear_refs` = 5
+    /// avant chacun), taille estimée de l'index des filtres que le
+    /// rechargement copie dans l'index de travail. À lancer seul :
+    /// `cargo test -p oiran-api --lib snapshot_size_and_peaks_ -- --nocapture --test-threads=1`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_size_and_peaks_on_the_largest_fixture_2_66_5_b2_1() {
+        use live_probe::{ContinuousImportConfig, CONTINUOUS_CAPTURE_ID};
+        use std::io::Write as _;
+        use std::sync::atomic::Ordering;
+        fn status_kb(name: &str) -> u64 {
+            fs::read_to_string("/proc/self/status").unwrap_or_default().lines()
+                .find_map(|line| line.strip_prefix(name))
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(|value| value.parse().ok()).unwrap_or(0)
+        }
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic/n6-app-mix");
+        let label = "snapshot-measure-2-66-5-b2-1";
+        let base = AutoRemoveDir::new(temporary_directory(label));
+        let capture_root = base.as_pathbuf().join("captures");
+        let snapshot_dir = base.as_pathbuf().join("api-snapshot");
+        let source = base.as_pathbuf().join("source");
+        fs::create_dir_all(&capture_root).unwrap();
+        let mut source_bytes = 0usize;
+        for plane in ["N2", "N3", "N4", "N6"] {
+            let hex: String = fs::read_to_string(fixture.join(format!("{plane}.pcap.hex"))).unwrap().split_whitespace().collect();
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2)
+                .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap()).collect();
+            source_bytes += bytes.len();
+            fs::create_dir_all(source.join(plane)).unwrap();
+            fs::write(source.join(format!("{plane}/segment-0001.pcap")), bytes).unwrap();
+            let lower = plane.to_ascii_lowercase();
+            let mut closures = fs::OpenOptions::new().create(true).append(true).open(source.join("capture-rotation.jsonl")).unwrap();
+            writeln!(
+                closures,
+                r#"{{"timestamp":"2026-11-06T00:00:00Z","interface":"br-oiran-{lower}","plane":"{lower}","exit_code":0,"packets_captured":0,"packets_dropped":0}}"#
+            )
+            .unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let config = || {
+            let mut config = test_config(workspace, label);
+            config.reference_dataset_enabled = false;
+            config.capture_root = capture_root.clone();
+            config.continuous_import_enabled = true;
+            config.generation_snapshot = true;
+            config.generation_snapshot_dir = snapshot_dir.clone();
+            config
+        };
+        let manager = || {
+            CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, capture_root.join(".oiran-pseudonym.key"))
+                .unwrap()
+        };
+        let first = AppState::load_with_capture_manager(config(), manager()).unwrap();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&first));
+        first
+            .inner
+            .capture_manager
+            .start_continuous_import(ContinuousImportConfig {
+                scan_interval: std::time::Duration::from_millis(200),
+                stable_age: std::time::Duration::from_millis(200),
+                max_owned_bytes: 128 * 1024 * 1024,
+                max_segment_bytes: 64 * 1024 * 1024,
+                max_segments: 8,
+                ..ContinuousImportConfig::bounded(source.clone())
+            })
+            .unwrap();
+        let waiting = first.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| {
+                waiting.inner.capture_manager.get(CONTINUOUS_CAPTURE_ID).is_some_and(|job| {
+                    job.metrics.segments_ingested >= 4 && job.metrics.pending_segments == 0
+                }) && waiting.inner.snapshot_writes.load(Ordering::SeqCst) >= 1
+            })
+        })
+        .await
+        .unwrap();
+        first.inner.capture_manager.stop(CONTINUOUS_CAPTURE_ID, "operator").ok();
+        let generation = first.inner.generation_slot.read().unwrap().clone().expect("a generation");
+        let file = generation_snapshot::path(&snapshot_dir);
+        // Écriture : pic du processus remis à zéro, écriture synchrone.
+        fs::remove_file(&file).ok();
+        let write_before = status_kb("VmRSS:");
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let started = std::time::Instant::now();
+        let written = tokio::task::block_in_place(|| generation_snapshot::write(&first)).unwrap();
+        let write_ms = started.elapsed().as_millis();
+        let write_peak = status_kb("VmHWM:");
+        let file_bytes = fs::metadata(&file).unwrap().len();
+        assert_eq!(written, Some(file_bytes));
+        // Rechargement : nouvel état sur la même racine.
+        let second = AppState::load_with_capture_manager(config(), manager()).unwrap();
+        let reload_before = status_kb("VmRSS:");
+        fs::write("/proc/self/clear_refs", "5").unwrap();
+        let started = std::time::Instant::now();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&second));
+        let reload_ms = started.elapsed().as_millis();
+        let reload_peak = status_kb("VmHWM:");
+        let reload_after = status_kb("VmRSS:");
+        assert_eq!(
+            second.inner.generation_slot.read().unwrap().as_ref().map(|g| g.generation),
+            Some(generation.generation),
+            "the snapshot is installed"
+        );
+        println!(
+            "B2_MEASURE fixture=n6-app-mix source_pcap_bytes={source_bytes} sessions={} snapshot_file_bytes={file_bytes} \
+             write_ms={write_ms} write_vmrss_before_kb={write_before} write_vmhwm_kb={write_peak} write_delta_kb={} \
+             reload_ms={reload_ms} reload_vmrss_before_kb={reload_before} reload_vmhwm_kb={reload_peak} reload_delta_kb={} \
+             reload_retained_kb={} filter_index_estimated_bytes={} generation_bytes_estimate={}",
+            generation.session_count,
+            write_peak.saturating_sub(write_before),
+            reload_peak.saturating_sub(reload_before),
+            reload_after.saturating_sub(reload_before),
+            generation.filter_index.estimated_bytes(),
+            generation.bytes_estimate,
+        );
     }
 
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.
@@ -34606,8 +34886,13 @@ mod tests {
     fn snapshot_config_2_66_5(capture_root: &FsPath) -> ApiConfig {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let mut config = test_config(workspace, "snapshot-2-66-5");
-        config.capture_root = capture_root.to_path_buf();
+        // 2.66.5-b2.1 — `capture_root` est la base du test : la racine de
+        // capture et le répertoire de l'instantané y sont deux arbres
+        // séparés, l'instantané n'est jamais sous la racine de capture.
+        config.capture_root = capture_root.join("captures");
+        fs::create_dir_all(&config.capture_root).unwrap();
         config.generation_snapshot = true;
+        config.generation_snapshot_dir = capture_root.join("api-snapshot");
         config.continuous_import_enabled = false;
         config
     }
@@ -34627,7 +34912,7 @@ mod tests {
         tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&state));
         assert!(state.inner.generation_slot.read().unwrap().is_some(), "prewarm must swap a generation");
         tokio::task::block_in_place(|| generation_snapshot::write(&state).unwrap());
-        assert!(generation_snapshot::path(&state.inner.filter_generation_root).is_file());
+        assert!(generation_snapshot::path(&state.inner.generation_snapshot_dir).is_file());
         // L'écriture de fond lancée par la bascule doit être finie avant que
         // le test touche au fichier (sinon elle peut remplacer un fichier en
         // cours de réécriture par le test, qu'elle lit comme illisible).
@@ -34723,6 +35008,15 @@ mod tests {
             )
         };
         assert_eq!(builds(&second), (0, 0), "the snapshot replaces the startup prewarm");
+        // 2.66.5-b2.1 (cœur #14 7607932222 §1) — l'instantané est écrit hors de
+        // la racine de capture.
+        let written = generation_snapshot::path(&second.inner.generation_snapshot_dir);
+        assert!(written.is_file(), "{written:?}");
+        assert!(
+            !written.starts_with(&second.inner.filter_generation_root),
+            "{written:?} under the capture root {:?}",
+            second.inner.filter_generation_root
+        );
         assert!(!second.inner.cold_window_open.load(std::sync::atomic::Ordering::SeqCst));
         let after = served_answers_2_66_5(&second).await;
         assert_eq!(after, before);
@@ -34743,7 +35037,7 @@ mod tests {
         for (reason, edit) in cases {
             let root = snapshot_capture_root_2_66_5(reason);
             let first = snapshot_written_state_2_66_5(root.as_pathbuf().as_path());
-            rewrite_snapshot_header_2_66_5(&generation_snapshot::path(&first.inner.filter_generation_root), edit);
+            rewrite_snapshot_header_2_66_5(&generation_snapshot::path(&first.inner.generation_snapshot_dir), edit);
             let second = AppState::load(snapshot_config_2_66_5(root.as_pathbuf().as_path())).unwrap();
             assert_eq!(generation_snapshot::install_locked(&second), Err(reason));
             tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&second));
@@ -34751,7 +35045,7 @@ mod tests {
         }
         let root = snapshot_capture_root_2_66_5("corrupt");
         let first = snapshot_written_state_2_66_5(root.as_pathbuf().as_path());
-        fs::write(generation_snapshot::path(&first.inner.filter_generation_root), b"not a snapshot").unwrap();
+        fs::write(generation_snapshot::path(&first.inner.generation_snapshot_dir), b"not a snapshot").unwrap();
         let second = AppState::load(snapshot_config_2_66_5(root.as_pathbuf().as_path())).unwrap();
         assert_eq!(generation_snapshot::install_locked(&second), Err("header_unreadable"));
         tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&second));
@@ -34765,7 +35059,7 @@ mod tests {
     async fn an_older_generation_never_replaces_a_newer_snapshot_2_66_5() {
         let root = snapshot_capture_root_2_66_5("older");
         let state = snapshot_written_state_2_66_5(root.as_pathbuf().as_path());
-        let file = generation_snapshot::path(&state.inner.filter_generation_root);
+        let file = generation_snapshot::path(&state.inner.generation_snapshot_dir);
         let current = state.inner.generation_slot.read().unwrap().clone().unwrap();
         let written = generation_snapshot::written_generation(&file).unwrap();
         assert_eq!(written, current.generation);
@@ -34782,13 +35076,13 @@ mod tests {
             session_count: current.session_count,
         };
         assert_eq!(
-            generation_snapshot::write_generation(&state.inner.filter_generation_root, &older, None, None, None, BTreeMap::new()),
+            generation_snapshot::write_generation(&state.inner.generation_snapshot_dir, &older, None, None, None, BTreeMap::new()),
             Ok(None)
         );
         assert_eq!(generation_snapshot::written_generation(&file), Some(written));
-        let orphan = state.inner.filter_generation_root.join(".sessions-generation-snapshot.tmp-1-2-3");
+        let orphan = state.inner.generation_snapshot_dir.join(".sessions-generation-snapshot.tmp-1-2-3");
         fs::write(&orphan, b"interrupted").unwrap();
-        assert_eq!(generation_snapshot::remove_orphan_temporaries(&state.inner.filter_generation_root), 1);
+        assert_eq!(generation_snapshot::remove_orphan_temporaries(&state.inner.generation_snapshot_dir), 1);
         assert!(!orphan.exists());
         assert!(file.is_file(), "the snapshot itself is never an orphan");
     }
