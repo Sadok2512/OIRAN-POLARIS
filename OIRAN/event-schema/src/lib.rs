@@ -54,6 +54,9 @@ pub enum Protocol {
     /// `n6_traffic`) : un event par flux, catégories seulement, jamais de
     /// nom de domaine.
     TrafficFlow,
+    /// 1.20.0 (oiran-api 2.67.12, lot X2-1, cœur OIRAN-POLARIS #14
+    /// 7626289512) — X2AP (TS 36.423), eNB ↔ eNB, `decoder-x2ap`.
+    X2ap,
     Unknown,
 }
 impl Protocol {
@@ -76,6 +79,7 @@ impl Protocol {
             Self::Rtp => "RTP",
             Self::Rtcp => "RTCP",
             Self::TrafficFlow => "N6-FLOW",
+            Self::X2ap => "X2AP",
             Self::Unknown => "UNKNOWN",
         }
     }
@@ -280,6 +284,10 @@ pub fn is_withheld_key_material(decoder: &str, ie_id: u16) -> bool {
     match (decoder, ie_id) {
         ("decoder-s1ap", 73) => true,
         ("decoder-ngap", 94) => true,
+        // 1.20.0 (lot X2-1) — X2AP IE 14 `UE-ContextInformation` : porte
+        // `AS-SecurityInformation` (KeNB*, clé dérivée). Seul son premier
+        // champ, `mME-UE-S1AP-ID`, est lu par `decoder-x2ap`.
+        ("decoder-x2ap", 14) => true,
         // 1.19.0 (Analyzer 2.58.3, Sadok OIRAN-POLARIS #14 7464719033 §2 ;
         // CLAUDE2 7457869049) — RAND (1447) et AUTN (1449) retenus aussi :
         // plus aucune empreinte d'un vecteur d'authentification sur disque.

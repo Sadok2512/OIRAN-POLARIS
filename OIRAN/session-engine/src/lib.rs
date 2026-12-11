@@ -781,6 +781,75 @@ fn attach_mme_only_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventR
     }
 }
 
+/// 0.5.55 (Analyzer 2.67.12, lot X2-1, cœur OIRAN-POLARIS #14 7626289512) —
+/// rattache les messages X2AP d'un handover X2 au contexte LTE de l'UE.
+/// - Le `HandoverRequest` porte, dans `UE-ContextInformation`, le
+///   `mME-UE-S1AP-ID` de l'UE (`x2_mme_ue_s1ap_id`, même forme que l'IE 0
+///   S1AP). Il rejoint le contexte LTE UNIQUE (avec `enb`) de ce `mme` ; si
+///   ce contexte est dans la même capture, il doit avoir des events avant le
+///   `HandoverRequest` et aucune libération S1 (`UEContextRelease*`) avant
+///   lui. Entre deux captures, l'ordre canonique ne s'applique pas : seule
+///   l'unicité du `mme` est vérifiée (comme le rattachement S11 par TEID).
+/// - Les messages suivants rejoignent le même contexte par la paire Old /
+///   New eNB UE X2AP ID dans la MÊME association X2 (capture et paire
+///   d'adresses), en ordre canonique `(capture_id, seq)` : la paire est
+///   ouverte par ce `HandoverRequest`, le New ID est fixé au premier message
+///   qui le porte, et la paire est fermée par `UEContextRelease`,
+///   `HandoverCancel` ou `HandoverPreparationFailure`.
+/// - Jamais par l'ID X2AP seul : un ID réutilisé par un autre UE n'est
+///   rattaché qu'à travers son propre `HandoverRequest`.
+fn attach_x2_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventRecord]) {
+    type Association = (String, String, String);
+    let association = |event: &EventRecord| -> Association {
+        let (a, b) = (event.source_address.as_str(), event.destination_address.as_str());
+        (event.capture_id.clone(), a.min(b).to_owned(), a.max(b).to_owned())
+    };
+    let mut open: BTreeMap<(Association, String), (usize, Option<String>)> = BTreeMap::new();
+    for event in lte.iter().copied().filter(|event| protocol_is(event, "X2AP") && event.interface == "X2") {
+        let Some(old) = event.first_identifier("old_enb_ue_x2ap_id") else { continue };
+        let key = (association(event), old.to_owned());
+        let owner = if event.message_name == "HandoverRequest" {
+            open.remove(&key);
+            let Some(mme) = event.first_identifier("x2_mme_ue_s1ap_id") else { continue };
+            let at = canonical_sort_key(event);
+            let owners: Vec<usize> = contexts
+                .iter()
+                .enumerate()
+                .filter(|(_, context)| {
+                    context.enb.is_some()
+                        && context.mme.as_deref() == Some(mme)
+                        && (context.capture_id != event.capture_id
+                            || (context.s1_events.iter().any(|known| canonical_sort_key(*known) < at)
+                                && !context.s1_events.iter().any(|known| {
+                                    matches!(known.message_name.as_str(), "UEContextReleaseComplete" | "UEContextReleaseCommand")
+                                        && canonical_sort_key(*known) < at
+                                })))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let [owner] = owners[..] else { continue };
+            open.insert(key.clone(), (owner, None));
+            owner
+        } else {
+            let Some((owner, known_new)) = open.get_mut(&key) else { continue };
+            match (known_new.as_deref(), event.first_identifier("new_enb_ue_x2ap_id")) {
+                (Some(known), Some(new)) if known != new => continue,
+                (None, Some(new)) => *known_new = Some(new.to_owned()),
+                _ => {}
+            }
+            *owner
+        };
+        let context = &mut contexts[owner];
+        if !context.s1_events.iter().any(|known| known.event_id == event.event_id) {
+            context.s1_events.push(event);
+            context.s1_events.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+        }
+        if matches!(event.message_name.as_str(), "UEContextRelease" | "HandoverCancel" | "HandoverPreparationFailure") {
+            open.remove(&key);
+        }
+    }
+}
+
 fn normalized_lte_teid(value: &str) -> Option<String> {
     let raw = value
         .trim()
@@ -853,9 +922,13 @@ pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
             matches!(
                 event.interface.as_str(),
                 "S1-MME" | "S11" | "S1-U" | "S5-C" | "S5-U" | "Sxab" | "S6a"
+                    // 0.5.55 (Analyzer 2.67.12, lot X2-1) — X2-C.
+                    | "X2"
             )
                 && protocol_is_any(event, &[
                     "S1AP", "NAS-EPS-MM", "NAS-EPS-SM", "GTPv2-C",
+                    // 0.5.55 — X2AP, rattaché par `attach_x2_events`.
+                    "X2AP",
                     "GTP-U", "PFCP", "DIAMETER",
                     // 0.5.49 (Analyzer 2.67.2, Ordre 11) — les flux
                     // utilisateur LTE (S1-U), rattachés par leur `teid`.
@@ -989,6 +1062,9 @@ pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
     // TEID E-RAB des deux côtés du handover soient ceux d'une seule session.
     let mut lte_contexts = merge_lte_handover_contexts(lte_contexts, &lte);
     attach_mme_only_events(&mut lte_contexts, &lte);
+    // 0.5.55 (Analyzer 2.67.12, lot X2-1) — les messages X2AP du handover X2,
+    // après la fusion source + cible (2.66.6) : voir `attach_x2_events`.
+    attach_x2_events(&mut lte_contexts, &lte);
 
     // An S11 event crosses capture provenance when its bearer TEID set
     // uniquely matches one S1 context's E-RAB TEIDs inside the cross-plane
@@ -2332,6 +2408,11 @@ fn compact_publication_event(event: &mut EventRecord) {
         // 0.5.45 (Analyzer 2.66.6) — l'IE 88 d'un PathSwitchRequest (decoder-s1ap
         // 0.7.1) : la continuité X2 la lit après la compaction.
         "source_mme_ue_s1ap_id",
+        // 0.5.55 (Analyzer 2.67.12, lot X2-1) — les clés du rattachement X2
+        // (`attach_x2_events`), lues après la compaction.
+        "old_enb_ue_x2ap_id",
+        "new_enb_ue_x2ap_id",
+        "x2_mme_ue_s1ap_id",
         "erab_teid",
         "f_teid",
         "bearer_f_teid",
@@ -2609,6 +2690,10 @@ fn publication_semantic_key(event: &EventRecord) -> String {
     // Reject, ou deux flux N6 d'un UE, ne partagent plus un représentant.
     let preserve_occurrence = protocol_is(event, "NGAP")
         || protocol_is_any(event, &["NAS-5GMM", "NAS-5GSM", "NAS-EPS-MM", "NAS-EPS-SM", "S1AP", "N6-FLOW"])
+        // 0.5.55 (Analyzer 2.67.12, lot X2-1) — X2AP : procédures du handover
+        // X2, Old/New eNB UE X2AP ID réutilisés d'un UE à l'autre ; chaque
+        // occurrence est préservée.
+        || protocol_is(event, "X2AP")
         // 0.5.47 (Analyzer 2.66.6-c, audit DEV 7612774557) — TOUT message
         // GTPv2-C hors Echo est une procédure : ModifyBearerResponse,
         // DeleteSessionRequest et DeleteSessionResponse ne portent pas de

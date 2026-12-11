@@ -383,6 +383,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "decoder-x2ap"
+version = "0.1.0"
+dependencies = [
+ "event-schema",
+ "plugin-runtime",
+]
+
+[[package]]
 name = "disk-safety"
 version = "0.2.0"
 dependencies = [
@@ -408,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "event-schema"
-version = "1.19.0"
+version = "1.20.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -602,7 +610,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "live-probe"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "callflow-renderer",
  "callflow-schema",
@@ -702,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.11"
+version = "2.67.12"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -749,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.18.7"
+version = "0.19.0"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",
@@ -762,6 +770,7 @@ dependencies = [
  "decoder-s1ap",
  "decoder-sbi",
  "decoder-sip",
+ "decoder-x2ap",
  "event-schema",
  "plugin-runtime",
  "serde",
@@ -913,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "session-engine"
-version = "0.5.54"
+version = "0.5.55"
 dependencies = [
  "event-schema",
  "libc",

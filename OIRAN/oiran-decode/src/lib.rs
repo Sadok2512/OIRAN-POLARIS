@@ -17,6 +17,7 @@ use decoder_rtp::RtpFlowAggregator;
 pub use decoder_rtp::epoch_boundary::{BoundaryCounters, EpochBoundaries};
 pub use decoder_rtp::SdpTable;
 use decoder_s1ap::S1apDecoder;
+use decoder_x2ap::X2apDecoder;
 use decoder_sbi::{decode_connections, decode_connections_with_carry, SbiDecodeReport};
 pub use decoder_sbi::{SbiCarryContext, SbiCarryMetrics, DEFAULT_HPACK_CARRY_MAX_CONNECTIONS};
 use decoder_sip::{SipDecoder, SIP_DEFAULT_PORT};
@@ -148,6 +149,9 @@ fn sctp_route(interface: &str, ppid: u32) -> Option<&'static str> {
         // tomberait sur un payload invalide si on relâchait le gate.
         // Idem N2 (PPID 60 strict NGAP).
         ("S1-MME", 18) => Some("S1-MME"),
+        // 0.19.0 (oiran-api 2.67.12, lot X2-1, cœur OIRAN-POLARIS #14
+        // 7626289512) — X2-C : X2AP, PPID 27 strict (TS 36.422 §7).
+        ("X2", 27) => Some("X2"),
         ("S6a", _) => Some("S6a"),
         _ => None,
     }
@@ -610,6 +614,7 @@ where
     // leaves the owning stack frame; this borrow carries only a reference.
     let ngap = NgapDecoder;
     let s1ap = S1apDecoder;
+    let x2ap = X2apDecoder;
     let diameter = DiameterDecoder;
     let mut event_count = 0usize;
     let mut transport_errors = 0usize;
@@ -800,6 +805,7 @@ where
                     };
                     let decoded = match interface {
                         "S1-MME" => s1ap.decode(&input).events,
+                        "X2" => x2ap.decode(&input).events,
                         "S6a" => diameter.decode(&input).events,
                         _ => ngap.decode(&input).events,
                     };
@@ -1286,9 +1292,11 @@ fn validate_config(config: &DecodeConfig) -> Result<(), String> {
             | "IMS"
             // 2.21.107 : plan N6, décodé par la route IMS (SIP/RTP).
             | "N6"
+            // 0.19.0 (lot X2-1) : X2-C, X2AP.
+            | "X2"
     ) {
         return Err(
-            "interface must be N2, N3, N4, N6, SBI, S1-MME, S1-U, S11, S5-C, S5-U, S6a, Sxab or IMS"
+            "interface must be N2, N3, N4, N6, SBI, S1-MME, S1-U, S11, S5-C, S5-U, S6a, Sxab, IMS or X2"
                 .into(),
         );
     }
@@ -1928,6 +1936,15 @@ pub fn infer_sctp_network_function_with_payload(
     destination_port: u16,
     payload: Option<&[u8]>,
 ) {
+    // 0.19.0 (lot X2-1) — X2-C relie deux eNB (port 36422 des deux côtés).
+    if interface == "X2" {
+        for endpoint in [source, destination] {
+            if endpoint.network_function.is_none() {
+                endpoint.network_function = Some("eNB".into());
+            }
+        }
+        return;
+    }
     let (server_port, server_nf, peer_nf): (u16, &str, &str) = match interface {
         "S1-MME" => (36412, "MME", "eNB"),
         "N2" => (38412, "AMF", "gNB"),

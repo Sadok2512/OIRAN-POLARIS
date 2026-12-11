@@ -61,6 +61,11 @@ pub enum ProcedureKind {
     /// 2.66.6 — et X2 : PathSwitchRequest ouvre, son Acknowledge réussit, sa
     /// Failure échoue.
     HandoverLte,
+    /// 2.67.12 (lot X2-1, cœur OIRAN-POLARIS #14 7626289512) — préparation
+    /// du handover X2 (TS 36.423 V17.4.0 §8.2.1) : le `HandoverRequest` X2AP
+    /// ouvre, son `HandoverRequestAcknowledge` réussit, la
+    /// `HandoverPreparationFailure` échoue.
+    HandoverX2Preparation,
     /// 2.59.0 (NR-010) — handover N2 (comme S1) et Xn (PathSwitchRequest,
     /// fermé par son Acknowledge ou sa Failure).
     HandoverNr,
@@ -103,7 +108,7 @@ pub enum ProcedureKind {
 impl ProcedureKind {
     /// 2.64.0 — toutes les procédures du registre, dans l'ordre de
     /// `GET /sessions/available_procedures`.
-    pub(crate) const ALL: [ProcedureKind; 26] = [
+    pub(crate) const ALL: [ProcedureKind; 27] = [
         ProcedureKind::Registration { initial: true },
         ProcedureKind::Registration { initial: false },
         ProcedureKind::ServiceRequest,
@@ -125,6 +130,7 @@ impl ProcedureKind {
         ProcedureKind::AuthenticationLte,
         ProcedureKind::CreateSession,
         ProcedureKind::HandoverLte,
+        ProcedureKind::HandoverX2Preparation,
         ProcedureKind::Detach,
         ProcedureKind::PfcpEstablishment,
         ProcedureKind::PfcpModification,
@@ -153,6 +159,7 @@ impl ProcedureKind {
             ProcedureKind::AuthenticationLte => "authentication-lte",
             ProcedureKind::CreateSession => "create-session",
             ProcedureKind::HandoverLte => "handover-lte",
+            ProcedureKind::HandoverX2Preparation => "handover-x2-preparation",
             ProcedureKind::HandoverNr => "handover-nr",
             ProcedureKind::Deregistration => "deregistration",
             ProcedureKind::Detach => "detach",
@@ -1092,6 +1099,8 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     let mut modify_indication_open: BTreeMap<String, usize> = BTreeMap::new();
     // 2.67.5 (lot Paging) — Paging ouvert, réglé par l'InitialUEMessage suivant.
     let mut paging_open: Option<usize> = None;
+    // 2.67.12 (lot X2-1) — préparation X2 ouverte.
+    let mut x2_preparation_open: Option<usize> = None;
     // 2.67.6 (lot NGAP-3) — procédures du contexte UE ouvertes, par type.
     let mut ue_context_open: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut lte_established: u64 = 0;
@@ -1336,6 +1345,27 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 if let Some(attempt) = take_open(&mut create_session_open, &sequence, false, |_| true) {
                     close(&mut ledger, attempt, gtpv2_outcome(event), at, "create-session-response");
                 }
+            }
+        }
+        // --- X2AP (2.67.12, lot X2-1) ----------------------------------
+        // Préparation du handover X2 : la requête
+        // X2AP ouvre, l'Acknowledge réussit, la Preparation Failure échoue.
+        if protocol == "X2AP" {
+            match event.message_name.as_str() {
+                "HandoverRequest" => {
+                    x2_preparation_open = Some(open(&mut ledger, ProcedureKind::HandoverX2Preparation, at));
+                }
+                "HandoverRequestAcknowledge" | "HandoverPreparationFailure" => {
+                    if let Some(attempt) = x2_preparation_open.take() {
+                        let (outcome, label) = if event.message_name == "HandoverRequestAcknowledge" {
+                            (Outcome::Success, "x2-handover-ack")
+                        } else {
+                            (Outcome::Failure, "x2-handover-preparation-failure")
+                        };
+                        close_attempt(&mut ledger, attempt, outcome, at, label);
+                    }
+                }
+                _ => {}
             }
         }
         // --- NGAP -------------------------------------------------------

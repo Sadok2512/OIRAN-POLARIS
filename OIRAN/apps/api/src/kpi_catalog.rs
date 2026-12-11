@@ -145,6 +145,8 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("LTE-011", "LTE_ATTACH_T", "Temps d'Attach", "Attach Request → Attach Complete (ms)", "Σ (Attach Complete − Attach Request)", Some("Attach réussis"), KPI_LTE, Computed("kpi.attach.setup_ms"), Some("Attach Request → S1AP InitialContextSetupResponse (l'Attach Complete part chiffré)")),
             kpi("LTE-012", "LTE_UE_CTX_RELEASE_BY_CAUSE", "Libérations par cause", "Libérations contexte UE S1AP par classe et cause", "E-RAB libérés par (classe, cause)", None, REL_LTE, Computed("kpi.release.lte.by_cause"), Some("bearers libérés (poids) ; seules les libérations d'au moins un bearer établi sont vues")),
             kpi("LTE-013", "LTE_DATA_DROP_RATE", "Data Drop Rate LTE", "E-RAB par défaut (data) libérés en classe anormale / (normales + anormales)", "E-RAB libérés en classe anormale (radio + réseau)", Some("E-RAB libérés en classe normale ou anormale"), KPI_LTE, Computed("kpi.release.lte.drop_ratio"), Some("tous les E-RAB : le QCI publié (decoder-s1ap 0.3.4) sert l'exclusion IMS de GLB_DATA_DROP_RATE ; E-RAB par défaut non distingué ; même calcul que LTE_ERAB_DR")),
+            // 2.67.12 (lot X2-1, cœur OIRAN-POLARIS #14 7626289512).
+            kpi("LTE-014", "LTE_X2_HO_PREP_SR", "Taux de préparation handover X2", "HandoverRequestAcknowledge / HandoverRequest X2AP fermés", "HandoverRequest X2AP fermés par un HandoverRequestAcknowledge", Some("HandoverRequest X2AP fermés (Acknowledge ou HandoverPreparationFailure)"), "TS 36.423 V17.4.0 §8.2.1", Computed("kpi.handover.x2.preparation_ratio"), Some("vu sur X2-C dans la session LTE de l'UE ; une requête sans réponse reste en attente, hors du taux")),
         ],
     },
     Section {
@@ -380,7 +382,8 @@ mod tests {
             [
                 ("PLT", 13),
                 ("GLB", 8),
-                ("LTE", 13),
+                // 2.67.12 (lot X2-1) — 13 → 14 : LTE-014.
+                ("LTE", 14),
                 // 2.67.4 (lot NGAP-2) — 16 → 18 : NR-017, NR-018.
                 // 2.67.5 (lot Paging) — 18 → 19 : NR-019.
                 // 2.67.6 (lot NGAP-3) — 19 → 22 : NR-020 à NR-022.
@@ -422,7 +425,8 @@ mod tests {
         // 2.67.6 (lot NGAP-3) — 88 → 91 : NR-020 à NR-022.
         // 2.67.8 — 91 → 92 : NR-023.
         // 2.67.11 (KPI du lot 6) — 92 → 96 : NR-024 à NR-027.
-        assert_eq!(counts["computed"], 96);
+        // 2.67.12 (lot X2-1) — 96 → 97 : LTE-014.
+        assert_eq!(counts["computed"], 97);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);
         assert_eq!(counts["not_computed"], 4);

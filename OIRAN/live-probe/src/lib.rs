@@ -16147,6 +16147,15 @@ pub fn import_interface_specs() -> Vec<CaptureInterface> {
         "POLARIS N6 Docker bridge",
         "udp port 5060",
     ));
+    // 0.9.4 (oiran-api 2.67.12, lot X2-1, cœur OIRAN-POLARIS #14
+    // 7626289512) — X2-C (X2AP sur SCTP, port 36422), en import seulement.
+    specs.push(spec(
+        "X2",
+        "br-oiran-x2",
+        "X2AP / SCTP",
+        "X2-C between eNBs",
+        "sctp port 36422",
+    ));
     specs
 }
 
@@ -16167,6 +16176,8 @@ fn canonical_interface_for_plane(plane: &str) -> Option<&'static str> {
         // 2.11.0 (devmat) : plane IMS — dumpcap écrit sous `.../ims/` ;
         // mode fantôme peut écrire sous `.../ims_vonr/` → accepté.
         "ims" | "ims_vonr" | "ims-vonr" => Some("IMS"),
+        // 0.9.4 (lot X2-1).
+        "x2" => Some("X2"),
         _ => None,
     }
 }

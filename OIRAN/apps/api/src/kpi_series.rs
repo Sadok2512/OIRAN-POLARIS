@@ -129,6 +129,8 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.sessions.distinct_ue",
     "kpi.sessions.rat_share",
     "kpi.handover.lte.success_ratio",
+    // 2.67.12 (lot X2-1, cœur OIRAN-POLARIS #14 7626289512).
+    "kpi.handover.x2.preparation_ratio",
     "kpi.handover.nr.success_ratio",
     "kpi.call.eps_fallback_ratio",
     "kpi.decode.success_ratio",
@@ -520,6 +522,13 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             None,
             &["HandoverRequired"],
         ),
+        "kpi.handover.x2.preparation_ratio" => ratio(
+            "HandoverRequest X2AP fermés par un HandoverRequestAcknowledge / fermés (Acknowledge ou HandoverPreparationFailure)",
+            "TS 36.423 V17.4.0 §8.2.1",
+            Some("vu sur X2-C, dans la session LTE de l'UE (rattachement 2.67.12) ; une requête sans réponse reste en attente, hors dénominateur"),
+            None,
+            &["HandoverRequest"],
+        ),
         "kpi.handover.nr.success_ratio" => ratio(
             "handovers N2 (HandoverRequired fermés par HandoverNotify / par Notify, HandoverPreparationFailure ou HandoverCancel) et Xn (PathSwitchRequest fermés par leur Acknowledge / par Acknowledge ou Failure)",
             "TS 38.413 §8.4 ; TS 28.552 (§ à confirmer au texte)",
@@ -885,6 +894,7 @@ fn selects(kpi: &str, kind: ProcedureKind) -> bool {
         "kpi.pfcp.modification.success_ratio" => kind == ProcedureKind::PfcpModification,
         "kpi.ims.registration.success_ratio" => kind == ProcedureKind::ImsRegistration,
         "kpi.handover.lte.success_ratio" => kind == ProcedureKind::HandoverLte,
+        "kpi.handover.x2.preparation_ratio" => kind == ProcedureKind::HandoverX2Preparation,
         "kpi.handover.nr.success_ratio" | "kpi.handover.nr.setup_ms" => kind == ProcedureKind::HandoverNr,
         _ => false,
     }

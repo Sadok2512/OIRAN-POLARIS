@@ -162,7 +162,7 @@ Un message non nommé est gardé sous un nom générique, par exemple `UnknownNG
 
 | Interface | Manque | Effet |
 |---|---|---|
-| X2AP (X2-C) | aucun décodeur | le handover X2 n'est vu que par le Path Switch S1AP |
+| X2AP (X2-C) | `decoder-x2ap` 0.1.0 (2.67.12, lot X2-1) : seul le handover X2 est nommé (codes 0, 1, 3, 4, 5) ; IE 14 retenue (KeNB*), seul son `mME-UE-S1AP-ID` est lu | les autres procédures (EN-DC, X2 Setup…) sortent `UnknownX2APProcedure` jusqu'aux lots X2-2 et X2-3 |
 | XnAP (Xn-C) | aucun décodeur | le handover Xn n'est vu que par le Path Switch NGAP |
 | Diameter Gx et Rx | non routés | pas de contrôle de politique ni de session IMS côté PCRF |
 | NGAP, procédures | Paging, NGReset, ErrorIndication, mises à jour de configuration | messages publiés sous un nom générique |

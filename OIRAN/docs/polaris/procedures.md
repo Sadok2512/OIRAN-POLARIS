@@ -276,6 +276,7 @@ Les écarts connus de ces règles sont au chapitre [10. Limites connues](limites
 - **Calcul :** ouverture : `HandoverRequired` côté source ; succès : `HandoverNotify` ; échec : `HandoverPreparationFailure` ou `HandoverCancel`.
 - **Exemple :** Required, Request, Acknowledge, Command, puis Notify : succès.
 - **Limites :** le handover X2 (`PathSwitchRequest` S1AP) n'est pas compté ; voir [10. Limites connues](limites.md#procedures).
+- **Préparation X2 (2.67.12, lot X2-1) :** sur X2-C, le `HandoverRequest` X2AP ouvre une tentative `handover-x2-preparation` ; son `HandoverRequestAcknowledge` la règle en succès, la `HandoverPreparationFailure` en échec (TS 36.423 V17.4.0 §8.2.1). KPI LTE-014.
 - **Référence 3GPP :** TS 36.413 §8.4.
 
 *Source : `build_ledger` (`procedure_kpis.rs:766`).*

@@ -393,7 +393,7 @@ pub(crate) fn normalized_event_from_json(v: &Value) -> Option<event_schema::Norm
         Protocol::Ngap, Protocol::S1ap, Protocol::Nas5gs, Protocol::Nas5gmm, Protocol::Nas5gsm,
         Protocol::NasEpsMm, Protocol::NasEpsSm, Protocol::Gtpv2c, Protocol::Diameter, Protocol::Pfcp,
         Protocol::Gtpu, Protocol::Sctp, Protocol::SbiHttp2, Protocol::Sip, Protocol::Rtp, Protocol::Rtcp,
-        Protocol::TrafficFlow, Protocol::Unknown,
+        Protocol::TrafficFlow, Protocol::X2ap, Protocol::Unknown,
     ]
     .into_iter()
     .find(|protocol| protocol.as_str() == protocol_text)?;

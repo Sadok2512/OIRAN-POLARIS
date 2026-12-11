@@ -304,6 +304,7 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 | [LTE-011](#lte-attach-t) | Temps d'Attach | calculé |
 | [LTE-012](#lte-ue-ctx-release-by-cause) | Libérations par cause | calculé |
 | [LTE-013](#lte-data-drop-rate) | Data Drop Rate LTE | calculé |
+| [LTE-014](#lte-x2-ho-prep-sr) | Taux de préparation handover X2 | calculé |
 
 <a id="lte-total-sessions"></a>
 ### 6.4.1 LTE-001 · Sessions LTE totales
@@ -447,6 +448,17 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 - **Référence 3GPP :** TS 32.425 (§ à confirmer au texte)
 
 *Source : `kpi_catalog.rs:147`*
+
+<a id="lte-x2-ho-prep-sr"></a>
+### 6.4.14 LTE-014 · Taux de préparation handover X2
+
+- **Définition :** HandoverRequestAcknowledge / HandoverRequest X2AP fermés
+- **Calcul :** Numérateur : HandoverRequest X2AP fermés par un HandoverRequestAcknowledge ; dénominateur : HandoverRequest X2AP fermés (Acknowledge ou HandoverPreparationFailure). État : **calculé**, code `LTE_X2_HO_PREP_SR`.
+- **Exemple :** une préparation acceptée et une refusée donnent 0,5, soit 50 %.
+- **Limites :** vu sur X2-C dans la session LTE de l'UE (rattachement par le `mME-UE-S1AP-ID` du HandoverRequest, puis la paire Old/New eNB UE X2AP ID) ; une requête sans réponse reste en attente, hors du taux.
+- **Référence 3GPP :** TS 36.423 V17.4.0 §8.2.1
+
+*Source : `kpi_catalog.rs:149`*
 
 ## 6.5 NR — NR
 
