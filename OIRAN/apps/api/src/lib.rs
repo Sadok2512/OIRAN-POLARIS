@@ -35243,6 +35243,55 @@ mod tests {
         assert!(state.inner.identity_hydration.queued() <= 2);
     }
 
+    /// 2.66.6 (cœur OIRAN-POLARIS #14 7609646386 ordre 9 ; audit DEV
+    /// 7610006399) — continuité d'un UE LTE à travers ses handovers, sur les
+    /// scénarios du générateur 0.7.6 (`e461029`, graine 1, 10 UE) importés par
+    /// la vraie chaîne :
+    /// - `4g-attach-ho-detach` (HO X2 puis S1) : 10 sessions (40 avant) ;
+    /// - `4g-x2-path-switch` (X2 réussi puis refusé) : 10 sessions (30 avant),
+    ///   et le registre compte les HO X2 (`expected.ledger` : `handover-lte`
+    ///   10 réussis, 10 échoués ; 0 avant) ;
+    /// - `4g-mme-id-reuse` (`mme_ue_s1ap_id` réutilisé après libération, sans
+    ///   handover) : 20 sessions, aucune fusion ; registre `expected.ledger`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lte_handovers_keep_one_session_per_ue_2_66_6() {
+        use crate::procedure_kpis::{build_ledger, Outcome};
+        // `4g-mme-id-reuse` d'abord : la mutation « fusion par le `mme` seul »
+        // doit tomber sur lui.
+        for (scenario, sessions) in [("4g-mme-id-reuse", 20), ("4g-attach-ho-detach", 10), ("4g-x2-path-switch", 10)] {
+            let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3(scenario);
+            if let Some(wanted) = expected["analyzer_sessions"].as_u64() {
+                assert_eq!(wanted, sessions, "{scenario}: manifest");
+            }
+            assert_eq!(dataset.session_ids.len() as u64, sessions, "{scenario}: sessions");
+            if let Some(ledger) = expected["ledger"].as_object() {
+                let mut seen: BTreeMap<(String, &'static str), u64> = BTreeMap::new();
+                for session in &dataset.session_ids {
+                    let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+                    for attempt in &build_ledger(&flow.events).attempts {
+                        let outcome = match attempt.outcome {
+                            Outcome::Success => "success",
+                            Outcome::Failure => "failure",
+                            Outcome::Pending => "pending",
+                            Outcome::Excluded => "excluded",
+                        };
+                        *seen.entry((attempt.kind.label().to_owned(), outcome)).or_default() += 1;
+                    }
+                }
+                for (label, wanted) in ledger {
+                    for outcome in ["success", "failure", "pending"] {
+                        assert_eq!(
+                            seen.get(&(label.clone(), outcome)).copied().unwrap_or(0),
+                            wanted[outcome].as_u64().unwrap(),
+                            "{scenario}: {label} {outcome}"
+                        );
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");

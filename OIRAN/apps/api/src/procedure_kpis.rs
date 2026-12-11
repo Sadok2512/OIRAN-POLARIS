@@ -58,6 +58,8 @@ pub enum ProcedureKind {
     /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5, LTE-008) — handover
     /// S1 : HandoverRequired ouvre, HandoverNotify réussit,
     /// HandoverPreparationFailure ou HandoverCancel échoue.
+    /// 2.66.6 — et X2 : PathSwitchRequest ouvre, son Acknowledge réussit, sa
+    /// Failure échoue.
     HandoverLte,
     /// 2.59.0 (NR-010) — handover N2 (comme S1) et Xn (PathSwitchRequest,
     /// fermé par son Acknowledge ou sa Failure).
@@ -1322,13 +1324,17 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             } else {
                 ProcedureKind::HandoverLte
             };
+            // 2.66.6 (cœur OIRAN-POLARIS #14 7609646386 ordre 9) — le HO X2
+            // LTE (PathSwitchRequest, fermé par son Acknowledge ou sa
+            // Failure) est compté comme Xn en NR : depuis session-engine
+            // 0.5.45, source et cible sont une seule session.
             let opens =
-                has_part(event, "HandoverRequired") || (nr && has_part(event, "PathSwitchRequest"));
+                has_part(event, "HandoverRequired") || has_part(event, "PathSwitchRequest");
             if opens && first_time(event, "handover") {
                 let attempt = open(&mut ledger, kind, at);
                 handover_open[usize::from(nr)].push(attempt);
             }
-            for (name, outcome, xn, label) in [
+            for (name, outcome, _xn, label) in [
                 ("HandoverNotify", Outcome::Success, false, "handover-notify"),
                 (
                     "HandoverPreparationFailure",
@@ -1350,7 +1356,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                     "path-switch-failure",
                 ),
             ] {
-                if (nr || !xn) && has_part(event, name) && first_time(event, label) {
+                if has_part(event, name) && first_time(event, label) {
                     if let Some(attempt) = handover_open[usize::from(nr)].pop() {
                         close(&mut ledger, attempt, outcome, at, label);
                     }

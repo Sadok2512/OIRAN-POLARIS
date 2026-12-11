@@ -421,6 +421,7 @@ fn decode_ie(ie: &S1apIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
     match ie.id {
         0 => decode_s1ap_id("mme_ue_s1ap_id", &ie.value),
         8 => decode_s1ap_id("enb_ue_s1ap_id", &ie.value),
+        88 => decode_s1ap_id("source_mme_ue_s1ap_id", &ie.value),
         2 => decode_cause(&ie.value),
         26 => (
             Some(format!(
@@ -824,6 +825,10 @@ pub const IES: &[(u16, &str)] = &[
     (75, "GUMMEI_Context_Identifier"),
     (80, "UEIdentityIndexValue"),
     (87, "RelativeMMECapacity"),
+    // 0.7.1 (Analyzer 2.66.6, cœur OIRAN-POLARIS #14 7610183427 §1) — le
+    // `mme_ue_s1ap_id` de la source dans un PathSwitchRequest (TS 36.413
+    // §9.1.5.8) : la continuité X2 l'exige égal au `mme` du contexte source.
+    (88, "SourceMME-UE-S1AP-ID"),
     (96, "identity_pseudonym"),
     (99, "UE-S1AP-IDs"),
     (100, "EUTRAN-CGI"),
@@ -1014,6 +1019,7 @@ impl ProtocolDecoder for S1apDecoder {
                                     key,
                                     "mme_ue_s1ap_id"
                                         | "enb_ue_s1ap_id"
+                                        | "source_mme_ue_s1ap_id"
                                         | "subscriber_pseudonym"
                                         | "plmn"
                                 ) {
@@ -1396,6 +1402,9 @@ mod tests {
         let key = PseudonymKey::from_bytes([0x11; 32]);
         let decoded = |id: u16, value: &[u8]| decode_ie(&ie(id, value), &key);
         assert_eq!(decoded(87, &[0xff]).0.as_deref(), Some("relative_mme_capacity=255"));
+        // 0.7.1 — IE 88 SourceMME-UE-S1AP-ID (PathSwitchRequest), nommée.
+        assert_eq!(decoded(88, &[0x00, 0x07]).0.as_deref(), Some("source_mme_ue_s1ap_id=7"));
+        assert_eq!(ie_name(88), Some("SourceMME-UE-S1AP-ID"));
         assert_eq!(decoded(87, &[0x0a]).0.as_deref(), Some("relative_mme_capacity=10"));
         assert_eq!(decoded(109, &[0x00]).0.as_deref(), Some("cn_domain=ps"));
         assert_eq!(decoded(109, &[0x80]).0.as_deref(), Some("cn_domain=cs"));

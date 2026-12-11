@@ -1,0 +1,174 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": 20,
+    "causes": [
+      {
+        "count": 20,
+        "domain": "S1AP",
+        "kind": "nas",
+        "value": "detach"
+      }
+    ],
+    "gap": {
+      "guards": "Analyzer 2.66.6 lte-handover-continuity (c\u0153ur 7598701347)",
+      "rule": "an mme_ue_s1ap_id reused after UE Context Release links nothing: two subscribers, two sessions",
+      "sessions_with_defect": 10
+    },
+    "gtpu_packets": 0,
+    "gtpv2_messages": {
+      "CreateSessionRequest": 20,
+      "CreateSessionResponse": 20,
+      "DeleteSessionRequest": 20,
+      "DeleteSessionResponse": 20,
+      "ModifyBearerRequest": 20,
+      "ModifyBearerResponse": 20
+    },
+    "handover_count": {
+      "n2": 0,
+      "xn": 0
+    },
+    "ledger": {
+      "attach": {
+        "failure": 0,
+        "pending": 0,
+        "success": 20
+      },
+      "detach": {
+        "failure": 0,
+        "pending": 0,
+        "success": 20
+      }
+    },
+    "ledger_with_defect": {
+      "attach": {
+        "failure": 0,
+        "pending": 0,
+        "success": 20
+      },
+      "detach": {
+        "failure": 0,
+        "pending": 0,
+        "success": 20
+      }
+    },
+    "n6": {},
+    "nas_messages": {
+      "Activate Default EPS Bearer Context Accept": 20,
+      "Activate Default EPS Bearer Context Request": 20,
+      "Attach Accept": 20,
+      "Attach Complete": 20,
+      "Attach Request": 20,
+      "Detach Accept": 20,
+      "Detach Request": 20,
+      "PDN Connectivity Request": 20
+    },
+    "ngap_messages": {},
+    "pfcp_messages": {},
+    "procedure_groups": {
+      "E-RAB and Context": [
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse"
+      ],
+      "EPS Release": [
+        "UEContextReleaseCommand",
+        "UEContextReleaseComplete"
+      ],
+      "S1 Signalling": [
+        "DownlinkNASTransport",
+        "InitialUEMessage",
+        "S1SetupRequest",
+        "S1SetupResponse",
+        "UplinkNASTransport"
+      ],
+      "S11 Bearer Control": [
+        "CreateSessionRequest",
+        "CreateSessionResponse",
+        "DeleteSessionRequest",
+        "DeleteSessionResponse",
+        "ModifyBearerRequest",
+        "ModifyBearerResponse"
+      ]
+    },
+    "procedures": {
+      "attach": 20,
+      "default_bearer": 20,
+      "detach": 20,
+      "detach_ue_originating": 20
+    },
+    "results": {
+      "failure": 0,
+      "success": 20
+    },
+    "s1ap_messages": {
+      "DownlinkNASTransport": 20,
+      "InitialContextSetupRequest": 20,
+      "InitialContextSetupResponse": 20,
+      "InitialUEMessage": 20,
+      "S1SetupRequest": 1,
+      "S1SetupResponse": 1,
+      "UEContextReleaseCommand": 20,
+      "UEContextReleaseComplete": 20,
+      "UplinkNASTransport": 40
+    },
+    "setup_ms": {
+      "attach_setup_ms": 50,
+      "create_session_ms": 20
+    },
+    "sip_messages": {},
+    "ue_count": 10
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "S1-MME"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:01:34.145000Z",
+      "packet_count": 162,
+      "path": "S1-MME.pcap",
+      "sha256": "7d1c1a281fe5129706e4333135f19677e5d0c8a9ec789834dfb818e2ae1042c2",
+      "size_bytes": 21836
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.110000Z",
+      "interfaces": [
+        "S11"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:01:34.125000Z",
+      "packet_count": 120,
+      "path": "S11.pcap",
+      "sha256": "2db33703bed2136e1b6063ea23a809c28777a77a8a034411fdba0c1b103bc50a",
+      "size_bytes": 12184
+    }
+  ],
+  "generator_version": "0.7.6",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "none (security header 0, null integrity)",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": null,
+    "mean_pdu_setup_ms": null,
+    "mean_registration_setup_ms": null,
+    "n6_dl_bytes": 0,
+    "n6_ul_bytes": 0,
+    "pdu_session_success_rate": 0.0,
+    "registration_success_rate": 0.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "4g-mme-id-reuse",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "LTE"
+}

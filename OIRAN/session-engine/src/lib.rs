@@ -447,6 +447,209 @@ struct LteContext<'a> {
     s6a_events: Vec<&'a EventRecord>,
 }
 
+/// 0.5.45 (Analyzer 2.66.6, cœur OIRAN-POLARIS #14 7609646386 ordre 9 ; audit
+/// DEV 7610006399) — un handover donne au même UE un nouvel `enb_ue_s1ap_id`
+/// (eNB cible) et garde son `mme_ue_s1ap_id` : avant 0.5.45, chaque côté était
+/// une session. Deux contextes de la MÊME capture et du MÊME `mme` fusionnent
+/// SEULEMENT si une procédure de handover les enchaîne, en ordre canonique
+/// `(capture_id, seq)` (jamais `ts`) :
+/// - X2 (cœur #14 7610183427) : le `PathSwitchRequest` du contexte cible
+///   porte l'IE 88 `source_mme_ue_s1ap_id` (decoder-s1ap 0.7.1) ÉGAL au `mme`
+///   de la source, et le MME y répond (`PathSwitchRequestAcknowledge` ou
+///   `PathSwitchRequestFailure`, option (a) du cœur 7610825909) avec ce `mme` ;
+/// - S1 : le contexte cible contient `HandoverNotify` ; la source contient un
+///   `HandoverRequired` antérieur, et un `HandoverRequest` portant ce `mme`
+///   tombe entre les deux dans la capture ;
+/// - dans les deux cas, la source est encore OUVERTE (aucun
+///   `UEContextReleaseComplete`/`Command` avant le PathSwitchRequest ou le
+///   HandoverRequired) et UNIQUE (sinon, aucune fusion).
+/// Jamais par le `mme` seul : un identifiant réutilisé après libération, sans
+/// handover, ne fusionne rien (`4g-mme-id-reuse`). La session fusionnée garde
+/// l'`enb` (donc le `session_id`) de la source ; events S1 et TEID E-RAB sont
+/// unis.
+fn merge_lte_handover_contexts<'a>(
+    contexts: Vec<LteContext<'a>>,
+    lte: &[&'a EventRecord],
+) -> Vec<LteContext<'a>> {
+    type Key<'k> = (&'k str, u64, InPacketOrder<'k>);
+    let first_of = |context: &LteContext<'a>, name: &str| -> Option<Key<'a>> {
+        context
+            .s1_events
+            .iter()
+            .filter(|event| event.message_name == name)
+            .map(|event| canonical_sort_key(*event))
+            .min()
+    };
+    let start_of = |context: &LteContext<'a>| -> Option<Key<'a>> {
+        context.s1_events.iter().map(|event| canonical_sort_key(*event)).min()
+    };
+    // Un contexte source est encore OUVERT à `at` s'il n'a ni
+    // `UEContextReleaseComplete` ni `UEContextReleaseCommand` avant `at` :
+    // c'est ce qui protège un identifiant réutilisé après libération.
+    let open_at = |context: &LteContext<'a>, at: &Key<'a>| {
+        !context.s1_events.iter().any(|event| {
+            matches!(event.message_name.as_str(), "UEContextReleaseComplete" | "UEContextReleaseCommand")
+                && canonical_sort_key(*event) < *at
+        })
+    };
+    // Les liens possibles `(instant, cible, sources candidates)`, traités
+    // ensuite dans l'ordre canonique : une source doit être UNIQUE au sens des
+    // groupes déjà reliés (deux contextes déjà joints par un handover
+    // précédent ne sont pas une ambiguïté) ; sinon aucune fusion.
+    let mut links: Vec<(Key<'a>, usize, Vec<usize>)> = Vec::new();
+    for (target, context) in contexts.iter().enumerate() {
+        let Some(mme) = context.mme.as_deref() else { continue };
+        let candidates = |at: Key<'a>| {
+            contexts
+                .iter()
+                .enumerate()
+                .filter(|(index, other)| {
+                    *index != target
+                        && other.capture_id == context.capture_id
+                        && other.mme.as_deref() == Some(mme)
+                        && other.enb != context.enb
+                        && start_of(other).is_some_and(|start| start < at)
+                        && open_at(other, &at)
+                })
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        // X2 (cœur #14 7610183427 §1, option (a) 7610825909) : le
+        // PathSwitchRequest de la cible porte l'IE 88 SourceMME-UE-S1AP-ID ÉGAL
+        // au `mme` de la source, et le MME y répond — Acknowledge OU Failure —
+        // avec ce même `mme` (un X2 refusé reste un essai du même UE, prouvé
+        // par l'IE 88). Le `mme` partagé seul ne suffit pas.
+        let x2 = context.s1_events.iter().find_map(|event| {
+            (event.message_name == "PathSwitchRequest"
+                && event.first_identifier("source_mme_ue_s1ap_id") == Some(mme))
+            .then(|| canonical_sort_key(*event))
+        });
+        let acknowledged = |at: &Key<'a>| {
+            context.s1_events.iter().any(|event| {
+                matches!(
+                    event.message_name.as_str(),
+                    "PathSwitchRequestAcknowledge" | "PathSwitchRequestFailure"
+                )
+                    && event.first_identifier("mme_ue_s1ap_id") == Some(mme)
+                    && canonical_sort_key(*event) > *at
+            })
+        };
+        if let Some(switch) = x2.filter(|switch| acknowledged(switch)) {
+            links.push((switch, target, candidates(switch)));
+            continue;
+        }
+        // S1 (§3) : HandoverRequired (source, encore ouverte) →
+        // HandoverRequest portant ce `mme` → HandoverNotify (cible).
+        if let Some(notify) = first_of(context, "HandoverNotify") {
+            let sources: Vec<usize> = candidates(notify)
+                .into_iter()
+                .filter(|index| {
+                    let other = &contexts[*index];
+                    other.s1_events.iter().any(|required| {
+                        let at = canonical_sort_key(*required);
+                        required.message_name == "HandoverRequired"
+                            && at < notify
+                            && open_at(other, &at)
+                            && lte.iter().any(|event| {
+                                event.capture_id == context.capture_id
+                                    && event.message_name == "HandoverRequest"
+                                    && event.first_identifier("mme_ue_s1ap_id") == Some(mme)
+                                    && at < canonical_sort_key(*event)
+                                    && canonical_sort_key(*event) < notify
+                            })
+                    })
+                })
+                .collect();
+            links.push((notify, target, sources));
+        }
+    }
+    if links.is_empty() {
+        return contexts;
+    }
+    // Union des contextes reliés (union-find) : chaque lien de handover joint
+    // ses deux contextes, quel que soit son sens. Un aller-retour vers un eNB
+    // qui réutilise son identifiant relie deux fois les mêmes contextes, sans
+    // effet : aucun contexte n'est perdu. Le représentant d'un groupe est le
+    // contexte qui commence le premier (ordre canonique), dont la session garde
+    // l'`enb`, donc le `session_id`.
+    let mut parent: Vec<usize> = (0..contexts.len()).collect();
+    fn find(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+    let starts: Vec<Option<Key<'a>>> = contexts.iter().map(start_of).collect();
+    links.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, target, candidates) in &links {
+        let left = find(&mut parent, *target);
+        let mut groups: Vec<usize> = candidates.iter().map(|index| find(&mut parent, *index)).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        groups.retain(|group| *group != left);
+        let [right] = groups[..] else { continue };
+        // Le groupe garde pour racine celui qui commence le premier.
+        let (keep, drop) = if (starts[left], left) <= (starts[right], right) { (left, right) } else { (right, left) };
+        parent[drop] = keep;
+    }
+    let roots: Vec<usize> = (0..contexts.len()).map(|index| find(&mut parent, index)).collect();
+    let mut merged: BTreeMap<usize, LteContext<'a>> = BTreeMap::new();
+    let mut absorbed: Vec<(usize, LteContext<'a>)> = Vec::new();
+    for (index, context) in contexts.into_iter().enumerate() {
+        if roots[index] == index {
+            merged.insert(index, context);
+        } else {
+            absorbed.push((roots[index], context));
+        }
+    }
+    for (root, context) in absorbed {
+        let target = merged.get_mut(&root).expect("a union-find root is its own representative");
+        target.s1_events.extend(context.s1_events);
+        target.erab_teids.extend(context.erab_teids);
+        if target.pseudonym.is_none() {
+            target.pseudonym = context.pseudonym;
+        }
+    }
+    let mut out: Vec<LteContext<'a>> = merged.into_values().collect();
+    for context in &mut out {
+        context.s1_events.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+        context.s1_events.dedup_by(|a, b| a.event_id == b.event_id);
+    }
+    out
+}
+
+/// 0.5.45 (Analyzer 2.66.6) — un event S1AP qui ne porte que le `mme` (sans
+/// `enb`) rejoint le contexte UNIQUE de ce `mme` dans sa capture, après la
+/// fusion des handovers. Plusieurs contextes pour ce `mme` (identifiant
+/// réutilisé) : aucun rattachement (règle « ouvert » en 2.66.6b).
+fn attach_mme_only_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventRecord]) {
+    for event in lte.iter().copied().filter(|event| {
+        protocol_is(event, "S1AP")
+            && event.interface == "S1-MME"
+            && event.first_identifier("enb_ue_s1ap_id").is_none()
+    }) {
+        let Some(mme) = event.first_identifier("mme_ue_s1ap_id") else { continue };
+        let owners: Vec<usize> = contexts
+            .iter()
+            .enumerate()
+            .filter(|(_, context)| {
+                context.capture_id == event.capture_id
+                    && context.enb.is_some()
+                    && context.mme.as_deref() == Some(mme)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if let [owner] = owners[..] {
+            let context = &mut contexts[owner];
+            if !context.s1_events.iter().any(|known| known.event_id == event.event_id) {
+                context.s1_events.push(event);
+                context.s1_events.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+            }
+        }
+    }
+}
+
 fn normalized_lte_teid(value: &str) -> Option<String> {
     let raw = value
         .trim()
@@ -560,17 +763,34 @@ pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
             entry.insert(value);
         }
     }
+    // 0.5.45 (Analyzer 2.66.6) — un `mme` déjà porté par un contexte AVEC
+    // `enb` dans la capture n'ouvre pas en plus un contexte sans `enb` : les
+    // messages qui ne portent que le `mme` (HandoverRequest, …) ouvraient une
+    // session de plus par UE, qui admettait tous les events de ce `mme` et
+    // rendait ambiguë la source d'un handover S1. Ils sont rattachés après
+    // la fusion (`attach_mme_only_events`). Un échange sans aucun `enb` garde
+    // son contexte comme avant.
+    let mme_with_enb: BTreeSet<(String, String)> = mme_by_enb
+        .iter()
+        .filter(|((_, enb), _)| enb.is_some())
+        .flat_map(|((capture_id, _), mme_values)| {
+            mme_values.iter().map(move |mme| (capture_id.clone(), mme.clone()))
+        })
+        .collect();
     let mut contexts: BTreeSet<(String, Option<String>, Option<String>)> = BTreeSet::new();
     for ((capture_id, enb), mme_values) in mme_by_enb {
         if mme_values.is_empty() {
             contexts.insert((capture_id, enb, None));
         } else {
             for mme in mme_values {
+                if enb.is_none() && mme_with_enb.contains(&(capture_id.clone(), mme.clone())) {
+                    continue;
+                }
                 contexts.insert((capture_id.clone(), enb.clone(), Some(mme)));
             }
         }
     }
-    let mut lte_contexts = contexts
+    let lte_contexts = contexts
         .into_iter()
         .map(|(capture_id, enb, mme)| {
             // 2.7.15: structural match. The enb check is strict. The mme
@@ -629,6 +849,12 @@ pub fn discover_lte_sessions(events: &[EventRecord]) -> Vec<LteSession> {
             }
         })
         .collect::<Vec<_>>();
+    // 0.5.45 (Analyzer 2.66.6, cœur OIRAN-POLARIS #14 7609646386 ordre 9) —
+    // continuité d'un UE à travers un handover : voir
+    // `merge_lte_handover_contexts`. Avant le rattachement S11, pour que les
+    // TEID E-RAB des deux côtés du handover soient ceux d'une seule session.
+    let mut lte_contexts = merge_lte_handover_contexts(lte_contexts, &lte);
+    attach_mme_only_events(&mut lte_contexts, &lte);
 
     // An S11 event crosses capture provenance when its bearer TEID set
     // uniquely matches one S1 context's E-RAB TEIDs inside the cross-plane
@@ -1927,6 +2153,9 @@ fn compact_publication_event(event: &mut EventRecord) {
     const STABLE_IDENTIFIERS: &[&str] = &[
         "enb_ue_s1ap_id",
         "mme_ue_s1ap_id",
+        // 0.5.45 (Analyzer 2.66.6) — l'IE 88 d'un PathSwitchRequest (decoder-s1ap
+        // 0.7.1) : la continuité X2 la lit après la compaction.
+        "source_mme_ue_s1ap_id",
         "erab_teid",
         "f_teid",
         "bearer_f_teid",
@@ -2099,6 +2328,7 @@ fn publication_semantic_key(event: &EventRecord) -> String {
     const SEMANTIC_KEY_IDENTIFIERS: &[&str] = &[
         "enb_ue_s1ap_id",
         "mme_ue_s1ap_id",
+        "source_mme_ue_s1ap_id",
         "erab_teid",
         "f_teid",
         "bearer_f_teid",
@@ -4477,6 +4707,66 @@ mod tests {
             .map(|(a, b)| ((*a).into(), (*b).into()))
             .collect();
         e
+    }
+
+    /// 0.5.45 (Analyzer 2.66.6, cœur #14 7610183427) — continuité LTE à
+    /// travers un handover X2 :
+    /// - IE 88 `source_mme_ue_s1ap_id` égal au `mme` de la source et
+    ///   Acknowledge → 1 session ; idem avec Failure (X2 refusé) ;
+    /// - aller-retour vers un eNB qui réutilise son identifiant → 1 session,
+    ///   aucun contexte perdu (union des contextes reliés) ;
+    /// - IE 88 DIFFÉRENT (variante de la mutation M2) → 2 sessions ;
+    /// - source déjà libérée avant le PathSwitchRequest → 2 sessions ;
+    /// - même `mme` réutilisé par un 2ᵉ UE sans handover → 2 sessions (jamais
+    ///   par le `mme` seul).
+    #[test]
+    fn lte_handover_continuity_0_5_45() {
+        let s1 = |id: &str, name: &str, ids: &[(&str, &str)], packet: u64| {
+            let mut event = event(id, "S1AP", name, ids, packet);
+            event.interface = "S1-MME".into();
+            event
+        };
+        let attach = vec![
+            s1("a1", "InitialUEMessage", &[("enb_ue_s1ap_id", "100")], 1),
+            s1("a2", "InitialContextSetupRequest", &[("enb_ue_s1ap_id", "100"), ("mme_ue_s1ap_id", "7")], 2),
+        ];
+        let switch = |source_mme: &str, base: u64, enb: &str| {
+            vec![
+                s1(&format!("s{base}"), "PathSwitchRequest", &[("enb_ue_s1ap_id", enb), ("source_mme_ue_s1ap_id", source_mme)], base),
+                s1(&format!("k{base}"), "PathSwitchRequestAcknowledge", &[("enb_ue_s1ap_id", enb), ("mme_ue_s1ap_id", "7")], base + 1),
+            ]
+        };
+        let x2 = [attach.clone(), switch("7", 3, "200")].concat();
+        assert_eq!(discover_lte_sessions(&x2).len(), 1, "X2 with IE 88 = source mme: one session");
+        // Option (a) : un X2 refusé (Failure) rejoint aussi la session.
+        let refused = [
+            attach.clone(),
+            vec![
+                s1("f3", "PathSwitchRequest", &[("enb_ue_s1ap_id", "200"), ("source_mme_ue_s1ap_id", "7")], 3),
+                s1("f4", "PathSwitchRequestFailure", &[("enb_ue_s1ap_id", "200"), ("mme_ue_s1ap_id", "7")], 4),
+            ],
+        ]
+        .concat();
+        assert_eq!(discover_lte_sessions(&refused).len(), 1, "refused X2 (Failure, IE 88 = source mme): one session");
+        let ping_pong = [x2.clone(), switch("7", 5, "100")].concat();
+        assert_eq!(discover_lte_sessions(&ping_pong).len(), 1, "X2 back to an eNB reusing its id: one session, none lost");
+        let other_source = [attach.clone(), switch("8", 3, "200")].concat();
+        assert_eq!(discover_lte_sessions(&other_source).len(), 2, "IE 88 differs from the source mme: no merge");
+        let released = [
+            attach.clone(),
+            vec![s1("r1", "UEContextReleaseComplete", &[("enb_ue_s1ap_id", "100"), ("mme_ue_s1ap_id", "7")], 3)],
+            switch("7", 4, "200"),
+        ]
+        .concat();
+        assert_eq!(discover_lte_sessions(&released).len(), 2, "source released before the path switch: no merge");
+        let reuse = vec![
+            s1("b1", "InitialUEMessage", &[("enb_ue_s1ap_id", "100")], 1),
+            s1("b2", "InitialContextSetupRequest", &[("enb_ue_s1ap_id", "100"), ("mme_ue_s1ap_id", "7")], 2),
+            s1("b3", "UEContextReleaseComplete", &[("enb_ue_s1ap_id", "100"), ("mme_ue_s1ap_id", "7")], 3),
+            s1("b4", "InitialUEMessage", &[("enb_ue_s1ap_id", "300")], 4),
+            s1("b5", "InitialContextSetupRequest", &[("enb_ue_s1ap_id", "300"), ("mme_ue_s1ap_id", "7")], 5),
+        ];
+        assert_eq!(discover_lte_sessions(&reuse).len(), 2, "mme reused without handover: two sessions");
     }
 
     #[test]
