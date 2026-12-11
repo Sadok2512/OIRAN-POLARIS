@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.66.5-b3a / live-probe 0.9.3 / session-engine 0.5.44 — a publication is no longer `PARTIAL` because of events its call flows did reach, nor because of node procedures (cœur OIRAN-POLARIS #14 7608502632 ordre 8 ; port of CLAUDE2's step 1, `9e5a4191`, audit DEV 7608555456)
+
+- live-probe 0.9.3: an event the session discovery did not bind, but that a published call flow contains (reached through the correlation edges, or carried by an LTE / runtime call flow), no longer counts as unmatched; `PARTIAL` means "still unmatched after publication". `CONTINUOUS_PUBLICATION_PARTIAL` also gives `reached_by_call_flows` and the remaining unmatched per label (interface, protocol, message), without any identifier. Change versus the archive: per session, only the ids not yet found are looked up in the session id set (which may have spilled to disk), and the lookup stops once every unmatched id is reached.
+- session-engine 0.5.44: the NGAP and S1AP node procedures under the names the decoders publish (`NGSetupRequest`, `S1SetupResponse`, `RANConfigurationUpdate`, `AMFConfigurationUpdateAcknowledge`, `ENBConfigurationUpdate`, `MMEConfigurationUpdateAcknowledge`…) are background: the "NG Setup" form matched no published message, and every NGSetup made the publication `PARTIAL`.
+- Not ported (audit 7608555456): `/packets` served without the memory lock during a publication — the index page re-reads up to 100 call flows; left for b1b with the other call-flow reads.
+- vtap lock unchanged: `vtap/Cargo.lock` depends on neither crate.
+- Guards: `n6_app_mix_publication_is_complete_2_66_5` (the synthetic `n6-app-mix` publication is `COMPLETED`; red on `097f7450`: `PARTIAL`); session-engine `node_procedures_under_their_decoder_names_are_background_0_5_44`.
+
 ## oiran-api 2.66.5-b2.1 — snapshot outside the capture root, off by default, and valid across a real restart (cœur OIRAN-POLARIS #14 7607932222 ; decisions 7607368920)
 
 - Location: the snapshot leaves the capture root. `OIRAN_GENERATION_SNAPSHOT_DIR`, otherwise `/var/lib/oiran/api-snapshot`, created by the service (`create_dir_all` before the temporary file). Nothing is written under `/var/lib/oiran/captures`.

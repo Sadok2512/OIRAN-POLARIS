@@ -35087,6 +35087,18 @@ mod tests {
         assert!(file.is_file(), "the snapshot itself is never an orphan");
     }
 
+    /// 2.66.5-b3a (cœur OIRAN-POLARIS #14 7608502632 ordre 8 ; étape 1 de
+    /// l'archive `9e5a4191`) — `n6-app-mix` publié est COMPLET : les flux N6
+    /// entrés par les arêtes ne comptent plus comme non rattachés, et le
+    /// NGSetup (message de nœud) est de l'arrière-plan. Avant : `PARTIAL`,
+    /// 16 events (14 flux N6 + NGSetup Request et Response).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n6_app_mix_publication_is_complete_2_66_5() {
+        let (_state, dataset, root, _expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        assert_eq!(dataset.state, "COMPLETED");
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
