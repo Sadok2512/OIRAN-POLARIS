@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.67.7 / decoder-ngap 0.14.0 / oiran-decode 0.18.5 — lot NGAP-5 (a): full N2 handover messages named (cœur OIRAN-POLARIS #14 7622803491 ; option (a) 7623258915)
+
+- **decoder-ngap 0.14.0:** names for codes 7 `DownlinkRANStatusTransfer`, 49 `UplinkRANStatusTransfer`, 61 `HandoverSuccess` (TS 38.413 V17.4.0 §8.4) — before `UnknownNGAPProcedure`. IE 84 `RANStatusTransfer-TransparentContainer` named; its DRB count is read, the PDCP counters of each DRB are not (`Partial`, declared open).
+- **oiran-decode 0.18.5:** Uplink RAN Status Transfer and Handover Success are initiated by the NG-RAN, Downlink RAN Status Transfer by the AMF; direction test count `27 + 64` → `30 + 64` (adapted, declared).
+- **Found by the guard, measured, out of this lot:** an N2 handover is split into two sessions (source: Required, Command, Uplink Status Transfer, attempt `handover-nr` Pending; target: Request, Acknowledge, Downlink Status Transfer, Success, Notify, no attempt) — 0 of 2 handovers counted successful, so NR-010 in 5G only sees Xn. Fixed by the data lot 2.67.8 « continuité HO N2 » (7623258915). NR-023 (handover time) is deferred to that lot.
+- **Generator 0.7.13** `5g-handover-n2-full` (fixture, seed 1, 2 UE). Guard `handover_n2_full_messages_are_named_2_67_7`: no `UnknownNGAPProcedure`, 4 RAN status transfers and 2 Handover Success published under their names. Code-only lot (7622408817). vtap lock updated.
+
 ## oiran-api 2.67.6 / decoder-ngap 0.13.0 / oiran-decode 0.18.4 — lot NGAP-3: UE context procedures, KPI NR-020 to NR-022 (cœur OIRAN-POLARIS #14 7619243151 ; light process 7622408817)
 
 - **decoder-ngap 0.13.0:** names for codes 37 `RRCInactiveTransitionReport`, 40 `UEContextModificationRequest` / `Response` / `Failure`, 58 `UEContextResume…`, 59 `UEContextSuspend…` (TS 38.413 V17.4.0 §8.3) — before `UnknownNGAPProcedure`. IE 92 `RRCState` (`rrc_state=inactive|connected`), 237 `RRCEstablishmentCause` decoded; IE 231, 232, 233 (Suspend / Resume PDU lists) read in exact APER like the modify lists; IE 229, 230 (failed-to-resume lists, a Cause instead of a transfer) named, not read — declared.

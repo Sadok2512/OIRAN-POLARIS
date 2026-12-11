@@ -260,6 +260,23 @@ fn decode_ie(ie: &NgapIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
             _ => malformed(),
         },
         237 => decode_rrc_establishment_cause(&ie.value),
+        // 0.14.0 (lot NGAP-5) — `RANStatusTransfer-TransparentContainer ::=
+        // SEQUENCE { dRBsSubjectToStatusTransferList SEQUENCE (SIZE(1..
+        // maxnoofDRBs=32)) OF …, iE-Extensions OPTIONAL, ... }` : le nombre de
+        // DRB est lu ; les compteurs PDCP de chaque DRB ne le sont pas
+        // (`Partial`, déclaré).
+        84 => {
+            let mut reader = aper::AperReader::new(&ie.value);
+            match (sequence_preamble(&mut reader, 1), reader.read_constrained_whole(32)) {
+                (Ok((false, _)), Ok(count)) => (
+                    Some(format!("drb_count={},ran_status_sha256={}", count + 1, sha256_hex(&ie.value))),
+                    DecodeStatus::Partial,
+                    false,
+                ),
+                (Ok((true, _)), _) => unsupported(),
+                _ => malformed(),
+            }
+        }
         83 => match ie.value.as_slice() {
             // `RANPagingPriority ::= INTEGER (1..256)` : un octet, valeur − 1.
             [priority] => (Some(format!("ran_paging_priority={}", u16::from(*priority) + 1)), DecodeStatus::Decoded, false),
@@ -2209,6 +2226,12 @@ pub const MESSAGES: &[(u8, PduKind, &str)] = &[
     (0, PduKind::SuccessfulOutcome, "AMFConfigurationUpdateAcknowledge"),
     (0, PduKind::UnsuccessfulOutcome, "AMFConfigurationUpdateFailure"),
     (4, PduKind::Initiating, "DownlinkNASTransport"),
+    // 0.14.0 (Analyzer 2.67.7, lot NGAP-5, cœur OIRAN-POLARIS #14
+    // 7622803491) — handover N2 complet (TS 38.413 V17.4.0 §8.4) : transferts
+    // d'état PDCP et Handover Success.
+    (7, PduKind::Initiating, "DownlinkRANStatusTransfer"),
+    (49, PduKind::Initiating, "UplinkRANStatusTransfer"),
+    (61, PduKind::Initiating, "HandoverSuccess"),
     // 0.8.3 (Analyzer 2.59.0, Sadok OIRAN-POLARIS #14 7464719033 §5,
     // NR-010) — handover N2 et Xn (TS 38.413 §8.4 ; codes de procédure
     // de NGAP-Constants). Jusqu'en 0.8.2 : `UnknownNGAPProcedure`.
@@ -2320,6 +2343,8 @@ pub const IES: &[(u16, &str)] = &[
     (103, "TAIListForPaging"),
     // 0.13.0 (lot NGAP-3) — IE du contexte UE.
     (92, "RRCState"),
+    // 0.14.0 (lot NGAP-5).
+    (84, "RANStatusTransfer-TransparentContainer"),
     (229, "PDUSessionResourceFailedToResumeListRESReq"),
     (230, "PDUSessionResourceFailedToResumeListRESRes"),
     (231, "PDUSessionResourceSuspendListSUSReq"),
@@ -3021,6 +3046,20 @@ fn ue_context_procedures_are_named_and_read_0_13_0() {
     let (list, status, _) = decode_ie(&ie(231, "0000010100"), &key);
     assert_eq!(status, DecodeStatus::Decoded);
     assert!(list.unwrap().contains("item_0_pdu_session_id=1"));
+}
+
+/// 0.14.0 (Analyzer 2.67.7, lot NGAP-5) — noms du handover N2 complet et
+/// nombre de DRB de l'IE 84 (vecteur encodé par pycrate 0.7.8).
+#[test]
+fn handover_n2_messages_are_named_0_14_0() {
+    assert_eq!(message_name(7, PduKind::Initiating), "DownlinkRANStatusTransfer");
+    assert_eq!(message_name(49, PduKind::Initiating), "UplinkRANStatusTransfer");
+    assert_eq!(message_name(61, PduKind::Initiating), "HandoverSuccess");
+    let key = PseudonymKey::from_bytes([7; 32]);
+    let ie = NgapIe { id: 84, criticality: 0, value: hex_bytes("000000000500000000070000"), known_name: ie_name(84) };
+    let (value, status, _) = decode_ie(&ie, &key);
+    assert_eq!(status, DecodeStatus::Partial);
+    assert!(value.unwrap().starts_with("drb_count=1,"));
 }
 
 #[test]

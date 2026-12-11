@@ -1,0 +1,148 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": 4,
+    "causes": [
+      {
+        "count": 4,
+        "domain": "NGAP",
+        "kind": "radioNetwork",
+        "value": "handover-desirable-for-radio-reason"
+      },
+      {
+        "count": 2,
+        "domain": "NGAP",
+        "kind": "radioNetwork",
+        "value": "successful-handover"
+      }
+    ],
+    "gtpu_packets": 0,
+    "gtpv2_messages": {},
+    "handover_count": {
+      "n2": 2,
+      "xn": 0
+    },
+    "handover_n2_full": {
+      "handover_success": 2,
+      "mean_handover_ms": 55,
+      "ran_status_transfers": 4,
+      "success": 2
+    },
+    "n6": {},
+    "nas_messages": {
+      "DL NAS Transport": 2,
+      "PDU Session Establishment Accept": 2,
+      "PDU Session Establishment Request": 2,
+      "Registration Accept": 2,
+      "Registration Complete": 2,
+      "Registration Request": 2,
+      "UL NAS Transport": 2
+    },
+    "ngap_messages": {
+      "DownlinkRANStatusTransfer": 2,
+      "HandoverCommand": 2,
+      "HandoverNotify": 2,
+      "HandoverRequest": 2,
+      "HandoverRequestAcknowledge": 2,
+      "HandoverRequired": 2,
+      "HandoverSuccess": 2,
+      "InitialContextSetupRequest": 2,
+      "InitialContextSetupResponse": 2,
+      "InitialUEMessage": 2,
+      "NGSetupRequest": 2,
+      "NGSetupResponse": 2,
+      "PDUSessionResourceSetupRequest": 2,
+      "PDUSessionResourceSetupResponse": 2,
+      "UEContextReleaseCommand": 2,
+      "UEContextReleaseComplete": 2,
+      "UplinkNASTransport": 4,
+      "UplinkRANStatusTransfer": 2
+    },
+    "pfcp_messages": {},
+    "procedure_groups": {
+      "Background / Lifecycle": [
+        "UEContextReleaseCommand",
+        "UEContextReleaseComplete"
+      ],
+      "PDU Session Resource Setup": [
+        "PDUSessionResourceSetupRequest",
+        "PDUSessionResourceSetupResponse"
+      ],
+      "UE Registration and Context": [
+        "DownlinkRANStatusTransfer",
+        "HandoverCommand",
+        "HandoverNotify",
+        "HandoverRequest",
+        "HandoverRequestAcknowledge",
+        "HandoverRequired",
+        "HandoverSuccess",
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse",
+        "InitialUEMessage",
+        "NGSetupRequest",
+        "NGSetupResponse",
+        "UplinkNASTransport",
+        "UplinkRANStatusTransfer"
+      ]
+    },
+    "procedures": {
+      "handover_n2": 2,
+      "pdu_session_establishment": 2,
+      "registration": 2
+    },
+    "results": {
+      "failure": 0,
+      "success": 2
+    },
+    "s1ap_messages": {},
+    "setup_ms": {
+      "handover_execution_ms": 55,
+      "pdu_setup_ms": 120,
+      "registration_setup_ms": 40
+    },
+    "sip_messages": {},
+    "ue_count": 2
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "N2"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:01.855000Z",
+      "packet_count": 38,
+      "path": "N2.pcap",
+      "sha256": "a21e85393c2c83e5d5ee98ea3747a78ffa347624737ce4816a33c1c6f03a2d48",
+      "size_bytes": 5388
+    }
+  ],
+  "generator_version": "0.7.13",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "none (security header 0, null integrity)",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": 1.0,
+    "mean_pdu_setup_ms": 120,
+    "mean_registration_setup_ms": 40,
+    "n6_dl_bytes": 0,
+    "n6_ul_bytes": 0,
+    "pdu_session_success_rate": 1.0,
+    "registration_success_rate": 1.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "5g-handover-n2-full",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "5G_SA"
+}

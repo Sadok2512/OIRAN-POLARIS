@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-ngap"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "decoder-nas",
  "decoder-s1ap",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.6"
+version = "2.67.7"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.18.4"
+version = "0.18.5"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",

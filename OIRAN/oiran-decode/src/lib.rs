@@ -1840,6 +1840,9 @@ const NGAP_RAN_INITIATED: &[&str] = &[
     // 0.18.4 (lot NGAP-3) — Resume, Suspend et RRC Inactive Transition
     // Report sont initiés par le NG-RAN ; UE Context Modification par l'AMF.
     "UEContextResumeRequest", "UEContextSuspendRequest", "RRCInactiveTransitionReport",
+    // 0.18.5 (lot NGAP-5) — le gNB source envoie l'Uplink RAN Status
+    // Transfer, le gNB cible le Handover Success ; l'AMF le Downlink.
+    "UplinkRANStatusTransfer", "HandoverSuccess",
 ];
 /// 0.16.0-r1 (FAIL CLAUDE1 OIRAN-POLARIS #14 7569798378) — TOUTES les
 /// procédures S1AP initiées par l'eNB (TS 36.413 §9.1), pas seulement 9.
@@ -2093,6 +2096,8 @@ mod tests {
             "PDUSessionResourceModifyIndication",
             // 0.18.4 (lot NGAP-3).
             "UEContextResumeRequest", "UEContextSuspendRequest", "RRCInactiveTransitionReport",
+            // 0.18.5 (lot NGAP-5).
+            "UplinkRANStatusTransfer", "HandoverSuccess",
         ];
         const NGAP_CORE: &[&str] = &[
             "DownlinkNASTransport", "HandoverRequest", "InitialContextSetupRequest",
@@ -2105,6 +2110,8 @@ mod tests {
             "Paging",
             // 0.18.4 (lot NGAP-3).
             "UEContextModificationRequest",
+            // 0.18.5 (lot NGAP-5).
+            "DownlinkRANStatusTransfer",
         ];
         const S1AP_RAN: &[&str] = &[
             "InitialUEMessage", "UplinkNASTransport", "PathSwitchRequest", "HandoverRequired", "HandoverNotify",
@@ -2160,7 +2167,8 @@ mod tests {
         // 0.18.3 (lot Paging) — 23 : + Paging.
         // 0.18.4 (lot NGAP-3) — 27 : + Modification, Resume, Suspend, RRC
         // Inactive Transition Report.
-        assert_eq!(checked, 27 + 64, "every initiating entry of both tables is checked");
+        // 0.18.5 (lot NGAP-5) — 30 : + RAN Status Transfer (2), Handover Success.
+        assert_eq!(checked, 30 + 64, "every initiating entry of both tables is checked");
     }
 
     /// 0.16.0 (OIRAN 2.66.0) — deux côtés au port 38412 (ou 36412) : le rôle

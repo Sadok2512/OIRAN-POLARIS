@@ -36189,6 +36189,31 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.7 (lot NGAP-5, cœur OIRAN-POLARIS #14 7622803491, option (a)
+    /// 7623258915) — `5g-handover-n2-full` du générateur 0.7.13 (N2, graine
+    /// 1, 2 UE), importé par la vraie chaîne : aucun `UnknownNGAPProcedure` ;
+    /// les transferts d'état RAN (2 par handover) et le Handover Success sont
+    /// publiés sous leur nom, dans les sessions. Le succès du handover N2
+    /// (source et cible dans deux sessions) relève du lot 2.67.8.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handover_n2_full_messages_are_named_2_67_7() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-handover-n2-full");
+        let wanted = &expected["handover_n2_full"];
+        let mut names: BTreeMap<String, u64> = BTreeMap::new();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            for event in flow.events.iter().filter(|event| event.protocol == "NGAP") {
+                *names.entry(event.message_name.clone()).or_default() += 1;
+            }
+        }
+        assert_eq!(names.get("UnknownNGAPProcedure"), None, "{names:?}");
+        let transfers = names.get("UplinkRANStatusTransfer").copied().unwrap_or(0)
+            + names.get("DownlinkRANStatusTransfer").copied().unwrap_or(0);
+        assert_eq!(transfers, wanted["ran_status_transfers"].as_u64().unwrap(), "{names:?}");
+        assert_eq!(names.get("HandoverSuccess").copied(), wanted["handover_success"].as_u64(), "{names:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
