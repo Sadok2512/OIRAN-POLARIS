@@ -9346,6 +9346,14 @@ impl CaptureManager {
         // rendent plus la publication `PARTIAL`.
         let unmatched_by_discovery: BTreeSet<String> =
             discovery.unmatched_event_ids.iter().cloned().collect();
+        // 2.67.1 (B1, option (b) du cœur 7616015300) — events d'un contexte
+        // 5G sans PDU ni ouverture dans la capture, comptés à part dans la
+        // trace `PARTIAL`.
+        let opened_before_capture: BTreeSet<String> = discovery
+            .context_opened_before_capture_event_ids
+            .iter()
+            .cloned()
+            .collect();
         let mut published_unmatched: BTreeSet<String> = BTreeSet::new();
         // L'étiquette (interface, protocole, message) de chaque event non
         // rattaché : la trace `PARTIAL` compte les restants par étiquette,
@@ -10050,6 +10058,12 @@ impl CaptureManager {
                             *counts.entry(label.as_str()).or_default() += 1;
                             counts
                         }),
+                    "unmatched_reasons": {
+                        (session_engine::CONTEXT_OPENED_BEFORE_CAPTURE): opened_before_capture
+                            .iter()
+                            .filter(|event_id| !published_unmatched.contains(*event_id))
+                            .count(),
+                    },
                     "event_count": event_count,
                     "zero_event_captures": zero_event_captures.len(),
                 })

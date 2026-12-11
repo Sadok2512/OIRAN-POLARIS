@@ -63,6 +63,9 @@ fn main() {
         .as_array()
         .into_iter()
         .flatten()
+        // 2.67.1 (B1) — une session de signalisation (`pdu_session_id` vide)
+        // n'est pas une PDU : son contexte reste compté « sans PDU ».
+        .filter(|session| session["pdu_session_id"].as_str().is_some_and(|id| !id.is_empty()))
         .filter_map(|session| session["ue_context_id"].as_str())
         .collect();
     let contexts = discovery["ue_contexts"].as_array().cloned().unwrap_or_default();
@@ -121,6 +124,51 @@ fn main() {
     }
 
     let current_sessions = manifest["session_ids"].as_array().map_or(0, Vec::len);
+    let signalling_sessions = manifest["session_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| id.starts_with("5g-signalling-"))
+        .count();
+    // 2.67.1 (B1, cœur 7615041466) — contextes 4G sans bearer : les sessions
+    // LTE publiées (`callflows/*.json`, `technology` « LTE ») dont aucun event
+    // n'est un `E-RABSetupResponse` ni un `InitialContextSetupResponse` (même
+    // règle que `bearer_ready`, `session-engine` `discover_lte_sessions`).
+    // Un fichier à la fois.
+    let mut lte_sessions = 0usize;
+    let mut lte_without_bearer = 0usize;
+    let mut lte_events_without_bearer = 0usize;
+    let mut lte_unreadable = 0usize;
+    let mut callflow_paths: Vec<PathBuf> = fs::read_dir(dataset_dir.join("callflows"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
+        .collect();
+    callflow_paths.sort();
+    for path in callflow_paths {
+        let Ok(text) = fs::read_to_string(&path) else {
+            lte_unreadable += 1;
+            continue;
+        };
+        let Ok(flow) = serde_json::from_str::<Value>(&text) else {
+            lte_unreadable += 1;
+            continue;
+        };
+        if flow["technology"].as_str() != Some("LTE") {
+            continue;
+        }
+        lte_sessions += 1;
+        let events = flow["events"].as_array().cloned().unwrap_or_default();
+        let bearer = events.iter().any(|event| {
+            matches!(event["message_name"].as_str(), Some("E-RABSetupResponse" | "InitialContextSetupResponse"))
+        });
+        if !bearer {
+            lte_without_bearer += 1;
+            lte_events_without_bearer += events.len();
+        }
+    }
     let ratio = if current_sessions == 0 {
         Value::Null
     } else {
@@ -145,6 +193,16 @@ fn main() {
             .into_iter()
             .map(|(name, count)| json!({"message_name": name, "events": count}))
             .collect::<Vec<_>>(),
+        "signalling_sessions_published": signalling_sessions,
+        "lte_sessions": lte_sessions,
+        "lte_contexts_without_bearer": lte_without_bearer,
+        "events_in_lte_contexts_without_bearer": lte_events_without_bearer,
+        "ratio_lte_without_bearer_to_current_sessions": if current_sessions == 0 {
+            Value::Null
+        } else {
+            json!((lte_without_bearer as f64) / (current_sessions as f64))
+        },
+        "unreadable_callflow_files": lte_unreadable,
         "event_lines_read": lines_read,
         "unreadable_event_lines": unreadable_lines,
     });

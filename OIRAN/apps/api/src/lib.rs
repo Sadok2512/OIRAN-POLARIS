@@ -8999,6 +8999,12 @@ struct SessionsFilterRequest {
     states: Vec<String>,
     #[serde(default)]
     correlation_statuses: Vec<String>,
+    /// 2.67.1 (lot B1, cœur OIRAN-POLARIS #14 7615289108) — critère
+    /// optionnel « type de session » : `DATA` (plan usager ou procédure de
+    /// session PDU vus) ou `SIGNALLING` (signalisation seule), OU interne.
+    /// Absent : toutes les sessions sont servies.
+    #[serde(default)]
+    session_types: Vec<String>,
     /// 2.19.1 — prédicats protocolaires sur les events. Chaque
     /// critère cible `{interface?, protocol?, message, param_path?,
     /// op, value|values}`. `combinator` AND (défaut) ou OR les
@@ -9640,6 +9646,16 @@ fn sessions_filter_blocking(
     let states: std::collections::BTreeSet<String> = request.states.into_iter().collect();
     let correlation_statuses: std::collections::BTreeSet<String> =
         request.correlation_statuses.into_iter().collect();
+    // 2.67.1 — `session_types` : DATA ou SIGNALLING, sinon 400.
+    let session_types: std::collections::BTreeSet<String> =
+        request.session_types.into_iter().collect();
+    if let Some(unknown) = session_types.iter().find(|value| !matches!(value.as_str(), "DATA" | "SIGNALLING")) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_SESSION_TYPE",
+            &format!("session_types: {unknown} is not DATA or SIGNALLING"),
+        );
+    }
     // 2.19.1 — prédicats protocolaires + time window + network
     // elements + search + run_id. Validation précoce : opérateur
     // requis si search ressemble à un IMSI (règle vie privée).
@@ -9721,11 +9737,13 @@ fn sessions_filter_blocking(
     let needs_summary_for_match = !technologies.is_empty()
         || !dataset_kinds.is_empty()
         || !states.is_empty()
-        || !correlation_statuses.is_empty();
+        || !correlation_statuses.is_empty()
+        || !session_types.is_empty();
     let has_extended_filter = !technologies.is_empty()
         || !dataset_kinds.is_empty()
         || !states.is_empty()
         || !correlation_statuses.is_empty()
+        || !session_types.is_empty()
         || has_2191_filter;
 
     let decorate_live = |mut summary: Value, events_identities: Value, key: &SessionKey| {
@@ -9910,6 +9928,7 @@ fn sessions_filter_blocking(
                         &dataset_kinds,
                         &states,
                         &correlation_statuses,
+                        &session_types,
                     ) {
                         continue;
                     }
@@ -10188,6 +10207,7 @@ fn passes_extended_filter(
     dataset_kinds: &std::collections::BTreeSet<String>,
     states: &std::collections::BTreeSet<String>,
     correlation_statuses: &std::collections::BTreeSet<String>,
+    session_types: &std::collections::BTreeSet<String>,
 ) -> bool {
     fn matches_any(set: &std::collections::BTreeSet<String>, value: Option<&str>) -> bool {
         if set.is_empty() {
@@ -10202,6 +10222,7 @@ fn passes_extended_filter(
         && matches_any(dataset_kinds, summary["dataset_kind"].as_str())
         && matches_any(states, summary["state"].as_str())
         && matches_any(correlation_statuses, summary["correlation_status"].as_str())
+        && matches_any(session_types, summary["session_type"].as_str())
 }
 
 /// 2.19.1 — construit un arbre protocolaire à partir des events
@@ -31974,8 +31995,18 @@ mod tests {
         let non_pfcp: Value = raw_events
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|event| event["protocol"] == "NGAP" && event["event_id"] != "evt-ngap-01")
-            .expect("le jeu porte un événement NGAP");
+            // 2.67.1 (B1 option (b), cœur 7616876013 §3) — avant : le premier
+            // NGAP autre que `evt-ngap-01`, soit l'`InitialUEMessage`
+            // `evt-0f4e7e64d252671c` (`ran` 4). Seul dans ce jeu réduit, il
+            // ouvre un contexte sans PDU : B1 en fait une session de
+            // signalisation (`AppState::load` → `discover_sessions`), et
+            // `/events/<id>` le sert (200). L'intention de la garde (un event
+            // connu, non PFCP, dans AUCUNE session → 404) est gardée avec un
+            // NGAP qui reste hors session : le `UEContextReleaseCommand` d'un
+            // contexte sans ouverture (`ran` 3), non rattaché
+            // (`context_opened_before_capture`).
+            .find(|event| event["protocol"] == "NGAP" && event["message_name"] == "UEContextReleaseCommand")
+            .expect("le jeu porte un UEContextReleaseCommand");
         let non_pfcp_id = non_pfcp["event_id"].as_str().unwrap().to_owned();
         let mut unrelated = sibling.clone();
         unrelated["event_id"] = json!("evt-pfcp-unrelated-28-6b");
@@ -35708,6 +35739,80 @@ mod tests {
             assert_eq!(body["error"]["code"], "KPI_DIMENSIONS_UNSUPPORTED", "{query}: {body}");
         }
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.1 (lot B1, cœur OIRAN-POLARIS #14 7615289108 ; audit DEV
+    /// 7615119069) — `5g-registration-only` du générateur 0.7.7 (N2, graine
+    /// 1, 10 UE, aucune session PDU), importé par la vraie chaîne : une
+    /// session `5g-signalling-…` par contexte UE (avant : aucune, les events
+    /// comptés « rattachés » sans session) ; chaque session porte tous les
+    /// messages NGAP de son contexte (8 pour un UE accepté puis désenregistré,
+    /// 4 pour un UE rejeté, `expected.signalling_contexts`) ; aucun NGAP hors
+    /// NGSetup n'est sans session ; le résumé servi dit `SIGNALLING` et le
+    /// filtre `session_types` le sert ou l'écarte ; un second import du même
+    /// scénario donne les mêmes `session_id` (clé stable).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signalling_only_contexts_become_sessions_2_67_1() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-registration-only");
+        let wanted = expected["signalling_sessions"].as_u64().unwrap();
+        assert_eq!(dataset.session_ids.len() as u64, wanted, "sessions: {:?}", dataset.session_ids);
+        assert!(dataset.session_ids.iter().all(|id| id.starts_with("5g-signalling-")), "{:?}", dataset.session_ids);
+        let mut ngap_per_session: Vec<u64> = Vec::new();
+        let mut ngap_in_sessions = 0u64;
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            let ngap = flow.events.iter().filter(|event| event.protocol == "NGAP").count() as u64;
+            ngap_per_session.push(ngap);
+            ngap_in_sessions += ngap;
+            let summary = session_summary(&state, &flow);
+            assert_eq!(summary["session_type"], "SIGNALLING", "{session}");
+            let only = |value: &str| std::collections::BTreeSet::from([value.to_owned()]);
+            let none = std::collections::BTreeSet::new();
+            assert!(passes_extended_filter(&summary, &none, &none, &none, &none, &only("SIGNALLING")));
+            assert!(!passes_extended_filter(&summary, &none, &none, &none, &none, &only("DATA")));
+            assert!(passes_extended_filter(&summary, &none, &none, &none, &none, &none), "served by default");
+        }
+        let mut wanted_per_context: Vec<u64> = expected["signalling_contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|context| context["ngap_messages"].as_u64().unwrap())
+            .collect();
+        ngap_per_session.sort_unstable();
+        wanted_per_context.sort_unstable();
+        assert_eq!(ngap_per_session, wanted_per_context, "NGAP messages per signalling session");
+        let ngap = &expected["ngap_messages"];
+        let outside_setup: u64 = ngap.as_object().unwrap().values().map(|count| count.as_u64().unwrap()).sum::<u64>()
+            - ngap["NGSetupRequest"].as_u64().unwrap()
+            - ngap["NGSetupResponse"].as_u64().unwrap();
+        assert_eq!(ngap_in_sessions, outside_setup, "every UE NGAP message is in a session");
+        let first: BTreeSet<String> = dataset.session_ids.iter().cloned().collect();
+        let _ = fs::remove_dir_all(root);
+        // Clé stable d'une génération à l'autre : second import, mêmes ids.
+        let (_state, again, root, _) = import_synthetic_fixture_2_66_3("5g-registration-only");
+        assert_eq!(again.session_ids.iter().cloned().collect::<BTreeSet<String>>(), first);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.1 (B1) — les sessions PDU des scénarios 5G existants ne changent
+    /// pas (même nombre de `5g-session-…` que `expected.analyzer_sessions`) ;
+    /// les sessions de signalisation ajoutées sont comptées à part ; un
+    /// `session_types` inconnu est refusé (400).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pdu_sessions_are_unchanged_by_signalling_sessions_2_67_1() {
+        for scenario in ["5g-service-request", "5g-pdu-release-second", "5g-timestamps-inverted", "5g-ics-before-registration-reject"] {
+            let (_state, dataset, root, expected) = import_synthetic_fixture_2_66_3(scenario);
+            let pdu = dataset.session_ids.iter().filter(|id| id.starts_with("5g-session-")).count() as u64;
+            let signalling = dataset.session_ids.iter().filter(|id| id.starts_with("5g-signalling-")).count();
+            eprintln!("B1_SESSIONS scenario={scenario} pdu={pdu} signalling={signalling} expected={}", expected["analyzer_sessions"]);
+            if let Some(wanted) = expected["analyzer_sessions"].as_u64() {
+                assert_eq!(pdu, wanted, "{scenario}: PDU sessions");
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+        let (status, body) = post_sessions_filter(&state(), json!({"session_types": ["VOICE"]}), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "INVALID_SESSION_TYPE");
     }
 
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {

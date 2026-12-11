@@ -398,6 +398,11 @@ pub struct DiscoveryResult {
     pub procedures: Vec<ProcedureInstance>,
     pub background_event_ids: Vec<String>,
     pub unmatched_event_ids: Vec<String>,
+    /// 0.5.48 (Analyzer 2.67.1, option (b) du cœur 7616015300) — parmi
+    /// `unmatched_event_ids`, ceux d'un contexte UE 5G sans PDU ni ouverture
+    /// dans la capture (raison `CONTEXT_OPENED_BEFORE_CAPTURE`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_opened_before_capture_event_ids: Vec<String>,
     pub duplicate_observations: Vec<String>,
     pub event_accounting: BTreeMap<String, usize>,
 }
@@ -3252,6 +3257,24 @@ pub fn discover_sessions_with_progress(
         .collect();
     progress("event-index");
     let mut pdu_sessions = Vec::new();
+    // 0.5.48 (Analyzer 2.67.1, lot B1 — cœur OIRAN-POLARIS #14 7615289108,
+    // audit DEV 7615119069) : un contexte UE 5G SANS aucune PDU devient une
+    // session de signalisation. Avant, ses events comptaient « rattachés »
+    // (`event_context`) sans qu'aucune session ne les publie : perte
+    // silencieuse. Clé stable `stable_id("5g-signalling", context_id)`,
+    // `context_id` étant lui-même stable (identité NGAP + rang de génération
+    // du contexte). Ajoutées APRÈS le rattachement SBI, PFCP et GTP-U, et hors
+    // des liens de continuité SCTP : les règles des sessions PDU ne changent
+    // pas.
+    //
+    // Option (b) du cœur (7616015300) : une session de signalisation est une
+    // TENTATIVE de l'UE — publiée seulement si le contexte a son ouverture
+    // (`InitialUEMessage`) dans la capture. Un contexte sans ouverture (fin
+    // d'un contexte ouvert avant la capture) n'est pas une session : ses
+    // events passent en non rattachés, raison
+    // `CONTEXT_OPENED_BEFORE_CAPTURE`.
+    let mut signalling_sessions = Vec::new();
+    let mut opened_before_capture: Vec<String> = Vec::new();
     let mut procedures = Vec::new();
     for context in &contexts {
         let mut pdu_events: BTreeMap<String, Vec<&EventRecord>> = BTreeMap::new();
@@ -3267,6 +3290,41 @@ pub fn discover_sessions_with_progress(
             }
         }
         procedures.extend(discover_procedures(context, None, &context_only));
+        let opened_in_capture = context_only.iter().any(|event| {
+            protocol_is(event, "NGAP") && event.message_name.split(" · ").any(|part| part == "InitialUEMessage")
+        });
+        if pdu_events.is_empty() && !opened_in_capture {
+            opened_before_capture.extend(context_only.iter().map(|event| event.event_id.clone()));
+        }
+        if pdu_events.is_empty() && opened_in_capture && context_only.iter().any(|event| !is_background(event)) {
+            let mut related = context_only.clone();
+            related.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+            let released = related.iter().find(|event| {
+                event.message_name.contains("UEContextReleaseComplete")
+                    || event.message_name.contains("UEContextReleaseCommand")
+            });
+            let mut interfaces = related
+                .iter()
+                .map(|event| event.interface.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            interfaces.sort();
+            signalling_sessions.push(DiscoveredPduSession {
+                session_id: stable_id("5g-signalling", &context.context_id),
+                ue_context_id: context.context_id.clone(),
+                pdu_session_id: String::new(),
+                dnn: None,
+                snssai: None,
+                state: if released.is_some() { "RELEASED" } else { "SIGNALLING" }.into(),
+                establishment_timestamp_ns: related[0].timestamp_ns,
+                release_timestamp_ns: released.map(|event| event.timestamp_ns),
+                interfaces,
+                correlation_status: "SIGNALLING_ONLY".into(),
+                event_ids: related.iter().map(|event| event.event_id.clone()).collect(),
+                sbi_time_window_event_ids: Vec::new(),
+            });
+        }
         for (pdu_id, mut related) in pdu_events {
             // 2.7.13: canonical (capture_id, seq, event_id) — ts never
             // drives a PDU session lifecycle decision.
@@ -3343,6 +3401,12 @@ pub fn discover_sessions_with_progress(
     let sbi_counters = attach_sbi_to_sessions(&events, &mut pdu_sessions, &mut event_context);
     progress("sbi-attached");
 
+    // 0.5.48 (option (b)) — les events d'un contexte sans PDU ni ouverture
+    // ne sont plus « rattachés » : ils sont comptés non rattachés (ou
+    // d'arrière-plan), avec leur raison.
+    for event_id in &opened_before_capture {
+        event_context.remove(event_id);
+    }
     let assigned: HashSet<_> = event_context.keys().cloned().collect();
     let mut background_event_ids = Vec::new();
     let mut unmatched_event_ids = Vec::new();
@@ -3370,6 +3434,15 @@ pub fn discover_sessions_with_progress(
     event_accounting.insert("session_events".into(), session_associated);
     event_accounting.insert("background_events".into(), background_event_ids.len());
     event_accounting.insert("unmatched_events".into(), unmatched_event_ids.len());
+    let unmatched_set: HashSet<&String> = unmatched_event_ids.iter().collect();
+    let context_opened_before_capture_event_ids: Vec<String> = opened_before_capture
+        .into_iter()
+        .filter(|event_id| unmatched_set.contains(event_id))
+        .collect();
+    event_accounting.insert(
+        format!("unmatched_{CONTEXT_OPENED_BEFORE_CAPTURE}"),
+        context_opened_before_capture_event_ids.len(),
+    );
     event_accounting.insert("sbi_attached_exact_key".into(), sbi_counters.by_exact_key);
     event_accounting.insert("sbi_attached_time_window".into(), sbi_counters.by_time_window);
     event_accounting.insert(
@@ -3383,10 +3456,14 @@ pub fn discover_sessions_with_progress(
     );
 
     contexts.sort_by(|a, b| a.context_id.cmp(&b.context_id));
+    // 0.5.48 — liens de continuité SCTP calculés sur les sessions PDU seules,
+    // comme avant ; les sessions de signalisation s'ajoutent ensuite.
+    let sctp_continuity_links = sctp_continuity::links(&pdu_sessions, &event_by_id);
+    pdu_sessions.extend(signalling_sessions);
     pdu_sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
     procedures.sort_by(|a, b| a.procedure_id.cmp(&b.procedure_id));
     DiscoveryResult {
-        sctp_continuity_links: sctp_continuity::links(&pdu_sessions, &event_by_id),
+        sctp_continuity_links,
         ue_contexts: contexts,
         pdu_sessions,
         pfcp_sessions,
@@ -3394,6 +3471,7 @@ pub fn discover_sessions_with_progress(
         procedures,
         background_event_ids,
         unmatched_event_ids,
+        context_opened_before_capture_event_ids,
         duplicate_observations,
         event_accounting,
     }
@@ -4391,6 +4469,11 @@ impl DiscoveredPfcpSession {
         self.tunnel_ids.contains(&id)
     }
 }
+
+/// 0.5.48 (Analyzer 2.67.1, option (b) du cœur 7616015300) — raison d'un
+/// event non rattaché : il appartient à un contexte UE 5G sans PDU dont
+/// l'ouverture (`InitialUEMessage`) n'est pas dans la capture.
+pub const CONTEXT_OPENED_BEFORE_CAPTURE: &str = "context_opened_before_capture";
 
 fn stable_id(prefix: &str, value: &str) -> String {
     format!("{prefix}-{:016x}", stable_hash(value.as_bytes()))
@@ -5423,6 +5506,33 @@ mod tests {
         assert!(r.events[0].has_provenance());
     }
 
+    /// 0.5.48 (Analyzer 2.67.1, option (b) du cœur 7616015300) — un contexte
+    /// 5G sans PDU AVEC son `InitialUEMessage` devient une session de
+    /// signalisation (clé stable) ; un contexte sans PDU NI ouverture (fin
+    /// d'un contexte ouvert avant la capture) ne devient pas une session :
+    /// ses events sont non rattachés, raison `CONTEXT_OPENED_BEFORE_CAPTURE`.
+    #[test]
+    fn only_contexts_opened_in_the_capture_become_signalling_sessions_0_5_48() {
+        let build = || {
+            vec![
+                event("open-a", "NGAP", "InitialUEMessage", &[("ran_ue_ngap_id", "21")], 1),
+                event("open-b", "NGAP", "DownlinkNASTransport", &[("ran_ue_ngap_id", "21"), ("amf_ue_ngap_id", "121")], 2),
+                event("tail-a", "NGAP", "UEContextReleaseCommand", &[("ran_ue_ngap_id", "3"), ("amf_ue_ngap_id", "103")], 3),
+                event("tail-b", "NGAP", "UEContextReleaseComplete", &[("ran_ue_ngap_id", "3"), ("amf_ue_ngap_id", "103")], 4),
+            ]
+        };
+        let result = discover_sessions(&mut build());
+        let signalling: Vec<_> = result.pdu_sessions.iter().filter(|session| session.pdu_session_id.is_empty()).collect();
+        assert_eq!(signalling.len(), 1, "{:?}", result.pdu_sessions);
+        assert!(signalling[0].session_id.starts_with("5g-signalling-"));
+        assert_eq!(signalling[0].event_ids, vec!["open-a".to_owned(), "open-b".to_owned()]);
+        assert_eq!(result.context_opened_before_capture_event_ids, vec!["tail-a".to_owned(), "tail-b".to_owned()]);
+        assert!(result.unmatched_event_ids.contains(&"tail-a".to_owned()));
+        assert_eq!(result.event_accounting["unmatched_context_opened_before_capture"], 2);
+        // Clé stable : même découverte, même identifiant.
+        assert_eq!(discover_sessions(&mut build()).pdu_sessions[0].session_id, signalling[0].session_id);
+    }
+
     #[test]
     fn nas_child_inherits_exact_parent_context_without_time_correlation() {
         let parent = event(
@@ -5450,8 +5560,17 @@ mod tests {
         );
         let result = discover_sessions(&mut vec![parent, unrelated, child]);
         assert_eq!(result.ue_contexts.len(), 2);
-        assert_eq!(result.pdu_sessions.len(), 1);
-        let session = &result.pdu_sessions[0];
+        // 0.5.48 (Analyzer 2.67.1, B1 option (b), cœur 7616015300) — avant :
+        // `assert_eq!(result.pdu_sessions.len(), 1)`. Le contexte `parent-b`
+        // (un `InitialUEMessage`, aucune PDU) a son ouverture : il devient
+        // une session de signalisation (`pdu_session_id` vide). Une seule
+        // session PDU, comme avant.
+        let pdu: Vec<_> = result.pdu_sessions.iter().filter(|session| !session.pdu_session_id.is_empty()).collect();
+        assert_eq!(pdu.len(), 1);
+        let signalling: Vec<_> = result.pdu_sessions.iter().filter(|session| session.pdu_session_id.is_empty()).collect();
+        assert_eq!(signalling.len(), 1);
+        assert_eq!(signalling[0].event_ids, vec!["parent-b".to_owned()]);
+        let session = pdu[0];
         let context = result
             .ue_contexts
             .iter()
