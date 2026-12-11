@@ -1038,6 +1038,19 @@ class TsharkOracle(unittest.TestCase):
             entry[f'{way}_bytes'] += int(lengths.split(',')[-1])
         return n6
 
+class ErrorsQuality(unittest.TestCase):
+    """0.7.15 — `5g-errors-quality` (cœur 7623258915, lot 6 de l'Analyzer 2.67.9)."""
+
+    def test_error_and_quality_messages(self):
+        pcaps, doc = _generated('5g-errors-quality')
+        self.assertEqual(check.check_pcap(pcaps['N2'], 'N2'), [])
+        ngap = doc['expected']['ngap_messages']
+        for name in ('ErrorIndication', 'NASNonDeliveryIndication', 'PDUSessionResourceNotify',
+                     'SecondaryRATDataUsageReport'):
+            self.assertEqual(ngap[name], UES, name)
+        reports = [value for name, value in _ngap_pdus(pcaps['N2']) if name == 'SecondaryRATDataUsageReport']
+        self.assertEqual(len(reports), UES)
+
 
 if __name__ == '__main__':
     unittest.main()

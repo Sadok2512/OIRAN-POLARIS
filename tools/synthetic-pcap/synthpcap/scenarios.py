@@ -840,3 +840,8 @@ SCENARIOS['5g-handover-n2-full'] = handover_n2_full
 from .amf_id_reuse import amf_id_reuse  # noqa: E402
 
 SCENARIOS['5g-amf-id-reuse'] = amf_id_reuse
+
+# 0.7.15 — erreurs et qualité, codes 9, 19, 30, 52 (module `errors_quality`).
+from .errors_quality import errors_quality  # noqa: E402
+
+SCENARIOS['5g-errors-quality'] = errors_quality

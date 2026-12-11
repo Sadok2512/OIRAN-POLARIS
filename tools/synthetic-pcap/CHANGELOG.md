@@ -1,5 +1,11 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.15 — `5g-errors-quality` : Error Indication, NAS Non Delivery, PDU Session Resource Notify, Secondary RAT Data Usage Report (lot 6 de l'Analyzer 2.67.9 ; cœur OIRAN-POLARIS #14 7623258915)
+
+- Constructeurs `ngap.py` : `error_indication` (code 9), `nas_non_delivery_indication` (19), `pdu_session_resource_notify` (30, IE 66), `secondary_rat_data_usage_report` (52, IE 142 avec rapport de session PDU et de flux QoS, deux périodes, IE 143).
+- Scénario `5g-errors-quality` (module `synthpcap/errors_quality.py`, fichier `N2.pcap`) ; le volume descendant dépasse 2^32 (compteur sur 5 octets). Manifeste : `errors_quality` (comptes par message, volumes par rapport, RAT nr ou eutra).
+- **Aucun pcap existant ne change.** Garde `ErrorsQuality`.
+
 ## 0.7.14 — handover N2 : une session par UE (cœur OIRAN-POLARIS #14 7623258915, continuité HO N2 de l'Analyzer 2.67.8)
 
 - Manifestes de `5g-handover-n2` et `5g-handover-n2-full` : `analyzer_sessions = UE` (les contextes source et cible sont fondus par l'Analyzer 2.67.8) ; l'ancienne valeur reste lisible sous `analyzer_sessions_before_2_67_8 = 2 × UE`.

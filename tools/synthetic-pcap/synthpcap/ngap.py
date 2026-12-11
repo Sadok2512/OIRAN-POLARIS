@@ -513,3 +513,45 @@ def downlink_ran_status_transfer(amf_id, ran_id) -> bytes:
 def handover_success(amf_id, ran_id) -> bytes:
     """gNB cible -> AMF, code 61 (handover conditionnel ou DAPS)."""
     return encode_pdu(_initiating(61, 'HandoverSuccess', _ids(amf_id, ran_id)))
+
+
+# 0.7.15 — lot 6 de l'Analyzer 2.67.9 (erreurs et qualité, cœur OIRAN-POLARIS
+# #14 7623258915) : codes 9, 19, 30 et 52.
+def error_indication(amf_id, ran_id, cause) -> bytes:
+    """Un côté ou l'autre, code 9 : erreur de protocole sur ce contexte UE."""
+    return encode_pdu(_initiating(9, 'ErrorIndication', _ids(amf_id, ran_id, 'ignore') + [
+        _ie(15, 'ignore', 'Cause', cause)], 'ignore'))
+
+
+def nas_non_delivery_indication(amf_id, ran_id, nas: bytes, cause) -> bytes:
+    """gNB -> AMF, code 19 : un NAS descendant n'a pas pu être remis."""
+    return encode_pdu(_initiating(19, 'NASNonDeliveryIndication', _ids(amf_id, ran_id) + [
+        _ie(38, 'ignore', 'NAS-PDU', nas), _ie(15, 'ignore', 'Cause', cause)], 'ignore'))
+
+
+def pdu_session_resource_notify(amf_id, ran_id, psi, qfi: int) -> bytes:
+    """gNB -> AMF, code 30 : la QoS garantie du flux `qfi` n'est plus tenue."""
+    transfer = _encode_ie('PDUSessionResourceNotifyTransfer', {
+        'qosFlowNotifyList': [{'qosFlowIdentifier': qfi, 'notificationCause': 'not-fulfilled'}]})
+    return encode_pdu(_initiating(30, 'PDUSessionResourceNotify', _ids(amf_id, ran_id) + [
+        _ie(66, 'reject', 'PDUSessionResourceNotifyList',
+            [{'pDUSessionID': psi, 'pDUSessionResourceNotifyTransfer': transfer}])], 'ignore'))
+
+
+def _timed_reports(volumes) -> list:
+    return [{'startTimeStamp': (1_000 + n).to_bytes(4, 'big'), 'endTimeStamp': (1_060 + n).to_bytes(4, 'big'),
+             'usageCountUL': ul, 'usageCountDL': dl} for n, (ul, dl) in enumerate(volumes)]
+
+
+def secondary_rat_data_usage_report(amf_id, ran_id, psi, rat: str, volumes, qfi: int) -> bytes:
+    """gNB -> AMF, code 52 : volumes portés par le RAT secondaire (EN-DC ou
+    NR-DC), par session PDU (`volumes` = périodes `(UL, DL)` en octets) et
+    pour le flux `qfi` (mêmes volumes)."""
+    transfer = _encode_ie('SecondaryRATDataUsageReportTransfer', {'secondaryRATUsageInformation': {
+        'pDUSessionUsageReport': {'rATType': rat, 'pDUSessionTimedReportList': _timed_reports(volumes)},
+        'qosFlowsUsageReportList': [{'qosFlowIdentifier': qfi, 'rATType': rat,
+                                     'qoSFlowsTimedReportList': _timed_reports(volumes)}]}})
+    return encode_pdu(_initiating(52, 'SecondaryRATDataUsageReport', _ids(amf_id, ran_id) + [
+        _ie(142, 'ignore', 'PDUSessionResourceSecondaryRATUsageList',
+            [{'pDUSessionID': psi, 'secondaryRATDataUsageReportTransfer': transfer}]),
+        _ie(143, 'reject', 'HandoverFlag', 'handover-preparation')], 'ignore'))
