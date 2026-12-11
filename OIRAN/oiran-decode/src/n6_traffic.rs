@@ -289,6 +289,17 @@ impl Classification {
     }
 }
 
+/// 0.17.0 (Analyzer 2.67.0, doc 7.1) — la catégorie publiée appartient au
+/// contrat : la table dit « System » pour l'infrastructure, et un nom lu
+/// hors table (« Other ») est du Web (doc 7.3).
+fn published_category(category: &'static str) -> &'static str {
+    match category {
+        "System" => "Infrastructure",
+        "Other" => "Web",
+        other => other,
+    }
+}
+
 /// 0.17.0 — classification par le seul port du serveur, en dernier recours.
 fn port_classification(l4: L4, server_port: u16) -> Option<Classification> {
     let (category, app) = match (l4, server_port) {
@@ -300,6 +311,7 @@ fn port_classification(l4: L4, server_port: u16) -> Option<Classification> {
         (L4::Udp, 500) | (L4::Udp, 4500) => ("Vpn", Some("IPsec")),
         (_, 1194) => ("Vpn", Some("OpenVPN")),
         (L4::Udp, 51820) => ("Vpn", Some("WireGuard")),
+        (L4::Esp, _) => ("Vpn", Some("IPsec")),
         _ => return None,
     };
     Some(Classification::of((category, app), "port", "low"))
@@ -430,6 +442,9 @@ fn is_server_port(l4: L4, port: u16) -> bool {
 pub enum L4 {
     Tcp,
     Udp,
+    /// 0.17.0 (Analyzer 2.67.0, doc 7.2.4) — ESP, protocole IP 50 : pas de
+    /// port ; l'orientation vient du seul pool UE.
+    Esp,
 }
 
 impl L4 {
@@ -437,6 +452,7 @@ impl L4 {
         match self {
             Self::Tcp => "tcp",
             Self::Udp => "udp",
+            Self::Esp => "esp",
         }
     }
 }
@@ -638,6 +654,10 @@ pub struct TrafficFlowAggregator {
     dns_addresses: BTreeMap<(String, String), (&'static str, Option<&'static str>)>,
     /// 0.17.0 — (IP UE, port UE) ayant porté du STUN.
     stun_ports: BTreeSet<(String, u16)>,
+    /// 0.17.0 (Analyzer 2.67.0) — adresses UE des flux déjà orientés de la
+    /// capture (au plus `MAX_FLOWS_PER_CAPTURE`) : orientent l'ESP, qui n'a
+    /// pas de port, quand l'adresse est hors du pool UE configuré.
+    oriented_ue_addresses: BTreeSet<String>,
 }
 
 impl TrafficFlowAggregator {
@@ -724,6 +744,13 @@ impl TrafficFlowAggregator {
                 _ => None,
             }
         };
+        // 0.17.0 — l'ESP n'a pas de port : à défaut du pool, une adresse UE
+        // déjà vue sur un flux orienté de cette capture.
+        let source_is_ue = source_is_ue.or_else(|| match l4 {
+            L4::Esp if self.oriented_ue_addresses.contains(source_ip) => Some(true),
+            L4::Esp if self.oriented_ue_addresses.contains(destination_ip) => Some(false),
+            _ => None,
+        });
         let Some(uplink) = source_is_ue else {
             self.unknown_direction_packets = self.unknown_direction_packets.saturating_add(1);
             return false;
@@ -755,6 +782,9 @@ impl TrafficFlowAggregator {
             let Some(ue_pseudonym) = pseudonym_ip_text(pseudonym_key, &key.ue_ip) else {
                 return false;
             };
+            if self.oriented_ue_addresses.len() < MAX_FLOWS_PER_CAPTURE {
+                self.oriented_ue_addresses.insert(key.ue_ip.clone());
+            }
             self.flows.insert(
                 key.clone(),
                 FlowState {
@@ -852,7 +882,15 @@ impl TrafficFlowAggregator {
                     (key.l4 == L4::Udp && stun_ports.contains(&(key.ue_ip.clone(), key.ue_port)))
                         .then(|| Classification::of(("VoiceVideo", None), "heuristic", "medium"))
                 })
-                .or_else(|| port_classification(key.l4, key.server_port));
+                .or_else(|| port_classification(key.l4, key.server_port))
+                // 2.67.0 (cœur #14 7598532826, doc 7.2) — TLS ou QUIC sans nom
+                // lu, ni adresse DNS, ni signature : Non classé, publié comme
+                // tel (méthode `heuristic`, confiance `low`).
+                .or_else(|| {
+                    (state.transport.tls_hello_ns.is_some()
+                        || matches!((key.l4, key.server_port), (L4::Tcp, 443) | (L4::Udp, 443)))
+                    .then(|| Classification::of(("Unclassified", None), "heuristic", "low"))
+                });
             let ue_pseudonym = state.ue_pseudonym;
             let first_ns = state.first.unix_nanoseconds().unwrap_or(0);
             let last_ns = state.last.unix_nanoseconds().unwrap_or(0);
@@ -918,7 +956,7 @@ impl TrafficFlowAggregator {
                 ));
             }
             if let Some(found) = classification {
-                ies.push(ie("app_category", found.category.into()));
+                ies.push(ie("app_category", published_category(found.category).into()));
                 ies.push(ie("app_category_source", found.method.into()));
                 if let Some(app) = found.app {
                     ies.push(ie("app_name", app.into()));
@@ -1280,7 +1318,8 @@ pub(crate) mod tests {
         let values = flow_values(&events[0]);
         assert_eq!(values.get("classification_method").map(String::as_str), Some("quic_sni"));
         assert_eq!(values.get("classification_confidence").map(String::as_str), Some("high"));
-        assert_eq!(values.get("app_category").map(String::as_str), Some("Other"));
+        // 2.67.0 (doc 7.1, 7.3) — un nom lu hors table est publié Web.
+        assert_eq!(values.get("app_category").map(String::as_str), Some("Web"));
     }
 
     /// 0.14.0 — un flux est orienté côté UE (UL/DL), agrégé (un event par
@@ -1469,7 +1508,8 @@ pub(crate) mod tests {
         // 0.17.0 (Analyzer 2.67.0, décision cœur 7585466302 §3 (b)) — le flux
         // DNS lui-même est de l'infrastructure, par le port ; le nom demandé
         // ne classe plus que les flux suivants (avant : « Social »).
-        assert_eq!(value("app_category").as_deref(), Some("System"));
+        // 2.67.0 (doc 7.1) — publié dans le vocabulaire du contrat.
+        assert_eq!(value("app_category").as_deref(), Some("Infrastructure"));
         assert_eq!(value("classification_method").as_deref(), Some("port"));
         assert_eq!(
             events[0].session_identifiers[0].value,

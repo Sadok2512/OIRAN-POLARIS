@@ -309,6 +309,8 @@ pub enum FlowProtocol {
     Tcp,
     Udp,
     Quic,
+    /// 2.67.0 (doc 7.2.4) — ESP, protocole IP 50 (flux Vpn).
+    Esp,
 }
 
 /// 2.59.0 (APP-001 à APP-010) — la catégorie d'usage d'un flux N6, lue sur
@@ -357,7 +359,7 @@ impl AppClass {
             (Some("VoiceVideo"), _) => AppClass::VoiceVideo,
             (Some("Download"), _) => AppClass::Download,
             (Some("Vpn"), _) => AppClass::Vpn,
-            (Some("System"), _) => AppClass::Infrastructure,
+            (Some("System" | "Infrastructure"), _) => AppClass::Infrastructure,
             (Some("Web"), _) | (Some("Other"), Some("sni" | "quic_sni")) => AppClass::Web,
             _ if traffic_category == Some("Web") => AppClass::Web,
             _ => AppClass::Unclassified,
@@ -441,6 +443,7 @@ fn transport_record(event: &CallFlowEvent, at: i128) -> Option<TransportRecord> 
         (Some("tcp"), _) => Some(FlowProtocol::Tcp),
         (Some("udp"), Some("443")) => Some(FlowProtocol::Quic),
         (Some("udp"), _) => Some(FlowProtocol::Udp),
+        (Some("esp"), _) => Some(FlowProtocol::Esp),
         _ => None,
     };
     if !tcp && !dns && protocol.is_none() {

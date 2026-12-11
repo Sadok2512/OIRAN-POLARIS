@@ -651,7 +651,11 @@ where
             } else if config.interface == "N6" {
                 // 0.14.1 — le TCP du plan N6 alimente les flux de trafic,
                 // sans réassemblage ni état autre que l'agrégateur.
-                matches!(view.protocol, TransportProtocol::Udp | TransportProtocol::Tcp)
+                // 2.67.0 (doc 7.2.4) — et l'ESP (protocole IP 50), classé Vpn.
+                matches!(
+                    view.protocol,
+                    TransportProtocol::Udp | TransportProtocol::Tcp | TransportProtocol::Other(50)
+                )
             } else {
                 matches!(view.protocol, TransportProtocol::Udp)
             };
@@ -860,6 +864,31 @@ where
                     ip_bytes,
                     payload,
                     n6_traffic::TcpSegment::parse(segment),
+                    &ts,
+                    &packet_ref,
+                    pseudonym_key,
+                    decoder_gtpu::is_ue_address,
+                );
+                if incremental && opened {
+                    state.retain_current_packet = true;
+                }
+            }
+            // 0.17.0 (Analyzer 2.67.0, doc 7.2.4) — l'ESP du plan N6 est un
+            // flux, classé Vpn par le protocole (confiance `low`), sans port.
+            TransportProtocol::Other(50) if config.interface == "N6" => {
+                let segment = packet_payload_slice(&packet, &view);
+                let ip_bytes = (segment.len() + ip_header_len(&view.source_ip)) as u64;
+                let packet_ref = build_packet_reference(&packet, config);
+                let ts = build_timestamp(&packet);
+                let opened = state.traffic.observe_with(
+                    n6_traffic::L4::Esp,
+                    view.source_ip.as_str(),
+                    0,
+                    view.destination_ip.as_str(),
+                    0,
+                    ip_bytes,
+                    &[],
+                    None,
                     &ts,
                     &packet_ref,
                     pseudonym_key,

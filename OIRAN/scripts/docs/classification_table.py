@@ -2,7 +2,7 @@
 
     python3 OIRAN/scripts/docs/classification_table.py [--check]
 
-Lit `APP_CATEGORY_SUFFIXES` et `APP_CATEGORY_TABLE_VERSION` dans
+Lit `APP_TABLE` (avant 2.67.0 : `APP_CATEGORY_SUFFIXES`) et `APP_CATEGORY_TABLE_VERSION` dans
 `OIRAN/oiran-decode/src/n6_traffic.rs` (entrées `(suffixe, catégorie)` ou
 `(suffixe, catégorie, application)`) et réécrit le bloc compris entre les
 marqueurs `table-categories:debut` et `table-categories:fin` de
@@ -22,7 +22,9 @@ END = '<!-- table-categories:fin -->'
 
 
 def read_table(text):
-    start = text.index('APP_CATEGORY_SUFFIXES')
+    # 2.67.0 : la table s'appelle `APP_TABLE` (avant : `APP_CATEGORY_SUFFIXES`).
+    name = 'const APP_TABLE' if 'const APP_TABLE' in text else 'APP_CATEGORY_SUFFIXES'
+    start = text.index(name)
     end = text.index('];', start)
     entries = re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*(?:,\s*"([^"]+)"\s*)?\)', text[start:end])
     if not entries:
@@ -35,6 +37,9 @@ def render(entries, version):
     by_category = collections.OrderedDict()
     with_app = any(app for _, _, app in entries)
     for suffix, category, app in entries:
+        # 2.67.0 (doc 7.1) — la catégorie « System » de la table est publiée
+        # « Infrastructure ».
+        category = 'Infrastructure' if category == 'System' else category
         by_category.setdefault(category, []).append((suffix, app))
     lines = [f'Version de la table : {version}.', '']
     if with_app:

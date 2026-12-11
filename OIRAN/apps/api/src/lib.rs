@@ -35487,14 +35487,15 @@ mod tests {
         }
     }
 
-    /// 2.67.0 (cœur OIRAN-POLARIS #14 7583757263 §1) — `n6-app-mix` du
-    /// générateur 0.7.4 (`6963213`, N2 + N3 + N4 + N6, graine 1, 1 UE), importé
-    /// par la vraie chaîne : chaque flux `N6-FLOW` PUBLIÉ (events du dataset)
-    /// porte la classe et la méthode attendues
-    /// (`expected.classification.flows[].target_2_67_0`). Déclaré : ESP
-    /// (protocole IP 50) n'est pas suivi ; un flux sans rien d'identifiable
-    /// (TLS sans SNI) ne publie aucune méthode ; le rattachement des flux à
-    /// la session (par le PFCP) n'est pas vérifié ici.
+    /// 2.67.0 (cœur OIRAN-POLARIS #14 7583757263 §1, Ordre 10 7613228926 ;
+    /// contrat doc 7.1-7.2 `b95b6705`) — `n6-app-mix` du générateur 0.7.4,
+    /// importé par la vraie chaîne : CHAQUE flux attendu
+    /// (`expected.classification.flows`, ESP compris) est publié une fois,
+    /// avec `app_category` = `target_2_67_0.category`,
+    /// `classification_method` = `target_2_67_0.method` et la confiance de
+    /// sa méthode (`sni`/`quic_sni` high, `dns` medium, `heuristic` medium
+    /// sauf Non classé low, `port` low) ; la classe KPI (`AppClass::of`) est
+    /// la même catégorie ; aucune valeur publiée ne porte le nom d'un serveur.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn n6_flows_carry_class_and_method_on_published_data_2_67_0() {
         let (_state, _dataset, root, expected) = import_synthetic_fixture_2_66_3("n6-app-mix");
@@ -35512,14 +35513,19 @@ mod tests {
                 }
             }
         }
+        // Les noms de serveur du scénario sont des sous-domaines `synth.`
+        // (générateur 0.7.x) : aucun ne doit sortir.
+        let server_name_marker = ["synth", "."].concat();
         let mut seen_events = BTreeSet::new();
-        let mut seen: Vec<(String, String, String, Option<String>)> = Vec::new();
+        // (l4, server_port, app_category, method, confidence, classe KPI)
+        let mut seen: Vec<(String, String, String, String, String, String)> = Vec::new();
         for file in files {
             for line in fs::read_to_string(&file).unwrap().lines() {
                 let event: Value = serde_json::from_str(line).unwrap();
-                if event["protocol"] != "N6-FLOW" || !seen_events.insert(line.to_owned()) {
+                if event["protocol"] != "N6-FLOW" || !seen_events.insert(event["event_id"].to_string()) {
                     continue;
                 }
+                assert!(!line.contains(&server_name_marker), "a server name is published: {}", event["event_id"]);
                 let field = |name: &str| {
                     event["information_elements"]
                         .as_array()
@@ -35537,31 +35543,38 @@ mod tests {
                 seen.push((
                     field("l4").unwrap_or_default(),
                     field("server_port").unwrap_or_default(),
+                    field("app_category").unwrap_or_default(),
+                    field("classification_method").unwrap_or_default(),
+                    field("classification_confidence").unwrap_or_default(),
                     format!("{class:?}"),
-                    field("classification_method"),
                 ));
             }
         }
-        let wanted: Vec<&Value> = expected["classification"]["flows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|flow| flow["l4"] != "esp")
-            .collect();
+        let wanted = expected["classification"]["flows"].as_array().unwrap();
+        assert_eq!(wanted.len(), 18, "fixture flows");
         assert_eq!(seen.len(), wanted.len(), "published N6 flows: {seen:?}");
         for flow in wanted {
             let target = &flow["target_2_67_0"];
             let category = target["category"].as_str().unwrap();
-            let port = flow["server_port"].to_string();
+            let method = target["method"].as_str().unwrap();
+            let confidence = match (method, category) {
+                ("sni" | "quic_sni", _) => "high",
+                ("heuristic", "Unclassified") | ("port", _) => "low",
+                _ => "medium",
+            };
+            let port = flow["server_port"].as_u64().unwrap_or(0).to_string();
+            let wanted_row = (
+                flow["l4"].as_str().unwrap().to_owned(),
+                port,
+                category.to_owned(),
+                method.to_owned(),
+                confidence.to_owned(),
+                category.to_owned(),
+            );
             let position = seen
                 .iter()
-                .position(|(l4, server_port, class, method)| {
-                    l4 == flow["l4"].as_str().unwrap()
-                        && *server_port == port
-                        && class == category
-                        && (category == "Unclassified" || method.as_deref() == target["method"].as_str())
-                })
-                .unwrap_or_else(|| panic!("{} not found as {target} in {seen:?}", flow["flow"]));
+                .position(|row| *row == wanted_row)
+                .unwrap_or_else(|| panic!("{} not found as {wanted_row:?} in {seen:?}", flow["flow"]));
             seen.remove(position);
         }
         let _ = fs::remove_dir_all(root);

@@ -15,7 +15,7 @@
 
 Les quatre paramètres apparaissent dans l'arbre de l'event `N6-FLOW`. Aucun nom de domaine n'est publié, ni dans l'event, ni dans les journaux.
 
-*Source : `traffic_category_of` (`oiran-decode/src/n6_traffic.rs:104`) ; `sni_app_category` (`oiran-decode/src/n6_traffic.rs:120`).*
+*Source : `TrafficFlowAggregator::finish` (`oiran-decode/src/n6_traffic.rs:862`) ; `published_category` (`oiran-decode/src/n6_traffic.rs:295`) ; `sni_classification` (`oiran-decode/src/n6_traffic.rs:191`) ; `quic_classification` (`oiran-decode/src/n6_traffic.rs:210`).*
 
 <a id="methodes"></a>
 ## 7.2 Méthodes de classification
@@ -64,7 +64,7 @@ Les quatre paramètres apparaissent dans l'arbre de l'event `N6-FLOW`. Aucun nom
 | UDP 1194 (OpenVPN) | Vpn |
 | protocole IP 50 (ESP) | Vpn |
 
-*Source : `traffic_category_of` (`oiran-decode/src/n6_traffic.rs:104`) ; `dns_query_app_category` (`oiran-decode/src/n6_traffic.rs:169`).*
+*Source : `port_classification` (`oiran-decode/src/n6_traffic.rs:304`) ; `dns_answer_addresses` (`oiran-decode/src/n6_traffic.rs:344`) ; `is_stun` (`oiran-decode/src/n6_traffic.rs:217`) ; `is_wireguard_initiation` (`oiran-decode/src/n6_traffic.rs:223`).*
 
 <a id="table"></a>
 ## 7.3 Table des catégories
@@ -72,19 +72,56 @@ Les quatre paramètres apparaissent dans l'arbre de l'event `N6-FLOW`. Aucun nom
 Un nom est reconnu s'il est égal à un suffixe de la table, ou s'il finit par « . » suivi de ce suffixe. La comparaison ignore la casse. Un nom lu mais absent de la table donne Web. La table est versionnée : chaque modification change sa version.
 
 <!-- table-categories:debut — régénérée par OIRAN/scripts/docs/classification_table.py, ne pas éditer à la main -->
-Version de la table : 1.
+Version de la table : 2.
 
-| Catégorie | Suffixes |
-|---|---|
-| Video | youtube.com, googlevideo.com, ytimg.com, netflix.com, nflxvideo.net, twitch.tv, dailymotion.com, vimeo.com |
-| Social | facebook.com, fbcdn.net, instagram.com, cdninstagram.com, tiktok.com, tiktokcdn.com, twitter.com, x.com, twimg.com, snapchat.com, linkedin.com |
-| Messaging | whatsapp.net, whatsapp.com, telegram.org, signal.org, messenger.com |
-| Web | google.com, bing.com, wikipedia.org, duckduckgo.com |
-| System | apple.com, icloud.com, mzstatic.com, microsoft.com, windowsupdate.com, android.com, gstatic.com, googleapis.com |
-| Gaming | steampowered.com, epicgames.com, xboxlive.com, playstation.net |
+| Catégorie | Application | Suffixes |
+|---|---|---|
+| Video | YouTube | youtube.com, googlevideo.com, ytimg.com |
+| Video | Netflix | netflix.com, nflxvideo.net |
+| Video | Twitch | twitch.tv |
+| Video | Dailymotion | dailymotion.com |
+| Video | Vimeo | vimeo.com |
+| Social | Facebook | facebook.com, fbcdn.net |
+| Social | Instagram | instagram.com, cdninstagram.com |
+| Social | TikTok | tiktok.com, tiktokcdn.com |
+| Social | X | twitter.com, x.com, twimg.com |
+| Social | Snapchat | snapchat.com |
+| Social | LinkedIn | linkedin.com |
+| Messaging | WhatsApp | whatsapp.net, whatsapp.com |
+| Messaging | Telegram | telegram.org |
+| Messaging | Signal | signal.org |
+| Messaging | Messenger | messenger.com |
+| Web | Google | google.com |
+| Web | Bing | bing.com |
+| Web | Wikipedia | wikipedia.org |
+| Web | DuckDuckGo | duckduckgo.com |
+| Infrastructure | Apple | apple.com |
+| Infrastructure | iCloud | icloud.com |
+| Infrastructure | Microsoft | microsoft.com |
+| Infrastructure | Android | android.com |
+| Infrastructure | Google | gstatic.com, googleapis.com |
+| Gaming | Steam | steampowered.com |
+| Gaming | Epic Games | epicgames.com |
+| Gaming | Xbox | xboxlive.com |
+| Gaming | PlayStation | playstation.net |
+| VoiceVideo | Zoom | zoom.us, zoom.com |
+| VoiceVideo | Teams | teams.microsoft.com, teams.live.com |
+| VoiceVideo | Meet | meet.google.com |
+| VoiceVideo | FaceTime | facetime.apple.com |
+| VoiceVideo | Webex | webex.com |
+| Download | Windows Update | windowsupdate.com |
+| Download | App Store | mzstatic.com |
+| Download | Apple Update | swcdn.apple.com |
+| Download | Google Play | play.googleapis.com |
+| Download | Google | dl.google.com |
+| Download | Dropbox | dropbox.com, dropboxusercontent.com |
+| Download | Google Drive | drive.google.com |
+| Download | OneDrive | onedrive.live.com |
+| Download | iCloud | icloud-content.com |
+| Download | Steam | steamcontent.com |
 <!-- table-categories:fin -->
 
-*Source : `APP_CATEGORY_SUFFIXES` (`oiran-decode/src/n6_traffic.rs:38`) ; `APP_CATEGORY_TABLE_VERSION` (`oiran-decode/src/n6_traffic.rs:27`).*
+*Source : `APP_TABLE` (`oiran-decode/src/n6_traffic.rs:42`) ; `APP_CATEGORY_TABLE_VERSION` (`oiran-decode/src/n6_traffic.rs:27`).*
 
 ## 7.4 Classe retenue pour les KPI
 

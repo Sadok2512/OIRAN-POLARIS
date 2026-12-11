@@ -390,8 +390,8 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
         // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — volume N6.
         "kpi.transport.volume.by_protocol" => ProcedureKpi {
             mode: Mode::Volume(VolumeKpi::ByProtocol),
-            definition: "octets des flux N6 (montants + descendants) par protocole : TCP, UDP, QUIC (UDP vers le port 443) ; `value` = total",
-            reference: "RFC 9293 ; RFC 768 ; RFC 9000",
+            definition: "octets des flux N6 (montants + descendants) par protocole : TCP, UDP, QUIC (UDP vers le port 443), ESP (protocole IP 50, 2.67.0) ; `value` = total",
+            reference: "RFC 9293 ; RFC 768 ; RFC 9000 ; RFC 4303",
             approximation: Some("QUIC reconnu au port 443 seulement ; tout le volume d'un flux est rangé à son début ; seuls les flux N6 rattachés à une session sont lus"),
             coverage: Some("n6-flows-linked-to-session"),
             proof_messages: &["Traffic flow"],
@@ -993,7 +993,7 @@ fn volume_series<'a>(
         active_ns: i128,
         active_ul: u64,
         active_dl: u64,
-        by_protocol: [u64; 3],
+        by_protocol: [u64; 4],
     }
     let mut tallies = vec![Tally::default(); buckets.len()];
     for entry in entries {
@@ -1024,6 +1024,7 @@ fn volume_series<'a>(
                 FlowProtocol::Tcp => 0,
                 FlowProtocol::Udp => 1,
                 FlowProtocol::Quic => 2,
+                FlowProtocol::Esp => 3,
             };
             tally.by_protocol[slot] = tally.by_protocol[slot]
                 .saturating_add(record.ul_bytes.saturating_add(record.dl_bytes));
@@ -1057,6 +1058,7 @@ fn volume_series<'a>(
                     "tcp_bytes": tally.by_protocol[0],
                     "udp_bytes": tally.by_protocol[1],
                     "quic_bytes": tally.by_protocol[2],
+                    "esp_bytes": tally.by_protocol[3],
                     "flows": tally.flows,
                 }),
                 VolumeKpi::Throughput { downlink } => json!({
