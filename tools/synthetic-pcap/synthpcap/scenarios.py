@@ -142,6 +142,23 @@ class Trace:
         first = payload.split(b'\r\n', 1)[0].decode()
         self.sip[first.split(' ')[1] if first.startswith('SIP/2.0') else first.split(' ')[0]] += 1
 
+    def s1u_user_plane(self, t_ms: int, ctx: dict, uplink: bool, category: str, inner: bytes):
+        """0.7.8 — un G-PDU sur S1-U (eNB-1 <-> SGW-U), journalisé comme
+        `user_plane`. TEID montant : celui du SGW-U (F-TEID S1-U de la Create
+        Session Response) ; descendant : celui de l'eNB (Initial Context Setup
+        Response, Modify Bearer Request)."""
+        teid = ctx['sgw_u'] if uplink else ctx['enb_u']
+        payload = U.gtpu_gpdu_plain(teid, inner)
+        src, dst = (ENB_S1U_IPS[0], SGW_U_IP) if uplink else (SGW_U_IP, ENB_S1U_IPS[0])
+        self.writer('S1-U').add_udp(BASE_EPOCH_US + t_ms * 1000, src, UDP_PORT_GTPU, dst, UDP_PORT_GTPU, payload)
+        self.interfaces.add('S1-U')
+        self.gtpu_packets += 1
+        self._group(PG.lte_procedure_group('GTP-U', 'G-PDU'), 'G-PDU')
+        entry = self.n6.setdefault(category, {'ul_packets': 0, 'dl_packets': 0, 'ul_bytes': 0, 'dl_bytes': 0})
+        way = 'ul' if uplink else 'dl'
+        entry[f'{way}_packets'] += 1
+        entry[f'{way}_bytes'] += len(inner)
+
     def user_plane(self, t_ms: int, ue: dict, uplink: bool, category: str, inner: bytes, qfi: int = 1):
         """Un G-PDU sur N3 (gNB <-> UPF), journalisé par catégorie et sens."""
         gnb_ip = GNB_N3_IPS[ue['gnb']]
@@ -786,3 +803,8 @@ SCENARIOS['ims-rtp-impaired'] = rtp_impaired
 from .registration_only import registration_only  # noqa: E402
 
 SCENARIOS['5g-registration-only'] = registration_only
+
+# 0.7.8 — les flux de `n6-app-mix` sur S1-U, après un attach LTE (module `app_mix_4g`).
+from .app_mix_4g import lte_app_mix  # noqa: E402
+
+SCENARIOS['4g-app-mix'] = lte_app_mix

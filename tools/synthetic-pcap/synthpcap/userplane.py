@@ -49,6 +49,12 @@ def icmp_echo(src: str, dst: str, request: bool, ident: int, seq: int, data: byt
     return inner_ipv4(src, dst, 1, message, ip_ident)
 
 
+def gtpu_gpdu_plain(teid: int, inner: bytes) -> bytes:
+    """0.7.8 — G-PDU LTE (S1-U, TS 29.281) : en-tête de 8 octets, sans
+    extension (pas de PDU Session Container en 4G)."""
+    return struct.pack('!BBHI', 0x30, 0xFF, len(inner), teid) + inner
+
+
 def gtpu_gpdu(teid: int, qfi: int, uplink: bool, inner: bytes) -> bytes:
     """G-PDU avec E=1 et un PDU Session Container (type 0x85) :
     DL PDU SESSION INFORMATION (type 0) ou UL (type 1), QFI."""

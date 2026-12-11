@@ -741,6 +741,32 @@ class RegistrationOnly(unittest.TestCase):
         self.assertEqual(expected['nas_messages']['Registration Reject'], UES // 2)
 
 
+class LteAppMix(unittest.TestCase):
+    """0.7.8 — `4g-app-mix` (cœur 7617382611, Ordre 11, Analyzer 2.67.2)."""
+
+    def test_flows_ride_lte_gpdus_on_s1u(self):
+        pcaps, doc = _generated('4g-app-mix')
+        for interface in ('S1-MME', 'S11', 'S1-U'):
+            self.assertEqual(check.check_pcap(pcaps[interface], interface), [])
+        self.assertEqual(doc['technology'], 'LTE')
+        expected = doc['expected']
+        self.assertEqual(expected['analyzer_sessions'], UES)
+        self.assertEqual(expected['lte_flows'], UES * 18)
+        self.assertEqual(len(expected['classification']['flows']), 18)
+        # G-PDU LTE : en-tête GTP-U de 8 octets, sans extension (pas de PDU Session Container).
+        records = _records(pcaps['S1-U'])
+        self.assertTrue(records)
+        for _, frame in records[:20]:
+            gtpu = frame[14 + 20 + 8:]
+            self.assertEqual((gtpu[0], gtpu[1]), (0x30, 0xFF))
+
+    def test_n6_app_mix_is_unchanged_by_the_sender(self):
+        """0.7.8 — `_Flow` prend un émetteur ; par défaut N3 : mêmes octets."""
+        pcaps, _ = _generated('n6-app-mix')
+        again, _ = _generated('n6-app-mix')
+        self.assertEqual(hashlib.sha256(pcaps['N3']).hexdigest(), hashlib.sha256(again['N3']).hexdigest())
+
+
 class RtpImpaired(unittest.TestCase):
     """0.7.5 — `ims-rtp-impaired` (cœur 7598261662 point 5)."""
 

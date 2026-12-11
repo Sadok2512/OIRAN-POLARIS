@@ -1,5 +1,12 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.8 — `4g-app-mix` : les flux de `n6-app-mix` sur S1-U, après un attach LTE (cœur OIRAN-POLARIS #14 7617382611, Ordre 11 de l'Analyzer 2.67.2)
+
+- **Scénario `4g-app-mix`** (module `synthpcap/app_mix_4g.py`, fichiers `S1-MME.pcap`, `S11.pcap`, `S1-U.pcap`) : par UE, attach LTE réussi (`gaps._lte_attach` : F-TEID S1-U du SGW-U dans la Create Session Response, de l'eNB dans l'Initial Context Setup Response et la Modify Bearer Request), puis **les 18 flux de `n6-app-mix`** (mêmes paquets IP internes) en **G-PDU LTE** (`userplane.gtpu_gpdu_plain` : en-tête de 8 octets, sans PDU Session Container) entre eNB-1 et SGW-U ; TEID montant = SGW-U, descendant = eNB (`Trace.s1u_user_plane`).
+- **Manifeste** : `technology` LTE ; `analyzer_sessions = UE` ; `lte_flows = UE × 18` ; `classification.flows[]` avec `target_2_67_0` (catégorie, méthode) et les octets montants et descendants par flux.
+- `app_mix._Flow` prend un émetteur (`send`) ; par défaut N3 comme avant : **les autres scénarios sont identiques octet pour octet à la 0.7.7**.
+- Fiction inchangée (PLMN 001/01, IMSI 00101…, RFC 5737) ; `--check` vert sur les trois fichiers. Garde `LteAppMix`.
+
 ## 0.7.7 — `5g-registration-only` : contextes UE 5G sans session PDU (cœur OIRAN-POLARIS #14 7615289108, lot B1 de l'Analyzer 2.67.1)
 
 - **Scénario `5g-registration-only`** (module `synthpcap/registration_only.py`, fichier `N2.pcap`) : UE pairs, Registration acceptée (Initial Context Setup, Registration Complete) puis Deregistration à l'initiative de l'UE et UE Context Release (`nas`, `deregister`) ; UE impairs, Registration Reject 5GMM #7 et UE Context Release (`nas`, `unspecified`). **Aucune session PDU.**

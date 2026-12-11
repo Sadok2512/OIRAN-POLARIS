@@ -124,8 +124,10 @@ APP_KPIS = {'APP-001': 'Video', 'APP-003': 'Messaging', 'APP-004': 'Social', 'AP
 
 
 class _Flow:
-    def __init__(self, trace: Trace, ue: dict, l4: str, ue_port: int, server_port: int, server_ip: str):
+    def __init__(self, trace: Trace, ue: dict, l4: str, ue_port: int, server_port: int, server_ip: str, send=None):
         self.trace, self.ue, self.l4, self.server_ip = trace, ue, l4, server_ip
+        # 0.7.8 — `send(t, montant, catégorie, paquet IP)` : N3 (défaut) ou S1-U (`4g-app-mix`).
+        self.send = send or (lambda t, uplink, category, inner: trace.user_plane(t, ue, uplink, category, inner))
         self.ue_port, self.server_port = ue_port, server_port
         self.ul_bytes = self.dl_bytes = 0
         self.first = self.last = None
@@ -147,7 +149,7 @@ class _Flow:
             else:
                 self.sseq += len(payload) + (1 if flags & (U.TCP_SYN | U.TCP_FIN) else 0)
         # Catégorie du journal N6 : le transport (l'oracle tshark classe par protocole IP).
-        self.trace.user_plane(t, self.ue, uplink, self.l4, inner)
+        self.send(t, uplink, self.l4, inner)
         if uplink:
             self.ul_bytes += len(inner)
         else:
