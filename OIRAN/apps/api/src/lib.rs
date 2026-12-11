@@ -28991,6 +28991,122 @@ mod tests {
         assert!(!written.contains("_cleartext"), "no cleartext field in the snapshot");
     }
 
+    /// 2.66.5-b2.1 (cœur OIRAN-POLARIS #14 7607368920 §2, 7607932222 §3) — un
+    /// segment arrivé APRÈS l'instantané : l'instantané reste installable (un
+    /// segment ajouté ne l'invalide pas), mais la génération installée est en
+    /// retard ; l'import continu doit publier ce segment comme d'habitude.
+    /// PREUVE sur `73827f0f` (b2 : instantané sous la racine de capture).
+    /// Vraie chaîne : 1er démarrage avec le N2 (génération G1, instantané
+    /// écrit) ; redémarrage sur la même racine → instantané installé (G1, 0
+    /// préchauffage) ; puis le N4 arrive → `pending_segments` revient à 0 et
+    /// `/sessions/filter` sert une génération plus récente que G1.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_segment_added_after_the_snapshot_is_published_2_66_5_b2_1() {
+        use live_probe::{ContinuousImportConfig, CONTINUOUS_CAPTURE_ID};
+        use std::io::Write as _;
+        use std::sync::atomic::Ordering;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let label = "snapshot-segment-2-66-5-b2-1";
+        let base = AutoRemoveDir::new(temporary_directory(label));
+        let capture_root = base.as_pathbuf().join("captures");
+        let source = base.as_pathbuf().join("source");
+        fs::create_dir_all(&capture_root).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        let copy_plane = |plane: &str| {
+            fs::create_dir_all(source.join(plane)).unwrap();
+            fs::write(
+                source.join(format!("{plane}/segment-0001.pcapng")),
+                redate_pcapng_to_now(
+                    &fs::read(workspace.join(format!("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/{plane}.pcapng")))
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+            let lower = plane.to_ascii_lowercase();
+            let mut closures = fs::OpenOptions::new().create(true).append(true).open(source.join("capture-rotation.jsonl")).unwrap();
+            writeln!(
+                closures,
+                r#"{{"timestamp":"2026-11-06T00:00:00Z","interface":"br-oiran-{lower}","plane":"{lower}","exit_code":0,"packets_captured":0,"packets_dropped":0}}"#
+            )
+            .unwrap();
+        };
+        let config = || {
+            let mut config = test_config(workspace, label);
+            config.reference_dataset_enabled = false;
+            config.capture_root = capture_root.clone();
+            config.continuous_import_enabled = true;
+            config.generation_snapshot = true;
+            config
+        };
+        let import = || ContinuousImportConfig {
+            scan_interval: std::time::Duration::from_millis(200),
+            stable_age: std::time::Duration::from_millis(200),
+            max_owned_bytes: 128 * 1024 * 1024,
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segments: 8,
+            ..ContinuousImportConfig::bounded(source.clone())
+        };
+        let generation_of = |state: &AppState| {
+            state.inner.generation_slot.read().unwrap().as_ref().map(|generation| generation.generation)
+        };
+        let settled = |state: &AppState| {
+            state
+                .inner
+                .capture_manager
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| job.metrics.segments_ingested >= 1 && job.metrics.pending_segments == 0)
+        };
+        let manager = || {
+            CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, capture_root.join(".oiran-pseudonym.key"))
+                .unwrap()
+        };
+
+        // 1er démarrage : N2 publié, génération G1, instantané écrit.
+        copy_plane("N2");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let first = AppState::load_with_capture_manager(config(), manager()).unwrap();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&first));
+        first.inner.capture_manager.start_continuous_import(import()).unwrap();
+        let waiting = first.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| {
+                settled(&waiting)
+                    && generation_of(&waiting).is_some()
+                    && waiting.inner.snapshot_writes.load(Ordering::SeqCst) >= 1
+            })
+        })
+        .await
+        .unwrap();
+        first.inner.capture_manager.stop(CONTINUOUS_CAPTURE_ID, "operator").ok();
+        let g1 = generation_of(&first).unwrap();
+        assert_eq!(
+            generation_snapshot::written_generation(&generation_snapshot::path(&capture_root)),
+            Some(g1),
+            "the snapshot carries G1"
+        );
+
+        // Redémarrage : l'instantané est installé, sans préchauffage.
+        let second = AppState::load_with_capture_manager(config(), manager()).unwrap();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&second));
+        assert_eq!(generation_of(&second), Some(g1), "the snapshot is installed at startup");
+        assert_eq!(second.inner.prewarm_runs.load(Ordering::SeqCst), 0, "no startup prewarm");
+
+        // Le N4 arrive après l'instantané : publié normalement.
+        copy_plane("N4");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        second.inner.capture_manager.start_continuous_import(import()).unwrap();
+        let waiting = second.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| settled(&waiting) && generation_of(&waiting).is_some_and(|generation| generation > g1))
+        })
+        .await
+        .unwrap();
+        let (status, body) = post_sessions_filter(&second, json!({"limit": 10}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["meta"]["generation"].as_u64().is_some_and(|generation| generation > g1), "{}", body["meta"]);
+        second.inner.capture_manager.stop(CONTINUOUS_CAPTURE_ID, "operator").ok();
+    }
+
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sessions_columns_answers_503_while_continuous_publication_holds_memory_gate() {
