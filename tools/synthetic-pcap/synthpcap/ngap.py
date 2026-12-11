@@ -371,3 +371,50 @@ def pdu_session_resource_release_response(amf_id, ran_id, psis) -> bytes:
     return encode_pdu(_successful(28, 'PDUSessionResourceReleaseResponse', _ids(amf_id, ran_id, 'ignore') + [
         _ie(70, 'ignore', 'PDUSessionResourceReleasedListRelRes', [
             {'pDUSessionID': psi, 'pDUSessionResourceReleaseResponseTransfer': transfer} for psi in psis])]))
+
+
+# ---- 0.7.10 — modification de session PDU (cœur OIRAN-POLARIS #14 7619243151, lot NGAP-2) ----
+
+def pdu_session_resource_modify_request(amf_id, ran_id, psi) -> bytes:
+    """AMF -> gNB, code 26 ; transfer sans IE (ProtocolIE-Container vide)."""
+    transfer = _encode_ie('PDUSessionResourceModifyRequestTransfer', {'protocolIEs': []})
+    return encode_pdu(_initiating(26, 'PDUSessionResourceModifyRequest', _ids(amf_id, ran_id) + [
+        _ie(64, 'reject', 'PDUSessionResourceModifyListModReq',
+            [{'pDUSessionID': psi, 'pDUSessionResourceModifyRequestTransfer': transfer}]),
+    ]))
+
+
+def pdu_session_resource_modify_response(amf_id, ran_id, psi, success: bool) -> bytes:
+    """gNB -> AMF : la PDU dans la liste des modifiées (IE 65) ou des échecs (IE 54, cause radio unspecified)."""
+    if success:
+        item = _ie(65, 'ignore', 'PDUSessionResourceModifyListModRes', [
+            {'pDUSessionID': psi,
+             'pDUSessionResourceModifyResponseTransfer': _encode_ie('PDUSessionResourceModifyResponseTransfer', {})}])
+    else:
+        unsuccessful = _encode_ie('PDUSessionResourceModifyUnsuccessfulTransfer',
+                                  {'cause': ('radioNetwork', 'unspecified')})
+        item = _ie(54, 'ignore', 'PDUSessionResourceFailedToModifyListModRes', [
+            {'pDUSessionID': psi, 'pDUSessionResourceModifyUnsuccessfulTransfer': unsuccessful}])
+    return encode_pdu(_successful(26, 'PDUSessionResourceModifyResponse', _ids(amf_id, ran_id, 'ignore') + [item]))
+
+
+def pdu_session_resource_modify_indication(amf_id, ran_id, psi, gnb_ip, dl_teid) -> bytes:
+    """gNB -> AMF, code 27 : tunnel descendant et flux QoS 1."""
+    transfer = _encode_ie('PDUSessionResourceModifyIndicationTransfer', {'dLQosFlowPerTNLInformation': {
+        'uPTransportLayerInformation': _gtp_tunnel(gnb_ip, dl_teid),
+        'associatedQosFlowList': [{'qosFlowIdentifier': 1}]}})
+    return encode_pdu(_initiating(27, 'PDUSessionResourceModifyIndication', _ids(amf_id, ran_id) + [
+        _ie(63, 'reject', 'PDUSessionResourceModifyListModInd',
+            [{'pDUSessionID': psi, 'pDUSessionResourceModifyIndicationTransfer': transfer}]),
+    ]))
+
+
+def pdu_session_resource_modify_confirm(amf_id, ran_id, psi, upf_ip, ul_teid) -> bytes:
+    """AMF -> gNB : la PDU confirmée (IE 62)."""
+    transfer = _encode_ie('PDUSessionResourceModifyConfirmTransfer', {
+        'qosFlowModifyConfirmList': [{'qosFlowIdentifier': 1}],
+        'uLNGU-UP-TNLInformation': _gtp_tunnel(upf_ip, ul_teid)})
+    return encode_pdu(_successful(27, 'PDUSessionResourceModifyConfirm', _ids(amf_id, ran_id, 'ignore') + [
+        _ie(62, 'ignore', 'PDUSessionResourceModifyListModCfm',
+            [{'pDUSessionID': psi, 'pDUSessionResourceModifyConfirmTransfer': transfer}]),
+    ]))

@@ -813,3 +813,8 @@ SCENARIOS['4g-app-mix'] = lte_app_mix
 from .node_messages import node_messages  # noqa: E402
 
 SCENARIOS['5g-node-messages'] = node_messages
+
+# 0.7.10 — modification de session PDU (module `pdu_modify`).
+from .pdu_modify import pdu_modify  # noqa: E402
+
+SCENARIOS['5g-pdu-modify'] = pdu_modify

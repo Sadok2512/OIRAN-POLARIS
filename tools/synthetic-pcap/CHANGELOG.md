@@ -1,5 +1,11 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.10 — `5g-pdu-modify` : modification de session PDU (cœur OIRAN-POLARIS #14 7619243151, lot NGAP-2 de l'Analyzer 2.67.4)
+
+- **Scénario `5g-pdu-modify`** (module `synthpcap/pdu_modify.py`, fichier `N2.pcap`) : par UE, Registration et session PDU ; puis PDU Session Resource Modify initiée par l'AMF (code 26), réussie pour les UE pairs (IE 65), en échec pour les impairs (IE 54, transfer `PDUSessionResourceModifyUnsuccessfulTransfer`, cause radioNetwork unspecified) ; puis PDU Session Resource Modify Indication du NG-RAN (27, tunnel descendant, flux QoS 1), confirmée (IE 62) pour tous. Constructeurs ajoutés à `synthpcap/ngap.py` (pycrate, ASN.1 TS 38.413 V17.4.0).
+- **Manifeste** : `pdu_modify` (succès, échecs), `pdu_modify_indication`, `analyzer_sessions = UE`.
+- **Les autres scénarios sont identiques octet pour octet à la 0.7.9.** Fiction inchangée ; `--check` vert. Garde `PduModify`.
+
 ## 0.7.9 — `5g-node-messages` : messages de nœud NGAP (cœur OIRAN-POLARIS #14 7619243151, lot NGAP-1 de l'Analyzer 2.67.3)
 
 - **Scénario `5g-node-messages`** (module `synthpcap/node_messages.py`, fichier `N2.pcap`) : NG Setup (Response avec `RelativeAMFCapacity`, IE 86), puis AMF Configuration Update (code 0, avec l'IE 86) et son accusé, RAN Configuration Update (code 35) et son accusé, Overload Start (22, `OverloadResponse`) et Overload Stop (23) ; pour chaque UE, Registration et session PDU ; à la fin, NG Reset (20, `ResetType` reset-all, cause misc om-intervention) et son accusé. Constructeurs ajoutés à `synthpcap/ngap.py`, encodés par pycrate (ASN.1 TS 38.413 V17.4.0, `38413-h40`).

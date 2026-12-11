@@ -782,6 +782,21 @@ class NodeMessages(unittest.TestCase):
             self.assertIn(name, names)
 
 
+class PduModify(unittest.TestCase):
+    """0.7.10 — `5g-pdu-modify` (cœur 7619243151, lot NGAP-2 de l'Analyzer 2.67.4)."""
+
+    def test_modify_outcomes_alternate(self):
+        pcaps, doc = _generated('5g-pdu-modify')
+        self.assertEqual(check.check_pcap(pcaps['N2'], 'N2'), [])
+        expected = doc['expected']
+        self.assertEqual(expected['pdu_modify'], {'success': UES // 2, 'failure': UES - UES // 2})
+        self.assertEqual(expected['pdu_modify_indication'], {'success': UES, 'failure': 0})
+        ngap = expected['ngap_messages']
+        for name in ('PDUSessionResourceModifyRequest', 'PDUSessionResourceModifyResponse',
+                     'PDUSessionResourceModifyIndication', 'PDUSessionResourceModifyConfirm'):
+            self.assertEqual(ngap[name], UES, name)
+
+
 class RtpImpaired(unittest.TestCase):
     """0.7.5 — `ims-rtp-impaired` (cœur 7598261662 point 5)."""
 
