@@ -835,6 +835,17 @@ class HandoverN2Full(unittest.TestCase):
             self.assertEqual(ngap[name], UES, name)
 
 
+class AmfIdReuse(unittest.TestCase):
+    """0.7.14 — `5g-amf-id-reuse` (cœur 7623258915, garde de la continuité HO N2)."""
+
+    def test_reused_amf_id_without_mobility(self):
+        pcaps, doc = _generated('5g-amf-id-reuse')
+        self.assertEqual(check.check_pcap(pcaps['N2'], 'N2'), [])
+        expected = doc['expected']
+        self.assertEqual(expected['analyzer_sessions'], 2 * UES)
+        self.assertFalse(any(name.startswith('Handover') for name in expected['ngap_messages']))
+
+
 class RtpImpaired(unittest.TestCase):
     """0.7.5 — `ims-rtp-impaired` (cœur 7598261662 point 5)."""
 

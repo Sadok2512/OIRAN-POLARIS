@@ -319,9 +319,11 @@ def handover_n2(seed: int, ues: int) -> tuple:
                    G.ue_context_release_complete(amf_id, src_ran, ue['nci']))
     expected = {
         'ue_count': ues,
-        # Règle de l'Analyzer `a13bc7e` : une session = (contexte UE, pdu_session_id)
-        # (`session-engine` `discover_sessions_with_progress`). contexte source (gNB-1) avec la PDU, puis contexte cible (association gNB-2) ouvert par HandoverRequest qui porte la PDU.
-        'analyzer_sessions': 2 * ues,
+        # 0.7.14 — Analyzer 2.67.8 (continuité HO N2, cœur 7623258915) : les
+        # contextes source (gNB-1) et cible (gNB-2) sont fondus, une session par
+        # UE. Avant (`a13bc7e` à 2.67.7) : deux sessions par UE.
+        'analyzer_sessions': ues,
+        'analyzer_sessions_before_2_67_8': 2 * ues,
         'procedures': {'registration': ues, 'pdu_session_establishment': ues, 'handover_n2': ues},
         'results': {'success': ues, 'failure': 0},
         'causes': [
@@ -833,3 +835,8 @@ SCENARIOS['5g-ue-context'] = ue_context
 from .handover_n2_full import handover_n2_full  # noqa: E402
 
 SCENARIOS['5g-handover-n2-full'] = handover_n2_full
+
+# 0.7.14 — AMF-UE-NGAP-ID réutilisé sans handover (module `amf_id_reuse`).
+from .amf_id_reuse import amf_id_reuse  # noqa: E402
+
+SCENARIOS['5g-amf-id-reuse'] = amf_id_reuse

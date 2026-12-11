@@ -42,7 +42,9 @@ def handover_n2_full(seed: int, ues: int) -> tuple:
         trace.send(t + 10, 0, True, 'UEContextReleaseComplete', G.ue_context_release_complete(amf_id, src_ran, ue['nci']))
     expected = {
         'ue_count': ues,
-        'analyzer_sessions': 2 * ues,
+        # 0.7.14 — Analyzer 2.67.8 : une session par UE (avant : deux).
+        'analyzer_sessions': ues,
+        'analyzer_sessions_before_2_67_8': 2 * ues,
         'procedures': {'registration': ues, 'pdu_session_establishment': ues, 'handover_n2': ues},
         'results': {'success': ues, 'failure': 0},
         'causes': [

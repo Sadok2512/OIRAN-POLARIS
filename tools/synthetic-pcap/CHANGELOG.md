@@ -1,5 +1,11 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.7.14 — handover N2 : une session par UE (cœur OIRAN-POLARIS #14 7623258915, continuité HO N2 de l'Analyzer 2.67.8)
+
+- Manifestes de `5g-handover-n2` et `5g-handover-n2-full` : `analyzer_sessions = UE` (les contextes source et cible sont fondus par l'Analyzer 2.67.8) ; l'ancienne valeur reste lisible sous `analyzer_sessions_before_2_67_8 = 2 × UE`.
+- **Scénario `5g-amf-id-reuse`** (module `synthpcap/amf_id_reuse.py`, fichier `N2.pcap`) : un abonné sur gNB-1 (Registration, PDU, release), puis un AUTRE abonné sur gNB-2 avec le MÊME AMF-UE-NGAP-ID, sans aucune procédure de mobilité ; `analyzer_sessions = 2 × i`. Garde de la règle « jamais par l'AMF-UE-NGAP-ID seul ». Garde `AmfIdReuse`.
+- **Aucun pcap existant ne change** (octet pour octet identiques à la 0.7.13) ; seuls les manifestes des deux scénarios de handover N2 changent.
+
 ## 0.7.13 — `5g-handover-n2-full` : handover N2 complet (cœur OIRAN-POLARIS #14 7622803491, lot NGAP-5 de l'Analyzer 2.67.7)
 
 - **Scénario `5g-handover-n2-full`** (module `synthpcap/handover_n2_full.py`, fichier `N2.pcap`) : comme `5g-handover-n2`, avec en plus Uplink RAN Status Transfer (49, gNB source) et Downlink RAN Status Transfer (7, gNB cible) après le Command, et Handover Success (61, gNB cible) avant le Notify. Constructeurs ajoutés à `synthpcap/ngap.py` (IE 84 avec un DRB, compteurs PDCP sur 12 bits ; pycrate, TS 38.413 V17.4.0).
