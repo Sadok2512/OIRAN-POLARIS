@@ -1371,6 +1371,8 @@ impl AppState {
             // 2.67.5 (lot Paging, option (d1)) — registre hors session.
             if let Some(discovery) = dataset.discovery.as_deref() {
                 index.add_paging_without_response(&discovery.paging_without_response);
+                // 2.67.13 (lot X2-2) — ajouts de SgNB sans clé S1.
+                index.add_sgnb_additions_outside_session(&discovery.sgnb_additions_outside_session);
             }
         }
         // 2.15.7 — /sessions lists the LTE evidence store too; the filter
@@ -34233,7 +34235,8 @@ mod tests {
         // 2.67.8 — 109 → 110 : NR-023.
         // 2.67.11 (KPI du lot 6) — 110 → 114 : NR-024 à NR-027.
         // 2.67.12 (lot X2-1) — 114 → 115 : LTE-014.
-        assert_eq!(kpis, 115);
+        // 2.67.13 (lot X2-2) — 115 → 116 : LTE-015.
+        assert_eq!(kpis, 116);
         // 2.47.0 (cœur 7428953841 §5) — 2.44.0 : 39 ; 2.45.0 : 48 ; 2.46.0 : 56.
         // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 : 66.
         // 2.67.0 (cœur 7583757263 §1) — 2.59.0 : 82 ; APP-002, -006, -008.
@@ -34243,7 +34246,8 @@ mod tests {
         // 2.67.8 — 91 → 92.
         // 2.67.11 — 92 → 96.
         // 2.67.12 — 96 → 97.
-        assert_eq!(catalog["data"]["counts"]["computed"], 97);
+        // 2.67.13 — 97 → 98.
+        assert_eq!(catalog["data"]["counts"]["computed"], 98);
         assert!(!catalog["data"]["release_classes"]["rows"]
             .as_array()
             .unwrap()
@@ -36441,6 +36445,72 @@ mod tests {
         let (success, failure) = (
             wanted["preparation"]["success"].as_u64().unwrap(),
             wanted["preparation"]["failure"].as_u64().unwrap(),
+        );
+        assert_eq!((point["numerator"].as_u64(), point["denominator"].as_u64()), (Some(success), Some(success + failure)), "{point}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.13 (lot X2-2 EN-DC, cœur OIRAN-POLARIS #14 7628065279) —
+    /// `4g-endc-sgnb` du générateur 0.7.17 (X2 + S1-MME + S11, graine 1, 2 UE),
+    /// importé par la vraie chaîne : UNE session LTE par UE ; l'ajout du SgNB
+    /// en PDCP au SgNB entre dans la session de SON UE par le TEID S1-U (MeNB
+    /// et SgNB UE X2AP ID réutilisés d'un UE à l'autre) ; l'ajout en PDCP au
+    /// MeNB (aucune clé S1) n'est dans aucune session et entre au registre
+    /// hors session ; l'IE 203 (S-KgNB) est retenue si elle est publiée ; par
+    /// le vrai routeur, LTE-015 = ajouts acceptés / réglés du manifeste.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endc_sgnb_addition_joins_its_lte_session_or_the_register_2_67_13() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("4g-endc-sgnb");
+        let ues = expected["ue_count"].as_u64().unwrap();
+        let wanted = &expected["endc_sgnb"];
+        assert_eq!(dataset.session_ids.len() as u64, ues, "sessions: {:?}", dataset.session_ids);
+        let mut lists: Vec<Vec<String>> = Vec::new();
+        let mut index = session_filters::SessionFilterIndex::empty();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            let x2: Vec<_> = flow.events.iter().filter(|event| event.protocol == "X2AP").collect();
+            for event in &x2 {
+                assert_ne!(event.message_name, "UnknownX2APProcedure");
+                if let Some(key) = event.decoded_ie_tree.as_array().unwrap().iter().find(|ie| ie["id"] == 203) {
+                    assert_eq!(key["value"], event_schema::KEY_MATERIAL_WITHHELD_IE_VALUE, "{key}");
+                    assert!(key["raw_sha256"].is_null(), "{key}");
+                }
+            }
+            if !x2.is_empty() {
+                lists.push(x2.iter().map(|event| event.message_name.clone()).collect());
+            }
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        let as_lists = |value: &Value| -> Vec<Vec<String>> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|list| list.as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()).collect())
+                .collect()
+        };
+        let mut wanted_lists = as_lists(&wanted["x2ap_messages_in_session"]);
+        lists.sort();
+        wanted_lists.sort();
+        assert_eq!(lists, wanted_lists);
+        let discovery = dataset.discovery.as_deref().unwrap();
+        let outside = as_lists(&wanted["x2ap_messages_outside_session"]);
+        assert_eq!(discovery.sgnb_additions_outside_session.len(), outside.len());
+        let refused = outside.iter().filter(|list| list.iter().any(|name| name == "SgNBAdditionRequestReject")).count();
+        assert_eq!(discovery.sgnb_additions_outside_session.iter().filter(|addition| !addition.success).count(), refused);
+        index.add_sgnb_additions_outside_session(&discovery.sgnb_additions_outside_session);
+        *state.inner.session_filter_index.write().unwrap() = index;
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        let response = router(state.clone(), None)
+            .oneshot(req(&format!("/api/v1/kpi/series?kpi=LTE_ENDC_SGNB_ADD_SR&from={from}&to={to}&granularity=1d"), false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let point = json_body(response).await["data"]["points"][0].clone();
+        let (success, failure) = (
+            wanted["addition"]["success"].as_u64().unwrap(),
+            wanted["addition"]["failure"].as_u64().unwrap(),
         );
         assert_eq!((point["numerator"].as_u64(), point["denominator"].as_u64()), (Some(success), Some(success + failure)), "{point}");
         let _ = fs::remove_dir_all(root);

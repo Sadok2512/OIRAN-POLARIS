@@ -433,6 +433,22 @@ impl SessionFilterIndex {
         }
     }
 
+    /// 2.67.13 (lot X2-2 EN-DC) — les ajouts de SgNB sans clé S1 d'un dataset
+    /// (`DiscoveryResult::sgnb_additions_outside_session`) entrent au registre
+    /// hors session, une tentative réglée chacun, dans la même borne.
+    pub fn add_sgnb_additions_outside_session(&mut self, additions: &[session_engine::SgnbAdditionOutsideSession]) {
+        for addition in additions {
+            if self.orphan_attempts.len() >= MAX_ORPHAN_ATTEMPTS {
+                self.orphan_attempts_truncated = true;
+                return;
+            }
+            self.orphan_attempts.push(crate::procedure_kpis::sgnb_addition_outside_session_attempt(
+                addition.timestamp_ns,
+                addition.success,
+            ));
+        }
+    }
+
     /// 2.67.5 — le registre hors session (lu par `/kpi/series`).
     pub fn orphan_attempts(&self) -> &[crate::procedure_kpis::ProcedureAttempt] {
         &self.orphan_attempts

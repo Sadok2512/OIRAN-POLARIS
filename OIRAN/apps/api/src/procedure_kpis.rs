@@ -66,6 +66,12 @@ pub enum ProcedureKind {
     /// ouvre, son `HandoverRequestAcknowledge` réussit, la
     /// `HandoverPreparationFailure` échoue.
     HandoverX2Preparation,
+    /// 2.67.13 (lot X2-2 EN-DC, cœur OIRAN-POLARIS #14 7628065279) — ajout du
+    /// SgNB (TS 36.423 V17.4.0 §8.7.4) : le `SgNBAdditionRequest` ouvre, son
+    /// `Acknowledge` réussit, son `Reject` échoue. Un ajout sans clé S1 (PDCP
+    /// au MeNB) n'est dans aucune session : il vient du registre hors session
+    /// (`sgnb_addition_outside_session_attempt`).
+    EndcSgnbAddition,
     /// 2.59.0 (NR-010) — handover N2 (comme S1) et Xn (PathSwitchRequest,
     /// fermé par son Acknowledge ou sa Failure).
     HandoverNr,
@@ -108,7 +114,7 @@ pub enum ProcedureKind {
 impl ProcedureKind {
     /// 2.64.0 — toutes les procédures du registre, dans l'ordre de
     /// `GET /sessions/available_procedures`.
-    pub(crate) const ALL: [ProcedureKind; 27] = [
+    pub(crate) const ALL: [ProcedureKind; 28] = [
         ProcedureKind::Registration { initial: true },
         ProcedureKind::Registration { initial: false },
         ProcedureKind::ServiceRequest,
@@ -131,6 +137,7 @@ impl ProcedureKind {
         ProcedureKind::CreateSession,
         ProcedureKind::HandoverLte,
         ProcedureKind::HandoverX2Preparation,
+        ProcedureKind::EndcSgnbAddition,
         ProcedureKind::Detach,
         ProcedureKind::PfcpEstablishment,
         ProcedureKind::PfcpModification,
@@ -160,6 +167,7 @@ impl ProcedureKind {
             ProcedureKind::CreateSession => "create-session",
             ProcedureKind::HandoverLte => "handover-lte",
             ProcedureKind::HandoverX2Preparation => "handover-x2-preparation",
+            ProcedureKind::EndcSgnbAddition => "endc-sgnb-addition",
             ProcedureKind::HandoverNr => "handover-nr",
             ProcedureKind::Deregistration => "deregistration",
             ProcedureKind::Detach => "detach",
@@ -232,6 +240,24 @@ pub(crate) fn paging_without_response_attempt(at: i128) -> ProcedureAttempt {
         ended_ns: None,
         end_class: None,
         closed_by: Some("paging-without-response"),
+    }
+}
+
+/// 2.67.13 (lot X2-2) — un ajout de SgNB hors session (session-engine
+/// `SgnbAdditionOutsideSession`, PDCP au MeNB) : une tentative
+/// `EndcSgnbAddition` réglée, à l'instant de la requête, pour le registre
+/// hors session de l'index.
+pub(crate) fn sgnb_addition_outside_session_attempt(at: i128, success: bool) -> ProcedureAttempt {
+    ProcedureAttempt {
+        kind: ProcedureKind::EndcSgnbAddition,
+        request_ns: at,
+        outcome: if success { Outcome::Success } else { Outcome::Failure },
+        setup_ns: None,
+        status: None,
+        ringing_ns: None,
+        ended_ns: None,
+        end_class: None,
+        closed_by: Some(if success { "sgnb-addition-ack" } else { "sgnb-addition-reject" }),
     }
 }
 
@@ -1101,6 +1127,8 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
     let mut paging_open: Option<usize> = None;
     // 2.67.12 (lot X2-1) — préparation X2 ouverte.
     let mut x2_preparation_open: Option<usize> = None;
+    // 2.67.13 (lot X2-2) — ajout de SgNB ouvert.
+    let mut sgnb_addition_open: Option<usize> = None;
     // 2.67.6 (lot NGAP-3) — procédures du contexte UE ouvertes, par type.
     let mut ue_context_open: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut lte_established: u64 = 0;
@@ -1354,6 +1382,20 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             match event.message_name.as_str() {
                 "HandoverRequest" => {
                     x2_preparation_open = Some(open(&mut ledger, ProcedureKind::HandoverX2Preparation, at));
+                }
+                // 2.67.13 (lot X2-2) — ajout du SgNB.
+                "SgNBAdditionRequest" => {
+                    sgnb_addition_open = Some(open(&mut ledger, ProcedureKind::EndcSgnbAddition, at));
+                }
+                "SgNBAdditionRequestAcknowledge" | "SgNBAdditionRequestReject" => {
+                    if let Some(attempt) = sgnb_addition_open.take() {
+                        let (outcome, label) = if event.message_name == "SgNBAdditionRequestAcknowledge" {
+                            (Outcome::Success, "sgnb-addition-ack")
+                        } else {
+                            (Outcome::Failure, "sgnb-addition-reject")
+                        };
+                        close_attempt(&mut ledger, attempt, outcome, at, label);
+                    }
                 }
                 "HandoverRequestAcknowledge" | "HandoverPreparationFailure" => {
                     if let Some(attempt) = x2_preparation_open.take() {

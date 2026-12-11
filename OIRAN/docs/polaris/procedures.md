@@ -276,6 +276,7 @@ Les écarts connus de ces règles sont au chapitre [10. Limites connues](limites
 - **Calcul :** ouverture : `HandoverRequired` côté source ; succès : `HandoverNotify` ; échec : `HandoverPreparationFailure` ou `HandoverCancel`.
 - **Exemple :** Required, Request, Acknowledge, Command, puis Notify : succès.
 - **Limites :** le handover X2 (`PathSwitchRequest` S1AP) n'est pas compté ; voir [10. Limites connues](limites.md#procedures).
+- **Ajout du SgNB, EN-DC (2.67.13, lot X2-2) :** le `SgNBAdditionRequest` X2AP ouvre une tentative `endc-sgnb-addition` ; son `Acknowledge` la règle en succès, son `Reject` en échec (TS 36.423 V17.4.0 §8.7.4). En PDCP au SgNB, rattaché à la session LTE par le TEID S1-U montant de l'IE 205 ; en PDCP au MeNB (aucune clé S1), hors session, au registre hors session. KPI LTE-015.
 - **Préparation X2 (2.67.12, lot X2-1) :** sur X2-C, le `HandoverRequest` X2AP ouvre une tentative `handover-x2-preparation` ; son `HandoverRequestAcknowledge` la règle en succès, la `HandoverPreparationFailure` en échec (TS 36.423 V17.4.0 §8.2.1). KPI LTE-014.
 - **Référence 3GPP :** TS 36.413 §8.4.
 

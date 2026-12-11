@@ -409,6 +409,12 @@ pub struct DiscoveryResult {
     /// session de l'Analyzer les ajoute au dénominateur de NR-019.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paging_without_response: Vec<PagingWithoutResponse>,
+    /// 0.5.56 (Analyzer 2.67.13, lot X2-2 EN-DC, cœur OIRAN-POLARIS #14
+    /// 7628065279) — les ajouts de SgNB sans clé S1 (aucun E-RAB en PDCP au
+    /// SgNB) : hors de toute session, avec leur issue, pour le registre hors
+    /// session (`sgnb_additions_outside_session`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sgnb_additions_outside_session: Vec<SgnbAdditionOutsideSession>,
     pub duplicate_observations: Vec<String>,
     pub event_accounting: BTreeMap<String, usize>,
 }
@@ -805,7 +811,71 @@ fn attach_x2_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventRecord]
         (event.capture_id.clone(), a.min(b).to_owned(), a.max(b).to_owned())
     };
     let mut open: BTreeMap<(Association, String), (usize, Option<String>)> = BTreeMap::new();
+    // 0.5.56 (lot X2-2) — EN-DC : (association, MeNB UE X2AP ID) ->
+    // (propriétaire, SgNB UE X2AP ID connu).
+    let mut endc: BTreeMap<(Association, String), (usize, Option<String>)> = BTreeMap::new();
+    let open_at = |context: &LteContext<'a>, event: &EventRecord| {
+        let at = canonical_sort_key(event);
+        context.capture_id != event.capture_id
+            || (context.s1_events.iter().any(|known| canonical_sort_key(*known) < at)
+                && !context.s1_events.iter().any(|known| {
+                    matches!(known.message_name.as_str(), "UEContextReleaseComplete" | "UEContextReleaseCommand")
+                        && canonical_sort_key(*known) < at
+                }))
+    };
     for event in lte.iter().copied().filter(|event| protocol_is(event, "X2AP") && event.interface == "X2") {
+        // 0.5.56 (lot X2-2, cœur OIRAN-POLARIS #14 7628065279) — EN-DC : le
+        // `SgNBAdditionRequest` rejoint le contexte LTE UNIQUE dont un TEID
+        // E-RAB (`erab_teids`) égale un `s1-UL-GTPtunnelEndpoint` de l'IE
+        // 205 (`sgnb_s1_ul_teid`, E-RAB en PDCP au SgNB), ouvert s'il est
+        // dans la même capture ; les messages suivants, par la paire MeNB /
+        // SgNB UE X2AP ID dans la même association. Jamais par l'ID seul. Une
+        // requête sans TEID (PDCP au MeNB) reste hors session
+        // (`sgnb_additions_outside_session`).
+        if let Some(menb) = event.first_identifier("menb_ue_x2ap_id") {
+            let key = (association(event), menb.to_owned());
+            let owner = if event.message_name == "SgNBAdditionRequest" {
+                endc.remove(&key);
+                let teids: BTreeSet<String> =
+                    event.identifier_values("sgnb_s1_ul_teid").into_iter().filter_map(normalized_lte_teid).collect();
+                if teids.is_empty() {
+                    continue;
+                }
+                let owners: Vec<usize> = contexts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, context)| {
+                        context.enb.is_some()
+                            && context.erab_teids.iter().any(|teid| teids.contains(teid))
+                            && open_at(context, event)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                let [owner] = owners[..] else { continue };
+                endc.insert(key.clone(), (owner, None));
+                owner
+            } else {
+                let Some((owner, known_sgnb)) = endc.get_mut(&key) else { continue };
+                match (known_sgnb.as_deref(), event.first_identifier("sgnb_ue_x2ap_id")) {
+                    (Some(known), Some(sgnb)) if known != sgnb => continue,
+                    (None, Some(sgnb)) => *known_sgnb = Some(sgnb.to_owned()),
+                    _ => {}
+                }
+                *owner
+            };
+            let context = &mut contexts[owner];
+            if !context.s1_events.iter().any(|known| known.event_id == event.event_id) {
+                context.s1_events.push(event);
+                context.s1_events.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+            }
+            if matches!(
+                event.message_name.as_str(),
+                "SgNBAdditionRequestReject" | "SgNBReleaseRequestAcknowledge" | "SgNBReleaseConfirm"
+            ) {
+                endc.remove(&key);
+            }
+            continue;
+        }
         let Some(old) = event.first_identifier("old_enb_ue_x2ap_id") else { continue };
         let key = (association(event), old.to_owned());
         let owner = if event.message_name == "HandoverRequest" {
@@ -2413,6 +2483,10 @@ fn compact_publication_event(event: &mut EventRecord) {
         "old_enb_ue_x2ap_id",
         "new_enb_ue_x2ap_id",
         "x2_mme_ue_s1ap_id",
+        // 0.5.56 (Analyzer 2.67.13, lot X2-2 EN-DC) — et celles de l'EN-DC.
+        "menb_ue_x2ap_id",
+        "sgnb_ue_x2ap_id",
+        "sgnb_s1_ul_teid",
         "erab_teid",
         "f_teid",
         "bearer_f_teid",
@@ -3743,6 +3817,7 @@ pub fn discover_sessions_with_progress(
         unmatched_event_ids,
         context_opened_before_capture_event_ids,
         paging_without_response,
+        sgnb_additions_outside_session: sgnb_additions_outside_session(events),
         duplicate_observations,
         event_accounting,
     }
@@ -4758,6 +4833,53 @@ pub const PAGING_WITHOUT_RESPONSE: &str = "paging_without_response";
 pub struct PagingWithoutResponse {
     pub event_id: String,
     pub timestamp_ns: i128,
+}
+
+/// 0.5.56 (Analyzer 2.67.13, lot X2-2) — un ajout de SgNB hors session : sa
+/// requête, son instant et son issue (`true` : Acknowledge ; `false` :
+/// Reject).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SgnbAdditionOutsideSession {
+    pub event_id: String,
+    pub timestamp_ns: i128,
+    pub success: bool,
+}
+
+/// 0.5.56 (Analyzer 2.67.13, lot X2-2, cœur OIRAN-POLARIS #14 7628065279) —
+/// les `SgNBAdditionRequest` X2AP sans aucun `sgnb_s1_ul_teid` (tous leurs
+/// E-RAB en PDCP au MeNB : aucune clé S1, aucune session LTE), réglés par
+/// l'`Acknowledge` ou le `Reject` de la même paire (association X2, MeNB UE
+/// X2AP ID), en ordre canonique. Une requête sans réponse n'est pas rendue.
+pub fn sgnb_additions_outside_session(events: &[EventRecord]) -> Vec<SgnbAdditionOutsideSession> {
+    let mut x2: Vec<&EventRecord> =
+        events.iter().filter(|event| protocol_is(event, "X2AP") && event.interface == "X2").collect();
+    x2.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+    let mut open: BTreeMap<(String, String, String, String), (String, i128)> = BTreeMap::new();
+    let mut outside = Vec::new();
+    for event in x2 {
+        let Some(menb) = event.first_identifier("menb_ue_x2ap_id") else { continue };
+        let (a, b) = (event.source_address.as_str(), event.destination_address.as_str());
+        let key = (event.capture_id.clone(), a.min(b).to_owned(), a.max(b).to_owned(), menb.to_owned());
+        match event.message_name.as_str() {
+            "SgNBAdditionRequest" => {
+                open.remove(&key);
+                if event.first_identifier("sgnb_s1_ul_teid").is_none() {
+                    open.insert(key, (event.event_id.clone(), event.timestamp_ns));
+                }
+            }
+            "SgNBAdditionRequestAcknowledge" | "SgNBAdditionRequestReject" => {
+                if let Some((event_id, timestamp_ns)) = open.remove(&key) {
+                    outside.push(SgnbAdditionOutsideSession {
+                        event_id,
+                        timestamp_ns,
+                        success: event.message_name == "SgNBAdditionRequestAcknowledge",
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    outside
 }
 
 /// 0.5.48 (Analyzer 2.67.1, option (b) du cœur 7616015300) — raison d'un

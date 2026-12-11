@@ -305,6 +305,7 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 | [LTE-012](#lte-ue-ctx-release-by-cause) | Libérations par cause | calculé |
 | [LTE-013](#lte-data-drop-rate) | Data Drop Rate LTE | calculé |
 | [LTE-014](#lte-x2-ho-prep-sr) | Taux de préparation handover X2 | calculé |
+| [LTE-015](#lte-endc-sgnb-add-sr) | Taux de succès d'ajout du SgNB (EN-DC) | calculé |
 
 <a id="lte-total-sessions"></a>
 ### 6.4.1 LTE-001 · Sessions LTE totales
@@ -459,6 +460,17 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 - **Référence 3GPP :** TS 36.423 V17.4.0 §8.2.1
 
 *Source : `kpi_catalog.rs:149`*
+
+<a id="lte-endc-sgnb-add-sr"></a>
+### 6.4.15 LTE-015 · Taux de succès d'ajout du SgNB (EN-DC)
+
+- **Définition :** SgNBAdditionRequestAcknowledge / SgNBAdditionRequest fermés
+- **Calcul :** Numérateur : SgNBAdditionRequest X2AP fermés par un Acknowledge ; dénominateur : SgNBAdditionRequest fermés (Acknowledge ou Reject). État : **calculé**, code `LTE_ENDC_SGNB_ADD_SR`.
+- **Exemple :** un ajout accepté et un refusé donnent 0,5, soit 50 %.
+- **Limites :** ajout en PDCP au SgNB rattaché à la session LTE par le TEID S1-U montant (IE 205) ; en PDCP au MeNB (aucune clé S1), compté par le registre hors session ; une requête avec TEID sans contexte LTE unique n'est comptée nulle part.
+- **Référence 3GPP :** TS 36.423 V17.4.0 §8.7.4
+
+*Source : `kpi_catalog.rs:151`*
 
 ## 6.5 NR — NR
 
