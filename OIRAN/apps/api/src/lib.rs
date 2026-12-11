@@ -35948,6 +35948,66 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.4 (lot NGAP-2, cœur OIRAN-POLARIS #14 7619243151) —
+    /// `5g-pdu-modify` du générateur 0.7.10 (N2, graine 1, 2 UE : Modify
+    /// initiée par l'AMF réussie pour l'UE pair, en échec pour l'impair ;
+    /// Modify Indication confirmée pour les deux), importé par la vraie
+    /// chaîne : le registre de chaque session compte ses tentatives
+    /// `pdu-session-modify` et `pdu-session-modify-indication`, égales à
+    /// `expected.pdu_modify` et `expected.pdu_modify_indication` ; par le vrai
+    /// routeur, NR-017 (`NR_PDU_MOD_SR`) donne 1 / 2 et NR-018 2 / 2.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pdu_session_modify_is_counted_and_served_2_67_4() {
+        use crate::procedure_kpis::Outcome;
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-pdu-modify");
+        assert_eq!(dataset.session_ids.len() as u64, expected["analyzer_sessions"].as_u64().unwrap());
+        let mut counts: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+        let mut index = session_filters::SessionFilterIndex::empty();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            for attempt in crate::procedure_kpis::build_ledger(&flow.events).attempts {
+                let kind = match attempt.kind.label() {
+                    "pdu-session-modify" => "pdu_modify",
+                    "pdu-session-modify-indication" => "pdu_modify_indication",
+                    _ => continue,
+                };
+                let outcome = match attempt.outcome {
+                    Outcome::Success => "success",
+                    Outcome::Failure => "failure",
+                    _ => "pending",
+                };
+                *counts.entry((kind, outcome)).or_default() += 1;
+            }
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        for kind in ["pdu_modify", "pdu_modify_indication"] {
+            for outcome in ["success", "failure"] {
+                assert_eq!(
+                    counts.get(&(kind, outcome)).copied().unwrap_or(0),
+                    expected[kind][outcome].as_u64().unwrap(),
+                    "{kind} {outcome}: {counts:?}"
+                );
+            }
+            assert_eq!(counts.get(&(kind, "pending")), None, "{kind}: {counts:?}");
+        }
+        *state.inner.session_filter_index.write().unwrap() = index;
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        for (code, numerator, denominator) in [("NR_PDU_MOD_SR", 1, 2), ("NR_PDU_MOD_IND_SR", 2, 2)] {
+            let response = router(state.clone(), None)
+                .oneshot(req(&format!("/api/v1/kpi/series?kpi={code}&from={from}&to={to}&granularity=1d"), false))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{code}");
+            let body = json_body(response).await;
+            assert_eq!(body["data"]["status"], "computed", "{code}");
+            let points = body["data"]["points"].as_array().unwrap();
+            let sum = |field: &str| points.iter().map(|point| point[field].as_u64().unwrap_or(0)).sum::<u64>();
+            assert_eq!((sum("numerator"), sum("denominator")), (numerator, denominator), "{code}: {points:?}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
