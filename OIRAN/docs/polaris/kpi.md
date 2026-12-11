@@ -475,6 +475,10 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 | [NR-021](#nr-ue-ctx-suspend-sr) | Taux de succès UE Context Suspend | calculé |
 | [NR-022](#nr-ue-ctx-resume-sr) | Taux de succès UE Context Resume | calculé |
 | [NR-023](#nr-ho-t) | Temps de handover NR | calculé |
+| [NR-024](#nr-err-ind) | Error Indication NGAP | calculé |
+| [NR-025](#nr-nas-ndlv-rate) | Taux de non-remise NAS | calculé |
+| [NR-026](#nr-srat-vol-ul) | Volume montant du RAT secondaire | calculé |
+| [NR-027](#nr-srat-vol-dl) | Volume descendant du RAT secondaire | calculé |
 
 <a id="nr-total-sessions"></a>
 ### 6.5.1 NR-001 · Sessions NR totales
@@ -728,6 +732,50 @@ Hors « calculé », la valeur est `null`, jamais 0. Les règles d'ouverture et 
 - **Référence 3GPP :** TS 38.413 V17.4.0 §8.4
 
 *Source : `kpi_catalog.rs:179`*
+
+<a id="nr-err-ind"></a>
+### 6.5.24 NR-024 · Error Indication NGAP
+
+- **Définition :** Error Indication par tranche, par côté émetteur et par session.
+- **Calcul :** chaque Error Indication de l'index à son instant ; la valeur est leur nombre, avec `from_ran`, `from_amf`, `unknown_side` et `sessions` (sessions qui en portent dans la tranche). État : **calculé**, code `NR_ERR_IND`.
+- **Exemple :** deux UE, une Error Indication du gNB chacun : 2, dont 2 `from_ran`, sur 2 sessions.
+- **Limites :** côté lu sur le sens publié de l'event ; une Error Indication sans identifiant d'UE n'est dans aucune session.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.7.5
+
+*Source : `kpi_catalog.rs:181`*
+
+<a id="nr-nas-ndlv-rate"></a>
+### 6.5.25 NR-025 · Taux de non-remise NAS
+
+- **Définition :** NASNonDeliveryIndication / DownlinkNASTransport
+- **Calcul :** les deux messages rangés à leur instant ; `null` sans DownlinkNASTransport. État : **calculé**, code `NR_NAS_NDLV_RATE`.
+- **Exemple :** 4 DownlinkNASTransport et 2 NASNonDeliveryIndication donnent 0,5.
+- **Limites :** dénominateur : les seuls DownlinkNASTransport, pas les NAS portés par d'autres messages NGAP.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.6.2, §8.6.3
+
+*Source : `kpi_catalog.rs:182`*
+
+<a id="nr-srat-vol-ul"></a>
+### 6.5.26 NR-026 · Volume montant du RAT secondaire
+
+- **Définition :** octets montants déclarés par les Secondary RAT Data Usage Report, par RAT (EN-DC, NR-DC).
+- **Calcul :** pour chaque élément de l'IE 142, somme des `usageCountUL` des périodes du rapport de session PDU, à l'instant du rapport ; total et `by_rat`. État : **calculé**, code `NR_SRAT_VOL_UL`.
+- **Exemple :** deux périodes de 1 000 000 et 234 567 octets donnent 1 234 567.
+- **Limites :** rangé à l'instant du rapport, pas aux périodes ; rapports par flux QoS non additionnés.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.2.5, §9.3.1.115
+
+*Source : `kpi_catalog.rs:183`*
+
+<a id="nr-srat-vol-dl"></a>
+### 6.5.27 NR-027 · Volume descendant du RAT secondaire
+
+- **Définition :** octets descendants déclarés par les Secondary RAT Data Usage Report, par RAT (EN-DC, NR-DC).
+- **Calcul :** comme NR-026, avec `usageCountDL`. État : **calculé**, code `NR_SRAT_VOL_DL`.
+- **Exemple :** deux périodes de 4 000 000 000 et 5 876 543 210 octets donnent 9 876 543 210.
+- **Limites :** comme NR-026.
+- **Référence 3GPP :** TS 38.413 V17.4.0 §8.2.5, §9.3.1.115
+
+*Source : `kpi_catalog.rs:184`*
 
 ## 6.6 VOX — Voix & IMS
 

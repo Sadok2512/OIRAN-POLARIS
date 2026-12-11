@@ -48,6 +48,11 @@ pub(crate) const KPI_IDS: &[&str] = &[
     "kpi.pdu.setup_ms",
     // 2.67.8 (continuité HO N2) — temps de handover NR (NR-023).
     "kpi.handover.nr.setup_ms",
+    // 2.67.11 (KPI du lot 6, cœur OIRAN-POLARIS #14 7625408879).
+    "kpi.ngap.error_indication.count",
+    "kpi.nas.non_delivery_ratio",
+    "kpi.secondary_rat.volume_ul_octets",
+    "kpi.secondary_rat.volume_dl_octets",
     "kpi.call.setup_ms",
     // 2.44.0 (catalogue KPI POLARIS) — servis par leur code (`kpi_catalog`).
     "kpi.sessions.success_ratio",
@@ -169,6 +174,17 @@ enum Mode {
     EpsFallback,
     /// 2.59.0 — events décodés / events, par minute et protocole (PLT-008).
     DecodeRate,
+    /// 2.67.11 — messages NGAP d'erreur et de qualité (NR-024 à NR-027),
+    /// rangés à leur instant.
+    NgapQuality(QualityKpi),
+}
+
+/// 2.67.11 (cœur OIRAN-POLARIS #14 7625408879) — les KPI du lot 6.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QualityKpi {
+    ErrorIndications,
+    NasNonDelivery,
+    SecondaryRatVolume { downlink: bool },
 }
 
 /// 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — les KPI de volume N6.
@@ -518,6 +534,32 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             approximation: Some("Cause de premier niveau seulement ; appariement dans la session et la fenêtre de 30 s ; seuls les INVITE rattachés à une session (sip-linked-to-pfcp) sont vus"),
             coverage: Some("sip-linked-to-pfcp"),
             proof_messages: &["INVITE"],
+        },
+        "kpi.ngap.error_indication.count" => ProcedureKpi {
+            mode: Mode::NgapQuality(QualityKpi::ErrorIndications),
+            definition: "Error Indication NGAP de la tranche ; par côté émetteur (`from_ran`, `from_amf`, `unknown_side`) et nombre de sessions qui en portent (`sessions`)",
+            reference: "TS 38.413 V17.4.0 §8.7.5",
+            approximation: Some("côté lu sur le sens publié de l'event (l'Error Indication est émise des deux côtés : sens de la règle par port) ; une Error Indication sans identifiant d'UE n'est dans aucune session et n'est pas comptée"),
+            coverage: None,
+            proof_messages: &["ErrorIndication"],
+        },
+        "kpi.nas.non_delivery_ratio" => ProcedureKpi {
+            mode: Mode::NgapQuality(QualityKpi::NasNonDelivery),
+            definition: "NASNonDeliveryIndication / DownlinkNASTransport, rangés à leur instant",
+            reference: "TS 38.413 V17.4.0 §8.6.2, §8.6.3",
+            approximation: Some("dénominateur : les seuls DownlinkNASTransport ; les NAS descendants portés par d'autres messages NGAP (Initial Context Setup, PDU Session Resource Setup…) n'y sont pas"),
+            coverage: None,
+            proof_messages: &["NASNonDeliveryIndication", "DownlinkNASTransport"],
+        },
+        "kpi.secondary_rat.volume_ul_octets" | "kpi.secondary_rat.volume_dl_octets" => ProcedureKpi {
+            mode: Mode::NgapQuality(QualityKpi::SecondaryRatVolume {
+                downlink: kpi == "kpi.secondary_rat.volume_dl_octets",
+            }),
+            definition: "octets portés par le RAT secondaire (EN-DC, NR-DC) déclarés par les Secondary RAT Data Usage Report, somme des périodes du rapport de session PDU ; par RAT (`by_rat`)",
+            reference: "TS 38.413 V17.4.0 §8.2.5, §9.3.1.115",
+            approximation: Some("rangé à l'instant du rapport, pas aux périodes qu'il couvre ; les rapports par flux QoS ne sont pas additionnés (ils redisent le volume de la session)"),
+            coverage: None,
+            proof_messages: &["SecondaryRATDataUsageReport"],
         },
         "kpi.decode.success_ratio" => ProcedureKpi {
             mode: Mode::DecodeRate,
@@ -911,7 +953,7 @@ fn procedure_series<'a>(
             }
             // Agrégé sur la fenêtre par `release_causes`, pas par tranche.
             // 2.59.0 — volume, repli EPS et décodage : leurs propres séries.
-            Mode::ClassByCause(_) | Mode::Volume(_) | Mode::EpsFallback | Mode::DecodeRate => {}
+            Mode::ClassByCause(_) | Mode::Volume(_) | Mode::EpsFallback | Mode::DecodeRate | Mode::NgapQuality(_) => {}
             // 2.47.0 — un enregistrement par flux N6.
             Mode::Transport(kind) => {
                 for record in &entry.procedures.transport {
@@ -1223,6 +1265,88 @@ fn eps_fallback_series<'a>(
                 index,
                 json!({"value": value, "numerator": numerator, "denominator": denominator}),
             )
+        })
+        .collect()
+}
+
+/// 2.67.11 (KPI du lot 6) — la série d'un KPI d'erreur ou de qualité NGAP,
+/// chaque message rangé à son instant.
+fn ngap_quality_series<'a>(
+    entries: impl Iterator<Item = &'a SessionFilterEntry>,
+    kind: QualityKpi,
+    buckets: &Buckets,
+) -> Vec<Value> {
+    use crate::procedure_kpis::NgapQualityKind as Q;
+    #[derive(Clone, Default)]
+    struct Slot {
+        from_ran: u64,
+        from_amf: u64,
+        unknown_side: u64,
+        sessions: u64,
+        non_delivered: u64,
+        downlink_nas: u64,
+        reports: u64,
+        octets: u64,
+        by_rat: BTreeMap<String, u64>,
+    }
+    let mut slots = vec![Slot::default(); buckets.len()];
+    for entry in entries {
+        let mut touched = vec![false; buckets.len()];
+        for record in &entry.procedures.ngap_quality {
+            let Some(index) = buckets.slot(record.at_ns) else { continue };
+            let slot = &mut slots[index];
+            match (kind, record.kind) {
+                (QualityKpi::ErrorIndications, Q::ErrorIndicationRan) => slot.from_ran += 1,
+                (QualityKpi::ErrorIndications, Q::ErrorIndicationAmf) => slot.from_amf += 1,
+                (QualityKpi::ErrorIndications, Q::ErrorIndicationUnknownSide) => slot.unknown_side += 1,
+                (QualityKpi::NasNonDelivery, Q::NasNonDelivery) => slot.non_delivered += 1,
+                (QualityKpi::NasNonDelivery, Q::DownlinkNas) => slot.downlink_nas += 1,
+                (QualityKpi::SecondaryRatVolume { downlink }, Q::SecondaryRat) => {
+                    let octets = if downlink { record.dl_octets } else { record.ul_octets };
+                    slot.reports += 1;
+                    slot.octets = slot.octets.saturating_add(octets);
+                    let rat = record.rat.clone().unwrap_or_default();
+                    let by_rat = slot.by_rat.entry(rat).or_default();
+                    *by_rat = by_rat.saturating_add(octets);
+                }
+                _ => continue,
+            }
+            if matches!(record.kind, Q::ErrorIndicationRan | Q::ErrorIndicationAmf | Q::ErrorIndicationUnknownSide) {
+                touched[index] = true;
+            }
+        }
+        for (index, touched) in touched.into_iter().enumerate() {
+            slots[index].sessions += u64::from(touched);
+        }
+    }
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| {
+            let point = match kind {
+                QualityKpi::ErrorIndications => json!({
+                    "value": slot.from_ran + slot.from_amf + slot.unknown_side,
+                    "from_ran": slot.from_ran,
+                    "from_amf": slot.from_amf,
+                    "unknown_side": slot.unknown_side,
+                    "sessions": slot.sessions,
+                }),
+                QualityKpi::NasNonDelivery => json!({
+                    "value": if slot.downlink_nas == 0 {
+                        Value::Null
+                    } else {
+                        json!(slot.non_delivered as f64 / slot.downlink_nas as f64)
+                    },
+                    "numerator": slot.non_delivered,
+                    "denominator": slot.downlink_nas,
+                }),
+                QualityKpi::SecondaryRatVolume { .. } => json!({
+                    "value": slot.octets,
+                    "reports": slot.reports,
+                    "by_rat": slot.by_rat,
+                }),
+            };
+            buckets.stamp(index, point)
         })
         .collect()
 }
@@ -1698,6 +1822,9 @@ pub(crate) fn kpi_series_with_orphans<'a>(
             Mode::DecodeRate => {
                 out["points"] = Value::Array(decode_series(entries, &buckets));
             }
+            Mode::NgapQuality(kind) => {
+                out["points"] = Value::Array(ngap_quality_series(entries, kind, &buckets));
+            }
             _ => {
                 out["points"] = Value::Array(procedure_series(entries, orphans, kpi, &spec, &buckets));
             }
@@ -1712,6 +1839,7 @@ pub(crate) fn kpi_series_with_orphans<'a>(
             }
             Mode::Transport(_) | Mode::Volume(_) => "n6_flows",
             Mode::DecodeRate => "events",
+            Mode::NgapQuality(_) => "ngap_messages",
             _ => "procedure_attempts",
         });
         out["definition"] = json!(spec.definition);

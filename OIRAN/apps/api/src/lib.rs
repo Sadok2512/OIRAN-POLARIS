@@ -34231,7 +34231,8 @@ mod tests {
         // 2.67.5 (lot Paging) — 105 → 106 : NR-019.
         // 2.67.6 (lot NGAP-3) — 106 → 109 : NR-020 à NR-022.
         // 2.67.8 — 109 → 110 : NR-023.
-        assert_eq!(kpis, 110);
+        // 2.67.11 (KPI du lot 6) — 110 → 114 : NR-024 à NR-027.
+        assert_eq!(kpis, 114);
         // 2.47.0 (cœur 7428953841 §5) — 2.44.0 : 39 ; 2.45.0 : 48 ; 2.46.0 : 56.
         // 2.59.0 (Sadok OIRAN-POLARIS #14 7464719033 §5) — 2.47.0 : 66.
         // 2.67.0 (cœur 7583757263 §1) — 2.59.0 : 82 ; APP-002, -006, -008.
@@ -34239,7 +34240,8 @@ mod tests {
         // 2.67.5 (lot Paging) — 87 → 88 : NR-019.
         // 2.67.6 (lot NGAP-3) — 88 → 91.
         // 2.67.8 — 91 → 92.
-        assert_eq!(catalog["data"]["counts"]["computed"], 92);
+        // 2.67.11 — 92 → 96.
+        assert_eq!(catalog["data"]["counts"]["computed"], 96);
         assert!(!catalog["data"]["release_classes"]["rows"]
             .as_array()
             .unwrap()
@@ -36321,6 +36323,63 @@ mod tests {
         for value in &volumes {
             assert!(value.contains(&format!("item_0_usage_ul_octets={ul},")), "{value}");
             assert!(value.contains(&format!("item_0_usage_dl_octets={dl},")), "{value}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.11 (KPI du lot 6, cœur OIRAN-POLARIS #14 7625408879 ordre 13) —
+    /// `5g-errors-quality` (générateur 0.7.15, 2 UE) par la vraie chaîne et le
+    /// vrai routeur : NR-024 compte une Error Indication du gNB par UE, sur
+    /// 2 sessions ; NR-025 = NASNonDeliveryIndication / DownlinkNASTransport
+    /// comptés dans les callflows ; NR-026 et NR-027 = volumes du manifeste
+    /// par rapport × UE, répartis par RAT comme le manifeste.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn error_and_quality_kpis_are_served_2_67_11() {
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-errors-quality");
+        let wanted = &expected["errors_quality"];
+        let ues = expected["ue_count"].as_u64().unwrap();
+        let mut index = session_filters::SessionFilterIndex::empty();
+        let mut downlink_nas = 0u64;
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            downlink_nas += flow
+                .events
+                .iter()
+                .filter(|event| event.protocol == "NGAP" && event.message_name.split(" · ").any(|part| part == "DownlinkNASTransport"))
+                .count() as u64;
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        assert!(downlink_nas > 0);
+        *state.inner.session_filter_index.write().unwrap() = index;
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        let get = |code: &str| {
+            let app = router(state.clone(), None);
+            let uri = format!("/api/v1/kpi/series?kpi={code}&from={from}&to={to}&granularity=1d");
+            async move {
+                let response = app.oneshot(req(&uri, false)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                json_body(response).await["data"]["points"][0].clone()
+            }
+        };
+        let errors = get("NR_ERR_IND").await;
+        assert_eq!(errors["value"].as_u64(), wanted["error_indication"].as_u64(), "{errors}");
+        assert_eq!(errors["from_ran"].as_u64(), Some(ues), "{errors}");
+        assert_eq!(errors["sessions"].as_u64(), Some(ues), "{errors}");
+        let nas = get("NR_NAS_NDLV_RATE").await;
+        assert_eq!(nas["numerator"].as_u64(), wanted["nas_non_delivery"].as_u64(), "{nas}");
+        assert_eq!(nas["denominator"].as_u64(), Some(downlink_nas), "{nas}");
+        let rats = &wanted["secondary_rat_by_type"];
+        for (code, per_report) in [("NR_SRAT_VOL_UL", "usage_ul_octets_per_report"), ("NR_SRAT_VOL_DL", "usage_dl_octets_per_report")] {
+            let per_report = wanted[per_report].as_u64().unwrap();
+            let point = get(code).await;
+            assert_eq!(point["value"].as_u64(), Some(per_report * ues), "{code}: {point}");
+            assert_eq!(point["reports"].as_u64(), wanted["secondary_rat_reports"].as_u64(), "{code}: {point}");
+            for rat in ["nr", "eutra"] {
+                let reports = rats[rat].as_u64().unwrap();
+                let served = point["by_rat"][rat].as_u64().unwrap_or(0);
+                assert_eq!(served, per_report * reports, "{code} {rat}: {point}");
+            }
         }
         let _ = fs::remove_dir_all(root);
     }

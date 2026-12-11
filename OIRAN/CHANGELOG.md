@@ -1,5 +1,17 @@
 # Changelog
 
+## oiran-api 2.67.11 — KPI du lot 6 : Error Indication, non-remise NAS, volumes du RAT secondaire (cœur OIRAN-POLARIS #14 7625408879 ordre 13 §1)
+
+- **Ledger `ngap_quality`** (`procedure_kpis.rs`, `#[serde(default)]`): one dated record per Error Indication (side read from the published direction: `RAN_TO_CORE`/`UPLINK` gNB, `CORE_TO_RAN`/`DOWNLINK` AMF, otherwise unknown), NAS Non Delivery Indication, DownlinkNASTransport, and per IE 142 item (RAT, UL and DL octets, from decoder-ngap 0.15.0). Counted in `estimated_bytes`.
+- **KPIs** (mode `NgapQuality`, `counting: ngap_messages`), each message at its instant:
+  - **NR-024 `NR_ERR_IND`** (`kpi.ngap.error_indication.count`): Error Indications, with `from_ran`, `from_amf`, `unknown_side` and `sessions` (sessions carrying one in the slot);
+  - **NR-025 `NR_NAS_NDLV_RATE`** (`kpi.nas.non_delivery_ratio`): NASNonDeliveryIndication / DownlinkNASTransport (`null` without denominator; NAS carried by other NGAP messages not in the denominator, declared);
+  - **NR-026 `NR_SRAT_VOL_UL`**, **NR-027 `NR_SRAT_VOL_DL`** (`kpi.secondary_rat.volume_{ul,dl}_octets`): octets of the PDU-session usage reports, `by_rat`, `reports` (at the report instant; QoS-flow reports not added, declared).
+- Catalog rows and `kpi.md` sheets 6.5.24 to 6.5.27; counts adapted (declared): 110 → 114 rows, NR 23 → 27, computed 92 → 96.
+- `procedures.md` §5.2.4: `PDUSessionResourceSetupFailure` (29) and `PDUSessionResourceReleaseFailure` (28) documented as **internal labels, not 3GPP messages** (decision 7625408879).
+- **Guard** `error_and_quality_kpis_are_served_2_67_11` on `5g-errors-quality` through the real router: NR-024 = 2 (2 from the gNB, 2 sessions); NR-025 numerator 2 and denominator = DownlinkNASTransport counted in the callflows; NR-026 / NR-027 = manifest volume × UE, per RAT as in the manifest.
+- **Found, open (pre-existing):** 54 of the `*Source : kpi_catalog.rs:<line>*` references of `kpi.md` were already stale before this lot (no test checks them); the four new sheets cite their exact lines. Code-only lot (7622408817).
+
 ## oiran-api 2.67.10 / decoder-ngap 0.16.0 / oiran-decode 0.18.7 — lot 7 « noms seuls » : les 76 procédures NGAP nommées (cœur OIRAN-POLARIS #14 7623258915 ; audit 7618915318 point 7)
 
 - **decoder-ngap 0.16.0:** the 59 remaining messages of TS 38.413 V17.4.0 named (trace, location reporting, PWS, NRPPa, RIM, RAN configuration transfers, early status transfer, CP relocation, UE information, UE radio capability check and ID mapping, TNLA binding release, reroute NAS, connection establishment indication, MBS broadcast / distribution / multicast) — before `UnknownNGAPProcedure`. Names only: their IEs keep the generic decoding. Guard `every_ngap_message_of_the_asn1_is_named_0_16_0`: the 120 messages of the 76 procedures, copied by program from pycrate 0.7.8 `NGAP_ELEMENTARY_PROCEDURES`, are all rendered by `message_name`; no code 0–75 is `UnknownNGAPProcedure` as an initiating message.

@@ -177,6 +177,11 @@ pub(crate) const SECTIONS: &[Section] = &[
             kpi("NR-022", "NR_UE_CTX_RESUME_SR", "Taux de succès UE Context Resume", "UEContextResumeResponse / UEContextResumeRequest fermées", "UEContextResumeRequest fermées en succès (UEContextResumeResponse)", Some("UEContextResumeRequest fermées (UEContextResumeResponse ou UEContextResumeFailure)"), "TS 38.413 V17.4.0 §8.3.6", Computed("kpi.ue_context.resume.success_ratio"), Some("une requête sans réponse dans la session reste en attente, hors du taux")),
             // 2.67.8 (continuité HO N2, cœur OIRAN-POLARIS #14 7623258915).
             kpi("NR-023", "NR_HO_T", "Temps de handover NR", "HandoverRequired (ou PathSwitchRequest) → HandoverNotify (ou Acknowledge), ms", "Σ (fin − début) des handovers réussis", Some("handovers NR réussis"), "TS 38.413 V17.4.0 §8.4", Computed("kpi.handover.nr.setup_ms"), Some("handovers réussis seulement ; N2 : Required → Notify ; Xn : PathSwitchRequest → Acknowledge")),
+            // 2.67.11 (KPI du lot 6, cœur OIRAN-POLARIS #14 7625408879 ordre 13).
+            kpi("NR-024", "NR_ERR_IND", "Error Indication NGAP", "Error Indication par tranche, par côté émetteur et par session", "Error Indication (gNB, AMF, côté inconnu)", None, "TS 38.413 V17.4.0 §8.7.5", Computed("kpi.ngap.error_indication.count"), Some("côté lu sur le sens publié de l'event ; une Error Indication sans identifiant d'UE n'est dans aucune session")),
+            kpi("NR-025", "NR_NAS_NDLV_RATE", "Taux de non-remise NAS", "NASNonDeliveryIndication / DownlinkNASTransport", "NASNonDeliveryIndication", Some("DownlinkNASTransport"), "TS 38.413 V17.4.0 §8.6.2, §8.6.3", Computed("kpi.nas.non_delivery_ratio"), Some("dénominateur : les seuls DownlinkNASTransport, pas les NAS portés par d'autres messages NGAP")),
+            kpi("NR-026", "NR_SRAT_VOL_UL", "Volume montant du RAT secondaire", "Octets montants déclarés par les Secondary RAT Data Usage Report, par RAT (EN-DC, NR-DC)", "Σ usageCountUL des périodes du rapport de session PDU", None, "TS 38.413 V17.4.0 §8.2.5, §9.3.1.115", Computed("kpi.secondary_rat.volume_ul_octets"), Some("rangé à l'instant du rapport ; rapports par flux QoS non additionnés")),
+            kpi("NR-027", "NR_SRAT_VOL_DL", "Volume descendant du RAT secondaire", "Octets descendants déclarés par les Secondary RAT Data Usage Report, par RAT (EN-DC, NR-DC)", "Σ usageCountDL des périodes du rapport de session PDU", None, "TS 38.413 V17.4.0 §8.2.5, §9.3.1.115", Computed("kpi.secondary_rat.volume_dl_octets"), Some("rangé à l'instant du rapport ; rapports par flux QoS non additionnés")),
             kpi("NR-016", "NR_DATA_DROP_RATE", "Data Drop Rate NR", "Sessions PDU (data, hors IMS) libérées en classe anormale / (normales + anormales)", "PDU sessions libérées en classe anormale (radio + réseau)", Some("PDU sessions libérées en classe normale ou anormale"), KPI_NR, Computed("kpi.release.nr.data.drop_ratio"), Some("PDU session IMS = un flux QoS demandé en 5QI 1, 2 ou 5 (IE 74 ou 71), exclue ; une Release Command retire un ID établi arbitraire")),
         ],
     },
@@ -380,7 +385,8 @@ mod tests {
                 // 2.67.5 (lot Paging) — 18 → 19 : NR-019.
                 // 2.67.6 (lot NGAP-3) — 19 → 22 : NR-020 à NR-022.
                 // 2.67.8 — 22 → 23 : NR-023.
-                ("NR", 23),
+                // 2.67.11 (KPI du lot 6) — 23 → 27 : NR-024 à NR-027.
+                ("NR", 27),
                 ("VOX", 14),
                 ("APP", 10),
                 ("TRP", 14),
@@ -415,7 +421,8 @@ mod tests {
         // 2.67.5 (lot Paging) — 87 → 88 : NR-019.
         // 2.67.6 (lot NGAP-3) — 88 → 91 : NR-020 à NR-022.
         // 2.67.8 — 91 → 92 : NR-023.
-        assert_eq!(counts["computed"], 92);
+        // 2.67.11 (KPI du lot 6) — 92 → 96 : NR-024 à NR-027.
+        assert_eq!(counts["computed"], 96);
         assert_eq!(counts["served_elsewhere"], 8);
         assert_eq!(counts["not_decoded"], 6);
         assert_eq!(counts["not_computed"], 4);

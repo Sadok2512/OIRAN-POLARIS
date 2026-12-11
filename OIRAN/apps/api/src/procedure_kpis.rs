@@ -346,6 +346,63 @@ pub struct ProcedureLedger {
     /// IE `subscriber_pseudonym` et `imsi_pseudonym` (`psn-…`), jamais une
     /// identité en clair.
     pub subscribers: Vec<String>,
+    /// 2.67.11 (KPI du lot 6, cœur OIRAN-POLARIS #14 7625408879 ordre 13) —
+    /// messages NGAP d'erreur et de qualité, à leur instant : Error
+    /// Indication (avec le côté émetteur), NAS Non Delivery Indication, NAS
+    /// descendants (`DownlinkNASTransport`) et volumes du RAT secondaire
+    /// (IE 142, un enregistrement par élément de la liste).
+    #[serde(default)]
+    pub ngap_quality: Vec<NgapQualityRecord>,
+}
+
+/// 2.67.11 — la nature d'un enregistrement `ngap_quality`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum NgapQualityKind {
+    /// Error Indication émise par le NG-RAN (`RAN_TO_CORE`, `UPLINK`).
+    ErrorIndicationRan,
+    /// Error Indication émise par l'AMF (`CORE_TO_RAN`, `DOWNLINK`).
+    ErrorIndicationAmf,
+    /// Error Indication dont le sens publié est inconnu.
+    ErrorIndicationUnknownSide,
+    NasNonDelivery,
+    DownlinkNas,
+    /// Un élément de l'IE 142 : `rat`, `ul_octets`, `dl_octets`.
+    SecondaryRat,
+}
+
+/// 2.67.11 — un message NGAP d'erreur ou de qualité.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NgapQualityRecord {
+    pub at_ns: i128,
+    pub kind: NgapQualityKind,
+    pub rat: Option<String>,
+    pub ul_octets: u64,
+    pub dl_octets: u64,
+}
+
+/// 2.67.11 — les éléments de l'IE 142 publiés par `decoder-ngap` 0.15.0
+/// (`item_<i>_rat_type`, `item_<i>_usage_ul_octets`,
+/// `item_<i>_usage_dl_octets`) : (RAT, UL, DL) par élément qui porte un
+/// rapport de session PDU.
+pub(crate) fn secondary_rat_items(value: &str) -> Vec<(String, u64, u64)> {
+    let mut items: BTreeMap<u64, (Option<String>, Option<u64>, Option<u64>)> = BTreeMap::new();
+    for field in value.split(',') {
+        let Some((key, value)) = field.split_once('=') else { continue };
+        let Some(rest) = key.strip_prefix("item_") else { continue };
+        let Some((index, name)) = rest.split_once('_') else { continue };
+        let Ok(index) = index.parse::<u64>() else { continue };
+        let item = items.entry(index).or_default();
+        match name {
+            "rat_type" => item.0 = Some(value.to_owned()),
+            "usage_ul_octets" => item.1 = value.parse().ok(),
+            "usage_dl_octets" => item.2 = value.parse().ok(),
+            _ => {}
+        }
+    }
+    items
+        .into_values()
+        .filter_map(|(rat, ul, dl)| Some((rat?, ul?, dl?)))
+        .collect()
 }
 
 /// 2.59.0 (PLT-008) — les events d'un protocole dans une minute.
@@ -434,6 +491,14 @@ impl ProcedureLedger {
             + self.releases.capacity() * std::mem::size_of::<ReleaseRecord>()
             + self.transport.capacity() * std::mem::size_of::<TransportRecord>()
             + self.eps_fallbacks.capacity() * std::mem::size_of::<i128>()
+            + self
+                .ngap_quality
+                .iter()
+                .map(|record| {
+                    std::mem::size_of::<NgapQualityRecord>()
+                        + record.rat.as_ref().map_or(0, String::capacity)
+                })
+                .sum::<usize>()
             + self
                 .decoding
                 .iter()
@@ -1605,6 +1670,39 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 if has_part(event, name) && first_time(event, label) {
                     if let Some(attempt) = handover_open[usize::from(nr)].pop() {
                         close(&mut ledger, attempt, outcome, at, label);
+                    }
+                }
+            }
+            // 2.67.11 (KPI du lot 6, NR-024 à NR-027) — erreurs et qualité.
+            if nr {
+                let side = match event.direction.as_str() {
+                    "RAN_TO_CORE" | "UPLINK" => NgapQualityKind::ErrorIndicationRan,
+                    "CORE_TO_RAN" | "DOWNLINK" => NgapQualityKind::ErrorIndicationAmf,
+                    _ => NgapQualityKind::ErrorIndicationUnknownSide,
+                };
+                let record = |kind| NgapQualityRecord { at_ns: at, kind, rat: None, ul_octets: 0, dl_octets: 0 };
+                if has_part(event, "ErrorIndication") && first_time(event, "error-indication") {
+                    ledger.ngap_quality.push(record(side));
+                }
+                if has_part(event, "NASNonDeliveryIndication") && first_time(event, "nas-non-delivery") {
+                    ledger.ngap_quality.push(record(NgapQualityKind::NasNonDelivery));
+                }
+                if has_part(event, "DownlinkNASTransport") && first_time(event, "downlink-nas") {
+                    ledger.ngap_quality.push(record(NgapQualityKind::DownlinkNas));
+                }
+                if has_part(event, "SecondaryRATDataUsageReport") && first_time(event, "secondary-rat") {
+                    let value = tree_items(event)
+                        .find(|ie| ie["id"].as_u64() == Some(142))
+                        .and_then(|ie| ie["value"].as_str())
+                        .unwrap_or("");
+                    for (rat, ul_octets, dl_octets) in secondary_rat_items(value) {
+                        ledger.ngap_quality.push(NgapQualityRecord {
+                            at_ns: at,
+                            kind: NgapQualityKind::SecondaryRat,
+                            rat: Some(rat),
+                            ul_octets,
+                            dl_octets,
+                        });
                     }
                 }
             }

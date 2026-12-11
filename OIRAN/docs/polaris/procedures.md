@@ -77,6 +77,7 @@ Les écarts connus de ces règles sont au chapitre [10. Limites connues](limites
   - échec : il figure dans la liste des échecs (IE 55), ou une liste d'échecs est présente (IE 58) ; si l'ICS échoue, ses PDU échouent avec lui.
 - **Exemple :** deux sessions demandées, une seule établie : un succès et un échec.
 - **Limites :** une PDU demandée avec un 5QI IMS (1, 2 ou 5) est marquée IMS ; les libérations sont en [5.6](#liberations).
+- **Libellés internes (2.67.11, cœur OIRAN-POLARIS #14 7625408879) :** `PDUSessionResourceSetupFailure` (code 29) et `PDUSessionResourceReleaseFailure` (code 28) sont des **libellés internes, pas des messages 3GPP** : ces procédures n'ont pas d'issue en échec dans TS 38.413 V17.4.0 (l'échec d'une session passe par la liste des échecs de la réponse). `decoder-ngap` garde ces deux entrées parce que l'interface et `session_filters` les lisent ; un vrai message ne les produit pas.
 - **Référence 3GPP :** TS 38.413 §8.2.1 ; TS 24.501 §6.4.1.
 
 *Source : `settle_pdu` (`procedure_kpis.rs:1517`) ; `ims_pdu_session_ids` (`procedure_kpis.rs:580`) ; `pdu_session_ids` (`procedure_kpis.rs:613`).*
