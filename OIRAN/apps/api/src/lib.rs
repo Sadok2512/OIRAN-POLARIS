@@ -309,6 +309,13 @@ struct Inner {
     /// 2.66.5-a — callflows lus par `/sessions/attribute-values`.
     #[cfg(test)]
     attribute_values_flow_reads: std::sync::atomic::AtomicUsize,
+    /// 2.66.5-b1 — arbres protocolaires reconstruits (`build_protocol_tree`).
+    #[cfg(test)]
+    protocol_tree_builds: std::sync::atomic::AtomicUsize,
+    /// 2.66.5-b1 — appelé une fois par `attribute-values` après sa première
+    /// relecture de callflow (garde « lecteur déjà lancé »).
+    #[cfg(test)]
+    attribute_values_after_first_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     filter_index_rebuilds: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -1102,6 +1109,10 @@ impl AppState {
                 #[cfg(test)]
                 attribute_values_flow_reads: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
+                protocol_tree_builds: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                attribute_values_after_first_read: std::sync::Mutex::new(None),
+                #[cfg(test)]
                 filter_index_rebuilds: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 journey_index_rebuilds: std::sync::atomic::AtomicUsize::new(0),
@@ -1249,6 +1260,10 @@ impl AppState {
                 filter_flow_resolutions: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 attribute_values_flow_reads: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                protocol_tree_builds: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                attribute_values_after_first_read: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 filter_index_rebuilds: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
@@ -9686,7 +9701,10 @@ fn sessions_filter_blocking(
                     needs_flow_for_match
                 };
                 if needs_flow_for_match {
-                    if state.inner.capture_manager.heavy_memory_write_requested() {
+                    // 2.66.5-b1 (cœur #14 7604906588) — le signal « publication
+                    // en cours » remplace la seule demande d'écriture : il reste
+                    // vrai tant que la publication tient le verrou.
+                    if publication_signal(&state) {
                         return heavy_work_in_progress();
                     }
                     if flow_scan_gate.is_none() {
@@ -10037,6 +10055,11 @@ fn build_protocol_tree(
     to_ns: Option<i128>,
     run_id: Option<&str>,
 ) -> session_catalog::ProtocolTreeBuilder {
+    #[cfg(test)]
+    state
+        .inner
+        .protocol_tree_builds
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut builder = session_catalog::ProtocolTreeBuilder::new();
     let feed = |builder: &mut session_catalog::ProtocolTreeBuilder, flow: &CallFlow| {
         if !technologies_scope.is_empty() && !technologies_scope.contains(&flow.technology) {
@@ -10201,20 +10224,31 @@ async fn sessions_catalog_param(
         );
     }
     // 2.66.4-r4 (cœur OIRAN-POLARIS #14 7599102717 §3) — l'arbre complet
-    // relit tous les call flows : jamais pendant une publication (verrou
-    // mémoire en lecture, 503 sinon), comme `/sessions/catalog/search`.
-    let Some(_heavy_memory_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
-        return heavy_work_in_progress();
+    // relit tous les call flows : jamais pendant une publication.
+    // 2.66.5-b1 (cœur #14 7604906588) — pendant une publication, la fiche est
+    // lue dans le catalogue par défaut de la génération installée
+    // (`generation_param_detail`), sans relire un seul call flow,
+    // `example_sessions` vide, `meta.stale` vrai ; 503 seulement sans
+    // catalogue de génération.
+    let heavy_memory_gate = state.inner.capture_manager.heavy_memory_try_enter();
+    let stale = heavy_memory_gate.is_none();
+    let detail = if stale {
+        let Some(catalog) = current_generation_catalog(&state) else {
+            return heavy_work_in_progress();
+        };
+        generation_param_detail(&catalog, &query)
+    } else {
+        let empty_set = std::collections::BTreeSet::<String>::new();
+        let builder = build_protocol_tree(&state, &empty_set, &empty_set, None, None, None);
+        session_catalog::lookup_param(
+            &builder,
+            &query.interface,
+            &query.protocol,
+            &query.message,
+            &query.param_path,
+        )
     };
-    let empty_set = std::collections::BTreeSet::<String>::new();
-    let builder = build_protocol_tree(&state, &empty_set, &empty_set, None, None, None);
-    let mut body = match session_catalog::lookup_param(
-        &builder,
-        &query.interface,
-        &query.protocol,
-        &query.message,
-        &query.param_path,
-    ) {
+    let mut body = match detail {
         Some(body) => body,
         None => {
             return api_error(
@@ -10224,25 +10258,73 @@ async fn sessions_catalog_param(
             );
         }
     };
-    // ≤ 5 sessions d'exemple avec preuve {event_id, capture_id, seq}.
+    // ≤ 5 sessions d'exemple avec preuve {event_id, capture_id, seq} ; aucune
+    // pendant une publication (2.66.5-b1).
     let flows_iter = state.inner.flows.values().map(|flow| {
         (
             flow.session_id.as_str(),
             flow.events.as_slice(),
         )
     });
-    let examples = session_catalog::collect_param_example_sessions(
-        flows_iter,
-        &query.interface,
-        &query.protocol,
-        &query.message,
-        &query.param_path,
-        5,
-    );
+    let examples = if stale {
+        Vec::new()
+    } else {
+        session_catalog::collect_param_example_sessions(
+            flows_iter,
+            &query.interface,
+            &query.protocol,
+            &query.message,
+            &query.param_path,
+            5,
+        )
+    };
+    drop(heavy_memory_gate);
     if let Some(object) = body.as_object_mut() {
         object.insert("example_sessions".into(), Value::Array(examples));
     }
-    ok(body).into_response()
+    sanitize_value(&mut body);
+    Json(json!({
+        "data": body,
+        "meta": {
+            "api_version": API_VERSION,
+            "generation": installed_generation_id(&state),
+            "stale": stale,
+        },
+    }))
+    .into_response()
+}
+
+/// 2.66.5-b1 — la fiche d'un paramètre lue dans le catalogue par défaut de la
+/// génération (construit par `build_protocol_tree` sans portée, comme
+/// `lookup_param`) : le nœud du `protocol_tree` sans ce que l'arbre ajoute
+/// (`observed_sessions`, `enumerated`, `values`), plus interface, protocole
+/// et message. Même corps que `lookup_param` sur le même arbre.
+fn generation_param_detail(catalog: &Value, query: &SessionsCatalogParamQuery) -> Option<Value> {
+    let interface = catalog["protocol_tree"]
+        .as_array()?
+        .iter()
+        .find(|node| node["interface"] == query.interface.as_str())?;
+    let protocol = interface["protocols"]
+        .as_array()?
+        .iter()
+        .find(|node| node["protocol"] == query.protocol.as_str())?;
+    let message = protocol["messages"]
+        .as_array()?
+        .iter()
+        .find(|node| node["message"] == query.message.as_str())?;
+    let param = message["detail"]["params"]
+        .as_array()?
+        .iter()
+        .find(|node| node["param_path"] == query.param_path.as_str())?;
+    let mut body = param.clone();
+    let object = body.as_object_mut()?;
+    for added in ["observed_sessions", "enumerated", "values"] {
+        object.remove(added);
+    }
+    object.insert("interface".into(), Value::String(query.interface.clone()));
+    object.insert("protocol".into(), Value::String(query.protocol.clone()));
+    object.insert("message".into(), Value::String(query.message.clone()));
+    Some(body)
 }
 
 /// 2.19.1 — query params du GET /sessions/catalog qui scopent la
@@ -10295,7 +10377,7 @@ async fn sessions_catalog(
     tokio::task::spawn_blocking(move || {
         if catalog_query_is_default(&query) {
             if let Some(body) = current_generation_catalog(&state) {
-                return ok((*body).clone()).into_response();
+                return ok_with_generation(&state, (*body).clone());
             }
         }
         // 2.66.4-r4 (tableau ANR2 7599055934 : `/sessions/catalog` +2,8 Go
@@ -10303,15 +10385,22 @@ async fn sessions_catalog(
         // `technologies=<une technologie>` : servi depuis la génération, sans
         // relire un seul call flow.
         if let Some(body) = generation_catalog_for_technology(&state, &query) {
-            return ok(body).into_response();
+            return ok_with_generation(&state, body);
         }
         // Les autres portées relisent tous les call flows : jamais pendant
         // une publication (verrou mémoire en lecture, 503 sinon), comme
         // `/sessions/catalog/search`.
         let Some(_heavy_memory_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+            // 2.66.5-b1 (cœur #14 7604906588) — `interfaces=` seul : sous-arbres
+            // du `protocol_tree` par défaut de la génération installée, sans
+            // relire un call flow (`meta.stale` vrai). `from/to`, `run_id` et
+            // les portées mêlées gardent le 503.
+            if let Some(body) = generation_catalog_for_interfaces(&state, &query) {
+                return ok_with_generation(&state, body);
+            }
             return heavy_work_in_progress();
         };
-        ok(sessions_catalog_body(&state, &query)).into_response()
+        ok_with_generation(&state, sessions_catalog_body(&state, &query))
     })
     .await
     .unwrap_or_else(|_| {
@@ -10351,6 +10440,28 @@ fn generation_catalog_for_technology(state: &AppState, query: &SessionsCatalogQu
     };
     let catalogs = state.inner.catalog_by_technology.read().ok()?.clone()?;
     catalogs.get(technology.as_str()).cloned()
+}
+
+/// 2.66.5-b1 — `interfaces=` seul (ni technologie, ni fenêtre, ni `run_id`) :
+/// le catalogue par défaut de la génération, `protocol_tree` déduit pour la
+/// portée (`session_catalog::scoped_protocol_tree`, `None` → 503) et
+/// `scope.interfaces` = la requête. Les autres champs
+/// (`columns`, `filters`, `network_elements`, `session_count`…) ne dépendent pas
+/// de cette portée dans `sessions_catalog_body`.
+fn generation_catalog_for_interfaces(state: &AppState, query: &SessionsCatalogQuery) -> Option<Value> {
+    let only_interfaces = [&query.technologies, &query.from, &query.to, &query.run_id]
+        .iter()
+        .all(|value| value.as_deref().map(str::trim).unwrap_or("").is_empty());
+    let interfaces = parse_csv(&query.interfaces);
+    if !only_interfaces || interfaces.is_empty() {
+        return None;
+    }
+    let catalog = current_generation_catalog(state)?;
+    let tree = session_catalog::scoped_protocol_tree(&catalog["protocol_tree"], &interfaces)?;
+    let mut body = (*catalog).clone();
+    body["protocol_tree"] = tree;
+    body["scope"]["interfaces"] = json!(query.interfaces);
+    Some(body)
 }
 
 fn current_generation_catalog(state: &AppState) -> Option<Arc<Value>> {
@@ -10632,6 +10743,10 @@ fn sessions_columns_blocking(
     // 2.66.5-a1 — feuilles omises par leur contenu, toutes colonnes confondues.
     let mut redacted = 0usize;
     for (dataset_id, session_id) in requested {
+        // 2.66.5-b1 — arrêt sur le signal « publication en cours ».
+        if publication_signal(&state) {
+            return heavy_work_in_progress();
+        }
         let owner = match resolve_session_owner(&state, session_id, dataset_id) {
             Ok(owner) => owner,
             Err(error) if dataset_id.is_none() && error.status() == StatusCode::NOT_FOUND => {
@@ -10756,7 +10871,14 @@ fn sessions_attribute_values_blocking(
         if data.contains_key(session_id) {
             continue;
         }
-        if state.inner.capture_manager.heavy_memory_write_requested() {
+        #[cfg(test)]
+        if state.inner.attribute_values_flow_reads.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            if let Some(hook) = state.inner.attribute_values_after_first_read.lock().unwrap().take() {
+                hook();
+            }
+        }
+        // 2.66.5-b1 — arrêt sur le signal « publication en cours ».
+        if publication_signal(&state) {
             return heavy_work_in_progress();
         }
         let owner = match resolve_session_owner(&state, session_id, None) {
@@ -15715,6 +15837,48 @@ fn api_error(status: StatusCode, code: &str, message: &str) -> Response {
 /// `capture_manager.heavy_memory_try_enter()`. Même shape que le chemin
 /// froid `/identities` (2.21.28, Sadok) : code `HEAVY_WORK_IN_PROGRESS`,
 /// `Retry-After: 60`, message explicite.
+/// 2.66.5-b1 (cœur OIRAN-POLARIS #14 7604906588 ; audit DEV 7604630766 point 4)
+/// — signal « publication en cours » : vrai dès qu'une publication DEMANDE
+/// l'écriture (`heavy_memory_write_requested`) et tant qu'elle la TIENT (le
+/// verrou refuse alors la lecture). Avant 2.66.5-b1, seule la demande était
+/// visible : le compteur retombe à 0 dès que l'écriture est acquise
+/// (`live-probe` `heavy_memory_enter`). Un parcours de callflows s'arrête dessus
+/// avant chaque relecture (503). `publication_in_progress` : une publication
+/// (ou un préchauffage) tient l'écriture à cet instant.
+fn publication_in_progress(state: &AppState) -> bool {
+    state.inner.capture_manager.heavy_memory_try_enter().is_none()
+}
+
+/// Voir `publication_in_progress` : vrai aussi dès la demande d'écriture.
+fn publication_signal(state: &AppState) -> bool {
+    let manager = &state.inner.capture_manager;
+    manager.heavy_memory_write_requested() || manager.heavy_memory_try_enter().is_none()
+}
+
+/// 2.66.5-b1 — `ok`, plus `meta.generation` (id installé) et `meta.stale`
+/// (une publication tient le verrou à cet instant).
+fn ok_with_generation(state: &AppState, mut data: Value) -> Response {
+    sanitize_value(&mut data);
+    Json(json!({
+        "data": data,
+        "meta": {
+            "api_version": API_VERSION,
+            "generation": installed_generation_id(state),
+            "stale": publication_in_progress(state),
+        },
+    }))
+    .into_response()
+}
+
+fn installed_generation_id(state: &AppState) -> Option<u64> {
+    state
+        .inner
+        .generation_slot
+        .read()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|generation| generation.generation))
+}
+
 fn heavy_work_in_progress() -> Response {
     let mut response = api_error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -25831,7 +25995,12 @@ mod tests {
         assert!(elapsed < std::time::Duration::from_secs(1), "served in {elapsed:?}");
         let during = json_body(during).await;
         release.send(()).unwrap();
-        assert_eq!(during, first);
+        // 2.66.5-b1 — même catalogue ; seul `meta.stale` passe à vrai pendant
+        // la publication.
+        assert_eq!(during["data"], first["data"]);
+        assert_eq!(first["meta"]["stale"], false);
+        assert_eq!(during["meta"]["stale"], true);
+        assert_eq!(during["meta"]["generation"], first["meta"]["generation"]);
         assert_eq!(builds(), prewarm_builds);
         // Contenu identique à l'ancien calcul (même enveloppe `ok`).
         let legacy = json_body(
@@ -28130,6 +28299,314 @@ mod tests {
         assert!(field["value"].is_null(), "{columns}");
         assert_eq!(field["redacted"], 1, "{columns}");
         assert_eq!(columns["meta"]["redacted"], 1, "{columns}");
+    }
+
+    /// 2.66.5-b1 (cœur OIRAN-POLARIS #14 7604492019 ordre 6, contre-ordre
+    /// 7604906588) — par le vrai routeur, un vrai fil tenant le verrou mémoire
+    /// en écriture, sur les sessions de référence avec une génération
+    /// construite par le vrai préchauffage :
+    /// 1. catalogues servis depuis la génération installée, 200, `meta.stale`
+    ///    vrai, `meta.generation` = l'ancienne : par défaut et `interfaces=<i>`
+    ///    égaux au calcul direct fait avant la publication ; `catalog/param`
+    ///    égal à avant, `example_sessions` vide ;
+    /// 2. aucun callflow lu : aucun arbre reconstruit (`protocol_tree_builds`),
+    ///    aucune relecture par `attribute-values` ;
+    /// 3. `/sessions/filter` à critère, `/sessions/columns` et
+    ///    `/sessions/attribute-values` : 503 `HEAVY_WORK_IN_PROGRESS` ;
+    /// 4. après le préchauffage suivant, la nouvelle génération est servie
+    ///    (`meta.stale` faux).
+    /// Rouge sur `420b7a82` : les catalogues `interfaces=` et `catalog/param`
+    /// rendent 503 pendant la publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catalogs_serve_the_installed_generation_during_a_publication_2_66_5_b1() {
+        use std::sync::atomic::Ordering;
+        let state = state();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&state));
+        tokio::task::block_in_place(|| {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-66-5-b1-first");
+        });
+        let first = state.inner.generation_slot.read().unwrap().as_ref().map(|g| g.generation)
+            .expect("an installed generation");
+        let app = router(state.clone(), None);
+        let (interface, protocol, message, path, value) = b1_plain_attribute(&state);
+        let session_ids: Vec<String> = state.inner.flows.keys().cloned().collect();
+        let encode = |text: &str| text.replace(' ', "%20");
+        let param_uri = format!(
+            "/api/v1/sessions/catalog/param?interface={}&protocol={}&message={}&param_path={}",
+            encode(&interface), encode(&protocol), encode(&message), encode(&path)
+        );
+        let interfaces_uri = format!("/api/v1/sessions/catalog?interfaces={}", encode(&interface));
+        let post = |uri: &'static str, body: Value| {
+            Request::builder().method("POST").uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())).unwrap()
+        };
+        let catalogs = || -> Vec<(&'static str, Request<Body>)> {
+            vec![
+                ("catalog", req("/api/v1/sessions/catalog", false)),
+                ("catalog?interfaces", req(&interfaces_uri, false)),
+                ("catalog/param", req(&param_uri, false)),
+            ]
+        };
+        let readers = || -> Vec<(&'static str, Request<Body>)> {
+            vec![
+                ("filter", post("/api/v1/sessions/filter", json!({"limit": 50, "criteria": [
+                    {"interface": interface, "protocol": protocol, "message": message,
+                     "param_path": path, "op": "eq", "value": value}]}))),
+                ("columns", post("/api/v1/sessions/columns", json!({
+                    "session_ids": session_ids, "columns": ["state"],
+                    "fields": [{"interface": interface, "protocol": protocol, "message": message,
+                                "param_path": path, "mode": "last"}]}))),
+                ("attribute-values", post("/api/v1/sessions/attribute-values", json!({
+                    "interface": interface, "protocol": protocol, "message": message,
+                    "param_path": path, "session_ids": session_ids}))),
+            ]
+        };
+
+        // Avant : calcul direct (verrou libre).
+        let mut before = BTreeMap::new();
+        for (name, request) in catalogs() {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name} before");
+            let body = json_body(response).await;
+            assert_eq!(body["meta"]["stale"], false, "{name} before: {}", body["meta"]);
+            assert_eq!(body["meta"]["generation"], first, "{name} before: {}", body["meta"]);
+            before.insert(name, body["data"].clone());
+        }
+        assert!(before["catalog?interfaces"]["protocol_tree"].as_array().is_some_and(|tree| !tree.is_empty()));
+        for (name, request) in readers() {
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::OK, "{name} before");
+        }
+
+        // Publication : un vrai fil tient l'écriture.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let manager = state.inner.capture_manager.clone();
+        let holder = std::thread::spawn(move || {
+            let _publication = manager.heavy_memory_enter();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        assert!(state.inner.capture_manager.heavy_memory_try_enter().is_none(), "write lock held");
+        let builds = state.inner.protocol_tree_builds.load(Ordering::SeqCst);
+        state.inner.attribute_values_flow_reads.store(0, Ordering::SeqCst);
+        for (name, request) in catalogs() {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name} during the publication");
+            let body = json_body(response).await;
+            assert_eq!(body["meta"]["stale"], true, "{name} during: {}", body["meta"]);
+            assert_eq!(body["meta"]["generation"], first, "{name} during: {}", body["meta"]);
+            let mut expected = before[name].clone();
+            if name == "catalog/param" {
+                assert_eq!(body["data"]["example_sessions"], json!([]), "no example during the publication");
+                expected["example_sessions"] = json!([]);
+            }
+            assert_eq!(body["data"], expected, "{name}: differs from the direct computation");
+        }
+        for (name, request) in readers() {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{name} during the publication");
+            assert_eq!(json_body(response).await["error"]["code"], "HEAVY_WORK_IN_PROGRESS", "{name}");
+        }
+        assert_eq!(state.inner.protocol_tree_builds.load(Ordering::SeqCst), builds, "no tree rebuilt");
+        assert_eq!(state.inner.attribute_values_flow_reads.load(Ordering::SeqCst), 0, "no call flow read");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Génération suivante.
+        tokio::task::block_in_place(|| {
+            let _gate = state.inner.capture_manager.heavy_memory_enter();
+            prewarm_session_filter_caches_locked(&state, "test-2-66-5-b1-next");
+        });
+        let next = state.inner.generation_slot.read().unwrap().as_ref().map(|g| g.generation).unwrap();
+        assert!(next > first, "a new generation is installed ({first} → {next})");
+        for (name, request) in catalogs() {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name} after");
+            let body = json_body(response).await;
+            assert_eq!(body["meta"]["generation"], next, "{name} after: {}", body["meta"]);
+            assert_eq!(body["meta"]["stale"], false, "{name} after: {}", body["meta"]);
+        }
+    }
+
+    /// 2.66.5-b1 (cœur #14 7604906588) — un lecteur DÉJÀ lancé s'arrête sur le
+    /// signal « publication en cours » : `attribute-values` sur toutes les
+    /// sessions de référence ; après sa première relecture de callflow, un vrai
+    /// fil demande l'écriture (publication). Attendu : 503
+    /// `HEAVY_WORK_IN_PROGRESS` avant la relecture suivante (1 seule relecture),
+    /// puis la publication obtient le verrou.
+    /// Rouge si le lecteur ne regarde pas le signal (mutation : signal retiré).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_running_reader_stops_on_the_publication_signal_2_66_5_b1() {
+        use std::sync::atomic::Ordering;
+        let state = state();
+        let (interface, protocol, message, path, _value) = b1_plain_attribute(&state);
+        let session_ids: Vec<String> = state.inner.flows.keys().cloned().collect();
+        assert!(session_ids.len() >= 2, "two sessions needed");
+        let (requested_tx, requested_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+        let manager = state.inner.capture_manager.clone();
+        let publisher = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = publisher.clone();
+        *state.inner.attribute_values_after_first_read.lock().unwrap() = Some(Box::new(move || {
+            let waiting = manager.clone();
+            let handle = std::thread::spawn(move || {
+                let _publication = waiting.heavy_memory_enter();
+                acquired_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            *slot.lock().unwrap() = Some(handle);
+            while !manager.heavy_memory_write_requested() {
+                std::thread::yield_now();
+            }
+            requested_tx.send(()).unwrap();
+        }));
+        state.inner.attribute_values_flow_reads.store(0, Ordering::SeqCst);
+        let response = router(state.clone(), None)
+            .oneshot(Request::builder().method("POST").uri("/api/v1/sessions/attribute-values")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"interface": interface, "protocol": protocol, "message": message,
+                    "param_path": path, "session_ids": session_ids}).to_string())).unwrap())
+            .await
+            .unwrap();
+        requested_rx.recv().unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json_body(response).await["error"]["code"], "HEAVY_WORK_IN_PROGRESS");
+        assert_eq!(state.inner.attribute_values_flow_reads.load(Ordering::SeqCst), 1, "stopped after the first read");
+        acquired_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the publication gets the lock");
+        release_tx.send(()).unwrap();
+        publisher.lock().unwrap().take().unwrap().join().unwrap();
+    }
+
+    /// 2.66.5-b1 — un attribut des callflows de référence : noms ASCII simples,
+    /// affichable, avec une valeur texte observée.
+    fn b1_plain_attribute(state: &AppState) -> (String, String, String, String, String) {
+        let mut builder = session_catalog::ProtocolTreeBuilder::new();
+        for flow in state.inner.flows.values() {
+            for event in &flow.events {
+                builder.observe_event(event);
+            }
+            builder.end_session();
+        }
+        let plain = |text: &str| text.chars().all(|c| c.is_ascii_alphanumeric() || "-_ ".contains(c));
+        for interface in builder.to_protocol_tree_json().as_array().unwrap() {
+            for protocol in interface["protocols"].as_array().unwrap() {
+                for message in protocol["messages"].as_array().unwrap() {
+                    for param in message["detail"]["params"].as_array().into_iter().flatten() {
+                        let path = param["param_path"].as_str().unwrap_or_default();
+                        let Some(value) = param["observed_values"][0]["value"].as_str() else { continue };
+                        let names = [interface["interface"].as_str(), protocol["protocol"].as_str(), message["message"].as_str()];
+                        if session_catalog::attribute_is_displayable(path)
+                            && plain(path)
+                            && names.iter().all(|name| name.is_some_and(plain))
+                        {
+                            return (
+                                interface["interface"].as_str().unwrap().to_owned(),
+                                protocol["protocol"].as_str().unwrap().to_owned(),
+                                message["message"].as_str().unwrap().to_owned(),
+                                path.to_owned(),
+                                value.to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        panic!("no plain attribute in the reference flows");
+    }
+
+    /// 2.66.5-b1 (cœur #14 7604492019, mesure locale) — pic VmRSS d'une
+    /// publication (import fictif `n6-app-mix`, la plus grosse fixture du
+    /// dépôt, par la vraie chaîne), sans puis avec une lecture concurrente des
+    /// 5 routes en boucle. Le pic du processus est remis à zéro
+    /// (`/proc/self/clear_refs` = 5) avant chaque import ; le test imprime
+    /// `B1_PEAK` et les statuts lus. À lancer seul (un processus) :
+    /// `cargo test -p oiran-api --lib publication_peak_ -- --nocapture --test-threads=1`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publication_peak_with_and_without_concurrent_reads_2_66_5_b1() {
+        fn status_kb(name: &str) -> u64 {
+            fs::read_to_string("/proc/self/status").unwrap_or_default().lines()
+                .find_map(|line| line.strip_prefix(name))
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(|value| value.parse().ok()).unwrap_or(0)
+        }
+        for concurrent in [false, true] {
+            // État de référence + génération installée, puis import fictif.
+            let state = state();
+            tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&state));
+            tokio::task::block_in_place(|| {
+                let _gate = state.inner.capture_manager.heavy_memory_enter();
+                prewarm_session_filter_caches_locked(&state, "b1-peak");
+            });
+            let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic/n6-app-mix");
+            let root = temporary_directory(&format!("b1-peak-{concurrent}"));
+            let inbox = root.join("inbox").join("n6-app-mix");
+            fs::create_dir_all(&inbox).unwrap();
+            for entry in fs::read_dir(&fixture).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if let Some(pcap) = name.strip_suffix(".hex") {
+                    let hex: String = fs::read_to_string(&path).unwrap().split_whitespace().collect();
+                    let bytes: Vec<u8> = (0..hex.len()).step_by(2)
+                        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap()).collect();
+                    fs::write(inbox.join(pcap), bytes).unwrap();
+                } else {
+                    fs::copy(&path, inbox.join(&name)).unwrap();
+                }
+            }
+            state.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+            let session_ids: Vec<String> = state.inner.flows.keys().cloned().collect();
+            let app = router(state.clone(), None);
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let (app, done, session_ids) = (app.clone(), done.clone(), session_ids.clone());
+                tokio::spawn(async move {
+                    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+                    while concurrent && !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        let bodies = [
+                            ("GET", "/api/v1/sessions/catalog", Value::Null),
+                            ("POST", "/api/v1/sessions/filter", json!({"limit": 50, "criteria": [
+                                {"interface": "N2", "protocol": "NGAP", "message": "DownlinkNASTransport",
+                                 "param_path": "AMF-UE-NGAP-ID", "op": "ne", "value": "none"}]})),
+                            ("POST", "/api/v1/sessions/columns", json!({"session_ids": session_ids, "columns": ["state"],
+                                "fields": [{"interface": "N2", "protocol": "NGAP", "message": "DownlinkNASTransport",
+                                            "param_path": "AMF-UE-NGAP-ID", "mode": "last"}]})),
+                            ("POST", "/api/v1/sessions/attribute-values", json!({"interface": "N2", "protocol": "NGAP",
+                                "message": "DownlinkNASTransport", "param_path": "AMF-UE-NGAP-ID", "session_ids": session_ids})),
+                        ];
+                        for (method, uri, body) in bodies {
+                            let request = Request::builder().method(method).uri(uri)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(if body.is_null() { Body::empty() } else { Body::from(body.to_string()) }).unwrap();
+                            let response = app.clone().oneshot(request).await.unwrap();
+                            let status = response.status().as_u16();
+                            let stale = json_body(response).await["meta"]["stale"] == true;
+                            *seen.entry(format!("{uri}:{status}:stale={stale}")).or_default() += 1;
+                        }
+                    }
+                    seen
+                })
+            };
+            let before_rss = status_kb("VmRSS:");
+            fs::write("/proc/self/clear_refs", "5").unwrap();
+            let manager = state.inner.capture_manager.clone();
+            let started = std::time::Instant::now();
+            let imported = tokio::task::spawn_blocking(move || manager.import_synthetic_dataset("n6-app-mix"))
+                .await.unwrap();
+            let elapsed_ms = started.elapsed().as_millis();
+            let peak = status_kb("VmHWM:");
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            let seen = reader.await.unwrap();
+            assert!(imported.is_ok(), "{imported:?}");
+            println!(
+                "B1_PEAK concurrent={concurrent} vmrss_before_kb={before_rss} vmhwm_during_import_kb={peak} delta_kb={} import_ms={elapsed_ms} reads={seen:?}",
+                peak.saturating_sub(before_rss)
+            );
+            fs::remove_dir_all(root).ok();
+        }
     }
 
     /// 2.21.30 — même pattern pour `POST /sessions/columns`.
@@ -33722,12 +34199,24 @@ mod tests {
         let response = app.clone().oneshot(req("/api/v1/sessions/catalog?run_id=any-run", false)).await.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(builds(), before);
+        let trees = state.inner.protocol_tree_builds.load(std::sync::atomic::Ordering::SeqCst);
         let response = app
             .clone()
             .oneshot(req("/api/v1/sessions/catalog/param?interface=N2&protocol=NGAP&message=InitialUEMessage&param_path=Cause", false))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "catalog/param never rebuilds the tree during a publication");
+        // 2.66.5-b1 (cœur #14 7604906588) — pendant une publication, la fiche
+        // est lue dans le catalogue de la génération (plus de 503) : ce
+        // paramètre n'y est pas observé → 404, comme hors publication, et
+        // toujours aucun arbre reconstruit.
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "catalog/param served from the generation");
+        assert_eq!(json_body(response).await["error"]["code"], "PARAM_NOT_OBSERVED");
+        assert_eq!(builds(), before, "catalog/param never rebuilds the catalog during a publication");
+        assert_eq!(
+            state.inner.protocol_tree_builds.load(std::sync::atomic::Ordering::SeqCst),
+            trees,
+            "catalog/param never rebuilds the tree during a publication",
+        );
         release_tx.send(()).unwrap();
         publication.join().unwrap();
     }

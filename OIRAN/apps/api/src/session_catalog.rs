@@ -621,6 +621,116 @@ pub fn decodable_messages() -> Vec<(&'static str, &'static str, &'static str)> {
 }
 
 /// 2.65.0 — attributs (IE, AVP) nommés par les décodeurs : `(protocole, nom)`.
+/// 2.66.5-b1 (cœur OIRAN-POLARIS #14 7604906588) — le `protocol_tree` d'une
+/// portée `interfaces=` déduit du `protocol_tree` SANS portée, comme
+/// `to_protocol_tree_json` l'aurait rendu sur les seuls events de ces
+/// interfaces, sans relire un call flow :
+/// - les messages observés (`occurrences > 0`) des interfaces de la portée
+///   sont repris tels quels (leurs comptes et `observed_sessions` sont par clé
+///   interface/protocole/message, indépendants de la portée) ;
+/// - les messages décodables jamais vus sont recalculés sur la portée (« vu »
+///   = un message observé DANS la portée, même protocole, nom exact ou partie
+///   d'un nom composé), avec un compte 0, y compris sous des interfaces hors
+///   portée ;
+/// - `decodable_attributes` : le compte du catalogue sans portée si le
+///   protocole n'est observé que dans la portée, 0 s'il n'y est pas observé.
+/// `None` si un protocole est observé à la fois dans et hors de la portée :
+/// le compte de sessions par attribut ne se partage pas, la route garde alors
+/// son 503.
+pub fn scoped_protocol_tree(default_tree: &Value, scope: &BTreeSet<String>) -> Option<Value> {
+    let mut by_interface: BTreeMap<String, BTreeMap<String, BTreeMap<String, Value>>> = BTreeMap::new();
+    let mut observed_in: BTreeSet<String> = BTreeSet::new();
+    let mut observed_out: BTreeSet<String> = BTreeSet::new();
+    let mut attribute_counts: BTreeMap<(String, String), Value> = BTreeMap::new();
+    for interface in default_tree.as_array()? {
+        let name = interface["interface"].as_str()?;
+        let in_scope = scope.contains(name);
+        for protocol in interface["protocols"].as_array()? {
+            let protocol_name = protocol["protocol"].as_str()?;
+            for attribute in protocol["decodable_attributes"].as_array().into_iter().flatten() {
+                if let Some(attribute_name) = attribute["name"].as_str() {
+                    attribute_counts.insert(
+                        (protocol_name.to_owned(), attribute_name.to_owned()),
+                        attribute["observed_sessions"].clone(),
+                    );
+                }
+            }
+            for message in protocol["messages"].as_array()? {
+                if message["detail"]["occurrences"].as_u64().unwrap_or(0) == 0 {
+                    continue;
+                }
+                if in_scope {
+                    observed_in.insert(protocol_name.to_owned());
+                    by_interface
+                        .entry(name.to_owned())
+                        .or_default()
+                        .entry(protocol_name.to_owned())
+                        .or_default()
+                        .insert(message["message"].as_str()?.to_owned(), message["detail"].clone());
+                } else {
+                    observed_out.insert(protocol_name.to_owned());
+                }
+            }
+        }
+    }
+    if observed_in.intersection(&observed_out).next().is_some() {
+        return None;
+    }
+    for (interface, protocol, message) in decodable_messages() {
+        let seen = by_interface.values().any(|protocols| {
+            protocols.get(protocol).is_some_and(|messages| {
+                messages.keys().any(|observed| observed.split(" · ").any(|part| part == message))
+            })
+        });
+        if seen {
+            continue;
+        }
+        by_interface
+            .entry(interface.to_owned())
+            .or_default()
+            .entry(protocol.to_owned())
+            .or_default()
+            .entry(message.to_owned())
+            .or_insert_with(|| json!({"occurrences": 0, "observed_sessions": 0, "decodable": true, "params": []}));
+    }
+    let interfaces: Vec<Value> = by_interface
+        .into_iter()
+        .map(|(interface, protocols)| {
+            let protocol_vec: Vec<Value> = protocols
+                .into_iter()
+                .map(|(protocol, messages)| {
+                    let message_vec: Vec<Value> = messages
+                        .into_iter()
+                        .map(|(message, body)| json!({"message": message, "detail": body}))
+                        .collect();
+                    let attributes: Vec<Value> = decodable_attributes()
+                        .into_iter()
+                        .filter(|(attribute_protocol, _)| *attribute_protocol == protocol)
+                        .map(|(_, name)| {
+                            let observed = if observed_in.contains(&protocol) {
+                                attribute_counts
+                                    .get(&(protocol.clone(), name.to_owned()))
+                                    .cloned()
+                                    .unwrap_or_else(|| json!(0))
+                            } else {
+                                json!(0)
+                            };
+                            json!({"name": name, "observed_sessions": observed})
+                        })
+                        .collect();
+                    let mut node = json!({"protocol": protocol, "messages": message_vec});
+                    if !attributes.is_empty() {
+                        node["decodable_attributes"] = Value::Array(attributes);
+                    }
+                    node
+                })
+                .collect();
+            json!({"interface": interface, "protocols": protocol_vec})
+        })
+        .collect();
+    Some(Value::Array(interfaces))
+}
+
 pub fn decodable_attributes() -> Vec<(&'static str, &'static str)> {
     use event_schema::Protocol;
     let mut out: Vec<(&'static str, &'static str)> = Vec::new();
@@ -2321,6 +2431,48 @@ mod tests {
         let result = evaluate_field_on_session(std::slice::from_ref(&event), &field).unwrap();
         assert!(result.value.is_null());
         assert_eq!(result.redacted, 1);
+    }
+
+    /// 2.66.5-b1 (cœur #14 7604906588) — la portée `interfaces=` déduite de
+    /// l'arbre sans portée est égale à l'arbre construit sur les seuls events
+    /// de la portée ; un protocole observé dans et hors de la portée → `None`.
+    #[test]
+    fn scoped_protocol_tree_equals_a_scoped_build_2_66_5_b1() {
+        let ngap = |id: &str, message: &str| mk_event(id, "N2", "NGAP", message,
+            json!([{"name": "AMF-UE-NGAP-ID", "value": "7", "status": "DECODED"}]), "cap-a", 1);
+        let pfcp = |id: &str, message: &str| mk_event(id, "N4", "PFCP", message,
+            json!([{"name": "Cause", "value": "1", "status": "DECODED"}]), "cap-a", 2);
+        let sessions = vec![
+            vec![ngap("a1", "InitialUEMessage"), pfcp("a2", "Session Establishment Request")],
+            vec![ngap("b1", "DownlinkNASTransport · InitialContextSetupRequest")],
+        ];
+        let build = |scope: Option<&str>, sessions: &[Vec<CallFlowEvent>]| {
+            let mut builder = ProtocolTreeBuilder::new();
+            for events in sessions {
+                for event in events {
+                    if scope.is_none_or(|interface| event.interface == interface) {
+                        builder.observe_event(event);
+                    }
+                }
+                builder.end_session();
+            }
+            builder.to_protocol_tree_json()
+        };
+        let default_tree = build(None, &sessions);
+        for interface in ["N2", "N4", "N3"] {
+            let scope = BTreeSet::from([interface.to_owned()]);
+            assert_eq!(
+                scoped_protocol_tree(&default_tree, &scope),
+                Some(build(Some(interface), &sessions)),
+                "scope {interface}"
+            );
+        }
+        // Même protocole sur deux interfaces : pas de déduction.
+        let mut shared = sessions.clone();
+        shared.push(vec![mk_event("c1", "N3", "NGAP", "InitialUEMessage",
+            json!([{"name": "AMF-UE-NGAP-ID", "value": "8", "status": "DECODED"}]), "cap-a", 3)]);
+        let shared_tree = build(None, &shared);
+        assert_eq!(scoped_protocol_tree(&shared_tree, &BTreeSet::from(["N2".to_owned()])), None);
     }
 
     #[test]
