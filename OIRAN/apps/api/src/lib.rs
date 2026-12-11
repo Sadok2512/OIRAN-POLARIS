@@ -36214,6 +36214,74 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.8 (continuité HO N2, cœur OIRAN-POLARIS #14 7623258915) —
+    /// `5g-handover-n2-full` du générateur 0.7.13 (N2, graine 1, 2 UE),
+    /// importé par la vraie chaîne : UNE session par UE à travers le handover
+    /// (source et cible fondues) ; le registre de chaque session compte un
+    /// handover NR réussi ; par le vrai routeur, NR-010 (`NR_HO_SR`) donne
+    /// 2 / 2 et NR-023 (`NR_HO_T`) la moyenne Required → Notify du manifeste.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n2_handover_keeps_one_session_per_ue_2_67_8() {
+        use crate::procedure_kpis::{Outcome, ProcedureKind};
+        let (state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-handover-n2-full");
+        let ues = expected["ue_count"].as_u64().unwrap();
+        assert_eq!(dataset.session_ids.len() as u64, ues, "sessions: {:?}", dataset.session_ids);
+        let mut index = session_filters::SessionFilterIndex::empty();
+        for session in &dataset.session_ids {
+            let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+            let names: Vec<&str> = flow.events.iter().filter(|event| event.protocol == "NGAP").map(|event| event.message_name.as_str()).collect();
+            for name in ["HandoverRequired", "HandoverRequest", "HandoverNotify"] {
+                assert!(names.contains(&name), "{session}: {name} in {names:?}");
+            }
+            let handovers: Vec<_> = crate::procedure_kpis::build_ledger(&flow.events)
+                .attempts
+                .into_iter()
+                .filter(|attempt| attempt.kind == ProcedureKind::HandoverNr)
+                .collect();
+            assert_eq!(handovers.len(), 1, "{session}");
+            assert_eq!(handovers[0].outcome, Outcome::Success, "{session}");
+            index.upsert_flow(&dataset.dataset_id, &flow);
+        }
+        *state.inner.session_filter_index.write().unwrap() = index;
+        let from: i128 = 1_767_225_600 * 1_000_000_000;
+        let to = from + kpi_series::DAY_NS;
+        let get = |code: &str| {
+            let app = router(state.clone(), None);
+            let uri = format!("/api/v1/kpi/series?kpi={code}&from={from}&to={to}&granularity=1d");
+            async move {
+                let response = app.oneshot(req(&uri, false)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                json_body(response).await
+            }
+        };
+        let ratio = get("NR_HO_SR").await;
+        let point = &ratio["data"]["points"][0];
+        assert_eq!((point["numerator"].as_u64(), point["denominator"].as_u64()), (Some(ues), Some(ues)), "{point}");
+        let time = get("NR_HO_T").await;
+        let point = &time["data"]["points"][0];
+        let wanted_ms = expected["handover_n2_full"]["mean_handover_ms"].as_f64().unwrap();
+        assert!((point["value"].as_f64().unwrap_or(-1.0) - wanted_ms).abs() < 0.001, "{point}");
+        assert_eq!(point["samples"].as_u64(), Some(ues), "two samples: {point}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.8 (continuité HO N2, cœur 7623258915) — `5g-amf-id-reuse` du
+    /// générateur 0.7.14 : un AMF-UE-NGAP-ID réutilisé après libération, sur
+    /// un autre gNB, SANS handover, ne relie rien : une session par abonné
+    /// (4 pour 2 i). La fusion par l'identifiant seul (mutation M1) la rend
+    /// rouge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reused_amf_id_without_handover_keeps_its_sessions_2_67_8() {
+        let (_state, dataset, root, expected) = import_synthetic_fixture_2_66_3("5g-amf-id-reuse");
+        assert_eq!(
+            dataset.session_ids.len() as u64,
+            expected["analyzer_sessions"].as_u64().unwrap(),
+            "sessions: {:?}",
+            dataset.session_ids
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
