@@ -223,6 +223,28 @@ pub struct DecodeReport {
     pub http2_streams: usize,
     #[serde(default)]
     pub sbi_transactions: usize,
+    /// 0.25.0 (Analyzer 2.67.44, cœur OIRAN-POLARIS #14 7652207019) — messages
+    /// SCTP vus mais dont le PPID n'est pas routé sur l'interface (`sctp_route`),
+    /// par PPID : avant, écartés sans trace.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sctp_unrouted_ppids: std::collections::BTreeMap<u32, usize>,
+    /// 0.25.0 — signalisation chiffrée vue, non décodée : parmi les messages
+    /// non routés, ceux des PPID « over DTLS over SCTP » du registre IANA
+    /// (66 NGAP, 67 XnAP, 68 F1AP, 69 E1AP), par protocole.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub encrypted_signalling_seen: std::collections::BTreeMap<String, usize>,
+}
+
+/// 0.25.0 — PPID SCTP « over DTLS over SCTP » (registre IANA « SCTP Payload
+/// Protocol Identifiers ») : le protocole chiffré qu'ils portent.
+pub fn dtls_ppid_protocol(ppid: u32) -> Option<&'static str> {
+    match ppid {
+        66 => Some("NGAP over DTLS"),
+        67 => Some("XnAP over DTLS"),
+        68 => Some("F1AP over DTLS"),
+        69 => Some("E1AP over DTLS"),
+        _ => None,
+    }
 }
 
 pub struct DecodeOutput {
@@ -683,6 +705,8 @@ where
     let diameter = DiameterDecoder;
     let mut event_count = 0usize;
     let mut transport_errors = 0usize;
+    // 0.25.0 — PPID non routés de CET appel (jamais cumulés d'un segment à l'autre).
+    let mut unrouted_ppids = std::collections::BTreeMap::<u32, usize>::new();
     let mut sink_error = None;
     let mut sbi_report = SbiDecodeReport::default();
     let mut diameter_tcp_connections = 0usize;
@@ -816,6 +840,8 @@ where
             TransportProtocol::Sctp => {
                 for mut message in state.sctp.consume(&packet, &view) {
                     let Some(interface) = sctp_route(&config.interface, message.ppid) else {
+                        // 0.25.0 — compté, plus jamais écarté sans trace.
+                        *unrouted_ppids.entry(message.ppid).or_insert(0) += 1;
                         continue;
                     };
                     let mut source = endpoint(
@@ -1010,6 +1036,8 @@ where
             http2_frames: 0,
             http2_streams: 0,
             sbi_transactions: 0,
+            encrypted_signalling_seen: encrypted_signalling(&unrouted_ppids),
+            sctp_unrouted_ppids: unrouted_ppids,
         });
     }
     let (sctp_errors, incomplete_sctp) =
@@ -1062,7 +1090,17 @@ where
         http2_frames: sbi_report.http2_frames,
         http2_streams: sbi_report.http2_streams,
         sbi_transactions: sbi_report.sbi_transactions,
+        encrypted_signalling_seen: encrypted_signalling(&unrouted_ppids),
+        sctp_unrouted_ppids: unrouted_ppids,
     })
+}
+
+/// 0.25.0 — messages des PPID DTLS parmi les non routés, par protocole.
+fn encrypted_signalling(unrouted: &std::collections::BTreeMap<u32, usize>) -> std::collections::BTreeMap<String, usize> {
+    unrouted
+        .iter()
+        .filter_map(|(ppid, count)| dtls_ppid_protocol(*ppid).map(|protocol| (protocol.to_owned(), *count)))
+        .collect()
 }
 
 fn emit_events<F>(
@@ -3159,13 +3197,18 @@ Content-Length: 0\r\n\
 
     /// Chunk SCTP DATA (`flags` : 2 = début, 1 = fin, 3 = entier).
     fn sctp_data(flags: u8, tsn: u32, ssn: u16, payload: &[u8]) -> Vec<u8> {
+        sctp_data_with_ppid(flags, tsn, ssn, 60, payload)
+    }
+
+    /// 0.25.0 — chunk SCTP DATA d'un PPID donné.
+    fn sctp_data_with_ppid(flags: u8, tsn: u32, ssn: u16, ppid: u32, payload: &[u8]) -> Vec<u8> {
         let length = (16 + payload.len()) as u16;
         let mut c = vec![0u8, flags];
         c.extend_from_slice(&length.to_be_bytes());
         c.extend_from_slice(&tsn.to_be_bytes());
         c.extend_from_slice(&0u16.to_be_bytes());
         c.extend_from_slice(&ssn.to_be_bytes());
-        c.extend_from_slice(&60u32.to_be_bytes());
+        c.extend_from_slice(&ppid.to_be_bytes());
         c.extend_from_slice(payload);
         while c.len() % 4 != 0 {
             c.push(0);
@@ -3213,6 +3256,62 @@ Content-Length: 0\r\n\
             sctp_frame(&[sctp_data(3, 6, 3, &p[3]), sctp_data(3, 7, 4, &p[4])]),
         ];
         classic_pcap(&frames)
+    }
+
+    /// 0.25.0 (Analyzer 2.67.44, cœur OIRAN-POLARIS #14 7652207019) — un
+    /// message SCTP dont le PPID n'est pas routé sur l'interface est compté
+    /// par PPID dans le rapport (avant : écarté sans trace) ; ceux des PPID
+    /// DTLS sont aussi comptés comme signalisation chiffrée vue, non décodée.
+    /// Le message routé est décodé comme avant.
+    #[test]
+    fn unrouted_sctp_ppids_and_encrypted_signalling_are_counted_0_25_0() {
+        let decode = |interface: &str, frames: Vec<Vec<u8>>| {
+            let path = std::env::temp_dir().join(format!("oiran-unrouted-ppid-{interface}-{}.pcap", std::process::id()));
+            std::fs::write(&path, classic_pcap(&frames)).unwrap();
+            let config = DecodeConfig {
+                probe_id: String::new(),
+                input: path.clone(),
+                capture_id: format!("sha256:{}", "e".repeat(64)),
+                interface: interface.into(),
+                endpoints: HashMap::new(),
+                stable_source_file: "unrouted-ppid.pcap".into(),
+            };
+            let mut ngap = 0usize;
+            let report = decode_capture_streaming(&config, &PseudonymKey::from_bytes([3; 32]), |event| {
+                if matches!(event.protocol, event_schema::Protocol::Ngap) {
+                    ngap += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+            std::fs::remove_file(path).unwrap();
+            (report, ngap)
+        };
+        let ngap = real_ngap_payloads(1).remove(0);
+        let opaque = vec![0x17u8; 48];
+        let (report, decoded) = decode("N2", vec![
+            sctp_frame(&[sctp_data_with_ppid(3, 1, 0, 60, &ngap)]),
+            sctp_frame(&[sctp_data_with_ppid(3, 2, 1, 66, &opaque), sctp_data_with_ppid(3, 3, 2, 66, &opaque)]),
+            sctp_frame(&[sctp_data_with_ppid(3, 4, 3, 99, &opaque)]),
+        ]);
+        assert_eq!(decoded, 1, "the routed NGAP message is still decoded");
+        assert_eq!(report.sctp_unrouted_ppids, std::collections::BTreeMap::from([(66, 2), (99, 1)]));
+        assert_eq!(report.encrypted_signalling_seen, std::collections::BTreeMap::from([("NGAP over DTLS".to_owned(), 2)]));
+        let (report, _) = decode("Xn", vec![
+            sctp_frame(&[sctp_data_with_ppid(3, 1, 0, 67, &opaque)]),
+            sctp_frame(&[sctp_data_with_ppid(3, 2, 1, 60, &ngap)]),
+        ]);
+        assert_eq!(report.sctp_unrouted_ppids, std::collections::BTreeMap::from([(60, 1), (67, 1)]), "NGAP on Xn is not routed either");
+        assert_eq!(report.encrypted_signalling_seen, std::collections::BTreeMap::from([("XnAP over DTLS".to_owned(), 1)]));
+        // Sérialisé dans le rapport publié ; absent quand il n'y a rien.
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["encrypted_signalling_seen"]["XnAP over DTLS"], 1);
+        let (clean, _) = decode("N2", vec![sctp_frame(&[sctp_data_with_ppid(3, 1, 0, 60, &ngap)])]);
+        let clean = serde_json::to_value(&clean).unwrap();
+        assert!(clean.get("sctp_unrouted_ppids").is_none() && clean.get("encrypted_signalling_seen").is_none());
+        assert_eq!(dtls_ppid_protocol(68), Some("F1AP over DTLS"));
+        assert_eq!(dtls_ppid_protocol(69), Some("E1AP over DTLS"));
+        assert_eq!(dtls_ppid_protocol(61), None);
     }
 
     #[test]

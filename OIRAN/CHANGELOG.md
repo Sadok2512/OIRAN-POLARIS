@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.67.44 / oiran-decode 0.25.0 — PPID SCTP non routés comptés, signalisation chiffrée vue (cœur OIRAN-POLARIS #14 7652207019)
+
+- **`DecodeReport.sctp_unrouted_ppids`** (new, `serde(default)`, omitted when empty): SCTP messages seen whose PPID is not routed on the interface (`sctp_route`), counted per PPID for each decode call (never accumulated from one segment to the next). Before: dropped without trace.
+- **`DecodeReport.encrypted_signalling_seen`** (new, same rules): "encrypted signalling seen, not decoded" — among the unrouted messages, those of the IANA "over DTLS over SCTP" PPIDs (`dtls_ppid_protocol`: 66 NGAP, 67 XnAP, 68 F1AP, 69 E1AP over DTLS), per protocol. Published with each decode report of the dataset manifest.
+- **Guard:** `unrouted_sctp_ppids_and_encrypted_signalling_are_counted_0_25_0` (real decode of a capture: a real NGAP message on PPID 60 still decoded on N2; two PPID 66 and one 99 counted, 2 "NGAP over DTLS"; on Xn, 67 and NGAP's 60 counted, 1 "XnAP over DTLS"; serialized, absent when nothing).
+
 ## oiran-api 2.67.43 / oiran-decode 0.24.1 — lot Xn-2 : PPID SCTP de XnAP relu dans TS 38.422 (cœur OIRAN-POLARIS #14 7651348778)
 
 - **Re-read (the point declared open in Xn-1):** 3GPP TS 38.422 V19.0.0 (2025-09), clause 7 "Transport layer": "The Payload Protocol Identifier (ppid) to be used by SCTP for the application layer protocol XnAP and for DTLS over SCTP (IETF RFC 6083 [7]) is assigned by IANA in [9]. The byte order of the ppid shall be big-endian." The clause gives no number since the CR "Correction on XnAP PPID and Destination Port Number over SCTP" (V18.1.0, 2025-09): it refers to the IANA "SCTP Payload Protocol Identifiers" registry, where 61 is "3GPP Xn Application Protocol (XnAP)" and 67 "3GPP XnAP over DTLS over SCTP" (and 60 / 66 for NGAP). The strict PPID 61 of Xn-1 is therefore right; the code comment now cites the clause and the registry.
