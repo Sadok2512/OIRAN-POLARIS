@@ -3128,6 +3128,14 @@ impl CaptureManager {
     pub fn callflow(&self, dataset_id: &str, session_id: &str) -> Option<CallFlow> {
         let path = self.callflow_path(dataset_id, session_id)?;
         let mut flow: CallFlow = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        self.relabel_callflow_identities(dataset_id, &mut flow);
+        Some(flow)
+    }
+
+    /// 2.67.41 (lot 9) — correction d'identité à la lecture d'un call flow
+    /// (masque des anciennes données), extraite de `callflow` pour servir aussi
+    /// les blocs du call flow de bout en bout.
+    fn relabel_callflow_identities(&self, dataset_id: &str, flow: &mut CallFlow) {
         // 2.21.154 — l'IMEISV masqué est servi sous son nom d'équipement,
         // pas sous `subscriber_pseudonym` (correction à la lecture) : jetons
         // relevés par la publication, plus ceux d'une IE 34 encore présente.
@@ -3145,7 +3153,133 @@ impl CaptureManager {
             // 2.67.23 : servie sous son pseudonyme (fichier inchangé).
             event_schema::mask_clear_ue_addresses(&mut event.decoded_ie_tree, &self.pseudonym_key);
         }
-        Some(flow)
+    }
+
+    /// 2.67.41 (lot 9, cœur OIRAN-POLARIS #14 7650904307) — call flow de bout
+    /// en bout EN BLOCS PAR SONDE.
+    ///
+    /// * Un bloc par sonde : les events de ses sessions partielles — pour une
+    ///   session PDU, ceux de son call flow publié ; pour une session PFCP ou
+    ///   un tunnel GTP-U (sans call flow publié), ceux de sa découverte —
+    ///   dans l'ordre canonique de la portée de la sonde
+    ///   (`session_engine::canonical_sort_key`), rendus par le constructeur
+    ///   de call flow existant (`callflow_schema::build_callflow`) et corrigés
+    ///   à la lecture comme tout call flow (`relabel_callflow_identities`).
+    /// * Ordre des blocs fixé par le PLAN, jamais par l'heure : accès
+    ///   (N2/S1-MME), cœur (SBI, N4/S11, S6a…), plan usager (N3/S1-U, N6) ;
+    ///   à égalité, par `probe_id`. Aucun entrelacement, aucune comparaison de
+    ///   `ts` entre blocs : `interleaving = "unavailable_without_common_clock"`,
+    ///   et l'écart d'horloge commune (PTP) est déclaré dans la réponse.
+    /// * Liens entre blocs : les liens du lot 8 (type, niveau, empreinte) dont
+    ///   les membres sont dans au moins deux blocs.
+    /// `dataset_ids` : même portée que `e2e_sessions` (tous les jeux : `None`).
+    pub fn e2e_callflow(&self, e2e_session_id: &str, dataset_ids: Option<&[String]>) -> Result<Option<serde_json::Value>, String> {
+        let report = self.e2e_sessions(dataset_ids)?;
+        let Some(session) = report.sessions.iter().find(|session| session.e2e_session_id == e2e_session_id) else {
+            return Ok(None);
+        };
+        let datasets: BTreeMap<String, LiveDataset> = self.datasets().into_iter().map(|dataset| (dataset.dataset_id.clone(), dataset)).collect();
+        let mut by_probe: BTreeMap<&str, Vec<&correlation_engine::e2e::PartialSessionRef>> = BTreeMap::new();
+        for member in &session.members {
+            by_probe.entry(member.probe_id.as_str()).or_default().push(member);
+        }
+        let mut blocks = Vec::new();
+        for (probe_id, members) in by_probe {
+            // Events voulus, par jeu.
+            let mut wanted: BTreeMap<&str, HashSet<String>> = BTreeMap::new();
+            for member in &members {
+                let Some(dataset) = datasets.get(&member.dataset_id) else { continue };
+                let ids = wanted.entry(member.dataset_id.as_str()).or_default();
+                let published = (member.kind == "pdu_session").then(|| self.callflow(&member.dataset_id, &member.session_id)).flatten();
+                match published {
+                    Some(flow) => ids.extend(flow.events.iter().map(|event| event.event_id.clone())),
+                    None => {
+                        if let Some(discovery) = dataset.discovery.as_ref() {
+                            ids.extend(e2e_member_event_ids(discovery, member).iter().cloned());
+                        }
+                    }
+                }
+            }
+            let mut events = Vec::new();
+            for (dataset_id, ids) in &wanted {
+                if let Some(dataset) = datasets.get(*dataset_id) {
+                    events.extend(self.dataset_events_by_id(dataset, ids)?);
+                }
+            }
+            events.sort_by(|a, b| session_engine::canonical_sort_key(a).cmp(&session_engine::canonical_sort_key(b)));
+            events.dedup_by(|a, b| a.event_id == b.event_id);
+            let plane = events.iter().map(|event| e2e_plane_rank(&event.interface)).min().unwrap_or(3);
+            let reconstruction = session_engine::Reconstruction {
+                session_id: format!("{e2e_session_id}:{probe_id}"),
+                ue: session_engine::UeContext { pseudonym: String::new(), amf_ue_ngap_id: None, ran_ue_ngap_id: None, pdu_session_id: None, state: String::new() },
+                pfcp: session_engine::PfcpSession { smf_f_seid: None, upf_f_seid: None, pdr_ids: Vec::new(), far_ids: Vec::new(), qer_ids: Vec::new(), state: String::new() },
+                tunnels: Vec::new(),
+                association: events.iter().map(|event| (event.event_id.clone(), Association::Session)).collect(),
+                events,
+                duplicate_event_ids: Vec::new(),
+            };
+            let mut flow = build_callflow(&reconstruction, Vec::new());
+            if let Some(dataset_id) = members.first().map(|member| member.dataset_id.as_str()) {
+                self.relabel_callflow_identities(dataset_id, &mut flow);
+            }
+            blocks.push((plane, probe_id.to_owned(), members.into_iter().cloned().collect::<Vec<_>>(), flow));
+        }
+        // Plan d'abord, puis sonde : jamais l'heure.
+        blocks.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let block_of: BTreeMap<String, usize> = blocks.iter().enumerate().map(|(index, block)| (block.1.clone(), index)).collect();
+        let links: Vec<serde_json::Value> = session
+            .links
+            .iter()
+            .filter_map(|link| {
+                let between: BTreeSet<usize> = link.members.iter().filter_map(|member| block_of.get(&member.probe_id).copied()).collect();
+                (between.len() >= 2).then(|| serde_json::json!({
+                    "key_type": link.key_type,
+                    "level": link.level,
+                    "key_digest": link.key_digest,
+                    "blocks": between.iter().map(|index| blocks[*index].1.clone()).collect::<Vec<_>>(),
+                }))
+            })
+            .collect();
+        let plane_name = |rank: u8| ["access", "core", "user_plane", "other"][usize::from(rank.min(3))];
+        Ok(Some(serde_json::json!({
+            "e2e_session_id": e2e_session_id,
+            "interleaving": "unavailable_without_common_clock",
+            "clock": {
+                "common_clock": false,
+                "gap": "OPEN: no common clock (PTP) between probes; events are never compared by time across blocks",
+            },
+            "block_order": "plane then probe_id (access, core, user plane); never time",
+            "blocks": blocks.iter().map(|(plane, probe_id, members, flow)| serde_json::json!({
+                "probe_id": probe_id,
+                "plane": plane_name(*plane),
+                "members": members,
+                "callflow": flow,
+            })).collect::<Vec<_>>(),
+            "links": links,
+            "subscriber_pseudonyms": session.subscriber_pseudonyms,
+        })))
+    }
+
+    /// 2.67.41 (lot 9) — events d'un jeu dont l'id est dans `ids`, lus en flux.
+    fn dataset_events_by_id(&self, dataset: &LiveDataset, ids: &HashSet<String>) -> Result<Vec<EventRecord>, String> {
+        let directory = self.dataset_root_for(&dataset.dataset_id, &dataset.capture_id);
+        let paths: Vec<PathBuf> = if dataset.event_shards.is_empty() {
+            vec![directory.join("oiran_events.jsonl")]
+        } else {
+            dataset.event_shards.iter().map(|shard| directory.join(&shard.path)).collect()
+        };
+        let mut events = Vec::new();
+        for path in paths {
+            let reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, fs::File::open(&path).map_err(display_error)?);
+            for line in reader.lines() {
+                let line = line.map_err(display_error)?;
+                let id = line.split("\"event_id\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_default();
+                if ids.contains(id) {
+                    events.extend(session_engine::load_jsonl(line.as_bytes())?);
+                }
+            }
+        }
+        Ok(events)
     }
 
     /// 2.18.12 — signature (taille, mtime ns) du fichier callflow d'une
@@ -11587,6 +11721,30 @@ fn keep_previous_dataset(previous: &Path) -> Result<Option<PathBuf>, String> {
 
 /// Bounded/reference reader for API startup. Continuous publication uses the
 /// streaming multi-shard loader and never concatenates these files.
+/// 2.67.41 (lot 9) — rang de plan d'une interface pour l'ordre des blocs du
+/// call flow de bout en bout : 0 accès, 1 cœur, 2 plan usager, 3 autre.
+pub fn e2e_plane_rank(interface: &str) -> u8 {
+    match interface {
+        "N2" | "S1-MME" => 0,
+        "SBI" | "N4" | "S11" | "S6a" | "S5-C" | "Sxa" | "Sxb" | "Gx" | "Rx" => 1,
+        "N3" | "S1-U" | "N6" | "N9" | "S5-U" => 2,
+        _ => 3,
+    }
+}
+
+/// 2.67.41 (lot 9) — events de la découverte d'une session partielle.
+fn e2e_member_event_ids<'a>(discovery: &'a session_engine::DiscoveryResult, member: &correlation_engine::e2e::PartialSessionRef) -> &'a [String] {
+    let id = member.session_id.as_str();
+    match member.kind.as_str() {
+        "pdu_session" => discovery.pdu_sessions.iter().find(|session| session.session_id == id).map(|session| session.event_ids.as_slice()),
+        "pfcp_session" => discovery.pfcp_sessions.iter().find(|session| session.pfcp_session_id == id).map(|session| session.event_ids.as_slice()),
+        "gtpu_tunnel" => discovery.gtpu_tunnels.iter().find(|tunnel| tunnel.tunnel_id == id).map(|tunnel| tunnel.event_ids.as_slice()),
+        "ue_context" => discovery.ue_contexts.iter().find(|context| context.context_id == id).map(|context| context.event_ids.as_slice()),
+        _ => None,
+    }
+    .unwrap_or(&[])
+}
+
 pub fn load_dataset_events(dataset_dir: &Path) -> Result<Vec<EventRecord>, String> {
     let manifest_path = dataset_dir.join("dataset_manifest.json");
     if !manifest_path.is_file() {

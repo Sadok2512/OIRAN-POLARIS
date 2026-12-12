@@ -1564,6 +1564,8 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         // bout en bout entre sondes, lecture seule.
         .route("/e2e-sessions", get(e2e_sessions))
         .route("/e2e-sessions/:id", get(e2e_session))
+        // 2.67.41 (lot 9) — call flow de bout en bout en blocs par sonde.
+        .route("/e2e-sessions/:id/callflow", get(e2e_session_callflow))
         .route("/sessions/filter", post(sessions_filter))
         // 2.36.0 (S8) — séries KPI réseau, en lecture seule.
         .route("/kpi/series", get(kpi_series_route))
@@ -8669,6 +8671,36 @@ async fn e2e_sessions(State(state): State<AppState>, headers: HeaderMap) -> Resp
     })
     .await
     .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "E2E_SESSIONS_FAILED", "end-to-end sessions handler panicked"))
+}
+
+/// 2.67.41 (lot 9, cœur OIRAN-POLARIS #14 7650904307) — call flow de bout en
+/// bout en blocs par sonde (`CaptureManager::e2e_callflow`) : un bloc par
+/// sonde dans l'ordre canonique de sa portée, blocs ordonnés par plan puis
+/// sonde, jamais entrelacés ni comparés par l'heure. Mêmes règles que
+/// `/e2e-sessions` : Operator, pool bloquant, verrou mémoire, `sanitize_value`
+/// (seul le pseudonyme IMSI/SUPI) après le masque à la lecture des call flows.
+async fn e2e_session_callflow(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_operator(&state, &headers) {
+        return response;
+    }
+    tokio::task::spawn_blocking(move || {
+        let Some(_heavy_memory_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+            return heavy_work_in_progress();
+        };
+        match state.inner.capture_manager.e2e_callflow(&id, None) {
+            Ok(Some(mut value)) => {
+                sanitize_value(&mut value);
+                Json(json!({"data": value, "meta": {"api_version": API_VERSION}})).into_response()
+            }
+            Ok(None) => api_error(StatusCode::NOT_FOUND, "E2E_SESSION_NOT_FOUND", "unknown end-to-end session"),
+            Err(error) => {
+                eprintln!("{}", json!({"event": "E2E_CALLFLOW_FAILED", "error": error}));
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "E2E_CALLFLOW_FAILED", "end-to-end call flow could not be built")
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "E2E_CALLFLOW_FAILED", "end-to-end call flow handler panicked"))
 }
 
 async fn e2e_session(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
@@ -30517,6 +30549,27 @@ mod tests {
         }
         let (status, _) = read(app.clone().oneshot(get("/api/v1/e2e-sessions/e2e-0000000000000000", true)).await.unwrap()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        // 2.67.41 (lot 9) — call flow de bout en bout : une sonde → un bloc,
+        // jamais entrelacé, écart d'horloge déclaré, seul le pseudonyme IMSI/SUPI.
+        let (status, flow) = read(app.clone().oneshot(get(&format!("/api/v1/e2e-sessions/{id}/callflow"), true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{flow}");
+        let flow_value: Value = serde_json::from_str(&flow).unwrap();
+        assert_eq!(flow_value["data"]["interleaving"], json!("unavailable_without_common_clock"));
+        assert_eq!(flow_value["data"]["clock"]["common_clock"], json!(false));
+        let blocks = flow_value["data"]["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "one probe, one block");
+        assert_eq!(blocks[0]["plane"], json!("access"));
+        let served = blocks[0]["callflow"]["events"].as_array().unwrap();
+        let interfaces: std::collections::BTreeSet<&str> = served.iter().filter_map(|event| event["interface"].as_str()).collect();
+        assert_eq!(interfaces, ["N2", "N3", "N4"].into_iter().collect(), "the single probe block carries its three planes");
+        let lower = flow.to_ascii_lowercase();
+        for marker in ["msisdn", "imei", "guti", "tmsi", "suci"] {
+            assert!(!lower.contains(marker), "{marker} never served");
+        }
+        let (status, _) = read(app.clone().oneshot(get("/api/v1/e2e-sessions/e2e-0000000000000000/callflow", true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = read(app.clone().oneshot(get(&format!("/api/v1/e2e-sessions/{id}/callflow"), false)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         // Sans jeton : refus de `require_operator`, comme `/probes`.
         let (status, refusal) = read(app.clone().oneshot(get("/api/v1/e2e-sessions", false)).await.unwrap()).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
