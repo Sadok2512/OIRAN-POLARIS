@@ -1232,6 +1232,7 @@ fn build_event(
         errors.push("HTTP/2 transaction is incomplete or partially decoded".into());
     }
     let mut event = NormalizedEvent {
+        pseudonym_key_id: None,
         event_id: String::new(),
         stable_event_key: String::new(),
         parent_event_id: None,
@@ -4044,6 +4045,7 @@ mod tests {
             // seulement ce dont le tri a besoin.
             let _ = (json, DecodeStatus::Decoded, Protocol::SbiHttp2);
             NormalizedEvent {
+                pseudonym_key_id: None,
                 event_id: event_id.into(),
                 stable_event_key: String::new(),
                 parent_event_id: None,

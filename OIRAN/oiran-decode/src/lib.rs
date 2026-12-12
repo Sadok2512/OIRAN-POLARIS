@@ -297,6 +297,10 @@ where
 /// 0.10.0 (oiran-api 2.21.109) — état qu'un décodage crée et que la
 /// reprise à l'offset doit garder d'un appel à l'autre.
 struct DecodeState {
+    /// 0.23.0 (Analyzer 2.67.29, lot 4) — identifiant public de la clé de
+    /// pseudonyme du décodage, posé sur chaque event émis (y compris ceux des
+    /// clôtures, qui n'ont pas la clé).
+    key_id: Option<String>,
     key_ordinals: HashMap<String, u32>,
     rtp_aggregator: RtpFlowAggregator,
     /// 0.14.0 — flux de trafic utilisateur du plan N6.
@@ -326,6 +330,7 @@ impl Drop for DecodeState {
 impl DecodeState {
     fn new() -> Self {
         Self {
+            key_id: None,
             key_ordinals: HashMap::new(),
             rtp_aggregator: RtpFlowAggregator::new(),
             traffic: n6_traffic::TrafficFlowAggregator::new(),
@@ -457,6 +462,7 @@ where
     F: FnMut(NormalizedEvent) -> Result<(), String>,
 {
     let state = &mut session.state;
+    let mut sink = keyed_sink(state.key_id.clone(), sink);
     state.close_packet();
     std::mem::swap(&mut state.key_ordinals, &mut state.retained_ordinals);
     let mut event_count = 0usize;
@@ -483,6 +489,7 @@ where
     F: FnMut(NormalizedEvent) -> Result<(), String>,
 {
     let state = &session.state;
+    let mut sink = keyed_sink(state.key_id.clone(), sink);
     // Les ordinaux que la clôture verrait : ceux des paquets qui ont
     // ouvert un flux, plus ceux du paquet en cours s'il en ouvre un.
     let mut ordinals = state.retained_ordinals.clone();
@@ -585,6 +592,20 @@ where
     Ok(())
 }
 
+/// 0.23.0 (lot 4) — enveloppe d'un puits : chaque event reçoit l'identifiant
+/// public de la clé de pseudonyme qui a produit ses pseudonymes.
+fn keyed_sink<F>(key_id: Option<String>, mut sink: F) -> impl FnMut(NormalizedEvent) -> Result<(), String>
+where
+    F: FnMut(NormalizedEvent) -> Result<(), String>,
+{
+    move |mut event: NormalizedEvent| {
+        if event.pseudonym_key_id.is_none() {
+            event.pseudonym_key_id = key_id.clone();
+        }
+        sink(event)
+    }
+}
+
 fn decode_core<F>(
     config: &DecodeConfig,
     pseudonym_key: &PseudonymKey,
@@ -596,6 +617,9 @@ fn decode_core<F>(
 where
     F: FnMut(NormalizedEvent) -> Result<(), String>,
 {
+    state.key_id = Some(pseudonym_key.key_id());
+    #[allow(unused_mut)]
+    let mut sink = keyed_sink(state.key_id.clone(), sink);
     validate_config(config)?;
     // 2.58.1-r5 (CLAUDE1 OIRAN-POLARIS #14 7455841816) — the NAS scope of
     // this decoding: its `capture_id`, isolated and purged, unless the
@@ -1565,6 +1589,9 @@ impl PacketDecoder {
     where
         F: FnMut(NormalizedEvent) -> Result<(), String>,
     {
+        // 0.23.0 (lot 4) — identifiant public de la clé sur chaque event.
+        self.state.key_id = Some(pseudonym_key.key_id());
+        let mut sink = keyed_sink(self.state.key_id.clone(), sink);
         self.state.close_packet();
         if packet.metadata.truncated {
             self.transport_errors += 1;
@@ -1653,10 +1680,11 @@ impl PacketDecoder {
 
     /// Clôt : émet un événement par flux RTP du tunnel. Rend le nombre total
     /// d'événements émis.
-    pub fn finish<F>(mut self, mut sink: F) -> Result<usize, String>
+    pub fn finish<F>(mut self, sink: F) -> Result<usize, String>
     where
         F: FnMut(NormalizedEvent) -> Result<(), String>,
     {
+        let mut sink = keyed_sink(self.state.key_id.clone(), sink);
         self.state.close_packet();
         std::mem::swap(
             &mut self.state.key_ordinals,
@@ -3696,6 +3724,7 @@ Content-Length: 0\r\n\
         event_id: &str,
     ) -> NormalizedEvent {
         NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: event_id.into(),
             stable_event_key: String::new(),
             parent_event_id: None,

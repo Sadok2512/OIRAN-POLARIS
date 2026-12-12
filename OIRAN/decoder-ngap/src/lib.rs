@@ -2169,6 +2169,7 @@ impl ProtocolDecoder for NgapDecoder {
                     })
                     .collect();
                 let mut event = NormalizedEvent {
+                    pseudonym_key_id: None,
                     event_id: String::new(),
                     stable_event_key: String::new(),
                     parent_event_id: None,
@@ -2260,6 +2261,7 @@ fn append_nas_events(
         input.raw_payload_reference, nas.source_offset
     );
     let mut event = NormalizedEvent {
+        pseudonym_key_id: None,
         event_id: String::new(),
         stable_event_key: String::new(),
         parent_event_id: Some(parent_id.into()),

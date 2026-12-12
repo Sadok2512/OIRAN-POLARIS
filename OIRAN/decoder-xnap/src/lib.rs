@@ -292,6 +292,7 @@ impl ProtocolDecoder for XnapDecoder {
             }
         }
         let mut event = NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: String::new(),
             stable_event_key: String::new(),
             parent_event_id: None,

@@ -856,6 +856,7 @@ impl RtpFlowAggregator {
                 ssrc, source_ip, source_port, destination_ip, destination_port, state.packets
             );
             let mut event = NormalizedEvent {
+                pseudonym_key_id: None,
                 event_id: String::new(),
                 stable_event_key: String::new(),
                 parent_event_id: None,

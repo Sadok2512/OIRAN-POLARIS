@@ -1362,6 +1362,7 @@ mod tests {
             Protocol,
         };
         let event = NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: "evt-keep".into(),
             stable_event_key: String::new(),
             parent_event_id: None,

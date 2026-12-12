@@ -572,6 +572,7 @@ fn emit_malformed_event(
         });
     }
     let mut event = NormalizedEvent {
+        pseudonym_key_id: None,
         event_id: String::new(),
         stable_event_key: String::new(),
         parent_event_id: None,
@@ -677,6 +678,7 @@ fn emit_event(
         );
     }
     let mut event = NormalizedEvent {
+        pseudonym_key_id: None,
         event_id: String::new(),
         stable_event_key: String::new(),
         parent_event_id: None,

@@ -37996,6 +37996,93 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.29 (lot 4) — import d'une fixture du générateur par la vraie chaîne,
+    /// avec la clé de pseudonyme lue dans `key_path` (une clé par déploiement).
+    fn import_synthetic_fixture_with_key_2_67_29(scenario: &str, key_path: &FsPath, label: &str) -> (live_probe::LiveDataset, Vec<Value>) {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic").join(scenario);
+        let mut config = test_config(workspace, label);
+        config.pseudonym_key_path = Some(key_path.to_path_buf());
+        let state = AppState::load(config).unwrap();
+        let root = temporary_directory(label);
+        let inbox = root.join("inbox").join(scenario);
+        fs::create_dir_all(&inbox).unwrap();
+        for entry in fs::read_dir(&fixture).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if let Some(pcap) = name.strip_suffix(".hex") {
+                let hex: String = fs::read_to_string(&path).unwrap().split_whitespace().collect();
+                let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+                fs::write(inbox.join(pcap), bytes).unwrap();
+            } else {
+                fs::copy(&path, inbox.join(&name)).unwrap();
+            }
+        }
+        state.inner.capture_manager.set_synthetic_root(root.clone()).unwrap();
+        let manager = state.inner.capture_manager.clone();
+        let dataset = tokio::task::block_in_place(|| manager.import_synthetic_dataset(scenario).unwrap());
+        let (directory, shards) = manager.dataset_events_source(&dataset.dataset_id).expect("events");
+        let mut events = Vec::new();
+        for file in std::iter::once(directory.join("oiran_events.jsonl")).filter(|path| path.is_file()).chain(shards.iter().map(|shard| directory.join(&shard.path))) {
+            for line in fs::read_to_string(file).unwrap().lines() {
+                events.push(serde_json::from_str::<Value>(line).unwrap());
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+        (dataset, events)
+    }
+
+    /// 2.67.29 (lot 4, cœur OIRAN-POLARIS #14 7640117078 / 7644814580) — une clé
+    /// de pseudonyme par DÉPLOIEMENT. Découverte de 2.67.27 : chaque import de
+    /// test générait sa propre clé, et le même IMSI changeait de pseudonyme.
+    /// Garde : deux imports séparés (deux sondes) lisant le MÊME fichier de clé
+    /// publient les mêmes pseudonymes d'abonné et le même `pseudonym_key_id` sur
+    /// chaque event ; une autre clé donne d'autres pseudonymes et un autre
+    /// identifiant. L'identifiant ne contient pas la clé.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_deployment_key_gives_one_pseudonym_per_imsi_across_imports_2_67_29() {
+        let keys = temporary_directory("deployment-keys-2-67-29");
+        let write_key = |name: &str, byte: u8| {
+            let path = keys.join(name);
+            fs::write(&path, [byte; 32]).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+        let (shared, other) = (write_key("deployment.key", 0x5a), write_key("other.key", 0xa5));
+        let read = |events: &[Value]| -> (BTreeSet<String>, BTreeSet<String>, usize) {
+            let mut subscribers = BTreeSet::new();
+            let mut key_ids = BTreeSet::new();
+            for event in events {
+                if let Some(key_id) = event["pseudonym_key_id"].as_str() {
+                    key_ids.insert(key_id.to_owned());
+                }
+                for id in event["session_identifiers"].as_array().into_iter().flatten() {
+                    if id["name"] == "subscriber_pseudonym" {
+                        subscribers.insert(id["value"].as_str().unwrap().to_owned());
+                    }
+                }
+            }
+            let unkeyed = events.iter().filter(|event| event["pseudonym_key_id"].as_str().is_none()).count();
+            (subscribers, key_ids, unkeyed)
+        };
+        let (_, probe_a) = import_synthetic_fixture_with_key_2_67_29("4g-attach-ho-detach", &shared, "deployment-probe-a-2-67-29");
+        let (_, probe_b) = import_synthetic_fixture_with_key_2_67_29("4g-attach-ho-detach", &shared, "deployment-probe-b-2-67-29");
+        let (_, foreign) = import_synthetic_fixture_with_key_2_67_29("4g-attach-ho-detach", &other, "deployment-foreign-2-67-29");
+        let (a, b, f) = (read(&probe_a), read(&probe_b), read(&foreign));
+        assert!(!a.0.is_empty(), "subscriber pseudonyms published");
+        assert_eq!((a.2, b.2, f.2), (0, 0, 0), "every published event carries its key id");
+        assert_eq!(a.0, b.0, "same key, same IMSI, same pseudonym across imports");
+        assert_eq!((a.1.len(), b.1.len()), (1, 1));
+        assert_eq!(a.1, b.1, "same key id");
+        assert!(a.0.is_disjoint(&f.0), "another key gives other pseudonyms");
+        assert_ne!(a.1, f.1, "another key gives another key id");
+        let key_id = a.1.iter().next().unwrap();
+        let raw: String = [0x5au8; 32].iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(key_id.starts_with("pkid-") && !key_id.contains(&raw[..16]), "the key id never carries the key");
+        let _ = fs::remove_dir_all(keys);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");

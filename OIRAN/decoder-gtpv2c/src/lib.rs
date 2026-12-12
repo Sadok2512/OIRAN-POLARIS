@@ -544,6 +544,7 @@ fn emit_event(msg: Gtpv2cMessage, input: &DecoderInput<'_>) -> DecoderOutput {
         }
     }
     let mut event = NormalizedEvent {
+        pseudonym_key_id: None,
         event_id: String::new(),
         stable_event_key: String::new(),
         parent_event_id: None,

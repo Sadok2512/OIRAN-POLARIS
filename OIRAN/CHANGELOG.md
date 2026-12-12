@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.29 / event-schema 1.24.0 / oiran-decode 0.23.0 — lot 4 : une clé de pseudonyme par déploiement, `pseudonym_key_id` sur chaque event (cœur OIRAN-POLARIS #14 7640117078, 7644814580)
+
+- **Finding of 2.67.27:** each test import generated its own pseudonym key, so the same IMSI changed pseudonym from one import to another — between probes it would never join.
+- **event-schema 1.24.0:** `NormalizedEvent.pseudonym_key_id` (serialized when present) — the PUBLIC identifier of the key that produced the event's pseudonyms; `PseudonymKey::key_id()` = `pkid-` + 16 hex of an HMAC of the key over a fixed label (reveals nothing of the key; two keys, two ids). `PseudonymKey` doc: one key per deployment, read from the configured file (0600, `load_or_generate`, existing permission checks). 39 struct literals take `pseudonym_key_id: None`.
+- **oiran-decode 0.23.0:** every event leaving the decoder carries the key id (`keyed_sink`): `decode_core` (streaming, incremental) and `PacketDecoder::decode`, and — through `DecodeState.key_id` — the closures that have no key (`finish_incremental`, `snapshot_rtp_flows`, `PacketDecoder::finish`). A rotation is a new key id; existing pseudonyms are not recomputed.
+- **Guards:** `one_deployment_key_gives_one_pseudonym_per_imsi_across_imports_2_67_29` (real chain, `4g-attach-ho-detach`: two separate imports — two probes — reading the SAME key file publish the same subscriber pseudonyms and one same `pseudonym_key_id` on EVERY event; another key file gives disjoint pseudonyms and another id; the id never holds the key); `event-schema` `key_id_is_stable_distinct_and_never_the_key_1_24_0` (`Debug` stays redacted).
+- **Not in this lot (declared):** generating the key at the central and handing it over at enrolment with the mTLS certificate belong to lots 6–7 (no central nor enrolment exists yet); the probe reads its key from the configured file, as today.
+
 ## oiran-api 2.67.28 / decoder-gtpu 0.5.0 / oiran-decode 0.22.0 / live-probe 0.9.12 — pools UE vides par défaut (cœur OIRAN-POLARIS #14 7643291063, 7644814580)
 
 - **Before:** `decoder-gtpu::default_ue_ip_pools` held the three lab UE prefixes in production code (open gap accepted at 3a.1); no caller ever set the pools, so these defaults applied everywhere.

@@ -392,6 +392,12 @@ pub struct NormalizedEvent {
     pub raw_payload_reference: String,
     pub evidence_references: Vec<EvidenceReference>,
     pub sbi: Option<SbiMetadata>,
+    /// 1.24.0 (oiran-api 2.67.29, lot 4, cœur OIRAN-POLARIS #14 7640117078 /
+    /// 7644814580) — identifiant PUBLIC de la clé de pseudonyme qui a produit
+    /// les pseudonymes de cet event (`PseudonymKey::key_id`), jamais la clé.
+    /// Une rotation se fait par un nouvel identifiant, sans re-pseudonymiser
+    /// l'existant ; deux sondes du même déploiement portent le même.
+    pub pseudonym_key_id: Option<String>,
 }
 
 impl NormalizedEvent {
@@ -595,6 +601,10 @@ impl NormalizedEvent {
         }
         if let Some(sbi) = self.sbi.as_ref() {
             parts.push(format!("\"sbi\":{}", sbi_json(Some(sbi))));
+        }
+        // 1.24.0 (lot 4) — identifiant public de la clé de pseudonyme.
+        if let Some(key_id) = self.pseudonym_key_id.as_deref() {
+            parts.push(format!("\"pseudonym_key_id\":\"{}\"", escape(key_id)));
         }
         format!("{{{}}}", parts.join(","))
     }
@@ -1097,15 +1107,28 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hasher.finish_hex()
 }
 
-/// 32-byte random secret bound to a single import. The key never leaves
-/// process memory: `Debug`, `Display`, serde and `to_string` are deliberately
-/// not implemented, and `Drop` zeroises the bytes.
+/// 32-byte secret. The key never leaves process memory: `Display`, serde and
+/// `to_string` are deliberately not implemented, `Debug` is redacted, and
+/// `Drop` zeroises the bytes.
 ///
-/// Correlation within an import works because every call to
-/// [`pseudonym`] with the same key and raw identity produces the same string;
-/// correlation across imports is infeasible because each import carries a
-/// fresh random key.
+/// Every call to [`pseudonym`] with the same key and raw identity produces the
+/// same string. 1.24.0 (oiran-api 2.67.29, lot 4, cœur OIRAN-POLARIS #14
+/// 7640117078) — ONE key per deployment, read from the configured key file
+/// (0600, `load_or_generate`), so that two probes or two imports of the same
+/// deployment give the same pseudonym to the same identity; each event carries
+/// the key's public identifier ([`PseudonymKey::key_id`]). Before, each process
+/// or import generated its own key.
 pub struct PseudonymKey([u8; 32]);
+
+impl PseudonymKey {
+    /// 1.24.0 (lot 4) — identifiant PUBLIC de la clé : `pkid-` et 16
+    /// hexadécimaux d'un HMAC de la clé sur un libellé fixe. Il ne révèle rien
+    /// de la clé ; deux clés différentes donnent deux identifiants différents.
+    pub fn key_id(&self) -> String {
+        let digest = pseudonym(self, "oiran-pseudonym-key-id", b"");
+        format!("pkid-{}", &digest["psn-".len().."psn-".len() + 16])
+    }
+}
 
 impl std::fmt::Debug for PseudonymKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1598,6 +1621,7 @@ mod tests {
     use super::*;
     fn event() -> NormalizedEvent {
         NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: String::new(),
             stable_event_key: String::new(),
             parent_event_id: None,
@@ -1697,6 +1721,7 @@ mod tests {
     #[test]
     fn to_json_omits_null_fields_and_empty_arrays_without_losing_required_keys() {
         let e = NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: "evt-abc".into(),
             stable_event_key: String::new(),
             parent_event_id: None,
@@ -1857,6 +1882,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let e = NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: "evt-sbi".into(),
             stable_event_key: String::new(),
             parent_event_id: None,
@@ -2425,6 +2451,17 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("pseudonym.key")
+    }
+
+    #[test]
+    fn key_id_is_stable_distinct_and_never_the_key_1_24_0() {
+        let (left, again, right) = (PseudonymKey::from_bytes([0x5a; 32]), PseudonymKey::from_bytes([0x5a; 32]), PseudonymKey::from_bytes([0xa5; 32]));
+        assert_eq!(left.key_id(), again.key_id(), "same key, same id");
+        assert_ne!(left.key_id(), right.key_id(), "another key, another id");
+        assert!(left.key_id().starts_with("pkid-") && left.key_id().len() == "pkid-".len() + 16);
+        let raw: String = [0x5au8; 32].iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(!left.key_id().contains(&raw[..8]));
+        assert_eq!(format!("{left:?}"), "PseudonymKey(<redacted>)", "never logged");
     }
 
     #[test]

@@ -387,6 +387,7 @@ impl ProtocolDecoder for SipDecoder {
 
 fn emit_malformed_event(input: &DecoderInput<'_>, reason: &str) -> NormalizedEvent {
     let mut event = NormalizedEvent {
+        pseudonym_key_id: None,
         event_id: String::new(),
         stable_event_key: String::new(),
         parent_event_id: None,
@@ -713,6 +714,7 @@ fn emit_event(mut msg: SipMessage, input: &DecoderInput<'_>) -> NormalizedEvent 
 
     let payload_hash = sha256_hex(input.payload);
     let mut event = NormalizedEvent {
+        pseudonym_key_id: None,
         event_id: String::new(),
         stable_event_key: String::new(),
         parent_event_id: None,

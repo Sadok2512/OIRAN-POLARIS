@@ -639,6 +639,7 @@ mod tests {
             });
         }
         NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: format!("evt-{session_id_marker}-{second}-{direction:?}"),
             stable_event_key: String::new(),
             parent_event_id: None,

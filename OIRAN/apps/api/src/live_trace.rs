@@ -481,6 +481,7 @@ pub(crate) fn normalized_event_from_json(v: &Value) -> Option<event_schema::Norm
         _ => None,
     };
     Some(NormalizedEvent {
+        pseudonym_key_id: None,
         event_id: s(v, "event_id")?,
         stable_event_key: os(v, "stable_event_key").unwrap_or_default(),
         parent_event_id: os(v, "parent_event_id"),
@@ -5828,6 +5829,7 @@ mod tests {
             .insert("t".into(), state(u64::MAX, false, vec!["psn-prod".into()]));
 
         let gpdu = |packet: u64, seconds: i64, dir: Direction, bytes: u32| NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: format!("evt-gtpu-{packet}"),
             stable_event_key: String::new(),
             parent_event_id: None,
@@ -6636,6 +6638,7 @@ mod tests {
             InformationElement, NamedValue, NormalizedEvent, PacketReference,
         };
         NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: format!("ev-{interface}-{packet}"),
             stable_event_key: String::new(),
             parent_event_id: None,
@@ -11261,6 +11264,7 @@ mod tests {
                 original_length: 100,
             };
             NormalizedEvent {
+                pseudonym_key_id: None,
                 event_id: format!("evt-{direction:?}-{packet_number}"),
                 stable_event_key: String::new(),
                 parent_event_id: None,
@@ -11399,6 +11403,7 @@ mod tests {
         // `item_0_tunnel_ip_ul=10.77.11.13,item_0_gtp_teid_ul=0xf1240001,
         //  item_0_tunnel_ip_dl=10.77.22.13,item_0_gtp_teid_dl=0xf1240002`.
         let ngap = NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: "evt-ngap-setup".into(),
             stable_event_key: String::new(),
             parent_event_id: None,
@@ -11490,6 +11495,7 @@ mod tests {
                 "10.77.22.13"
             };
             NormalizedEvent {
+                pseudonym_key_id: None,
                 event_id: format!("evt-gtpu-{packet}"),
                 stable_event_key: String::new(),
                 parent_event_id: None,
@@ -11627,6 +11633,7 @@ mod tests {
         // 3 events GTP-U sur la même seconde, dans le passé wall-clock
         // (now > throughput_second est garanti avec un timestamp = 1).
         let gtpu_event = |packet: u64| NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: format!("evt-gtpu-{packet}"),
             stable_event_key: String::new(),
             parent_event_id: None,
@@ -11762,6 +11769,7 @@ mod tests {
         }
         let make = |packet: u64, seconds: i64, direction: Direction, bytes: u32| {
             NormalizedEvent {
+                pseudonym_key_id: None,
                 event_id: format!("evt-gtpu-{packet}"),
                 stable_event_key: String::new(),
                 parent_event_id: None,
@@ -11934,6 +11942,7 @@ mod tests {
             ies: Vec<(&str, &str)>,
         ) -> NormalizedEvent {
             NormalizedEvent {
+                pseudonym_key_id: None,
                 event_id: format!("ev-{}-{packet}", interface.to_ascii_lowercase()),
                 stable_event_key: String::new(),
                 parent_event_id: None,
@@ -12128,6 +12137,7 @@ mod tests {
             ies: Vec<(&str, &str)>,
         ) -> NormalizedEvent {
             NormalizedEvent {
+                pseudonym_key_id: None,
                 event_id: format!("ev-{packet}"),
                 stable_event_key: String::new(),
                 parent_event_id: None,
@@ -12398,6 +12408,7 @@ mod tests {
         // Event avec session_identifiers mélangés : subscriber_pseudonym
         // (pseudonymized=true), pdu_session_id (pseudonymized=false).
         let ev = NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: "ev-1".into(),
             parent_event_id: None,
             probe_id: "test".into(),
@@ -12545,6 +12556,7 @@ mod tests {
         // sérialisation, mais on prouve ici que **même si** une valeur en
         // clair circule par match_keys, elle ne peut PAS atteindre SSE.
         let ev = NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: "ev-1".into(),
             parent_event_id: None,
             probe_id: "test".into(),
@@ -12720,6 +12732,7 @@ mod tests {
         // match_pseudo/match_keys, le filtre node-level précède tout
         // apprentissage et tout check).
         let heartbeat = |packet: u64| NormalizedEvent {
+            pseudonym_key_id: None,
             event_id: format!("hb-{packet}"),
             stable_event_key: String::new(),
             parent_event_id: None,
@@ -12842,6 +12855,7 @@ mod tests {
             session_ids: Vec<(&str, &str, bool)>,
         ) -> NormalizedEvent {
             NormalizedEvent {
+                pseudonym_key_id: None,
                 event_id: format!("ev-{packet}"),
                 stable_event_key: String::new(),
                 parent_event_id: None,

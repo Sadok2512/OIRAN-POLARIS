@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "event-schema"
-version = "1.23.0"
+version = "1.24.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.28"
+version = "2.67.29"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",
