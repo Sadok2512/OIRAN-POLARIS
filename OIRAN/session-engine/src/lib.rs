@@ -335,6 +335,8 @@ pub struct DiscoveredPduSession {
     /// 2.21.49 — events SBI rattachés à cette session par FENÊTRE DE
     /// TEMPS (dernier recours, voir `attach_sbi_to_sessions`), distincts
     /// des rattachements par clé exacte. L'UI les marque comme tels.
+    /// 0.5.59 (lot B2) — la fenêtre de temps est retirée : la liste reste
+    /// dans le schéma (lecture des données publiées) mais n'est plus remplie.
     #[serde(default)]
     pub sbi_time_window_event_ids: Vec<String>,
 }
@@ -526,7 +528,7 @@ fn merge_n2_handover_contexts(
         let Some(amf) = request.first_identifier("amf_ue_ngap_id") else {
             continue;
         };
-        if canonical_sort_key(notify) < canonical_sort_key(request) {
+        if key_before(&canonical_sort_key(notify), &canonical_sort_key(request)) {
             continue;
         }
         let candidates: Vec<usize> = per_context
@@ -537,10 +539,10 @@ fn merge_n2_handover_contexts(
                     && source.iter().any(|required| {
                         required.message_name == "HandoverRequired"
                             && required.first_identifier("amf_ue_ngap_id") == Some(amf)
-                            && canonical_sort_key(required) < canonical_sort_key(request)
+                            && key_before(&canonical_sort_key(required), &canonical_sort_key(request))
                             && !source.iter().any(|release| {
                                 release.message_name.starts_with("UEContextRelease")
-                                    && canonical_sort_key(release) < canonical_sort_key(required)
+                                    && key_before(&canonical_sort_key(release), &canonical_sort_key(required))
                             })
                     })
             })
@@ -566,7 +568,7 @@ fn merge_n2_handover_contexts(
         let Some(answer) = events.iter().find(|event| {
             matches!(event.message_name.as_str(), "PathSwitchRequestAcknowledge" | "PathSwitchRequestFailure")
                 && event.first_identifier("amf_ue_ngap_id") == Some(amf)
-                && canonical_sort_key(event) > at
+                && key_before(&at, &canonical_sort_key(event))
         }) else {
             continue;
         };
@@ -576,10 +578,10 @@ fn merge_n2_handover_contexts(
             .filter(|(index, source)| {
                 *index != target
                     && source.iter().any(|known| {
-                        known.first_identifier("amf_ue_ngap_id") == Some(amf) && canonical_sort_key(known) < at
+                        known.first_identifier("amf_ue_ngap_id") == Some(amf) && key_before(&canonical_sort_key(known), &at)
                     })
                     && !source.iter().any(|release| {
-                        release.message_name.starts_with("UEContextRelease") && canonical_sort_key(release) < at
+                        release.message_name.starts_with("UEContextRelease") && key_before(&canonical_sort_key(release), &at)
                     })
             })
             .map(|(index, _)| index)
@@ -692,12 +694,12 @@ fn attach_xn_events(
                 .enumerate()
                 .filter(|(_, ngap)| {
                     let carries = ngap.iter().any(|known| known.first_identifier("amf_ue_ngap_id") == Some(amf));
-                    let same_capture = ngap.iter().any(|known| known.capture_id == event.capture_id);
+                    let same_capture = ngap.iter().any(|known| known.capture_id == event.capture_id && known.probe_id == event.probe_id);
                     carries
                         && (!same_capture
-                            || (ngap.iter().any(|known| canonical_sort_key(known) < at)
+                            || (ngap.iter().any(|known| key_before(&canonical_sort_key(known), &at))
                                 && !ngap.iter().any(|known| {
-                                    known.message_name.starts_with("UEContextRelease") && canonical_sort_key(known) < at
+                                    known.message_name.starts_with("UEContextRelease") && key_before(&canonical_sort_key(known), &at)
                                 })))
                 })
                 .map(|(index, _)| index)
@@ -732,7 +734,7 @@ fn merge_lte_handover_contexts<'a>(
     contexts: Vec<LteContext<'a>>,
     lte: &[&'a EventRecord],
 ) -> Vec<LteContext<'a>> {
-    type Key<'k> = (&'k str, u64, InPacketOrder<'k>);
+    type Key<'k> = CanonicalKey<'k>;
     let first_of = |context: &LteContext<'a>, name: &str| -> Option<Key<'a>> {
         context
             .s1_events
@@ -750,7 +752,7 @@ fn merge_lte_handover_contexts<'a>(
     let open_at = |context: &LteContext<'a>, at: &Key<'a>| {
         !context.s1_events.iter().any(|event| {
             matches!(event.message_name.as_str(), "UEContextReleaseComplete" | "UEContextReleaseCommand")
-                && canonical_sort_key(*event) < *at
+                && key_before(&canonical_sort_key(*event), at)
         })
     };
     // Les liens possibles `(instant, cible, sources candidates)`, traités
@@ -769,7 +771,7 @@ fn merge_lte_handover_contexts<'a>(
                         && other.capture_id == context.capture_id
                         && other.mme.as_deref() == Some(mme)
                         && other.enb != context.enb
-                        && start_of(other).is_some_and(|start| start < at)
+                        && start_of(other).is_some_and(|start| key_before(&start, &at))
                         && open_at(other, &at)
                 })
                 .map(|(index, _)| index)
@@ -792,7 +794,7 @@ fn merge_lte_handover_contexts<'a>(
                     "PathSwitchRequestAcknowledge" | "PathSwitchRequestFailure"
                 )
                     && event.first_identifier("mme_ue_s1ap_id") == Some(mme)
-                    && canonical_sort_key(*event) > *at
+                    && key_before(at, &canonical_sort_key(*event))
             })
         };
         if let Some(switch) = x2.filter(|switch| acknowledged(switch)) {
@@ -809,14 +811,14 @@ fn merge_lte_handover_contexts<'a>(
                     other.s1_events.iter().any(|required| {
                         let at = canonical_sort_key(*required);
                         required.message_name == "HandoverRequired"
-                            && at < notify
+                            && key_before(&at, &notify)
                             && open_at(other, &at)
                             && lte.iter().any(|event| {
                                 event.capture_id == context.capture_id
                                     && event.message_name == "HandoverRequest"
                                     && event.first_identifier("mme_ue_s1ap_id") == Some(mme)
-                                    && at < canonical_sort_key(*event)
-                                    && canonical_sort_key(*event) < notify
+                                    && key_before(&at, &canonical_sort_key(*event))
+                                    && key_before(&canonical_sort_key(*event), &notify)
                             })
                     })
                 })
@@ -906,10 +908,10 @@ fn attach_mme_only_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventR
                 context.capture_id == event.capture_id
                     && context.enb.is_some()
                     && context.mme.as_deref() == Some(mme)
-                    && context.s1_events.iter().any(|known| canonical_sort_key(*known) < at)
+                    && context.s1_events.iter().any(|known| key_before(&canonical_sort_key(*known), &at))
                     && !context.s1_events.iter().any(|known| {
                         matches!(known.message_name.as_str(), "UEContextReleaseComplete" | "UEContextReleaseCommand")
-                            && canonical_sort_key(*known) < at
+                            && key_before(&canonical_sort_key(*known), &at)
                     })
             })
             .map(|(index, _)| index)
@@ -957,10 +959,10 @@ fn attach_x2_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventRecord]
     let open_at = |context: &LteContext<'a>, event: &EventRecord| {
         let at = canonical_sort_key(event);
         context.capture_id != event.capture_id
-            || (context.s1_events.iter().any(|known| canonical_sort_key(*known) < at)
+            || (context.s1_events.iter().any(|known| key_before(&canonical_sort_key(*known), &at))
                 && !context.s1_events.iter().any(|known| {
                     matches!(known.message_name.as_str(), "UEContextReleaseComplete" | "UEContextReleaseCommand")
-                        && canonical_sort_key(*known) < at
+                        && key_before(&canonical_sort_key(*known), &at)
                 }))
     };
     for event in lte.iter().copied().filter(|event| protocol_is(event, "X2AP") && event.interface == "X2") {
@@ -1032,10 +1034,10 @@ fn attach_x2_events<'a>(contexts: &mut [LteContext<'a>], lte: &[&'a EventRecord]
                     context.enb.is_some()
                         && context.mme.as_deref() == Some(mme)
                         && (context.capture_id != event.capture_id
-                            || (context.s1_events.iter().any(|known| canonical_sort_key(*known) < at)
+                            || (context.s1_events.iter().any(|known| key_before(&canonical_sort_key(*known), &at))
                                 && !context.s1_events.iter().any(|known| {
                                     matches!(known.message_name.as_str(), "UEContextReleaseComplete" | "UEContextReleaseCommand")
-                                        && canonical_sort_key(*known) < at
+                                        && key_before(&canonical_sort_key(*known), &at)
                                 })))
                 })
                 .map(|(index, _)| index)
@@ -3207,8 +3209,35 @@ fn parse_event(v: Value) -> Result<EventRecord, String> {
 ///   3. puis l'`event_id`, comme avant.
 /// La clé reste une comparaison de valeurs portées par chaque event :
 /// l'ordre est total et ne dépend pas des autres events présents.
-pub fn canonical_sort_key<'a>(event: &'a EventRecord) -> (&'a str, u64, InPacketOrder<'a>) {
-    (event.capture_id.as_str(), event.packet_number(), in_packet_order(event))
+///
+/// 0.5.59 (Analyzer 2.67.21, lots B1 + B2, cœur OIRAN-POLARIS #14
+/// 7640117078 ; audit DEV 7639473075) — la clé commence par `probe_id`
+/// (vide pour un event sans sonde) : l'ordre canonique est
+/// `(probe_id, capture_id, seq)`. Elle range les events de façon totale et
+/// déterministe, mais elle ne dit « avant / après » qu'à l'intérieur d'une
+/// même `(probe_id, capture_id)` : `seq` est le numéro du paquet dans SON
+/// fichier, et `capture_id` une empreinte. Toute décision d'ordre passe par
+/// `key_before`.
+pub fn canonical_sort_key<'a>(event: &'a EventRecord) -> CanonicalKey<'a> {
+    (
+        event.probe_id.as_deref().unwrap_or(""),
+        event.capture_id.as_str(),
+        event.packet_number(),
+        in_packet_order(event),
+    )
+}
+
+/// 0.5.59 — `(probe_id, capture_id, seq, ordre dans le paquet)`.
+pub type CanonicalKey<'a> = (&'a str, &'a str, u64, InPacketOrder<'a>);
+
+/// 0.5.59 (lot B1) — `a` précède `b` SEULEMENT s'ils sont dans la même
+/// `(probe_id, capture_id)` et que `a` vient avant ; entre deux sondes ou deux
+/// captures, l'ordre n'existe pas et la réponse est `false`. Une règle qui
+/// exige « X avant Y » ne relie donc jamais deux captures par la comparaison
+/// de leurs empreintes ; une règle qui interdit « X avant Y » ne compte que
+/// les X de la même capture.
+pub fn key_before(a: &CanonicalKey<'_>, b: &CanonicalKey<'_>) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a < b
 }
 
 /// 0.5.27 — rang d'un event parmi ceux de son paquet : `(enfant ?,
@@ -3751,8 +3780,8 @@ pub fn discover_sessions_with_progress(
                     .iter()
                     .find(|answer| {
                         token(answer).as_deref() == Some(paging_token.as_str())
-                            && canonical_sort_key(answer) > canonical_sort_key(paging)
-                            && next_paging.is_none_or(|next| canonical_sort_key(answer) < canonical_sort_key(next))
+                            && key_before(&canonical_sort_key(paging), &canonical_sort_key(answer))
+                            && next_paging.is_none_or(|next| key_before(&canonical_sort_key(answer), &canonical_sort_key(next)))
                     })
                     .and_then(|answer| event_context.get(&answer.event_id).cloned())
             });
@@ -3975,7 +4004,10 @@ pub fn discover_sessions_with_progress(
         sgnb_addition_without_unique_context_event_ids.len(),
     );
     event_accounting.insert("sbi_attached_exact_key".into(), sbi_counters.by_exact_key);
-    event_accounting.insert("sbi_attached_time_window".into(), sbi_counters.by_time_window);
+    // 0.5.59 (lot B2) — plus aucun rattachement par fenêtre de temps : le
+    // compteur historique reste publié, toujours à 0, à côté du nouveau.
+    event_accounting.insert("sbi_attached_time_window".into(), 0);
+    event_accounting.insert("sbi_attached_same_context".into(), sbi_counters.by_same_context);
     event_accounting.insert(
         "sbi_unattached_ambiguous".into(),
         sbi_counters.unattached_ambiguous,
@@ -4068,7 +4100,9 @@ fn sbi_uri_subscriber_pseudonym(event: &EventRecord) -> Option<String> {
 #[derive(Default)]
 struct SbiAttachCounters {
     by_exact_key: usize,
-    by_time_window: usize,
+    // 0.5.59 (lot B2) — remplace `by_time_window` : candidats par clé, tous
+    // du même contexte UE, sans fenêtre de temps.
+    by_same_context: usize,
     unattached_ambiguous: usize,
     /// 2.21.57 — SBI sans aucune clé (ni pseudonyme, ni PDU, ni tunnel) :
     /// jamais rattachables, désormais comptés pour que la somme des quatre
@@ -4079,7 +4113,6 @@ struct SbiAttachCounters {
 /// 2.21.49 — marge autour de la vie d'une session pour le rattachement
 /// par fenêtre de temps (SBI d'enregistrement émis juste avant le N2 de
 /// la session, SBI de libération juste après).
-const SBI_TIME_WINDOW_MARGIN_NS: i128 = 2_000_000_000;
 
 fn attach_sbi_to_sessions(
     events: &[EventRecord],
@@ -4265,23 +4298,11 @@ fn attach_sbi_to_sessions(
         }
     }
 
-    // 2.21.49 — fenêtre de vie de chaque session, calculée sur ses events
-    // NON-SBI (N2/N3/N4) avant tout rattachement SBI.
-    let windows: Vec<Option<(i128, i128)>> = pdu_sessions
-        .iter()
-        .map(|session| {
-            let stamps = session
-                .event_ids
-                .iter()
-                .filter_map(|id| event_by_id.get(id))
-                .filter(|event| !protocol_is(event, "SBI-HTTP2"))
-                .map(|event| event.timestamp_ns)
-                .collect::<Vec<_>>();
-            let first = stamps.iter().min().copied()?;
-            let last = stamps.iter().max().copied()?;
-            Some((first - SBI_TIME_WINDOW_MARGIN_NS, last + SBI_TIME_WINDOW_MARGIN_NS))
-        })
-        .collect();
+    // 0.5.59 (Analyzer 2.67.21, lot B2, cœur OIRAN-POLARIS #14 7640117078) —
+    // la fenêtre de vie ±2 s (2.21.49) est RETIRÉE : elle comparait l'heure
+    // d'un event SBI à celle des events N2/N3/N4, ce qui suppose une seule
+    // horloge pour toutes les interfaces ; en multi-sonde, deux horloges.
+    // Le SBI se rattache par clés seulement, ou pas du tout.
 
     let mut sbi_events = events
         .iter()
@@ -4297,10 +4318,10 @@ fn attach_sbi_to_sessions(
             .first_identifier("subscriber_pseudonym")
             .map(str::to_owned)
             .or_else(|| sbi_uri_subscriber_pseudonym(event));
-        // Règle des sondes pro : 1) clé exacte UNIQUE ; 2) sinon, en dernier
-        // recours, la fenêtre de vie de la session (même horloge de l'hôte
-        // de capture), parmi les seules sessions candidates par clé ; une
-        // seule session dans la fenêtre, sinon non rattaché (fail-closed).
+        // Règle des sondes pro : 1) clé exacte UNIQUE ; 2) sinon, parmi les
+        // sessions candidates par clé (et le même PDU), seulement si elles
+        // sont toutes du MÊME contexte UE (0.5.59 : sans fenêtre de temps) ;
+        // sinon non rattaché (fail-closed).
         let mut key_candidates: Option<BTreeSet<usize>> = None;
         let mut had_tunnel_key = false;
         if let (Some(pseudo), Some(pdu_id)) = (&pseudo, &pdu_id) {
@@ -4335,7 +4356,7 @@ fn attach_sbi_to_sessions(
                 }
             }
         }
-        let mut method_time_window = false;
+        let mut method_same_context = false;
         let targets: Vec<usize> = match key_candidates {
             Some(set) if set.len() == 1 => set.into_iter().collect(),
             other => {
@@ -4354,13 +4375,8 @@ fn attach_sbi_to_sessions(
                             .as_ref()
                             .is_none_or(|pdu| &pdu_sessions[*idx].pdu_session_id == pdu)
                     })
-                    .filter(|idx| {
-                        windows[*idx].is_some_and(|(start, end)| {
-                            event.timestamp_ns >= start && event.timestamp_ns <= end
-                        })
-                    })
                     .collect::<BTreeSet<_>>();
-                // Plusieurs sessions dans la fenêtre : acceptable seulement si
+                // Plusieurs sessions candidates : acceptable seulement si
                 // elles appartiennent au MÊME contexte UE (sessions PDU
                 // concurrentes d'un même enregistrement : l'opération abonné
                 // les concerne toutes). Contextes différents → ambigu.
@@ -4369,7 +4385,7 @@ fn attach_sbi_to_sessions(
                     .map(|idx| pdu_sessions[*idx].ue_context_id.as_str())
                     .collect::<BTreeSet<_>>();
                 if !inside.is_empty() && contexts.len() == 1 {
-                    method_time_window = true;
+                    method_same_context = true;
                     inside.into_iter().collect()
                 } else {
                     if pseudo.is_some() || pdu_id.is_some() || had_tunnel_key {
@@ -4384,17 +4400,14 @@ fn attach_sbi_to_sessions(
         if targets.is_empty() {
             continue;
         }
-        if method_time_window {
-            counters.by_time_window += 1;
+        if method_same_context {
+            counters.by_same_context += 1;
         } else {
             counters.by_exact_key += 1;
         }
         for idx in targets {
             let session = &mut pdu_sessions[idx];
             session.event_ids.push(event.event_id.clone());
-            if method_time_window {
-                session.sbi_time_window_event_ids.push(event.event_id.clone());
-            }
             if !session.interfaces.iter().any(|iface| iface == &event.interface) {
                 session.interfaces.push(event.interface.clone());
                 session.interfaces.sort();
@@ -5476,6 +5489,53 @@ mod tests {
             .map(|(a, b)| ((*a).into(), (*b).into()))
             .collect();
         e
+    }
+
+    /// 0.5.59 (Analyzer 2.67.21, lot B1, cœur OIRAN-POLARIS #14 7640117078) —
+    /// l'ordre n'existe qu'à l'intérieur d'une même `(probe_id, capture_id)`.
+    /// Handover N2 complet (source : Initial UE, ICS, HandoverRequired ; cible :
+    /// HandoverRequest, Acknowledge, Notify) :
+    /// - source et cible dans la même capture de la même sonde → 1 contexte ;
+    /// - source et cible dans deux captures → 2 contextes, QUEL QUE SOIT l'ordre
+    ///   des empreintes (`sha256:aaa…` avant ou après `sha256:bbb…`) : la règle
+    ///   « Required avant Request » ne se décide plus en comparant deux
+    ///   empreintes. Avant 0.5.59, l'un des deux sens fusionnait, l'autre non ;
+    /// - même nom de capture sur deux sondes → 2 contextes.
+    /// La clé `(probe_id, capture_id, seq)` range toujours les events de façon
+    /// totale (`deterministic_sort`).
+    #[test]
+    fn n2_handover_order_exists_only_inside_one_probe_capture_0_5_59() {
+        let scenario = |source: (&str, &str), target: (&str, &str)| {
+            let n2 = |id: &str, name: &str, ids: &[(&str, &str)], packet: u64, gnb: &str, (probe, capture): (&str, &str)| {
+                let mut event = event(id, "NGAP", name, ids, packet);
+                event.interface = "N2".into();
+                event.capture_point_id = "N2".into();
+                event.source_address = gnb.into();
+                event.probe_id = Some(probe.into());
+                event.capture_id = capture.into();
+                event
+            };
+            let mut events = vec![
+                n2("s1", "InitialUEMessage", &[("ran_ue_ngap_id", "1")], 1, "gnb-source", source),
+                n2("s2", "InitialContextSetupRequest", &[("ran_ue_ngap_id", "1"), ("amf_ue_ngap_id", "1000")], 2, "gnb-source", source),
+                n2("s3", "HandoverRequired", &[("ran_ue_ngap_id", "1"), ("amf_ue_ngap_id", "1000")], 3, "gnb-source", source),
+                n2("t1", "HandoverRequest", &[("amf_ue_ngap_id", "1000")], 4, "gnb-target", target),
+                n2("t2", "HandoverRequestAcknowledge", &[("amf_ue_ngap_id", "1000"), ("ran_ue_ngap_id", "2")], 5, "gnb-target", target),
+                n2("t3", "HandoverNotify", &[("amf_ue_ngap_id", "1000"), ("ran_ue_ngap_id", "2")], 6, "gnb-target", target),
+            ];
+            discover_sessions(&mut events).ue_contexts.len()
+        };
+        let (a, b) = ("sha256:aaaa", "sha256:bbbb");
+        assert_eq!(scenario(("probe-1", a), ("probe-1", a)), 1, "same probe, same capture: one context");
+        assert_eq!(scenario(("probe-1", a), ("probe-1", b)), 2, "source capture hash before target hash");
+        assert_eq!(scenario(("probe-1", b), ("probe-1", a)), 2, "source capture hash after target hash");
+        assert_eq!(scenario(("probe-1", a), ("probe-2", a)), 2, "same capture name on two probes");
+        let x = event("x", "NGAP", "InitialUEMessage", &[], 9);
+        let mut y = event("y", "NGAP", "InitialUEMessage", &[], 1);
+        y.probe_id = Some("probe-2".into());
+        assert!(!key_before(&canonical_sort_key(&x), &canonical_sort_key(&y)));
+        assert!(!key_before(&canonical_sort_key(&y), &canonical_sort_key(&x)));
+        assert!(canonical_sort_key(&x) < canonical_sort_key(&y), "total order: empty probe first");
     }
 
     /// 0.5.45 (Analyzer 2.66.6, cœur #14 7610183427) — continuité LTE à
@@ -7820,8 +7880,16 @@ mod tests {
         events
     }
 
+    /// 0.5.59 (Analyzer 2.67.21, lot B2, cœur #14 7640117078) — MIGRÉ (déclaré)
+    /// depuis `sbi_ambiguous_keys_attach_by_time_window_to_the_right_run_and_are_marked`
+    /// (2.21.49) : la fenêtre de temps est retirée. Deux essais du même UE
+    /// réutilisent leurs clés ; les SBI dont la clé désigne les deux contextes
+    /// restent NON rattachés, même si leur heure tombe dans la vie de l'essai 2
+    /// (2 001 à 2 010 s pour un essai de 2 000 à 2 030 s) : l'heure d'un event
+    /// SBI n'est plus comparée à celle des events N2. La mutation qui rétablit
+    /// la fenêtre les rattache à l'essai 2 et rend ce test rouge.
     #[test]
-    fn sbi_ambiguous_keys_attach_by_time_window_to_the_right_run_and_are_marked() {
+    fn sbi_ambiguous_keys_stay_unattached_without_a_time_window_0_5_59() {
         let mut events = two_runs_same_ids();
         let sbi = |id: &str, op: &str, ids: &[(&str, &str)], at: i128, packet: u64| {
             let mut e = timed(event(id, "SBI-HTTP2", op, ids, packet), at);
@@ -7867,26 +7935,21 @@ mod tests {
                 .map(|s| s.session_id.clone())
                 .collect::<Vec<_>>()
         };
-        let run_b = session_of("evt-n2-setup-b");
-        assert_eq!(run_b.len(), 1);
-        for id in ["evt-sbi-create", "evt-sbi-n1n2", "evt-sbi-am-data"] {
-            assert_eq!(session_of(id), run_b, "{id} doit aller à l'essai 2, et à lui seul");
+        assert_eq!(session_of("evt-n2-setup-b").len(), 1);
+        for id in ["evt-sbi-create", "evt-sbi-n1n2", "evt-sbi-am-data", "evt-sbi-orphan"] {
+            assert!(session_of(id).is_empty(), "{id} : clé ambiguë entre deux contextes, non rattaché sans fenêtre");
         }
-        assert!(session_of("evt-sbi-orphan").is_empty(), "hors fenêtre : non rattaché");
-        let b = discovery
-            .pdu_sessions
-            .iter()
-            .find(|s| s.session_id == run_b[0])
-            .unwrap();
-        assert_eq!(b.sbi_time_window_event_ids.len(), 3, "rattachement marqué fenêtre");
-        assert_eq!(discovery.event_accounting["sbi_attached_time_window"], 3);
-        assert_eq!(discovery.event_accounting["sbi_unattached_ambiguous"], 1);
+        assert!(discovery.pdu_sessions.iter().all(|s| s.sbi_time_window_event_ids.is_empty()));
+        assert_eq!(discovery.event_accounting["sbi_attached_time_window"], 0);
+        assert_eq!(discovery.event_accounting["sbi_attached_same_context"], 0);
+        assert_eq!(discovery.event_accounting["sbi_unattached_ambiguous"], 4);
         assert_eq!(discovery.event_accounting["sbi_unattached_no_key"], 1);
         assert!(session_of("evt-sbi-nokey").is_empty());
-        // Somme des quatre compteurs = nombre de SBI.
+        // Somme des compteurs = nombre de SBI.
         let total: usize = [
             "sbi_attached_exact_key",
             "sbi_attached_time_window",
+            "sbi_attached_same_context",
             "sbi_unattached_ambiguous",
             "sbi_unattached_no_key",
         ]
