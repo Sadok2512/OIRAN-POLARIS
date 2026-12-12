@@ -169,9 +169,12 @@ fn decode_avp(
             true,
             name,
         ),
+        // 0.5.0 (Analyzer 2.67.26, lot 3c-1) — le MSISDN sous son propre
+        // identifiant (`msisdn_pseudonym`, nom de `decoder-sbi`), plus sous
+        // `subscriber_pseudonym`.
         (701, Some(10415)) => (
             Some(format!(
-                "subscriber_pseudonym={}",
+                "msisdn_pseudonym={}",
                 pseudonym(pseudonym_key, "msisdn", &avp.value)
             )),
             DecodeStatus::Decoded,
@@ -343,7 +346,8 @@ pub const AVPS: &[(u32, Option<u32>, &str)] = &[
     (296, None, "Origin-Realm"),
     (297, None, "Experimental-Result"),
     (298, None, "Experimental-Result-Code"),
-    (701, Some(10415), "identity_pseudonym"),
+    // 0.5.0 (lot 3c-1, option B) — le MSISDN sous son nom de domaine.
+    (701, Some(10415), "msisdn_pseudonym"),
     (1032, Some(10415), "RAT-Type"),
     (1400, Some(10415), "Subscription-Data"),
     (1401, Some(10415), "Terminal-Information"),
@@ -807,6 +811,7 @@ fn emit_avp(
                 if matches!(
                     key,
                     "subscriber_pseudonym"
+                        | "msisdn_pseudonym"
                         | "result_code"
                         | "experimental_result_code"
                         | "visited_plmn_id"
@@ -1256,11 +1261,13 @@ mod tests {
             .find(|v| v.name == "result_code")
             .expect("result_code");
         assert_eq!(result.value, "2001");
+        // 0.5.0 (lot 3c-1) — MIGRÉ (déclaré) : le MSISDN sous son identifiant.
         let msisdn_id = ev
             .session_identifiers
             .iter()
-            .find(|v| v.name == "subscriber_pseudonym")
-            .expect("subscriber_pseudonym");
+            .find(|v| v.name == "msisdn_pseudonym")
+            .expect("msisdn_pseudonym");
+        assert!(ev.session_identifiers.iter().all(|v| v.name != "subscriber_pseudonym"), "MSISDN is not a subscriber identity");
         assert!(msisdn_id.pseudonymized);
         assert!(ev
             .information_elements

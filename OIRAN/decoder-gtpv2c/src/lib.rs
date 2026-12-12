@@ -366,8 +366,9 @@ pub const IES: &[(u8, &str)] = &[
     (72, "AMBR"),
     (73, "EBI"),
     (74, "IP Address"),
-    (75, "identity_pseudonym"),
-    (76, "identity_pseudonym"),
+    // 0.4.0 (lot 3c-1, option B) — IE par domaine, jamais servies par l'API.
+    (75, "imei_pseudonym"),
+    (76, "msisdn_pseudonym"),
     (77, "Indication"),
     (78, "PCO"),
     (79, "PAA"),
@@ -459,9 +460,20 @@ fn emit_event(msg: Gtpv2cMessage, input: &DecoderInput<'_>) -> DecoderOutput {
             status = DecodeStatus::Malformed;
         }
         if let Some(v) = &value {
-            if matches!(name, Some("identity_pseudonym")) {
+            if matches!(name, Some("identity_pseudonym" | "imei_pseudonym" | "msisdn_pseudonym")) {
+                // 0.4.0 (Analyzer 2.67.26, lot 3c-1, cœur OIRAN-POLARIS #14
+                // 7640117078) — un identifiant par domaine : seul l'IMSI
+                // (IE 1) est `subscriber_pseudonym` ; le MEI (IE 75) sort en
+                // `imei_pseudonym`, le MSISDN (IE 76) en `msisdn_pseudonym`,
+                // les noms de `decoder-sbi`. Avant (2.7.7), les trois sous
+                // `subscriber_pseudonym`.
+                let identifier = match ie.ie_type {
+                    75 => "imei_pseudonym",
+                    76 => "msisdn_pseudonym",
+                    _ => "subscriber_pseudonym",
+                };
                 identifiers.push(NamedValue {
-                    name: "subscriber_pseudonym".into(),
+                    name: identifier.into(),
                     value: v.clone(),
                     pseudonymized: true,
                 });
@@ -752,23 +764,21 @@ mod tests {
             .expect("imsi identifier");
         assert!(imsi.pseudonymized);
         assert!(imsi.value.starts_with("psn-"));
-        // 2.7.7: every identity-derived pseudonym converges on the
-        // `subscriber_pseudonym` identifier name. IEs 75 (MEI) and 76
-        // (MSISDN) are observable as session_identifiers tagged
-        // pseudonymised, both appearing under this one label.
-        let pseudo_count = ev
-            .session_identifiers
-            .iter()
-            .filter(|v| v.name == "subscriber_pseudonym" && v.pseudonymized)
-            .count();
+        // 0.4.0 (lot 3c-1) — MIGRÉ (déclaré) : un identifiant par domaine.
+        // Avant (2.7.7), IMSI, MEI et MSISDN convergeaient sous
+        // `subscriber_pseudonym` ; désormais seul l'IMSI y est, le MEI sort en
+        // `imei_pseudonym` et le MSISDN en `msisdn_pseudonym`.
+        let named = |name: &str| ev.session_identifiers.iter().filter(|v| v.name == name && v.pseudonymized).count();
         assert_eq!(
-            pseudo_count, 3,
-            "IMSI, MSISDN and MEI must all surface as subscriber_pseudonym"
+            (named("subscriber_pseudonym"), named("imei_pseudonym"), named("msisdn_pseudonym")),
+            (1, 1, 1),
+            "IMSI, MEI and MSISDN each under its own identifier"
         );
         let identity_ies: Vec<_> = ev
             .information_elements
             .iter()
-            .filter(|ie| matches!(ie.name.as_str(), "subscriber_pseudonym" | "identity_pseudonym"))
+            // 0.4.0 (lot 3c-1) — MIGRÉ (déclaré) : MEI et MSISDN sous leur IE de domaine.
+            .filter(|ie| matches!(ie.name.as_str(), "subscriber_pseudonym" | "identity_pseudonym" | "imei_pseudonym" | "msisdn_pseudonym"))
             .collect();
         assert_eq!(identity_ies.len(), 3);
         assert!(identity_ies.iter().all(|ie| {
@@ -787,6 +797,34 @@ mod tests {
             .find(|v| v.name == "serving_plmn")
             .expect("serving plmn");
         assert_eq!(plmn.value, "001-01");
+    }
+
+    /// 0.4.0 (Analyzer 2.67.26, lot 3c-1, cœur OIRAN-POLARIS #14 7643291063,
+    /// option B) — liste FERMÉE des noms d'identité par domaine admis dans un
+    /// event malgré la liste noire, et seulement sur une valeur pseudonymisée.
+    const DOMAIN_PSEUDONYM_NAMES: [&str; 5] =
+        ["msisdn_pseudonym", "imei_pseudonym", "imeisv_pseudonym", "s_tmsi_pseudonym", "guti_pseudonym"];
+
+    /// Violations de la liste noire POLARIS dans le JSON d'un event : une
+    /// valeur non marquée ou en clair sous un nom de `DOMAIN_PSEUDONYM_NAMES`,
+    /// puis toute sous-chaîne interdite une fois retirés ces seuls noms exacts.
+    fn blacklist_violations(event: &event_schema::NormalizedEvent) -> Vec<String> {
+        let mut violations = Vec::new();
+        for id in &event.session_identifiers {
+            if DOMAIN_PSEUDONYM_NAMES.contains(&id.name.as_str()) && !(id.pseudonymized && is_psn_32(&id.value)) {
+                violations.push(format!("clear value under {}", id.name));
+            }
+        }
+        let mut json = event.to_json().to_ascii_lowercase();
+        for name in DOMAIN_PSEUDONYM_NAMES {
+            json = json.replace(&format!("\"{name}\""), "\"\"");
+        }
+        for forbidden in ["imsi", "suci", "guti", "tmsi", "imei", "imeisv", "msisdn", "subscriber_id", "subscriber_identity"] {
+            if json.contains(forbidden) {
+                violations.push(format!("forbidden substring `{forbidden}`"));
+            }
+        }
+        violations
     }
 
     #[test]
@@ -823,16 +861,23 @@ mod tests {
         assert!(!event_json.contains("001000000012"));
         assert!(!event_json.contains("30530180"));
         // No POLARIS blacklist substring appears anywhere in the serialised
-        // event, not in names, not in values, not in error strings.
-        for forbidden in [
-            "imsi", "suci", "guti", "tmsi", "imei", "imeisv", "msisdn",
-            "subscriber_id", "subscriber_identity",
-        ] {
-            assert!(
-                !event_json.contains(forbidden),
-                "forbidden substring `{forbidden}` leaked into normalised event JSON"
-            );
+        // event, not in names, not in values, not in error strings — except,
+        // since 0.4.0 (cœur #14 7643291063, option B), the exact names of the
+        // closed list `DOMAIN_PSEUDONYM_NAMES` carrying a marked pseudonym.
+        assert_eq!(blacklist_violations(&out.events[0]), Vec::<String>::new());
+        let named = |name: &str| out.events[0].session_identifiers.iter().filter(|v| v.name == name).count();
+        assert_eq!((named("subscriber_pseudonym"), named("imei_pseudonym"), named("msisdn_pseudonym")), (1, 1, 1));
+        // The exception is bounded: a CLEAR value under an allowed name is red,
+        // and so is any other blacklisted name.
+        let mut clear = out.events[0].clone();
+        if let Some(id) = clear.session_identifiers.iter_mut().find(|v| v.name == "msisdn_pseudonym") {
+            id.value = "0010000012".into();
+            id.pseudonymized = false;
         }
+        assert!(!blacklist_violations(&clear).is_empty(), "clear value under an allowed name");
+        let mut other = out.events[0].clone();
+        other.session_identifiers.push(NamedValue { name: "msisdn_raw".into(), value: "psn-x".into(), pseudonymized: true });
+        assert!(!blacklist_violations(&other).is_empty(), "name outside the closed list");
         // The pseudonym is present and marked as such.
         assert!(event_json.contains("subscriber_pseudonym"));
         assert!(event_json.contains("identity_pseudonym"));

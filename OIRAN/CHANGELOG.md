@@ -1,5 +1,15 @@
 # Changelog
 
+## oiran-api 2.67.26 / decoder-gtpv2c 0.4.0 / decoder-diameter 0.5.0 / callflow-schema 1.6.0 / live-probe 0.9.10 — lot 3c-1 : MEI et MSISDN ne sont plus des identités d'abonné (cœur OIRAN-POLARIS #14 7643291063, option B)
+
+- **Before:** GTPv2-C published IMSI (IE 1), MEI (75) and MSISDN (76) all three under `subscriber_pseudonym` (choice of 2.7.7); Diameter published the MSISDN (AVP 701) under `subscriber_pseudonym`. The API served them as subscriber identities.
+- **Decision (B):** domain names, never served by the API (`IDENTITY_LABEL_MARKERS`); `subscriber_pseudonym` carries only IMSI / SUPI.
+- **decoder-gtpv2c 0.4.0:** IE 75 → identifier and IE `imei_pseudonym`, IE 76 → `msisdn_pseudonym`; IE 1 stays `subscriber_pseudonym` / `identity_pseudonym`. **decoder-diameter 0.5.0:** AVP 701 → `msisdn_pseudonym`.
+- **Bounded exception to the POLARIS blacklist (GTPv2-C test):** only the exact names of the closed list `msisdn_pseudonym`, `imei_pseudonym`, `imeisv_pseudonym`, `s_tmsi_pseudonym`, `guti_pseudonym`, and only on a marked pseudonym; any other blacklisted substring stays forbidden; a clear value under an allowed name is red; a name outside the list is red (`blacklist_violations`).
+- **Data already published (read time, nothing stored is rewritten), callflow-schema 1.6.0:** `equipment_and_number_tokens` + `relabel_equipment_and_number` — the values of the IEs `identity_pseudonym` 75 / 76 / 701 and every `subscriber_pseudonym` identifier holding them take their domain name, so they are no longer served. Applied where call flows are served: `CaptureManager::callflow` / `callflow_page` (live-probe 0.9.10), `SessionOwner::flow` (reference, LTE), `wanted_events_of_session`; `/events/{id}` goes through `SessionOwner::flow`.
+- **Guard** `msisdn_and_mei_are_never_served_as_subscriber_identity_2_67_26` (real router, old and new forms, S11 and S6a): `/sessions/{id}/callflow` and `/events/{id}` serve the IMSI and no MEI / MSISDN token nor domain name. **Migrated (declared):** two `decoder-gtpv2c` tests (2.7.7 convergence) and one `decoder-diameter` test (ULA MSISDN).
+- **Not in this lot (3c-2):** NGAP IE 26 (5G-S-TMSI) and IE 34 (masked IMEISV), S1AP IE 96 and IE 43 still publish `subscriber_pseudonym`; the identity vault and identity links depend on IE 26 (`decoder-ngap` comment of 0.12.0) — audit of those readers first. NAS keeps `tmsi_pseudonym` (already a domain name).
+
 ## oiran-api 2.67.25 / event-schema 1.23.0 / live-probe 0.9.9 — lot 3a.1 : masque à la lecture des adresses d'UE en clair, liaisons d'exécution sorties du code (cœur OIRAN-POLARIS #14 7642201344)
 
 - **Order:** events published before 2.67.23 keep the UE address in clear; decision: a read-time mask, no re-decoding, stored data untouched. And the 3 addresses of `continuous_activity`, checked by content: **real** (private RFC 1918, not RFC 5737), at `live-probe/src/lib.rs:15659` at `d8af45ac`, plus the expected bindings of `load_runtime_pdu_bindings` (`:15804`–`:15806` at `d8af45ac`) — contrary to the rule "never a lab IP in the repository".

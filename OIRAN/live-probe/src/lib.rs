@@ -3371,7 +3371,10 @@ impl CaptureManager {
         let (mut tokens, mut temporary) = self.equipment_and_temporary_tokens(dataset_id);
         tokens.extend(callflow_schema::masked_imeisv_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree)));
         temporary.extend(callflow_schema::s_tmsi_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree)));
+        // 2.67.26 (lot 3c-1) — MEI et MSISDN publiés sous `subscriber_pseudonym`.
+        let equipment_and_number = callflow_schema::equipment_and_number_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree));
         for event in &mut flow.events {
+            callflow_schema::relabel_equipment_and_number(&mut event.decoded_ie_tree, &equipment_and_number);
             callflow_schema::relabel_masked_imeisv(&mut event.decoded_ie_tree, &tokens);
             // 2.21.155 — la 5G-S-TMSI sous son nom d'identité temporaire.
             callflow_schema::relabel_subscriber_tokens(&mut event.decoded_ie_tree, &temporary, callflow_schema::S_TMSI_PSEUDONYM);
@@ -3529,6 +3532,9 @@ impl CaptureManager {
             ));
             callflow_schema::relabel_masked_imeisv(events, &tokens);
             callflow_schema::relabel_subscriber_tokens(events, &temporary, callflow_schema::S_TMSI_PSEUDONYM);
+            // 2.67.26 (lot 3c-1) — MEI et MSISDN, comme `callflow`.
+            let equipment_and_number = callflow_schema::equipment_and_number_tokens(events.as_array().into_iter().flatten().map(|event| &event["decoded_ie_tree"]));
+            callflow_schema::relabel_equipment_and_number(events, &equipment_and_number);
             // 2.67.25 (lot 3a.1) — même masque que `callflow`.
             event_schema::mask_clear_ue_addresses(events, &self.pseudonym_key);
         }

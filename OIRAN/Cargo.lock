@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "callflow-schema"
-version = "1.5.6"
+version = "1.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-diameter"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "decoder-nas",
  "event-schema",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-gtpv2c"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "event-schema",
  "plugin-runtime",
@@ -618,7 +618,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "live-probe"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "callflow-renderer",
  "callflow-schema",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.25"
+version = "2.67.26"
 dependencies = [
  "axum",
  "callflow-renderer",
