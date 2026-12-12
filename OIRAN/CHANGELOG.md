@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.67.28 / decoder-gtpu 0.5.0 / oiran-decode 0.22.0 / live-probe 0.9.12 — pools UE vides par défaut (cœur OIRAN-POLARIS #14 7643291063, 7644814580)
+
+- **Before:** `decoder-gtpu::default_ue_ip_pools` held the three lab UE prefixes in production code (open gap accepted at 3a.1); no caller ever set the pools, so these defaults applied everywhere.
+- **decoder-gtpu 0.5.0:** **no default pool.** Pools come from `OIRAN_UE_IP_POOLS` (comma-separated `starts_with` prefixes, read at first use) or `set_ue_ip_pools`; `parse_ue_ip_pools`. Without pools, a G-PDU's direction comes from the tunnel endpoints' roles only, otherwise it stays unknown. The doc comments no longer quote the prefixes. **To set at the lab** with the deployment, like `OIRAN_RUNTIME_UE_BINDINGS`.
+- **oiran-decode 0.22.0:** re-exports `set_ue_ip_pools`, `parse_ue_ip_pools`, `UE_IP_POOLS_ENV`.
+- **Tests:** measured with empty pools and no setter, exactly 4 tests depended on the defaults (oiran-decode 1, live-probe 3; oiran-api 0). Each test binary now sets ONE fixed list (former defaults + RFC 5737), always the same value: `live-probe` through `ensure_test_ue_pools` (a `Once`, called by the G-PDU frame builders), `oiran-decode` in its x1b test. `gtpu_gpdu_frame` and the two full-chain tests use RFC 5737 UE addresses — **the 3a.1 gap on those two tests is closed** (helper with the lab prefix removed). **Migrated (declared):** `decoder-gtpu` default-pool test → `no_ue_pool_by_default_2_67_28`, override and direction tests in RFC 5737.
+- **Guards:** `production_code_holds_no_lab_ue_prefix_2_67_28` (the production part of `decoder-gtpu` holds none of the three prefixes, built from octets in the test); `no_ue_pool_by_default_2_67_28`.
+- **Open, declared — inventory for the core:** addresses in the lab UE ranges remain in TEST fixtures of other crates (`git grep` on `10.45.` to `10.47.` in `*.rs`: `oiran-decode` 14 lines, `oiran-decode/src/n6_traffic.rs` 12, `live-probe` SIP/SDP texts, `apps/api/src/live_trace.rs` 10, `decoder-rtp` 10, `apps/api/src/user_kpis.rs` 7, `event-schema` 4, `correlation-engine` 1, `oiran-decode/examples` 2) plus the test pool list above; these are the default UE subnets of Open5GS.
+
 ## oiran-api 2.67.27 / decoder-ngap 0.19.0 / decoder-s1ap 0.8.0 / callflow-schema 1.7.0 / session-engine 0.5.61 / live-probe 0.9.11 — lot 3c-2 : S-TMSI et IMEISV masqué ne sont plus des identités d'abonné (cœur OIRAN-POLARIS #14 7643291063 option B, 7643812580 ; audit DEV 7643780551)
 
 - **decoder-ngap 0.19.0:** IE 26 (5G-S-TMSI) → `s_tmsi_pseudonym` (the canonical `s_tmsi_token` of the Paging stays); IE 34 (masked IMEISV) → `masked_imeisv_pseudonym`, the name the read-time relabel already gives it (2.21.154; a masked IMEISV is not SBI's full `imeisv_pseudonym`). The stale 0.12.0 comment ("the vault and identity links depend on it") is rewritten: the API reads call flows already relabelled at read time.

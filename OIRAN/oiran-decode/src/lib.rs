@@ -10,6 +10,9 @@ use capture_pcap::{
 };
 use decoder_diameter::DiameterDecoder;
 use decoder_gtpu::GtpuDecoder;
+/// 0.22.0 (Analyzer 2.67.28) — pools UE de `decoder-gtpu`, vides par défaut
+/// (`OIRAN_UE_IP_POOLS`) : réexportés pour l'orchestrateur et les tests.
+pub use decoder_gtpu::{parse_ue_ip_pools, set_ue_ip_pools, UE_IP_POOLS_ENV};
 use decoder_gtpv2c::Gtpv2cDecoder;
 use decoder_ngap::NgapDecoder;
 use decoder_pfcp::PfcpDecoder;
@@ -2679,6 +2682,10 @@ Content-Length: 0\r\n\
     /// inconnue et autre trafic ne sont jamais sautés à tort.
     #[test]
     fn a_classified_packet_matches_its_decoded_event_x1b() {
+        // 2.67.28 (pools UE vides par défaut) — le pool des tests, toujours le
+        // même : anciens défauts (préfixes des fixtures, inventaire déclaré)
+        // plus RFC 5737.
+        set_ue_ip_pools(["10.45.", "10.46.", "10.47.", "198.51.100."].map(str::to_owned).to_vec());
         let key = PseudonymKey::from_bytes([7; 32]);
         let (path, packets, config) = x1b_capture("classes", &x1b_mixed_capture());
         let mut decoder = PacketDecoder::new(config).unwrap();

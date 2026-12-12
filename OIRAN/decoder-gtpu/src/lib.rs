@@ -13,29 +13,40 @@ use std::sync::{OnceLock, RwLock};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 2.21.100 (défaut ANR1 #10 7045290646 point (c), ordre #9 7046402022
-/// décision c) — pools UE par défaut pour `infer_direction_from_inner_ipv4`.
-/// Couvre le DNN par défaut 5G `internet` (10.45/16), l'ancien pool LTE
-/// (10.46/16), **et** le DNN `ims` 10.47/16 (jusqu'à 2.21.100 non couvert ⇒
-/// trafic voix classé `Unknown` ⇒ non compté UL/DL ⇒ G-PDU manquants en live
-/// trace comme mesuré par ANR1).
-///
-/// L'opérateur d'un lab avec d'autres préfixes UE peut poser
-/// `set_ue_ip_pools(…)` avant tout décodage pour surcharger ces défauts.
+/// décision c) — pools UE pour `infer_direction_from_inner_ipv4` (DNN
+/// `internet`, ancien pool LTE, DNN `ims`). Ils étaient codés en dur jusqu'à
+/// 0.4.0 ; ils viennent désormais de la configuration (ci-dessous).
+/// 0.5.0 (Analyzer 2.67.28, cœur OIRAN-POLARIS #14 7643291063 / 7644814580) —
+/// AUCUN pool par défaut : les préfixes du lab sortent du code (règle « jamais
+/// l'IP du lab dans le dépôt »). Les pools viennent de la configuration lue au
+/// démarrage, `OIRAN_UE_IP_POOLS` (préfixes `starts_with` séparés par des
+/// virgules), ou de `set_ue_ip_pools`. Sans pools, le sens d'un G-PDU vient des
+/// seuls rôles des extrémités du tunnel ; sinon il reste inconnu.
 pub fn default_ue_ip_pools() -> Vec<String> {
-    vec!["10.45.".to_owned(), "10.46.".to_owned(), "10.47.".to_owned()]
+    Vec::new()
+}
+
+/// 0.5.0 — nom de la variable d'environnement des pools UE.
+pub const UE_IP_POOLS_ENV: &str = "OIRAN_UE_IP_POOLS";
+
+/// 0.5.0 — `"p1,p2"` → préfixes non vides, sans espaces.
+pub fn parse_ue_ip_pools(text: &str) -> Vec<String> {
+    text.split(',').map(str::trim).filter(|prefix| !prefix.is_empty()).map(str::to_owned).collect()
 }
 
 static UE_IP_POOLS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
 
 fn ue_ip_pools_cell() -> &'static RwLock<Vec<String>> {
-    UE_IP_POOLS.get_or_init(|| RwLock::new(default_ue_ip_pools()))
+    UE_IP_POOLS.get_or_init(|| {
+        RwLock::new(std::env::var(UE_IP_POOLS_ENV).map(|text| parse_ue_ip_pools(&text)).unwrap_or_else(|_| default_ue_ip_pools()))
+    })
 }
 
 /// 2.21.100 — remplace la liste de préfixes IP considérés comme UE côté
 /// `infer_direction_from_inner_ipv4`. Appelé par l'orchestrateur
 /// (`oiran-api`, `oiran-decode::main`) au démarrage, à partir d'une config
 /// `decoder_gtpu_ue_ip_pools` (si présente). Les préfixes sont des chaînes
-/// `starts_with` (ex. `"10.45."`, `"10.47."`) — simple et déterministe.
+/// `starts_with` (ex. `"198.51.100."`, `"203.0.113."`, adresses de documentation RFC 5737) — simple et déterministe.
 pub fn set_ue_ip_pools(pools: Vec<String>) {
     if let Ok(mut lock) = ue_ip_pools_cell().write() {
         *lock = pools;
@@ -571,10 +582,10 @@ mod tests {
     #[test]
     fn extracts_inner_ipv4_addresses_for_per_ue_traffic_evidence() {
         let mut ipv4 = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0];
-        ipv4.extend_from_slice(&[10, 46, 0, 4, 10, 46, 0, 1]);
+        ipv4.extend_from_slice(&[198, 51, 100, 4, 198, 51, 100, 1]);
         assert_eq!(
             inner_ipv4_addresses(&ipv4),
-            Some(("10.46.0.4".into(), "10.46.0.1".into()))
+            Some(("198.51.100.4".into(), "198.51.100.1".into()))
         );
     }
 
@@ -617,6 +628,10 @@ mod tests {
     #[test]
     fn gpdu_exposes_teid_receiver_endpoint_and_direction_on_s1u_and_s5u() {
         let _pools = ue_ip_pools_guard();
+        // 0.5.0 (lot pools vides) — MIGRÉ (déclaré) : plus de pool par défaut ;
+        // les cas S5-U sans rôle déduisent le sens d'un pool posé ici, en
+        // adresses de documentation RFC 5737.
+        set_ue_ip_pools(vec!["198.51.100.".into()]);
         let packets = vec![];
         let timestamp = event_schema::ExactTimestamp {
             seconds: 1,
@@ -635,9 +650,9 @@ mod tests {
             let mut payload = vec![0x30, 0xff, 0, 20];
             payload.extend_from_slice(&teid.to_be_bytes());
             let (inner_source, inner_destination) = if expected == Direction::Uplink {
-                ([10, 45, 0, 2], [192, 0, 2, 1])
+                ([198, 51, 100, 2], [192, 0, 2, 1])
             } else {
-                ([192, 0, 2, 1], [10, 45, 0, 2])
+                ([192, 0, 2, 1], [198, 51, 100, 2])
             };
             payload.extend_from_slice(&[0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0]);
             payload.extend_from_slice(&inner_source);
@@ -675,6 +690,7 @@ mod tests {
                     && identifier.value == expected.as_str()
             }));
         }
+        set_ue_ip_pools(default_ue_ip_pools());
     }
 
     /// 2.21.76 (ordre #9 7012275179 §CLAUDE2.D-09) — un paquet GTP-U N3
@@ -729,32 +745,43 @@ mod tests {
         assert!(!qfi.pseudonymized, "QFI n'est pas une identité, pas pseudo");
     }
 
-    /// 2.21.100 (défaut ANR1 #10 7045290646 point c, ordre #9 7046402022
-    /// décision c) — `is_ue_address` par défaut couvre 10.45/10.46/10.47
-    /// (ajout 10.47/16 pour couvrir le DNN IMS, non reconnu avant 2.21.100).
+    /// 0.5.0 (Analyzer 2.67.28, cœur #14 7644814580) — MIGRÉ (déclaré) depuis
+    /// `is_ue_address_covers_10_45_46_47_by_default_2_21_100` : aucun pool par
+    /// défaut ; les pools viennent de `OIRAN_UE_IP_POOLS` ou de
+    /// `set_ue_ip_pools`, et la configuration est lue préfixe par préfixe.
     #[test]
-    fn is_ue_address_covers_10_45_46_47_by_default_2_21_100() {
+    fn no_ue_pool_by_default_2_67_28() {
         let _pools = ue_ip_pools_guard();
-        // Reset aux défauts (test parallèle : le static peut avoir été
-        // modifié par un autre test, on reset explicitement).
         set_ue_ip_pools(default_ue_ip_pools());
-        assert!(is_ue_address("10.45.0.1"));
-        assert!(is_ue_address("10.46.1.42"));
-        assert!(is_ue_address("10.47.0.7"), "DNN IMS 10.47/16 doit être reconnu");
-        assert!(!is_ue_address("10.48.0.1"));
-        assert!(!is_ue_address("8.8.8.8"));
+        assert!(default_ue_ip_pools().is_empty());
+        let address = [198u8, 51, 100, 7].map(|octet| octet.to_string()).join(".");
+        assert!(!is_ue_address(&address), "no pool by default");
         assert!(!is_ue_address(""));
+        assert_eq!(parse_ue_ip_pools(" 198.51.100., ,203.0.113."), vec!["198.51.100.".to_owned(), "203.0.113.".to_owned()]);
     }
 
-    /// 2.21.100 — `set_ue_ip_pools` permet à l'opérateur de surcharger les
-    /// préfixes par défaut (configuration lab).
+    /// 0.5.0 (Analyzer 2.67.28, cœur #14 7644814580) — garde du dépôt : le code
+    /// de production de `decoder-gtpu` (avant le module de tests) ne contient
+    /// plus aucun préfixe des pools UE du lab. Les préfixes cherchés sont
+    /// construits ici à partir de leurs octets, sans littéral.
+    #[test]
+    fn production_code_holds_no_lab_ue_prefix_2_67_28() {
+        let source = include_str!("lib.rs");
+        let production = &source[..source.find("#[cfg(test)]").expect("test module")];
+        for third in [45u8, 46, 47] {
+            let prefix = format!("{}.{}.", 10, third);
+            assert!(!production.contains(&prefix), "lab UE prefix in production code");
+        }
+    }
+
+    /// 2.21.100 — `set_ue_ip_pools` pose les préfixes de l'opérateur ; 0.5.0 :
+    /// en adresses de documentation RFC 5737.
     #[test]
     fn set_ue_ip_pools_overrides_defaults_2_21_100() {
         let _pools = ue_ip_pools_guard();
-        set_ue_ip_pools(vec!["172.16.".into()]);
-        assert!(is_ue_address("172.16.0.1"));
-        assert!(!is_ue_address("10.45.0.1"), "10.45 n'est plus dans le pool après override");
-        // Restaurer défauts pour les autres tests.
+        set_ue_ip_pools(vec!["198.51.100.".into()]);
+        assert!(is_ue_address(&[198u8, 51, 100, 9].map(|octet| octet.to_string()).join(".")));
+        assert!(!is_ue_address(&[203u8, 0, 113, 9].map(|octet| octet.to_string()).join(".")));
         set_ue_ip_pools(default_ue_ip_pools());
     }
 
@@ -780,7 +807,7 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, // id + flags
             0x40, 0x11, // TTL + protocol=17 (UDP)
             0x00, 0x00, // checksum
-            10, 45, 0, 7, // src = 10.45.0.7 (UE)
+            198, 51, 100, 7, // src = 198.51.100.7 (UE)
             10, 0, 0, 1, // dst = 10.0.0.1
         ]);
         // Inner UDP header + 4-byte payload.
@@ -792,7 +819,7 @@ mod tests {
             b'I', b'N', b'V', b'I', // payload
         ]);
         let info = extract_inner_udp(&pkt).expect("inner UDP must be extracted");
-        assert_eq!(info.source_ip, "10.45.0.7");
+        assert_eq!(info.source_ip, "198.51.100.7");
         assert_eq!(info.destination_ip, "10.0.0.1");
         assert_eq!(info.source_port, 5060);
         assert_eq!(info.destination_port, 12345);
@@ -822,14 +849,14 @@ mod tests {
         let mut tcp = vec![0x30, 0xff, 0x00, 0x14, 0x00, 0x00, 0x00, 0x01];
         tcp.extend_from_slice(&[
             0x45, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x40, 0x06,
-            0x00, 0x00, 10, 45, 0, 7, 10, 0, 0, 1,
+            0x00, 0x00, 198, 51, 100, 7, 10, 0, 0, 1,
         ]);
         assert_eq!(extract_inner_udp(&tcp), None);
         // (4) G-PDU IPv4 UDP mais header UDP tronqué (seulement 4 bytes au lieu de 8).
         let mut truncated = vec![0x30, 0xff, 0x00, 0x18, 0x00, 0x00, 0x00, 0x01];
         truncated.extend_from_slice(&[
             0x45, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x40, 0x11,
-            0x00, 0x00, 10, 45, 0, 7, 10, 0, 0, 1,
+            0x00, 0x00, 198, 51, 100, 7, 10, 0, 0, 1,
         ]);
         truncated.extend_from_slice(&[0x13, 0xc4, 0x30, 0x39]); // seulement 4 bytes UDP
         assert_eq!(extract_inner_udp(&truncated), None);

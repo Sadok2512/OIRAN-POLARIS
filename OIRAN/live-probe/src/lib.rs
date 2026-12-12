@@ -18662,11 +18662,26 @@ mod tests {
         frame.extend_from_slice(&0u16.to_be_bytes());
         frame.extend_from_slice(&[0x30, 0xff, 0, 20]);
         frame.extend_from_slice(&teid.to_be_bytes());
+        // 2.67.28 — UE en adresse de documentation RFC 5737 ; le pool UE des
+        // tests est posé avant tout décodage (`ensure_test_ue_pools`).
+        ensure_test_ue_pools();
         frame.extend_from_slice(&[
-            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 46, 0, ue_octet, 10, 46, 0, 1,
+            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 198, 51, 100, ue_octet, 198, 51, 100, 1,
         ]);
         frame
     }
+
+    /// 2.67.28 (pools UE vides par défaut, cœur #14 7644814580) — `decoder-gtpu`
+    /// n'a plus de pool par défaut. Les tests qui décodent des G-PDU sans rôle
+    /// d'extrémité posent, une fois et toujours la même, cette liste : les
+    /// anciens défauts (préfixes des fixtures existantes, inventaire déclaré)
+    /// plus RFC 5737. Même valeur pour tous : aucun test ne la change.
+    pub(crate) fn ensure_test_ue_pools() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| oiran_decode::set_ue_ip_pools(TEST_UE_POOLS.iter().map(|prefix| (*prefix).to_owned()).collect()));
+    }
+
+    const TEST_UE_POOLS: [&str; 4] = ["10.45.", "10.46.", "10.47.", "198.51.100."];
 
     fn wait_for(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -20882,15 +20897,6 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// 2.67.25 (lot 3a.1) — liaisons des deux tests de chaîne complète, qui
-    /// décodent des G-PDU : adresses des pools UE par défaut de `decoder-gtpu`.
-    fn pipeline_runtime_ue_bindings() -> RuntimeUeBindings {
-        RuntimeUeBindings::parse(&format!(
-            "UE-01=oiran-lab-ueransim-ue-1@{p}4;UE-02=polaris-control-ue-02@{p}5;UE-03=polaris-control-ue-03@{p}6",
-            p = "10.46.0."
-        ))
-    }
-
     /// 2.67.25 (lot 3a.1) — liaisons d'exécution des tests, en adresses de
     /// documentation RFC 5737 (plus aucune adresse du lab dans le dépôt).
     fn test_runtime_ue_bindings() -> RuntimeUeBindings {
@@ -22061,7 +22067,11 @@ Content-Length: 0\r\n\
         // configuration (même valeur dans les deux tests qui la posent). Ces
         // deux tests décodent leurs G-PDU : leurs adresses d'UE doivent rester
         // dans les pools UE par défaut de `decoder-gtpu` (écart ouvert déclaré).
-        set_runtime_ue_bindings(pipeline_runtime_ue_bindings());
+        // 2.67.28 (pools UE vides par défaut) — le pool UE est posé ici, en
+        // adresses RFC 5737 (même valeur partout où il est posé) : plus aucune
+        // adresse du lab dans ces deux tests (écart 3a.1 fermé).
+        set_runtime_ue_bindings(test_runtime_ue_bindings());
+        ensure_test_ue_pools();
         let root = temporary_root("runtime-pcap-e2e");
         let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join(".oiran-pseudonym.key")).unwrap();
         let base = root.join(CONTINUOUS_CAPTURE_ID);
@@ -22079,9 +22089,9 @@ Content-Length: 0\r\n\
         );
         let evidence = root.join("runtime-pdu-evidence.json");
         let bindings = [
-            ("UE-01", "oiran-lab-ueransim-ue-1", "10.46.0.4"),
-            ("UE-02", "polaris-control-ue-02", "10.46.0.5"),
-            ("UE-03", "polaris-control-ue-03", "10.46.0.6"),
+            ("UE-01", "oiran-lab-ueransim-ue-1", "198.51.100.4"),
+            ("UE-02", "polaris-control-ue-02", "198.51.100.5"),
+            ("UE-03", "polaris-control-ue-03", "198.51.100.6"),
         ]
         .into_iter()
         .map(|(ue, container, ip)| {
@@ -22384,7 +22394,11 @@ Content-Length: 0\r\n\
         // configuration (même valeur dans les deux tests qui la posent). Ces
         // deux tests décodent leurs G-PDU : leurs adresses d'UE doivent rester
         // dans les pools UE par défaut de `decoder-gtpu` (écart ouvert déclaré).
-        set_runtime_ue_bindings(pipeline_runtime_ue_bindings());
+        // 2.67.28 (pools UE vides par défaut) — le pool UE est posé ici, en
+        // adresses RFC 5737 (même valeur partout où il est posé) : plus aucune
+        // adresse du lab dans ces deux tests (écart 3a.1 fermé).
+        set_runtime_ue_bindings(test_runtime_ue_bindings());
+        ensure_test_ue_pools();
         if skip_if_disk_too_full("full_ring_ingests_three_interface_batches_across_rotations") {
             return;
         }
@@ -22392,9 +22406,9 @@ Content-Length: 0\r\n\
         let source = temporary_root("full-ring-native-source");
         let evidence = root.join("runtime-pdu-evidence.json");
         let bindings = [
-            ("UE-01", "oiran-lab-ueransim-ue-1", "10.46.0.4"),
-            ("UE-02", "polaris-control-ue-02", "10.46.0.5"),
-            ("UE-03", "polaris-control-ue-03", "10.46.0.6"),
+            ("UE-01", "oiran-lab-ueransim-ue-1", "198.51.100.4"),
+            ("UE-02", "polaris-control-ue-02", "198.51.100.5"),
+            ("UE-03", "polaris-control-ue-03", "198.51.100.6"),
         ]
         .into_iter()
         .map(|(ue, container, ip)| {
@@ -26353,6 +26367,7 @@ Content-Length: 0\r\n\
         qfi: Option<u8>,
         inner: ([u8; 4], [u8; 4], u8),
     ) -> Vec<u8> {
+        ensure_test_ue_pools();
         let mut packet = vec![0x45, 0, 0, 36, 0, 0, 0, 0, 64, inner.2, 0, 0];
         packet.extend_from_slice(&inner.0);
         packet.extend_from_slice(&inner.1);
