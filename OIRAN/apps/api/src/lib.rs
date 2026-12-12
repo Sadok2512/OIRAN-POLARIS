@@ -37659,6 +37659,76 @@ mod tests {
         }
     }
 
+    /// 2.67.24 (lot 3b, cœur OIRAN-POLARIS #14 7640117078) — clés de raccord
+    /// des tunnels, sur les events PUBLIÉS de `n6-app-mix` (vraie chaîne) :
+    /// le PDUSessionResourceSetup NGAP publie en identifiants les paires par
+    /// élément `item_<n>_tunnel_ip_ul|dl` / `item_<n>_gtp_teid_ul|dl` ; PFCP
+    /// publie l'adresse du F-TEID (`tunnel_ip`) et, dans l'Outer Header
+    /// Creation, `outer_header_teid` / `outer_header_tunnel_ip`. Raccord
+    /// N2 ↔ N4 par identifiants seuls : le TEID montant NGAP est un F-TEID
+    /// PFCP. Le jeu n'a pas d'Outer Header Creation : le raccord descendant est
+    /// gardé au niveau du décodeur (écart déclaré).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tunnel_keys_are_published_as_identifiers_2_67_24() {
+        let (state, dataset, root, _) = import_synthetic_fixture_2_66_3("n6-app-mix");
+        let (directory, shards) = state.inner.capture_manager.dataset_events_source(&dataset.dataset_id).expect("events");
+        let files: Vec<PathBuf> = std::iter::once(directory.join("oiran_events.jsonl"))
+            .filter(|path| path.is_file())
+            .chain(shards.iter().map(|shard| directory.join(&shard.path)))
+            .collect();
+        let teid = |value: &str| event_schema::normalize_teid_hex(value).unwrap_or_default();
+        let (mut ngap_ul, mut ngap_dl, mut ngap_pairs) = (BTreeSet::new(), BTreeSet::new(), 0usize);
+        let (mut pfcp_teid, mut pfcp_outer, mut pfcp_tunnel_ip, mut pfcp_outer_ip) = (BTreeSet::new(), BTreeSet::new(), 0usize, 0usize);
+        for file in files {
+            for line in fs::read_to_string(file).unwrap().lines() {
+                let event: Value = serde_json::from_str(line).unwrap();
+                let ids: Vec<(String, String)> = event["session_identifiers"].as_array().into_iter().flatten()
+                    .map(|id| (id["name"].as_str().unwrap_or("").to_owned(), id["value"].as_str().unwrap_or("").to_owned()))
+                    .collect();
+                match event["protocol"].as_str().unwrap_or("") {
+                    "NGAP" => {
+                        for (name, value) in &ids {
+                            if let Some(rest) = name.strip_prefix("item_") {
+                                let field = rest.split_once('_').map(|(_, field)| field).unwrap_or("");
+                                match field {
+                                    "gtp_teid_ul" => { ngap_ul.insert(teid(value)); }
+                                    "gtp_teid_dl" => { ngap_dl.insert(teid(value)); }
+                                    _ => {}
+                                }
+                                if field.starts_with("tunnel_ip_") {
+                                    let prefix = &name[..name.len() - field.len()];
+                                    let teid_name = format!("{prefix}gtp_teid_{}", &field["tunnel_ip_".len()..]);
+                                    assert!(ids.iter().any(|(other, _)| *other == teid_name), "{name} has its TEID {teid_name}");
+                                    ngap_pairs += 1;
+                                }
+                            }
+                        }
+                    }
+                    "PFCP" => {
+                        for (name, value) in &ids {
+                            match name.as_str() {
+                                "teid" => { pfcp_teid.insert(teid(value)); }
+                                "outer_header_teid" => { pfcp_outer.insert(teid(value)); }
+                                "tunnel_ip" => pfcp_tunnel_ip += 1,
+                                "outer_header_tunnel_ip" => pfcp_outer_ip += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(ngap_pairs > 0 && !ngap_ul.is_empty() && !ngap_dl.is_empty(), "NGAP item keys: {ngap_ul:?} / {ngap_dl:?}");
+        // Le générateur n'émet pas encore de Session Modification avec Outer
+        // Header Creation : le raccord descendant est gardé par le test
+        // unitaire de `decoder-pfcp` 0.5.0 (écart déclaré).
+        assert_eq!((pfcp_outer.len(), pfcp_outer_ip), (0, 0), "fixture without outer header creation");
+        assert!(pfcp_tunnel_ip > 0, "PFCP F-TEID address: {pfcp_tunnel_ip}");
+        assert!(!ngap_ul.is_disjoint(&pfcp_teid), "N2 uplink TEID joins a PFCP F-TEID: {ngap_ul:?} / {pfcp_teid:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");

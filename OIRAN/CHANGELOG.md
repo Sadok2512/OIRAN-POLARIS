@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.24 / decoder-ngap 0.18.0 / decoder-pfcp 0.5.0 — lot 3b : clés de raccord des tunnels publiées en identifiants (cœur OIRAN-POLARIS #14 7640117078 ; audit DEV 7639473075)
+
+- **Before (audit 7639473075):** the per-item tunnel keys of NGAP lists 74 / 75 (`item_<n>_tunnel_ip_ul|dl`, `item_<n>_gtp_teid_ul|dl`, `item_<n>_qfi_<j>`, `item_<n>_five_qi_<j>`) were only in the IE value: the identifier allowlist of `decoder-ngap` took bare names. PFCP published only the TEID of a F-TEID and nothing of the Outer Header Creation (IE 84): the radio node's downlink TEID and address were in the IE value only.
+- **decoder-ngap 0.18.0:** `item_scoped_key` — those per-item keys become identifiers UNDER THEIR NAME; the `item_<n>_` prefix keeps each PDU session's IP / TEID pair, which readers already pair by prefix (`session-engine::index_tunnel_names`, `live_trace`).
+- **decoder-pfcp 0.5.0:** F-TEID → also `tunnel_ip` (its address, paired with the `teid` of the same IE); IE 84 → `outer_header_teid` and `outer_header_tunnel_ip` (pair by the `outer_header_` prefix).
+- **Guards:** `tunnel_keys_are_published_as_identifiers_2_67_24` (real chain, published events of `n6-app-mix`: NGAP per-item pairs, PFCP `tunnel_ip`, and **the N2 uplink TEID equals a PFCP F-TEID by identifiers alone**); `decoder-pfcp` `tunnel_keys_of_f_teid_and_outer_header_are_identifiers_0_5_0` (Session Modification Request with Update FAR / Outer Header Creation).
+- **Open, declared:** the generator emits no Session Modification with Outer Header Creation, so the N2 downlink TEID ↔ PFCP `outer_header_teid` join is guarded at decoder level only, not through the real chain. `subscriber_pseudonym` split by identity domain is the next lot (3c).
+
 ## oiran-api 2.67.23 / decoder-gtpu 0.4.0 / decoder-gtpv2c 0.3.0 / oiran-decode 0.21.0 / live-probe 0.9.8 — lot 3a : l'IP de l'UE ne sort plus en clair de GTP-U ni de GTPv2-C (cœur OIRAN-POLARIS #14 7640117078 ; audit DEV 7639473075)
 
 - **Before (rule gap):** `decoder-gtpu` published `ue_ip`, `inner_source_ip` and `inner_destination_ip` in clear (`pseudonymized: false`); `decoder-gtpv2c` published the PAA as `ue_ipv4` / `ue_ipv6` in clear, in identifiers and IE value. Only IMSI/SUPI may be in clear. PFCP `ue_ip` was pseudonymized, so N3 / S1-U never joined N4 / S11 by UE IP.

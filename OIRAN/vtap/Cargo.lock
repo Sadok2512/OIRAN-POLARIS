@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-ngap"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "decoder-nas",
  "decoder-s1ap",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-pfcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "event-schema",
  "plugin-runtime",

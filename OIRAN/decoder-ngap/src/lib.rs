@@ -1260,6 +1260,23 @@ fn append_sureq_item_summary(
     !decoded.errors.is_empty()
 }
 
+/// 0.18.0 (Analyzer 2.67.24, lot 3b, cœur OIRAN-POLARIS #14 7640117078 ;
+/// audit DEV 7639473075) — les clés par élément des listes 74 / 75
+/// (`item_<n>_tunnel_ip_ul|dl`, `item_<n>_gtp_teid_ul|dl`, `item_<n>_qfi_<j>`,
+/// `item_<n>_five_qi_<j>`) sont publiées en identifiants SOUS LEUR NOM : le
+/// préfixe `item_<n>_` garde la paire IP / TEID de chaque session PDU, que les
+/// lecteurs apparient déjà par préfixe (`session-engine::index_tunnel_names`,
+/// `live_trace`). Avant, seule la valeur de l'IE les portait.
+fn item_scoped_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("item_") else { return false };
+    let Some((index, field)) = rest.split_once('_') else { return false };
+    !index.is_empty()
+        && index.bytes().all(|byte| byte.is_ascii_digit())
+        && (matches!(field, "tunnel_ip_ul" | "tunnel_ip_dl" | "gtp_teid_ul" | "gtp_teid_dl")
+            || field.starts_with("qfi_")
+            || field.starts_with("five_qi_"))
+}
+
 fn append_sures_item_summary(
     value: &mut String,
     index: usize,
@@ -2086,7 +2103,8 @@ impl ProtocolDecoder for NgapDecoder {
                                         | "gtp_teid_ul"
                                         | "gtp_teid_dl"
                                         | "pdu_session_type"
-                                ) || key.starts_with("qfi_")
+                                ) || item_scoped_key(key)
+                                    || key.starts_with("qfi_")
                                     || key.starts_with("five_qi_")
                                     || key.starts_with("arp_priority_")
                                     || key.starts_with("arp_capability_")

@@ -400,6 +400,26 @@ fn flatten(
                     pseudonymized: matches!(key, "ue_ip" | "ue_ipv6"),
                 });
             }
+            // 0.5.0 (Analyzer 2.67.24, lot 3b, cœur OIRAN-POLARIS #14
+            // 7640117078) — clés de raccord que seule la valeur de l'IE
+            // portait : l'adresse du F-TEID (`tunnel_ip`, appariée au `teid`
+            // du même IE) et, dans l'Outer Header Creation (IE 84), le TEID et
+            // l'adresse du nœud radio en descendant (`outer_header_teid`,
+            // `outer_header_tunnel_ip`) — ceux du `gtp_teid_dl` /
+            // `tunnel_ip_dl` NGAP et de l'`erab_teid` S1AP.
+            let field = |name: &str| {
+                value.split(',').find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name).map(|(_, value)| value.to_owned()))
+            };
+            let extra: Vec<(&str, Option<String>)> = match key {
+                "teid" => vec![("tunnel_ip", field("ipv4"))],
+                "outer_header_description" => vec![("outer_header_teid", field("teid")), ("outer_header_tunnel_ip", field("ipv4"))],
+                _ => Vec::new(),
+            };
+            for (name, value) in extra {
+                if let Some(value) = value {
+                    ids.push(NamedValue { name: name.into(), value, pseudonymized: false });
+                }
+            }
         }
         out.push(InformationElement {
             id: Some(ie.ie_type),
@@ -854,5 +874,47 @@ mod tests {
             .expect("ue_ip en session_identifiers");
         assert_eq!(id.value, expected);
         assert!(id.pseudonymized);
+    }
+
+    /// 0.5.0 (Analyzer 2.67.24, lot 3b, cœur OIRAN-POLARIS #14 7640117078) —
+    /// une Session Modification Request porte l'Outer Header Creation (IE 84,
+    /// dans Update Forwarding Parameters / Update FAR) : son TEID et l'adresse
+    /// du nœud radio sortent en `outer_header_teid` / `outer_header_tunnel_ip` ;
+    /// le F-TEID d'un Created PDR sort aussi son adresse (`tunnel_ip`).
+    #[test]
+    fn tunnel_keys_of_f_teid_and_outer_header_are_identifiers_0_5_0() {
+        let k = test_key();
+        let (radio, core) = ([192u8, 0, 2, 20], [192u8, 0, 2, 13]);
+        let mut ohc = vec![0x01, 0x00];
+        ohc.extend_from_slice(&0x0000_a002u32.to_be_bytes());
+        ohc.extend_from_slice(&radio);
+        let update_far = ie(10, &[ie(108, &1u32.to_be_bytes()), ie(11, &ie(84, &ohc))].concat());
+        let mut f_teid = vec![0x01];
+        f_teid.extend_from_slice(&0x0000_b001u32.to_be_bytes());
+        f_teid.extend_from_slice(&core);
+        let created_pdr = ie(8, &[ie(56, &1u16.to_be_bytes()), ie(21, &f_teid)].concat());
+        let message = header(52, Some(1), &[update_far, created_pdr].concat());
+        let refs: [event_schema::PacketReference; 0] = [];
+        let ts = event_schema::ExactTimestamp { seconds: 1, nanoseconds: 0, raw_ticks: 0, resolution_base: 10, resolution_exponent: 9 };
+        let endpoint = |name: &str| event_schema::Endpoint { address: name.into(), port: Some(8805), network_function: None };
+        let out = PfcpDecoder.decode(&plugin_runtime::DecoderInput {
+            capture_id: "sha256:test",
+            packet_references: &refs,
+            timestamp: &ts,
+            interface: "N4",
+            source_endpoint: endpoint("smf"),
+            destination_endpoint: endpoint("upf"),
+            payload: &message,
+            raw_payload_reference: "sha256:test-ref",
+            pseudonym_key: &k,
+        });
+        let id = |name: &str| {
+            out.events[0].session_identifiers.iter().find(|id| id.name == name).map(|id| id.value.clone())
+        };
+        let dotted = |octets: [u8; 4]| octets.map(|octet| octet.to_string()).join(".");
+        assert_eq!(id("outer_header_teid").as_deref(), Some("0x0000a002"));
+        assert_eq!(id("outer_header_tunnel_ip"), Some(dotted(radio)));
+        assert_eq!(id("teid").as_deref(), Some("0x0000b001"));
+        assert_eq!(id("tunnel_ip"), Some(dotted(core)));
     }
 }
