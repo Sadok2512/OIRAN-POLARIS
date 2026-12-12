@@ -6,18 +6,16 @@
 //! JSONL, dans l'ordre de la publication continue : events individuels au fil
 //! du décodage, puis agrégats GTP-U, puis agrégats keepalive.
 //!
-//! Ce chemin reprend les étapes de la publication continue
-//! (`CaptureManager`, décodage d'un segment) sans la refactorer : l'égalité des
-//! events est tenue par la garde `the_probe_emits_the_analyzer_events_6a`, pas
-//! par construction (écart déclaré). Différences connues : pas de report HPACK
-//! d'un segment SBI au suivant (table neuve par segment), pas de provenance
-//! « segment d'origine » hors SCTP.
+//! 0.9.16 (Analyzer 2.67.33, lot 6a.2, cœur #14 7647296075) — UNE SEULE
+//! fonction, `decode_segment_stamped`, appelée par la publication continue de
+//! l'Analyzer ET par la sonde : l'égalité des events tient par construction
+//! (le doublon de 6a est supprimé), la garde reste.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use event_schema::{NormalizedEvent, Protocol, PseudonymKey};
-use oiran_decode::{decode_capture_streaming, DecodeConfig};
+use event_schema::{NormalizedEvent, ProbeStamp, Protocol, PseudonymKey};
+use oiran_decode::{decode_capture_streaming_with_sbi_carry, DecodeConfig, DecodeReport, SbiCarryContext};
 
 use crate::n3_aggregate::N3FlowAggregator;
 use crate::{sha256_hex_file, stamped_event_line, KeepaliveAggregator};
@@ -51,11 +49,84 @@ pub fn aggregates_gtpu(interface: &str) -> bool {
     matches!(interface, "N3" | "S1-U" | "S5-U")
 }
 
+/// 0.9.16 (lot 6a.2) — décodage d'un segment, commun à la publication
+/// continue et à la sonde.
+pub struct SegmentDecode<'a> {
+    pub config: &'a DecodeConfig,
+    pub stamp: &'a ProbeStamp,
+    /// Agrégation par flux des plans GTP-U (`aggregates_gtpu`).
+    pub aggregate_gtpu: bool,
+    /// `(nom, rotation)` du segment dumpcap d'origine, posés sur la
+    /// provenance SCTP des events.
+    pub original_segment: Option<(&'a str, u64)>,
+}
+
+/// Comptes d'un segment décodé.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SegmentCounts {
+    pub individual_events: usize,
+    pub aggregates: usize,
+}
+
+/// 0.9.16 (lot 6a.2) — LA fonction « segment → lignes tamponnées » : décodage
+/// (avec le report HPACK SBI fourni par l'appelant, ou une table neuve),
+/// agrégation keepalive puis GTP-U, tampon de sonde. Les events individuels
+/// sortent au fil du décodage ; les agrégats GTP-U puis keepalive seulement si
+/// le décodage a réussi (en cas d'erreur, l'appelant écarte ce qu'il a reçu).
+/// Le rapport rendu compte `events` = individuels + agrégats.
+pub fn decode_segment_stamped(
+    segment: &SegmentDecode<'_>,
+    key: &PseudonymKey,
+    sbi_carry: Option<&mut SbiCarryContext>,
+    mut sink: impl FnMut(String) -> Result<(), String>,
+) -> Result<(DecodeReport, SegmentCounts), String> {
+    let mut keepalive = KeepaliveAggregator::default();
+    let mut gtpu = N3FlowAggregator::default();
+    let mut counts = SegmentCounts::default();
+    let mut report = decode_capture_streaming_with_sbi_carry(segment.config, key, sbi_carry, |mut event: NormalizedEvent| {
+        if let Some((name, rotation)) = segment.original_segment {
+            for packet in &mut event.packet_references {
+                if let Some(provenance) = &mut packet.sctp_association {
+                    let provenance = std::sync::Arc::make_mut(provenance);
+                    provenance.original_segment_name = Some(name.to_owned());
+                    provenance.rotation_index = Some(rotation);
+                }
+            }
+        }
+        let event = match keepalive.observe(event)? {
+            None => return Ok(()),
+            Some(event) => event,
+        };
+        if segment.aggregate_gtpu && event.protocol == Protocol::Gtpu {
+            return gtpu.observe(event);
+        }
+        counts.individual_events += 1;
+        sink(stamped_event_line(&event, segment.stamp)?)
+    })?;
+    let gtpu_aggregates = if segment.aggregate_gtpu { gtpu.finish() } else { Vec::new() };
+    for event in gtpu_aggregates.into_iter().chain(keepalive.finish()) {
+        counts.aggregates += 1;
+        sink(stamped_event_line(&event, segment.stamp)?)?;
+    }
+    report.events = counts.individual_events + counts.aggregates;
+    Ok((report, counts))
+}
+
 /// Décode `segment` et remet chaque ligne JSONL tamponnée à `sink`.
 pub fn decode_segment_lines(
     segment: &ProbeSegment<'_>,
     key: &PseudonymKey,
-    mut sink: impl FnMut(String) -> Result<(), String>,
+    sink: impl FnMut(String) -> Result<(), String>,
+) -> Result<ProbeSegmentReport, String> {
+    decode_segment_lines_with_carry(segment, key, None, sink)
+}
+
+/// 0.9.16 (lot 6a.2) — idem, avec le report HPACK SBI de la sonde.
+pub fn decode_segment_lines_with_carry(
+    segment: &ProbeSegment<'_>,
+    key: &PseudonymKey,
+    sbi_carry: Option<&mut SbiCarryContext>,
+    sink: impl FnMut(String) -> Result<(), String>,
 ) -> Result<ProbeSegmentReport, String> {
     if segment.probe_id.trim().is_empty() {
         return Err("PROBE_ID_MISSING".into());
@@ -70,38 +141,18 @@ pub fn decode_segment_lines(
         endpoints: segment.endpoints.clone(),
         stable_source_file: segment.stable_source_file.to_owned(),
     };
-    let aggregate_gtpu = aggregates_gtpu(segment.interface);
-    let mut keepalive = KeepaliveAggregator::default();
-    let mut gtpu = N3FlowAggregator::default();
-    let mut report = ProbeSegmentReport::default();
-    decode_capture_streaming(&config, key, |mut event: NormalizedEvent| {
-        if let Some((name, rotation)) = segment.original_segment {
-            for packet in &mut event.packet_references {
-                if let Some(provenance) = &mut packet.sctp_association {
-                    let provenance = std::sync::Arc::make_mut(provenance);
-                    provenance.original_segment_name = Some(name.to_owned());
-                    provenance.rotation_index = Some(rotation);
-                }
-            }
-        }
-        let event = match keepalive.observe(event)? {
-            None => return Ok(()),
-            Some(event) => event,
-        };
-        if aggregate_gtpu && event.protocol == Protocol::Gtpu {
-            return gtpu.observe(event);
-        }
-        report.individual_events += 1;
-        report.lines += 1;
-        sink(stamped_event_line(&event, &stamp)?)
-    })?;
-    let gtpu_aggregates = if aggregate_gtpu { gtpu.finish() } else { Vec::new() };
-    for event in gtpu_aggregates.into_iter().chain(keepalive.finish()) {
-        report.aggregates += 1;
-        report.lines += 1;
-        sink(stamped_event_line(&event, &stamp)?)?;
-    }
-    Ok(report)
+    let decode = SegmentDecode {
+        config: &config,
+        stamp: &stamp,
+        aggregate_gtpu: aggregates_gtpu(segment.interface),
+        original_segment: segment.original_segment,
+    };
+    let (_, counts) = decode_segment_stamped(&decode, key, sbi_carry, sink)?;
+    Ok(ProbeSegmentReport {
+        lines: counts.individual_events + counts.aggregates,
+        individual_events: counts.individual_events,
+        aggregates: counts.aggregates,
+    })
 }
 
 /// Un segment de l'anneau dumpcap local, reconnu par son nom
@@ -128,4 +179,60 @@ pub fn ring_files(dir: &Path) -> Result<Vec<RingFile>, String> {
     }
     files.sort_by(|left, right| (&left.run, left.seq, left.interface).cmp(&(&right.run, right.seq, right.interface)));
     Ok(files)
+}
+
+/// 0.9.16 (lot 6a.2, cœur OIRAN-POLARIS #14 7647296075) — décodeur de la sonde
+/// avec le report HPACK SBI d'un segment de l'anneau au suivant, même règle que
+/// la publication continue (2.21.53 / 2.21.58) : la table dynamique d'une
+/// interface SBI passe au segment suivant seulement s'il est CONTIGU dans
+/// l'anneau (même run, `seq` + 1) ; sinon, ou après un échec de décodage, elle
+/// est remise à zéro. Les autres plans décodent sans report.
+#[derive(Default)]
+pub struct ProbeDecoder {
+    carries: HashMap<String, SbiCarryContext>,
+    last_positions: HashMap<String, (String, u64)>,
+}
+
+impl ProbeDecoder {
+    pub fn decode_ring_file(
+        &mut self,
+        file: &RingFile,
+        endpoints: &HashMap<String, String>,
+        probe_id: &str,
+        key: &PseudonymKey,
+        sink: impl FnMut(String) -> Result<(), String>,
+    ) -> Result<ProbeSegmentReport, String> {
+        let name = file.path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
+        let segment = ProbeSegment {
+            path: &file.path,
+            interface: file.interface,
+            endpoints,
+            probe_id,
+            stable_source_file: &name,
+            original_segment: Some((&name, file.seq)),
+        };
+        if file.interface != "SBI" {
+            return decode_segment_lines_with_carry(&segment, key, None, sink);
+        }
+        let position = (file.run.clone(), file.seq);
+        let contiguous = crate::hpack_carry_is_contiguous(self.last_positions.get(file.interface), &position);
+        let carry = self
+            .carries
+            .entry(file.interface.to_owned())
+            .or_insert_with(|| SbiCarryContext::new(oiran_decode::DEFAULT_HPACK_CARRY_MAX_CONNECTIONS));
+        if !contiguous {
+            carry.invalidate_all();
+        }
+        match decode_segment_lines_with_carry(&segment, key, Some(carry), sink) {
+            Ok(report) => {
+                self.last_positions.insert(file.interface.to_owned(), position);
+                Ok(report)
+            }
+            Err(error) => {
+                carry.invalidate_all();
+                self.last_positions.remove(file.interface);
+                Err(error)
+            }
+        }
+    }
 }

@@ -8205,9 +8205,8 @@ impl CaptureManager {
                 // from the compact continuous publication.
                 let aggregate_gtpu =
                     is_continuous && matches!(interface.interface.as_str(), "N3" | "S1-U" | "S5-U");
-                let mut n3_aggregator = N3FlowAggregator::default();
-                let mut keepalive_aggregator = KeepaliveAggregator::default();
-                let mut individual_events = 0usize;
+                // 2.67.33 (lot 6a.2) — agrégateurs et tampon : dans
+                // `probe::decode_segment_stamped`, partagé avec la sonde.
                 // 0.6.9 (essai 7 FAIL lab) — un segment dont le décodage
                 // échoue (ex. ancien S6a tronqué) ne bloque plus le cycle :
                 // ses events partiels sont retirés du spool, l'échec est
@@ -8278,36 +8277,23 @@ impl CaptureManager {
                             .unwrap_or_default(),
                     };
                     let original_segment = publication.as_ref()
-                        .and_then(|context| context.original_segments.get(&checksum));
-                    let mut sink = |mut event: NormalizedEvent| -> Result<(), String> {
-                        if let Some((name, rotation)) = original_segment {
-                            for packet in &mut event.packet_references {
-                                if let Some(provenance) = &mut packet.sctp_association {
-                                    let provenance = Arc::make_mut(provenance);
-                                    provenance.original_segment_name = Some(name.clone());
-                                    provenance.rotation_index = Some(*rotation);
-                                }
-                            }
-                        }
-                        // 2.9.5 (devmat #9 T1) : les keepalives (PFCP HB,
-                        // Diameter Device-Watchdog, GTPv2 Echo, GTP-U Echo)
-                        // sont toujours agrégés par (interface, paire de
-                        // nœuds, kind) — ANR2 preuve 6714896530 montre
-                        // qu'ils dominent >75 % du volume.
-                        let event = match keepalive_aggregator.observe(event)? {
-                            None => return Ok(()),
-                            Some(event) => event,
-                        };
-                        if aggregate_gtpu && event.protocol == Protocol::Gtpu {
-                            return n3_aggregator.observe(event);
-                        }
-                        individual_events = individual_events.saturating_add(1);
-                        stamped_event_line(&event, &probe_stamp).and_then(|line| {
-                            decoded_spool
-                                .write_all(line.as_bytes())
-                                .and_then(|_| decoded_spool.write_all(b"\n"))
-                                .map_err(display_error)
-                        })
+                        .and_then(|context| context.original_segments.get(&checksum))
+                        .map(|(name, rotation)| (name.as_str(), *rotation));
+                    // 2.67.33 (lot 6a.2, cœur OIRAN-POLARIS #14 7647296075) —
+                    // LA fonction commune à la publication continue et à la
+                    // sonde : décodage, agrégation keepalive puis GTP-U,
+                    // tampon de sonde ; les lignes vont au spool décodé.
+                    let segment = crate::probe::SegmentDecode {
+                        config: &config,
+                        stamp: &probe_stamp,
+                        aggregate_gtpu,
+                        original_segment,
+                    };
+                    let mut sink = |line: String| -> Result<(), String> {
+                        decoded_spool
+                            .write_all(line.as_bytes())
+                            .and_then(|_| decoded_spool.write_all(b"\n"))
+                            .map_err(display_error)
                     };
                     if is_sbi && is_ring {
                         // Ring : carry partagé, continuité déjà
@@ -8322,22 +8308,13 @@ impl CaptureManager {
                                     oiran_decode::DEFAULT_HPACK_CARRY_MAX_CONNECTIONS,
                                 )
                             });
-                        decode_capture_streaming_with_sbi_carry(
-                            &config,
-                            &pseudonym_key,
-                            Some(carry),
-                            sink,
-                        )
-                    } else if is_sbi {
-                        // 2.21.58 — hors ring : carry jetable
-                        // (`None`). Jamais le carry du ring. Même
-                        // si le 5-tuple TCP de ce segment est
-                        // identique à une connexion ring en cours,
-                        // aucune table dynamique ne traverse — ni
-                        // dans un sens, ni dans l'autre.
-                        decode_capture_streaming(&config, &pseudonym_key, sink)
+                        crate::probe::decode_segment_stamped(&segment, &pseudonym_key, Some(carry), &mut sink)
+                            .map(|(report, _)| report)
                     } else {
-                        decode_capture_streaming(&config, &pseudonym_key, sink)
+                        // 2.21.58 — hors ring (et plans non SBI) : carry
+                        // jetable (`None`), jamais le carry du ring.
+                        crate::probe::decode_segment_stamped(&segment, &pseudonym_key, None, &mut sink)
+                            .map(|(report, _)| report)
                     }
                 };
                 let mut report = match decode_outcome {
@@ -8428,22 +8405,8 @@ impl CaptureManager {
                         continue;
                     }
                 };
-                let n3_aggregates = if aggregate_gtpu {
-                    n3_aggregator.finish()
-                } else {
-                    Vec::new()
-                };
-                let keepalive_aggregates = keepalive_aggregator.finish();
-                report.events = individual_events
-                    .saturating_add(n3_aggregates.len())
-                    .saturating_add(keepalive_aggregates.len());
-                for event in n3_aggregates.into_iter().chain(keepalive_aggregates) {
-                    let line = stamped_event_line(&event, &probe_stamp)?;
-                    decoded_spool
-                        .write_all(line.as_bytes())
-                        .and_then(|_| decoded_spool.write_all(b"\n"))
-                        .map_err(display_error)?;
-                }
+                // 2.67.33 (lot 6a.2) — agrégats écrits et `report.events`
+                // compté par `probe::decode_segment_stamped`.
                 let key = path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -29730,6 +29693,143 @@ Content-Length: 0\r\n\
         let other = decode("probe-other");
         assert_eq!(other.len(), probe.len(), "another probe: same events");
         assert!(other.iter().all(|line| line.contains("\"probe_id\":\"probe-other\"")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.33 (lot 6a.2, cœur OIRAN-POLARIS #14 7647296075) — SBI sur DEUX
+    /// segments de l'anneau : la capture SBI réelle du banc, coupée à un point
+    /// où la table HPACK dynamique compte (le 2ᵉ segment décodé avec la table
+    /// du 1ᵉʳ diffère d'un décodage à table neuve). (1) La vraie publication
+    /// continue (import de l'anneau) et la sonde (`ProbeDecoder`) donnent les
+    /// mêmes events, au nom de fichier près (copie possédée contre segment
+    /// d'anneau : `source_file` et la partie fichier de `stable_event_key`).
+    /// (2) La sonde reporte la table au segment contigu ; un segment non
+    /// contigu repart d'une table neuve.
+    #[test]
+    fn the_probe_carries_hpack_across_sbi_ring_segments_6a2() {
+        if skip_if_disk_too_full("the_probe_carries_hpack_across_sbi_ring_segments_6a2") {
+            return;
+        }
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("benchmarks/TELCOLADDER_OIRAN_NATIVE_V2/corpus/LAB_TESTBED/5gc-e2e.pcap");
+        let mut frames: Vec<(u32, Vec<u8>)> = Vec::new();
+        capture_pcap::visit_capture(&corpus, "fixture", |packet| frames.push((packet.metadata.timestamp.seconds as u32, packet.data.to_vec()))).unwrap();
+        // Classic pcap, SLL2 (276), un horodatage par trame.
+        let write_sll2 = |path: &Path, frames: &[(u32, Vec<u8>)]| {
+            let mut bytes = vec![0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0];
+            bytes.extend_from_slice(&276u32.to_le_bytes());
+            for (seconds, data) in frames {
+                bytes.extend_from_slice(&seconds.to_le_bytes());
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(data);
+            }
+            fs::write(path, bytes).unwrap();
+        };
+        let root = temporary_root("probe-6a2-sbi");
+        let key = PseudonymKey::from_bytes([0x24; 32]);
+        let endpoints = endpoint_map();
+        let probe_lines = |path: &Path, carry: Option<&mut oiran_decode::SbiCarryContext>| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let segment = crate::probe::ProbeSegment { path, interface: "SBI", endpoints: &endpoints, probe_id: "probe-sbi", stable_source_file: &name, original_segment: None };
+            let mut lines = Vec::new();
+            crate::probe::decode_segment_lines_with_carry(&segment, &key, carry, |line| {
+                lines.push(line);
+                Ok(())
+            })
+            .unwrap();
+            lines
+        };
+        // Un point de coupe où la table HPACK compte.
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let split = (1..20)
+            .map(|step| frames.len() * step / 20)
+            .find(|&split| {
+                let (first, second) = (scratch.join("a.pcap"), scratch.join("b.pcap"));
+                write_sll2(&first, &frames[..split]);
+                write_sll2(&second, &frames[split..]);
+                let mut carry = oiran_decode::SbiCarryContext::new(oiran_decode::DEFAULT_HPACK_CARRY_MAX_CONNECTIONS);
+                let _ = probe_lines(&first, Some(&mut carry));
+                probe_lines(&second, Some(&mut carry)) != probe_lines(&second, None)
+            })
+            .expect("a split where the HPACK dynamic table matters");
+        let source = root.join("ring");
+        let plane = source.join("SBI");
+        fs::create_dir_all(&plane).unwrap();
+        let ring = |seq: u64| plane.join(format!("sbi_20261212T000000Z_{seq:05}_2026121200000{seq}.pcapng"));
+        write_sll2(&ring(1), &frames[..split]);
+        write_sll2(&ring(2), &frames[split..]);
+        write_rotation_closures(&source, "SBI", 2);
+        // (1) La vraie publication continue de l'anneau.
+        let manager = CaptureManager::with_pseudonym_key_path(root.join("mgr"), false, root.join(".oiran-pseudonym.key")).unwrap();
+        manager.start_continuous_import(ContinuousImportConfig {
+            source_root: source.to_path_buf(),
+            scan_interval: Duration::from_millis(200),
+            stable_age: Duration::from_millis(200),
+            max_owned_bytes: 128 * 1024 * 1024,
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segments: 8,
+            native_segment_seconds: None,
+            historical_n2_bootstrap: None,
+            runtime_pdu_evidence: None,
+            vtap_out_dirs: Vec::new(),
+        }).unwrap();
+        wait_for(|| manager.dataset(CONTINUOUS_DATASET_ID).is_some_and(|dataset| dataset.checksums.len() >= 2));
+        manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        let dataset = manager.dataset(CONTINUOUS_DATASET_ID).unwrap();
+        let directory = root.join("mgr").join(CONTINUOUS_CAPTURE_ID).join("dataset");
+        let probe_id = manager.local_continuous_worker().ingestion_probe_id().unwrap().to_owned();
+        let normalize = |line: &str| {
+            let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+            for packet in value["packet_references"].as_array_mut().into_iter().flatten() {
+                packet["source_file"] = serde_json::json!("");
+            }
+            if let Some(key) = value["stable_event_key"].as_str() {
+                let rest = key.split_once('|').map(|(_, rest)| rest.to_owned()).unwrap_or_default();
+                value["stable_event_key"] = serde_json::json!(rest);
+            }
+            value.to_string()
+        };
+        let mut analyzer: Vec<String> = Vec::new();
+        for shard in &dataset.event_shards {
+            for line in fs::read_to_string(directory.join(&shard.path)).unwrap().lines() {
+                if line.contains("\"interface\":\"SBI\"") {
+                    analyzer.push(normalize(line));
+                }
+            }
+        }
+        let mut decoder = crate::probe::ProbeDecoder::default();
+        let mut probe = Vec::new();
+        for file in crate::probe::ring_files(&plane).unwrap() {
+            decoder.decode_ring_file(&file, &endpoints, &probe_id, manager.pseudonym_key.as_ref(), |line| {
+                probe.push(normalize(&line));
+                Ok(())
+            }).unwrap();
+        }
+        analyzer.sort();
+        probe.sort();
+        assert!(!probe.is_empty());
+        assert_eq!(probe, analyzer, "the probe emits the analyzer SBI events over two ring segments");
+        // (2) Report contigu, et table neuve pour un segment non contigu.
+        let mut decoder = crate::probe::ProbeDecoder::default();
+        let files = crate::probe::ring_files(&plane).unwrap();
+        let collect = |decoder: &mut crate::probe::ProbeDecoder, file: &crate::probe::RingFile| {
+            let mut lines = Vec::new();
+            decoder.decode_ring_file(file, &endpoints, "probe-sbi", &key, |line| {
+                lines.push(line);
+                Ok(())
+            }).unwrap();
+            lines
+        };
+        let _ = collect(&mut decoder, &files[0]);
+        let carried = collect(&mut decoder, &files[1]);
+        assert_ne!(carried, probe_lines(&files[1].path, None), "the probe carries the table to the contiguous segment");
+        let mut gap = files[1].clone();
+        gap.seq = 3;
+        let mut decoder = crate::probe::ProbeDecoder::default();
+        let _ = collect(&mut decoder, &files[0]);
+        assert_eq!(collect(&mut decoder, &gap), probe_lines(&files[1].path, None), "a non-contiguous segment starts from a fresh table");
         let _ = fs::remove_dir_all(root);
     }
 

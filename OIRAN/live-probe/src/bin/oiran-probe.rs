@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use event_schema::PseudonymKey;
-use live_probe::probe::{decode_segment_lines, ring_files, ProbeSegment};
+use live_probe::probe::{ring_files, ProbeDecoder};
 use live_probe::probe_spool::{disk_safety_gate, ProbeSpool};
 
 struct Arguments {
@@ -133,7 +133,7 @@ fn done_path(spool: &Path, probe_id: &str) -> PathBuf {
     spool.join(probe_id).join("ingested.json")
 }
 
-fn run_once(arguments: &Arguments, key: &PseudonymKey, spool: &mut ProbeSpool, done: &mut BTreeSet<String>) -> Result<usize, String> {
+fn run_once(arguments: &Arguments, key: &PseudonymKey, decoder: &mut ProbeDecoder, spool: &mut ProbeSpool, done: &mut BTreeSet<String>) -> Result<usize, String> {
     let endpoints = live_probe::endpoint_map();
     let mut ingested = 0;
     for file in ring_files(&arguments.source)? {
@@ -141,15 +141,8 @@ fn run_once(arguments: &Arguments, key: &PseudonymKey, spool: &mut ProbeSpool, d
         if done.contains(&name) {
             continue;
         }
-        let segment = ProbeSegment {
-            path: &file.path,
-            interface: file.interface,
-            endpoints: &endpoints,
-            probe_id: &arguments.probe_id,
-            stable_source_file: &name,
-            original_segment: Some((&name, file.seq)),
-        };
-        let report = decode_segment_lines(&segment, key, |line| spool.append(&line))?;
+        // 2.67.33 (lot 6a.2) — report HPACK SBI d'un segment contigu au suivant.
+        let report = decoder.decode_ring_file(&file, &endpoints, &arguments.probe_id, key, |line| spool.append(&line))?;
         spool.close()?;
         done.insert(name.clone());
         let bytes = serde_json::to_vec(&done).map_err(|error| error.to_string())?;
@@ -198,8 +191,9 @@ fn main() -> ExitCode {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
+    let mut decoder = ProbeDecoder::default();
     loop {
-        if let Err(error) = run_once(&arguments, &key, &mut spool, &mut done) {
+        if let Err(error) = run_once(&arguments, &key, &mut decoder, &mut spool, &mut done) {
             let _ = spool.close();
             eprintln!("{}", serde_json::json!({"event": "PROBE_STOPPED", "reason": error}));
             return ExitCode::FAILURE;
