@@ -297,6 +297,13 @@ mod tests {
 
     #[test]
     fn streams_large_callflow_with_bounded_rss_and_cursor_pages() {
+        // 2.67.44 (lot « gardes sensibles au parallélisme », cœur OIRAN-POLARIS
+        // #14 7651348778) — cause de l'échec en suite : le RSS mesuré est celui
+        // du PROCESSUS, que les autres tests en parallèle gonflent. La mesure
+        // se fait dans un processus enfant qui ne lance que ce test.
+        if !crate::tests_isolation::in_isolated_child("callflow_page::tests::streams_large_callflow_with_bounded_rss_and_cursor_pages") {
+            return;
+        }
         let configured =
             std::env::var_os("OIRAN_TEST_LARGE_CALLFLOW_PATH").map(std::path::PathBuf::from);
         let generated = configured.is_none();

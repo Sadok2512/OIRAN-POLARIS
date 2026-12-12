@@ -1,6 +1,32 @@
 //! Strictly owned, allowlisted live capture jobs for the OIRAN local vProbe.
 
 mod callflow_page;
+#[cfg(test)]
+mod tests_isolation {
+    //! 2.67.44 (lot « gardes sensibles au parallélisme », cœur OIRAN-POLARIS
+    //! #14 7651348778) — une mesure à l'échelle du processus (RSS, `VmHWM`)
+    //! ne vaut que si le test est seul dans son processus.
+
+    const MARKER: &str = "OIRAN_ISOLATED_TEST";
+
+    /// Dans le processus enfant (marqueur égal à `name`) : `true`, le test
+    /// mesure. Sinon : relance le binaire de test sur ce seul test, avec le
+    /// marqueur, exige son succès, et rend `false`.
+    pub(crate) fn in_isolated_child(name: &str) -> bool {
+        if std::env::var(MARKER).is_ok_and(|value| value == name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+            .env(MARKER, name)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("1 passed"), "the isolated child ran the test: {stdout}");
+        false
+    }
+}
 mod event_shard_inventory;
 pub mod capture_source;
 pub mod commit_seq;
@@ -33123,6 +33149,24 @@ Content-Length: 0\r\n\
         let private = root.join(".deployment-backups").join("unlisted");
         fs::create_dir_all(&private).unwrap();
         use std::os::unix::fs::PermissionsExt;
+        // 2.67.44 (lot « gardes sensibles au parallélisme », cœur OIRAN-POLARIS
+        // #14 7651348778) — cause de l'échec hors lab : `chown` vers un autre
+        // propriétaire et `setpriv --reuid=0` exigent root ; un hôte de
+        // compilation sans root échouait par construction. La propriété gardée
+        // est un répertoire non listé ILLISIBLE (`read_dir` → `PermissionDenied`,
+        // vérifié par l'enfant) : sans root, le même refus s'obtient sur son
+        // propre répertoire en mode 000 (aucune capacité pour le contourner),
+        // avec le même enfant. Le chemin root reste celui du lab.
+        // SAFETY : `geteuid` n'a ni argument ni échec.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::shard_inventory_ignores_unlisted_foreign_0700_directory", "--nocapture"])
+                .env(CHILD, root.as_ref()).output().unwrap();
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
         fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(std::process::Command::new("chown").args(["995:987"])
             .arg(&private).status().unwrap().success());
@@ -34546,6 +34590,13 @@ Content-Length: 0\r\n\
 
     #[test]
     fn the_publication_peak_is_reset_at_each_cycle_2_59_24() {
+        // 2.67.44 (lot « gardes sensibles au parallélisme ») — cause de
+        // l'instabilité : `VmHWM` est le pic du PROCESSUS ; après remise à
+        // zéro il vaut le RSS courant, que les autres tests en parallèle
+        // gonflent. La mesure se fait dans un processus enfant seul.
+        if !crate::tests_isolation::in_isolated_child("tests::the_publication_peak_is_reset_at_each_cycle_2_59_24") {
+            return;
+        }
         fn status_kb(name: &str) -> u64 {
             fs::read_to_string("/proc/self/status")
                 .unwrap()

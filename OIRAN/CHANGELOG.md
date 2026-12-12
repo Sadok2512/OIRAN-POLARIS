@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.45 / live-probe 0.9.20 — lot « gardes sensibles au parallélisme » (cœur OIRAN-POLARIS #14 7651348778)
+
+- **`shard_inventory_ignores_unlisted_foreign_0700_directory` — closed by its cause:** it did `chown 995:987` and re-ran itself under `setpriv --reuid=0`, both of which need root; a build host without root (Back100) failed by construction, in every run. The guarded property is an unlisted directory that cannot be read (the child asserts `read_dir` → `PermissionDenied`): without root, the test now gets the same refusal on its own directory in mode 000 (no capability can bypass it) and runs the same child; the root path of the lab is unchanged.
+- **`callflow_page::streams_large_callflow_with_bounded_rss_and_cursor_pages` — closed by its cause:** the 256 MiB bound is read on the PROCESS RSS, which the other tests of a parallel suite inflate (green alone, red in every suite run). The measurement now runs in a child process that runs only this test (`tests_isolation::in_isolated_child`, which also checks the child ran exactly one test).
+- **`the_publication_peak_is_reset_at_each_cycle_2_59_24` — closed by its cause:** `VmHWM` is the process peak; after the reset it equals the current RSS of the process, inflated by parallel tests, so the 128 MiB drop was not reached under load. Same child-process isolation.
+- **Measured:** `live-probe --lib` 386/386 in 22 of 23 full runs after the change (3 + 12 + 8 runs). **Open, declared, not explained:** `the_local_worker_keeps_its_vtap_reading_when_asked_p20` failed once (first run), its message was not captured (only test names were kept); not reproduced in the next 22 runs.
+- Carried over from the local commit `5038643f` (never pushed, numbered 2.67.44 before the order 7652207019 put the unrouted PPID counter first) onto 2.67.44 `3114f4b4`, by `cherry-pick` (no rebase); only the version changes.
+
 ## oiran-api 2.67.44 / oiran-decode 0.25.0 — PPID SCTP non routés comptés, signalisation chiffrée vue (cœur OIRAN-POLARIS #14 7652207019)
 
 - **`DecodeReport.sctp_unrouted_ppids`** (new, `serde(default)`, omitted when empty): SCTP messages seen whose PPID is not routed on the interface (`sctp_route`), counted per PPID for each decode call (never accumulated from one segment to the next). Before: dropped without trace.
