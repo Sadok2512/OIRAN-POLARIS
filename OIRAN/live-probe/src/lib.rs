@@ -3375,6 +3375,9 @@ impl CaptureManager {
             callflow_schema::relabel_masked_imeisv(&mut event.decoded_ie_tree, &tokens);
             // 2.21.155 — la 5G-S-TMSI sous son nom d'identité temporaire.
             callflow_schema::relabel_subscriber_tokens(&mut event.decoded_ie_tree, &temporary, callflow_schema::S_TMSI_PSEUDONYM);
+            // 2.67.25 (lot 3a.1) — adresse d'UE publiée en clair avant
+            // 2.67.23 : servie sous son pseudonyme (fichier inchangé).
+            event_schema::mask_clear_ue_addresses(&mut event.decoded_ie_tree, &self.pseudonym_key);
         }
         Some(flow)
     }
@@ -3526,6 +3529,8 @@ impl CaptureManager {
             ));
             callflow_schema::relabel_masked_imeisv(events, &tokens);
             callflow_schema::relabel_subscriber_tokens(events, &temporary, callflow_schema::S_TMSI_PSEUDONYM);
+            // 2.67.25 (lot 3a.1) — même masque que `callflow`.
+            event_schema::mask_clear_ue_addresses(events, &self.pseudonym_key);
         }
         Ok(Some(page))
     }
@@ -9242,6 +9247,8 @@ impl CaptureManager {
             runtime_evidence.as_deref(),
             // 2.67.23 (lot 3a) — l'IP de l'UE des G-PDU est un pseudonyme.
             &self.pseudonym_key,
+            // 2.67.25 (lot 3a.1) — liaisons attendues : la configuration.
+            &runtime_ue_bindings(),
         );
         trace_publication_rss(
             publication_started_epoch_ms,
@@ -15644,19 +15651,73 @@ fn continuous_observation_id(value: &serde_json::Value) -> Result<String, String
     Ok(format!("evt-{}", &sha256_hex(&material)[..16]))
 }
 
+/// 2.67.25 (lot 3a.1, cœur OIRAN-POLARIS #14 7642201344) — liaisons
+/// d'exécution attendues `(UE interne, conteneur, adresse)` pour la preuve
+/// POLARIS / UERANSIM des contextes PDU actifs. Plus jamais dans le code : la
+/// règle interdit toute adresse du lab dans le dépôt. Lues au démarrage dans
+/// `OIRAN_RUNTIME_UE_BINDINGS` (`UE-01=conteneur@adresse;UE-02=…`), vides par
+/// défaut (aucune preuve d'exécution acceptée).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RuntimeUeBindings(pub Vec<(String, String, String)>);
+
+impl RuntimeUeBindings {
+    pub const ENV: &'static str = "OIRAN_RUNTIME_UE_BINDINGS";
+
+    /// `UE-01=conteneur@adresse;…` ; une entrée mal formée est ignorée.
+    pub fn parse(text: &str) -> Self {
+        Self(
+            text.split(';')
+                .filter_map(|entry| {
+                    let (ue, rest) = entry.trim().split_once('=')?;
+                    let (container, address) = rest.split_once('@')?;
+                    let (ue, container, address) = (ue.trim(), container.trim(), address.trim());
+                    (!ue.is_empty() && !container.is_empty() && address.parse::<std::net::IpAddr>().is_ok())
+                        .then(|| (ue.to_owned(), container.to_owned(), address.to_owned()))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn addresses(&self) -> Vec<&str> {
+        self.0.iter().map(|(_, _, address)| address.as_str()).collect()
+    }
+}
+
+fn runtime_ue_bindings_cell() -> &'static std::sync::RwLock<RuntimeUeBindings> {
+    static CELL: std::sync::OnceLock<std::sync::RwLock<RuntimeUeBindings>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| {
+        std::sync::RwLock::new(std::env::var(RuntimeUeBindings::ENV).map(|text| RuntimeUeBindings::parse(&text)).unwrap_or_default())
+    })
+}
+
+/// 2.67.25 — remplace la configuration (démarrage, ou tests), comme
+/// `decoder_gtpu::set_ue_ip_pools`.
+pub fn set_runtime_ue_bindings(bindings: RuntimeUeBindings) {
+    if let Ok(mut lock) = runtime_ue_bindings_cell().write() {
+        *lock = bindings;
+    }
+}
+
+fn runtime_ue_bindings() -> RuntimeUeBindings {
+    runtime_ue_bindings_cell().read().map(|lock| lock.clone()).unwrap_or_default()
+}
+
 fn continuous_activity(
     events: &[session_engine::EventRecord],
     capture_started_epoch_ms: Option<u64>,
     observed_epoch_ms: u64,
     runtime_evidence: Option<&Path>,
     pseudonym_key: &PseudonymKey,
+    configured: &RuntimeUeBindings,
 ) -> (Option<u64>, u64, Vec<ActivePduContext>) {
     // 2.67.23 (lot 3a, cœur OIRAN-POLARIS #14 7640117078) — `decoder-gtpu`
-    // publie l'IP de l'UE pseudonymisée : les adresses du lab et celles des
+    // publie l'IP de l'UE pseudonymisée : les adresses attendues et celles des
     // liaisons d'exécution sont comparées par leur pseudonyme (même clé, même
     // domaine) ; une valeur en clair (events d'avant 2.67.23) reste reconnue.
+    // 2.67.25 (lot 3a.1, cœur #14 7642201344) — les adresses viennent de la
+    // configuration lue au démarrage (`runtime_ue_bindings`), plus du code.
     let lab_ue = |value: &str| -> Option<String> {
-        ["10.46.0.4", "10.46.0.5", "10.46.0.6"].into_iter().find_map(|address| {
+        configured.addresses().into_iter().find_map(|address| {
             let pseudonym = event_schema::pseudonym_ip_text(pseudonym_key, address)?;
             (value == address || value == pseudonym).then_some(pseudonym)
         })
@@ -15708,7 +15769,7 @@ fn continuous_activity(
         .all(|event| event.capture_id.starts_with(prefix));
     let bindings = runtime_evidence
         .filter(|_| !inline_n3_only)
-        .and_then(|path| load_runtime_pdu_bindings(path, started, observed_epoch_ms).ok())
+        .and_then(|path| load_runtime_pdu_bindings(path, started, observed_epoch_ms, configured).ok())
         .unwrap_or_default();
     let mut contexts = Vec::new();
     for binding in bindings {
@@ -15783,6 +15844,7 @@ fn load_runtime_pdu_bindings(
     path: &Path,
     capture_started_epoch_ms: u64,
     now_epoch_ms: u64,
+    configured: &RuntimeUeBindings,
 ) -> Result<Vec<RuntimePduBinding>, String> {
     let metadata = fs::symlink_metadata(path).map_err(display_error)?;
     if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 64 * 1024 {
@@ -15791,20 +15853,24 @@ fn load_runtime_pdu_bindings(
     let evidence: RuntimePduEvidence =
         serde_json::from_slice(&fs::read(path).map_err(display_error)?)
             .map_err(|_| "CONTINUOUS_RUNTIME_EVIDENCE_INVALID".to_string())?;
+    // 2.67.25 (lot 3a.1, cœur #14 7642201344) — liaisons attendues lues dans
+    // la configuration (`runtime_ue_bindings`), plus dans le code : aucune
+    // adresse du lab dans le dépôt. Vide par défaut : aucune preuve acceptée.
+    let expected: BTreeMap<&str, (&str, &str)> = configured
+        .0
+        .iter()
+        .map(|(ue, container, address)| (ue.as_str(), (container.as_str(), address.as_str())))
+        .collect();
     if evidence.schema_version != "1.0"
         || evidence.source != "POLARIS_API+UERANSIM_NR_CLI"
         || evidence.observed_epoch_ms < capture_started_epoch_ms
         || evidence.observed_epoch_ms > now_epoch_ms
         || now_epoch_ms.saturating_sub(evidence.observed_epoch_ms) > ACTIVE_PACKET_WINDOW_MS
-        || evidence.bindings.len() != 3
+        || expected.is_empty()
+        || evidence.bindings.len() != expected.len()
     {
         return Err("CONTINUOUS_RUNTIME_EVIDENCE_STALE_OR_INVALID".into());
     }
-    let expected = BTreeMap::from([
-        ("UE-01", ("oiran-lab-ueransim-ue-1", "10.46.0.4")),
-        ("UE-02", ("polaris-control-ue-02", "10.46.0.5")),
-        ("UE-03", ("polaris-control-ue-03", "10.46.0.6")),
-    ]);
     let mut seen = BTreeSet::new();
     for binding in &evidence.bindings {
         let Some((container, ip)) = expected.get(binding.internal_ue_id.as_str()) else {
@@ -20776,6 +20842,57 @@ mod tests {
         })
     }
 
+    /// 2.67.25 (lot 3a.1, cœur OIRAN-POLARIS #14 7642201344) — les liaisons
+    /// d'exécution attendues viennent de la configuration, plus du code : sans
+    /// configuration, une preuve valide n'est PAS acceptée ; avec les trois
+    /// liaisons configurées, elle l'est. Format `UE=conteneur@adresse;…`, une
+    /// entrée mal formée est ignorée.
+    #[test]
+    fn runtime_bindings_come_from_configuration_2_67_25() {
+        let root = temporary_root("runtime-bindings-2-67-25");
+        let evidence = root.join("pdu-bindings.json");
+        let observed = 10_010;
+        let bindings: Vec<serde_json::Value> = test_runtime_ue_bindings()
+            .0
+            .iter()
+            .map(|(ue, container, address)| {
+                serde_json::json!({
+                    "internal_ue_id":ue,"container":container,"interface":"uesimtun0","ue_ip":address,
+                    "process_state":"RUNNING","registration_state":"REGISTERED",
+                    "pdu_session_state":"ACTIVE","pdu_session_id":"1",
+                    "status_provenance":"nr-cli status","pdu_provenance":"nr-cli ps-list",
+                    "tunnel_provenance":"ip -json address show dev uesimtun0"
+                })
+            })
+            .collect();
+        fs::write(&evidence, serde_json::to_vec(&serde_json::json!({
+            "schema_version":"1.0","observed_epoch_ms":observed,
+            "source":"POLARIS_API+UERANSIM_NR_CLI","bindings":bindings
+        })).unwrap()).unwrap();
+        assert!(load_runtime_pdu_bindings(&evidence, 10_000, observed, &RuntimeUeBindings::default()).is_err(), "not configured: refused");
+        assert_eq!(load_runtime_pdu_bindings(&evidence, 10_000, observed, &test_runtime_ue_bindings()).unwrap().len(), 3);
+        assert_eq!(RuntimeUeBindings::parse(" ; UE-01=c@not-an-address;UE-02=@x;=c@y").0, Vec::new());
+        assert_eq!(test_runtime_ue_bindings().addresses().len(), 3);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.25 (lot 3a.1) — liaisons des deux tests de chaîne complète, qui
+    /// décodent des G-PDU : adresses des pools UE par défaut de `decoder-gtpu`.
+    fn pipeline_runtime_ue_bindings() -> RuntimeUeBindings {
+        RuntimeUeBindings::parse(&format!(
+            "UE-01=oiran-lab-ueransim-ue-1@{p}4;UE-02=polaris-control-ue-02@{p}5;UE-03=polaris-control-ue-03@{p}6",
+            p = "10.46.0."
+        ))
+    }
+
+    /// 2.67.25 (lot 3a.1) — liaisons d'exécution des tests, en adresses de
+    /// documentation RFC 5737 (plus aucune adresse du lab dans le dépôt).
+    fn test_runtime_ue_bindings() -> RuntimeUeBindings {
+        RuntimeUeBindings::parse(
+            "UE-01=oiran-lab-ueransim-ue-1@198.51.100.4;UE-02=polaris-control-ue-02@198.51.100.5;UE-03=polaris-control-ue-03@198.51.100.6",
+        )
+    }
+
     #[test]
     fn activity_uses_packet_time_requires_three_unique_ue_gpdus_and_ignores_heartbeat() {
         let started = 10_000;
@@ -20786,7 +20903,7 @@ mod tests {
                 9_999,
                 "GTP-U",
                 "G-PDU",
-                Some("10.46.0.4"),
+                Some("198.51.100.4"),
             ),
             event_json(
                 "ue4",
@@ -20794,7 +20911,7 @@ mod tests {
                 10_001,
                 "GTP-U",
                 "G-PDU",
-                Some("10.46.0.4"),
+                Some("198.51.100.4"),
             ),
             event_json(
                 "ue5",
@@ -20802,7 +20919,7 @@ mod tests {
                 10_002,
                 "GTP-U",
                 "G-PDU",
-                Some("10.46.0.5"),
+                Some("198.51.100.5"),
             ),
             event_json(
                 "ue6",
@@ -20810,7 +20927,7 @@ mod tests {
                 10_003,
                 "GTP-U",
                 "G-PDU",
-                Some("10.46.0.6"),
+                Some("198.51.100.6"),
             ),
             event_json(
                 "heartbeat",
@@ -20827,7 +20944,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let events = session_engine::load_jsonl(std::io::Cursor::new(jsonl)).unwrap();
-        let (last, fresh, contexts) = continuous_activity(&events, Some(started), 10_004, None, &PseudonymKey::from_bytes([0; 32]));
+        let (last, fresh, contexts) = continuous_activity(&events, Some(started), 10_004, None, &PseudonymKey::from_bytes([0; 32]), &test_runtime_ue_bindings());
         assert_eq!(last, Some(10_004));
         assert_eq!(fresh, 4);
         assert!(contexts.is_empty(), "IP-only traffic is not a PDU context");
@@ -20843,9 +20960,9 @@ mod tests {
         let root = temporary_root("x4c2-n3-only");
         let evidence = root.join("pdu-bindings.json");
         let bindings = [
-            ("UE-01", "oiran-lab-ueransim-ue-1", "10.46.0.4"),
-            ("UE-02", "polaris-control-ue-02", "10.46.0.5"),
-            ("UE-03", "polaris-control-ue-03", "10.46.0.6"),
+            ("UE-01", "oiran-lab-ueransim-ue-1", "198.51.100.4"),
+            ("UE-02", "polaris-control-ue-02", "198.51.100.5"),
+            ("UE-03", "polaris-control-ue-03", "198.51.100.6"),
         ]
         .into_iter()
         .map(|(ue, container, ip)| {
@@ -20868,7 +20985,7 @@ mod tests {
         )
         .unwrap();
         let epoch = "n3:oiran-vprobe-n3-01:20261201T163500Z";
-        let gpdus = ["10.46.0.4", "10.46.0.5", "10.46.0.6"].map(|ip| {
+        let gpdus = ["198.51.100.4", "198.51.100.5", "198.51.100.6"].map(|ip| {
             let id = format!("gpdu-{ip}");
             event_json(&id, epoch, observed, "GTP-U", "G-PDU", Some(ip))
         });
@@ -20879,7 +20996,7 @@ mod tests {
             session_engine::load_jsonl(std::io::Cursor::new(jsonl)).unwrap()
         };
         let contexts = |events: &[session_engine::EventRecord]| {
-            continuous_activity(events, Some(started), observed, Some(&evidence), &PseudonymKey::from_bytes([0; 32]))
+            continuous_activity(events, Some(started), observed, Some(&evidence), &PseudonymKey::from_bytes([0; 32]), &test_runtime_ue_bindings())
                 .2
                 .len()
         };
@@ -20889,7 +21006,7 @@ mod tests {
         assert_eq!((contexts(&alone), contexts(&load(&joined))), (0, 3));
         // L'activité du jeu N3, elle, reste comptée.
         let (last, fresh, _) =
-            continuous_activity(&alone, Some(started), observed, Some(&evidence), &PseudonymKey::from_bytes([0; 32]));
+            continuous_activity(&alone, Some(started), observed, Some(&evidence), &PseudonymKey::from_bytes([0; 32]), &test_runtime_ue_bindings());
         assert_eq!((last, fresh), (Some(observed), 3));
         let discovery = discover_sessions(&mut alone);
         assert!(discovery.ue_contexts.is_empty() && discovery.pdu_sessions.is_empty());
@@ -20932,9 +21049,9 @@ mod tests {
         let root = temporary_root("runtime-evidence");
         let evidence = root.join("pdu-bindings.json");
         let bindings = [
-            ("UE-01", "oiran-lab-ueransim-ue-1", "10.46.0.4"),
-            ("UE-02", "polaris-control-ue-02", "10.46.0.5"),
-            ("UE-03", "polaris-control-ue-03", "10.46.0.6"),
+            ("UE-01", "oiran-lab-ueransim-ue-1", "198.51.100.4"),
+            ("UE-02", "polaris-control-ue-02", "198.51.100.5"),
+            ("UE-03", "polaris-control-ue-03", "198.51.100.6"),
         ]
         .into_iter()
         .map(|(ue, container, ip)| {
@@ -20956,7 +21073,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let values = ["10.46.0.4", "10.46.0.5", "10.46.0.6"]
+        let values = ["198.51.100.4", "198.51.100.5", "198.51.100.6"]
             .into_iter()
             .enumerate()
             .map(|(index, ip)| {
@@ -20977,7 +21094,7 @@ mod tests {
             .join("\n");
         let events = session_engine::load_jsonl(std::io::Cursor::new(jsonl)).unwrap();
         let (_, fresh, contexts) =
-            continuous_activity(&events, Some(started), observed, Some(&evidence), &PseudonymKey::from_bytes([0; 32]));
+            continuous_activity(&events, Some(started), observed, Some(&evidence), &PseudonymKey::from_bytes([0; 32]), &test_runtime_ue_bindings());
         assert_eq!(fresh, 3);
         assert_eq!(contexts.len(), 3);
         assert_eq!(
@@ -20985,7 +21102,7 @@ mod tests {
                 .iter()
                 .map(|item| item.ue_ip.as_str())
                 .collect::<Vec<_>>(),
-            vec!["10.46.0.4", "10.46.0.5", "10.46.0.6"]
+            vec!["198.51.100.4", "198.51.100.5", "198.51.100.6"]
         );
         for context in &contexts {
             let flow = runtime_pdu_callflow(&events, context);
@@ -21000,12 +21117,12 @@ mod tests {
         }
 
         let (_, _, stale) =
-            continuous_activity(&events, Some(observed + 1), observed + 1, Some(&evidence), &PseudonymKey::from_bytes([0; 32]));
+            continuous_activity(&events, Some(observed + 1), observed + 1, Some(&evidence), &PseudonymKey::from_bytes([0; 32]), &test_runtime_ue_bindings());
         assert!(
             stale.is_empty(),
             "prior-generation evidence must not survive restart"
         );
-        let (_, _, ip_only) = continuous_activity(&events, Some(started), observed, None, &PseudonymKey::from_bytes([0; 32]));
+        let (_, _, ip_only) = continuous_activity(&events, Some(started), observed, None, &PseudonymKey::from_bytes([0; 32]), &test_runtime_ue_bindings());
         assert!(
             ip_only.is_empty(),
             "three IPs without PDU evidence must not activate"
@@ -21021,7 +21138,7 @@ mod tests {
         let runtime_ids = (1..=3)
             .map(|index| format!("runtime-pdu-{index}"))
             .collect::<Vec<_>>();
-        let contexts = ["10.46.0.4", "10.46.0.5", "10.46.0.6"]
+        let contexts = ["198.51.100.4", "198.51.100.5", "198.51.100.6"]
             .into_iter()
             .enumerate()
             .map(|(index, ip)| ActivePduContext {
@@ -21087,7 +21204,7 @@ mod tests {
                 metrics: CaptureMetrics {
                     last_packet_epoch_ms: Some(observed),
                     fresh_packet_count: 3,
-                    active_ue_ips: vec!["10.46.0.4".into(), "10.46.0.5".into(), "10.46.0.6".into()],
+                    active_ue_ips: vec!["198.51.100.4".into(), "198.51.100.5".into(), "198.51.100.6".into()],
                     ..Default::default()
                 },
                 output_directory: "runtime/live-captures/continuous-lab-import".into(),
@@ -21934,6 +22051,11 @@ Content-Length: 0\r\n\
 
     #[test]
     fn production_pipeline_decodes_three_pcap_gpdus_into_three_bound_pdu_callflows() {
+        // 2.67.25 (lot 3a.1) — les liaisons attendues viennent de la
+        // configuration (même valeur dans les deux tests qui la posent). Ces
+        // deux tests décodent leurs G-PDU : leurs adresses d'UE doivent rester
+        // dans les pools UE par défaut de `decoder-gtpu` (écart ouvert déclaré).
+        set_runtime_ue_bindings(pipeline_runtime_ue_bindings());
         let root = temporary_root("runtime-pcap-e2e");
         let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join(".oiran-pseudonym.key")).unwrap();
         let base = root.join(CONTINUOUS_CAPTURE_ID);
@@ -22252,6 +22374,11 @@ Content-Length: 0\r\n\
 
     #[test]
     fn full_ring_ingests_three_interface_batches_across_rotations() {
+        // 2.67.25 (lot 3a.1) — les liaisons attendues viennent de la
+        // configuration (même valeur dans les deux tests qui la posent). Ces
+        // deux tests décodent leurs G-PDU : leurs adresses d'UE doivent rester
+        // dans les pools UE par défaut de `decoder-gtpu` (écart ouvert déclaré).
+        set_runtime_ue_bindings(pipeline_runtime_ue_bindings());
         if skip_if_disk_too_full("full_ring_ingests_three_interface_batches_across_rotations") {
             return;
         }

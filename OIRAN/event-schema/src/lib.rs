@@ -1361,6 +1361,71 @@ pub fn pseudonym_ip_text(key: &PseudonymKey, text: &str) -> Option<String> {
     }
 }
 
+/// 1.23.0 (oiran-api 2.67.25, lot 3a.1, cœur OIRAN-POLARIS #14 7642201344)
+/// — masque À LA LECTURE des adresses d'UE publiées en clair avant 2.67.23.
+/// Les données stockées ne sont pas réécrites ; ce qui est SERVI l'est sous le
+/// pseudonyme que les décodeurs posent depuis 2.67.23 (même clé, même domaine
+/// que `pseudonym_ip_text`), donc un raccord par IP reste égal entre un jeu
+/// ancien et un jeu neuf. Parcourt toute la valeur :
+/// - un objet `{name, value}` dont le nom est une adresse d'UE et la valeur
+///   une adresse IP (identifiants d'un event, `decoded_ie_tree` d'un call
+///   flow) : la valeur devient le pseudonyme, et un `pseudonymized` présent
+///   passe à `true` ;
+/// - une chaîne `champ=valeur,…` (valeur d'IE : PAA GTPv2-C, UE IP Address
+///   PFCP) : chaque champ d'adresse d'UE dont la valeur est une adresse IP.
+/// Rend le nombre de valeurs masquées. Un pseudonyme déjà posé ne change pas.
+pub fn mask_clear_ue_addresses(value: &mut serde_json::Value, key: &PseudonymKey) -> usize {
+    fn is_ue_address_name(name: &str) -> bool {
+        let name = name.strip_prefix("bearer_").unwrap_or(name);
+        matches!(name, "ue_ip" | "ue_ipv4" | "ue_ipv6" | "inner_source_ip" | "inner_destination_ip")
+    }
+    fn mask_fields(text: &str, key: &PseudonymKey) -> Option<(String, usize)> {
+        let mut masked = 0;
+        let fields: Vec<String> = text
+            .split(',')
+            .map(|field| match field.split_once('=') {
+                Some((name, address)) if is_ue_address_name(name.trim()) => match pseudonym_ip_text(key, address.trim()) {
+                    Some(pseudonym) => {
+                        masked += 1;
+                        format!("{name}={pseudonym}")
+                    }
+                    None => field.to_owned(),
+                },
+                _ => field.to_owned(),
+            })
+            .collect();
+        (masked > 0).then(|| (fields.join(","), masked))
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut masked = 0;
+            let named = map.get("name").and_then(serde_json::Value::as_str).is_some_and(is_ue_address_name);
+            if named {
+                if let Some(pseudonym) = map.get("value").and_then(serde_json::Value::as_str).and_then(|text| pseudonym_ip_text(key, text)) {
+                    map.insert("value".into(), serde_json::Value::String(pseudonym));
+                    if map.contains_key("pseudonymized") {
+                        map.insert("pseudonymized".into(), serde_json::Value::Bool(true));
+                    }
+                    masked += 1;
+                }
+            }
+            for item in map.values_mut() {
+                masked += mask_clear_ue_addresses(item, key);
+            }
+            masked
+        }
+        serde_json::Value::Array(items) => items.iter_mut().map(|item| mask_clear_ue_addresses(item, key)).sum(),
+        serde_json::Value::String(text) if text.contains('=') => match mask_fields(text, key) {
+            Some((masked_text, count)) => {
+                *text = masked_text;
+                count
+            }
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Converts one canonical decimal subscriber identity to the shared domain.
 /// Callers must decode transport-specific representations before invoking it.
 pub fn pseudonym_subscriber_digits(key: &PseudonymKey, digits: &[u8]) -> String {
@@ -2360,6 +2425,28 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("pseudonym.key")
+    }
+
+    #[test]
+    fn mask_clear_ue_addresses_masks_names_and_fields_once_1_23_0() {
+        let key = PseudonymKey::from_bytes([9; 32]);
+        let dotted = [198u8, 51, 100, 9].map(|octet| octet.to_string()).join(".");
+        let expected = pseudonym_ip_octets(&key, &[198, 51, 100, 9]).unwrap();
+        let mut value = serde_json::json!({
+            "session_identifiers": [
+                {"name": "ue_ip", "value": dotted, "pseudonymized": false},
+                {"name": "bearer_ue_ipv4", "value": dotted, "pseudonymized": false},
+                {"name": "tunnel_endpoint_ip", "value": dotted, "pseudonymized": false},
+            ],
+            "information_elements": [{"value": format!("pdn_type=ipv4,ue_ipv4={dotted}")}],
+        });
+        assert_eq!(mask_clear_ue_addresses(&mut value, &key), 3);
+        assert_eq!(value["session_identifiers"][0]["value"], expected.as_str());
+        assert_eq!(value["session_identifiers"][0]["pseudonymized"], true);
+        assert_eq!(value["session_identifiers"][1]["value"], expected.as_str());
+        assert_eq!(value["session_identifiers"][2]["value"], dotted.as_str(), "transport address untouched");
+        assert_eq!(value["information_elements"][0]["value"], format!("pdn_type=ipv4,ue_ipv4={expected}"));
+        assert_eq!(mask_clear_ue_addresses(&mut value, &key), 0, "a pseudonym is never masked again");
     }
 
     #[test]
