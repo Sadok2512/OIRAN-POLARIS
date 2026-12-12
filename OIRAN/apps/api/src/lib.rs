@@ -29957,6 +29957,68 @@ mod tests {
         assert_eq!(json_body(unknown).await["error"]["code"], "DATASET_NOT_FOUND");
     }
 
+    /// 2.67.25 (lot 3a.1, cœur OIRAN-POLARIS #14 7642201344) — masque à la
+    /// lecture. Un jeu publié AVANT 2.67.23 porte l'adresse de l'UE en clair
+    /// (identifiant `ue_ip` du call flow, champ `ue_ipv4` du PAA). Par le vrai
+    /// routeur, `/sessions/{id}/callflow` et `/events/{id}` la servent sous LE
+    /// MÊME pseudonyme que celui qu'un décodeur 2.67.23 pose (même clé, même
+    /// domaine) ; le fichier stocké n'est pas touché.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clear_ue_addresses_of_old_datasets_are_masked_when_served_2_67_25() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "ue-address-mask-2-67-25");
+        config.reference_dataset_enabled = false;
+        config.capture_root = temporary_directory("ue-address-mask-2-67-25");
+        let octets = [198u8, 51, 100, 7];
+        let dotted = octets.map(|octet| octet.to_string()).join(".");
+        let mut flow: Value = serde_json::from_slice(&fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap()).unwrap();
+        let (session_id, dataset_id, capture_id) = ("5g-session-old-2-67-25", "dataset-old", "capture-old");
+        flow["session_id"] = json!(session_id);
+        let event_id = flow["events"][0]["event_id"].as_str().unwrap().to_owned();
+        flow["events"][0]["decoded_ie_tree"] = json!([
+            {"name": "PDN Address Allocation", "value": format!("pdn_type=ipv4,ue_ipv4={dotted}")},
+            {"name": "ue_ip", "value": dotted, "source": "session_identifiers"},
+        ]);
+        let base = config.capture_root.join(capture_id);
+        let dataset = base.join("dataset");
+        fs::create_dir_all(dataset.join("callflows")).unwrap();
+        let job = json!({
+            "capture_id": capture_id, "probe_id": "fixture", "name": "fixture", "profile": "fixture",
+            "interfaces": [], "state": "COMPLETED", "created_epoch_ms": 0, "owner": "fixture",
+            "metrics": live_probe::CaptureMetrics::default(), "output_directory": base,
+            "dataset_id": dataset_id, "session_ids": [session_id], "process_ids": []
+        });
+        let manifest = json!({
+            "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset, "event_count": 0,
+            "session_ids": [session_id], "decode_reports": {}, "checksums": {}, "state": "PUBLISHED", "event_shards": []
+        });
+        fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+        fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let stored = dataset.join("callflows").join(format!("{session_id}.json"));
+        fs::write(&stored, serde_json::to_vec(&flow).unwrap()).unwrap();
+        let state = AppState::load(config).unwrap();
+        state.refresh_session_filter_index();
+        let expected = event_schema::pseudonym_ip_octets(state.inner.capture_manager.pseudonym_key().as_ref(), &octets).unwrap();
+        let app = router(state.clone(), None);
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(req(&uri, false)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                json_body(response).await
+            }
+        };
+        let callflow = get(format!("/api/v1/sessions/{session_id}/callflow?dataset_id={dataset_id}")).await;
+        let served = callflow.to_string();
+        assert!(!served.contains(&dotted), "callflow serves no clear UE address");
+        assert!(served.contains(&format!("ue_ipv4={expected}")), "PAA field masked with the decoder's pseudonym");
+        assert!(served.contains(&format!("\"{expected}\"")), "ue_ip identifier masked with the decoder's pseudonym");
+        let event = get(format!("/api/v1/events/{event_id}?dataset_id={dataset_id}")).await;
+        let served = event.to_string();
+        assert!(!served.contains(&dotted) && served.contains(&expected), "event route masked");
+        assert!(fs::read_to_string(&stored).unwrap().contains(&dotted), "stored call flow untouched");
+    }
+
     /// Cœur OIRAN-POLARIS #14 7606553261 §2 (mesure ordonnée avant b3) — le
     /// callflow PUBLIÉ de `SYNTH-n6-app-mix` (import par la vraie chaîne) porte
     /// chacun des messages NAS de `expected.nas_messages`, autant de fois
