@@ -22141,8 +22141,18 @@ Content-Length: 0\r\n\
         manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
         let dataset = manager.dataset(CONTINUOUS_DATASET_ID).unwrap();
         let discovery = serde_json::to_value(dataset.discovery.as_deref().unwrap()).unwrap();
-        assert_eq!(discovery["pdu_sessions"].as_array().unwrap().len(), 2, "{discovery}");
-        assert_eq!(discovery["sctp_continuity_links"].as_array().map(Vec::len), Some(1), "published sessions must link through copied segments");
+        // session-engine 0.5.60 (Analyzer 2.67.22, lot B5-seq, cœur #14
+        // 7640568185) — MIGRÉ (déclaré). Le jeu place le segment 20 AVANT le 19
+        // dans l'ordre des empreintes ; jusqu'à 0.5.59 cet ordre coupait la
+        // session PDU en deux (release lue avant le setup), et le lien de
+        // continuité SCTP recousait les deux morceaux. Les segments portent
+        // leur nom dumpcap et leur `rotation_index` (copiés à l'import) : ils
+        // se rangent désormais 19 puis 20, le setup précède sa release, et il
+        // n'y a plus qu'UNE session, sans morceau à recoudre.
+        let sessions = discovery["pdu_sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{discovery}");
+        assert_eq!(sessions[0]["state"], "RELEASED", "{discovery}");
+        assert_eq!(discovery["sctp_continuity_links"].as_array().map(Vec::len).unwrap_or(0), 0, "nothing left to link: {discovery}");
     }
 
     #[test]
