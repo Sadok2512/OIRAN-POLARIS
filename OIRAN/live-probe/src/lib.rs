@@ -13,6 +13,9 @@ pub mod n3_epoch_store;
 pub mod n3_inline;
 pub mod n3_writer;
 pub mod packet_source;
+/// 0.9.14 (Analyzer 2.67.31, lot 6a) — sonde autonome `oiran-probe`.
+pub mod probe;
+pub mod probe_spool;
 
 pub use event_id_set::{SpillingEventIdSet, DEFAULT_MEM_CAP as EVENT_ID_SET_DEFAULT_MEM_CAP};
 use n3_aggregate::N3FlowAggregator;
@@ -29670,6 +29673,130 @@ Content-Length: 0\r\n\
     /// un les événements N3 de la publication continue du même pcap, avec le
     /// même `capture_id` : lignes publiées identiques (`event_id`, compteurs,
     /// `qfi`, références, sonde).
+    /// 2.67.31 (lot 6a, cœur OIRAN-POLARIS #14 7646818032) — la sonde
+    /// autonome émet LES MÊMES events que l'Analyzer : les captures N2, N3 et
+    /// N4 du jeu de référence, publiées par la vraie publication continue du
+    /// worker local, et décodées par `probe::decode_segment_lines` avec la même
+    /// sonde : mêmes lignes JSONL (multiensemble), events individuels et
+    /// agrégats compris. Avec une autre sonde : mêmes events au `probe_id` près
+    /// (même nombre de lignes, `probe_id` remplacé).
+    #[test]
+    fn the_probe_emits_the_analyzer_events_6a() {
+        if skip_if_disk_too_full("the_probe_emits_the_analyzer_events_6a") {
+            return;
+        }
+        let root = temporary_root("probe-6a-parity");
+        let pcap_dir = root.join("pcaps");
+        fs::create_dir_all(&pcap_dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let planes = [("N2", "br-oiran-n2", "NGAP / SCTP", "sctp"), ("N3", "br-oiran-n3", "GTP-U / UDP", "udp port 2152"), ("N4", "br-oiran-n4", "PFCP / UDP", "udp port 8805")];
+        for (plane, ..) in planes {
+            fs::copy(fixture.join(format!("{plane}.pcapng")), pcap_dir.join(format!("{plane}.pcapng"))).unwrap();
+        }
+        let manager = CaptureManager::with_pseudonym_key_path(root.join("mgr"), false, root.join(".oiran-pseudonym.key")).unwrap();
+        let local = manager.local_continuous_worker();
+        fs::create_dir_all(&local.base).unwrap();
+        let staging = local.base.join("staging-6a");
+        let specs: Vec<_> = planes.iter().map(|(plane, bridge, protocol, filter)| spec(plane, bridge, protocol, "fixture", filter)).collect();
+        manager
+            .process_capture_into_selected_with_worker(Some(local.clone()), &local.capture_id, local.dataset_id.clone(), &pcap_dir, &staging, staging.display().to_string(), &specs, None, None)
+            .unwrap();
+        let mut analyzer = Vec::new();
+        for entry in fs::read_dir(staging.join("event-shards")).unwrap() {
+            analyzer.extend(fs::read_to_string(entry.unwrap().path()).unwrap().lines().map(str::to_owned));
+        }
+        let probe_id = local.ingestion_probe_id().unwrap().to_owned();
+        let endpoints = endpoint_map();
+        let decode = |probe: &str| {
+            let mut lines = Vec::new();
+            for (plane, ..) in planes {
+                let path = pcap_dir.join(format!("{plane}.pcapng"));
+                let name = format!("{plane}.pcapng");
+                let segment = crate::probe::ProbeSegment { path: &path, interface: plane, endpoints: &endpoints, probe_id: probe, stable_source_file: &name, original_segment: None };
+                crate::probe::decode_segment_lines(&segment, manager.pseudonym_key.as_ref(), |line| {
+                    lines.push(line);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            lines
+        };
+        let mut probe = decode(&probe_id);
+        analyzer.sort();
+        probe.sort();
+        assert!(!probe.is_empty());
+        assert_eq!(probe.len(), analyzer.len(), "same number of events");
+        assert_eq!(probe, analyzer, "the probe emits the analyzer events");
+        let other = decode("probe-other");
+        assert_eq!(other.len(), probe.len(), "another probe: same events");
+        assert!(other.iter().all(|line| line.contains("\"probe_id\":\"probe-other\"")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.31 (lot 6a) — le spool de la sonde : segments `(sonde, run, seq)`
+    /// fermés à la taille, chacun avec sa somme SHA-256 exacte ; curseur
+    /// d'accusé persistant ; aucune ligne partielle ; un disque plein arrête
+    /// l'écriture proprement (segment en cours fermé, lisible) ; un spool
+    /// rouvert reprend au `seq` suivant ; aucun fichier pcap dans le spool.
+    #[test]
+    fn the_probe_spool_segments_checksums_and_stops_on_full_disk_6a() {
+        use crate::probe_spool::{ProbeSpool, SpoolCursor};
+        let root = temporary_root("probe-6a-spool");
+        let mut spool = ProbeSpool::open(&root, "probe-a", "r1", 64, Box::new(|_| Ok(()))).unwrap();
+        for index in 0..10 {
+            spool.append(&format!("{{\"event_id\":\"evt-{index:016x}\"}}")).unwrap();
+        }
+        spool.close().unwrap();
+        let closed = spool.closed_segments().to_vec();
+        assert!(closed.len() >= 2, "segments rotate at the size limit: {closed:?}");
+        let mut lines = 0;
+        for segment in &closed {
+            let bytes = fs::read(segment).unwrap();
+            let digest = fs::read_to_string(segment.with_extension("sha256")).unwrap();
+            assert_eq!(digest.trim(), event_schema::sha256_hex(&bytes));
+            assert!(bytes.ends_with(b"\n"));
+            lines += bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).count();
+        }
+        assert_eq!(lines, 10, "every line once, none partial");
+        assert_eq!(spool.ack_cursor().unwrap(), None);
+        let cursor = SpoolCursor { run: "r1".into(), seq: 1, offset: 42 };
+        spool.acknowledge(&cursor).unwrap();
+        assert_eq!(spool.ack_cursor().unwrap(), Some(cursor));
+        assert!(spool.append("bad\nline").is_err());
+        let reopened = ProbeSpool::open(&root, "probe-a", "r1", 64, Box::new(|_| Ok(()))).unwrap();
+        drop(reopened);
+        // Disque plein : la barrière refuse au 2ᵉ contrôle ; le segment ouvert est fermé.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let mut full = ProbeSpool::open(&root, "probe-a", "r1", 1 << 20, Box::new(move |_| {
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { Ok(()) } else { Err("SPOOL_DISK_FULL: test".into()) }
+        }))
+        .unwrap();
+        let mut written = 0;
+        let error = loop {
+            match full.append("{\"event_id\":\"evt-full\"}") {
+                Ok(()) => written += 1,
+                Err(error) => break error,
+            }
+        };
+        assert!(error.starts_with("SPOOL_DISK_FULL"), "{error}");
+        assert_eq!(written, crate::probe_spool::GATE_EVERY_LINES);
+        let last = full.closed_segments().last().unwrap().clone();
+        assert_eq!(fs::read_to_string(&last).unwrap().lines().count(), written, "the open segment is closed, intact");
+        assert!(last.file_name().unwrap().to_string_lossy().starts_with(&format!("seg-{:08}", closed.len() + 1)), "a reopened spool continues the seq");
+        fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { files(&path, out) } else { out.push(path) }
+            }
+        }
+        let mut all = Vec::new();
+        files(&root, &mut all);
+        let pcaps = all.iter().filter(|path| path.to_string_lossy().contains(".pcap")).count();
+        assert_eq!(pcaps, 0, "no pcap in the spool");
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn the_extracted_n3_aggregator_matches_the_continuous_publication_x1() {
         if skip_if_disk_too_full(
