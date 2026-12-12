@@ -162,3 +162,60 @@ fn the_probe_unit_is_generic_6b() {
         assert!(example.lines().any(|line| line.starts_with(&format!("{name}=REPLACE_WITH_"))), "{name} left to fill");
     }
 }
+
+/// 2.67.35 (lot 7b, cœur #14 7648825633) — l'unité n'ouvre que le flux vers
+/// l'adresse configurée : plus de PrivateNetwork, toute adresse refusée, et le
+/// complément de l'opérateur n'autorise que le central.
+#[test]
+fn the_probe_unit_only_opens_the_configured_central_7b() {
+    let deployment = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("deployment");
+    let unit = fs::read_to_string(deployment.join("oiran-probe.service")).unwrap();
+    let settings: Vec<&str> = unit.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
+    let value = |key: &str| settings.iter().find_map(|line| line.strip_prefix(&format!("{key}="))).map(str::trim);
+    assert_eq!(value("PrivateNetwork"), None);
+    assert_eq!(value("IPAddressDeny"), Some("any"));
+    assert_eq!(value("IPAddressAllow"), None, "no address in the generic unit");
+    assert_eq!(value("RestrictAddressFamilies"), Some("AF_UNIX AF_INET AF_INET6"));
+    let dropin = fs::read_to_string(deployment.join("oiran-probe.central.conf.example")).unwrap();
+    let allowed: Vec<&str> = dropin.lines().filter_map(|line| line.strip_prefix("IPAddressAllow=")).collect();
+    assert_eq!(allowed, vec!["REPLACE_WITH_CENTRAL_ADDRESS"]);
+    let example = fs::read_to_string(deployment.join("oiran-probe.env.example")).unwrap();
+    assert!(example.lines().any(|line| line == "OIRAN_PROBE_CENTRAL="), "the central is left empty: local spool by default");
+}
+
+/// 2.67.35 (lot 7b) — avec un central configuré, `--check` refuse une clé TLS
+/// absente ou lisible par d'autres, et une adresse qui n'est pas adresse:port.
+#[test]
+fn oiran_probe_check_validates_the_central_settings_7b() {
+    let root = temporary("check-central");
+    let (source, spool) = (root.join("ring"), root.join("spool"));
+    fs::create_dir_all(&source).unwrap();
+    let key = root.join("deployment.key");
+    fs::write(&key, [0x42u8; 32]).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let tls_key = root.join("probe.key");
+    let check = |address: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oiran-probe"));
+        command.env_clear().env("PATH", std::env::var("PATH").unwrap_or_default());
+        for (name, value) in [
+            ("OIRAN_PROBE_SOURCE", source.to_str().unwrap()),
+            ("OIRAN_PROBE_SPOOL", spool.to_str().unwrap()),
+            ("OIRAN_PROBE_ID", "probe-env"),
+            ("OIRAN_PROBE_KEY_FILE", key.to_str().unwrap()),
+            ("OIRAN_PROBE_CENTRAL", address),
+            ("OIRAN_PROBE_CENTRAL_NAME", "central.oiran.test"),
+            ("OIRAN_PROBE_CA", root.join("ca.pem").to_str().unwrap()),
+            ("OIRAN_PROBE_CERT", root.join("probe.pem").to_str().unwrap()),
+            ("OIRAN_PROBE_TLS_KEY", tls_key.to_str().unwrap()),
+        ] {
+            command.env(name, value);
+        }
+        String::from_utf8_lossy(&command.arg("--check").output().unwrap().stdout).into_owned()
+    };
+    assert!(check("central.oiran.test:8443").contains("TLS_KEY_MISSING"));
+    fs::write(&tls_key, "not a key").unwrap();
+    fs::set_permissions(&tls_key, fs::Permissions::from_mode(0o644)).unwrap();
+    let report = check("central.oiran.test:8443");
+    assert!(report.contains("TLS_KEY_PERMISSIONS_NOT_0600"), "{report}");
+    assert!(report.contains("CENTRAL_ADDRESS_INVALID"), "a name is refused, only address:port: {report}");
+}

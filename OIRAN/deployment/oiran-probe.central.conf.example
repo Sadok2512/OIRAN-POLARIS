@@ -1,0 +1,6 @@
+# 2.67.35 (lot 7b) — ouverture réseau de la sonde vers le central SEUL, à
+# copier en /etc/systemd/system/oiran-probe.service.d/central.conf puis
+# `systemctl daemon-reload`. L'unité refuse toute adresse (IPAddressDeny=any) ;
+# cette ligne n'autorise que l'adresse du central (celle de OIRAN_PROBE_CENTRAL).
+[Service]
+IPAddressAllow=REPLACE_WITH_CENTRAL_ADDRESS

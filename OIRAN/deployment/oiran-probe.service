@@ -23,8 +23,13 @@ UMask=0077
 NoNewPrivileges=true
 AmbientCapabilities=
 CapabilityBoundingSet=
-RestrictAddressFamilies=AF_UNIX
-PrivateNetwork=true
+# 2.67.35 (lot 7b, cœur #14 7648825633) — envoi au central : plus de
+# PrivateNetwork ; toute adresse IP est refusée sauf celle du central, ouverte
+# par un fichier complémentaire de l'opérateur (modèle :
+# oiran-probe.central.conf.example → /etc/systemd/system/oiran-probe.service.d/central.conf).
+# Sans ce fichier, aucun flux réseau ne passe (le spool reste local).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict

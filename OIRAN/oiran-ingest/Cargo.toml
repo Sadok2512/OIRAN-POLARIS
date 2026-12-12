@@ -24,5 +24,7 @@ tower = { version = "=0.5.2", features = ["util"] }
 webpki = { package = "rustls-webpki", version = "=0.102.8", default-features = false, features = ["ring", "std"] }
 
 [dev-dependencies]
+# 2.67.35 (lot 7b) — gardes de bout en bout sonde → central.
+oiran-probe = { path = "../oiran-probe" }
 rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "=1.42.0", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

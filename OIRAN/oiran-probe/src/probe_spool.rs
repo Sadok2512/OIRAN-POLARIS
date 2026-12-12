@@ -170,19 +170,92 @@ impl ProbeSpool {
 
     /// Curseur d'accusé persistant (`None` s'il n'a jamais été écrit).
     pub fn ack_cursor(&self) -> Result<Option<SpoolCursor>, String> {
-        let path = self.probe_dir.join("ack.json");
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| error.to_string()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.to_string()),
-        }
+        read_ack(&self.probe_dir)
     }
 
     /// Enregistre l'accusé du central (lot 7), écriture atomique.
     pub fn acknowledge(&self, cursor: &SpoolCursor) -> Result<(), String> {
-        let bytes = serde_json::to_vec(cursor).map_err(|error| error.to_string())?;
-        write_atomic(&self.probe_dir.join("ack.json"), &bytes)
+        write_ack(&self.probe_dir, cursor)
     }
+}
+
+/// 0.2.0 (lot 7b) — curseur d'accusé du répertoire d'une sonde
+/// (`<spool>/<probe_id>`), lu aussi par l'envoi vers le central.
+pub fn read_ack(probe_dir: &Path) -> Result<Option<SpoolCursor>, String> {
+    match fs::read(probe_dir.join("ack.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// 0.2.0 (lot 7b) — écrit le curseur d'accusé, de façon atomique.
+pub fn write_ack(probe_dir: &Path, cursor: &SpoolCursor) -> Result<(), String> {
+    let bytes = serde_json::to_vec(cursor).map_err(|error| error.to_string())?;
+    write_atomic(&probe_dir.join("ack.json"), &bytes)
+}
+
+/// 0.2.0 (lot 7b) — ordre total des runs d'un spool : `r<secondes>` par
+/// valeur numérique (longueur puis texte), les autres noms après, par texte.
+pub fn run_order_key(run: &str) -> (bool, usize, String) {
+    let numeric = run.strip_prefix('r').is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()));
+    (!numeric, run.len(), run.to_owned())
+}
+
+/// Un segment fermé du spool (`.jsonl` + `.sha256`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosedSegment {
+    pub run: String,
+    pub seq: u64,
+    pub path: PathBuf,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// 0.2.0 (lot 7b) — segments fermés de la sonde, dans l'ordre `(run, seq)`,
+/// strictement après le curseur d'accusé. Un segment sans `.sha256` (fermeture
+/// interrompue) arrête la liste : rien après lui n'est envoyé avant lui.
+pub fn segments_after(probe_dir: &Path, after: Option<&SpoolCursor>) -> Result<Vec<ClosedSegment>, String> {
+    let mut runs: Vec<String> = match fs::read_dir(probe_dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    runs.sort_by_key(|run| run_order_key(run));
+    let mut segments = Vec::new();
+    for run in runs {
+        if let Some(cursor) = after {
+            if run_order_key(&run) < run_order_key(&cursor.run) {
+                continue;
+            }
+        }
+        let mut seqs: Vec<u64> = fs::read_dir(probe_dir.join(&run))
+            .map_err(|error| error.to_string())?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.ends_with(".jsonl").then(|| segment_seq(&name)).flatten()
+            })
+            .collect();
+        seqs.sort_unstable();
+        for seq in seqs {
+            if after.is_some_and(|cursor| cursor.run == run && seq <= cursor.seq) {
+                continue;
+            }
+            let path = probe_dir.join(&run).join(format!("seg-{seq:08}.jsonl"));
+            let Ok(sha) = fs::read_to_string(path.with_extension("sha256")) else {
+                return Ok(segments);
+            };
+            let size = fs::metadata(&path).map_err(|error| error.to_string())?.len();
+            segments.push(ClosedSegment { run: run.clone(), seq, path, sha256: sha.trim().to_owned(), size });
+        }
+    }
+    Ok(segments)
 }
 
 /// `seg-00000042.jsonl` → 42 (segments fermés ou en cours).

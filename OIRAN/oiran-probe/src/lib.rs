@@ -6,6 +6,7 @@
 
 pub mod n3_aggregate;
 pub mod probe;
+pub mod probe_send;
 pub mod probe_spool;
 pub mod segment;
 
@@ -18,7 +19,7 @@ mod tests {
     /// dépendances de chemin (parcours transitif des `Cargo.toml` du dépôt).
     #[test]
     fn the_probe_crate_has_no_central_dependency_6a2() {
-        const CENTRAL: [&str; 7] = ["session-engine", "correlation-engine", "callflow-schema", "callflow-renderer", "live-probe", "oiran-api", "capture-helper"];
+        const CENTRAL: [&str; 8] = ["session-engine", "correlation-engine", "callflow-schema", "callflow-renderer", "live-probe", "oiran-api", "capture-helper", "oiran-ingest"];
         let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
         let mut pending = vec!["oiran-probe".to_string()];
         let mut seen = std::collections::BTreeSet::new();

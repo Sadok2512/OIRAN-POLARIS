@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.34"
+version = "2.67.35"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -844,6 +844,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "oiran-probe",
  "rcgen",
  "rustls",
  "rustls-pemfile",
@@ -856,11 +857,13 @@ dependencies = [
 
 [[package]]
 name = "oiran-probe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "disk-safety",
  "event-schema",
  "oiran-decode",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
 ]
