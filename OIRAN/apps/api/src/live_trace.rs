@@ -481,7 +481,8 @@ pub(crate) fn normalized_event_from_json(v: &Value) -> Option<event_schema::Norm
         _ => None,
     };
     Some(NormalizedEvent {
-        pseudonym_key_id: None,
+        // 2.67.29 (lot 4) — identifiant public de la clé, relu tel quel.
+        pseudonym_key_id: os(v, "pseudonym_key_id"),
         event_id: s(v, "event_id")?,
         stable_event_key: os(v, "stable_event_key").unwrap_or_default(),
         parent_event_id: os(v, "parent_event_id"),
