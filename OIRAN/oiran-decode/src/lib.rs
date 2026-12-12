@@ -2708,6 +2708,33 @@ Content-Length: 0\r\n\
     /// X1b — parité PAR PAQUET : un paquet classé n'émet qu'un événement, et
     /// la classe en donne les mêmes champs. SIP, RTP, écho compris, direction
     /// inconnue et autre trafic ne sont jamais sautés à tort.
+    /// Preuve 2.67.30 (noms de la base seulement) — deux sondes qui décodent
+    /// le même fichier : à la base, aucun moyen de porter la sonde dans
+    /// l'ID, les deux espaces d'ID sont identiques. Attendu rouge.
+    #[test]
+    fn event_ids_are_scoped_by_the_ingesting_probe_proof_2_67_30() {
+        let capture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../benchmarks/TELCOLADDER_OIRAN_NATIVE_V2/corpus/LAB_TESTBED/multi-imsi.pcap");
+        let key = PseudonymKey::from_bytes([3; 32]);
+        let decode = |_probe: &str| {
+            let config = DecodeConfig {
+                input: capture.clone(),
+                capture_id: format!("sha256:{}", "ab".repeat(32)),
+                interface: "N2".into(),
+                endpoints: HashMap::new(),
+                stable_source_file: "n2-probe-scope.pcapng".into(),
+            };
+            let mut ids = std::collections::HashSet::new();
+            decode_capture_streaming(&config, &key, |event| {
+                ids.insert(event.event_id);
+                Ok(())
+            })
+            .unwrap();
+            ids
+        };
+        let (a, b) = (decode("probe-a"), decode("probe-b"));
+        assert!(a.is_disjoint(&b), "two probes, two id spaces");
+    }
+
     #[test]
     fn a_classified_packet_matches_its_decoded_event_x1b() {
         // 2.67.28 (pools UE vides par défaut) — le pool des tests, toujours le
