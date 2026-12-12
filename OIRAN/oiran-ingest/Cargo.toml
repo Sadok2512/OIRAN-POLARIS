@@ -28,4 +28,6 @@ webpki = { package = "rustls-webpki", version = "=0.102.8", default-features = f
 [dev-dependencies]
 # 2.67.35 (lot 7b) — gardes de bout en bout sonde → central.
 oiran-probe = { path = "../oiran-probe" }
+# 2.67.37 (lot 7d) — garde de bout en bout jusqu'au jeu de l'Analyzer.
+live-probe = { path = "../live-probe" }
 tokio = { version = "=1.42.0", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

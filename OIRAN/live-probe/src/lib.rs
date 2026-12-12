@@ -12,6 +12,8 @@ pub use oiran_probe::n3_aggregate;
 pub mod n3_epoch;
 pub mod n3_epoch_file;
 pub mod n3_epoch_store;
+// 2.67.37 (lot 7d) — segments reçus des sondes distantes (oiran-ingest).
+pub mod remote_segments;
 pub mod n3_inline;
 pub mod n3_writer;
 pub mod packet_source;
@@ -2534,6 +2536,60 @@ impl CaptureManager {
         !unknown.is_empty() && !full(&known)
     }
 
+    /// 2.67.37 (lot 7d) — un segment reçu de la sonde distante de ce worker
+    /// n'est ni au jeu publié ni refusé (inchangé depuis son refus).
+    fn has_unpublished_remote_segment(&self, base: &Path) -> bool {
+        let Some(worker) = self.continuous_worker_for_base(base) else {
+            return false;
+        };
+        let Ok(state) = self.worker_state(&worker) else {
+            return false;
+        };
+        let Some(source) = state.remote.lock().unwrap().clone() else {
+            return false;
+        };
+        let Ok(segments) = remote_segments::received_segments(&source) else {
+            return false;
+        };
+        let published = self.dataset(&worker.dataset_id).map(|dataset| dataset.checksums).unwrap_or_default();
+        let refused = state.remote_refused.lock().unwrap();
+        segments.iter().any(|segment| {
+            let key = remote_segments::publication_key(segment);
+            published.get(&key) != Some(&segment.sha256) && refused.get(&key) != Some(&segment.sha256)
+        })
+    }
+
+    /// 2.67.37 (lot 7d, cœur OIRAN-POLARIS #14 7649249752) — démarre le worker
+    /// de la sonde distante `probe_id` : un jeu par sonde, alimenté par ses
+    /// segments reçus (`<received_root>/<probe_id>`, écrits par
+    /// `oiran-ingest`), publiés par le chemin de publication continue. Jamais
+    /// la sonde locale, ni une sonde vTAP, N3 en ligne ou à anneau déclarée.
+    pub fn start_remote_import_for_probe(
+        &self,
+        probe_id: &str,
+        received_root: &Path,
+        mut config: ContinuousImportConfig,
+    ) -> Result<CaptureJob, String> {
+        if probe_id == self.probe_identity.local_id() {
+            return Err("REMOTE_PROBE_LOCAL".into());
+        }
+        if self.probe_identity.vtap_out_dirs().any(|(probe, _)| probe == probe_id) {
+            return Err("REMOTE_PROBE_VTAP".into());
+        }
+        if self.probe_identity.source_root(probe_id).is_some() {
+            return Err("REMOTE_PROBE_SOURCE".into());
+        }
+        let worker = self.register_continuous_worker(probe_id)?;
+        let probe_dir = received_root.join(&worker.probe_id);
+        config.source_root = probe_dir.clone();
+        let source = remote_segments::RemoteSource {
+            probe_dir,
+            probe_id: worker.probe_id.clone(),
+            pseudonym_key_id: self.pseudonym_key.key_id(),
+        };
+        self.start_worker(worker, config, WorkerMode::Remote(source))
+    }
+
     /// X2b-4d-3c — déclenche la publication des époques en attente : au plus une
     /// par période, qu'elle réussisse ou non.
     fn trigger_n3_publication(&self, base: &Path) -> bool {
@@ -2587,13 +2643,14 @@ impl CaptureManager {
         // M3d-2h-ii (réserve R5) — un worker vTAP seul ne balaie pas sa
         // source : seules ses bornes sont validées, un `out_dir` absent est
         // traité comme vide et journalisé une fois.
-        let (vtap_only, epochs) = match mode {
-            WorkerMode::Ordinary => (false, None),
-            WorkerMode::VtapOnly => (true, None),
-            WorkerMode::Epochs(source) => (false, Some(source)),
+        let (vtap_only, epochs, remote) = match mode {
+            WorkerMode::Ordinary => (false, None, None),
+            WorkerMode::VtapOnly => (true, None, None),
+            WorkerMode::Epochs(source) => (false, Some(source), None),
+            WorkerMode::Remote(source) => (false, None, Some(source)),
         };
         let inline_n3 = epochs.is_some();
-        if vtap_only || inline_n3 {
+        if vtap_only || inline_n3 || remote.is_some() {
             config.validate_bounds(self.policy)?;
             if vtap_only && !config.source_root.is_dir() {
                 eprintln!(
@@ -2623,6 +2680,9 @@ impl CaptureManager {
         let worker_lock = WorkerLock::try_acquire(&base)?;
         let worker_state = self.worker_state(&worker)?;
         worker_state.vtap_only.store(vtap_only, Ordering::Release);
+        // 2.67.37 (lot 7d) — posé ou effacé verrou tenu, comme les autres modes.
+        *worker_state.remote.lock().unwrap() = remote;
+        worker_state.remote_refused.lock().unwrap().clear();
         // X2b-4d-3c (K7) — verrou tenu : seul écrivain du répertoire d'époques.
         worker_state.inline_n3.store(inline_n3, Ordering::Release);
         *worker_state.n3_epochs.lock().unwrap() = epochs.clone();
@@ -4032,7 +4092,9 @@ impl CaptureManager {
         // M3d-2h-ii — worker vTAP seul : aucun balayage de la source dumpcap.
         // X2b-4d-3c — un worker d'époques n'a pas de source à balayer non plus.
         let sourceless = quarantine_state.vtap_only.load(Ordering::Acquire)
-            || quarantine_state.inline_n3.load(Ordering::Acquire);
+            || quarantine_state.inline_n3.load(Ordering::Acquire)
+            // 2.67.37 (lot 7d) — une sonde distante n'a pas d'anneau local.
+            || quarantine_state.remote.lock().unwrap().is_some();
         // 2.7.6 (adjusted): the HMAC-SHA256 key is owned by this manager and
         // stays stable across probe restarts against the same key path, so
         // overlapping-append snapshots and restart-recovery datasets dedupe
@@ -4480,7 +4542,8 @@ impl CaptureManager {
                 // inactive bloquait le déclencheur vTAP plus bas. Évalué en
                 // dernier, sans effet sur les déclencheurs.
                 || self.has_unpublished_vtap_pcap(&base)
-                || self.has_unpublished_n3_epoch(&base);
+                || self.has_unpublished_n3_epoch(&base)
+                || self.has_unpublished_remote_segment(&base);
             if !scan_needed {
                 // Nothing changed on disk — behave as a quiet idle
                 // tick: backoff, sleep, continue.
@@ -5308,6 +5371,19 @@ impl CaptureManager {
                     );
                     changed = true;
                 }
+            }
+            // 2.67.37 (lot 7d) — un segment reçu d'une sonde distante, ni
+            // publié ni refusé, déclenche la publication à lui seul.
+            if !changed && self.has_unpublished_remote_segment(&base) {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "CONTINUOUS_REMOTE_SEGMENTS_TRIGGER_PUBLICATION",
+                        "cycle_id": continuous_cycle_id,
+                        "capture_id": worker.capture_id,
+                    })
+                );
+                changed = true;
             }
             // X2b-4d-3c — de même pour une époque N3 en ligne, au plus une fois
             // par période.
@@ -8446,6 +8522,56 @@ impl CaptureManager {
                     "event": "VTAP_PCAPS_SKIPPED_ALREADY_IN_LOCAL_DATASET",
                     "capture_id": capture_id,
                     "count": vtap_skipped_as_local,
+                })
+            );
+        }
+        // 2.67.37 (lot 7d) — segments reçus de la sonde distante de ce worker,
+        // dans l'ordre `(run, seq)` : recopiés tels quels (déjà décodés et
+        // tamponnés par la sonde) ; une fois chacun, d'après le jeu publié.
+        let remote = owner_state.remote.lock().unwrap().clone();
+        if let Some(source) = remote.filter(|_| is_continuous) {
+            let published = prior_continuous
+                .as_ref()
+                .map(|(_, dataset)| dataset.checksums.clone())
+                .unwrap_or_default();
+            let mut copied = 0usize;
+            let mut refusals = BTreeMap::<&str, usize>::new();
+            for segment in remote_segments::received_segments(&source)? {
+                let key = remote_segments::publication_key(&segment);
+                match published.get(&key) {
+                    Some(sha) if *sha == segment.sha256 => continue,
+                    Some(_) => {
+                        *refusals.entry("REMOTE_SEGMENT_KEY_CONFLICT").or_insert(0) += 1;
+                        owner_state.remote_refused.lock().unwrap().insert(key, segment.sha256.clone());
+                        continue;
+                    }
+                    None => {}
+                }
+                let mark = decoded_spool_mark(&mut decoded_spool)?;
+                let mut sink = |line: &[u8]| decoded_spool.write_all(line).map_err(display_error);
+                match remote_segments::copy_segment(&source, &segment, &mut sink) {
+                    Ok(_) => {
+                        owner_state.remote_refused.lock().unwrap().remove(&key);
+                        checksums.insert(key, segment.sha256.clone());
+                        copied += 1;
+                    }
+                    Err(remote_segments::RemoteRefusal::Sink(error)) => return Err(error),
+                    Err(remote_segments::RemoteRefusal::Refused(code)) => {
+                        decoded_spool_rewind(&mut decoded_spool, mark)?;
+                        *refusals.entry(code).or_insert(0) += 1;
+                        owner_state.remote_refused.lock().unwrap().insert(key, segment.sha256.clone());
+                        let _ = self.update(&failure_job_id, |job| bump_failure(&mut job.metrics, code));
+                    }
+                }
+            }
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "CONTINUOUS_REMOTE_SEGMENTS",
+                    "capture_id": capture_id,
+                    "probe_id": source.probe_id,
+                    "copied": copied,
+                    "refused": refusals,
                 })
             );
         }
@@ -13301,6 +13427,8 @@ enum WorkerMode {
     VtapOnly,
     /// X2b-4d-3c — les époques écrites d'une sonde N3.
     Epochs(n3_epoch_store::EpochSource),
+    /// 2.67.37 (lot 7d) — les segments reçus d'une sonde distante.
+    Remote(remote_segments::RemoteSource),
 }
 
 /// X2b-4d-3c — bornes du worker d'époques (provisoires, M3).
@@ -14495,6 +14623,12 @@ struct WorkerState {
     vtap_known_published: Mutex<BTreeSet<(String, u64)>>,
     /// M3d-2h-ii — worker vTAP seul : la phase dumpcap est sautée.
     vtap_only: AtomicBool,
+    /// 2.67.37 (lot 7d) — worker d'une sonde distante : ses segments reçus
+    /// par `oiran-ingest`, sans source dumpcap.
+    remote: Mutex<Option<remote_segments::RemoteSource>>,
+    /// 2.67.37 (lot 7d) — segments reçus refusés : clé → somme au refus. Un
+    /// segment refusé ne relance pas de publication tant qu'il ne change pas.
+    remote_refused: Mutex<BTreeMap<String, String>>,
     /// X2b-4d-3b — époques N3 en ligne à publier (worker N3 seul).
     n3_epochs: Mutex<Option<n3_epoch_store::EpochSource>>,
     /// X4c-3b — jeux N3 joints à celui de ce worker ; vide : rien n'est joint.
@@ -14604,6 +14738,8 @@ impl Default for WorkerState {
             vtap_publication_triggers: Mutex::new(BTreeSet::new()),
             vtap_known_published: Mutex::new(BTreeSet::new()),
             vtap_only: AtomicBool::new(false),
+            remote: Mutex::new(None),
+            remote_refused: Mutex::new(BTreeMap::new()),
             n3_epochs: Mutex::new(None),
             n3_epochs_refused: Mutex::new(BTreeMap::new()),
             n3_join: Mutex::new(Vec::new()),
