@@ -35,6 +35,7 @@ members = [
     "disk-safety",
     "live-probe",
     "oiran-probe",
+    "oiran-ingest",
     "capture-helper",
 ]
 

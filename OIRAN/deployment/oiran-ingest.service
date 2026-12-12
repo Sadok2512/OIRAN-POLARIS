@@ -1,0 +1,46 @@
+# 2.67.34 (lot 7a, cœur OIRAN-POLARIS #14 7648825633) — réception au central
+# des segments des sondes, `oiran-ingest`, en HTTPS mTLS seulement. Binaire
+# séparé de l'API Web, qui reste en boucle locale (règle S4). Unité générique :
+# adresse d'écoute, racine et chemins de l'AC et du certificat viennent de
+# l'EnvironmentFile (modèle : oiran-ingest.env.example). Aucune capacité :
+# écoute sur un port non privilégié.
+[Unit]
+Description=OIRAN central probe-segment ingest (HTTPS mTLS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=oiran-ingest
+Group=oiran-ingest
+EnvironmentFile=/etc/oiran/ingest.env
+ExecStart=/opt/oiran/bin/oiran-ingest
+Restart=on-failure
+RestartSec=5
+StateDirectory=oiran-ingest
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=true
+AmbientCapabilities=
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+ReadWritePaths=/var/lib/oiran-ingest
+MemoryMax=1G
+CPUQuota=100%
+
+[Install]
+WantedBy=multi-user.target
