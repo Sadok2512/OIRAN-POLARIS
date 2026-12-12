@@ -4,6 +4,8 @@
 # (modèle : oiran-probe.env.example). `--check` valide la configuration et la
 # clé du déploiement avant chaque démarrage. Aucune capacité : la sonde lit un
 # anneau dumpcap local et écrit son spool, rien d'autre.
+# 2.67.42 (lot P) — binaire de la release courante, installée par
+# oiran-probe-install.sh (/opt/oiran-probe/current → releases/<version>).
 [Unit]
 Description=OIRAN standalone probe (decode to local spool)
 After=network.target
@@ -13,8 +15,8 @@ Type=simple
 User=oiran-probe
 Group=oiran-probe
 EnvironmentFile=/etc/oiran/probe.env
-ExecStartPre=/opt/oiran/bin/oiran-probe --check
-ExecStart=/opt/oiran/bin/oiran-probe
+ExecStartPre=/opt/oiran-probe/current/bin/oiran-probe --check
+ExecStart=/opt/oiran-probe/current/bin/oiran-probe
 Restart=on-failure
 RestartSec=5
 StateDirectory=oiran-probe

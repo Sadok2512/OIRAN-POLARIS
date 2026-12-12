@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.67.42 / oiran-probe 0.4.0 — lot P : installation à distance d'une sonde, paquet signé (cœur OIRAN-POLARIS #14 7651348778)
+
+- **`oiran-package`** (new binary of `oiran-probe`, `ring` ed25519 + `pem`): `keygen --dir D` creates the deployment signing pair OUT of the repository — private PKCS#8 PEM created 0600, public SPKI PEM (no key is generated in the repository; the public key is versioned by the operator who produces it); `build --version V --binary B --deployment DIR --key K --out OUT` writes `oiran-probe-V.tar` (ustar: `VERSION`, `bin/oiran-probe` 0755, `share/` = unit, env model, network drop-in model, install script), `.sha256` and `.sig` (raw ed25519 signature of the tar, 64 bytes). No key on the output.
+- **`deployment/oiran-probe-install.sh`** (POSIX sh, idempotent): `install <tar> [--pubkey PEM] [--root R]` checks the SHA-256 then the signature (`openssl pkeyutl -verify -rawin`, public key default `R/etc/oiran/oiran-probe-signing.pub.pem`), refuses absolute or `..` names, installs into `R/opt/oiran-probe/releases/<VERSION>` (a release already installed with the same package is reused; with another package, refused), runs `<release>/bin/oiran-probe --check` with `R/etc/oiran/probe.env` BEFORE any switch (failure: `current` unchanged, the release created by this call removed), switches `current` atomically and keeps the former target as `previous`; `rollback` checks then switches back. Unit and models installed, the operator's `probe.env` never overwritten; systemd (`daemon-reload`, `restart`) only on the real root; no release ever removed; no remote session (the copy stays an operator gesture).
+- **Unit:** `ExecStartPre` / `ExecStart` = `/opt/oiran-probe/current/bin/oiran-probe` (6b guard updated).
+- **Guards** (`oiran-probe/tests/package_install_p.rs`, real binaries and real script, test root only): install, idempotent reinstall (configuration untouched), update (`previous` kept), rollback, same version with another package refused; forged package (checksum recomputed) refused by the signature, wrong checksum refused, foreign key refused, failing `--check` switches nothing and leaves no release, rollback without previous refused; no remote session in the tools.
+
 ## oiran-api 2.67.41 / live-probe 0.9.19 — lot 9 : call flow de bout en bout en blocs par sonde (cœur OIRAN-POLARIS #14 7650904307)
 
 - **`GET /e2e-sessions/{id}/callflow`** (read only, Operator, blocking pool, memory gate, `sanitize_value`; 404 unknown, 403 without token) over **`CaptureManager::e2e_callflow(id, datasets)`**.

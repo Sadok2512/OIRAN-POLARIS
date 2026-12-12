@@ -5,6 +5,8 @@
 //! d'anneau, carte des endpoints, empreinte d'un fichier.
 
 pub mod n3_aggregate;
+// 0.4.0 (lot P) — paquet versionné et signé.
+pub mod package;
 pub mod probe;
 pub mod probe_send;
 pub mod probe_spool;

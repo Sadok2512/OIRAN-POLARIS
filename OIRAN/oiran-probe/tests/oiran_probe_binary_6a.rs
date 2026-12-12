@@ -146,7 +146,9 @@ fn the_probe_unit_is_generic_6b() {
     let settings: Vec<&str> = unit.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
     let value = |key: &str| settings.iter().find_map(|line| line.strip_prefix(&format!("{key}="))).map(str::trim);
     assert_eq!(value("EnvironmentFile"), Some("/etc/oiran/probe.env"));
-    assert_eq!(value("ExecStartPre"), Some("/opt/oiran/bin/oiran-probe --check"));
+    // 2.67.42 (lot P) — binaire de la release courante.
+    assert_eq!(value("ExecStartPre"), Some("/opt/oiran-probe/current/bin/oiran-probe --check"));
+    assert_eq!(value("ExecStart"), Some("/opt/oiran-probe/current/bin/oiran-probe"));
     assert_eq!(value("CapabilityBoundingSet"), Some(""));
     assert_eq!(value("AmbientCapabilities"), Some(""));
     for setting in &settings {
