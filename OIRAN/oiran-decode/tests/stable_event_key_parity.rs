@@ -76,6 +76,7 @@ fn live_and_publish_paths_produce_identical_stable_event_keys_on_the_same_pcapng
         sha256_hex(original.to_string_lossy().as_bytes())
     );
     let live_output = decode_capture(&DecodeConfig {
+        probe_id: String::new(),
         input: original.clone(),
         capture_id: live_capture_id,
         interface: "N2".into(),
@@ -100,6 +101,7 @@ fn live_and_publish_paths_produce_identical_stable_event_keys_on_the_same_pcapng
     let content_bytes = std::fs::read(&original).expect("read original");
     let publish_capture_id = format!("sha256:{}", sha256_hex(&content_bytes));
     let publish_output = decode_capture(&DecodeConfig {
+        probe_id: String::new(),
         input: copy_path.clone(),
         capture_id: publish_capture_id,
         interface: "N2".into(),

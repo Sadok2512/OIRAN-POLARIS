@@ -1102,6 +1102,7 @@ mod journey_identity_tests_2_21_155 {
         let mut jsonl = String::new();
         for interface in ["N2", "N4", "SBI"] {
             let config = oiran_decode::DecodeConfig {
+                probe_id: String::new(),
                 input: capture.clone(),
                 capture_id: format!("sha256:{}", event_schema::sha256_hex(interface.as_bytes())),
                 interface: interface.into(),

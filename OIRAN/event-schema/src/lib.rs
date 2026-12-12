@@ -924,6 +924,14 @@ where
     order
 }
 
+/// 1.25.0 (oiran-api 2.67.30, lot B5-id, cœur OIRAN-POLARIS #14 7640117078 ;
+/// plan DEV 7645934963) — `event_id` porté par une sonde : même forme
+/// (`evt-` + 16 hexadécimaux), hachage de l'ID de décodage et de la sonde.
+/// Déterministe : un parent et ses enfants, rescopés séparément, restent liés.
+pub fn probe_scoped_event_id(event_id: &str, probe_id: &str) -> String {
+    format!("evt-{:016x}", stable_hash(format!("{event_id}|{probe_id}").as_bytes()))
+}
+
 pub fn stable_hash(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     for b in bytes {

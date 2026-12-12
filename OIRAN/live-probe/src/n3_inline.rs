@@ -114,6 +114,8 @@ impl InlineN3Config {
     fn decode_config(&self, capture_id: &str) -> DecodeConfig {
         let file_name = Self::file_name(capture_id);
         DecodeConfig {
+            // 2.67.30 (lot B5-id) — la sonde N3 en ligne porte ses ID.
+            probe_id: self.probe_id.clone(),
             input: self.pcap_dir.join(&file_name),
             capture_id: capture_id.into(),
             interface: self.interface.clone(),

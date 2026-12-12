@@ -4281,6 +4281,7 @@ pub(crate) const LIVE_TRACE_NAS_SCOPE: &str = "live-trace-reader";
 /// Configuration de décodage d'un segment du ring dumpcap.
 fn ring_decode_config(path: &std::path::Path, interface: &str) -> oiran_decode::DecodeConfig {
     oiran_decode::DecodeConfig {
+        probe_id: String::new(),
         input: path.to_path_buf(),
         capture_id: format!("sha256:{}", sha256_hex(path.to_string_lossy().as_bytes())),
         interface: interface.into(),
@@ -6144,6 +6145,7 @@ mod tests {
         let key = event_schema::PseudonymKey::from_bytes([7; 32]);
         let decode = |interface: &str| {
             let config = oiran_decode::DecodeConfig {
+                probe_id: String::new(),
                 input: source.join(format!("{interface}.pcapng")),
                 capture_id: format!("sha256:{}", "b".repeat(64)),
                 interface: interface.into(),
@@ -6342,6 +6344,7 @@ mod tests {
         fs::copy(source.join("N2.pcapng"), root.join("n2").join("n2_00001.pcapng")).unwrap();
         let key = event_schema::PseudonymKey::from_bytes([7; 32]);
         let config = oiran_decode::DecodeConfig {
+            probe_id: String::new(),
             input: root.join("n2").join("n2_00001.pcapng"),
             capture_id: format!("sha256:{}", "d".repeat(64)),
             interface: "N2".into(),
@@ -6510,6 +6513,7 @@ mod tests {
         let key = event_schema::PseudonymKey::from_bytes([7; 32]);
         let decode = |plane: &str, interface: &str| {
             let config = oiran_decode::DecodeConfig {
+                probe_id: String::new(),
                 input: root.join(plane).join(format!("{plane}_00001.pcapng")),
                 capture_id: format!("sha256:{}", "c".repeat(64)),
                 interface: interface.into(),
@@ -7390,6 +7394,7 @@ mod tests {
         let mut events: Vec<event_schema::NormalizedEvent> = Vec::new();
         for interface in ["N2", "N4", "SBI"] {
             let config = oiran_decode::DecodeConfig {
+                probe_id: String::new(),
                 input: capture.clone(),
                 capture_id: format!("sha256:{}", sha256_hex(interface.as_bytes())),
                 interface: interface.into(),
@@ -8674,6 +8679,7 @@ mod tests {
         let mut events: Vec<event_schema::NormalizedEvent> = Vec::new();
         for interface in ["N2", "N4", "SBI"] {
             let config = oiran_decode::DecodeConfig {
+                probe_id: String::new(),
                 input: capture.clone(),
                 capture_id: format!("sha256:{}", sha256_hex(interface.as_bytes())),
                 interface: interface.into(),
@@ -9448,6 +9454,7 @@ mod tests {
         let mut events: Vec<event_schema::NormalizedEvent> = Vec::new();
         for interface in ["N2", "N4", "SBI"] {
             let config = oiran_decode::DecodeConfig {
+                probe_id: String::new(),
                 input: capture.clone(),
                 capture_id: format!("sha256:{}", sha256_hex(interface.as_bytes())),
                 interface: interface.into(),
@@ -10361,6 +10368,7 @@ mod tests {
         let mut events: Vec<event_schema::NormalizedEvent> = Vec::new();
         for interface in ["N2", "N4", "SBI"] {
             let config = oiran_decode::DecodeConfig {
+                probe_id: String::new(),
                 input: capture.clone(),
                 capture_id: format!("sha256:{}", sha256_hex(interface.as_bytes())),
                 interface: interface.into(),
@@ -10927,6 +10935,7 @@ mod tests {
             std::env::temp_dir().join(format!("oiran-live-partial-{}.pcapng", std::process::id()));
         fs::write(&path, &bytes[..bytes.len() - 7]).unwrap();
         let config = oiran_decode::DecodeConfig {
+            probe_id: String::new(),
             input: path.clone(),
             capture_id: format!("sha256:{}", "a".repeat(64)),
             interface: "N2".into(),
@@ -10956,6 +10965,7 @@ mod tests {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N2.pcapng");
         let config = oiran_decode::DecodeConfig {
+            probe_id: String::new(),
             input: source,
             capture_id: format!("sha256:{}", "b".repeat(64)),
             interface: "N2".into(),
@@ -10993,6 +11003,7 @@ mod tests {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N2.pcapng");
         let config = oiran_decode::DecodeConfig {
+            probe_id: String::new(),
             input: source,
             capture_id: format!("sha256:{}", "d".repeat(64)),
             interface: "N2".into(),
@@ -11035,6 +11046,7 @@ mod tests {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N2.pcapng");
         let config = oiran_decode::DecodeConfig {
+            probe_id: String::new(),
             input: source,
             capture_id: format!("sha256:{}", "c".repeat(64)),
             interface: "N2".into(),
@@ -13012,6 +13024,7 @@ mod tests {
         let mut events: Vec<event_schema::NormalizedEvent> = Vec::new();
         for interface in ["N2", "N4", "SBI"] {
             let config = oiran_decode::DecodeConfig {
+                probe_id: String::new(),
                 input: capture.clone(),
                 capture_id: format!("sha256:{}", sha256_hex(interface.as_bytes())),
                 interface: interface.into(),
@@ -13168,6 +13181,7 @@ mod tests {
         let mut events: Vec<event_schema::NormalizedEvent> = Vec::new();
         for interface in ["N2", "N4", "SBI"] {
             let config = oiran_decode::DecodeConfig {
+                probe_id: String::new(),
                 input: capture.clone(),
                 capture_id: format!("sha256:{}", sha256_hex(interface.as_bytes())),
                 interface: interface.into(),

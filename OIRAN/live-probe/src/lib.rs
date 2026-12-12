@@ -5279,6 +5279,7 @@ impl CaptureManager {
                 }
                 if let Err(error) = decode_capture_streaming(
                     &DecodeConfig {
+                        probe_id: String::new(),
                         input: candidate.path.clone(),
                         capture_id: format!("sha256:{}", candidate.checksum),
                         interface: candidate.interface.clone(),
@@ -5448,6 +5449,7 @@ impl CaptureManager {
                 }
                 if let Err(error) = decode_capture_streaming(
                     &DecodeConfig {
+                        probe_id: String::new(),
                         input: destination.clone(),
                         capture_id: format!("sha256:{}", candidate.checksum),
                         interface: candidate.interface.clone(),
@@ -7604,6 +7606,8 @@ impl CaptureManager {
                     let probe_stamp =
                         crate::capture_source::vprobe_stamp_for(Some(worker.ingestion_probe_id()?));
                     let config = DecodeConfig {
+                        // 2.67.30 (lot B5-id) — la sonde du tampon de sérialisation.
+                        probe_id: probe_stamp.probe_id.clone().unwrap_or_default(),
                         input: on_disk_path.clone(),
                         capture_id: full_capture_id.clone(),
                         interface: interface.to_owned(),
@@ -8257,6 +8261,8 @@ impl CaptureManager {
                 }
                 let decode_outcome = {
                     let config = DecodeConfig {
+                        // 2.67.30 (lot B5-id) — la sonde du tampon de sérialisation.
+                        probe_id: probe_stamp.probe_id.clone().unwrap_or_default(),
                         input: path.clone(),
                         capture_id: capture_hash,
                         interface: interface.interface.clone(),
@@ -8680,6 +8686,8 @@ impl CaptureManager {
                 let spool_mark = decoded_spool_mark(&mut decoded_spool)?;
                 let decode_outcome = decode_capture_streaming(
                     &DecodeConfig {
+                        // 2.67.30 (lot B5-id) — la sonde du tampon de sérialisation.
+                        probe_id: probe_stamp.probe_id.clone().unwrap_or_default(),
                         input: vtap_pcap.clone(),
                         capture_id: capture_hash.clone(),
                         interface: "SBI".into(),
@@ -19754,6 +19762,7 @@ mod tests {
         *manager.local_worker_state().vtap_dirs.lock().unwrap() = vec![vtap_dir.clone()];
         let truncated_alone = decode_capture_streaming(
             &DecodeConfig {
+                probe_id: String::new(),
                 input: pcap_dir.join("N2.pcapng"),
                 capture_id: "sha256:test".into(),
                 interface: "N2".into(),
@@ -26432,6 +26441,7 @@ Content-Length: 0\r\n\
     ) -> (Vec<String>, Vec<String>, Vec<String>, usize) {
         let key = PseudonymKey::from_bytes([7; 32]);
         let mut decoder = oiran_decode::PacketDecoder::new(DecodeConfig {
+            probe_id: String::new(),
             input: pcap.clone(),
             capture_id: capture_id.clone(),
             interface: interface.into(),
@@ -29717,6 +29727,7 @@ Content-Length: 0\r\n\
         let mut aggregator = crate::n3_aggregate::N3FlowAggregator::default();
         decode_capture_streaming(
             &DecodeConfig {
+                probe_id: String::new(),
                 input: pcap.clone(),
                 capture_id,
                 interface: "N3".into(),

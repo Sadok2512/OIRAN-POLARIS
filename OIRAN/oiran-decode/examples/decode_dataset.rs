@@ -51,6 +51,7 @@ fn main() {
             continue;
         }
         let decode_output = decode_capture(&DecodeConfig {
+            probe_id: String::new(),
             input: pcap.clone(),
             capture_id: capture_id_for(&pcap),
             interface: iface.into(),

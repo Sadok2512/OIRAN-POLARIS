@@ -30829,6 +30829,7 @@ mod tests {
         let mut events: Vec<event_schema::NormalizedEvent> = Vec::new();
         for interface in ["N2", "N4", "SBI"] {
             let config = oiran_decode::DecodeConfig {
+                probe_id: String::new(),
                 input: capture.clone(),
                 capture_id: format!("sha256:{}", sha256_hex(interface.as_bytes())),
                 interface: interface.into(),

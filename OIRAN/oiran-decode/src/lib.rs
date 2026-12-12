@@ -186,6 +186,12 @@ pub struct DecodeConfig {
     /// [`event_schema::derive_stable_event_key`]. Vide → stamping
     /// désactivé (tests synthétiques, examples historiques).
     pub stable_source_file: String,
+    /// 0.24.0 (Analyzer 2.67.30, lot B5-id, cœur OIRAN-POLARIS #14 7640117078
+    /// / 7644814580 ; plan DEV 7645934963) — sonde d'ingestion, la même que le
+    /// tampon de sérialisation. Non vide : `event_id`, `parent_event_id` et
+    /// `stable_event_key` de chaque event émis sont portés par la sonde (deux
+    /// sondes, deux ID pour un même paquet). Vide : ID inchangés.
+    pub probe_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -462,7 +468,7 @@ where
     F: FnMut(NormalizedEvent) -> Result<(), String>,
 {
     let state = &mut session.state;
-    let mut sink = keyed_sink(state.key_id.clone(), sink);
+    let mut sink = keyed_sink(state.key_id.clone(), config.probe_id.clone(), sink);
     state.close_packet();
     std::mem::swap(&mut state.key_ordinals, &mut state.retained_ordinals);
     let mut event_count = 0usize;
@@ -489,7 +495,7 @@ where
     F: FnMut(NormalizedEvent) -> Result<(), String>,
 {
     let state = &session.state;
-    let mut sink = keyed_sink(state.key_id.clone(), sink);
+    let mut sink = keyed_sink(state.key_id.clone(), config.probe_id.clone(), sink);
     // Les ordinaux que la clôture verrait : ceux des paquets qui ont
     // ouvert un flux, plus ceux du paquet en cours s'il en ouvre un.
     let mut ordinals = state.retained_ordinals.clone();
@@ -594,13 +600,27 @@ where
 
 /// 0.23.0 (lot 4) — enveloppe d'un puits : chaque event reçoit l'identifiant
 /// public de la clé de pseudonyme qui a produit ses pseudonymes.
-fn keyed_sink<F>(key_id: Option<String>, mut sink: F) -> impl FnMut(NormalizedEvent) -> Result<(), String>
+///
+/// 0.24.0 (lot B5-id) — et, si `probe_id` n'est pas vide, les ID de l'event
+/// sont portés par la sonde (`event_schema::probe_scoped_event_id`) : même
+/// fonction pour l'event et pour son parent, donc le lien parent → enfant NAS
+/// est conservé sans table ; `stable_event_key` prend le préfixe `{sonde}:`.
+fn keyed_sink<F>(key_id: Option<String>, probe_id: String, mut sink: F) -> impl FnMut(NormalizedEvent) -> Result<(), String>
 where
     F: FnMut(NormalizedEvent) -> Result<(), String>,
 {
     move |mut event: NormalizedEvent| {
         if event.pseudonym_key_id.is_none() {
             event.pseudonym_key_id = key_id.clone();
+        }
+        if !probe_id.is_empty() {
+            event.event_id = event_schema::probe_scoped_event_id(&event.event_id, &probe_id);
+            if let Some(parent) = event.parent_event_id.as_mut() {
+                *parent = event_schema::probe_scoped_event_id(parent, &probe_id);
+            }
+            if !event.stable_event_key.is_empty() {
+                event.stable_event_key = format!("{probe_id}:{}", event.stable_event_key);
+            }
         }
         sink(event)
     }
@@ -619,7 +639,7 @@ where
 {
     state.key_id = Some(pseudonym_key.key_id());
     #[allow(unused_mut)]
-    let mut sink = keyed_sink(state.key_id.clone(), sink);
+    let mut sink = keyed_sink(state.key_id.clone(), config.probe_id.clone(), sink);
     validate_config(config)?;
     // 2.58.1-r5 (CLAUDE1 OIRAN-POLARIS #14 7455841816) — the NAS scope of
     // this decoding: its `capture_id`, isolated and purged, unless the
@@ -1591,7 +1611,7 @@ impl PacketDecoder {
     {
         // 0.23.0 (lot 4) — identifiant public de la clé sur chaque event.
         self.state.key_id = Some(pseudonym_key.key_id());
-        let mut sink = keyed_sink(self.state.key_id.clone(), sink);
+        let mut sink = keyed_sink(self.state.key_id.clone(), self.config.probe_id.clone(), sink);
         self.state.close_packet();
         if packet.metadata.truncated {
             self.transport_errors += 1;
@@ -1684,7 +1704,7 @@ impl PacketDecoder {
     where
         F: FnMut(NormalizedEvent) -> Result<(), String>,
     {
-        let mut sink = keyed_sink(self.state.key_id.clone(), sink);
+        let mut sink = keyed_sink(self.state.key_id.clone(), self.config.probe_id.clone(), sink);
         self.state.close_packet();
         std::mem::swap(
             &mut self.state.key_ordinals,
@@ -2311,6 +2331,7 @@ mod tests {
     fn inline_n3_capture_ids_are_accepted_on_gtpu_planes_only_x2a() {
         let check = |capture_id: &str, interface: &str| {
             validate_config(&DecodeConfig {
+                probe_id: String::new(),
                 input: "unused.pcap".into(),
                 capture_id: capture_id.into(),
                 interface: interface.into(),
@@ -2390,6 +2411,7 @@ mod tests {
         single_tcp_pcap(&path, 40_123, 443, &hello);
         let key = PseudonymKey::from_bytes([9; 32]);
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: path.clone(),
             capture_id: format!("sha256:{}", "d".repeat(64)),
             interface: "N6".into(),
@@ -2490,6 +2512,7 @@ Content-Length: 0\r\n\
         let key = PseudonymKey::from_bytes([9; 32]);
         let decode = |interface: &str| {
             let config = DecodeConfig {
+                probe_id: String::new(),
                 input: path.clone(),
                 capture_id: format!("sha256:{}", "d".repeat(64)),
                 interface: interface.into(),
@@ -2629,6 +2652,7 @@ Content-Length: 0\r\n\
             .unwrap()
             .packets;
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: path.clone(),
             capture_id,
             interface: "N3".into(),
@@ -2708,6 +2732,52 @@ Content-Length: 0\r\n\
     /// X1b — parité PAR PAQUET : un paquet classé n'émet qu'un événement, et
     /// la classe en donne les mêmes champs. SIP, RTP, écho compris, direction
     /// inconnue et autre trafic ne sont jamais sautés à tort.
+    /// 0.24.0 (Analyzer 2.67.30, lot B5-id, cœur OIRAN-POLARIS #14 7644814580 ;
+    /// plan DEV 7645934963) — la capture N2 réelle du banc (NGAP et enfants NAS)
+    /// décodée sans sonde, puis par deux sondes : sans sonde, les ID sont ceux
+    /// du décodeur ; avec une sonde, chaque `event_id` est
+    /// `probe_scoped_event_id(id, sonde)`, chaque enfant NAS retrouve son
+    /// parent, chaque `stable_event_key` porte le préfixe de la sonde ; les ID
+    /// des deux sondes sont disjoints.
+    #[test]
+    fn event_ids_are_scoped_by_the_ingesting_probe_0_24_0() {
+        let capture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../benchmarks/TELCOLADDER_OIRAN_NATIVE_V2/corpus/LAB_TESTBED/multi-imsi.pcap");
+        let key = PseudonymKey::from_bytes([3; 32]);
+        let decode = |probe: &str| {
+            let config = DecodeConfig {
+                probe_id: probe.into(),
+                input: capture.clone(),
+                capture_id: format!("sha256:{}", "ab".repeat(32)),
+                interface: "N2".into(),
+                endpoints: HashMap::new(),
+                stable_source_file: "n2-probe-scope.pcapng".into(),
+            };
+            let mut events = Vec::new();
+            decode_capture_streaming(&config, &key, |event| {
+                events.push(event);
+                Ok(())
+            })
+            .unwrap();
+            events
+        };
+        let (plain, again, a, b) = (decode(""), decode(""), decode("probe-a"), decode("probe-b"));
+        assert!(plain.iter().any(|event| event.parent_event_id.is_some()), "NAS children present");
+        assert_eq!(plain.iter().map(|e| &e.event_id).collect::<Vec<_>>(), again.iter().map(|e| &e.event_id).collect::<Vec<_>>());
+        for (base, scoped) in plain.iter().zip(&a) {
+            assert_eq!(scoped.event_id, event_schema::probe_scoped_event_id(&base.event_id, "probe-a"));
+            assert_eq!(scoped.stable_event_key, format!("probe-a:{}", base.stable_event_key));
+            assert!(!base.stable_event_key.starts_with("probe-"), "no probe, key unchanged");
+        }
+        let ids_a: std::collections::HashSet<&str> = a.iter().map(|e| e.event_id.as_str()).collect();
+        let ids_b: std::collections::HashSet<&str> = b.iter().map(|e| e.event_id.as_str()).collect();
+        assert!(ids_a.is_disjoint(&ids_b), "two probes, two id spaces");
+        for event in &a {
+            if let Some(parent) = &event.parent_event_id {
+                assert!(ids_a.contains(parent.as_str()), "the NAS child keeps its parent");
+            }
+        }
+    }
+
     #[test]
     fn a_classified_packet_matches_its_decoded_event_x1b() {
         // 2.67.28 (pools UE vides par défaut) — le pool des tests, toujours le
@@ -2913,6 +2983,7 @@ Content-Length: 0\r\n\
                 extension
             ));
             let config = DecodeConfig {
+                probe_id: String::new(),
                 input: path.clone(),
                 capture_id: format!("sha256:{}", "e".repeat(64)),
                 interface: (*interface).into(),
@@ -3006,6 +3077,7 @@ Content-Length: 0\r\n\
             std::thread::current().id()
         ));
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: path.clone(),
             capture_id: format!("sha256:{}", "e".repeat(64)),
             interface: "IMS".into(),
@@ -3127,6 +3199,7 @@ Content-Length: 0\r\n\
         let path = std::env::temp_dir().join(format!("oiran-sctp-provenance-{}.pcap", std::process::id()));
         std::fs::write(&path, synthetic_n2_fragmented_capture()).unwrap();
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: path.clone(),
             capture_id: format!("sha256:{}", "f".repeat(64)),
             interface: "N2".into(),
@@ -3186,6 +3259,7 @@ Content-Length: 0\r\n\
                 extension
             ));
             let config = DecodeConfig {
+                probe_id: String::new(),
                 input: path.clone(),
                 capture_id: format!("sha256:{}", "f".repeat(64)),
                 interface: (*interface).into(),
@@ -3239,6 +3313,7 @@ Content-Length: 0\r\n\
         for interface in ["SBI", "S6a"] {
             assert!(!supports_incremental(interface));
             let config = DecodeConfig {
+                probe_id: String::new(),
                 input: "unused.pcap".into(),
                 capture_id: format!("sha256:{}", "0".repeat(64)),
                 interface: interface.into(),
@@ -3257,6 +3332,7 @@ Content-Length: 0\r\n\
     #[test]
     fn rejects_non_allowlisted_interface() {
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: "unused.pcap".into(),
             capture_id: format!("sha256:{}", "0".repeat(64)),
             interface: "eth0".into(),
@@ -3373,6 +3449,7 @@ Content-Length: 0\r\n\
             ],
         };
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: "unused.pcap".into(),
             capture_id: format!("sha256:{}", "0".repeat(64)),
             interface: "S6a".into(),
@@ -3500,6 +3577,7 @@ Content-Length: 0\r\n\
             directions: [request_direction, answer_direction],
         };
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: "unused.pcap".into(),
             capture_id: format!("sha256:{}", "0".repeat(64)),
             interface: "S6a".into(),
@@ -3554,6 +3632,7 @@ Content-Length: 0\r\n\
     fn accepts_explicit_lte_interfaces() {
         for interface in ["S1-MME", "S1-U", "S11"] {
             let config = DecodeConfig {
+                probe_id: String::new(),
                 input: "unused.pcap".into(),
                 capture_id: format!("sha256:{}", "0".repeat(64)),
                 interface: interface.into(),
@@ -3612,6 +3691,7 @@ Content-Length: 0\r\n\
         let key_bytes = [0x11; 32];
         let key = PseudonymKey::from_bytes(key_bytes);
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: n3.clone(),
             capture_id: format!("sha256:{}", "0".repeat(64)),
             interface: "N3".into(),
@@ -3676,6 +3756,7 @@ Content-Length: 0\r\n\
         }
         let key = PseudonymKey::from_bytes([0x22; 32]);
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: fixture.clone(),
             capture_id: format!("sha256:{}", "a".repeat(64)),
             interface: "S1-U".into(),
@@ -3921,6 +4002,7 @@ Content-Length: 0\r\n\
             payload_length: pkt.len(),
         };
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: "unused.pcap".into(),
             capture_id: "sha256:synthetic".into(),
             interface: "N3".into(),
@@ -4013,6 +4095,7 @@ Content-Length: 0\r\n\
             payload_length: pkt.len(),
         };
         let config = DecodeConfig {
+            probe_id: String::new(),
             input: "unused.pcap".into(),
             capture_id: "sha256:synthetic".into(),
             interface: "N3".into(),
@@ -4120,6 +4203,7 @@ Content-Length: 0\r\n\
             payload_length: n3_pkt.len(),
         };
         let config_n3 = DecodeConfig {
+            probe_id: String::new(),
             input: "unused.pcap".into(),
             capture_id: "sha256:synthetic-n3".into(),
             interface: "N3".into(),
@@ -4331,6 +4415,7 @@ Content-Length: {}\r\n\
         let key = PseudonymKey::from_bytes([9; 32]);
         for plane in ["N3", "S1-U", "S5-U"] {
             let config = DecodeConfig {
+                probe_id: String::new(),
                 input: path.clone(),
                 capture_id: format!("sha256:{}", "e".repeat(64)),
                 interface: plane.into(),

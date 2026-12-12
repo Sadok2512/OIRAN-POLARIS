@@ -41,6 +41,7 @@ fn decode(path: &Path, planes: &[&str], capture: &str) -> Vec<NormalizedEvent> {
     let mut events = Vec::new();
     for plane in planes {
         let config = oiran_decode::DecodeConfig {
+            probe_id: String::new(),
             input: path.to_path_buf(),
             capture_id: capture.to_owned(),
             interface: (*plane).to_owned(),

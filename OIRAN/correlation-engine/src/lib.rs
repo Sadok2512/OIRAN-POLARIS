@@ -4419,6 +4419,7 @@ mod tests {
         let dataset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N4.pcapng");
         let config = oiran_decode::DecodeConfig {
+            probe_id: String::new(),
             input: dataset,
             capture_id: format!("sha256:{}", "a".repeat(64)),
             interface: "N4".into(),

@@ -77,6 +77,7 @@ fn execute() -> Result<(), String> {
         .map(|s| s.to_owned())
         .unwrap_or_default();
     let decoded = decode_capture(&DecodeConfig {
+        probe_id: String::new(),
         input: input_path,
         capture_id,
         interface,

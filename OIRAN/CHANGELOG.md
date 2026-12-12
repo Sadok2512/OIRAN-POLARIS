@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.30 / event-schema 1.25.0 / oiran-decode 0.24.0 / live-probe 0.9.13 — lot B5-id : `event_id` et `stable_event_key` portés par la sonde (cœur OIRAN-POLARIS #14 7640117078, 7644814580 ; plan DEV 7645934963)
+
+- **Before:** `event_id` is computed inside the 15 decoders (`assign_deterministic_id`) with an empty `probe_id`, `stable_event_key` from the file basename; the probe only arrives at serialization. Two probes seeing the same packet bytes in byte-identical files could produce the same IDs.
+- **Plan (B), no decoder touched:** `DecodeConfig.probe_id` (50 literals take `String::new()`); `oiran-decode::keyed_sink`, through which every emitted event passes (streaming, incremental, closures, `PacketDecoder`), rescopes when `probe_id` is not empty: `event_id = event_schema::probe_scoped_event_id(event_id, probe)` (`evt-` + 16 hex of the decoder id and the probe), `parent_event_id` with the SAME function — the NAS parent → child link holds without a table — and `stable_event_key` prefixed `{probe}:`. **Empty `probe_id`: IDs unchanged** (local, single probe, fixtures).
+- **live-probe 0.9.13:** the three writing decodes of the continuous import take the probe of their serialization stamp (`probe_stamp.probe_id`), the inline N3 probe its own; the two validation decodes (sink discarded) stay empty.
+- **Behaviour change, declared:** once a probe is named, ALL its new event IDs change; stored data is not rewritten.
+- **Guard:** `oiran-decode` `event_ids_are_scoped_by_the_ingesting_probe_0_24_0` (the bench's real N2 capture, NGAP with NAS children: no probe → decoder IDs, deterministic; probe → rescoped IDs, NAS children keep their parent, prefixed stable keys; two probes, disjoint ID spaces).
+
 ## oiran-api 2.67.29 / event-schema 1.24.0 / oiran-decode 0.23.0 — lot 4 : une clé de pseudonyme par déploiement, `pseudonym_key_id` sur chaque event (cœur OIRAN-POLARIS #14 7640117078, 7644814580)
 
 - **Finding of 2.67.27:** each test import generated its own pseudonym key, so the same IMSI changed pseudonym from one import to another — between probes it would never join.
