@@ -9760,8 +9760,11 @@ mod tests {
             .find(|e| e.protocol.as_str() == "GTP-U" && e.session_identifiers.iter().any(|id| id.name == "inner_source_ip"))
             .expect("un G-PDU réel avec ses adresses internes");
         // L'UE est l'une des deux adresses internes : la source, pour ce garde.
-        let clear = gpdu.session_identifiers.iter().find(|id| id.name == "inner_source_ip").unwrap().value.clone();
-        let pseudonym = event_schema::pseudonym_ip_text(&key, &clear).unwrap();
+        // 2.67.23 (lot 3a) — MIGRÉ (déclaré) : `decoder-gtpu` publie déjà le
+        // pseudonyme (même clé, même domaine) ; le lecteur le reprend tel quel.
+        let source = gpdu.session_identifiers.iter().find(|id| id.name == "inner_source_ip").unwrap();
+        assert!(source.pseudonymized && source.value.starts_with("psn-"), "{source:?}");
+        let pseudonym = source.value.clone();
         let r = trace_on("psn-ue-ip-only-2-21-176");
         {
             let mut traces = r.traces.lock().unwrap();
@@ -9792,11 +9795,20 @@ mod tests {
         event.event_id = event_id.into();
         event.source_endpoint.address = tunnel.0.into();
         event.destination_endpoint.address = tunnel.1.into();
+        // 2.67.23 (lot 3a) — MIGRÉ (déclaré) : les adresses internes posées
+        // ici sont EN CLAIR, donc marquées non pseudonymisées, comme un event
+        // publié avant 2.67.23 ; le lecteur les pseudonymise à la volée.
         for id in event.session_identifiers.iter_mut() {
             match id.name.as_str() {
                 "teid" => id.value = tunnel.2.into(),
-                "inner_source_ip" => id.value = inner.0.into(),
-                "inner_destination_ip" => id.value = inner.1.into(),
+                "inner_source_ip" => {
+                    id.value = inner.0.into();
+                    id.pseudonymized = false;
+                }
+                "inner_destination_ip" => {
+                    id.value = inner.1.into();
+                    id.pseudonymized = false;
+                }
                 _ => {}
             }
         }
