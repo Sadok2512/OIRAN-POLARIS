@@ -4,7 +4,16 @@
 //! local. Aucune publication, aucun moteur de sessions, aucun pcap qui sort.
 //!
 //! `oiran-probe --source DIR --spool DIR --probe-id ID --key FICHIER
-//!  [--max-segment-bytes N] [--once]`
+//!  [--max-segment-bytes N] [--once] [--check]`
+//!
+//! 0.9.15 (Analyzer 2.67.32, lot 6b) — chaque option a sa variable
+//! d'environnement (`OIRAN_PROBE_SOURCE`, `OIRAN_PROBE_SPOOL`,
+//! `OIRAN_PROBE_ID`, `OIRAN_PROBE_KEY_FILE`, `OIRAN_PROBE_MAX_SEGMENT_BYTES`),
+//! que l'unité systemd lit dans son `EnvironmentFile` ; l'option l'emporte.
+//! `--check` valide la configuration et la clé (présente, 0600, 32 octets)
+//! SANS démarrer ni rien écrire, rend un rapport JSON et le code 0 ou 1. La
+//! clé du déploiement n'est JAMAIS générée par la sonde : absente, la sonde
+//! refuse de démarrer (lot 4 : une clé par déploiement, remise par le central).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -21,12 +30,21 @@ struct Arguments {
     key: PathBuf,
     max_segment_bytes: u64,
     once: bool,
+    check: bool,
 }
 
 fn parse() -> Result<Arguments, String> {
+    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    let mut source = env("OIRAN_PROBE_SOURCE").map(PathBuf::from);
+    let mut spool = env("OIRAN_PROBE_SPOOL").map(PathBuf::from);
+    let mut probe_id = env("OIRAN_PROBE_ID");
+    let mut key = env("OIRAN_PROBE_KEY_FILE").map(PathBuf::from);
+    let mut max_segment_bytes = match env("OIRAN_PROBE_MAX_SEGMENT_BYTES") {
+        Some(text) => text.parse().map_err(|_| "OIRAN_PROBE_MAX_SEGMENT_BYTES: integer")?,
+        None => 64 * 1024 * 1024u64,
+    };
+    let (mut once, mut check) = (false, false);
     let mut args = std::env::args().skip(1);
-    let (mut source, mut spool, mut probe_id, mut key) = (None, None, None, None);
-    let (mut max_segment_bytes, mut once) = (64 * 1024 * 1024u64, false);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag}: value expected"));
         match flag.as_str() {
@@ -36,17 +54,71 @@ fn parse() -> Result<Arguments, String> {
             "--key" => key = Some(PathBuf::from(value()?)),
             "--max-segment-bytes" => max_segment_bytes = value()?.parse().map_err(|_| "--max-segment-bytes: integer")?,
             "--once" => once = true,
+            "--check" => check = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
     Ok(Arguments {
-        source: source.ok_or("--source required")?,
-        spool: spool.ok_or("--spool required")?,
-        probe_id: probe_id.ok_or("--probe-id required")?,
-        key: key.ok_or("--key required")?,
+        source: source.ok_or("--source / OIRAN_PROBE_SOURCE required")?,
+        spool: spool.ok_or("--spool / OIRAN_PROBE_SPOOL required")?,
+        probe_id: probe_id.ok_or("--probe-id / OIRAN_PROBE_ID required")?,
+        key: key.ok_or("--key / OIRAN_PROBE_KEY_FILE required")?,
         max_segment_bytes,
         once,
+        check,
     })
+}
+
+/// Nom de sonde admis : `[a-z0-9-]`, 3 à 48 caractères (règle du registre de
+/// sondes de l'Analyzer), sans espace ni chemin.
+fn probe_id_is_valid(probe_id: &str) -> bool {
+    (3..=48).contains(&probe_id.len()) && probe_id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// La clé du déploiement : présente, fichier régulier, 0600 (aucun droit de
+/// groupe ni d'autres), 32 octets. Ne lit pas son contenu au-delà de sa
+/// taille ; ne le journalise jamais.
+fn key_problem(path: &Path) -> Option<&'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(metadata) = std::fs::symlink_metadata(path) else { return Some("KEY_MISSING") };
+    if !metadata.is_file() {
+        return Some("KEY_NOT_A_FILE");
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Some("KEY_PERMISSIONS_NOT_0600");
+    }
+    if metadata.len() != 32 {
+        return Some("KEY_LENGTH_NOT_32");
+    }
+    None
+}
+
+/// `--check` : rien n'est créé ni écrit. Rend la liste des problèmes.
+fn check(arguments: &Arguments) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !probe_id_is_valid(&arguments.probe_id) {
+        problems.push("PROBE_ID_INVALID".to_owned());
+    }
+    match std::fs::read_dir(&arguments.source) {
+        Ok(_) => {
+            if ring_files(&arguments.source).is_err() {
+                problems.push("SOURCE_UNREADABLE".to_owned());
+            }
+        }
+        Err(_) => problems.push("SOURCE_MISSING".to_owned()),
+    }
+    let spool_parent = if arguments.spool.exists() { Some(arguments.spool.as_path()) } else { arguments.spool.parent() };
+    match spool_parent.map(std::fs::metadata) {
+        Some(Ok(metadata)) if metadata.is_dir() && !metadata.permissions().readonly() => {}
+        _ => problems.push("SPOOL_NOT_WRITABLE".to_owned()),
+    }
+    if arguments.max_segment_bytes == 0 {
+        problems.push("MAX_SEGMENT_BYTES_ZERO".to_owned());
+    }
+    if let Some(problem) = key_problem(&arguments.key) {
+        problems.push(problem.to_owned());
+    }
+    problems
 }
 
 /// Segments déjà versés au spool (noms de fichiers), persistés.
@@ -89,7 +161,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // La clé du déploiement (0600, refusée sinon) ; jamais journalisée.
+    if arguments.check {
+        let problems = check(&arguments);
+        println!("{}", serde_json::json!({"check": if problems.is_empty() { "ok" } else { "failed" }, "probe_id": arguments.probe_id, "problems": problems}));
+        return if problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    // La clé du déploiement : jamais générée par la sonde ; absente, ouverte
+    // ou de mauvaise taille, la sonde refuse de démarrer. Jamais journalisée.
+    if let Some(problem) = key_problem(&arguments.key) {
+        eprintln!("oiran-probe: key: {problem}");
+        return ExitCode::FAILURE;
+    }
     let key = match PseudonymKey::load_or_generate(&arguments.key) {
         Ok(key) => key,
         Err(code) => {

@@ -1,0 +1,47 @@
+# 2.67.32 (lot 6b, cœur OIRAN-POLARIS #14 7646818032) — sonde autonome
+# `oiran-probe` : unité générique. Aucun UID, aucun nom de sonde, aucune
+# adresse ni chemin propre à un lab : tout vient de l'EnvironmentFile
+# (modèle : oiran-probe.env.example). `--check` valide la configuration et la
+# clé du déploiement avant chaque démarrage. Aucune capacité : la sonde lit un
+# anneau dumpcap local et écrit son spool, rien d'autre.
+[Unit]
+Description=OIRAN standalone probe (decode to local spool)
+After=network.target
+
+[Service]
+Type=simple
+User=oiran-probe
+Group=oiran-probe
+EnvironmentFile=/etc/oiran/probe.env
+ExecStartPre=/opt/oiran/bin/oiran-probe --check
+ExecStart=/opt/oiran/bin/oiran-probe
+Restart=on-failure
+RestartSec=5
+StateDirectory=oiran-probe
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=true
+AmbientCapabilities=
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+ReadWritePaths=/var/lib/oiran-probe
+MemoryMax=1G
+CPUQuota=100%
+
+[Install]
+WantedBy=multi-user.target

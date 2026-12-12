@@ -75,3 +75,84 @@ fn oiran_probe_spools_a_dumpcap_ring_once_6a() {
     assert!(!refused.status.success(), "a 0644 key is refused");
     let _ = fs::remove_dir_all(root);
 }
+
+/// 2.67.32 (lot 6b) — `--check` valide sans rien écrire ni démarrer : rapport
+/// `ok` sur une configuration complète (lue dans l'environnement), et les
+/// problèmes nommés sinon ; une clé absente n'est JAMAIS générée (ni par
+/// `--check`, ni au démarrage).
+#[test]
+fn oiran_probe_check_validates_configuration_and_key_6b() {
+    let root = temporary("check");
+    let (source, spool) = (root.join("ring"), root.join("spool"));
+    fs::create_dir_all(&source).unwrap();
+    let key = root.join("deployment.key");
+    let check = |envs: &[(&str, &str)], args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oiran-probe"));
+        command.env_clear().env("PATH", std::env::var("PATH").unwrap_or_default());
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        command.args(args).output().unwrap()
+    };
+    let base = [
+        ("OIRAN_PROBE_SOURCE", source.to_str().unwrap()),
+        ("OIRAN_PROBE_SPOOL", spool.to_str().unwrap()),
+        ("OIRAN_PROBE_ID", "probe-env"),
+        ("OIRAN_PROBE_KEY_FILE", key.to_str().unwrap()),
+    ];
+    // Clé absente : refusée, et jamais créée.
+    let missing = check(&base, &["--check"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stdout).contains("KEY_MISSING"));
+    let started = check(&base, &["--once"]);
+    assert!(!started.status.success(), "no key: the probe does not start");
+    assert!(!key.exists(), "the probe never generates the deployment key");
+    assert!(!spool.exists(), "nothing written");
+    fs::write(&key, [0x42u8; 32]).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let ok = check(&base, &["--check"]);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stdout));
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("\"check\":\"ok\""));
+    assert!(!spool.exists(), "--check writes nothing");
+    for (problem, envs) in [
+        ("PROBE_ID_INVALID", vec![("OIRAN_PROBE_ID", "Probe_1")]),
+        ("SOURCE_MISSING", vec![("OIRAN_PROBE_SOURCE", "/nonexistent-oiran-ring")]),
+    ] {
+        let mut all: Vec<(&str, &str)> = base.iter().filter(|(name, _)| envs.iter().all(|(other, _)| other != name)).copied().collect();
+        all.extend(envs);
+        let output = check(&all, &["--check"]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(problem), "{problem}");
+    }
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(String::from_utf8_lossy(&check(&base, &["--check"]).stdout).contains("KEY_PERMISSIONS_NOT_0600"));
+    let _ = fs::remove_dir_all(root);
+}
+
+/// 2.67.32 (lot 6b) — l'unité systemd est générique : aucun UID numérique,
+/// aucun nom de sonde, aucune adresse IP ; configuration par
+/// `EnvironmentFile`, `--check` avant le démarrage, aucune capacité. Le modèle
+/// de configuration ne porte aucune valeur réelle.
+#[test]
+fn the_probe_unit_is_generic_6b() {
+    let deployment = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("deployment");
+    let unit = fs::read_to_string(deployment.join("oiran-probe.service")).unwrap();
+    let settings: Vec<&str> = unit.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
+    let value = |key: &str| settings.iter().find_map(|line| line.strip_prefix(&format!("{key}="))).map(str::trim);
+    assert_eq!(value("EnvironmentFile"), Some("/etc/oiran/probe.env"));
+    assert_eq!(value("ExecStartPre"), Some("/opt/oiran/bin/oiran-probe --check"));
+    assert_eq!(value("CapabilityBoundingSet"), Some(""));
+    assert_eq!(value("AmbientCapabilities"), Some(""));
+    for setting in &settings {
+        let digits_only = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        if let Some(user) = setting.strip_prefix("User=").or_else(|| setting.strip_prefix("Group=")) {
+            assert!(!digits_only(user.trim()), "no numeric UID/GID");
+        }
+        assert!(!setting.contains("--probe-id"), "no probe id in the unit");
+        assert!(!setting.split(|c: char| !c.is_ascii_digit() && c != '.').any(|token| token.split('.').count() == 4 && token.split('.').all(digits_only)), "no IP address");
+    }
+    let example = fs::read_to_string(deployment.join("oiran-probe.env.example")).unwrap();
+    for name in ["OIRAN_PROBE_ID", "OIRAN_PROBE_SOURCE"] {
+        assert!(example.lines().any(|line| line.starts_with(&format!("{name}=REPLACE_WITH_"))), "{name} left to fill");
+    }
+}
