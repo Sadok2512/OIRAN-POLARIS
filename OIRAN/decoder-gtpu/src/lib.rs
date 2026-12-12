@@ -747,6 +747,20 @@ mod tests {
     }
 
     /// 2.21.100 — `set_ue_ip_pools` permet à l'opérateur de surcharger les
+    /// 0.5.0 (Analyzer 2.67.28, cœur #14 7644814580) — garde du dépôt : le code
+    /// de production de `decoder-gtpu` (avant le module de tests) ne contient
+    /// plus aucun préfixe des pools UE du lab. Les préfixes cherchés sont
+    /// construits ici à partir de leurs octets, sans littéral.
+    #[test]
+    fn production_code_holds_no_lab_ue_prefix_2_67_28() {
+        let source = include_str!("lib.rs");
+        let production = &source[..source.find("#[cfg(test)]").expect("test module")];
+        for third in [45u8, 46, 47] {
+            let prefix = format!("{}.{}.", 10, third);
+            assert!(!production.contains(&prefix), "lab UE prefix in production code");
+        }
+    }
+
     /// préfixes par défaut (configuration lab).
     #[test]
     fn set_ue_ip_pools_overrides_defaults_2_21_100() {
