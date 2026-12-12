@@ -2194,6 +2194,8 @@ mod tests {
             decoder_version: "test-1".into(),
             raw_payload_reference: format!("sha256:event-{id}"),
             packet_references: vec![PacketRef {
+                rotation_index: None,
+                original_segment_name: None,
                 sctp_association: None,
                 source_file: source_file.into(),
                 packet_number: frame,

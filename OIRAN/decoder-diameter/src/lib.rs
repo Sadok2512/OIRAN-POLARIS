@@ -932,6 +932,8 @@ mod tests {
 
     fn fixtures() -> (Vec<PacketReference>, ExactTimestamp) {
         let p = vec![PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "synthetic.pcap".into(),
             sctp_association: None,
             source_sha256: Some("deadbeef".into()),

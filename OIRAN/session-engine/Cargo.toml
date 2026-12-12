@@ -1,6 +1,6 @@
 [package]
 name = "session-engine"
-version = "0.5.62"
+version = "0.5.63"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

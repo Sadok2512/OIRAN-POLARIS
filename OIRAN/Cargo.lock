@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "event-schema"
-version = "1.25.0"
+version = "1.26.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "session-engine"
-version = "0.5.62"
+version = "0.5.63"
 dependencies = [
  "event-schema",
  "libc",

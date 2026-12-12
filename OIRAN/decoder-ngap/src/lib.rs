@@ -2853,6 +2853,8 @@ mod tests {
             &[(85, 0, &[0, 3]), (38, 0, &[4, 0x7e, 0x00, 0x44, 0x6f])],
         );
         let packets = vec![PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "fixture.pcap".into(),
             sctp_association: None,
             source_sha256: Some("abc".into()),
@@ -2937,6 +2939,8 @@ mod tests {
         list.extend(item(2, &[0x7e, 0x00, 0x44, 0x16]));
         let bytes = pdu(0, 29, &[(85, 0, &[0, 3]), (74, 0, &list)]);
         let packets = vec![PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "fixture.pcap".into(),
             sctp_association: None,
             source_sha256: Some("abc".into()),
@@ -3070,6 +3074,8 @@ mod tests {
         // NGAP InitialContextSetupRequest = procedureCode 14.
         let bytes = pdu(0, 14, &[(10, 0, amf_ue), (85, 0, ran_ue), (94, 0, &security_key)]);
         let packets = vec![PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "fixture.pcap".into(),
             sctp_association: None,
             source_sha256: Some("abc".into()),

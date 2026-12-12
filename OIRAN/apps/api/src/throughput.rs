@@ -613,6 +613,8 @@ mod tests {
         second: i64,
     ) -> NormalizedEvent {
         let packet = PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "x".into(),
             sctp_association: None,
             source_sha256: None,

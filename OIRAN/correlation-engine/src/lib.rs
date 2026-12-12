@@ -1806,6 +1806,8 @@ mod tests {
             decoder_version: "1".into(),
             raw_payload_reference: "sha256:x".into(),
             packet_references: vec![session_engine::PacketRef {
+                rotation_index: None,
+                original_segment_name: None,
                 sctp_association: None,
                 source_file: "x".into(),
                 packet_number: packet,
@@ -2395,6 +2397,8 @@ mod tests {
 
         fn packet(number: u64) -> Vec<PacketReference> {
             vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "synthetic.pcap".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -3774,6 +3778,8 @@ mod tests {
                 capture_point_id: interface.into(),
                 capture_id: format!("sha256:cap-{interface}"),
                 packet_references: vec![PacketReference {
+                    rotation_index: None,
+                    original_segment_name: None,
                     source_file: format!(
                         "/var/lib/oiran/captures/continuous-lab-import/pcap/{interface}.pcap-abc.pcapng"
                     ),
@@ -4464,6 +4470,8 @@ mod tests {
             .expect("adresse d'UE du jeu dans le pool du lab");
         let pcscf = "10.77.24.20";
         let packet_refs = [event_schema::PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             // Même répertoire de capture que le PFCP : même `capture_scope`.
             source_file: carrier.packet_references[0]
                 .source_file

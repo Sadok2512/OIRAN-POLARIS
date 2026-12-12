@@ -346,6 +346,8 @@ fn seq_before(a: u32, b: u32) -> bool {
 fn packet_reference(packet: &CapturePacket) -> PacketReference {
     let sll2 = packet.metadata.sll2.as_ref();
     PacketReference {
+        rotation_index: None,
+        original_segment_name: None,
         source_file: packet.metadata.source_file.clone(),
         sctp_association: None,
         source_sha256: packet
@@ -394,6 +396,8 @@ mod tests {
                 resolution_exponent: 9,
             },
             packet: PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "fixture".into(),
                 sctp_association: None,
                 source_sha256: None,

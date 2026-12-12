@@ -674,6 +674,8 @@ mod tests {
                 association: Association::Session,
                 procedure_group: "Attach".into(),
                 packet_references: vec![PacketRef {
+                    rotation_index: None,
+                    original_segment_name: None,
                     sctp_association: None,
                     source_file: String::new(),
                     packet_number: packet,

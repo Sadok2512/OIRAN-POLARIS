@@ -382,6 +382,8 @@ mod tests {
         assert!(is_withheld_key_material("decoder-xnap", 83));
         let payload = hex(HANDOVER_REQUEST);
         let packets = vec![PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "synthetic.pcap".into(),
             sctp_association: None,
             source_sha256: None,

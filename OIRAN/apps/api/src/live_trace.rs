@@ -415,6 +415,9 @@ pub(crate) fn normalized_event_from_json(v: &Value) -> Option<event_schema::Norm
     let mut packet_references = Vec::new();
     for p in v.get("packet_references")?.as_array()? {
         packet_references.push(PacketReference {
+            // 2.67.33 (lot 6a.2) — provenance de segment, relue telle quelle.
+            rotation_index: ou(p, "rotation_index"),
+            original_segment_name: os(p, "original_segment_name"),
             source_file: s(p, "source_file")?,
             sctp_association: p.get("sctp_association")
                 .and_then(|value| serde_json::from_value(value.clone()).ok()),
@@ -5839,6 +5842,8 @@ mod tests {
             capture_point_id: "N3".into(),
             capture_id: "cap-n3".into(),
             packet_references: vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "n3.pcapng".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -6651,6 +6656,8 @@ mod tests {
             capture_point_id: interface.into(),
             capture_id: format!("cap-{interface}"),
             packet_references: vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -11259,6 +11266,8 @@ mod tests {
         }
         let base_event = |direction: Direction, packet_number: u64, seconds: i64| {
             let p = PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -11386,6 +11395,8 @@ mod tests {
             .insert("t".into(), state(u64::MAX, false, vec!["psn-prod".into()]));
 
         let packet_ref = |number: u64, original: u32| PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "n3.pcapng".into(),
             sctp_association: None,
             source_sha256: None,
@@ -11654,6 +11665,8 @@ mod tests {
             capture_point_id: "N3".into(),
             capture_id: "cap".into(),
             packet_references: vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -11790,6 +11803,8 @@ mod tests {
                 capture_point_id: "N3".into(),
                 capture_id: "cap".into(),
                 packet_references: vec![PacketReference {
+                    rotation_index: None,
+                    original_segment_name: None,
                     source_file: "x".into(),
                     sctp_association: None,
                     source_sha256: None,
@@ -11963,6 +11978,8 @@ mod tests {
                 capture_point_id: interface.into(),
                 capture_id: "c".into(),
                 packet_references: vec![PacketReference {
+                    rotation_index: None,
+                    original_segment_name: None,
                     source_file: "x".into(),
                     sctp_association: None,
                     source_sha256: None,
@@ -12158,6 +12175,8 @@ mod tests {
                 capture_point_id: interface.into(),
                 capture_id: "c".into(),
                 packet_references: vec![PacketReference {
+                    rotation_index: None,
+                    original_segment_name: None,
                     source_file: "x".into(),
                     sctp_association: None,
                     source_sha256: None,
@@ -12428,6 +12447,8 @@ mod tests {
             capture_point_id: "N2".into(),
             capture_id: "c".into(),
             packet_references: vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -12576,6 +12597,8 @@ mod tests {
             capture_point_id: "N2".into(),
             capture_id: "c".into(),
             packet_references: vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -12753,6 +12776,8 @@ mod tests {
             capture_point_id: "N4".into(),
             capture_id: "c".into(),
             packet_references: vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -12876,6 +12901,8 @@ mod tests {
                 capture_point_id: "N2".into(),
                 capture_id: "c".into(),
                 packet_references: vec![PacketReference {
+                    rotation_index: None,
+                    original_segment_name: None,
                     source_file: "x".into(),
                     sctp_association: None,
                     source_sha256: None,

@@ -91,6 +91,10 @@ pub fn decode_segment_stamped(
                     provenance.original_segment_name = Some(name.to_owned());
                     provenance.rotation_index = Some(rotation);
                 }
+                // 0.9.16 (lot 6a.2) — et pour TOUS les events : le central
+                // applique l'ordre d'anneau aux events reçus de la sonde.
+                packet.original_segment_name = Some(name.to_owned());
+                packet.rotation_index = Some(rotation);
             }
         }
         let event = match keepalive.observe(event)? {

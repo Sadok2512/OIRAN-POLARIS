@@ -1090,6 +1090,8 @@ pub(crate) mod tests {
 
     fn packet_reference(packet_number: u64) -> PacketReference {
         PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "n6-fixture.pcapng".into(),
             sctp_association: None,
             source_sha256: None,

@@ -1370,6 +1370,8 @@ mod tests {
             capture_point_id: "N2".into(),
             capture_id: "sha256:x".into(),
             packet_references: vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x".into(),
                 sctp_association: None,
                 source_sha256: None,

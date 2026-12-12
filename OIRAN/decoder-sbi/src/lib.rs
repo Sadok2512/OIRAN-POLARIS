@@ -2168,6 +2168,8 @@ mod tests {
     }
     fn packet(number: u64) -> PacketReference {
         PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "fixture.pcap".into(),
             sctp_association: None,
             source_sha256: None,
@@ -4053,6 +4055,8 @@ mod tests {
                 capture_point_id: "SBI".into(),
                 capture_id: capture_id.into(),
                 packet_references: vec![PacketReference {
+                    rotation_index: None,
+                    original_segment_name: None,
                     source_file: "stub.pcapng".into(),
                     sctp_association: None,
                     source_sha256: None,
@@ -4168,6 +4172,8 @@ mod tests {
         use event_schema::PacketReference;
         fn pr(packet_number: u64) -> PacketReference {
             PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "stub.pcap".into(),
                 sctp_association: None,
                 source_sha256: None,

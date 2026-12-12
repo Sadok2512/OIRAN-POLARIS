@@ -29,6 +29,8 @@ fn synthetic_lte_decoders_preserve_planes_direction_and_privacy() {
         assert!(!serialized.contains(forbidden));
     }
     let packet = PacketReference {
+        rotation_index: None,
+        original_segment_name: None,
         source_file: "synthetic-offline.pcap".into(),
         sctp_association: None,
         source_sha256: Some("0".repeat(64)),

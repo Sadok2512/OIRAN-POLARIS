@@ -354,6 +354,8 @@ fn association_key(a: &str, ap: u16, b: &str, bp: u16) -> String {
 fn packet_ref(p: &CapturePacket) -> PacketReference {
     let sll2 = p.metadata.sll2.as_ref();
     PacketReference {
+        rotation_index: None,
+        original_segment_name: None,
         source_file: p.metadata.source_file.clone(),
         sctp_association: None,
         source_sha256: p

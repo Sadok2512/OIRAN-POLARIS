@@ -25875,6 +25875,8 @@ Content-Length: 0\r\n\
             capture_point_id: interface.into(),
             capture_id: capture_id.into(),
             packet_references: vec![event_schema::PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x.pcapng".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -29829,7 +29831,20 @@ Content-Length: 0\r\n\
         gap.seq = 3;
         let mut decoder = crate::probe::ProbeDecoder::default();
         let _ = collect(&mut decoder, &files[0]);
-        assert_eq!(collect(&mut decoder, &gap), probe_lines(&files[1].path, None), "a non-contiguous segment starts from a fresh table");
+        // Référence à table neuve, avec la même provenance de segment que le
+        // décodeur pose (2.67.33 : sur tous les events).
+        let gap_name = gap.path.file_name().unwrap().to_string_lossy().into_owned();
+        let fresh = {
+            let segment = crate::probe::ProbeSegment { path: &gap.path, interface: "SBI", endpoints: &endpoints, probe_id: "probe-sbi", stable_source_file: &gap_name, original_segment: Some((&gap_name, 3)) };
+            let mut lines = Vec::new();
+            crate::probe::decode_segment_lines_with_carry(&segment, &key, None, |line| {
+                lines.push(line);
+                Ok(())
+            })
+            .unwrap();
+            lines
+        };
+        assert_eq!(collect(&mut decoder, &gap), fresh, "a non-contiguous segment starts from a fresh table");
         let _ = fs::remove_dir_all(root);
     }
 

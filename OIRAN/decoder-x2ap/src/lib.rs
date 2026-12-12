@@ -775,6 +775,8 @@ mod tests {
         assert!(is_withheld_key_material("decoder-x2ap", 203));
         let payload = hex("001b006f000007006f0002000300f80005000000000000cb0020000000000000000000000000000000000000000000000000000000000000000000cc000a1805f5e1006002faf08000cd00150000d100100a004000092003e0c000020a0102030400ce00020100011700080000f11000001010");
         let packets = vec![PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "synthetic.pcap".into(),
             sctp_association: None,
             source_sha256: None,
@@ -949,6 +951,8 @@ mod tests {
         assert!(is_withheld_key_material("decoder-x2ap", 14));
         let payload = hex("0000008081000006000a00020007000540020000000b00080000f11000002010001700070000f110800101000e0047021388000000000000000000000000000000000000000000000000000000000000000000000000002305f5e1006002faf080000004400e0500092003e0c0000201000012340100000f400c000000f1100000101080000a");
         let packets = vec![PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "synthetic.pcap".into(),
             sctp_association: None,
             source_sha256: None,

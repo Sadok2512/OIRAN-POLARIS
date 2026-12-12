@@ -143,6 +143,13 @@ pub struct PacketReference {
     pub sll2_address: Option<String>,
     pub captured_length: u32,
     pub original_length: u32,
+    /// 1.26.0 (oiran-api 2.67.33, lot 6a.2, cœur OIRAN-POLARIS #14
+    /// 7647296075) — segment dumpcap d'origine du paquet et son rang dans
+    /// l'anneau, posés par le décodage d'un segment (sonde et publication
+    /// continue) pour TOUS les events, pas seulement SCTP : le central peut
+    /// appliquer l'ordre d'anneau (lot 5) aux events reçus.
+    pub original_segment_name: Option<String>,
+    pub rotation_index: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -650,6 +657,13 @@ fn packet_reference_json(p: &PacketReference) -> String {
     }
     if let Some(s) = p.sll2_address.as_deref() {
         parts.push(format!("\"sll2_address\":\"{}\"", escape(s)));
+    }
+    // 1.26.0 (lot 6a.2) — provenance de segment, tous protocoles.
+    if let Some(name) = p.original_segment_name.as_deref() {
+        parts.push(format!("\"original_segment_name\":\"{}\"", escape(name)));
+    }
+    if let Some(index) = p.rotation_index {
+        parts.push(format!("\"rotation_index\":{index}"));
     }
     if let Some(sctp) = &p.sctp_association {
         let mut association = format!(
@@ -1645,6 +1659,8 @@ mod tests {
             capture_point_id: "n2-bridge".into(),
             capture_id: "sha256:abc".into(),
             packet_references: vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x.pcapng".into(),
                 sctp_association: None,
                 source_sha256: Some("abc".into()),
@@ -1745,6 +1761,8 @@ mod tests {
             capture_point_id: "n2-bridge".into(),
             capture_id: "sha256:cap".into(),
             packet_references: vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x.pcapng".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -1863,6 +1881,8 @@ mod tests {
         // sauf name/length/status. Mesure la taille produite par
         // `to_json` vs un modèle fidèle de la forme pré-1.5.1 (nulls émis).
         let ref_template = PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "/captures/5g-session-abcdef/pcap/sbi/sbi.pcapng-00001.pcapng".into(),
             sctp_association: None,
             source_sha256: None,

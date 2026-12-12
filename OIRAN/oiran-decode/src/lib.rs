@@ -2154,6 +2154,8 @@ fn register_sdp_flows_from_sip(
 fn packet_reference(packet: &CapturePacket) -> PacketReference {
     let sll2 = packet.metadata.sll2.as_ref();
     PacketReference {
+        rotation_index: None,
+        original_segment_name: None,
         source_file: packet.metadata.source_file.clone(),
         sctp_association: None,
         source_sha256: packet
@@ -3408,6 +3410,8 @@ Content-Length: 0\r\n\
                 resolution_exponent: 9,
             };
             let packet = event_schema::PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "synthetic-s6a.pcap".into(),
                 sctp_association: None,
                 source_sha256: Some("0".repeat(64)),
@@ -3504,6 +3508,8 @@ Content-Length: 0\r\n\
         }
         fn packet(number: u64, length: usize) -> event_schema::PacketReference {
             event_schema::PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "synthetic-s6a.pcap".into(),
                 sctp_association: None,
                 source_sha256: Some("0".repeat(64)),
@@ -3822,6 +3828,8 @@ Content-Length: 0\r\n\
             capture_point_id: "cp".into(),
             capture_id: capture_id.into(),
             packet_references: vec![PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "capture.pcap".into(),
                 sctp_association: None,
                 source_sha256: None,
@@ -4235,6 +4243,8 @@ Content-Length: 0\r\n\
         // depuis `N6` ou `IMS` en 2.21.107).
         let n6_raw = format!("sha256:{}", sha256_hex(sip_bytes));
         let n6_refs = [PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "N6.pcap-synthetic".into(),
             sctp_association: None,
             source_sha256: None,

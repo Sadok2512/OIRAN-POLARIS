@@ -25,6 +25,12 @@ pub struct PacketRef {
     pub interface_id: u32,
     pub captured_length: u32,
     pub original_length: u32,
+    /// 0.5.63 (Analyzer 2.67.33, lot 6a.2) — provenance de segment du paquet,
+    /// tous protocoles (voir `event_schema::PacketReference`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_segment_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_index: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3260,9 +3266,17 @@ pub fn same_order_scope(a: &EventRecord, b: &EventRecord) -> bool {
 /// `(iface, run, seq)` lus dans `original_segment_name`, seulement si le
 /// `rotation_index` posé à l'import est égal au `seq` du nom.
 pub fn ring_position(event: &EventRecord) -> Option<(&str, &str, u64)> {
-    let association = event.packet_references.first()?.sctp_association.as_ref()?;
-    let (ring, run, seq) = parse_ring_segment_name(association.original_segment_name.as_deref()?)?;
-    (association.rotation_index == Some(seq)).then_some((ring, run, seq))
+    let packet = event.packet_references.first()?;
+    // 0.5.63 (lot 6a.2) — la provenance SCTP d'abord ; sinon celle du paquet,
+    // posée pour tous les protocoles par le décodage d'un segment.
+    let (name, rotation) = match packet.sctp_association.as_ref() {
+        Some(association) if association.original_segment_name.is_some() => {
+            (association.original_segment_name.as_deref()?, association.rotation_index)
+        }
+        _ => (packet.original_segment_name.as_deref()?, packet.rotation_index),
+    };
+    let (ring, run, seq) = parse_ring_segment_name(name)?;
+    (rotation == Some(seq)).then_some((ring, run, seq))
 }
 
 /// 0.5.60 — `{iface}_{YYYYMMDDTHHMMSSZ}_{NNNNN}_{YYYYMMDDHHMMSS}.pcapng`
@@ -5561,6 +5575,44 @@ mod tests {
             .map(|(a, b)| ((*a).into(), (*b).into()))
             .collect();
         e
+    }
+
+    /// 0.5.63 (Analyzer 2.67.33, lot 6a.2, cœur OIRAN-POLARIS #14 7647296075)
+    /// — MESURE déclarée : la provenance de segment posée sur TOUS les events
+    /// étend la portée d'anneau aux interfaces non SCTP. Une session PFCP à
+    /// cheval sur deux fichiers tournés d'une même sonde (l'empreinte du
+    /// fichier de la réponse rangée AVANT celle de la requête) : sans
+    /// provenance, l'ordre suit les empreintes et la session commence par la
+    /// réponse ; avec la provenance, elle commence par la requête (ordre
+    /// d'anneau), et son ID — qui lit l'heure du premier event — change.
+    #[test]
+    fn segment_provenance_orders_non_sctp_events_by_their_ring_0_5_63() {
+        let pfcp = |id: &str, name: &str, packet: u64, seconds: i128, capture: &str, segment: Option<(&str, u64)>| {
+            let mut event = event(id, "PFCP", name, &[("seid", "0x0000000000000001"), ("pfcp_sequence", "7")], packet);
+            event.interface = "N4".into();
+            event.probe_id = Some("probe-1".into());
+            event.capture_id = capture.into();
+            event.timestamp_ns = seconds * 1_000_000_000;
+            if let Some((name, rotation)) = segment {
+                event.packet_references[0].original_segment_name = Some(name.into());
+                event.packet_references[0].rotation_index = Some(rotation);
+            }
+            event
+        };
+        let (first, second) = ("n4_20261212T000000Z_00001_20261212000000.pcapng", "n4_20261212T000000Z_00002_20261212000500.pcapng");
+        let run = |with_provenance: bool| {
+            let mut events = vec![
+                pfcp("req", "PFCP Session Establishment Request", 9, 100, "sha256:bbbb", with_provenance.then_some((first, 1))),
+                pfcp("resp", "PFCP Session Establishment Response", 1, 101, "sha256:aaaa", with_provenance.then_some((second, 2))),
+            ];
+            let discovery = discover_sessions(&mut events);
+            assert_eq!(discovery.pfcp_sessions.len(), 1);
+            discovery.pfcp_sessions[0].clone()
+        };
+        let (hash_order, ring_order) = (run(false), run(true));
+        assert_eq!(hash_order.event_ids.first().map(String::as_str), Some("resp"), "without provenance: digest order");
+        assert_eq!(ring_order.event_ids.first().map(String::as_str), Some("req"), "with provenance: ring order");
+        assert_ne!(hash_order.pfcp_session_id, ring_order.pfcp_session_id, "the PFCP session id follows the first event");
     }
 
     /// 0.5.60 (Analyzer 2.67.22, lot B5-seq, cœur OIRAN-POLARIS #14

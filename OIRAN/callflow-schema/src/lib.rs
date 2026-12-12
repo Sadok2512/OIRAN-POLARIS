@@ -1009,6 +1009,8 @@ mod tests {
             decoder_version: "test".into(),
             raw_payload_reference: "sha256:synthetic".into(),
             packet_references: vec![PacketRef {
+                rotation_index: None,
+                original_segment_name: None,
                 sctp_association: None,
                 source_file: "synthetic.json".into(),
                 packet_number: timestamp as u64,

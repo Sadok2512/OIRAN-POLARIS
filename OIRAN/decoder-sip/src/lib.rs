@@ -766,6 +766,8 @@ mod tests {
         DecoderInput {
             capture_id: "sha256:test",
             packet_references: Box::leak(Box::new([PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "x.pcapng".into(),
                 sctp_association: None,
                 source_sha256: None,

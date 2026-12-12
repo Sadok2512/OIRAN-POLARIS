@@ -16457,6 +16457,8 @@ mod sbi_identity_wiring_tests {
             ]),
         );
         ev.packet_references = vec![session_engine::PacketRef {
+            rotation_index: None,
+            original_segment_name: None,
             sctp_association: None,
             source_file: "x".into(),
             packet_number: 42,

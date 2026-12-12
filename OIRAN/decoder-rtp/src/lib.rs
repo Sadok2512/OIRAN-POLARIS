@@ -972,6 +972,8 @@ mod tests {
 
     fn pr(pn: u64) -> PacketReference {
         PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "x.pcapng".into(),
             sctp_association: None,
             source_sha256: None,

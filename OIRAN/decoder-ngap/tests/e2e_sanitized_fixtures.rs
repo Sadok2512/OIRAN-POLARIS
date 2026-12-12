@@ -38,6 +38,8 @@ fn sanitized_e2e_frames_preserve_decoder_status_without_subscriber_material() {
         assert!(!fixture.expected_reason.is_empty());
         let payload = bytes(&fixture.ngap_hex);
         let packets = vec![PacketReference {
+            rotation_index: None,
+            original_segment_name: None,
             source_file: "sanitized-fixture".into(),
             sctp_association: None,
             source_sha256: None,

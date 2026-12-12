@@ -141,6 +141,8 @@ mod tests {
                 resolution_exponent: 9,
             };
             let reference = PacketReference {
+                rotation_index: None,
+                original_segment_name: None,
                 source_file: "epoch.pcapng".into(),
                 source_sha256: None,
                 sctp_association: None,
