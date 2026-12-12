@@ -613,7 +613,10 @@ where
         if event.pseudonym_key_id.is_none() {
             event.pseudonym_key_id = key_id.clone();
         }
-        if !probe_id.is_empty() {
+        if !probe_id.is_empty() && event.probe_id.is_empty() {
+            // La sonde est aussi posée sur l'event (la même que le tampon de
+            // sérialisation) : un ID recalculé plus tard reste porté par elle.
+            event.probe_id = probe_id.clone();
             event.event_id = event_schema::probe_scoped_event_id(&event.event_id, &probe_id);
             if let Some(parent) = event.parent_event_id.as_mut() {
                 *parent = event_schema::probe_scoped_event_id(parent, &probe_id);
@@ -2775,6 +2778,12 @@ Content-Length: 0\r\n\
             if let Some(parent) = &event.parent_event_id {
                 assert!(ids_a.contains(parent.as_str()), "the NAS child keeps its parent");
             }
+            // Un ID recalculé plus tard (agrégateurs, publication continue :
+            // `assign_deterministic_id`) reste porté par la sonde.
+            assert_eq!(event.probe_id, "probe-a");
+            let mut recomputed = event.clone();
+            recomputed.assign_deterministic_id();
+            assert_eq!(recomputed.event_id, event.event_id, "a recomputed id keeps its probe scope");
         }
     }
 

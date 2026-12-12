@@ -29727,7 +29727,8 @@ Content-Length: 0\r\n\
         let mut aggregator = crate::n3_aggregate::N3FlowAggregator::default();
         decode_capture_streaming(
             &DecodeConfig {
-                probe_id: String::new(),
+                // 2.67.30 (lot B5-id) — « même sonde » : celle du tampon.
+                probe_id: stamp.probe_id.clone().unwrap_or_default(),
                 input: pcap.clone(),
                 capture_id,
                 interface: "N3".into(),

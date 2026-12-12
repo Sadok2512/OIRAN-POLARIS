@@ -428,6 +428,14 @@ impl NormalizedEvent {
             );
         }
         self.event_id = format!("evt-{:016x}", stable_hash(material.as_bytes()));
+        // 1.25.0 (oiran-api 2.67.30, lot B5-id) — un event dont la sonde est
+        // connue (`probe_id` posé par `oiran-decode::keyed_sink`) garde un ID
+        // porté par sa sonde, même quand il est recalculé plus tard
+        // (agrégateurs, publication continue). Les décodeurs laissent
+        // `probe_id` vide : leurs ID ne changent pas.
+        if !self.probe_id.is_empty() {
+            self.event_id = probe_scoped_event_id(&self.event_id, &self.probe_id);
+        }
     }
 
     /// 1.6.0 (POLARIS 2.21.91, défaut #9 7033006772 + raffinement #9

@@ -79,6 +79,7 @@ fn write_pcap(name: &str, synth: &mut Synthesizer, steps: &[(ConnTuple, SslOp, &
 
 fn decode(path: &std::path::Path) -> oiran_decode::DecodeOutput {
     oiran_decode::decode_capture(&oiran_decode::DecodeConfig {
+        probe_id: String::new(),
         input: path.to_path_buf(),
         capture_id: format!("sha256:{}", "0".repeat(64)),
         interface: "SBI".into(),
