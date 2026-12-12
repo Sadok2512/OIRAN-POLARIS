@@ -519,6 +519,43 @@ pub fn session_time_bounds(events: &[CallFlowEvent]) -> Option<(String, String)>
 }
 
 pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdge>) -> CallFlow {
+    build_callflow_from(
+        reconstruction.events.iter(),
+        reconstruction.events.len(),
+        &reconstruction.association,
+        &reconstruction.session_id,
+        reconstruction.duplicate_event_ids.len(),
+        edges,
+    )
+}
+
+/// callflow-schema 1.8.0 (Analyzer 2.67.48, cœur OIRAN-POLARIS #14
+/// 7658739155) — même call flow que `build_callflow`, à l'octet, en
+/// CONSOMMANT la reconstruction : chaque event est relâché dès que son
+/// `CallFlowEvent` est construit, au lieu de garder les deux copies de toute
+/// la session jusqu'à la fin (mesure : environ 30 Ko par event d'une session
+/// géante en phase 10).
+pub fn build_callflow_owned(mut reconstruction: Reconstruction, edges: Vec<CorrelationEdge>) -> CallFlow {
+    let events = std::mem::take(&mut reconstruction.events);
+    let count = events.len();
+    build_callflow_from(
+        events.into_iter(),
+        count,
+        &reconstruction.association,
+        &reconstruction.session_id,
+        reconstruction.duplicate_event_ids.len(),
+        edges,
+    )
+}
+
+fn build_callflow_from<E: std::borrow::Borrow<EventRecord>>(
+    source: impl Iterator<Item = E>,
+    source_events: usize,
+    association_of: &BTreeMap<String, Association>,
+    session_id: &str,
+    duplicate_events: usize,
+    edges: Vec<CorrelationEdge>,
+) -> CallFlow {
     let mut participants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut interfaces = BTreeSet::new();
     let mut captures = BTreeSet::new();
@@ -528,7 +565,8 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
     let mut events = Vec::new();
     let mut session_start = None;
     let mut session_end = None;
-    for event in &reconstruction.events {
+    for event in source {
+        let event: &EventRecord = event.borrow();
         participants
             .entry(event.source_participant.clone())
             .or_default()
@@ -551,8 +589,7 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
                 .filter(|ie| ie.get("status").and_then(Value::as_str) != Some("DECODED"))
                 .count();
         }
-        let association = reconstruction
-            .association
+        let association = association_of
             .get(&event.event_id)
             .copied()
             .unwrap_or(Association::Unmatched);
@@ -604,18 +641,15 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
             timestamp_source: event.timestamp_source.clone(),
         });
     }
-    let session_events = reconstruction
-        .association
+    let session_events = association_of
         .values()
         .filter(|x| **x == Association::Session)
         .count();
-    let background_events = reconstruction
-        .association
+    let background_events = association_of
         .values()
         .filter(|x| **x == Association::Background)
         .count();
-    let unmatched_events = reconstruction
-        .association
+    let unmatched_events = association_of
         .values()
         .filter(|x| **x == Association::Unmatched)
         .count();
@@ -689,8 +723,8 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
         })
         .collect();
     CallFlow {
-        callflow_id: format!("cf-{}", reconstruction.session_id),
-        session_id: reconstruction.session_id.clone(),
+        callflow_id: format!("cf-{session_id}"),
+        session_id: session_id.to_owned(),
         technology: "5G SA".into(),
         start_timestamp,
         end_timestamp,
@@ -704,11 +738,11 @@ pub fn build_callflow(reconstruction: &Reconstruction, edges: Vec<CorrelationEdg
         schema_version: VERSION.into(),
         capture_references: captures.into_iter().collect(),
         accounting: EventAccounting {
-            source_events: reconstruction.events.len(),
+            source_events,
             session_events,
             background_events,
             unmatched_events,
-            duplicate_events: reconstruction.duplicate_event_ids.len(),
+            duplicate_events,
             extra_events: 0,
         },
         unresolved_fields,
@@ -983,6 +1017,26 @@ fn semantic_status(name: &str, decoding: &str, information_elements: &Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 1.8.0 (Analyzer 2.67.48, cœur OIRAN-POLARIS #14 7658739155) — le call
+    /// flow construit en consommant la reconstruction est identique, à
+    /// l'octet une fois sérialisé, à celui de `build_callflow` (même code).
+    #[test]
+    fn owned_build_is_byte_identical_2_67_48() {
+        let events: Vec<EventRecord> = (0..40)
+            .map(|index| {
+                let mut event = lte_event(&format!("evt-{index:016x}"), if index % 3 == 0 { "N2" } else { "N4" }, if index % 3 == 0 { "NGAP" } else { "PFCP" }, &format!("message {index}"), 1_000 + index as i128 * 7);
+                event.information_elements = serde_json::json!([{"name": "ie", "value": index.to_string(), "status": if index % 5 == 0 { "PARTIAL" } else { "DECODED" }}]);
+                event
+            })
+            .collect();
+        let mut reconstruction = session_engine::reconstruct(events, session_engine::ReconstructionHints::default());
+        reconstruction.session_id = "5g-session-owned".into();
+        let edges = Vec::new();
+        let borrowed = serde_json::to_vec_pretty(&build_callflow(&reconstruction, edges.clone())).unwrap();
+        let owned = serde_json::to_vec_pretty(&build_callflow_owned(reconstruction, edges)).unwrap();
+        assert_eq!(owned, borrowed);
+    }
 
     fn lte_event(id: &str, interface: &str, protocol: &str, name: &str, timestamp: i128) -> EventRecord {
         EventRecord {

@@ -321,6 +321,42 @@ const SESSION_PUBLICATION_BATCH_SIZE_DEFAULT: usize = 32;
 /// only while their cardinality remains below the measured 2 GiB gate envelope.
 /// Higher-cardinality publications retain the disk-backed phase-10 path.
 const IN_MEMORY_SESSION_PUBLICATION_MAX_EVENTS: usize = 262_144;
+/// 0.9.21 (Analyzer 2.67.48, cœur OIRAN-POLARIS #14 7657590106) — budget en
+/// events d'un lot de sessions de la phase 10 : un lot s'arrête au budget (ou
+/// au nombre maximal de sessions) ; une session plus grosse que le budget passe
+/// seule. Mesure LAB1 7657658686 : 45 sessions, p50 53 events, une de 89 022.
+const SESSION_PUBLICATION_BATCH_EVENTS_DEFAULT: usize = 65_536;
+
+fn session_publication_batch_events() -> usize {
+    std::env::var("OIRAN_SESSION_PUBLICATION_BATCH_EVENTS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(SESSION_PUBLICATION_BATCH_EVENTS_DEFAULT)
+}
+
+/// 0.9.21 — découpe des sessions (tailles estimées en events, dans l'ordre)
+/// en lots consécutifs bornés à `max_sessions` sessions et `max_events` events ;
+/// une session au-delà du budget forme un lot à elle seule.
+fn session_batches(sizes: &[usize], max_sessions: usize, max_events: usize) -> Vec<std::ops::Range<usize>> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut events = 0usize;
+    for (index, &size) in sizes.iter().enumerate() {
+        let full = index > start && (index - start >= max_sessions || events.saturating_add(size) > max_events);
+        if full {
+            batches.push(start..index);
+            start = index;
+            events = 0;
+        }
+        events = events.saturating_add(size);
+    }
+    if start < sizes.len() {
+        batches.push(start..sizes.len());
+    }
+    batches
+}
+
 fn session_publication_batch_size() -> usize {
     std::env::var("OIRAN_SESSION_PUBLICATION_BATCH_SIZE")
         .ok()
@@ -9408,16 +9444,23 @@ impl CaptureManager {
         // L'étiquette (interface, protocole, message) de chaque event non
         // rattaché : la trace `PARTIAL` compte les restants par étiquette,
         // sans identifiant.
-        let unmatched_labels: BTreeMap<String, String> = events
+        // 0.9.21 (Analyzer 2.67.48) — une étiquette distincte par
+        // (interface, protocole, message), indexée : plus une chaîne par event.
+        let mut unmatched_label_names: Vec<String> = Vec::new();
+        let mut unmatched_label_index: BTreeMap<String, usize> = BTreeMap::new();
+        let unmatched_labels: BTreeMap<String, usize> = events
             .iter()
             .filter(|event| unmatched_by_discovery.contains(&event.event_id))
             .map(|event| {
-                (
-                    event.event_id.clone(),
-                    format!("{} {} {}", event.interface, event.protocol, event.message_name),
-                )
+                let label = format!("{} {} {}", event.interface, event.protocol, event.message_name);
+                let index = *unmatched_label_index.entry(label.clone()).or_insert_with(|| {
+                    unmatched_label_names.push(label);
+                    unmatched_label_names.len() - 1
+                });
+                (event.event_id.clone(), index)
             })
             .collect();
+        drop(unmatched_label_index);
         for flow in lte_flows.iter().chain(runtime_flows.iter()) {
             for event in &flow.events {
                 if unmatched_by_discovery.contains(&event.event_id) {
@@ -9592,11 +9635,22 @@ impl CaptureManager {
                 }
             }
         }
-        let pdu_sessions_len = sessions_to_build.len();
-        for (batch_idx, chunk) in sessions_to_build
-            .chunks(batch_size)
-            .enumerate()
-        {
+        // 0.9.21 (Analyzer 2.67.48) — lots bornés en events, plus seulement en
+        // nombre : la taille estimée d'une session est la somme de ses events et
+        // de ceux de son contexte UE (avant l'expansion par les arêtes).
+        let context_sizes: BTreeMap<&str, usize> = discovery
+            .ue_contexts
+            .iter()
+            .map(|context| (context.context_id.as_str(), context.event_ids.len()))
+            .collect();
+        let estimated_sizes: Vec<usize> = sessions_to_build
+            .iter()
+            .map(|(_, session, _)| session.event_ids.len() + context_sizes.get(session.ue_context_id.as_str()).copied().unwrap_or(0))
+            .collect();
+        let batches = session_batches(&estimated_sizes, batch_size, session_publication_batch_events());
+        let batches_total = batches.len();
+        for (batch_idx, range) in batches.into_iter().enumerate() {
+            let chunk = &sessions_to_build[range];
             // Préparer K SpillingEventIdSets + paramétrage par session.
             struct BatchEntry {
                 session_id: String,
@@ -9786,19 +9840,19 @@ impl CaptureManager {
                         .association
                         .insert(event.event_id.clone(), Association::Session);
                 }
-                let flow = build_callflow(&reconstruction, plan_edges);
+                // 0.9.21 (Analyzer 2.67.48, cœur 7658739155) — la
+                // reconstruction est consommée (chaque event relâché dès son
+                // `CallFlowEvent` construit), et JSON et HTML sont écrits en
+                // flux : mêmes octets qu'avant, sans les copies entières.
+                let flow = callflow_schema::build_callflow_owned(reconstruction, plan_edges);
                 let json_path = dataset_dir
                     .join("callflows")
                     .join(format!("{}.json", flow.session_id));
                 let html_path = dataset_dir
                     .join("callflows")
                     .join(format!("{}.html", flow.session_id));
-                atomic_write(
-                    &json_path,
-                    &serde_json::to_vec_pretty(&flow).map_err(|error| error.to_string())?,
-                )?;
-                let html = callflow_renderer::render(&flow).map_err(|error| error.to_string())?;
-                atomic_write(&html_path, html.as_bytes())?;
+                atomic_write_streaming(&json_path, |out| serde_json::to_writer_pretty(out, &flow).map_err(|error| error.to_string()))?;
+                atomic_write_streaming(&html_path, |out| callflow_renderer::render_to_writer(&flow, out).map_err(display_error))?;
                 session_ids.push(flow.session_id);
             }
             release_unused_heap_pages();
@@ -9807,7 +9861,7 @@ impl CaptureManager {
                 &format!(
                     "10-session-batch-{}-of-{}",
                     batch_idx + 1,
-                    pdu_sessions_len.div_ceil(batch_size)
+                    batches_total
                 ),
                 Some(indexed_events_count),
             );
@@ -10105,7 +10159,7 @@ impl CaptureManager {
                         .iter()
                         .filter(|(event_id, _)| !published_unmatched.contains(*event_id))
                         .fold(BTreeMap::<&str, usize>::new(), |mut counts, (_, label)| {
-                            *counts.entry(label.as_str()).or_default() += 1;
+                            *counts.entry(unmatched_label_names[*label].as_str()).or_default() += 1;
                             counts
                         }),
                     "unmatched_reasons": {
@@ -11040,7 +11094,18 @@ fn atomic_write_with_prev(path: &Path, bytes: &[u8]) -> Result<(), String> {
     atomic_write_inner(path, bytes, true)
 }
 
+/// 0.9.21 (Analyzer 2.67.48, cœur OIRAN-POLARIS #14 7658739155) — même
+/// écriture atomique qu'`atomic_write`, le contenu étant produit en flux par
+/// `write` (jamais tenu entier en mémoire).
+fn atomic_write_streaming(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<(), String>) -> Result<(), String> {
+    atomic_write_core(path, write, false)
+}
+
 fn atomic_write_inner(path: &Path, bytes: &[u8], snapshot_prev: bool) -> Result<(), String> {
+    atomic_write_core(path, |file: &mut dyn Write| file.write_all(bytes).map_err(display_error), snapshot_prev)
+}
+
+fn atomic_write_core(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<(), String>, snapshot_prev: bool) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("atomic output has no parent: {}", path.display()))?;
@@ -11061,13 +11126,15 @@ fn atomic_write_inner(path: &Path, bytes: &[u8], snapshot_prev: bool) -> Result<
         epoch_ms()
     ));
     let result = (|| {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary)
             .map_err(|error| format!("create {}: {error}", temporary.display()))?;
-        file.write_all(bytes).map_err(display_error)?;
-        file.flush().map_err(display_error)?;
+        let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, file);
+        write(&mut writer)?;
+        writer.flush().map_err(display_error)?;
+        let file = writer.into_inner().map_err(|error| display_error(error.into_error()))?;
         file.sync_all().map_err(display_error)?;
         drop(file);
         if snapshot_prev && path.is_file() {
@@ -29529,6 +29596,27 @@ Content-Length: 0\r\n\
     /// paquet a une provenance SCTP la garde là seulement ; un event sans SCTP
     /// la porte au niveau du paquet. `ring_position` rend la même position
     /// dans les deux cas.
+    /// 2.67.48 (cœur OIRAN-POLARIS #14 7657590106 / 7658739155) — lots de la
+    /// phase 10 bornés en sessions ET en events : une session au-delà du budget
+    /// (la session géante du lab, 89 022 events) passe seule ; l'ordre est gardé.
+    #[test]
+    fn session_batches_are_bounded_in_events_2_67_48() {
+        let mut sizes = vec![53usize; 44];
+        sizes.insert(10, 89_022);
+        let batches = session_batches(&sizes, 32, 65_536);
+        assert_eq!(batches.iter().map(|range| range.len()).sum::<usize>(), sizes.len());
+        assert!(batches.windows(2).all(|pair| pair[0].end == pair[1].start), "consecutive, in order");
+        let giant = batches.iter().find(|range| range.contains(&10)).unwrap();
+        assert_eq!(giant.len(), 1, "the giant session is alone");
+        for range in &batches {
+            assert!(range.len() <= 32);
+            let events: usize = sizes[range.clone()].iter().sum();
+            assert!(range.len() == 1 || events <= 65_536, "{range:?}: {events}");
+        }
+        assert_eq!(session_batches(&[], 32, 10), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(session_batches(&[5, 5, 5], 32, 10), vec![0..2, 2..3]);
+    }
+
     #[test]
     fn segment_provenance_is_carried_once_2_67_47() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");

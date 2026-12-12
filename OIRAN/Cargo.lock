@@ -183,7 +183,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "callflow-renderer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "callflow-schema",
  "serde_json",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "callflow-schema"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -657,7 +657,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "live-probe"
-version = "0.9.20"
+version = "0.9.21"
 dependencies = [
  "callflow-renderer",
  "callflow-schema",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.47"
+version = "2.67.48"
 dependencies = [
  "axum",
  "callflow-renderer",

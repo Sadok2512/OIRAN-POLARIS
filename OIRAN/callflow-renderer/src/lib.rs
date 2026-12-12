@@ -4,6 +4,80 @@ use callflow_schema::CallFlow;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Analyzer 2.67.48 (cœur OIRAN-POLARIS #14 7658739155) — même HTML que
+/// `render`, à l'octet, écrit en flux : le JSON compact du call flow passe
+/// par un écrivain qui applique les mêmes échappements à la volée, sans
+/// jamais tenir le document entier en mémoire.
+pub fn render_to_writer(flow: &CallFlow, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    let (head, tail) = TEMPLATE.split_once("__CALLFLOW_JSON__").expect("template placeholder");
+    out.write_all(head.as_bytes())?;
+    let mut escaping = EscapingWriter { out, pending: Vec::new() };
+    serde_json::to_writer(&mut escaping, flow).map_err(std::io::Error::other)?;
+    escaping.finish()?;
+    out.write_all(tail.as_bytes())
+}
+
+/// Échappe `&`, `<`, `>`, U+2028 et U+2029 comme `render` ; une séquence
+/// UTF-8 de U+2028/U+2029 coupée entre deux écritures est reconstituée.
+struct EscapingWriter<'a> {
+    out: &'a mut dyn std::io::Write,
+    pending: Vec<u8>,
+}
+
+impl EscapingWriter<'_> {
+    fn finish(&mut self) -> std::io::Result<()> {
+        let pending = std::mem::take(&mut self.pending);
+        self.out.write_all(&pending)
+    }
+}
+
+impl std::io::Write for EscapingWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut plain_start = 0;
+        let mut index = 0;
+        while index < bytes.len() {
+            if !self.pending.is_empty() {
+                // Séquence E2 80 xx en cours.
+                self.pending.push(bytes[index]);
+                index += 1;
+                plain_start = index;
+                match self.pending.as_slice() {
+                    [0xE2] | [0xE2, 0x80] => {}
+                    [0xE2, 0x80, 0xA8] => { self.out.write_all(b"\\u2028")?; self.pending.clear(); }
+                    [0xE2, 0x80, 0xA9] => { self.out.write_all(b"\\u2029")?; self.pending.clear(); }
+                    _ => { let pending = std::mem::take(&mut self.pending); self.out.write_all(&pending)?; }
+                }
+                continue;
+            }
+            let replacement: Option<&[u8]> = match bytes[index] {
+                b'&' => Some(b"\\u0026"),
+                b'<' => Some(b"\\u003c"),
+                b'>' => Some(b"\\u003e"),
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                self.out.write_all(&bytes[plain_start..index])?;
+                self.out.write_all(replacement)?;
+                index += 1;
+                plain_start = index;
+            } else if bytes[index] == 0xE2 {
+                self.out.write_all(&bytes[plain_start..index])?;
+                self.pending.push(0xE2);
+                index += 1;
+                plain_start = index;
+            } else {
+                index += 1;
+            }
+        }
+        self.out.write_all(&bytes[plain_start..])?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 pub fn render(flow: &CallFlow) -> Result<String, serde_json::Error> {
     let json = serde_json::to_string(flow)?;
     let safe_json = json
@@ -85,6 +159,32 @@ mod tests {
         assert!(!html.contains("</script><script>alert(1)"));
         assert!(html.contains("\\u003c/script\\u003e"));
     }
+    /// 0.2.0 (Analyzer 2.67.48, cœur OIRAN-POLARIS #14 7658739155) — le rendu
+    /// en flux donne le même HTML que `render`, à l'octet, y compris avec les
+    /// caractères échappés (`&`, `<`, `>`, U+2028, U+2029) ; l'échappement
+    /// tient une séquence UTF-8 coupée entre deux écritures.
+    #[test]
+    fn streamed_render_is_byte_identical_2_67_48() {
+        for id in ["safe", "a&b<c>d\u{2028}e\u{2029}f €\u{2027}\u{202f}", "</script><script>alert(1)</script>", "\u{2028}\u{2029}&&<<>>"] {
+            let flow = flow(id);
+            let mut streamed = Vec::new();
+            render_to_writer(&flow, &mut streamed).unwrap();
+            assert_eq!(String::from_utf8(streamed).unwrap(), render(&flow).unwrap(), "{id:?}");
+        }
+        // Octet par octet : chaque séquence U+2028 arrive en trois écritures.
+        let json = serde_json::to_string(&flow("x\u{2028}y\u{2029}z&<>€")).unwrap();
+        let mut out = Vec::new();
+        {
+            let mut escaping = EscapingWriter { out: &mut out, pending: Vec::new() };
+            for byte in json.as_bytes() {
+                std::io::Write::write_all(&mut escaping, std::slice::from_ref(byte)).unwrap();
+            }
+            escaping.finish().unwrap();
+        }
+        let expected = json.replace('&', "\\u0026").replace('<', "\\u003c").replace('>', "\\u003e").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+
     #[test]
     fn standalone_has_no_remote_dependencies() {
         let html = render(&flow("safe")).unwrap();
