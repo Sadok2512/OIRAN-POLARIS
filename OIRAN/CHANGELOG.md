@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.67.40 — lot 8b : `GET /e2e-sessions` et `/e2e-sessions/{id}` (cœur OIRAN-POLARIS #14 7650072381)
+
+- **Read only, Operator or Administrator** (`require_operator`, like `/probes`: 403 `OPERATOR_REQUIRED` otherwise). Both routes compute the end-to-end report of all published, non synthetic datasets (`CaptureManager::e2e_sessions`, lot 8a) in the blocking pool, under the manager's memory gate (503 `HEAVY_WORK_IN_PROGRESS` during a publication, like the other all-datasets routes).
+- **List:** per end-to-end session, its id, probes, member count and kinds, attached UE contexts and subscriber pseudonyms; `meta` carries the rule version, totals and the ambiguous keys per type. **Detail:** members `(probe_id, dataset_id, session_id, kind)`, attached UE contexts, links (key type, level, key digest, joined members); unknown id → 404 `E2E_SESSION_NOT_FOUND`.
+- **Identity rules:** only the IMSI/SUPI pseudonyms are served, through `sanitize_value`; keys are served by their digest only (no endpoint, no UE address pseudonym); no cleartext identity (these are not screen routes of `cleartext_display`).
+- **Guard:** `e2e_sessions_are_served_read_only_with_only_the_subscriber_pseudonym_2_67_40` (real router after a real continuous publication of the N2+N3+N4 reference dataset): the 4-member session (PDU session, PFCP session, two tunnels), ambiguous keys `{"ue_ip": 1}`, one `psn-` pseudonym, digests only, no address nor other identity in the bodies, 404, 403 without token.
+
 ## oiran-api 2.67.39 / correlation-engine 0.9.0 / live-probe 0.9.18 — lot 8a : sessions de bout en bout entre sondes (cœur OIRAN-POLARIS #14 7650072381)
 
 - **`correlation_engine::e2e`** (pure, no `ts`): an end-to-end session is a set of partial sessions `(probe_id, dataset_id, session_id)` — PDU sessions, PFCP sessions, GTP-U tunnels and LTE sessions of each dataset's discovery — joined by union-find **on keys only**: `f_teid` (endpoint without port, TEID: NGAP/S1AP tunnel IEs, PFCP F-TEID and outer header creation, GTP-U destination + TEID), `teid` (S11 `bearer_f_teid` / `f_teid`, S1-U), `seid`, `ue_ip` (pseudonym), `diameter_session_id`; `subscriber` (IMSI/SUPI pseudonym) links at the **subscriber level** only: it attaches UE contexts to end-to-end sessions and never merges two of them; the PDU session ↔ UE context of the same dataset (`ue_context_id`) is subscriber level too.

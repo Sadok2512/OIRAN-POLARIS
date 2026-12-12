@@ -1560,6 +1560,10 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/captures/start", post(start_capture))
         .route("/captures/:id/stop", post(stop_capture))
         .route("/sessions", get(sessions))
+        // 2.67.40 (lot 8b, cœur OIRAN-POLARIS #14 7650072381) — sessions de
+        // bout en bout entre sondes, lecture seule.
+        .route("/e2e-sessions", get(e2e_sessions))
+        .route("/e2e-sessions/:id", get(e2e_session))
         .route("/sessions/filter", post(sessions_filter))
         // 2.36.0 (S8) — séries KPI réseau, en lecture seule.
         .route("/kpi/series", get(kpi_series_route))
@@ -8603,6 +8607,87 @@ fn cached_live_list_row_base_with(
         );
     }
     Some((summary, events_identities))
+}
+
+/// 2.67.40 (lot 8b, cœur OIRAN-POLARIS #14 7650072381) — raccord de bout en
+/// bout de tous les jeux publiés (`CaptureManager::e2e_sessions`), dans le
+/// pool bloquant et sous le verrou mémoire du gestionnaire (même règle que les
+/// autres parcours de tous les jeux : 503 pendant une publication). Identité :
+/// seuls les pseudonymes IMSI/SUPI (`subscriber_pseudonyms`) sont servis,
+/// passés par `sanitize_value` ; les clés ne sont servies que par leur
+/// empreinte. Aucune identité en clair : ces routes ne sont pas des routes
+/// d'écran de `cleartext_display`.
+fn e2e_report_blocking(state: &AppState) -> Result<correlation_engine::e2e::E2eReport, Response> {
+    let Some(_heavy_memory_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
+        return Err(heavy_work_in_progress());
+    };
+    state.inner.capture_manager.e2e_sessions(None).map_err(|error| {
+        eprintln!("{}", json!({"event": "E2E_SESSIONS_FAILED", "error": error}));
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "E2E_SESSIONS_FAILED", "end-to-end sessions could not be computed")
+    })
+}
+
+async fn e2e_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_operator(&state, &headers) {
+        return response;
+    }
+    tokio::task::spawn_blocking(move || {
+        let report = match e2e_report_blocking(&state) {
+            Ok(report) => report,
+            Err(response) => return response,
+        };
+        let rows: Vec<Value> = report
+            .sessions
+            .iter()
+            .map(|session| {
+                let mut kinds = BTreeMap::<&str, usize>::new();
+                for member in &session.members {
+                    *kinds.entry(member.kind.as_str()).or_insert(0) += 1;
+                }
+                json!({
+                    "e2e_session_id": session.e2e_session_id,
+                    "probes": session.probes,
+                    "members": session.members.len(),
+                    "member_kinds": kinds,
+                    "subscriber_contexts": session.subscriber_contexts.len(),
+                    "subscriber_pseudonyms": session.subscriber_pseudonyms,
+                })
+            })
+            .collect();
+        let mut value = json!({
+            "data": rows,
+            "meta": {
+                "rule_version": report.rule_version,
+                "total": report.sessions.len(),
+                "partial_sessions": report.partial_sessions,
+                "ambiguous_keys": report.ambiguous_keys,
+            },
+        });
+        sanitize_value(&mut value);
+        Json(value).into_response()
+    })
+    .await
+    .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "E2E_SESSIONS_FAILED", "end-to-end sessions handler panicked"))
+}
+
+async fn e2e_session(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_operator(&state, &headers) {
+        return response;
+    }
+    tokio::task::spawn_blocking(move || {
+        let report = match e2e_report_blocking(&state) {
+            Ok(report) => report,
+            Err(response) => return response,
+        };
+        let Some(session) = report.sessions.iter().find(|session| session.e2e_session_id == id) else {
+            return api_error(StatusCode::NOT_FOUND, "E2E_SESSION_NOT_FOUND", "unknown end-to-end session");
+        };
+        let mut value = json!({"data": session, "meta": {"rule_version": report.rule_version, "ambiguous_keys": report.ambiguous_keys}});
+        sanitize_value(&mut value);
+        Json(value).into_response()
+    })
+    .await
+    .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "E2E_SESSIONS_FAILED", "end-to-end sessions handler panicked"))
 }
 
 async fn sessions(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
@@ -30347,6 +30432,95 @@ mod tests {
     /// écrit) ; redémarrage sur la même racine → instantané installé (G1, 0
     /// préchauffage) ; puis le N4 arrive → `pending_segments` revient à 0 et
     /// `/sessions/filter` sert une génération plus récente que G1.
+    /// 2.67.40 (lot 8b, cœur OIRAN-POLARIS #14 7650072381) — `GET
+    /// /e2e-sessions` et `/e2e-sessions/{id}` sur le vrai routeur, après une
+    /// vraie publication continue du jeu de référence N2+N3+N4 : la session de
+    /// bout en bout (session PDU, session PFCP, deux tunnels) est servie, avec
+    /// le seul pseudonyme IMSI/SUPI, des empreintes de clés et aucune adresse ;
+    /// identifiant inconnu → 404 ; sans jeton → 403 (`OPERATOR_REQUIRED`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_sessions_are_served_read_only_with_only_the_subscriber_pseudonym_2_67_40() {
+        use live_probe::{ContinuousImportConfig, CONTINUOUS_CAPTURE_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let label = "e2e-sessions-2-67-40";
+        let base = AutoRemoveDir::new(temporary_directory(label));
+        let capture_root = base.as_pathbuf().join("captures");
+        let source = base.as_pathbuf().join("source");
+        fs::create_dir_all(&capture_root).unwrap();
+        for plane in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(plane)).unwrap();
+            fs::copy(workspace.join(format!("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/{plane}.pcapng")), source.join(format!("{plane}/segment-0001.pcapng"))).unwrap();
+            let lower = plane.to_ascii_lowercase();
+            let mut closures = fs::OpenOptions::new().create(true).append(true).open(source.join("capture-rotation.jsonl")).unwrap();
+            writeln!(closures, r#"{{"timestamp":"2026-11-06T00:00:00Z","interface":"br-oiran-{lower}","plane":"{lower}","exit_code":0,"packets_captured":0,"packets_dropped":0}}"#).unwrap();
+        }
+        let mut config = test_config(workspace, label);
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let manager = CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, capture_root.join(".oiran-pseudonym.key")).unwrap();
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        state.inner.capture_manager.start_continuous_import(ContinuousImportConfig {
+            scan_interval: std::time::Duration::from_millis(200),
+            stable_age: std::time::Duration::from_millis(200),
+            max_owned_bytes: 128 * 1024 * 1024,
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segments: 8,
+            ..ContinuousImportConfig::bounded(source.clone())
+        }).unwrap();
+        let waiting = state.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| waiting.inner.capture_manager.dataset(live_probe::CONTINUOUS_DATASET_ID).is_some_and(|dataset| dataset.checksums.len() >= 3))
+        })
+        .await
+        .unwrap();
+        state.inner.capture_manager.stop(CONTINUOUS_CAPTURE_ID, "operator").ok();
+        let app = router(state.clone(), None);
+        let get = |path: &str, token: bool| {
+            let mut request = Request::builder().uri(path);
+            if token {
+                request = request.header(header::AUTHORIZATION, "Bearer test-operator-token");
+            }
+            request.body(Body::empty()).unwrap()
+        };
+        let read = |response: Response| async move {
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        };
+        let (status, body) = read(app.clone().oneshot(get("/api/v1/e2e-sessions", true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        let rows = value["data"].as_array().unwrap();
+        let session = rows.iter().find(|row| row["members"] == json!(4)).unwrap_or_else(|| panic!("{body}"));
+        assert_eq!(session["member_kinds"], json!({"gtpu_tunnel": 2, "pdu_session": 1, "pfcp_session": 1}));
+        assert_eq!(value["meta"]["ambiguous_keys"], json!({"ue_ip": 1}));
+        let pseudonyms = session["subscriber_pseudonyms"].as_array().unwrap();
+        assert_eq!(pseudonyms.len(), 1);
+        assert!(pseudonyms[0].as_str().unwrap().starts_with("psn-"), "the IMSI/SUPI pseudonym only");
+        let id = session["e2e_session_id"].as_str().unwrap().to_owned();
+        let (status, detail) = read(app.clone().oneshot(get(&format!("/api/v1/e2e-sessions/{id}"), true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let detail_value: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail_value["data"]["members"].as_array().unwrap().len(), 4);
+        let links = detail_value["data"]["links"].as_array().unwrap();
+        assert!(!links.is_empty() && links.iter().all(|link| link["key_digest"].as_str().is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 23)));
+        for text in [&body, &detail] {
+            let ipv4 = text.split(|character: char| !character.is_ascii_digit() && character != '.').any(|token| token.split('.').count() == 4 && token.split('.').all(|part| !part.is_empty() && part.len() <= 3 && part.bytes().all(|byte| byte.is_ascii_digit())));
+            assert!(!ipv4, "no address served");
+            for marker in ["msisdn", "imei", "guti", "tmsi"] {
+                assert!(!text.to_ascii_lowercase().contains(marker), "{marker} never served");
+            }
+        }
+        let (status, _) = read(app.clone().oneshot(get("/api/v1/e2e-sessions/e2e-0000000000000000", true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Sans jeton : refus de `require_operator`, comme `/probes`.
+        let (status, refusal) = read(app.clone().oneshot(get("/api/v1/e2e-sessions", false)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(refusal.contains("OPERATOR_REQUIRED"));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_segment_added_after_the_snapshot_is_published_2_66_5_b2_1() {
         use live_probe::{ContinuousImportConfig, CONTINUOUS_CAPTURE_ID};
