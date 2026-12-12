@@ -658,6 +658,48 @@ pub fn patch_flow_events(
     rewritten
 }
 
+/// 2.67.50 (cœur OIRAN-POLARIS #14 7660973706) — `scoped_index_from_compact`
+/// puis `patch_flow_events`, pour UN event : son event brut (et celui de son
+/// parent, s'il est dans `wanted`) est lu à la demande dans l'index compact,
+/// au lieu d'une table de tous les events bruts de la session. Mêmes
+/// compteurs : `index_hits`/`index_misses` une fois par identifiant distinct
+/// (`looked_up`), `events_seen` et `events_without_raw_counterpart` par event.
+pub fn patch_flow_event_scoped(
+    event: &mut Value,
+    bundle: &DatasetIndexes,
+    wanted: &HashSet<String>,
+    looked_up: &mut HashSet<String>,
+    endpoint_map: &HashMap<String, String>,
+    counters: &Arc<PatchCounters>,
+) -> bool {
+    counters.events_seen.fetch_add(1, Ordering::Relaxed);
+    let event_id = event.get("event_id").and_then(Value::as_str).unwrap_or("").to_owned();
+    let raw = if wanted.contains(&event_id) { bundle.lookup(&event_id) } else { None };
+    if wanted.contains(&event_id) && looked_up.insert(event_id.clone()) {
+        if raw.is_some() {
+            counters.index_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            counters.index_misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let Some(raw) = raw else {
+        counters
+            .events_without_raw_counterpart
+            .fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let mut scoped = HashMap::with_capacity(2);
+    if let Some(parent_id) = raw.get("parent_event_id").and_then(Value::as_str) {
+        if wanted.contains(parent_id) {
+            if let Some(parent) = bundle.lookup(parent_id) {
+                scoped.insert(parent_id.to_owned(), parent);
+            }
+        }
+    }
+    scoped.insert(event_id, raw.clone());
+    patch_one(event, &raw, &RawEventIndex::from_map(scoped), endpoint_map, counters)
+}
+
 pub fn sbi_source_participant<'a>(
     raw: &'a Value,
     persisted_source: Option<&'a str>,
@@ -933,9 +975,24 @@ fn patch_one(
 /// fonction s'applique sur une copie `Value` ; l'appelant la ré-injecte
 /// dans la session summary.
 pub fn recompute_session_participants(events: &[Value]) -> (String, String, String) {
-    use std::collections::BTreeMap;
-    let mut participants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut participants = SessionParticipants::default();
     for event in events {
+        participants.observe(event);
+    }
+    participants.finish()
+}
+
+/// 2.67.50 (cœur OIRAN-POLARIS #14 7660973706) — `recompute_session_participants`
+/// event par event : la ligne de liste du préchauffage ne tient plus tous
+/// les events de la session en `Value`.
+#[derive(Default)]
+pub struct SessionParticipants {
+    participants: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl SessionParticipants {
+    pub fn observe(&mut self, event: &Value) {
+        let participants = &mut self.participants;
         for (role_key, address_key) in [
             ("source_participant", "source_address"),
             ("destination_participant", "destination_address"),
@@ -951,19 +1008,23 @@ pub fn recompute_session_participants(events: &[Value]) -> (String, String, Stri
             }
         }
     }
-    let first = |roles: &[&str]| -> String {
-        for role in roles {
-            if let Some(addresses) = participants.get(*role) {
-                let address = addresses.first().map(String::as_str).unwrap_or("");
-                return format!("{role} {address}").trim().to_string();
+
+    pub fn finish(self) -> (String, String, String) {
+        let participants = self.participants;
+        let first = |roles: &[&str]| -> String {
+            for role in roles {
+                if let Some(addresses) = participants.get(*role) {
+                    let address = addresses.first().map(String::as_str).unwrap_or("");
+                    return format!("{role} {address}").trim().to_string();
+                }
             }
-        }
-        "UNKNOWN".to_string()
-    };
-    let serving_ran_node = first(&["gNB", "eNB"]);
-    let core_node = first(&["AMF", "MME"]);
-    let serving_node = serving_ran_node.clone();
-    (serving_node, serving_ran_node, core_node)
+            "UNKNOWN".to_string()
+        };
+        let serving_ran_node = first(&["gNB", "eNB"]);
+        let core_node = first(&["AMF", "MME"]);
+        let serving_node = serving_ran_node.clone();
+        (serving_node, serving_ran_node, core_node)
+    }
 }
 
 // =====================================================================
@@ -2771,20 +2832,41 @@ pub fn raw_event_to_callflow_event(raw: &Value) -> Value {
 /// d'une session purement PFCP sans NAS) : dans ce cas le caller
 /// laisse `identities` à `null` (comportement 2.15.0/2.15.1 préservé).
 pub fn extract_identity_summary_from_items(items: &[Value]) -> Option<Value> {
-    let mut subscriber_pseudonym: Option<String> = None;
-    let mut imei_pseudonym: Option<String> = None;
-    let mut m_tmsi_pseudonyms: BTreeSet<String> = BTreeSet::new();
-    let mut s_tmsi_pseudonyms: BTreeSet<String> = BTreeSet::new();
-    let mut guti_pseudonyms: BTreeSet<String> = BTreeSet::new();
-
+    let mut summary = IdentitySummary::default();
     for item in items {
+        summary.observe(item);
+    }
+    summary.finish()
+}
+
+/// 2.67.50 (cœur OIRAN-POLARIS #14 7660973706) — `extract_identity_summary_from_items`
+/// event par event.
+#[derive(Default)]
+pub struct IdentitySummary {
+    subscriber_pseudonym: Option<String>,
+    imei_pseudonym: Option<String>,
+    m_tmsi_pseudonyms: BTreeSet<String>,
+    s_tmsi_pseudonyms: BTreeSet<String>,
+    guti_pseudonyms: BTreeSet<String>,
+}
+
+impl IdentitySummary {
+    pub fn observe(&mut self, item: &Value) {
+        let IdentitySummary {
+            subscriber_pseudonym,
+            imei_pseudonym,
+            m_tmsi_pseudonyms,
+            s_tmsi_pseudonyms,
+            guti_pseudonyms,
+        } = self;
+        {
         let eps_mobile_type_code = find_named_value(item, "eps_mobile_type_code")
             .and_then(|value| value.parse::<u8>().ok());
         for (name, value) in iter_named_pairs(item) {
             match name {
                 "subscriber_pseudonym" | "imsi_pseudonym" => {
                     if subscriber_pseudonym.is_none() {
-                        subscriber_pseudonym = Some(value.to_owned());
+                        *subscriber_pseudonym = Some(value.to_owned());
                     }
                 }
                 "tmsi_pseudonym" => {
@@ -2799,14 +2881,23 @@ pub fn extract_identity_summary_from_items(items: &[Value]) -> Option<Value> {
                 "identity_pseudonym" => {
                     if matches!(eps_mobile_type_code, Some(2) | Some(3)) && imei_pseudonym.is_none()
                     {
-                        imei_pseudonym = Some(value.to_owned());
+                        *imei_pseudonym = Some(value.to_owned());
                     }
                 }
                 _ => {}
             }
         }
+        }
     }
 
+    pub fn finish(self) -> Option<Value> {
+        let IdentitySummary {
+            subscriber_pseudonym,
+            imei_pseudonym,
+            m_tmsi_pseudonyms,
+            s_tmsi_pseudonyms,
+            guti_pseudonyms,
+        } = self;
     if subscriber_pseudonym.is_none()
         && imei_pseudonym.is_none()
         && m_tmsi_pseudonyms.is_empty()
@@ -2828,6 +2919,7 @@ pub fn extract_identity_summary_from_items(items: &[Value]) -> Option<Value> {
         "m_tmsi": to_array(m_tmsi_pseudonyms),
         "subscriber_pseudonym": subscriber_pseudonym,
     }))
+    }
 }
 
 fn iter_named_pairs(item: &Value) -> Vec<(&str, &str)> {
@@ -2983,6 +3075,73 @@ mod tests {
             "destination_participant": old_destination,
             "direction": old_direction,
         })
+    }
+
+    /// 2.67.50 (cœur OIRAN-POLARIS #14 7660973706) — le correctif event par
+    /// event (index compact lu à la demande, parent compris) donne les mêmes
+    /// events et les mêmes compteurs que `scoped_index_from_compact` +
+    /// `patch_flow_events` sur la table de toute la session ; un event absent
+    /// du JSONL et un parent hors de la session sont couverts.
+    #[test]
+    fn scoped_event_patch_matches_session_table_2_67_50() {
+        let dir = std::env::temp_dir().join(format!("oiran-scoped-patch-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = vec![
+            raw_s1ap("evt-01", 12, 0, true, None),
+            raw_nas("evt-02", "evt-01", 0x41, true),
+            raw_s1ap("evt-03", 11, 0, false, None),
+            raw_nas("evt-04", "evt-03", 0x5d, false),
+            raw_s1ap("evt-05", 22, 0, true, None),
+        ];
+        let jsonl_path = write_jsonl(&dir, &raw);
+        let names = [
+            ("evt-01", "RAN_TO_CORE", "InitialUEMessage"),
+            ("evt-02", "UNKNOWN", "Attach Request"),
+            ("evt-04", "UNKNOWN", "Security Mode Complete"),
+            ("evt-05", "RAN_TO_CORE", "UnknownS1APProcedure"),
+            ("evt-absent", "UNKNOWN", "Orphan"),
+            ("evt-02", "UNKNOWN", "Attach Request"),
+        ];
+        // `evt-04` sans `evt-03` : son parent est hors de la session.
+        let events: Vec<Value> = names
+            .iter()
+            .map(|(id, direction, name)| stale_callflow_event(id, "Unknown endpoint", "Unknown endpoint", direction, name))
+            .collect();
+        let wanted: HashSet<String> = events.iter().filter_map(|event| event["event_id"].as_str().map(str::to_owned)).collect();
+        let index = CompactJsonlIndex::new(jsonl_path.clone());
+        index.build_initial().unwrap();
+        let bundle = DatasetIndexes { flat: Some(Arc::new(index)), shards: Vec::new() };
+        let map = lab_endpoint_map();
+
+        let table_counters = Arc::new(PatchCounters::new());
+        let mut table_events = events.clone();
+        let scoped = scoped_index_from_compact(&bundle, &wanted, &table_counters);
+        let table_rewritten = patch_flow_events(&mut table_events, &scoped, &map, &table_counters);
+
+        let streamed_counters = Arc::new(PatchCounters::new());
+        let mut looked_up = HashSet::new();
+        let mut streamed_rewritten = 0usize;
+        let streamed_events: Vec<Value> = events
+            .iter()
+            .cloned()
+            .map(|mut event| {
+                if patch_flow_event_scoped(&mut event, &bundle, &wanted, &mut looked_up, &map, &streamed_counters) {
+                    streamed_rewritten += 1;
+                }
+                event
+            })
+            .collect();
+        assert_eq!(streamed_events, table_events);
+        assert_eq!(streamed_rewritten, table_rewritten);
+        assert!(table_rewritten >= 3);
+        assert_ne!(table_events[1]["message_name"], events[1]["message_name"], "NAS child renamed through its parent");
+        let snapshot = |counters: &PatchCounters| -> Vec<u64> {
+            vec![counters.callflows_loaded.load(Ordering::Relaxed), counters.events_seen.load(Ordering::Relaxed), counters.events_patched_source_participant.load(Ordering::Relaxed), counters.events_patched_destination_participant.load(Ordering::Relaxed), counters.events_patched_direction.load(Ordering::Relaxed), counters.events_patched_message_name.load(Ordering::Relaxed), counters.events_unresolved_participant.load(Ordering::Relaxed), counters.events_without_raw_counterpart.load(Ordering::Relaxed), counters.cache_bytes.load(Ordering::Relaxed), counters.cache_sessions.load(Ordering::Relaxed), counters.cache_hits.load(Ordering::Relaxed), counters.cache_misses.load(Ordering::Relaxed), counters.cache_evictions.load(Ordering::Relaxed), counters.index_entries.load(Ordering::Relaxed), counters.index_bytes.load(Ordering::Relaxed), counters.index_build_ms.load(Ordering::Relaxed), counters.index_last_offset.load(Ordering::Relaxed), counters.index_building_responses.load(Ordering::Relaxed), counters.index_hash_collisions.load(Ordering::Relaxed), counters.index_hits.load(Ordering::Relaxed), counters.index_misses.load(Ordering::Relaxed)]
+        };
+        assert_eq!(snapshot(&streamed_counters), snapshot(&table_counters));
+        assert_eq!(streamed_counters.events_without_raw_counterpart.load(Ordering::Relaxed), 1);
+        assert_eq!(streamed_counters.index_misses.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

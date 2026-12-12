@@ -2167,6 +2167,66 @@ fn apply_read_time_patch(
 /// passe lit uniquement les octets ajoutés depuis la dernière
 /// `last_offset`. Override via `OIRAN_READ_TIME_PATCH_INDEX_POLL_SECS`
 /// (tests → 1s, prod → 30s par défaut).
+/// 2.67.50 (cœur OIRAN-POLARIS #14 7660973706) — `apply_read_time_patch`
+/// sur `to_value(events)`, event par event : chaque event est converti en
+/// `Value`, corrigé (index compact lu à la demande), observé par les
+/// participants et les identités, puis relâché. Une conversion en échec rend
+/// `Err`, comme `to_value` du tableau entier.
+fn apply_read_time_patch_streamed(
+    state: &AppState,
+    events: &[callflow_schema::CallFlowEvent],
+    source: (PathBuf, Vec<live_probe::EventShard>),
+) -> Result<
+    (
+        read_time_patch::PatchStatus,
+        read_time_patch::SessionParticipants,
+        read_time_patch::IdentitySummary,
+    ),
+    serde_json::Error,
+> {
+    let mut participants = read_time_patch::SessionParticipants::default();
+    let mut identities = read_time_patch::IdentitySummary::default();
+    if events.is_empty() {
+        return Ok((read_time_patch::PatchStatus::NotApplicable, participants, identities));
+    }
+    let wanted: std::collections::HashSet<String> =
+        events.iter().map(|event| event.event_id.clone()).collect();
+    let (root, shards) = &source;
+    let expected = compact_event_paths(root, shards);
+    let registry = &state.inner.compact_index_registry;
+    let bundle = registry.ensure_tracking_for(root, &expected);
+    spawn_compact_index_workers(registry, &bundle, Some(source));
+    if !bundle.all_ready() {
+        state
+            .inner
+            .read_time_patch_counters
+            .index_building_responses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for event in events {
+            let item = serde_json::to_value(event)?;
+            participants.observe(&item);
+            identities.observe(&item);
+        }
+        return Ok((read_time_patch::PatchStatus::IndexBuilding, participants, identities));
+    }
+    let map = oiran_endpoint_map();
+    let mut looked_up = std::collections::HashSet::new();
+    for event in events {
+        let mut item = serde_json::to_value(event)?;
+        read_time_patch::patch_flow_event_scoped(
+            &mut item,
+            &bundle,
+            &wanted,
+            &mut looked_up,
+            &map,
+            &state.inner.read_time_patch_counters,
+        );
+        participants.observe(&item);
+        identities.observe(&item);
+    }
+    Ok((read_time_patch::PatchStatus::Applied, participants, identities))
+}
+
 fn compact_index_poll_seconds() -> u64 {
     std::env::var("OIRAN_READ_TIME_PATCH_INDEX_POLL_SECS")
         .ok()
@@ -6768,8 +6828,20 @@ const UNKNOWN_CONTENT_FINGERPRINT: u64 = u64::MAX;
 /// son SHA-256. `None` si le fichier ne se lit pas.
 fn callflow_content_fingerprint(state: &AppState, dataset_id: &str, session_id: &str) -> Option<u64> {
     let path = state.inner.capture_manager.callflow_file_path(dataset_id, session_id)?;
-    let bytes = fs::read(path).ok()?;
-    u64::from_str_radix(&sha256_hex(&bytes)[..16], 16).ok()
+    // 2.67.50 (cœur OIRAN-POLARIS #14 7660973706) — même empreinte
+    // (`sha256_hex` du fichier), calculée en flux : le call flow de la
+    // session géante n'est plus lu entier à côté de son `CallFlow`.
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = event_schema::Sha256Hasher::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    u64::from_str_radix(&hasher.finish_hex()[..16], 16).ok()
 }
 type JourneyCache = Option<(Vec<String>, std::sync::Arc<subscriber_journey::JourneyIndex>)>;
 
@@ -8303,18 +8375,21 @@ fn live_list_row(
     // events, on patch via le raw JSONL du dataset_root,
     // puis on recalcule serving_node/serving_ran_node/
     // core_node depuis les participants patchés.
-    let patched_items: Option<Vec<Value>> = if let Some(source) = state
+    // 2.67.50 (cœur OIRAN-POLARIS #14 7660973706) — les events ne sont plus
+    // copiés tous ensemble en `Value` : chacun est converti, corrigé à la
+    // lecture puis observé (participants, identités) et relâché. Mêmes
+    // résultats que `to_value(&flow.events)` + `apply_read_time_patch` +
+    // `recompute_session_participants` + `extract_identity_summary_from_items`.
+    let patched_items: Option<read_time_patch::IdentitySummary> = if let Some(source) = state
         .inner
         .capture_manager
         .dataset_events_source(&dataset.dataset_id)
     {
-        if let Ok(serde_json::Value::Array(mut items)) =
-            serde_json::to_value(&flow.events)
+        if let Ok((status, participants, identities)) =
+            apply_read_time_patch_streamed(&state, &flow.events, source)
         {
-            let status = apply_read_time_patch(&state, &mut items, source);
             if matches!(status, read_time_patch::PatchStatus::Applied) {
-                let (serving_node, serving_ran_node, core_node) =
-                    read_time_patch::recompute_session_participants(&items);
+                let (serving_node, serving_ran_node, core_node) = participants.finish();
                 if let Some(object) = summary.as_object_mut() {
                     object.insert("serving_node".into(), Value::String(serving_node));
                     object.insert(
@@ -8335,7 +8410,7 @@ fn live_list_row(
                     );
                 }
             }
-            Some(items)
+            Some(identities)
         } else {
             None
         }
@@ -8343,8 +8418,7 @@ fn live_list_row(
         None
     };
     let mut events_identities = patched_items
-        .as_deref()
-        .and_then(read_time_patch::extract_identity_summary_from_items)
+        .and_then(read_time_patch::IdentitySummary::finish)
         .unwrap_or(Value::Null);
     merge_sbi_identities(&mut events_identities, &flow.events);
     let cacheable = !summary["read_time_patch"]["status"]
@@ -22563,6 +22637,66 @@ mod tests {
         assert_eq!(callflow_body["data"]["pagination"]["total_events"], 3);
     }
 
+    /// 2.67.50 — l'empreinte d'un call flow calculée en flux est celle de
+    /// `sha256_hex(fs::read(..))` (2.67.49), sur la même session.
+    fn assert_streamed_fingerprint_2_67_50(state: &AppState, dataset_id: &str, session_id: &str) {
+        let path = state.inner.capture_manager.callflow_file_path(dataset_id, session_id).unwrap();
+        let reference = u64::from_str_radix(&sha256_hex(&fs::read(path).unwrap())[..16], 16).ok();
+        assert!(reference.is_some());
+        assert_eq!(callflow_content_fingerprint(state, dataset_id, session_id), reference);
+    }
+
+    /// 2.67.50 — `live_list_row` de 2.67.49, gardé tel quel comme référence
+    /// de la garde d'égalité (copie entière des events en `Value`).
+    fn live_list_row_reference_2_67_49(
+        state: &AppState,
+        dataset: &live_probe::LiveDataset,
+        flow: &CallFlow,
+    ) -> (Value, Value, bool) {
+        let state = state.clone();
+        let mut summary = live_session_summary(dataset, flow);
+        let patched_items: Option<Vec<Value>> = if let Some(source) = state
+            .inner
+            .capture_manager
+            .dataset_events_source(&dataset.dataset_id)
+        {
+            if let Ok(serde_json::Value::Array(mut items)) = serde_json::to_value(&flow.events) {
+                let status = apply_read_time_patch(&state, &mut items, source);
+                if matches!(status, read_time_patch::PatchStatus::Applied) {
+                    let (serving_node, serving_ran_node, core_node) =
+                        read_time_patch::recompute_session_participants(&items);
+                    if let Some(object) = summary.as_object_mut() {
+                        object.insert("serving_node".into(), Value::String(serving_node));
+                        object.insert("serving_ran_node".into(), Value::String(serving_ran_node));
+                        object.insert("core_node".into(), Value::String(core_node));
+                    }
+                }
+                if let Some(label) = status.label() {
+                    if let Some(object) = summary.as_object_mut() {
+                        object.insert(
+                            "read_time_patch".into(),
+                            json!({"status": label, "version": read_time_patch::PATCH_VERSION}),
+                        );
+                    }
+                }
+                Some(items)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut events_identities = patched_items
+            .as_deref()
+            .and_then(read_time_patch::extract_identity_summary_from_items)
+            .unwrap_or(Value::Null);
+        merge_sbi_identities(&mut events_identities, &flow.events);
+        let cacheable = !summary["read_time_patch"]["status"]
+            .as_str()
+            .is_some_and(|status| status.to_ascii_lowercase().contains("build"));
+        (summary, events_identities, cacheable)
+    }
+
     /// 2.15.2 (ANR1 #10 6885876387, D3) — test de régression du FAIL
     /// prod 2.15.0/2.15.1 : `/api/v1/sessions` renvoie `identities:null`
     /// pour une session continuous parce que `hydrate_identities` n'a
@@ -22724,6 +22858,28 @@ mod tests {
         config.capture_root = capture_root.clone();
         let state = AppState::load_with_capture_manager(config, manager).unwrap();
         wait_for_compact_index_ready(&state, std::time::Duration::from_secs(10)).await;
+
+        // 2.67.50 (cœur OIRAN-POLARIS #14 7660973706) — la ligne de liste
+        // construite event par event est identique à celle de 2.67.49
+        // (`live_list_row_reference_2_67_49`), correctif à la lecture appliqué.
+        {
+            let mut compared = 0usize;
+            for dataset in state.inner.capture_manager.datasets() {
+                for session_id in &dataset.session_ids {
+                    let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session_id).unwrap();
+                    let streamed = live_list_row(&state, &dataset, &flow);
+                    let reference = live_list_row_reference_2_67_49(&state, &dataset, &flow);
+                    assert_eq!(streamed.0["read_time_patch"]["status"], json!("applied"), "patch applied");
+                    assert_eq!(serde_json::to_string(&streamed.0).unwrap(), serde_json::to_string(&reference.0).unwrap());
+                    assert_eq!(serde_json::to_string(&streamed.1).unwrap(), serde_json::to_string(&reference.1).unwrap());
+                    assert!(!streamed.1.is_null(), "identities found in the events");
+                    assert_eq!(streamed.2, reference.2);
+                    assert_streamed_fingerprint_2_67_50(&state, &dataset.dataset_id, session_id);
+                    compared += 1;
+                }
+            }
+            assert!(compared > 0);
+        }
 
         // 2.21.61 — la réponse chaude doit être strictement identique à la
         // réponse froide, et la première requête après préchauffage ne doit

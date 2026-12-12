@@ -3189,7 +3189,12 @@ impl CaptureManager {
 
     pub fn callflow(&self, dataset_id: &str, session_id: &str) -> Option<CallFlow> {
         let path = self.callflow_path(dataset_id, session_id)?;
-        let mut flow: CallFlow = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        // 0.9.23 (Analyzer 2.67.50, cœur 7660973706) — lecture en flux : le
+        // fichier (294 Mo pour la session géante du lab) n'est plus tenu en
+        // octets à côté du `CallFlow` désérialisé.
+        let file = fs::File::open(path).ok()?;
+        let mut flow: CallFlow =
+            serde_json::from_reader(BufReader::with_capacity(STREAM_CHUNK_BYTES, file)).ok()?;
         self.relabel_callflow_identities(dataset_id, &mut flow);
         Some(flow)
     }
