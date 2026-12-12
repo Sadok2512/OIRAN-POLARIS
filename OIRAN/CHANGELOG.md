@@ -1,6 +1,8 @@
 # Changelog
 
-## oiran-api 2.67.40 — lot 8b : `GET /e2e-sessions` et `/e2e-sessions/{id}` (cœur OIRAN-POLARIS #14 7650072381)
+## oiran-api 2.67.40 / correlation-engine 0.9.1 — lot 8b : `GET /e2e-sessions` et `/e2e-sessions/{id}`, clés redondantes (cœur OIRAN-POLARIS #14 7650072381, 7650481864)
+
+- **Redundant keys (question of 7650481864, measured):** in the reference dataset, the only key with several candidates — the UE address pseudonym carried by the uplink and downlink GTP-U tunnels of the N3 probe — has both candidates already joined by their `f_teid` in the same end-to-end session. A key whose candidates are all sessions already in one component is now counted in `redundant_keys`, not in `ambiguous_keys`; it still links nothing by itself. A key whose candidates are not joined otherwise stays ambiguous. Both served in `meta`. Guards: three-probe guard (`redundant_keys = {"ue_ip": 1}`, no ambiguous key, the two tunnels in the same session, no `ue_ip` link, in both joins), units (redundant vs ambiguous), API test.
 
 - **Read only, Operator or Administrator** (`require_operator`, like `/probes`: 403 `OPERATOR_REQUIRED` otherwise). Both routes compute the end-to-end report of all published, non synthetic datasets (`CaptureManager::e2e_sessions`, lot 8a) in the blocking pool, under the manager's memory gate (503 `HEAVY_WORK_IN_PROGRESS` during a publication, like the other all-datasets routes).
 - **List:** per end-to-end session, its id, probes, member count and kinds, attached UE contexts and subscriber pseudonyms; `meta` carries the rule version, totals and the ambiguous keys per type. **Detail:** members `(probe_id, dataset_id, session_id, kind)`, attached UE contexts, links (key type, level, key digest, joined members); unknown id → 404 `E2E_SESSION_NOT_FOUND`.

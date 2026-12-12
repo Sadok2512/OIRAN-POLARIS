@@ -16,8 +16,9 @@
 //! | `subscriber` (pseudonyme IMSI/SUPI) | abonné | NAS, LTE |
 //!
 //! * Une clé qui désigne **deux sessions partielles distinctes du même genre
-//!   dans une même sonde** est ambiguë : elle ne lie rien ; elle est comptée,
-//!   par type, et publiée (`ambiguous_keys`).
+//!   dans une même sonde** ne lie rien. Si tous ses candidats sont déjà réunis
+//!   par d'autres clés, elle est redondante (`redundant_keys`, 0.9.1) ; sinon
+//!   ambiguë (`ambiguous_keys`). Les deux sont comptées par type et publiées.
 //! * Les clés de niveau `session` seules forment les sessions de bout en
 //!   bout. Le pseudonyme IMSI/SUPI ne lie qu'au niveau de l'abonné : il
 //!   rattache les contextes UE aux sessions de bout en bout (liens de niveau
@@ -91,6 +92,13 @@ pub struct E2eReport {
     /// Clés ambiguës (désignant deux sessions partielles du même genre dans une
     /// même sonde), par type : elles n'ont rien lié.
     pub ambiguous_keys: BTreeMap<String, usize>,
+    /// 0.9.1 (Analyzer 2.67.40, cœur 7650481864) — clés portées par plusieurs
+    /// sessions partielles du même genre dans une même sonde, mais dont tous
+    /// les candidats sont DÉJÀ réunis par d'autres clés (ex. le pseudonyme d'IP
+    /// de l'UE des tunnels montant et descendant d'une même session PDU) : une
+    /// redondance, pas une ambiguïté. Elles ne lient rien d'elles-mêmes.
+    #[serde(default)]
+    pub redundant_keys: BTreeMap<String, usize>,
     pub partial_sessions: usize,
 }
 
@@ -238,7 +246,7 @@ fn link(partials: Vec<Partial>) -> E2eReport {
     }
     // Ambiguïté : deux sessions partielles distinctes du même genre dans une
     // même sonde.
-    let mut ambiguous_keys = BTreeMap::<String, usize>::new();
+    let mut multiple: Vec<(&Key, Vec<usize>)> = Vec::new();
     let mut usable: Vec<(&Key, Vec<usize>)> = Vec::new();
     for (key, indices) in holders {
         let mut per_probe_kind = BTreeMap::<(&str, &str), BTreeSet<&str>>::new();
@@ -247,7 +255,7 @@ fn link(partials: Vec<Partial>) -> E2eReport {
             per_probe_kind.entry((reference.probe_id.as_str(), reference.kind.as_str())).or_default().insert(reference.session_id.as_str());
         }
         if per_probe_kind.values().any(|sessions| sessions.len() > 1) {
-            *ambiguous_keys.entry(key.key_type.to_owned()).or_insert(0) += 1;
+            multiple.push((key, indices));
             continue;
         }
         usable.push((key, indices));
@@ -271,6 +279,16 @@ fn link(partials: Vec<Partial>) -> E2eReport {
             }
         }
         links.push((members, (*key).clone()));
+    }
+    // Une clé à candidats multiples dont tous les candidats (sessions) sont
+    // déjà dans une même composante est redondante ; sinon ambiguë.
+    let mut ambiguous_keys = BTreeMap::<String, usize>::new();
+    let mut redundant_keys = BTreeMap::<String, usize>::new();
+    for (key, indices) in &multiple {
+        let roots: BTreeSet<usize> = indices.iter().copied().filter(|&index| is_session(index)).map(|index| find(&mut parent, index)).collect();
+        let only_sessions = indices.iter().all(|&index| is_session(index));
+        let counter = if key.level() == LinkLevel::Session && only_sessions && roots.len() == 1 { &mut redundant_keys } else { &mut ambiguous_keys };
+        *counter.entry(key.key_type.to_owned()).or_insert(0) += 1;
     }
     let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for index in (0..partials.len()).filter(|&index| is_session(index)) {
@@ -337,7 +355,7 @@ fn link(partials: Vec<Partial>) -> E2eReport {
         });
     }
     sessions.sort_by(|a, b| a.e2e_session_id.cmp(&b.e2e_session_id));
-    E2eReport { rule_version: E2E_RULE_VERSION.into(), sessions, ambiguous_keys, partial_sessions: partials.len() }
+    E2eReport { rule_version: E2E_RULE_VERSION.into(), sessions, ambiguous_keys, redundant_keys, partial_sessions: partials.len() }
 }
 
 #[cfg(test)]
@@ -367,8 +385,10 @@ mod tests {
             partial("probe-n3", "gtpu_tunnel", "dl-1", &[("f_teid", "gnb|0x2"), ("ue_ip", "psn-ue")]),
             partial("probe-n3", "gtpu_tunnel", "other", &[("f_teid", "upf|0x9")]),
         ]);
-        // ue_ip désigne deux tunnels de la même sonde : ambiguë, comptée, ne lie rien.
-        assert_eq!(report.ambiguous_keys, BTreeMap::from([("ue_ip".to_owned(), 1)]));
+        // ue_ip désigne deux tunnels de la même sonde, déjà réunis par leurs
+        // f_teid : redondante (pas ambiguë), elle ne lie rien d'elle-même.
+        assert!(report.ambiguous_keys.is_empty());
+        assert_eq!(report.redundant_keys, BTreeMap::from([("ue_ip".to_owned(), 1)]));
         assert_eq!(groups(&report), vec![vec!["probe-n2/pdu-1", "probe-n3/dl-1", "probe-n3/ul-1", "probe-n4/pfcp-1"], vec!["probe-n3/other"]]);
         let session = report.sessions.iter().find(|session| session.members.len() == 4).unwrap();
         assert_eq!(session.probes, vec!["probe-n2", "probe-n3", "probe-n4"]);
@@ -384,6 +404,7 @@ mod tests {
             partial("probe-n3", "gtpu_tunnel", "ul-1", &[("f_teid", "upf|0x1")]),
         ]);
         assert_eq!(report.ambiguous_keys, BTreeMap::from([("f_teid".to_owned(), 1)]));
+        assert!(report.redundant_keys.is_empty(), "candidates not joined otherwise: ambiguous, not redundant");
         assert_eq!(groups(&report), vec![vec!["probe-n3/ul-1"], vec!["probe-n4/pfcp-1"], vec!["probe-n4/pfcp-2"]], "nothing linked by the ambiguous key");
         // Deux sondes différentes portant la même clé : pas ambiguë.
         let report = link(vec![

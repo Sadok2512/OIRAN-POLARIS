@@ -175,11 +175,17 @@ fn the_reference_dataset_cut_in_three_probes_gives_the_end_to_end_groupings_of_o
     assert!(single.sessions.iter().any(|session| session.members.len() > 1), "the single probe links its sessions: {single:?}");
     assert!(split.sessions.iter().any(|session| session.probes.len() == 3), "an end-to-end session spans the three probes: {split:?}");
     assert_eq!(split.ambiguous_keys, single.ambiguous_keys);
-    // Le pseudonyme d'IP de l'UE est porté par les deux tunnels GTP-U (montant
-    // et descendant) de la même sonde : ambigu, compté, il ne lie rien.
+    assert_eq!(split.redundant_keys, single.redundant_keys);
+    // 2.67.40 (cœur 7650481864, mesure) — le pseudonyme d'IP de l'UE est porté
+    // par les deux tunnels GTP-U (montant et descendant) de la même sonde, que
+    // leurs `f_teid` réunissent déjà dans la même session de bout en bout :
+    // redondant, pas ambigu. Il ne lie rien de lui-même.
     for report in [&single, &split] {
-        assert_eq!(report.ambiguous_keys, std::collections::BTreeMap::from([("ue_ip".to_owned(), 1)]));
-        assert!(report.sessions.iter().flat_map(|session| &session.links).all(|link| link.key_type != "ue_ip"), "an ambiguous key links nothing");
+        let tunnels = report.sessions.iter().find(|session| session.members.iter().filter(|member| member.kind == "gtpu_tunnel").count() == 2);
+        assert!(tunnels.is_some(), "the two tunnels end up in the same end-to-end session");
+        assert!(report.ambiguous_keys.is_empty(), "{:?}", report.ambiguous_keys);
+        assert_eq!(report.redundant_keys, std::collections::BTreeMap::from([("ue_ip".to_owned(), 1)]));
+        assert!(report.sessions.iter().flat_map(|session| &session.links).all(|link| link.key_type != "ue_ip"), "a key with several candidates links nothing");
     }
     assert_eq!(groupings(&split), groupings(&single), "same end-to-end groupings");
     drop(runtime);
