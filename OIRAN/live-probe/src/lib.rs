@@ -14292,7 +14292,15 @@ fn canonical_dedup_merge(
             } else if current_ids.contains(&event_id) {
                 overlap.push(event_id.clone());
             }
-            if !seen.insert(event_id.clone()) {
+            // 2.67.30 (lot B5-id) — identité indépendante de la forme de l'ID
+            // (avant / après 2.67.30), la même que `session_engine::observation_key`.
+            let identity = session_engine::probe_agnostic_event_key(
+                value.get("probe_id").and_then(serde_json::Value::as_str),
+                value.get("stable_event_key").and_then(serde_json::Value::as_str).unwrap_or(""),
+                &event_id,
+            )
+            .to_owned();
+            if !seen.insert(identity) {
                 continue;
             }
             let capture_id = value

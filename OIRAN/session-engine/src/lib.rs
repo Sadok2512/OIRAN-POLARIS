@@ -5058,7 +5058,23 @@ fn observation_key(event: &EventRecord) -> String {
         .map(|packet| format!("{}:{}", packet.source_file, packet.packet_number))
         .collect::<Vec<_>>()
         .join("|");
-    format!("{}|{}|{packets}", event.capture_id, event.event_id)
+    format!("{}|{}|{packets}", event.capture_id, probe_agnostic_event_key(event.probe_id.as_deref(), &event.stable_event_key, &event.event_id))
+}
+
+/// 0.5.62 (Analyzer 2.67.30, lot B5-id, cœur OIRAN-POLARIS #14 7646333844) —
+/// identité d'un event INDÉPENDANTE de la forme de son ID : dans un même jeu
+/// continu coexistent des events d'avant 2.67.30 (ID sans sonde, clé
+/// `fichier|…`) et d'après (ID porté par la sonde, clé `{sonde}:fichier|…`).
+/// La clé stable, privée du préfixe `{sonde}:` de SA sonde, est la même sous
+/// les deux formes et unique par event ; sans clé stable, l'`event_id`.
+pub fn probe_agnostic_event_key<'a>(probe_id: Option<&str>, stable_event_key: &'a str, event_id: &'a str) -> &'a str {
+    if stable_event_key.is_empty() {
+        return event_id;
+    }
+    probe_id
+        .filter(|probe| !probe.is_empty())
+        .and_then(|probe| stable_event_key.strip_prefix(probe).and_then(|rest| rest.strip_prefix(':')))
+        .unwrap_or(stable_event_key)
 }
 
 fn duplicate_observation_keys(events: &[EventRecord]) -> Vec<String> {
@@ -6549,6 +6565,34 @@ mod tests {
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from([1, 2])
         );
+    }
+
+    /// 0.5.62 (Analyzer 2.67.30, lot B5-id, cœur OIRAN-POLARIS #14 7646333844) —
+    /// jeu continu MIXTE : le même event observé sous sa forme d'avant 2.67.30
+    /// (ID sans sonde, clé `fichier|…`) et sous sa forme d'après (ID porté par
+    /// la sonde, clé `{sonde}:fichier|…`) n'est compté qu'une fois : une
+    /// observation en double, une seule session, un seul event source. Deux
+    /// events distincts du même paquet (ordinaux différents) restent deux.
+    #[test]
+    fn a_mixed_dataset_counts_old_and_new_id_forms_once_0_5_62() {
+        let probe = "continuous-probe";
+        let mut old = event("old-form", "NGAP", "PDUSessionResourceSetupResponse", &[("ran_ue_ngap_id", "4"), ("amf_ue_ngap_id", "4"), ("pdu_session_id", "1")], 7);
+        old.probe_id = Some(probe.into());
+        old.stable_event_key = "n2_seg.pcapng|0|7|0|NGAP|0".into();
+        let mut new = old.clone();
+        new.event_id = event_schema::probe_scoped_event_id(&old.event_id, probe);
+        new.stable_event_key = format!("{probe}:{}", old.stable_event_key);
+        let discovery = discover_sessions(&mut vec![old.clone(), new.clone()]);
+        assert_eq!(discovery.duplicate_observations.len(), 1, "the two forms are one observation");
+        assert_eq!(discovery.pdu_sessions.len(), 1);
+        assert_eq!(discovery.event_accounting["source_events"], 1);
+        let mut sibling = new.clone();
+        sibling.event_id = "evt-sibling".into();
+        sibling.stable_event_key = format!("{probe}:n2_seg.pcapng|0|7|0|NGAP|1");
+        let discovery = discover_sessions(&mut vec![new, sibling]);
+        assert_eq!(discovery.event_accounting["source_events"], 2, "two distinct events of one packet stay two");
+        assert_eq!(probe_agnostic_event_key(Some(probe), "other:n2|0|1|0|NGAP|0", "evt-x"), "other:n2|0|1|0|NGAP|0", "another probe's prefix is kept");
+        assert_eq!(probe_agnostic_event_key(Some(probe), "", "evt-x"), "evt-x");
     }
 
     #[test]
