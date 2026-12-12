@@ -865,7 +865,8 @@ pub const IES: &[(u16, &str)] = &[
     // so the serialised event never carries `tmsi`/`imsi`/`imei` even
     // in an `information_elements[].name` position. See the privacy
     // contract with POLARIS 0.29.16.
-    (43, "identity_pseudonym"),
+    // 0.8.0 (lot 3c-2) — IE d'identité temporaire, jamais servie par l'API.
+    (43, "s_tmsi_pseudonym"),
     (44, "pagingDRX"),
     (48, "E-RABFailedToSetupListCtxtSURes"),
     (50, "E-RABSetupItemCtxtSURes"),
@@ -886,7 +887,7 @@ pub const IES: &[(u16, &str)] = &[
     // `mme_ue_s1ap_id` de la source dans un PathSwitchRequest (TS 36.413
     // §9.1.5.8) : la continuité X2 l'exige égal au `mme` du contexte source.
     (88, "SourceMME-UE-S1AP-ID"),
-    (96, "identity_pseudonym"),
+    (96, "s_tmsi_pseudonym"),
     (99, "UE-S1AP-IDs"),
     (100, "EUTRAN-CGI"),
     (105, "ServedGUMMEIs"),
@@ -899,6 +900,19 @@ pub const IES: &[(u16, &str)] = &[
 
 fn ie_name(id: u16) -> Option<&'static str> {
     IES.iter().find(|(known, _)| *known == id).map(|(_, name)| *name)
+}
+
+/// 0.8.0 (lot 3c-2) — `UEPagingID ::= CHOICE { s-TMSI, iMSI, ... }` (TS 36.413
+/// §9.2.3.13) : bit d'extension, index du choix (1 = iMSI), puis
+/// `IMSI ::= OCTET STRING (SIZE (3..8))` — longueur `L − 3` sur 3 bits,
+/// alignement, L octets TBCD. `None` pour une S-TMSI ou une forme invalide.
+fn paging_imsi(v: &[u8]) -> Option<&[u8]> {
+    let first = *v.first()?;
+    if first & 0x80 != 0 || first & 0x40 == 0 {
+        return None;
+    }
+    let length = usize::from((first >> 3) & 0x07) + 3;
+    (v.len() == 1 + length).then(|| &v[1..])
 }
 
 impl ProtocolDecoder for S1apDecoder {
@@ -1063,12 +1077,24 @@ impl ProtocolDecoder for S1apDecoder {
                         status = DecodeStatus::Malformed;
                     }
                     if let Some(v) = &value {
-                        if matches!(ie.known_name, Some("identity_pseudonym")) {
-                            identifiers.push(NamedValue {
-                                name: "subscriber_pseudonym".into(),
-                                value: v.clone(),
-                                pseudonymized: true,
-                            });
+                        if matches!(ie.known_name, Some("identity_pseudonym" | "s_tmsi_pseudonym")) {
+                            // 0.8.0 (Analyzer 2.67.27, lot 3c-2, cœur OIRAN-POLARIS
+                            // #14 7643291063 option B, 7643812580) — une S-TMSI
+                            // (IE 96, et IE 43 au choix s-TMSI) sort sous
+                            // `s_tmsi_pseudonym` ; seul l'IMSI de l'IE 43 (choix
+                            // iMSI) est un `subscriber_pseudonym`, du domaine
+                            // commun des abonnés (TBCD).
+                            let named = match ie.id {
+                                43 => match paging_imsi(&ie.value) {
+                                    Some(imsi) => Some(("subscriber_pseudonym", event_schema::pseudonym_subscriber_tbcd(input.pseudonym_key, imsi, false))),
+                                    None => Some(("s_tmsi_pseudonym", v.clone())),
+                                },
+                                96 => Some(("s_tmsi_pseudonym", v.clone())),
+                                _ => Some(("subscriber_pseudonym", v.clone())),
+                            };
+                            if let Some((name, value)) = named {
+                                identifiers.push(NamedValue { name: name.into(), value, pseudonymized: true });
+                            }
                         }
                         for pair in v.split(',') {
                             if let Some((key, val)) = pair.split_once('=') {
@@ -1731,11 +1757,13 @@ mod tests {
         assert_eq!(event.protocol, Protocol::S1ap);
         assert_eq!(event.message_name, "InitialUEMessage");
         assert_eq!(event.direction, Direction::RanToCore);
+        // 0.8.0 (lot 3c-2) — MIGRÉ (déclaré) : la S-TMSI (IE 96) sous son IE
+        // et son identifiant de domaine ; l'IMSI reste celui du NAS enfant.
         let identity_ie = event
             .information_elements
             .iter()
-            .find(|ie| ie.name == "identity_pseudonym")
-            .expect("identity_pseudonym IE");
+            .find(|ie| ie.name == "s_tmsi_pseudonym")
+            .expect("s_tmsi_pseudonym IE");
         assert_eq!(identity_ie.status, DecodeStatus::Decoded);
         assert!(identity_ie
             .value
@@ -1745,10 +1773,11 @@ mod tests {
         let subscriber = event
             .session_identifiers
             .iter()
-            .find(|v| v.name == "subscriber_pseudonym")
-            .expect("subscriber_pseudonym identifier");
+            .find(|v| v.name == "s_tmsi_pseudonym")
+            .expect("s_tmsi_pseudonym identifier");
         assert!(subscriber.pseudonymized);
         assert!(subscriber.value.starts_with("psn-"));
+        assert!(event.session_identifiers.iter().all(|v| v.name != "subscriber_pseudonym"), "an S-TMSI is not a subscriber identity");
         let nas_event = &out.events[1];
         assert_eq!(nas_event.protocol, Protocol::NasEpsMm);
         // 2.14.4 (ANR2 ladder écart 2b) : nom NAS enfant préfixé par la
@@ -1758,13 +1787,17 @@ mod tests {
             nas_event.parent_event_id.as_deref(),
             Some(event.event_id.as_str())
         );
+        // 0.8.0 (lot 3c-2) — MIGRÉ (déclaré) : l'enfant NAS hérite de la
+        // S-TMSI de son parent sous `s_tmsi_pseudonym` ; son NAS ne porte pas
+        // d'IMSI, il n'a donc aucun `subscriber_pseudonym`.
         let identity = nas_event
             .session_identifiers
             .iter()
-            .find(|v| v.name == "subscriber_pseudonym")
-            .expect("subscriber_pseudonym");
+            .find(|v| v.name == "s_tmsi_pseudonym")
+            .expect("inherited s_tmsi_pseudonym");
         assert!(identity.pseudonymized);
         assert!(identity.value.starts_with("psn-"));
+        assert!(nas_event.session_identifiers.iter().all(|v| v.name != "subscriber_pseudonym"));
     }
 
     #[test]
@@ -2055,12 +2088,19 @@ mod tests {
         let event = &out.events[0];
         assert_eq!(event.message_name, "Paging");
         assert_eq!(event.direction, Direction::CoreToRan);
+        // 0.8.0 (lot 3c-2) — MIGRÉ (déclaré) : `0x12…` est le choix s-TMSI.
         let paging_id = event
             .session_identifiers
             .iter()
-            .find(|v| v.name == "subscriber_pseudonym")
-            .expect("subscriber_pseudonym identifier");
+            .find(|v| v.name == "s_tmsi_pseudonym")
+            .expect("s_tmsi_pseudonym identifier");
         assert!(paging_id.pseudonymized);
+        // Le choix iMSI (bit 0x40) est un IMSI de 5 octets TBCD : abonné, domaine commun.
+        let imsi = [0x00u8, 0x10, 0x00, 0x00, 0x21];
+        let mut choice = vec![0x40 | (((imsi.len() - 3) as u8) << 3)];
+        choice.extend_from_slice(&imsi);
+        assert_eq!(paging_imsi(&choice), Some(&imsi[..]));
+        assert_eq!(paging_imsi(ue_paging_id), None);
     }
 
     #[test]

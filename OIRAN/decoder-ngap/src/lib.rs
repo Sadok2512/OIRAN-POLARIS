@@ -207,12 +207,18 @@ fn decode_ie(ie: &NgapIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
                 true,
             )
         }
-        // 0.12.0 (lot Paging) — `subscriber_pseudonym` (octets APER bruts)
-        // reste inchangé : le coffre et les liens d'identité en dépendent. Le
-        // jeton canonique `s_tmsi_token` s'y ajoute, le même que celui de
-        // l'IE 115 du Paging pour le même UE.
+        // 0.12.0 (lot Paging) — le jeton canonique `s_tmsi_token` s'ajoute
+        // au pseudonyme des octets APER bruts, le même que celui de l'IE 115
+        // du Paging pour le même UE.
+        // 0.19.0 (Analyzer 2.67.27, lot 3c-2, cœur OIRAN-POLARIS #14
+        // 7643291063 option B, 7643812580) — le pseudonyme des octets bruts
+        // sort sous `s_tmsi_pseudonym`, plus sous `subscriber_pseudonym` :
+        // une 5G-S-TMSI n'est pas une identité d'abonné. Le commentaire de
+        // 0.12.0 (« le coffre et les liens d'identité en dépendent ») était
+        // périmé : l'API lit des call flows déjà ré-étiquetés à la lecture
+        // (2.21.155, `callflow_schema::s_tmsi_tokens`).
         26 => {
-            let mut value = format!("subscriber_pseudonym={}", pseudonym(pseudonym_key, "five-g-s-tmsi", &ie.value));
+            let mut value = format!("s_tmsi_pseudonym={}", pseudonym(pseudonym_key, "five-g-s-tmsi", &ie.value));
             let mut reader = aper::AperReader::new(&ie.value);
             if let Ok(Some(canonical)) = read_five_g_s_tmsi(&mut reader) {
                 value.push_str(&format!(",s_tmsi_token={}", pseudonym(pseudonym_key, S_TMSI_TOKEN_DOMAIN, &canonical)));
@@ -243,9 +249,13 @@ fn decode_ie(ie: &NgapIe, pseudonym_key: &PseudonymKey) -> (Option<String>, Deco
         21 => decode_single_enum("default_paging_drx", &ie.value),
         27 => decode_global_ran_node_id(&ie.value),
         28 => decode_guami(&ie.value),
+        // 0.19.0 (lot 3c-2) — l'IMEISV masqué sous `masked_imeisv_pseudonym`,
+        // le nom que la lecture lui donne déjà (2.21.154,
+        // `callflow_schema::MASKED_IMEISV_PSEUDONYM`) : un IMEISV masqué n'est
+        // pas l'IMEISV complet de SBI (`imeisv_pseudonym`).
         34 => (
             Some(format!(
-                "subscriber_pseudonym={}",
+                "masked_imeisv_pseudonym={}",
                 pseudonym(pseudonym_key, "masked-imeisv", &ie.value)
             )),
             DecodeStatus::Decoded,
@@ -2091,6 +2101,9 @@ impl ProtocolDecoder for NgapDecoder {
                                         | "s_tmsi_token"
                                         // 0.17.0 (lot Xn-1) — IE 100 du PathSwitchRequest.
                                         | "source_amf_ue_ngap_id"
+                                        // 0.19.0 (lot 3c-2) — identités par domaine.
+                                        | "s_tmsi_pseudonym"
+                                        | "masked_imeisv_pseudonym"
                                 ) || matches!(
                                     key,
                                     "pdu_session_id" | "sst" | "sd" | "nr_cell_id" | "tac" | "plmn"
@@ -3274,7 +3287,8 @@ fn paging_and_initial_ue_message_share_one_canonical_s_tmsi_token_0_12_0() {
     assert!(token(&paging).unwrap().starts_with("psn-"), "{paging}");
     assert_eq!(token(&paging), token(&initial));
     // Le pseudonyme historique de l'IE 26 (octets bruts) est inchangé.
-    assert!(initial.starts_with(&format!("subscriber_pseudonym={}", pseudonym(&key, "five-g-s-tmsi", &hex_bytes("001000c0ffee01")))));
+    // 0.19.0 (lot 3c-2) — MIGRÉ (déclaré) : la 5G-S-TMSI sous `s_tmsi_pseudonym`.
+    assert!(initial.starts_with(&format!("s_tmsi_pseudonym={}", pseudonym(&key, "five-g-s-tmsi", &hex_bytes("001000c0ffee01")))));
     // Aucun champ en clair : ni le TMSI, ni le Set ID.
     for text in [&paging, &initial] {
         assert!(!text.contains("c0ffee") && !text.contains("3237998081") && !text.contains("set"), "{text}");

@@ -189,8 +189,12 @@ pub const MSISDN_PSEUDONYM: &str = "msisdn_pseudonym";
 /// avant 2.67.26 : IE GTPv2-C 75 (MEI) et 76 (MSISDN), AVP Diameter 701
 /// (MSISDN), toutes nommées `identity_pseudonym` dans l'arbre. Rend
 /// `(MEI, MSISDN)`.
-pub fn equipment_and_number_tokens<'a>(trees: impl IntoIterator<Item = &'a Value>) -> (BTreeSet<String>, BTreeSet<String>) {
-    fn walk(value: &Value, out: &mut (BTreeSet<String>, BTreeSet<String>)) {
+///
+/// 1.7.0 (Analyzer 2.67.27, lot 3c-2) — rend aussi, en troisième, les jetons de
+/// S-TMSI de S1AP (IE `identity_pseudonym` 96 et 43, publiés sous
+/// `subscriber_pseudonym` avant 2.67.27), qui n'avaient aucun ré-étiquetage.
+pub fn equipment_and_number_tokens<'a>(trees: impl IntoIterator<Item = &'a Value>) -> NonSubscriberTokens {
+    fn walk(value: &Value, out: &mut NonSubscriberTokens) {
         match value {
             Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
             Value::Object(map) => {
@@ -198,6 +202,7 @@ pub fn equipment_and_number_tokens<'a>(trees: impl IntoIterator<Item = &'a Value
                     let target = match map.get("id").and_then(Value::as_u64) {
                         Some(75) => Some(&mut out.0),
                         Some(76 | 701) => Some(&mut out.1),
+                        Some(96 | 43) => Some(&mut out.2),
                         _ => None,
                     };
                     if let (Some(target), Some(text)) = (target, map.get("value").and_then(Value::as_str)) {
@@ -214,18 +219,21 @@ pub fn equipment_and_number_tokens<'a>(trees: impl IntoIterator<Item = &'a Value
             _ => {}
         }
     }
-    let mut out = (BTreeSet::new(), BTreeSet::new());
+    let mut out = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for tree in trees {
         walk(tree, &mut out);
     }
     out
 }
 
+/// 1.7.0 — `(MEI, MSISDN, S-TMSI S1AP)`.
+pub type NonSubscriberTokens = (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>);
+
 /// 1.6.0 — correction à la lecture : MEI et MSISDN des events publiés avant
 /// 2.67.26 ne sont plus servis comme `subscriber_pseudonym` (identifiant et
 /// forme texte `subscriber_pseudonym=` de l'AVP 701). Rien de stocké n'est
 /// réécrit.
-pub fn relabel_equipment_and_number(value: &mut Value, tokens: &(BTreeSet<String>, BTreeSet<String>)) -> usize {
+pub fn relabel_equipment_and_number(value: &mut Value, tokens: &NonSubscriberTokens) -> usize {
     // L'IE elle-même (`identity_pseudonym`, id 75 / 76 / 701) prend aussi son
     // nom de domaine : sa valeur n'est plus servie.
     fn rename_ies(value: &mut Value) -> usize {
@@ -237,6 +245,7 @@ pub fn relabel_equipment_and_number(value: &mut Value, tokens: &(BTreeSet<String
                     let name = match map.get("id").and_then(Value::as_u64) {
                         Some(75) => Some(IMEI_PSEUDONYM),
                         Some(76 | 701) => Some(MSISDN_PSEUDONYM),
+                        Some(96 | 43) => Some(S_TMSI_PSEUDONYM),
                         _ => None,
                     };
                     if let Some(name) = name {
@@ -251,6 +260,7 @@ pub fn relabel_equipment_and_number(value: &mut Value, tokens: &(BTreeSet<String
     }
     relabel_subscriber_tokens(value, &tokens.0, IMEI_PSEUDONYM)
         + relabel_subscriber_tokens(value, &tokens.1, MSISDN_PSEUDONYM)
+        + relabel_subscriber_tokens(value, &tokens.2, S_TMSI_PSEUDONYM)
         + rename_ies(value)
 }
 

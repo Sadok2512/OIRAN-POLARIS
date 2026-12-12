@@ -2703,6 +2703,15 @@ fn compact_publication_event(event: &mut EventRecord) {
         "subscriber_pseudonym",
         "imsi_pseudonym",
         "tmsi_pseudonym",
+        // 0.5.61 (Analyzer 2.67.27, lot 3c, cœur OIRAN-POLARIS #14 7643291063
+        // option B) — identités par domaine, gardées à la publication pour le
+        // raccord à l'intérieur du moteur (jamais servies par l'API). Les
+        // `msisdn_pseudonym` / `imei_pseudonym` du lot 3c-1 (2.67.26) étaient
+        // jetés ici : écart du 3c-1, fermé.
+        "s_tmsi_pseudonym",
+        "masked_imeisv_pseudonym",
+        "msisdn_pseudonym",
+        "imei_pseudonym",
     ];
     event
         .identifiers

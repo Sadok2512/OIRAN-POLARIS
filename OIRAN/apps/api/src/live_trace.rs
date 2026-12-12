@@ -10412,7 +10412,11 @@ mod tests {
                 contexts.iter().filter(|(_, list)| list.contains(pseudonym)).count() > 1
             })
             .collect();
-        assert_eq!(shared.len(), 1, "un pseudonyme d'équipement commun aux cinq UE");
+        // 2.67.27 (lot 3c-2) — MIGRÉ (déclaré) : `decoder-ngap` 0.19.0 publie
+        // l'IMEISV masqué sous `masked_imeisv_pseudonym`, plus sous
+        // `subscriber_pseudonym` : aucun pseudonyme d'équipement commun aux
+        // cinq UE ne reste sous le nom d'abonné (avant : 1).
+        assert_eq!(shared.len(), 0, "no equipment pseudonym under the subscriber name");
         for (_, pseudonyms) in contexts.iter_mut() {
             pseudonyms.retain(|pseudonym| !shared.contains(pseudonym));
         }

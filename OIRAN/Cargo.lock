@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "callflow-schema"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-ngap"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "decoder-nas",
  "decoder-s1ap",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-s1ap"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "decoder-nas",
  "event-schema",
@@ -618,7 +618,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "live-probe"
-version = "0.9.10"
+version = "0.9.11"
 dependencies = [
  "callflow-renderer",
  "callflow-schema",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.26"
+version = "2.67.27"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "session-engine"
-version = "0.5.60"
+version = "0.5.61"
 dependencies = [
  "event-schema",
  "libc",

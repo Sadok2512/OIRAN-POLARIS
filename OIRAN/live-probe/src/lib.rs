@@ -34202,8 +34202,9 @@ Content-Length: 0\r\n\
                 assert!(left.is_disjoint(right), "deux UE ne partagent aucun pseudonyme d'abonné servi");
             }
         }
-        // Rien de stocké n'est réécrit.
-        assert!(stored_subscribers.is_superset(&served_imeisv));
+        // 2.67.27 (lot 3c-2) — MIGRÉ (déclaré) : `decoder-ngap` 0.19.0 publie
+        // l'IMEISV masqué sous son nom ; il n'est plus stocké comme abonné.
+        assert!(stored_subscribers.is_disjoint(&served_imeisv));
     }
     /// 2.21.155 (ordre cœur #9 7102937368) — rétention sans archive, sur
     /// option : les captures hors fenêtre sortent du jeu, aucun segment
