@@ -10,7 +10,9 @@
 //! d'environnement (`OIRAN_PROBE_SOURCE`, `OIRAN_PROBE_SPOOL`,
 //! `OIRAN_PROBE_ID`, `OIRAN_PROBE_KEY_FILE`, `OIRAN_PROBE_MAX_SEGMENT_BYTES`),
 //! que l'unité systemd lit dans son `EnvironmentFile` ; l'option l'emporte.
-//! `--check` valide la configuration et la clé (présente, 0600, 32 octets)
+//! `--check` valide la configuration, l'espace disque du spool (seuil
+//! `OIRAN_PROBE_DISK_STOP_PERCENT` ou politique `disk-safety`) et la clé
+//! (présente, 0600, 32 octets)
 //! SANS démarrer ni rien écrire, rend un rapport JSON et le code 0 ou 1. La
 //! clé du déploiement n'est JAMAIS générée par la sonde : absente, la sonde
 //! refuse de démarrer (lot 4 : une clé par déploiement, remise par le central).
@@ -108,8 +110,13 @@ fn check(arguments: &Arguments) -> Vec<String> {
         Err(_) => problems.push("SOURCE_MISSING".to_owned()),
     }
     let spool_parent = if arguments.spool.exists() { Some(arguments.spool.as_path()) } else { arguments.spool.parent() };
-    match spool_parent.map(std::fs::metadata) {
-        Some(Ok(metadata)) if metadata.is_dir() && !metadata.permissions().readonly() => {}
+    match spool_parent.map(|parent| (parent, std::fs::metadata(parent))) {
+        Some((parent, Ok(metadata))) if metadata.is_dir() && !metadata.permissions().readonly() => {
+            // Même seuil que l'écriture du spool (`disk_policy`).
+            if live_probe::probe_spool::disk_allows_writing(parent).is_err() {
+                problems.push("SPOOL_DISK_FULL".to_owned());
+            }
+        }
         _ => problems.push("SPOOL_NOT_WRITABLE".to_owned()),
     }
     if arguments.max_segment_bytes == 0 {

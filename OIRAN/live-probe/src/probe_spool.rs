@@ -28,16 +28,35 @@ pub const GATE_EVERY_LINES: usize = 256;
 /// Décide si l'écriture peut continuer sous `root` (disque).
 pub type DiskGate = Box<dyn FnMut(&Path) -> Result<(), String> + Send>;
 
+/// 0.9.15 (lot 6b) — seuil d'arrêt du disque du spool, réglable par
+/// `OIRAN_PROBE_DISK_STOP_PERCENT` (1 à 99) ; sinon la politique par défaut de
+/// `disk-safety`. Le même seuil sert à `--check` et à l'écriture.
+pub const DISK_STOP_PERCENT_ENV: &str = "OIRAN_PROBE_DISK_STOP_PERCENT";
+
+pub fn disk_policy() -> disk_safety::Policy {
+    let mut policy = disk_safety::Policy::default();
+    if let Some(percent) = std::env::var(DISK_STOP_PERCENT_ENV).ok().and_then(|text| text.trim().parse::<u8>().ok()).filter(|percent| (1..=99).contains(percent)) {
+        policy.stop_percent = percent;
+        policy.hard_limit_percent = percent;
+        policy.warning_percent = policy.warning_percent.min(percent);
+        policy.information_percent = policy.information_percent.min(percent);
+    }
+    policy
+}
+
+/// L'espace disque sous `root` permet-il d'écrire ? (`disk_safety::assess`).
+pub fn disk_allows_writing(root: &Path) -> Result<(), String> {
+    let decision = disk_safety::assess(disk_safety::measure_path(root), disk_policy());
+    if decision.new_capture_allowed {
+        Ok(())
+    } else {
+        Err(format!("SPOOL_DISK_FULL: {}", decision.reason))
+    }
+}
+
 /// Barrière réelle : `disk_safety::assess` sur le système de fichiers du spool.
 pub fn disk_safety_gate() -> DiskGate {
-    Box::new(|root: &Path| {
-        let decision = disk_safety::assess(disk_safety::measure_path(root), disk_safety::Policy::default());
-        if decision.new_capture_allowed {
-            Ok(())
-        } else {
-            Err(format!("SPOOL_DISK_FULL: {}", decision.reason))
-        }
-    })
+    Box::new(|root: &Path| disk_allows_writing(root))
 }
 
 /// Position dans le spool.

@@ -124,6 +124,12 @@ fn oiran_probe_check_validates_configuration_and_key_6b() {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains(problem), "{problem}");
     }
+    // Espace disque : un seuil d'arrêt de 1 % est forcément dépassé.
+    let mut full: Vec<(&str, &str)> = base.to_vec();
+    full.push(("OIRAN_PROBE_DISK_STOP_PERCENT", "1"));
+    let output = check(&full, &["--check"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("SPOOL_DISK_FULL"));
     fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
     assert!(String::from_utf8_lossy(&check(&base, &["--check"]).stdout).contains("KEY_PERMISSIONS_NOT_0600"));
     let _ = fs::remove_dir_all(root);
