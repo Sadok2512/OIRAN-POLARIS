@@ -3247,6 +3247,71 @@ impl CaptureManager {
         ))
     }
 
+/// 2.67.39 (lot 8a, cœur OIRAN-POLARIS #14 7650072381) — sessions de bout
+    /// en bout entre les jeux publiés (tous les jeux non fictifs, ou ceux de
+    /// `dataset_ids`) : la découverte de chaque jeu, et ses events lus en flux,
+    /// ne gardant que ceux des sessions partielles et des interfaces LTE
+    /// (mémoire bornée à ces events, jamais le jeu entier).
+    pub fn e2e_sessions(&self, dataset_ids: Option<&[String]>) -> Result<correlation_engine::e2e::E2eReport, String> {
+        const LTE_INTERFACES: [&str; 6] = ["S1-MME", "S11", "S6a", "S5-C", "S1-U", "S5-U"];
+        let datasets: Vec<LiveDataset> = self
+            .datasets()
+            .into_iter()
+            .filter(|dataset| !dataset.synthetic)
+            .filter(|dataset| dataset_ids.is_none_or(|ids| ids.contains(&dataset.dataset_id)))
+            .collect();
+        let mut loaded = Vec::new();
+        for dataset in &datasets {
+            let Some(discovery) = dataset.discovery.clone() else { continue };
+            let mut wanted: HashSet<&str> = HashSet::new();
+            wanted.extend(discovery.ue_contexts.iter().flat_map(|context| context.event_ids.iter().map(String::as_str)));
+            wanted.extend(discovery.pdu_sessions.iter().flat_map(|session| session.event_ids.iter().map(String::as_str)));
+            wanted.extend(discovery.pfcp_sessions.iter().flat_map(|session| session.event_ids.iter().map(String::as_str)));
+            wanted.extend(discovery.gtpu_tunnels.iter().flat_map(|tunnel| tunnel.event_ids.iter().map(String::as_str)));
+            let directory = self.dataset_root_for(&dataset.dataset_id, &dataset.capture_id);
+            let paths: Vec<PathBuf> = if dataset.event_shards.is_empty() {
+                vec![directory.join("oiran_events.jsonl")]
+            } else {
+                dataset.event_shards.iter().map(|shard| directory.join(&shard.path)).collect()
+            };
+            let (mut events, mut lte_events) = (Vec::new(), Vec::new());
+            for path in paths {
+                let reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, fs::File::open(&path).map_err(display_error)?);
+                for line in reader.lines() {
+                    let line = line.map_err(display_error)?;
+                    let id = line.split("\"event_id\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_default();
+                    let lte = LTE_INTERFACES.iter().any(|interface| line.contains(&format!("\"interface\":\"{interface}\"")));
+                    if !wanted.contains(id) && !lte {
+                        continue;
+                    }
+                    for event in session_engine::load_jsonl(line.as_bytes())? {
+                        if LTE_INTERFACES.contains(&event.interface.as_str()) {
+                            lte_events.push(event.clone());
+                        }
+                        if wanted.contains(event.event_id.as_str()) {
+                            events.push(event);
+                        }
+                    }
+                }
+            }
+            let lte_sessions = session_engine::discover_lte_sessions(&lte_events);
+            events.extend(lte_events);
+            let probe_id = events.iter().find_map(|event| event.probe_id.clone()).unwrap_or_else(|| dataset.dataset_id.clone());
+            loaded.push((probe_id, dataset.dataset_id.clone(), events, discovery, lte_sessions));
+        }
+        let inputs: Vec<correlation_engine::e2e::DatasetInput<'_>> = loaded
+            .iter()
+            .map(|(probe_id, dataset_id, events, discovery, lte_sessions)| correlation_engine::e2e::DatasetInput {
+                probe_id,
+                dataset_id,
+                events,
+                discovery,
+                lte_sessions,
+            })
+            .collect();
+        Ok(correlation_engine::e2e::correlate_e2e(&inputs))
+    }
+
     fn dataset_root_for(&self, stored_dataset_id: &str, capture_id: &str) -> PathBuf {
         // 0.9.0 (OIRAN 2.62.0) — un jeu fictif vit sous sa propre racine.
         if stored_dataset_id.starts_with("SYNTH-") {

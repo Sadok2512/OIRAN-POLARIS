@@ -1,0 +1,419 @@
+//! 0.9.0 (Analyzer 2.67.39, lot 8a, cœur OIRAN-POLARIS #14 7650072381) —
+//! sessions de bout en bout entre sondes.
+//!
+//! Une session de bout en bout est un ensemble de sessions partielles
+//! `(probe_id, dataset_id, session_id)` — sessions PDU, sessions PFCP,
+//! tunnels GTP-U et sessions LTE de la découverte de chaque jeu — réunies par
+//! union-find **sur des clés seules, jamais sur `ts`** :
+//!
+//! | clé | niveau | source |
+//! |---|---|---|
+//! | `f_teid` (extrémité, TEID) | session | NGAP/S1AP (IE de tunnel), PFCP (F-TEID, création d'en-tête), GTP-U (destination, TEID) |
+//! | `teid` (TEID seul) | session | S11 `bearer_f_teid` / `f_teid`, GTP-U S1-U (sessions LTE) |
+//! | `seid` | session | PFCP |
+//! | `ue_ip` (pseudonyme) | session | PFCP, GTP-U, NAS |
+//! | `diameter_session_id` | session | Diameter |
+//! | `subscriber` (pseudonyme IMSI/SUPI) | abonné | NAS, LTE |
+//!
+//! * Une clé qui désigne **deux sessions partielles distinctes du même genre
+//!   dans une même sonde** est ambiguë : elle ne lie rien ; elle est comptée,
+//!   par type, et publiée (`ambiguous_keys`).
+//! * Les clés de niveau `session` seules forment les sessions de bout en
+//!   bout. Le pseudonyme IMSI/SUPI ne lie qu'au niveau de l'abonné : il
+//!   rattache les contextes UE aux sessions de bout en bout (liens de niveau
+//!   `subscriber`) sans jamais fusionner deux sessions de bout en bout. Le
+//!   rattachement d'une session PDU à son contexte UE dans le même jeu
+//!   (`ue_context_id` de la découverte) est aussi de niveau `subscriber`.
+//! * Chaque lien porte la clé qui le justifie : son type et l'empreinte de
+//!   sa valeur (jamais la valeur : une extrémité ou un pseudonyme ne sort pas).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use session_engine::{DiscoveryResult, EventRecord, LteSession};
+
+pub const E2E_RULE_VERSION: &str = "e2e-keys-1";
+
+/// Un jeu publié, vu par le raccord.
+pub struct DatasetInput<'a> {
+    pub probe_id: &'a str,
+    pub dataset_id: &'a str,
+    /// Events des sessions partielles (au moins) ; les autres sont ignorés.
+    pub events: &'a [EventRecord],
+    pub discovery: &'a DiscoveryResult,
+    pub lte_sessions: &'a [LteSession],
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkLevel {
+    Session,
+    Subscriber,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct PartialSessionRef {
+    pub probe_id: String,
+    pub dataset_id: String,
+    pub session_id: String,
+    /// `pdu_session`, `pfcp_session`, `gtpu_tunnel`, `lte_session`, `ue_context`.
+    pub kind: String,
+}
+
+/// Un lien : une clé non ambiguë et toutes les sessions partielles qu'elle
+/// réunit dans la session de bout en bout (un hyperlien, indépendant de
+/// l'ordre des jeux).
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct E2eLink {
+    pub members: Vec<PartialSessionRef>,
+    pub level: LinkLevel,
+    pub key_type: String,
+    /// `sha256:<16 hex>` de la valeur de la clé.
+    pub key_digest: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct E2eSession {
+    pub e2e_session_id: String,
+    pub members: Vec<PartialSessionRef>,
+    /// Contextes UE rattachés au niveau de l'abonné.
+    pub subscriber_contexts: Vec<PartialSessionRef>,
+    pub links: Vec<E2eLink>,
+    /// Pseudonymes IMSI/SUPI des membres et contextes (seule identité servie).
+    pub subscriber_pseudonyms: Vec<String>,
+    pub probes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct E2eReport {
+    pub rule_version: String,
+    pub sessions: Vec<E2eSession>,
+    /// Clés ambiguës (désignant deux sessions partielles du même genre dans une
+    /// même sonde), par type : elles n'ont rien lié.
+    pub ambiguous_keys: BTreeMap<String, usize>,
+    pub partial_sessions: usize,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Key {
+    key_type: &'static str,
+    value: String,
+}
+
+impl Key {
+    fn level(&self) -> LinkLevel {
+        // Le pseudonyme IMSI/SUPI et le rattachement au contexte UE du même jeu
+        // ne lient qu'au niveau de l'abonné.
+        if matches!(self.key_type, "subscriber" | "ue_context_id") { LinkLevel::Subscriber } else { LinkLevel::Session }
+    }
+    fn digest(&self) -> String {
+        let hex = event_schema::sha256_hex(format!("{}\u{1f}{}", self.key_type, self.value).as_bytes());
+        format!("sha256:{}", &hex[..16])
+    }
+}
+
+/// Extrémité sans port : `a.b.c.d:p` → `a.b.c.d`, `[v6]:p` → `v6`.
+fn host(endpoint: &str) -> String {
+    let endpoint = endpoint.trim();
+    let bare = if let Some(rest) = endpoint.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if endpoint.matches(':').count() == 1 {
+        endpoint.split(':').next().unwrap_or(endpoint)
+    } else {
+        endpoint
+    };
+    event_schema::normalize_ip(bare)
+}
+
+fn event_keys(event: &EventRecord, keys: &mut BTreeSet<Key>) {
+    for key in super::tunnel_keys(event, &super::CaptureScopes::default()) {
+        keys.insert(Key { key_type: "f_teid", value: format!("{}|{}", host(&key.endpoint_ip), key.teid) });
+    }
+    for name in ["ue_ip", "ue_ipv6"] {
+        for value in event.identifier_values(name) {
+            keys.insert(Key { key_type: "ue_ip", value: value.to_owned() });
+        }
+    }
+    if super::protocol_is(event, "PFCP") {
+        for value in super::pfcp_ue_ip_pseudonyms(event) {
+            keys.insert(Key { key_type: "ue_ip", value });
+        }
+        for name in ["seid", "f_seid"] {
+            for value in event.identifier_values(name) {
+                if let Some(seid) = value.split(',').next().map(str::trim).filter(|seid| !seid.is_empty()) {
+                    keys.insert(Key { key_type: "seid", value: seid.to_ascii_lowercase() });
+                }
+            }
+        }
+    }
+    for value in event.identifier_values("subscriber_pseudonym") {
+        keys.insert(Key { key_type: "subscriber", value: value.to_owned() });
+    }
+    if super::protocol_is(event, "Diameter") {
+        for value in event.identifier_values("session_id") {
+            keys.insert(Key { key_type: "diameter_session_id", value: value.to_owned() });
+        }
+    }
+}
+
+fn lte_event_keys(event: &EventRecord, keys: &mut BTreeSet<Key>) {
+    event_keys(event, keys);
+    for name in ["bearer_f_teid", "f_teid", "teid"] {
+        for value in event.identifier_values(name) {
+            if let Some(teid) = event_schema::normalize_teid_hex(value) {
+                keys.insert(Key { key_type: "teid", value: teid });
+            }
+        }
+    }
+}
+
+struct Partial {
+    reference: PartialSessionRef,
+    keys: BTreeSet<Key>,
+    /// Contexte UE de la découverte du même jeu (sessions PDU).
+    ue_context: Option<String>,
+}
+
+fn partials(input: &DatasetInput<'_>) -> Vec<Partial> {
+    let by_id: BTreeMap<&str, &EventRecord> = input.events.iter().map(|event| (event.event_id.as_str(), event)).collect();
+    let reference = |kind: &str, id: &str| PartialSessionRef {
+        probe_id: input.probe_id.to_owned(),
+        dataset_id: input.dataset_id.to_owned(),
+        session_id: id.to_owned(),
+        kind: kind.to_owned(),
+    };
+    let keys_of = |ids: &[String], lte: bool| {
+        let mut keys = BTreeSet::new();
+        for event in ids.iter().filter_map(|id| by_id.get(id.as_str())) {
+            if lte { lte_event_keys(event, &mut keys) } else { event_keys(event, &mut keys) }
+        }
+        keys
+    };
+    let mut out = Vec::new();
+    for context in &input.discovery.ue_contexts {
+        let keys = keys_of(&context.event_ids, false).into_iter().filter(|key| key.key_type == "subscriber").collect();
+        out.push(Partial { reference: reference("ue_context", &context.context_id), keys, ue_context: None });
+    }
+    for session in &input.discovery.pdu_sessions {
+        out.push(Partial { reference: reference("pdu_session", &session.session_id), keys: keys_of(&session.event_ids, false), ue_context: Some(session.ue_context_id.clone()) });
+    }
+    for session in &input.discovery.pfcp_sessions {
+        out.push(Partial { reference: reference("pfcp_session", &session.pfcp_session_id), keys: keys_of(&session.event_ids, false), ue_context: None });
+    }
+    for tunnel in &input.discovery.gtpu_tunnels {
+        let mut keys = keys_of(&tunnel.event_ids, false);
+        // Le tunnel lui-même : terminus (destination) et TEID.
+        keys.retain(|key| key.key_type != "f_teid");
+        if let Some(teid) = event_schema::normalize_teid_hex(&tunnel.teid) {
+            keys.insert(Key { key_type: "f_teid", value: format!("{}|{teid}", host(&tunnel.destination_endpoint)) });
+        }
+        out.push(Partial { reference: reference("gtpu_tunnel", &tunnel.tunnel_id), keys, ue_context: None });
+    }
+    for session in input.lte_sessions {
+        out.push(Partial { reference: reference("lte_session", &session.session_id), keys: keys_of(&session.event_ids, true), ue_context: None });
+    }
+    out
+}
+
+fn find(parent: &mut [usize], mut node: usize) -> usize {
+    while parent[node] != node {
+        parent[node] = parent[parent[node]];
+        node = parent[node];
+    }
+    node
+}
+
+/// Raccorde les sessions partielles de tous les jeux donnés.
+pub fn correlate_e2e(inputs: &[DatasetInput<'_>]) -> E2eReport {
+    link(inputs.iter().flat_map(partials).collect())
+}
+
+fn link(partials: Vec<Partial>) -> E2eReport {
+    // Clé → sessions partielles qui la portent.
+    let mut holders: BTreeMap<&Key, Vec<usize>> = BTreeMap::new();
+    for (index, partial) in partials.iter().enumerate() {
+        for key in &partial.keys {
+            holders.entry(key).or_default().push(index);
+        }
+    }
+    // Ambiguïté : deux sessions partielles distinctes du même genre dans une
+    // même sonde.
+    let mut ambiguous_keys = BTreeMap::<String, usize>::new();
+    let mut usable: Vec<(&Key, Vec<usize>)> = Vec::new();
+    for (key, indices) in holders {
+        let mut per_probe_kind = BTreeMap::<(&str, &str), BTreeSet<&str>>::new();
+        for &index in &indices {
+            let reference = &partials[index].reference;
+            per_probe_kind.entry((reference.probe_id.as_str(), reference.kind.as_str())).or_default().insert(reference.session_id.as_str());
+        }
+        if per_probe_kind.values().any(|sessions| sessions.len() > 1) {
+            *ambiguous_keys.entry(key.key_type.to_owned()).or_insert(0) += 1;
+            continue;
+        }
+        usable.push((key, indices));
+    }
+    // Union-find sur les clés de niveau session, entre sessions (pas les contextes UE).
+    let is_session = |index: usize| partials[index].reference.kind != "ue_context";
+    let mut parent: Vec<usize> = (0..partials.len()).collect();
+    let mut links: Vec<(Vec<usize>, Key)> = Vec::new();
+    for (key, indices) in &usable {
+        if key.level() != LinkLevel::Session {
+            continue;
+        }
+        let members: Vec<usize> = indices.iter().copied().filter(|&index| is_session(index)).collect();
+        if members.len() < 2 {
+            continue;
+        }
+        for pair in members.windows(2) {
+            let (a, b) = (find(&mut parent, pair[0]), find(&mut parent, pair[1]));
+            if a != b {
+                parent[a] = b;
+            }
+        }
+        links.push((members, (*key).clone()));
+    }
+    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for index in (0..partials.len()).filter(|&index| is_session(index)) {
+        let root = find(&mut parent, index);
+        components.entry(root).or_default().push(index);
+    }
+    let component_of: BTreeMap<usize, usize> = components.iter().flat_map(|(root, members)| members.iter().map(move |member| (*member, *root))).collect();
+    // Rattachements de niveau abonné : contexte UE ↔ composante.
+    let mut attached: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut subscriber_links: Vec<(Vec<usize>, Key)> = Vec::new();
+    for (key, indices) in &usable {
+        if key.level() != LinkLevel::Subscriber {
+            continue;
+        }
+        let contexts: Vec<usize> = indices.iter().copied().filter(|&index| !is_session(index)).collect();
+        for &member in indices.iter().filter(|&&index| is_session(index)) {
+            for &context in &contexts {
+                attached.entry(component_of[&member]).or_default().insert(context);
+                subscriber_links.push((vec![context, member], (*key).clone()));
+            }
+        }
+    }
+    let context_index: BTreeMap<(&str, &str), usize> = partials
+        .iter()
+        .enumerate()
+        .filter(|(_, partial)| partial.reference.kind == "ue_context")
+        .map(|(index, partial)| ((partial.reference.dataset_id.as_str(), partial.reference.session_id.as_str()), index))
+        .collect();
+    for (index, partial) in partials.iter().enumerate() {
+        let Some(context) = partial.ue_context.as_deref().and_then(|id| context_index.get(&(partial.reference.dataset_id.as_str(), id))) else { continue };
+        attached.entry(component_of[&index]).or_default().insert(*context);
+        subscriber_links.push((vec![*context, index], Key { key_type: "ue_context_id", value: partial.ue_context.clone().unwrap_or_default() }));
+    }
+    let mut sessions = Vec::new();
+    for (root, members) in &components {
+        let mut refs: Vec<PartialSessionRef> = members.iter().map(|&index| partials[index].reference.clone()).collect();
+        refs.sort();
+        let contexts: Vec<usize> = attached.get(root).map(|set| set.iter().copied().collect()).unwrap_or_default();
+        let mut subscriber_contexts: Vec<PartialSessionRef> = contexts.iter().map(|&index| partials[index].reference.clone()).collect();
+        subscriber_contexts.sort();
+        let link = |indices: &[usize], key: &Key| {
+            let mut members: Vec<PartialSessionRef> = indices.iter().map(|&index| partials[index].reference.clone()).collect();
+            members.sort();
+            E2eLink { members, level: key.level(), key_type: key.key_type.to_owned(), key_digest: key.digest() }
+        };
+        let in_component = |indices: &Vec<usize>| indices.iter().any(|index| component_of.get(index) == Some(root));
+        let mut component_links: Vec<E2eLink> = links.iter().filter(|(indices, _)| in_component(indices)).map(|(indices, key)| link(indices, key)).collect();
+        component_links.extend(subscriber_links.iter().filter(|(indices, _)| in_component(indices)).map(|(indices, key)| link(indices, key)));
+        component_links.sort();
+        component_links.dedup();
+        let mut subscriber_pseudonyms: BTreeSet<String> = BTreeSet::new();
+        for &index in members.iter().chain(contexts.iter()) {
+            subscriber_pseudonyms.extend(partials[index].keys.iter().filter(|key| key.key_type == "subscriber").map(|key| key.value.clone()));
+        }
+        let probes: BTreeSet<String> = refs.iter().map(|reference| reference.probe_id.clone()).collect();
+        let identity = refs.iter().map(|reference| format!("{}|{}|{}", reference.probe_id, reference.dataset_id, reference.session_id)).collect::<Vec<_>>().join("\n");
+        sessions.push(E2eSession {
+            e2e_session_id: format!("e2e-{}", &event_schema::sha256_hex(identity.as_bytes())[..16]),
+            members: refs,
+            subscriber_contexts,
+            links: component_links,
+            subscriber_pseudonyms: subscriber_pseudonyms.into_iter().collect(),
+            probes: probes.into_iter().collect(),
+        });
+    }
+    sessions.sort_by(|a, b| a.e2e_session_id.cmp(&b.e2e_session_id));
+    E2eReport { rule_version: E2E_RULE_VERSION.into(), sessions, ambiguous_keys, partial_sessions: partials.len() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn partial(probe: &str, kind: &str, id: &str, keys: &[(&'static str, &str)]) -> Partial {
+        Partial {
+            reference: PartialSessionRef { probe_id: probe.into(), dataset_id: format!("dataset-{probe}"), session_id: id.into(), kind: kind.into() },
+            keys: keys.iter().map(|(key_type, value)| Key { key_type, value: (*value).into() }).collect(),
+            ue_context: None,
+        }
+    }
+
+    fn groups(report: &E2eReport) -> Vec<Vec<String>> {
+        let mut groups: Vec<Vec<String>> = report.sessions.iter().map(|session| session.members.iter().map(|member| format!("{}/{}", member.probe_id, member.session_id)).collect()).collect();
+        groups.sort();
+        groups
+    }
+
+    #[test]
+    fn keys_link_sessions_across_probes_and_never_by_time_8a() {
+        let report = link(vec![
+            partial("probe-n2", "pdu_session", "pdu-1", &[("f_teid", "upf|0x1"), ("f_teid", "gnb|0x2")]),
+            partial("probe-n4", "pfcp_session", "pfcp-1", &[("f_teid", "upf|0x1"), ("f_teid", "gnb|0x2"), ("seid", "0x10")]),
+            partial("probe-n3", "gtpu_tunnel", "ul-1", &[("f_teid", "upf|0x1"), ("ue_ip", "psn-ue")]),
+            partial("probe-n3", "gtpu_tunnel", "dl-1", &[("f_teid", "gnb|0x2"), ("ue_ip", "psn-ue")]),
+            partial("probe-n3", "gtpu_tunnel", "other", &[("f_teid", "upf|0x9")]),
+        ]);
+        // ue_ip désigne deux tunnels de la même sonde : ambiguë, comptée, ne lie rien.
+        assert_eq!(report.ambiguous_keys, BTreeMap::from([("ue_ip".to_owned(), 1)]));
+        assert_eq!(groups(&report), vec![vec!["probe-n2/pdu-1", "probe-n3/dl-1", "probe-n3/ul-1", "probe-n4/pfcp-1"], vec!["probe-n3/other"]]);
+        let session = report.sessions.iter().find(|session| session.members.len() == 4).unwrap();
+        assert_eq!(session.probes, vec!["probe-n2", "probe-n3", "probe-n4"]);
+        assert!(session.links.iter().all(|link| link.level == LinkLevel::Session && link.key_type == "f_teid" && link.key_digest.starts_with("sha256:")));
+        assert!(session.links.iter().all(|link| !link.key_digest.contains("upf") && !link.key_digest.contains("gnb")), "no key value served");
+    }
+
+    #[test]
+    fn an_ambiguous_key_links_nothing_and_is_counted_8a() {
+        let report = link(vec![
+            partial("probe-n4", "pfcp_session", "pfcp-1", &[("f_teid", "upf|0x1")]),
+            partial("probe-n4", "pfcp_session", "pfcp-2", &[("f_teid", "upf|0x1")]),
+            partial("probe-n3", "gtpu_tunnel", "ul-1", &[("f_teid", "upf|0x1")]),
+        ]);
+        assert_eq!(report.ambiguous_keys, BTreeMap::from([("f_teid".to_owned(), 1)]));
+        assert_eq!(groups(&report), vec![vec!["probe-n3/ul-1"], vec!["probe-n4/pfcp-1"], vec!["probe-n4/pfcp-2"]], "nothing linked by the ambiguous key");
+        // Deux sondes différentes portant la même clé : pas ambiguë.
+        let report = link(vec![
+            partial("probe-a", "pfcp_session", "pfcp-1", &[("f_teid", "upf|0x1")]),
+            partial("probe-b", "pfcp_session", "pfcp-1", &[("f_teid", "upf|0x1")]),
+        ]);
+        assert!(report.ambiguous_keys.is_empty());
+        assert_eq!(report.sessions.len(), 1);
+    }
+
+    #[test]
+    fn the_subscriber_links_at_the_subscriber_level_only_8a() {
+        let report = link(vec![
+            partial("probe-n2", "ue_context", "ctx-1", &[("subscriber", "psn-imsi")]),
+            partial("probe-n4", "pfcp_session", "pfcp-1", &[("f_teid", "upf|0x1"), ("subscriber", "psn-imsi")]),
+            partial("probe-n4b", "pfcp_session", "pfcp-2", &[("f_teid", "upf|0x2"), ("subscriber", "psn-imsi")]),
+        ]);
+        // Le même abonné ne fusionne pas deux sessions de bout en bout.
+        assert_eq!(groups(&report), vec![vec!["probe-n4/pfcp-1"], vec!["probe-n4b/pfcp-2"]]);
+        for session in &report.sessions {
+            assert_eq!(session.subscriber_contexts.len(), 1, "the UE context is attached at the subscriber level");
+            assert!(session.links.iter().all(|link| link.level == LinkLevel::Subscriber && link.key_type == "subscriber"));
+            assert_eq!(session.subscriber_pseudonyms, vec!["psn-imsi"]);
+        }
+    }
+
+    #[test]
+    fn endpoints_lose_their_port_8a() {
+        assert_eq!(host("203.0.113.7:2152"), "203.0.113.7");
+        assert_eq!(host("[2001:db8::1]:2152"), "2001:db8::1");
+        assert_eq!(host("2001:db8::1"), "2001:db8::1");
+    }
+}

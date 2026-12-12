@@ -1,5 +1,8 @@
 //! Evidence-based N2/N4/N3 correlation without timestamp-only joins.
 
+// 0.9.0 (Analyzer 2.67.39, lot 8a) — sessions de bout en bout entre sondes.
+pub mod e2e;
+
 use callflow_schema::CorrelationEdge;
 use serde::Deserialize;
 use session_engine::{

@@ -30,4 +30,6 @@ webpki = { package = "rustls-webpki", version = "=0.102.8", default-features = f
 oiran-probe = { path = "../oiran-probe" }
 # 2.67.37 (lot 7d) — garde de bout en bout jusqu'au jeu de l'Analyzer.
 live-probe = { path = "../live-probe" }
+# 2.67.39 (lot 8a) — regroupements de bout en bout.
+correlation-engine = { path = "../correlation-engine" }
 tokio = { version = "=1.42.0", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
