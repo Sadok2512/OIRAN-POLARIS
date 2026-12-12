@@ -29298,7 +29298,15 @@ Content-Length: 0\r\n\
         let mut decoder = crate::probe::ProbeDecoder::default();
         let mut probe = Vec::new();
         for file in crate::probe::ring_files(&plane).unwrap() {
+            let name = file.path.file_name().unwrap().to_string_lossy().into_owned();
             decoder.decode_ring_file(&file, &endpoints, &probe_id, manager.pseudonym_key.as_ref(), |line| {
+                // 2.67.33 — la sonde pose la provenance de segment sur TOUS
+                // les events (ici SBI, hors SCTP).
+                let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+                for packet in value["packet_references"].as_array().unwrap() {
+                    assert_eq!(packet["original_segment_name"], serde_json::json!(name), "segment provenance on every event");
+                    assert_eq!(packet["rotation_index"], serde_json::json!(file.seq));
+                }
                 probe.push(normalize(&line));
                 Ok(())
             }).unwrap();
