@@ -59,6 +59,108 @@ pub fn disk_safety_gate() -> DiskGate {
     Box::new(|root: &Path| disk_allows_writing(root))
 }
 
+/// 0.3.0 (lot 7b.1, cœur OIRAN-POLARIS #14 7649656960) — plafond du spool
+/// d'une sonde, en octets (`OIRAN_PROBE_SPOOL_MAX_BYTES`) ; vérifié par
+/// `--check` (au moins deux segments).
+pub const SPOOL_MAX_BYTES_ENV: &str = "OIRAN_PROBE_SPOOL_MAX_BYTES";
+pub const DEFAULT_SPOOL_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Octets du spool d'une sonde : segments fermés, sommes et segment en cours.
+pub fn spool_bytes(probe_dir: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    let runs = match fs::read_dir(probe_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.to_string()),
+    };
+    for run in runs.filter_map(Result::ok).filter(|entry| entry.path().is_dir()) {
+        for entry in fs::read_dir(run.path()).map_err(|error| error.to_string())?.filter_map(Result::ok) {
+            if segment_seq(&entry.file_name().to_string_lossy()).is_some() {
+                total += entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Le plus ancien segment fermé ET accusé (ordre `(run, seq)`, au plus le
+/// curseur d'accusé), ou `None`. Un segment non accusé n'est jamais rendu.
+pub fn oldest_acknowledged(probe_dir: &Path) -> Result<Option<(String, u64, PathBuf)>, String> {
+    let Some(cursor) = read_ack(probe_dir)? else { return Ok(None) };
+    let mut runs: Vec<String> = match fs::read_dir(probe_dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect(),
+        Err(error) => return Err(error.to_string()),
+    };
+    runs.sort_by_key(|run| run_order_key(run));
+    for run in runs {
+        if run_order_key(&run) > run_order_key(&cursor.run) {
+            break;
+        }
+        let mut seqs: Vec<u64> = fs::read_dir(probe_dir.join(&run))
+            .map_err(|error| error.to_string())?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.ends_with(".jsonl").then(|| segment_seq(&name)).flatten()
+            })
+            .collect();
+        seqs.sort_unstable();
+        if let Some(&seq) = seqs.first() {
+            if run != cursor.run || seq <= cursor.seq {
+                return Ok(Some((run.clone(), seq, probe_dir.join(&run).join(format!("seg-{seq:08}.jsonl")))));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Retire le plus ancien segment accusé (fichier et somme) ; rend ses octets,
+/// ou `None` s'il n'y a aucun segment accusé à retirer.
+pub fn remove_oldest_acknowledged(probe_dir: &Path) -> Result<Option<u64>, String> {
+    let Some((run, seq, path)) = oldest_acknowledged(probe_dir)? else { return Ok(None) };
+    let sidecar = path.with_extension("sha256");
+    let bytes = fs::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0) + fs::metadata(&sidecar).map(|metadata| metadata.len()).unwrap_or(0);
+    fs::remove_file(&path).map_err(|error| error.to_string())?;
+    match fs::remove_file(&sidecar) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    eprintln!("{}", serde_json::json!({"event": "PROBE_SPOOL_ACKNOWLEDGED_SEGMENT_REMOVED", "run": run, "seq": seq, "bytes": bytes}));
+    Ok(Some(bytes))
+}
+
+/// 0.3.0 (lot 7b.1) — barrière d'écriture du spool avec rétention : au-delà
+/// du plafond `max_bytes`, ou si le disque refuse, les segments ACCUSÉS les plus
+/// anciens sont retirés d'abord ; l'écriture ne s'arrête que s'il ne reste
+/// plus que des segments non accusés (`SPOOL_FULL_UNACKNOWLEDGED`, ou le refus
+/// du disque). Un segment non accusé n'est jamais retiré.
+pub fn retention_gate(probe_id: String, max_bytes: u64, mut disk: DiskGate) -> DiskGate {
+    Box::new(move |root: &Path| {
+        let probe_dir = root.join(&probe_id);
+        while spool_bytes(&probe_dir)? > max_bytes {
+            if remove_oldest_acknowledged(&probe_dir)?.is_none() {
+                return Err(format!("SPOOL_FULL_UNACKNOWLEDGED: spool above {max_bytes} bytes with only unacknowledged segments"));
+            }
+        }
+        loop {
+            match disk(root) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if remove_oldest_acknowledged(&probe_dir)?.is_none() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Position dans le spool.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpoolCursor {
@@ -273,4 +375,61 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         file.sync_all().map_err(|error| error.to_string())?;
     }
     fs::rename(&temporary, path).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    fn segment(probe_dir: &Path, run: &str, seq: u64, bytes: usize) {
+        let directory = probe_dir.join(run);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("seg-{seq:08}.jsonl"));
+        fs::write(&path, vec![b'x'; bytes]).unwrap();
+        fs::write(path.with_extension("sha256"), "00\n").unwrap();
+    }
+
+    fn present(probe_dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for run in fs::read_dir(probe_dir).unwrap().filter_map(Result::ok).filter(|entry| entry.path().is_dir()) {
+            for entry in fs::read_dir(run.path()).unwrap().filter_map(Result::ok) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".jsonl") {
+                    found.push(format!("{}/{name}", run.file_name().to_string_lossy()));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn retention_removes_the_oldest_acknowledged_segments_and_never_an_unacknowledged_one_7b1() {
+        let root = std::env::temp_dir().join(format!("oiran-probe-7b1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let probe_dir = root.join("probe-a");
+        // r9 < r10 numériquement ; accusé jusqu'à r10/1.
+        segment(&probe_dir, "r10", 1, 1000);
+        segment(&probe_dir, "r10", 2, 1000);
+        segment(&probe_dir, "r9", 1, 1000);
+        segment(&probe_dir, "r9", 2, 1000);
+        write_ack(&probe_dir, &SpoolCursor { run: "r10".into(), seq: 1, offset: 1000 }).unwrap();
+        assert_eq!(spool_bytes(&probe_dir).unwrap(), 4 * 1003);
+        let mut gate = retention_gate("probe-a".into(), 2 * 1003, Box::new(|_| Ok(())));
+        // Sous le plafond après deux retraits : r9/1 puis r9/2 (les plus anciens accusés).
+        gate(&root).unwrap();
+        assert_eq!(present(&probe_dir), vec!["r10/seg-00000001.jsonl", "r10/seg-00000002.jsonl"]);
+        // Plafond plus bas : r10/1 (accusé) part, r10/2 (non accusé) reste, et l'écriture s'arrête.
+        let mut tight = retention_gate("probe-a".into(), 1003, Box::new(|_| Ok(())));
+        tight(&root).unwrap();
+        assert_eq!(present(&probe_dir), vec!["r10/seg-00000002.jsonl"]);
+        let mut tighter = retention_gate("probe-a".into(), 1000, Box::new(|_| Ok(())));
+        assert!(tighter(&root).unwrap_err().starts_with("SPOOL_FULL_UNACKNOWLEDGED"));
+        assert_eq!(present(&probe_dir), vec!["r10/seg-00000002.jsonl"], "an unacknowledged segment is never removed");
+        // Disque qui refuse : rien d'accusé à retirer → refus du disque rendu tel quel.
+        let mut disk = retention_gate("probe-a".into(), u64::MAX, Box::new(|_| Err("SPOOL_DISK_FULL: test".to_owned())));
+        assert_eq!(disk(&root).unwrap_err(), "SPOOL_DISK_FULL: test");
+        assert_eq!(present(&probe_dir), vec!["r10/seg-00000002.jsonl"]);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

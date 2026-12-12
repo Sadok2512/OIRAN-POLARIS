@@ -219,3 +219,36 @@ fn oiran_probe_check_validates_the_central_settings_7b() {
     assert!(report.contains("TLS_KEY_PERMISSIONS_NOT_0600"), "{report}");
     assert!(report.contains("CENTRAL_ADDRESS_INVALID"), "a name is refused, only address:port: {report}");
 }
+
+/// 2.67.38 (lot 7b.1) — `--check` refuse un plafond de spool illisible ou
+/// inférieur à deux segments.
+#[test]
+fn oiran_probe_check_validates_the_spool_cap_7b1() {
+    let root = temporary("check-cap");
+    let (source, spool) = (root.join("ring"), root.join("spool"));
+    fs::create_dir_all(&source).unwrap();
+    let key = root.join("deployment.key");
+    fs::write(&key, [0x42u8; 32]).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let check = |cap: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oiran-probe"));
+        command.env_clear().env("PATH", std::env::var("PATH").unwrap_or_default());
+        for (name, value) in [
+            ("OIRAN_PROBE_SOURCE", source.to_str().unwrap()),
+            ("OIRAN_PROBE_SPOOL", spool.to_str().unwrap()),
+            ("OIRAN_PROBE_ID", "probe-env"),
+            ("OIRAN_PROBE_KEY_FILE", key.to_str().unwrap()),
+            ("OIRAN_PROBE_MAX_SEGMENT_BYTES", "1048576"),
+        ] {
+            command.env(name, value);
+        }
+        if let Some(cap) = cap {
+            command.env("OIRAN_PROBE_SPOOL_MAX_BYTES", cap);
+        }
+        String::from_utf8_lossy(&command.arg("--check").output().unwrap().stdout).into_owned()
+    };
+    assert!(check(None).contains("\"check\":\"ok\""), "default cap: {}", check(None));
+    assert!(check(Some("2097152")).contains("\"check\":\"ok\""));
+    assert!(check(Some("2097151")).contains("SPOOL_MAX_BYTES_INVALID"));
+    assert!(check(Some("lots")).contains("SPOOL_MAX_BYTES_INVALID"));
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.67.38 / oiran-probe 0.3.0 — lot 7b.1 : rétention du spool de la sonde (cœur OIRAN-POLARIS #14 7649656960)
+
+- **Never an unacknowledged segment removed.** Acknowledged segments are kept for a possible resend up to a configurable cap of the spool, `OIRAN_PROBE_SPOOL_MAX_BYTES` (default 4 GiB, in `oiran-probe.env.example`), checked by `--check` (`SPOOL_MAX_BYTES_INVALID`: unreadable or below two segments) and refused at start. Beyond the cap, or when the disk refuses, the **oldest acknowledged segments first** (order `(run, seq)`, at most the acknowledgement cursor) are removed, file and checksum (`probe_spool::retention_gate`, `oldest_acknowledged`, `remove_oldest_acknowledged`, `spool_bytes`; event `PROBE_SPOOL_ACKNOWLEDGED_SEGMENT_REMOVED`).
+- **The capture stops only when the spool is full of unacknowledged segments** (`SPOOL_FULL_UNACKNOWLEDGED`, or the disk's refusal when nothing acknowledged is left): current segment closed, the sender keeps emptying what is spooled (7b).
+- **Guards:** end to end (`oiran-ingest/tests/probe_spool_retention_7b1.rs`, real retention gate, real sender, real mTLS central): 4 segments acknowledged, then central cut → the capture goes on by removing the acknowledged segments (oldest first) beyond a cap of 5 segments, then stops with `SPOOL_FULL_UNACKNOWLEDGED`; no unacknowledged segment removed, cursor unchanged; central back → every segment received once, whole (0 loss, 0 duplicate). Unit `retention_removes_the_oldest_acknowledged_segments_and_never_an_unacknowledged_one_7b1` (numeric run order, cap, disk refusal); `oiran_probe_check_validates_the_spool_cap_7b1`.
+
 ## oiran-api 2.67.37 / live-probe 0.9.17 — lot 7d : segments reçus des sondes distantes publiés dans un jeu par sonde (cœur OIRAN-POLARIS #14 7649249752)
 
 - **Remote probe worker:** `CaptureManager::start_remote_import_for_probe(probe_id, received_root, config)` registers the probe's continuous worker (one dataset per probe, `continuous-<probe_id>`) in a new `WorkerMode::Remote`: no local ring to scan (sourceless, like vTAP-only and inline N3), its source is `<received_root>/<probe_id>` as written by `oiran-ingest` (7a). Refused for the local probe, a declared vTAP probe and a probe with a declared ring.

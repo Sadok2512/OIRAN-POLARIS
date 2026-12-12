@@ -24,7 +24,7 @@ use std::process::ExitCode;
 use event_schema::PseudonymKey;
 use oiran_probe::probe::{ring_files, ProbeDecoder};
 use oiran_probe::probe_send::{client_tls_config, drain_once, Backoff, Central};
-use oiran_probe::probe_spool::{disk_safety_gate, ProbeSpool};
+use oiran_probe::probe_spool::{disk_safety_gate, retention_gate, ProbeSpool, DEFAULT_SPOOL_MAX_BYTES};
 
 struct Arguments {
     source: PathBuf,
@@ -32,6 +32,8 @@ struct Arguments {
     probe_id: String,
     key: PathBuf,
     max_segment_bytes: u64,
+    /// 2.67.38 (lot 7b.1) — plafond du spool (`OIRAN_PROBE_SPOOL_MAX_BYTES`).
+    spool_max_bytes: Option<u64>,
     once: bool,
     check: bool,
     /// 2.67.35 (lot 7b) — envoi au central, optionnel : sans
@@ -56,6 +58,11 @@ fn parse() -> Result<Arguments, String> {
     let mut max_segment_bytes = match env("OIRAN_PROBE_MAX_SEGMENT_BYTES") {
         Some(text) => text.parse().map_err(|_| "OIRAN_PROBE_MAX_SEGMENT_BYTES: integer")?,
         None => 64 * 1024 * 1024u64,
+    };
+    // Valeur illisible gardée à `None` : `--check` la signale, le démarrage la refuse.
+    let spool_max_bytes = match env("OIRAN_PROBE_SPOOL_MAX_BYTES") {
+        Some(text) => text.trim().parse::<u64>().ok(),
+        None => Some(DEFAULT_SPOOL_MAX_BYTES),
     };
     let central = match env("OIRAN_PROBE_CENTRAL") {
         Some(address) => Some(CentralSettings {
@@ -88,6 +95,7 @@ fn parse() -> Result<Arguments, String> {
         probe_id: probe_id.ok_or("--probe-id / OIRAN_PROBE_ID required")?,
         key: key.ok_or("--key / OIRAN_PROBE_KEY_FILE required")?,
         max_segment_bytes,
+        spool_max_bytes,
         once,
         check,
         central,
@@ -153,6 +161,10 @@ fn check(arguments: &Arguments) -> Vec<String> {
     }
     if arguments.max_segment_bytes == 0 {
         problems.push("MAX_SEGMENT_BYTES_ZERO".to_owned());
+    }
+    // 2.67.38 (lot 7b.1) — le plafond tient au moins deux segments.
+    if !arguments.spool_max_bytes.is_some_and(|max| max >= arguments.max_segment_bytes.saturating_mul(2)) {
+        problems.push("SPOOL_MAX_BYTES_INVALID".to_owned());
     }
     if let Some(problem) = key_problem(&arguments.key) {
         problems.push(problem.to_owned());
@@ -286,7 +298,15 @@ fn main() -> ExitCode {
         }
     };
     let run = format!("r{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0));
-    let mut spool = match ProbeSpool::open(&arguments.spool, &arguments.probe_id, &run, arguments.max_segment_bytes, disk_safety_gate()) {
+    let Some(spool_max_bytes) = arguments.spool_max_bytes.filter(|max| *max >= arguments.max_segment_bytes.saturating_mul(2)) else {
+        eprintln!("oiran-probe: SPOOL_MAX_BYTES_INVALID");
+        return ExitCode::FAILURE;
+    };
+    // 2.67.38 (lot 7b.1) — rétention : les accusés les plus anciens sont
+    // retirés au-delà du plafond ou si le disque refuse ; arrêt seulement sur
+    // un spool plein de non accusés.
+    let gate = retention_gate(arguments.probe_id.clone(), spool_max_bytes, disk_safety_gate());
+    let mut spool = match ProbeSpool::open(&arguments.spool, &arguments.probe_id, &run, arguments.max_segment_bytes, gate) {
         Ok(spool) => spool,
         Err(error) => {
             eprintln!("oiran-probe: spool: {error}");
