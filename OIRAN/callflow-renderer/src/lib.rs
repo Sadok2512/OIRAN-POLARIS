@@ -8,7 +8,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `render`, à l'octet, écrit en flux : le JSON compact du call flow passe
 /// par un écrivain qui applique les mêmes échappements à la volée, sans
 /// jamais tenir le document entier en mémoire.
-pub fn render_to_writer(flow: &CallFlow, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+///
+/// 0.3.0 (Analyzer 2.67.49, cœur 7659934403) — générique : accepte aussi le
+/// call flow écrit en deux passes (`callflow_schema::StreamedCallFlow`), qui
+/// se sérialise comme `CallFlow`.
+pub fn render_to_writer<T: serde::Serialize + ?Sized>(flow: &T, out: &mut dyn std::io::Write) -> std::io::Result<()> {
     let (head, tail) = TEMPLATE.split_once("__CALLFLOW_JSON__").expect("template placeholder");
     out.write_all(head.as_bytes())?;
     let mut escaping = EscapingWriter { out, pending: Vec::new() };

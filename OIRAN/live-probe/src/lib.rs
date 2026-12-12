@@ -9754,14 +9754,23 @@ impl CaptureManager {
                     scratch_path,
                     reuse_key: planned_key,
                 } = entry;
-                let selected = phase_ten_session_events(
-                    retained_publication_events.as_deref(),
-                    &ids,
-                    &scratch_path,
-                )?;
-                if retained_publication_events.is_none() {
-                    let _ = fs::remove_file(&scratch_path);
-                }
+                // 0.9.22 (Analyzer 2.67.49, cœur 7659934403) — chemin du lab
+                // (events relâchés) : passe 1 LÉGÈRE sur le fichier de
+                // travail de la session (ordre, association, agrégats) ; le
+                // call flow est ensuite écrit en relisant les events complets
+                // un par un. Le fichier de travail vit jusqu'à l'écriture.
+                let (selected, streamed_source, _scratch_guard) = if retained_publication_events.is_some() {
+                    let selected = phase_ten_session_events(
+                        retained_publication_events.as_deref(),
+                        &ids,
+                        &scratch_path,
+                    )?;
+                    (selected, None, None)
+                } else {
+                    let guard = RemoveOnDrop(scratch_path.clone());
+                    let light = load_light_session(&scratch_path)?;
+                    (light.events, Some(light.sorted), Some(guard))
+                };
                 drop(ids); // libère chunks + tmp_dir avant le reconstruct.
                 let selected_ids: std::collections::BTreeSet<String> = selected
                     .iter()
@@ -9840,20 +9849,38 @@ impl CaptureManager {
                         .association
                         .insert(event.event_id.clone(), Association::Session);
                 }
-                // 0.9.21 (Analyzer 2.67.48, cœur 7658739155) — la
-                // reconstruction est consommée (chaque event relâché dès son
-                // `CallFlowEvent` construit), et JSON et HTML sont écrits en
-                // flux : mêmes octets qu'avant, sans les copies entières.
-                let flow = callflow_schema::build_callflow_owned(reconstruction, plan_edges);
                 let json_path = dataset_dir
                     .join("callflows")
-                    .join(format!("{}.json", flow.session_id));
+                    .join(format!("{}.json", reconstruction.session_id));
                 let html_path = dataset_dir
                     .join("callflows")
-                    .join(format!("{}.html", flow.session_id));
-                atomic_write_streaming(&json_path, |out| serde_json::to_writer_pretty(out, &flow).map_err(|error| error.to_string()))?;
-                atomic_write_streaming(&html_path, |out| callflow_renderer::render_to_writer(&flow, out).map_err(display_error))?;
-                session_ids.push(flow.session_id);
+                    .join(format!("{}.html", reconstruction.session_id));
+                if let Some(sorted) = streamed_source {
+                    // 0.9.22 (Analyzer 2.67.49) — deux passes en flux depuis
+                    // le fichier de travail, sans `CallFlow` entier.
+                    let expected_ids: Vec<String> = reconstruction.events.iter().map(|event| event.event_id.clone()).collect();
+                    if expected_ids.len() != sorted.len() {
+                        return Err(format!("PHASE10_STREAM_PLAN_MISMATCH {} != {}", expected_ids.len(), sorted.len()));
+                    }
+                    let file = fs::File::open(&scratch_path).map_err(|error| format!("{}: {error}", scratch_path.display()))?;
+                    let mut buffer = Vec::new();
+                    let fetch = |index: usize| -> Result<EventRecord, String> {
+                        read_light_session_event(&file, &sorted[index], &mut buffer, &expected_ids[index])
+                    };
+                    let flow = callflow_schema::StreamedCallFlow::new(reconstruction, plan_edges, fetch);
+                    atomic_write_streaming(&json_path, |out| serde_json::to_writer_pretty(out, &flow).map_err(|error| error.to_string()))?;
+                    atomic_write_streaming(&html_path, |out| callflow_renderer::render_to_writer(&flow, out).map_err(display_error))?;
+                    session_ids.push(flow.session_id().to_owned());
+                } else {
+                    // 0.9.21 (Analyzer 2.67.48, cœur 7658739155) — la
+                    // reconstruction est consommée (chaque event relâché dès
+                    // son `CallFlowEvent` construit), et JSON et HTML sont
+                    // écrits en flux : mêmes octets qu'avant.
+                    let flow = callflow_schema::build_callflow_owned(reconstruction, plan_edges);
+                    atomic_write_streaming(&json_path, |out| serde_json::to_writer_pretty(out, &flow).map_err(|error| error.to_string()))?;
+                    atomic_write_streaming(&html_path, |out| callflow_renderer::render_to_writer(&flow, out).map_err(display_error))?;
+                    session_ids.push(flow.session_id);
+                }
             }
             release_unused_heap_pages();
             trace_publication_rss(
@@ -11511,7 +11538,12 @@ fn validate_dataset_artifacts(dataset: &LiveDataset, dataset_dir: &Path) -> Resu
         if !json.is_file() || !html.is_file() {
             return Err("DATASET_REGISTRATION_CALLFLOW_MISSING".into());
         }
-        serde_json::from_slice::<CallFlow>(&fs::read(json).map_err(display_error)?)
+        // 0.9.22 (Analyzer 2.67.49, cœur 7659934403) — même validation que
+        // `from_slice::<CallFlow>`, en flux : un call flow de 300 Mo n'est
+        // plus lu ni désérialisé entier (pic de 1,2 Gio mesuré au banc
+        // fidèle entre les phases 12 et 13).
+        let file = fs::File::open(&json).map_err(display_error)?;
+        callflow_schema::validate_callflow_reader(BufReader::with_capacity(STREAM_CHUNK_BYTES, file))
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -15405,6 +15437,100 @@ fn event_id_from_json_line(line: &str) -> Option<Cow<'_, str>> {
 /// filtrés et il n'y a pas de backing memory des autres events.
 /// Ce chemin reste OUVERT pour un lot ultérieur
 /// (voir CHANGELOG oiran-api 2.15.0).
+/// 0.9.22 (Analyzer 2.67.49) — supprime le fichier de travail d'une session
+/// à la sortie de son itération (écrite, réutilisée ou en erreur).
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// 0.9.22 — position d'un event complet dans le fichier de travail, et sa
+/// clé stable si elle a été complétée à la lecture.
+struct LightSpan {
+    offset: u64,
+    length: usize,
+    backfilled_key: Option<String>,
+}
+
+struct LightSession {
+    /// Events légers (`callflow_schema::light_event`), ordre du fichier.
+    events: Vec<EventRecord>,
+    /// Positions des events complets, dans l'ORDRE CANONIQUE (celui de
+    /// `reconstruct`).
+    sorted: Vec<LightSpan>,
+}
+
+/// 0.9.22 (Analyzer 2.67.49, cœur OIRAN-POLARIS #14 7659934403) — même
+/// lecture que `load_path` (`parse_event`, clés stables complétées en ordre
+/// de fichier), mais chaque event est allégé dès sa lecture ; seules ses
+/// positions dans le fichier sont gardées pour la relecture.
+fn load_light_session(path: &Path) -> Result<LightSession, String> {
+    let file = fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, file);
+    let mut events = Vec::new();
+    let mut spans = Vec::new();
+    let mut had_key = Vec::new();
+    let mut line = String::new();
+    let mut offset = 0u64;
+    let mut line_no = 0usize;
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("line {}: {error}", line_no + 1))?;
+        if read == 0 {
+            break;
+        }
+        line_no += 1;
+        let start = offset;
+        offset += read as u64;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|error| format!("line {line_no}: invalid JSON: {error}"))?;
+        let event = session_engine::parse_event(value).map_err(|error| format!("line {line_no}: {error}"))?;
+        had_key.push(!event.stable_event_key.is_empty());
+        spans.push((start, read));
+        events.push(callflow_schema::light_event(event));
+    }
+    session_engine::backfill_stable_event_keys(&mut events);
+    let order = session_engine::deterministic_order(&events);
+    let sorted = order
+        .into_iter()
+        .map(|index| LightSpan {
+            offset: spans[index].0,
+            length: spans[index].1,
+            backfilled_key: (!had_key[index]).then(|| events[index].stable_event_key.clone()),
+        })
+        .collect();
+    Ok(LightSession { events, sorted })
+}
+
+/// 0.9.22 — relit un event complet du fichier de travail, comme `load_path`.
+fn read_light_session_event(
+    file: &fs::File,
+    span: &LightSpan,
+    buffer: &mut Vec<u8>,
+    expected_id: &str,
+) -> Result<EventRecord, String> {
+    use std::os::unix::fs::FileExt;
+    buffer.resize(span.length, 0);
+    file.read_exact_at(buffer, span.offset).map_err(display_error)?;
+    let value: serde_json::Value = serde_json::from_slice(buffer).map_err(|error| error.to_string())?;
+    let mut event = session_engine::parse_event(value)?;
+    if let Some(key) = &span.backfilled_key {
+        event.stable_event_key = key.clone();
+    }
+    if event.event_id != expected_id {
+        return Err(format!("PHASE10_STREAM_ORDER_MISMATCH at offset {}", span.offset));
+    }
+    Ok(event)
+}
+
 fn phase_ten_session_events(
     retained_publication_events: Option<&[EventRecord]>,
     ids: &SpillingEventIdSet,
@@ -29596,6 +29722,67 @@ Content-Length: 0\r\n\
     /// paquet a une provenance SCTP la garde là seulement ; un event sans SCTP
     /// la porte au niveau du paquet. `ring_position` rend la même position
     /// dans les deux cas.
+    /// 2.67.49 (cœur OIRAN-POLARIS #14 7659934403) — le call flow écrit en
+    /// deux passes depuis le fichier de travail (passe légère, puis relecture
+    /// event par event) est identique, à l'octet, JSON et HTML, à celui de
+    /// 2.67.48 (`load_path` + `build_callflow_owned`) : fichier dans le
+    /// désordre, ligne vide, clés stables absentes (complétées à la lecture),
+    /// tunnels PFCP (seuls IE lus par `reconstruct`).
+    #[test]
+    fn streamed_callflow_from_scratch_is_byte_identical_2_67_49() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let lines: Vec<String> = fs::read_to_string(&fixture).unwrap().lines().map(str::to_owned).collect();
+        assert!(lines.len() > 50);
+        let dir = std::env::temp_dir().join(format!("oiran-streamed-callflow-{}-{}", std::process::id(), epoch_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let scratch = dir.join("session.jsonl");
+        let mut body = String::new();
+        for (index, line) in lines.iter().rev().enumerate() {
+            body.push_str(line);
+            body.push('\n');
+            if index == 7 {
+                body.push('\n');
+            }
+        }
+        fs::write(&scratch, body).unwrap();
+        let hints = || ReconstructionHints { ue_pseudonym: Some("UE-fixture".into()), ..Default::default() };
+        let finish = |mut reconstruction: session_engine::Reconstruction| {
+            reconstruction.session_id = "5g-session-fixture".into();
+            for event in &reconstruction.events {
+                reconstruction.association.insert(event.event_id.clone(), Association::Session);
+            }
+            reconstruction
+        };
+        let before = finish(reconstruct(load_path(&scratch).unwrap(), hints()));
+        let before = callflow_schema::build_callflow_owned(before, Vec::new());
+        let before_json = serde_json::to_vec_pretty(&before).unwrap();
+        let mut before_html = Vec::new();
+        callflow_renderer::render_to_writer(&before, &mut before_html).unwrap();
+
+        let light = load_light_session(&scratch).unwrap();
+        assert!(light.events.iter().all(|event| event.source_json.is_null()));
+        assert!(light.events.iter().any(|event| event.protocol == "PFCP" && !event.information_elements.is_null()));
+        assert!(light.events.iter().filter(|event| event.protocol != "PFCP").all(|event| event.information_elements.is_null()));
+        assert!(light.sorted.iter().any(|span| span.backfilled_key.is_some()), "keys completed on read");
+        let reconstruction = finish(reconstruct(light.events, hints()));
+        let expected_ids: Vec<String> = reconstruction.events.iter().map(|event| event.event_id.clone()).collect();
+        let file = fs::File::open(&scratch).unwrap();
+        let mut buffer = Vec::new();
+        let sorted = light.sorted;
+        let flow = callflow_schema::StreamedCallFlow::new(reconstruction, Vec::new(), |index: usize| {
+            read_light_session_event(&file, &sorted[index], &mut buffer, &expected_ids[index])
+        });
+        let mut after_json = Vec::new();
+        serde_json::to_writer_pretty(&mut after_json, &flow).unwrap();
+        let mut after_html = Vec::new();
+        callflow_renderer::render_to_writer(&flow, &mut after_html).unwrap();
+        assert_eq!(String::from_utf8(after_json).unwrap(), String::from_utf8(before_json).unwrap());
+        assert_eq!(String::from_utf8(after_html).unwrap(), String::from_utf8(before_html).unwrap());
+        drop(file);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 2.67.48 (cœur OIRAN-POLARIS #14 7657590106 / 7658739155) — lots de la
     /// phase 10 bornés en sessions ET en events : une session au-delà du budget
     /// (la session géante du lab, 89 022 events) passe seule ; l'ordre est gardé.

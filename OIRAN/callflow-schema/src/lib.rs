@@ -556,197 +556,435 @@ fn build_callflow_from<E: std::borrow::Borrow<EventRecord>>(
     duplicate_events: usize,
     edges: Vec<CorrelationEdge>,
 ) -> CallFlow {
-    let mut participants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut interfaces = BTreeSet::new();
-    let mut captures = BTreeSet::new();
-    let mut decoder_versions = BTreeMap::new();
-    let mut procedures: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut aggregates = Aggregates::default();
     let mut unresolved_fields = 0usize;
     let mut events = Vec::new();
-    let mut session_start = None;
-    let mut session_end = None;
     for event in source {
         let event: &EventRecord = event.borrow();
-        participants
+        let association = association_for(association_of, event);
+        aggregates.observe(event, association);
+        unresolved_fields += unresolved_in(event);
+        events.push(callflow_event(event, association));
+    }
+    let head = aggregates.finish(association_of, session_id, source_events, duplicate_events, edges);
+    CallFlow {
+        callflow_id: head.callflow_id,
+        session_id: head.session_id,
+        technology: head.technology,
+        start_timestamp: head.start_timestamp,
+        end_timestamp: head.end_timestamp,
+        participants: head.participants,
+        interfaces: head.interfaces,
+        procedures: head.procedures,
+        events,
+        correlation_edges: head.correlation_edges,
+        correlation_status: head.correlation_status,
+        decoder_versions: head.decoder_versions,
+        schema_version: head.schema_version,
+        capture_references: head.capture_references,
+        accounting: head.accounting,
+        unresolved_fields,
+    }
+}
+
+fn association_for(association_of: &BTreeMap<String, Association>, event: &EventRecord) -> Association {
+    association_of
+        .get(&event.event_id)
+        .copied()
+        .unwrap_or(Association::Unmatched)
+}
+
+/// IE d'un event dont le statut n'est pas `DECODED`.
+fn unresolved_in(event: &EventRecord) -> usize {
+    event
+        .information_elements
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|ie| ie.get("status").and_then(Value::as_str) != Some("DECODED"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn callflow_timestamp(event: &EventRecord) -> String {
+    if event.timestamp.is_empty() {
+        let seconds = event.timestamp_ns.div_euclid(1_000_000_000);
+        let nanos = event.timestamp_ns.rem_euclid(1_000_000_000);
+        format!("{seconds}.{nanos:09}Z")
+    } else {
+        event.timestamp.clone()
+    }
+}
+
+fn callflow_event(event: &EventRecord, association: Association) -> CallFlowEvent {
+    CallFlowEvent {
+        event_id: event.event_id.clone(),
+        // 2.21.95 — propagation du champ depuis EventRecord.
+        stable_event_key: event.stable_event_key.clone(),
+        timestamp: callflow_timestamp(event),
+        timestamp_ns: event.timestamp_ns.to_string(),
+        interface: event.interface.clone(),
+        protocol: event.protocol.clone(),
+        message_name: event.message_name.clone(),
+        source_participant: event.source_participant.clone(),
+        destination_participant: event.destination_participant.clone(),
+        direction: event.direction.clone(),
+        decoded_ie_tree: decoded_tree_with_identifiers(event),
+        decoding_status: event.decoding_status.clone(),
+        semantic_status: semantic_status(
+            &event.message_name,
+            &event.decoding_status,
+            &event.information_elements,
+        ),
+        association,
+        procedure_group: procedure_group(&event.protocol, &event.message_name),
+        packet_references: event.packet_references.clone(),
+        capture_id: event.capture_id.clone(),
+        decoder_name: event.decoder_name.clone(),
+        decoder_version: event.decoder_version.clone(),
+        raw_payload_reference: event.raw_payload_reference.clone(),
+        errors: event.errors.clone(),
+        probe_id: event.probe_id.clone(),
+        probe_type: event.probe_type.clone(),
+        physical_link: event.physical_link.clone(),
+        timestamp_source: event.timestamp_source.clone(),
+    }
+}
+
+/// Agrégats d'un call flow, observés event par event dans l'ordre du call
+/// flow ; ne lisent ni `information_elements` ni `source_json` (champs que
+/// la passe légère de 2.67.49 ne garde pas).
+#[derive(Default)]
+struct Aggregates {
+    participants: BTreeMap<String, BTreeSet<String>>,
+    interfaces: BTreeSet<String>,
+    captures: BTreeSet<String>,
+    decoder_versions: BTreeMap<String, String>,
+    procedures: BTreeMap<String, Vec<String>>,
+    session_start: Option<(i128, String)>,
+    session_end: Option<(i128, String)>,
+}
+
+/// Tout le call flow sauf `events` et `unresolved_fields`.
+struct CallFlowHead {
+    callflow_id: String,
+    session_id: String,
+    technology: String,
+    start_timestamp: String,
+    end_timestamp: String,
+    participants: Vec<Participant>,
+    interfaces: Vec<String>,
+    procedures: Vec<Procedure>,
+    correlation_edges: Vec<CorrelationEdge>,
+    correlation_status: BTreeMap<String, String>,
+    decoder_versions: BTreeMap<String, String>,
+    schema_version: String,
+    capture_references: Vec<String>,
+    accounting: EventAccounting,
+}
+
+impl Aggregates {
+    fn observe(&mut self, event: &EventRecord, association: Association) {
+        self.participants
             .entry(event.source_participant.clone())
             .or_default()
             .insert(event.source_address.clone());
-        participants
+        self.participants
             .entry(event.destination_participant.clone())
             .or_default()
             .insert(event.destination_address.clone());
-        interfaces.insert(event.interface.clone());
-        captures.insert(event.capture_id.clone());
-        decoder_versions.insert(event.decoder_name.clone(), event.decoder_version.clone());
-        let group = procedure_group(&event.protocol, &event.message_name);
-        procedures
-            .entry(group.clone())
+        self.interfaces.insert(event.interface.clone());
+        self.captures.insert(event.capture_id.clone());
+        self.decoder_versions
+            .insert(event.decoder_name.clone(), event.decoder_version.clone());
+        self.procedures
+            .entry(procedure_group(&event.protocol, &event.message_name))
             .or_default()
             .push(event.event_id.clone());
-        if let Some(items) = event.information_elements.as_array() {
-            unresolved_fields += items
-                .iter()
-                .filter(|ie| ie.get("status").and_then(Value::as_str) != Some("DECODED"))
-                .count();
-        }
-        let association = association_of
-            .get(&event.event_id)
-            .copied()
-            .unwrap_or(Association::Unmatched);
         if association == Association::Session {
-            let bound = (event.timestamp_ns, events.len());
-            if session_start.map_or(true, |(timestamp_ns, _)| event.timestamp_ns < timestamp_ns) {
-                session_start = Some(bound);
+            // Premier event à égalité : comparaison stricte, comme avant.
+            if self
+                .session_start
+                .as_ref()
+                .map_or(true, |(timestamp_ns, _)| event.timestamp_ns < *timestamp_ns)
+            {
+                self.session_start = Some((event.timestamp_ns, callflow_timestamp(event)));
             }
-            if session_end.map_or(true, |(timestamp_ns, _)| event.timestamp_ns > timestamp_ns) {
-                session_end = Some(bound);
+            if self
+                .session_end
+                .as_ref()
+                .map_or(true, |(timestamp_ns, _)| event.timestamp_ns > *timestamp_ns)
+            {
+                self.session_end = Some((event.timestamp_ns, callflow_timestamp(event)));
             }
         }
-        events.push(CallFlowEvent {
-            event_id: event.event_id.clone(),
-            // 2.21.95 — propagation du champ depuis EventRecord.
-            stable_event_key: event.stable_event_key.clone(),
-            timestamp: if event.timestamp.is_empty() {
-                let seconds = event.timestamp_ns.div_euclid(1_000_000_000);
-                let nanos = event.timestamp_ns.rem_euclid(1_000_000_000);
-                format!("{seconds}.{nanos:09}Z")
-            } else {
-                event.timestamp.clone()
+    }
+
+    fn finish(
+        self,
+        association_of: &BTreeMap<String, Association>,
+        session_id: &str,
+        source_events: usize,
+        duplicate_events: usize,
+        edges: Vec<CorrelationEdge>,
+    ) -> CallFlowHead {
+        let session_events = association_of
+            .values()
+            .filter(|x| **x == Association::Session)
+            .count();
+        let background_events = association_of
+            .values()
+            .filter(|x| **x == Association::Background)
+            .count();
+        let unmatched_events = association_of
+            .values()
+            .filter(|x| **x == Association::Unmatched)
+            .count();
+        let mut correlation_status = BTreeMap::new();
+        correlation_status.insert("N2_N4".into(), confidence_for(&edges, "N2", "N4"));
+        correlation_status.insert("N2_SBI".into(), confidence_for(&edges, "N2", "SBI"));
+        correlation_status.insert("SBI_N4".into(), confidence_for(&edges, "SBI", "N4"));
+        correlation_status.insert("N4_N3".into(), confidence_for(&edges, "N4", "N3"));
+        // 2.17.0 (ANR1 #10 E2E 5G) — jonctions IMS exposées dans le même
+        // BTreeMap. Alimentées par `correlation-engine::ims_edges_from_events`
+        // (deux règles : `sip-pfcp-ue-ipv4-pseudonym-match` pour N4↔IMS,
+        // `rtp-sip-call-id-match` pour le lien intra-IMS). Si aucune
+        // capture IMS n'est présente dans la session, `confidence_for`
+        // renvoie "UNKNOWN" — la chaîne E2E composite ci-dessous
+        // n'exige IMS que s'il est effectivement observé.
+        correlation_status.insert("N4_IMS".into(), confidence_for(&edges, "N4", "IMS"));
+        correlation_status.insert("IMS_RTP".into(), confidence_for(&edges, "IMS", "IMS"));
+        let proven = |key: &str| {
+            matches!(
+                correlation_status.get(key).map(String::as_str),
+                Some("EXACT" | "STRONG")
+            )
+        };
+        let observed = |key: &str| {
+            !matches!(
+                correlation_status.get(key).map(String::as_str),
+                None | Some("UNKNOWN")
+            )
+        };
+        // E2E data-plane : la chaîne N2 → SBI → N4 → N3 reste la ligne
+        // de base (STRONG dès qu'elle est prouvée).
+        let data_plane_proven =
+            proven("N2_SBI") && proven("SBI_N4") && proven("N4_N3");
+        // Branche IMS composite : le voice plane étend la chaîne E2E
+        // quand il est observé. UNKNOWN s'il est absent ; STRONG si
+        // (data-plane prouvé) ET (N4↔IMS prouvé). Un IMS observé mais
+        // non prouvé (data-plane manquant, SIP↔PFCP absent) n'est pas
+        // suffisant pour revendiquer E2E STRONG mais déclare OUVERT au
+        // sens « capture existante, lien à prouver ».
+        let e2e = if data_plane_proven && proven("N4_IMS") {
+            "STRONG"
+        } else if data_plane_proven {
+            "STRONG"
+        } else if observed("N4_IMS") || observed("N2_SBI") || observed("SBI_N4") {
+            "OPEN"
+        } else {
+            "UNKNOWN"
+        };
+        correlation_status.insert("E2E".into(), e2e.into());
+        let participant_list = self
+            .participants
+            .into_iter()
+            .map(|(role, addresses)| Participant {
+                id: role.to_ascii_lowercase().replace(' ', "-"),
+                role,
+                addresses: addresses.into_iter().collect(),
+            })
+            .collect();
+        let procedure_list = self
+            .procedures
+            .into_iter()
+            .map(|(name, event_ids)| Procedure {
+                id: name.to_ascii_lowercase().replace(' ', "-"),
+                name,
+                event_ids,
+                status: "OBSERVED".into(),
+            })
+            .collect();
+        CallFlowHead {
+            callflow_id: format!("cf-{session_id}"),
+            session_id: session_id.to_owned(),
+            technology: "5G SA".into(),
+            start_timestamp: self.session_start.map(|(_, timestamp)| timestamp).unwrap_or_default(),
+            end_timestamp: self.session_end.map(|(_, timestamp)| timestamp).unwrap_or_default(),
+            participants: participant_list,
+            interfaces: self.interfaces.into_iter().collect(),
+            procedures: procedure_list,
+            correlation_edges: edges,
+            correlation_status,
+            decoder_versions: self.decoder_versions,
+            schema_version: VERSION.into(),
+            capture_references: self.captures.into_iter().collect(),
+            accounting: EventAccounting {
+                source_events,
+                session_events,
+                background_events,
+                unmatched_events,
+                duplicate_events,
+                extra_events: 0,
             },
-            timestamp_ns: event.timestamp_ns.to_string(),
-            interface: event.interface.clone(),
-            protocol: event.protocol.clone(),
-            message_name: event.message_name.clone(),
-            source_participant: event.source_participant.clone(),
-            destination_participant: event.destination_participant.clone(),
-            direction: event.direction.clone(),
-            decoded_ie_tree: decoded_tree_with_identifiers(event),
-            decoding_status: event.decoding_status.clone(),
-            semantic_status: semantic_status(
-                &event.message_name,
-                &event.decoding_status,
-                &event.information_elements,
-            ),
-            association,
-            procedure_group: group,
-            packet_references: event.packet_references.clone(),
-            capture_id: event.capture_id.clone(),
-            decoder_name: event.decoder_name.clone(),
-            decoder_version: event.decoder_version.clone(),
-            raw_payload_reference: event.raw_payload_reference.clone(),
-            errors: event.errors.clone(),
-            probe_id: event.probe_id.clone(),
-            probe_type: event.probe_type.clone(),
-            physical_link: event.physical_link.clone(),
-            timestamp_source: event.timestamp_source.clone(),
-        });
+        }
     }
-    let session_events = association_of
-        .values()
-        .filter(|x| **x == Association::Session)
-        .count();
-    let background_events = association_of
-        .values()
-        .filter(|x| **x == Association::Background)
-        .count();
-    let unmatched_events = association_of
-        .values()
-        .filter(|x| **x == Association::Unmatched)
-        .count();
-    let mut correlation_status = BTreeMap::new();
-    correlation_status.insert("N2_N4".into(), confidence_for(&edges, "N2", "N4"));
-    correlation_status.insert("N2_SBI".into(), confidence_for(&edges, "N2", "SBI"));
-    correlation_status.insert("SBI_N4".into(), confidence_for(&edges, "SBI", "N4"));
-    correlation_status.insert("N4_N3".into(), confidence_for(&edges, "N4", "N3"));
-    // 2.17.0 (ANR1 #10 E2E 5G) — jonctions IMS exposées dans le même
-    // BTreeMap. Alimentées par `correlation-engine::ims_edges_from_events`
-    // (deux règles : `sip-pfcp-ue-ipv4-pseudonym-match` pour N4↔IMS,
-    // `rtp-sip-call-id-match` pour le lien intra-IMS). Si aucune
-    // capture IMS n'est présente dans la session, `confidence_for`
-    // renvoie "UNKNOWN" — la chaîne E2E composite ci-dessous
-    // n'exige IMS que s'il est effectivement observé.
-    correlation_status.insert("N4_IMS".into(), confidence_for(&edges, "N4", "IMS"));
-    correlation_status.insert("IMS_RTP".into(), confidence_for(&edges, "IMS", "IMS"));
-    let proven = |key: &str| {
-        matches!(
-            correlation_status.get(key).map(String::as_str),
-            Some("EXACT" | "STRONG")
-        )
-    };
-    let observed = |key: &str| {
-        !matches!(
-            correlation_status.get(key).map(String::as_str),
-            None | Some("UNKNOWN")
-        )
-    };
-    // E2E data-plane : la chaîne N2 → SBI → N4 → N3 reste la ligne
-    // de base (STRONG dès qu'elle est prouvée).
-    let data_plane_proven =
-        proven("N2_SBI") && proven("SBI_N4") && proven("N4_N3");
-    // Branche IMS composite : le voice plane étend la chaîne E2E
-    // quand il est observé. UNKNOWN s'il est absent ; STRONG si
-    // (data-plane prouvé) ET (N4↔IMS prouvé). Un IMS observé mais
-    // non prouvé (data-plane manquant, SIP↔PFCP absent) n'est pas
-    // suffisant pour revendiquer E2E STRONG mais déclare OUVERT au
-    // sens « capture existante, lien à prouver ».
-    let e2e = if data_plane_proven && proven("N4_IMS") {
-        "STRONG"
-    } else if data_plane_proven {
-        "STRONG"
-    } else if observed("N4_IMS") || observed("N2_SBI") || observed("SBI_N4") {
-        "OPEN"
-    } else {
-        "UNKNOWN"
-    };
-    correlation_status.insert("E2E".into(), e2e.into());
-    let start_timestamp = session_start
-        .map(|(_, index)| events[index].timestamp.clone())
-        .unwrap_or_default();
-    let end_timestamp = session_end
-        .map(|(_, index)| events[index].timestamp.clone())
-        .unwrap_or_default();
-    let participant_list = participants
-        .into_iter()
-        .map(|(role, addresses)| Participant {
-            id: role.to_ascii_lowercase().replace(' ', "-"),
-            role,
-            addresses: addresses.into_iter().collect(),
-        })
-        .collect();
-    let procedure_list = procedures
-        .into_iter()
-        .map(|(name, event_ids)| Procedure {
-            id: name.to_ascii_lowercase().replace(' ', "-"),
-            name,
-            event_ids,
-            status: "OBSERVED".into(),
-        })
-        .collect();
-    CallFlow {
-        callflow_id: format!("cf-{session_id}"),
-        session_id: session_id.to_owned(),
-        technology: "5G SA".into(),
-        start_timestamp,
-        end_timestamp,
-        participants: participant_list,
-        interfaces: interfaces.into_iter().collect(),
-        procedures: procedure_list,
-        events,
-        correlation_edges: edges,
-        correlation_status,
-        decoder_versions,
-        schema_version: VERSION.into(),
-        capture_references: captures.into_iter().collect(),
-        accounting: EventAccounting {
-            source_events,
-            session_events,
-            background_events,
-            unmatched_events,
-            duplicate_events,
-            extra_events: 0,
-        },
-        unresolved_fields,
+}
+
+/// callflow-schema 1.9.0 (Analyzer 2.67.49, cœur OIRAN-POLARIS #14
+/// 7659934403) — call flow écrit en deux passes, sans `CallFlow` entier en
+/// mémoire. Le plan est construit sur la reconstruction LÉGÈRE de la session
+/// (events sans `information_elements` hors PFCP ni `source_json`, dans
+/// l'ordre canonique) ; chaque écriture relit ensuite les events complets un
+/// par un, dans le même ordre, par `fetch(k)`. Mêmes octets que
+/// `serde_json::to_writer[_pretty](&build_callflow(..))`.
+pub struct StreamedCallFlow<F> {
+    head: CallFlowHead,
+    association: BTreeMap<String, Association>,
+    events: usize,
+    fetch: std::cell::RefCell<F>,
+    unresolved_fields: std::cell::Cell<usize>,
+}
+
+impl<F: FnMut(usize) -> Result<EventRecord, String>> StreamedCallFlow<F> {
+    /// `light` : reconstruction de la session sur les events légers (ordre et
+    /// association du call flow) ; `fetch(k)` rend le k-ième event COMPLET
+    /// dans l'ordre de `light.events`.
+    pub fn new(light: Reconstruction, edges: Vec<CorrelationEdge>, fetch: F) -> Self {
+        let mut aggregates = Aggregates::default();
+        for event in &light.events {
+            aggregates.observe(event, association_for(&light.association, event));
+        }
+        let events = light.events.len();
+        let head = aggregates.finish(
+            &light.association,
+            &light.session_id,
+            events,
+            light.duplicate_event_ids.len(),
+            edges,
+        );
+        StreamedCallFlow {
+            head,
+            association: light.association,
+            events,
+            fetch: std::cell::RefCell::new(fetch),
+            unresolved_fields: std::cell::Cell::new(0),
+        }
     }
+
+    pub fn session_id(&self) -> &str {
+        &self.head.session_id
+    }
+}
+
+struct StreamedEvents<'a, F>(&'a StreamedCallFlow<F>);
+
+impl<F: FnMut(usize) -> Result<EventRecord, String>> Serialize for StreamedEvents<'_, F> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeSeq};
+        let flow = self.0;
+        flow.unresolved_fields.set(0);
+        let mut fetch = flow.fetch.borrow_mut();
+        let mut seq = serializer.serialize_seq(Some(flow.events))?;
+        for index in 0..flow.events {
+            let event = (fetch)(index).map_err(S::Error::custom)?;
+            flow.unresolved_fields
+                .set(flow.unresolved_fields.get() + unresolved_in(&event));
+            seq.serialize_element(&callflow_event(&event, association_for(&flow.association, &event)))?;
+        }
+        seq.end()
+    }
+}
+
+impl<F: FnMut(usize) -> Result<EventRecord, String>> Serialize for StreamedCallFlow<F> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // Mêmes champs, même ordre que `#[derive(Serialize)] CallFlow`.
+        let head = &self.head;
+        let mut state = serializer.serialize_struct("CallFlow", 16)?;
+        state.serialize_field("callflow_id", &head.callflow_id)?;
+        state.serialize_field("session_id", &head.session_id)?;
+        state.serialize_field("technology", &head.technology)?;
+        state.serialize_field("start_timestamp", &head.start_timestamp)?;
+        state.serialize_field("end_timestamp", &head.end_timestamp)?;
+        state.serialize_field("participants", &head.participants)?;
+        state.serialize_field("interfaces", &head.interfaces)?;
+        state.serialize_field("procedures", &head.procedures)?;
+        state.serialize_field("events", &StreamedEvents(self))?;
+        state.serialize_field("correlation_edges", &head.correlation_edges)?;
+        state.serialize_field("correlation_status", &head.correlation_status)?;
+        state.serialize_field("decoder_versions", &head.decoder_versions)?;
+        state.serialize_field("schema_version", &head.schema_version)?;
+        state.serialize_field("capture_references", &head.capture_references)?;
+        state.serialize_field("accounting", &head.accounting)?;
+        state.serialize_field("unresolved_fields", &self.unresolved_fields.get())?;
+        state.end()
+    }
+}
+
+/// callflow-schema 1.9.0 (Analyzer 2.67.49, cœur 7659934403) — valide un
+/// call flow persisté comme `serde_json::from_slice::<CallFlow>` (mêmes
+/// champs, mêmes types, chaque event désérialisé en `CallFlowEvent`), mais en
+/// lecture en flux : chaque event est relâché dès qu'il est validé, le
+/// document n'est jamais tenu entier en mémoire. Rend le nombre d'events.
+pub fn validate_callflow_reader<R: std::io::Read>(reader: R) -> Result<usize, serde_json::Error> {
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct CallFlowValidation {
+        callflow_id: String,
+        session_id: String,
+        technology: String,
+        start_timestamp: String,
+        end_timestamp: String,
+        participants: Vec<Participant>,
+        interfaces: Vec<String>,
+        procedures: Vec<Procedure>,
+        events: ValidatedEvents,
+        correlation_edges: Vec<CorrelationEdge>,
+        correlation_status: BTreeMap<String, String>,
+        decoder_versions: BTreeMap<String, String>,
+        schema_version: String,
+        capture_references: Vec<String>,
+        accounting: EventAccounting,
+        unresolved_fields: usize,
+    }
+    struct ValidatedEvents(usize);
+    impl<'de> Deserialize<'de> for ValidatedEvents {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = ValidatedEvents;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("a sequence")
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ValidatedEvents, A::Error> {
+                    let mut count = 0usize;
+                    while seq.next_element::<CallFlowEvent>()?.is_some() {
+                        count += 1;
+                    }
+                    Ok(ValidatedEvents(count))
+                }
+            }
+            deserializer.deserialize_seq(Visitor)
+        }
+    }
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let validated = CallFlowValidation::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(validated.events.0)
+}
+
+/// 2.67.49 — event allégé pour la passe de plan : `source_json` et, hors
+/// PFCP, `information_elements` retirés (seuls les tunnels PFCP lisent les IE
+/// dans `reconstruct`).
+pub fn light_event(mut event: EventRecord) -> EventRecord {
+    event.source_json = Value::Null;
+    if !event.protocol.eq_ignore_ascii_case("PFCP") {
+        event.information_elements = Value::Null;
+    }
+    event
 }
 
 pub fn build_lte_callflow(
@@ -1017,6 +1255,75 @@ fn semantic_status(name: &str, decoding: &str, information_elements: &Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 1.9.0 (Analyzer 2.67.49, cœur OIRAN-POLARIS #14 7659934403) — le call
+    /// flow en deux passes (plan sur les events légers, events complets relus
+    /// un par un) se sérialise comme `build_callflow`, à l'octet, en JSON
+    /// indenté ET compact, deux fois de suite (le compteur d'IE non résolues
+    /// repart de zéro) ; l'association de `reconstruct` est gardée.
+    #[test]
+    fn streamed_callflow_is_byte_identical_2_67_49() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let mut events = session_engine::load_path(&fixture).unwrap();
+        events.reverse();
+        events[3].timestamp.clear();
+        let duplicate = events[5].clone();
+        events.push(duplicate);
+        let full = session_engine::reconstruct(events.clone(), session_engine::ReconstructionHints::default());
+        assert!(full.association.values().any(|value| *value == Association::Session));
+        assert!(full.association.values().any(|value| *value != Association::Session));
+        assert!(!full.duplicate_event_ids.is_empty());
+        let expected = build_callflow(&full, Vec::new());
+        assert!(expected.unresolved_fields > 0);
+        let mut sorted = events.clone();
+        session_engine::deterministic_sort(&mut sorted);
+        let light = session_engine::reconstruct(events.into_iter().map(light_event).collect(), session_engine::ReconstructionHints::default());
+        assert_eq!(light.association, full.association);
+        let flow = StreamedCallFlow::new(light, Vec::new(), |index: usize| Ok(sorted[index].clone()));
+        for _ in 0..2 {
+            assert_eq!(serde_json::to_vec_pretty(&flow).unwrap(), serde_json::to_vec_pretty(&expected).unwrap());
+            assert_eq!(serde_json::to_vec(&flow).unwrap(), serde_json::to_vec(&expected).unwrap());
+        }
+    }
+
+    /// 1.9.0 (Analyzer 2.67.49) — la validation en flux accepte et refuse
+    /// exactement ce que `from_slice::<CallFlow>` accepte et refuse.
+    #[test]
+    fn streamed_validation_matches_from_slice_2_67_49() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let events = session_engine::load_path(&fixture).unwrap();
+        let flow = build_callflow(&session_engine::reconstruct(events, session_engine::ReconstructionHints::default()), Vec::new());
+        let valid = serde_json::to_string_pretty(&flow).unwrap();
+        let mut value: Value = serde_json::from_str(&valid).unwrap();
+        let mut cases = vec![valid.clone(), format!("{valid}\n"), format!("{valid} x"), valid[..valid.len() / 2].to_owned()];
+        let mut extra = value.clone();
+        extra["unknown_field"] = Value::from(1);
+        cases.push(extra.to_string());
+        let mut missing = value.clone();
+        missing.as_object_mut().unwrap().remove("unresolved_fields");
+        cases.push(missing.to_string());
+        let mut bad_event = value.clone();
+        bad_event["events"][3]["association"] = Value::from("NOT_AN_ASSOCIATION");
+        cases.push(bad_event.to_string());
+        let mut missing_in_event = value.clone();
+        missing_in_event["events"][1].as_object_mut().unwrap().remove("decoding_status");
+        cases.push(missing_in_event.to_string());
+        value["events"] = Value::from(7);
+        cases.push(value.to_string());
+        let mut verdicts = Vec::new();
+        for (index, case) in cases.iter().enumerate() {
+            let reference = serde_json::from_slice::<CallFlow>(case.as_bytes());
+            let streamed = validate_callflow_reader(case.as_bytes());
+            assert_eq!(streamed.is_ok(), reference.is_ok(), "case {index}: {:?} / {:?}", streamed.as_ref().err(), reference.as_ref().err().map(ToString::to_string));
+            if let Ok(reference) = reference {
+                assert_eq!(streamed.unwrap(), reference.events.len());
+            }
+            verdicts.push(cases[index].len() > 0 && serde_json::from_slice::<CallFlow>(case.as_bytes()).is_ok());
+        }
+        assert_eq!(verdicts, vec![true, true, false, false, true, false, false, false, false]);
+    }
 
     /// 1.8.0 (Analyzer 2.67.48, cœur OIRAN-POLARIS #14 7658739155) — le call
     /// flow construit en consommant la reconstruction est identique, à

@@ -1,10 +1,11 @@
 [package]
 name = "callflow-renderer"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde = "1.0"
 serde_json = "1.0"
 callflow-schema = { path = "../callflow-schema" }

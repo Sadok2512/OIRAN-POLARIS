@@ -3035,7 +3035,8 @@ pub fn load_jsonl_slim<R: BufRead>(reader: R) -> Result<Vec<EventRecord>, String
     Ok(events)
 }
 
-fn parse_event(v: Value) -> Result<EventRecord, String> {
+/// 0.5.65 (Analyzer 2.67.49) — public : relecture d'un event complet par position.
+pub fn parse_event(v: Value) -> Result<EventRecord, String> {
     // 2.21.148 / session-engine 0.5.28 — les deux sous-arbres les plus
     // lourds d'un event (IE décodés, références de paquet) sont SORTIS de
     // l'arbre lu, au lieu d'être recopiés en profondeur puis jetés avec
@@ -3341,13 +3342,19 @@ pub fn deterministic_sort(events: &mut [EventRecord]) {
     // 7545444679) — même ordre que `sort_by` (tri STABLE sur la même clé),
     // mais on trie une permutation d'indices : le tri par fusion ne recopie
     // plus n/2 `EventRecord` (688 octets chacun) dans un tampon.
-    let order = {
-        let keys: Vec<_> = events.iter().map(canonical_sort_key).collect();
-        let mut order: Vec<usize> = (0..events.len()).collect();
-        order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
-        order
-    };
+    let order = deterministic_order(events);
     apply_order(events, order);
+}
+
+/// 0.5.65 (Analyzer 2.67.49, cœur OIRAN-POLARIS #14 7659934403) — la
+/// permutation de `deterministic_sort` : `order[k]` = position d'origine de
+/// l'event qui va en `k`. Sert à relire les events complets d'une session
+/// dans l'ordre canonique sans les tenir tous en mémoire.
+pub fn deterministic_order(events: &[EventRecord]) -> Vec<usize> {
+    let keys: Vec<_> = events.iter().map(canonical_sort_key).collect();
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+    order
 }
 
 /// Range `events` selon `order` (`order[k]` = position d'origine de
