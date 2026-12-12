@@ -629,6 +629,7 @@ dependencies = [
  "event-schema",
  "libc",
  "oiran-decode",
+ "oiran-probe",
  "serde",
  "serde_json",
  "session-engine",
@@ -786,6 +787,17 @@ dependencies = [
  "serde_json",
  "transport-sctp",
  "transport-tcp",
+]
+
+[[package]]
+name = "oiran-probe"
+version = "0.1.0"
+dependencies = [
+ "disk-safety",
+ "event-schema",
+ "oiran-decode",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

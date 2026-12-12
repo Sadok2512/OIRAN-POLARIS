@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use event_schema::PseudonymKey;
-use live_probe::probe::{ring_files, ProbeDecoder};
-use live_probe::probe_spool::{disk_safety_gate, ProbeSpool};
+use oiran_probe::probe::{ring_files, ProbeDecoder};
+use oiran_probe::probe_spool::{disk_safety_gate, ProbeSpool};
 
 struct Arguments {
     source: PathBuf,
@@ -113,7 +113,7 @@ fn check(arguments: &Arguments) -> Vec<String> {
     match spool_parent.map(|parent| (parent, std::fs::metadata(parent))) {
         Some((parent, Ok(metadata))) if metadata.is_dir() && !metadata.permissions().readonly() => {
             // Même seuil que l'écriture du spool (`disk_policy`).
-            if live_probe::probe_spool::disk_allows_writing(parent).is_err() {
+            if oiran_probe::probe_spool::disk_allows_writing(parent).is_err() {
                 problems.push("SPOOL_DISK_FULL".to_owned());
             }
         }
@@ -134,7 +134,7 @@ fn done_path(spool: &Path, probe_id: &str) -> PathBuf {
 }
 
 fn run_once(arguments: &Arguments, key: &PseudonymKey, decoder: &mut ProbeDecoder, spool: &mut ProbeSpool, done: &mut BTreeSet<String>) -> Result<usize, String> {
-    let endpoints = live_probe::endpoint_map();
+    let endpoints = oiran_probe::endpoint_map();
     let mut ingested = 0;
     for file in ring_files(&arguments.source)? {
         let name = file.path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();

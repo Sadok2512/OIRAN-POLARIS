@@ -14,6 +14,7 @@ correlation-engine = { path = "../correlation-engine" }
 disk-safety = { path = "../disk-safety" }
 event-schema = { path = "../event-schema" }
 oiran-decode = { path = "../oiran-decode" }
+oiran-probe = { path = "../oiran-probe" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 session-engine = { path = "../session-engine" }

@@ -1,0 +1,18 @@
+[package]
+name = "oiran-probe"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# 0.1.0 (Analyzer 2.67.33, lot 6a.2, cœur OIRAN-POLARIS #14 7647296075) — la
+# sonde autonome, sans le central : décodage d'un segment en events tamponnés
+# (fonction partagée avec la publication continue de live-probe), report HPACK
+# SBI, spool. Aucune dépendance vers session-engine, correlation-engine,
+# callflow-*, live-probe ni oiran-api (garde `the_probe_crate_has_no_central_dependency_6a2`).
+[dependencies]
+disk-safety = { path = "../disk-safety" }
+event-schema = { path = "../event-schema" }
+oiran-decode = { path = "../oiran-decode" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

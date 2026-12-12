@@ -136,7 +136,7 @@ pub fn decode_segment_lines_with_carry(
         return Err("PROBE_ID_MISSING".into());
     }
     let capture_id = format!("sha256:{}", sha256_hex_file(segment.path)?);
-    let stamp = crate::capture_source::vprobe_stamp_for(Some(segment.probe_id));
+    let stamp = crate::segment::vprobe_stamp_for(Some(segment.probe_id));
     let config = DecodeConfig {
         probe_id: segment.probe_id.to_owned(),
         input: segment.path.to_path_buf(),
@@ -176,9 +176,9 @@ pub fn ring_files(dir: &Path) -> Result<Vec<RingFile>, String> {
     for entry in std::fs::read_dir(dir).map_err(|error| error.to_string())? {
         let path = entry.map_err(|error| error.to_string())?.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()).map(str::to_owned) else { continue };
-        let Some((run, seq)) = crate::parse_ring_filename(&name) else { continue };
+        let Some((run, seq)) = crate::segment::parse_ring_filename(&name) else { continue };
         let Some(plane) = name.split('_').next() else { continue };
-        let Some(interface) = crate::canonical_interface_for_plane(plane) else { continue };
+        let Some(interface) = crate::segment::canonical_interface_for_plane(plane) else { continue };
         files.push(RingFile { path, interface, run, seq });
     }
     files.sort_by(|left, right| (&left.run, left.seq, left.interface).cmp(&(&right.run, right.seq, right.interface)));
@@ -219,7 +219,7 @@ impl ProbeDecoder {
             return decode_segment_lines_with_carry(&segment, key, None, sink);
         }
         let position = (file.run.clone(), file.seq);
-        let contiguous = crate::hpack_carry_is_contiguous(self.last_positions.get(file.interface), &position);
+        let contiguous = crate::segment::hpack_carry_is_contiguous(self.last_positions.get(file.interface), &position);
         let carry = self
             .carries
             .entry(file.interface.to_owned())

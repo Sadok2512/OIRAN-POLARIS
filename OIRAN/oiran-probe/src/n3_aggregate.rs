@@ -11,7 +11,7 @@ use event_schema::{
     DecodeStatus, EvidenceReference, EvidenceState, InformationElement, NamedValue, NormalizedEvent,
 };
 
-use crate::AGGREGATE_EVENT_DECODER_VERSION;
+use crate::segment::AGGREGATE_EVENT_DECODER_VERSION;
 
 /// Nombre maximal de flux agrégés tenus en mémoire par un agrégateur.
 pub const MAX_N3_FLOW_AGGREGATES: usize = 4096;

@@ -858,14 +858,8 @@ pub fn vprobe_stamp() -> ProbeStamp {
     vprobe_stamp_for(None)
 }
 
-pub(crate) fn vprobe_stamp_for(probe_id: Option<&str>) -> ProbeStamp {
-    ProbeStamp {
-        probe_id: probe_id.map(str::to_owned),
-        probe_type: Some(CaptureSourceKind::PcapRotating.probe_type().into()),
-        physical_link: None,
-        timestamp_source: Some("kernel".into()),
-    }
-}
+/// 2.67.33 (lot 6a.2) — déplacé dans `oiran_probe::segment` (sonde sans central).
+pub(crate) use oiran_probe::vprobe_stamp_for;
 
 /// 2.21.6 — typage des échecs de lecture du manifeste vTAP.
 /// Chaque variante correspond à un échec **visible** côté

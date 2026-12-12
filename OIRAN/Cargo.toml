@@ -34,6 +34,7 @@ members = [
     "dataset-registry",
     "disk-safety",
     "live-probe",
+    "oiran-probe",
     "capture-helper",
 ]
 
