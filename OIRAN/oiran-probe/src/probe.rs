@@ -88,13 +88,18 @@ pub fn decode_segment_stamped(
             for packet in &mut event.packet_references {
                 if let Some(provenance) = &mut packet.sctp_association {
                     let provenance = std::sync::Arc::make_mut(provenance);
-                    provenance.original_segment_name = Some(name.to_owned());
+                    provenance.original_segment_name = Some(event_schema::intern(name));
                     provenance.rotation_index = Some(rotation);
+                } else {
+                    // 0.9.16 (lot 6a.2) — et pour TOUS les events : le central
+                    // applique l'ordre d'anneau aux events reçus de la sonde.
+                    // 0.4.1 (Analyzer 2.67.47, cœur 7656910215) — seulement
+                    // quand la provenance SCTP ne la porte pas déjà :
+                    // `ring_position` lit la SCTP d'abord ; la porter deux fois
+                    // coûtait +7,2 % au pic de publication (bissection 7656726592).
+                    packet.original_segment_name = Some(name.to_owned());
+                    packet.rotation_index = Some(rotation);
                 }
-                // 0.9.16 (lot 6a.2) — et pour TOUS les events : le central
-                // applique l'ordre d'anneau aux events reçus de la sonde.
-                packet.original_segment_name = Some(name.to_owned());
-                packet.rotation_index = Some(rotation);
             }
         }
         let event = match keepalive.observe(event)? {

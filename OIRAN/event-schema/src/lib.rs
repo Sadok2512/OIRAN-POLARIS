@@ -110,6 +110,40 @@ impl ExactTimestamp {
     }
 }
 
+/// 1.27.0 (Analyzer 2.67.47, cœur OIRAN-POLARIS #14 7656910215, bissection
+/// 7656726592) — internement des chaînes répétées sur chaque event (nom du
+/// segment d'anneau) : une seule allocation par valeur distincte et par fil,
+/// au lieu d'une par event. Borné : la table est vidée au-delà de
+/// `INTERN_CAPACITY` valeurs (les `Arc` déjà rendus restent valides).
+pub fn intern(value: &str) -> std::sync::Arc<str> {
+    const INTERN_CAPACITY: usize = 16_384;
+    thread_local! {
+        static TABLE: std::cell::RefCell<std::collections::HashMap<Box<str>, std::sync::Arc<str>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(shared) = table.get(value) {
+            return shared.clone();
+        }
+        if table.len() >= INTERN_CAPACITY {
+            table.clear();
+        }
+        let shared: std::sync::Arc<str> = std::sync::Arc::from(value);
+        table.insert(Box::from(value), shared.clone());
+        shared
+    })
+}
+
+/// 1.27.0 — désérialise un `Option<Arc<str>>` interné.
+pub fn deserialize_interned<'de, D>(deserializer: D) -> Result<Option<std::sync::Arc<str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<std::borrow::Cow<'de, str>> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(value.map(|value| intern(&value)))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SctpAssociationProvenance {
     pub association_id: String,
@@ -119,8 +153,11 @@ pub struct SctpAssociationProvenance {
     pub first_tsn: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_tsn: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original_segment_name: Option<String>,
+    /// 1.27.0 (Analyzer 2.67.47, cœur OIRAN-POLARIS #14 7656910215) — un nom
+    /// par segment, partagé par tous les events qui le répètent (internement
+    /// à la lecture, `deserialize_interned`).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_interned")]
+    pub original_segment_name: Option<std::sync::Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_index: Option<u64>,
 }
@@ -1649,6 +1686,29 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 1.27.0 (Analyzer 2.67.47, cœur OIRAN-POLARIS #14 7656910215) — le nom
+    /// du segment d'anneau est interné à la lecture : deux events qui le
+    /// répètent partagent une seule allocation.
+    #[test]
+    fn segment_names_are_interned_when_read_2_67_47() {
+        let provenance = |name: &str| -> SctpAssociationProvenance {
+            serde_json::from_value(serde_json::json!({
+                "association_id": "sctp-a", "association_generation": 0, "verification_tag": 1,
+                "original_segment_name": name, "rotation_index": 3,
+            }))
+            .unwrap()
+        };
+        let (a, b) = (provenance("n2_r_00003_x.pcapng"), provenance("n2_r_00003_x.pcapng"));
+        let (a, b) = (a.original_segment_name.unwrap(), b.original_segment_name.unwrap());
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "one allocation per segment name");
+        let other = provenance("n2_r_00004_x.pcapng").original_segment_name.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &other));
+        assert_eq!(&*other, "n2_r_00004_x.pcapng");
+        // Sérialisation inchangée.
+        let value = serde_json::to_value(provenance("n2_r_00003_x.pcapng")).unwrap();
+        assert_eq!(value["original_segment_name"], "n2_r_00003_x.pcapng");
+    }
     fn event() -> NormalizedEvent {
         NormalizedEvent {
             pseudonym_key_id: None,

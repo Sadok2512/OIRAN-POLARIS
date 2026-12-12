@@ -29524,6 +29524,46 @@ Content-Length: 0\r\n\
     /// sonde : mêmes lignes JSONL (multiensemble), events individuels et
     /// agrégats compris. Avec une autre sonde : mêmes events au `probe_id` près
     /// (même nombre de lignes, `probe_id` remplacé).
+    /// 2.67.47 (cœur OIRAN-POLARIS #14 7656910215, bissection 7656726592) —
+    /// la provenance de segment n'est plus portée deux fois : un event dont le
+    /// paquet a une provenance SCTP la garde là seulement ; un event sans SCTP
+    /// la porte au niveau du paquet. `ring_position` rend la même position
+    /// dans les deux cas.
+    #[test]
+    fn segment_provenance_is_carried_once_2_67_47() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let key = PseudonymKey::from_bytes([0x47; 32]);
+        let endpoints = endpoint_map();
+        for (plane, sctp) in [("N2", true), ("N4", false)] {
+            let path = fixture.join(format!("{plane}.pcapng"));
+            let name = format!("{}_20261212T000000Z_00007_20261212000007.pcapng", plane.to_ascii_lowercase());
+            let segment = crate::probe::ProbeSegment { path: &path, interface: plane, endpoints: &endpoints, probe_id: "probe-a", stable_source_file: &name, original_segment: Some((&name, 7)) };
+            let mut lines = Vec::new();
+            crate::probe::decode_segment_lines(&segment, &key, |line| {
+                lines.push(line);
+                Ok(())
+            })
+            .unwrap();
+            assert!(!lines.is_empty());
+            for line in &lines {
+                let event = &session_engine::load_jsonl(line.as_bytes()).unwrap()[0];
+                for packet in &event.packet_references {
+                    let association = packet.sctp_association.as_ref().and_then(|provenance| provenance.original_segment_name.as_deref());
+                    if sctp && packet.sctp_association.is_some() {
+                        assert_eq!(association, Some(name.as_str()), "{plane}: on the SCTP provenance");
+                        assert!(packet.original_segment_name.is_none() && packet.rotation_index.is_none(), "{plane}: never twice");
+                    } else {
+                        assert_eq!(packet.original_segment_name.as_deref(), Some(name.as_str()), "{plane}: on the packet");
+                        assert_eq!(packet.rotation_index, Some(7));
+                    }
+                }
+                if let Some((_, _, seq)) = session_engine::ring_position(event) {
+                    assert_eq!(seq, 7, "{plane}: same ring position either way");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_probe_emits_the_analyzer_events_6a() {
         if skip_if_disk_too_full("the_probe_emits_the_analyzer_events_6a") {

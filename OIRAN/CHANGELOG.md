@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.47 / event-schema 1.27.0 / session-engine 0.5.64 / oiran-probe 0.4.1 — régression mémoire de la publication : provenance portée une fois, nom de segment interné (cœur OIRAN-POLARIS #14 7656910215, bissection 7656726592)
+
+- **Cause measured (bisection, 8 points × 3 runs):** +4.6 % at 2.67.30 (probe-prefixed IDs), +7.2 % at 2.67.33 (segment provenance written on the packets of EVERY event, in addition to the SCTP provenance that already carried it for SCTP planes), +12.3 % in total at 2.67.42; peak in the session call flow batches (phase 10).
+- **No provenance twice:** `probe::decode_segment_stamped` writes `original_segment_name` / `rotation_index` on the packet only when it has no SCTP provenance; the SCTP provenance keeps it otherwise. `ring_position` reads the SCTP provenance first: same ring order.
+- **Interning:** `SctpAssociationProvenance.original_segment_name` and `session_engine::PacketRef.original_segment_name` become `Option<Arc<str>>`, deserialized through `event_schema::intern` (bounded thread-local table, 16 384 values, cleared beyond): one allocation per segment name instead of one per event. Serialization unchanged. Probe prefix of IDs and stable keys: not interned (they are whole unique strings; declared).
+- **Measured (same bench, command of 7656726592):** peak of the startup publication 107 472 / 111 816 / 110 684 KiB, mean 109 991 = **+1.4 % over 2.67.18** (guard ≤ +5 %), against +12.3 % at 2.67.42; call flows written 2 698 MB (2 858 at 2.67.33).
+- **Guards:** `segment_provenance_is_carried_once_2_67_47` (real decode: N2 with SCTP provenance carries it there only, N4 on the packet, same ring position); `segment_names_are_interned_when_read_2_67_47` (one `Arc` per name, serialization unchanged).
+
 ## oiran-api 2.67.46 — NAS chiffré sans clé de session : mesuré, déclaré, jamais muet (cœur OIRAN-POLARIS #14 7653138575)
 
 - **Measured** on a session whose Accepts are ciphered WITHOUT a session key (reference dataset N2+N3+N4, real continuous publication, no AUSF response, so nothing deciphered): `kpi.registration.success_ratio` 1/1 (approximation already declared: ICS Response); **`kpi.registration.setup_ms` 63.5 ms served with `approximation: null`** although its end is the NGAP ICS Response (the Accept is unreadable) — wrong in silence; `kpi.pdu.success_ratio` 1/1 and `kpi.pdu.setup_ms` 5.6 ms read on NGAP (no NAS dependency); summary `registration_setup_ms` / `pdu_setup_ms` **absent without reason** — silent; release classes: no PDU session release in this dataset (not measurable on it).

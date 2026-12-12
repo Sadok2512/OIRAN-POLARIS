@@ -27,8 +27,9 @@ pub struct PacketRef {
     pub original_length: u32,
     /// 0.5.63 (Analyzer 2.67.33, lot 6a.2) — provenance de segment du paquet,
     /// tous protocoles (voir `event_schema::PacketReference`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original_segment_name: Option<String>,
+    /// 0.5.64 (Analyzer 2.67.47) — interné : un nom par segment, partagé.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "event_schema::deserialize_interned")]
+    pub original_segment_name: Option<std::sync::Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_index: Option<u64>,
 }
@@ -5821,7 +5822,7 @@ mod tests {
             } else {
                 "n2_20261119T231700Z_00019_20261120171703.pcapng"
             }.into();
-            let original_segment_name = Some(std::mem::replace(&mut reference.source_file, "N2.pcap-abcdef.pcapng".into()));
+            let original_segment_name = Some(std::mem::replace(&mut reference.source_file, "N2.pcap-abcdef.pcapng".into()).into());
             reference.sctp_association = Some(std::sync::Arc::new(event_schema::SctpAssociationProvenance {
                 association_id: "wire-association".into(),
                 association_generation: generation,
