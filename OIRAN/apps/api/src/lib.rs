@@ -30046,6 +30046,83 @@ mod tests {
         assert!(fs::read_to_string(&stored).unwrap().contains(&dotted), "stored call flow untouched");
     }
 
+    /// 2.67.26 (lot 3c-1, cœur OIRAN-POLARIS #14 7643291063, option B) — un
+    /// MSISDN reçu sur S11 et un autre sur S6a ne sont plus servis comme
+    /// identité d'abonné, ni sous aucun nom. Jeu stocké sous les deux formes :
+    /// ANCIENNE (avant 2.67.26 : MEI et MSISDN sous `subscriber_pseudonym`,
+    /// IE `identity_pseudonym` 75 / 76 / 701) et NOUVELLE (`msisdn_pseudonym`).
+    /// Par le vrai routeur, `/sessions/{id}/callflow` et `/events/{id}` servent
+    /// le seul IMSI ; aucun jeton de MEI ni de MSISDN n'apparaît.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn msisdn_and_mei_are_never_served_as_subscriber_identity_2_67_26() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let mut config = test_config(workspace, "identity-domains-2-67-26");
+        config.reference_dataset_enabled = false;
+        config.capture_root = temporary_directory("identity-domains-2-67-26");
+        let token = |digit: char| format!("psn-{}", digit.to_string().repeat(32));
+        let (imsi, msisdn_s11, mei, msisdn_s6a, msisdn_new) = (token('a'), token('b'), token('c'), token('d'), token('e'));
+        let mut flow: Value = serde_json::from_slice(&fs::read(workspace.join("OIRAN_5G_E2E_CALLFLOW.json")).unwrap()).unwrap();
+        let (session_id, dataset_id, capture_id) = ("lte-session-identities-2-67-26", "dataset-identities", "capture-identities");
+        flow["session_id"] = json!(session_id);
+        let event_ids: Vec<String> = (0..3).map(|index| flow["events"][index]["event_id"].as_str().unwrap().to_owned()).collect();
+        let identifier = |name: &str, value: &str| json!({"name": name, "value": value, "source": "session_identifiers"});
+        flow["events"][0]["decoded_ie_tree"] = json!([
+            {"id": 1, "name": "identity_pseudonym", "value": imsi},
+            {"id": 76, "name": "identity_pseudonym", "value": msisdn_s11},
+            {"id": 75, "name": "identity_pseudonym", "value": mei},
+            identifier("subscriber_pseudonym", &imsi),
+            identifier("subscriber_pseudonym", &msisdn_s11),
+            identifier("subscriber_pseudonym", &mei),
+        ]);
+        flow["events"][1]["decoded_ie_tree"] = json!([
+            {"id": 701, "name": "identity_pseudonym", "value": format!("subscriber_pseudonym={msisdn_s6a}")},
+            identifier("subscriber_pseudonym", &msisdn_s6a),
+        ]);
+        flow["events"][2]["decoded_ie_tree"] = json!([
+            {"id": 76, "name": "msisdn_pseudonym", "value": msisdn_new},
+            identifier("msisdn_pseudonym", &msisdn_new),
+        ]);
+        let base = config.capture_root.join(capture_id);
+        let dataset = base.join("dataset");
+        fs::create_dir_all(dataset.join("callflows")).unwrap();
+        let job = json!({
+            "capture_id": capture_id, "probe_id": "fixture", "name": "fixture", "profile": "fixture",
+            "interfaces": [], "state": "COMPLETED", "created_epoch_ms": 0, "owner": "fixture",
+            "metrics": live_probe::CaptureMetrics::default(), "output_directory": base,
+            "dataset_id": dataset_id, "session_ids": [session_id], "process_ids": []
+        });
+        let manifest = json!({
+            "dataset_id": dataset_id, "capture_id": capture_id, "path": dataset, "event_count": 0,
+            "session_ids": [session_id], "decode_reports": {}, "checksums": {}, "state": "PUBLISHED", "event_shards": []
+        });
+        fs::write(base.join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+        fs::write(dataset.join("dataset_manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::write(dataset.join("callflows").join(format!("{session_id}.json")), serde_json::to_vec(&flow).unwrap()).unwrap();
+        let state = AppState::load(config).unwrap();
+        state.refresh_session_filter_index();
+        let app = router(state.clone(), None);
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(req(&uri, false)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                json_body(response).await
+            }
+        };
+        let callflow = get(format!("/api/v1/sessions/{session_id}/callflow?dataset_id={dataset_id}")).await;
+        let mut served = vec![callflow.to_string()];
+        for event_id in &event_ids {
+            served.push(get(format!("/api/v1/events/{event_id}?dataset_id={dataset_id}")).await.to_string());
+        }
+        assert!(served[0].contains(&imsi), "the IMSI stays the subscriber identity");
+        for text in &served {
+            for (label, hidden) in [("S11 MSISDN", &msisdn_s11), ("MEI", &mei), ("S6a MSISDN", &msisdn_s6a), ("new MSISDN", &msisdn_new)] {
+                assert!(!text.contains(hidden.as_str()), "{label} served");
+            }
+            assert!(!text.contains("msisdn_pseudonym") && !text.contains("imei_pseudonym"), "domain names never served");
+        }
+    }
+
     /// Cœur OIRAN-POLARIS #14 7606553261 §2 (mesure ordonnée avant b3) — le
     /// callflow PUBLIÉ de `SYNTH-n6-app-mix` (import par la vraie chaîne) porte
     /// chacun des messages NAS de `expected.nas_messages`, autant de fois
