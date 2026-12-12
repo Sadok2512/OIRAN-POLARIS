@@ -6551,6 +6551,21 @@ mod tests {
         );
     }
 
+    /// Preuve 2.67.30 (noms de la base) — les deux formes d'ID d'un même event
+    /// dans un jeu mixte. Attendu rouge à la base (dédup par event_id).
+    #[test]
+    fn a_mixed_dataset_counts_old_and_new_id_forms_once_proof_2_67_30() {
+        let probe = "continuous-probe";
+        let mut old = event("old-form", "NGAP", "PDUSessionResourceSetupResponse", &[("ran_ue_ngap_id", "4"), ("amf_ue_ngap_id", "4"), ("pdu_session_id", "1")], 7);
+        old.probe_id = Some(probe.into());
+        old.stable_event_key = "n2_seg.pcapng|0|7|0|NGAP|0".into();
+        let mut new = old.clone();
+        new.event_id = "evt-scoped-form".into();
+        new.stable_event_key = format!("{probe}:{}", old.stable_event_key);
+        let discovery = discover_sessions(&mut vec![old, new]);
+        assert_eq!(discovery.event_accounting["source_events"], 1, "the two forms are one event");
+    }
+
     #[test]
     fn repeated_import_is_deduplicated_and_deterministic() {
         let original = event(
