@@ -694,7 +694,7 @@ fn attach_xn_events(
                 .enumerate()
                 .filter(|(_, ngap)| {
                     let carries = ngap.iter().any(|known| known.first_identifier("amf_ue_ngap_id") == Some(amf));
-                    let same_capture = ngap.iter().any(|known| known.capture_id == event.capture_id && known.probe_id == event.probe_id);
+                    let same_capture = ngap.iter().any(|known| same_order_scope(known, event));
                     carries
                         && (!same_capture
                             || (ngap.iter().any(|known| key_before(&canonical_sort_key(known), &at))
@@ -3218,17 +3218,63 @@ fn parse_event(v: Value) -> Result<EventRecord, String> {
 /// même `(probe_id, capture_id)` : `seq` est le numéro du paquet dans SON
 /// fichier, et `capture_id` une empreinte. Toute décision d'ordre passe par
 /// `key_before`.
+///
+/// 0.5.60 (Analyzer 2.67.22, lot B5-seq, cœur OIRAN-POLARIS #14
+/// 7640568185) — les fichiers TOURNÉS d'une même sonde redeviennent
+/// comparables : un event qui porte le nom de son segment dumpcap
+/// (`sctp_association.original_segment_name`,
+/// `{iface}_{run}_{seq}_{horodatage}.pcapng`, avec `rotation_index` égal au
+/// `seq` du nom — posé par l'import continu) a pour portée d'ordre
+/// `(probe_id, anneau {iface})`, rangée par `(run, seq, paquet)`. Sinon la
+/// portée reste `(probe_id, capture_id)`. Deux sondes ne sont jamais
+/// comparables.
 pub fn canonical_sort_key<'a>(event: &'a EventRecord) -> CanonicalKey<'a> {
-    (
-        event.probe_id.as_deref().unwrap_or(""),
-        event.capture_id.as_str(),
-        event.packet_number(),
-        in_packet_order(event),
-    )
+    let probe = event.probe_id.as_deref().unwrap_or("");
+    match ring_position(event) {
+        Some((ring, run, seq)) => (probe, true, ring, run, seq, event.packet_number(), in_packet_order(event)),
+        None => (probe, false, event.capture_id.as_str(), "", 0, event.packet_number(), in_packet_order(event)),
+    }
 }
 
-/// 0.5.59 — `(probe_id, capture_id, seq, ordre dans le paquet)`.
-pub type CanonicalKey<'a> = (&'a str, &'a str, u64, InPacketOrder<'a>);
+/// 0.5.60 — `(probe_id, anneau ?, anneau ou capture_id, run, seq du segment,
+/// paquet, ordre dans le paquet)`. Les trois premiers champs sont la portée.
+pub type CanonicalKey<'a> = (&'a str, bool, &'a str, &'a str, u64, u64, InPacketOrder<'a>);
+
+/// 0.5.60 — deux events ont-ils la même portée d'ordre (même sonde, même
+/// anneau ou même capture) ?
+pub fn same_order_scope(a: &EventRecord, b: &EventRecord) -> bool {
+    let (left, right) = (canonical_sort_key(a), canonical_sort_key(b));
+    (left.0, left.1, left.2) == (right.0, right.1, right.2)
+}
+
+/// 0.5.60 — position de l'event dans l'anneau dumpcap de sa sonde :
+/// `(iface, run, seq)` lus dans `original_segment_name`, seulement si le
+/// `rotation_index` posé à l'import est égal au `seq` du nom.
+pub fn ring_position(event: &EventRecord) -> Option<(&str, &str, u64)> {
+    let association = event.packet_references.first()?.sctp_association.as_ref()?;
+    let (ring, run, seq) = parse_ring_segment_name(association.original_segment_name.as_deref()?)?;
+    (association.rotation_index == Some(seq)).then_some((ring, run, seq))
+}
+
+/// 0.5.60 — `{iface}_{YYYYMMDDTHHMMSSZ}_{NNNNN}_{YYYYMMDDHHMMSS}.pcapng`
+/// (format de `live-probe::parse_ring_filename`) → `(iface, run, seq)` ;
+/// `None` pour tout autre nom.
+pub fn parse_ring_segment_name(name: &str) -> Option<(&str, &str, u64)> {
+    let file = name.rsplit('/').next()?;
+    let stem = file.strip_suffix(".pcapng").or_else(|| file.strip_suffix(".pcap"))?;
+    let mut parts = stem.split('_');
+    let (ring, run, seq, started) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let run_ok = run.len() == 16
+        && digits(&run[0..8])
+        && &run[8..9] == "T"
+        && digits(&run[9..15])
+        && &run[15..16] == "Z";
+    if parts.next().is_some() || ring.is_empty() || !run_ok || !digits(seq) || started.len() != 14 || !digits(started) {
+        return None;
+    }
+    Some((ring, run, seq.parse().ok()?))
+}
 
 /// 0.5.59 (lot B1) — `a` précède `b` SEULEMENT s'ils sont dans la même
 /// `(probe_id, capture_id)` et que `a` vient avant ; entre deux sondes ou deux
@@ -3237,7 +3283,8 @@ pub type CanonicalKey<'a> = (&'a str, &'a str, u64, InPacketOrder<'a>);
 /// de leurs empreintes ; une règle qui interdit « X avant Y » ne compte que
 /// les X de la même capture.
 pub fn key_before(a: &CanonicalKey<'_>, b: &CanonicalKey<'_>) -> bool {
-    a.0 == b.0 && a.1 == b.1 && a < b
+    // 0.5.60 — même portée : sonde, nature (anneau / capture) et nom.
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a < b
 }
 
 /// 0.5.27 — rang d'un event parmi ceux de son paquet : `(enfant ?,
@@ -5491,6 +5538,61 @@ mod tests {
         e
     }
 
+    /// 0.5.60 (Analyzer 2.67.22, lot B5-seq, cœur OIRAN-POLARIS #14
+    /// 7640568185) — handover N2 à cheval sur deux fichiers TOURNÉS d'une même
+    /// sonde (capture_id = empreinte de chaque fichier, l'empreinte de la cible
+    /// rangée AVANT celle de la source) : les segments portent leur nom dumpcap
+    /// et leur `rotation_index`, l'ordre `(run, seq, paquet)` de l'anneau les
+    /// rend comparables → 1 contexte. Mêmes noms de segment sur deux sondes →
+    /// 2 contextes. Un `rotation_index` qui ne correspond pas au nom → portée
+    /// capture, 2 contextes. Un run plus récent vient après un run plus ancien,
+    /// quel que soit le `seq`.
+    #[test]
+    fn rotated_files_of_one_probe_are_ordered_by_their_ring_0_5_60() {
+        let scenario = |source: (&str, &str, &str, u64), target: (&str, &str, &str, u64)| {
+            let n2 = |id: &str, name: &str, ids: &[(&str, &str)], packet: u64, gnb: &str, (probe, capture, segment, rotation): (&str, &str, &str, u64)| {
+                let mut event = event(id, "NGAP", name, ids, packet);
+                event.interface = "N2".into();
+                event.capture_point_id = "N2".into();
+                event.source_address = gnb.into();
+                event.probe_id = Some(probe.into());
+                event.capture_id = capture.into();
+                event.packet_references[0].sctp_association = Some(std::sync::Arc::new(event_schema::SctpAssociationProvenance {
+                    association_id: "assoc-fixture".into(),
+                    association_generation: 1,
+                    verification_tag: 0,
+                    first_tsn: None,
+                    last_tsn: None,
+                    original_segment_name: Some(segment.into()),
+                    rotation_index: Some(rotation),
+                }));
+                event
+            };
+            let mut events = vec![
+                n2("s1", "InitialUEMessage", &[("ran_ue_ngap_id", "1")], 7, "gnb-source", source),
+                n2("s2", "InitialContextSetupRequest", &[("ran_ue_ngap_id", "1"), ("amf_ue_ngap_id", "1000")], 8, "gnb-source", source),
+                n2("s3", "HandoverRequired", &[("ran_ue_ngap_id", "1"), ("amf_ue_ngap_id", "1000")], 9, "gnb-source", source),
+                n2("t1", "HandoverRequest", &[("amf_ue_ngap_id", "1000")], 1, "gnb-target", target),
+                n2("t2", "HandoverRequestAcknowledge", &[("amf_ue_ngap_id", "1000"), ("ran_ue_ngap_id", "2")], 2, "gnb-target", target),
+                n2("t3", "HandoverNotify", &[("amf_ue_ngap_id", "1000"), ("ran_ue_ngap_id", "2")], 3, "gnb-target", target),
+            ];
+            discover_sessions(&mut events).ue_contexts.len()
+        };
+        let first = "n2_20261211T230000Z_00001_20261211230000.pcapng";
+        let second = "n2_20261211T230000Z_00002_20261211230500.pcapng";
+        let next_run = "n2_20261212T000000Z_00001_20261212000000.pcapng";
+        let late_seq = "n2_20261211T230000Z_00009_20261211234000.pcapng";
+        assert_eq!(scenario(("probe-1", "sha256:bbbb", first, 1), ("probe-1", "sha256:aaaa", second, 2)), 1, "rotated files of one probe");
+        assert_eq!(scenario(("probe-1", "sha256:bbbb", late_seq, 9), ("probe-1", "sha256:aaaa", next_run, 1)), 1, "a later run comes after an earlier one");
+        assert_eq!(scenario(("probe-1", "sha256:aaaa", second, 2), ("probe-1", "sha256:bbbb", first, 1)), 2, "target segment before source segment");
+        assert_eq!(scenario(("probe-1", "sha256:bbbb", first, 1), ("probe-2", "sha256:aaaa", second, 2)), 2, "two probes");
+        assert_eq!(scenario(("probe-1", "sha256:bbbb", first, 7), ("probe-1", "sha256:aaaa", second, 2)), 2, "rotation_index differs from the name");
+        assert_eq!(parse_ring_segment_name(first), Some(("n2", "20261211T230000Z", 1)));
+        for name in ["N2.pcap-abcdef.pcapng", "n2_20261211T230000Z_00001.pcapng", "n2_2026121T230000Z_00001_20261211230000.pcapng", "n2_20261211T230000Z_x1_20261211230000.pcapng"] {
+            assert_eq!(parse_ring_segment_name(name), None, "{name}");
+        }
+    }
+
     /// 0.5.59 (Analyzer 2.67.21, lot B1, cœur OIRAN-POLARIS #14 7640117078) —
     /// l'ordre n'existe qu'à l'intérieur d'une même `(probe_id, capture_id)`.
     /// Handover N2 complet (source : Initial UE, ICS, HandoverRequired ; cible :
@@ -5693,7 +5795,82 @@ mod tests {
         let historical_result = report(&historical);
         assert!(historical_result.get("sctp_continuity_links").is_none());
         measured.as_object_mut().unwrap().remove("sctp_continuity_links");
-        assert_eq!(measured, historical_result, "only the additive link may differ");
+        // 0.5.60 (lot B5-seq, cœur #14 7640568185) — MIGRÉ (déclaré) : avec
+        // la provenance, les segments 19 et 20 se rangent dans l'ordre de
+        // l'anneau (19 puis 20) ; sans elle, dans l'ordre des empreintes
+        // (`aaa-behind` du segment 20 avant `zzz-ahead` du 19). Les sessions
+        // ont le même contenu ; seul le numéro de génération des deux
+        // contextes, donc leurs ID, suit désormais l'anneau. On compare après
+        // avoir renommé les ID de `measured` vers ceux de la session de même
+        // contenu dans `historical`.
+        let mut renamed = serde_json::to_string(&measured).unwrap();
+        let by_content = |report: &Value| -> Vec<(Vec<String>, String, String)> {
+            let mut rows: Vec<_> = report["pdu_sessions"].as_array().unwrap().iter().map(|session| {
+                let mut ids: Vec<String> = session["event_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect();
+                ids.sort();
+                (ids, session["session_id"].as_str().unwrap().to_owned(), session["ue_context_id"].as_str().unwrap().to_owned())
+            }).collect();
+            rows.sort();
+            rows
+        };
+        let (now, before) = (by_content(&measured), by_content(&historical_result));
+        assert_eq!(now.iter().map(|row| &row.0).collect::<Vec<_>>(), before.iter().map(|row| &row.0).collect::<Vec<_>>(), "same sessions by content");
+        let mut renames: Vec<(String, String)> = Vec::new();
+        for (row_now, row_before) in now.iter().zip(&before) {
+            renames.push((row_now.1.clone(), row_before.1.clone()));
+            renames.push((row_now.2.clone(), row_before.2.clone()));
+        }
+        let mut contexts: Vec<(&str, &str)> = Vec::new();
+        for ue in measured["ue_contexts"].as_array().unwrap() {
+            let context = ue["context_id"].as_str().unwrap();
+            if let Some((_, old)) = renames.iter().find(|(new, _)| new == context) {
+                let old_ue = historical_result["ue_contexts"].as_array().unwrap().iter().find(|ue| ue["context_id"] == old.as_str()).unwrap();
+                contexts.push((ue["pseudonym"].as_str().unwrap(), old_ue["pseudonym"].as_str().unwrap()));
+            }
+        }
+        renames.extend(contexts.into_iter().map(|(a, b)| (a.to_owned(), b.to_owned())));
+        // Les ID de procédure dérivent du contexte : appariés par contenu.
+        for procedure in measured["procedures"].as_array().unwrap() {
+            let twin = historical_result["procedures"].as_array().unwrap().iter().find(|other| {
+                other["procedure_type"] == procedure["procedure_type"] && other["event_ids"] == procedure["event_ids"]
+            });
+            if let Some(twin) = twin {
+                renames.push((procedure["procedure_id"].as_str().unwrap().to_owned(), twin["procedure_id"].as_str().unwrap().to_owned()));
+            }
+        }
+        for (index, (new, _)) in renames.iter().enumerate() {
+            renamed = renamed.replace(new.as_str(), &format!("@@{index}@@"));
+        }
+        for (index, (_, old)) in renames.iter().enumerate() {
+            renamed = renamed.replace(&format!("@@{index}@@"), old);
+        }
+        // Les listes de sessions, contextes et procédures suivent l'ordre de
+        // traitement : comparées triées.
+        fn sorted(value: &Value) -> Value {
+            match value {
+                Value::Array(items) => {
+                    let mut items: Vec<Value> = items.iter().map(sorted).collect();
+                    if items.iter().all(Value::is_object) {
+                        items.sort_by_key(|item| item.to_string());
+                    }
+                    Value::Array(items)
+                }
+                Value::Object(map) => Value::Object(map.iter().map(|(key, item)| (key.clone(), sorted(item))).collect()),
+                other => other.clone(),
+            }
+        }
+        let mut renamed: Value = serde_json::from_str(&renamed).unwrap();
+        let mut historical_result = historical_result.clone();
+        let generations = |report: &mut Value| -> Vec<u64> {
+            let mut all: Vec<u64> = report["ue_contexts"].as_array_mut().unwrap().iter_mut().map(|ue| {
+                ue.as_object_mut().unwrap().remove("lifecycle_generation").and_then(|value| value.as_u64()).unwrap()
+            }).collect();
+            all.sort();
+            all
+        };
+        assert_eq!(generations(&mut renamed), generations(&mut historical_result), "same generations, renumbered");
+        assert_eq!(sorted(&renamed), sorted(&historical_result), "only the additive link and the generation numbering may differ");
+        assert_ne!(measured["pdu_sessions"], historical_result["pdu_sessions"], "the ring order numbers the generations chronologically");
 
         for mismatch in ["tsn", "tag", "direction", "port", "generation", "rotation", "missing"] {
             let mut adverse = events.clone();

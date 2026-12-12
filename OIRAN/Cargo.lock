@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.21"
+version = "2.67.22"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "session-engine"
-version = "0.5.59"
+version = "0.5.60"
 dependencies = [
  "event-schema",
  "libc",
