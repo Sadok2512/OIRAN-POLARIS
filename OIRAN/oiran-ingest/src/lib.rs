@@ -15,6 +15,8 @@
 //! * Stockage par sonde : `<racine>/<probe_id>/<run>/seg-XXXXXXXX.jsonl` +
 //!   `.sha256`. L'ingestion dans les jeux de l'Analyzer n'est pas dans 7a.
 
+pub mod enroll;
+
 use std::io::{BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
