@@ -5478,6 +5478,47 @@ mod tests {
         e
     }
 
+    /// 0.5.59 (Analyzer 2.67.21, lot B1, cœur OIRAN-POLARIS #14 7640117078) —
+    /// l'ordre n'existe qu'à l'intérieur d'une même `(probe_id, capture_id)`.
+    /// Handover N2 complet (source : Initial UE, ICS, HandoverRequired ; cible :
+    /// HandoverRequest, Acknowledge, Notify) :
+    /// - source et cible dans la même capture de la même sonde → 1 contexte ;
+    /// - source et cible dans deux captures → 2 contextes, QUEL QUE SOIT l'ordre
+    ///   des empreintes (`sha256:aaa…` avant ou après `sha256:bbb…`) : la règle
+    ///   « Required avant Request » ne se décide plus en comparant deux
+    ///   empreintes. Avant 0.5.59, l'un des deux sens fusionnait, l'autre non ;
+    /// - même nom de capture sur deux sondes → 2 contextes.
+    /// La clé `(probe_id, capture_id, seq)` range toujours les events de façon
+    /// totale (`deterministic_sort`).
+    #[test]
+    fn n2_handover_order_exists_only_inside_one_probe_capture_0_5_59() {
+        let scenario = |source: (&str, &str), target: (&str, &str)| {
+            let n2 = |id: &str, name: &str, ids: &[(&str, &str)], packet: u64, gnb: &str, (probe, capture): (&str, &str)| {
+                let mut event = event(id, "NGAP", name, ids, packet);
+                event.interface = "N2".into();
+                event.capture_point_id = "N2".into();
+                event.source_address = gnb.into();
+                event.probe_id = Some(probe.into());
+                event.capture_id = capture.into();
+                event
+            };
+            let mut events = vec![
+                n2("s1", "InitialUEMessage", &[("ran_ue_ngap_id", "1")], 1, "gnb-source", source),
+                n2("s2", "InitialContextSetupRequest", &[("ran_ue_ngap_id", "1"), ("amf_ue_ngap_id", "1000")], 2, "gnb-source", source),
+                n2("s3", "HandoverRequired", &[("ran_ue_ngap_id", "1"), ("amf_ue_ngap_id", "1000")], 3, "gnb-source", source),
+                n2("t1", "HandoverRequest", &[("amf_ue_ngap_id", "1000")], 4, "gnb-target", target),
+                n2("t2", "HandoverRequestAcknowledge", &[("amf_ue_ngap_id", "1000"), ("ran_ue_ngap_id", "2")], 5, "gnb-target", target),
+                n2("t3", "HandoverNotify", &[("amf_ue_ngap_id", "1000"), ("ran_ue_ngap_id", "2")], 6, "gnb-target", target),
+            ];
+            discover_sessions(&mut events).ue_contexts.len()
+        };
+        let (a, b) = ("sha256:aaaa", "sha256:bbbb");
+        assert_eq!(scenario(("probe-1", a), ("probe-1", a)), 1, "same probe, same capture: one context");
+        assert_eq!(scenario(("probe-1", a), ("probe-1", b)), 2, "source capture hash before target hash");
+        assert_eq!(scenario(("probe-1", b), ("probe-1", a)), 2, "source capture hash after target hash");
+        assert_eq!(scenario(("probe-1", a), ("probe-2", a)), 2, "same capture name on two probes");
+    }
+
     /// 0.5.45 (Analyzer 2.66.6, cœur #14 7610183427) — continuité LTE à
     /// travers un handover X2 :
     /// - IE 88 `source_mme_ue_s1ap_id` égal au `mme` de la source et
@@ -7820,8 +7861,16 @@ mod tests {
         events
     }
 
+    /// 0.5.59 (Analyzer 2.67.21, lot B2, cœur #14 7640117078) — MIGRÉ (déclaré)
+    /// depuis `sbi_ambiguous_keys_attach_by_time_window_to_the_right_run_and_are_marked`
+    /// (2.21.49) : la fenêtre de temps est retirée. Deux essais du même UE
+    /// réutilisent leurs clés ; les SBI dont la clé désigne les deux contextes
+    /// restent NON rattachés, même si leur heure tombe dans la vie de l'essai 2
+    /// (2 001 à 2 010 s pour un essai de 2 000 à 2 030 s) : l'heure d'un event
+    /// SBI n'est plus comparée à celle des events N2. La mutation qui rétablit
+    /// la fenêtre les rattache à l'essai 2 et rend ce test rouge.
     #[test]
-    fn sbi_ambiguous_keys_attach_by_time_window_to_the_right_run_and_are_marked() {
+    fn sbi_ambiguous_keys_stay_unattached_without_a_time_window_0_5_59() {
         let mut events = two_runs_same_ids();
         let sbi = |id: &str, op: &str, ids: &[(&str, &str)], at: i128, packet: u64| {
             let mut e = timed(event(id, "SBI-HTTP2", op, ids, packet), at);
@@ -7867,26 +7916,21 @@ mod tests {
                 .map(|s| s.session_id.clone())
                 .collect::<Vec<_>>()
         };
-        let run_b = session_of("evt-n2-setup-b");
-        assert_eq!(run_b.len(), 1);
-        for id in ["evt-sbi-create", "evt-sbi-n1n2", "evt-sbi-am-data"] {
-            assert_eq!(session_of(id), run_b, "{id} doit aller à l'essai 2, et à lui seul");
+        assert_eq!(session_of("evt-n2-setup-b").len(), 1);
+        for id in ["evt-sbi-create", "evt-sbi-n1n2", "evt-sbi-am-data", "evt-sbi-orphan"] {
+            assert!(session_of(id).is_empty(), "{id} : clé ambiguë entre deux contextes, non rattaché sans fenêtre");
         }
-        assert!(session_of("evt-sbi-orphan").is_empty(), "hors fenêtre : non rattaché");
-        let b = discovery
-            .pdu_sessions
-            .iter()
-            .find(|s| s.session_id == run_b[0])
-            .unwrap();
-        assert_eq!(b.sbi_time_window_event_ids.len(), 3, "rattachement marqué fenêtre");
-        assert_eq!(discovery.event_accounting["sbi_attached_time_window"], 3);
-        assert_eq!(discovery.event_accounting["sbi_unattached_ambiguous"], 1);
+        assert!(discovery.pdu_sessions.iter().all(|s| s.sbi_time_window_event_ids.is_empty()));
+        assert_eq!(discovery.event_accounting["sbi_attached_time_window"], 0);
+        assert_eq!(discovery.event_accounting["sbi_attached_same_context"], 0);
+        assert_eq!(discovery.event_accounting["sbi_unattached_ambiguous"], 4);
         assert_eq!(discovery.event_accounting["sbi_unattached_no_key"], 1);
         assert!(session_of("evt-sbi-nokey").is_empty());
-        // Somme des quatre compteurs = nombre de SBI.
+        // Somme des compteurs = nombre de SBI.
         let total: usize = [
             "sbi_attached_exact_key",
             "sbi_attached_time_window",
+            "sbi_attached_same_context",
             "sbi_unattached_ambiguous",
             "sbi_unattached_no_key",
         ]
