@@ -6086,12 +6086,20 @@ fn add_session_xdr(summary: &mut Value, events: &[callflow_schema::CallFlowEvent
     if let Some(qfi) = last_ie_value(events, &["qfi"]) {
         summary["qfi"] = json!(qfi);
     }
-    if let Some(ms) = setup_ms(events, "Registration Request", "Registration Accept") {
-        summary["registration_setup_ms"] = json!(ms);
+    // 2.67.46 (cœur OIRAN-POLARIS #14 7653138575, mesure) — un temps qui
+    // manque parce que le NAS est chiffré sans clé de session le DIT, au lieu
+    // d'être simplement absent (aucun KPI faux ou muet en silence).
+    let ciphered_nas = events.iter().any(|event| event.message_name.split(" · ").any(|part| part == "NAS chiffré"));
+    match setup_ms(events, "Registration Request", "Registration Accept") {
+        Some(ms) => summary["registration_setup_ms"] = json!(ms),
+        None if ciphered_nas => summary["registration_setup_ms_unavailable"] = json!(NAS_CIPHERED_WITHOUT_KEY),
+        None => {}
     }
     let pdu = ("PDU Session Establishment Request", "PDU Session Establishment Accept");
-    if let Some(ms) = setup_ms(events, pdu.0, pdu.1) {
-        summary["pdu_setup_ms"] = json!(ms);
+    match setup_ms(events, pdu.0, pdu.1) {
+        Some(ms) => summary["pdu_setup_ms"] = json!(ms),
+        None if ciphered_nas => summary["pdu_setup_ms_unavailable"] = json!(NAS_CIPHERED_WITHOUT_KEY),
+        None => {}
     }
 }
 
@@ -6136,6 +6144,9 @@ fn last_ie_value(events: &[callflow_schema::CallFlowEvent], names: &[&str]) -> O
 /// 2.38.0 — millisecondes entre le premier `request` et le premier `accept`
 /// qui le suit ; les noms se lisent par segment (« procédure · NAS »).
 /// `None` si l'un manque (un Accept chiffré n'est pas lisible).
+/// 2.67.46 — raison d'un temps de résumé absent : NAS chiffré sans clé de session.
+const NAS_CIPHERED_WITHOUT_KEY: &str = "NAS_CIPHERED_WITHOUT_KEY";
+
 fn setup_ms(events: &[callflow_schema::CallFlowEvent], request: &str, accept: &str) -> Option<i64> {
     let named = |event: &callflow_schema::CallFlowEvent, name: &str| {
         event.message_name.split(" · ").any(|part| part == name)
@@ -30465,6 +30476,106 @@ mod tests {
     /// écrit) ; redémarrage sur la même racine → instantané installé (G1, 0
     /// préchauffage) ; puis le N4 arrive → `pending_segments` revient à 0 et
     /// `/sessions/filter` sert une génération plus récente que G1.
+    /// 2.67.46 (cœur OIRAN-POLARIS #14 7653138575) — mesure sur une session
+    /// dont les Accept sont chiffrés SANS clé de session (jeu de référence
+    /// N2+N3+N4, vraie publication continue, aucune réponse AUSF) : aucun KPI
+    /// faux ou muet en silence. Le résumé dit pourquoi ses temps manquent ; le
+    /// temps de Registration servi déclare son approximation (fin = ICS
+    /// Response) ; le catalogue déclare chaque KPI qui dépend du contenu NAS.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ciphered_nas_without_key_is_declared_never_silent_2_67_46() {
+        use live_probe::{ContinuousImportConfig, CONTINUOUS_CAPTURE_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let label = "ciphered-nas-2-67-46";
+        let base = AutoRemoveDir::new(temporary_directory(label));
+        let capture_root = base.as_pathbuf().join("captures");
+        let source = base.as_pathbuf().join("source");
+        fs::create_dir_all(&capture_root).unwrap();
+        for plane in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(plane)).unwrap();
+            fs::copy(workspace.join(format!("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/{plane}.pcapng")), source.join(format!("{plane}/segment-0001.pcapng"))).unwrap();
+            let lower = plane.to_ascii_lowercase();
+            let mut closures = fs::OpenOptions::new().create(true).append(true).open(source.join("capture-rotation.jsonl")).unwrap();
+            writeln!(closures, r#"{{"timestamp":"2026-11-06T00:00:00Z","interface":"br-oiran-{lower}","plane":"{lower}","exit_code":0,"packets_captured":0,"packets_dropped":0}}"#).unwrap();
+        }
+        let mut config = test_config(workspace, label);
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let manager = CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, capture_root.join(".oiran-pseudonym.key")).unwrap();
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        state.inner.capture_manager.start_continuous_import(ContinuousImportConfig {
+            scan_interval: std::time::Duration::from_millis(200),
+            stable_age: std::time::Duration::from_millis(200),
+            max_owned_bytes: 128 * 1024 * 1024,
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segments: 8,
+            ..ContinuousImportConfig::bounded(source.clone())
+        }).unwrap();
+        let waiting = state.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| waiting.inner.capture_manager.dataset(live_probe::CONTINUOUS_DATASET_ID).is_some_and(|dataset| dataset.checksums.len() >= 3))
+        })
+        .await
+        .unwrap();
+        state.inner.capture_manager.stop(CONTINUOUS_CAPTURE_ID, "operator").ok();
+        tokio::task::block_in_place(|| install_session_filter_cache_prewarm(&state));
+        let app = router(state.clone(), None);
+        let get = |path: String| Request::builder().uri(path).header(header::AUTHORIZATION, "Bearer test-operator-token").body(Body::empty()).unwrap();
+        let read = |response: Response| async move {
+            serde_json::from_slice::<Value>(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+        };
+        // Le jeu : NAS chiffrés après le Security Mode, aucun déchiffrement.
+        let dataset = state.inner.capture_manager.dataset(live_probe::CONTINUOUS_DATASET_ID).unwrap();
+        let session_id = dataset.session_ids.first().unwrap().clone();
+        let flow = state.inner.capture_manager.callflow(live_probe::CONTINUOUS_DATASET_ID, &session_id).unwrap();
+        assert!(flow.events.iter().any(|event| event.message_name.ends_with(" · NAS chiffré")), "the Accepts are ciphered");
+        assert!(!flow.events.iter().any(|event| event.message_name.split(" · ").any(|part| part == "Registration Accept")), "no key: never deciphered");
+        // (1) Résumé : jamais un temps absent sans raison.
+        let summary = read(app.clone().oneshot(get(format!("/api/v1/sessions/{session_id}"))).await.unwrap()).await;
+        let summary = &summary["data"]["summary"];
+        assert!(summary.get("registration_setup_ms").is_none() && summary.get("pdu_setup_ms").is_none());
+        assert_eq!(summary["registration_setup_ms_unavailable"], json!("NAS_CIPHERED_WITHOUT_KEY"));
+        assert_eq!(summary["pdu_setup_ms_unavailable"], json!("NAS_CIPHERED_WITHOUT_KEY"));
+        // (2) Séries : la valeur servie sur un Accept chiffré déclare son approximation.
+        let window = "from=1792872400000000000&to=1792872600000000000&step=3600";
+        let wait_series = |kpi: &'static str| {
+            let app = app.clone();
+            async move {
+                for _ in 0..100 {
+                    let value = read(app.clone().oneshot(get(format!("/api/v1/kpi/series?kpi={kpi}&{window}"))).await.unwrap()).await;
+                    let points = value["data"]["points"].as_array().cloned().unwrap_or_default();
+                    if points.iter().any(|point| point["value"].is_number()) {
+                        return value;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                panic!("{kpi}: no value served");
+            }
+        };
+        let setup = wait_series("kpi.registration.setup_ms").await;
+        let approximation = setup["data"]["approximation"].as_str().expect("the approximation is declared");
+        assert!(approximation.contains("InitialContextSetupResponse") && approximation.contains("chiffré sans clé de session"), "{approximation}");
+        let ratio = wait_series("kpi.registration.success_ratio").await;
+        assert!(ratio["data"]["approximation"].as_str().is_some_and(|text| text.contains("chiffré sans clé de session")));
+        // PDU : lu sur NGAP, indépendant du NAS (aucune approximation à déclarer).
+        let pdu = wait_series("kpi.pdu.setup_ms").await;
+        assert!(pdu["data"]["points"][0]["value"].is_number());
+        // (3) Catalogue : chaque KPI qui dépend du contenu NAS le déclare.
+        let catalog = read(app.clone().oneshot(get("/api/v1/kpi/catalog".into())).await.unwrap()).await;
+        let rows: Vec<Value> = catalog["data"]["sections"].as_array().into_iter().flatten().flat_map(|section| section["kpis"].as_array().cloned().unwrap_or_default()).collect();
+        assert!(!rows.is_empty(), "{catalog}");
+        let note_of = |id: &str| {
+            let row = rows.iter().find(|row| row.as_object().is_some_and(|map| map.values().any(|value| value == id))).unwrap_or_else(|| panic!("{id} in the catalog"));
+            row.to_string()
+        };
+        for id in ["LTE-002", "LTE-003", "NR-002", "NR-003", "NR-005", "NR-012", "REL-001", "REL-002", "REL-003", "REL-004", "REL-005", "REL-006", "REL-007", "REL-008", "REL-009", "REL-010"] {
+            assert!(note_of(id).contains("sans clé de session"), "{id} declares ciphered NAS without key");
+        }
+        assert!(note_of("NR-004").contains("indépendant du contenu NAS"));
+    }
+
     /// 2.67.40 (lot 8b, cœur OIRAN-POLARIS #14 7650072381) — `GET
     /// /e2e-sessions` et `/e2e-sessions/{id}` sur le vrai routeur, après une
     /// vraie publication continue du jeu de référence N2+N3+N4 : la session de

@@ -331,8 +331,11 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             proof_messages,
         }
     }
-    let accept_by_ics =
-        Some("succès lu sur l'InitialContextSetupResponse en clair quand l'Accept NAS est chiffré");
+    // 2.67.46 (cœur OIRAN-POLARIS #14 7653138575) — « sans clé de session » :
+    // avec la clé (règle 7435550412), l'Accept déchiffré est lu.
+    let accept_by_ics = Some(
+        "succès lu sur l'InitialContextSetupResponse en clair quand l'Accept NAS est chiffré sans clé de session",
+    );
     Some(match kpi {
         "kpi.registration.initial.success_ratio" => ratio(
             "Registration Request de type initial (registration_type=1) fermées en succès / fermées",
@@ -803,9 +806,18 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
             reference: TO_CONFIRM,
             // 2.46.0 — l'Attach Complete part chiffré : la fin est la S1AP
             // InitialContextSetupResponse (règle du registre 2.40.0).
-            approximation: (kpi == "kpi.attach.setup_ms").then_some(
-                "Attach Request → S1AP InitialContextSetupResponse (l'Attach Accept et l'Attach Complete partent chiffrés)",
-            ),
+            approximation: match kpi {
+                "kpi.attach.setup_ms" => Some(
+                    "Attach Request → S1AP InitialContextSetupResponse (l'Attach Accept et l'Attach Complete partent chiffrés)",
+                ),
+                // 2.67.46 (cœur 7653138575) — mesuré : sur un Accept chiffré sans
+                // clé, la fin est l'ICS Response NGAP (fermeture provisoire de
+                // `procedure_kpis`) ; la valeur servie n'était pas déclarée.
+                "kpi.registration.setup_ms" => Some(
+                    "Registration Request → Registration Accept ; → InitialContextSetupResponse NGAP en clair quand l'Accept NAS est chiffré sans clé de session",
+                ),
+                _ => None,
+            },
             coverage: (kpi == "kpi.call.setup_ms").then_some("sip-linked-to-pfcp"),
             proof_messages: match kpi {
                 "kpi.registration.setup_ms" => &["Registration Request"],
