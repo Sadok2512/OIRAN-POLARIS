@@ -157,7 +157,17 @@ fn sctp_route(interface: &str, ppid: u32) -> Option<&'static str> {
         // 7626289512) — X2-C : X2AP, PPID 27 strict (TS 36.422 §7).
         ("X2", 27) => Some("X2"),
         // 0.20.0 (oiran-api 2.67.19, lot Xn-1, cœur OIRAN-POLARIS #14
-        // 7637524716) — Xn-C : XnAP, PPID 61 strict (valeur IANA ; TS 38.422).
+        // 7637524716) — Xn-C : XnAP, PPID 61 strict.
+        // 0.24.1 (oiran-api 2.67.43, lot Xn-2, cœur #14 7651348778) — relu :
+        // TS 38.422 V19.0.0 (2025-09) clause 7 « Transport layer » ne donne pas
+        // la valeur, elle renvoie au registre IANA « SCTP Payload Protocol
+        // Identifiers » ([9]) pour XnAP ET pour DTLS over SCTP, octets en
+        // big-endian (le CR « Correction on XnAP PPID and Destination Port
+        // Number over SCTP », V18.1.0, a remplacé les nombres par cette
+        // référence). Registre IANA : 61 « 3GPP Xn Application Protocol
+        // (XnAP) », 67 « 3GPP XnAP over DTLS over SCTP ». Le PPID 67 (comme 66
+        // pour NGAP over DTLS) porte un contenu chiffré : jamais décodé comme
+        // XnAP / NGAP.
         ("Xn", 61) => Some("Xn"),
         ("S6a", _) => Some("S6a"),
         _ => None,
@@ -3376,6 +3386,26 @@ Content-Length: 0\r\n\
         assert_eq!(sctp_route("S6a", 0), Some("S6a"));
         assert_eq!(sctp_route("S6a", 7), Some("S6a"));
         assert_eq!(sctp_route("S6a", 255), Some("S6a"));
+    }
+
+    /// 0.24.1 (lot Xn-2, cœur OIRAN-POLARIS #14 7651348778) — table des PPID
+    /// SCTP des interfaces 3GPP contre le registre IANA « SCTP Payload
+    /// Protocol Identifiers » (auquel renvoient TS 38.422 V19.0.0 clause 7 et
+    /// TS 38.412) : 60 NGAP, 61 XnAP, 18 S1AP, 27 X2AP acceptés sur leur
+    /// interface ; 66 « NGAP over DTLS over SCTP » et 67 « XnAP over DTLS over
+    /// SCTP » (contenu chiffré), ni une valeur d'une autre interface, ne sont
+    /// jamais décodés.
+    #[test]
+    fn sctp_ppids_follow_the_iana_registry_xn2() {
+        assert_eq!(sctp_route("N2", 60), Some("N2"));
+        assert_eq!(sctp_route("Xn", 61), Some("Xn"));
+        assert_eq!(sctp_route("S1-MME", 18), Some("S1-MME"));
+        assert_eq!(sctp_route("X2", 27), Some("X2"));
+        assert_eq!(sctp_route("Xn", 67), None, "XnAP over DTLS: encrypted, never decoded as XnAP");
+        assert_eq!(sctp_route("N2", 66), None, "NGAP over DTLS: encrypted, never decoded as NGAP");
+        assert_eq!(sctp_route("Xn", 60), None, "NGAP on the Xn interface");
+        assert_eq!(sctp_route("N2", 61), None, "XnAP on the N2 interface");
+        assert_eq!(sctp_route("Xn", 0), None, "unspecified PPID on Xn");
     }
 
     #[test]

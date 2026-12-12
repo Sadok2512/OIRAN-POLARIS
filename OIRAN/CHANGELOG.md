@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.67.43 / oiran-decode 0.24.1 — lot Xn-2 : PPID SCTP de XnAP relu dans TS 38.422 (cœur OIRAN-POLARIS #14 7651348778)
+
+- **Re-read (the point declared open in Xn-1):** 3GPP TS 38.422 V19.0.0 (2025-09), clause 7 "Transport layer": "The Payload Protocol Identifier (ppid) to be used by SCTP for the application layer protocol XnAP and for DTLS over SCTP (IETF RFC 6083 [7]) is assigned by IANA in [9]. The byte order of the ppid shall be big-endian." The clause gives no number since the CR "Correction on XnAP PPID and Destination Port Number over SCTP" (V18.1.0, 2025-09): it refers to the IANA "SCTP Payload Protocol Identifiers" registry, where 61 is "3GPP Xn Application Protocol (XnAP)" and 67 "3GPP XnAP over DTLS over SCTP" (and 60 / 66 for NGAP). The strict PPID 61 of Xn-1 is therefore right; the code comment now cites the clause and the registry.
+- **Guard:** `sctp_ppids_follow_the_iana_registry_xn2` — 60 NGAP, 61 XnAP, 18 S1AP, 27 X2AP routed on their interface; 66 / 67 (DTLS, encrypted) and a value of another interface or 0 never decoded.
+- **Declared, not changed:** SCTP messages whose PPID is not routed (including 66 / 67 over DTLS) are dropped without a counter in the decode report; encrypted Xn-C / N2 signalling therefore leaves no trace. Proposed to the core as a separate change (counter per unrouted PPID in `DecodeReport`).
+
 ## oiran-api 2.67.42 / oiran-probe 0.4.0 — lot P : installation à distance d'une sonde, paquet signé (cœur OIRAN-POLARIS #14 7651348778)
 
 - **`oiran-package`** (new binary of `oiran-probe`, `ring` ed25519 + `pem`): `keygen --dir D` creates the deployment signing pair OUT of the repository — private PKCS#8 PEM created 0600, public SPKI PEM (no key is generated in the repository; the public key is versioned by the operator who produces it); `build --version V --binary B --deployment DIR --key K --out OUT` writes `oiran-probe-V.tar` (ustar: `VERSION`, `bin/oiran-probe` 0755, `share/` = unit, env model, network drop-in model, install script), `.sha256` and `.sig` (raw ed25519 signature of the tar, 64 bytes). No key on the output.
