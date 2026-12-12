@@ -37590,6 +37590,75 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// 2.67.23 (lot 3a, cœur OIRAN-POLARIS #14 7640117078) — l'IP de l'UE ne
+    /// sort jamais en clair d'un décodeur : `n6-app-mix` (N3 + N4) et
+    /// `4g-app-mix` (S1-U + S11) importés par la vraie chaîne ; dans les events
+    /// PUBLIÉS (shards du jeu), chaque `ue_ip`, `ue_ipv4`, `ue_ipv6`,
+    /// `inner_source_ip`, `inner_destination_ip` de GTP-U et GTPv2-C est un
+    /// pseudonyme marqué (`psn-…`, `pseudonymized`), aucune valeur d'IE PAA
+    /// n'est une adresse ; et, même clé et même domaine que PFCP, l'IP de l'UE
+    /// d'un G-PDU N3 (l'une de ses adresses internes) se retrouve à
+    /// l'identique dans un PFCP N4, celle d'un G-PDU S1-U dans le PAA S11 (le
+    /// raccord par IP devient possible).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ue_ip_is_never_published_in_clear_2_67_23() {
+        for (scenario, user_plane, control, control_name) in [
+            ("n6-app-mix", "N3", "PFCP", "ue_ip"),
+            ("4g-app-mix", "S1-U", "GTPv2-C", "ue_ipv4"),
+        ] {
+            let (state, dataset, root, _) = import_synthetic_fixture_2_66_3(scenario);
+            let (directory, shards) = state.inner.capture_manager.dataset_events_source(&dataset.dataset_id).expect("events");
+            let (mut user_ips, mut control_ips, mut checked) = (BTreeSet::new(), BTreeSet::new(), 0usize);
+            // Un jeu fictif publie `oiran_events.jsonl` (et des shards s'il y en a).
+            let files: Vec<PathBuf> = std::iter::once(directory.join("oiran_events.jsonl"))
+                .filter(|path| path.is_file())
+                .chain(shards.iter().map(|shard| directory.join(&shard.path)))
+                .collect();
+            assert!(!files.is_empty(), "{scenario}: published events");
+            for file in files {
+                for line in fs::read_to_string(file).unwrap().lines() {
+                    let event: Value = serde_json::from_str(line).unwrap();
+                    let protocol = event["protocol"].as_str().unwrap_or_default();
+                    if !matches!(protocol, "GTP-U" | "GTPv2-C" | "PFCP") {
+                        continue;
+                    }
+                    for id in event["session_identifiers"].as_array().into_iter().flatten() {
+                        let name = id["name"].as_str().unwrap_or_default();
+                        if !matches!(name, "ue_ip" | "ue_ipv4" | "ue_ipv6" | "inner_source_ip" | "inner_destination_ip") {
+                            continue;
+                        }
+                        let value = id["value"].as_str().unwrap_or_default();
+                        assert!(value.starts_with("psn-") && id["pseudonymized"] == true, "{scenario} {protocol} {name} in clear: {id}");
+                        assert!(value.parse::<std::net::IpAddr>().is_err());
+                        checked += 1;
+                        // L'UE est l'une des deux adresses internes du G-PDU
+                        // (`ue_ip` seulement quand le sens est connu).
+                        if event["interface"] == user_plane && protocol == "GTP-U" {
+                            user_ips.insert(value.to_owned());
+                        }
+                        if name == control_name && protocol == control {
+                            control_ips.insert(value.to_owned());
+                        }
+                    }
+                    for ie in event["information_elements"].as_array().into_iter().flatten() {
+                        let value = ie["value"].as_str().unwrap_or_default();
+                        for field in value.split(',') {
+                            if let Some((name, value)) = field.split_once('=') {
+                                if name.starts_with("ue_ip") {
+                                    assert!(value.parse::<std::net::IpAddr>().is_err(), "{scenario} {protocol} IE in clear: {ie}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(checked > 0, "{scenario}: UE addresses published");
+            assert!(!user_ips.is_empty() && !control_ips.is_empty(), "{scenario}: {user_ips:?} / {control_ips:?}");
+            assert!(!user_ips.is_disjoint(&control_ips), "{scenario}: the {user_plane} UE IP joins {control}: {user_ips:?} / {control_ips:?}");
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
     fn synthetic_root_with_fixture_2_62_0(label: &str) -> PathBuf {
         let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/synthetic/5g-service-request");
