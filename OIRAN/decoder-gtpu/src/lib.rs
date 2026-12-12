@@ -246,27 +246,24 @@ impl ProtocolDecoder for GtpuDecoder {
                         if direction == Direction::Unknown {
                             direction = infer_direction_from_inner_ipv4(&source, &destination);
                         }
-                        ids.push(NamedValue {
-                            name: "inner_source_ip".into(),
-                            value: source.clone(),
-                            pseudonymized: false,
-                        });
-                        ids.push(NamedValue {
-                            name: "inner_destination_ip".into(),
-                            value: destination.clone(),
-                            pseudonymized: false,
-                        });
+                        // 0.x (Analyzer 2.67.23, lot 3a, cœur OIRAN-POLARIS
+                        // #14 7640117078) — les adresses internes (dont celle
+                        // de l'UE) ne sortent JAMAIS en clair : pseudonymes du
+                        // domaine IP de l'UE, le même que PFCP `ue_ip`
+                        // (`pseudonym_ip_text`), donc comparables entre N3 et
+                        // N4. Le clair ne sert qu'à déduire le sens, ici.
+                        for (name, address) in [("inner_source_ip", &source), ("inner_destination_ip", &destination)] {
+                            if let Some(value) = event_schema::pseudonym_ip_text(input.pseudonym_key, address) {
+                                ids.push(NamedValue { name: name.into(), value, pseudonymized: true });
+                            }
+                        }
                         let ue_ip = match direction {
                             Direction::Uplink => Some(source),
                             Direction::Downlink => Some(destination),
                             _ => None,
                         };
-                        if let Some(ue_ip) = ue_ip {
-                            ids.push(NamedValue {
-                                name: "ue_ip".into(),
-                                value: ue_ip,
-                                pseudonymized: false,
-                            });
+                        if let Some(value) = ue_ip.and_then(|address| event_schema::pseudonym_ip_text(input.pseudonym_key, &address)) {
+                            ids.push(NamedValue { name: "ue_ip".into(), value, pseudonymized: true });
                         }
                     }
                 }
@@ -453,10 +450,14 @@ pub struct GtpuClass {
 
 /// X1b — classe un message GTP-U. Les fonctions réseau sont celles des
 /// extrémités du tunnel, comme `DecoderInput`.
+///
+/// 2.67.23 (lot 3a) — `ue_ip` est le pseudonyme que `decode` publie (même
+/// clé), jamais l'adresse en clair.
 pub fn classify(
     payload: &[u8],
     source_function: Option<&str>,
     destination_function: Option<&str>,
+    pseudonym_key: &event_schema::PseudonymKey,
 ) -> Result<GtpuClass, String> {
     let header = parse(payload)?;
     let mut direction = direction_from_roles(source_function, destination_function);
@@ -473,7 +474,8 @@ pub fn classify(
                 Direction::Uplink => Some(source),
                 Direction::Downlink => Some(destination),
                 _ => None,
-            };
+            }
+            .and_then(|address| event_schema::pseudonym_ip_text(pseudonym_key, &address));
         }
     }
     Ok(GtpuClass {

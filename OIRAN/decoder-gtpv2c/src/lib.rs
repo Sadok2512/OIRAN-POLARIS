@@ -140,7 +140,7 @@ fn decode_ie(
         71 => decode_apn(&ie.value, name),
         72 => decode_ambr(&ie.value, name),
         73 => decode_single_byte("ebi", &ie.value, name),
-        79 => decode_paa(&ie.value, name),
+        79 => decode_paa(&ie.value, name, pseudonym_key),
         83 => decode_serving_network(&ie.value, name),
         87 => decode_fteid(&ie.value, name),
         93 => (
@@ -233,30 +233,35 @@ fn decode_ambr(
     )
 }
 
+/// PDN Address Allocation (TS 29.274 §8.14).
+///
+/// 2.67.23 (lot 3a, cœur OIRAN-POLARIS #14 7640117078) — l'adresse de l'UE ne
+/// sort JAMAIS en clair : `ue_ipv4` et `ue_ipv6` sont les pseudonymes du
+/// domaine IP de l'UE (`pseudonym_ip_octets`, le domaine de PFCP `ue_ip`), et
+/// l'IE est marquée sensible. Le type ipv4v6 publie désormais ses deux
+/// adresses (préfixe IPv6, puis IPv4).
 fn decode_paa(
     v: &[u8],
     ie_name: Option<&'static str>,
+    pseudonym_key: &PseudonymKey,
 ) -> (Option<String>, DecodeStatus, bool, Option<&'static str>) {
     if v.is_empty() {
         return (None, DecodeStatus::Malformed, false, ie_name);
     }
+    let address = |octets: &[u8]| event_schema::pseudonym_ip_octets(pseudonym_key, octets).unwrap_or_default();
     let pdn_type = v[0] & 0x07;
     let text = match pdn_type {
-        1 if v.len() >= 5 => format!(
-            "pdn_type=ipv4,ue_ipv4={}.{}.{}.{}",
-            v[1], v[2], v[3], v[4]
+        1 if v.len() >= 5 => format!("pdn_type=ipv4,ue_ipv4={}", address(&v[1..5])),
+        2 if v.len() >= 18 => format!("pdn_type=ipv6,ue_ipv6={}", address(&v[2..18])),
+        3 if v.len() >= 22 => format!(
+            "pdn_type=ipv4v6,ue_ipv6={},ue_ipv4={}",
+            address(&v[2..18]),
+            address(&v[18..22])
         ),
-        2 if v.len() >= 17 => {
-            let mut s = String::from("pdn_type=ipv6,ue_ipv6=");
-            for b in &v[2..18.min(v.len())] {
-                s.push_str(&format!("{b:02x}"));
-            }
-            s
-        }
         3 => "pdn_type=ipv4v6".into(),
         _ => format!("pdn_type_raw={pdn_type}"),
     };
-    (Some(text), DecodeStatus::Decoded, false, ie_name)
+    (Some(text), DecodeStatus::Decoded, true, ie_name)
 }
 
 fn decode_serving_network(
@@ -898,7 +903,12 @@ mod tests {
             .iter()
             .find(|v| v.name == "ue_ipv4")
             .expect("ue_ipv4 identifier");
-        assert_eq!(ue.value, "10.46.0.1");
+        // 2.67.23 (lot 3a) — MIGRÉ (déclaré) : pseudonyme du domaine IP de
+        // l'UE, jamais l'adresse en clair.
+        assert_eq!(Some(ue.value.clone()), event_schema::pseudonym_ip_octets(&key, &[10, 46, 0, 1]));
+        assert!(ue.pseudonymized);
+        let dotted = [10, 46, 0, 1].map(|octet: u8| octet.to_string()).join(".");
+        assert!(ev.information_elements.iter().all(|ie| !ie.value.as_deref().unwrap_or("").contains(&dotted)));
     }
 
     #[test]

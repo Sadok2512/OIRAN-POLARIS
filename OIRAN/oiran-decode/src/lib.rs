@@ -1519,7 +1519,7 @@ impl PacketDecoder {
     /// événement GTP-U. `None` : le paquet doit passer par `decode` (autre
     /// trafic, erreur, direction inconnue, ou UDP interne pouvant porter SIP
     /// ou RTP).
-    pub fn classify(&self, packet: &CapturePacket) -> Option<ClassifiedGtpu> {
+    pub fn classify(&self, packet: &CapturePacket, pseudonym_key: &PseudonymKey) -> Option<ClassifiedGtpu> {
         if packet.metadata.truncated {
             return None;
         }
@@ -1537,6 +1537,7 @@ impl PacketDecoder {
             packet_payload_slice(packet, &view),
             function(&view.source_ip),
             function(&view.destination_ip),
+            pseudonym_key,
         )
         .ok()?;
         if class.inner_udp || class.direction == event_schema::Direction::Unknown {
@@ -2683,7 +2684,7 @@ Content-Length: 0\r\n\
         let mut decoder = PacketDecoder::new(config).unwrap();
         let (mut classified, mut unclassified) = (0, 0);
         for packet in &packets {
-            let class = decoder.classify(packet);
+            let class = decoder.classify(packet, &key);
             let mut events = Vec::new();
             decoder
                 .decode(packet, &key, |event| {

@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.67.23 / decoder-gtpu 0.4.0 / decoder-gtpv2c 0.3.0 / oiran-decode 0.21.0 / live-probe 0.9.8 — lot 3a : l'IP de l'UE ne sort plus en clair de GTP-U ni de GTPv2-C (cœur OIRAN-POLARIS #14 7640117078 ; audit DEV 7639473075)
+
+- **Before (rule gap):** `decoder-gtpu` published `ue_ip`, `inner_source_ip` and `inner_destination_ip` in clear (`pseudonymized: false`); `decoder-gtpv2c` published the PAA as `ue_ipv4` / `ue_ipv6` in clear, in identifiers and IE value. Only IMSI/SUPI may be in clear. PFCP `ue_ip` was pseudonymized, so N3 / S1-U never joined N4 / S11 by UE IP.
+- **decoder-gtpu 0.4.0:** the three addresses are pseudonyms of the UE-IP domain (`pseudonym_ip_text`, same key and domain as PFCP `ue_ip`), `pseudonymized: true`; clear values only drive the direction inference. `classify` takes the key and returns the same pseudonym (per-packet parity with `decode`).
+- **decoder-gtpv2c 0.3.0:** PAA addresses are pseudonyms (`pseudonym_ip_octets`), the IE is sensitive; type ipv4v6 now publishes both addresses.
+- **Readers adapted:** `oiran-decode` 0.21.0 `PacketDecoder::classify(packet, key)` (+ `n3_inline` caller); `live_trace` takes already-pseudonymized inner addresses as they are and still pseudonymizes clear values of older events; `live-probe` 0.9.8 `continuous_activity` matches the lab UE addresses and the runtime PDU bindings by pseudonym (clear values of older events still recognized) — one argument added at its call in `publish_events_to_dataset_dir`, nothing else touched there.
+- **Guard** `ue_ip_is_never_published_in_clear_2_67_23` (real chain, published events of `n6-app-mix` and `4g-app-mix`): every UE address identifier of GTP-U / GTPv2-C / PFCP is a marked pseudonym, no `ue_ip*` IE field is an address, and the N3 G-PDU UE address equals the PFCP `ue_ip`, the S1-U one the S11 PAA. **Migrated (declared):** the `decoder-gtpv2c` Create Session Response test now expects the pseudonym.
+- **Open, declared:** events already published (lab) keep their clear values — a decoder fix does not rewrite stored data. Re-decode of the lab datasets, or a read-time mask, to be decided by the core.
+
 ## oiran-api 2.67.22 / session-engine 0.5.60 / live-probe 0.9.7 — lot B5 (partie `seq`) : les fichiers tournés d'une même sonde se rangent dans l'ordre de l'anneau dumpcap (cœur OIRAN-POLARIS #14 7640568185)
 
 - **Before (2.67.21, declared):** order decisions existed only inside one `(probe_id, capture_id)`, and `capture_id` is the digest of ONE file: an N2 handover or a Paging answer split across two rotated files of the same probe was no longer linked — the lab continuous dataset (NR-023, NR-019).

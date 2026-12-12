@@ -556,11 +556,21 @@ pub(crate) fn route_live(
         (GPDU_INNER_SOURCE_PSEUDONYM, "inner_source_ip"),
         (GPDU_INNER_DESTINATION_PSEUDONYM, "inner_destination_ip"),
     ] {
+        // 2.67.23 (lot 3a) — `decoder-gtpu` publie désormais ces adresses
+        // pseudonymisées (même clé, même domaine) : reprises telles quelles ;
+        // une valeur en clair (events publiés avant 2.67.23) est
+        // pseudonymisée ici, comme avant.
         if let Some(value) = event
             .session_identifiers
             .iter()
-            .find(|id| id.name == name && !id.pseudonymized)
-            .and_then(|id| event_schema::pseudonym_ip_text(key, &id.value))
+            .find(|id| id.name == name)
+            .and_then(|id| {
+                if id.pseudonymized {
+                    id.value.starts_with("psn-").then(|| id.value.clone())
+                } else {
+                    event_schema::pseudonym_ip_text(key, &id.value)
+                }
+            })
         {
             positions.push((position, value));
         }

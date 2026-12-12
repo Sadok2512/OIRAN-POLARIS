@@ -330,7 +330,7 @@ impl Epoch {
         else {
             return Ok(());
         };
-        if let Some(classified) = self.decoder.classify(&packet) {
+        if let Some(classified) = self.decoder.classify(&packet, pseudonym_key) {
             if self.flows.observe_classified(&classified) {
                 let class = &classified.class;
                 let key = (

@@ -9240,6 +9240,8 @@ impl CaptureManager {
             activity_started_epoch_ms,
             epoch_ms(),
             runtime_evidence.as_deref(),
+            // 2.67.23 (lot 3a) — l'IP de l'UE des G-PDU est un pseudonyme.
+            &self.pseudonym_key,
         );
         trace_publication_rss(
             publication_started_epoch_ms,
@@ -15647,7 +15649,18 @@ fn continuous_activity(
     capture_started_epoch_ms: Option<u64>,
     observed_epoch_ms: u64,
     runtime_evidence: Option<&Path>,
+    pseudonym_key: &PseudonymKey,
 ) -> (Option<u64>, u64, Vec<ActivePduContext>) {
+    // 2.67.23 (lot 3a, cœur OIRAN-POLARIS #14 7640117078) — `decoder-gtpu`
+    // publie l'IP de l'UE pseudonymisée : les adresses du lab et celles des
+    // liaisons d'exécution sont comparées par leur pseudonyme (même clé, même
+    // domaine) ; une valeur en clair (events d'avant 2.67.23) reste reconnue.
+    let lab_ue = |value: &str| -> Option<String> {
+        ["10.46.0.4", "10.46.0.5", "10.46.0.6"].into_iter().find_map(|address| {
+            let pseudonym = event_schema::pseudonym_ip_text(pseudonym_key, address)?;
+            (value == address || value == pseudonym).then_some(pseudonym)
+        })
+    };
     let last_packet_epoch_ms = events
         .iter()
         .filter_map(|event| u64::try_from(event.timestamp_ns / 1_000_000).ok())
@@ -15680,8 +15693,8 @@ fn continuous_activity(
             .saturating_add(aggregate_packet_count.unwrap_or(event.packet_references.len() as u64));
         if event.protocol == "GTP-U" && event.message_name == "G-PDU" {
             for value in event.identifier_values("ue_ip") {
-                if matches!(value, "10.46.0.4" | "10.46.0.5" | "10.46.0.6") {
-                    gpdu_by_ip.entry(value.to_owned()).or_default().push(event);
+                if let Some(pseudonym) = lab_ue(value) {
+                    gpdu_by_ip.entry(pseudonym).or_default().push(event);
                 }
             }
         }
@@ -15699,7 +15712,9 @@ fn continuous_activity(
         .unwrap_or_default();
     let mut contexts = Vec::new();
     for binding in bindings {
-        let Some(bound_events) = gpdu_by_ip.get(&binding.ue_ip) else {
+        let Some(bound_events) = event_schema::pseudonym_ip_text(pseudonym_key, &binding.ue_ip)
+            .and_then(|pseudonym| gpdu_by_ip.get(&pseudonym))
+        else {
             continue;
         };
         let event_ids = bound_events
@@ -20812,7 +20827,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let events = session_engine::load_jsonl(std::io::Cursor::new(jsonl)).unwrap();
-        let (last, fresh, contexts) = continuous_activity(&events, Some(started), 10_004, None);
+        let (last, fresh, contexts) = continuous_activity(&events, Some(started), 10_004, None, &PseudonymKey::from_bytes([0; 32]));
         assert_eq!(last, Some(10_004));
         assert_eq!(fresh, 4);
         assert!(contexts.is_empty(), "IP-only traffic is not a PDU context");
@@ -20864,7 +20879,7 @@ mod tests {
             session_engine::load_jsonl(std::io::Cursor::new(jsonl)).unwrap()
         };
         let contexts = |events: &[session_engine::EventRecord]| {
-            continuous_activity(events, Some(started), observed, Some(&evidence))
+            continuous_activity(events, Some(started), observed, Some(&evidence), &PseudonymKey::from_bytes([0; 32]))
                 .2
                 .len()
         };
@@ -20874,7 +20889,7 @@ mod tests {
         assert_eq!((contexts(&alone), contexts(&load(&joined))), (0, 3));
         // L'activité du jeu N3, elle, reste comptée.
         let (last, fresh, _) =
-            continuous_activity(&alone, Some(started), observed, Some(&evidence));
+            continuous_activity(&alone, Some(started), observed, Some(&evidence), &PseudonymKey::from_bytes([0; 32]));
         assert_eq!((last, fresh), (Some(observed), 3));
         let discovery = discover_sessions(&mut alone);
         assert!(discovery.ue_contexts.is_empty() && discovery.pdu_sessions.is_empty());
@@ -20962,7 +20977,7 @@ mod tests {
             .join("\n");
         let events = session_engine::load_jsonl(std::io::Cursor::new(jsonl)).unwrap();
         let (_, fresh, contexts) =
-            continuous_activity(&events, Some(started), observed, Some(&evidence));
+            continuous_activity(&events, Some(started), observed, Some(&evidence), &PseudonymKey::from_bytes([0; 32]));
         assert_eq!(fresh, 3);
         assert_eq!(contexts.len(), 3);
         assert_eq!(
@@ -20985,12 +21000,12 @@ mod tests {
         }
 
         let (_, _, stale) =
-            continuous_activity(&events, Some(observed + 1), observed + 1, Some(&evidence));
+            continuous_activity(&events, Some(observed + 1), observed + 1, Some(&evidence), &PseudonymKey::from_bytes([0; 32]));
         assert!(
             stale.is_empty(),
             "prior-generation evidence must not survive restart"
         );
-        let (_, _, ip_only) = continuous_activity(&events, Some(started), observed, None);
+        let (_, _, ip_only) = continuous_activity(&events, Some(started), observed, None, &PseudonymKey::from_bytes([0; 32]));
         assert!(
             ip_only.is_empty(),
             "three IPs without PDU evidence must not activate"
@@ -26281,7 +26296,7 @@ Content-Length: 0\r\n\
         let mut absorbed = 0;
         for packet in packets {
             if classified {
-                let class = decoder.classify(packet);
+                let class = decoder.classify(packet, &key);
                 if class.is_some_and(|class| aggregator.observe_classified(&class)) {
                     absorbed += 1;
                     continue;
