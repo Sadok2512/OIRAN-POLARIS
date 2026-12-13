@@ -26212,11 +26212,14 @@ mod tests {
         assert_eq!(json_body(removed).await["data"]["import_stopped"], true);
         assert_eq!(app().oneshot(operator_get(&format!("/api/v1/probes/{PROBE}"))).await.unwrap().status(), StatusCode::NOT_FOUND);
         assert!(!state.inner.remote_imports.lock().unwrap().contains_key(PROBE));
-        // Ses fichiers reçus sont toujours là : hors registre, rien ne repart.
-        assert_eq!(scan_remote_probe_imports(&state), 0, "a removed probe is not imported again");
         let stopping = state.clone();
         let wanted = capture_id.clone();
         tokio::task::spawn_blocking(move || wait_2_21_164(|| !stopping.inner.capture_manager.get(&wanted).unwrap().state.active())).await.unwrap();
+        // Ses fichiers reçus sont toujours là : hors registre, rien ne repart,
+        // même une fois son worker arrêté (ni import, ni refus noté).
+        assert!(oiran_ingest::status_path(&received, PROBE).is_file());
+        assert_eq!(scan_remote_probe_imports(&state), 0, "a removed probe is not imported again");
+        assert!(!state.inner.remote_imports.lock().unwrap().contains_key(PROBE), "a removed probe is not even tried");
         assert_eq!(fingerprint(&state), main_before, "the main probe's dataset is still unchanged");
         assert!(state.inner.capture_manager.get(CONTINUOUS_CAPTURE_ID).unwrap().state.active(), "removing a probe never stops the main import");
     }
