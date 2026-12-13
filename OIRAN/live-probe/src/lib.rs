@@ -30430,6 +30430,75 @@ Content-Length: 0\r\n\
     /// paquet a une provenance SCTP la garde là seulement ; un event sans SCTP
     /// la porte au niveau du paquet. `ring_position` rend la même position
     /// dans les deux cas.
+    /// 2.67.56 (cœur OIRAN-POLARIS #14 7666855149, 7669497031) — garde sur
+    /// données figées de l'écart « sessions PDU N2 31 → 30 ». L'anneau de
+    /// référence N2+N3+N4 est découpé en 3 segments tournés par plan
+    /// (`tests/fixtures/rotated-reference-ring`, `editcap -c`, nommage
+    /// d'anneau, versionnés en `*.pcapng.hex`). Sous 2.67.18 et 2.67.21, l'ordre suivait `capture_id` : le
+    /// 2e segment N2 (PDU Session Resource Setup) passait avant le 1er
+    /// (enregistrement, authentification, Initial Context Setup), et l'UE se
+    /// scindait en une session PDU (11 events) et un contexte de signalisation
+    /// (15 events). Depuis 2.67.22 (portée d'ordre de l'anneau), l'ordre suit
+    /// (sonde, anneau, run, segment) : UNE session PDU de 26 events, son
+    /// enregistrement compris, et aucun contexte de signalisation séparé.
+    #[test]
+    fn rotated_reference_ring_keeps_one_session_per_ue_2_67_56() {
+        let root = std::env::temp_dir().join(format!("oiran-rotated-ring-{}-{}", std::process::id(), epoch_ms()));
+        let source = root.join("source");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rotated-reference-ring");
+        let mut segments = 0usize;
+        fs::create_dir_all(&source).unwrap();
+        for plane in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(plane)).unwrap();
+            // Segments versionnés en hexadécimal (`*.pcapng.hex`, comme les
+            // scénarios synthétiques : `*.pcapng` est ignoré par le dépôt).
+            for file in fs::read_dir(fixture.join(plane)).unwrap().flatten() {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let Some(segment) = name.strip_suffix(".hex") else { continue };
+                let hex: String = fs::read_to_string(file.path()).unwrap().split_whitespace().collect();
+                let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap()).collect();
+                fs::write(source.join(plane).join(segment), bytes).unwrap();
+                segments += 1;
+            }
+        }
+        fs::copy(fixture.join("capture-rotation.jsonl"), source.join("capture-rotation.jsonl")).unwrap();
+        assert_eq!(segments, 9, "3 rotated segments per plane");
+        let manager = CaptureManager::with_pseudonym_key_path(root.join("mgr"), false, root.join(".oiran-pseudonym.key")).unwrap();
+        let mut config = ContinuousImportConfig::bounded(source.clone());
+        config.scan_interval = Duration::from_millis(200);
+        config.stable_age = Duration::from_millis(200);
+        manager.start_continuous_import(config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !manager.dataset(CONTINUOUS_DATASET_ID).is_some_and(|dataset| dataset.checksums.len() >= segments) {
+            assert!(Instant::now() < deadline, "continuous publication of the rotated ring");
+            thread::sleep(Duration::from_millis(100));
+        }
+        drop(manager.heavy_memory_enter());
+        manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        let dataset = manager.dataset(CONTINUOUS_DATASET_ID).unwrap();
+        assert_eq!(dataset.session_ids.len(), 1, "one session for the single UE: {:?}", dataset.session_ids);
+        let session = &dataset.session_ids[0];
+        assert!(session.starts_with("5g-session-"), "a PDU session, not a signalling context: {session}");
+        let flow = manager.callflow(&dataset.dataset_id, session).unwrap();
+        assert_eq!(flow.events.len(), 26, "its registration and its PDU session");
+        let names: BTreeSet<&str> = flow.events.iter().map(|event| event.message_name.as_str()).collect();
+        for expected in [
+            "InitialUEMessage",
+            "initialUEMessage · Registration Request",
+            "InitialContextSetupRequest",
+            "PDUSessionResourceSetupRequest",
+            "PDUSessionResourceSetupResponse",
+            "PFCP Session Establishment Request",
+            "G-PDU",
+        ] {
+            assert!(names.contains(expected), "{expected} in the single session: {names:?}");
+        }
+        // L'enregistrement précède la session PDU dans l'ordre servi.
+        let at = |name: &str| flow.events.iter().position(|event| event.message_name == name).unwrap();
+        assert!(at("InitialUEMessage") < at("PDUSessionResourceSetupRequest"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// 2.67.55 (cœur OIRAN-POLARIS #14 7668404875) — le rapport de bout en
     /// bout et les blocs du call flow de bout en bout sont servis depuis le
     /// cache dans une même génération des jeux (aucun nouveau calcul), et
