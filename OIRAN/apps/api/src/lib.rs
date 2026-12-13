@@ -67,7 +67,7 @@ use live_probe::{
         LteDatasetManifest, LteEvidenceError, LteEvidenceImportPayload, LteEvidenceStore,
     },
     offline_lte_callflows, read_callflow_page, CaptureManager, CaptureRequest,
-    ContinuousImportConfig, DEFAULT_CALLFLOW_PAGE_EVENTS, DEFAULT_CONTINUOUS_MAX_SEGMENT_BYTES,
+    CaptureState, ContinuousImportConfig, DEFAULT_CALLFLOW_PAGE_EVENTS, DEFAULT_CONTINUOUS_MAX_SEGMENT_BYTES,
     MAX_CALLFLOW_PAGE_EVENTS,
 };
 use probe_registry::{CreateError as ProbeCreateError, ProbeInput, ProbeRecord, ProbeRegistry, RemoveError as ProbeRemoveError};
@@ -142,6 +142,9 @@ struct Inner {
     ingest_root: Option<PathBuf>,
     /// 2.67.61 — imports distants démarrés (ou refusés), par sonde.
     remote_imports: std::sync::Mutex<BTreeMap<String, RemoteImport>>,
+    /// 2.67.61 — un démarrage d'import distant et un retrait de sonde ne se
+    /// croisent jamais (`remote_imports` reste libre pour les lectures).
+    remote_imports_gate: std::sync::Mutex<()>,
     /// 2.41.0 — persistance des Dashboards.
     dashboards: dashboards::DashboardStore,
     /// 2.58.0 — définitions des KPI utilisateur (`user_kpis.json`, à côté du
@@ -1116,6 +1119,7 @@ impl AppState {
                 probe_enroll,
                 ingest_root,
                 remote_imports: std::sync::Mutex::new(BTreeMap::new()),
+                remote_imports_gate: std::sync::Mutex::new(()),
                 dashboards,
                 user_kpis,
                 saved_queries,
@@ -1284,6 +1288,7 @@ impl AppState {
                 probe_enroll,
                 ingest_root,
                 remote_imports: std::sync::Mutex::new(BTreeMap::new()),
+                remote_imports_gate: std::sync::Mutex::new(()),
                 dashboards,
                 user_kpis,
                 saved_queries,
@@ -4407,7 +4412,7 @@ async fn create_probe(
 /// 2.67.61 (cœur OIRAN-POLARIS #14 7674692034) — `DELETE /probes/{id}`
 /// (Operator + CSRF) : refusé (409 `PROBE_ONLINE`) tant que la sonde est
 /// `ONLINE` côté réception, et pour la sonde locale (409 `PROBE_IS_LOCAL`).
-/// Sinon : son import distant est arrêté, puis elle sort du registre. Son jeu
+/// Sinon : elle sort du registre, puis son import distant est arrêté. Son jeu
 /// déjà publié et ses segments reçus restent sur disque (retrait de données :
 /// règle de suppression du lab, pas une route).
 async fn delete_probe(
@@ -4427,13 +4432,21 @@ async fn delete_probe(
     if ingest_status(&state, &id, epoch_ms_now())["online"] == Value::Bool(true) {
         return api_error(StatusCode::CONFLICT, "PROBE_ONLINE", "the probe sent a segment less than 2 minutes ago");
     }
-    let running = state.inner.remote_imports.lock().ok().and_then(|mut imports| imports.remove(&id)).and_then(|import| import.capture_id);
-    let import_stopped = running.is_some();
-    if let Some(capture_id) = running {
-        let _ = state.inner.capture_manager.stop(&capture_id, "operator");
-    }
+    // Le registre d'abord, sous la porte des imports : un balayage ne peut
+    // pas redémarrer l'import entre l'arrêt et le retrait.
+    let _gate = state.inner.remote_imports_gate.lock().unwrap_or_else(|poison| poison.into_inner());
     match state.inner.probe_registry.remove(&id) {
-        Ok(record) => ok(json!({"removed": record.probe_id, "import_stopped": import_stopped})).into_response(),
+        Ok(record) => {
+            let running = state.inner.remote_imports.lock().ok().and_then(|mut imports| imports.remove(&id)).and_then(|import| import.capture_id);
+            let import_stopped = running.is_some_and(|capture_id| match state.inner.capture_manager.stop(&capture_id, "operator") {
+                Ok(_) => true,
+                Err(error) => {
+                    eprintln!("{}", json!({"event": "REMOTE_PROBE_IMPORT_STOP_FAILED", "probe_id": record.probe_id, "error": error}));
+                    false
+                }
+            });
+            ok(json!({"removed": record.probe_id, "import_stopped": import_stopped})).into_response()
+        }
         Err(ProbeRemoveError::NotFound) => api_error(StatusCode::NOT_FOUND, "PROBE_NOT_FOUND", "unknown probe id"),
         Err(ProbeRemoveError::Local) => api_error(StatusCode::CONFLICT, "PROBE_IS_LOCAL", "the local probe cannot be removed"),
         Err(ProbeRemoveError::Storage) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "PROBE_REGISTRY_WRITE_FAILED", "probe registry could not be updated"),
@@ -4458,6 +4471,18 @@ fn ingest_root_allowed(root: Option<PathBuf>, workspace: &FsPath) -> Result<Opti
 struct RemoteImport {
     capture_id: Option<String>,
     refusal: Option<String>,
+}
+
+/// 2.67.61 — l'état servi suit le worker réel : un import démarré puis mort
+/// (erreur hors disque : `Failed` définitif) ou arrêté n'est pas `RUNNING`.
+fn remote_import_state(import: &RemoteImport, job: Option<CaptureState>) -> &'static str {
+    match (&import.capture_id, &import.refusal, job) {
+        (Some(_), _, Some(state)) if state.active() => "RUNNING",
+        (Some(_), _, Some(CaptureState::Failed)) => "FAILED",
+        (Some(_), _, _) => "STOPPED",
+        (None, Some(_), _) => "REFUSED",
+        (None, None, _) => "NOT_STARTED",
+    }
 }
 
 /// 2.67.61 — démarre l'import de chaque sonde enrôlée dont `oiran-ingest` a
@@ -4486,6 +4511,11 @@ fn scan_remote_probe_imports(state: &AppState) -> usize {
     candidates.sort();
     let mut started = 0;
     for probe_id in candidates {
+        let _gate = state.inner.remote_imports_gate.lock().unwrap_or_else(|poison| poison.into_inner());
+        // Relu sous la porte : la sonde a pu être retirée depuis la liste.
+        if state.inner.probe_registry.get(&probe_id).is_none() {
+            continue;
+        }
         let previous = state.inner.remote_imports.lock().ok().and_then(|imports| imports.get(&probe_id).cloned());
         if previous.as_ref().is_some_and(|import| import.capture_id.is_some()) {
             continue;
@@ -4525,11 +4555,15 @@ pub fn install_remote_probe_import(state: &AppState) {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|seconds| *seconds > 0)
         .unwrap_or(30);
+    spawn_remote_probe_scan(state, std::time::Duration::from_secs(period));
+}
+
+fn spawn_remote_probe_scan(state: &AppState, period: std::time::Duration) {
     let weak = Arc::downgrade(&state.inner);
     let spawned = std::thread::Builder::new().name("oiran-remote-probes".into()).spawn(move || loop {
         let Some(inner) = weak.upgrade() else { return };
         scan_remote_probe_imports(&AppState { inner });
-        std::thread::sleep(std::time::Duration::from_secs(period));
+        std::thread::sleep(period);
     });
     if let Err(error) = spawned {
         eprintln!("{}", json!({"event": "REMOTE_PROBE_IMPORT_SCAN_FAILED", "error": error.to_string()}));
@@ -4565,11 +4599,8 @@ fn ingest_status(state: &AppState, probe_id: &str, now_ms: u64) -> Value {
     };
     // 2.67.61 — import distant de la sonde (jeu de l'Analyzer).
     let import = state.inner.remote_imports.lock().ok().and_then(|imports| imports.get(probe_id).cloned()).unwrap_or_default();
-    let import_state = match (&import.capture_id, &import.refusal) {
-        (Some(_), _) => "RUNNING",
-        (None, Some(_)) => "REFUSED",
-        (None, None) => "NOT_STARTED",
-    };
+    let job = import.capture_id.as_deref().and_then(|capture_id| state.inner.capture_manager.get(capture_id));
+    let import_state = remote_import_state(&import, job.map(|job| job.state));
     json!({
         "state": label,
         "online": online,
@@ -26000,10 +26031,26 @@ mod tests {
         })
         .await
         .unwrap();
-        state.inner.capture_manager.stop(CONTINUOUS_CAPTURE_ID, "operator").ok();
+        // L'import principal RESTE en service pendant tout le test.
         let fingerprint = |state: &AppState| {
             let dataset = state.inner.capture_manager.dataset(CONTINUOUS_DATASET_ID).unwrap();
-            (dataset.session_ids.clone(), dataset.event_count, dataset.checksums.clone())
+            // Le jeu publié sur disque, fichier par fichier (le manifeste porte
+            // des compteurs de fraîcheur : il est comparé par ses champs).
+            let mut files = BTreeMap::new();
+            let root = capture_root.join(CONTINUOUS_CAPTURE_ID).join("dataset");
+            let mut pending = vec![root.clone()];
+            while let Some(directory) = pending.pop() {
+                for entry in fs::read_dir(&directory).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        pending.push(path);
+                    } else if entry.file_name() != "dataset_manifest.json" {
+                        files.insert(path.strip_prefix(&root).unwrap().to_path_buf(), sha256_hex(&fs::read(&path).unwrap()));
+                    }
+                }
+            }
+            assert!(!files.is_empty());
+            (dataset.session_ids.clone(), dataset.event_count, dataset.checksums.clone(), files)
         };
         let main_before = fingerprint(&state);
         assert!(!main_before.0.is_empty());
@@ -26012,6 +26059,10 @@ mod tests {
             let response = app().oneshot(operator_get("/api/v1/e2e-sessions")).await.unwrap();
             (response.status(), json_body(response).await)
         };
+        // Le balayage démarre AVANT que la sonde existe, comme au démarrage de
+        // l'API : elle doit être prise ensuite, sans redémarrage.
+        assert_eq!(scan_remote_probe_imports(&state), 0);
+        spawn_remote_probe_scan(&state, std::time::Duration::from_millis(200));
         // (2) Enregistrement et enrôlement par l'API, installation du paquet.
         assert_eq!(app().oneshot(create_probe_request(probe_payload(PROBE))).await.unwrap().status(), StatusCode::CREATED);
         let enrolled = json_body(app().oneshot(operator_post(&format!("/api/v1/probes/{PROBE}/enroll"))).await.unwrap()).await;
@@ -26065,8 +26116,13 @@ mod tests {
         .unwrap();
         assert!(segments >= 3);
         assert_eq!((report.acknowledged, report.pending), (segments, 0), "{report:?}");
-        // (5) Balayage : import de la sonde démarré, une seule fois.
-        assert_eq!(scan_remote_probe_imports(&state), 1);
+        // (5) Le balayage périodique démarre l'import de la sonde, une seule fois.
+        let scanned = state.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| scanned.inner.remote_imports.lock().unwrap().get(PROBE).is_some_and(|import| import.capture_id.is_some()))
+        })
+        .await
+        .unwrap();
         assert_eq!(scan_remote_probe_imports(&state), 0, "an import is started once");
         let capture_id = state.inner.remote_imports.lock().unwrap()[PROBE].capture_id.clone().unwrap();
         let waiting = state.clone();
@@ -26130,6 +26186,7 @@ mod tests {
         }
         // (7) La sonde principale ne change pas.
         assert_eq!(fingerprint(&state), main_before, "the main probe's dataset is unchanged");
+        assert!(state.inner.capture_manager.get(CONTINUOUS_CAPTURE_ID).unwrap().state.active(), "the main import never stopped");
         // (8) Retrait.
         let delete = |path: String, csrf: bool| {
             let mut request = Request::builder().method("DELETE").uri(path).header(header::AUTHORIZATION, "Bearer test-operator-token");
@@ -26155,7 +26212,35 @@ mod tests {
         assert_eq!(json_body(removed).await["data"]["import_stopped"], true);
         assert_eq!(app().oneshot(operator_get(&format!("/api/v1/probes/{PROBE}"))).await.unwrap().status(), StatusCode::NOT_FOUND);
         assert!(!state.inner.remote_imports.lock().unwrap().contains_key(PROBE));
+        // Ses fichiers reçus sont toujours là : hors registre, rien ne repart.
+        assert_eq!(scan_remote_probe_imports(&state), 0, "a removed probe is not imported again");
+        let stopping = state.clone();
+        let wanted = capture_id.clone();
+        tokio::task::spawn_blocking(move || wait_2_21_164(|| !stopping.inner.capture_manager.get(&wanted).unwrap().state.active())).await.unwrap();
         assert_eq!(fingerprint(&state), main_before, "the main probe's dataset is still unchanged");
+        assert!(state.inner.capture_manager.get(CONTINUOUS_CAPTURE_ID).unwrap().state.active(), "removing a probe never stops the main import");
+    }
+
+    /// 2.67.61 — le binaire lance le balayage : sans cet appel, aucune sonde
+    /// distante n'est importée (écart constaté en 2.67.60).
+    #[test]
+    fn the_binary_starts_the_remote_probe_scan_2_67_61() {
+        let main = include_str!("main.rs");
+        assert!(main.lines().any(|line| line.trim() == "oiran_api::install_remote_probe_import(&state);"));
+    }
+
+    /// 2.67.61 — un import démarré dont le worker est mort ne s'affiche pas
+    /// `RUNNING`.
+    #[test]
+    fn the_served_import_state_follows_the_worker_2_67_61() {
+        let started = RemoteImport { capture_id: Some("continuous-x".into()), refusal: None };
+        let refused = RemoteImport { capture_id: None, refusal: Some("REMOTE_PROBE_VTAP".into()) };
+        assert_eq!(remote_import_state(&started, Some(CaptureState::Capturing)), "RUNNING");
+        assert_eq!(remote_import_state(&started, Some(CaptureState::Failed)), "FAILED");
+        assert_eq!(remote_import_state(&started, Some(CaptureState::Completed)), "STOPPED");
+        assert_eq!(remote_import_state(&started, None), "STOPPED");
+        assert_eq!(remote_import_state(&refused, None), "REFUSED");
+        assert_eq!(remote_import_state(&RemoteImport::default(), None), "NOT_STARTED");
     }
 
     /// 2.38.7 (cœur OIRAN-POLARIS #13 7413790524 §1 ; CLAUDE1 7411372426) —

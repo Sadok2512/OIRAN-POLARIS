@@ -273,6 +273,22 @@ systemctl stop oiran-r1-probe.service oiran-r1-ingest.service
 systemctl disable oiran-r1-probe.service oiran-r1-ingest.service 2>/dev/null
 ```
 
+**Retrait de la sonde du registre**, avant toute suppression (la route lit
+`status.json` sous la racine de réception), et au moins 2 min après son dernier
+segment :
+
+```sh
+curl -sS -X DELETE -H "Authorization: Bearer $TOKEN" -H "x-csrf-token: $CSRF" "$API/api/v1/probes/$PROBE"
+```
+
+Attendu : 200 `{"removed":"lab-r1-test","import_stopped":true}`. Tant que la
+sonde est `ONLINE` : 409 `PROBE_ONLINE`. La sonde principale ne se retire
+jamais : 409 `PROBE_IS_LOCAL`. Le jeu déjà publié par l'import de la sonde de
+test reste sur disque, sous la racine de capture (`continuous-lab-r1-test`).
+Son retrait suit la règle de suppression du lab, sur ordre du cœur.
+La copie `$T/backup/probe-registry.json` n'est restaurée qu'en cas d'échec de
+la route.
+
 Suppressions par **liste figée**, chemin par chemin, avec SHA-256 de la liste,
 `lsof` en deux passes et `df` avant et après (règle du cœur) :
 
@@ -298,20 +314,6 @@ df -B1 /
 
 Attendu : `lsof` ne liste rien aux deux passes.
 
-**Retrait de la sonde du registre**, avant de retirer le drop-in, et au moins
-2 min après son dernier segment :
-
-```sh
-curl -sS -X DELETE -H "Authorization: Bearer $TOKEN" -H "x-csrf-token: $CSRF" "$API/api/v1/probes/$PROBE"
-```
-
-Attendu : 200 `{"removed":"lab-r1-test","import_stopped":true}`. Tant que la
-sonde est `ONLINE` : 409 `PROBE_ONLINE`. La sonde principale ne se retire
-jamais : 409 `PROBE_IS_LOCAL`. Le jeu déjà publié par l'import de la sonde de
-test reste sur disque, sous la racine de capture (`continuous-lab-r1-test`).
-Son retrait suit la règle de suppression du lab, sur ordre du cœur.
-La copie `$T/backup/probe-registry.json` n'est restaurée qu'en cas d'échec de
-la route.
 Enfin, retirer `$T` (`/var/lib/oiran-r1-test`) par la même méthode, une fois
 la copie du registre devenue inutile.
 
