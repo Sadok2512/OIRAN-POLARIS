@@ -145,21 +145,44 @@ fn the_end_to_end_callflow_has_one_block_per_probe_ordered_by_plane_never_interl
     // (3) Call flow de bout en bout de la session qui couvre les trois sondes.
     let split = manager.e2e_sessions(Some(&remote_datasets)).unwrap();
     let session = split.sessions.iter().find(|session| session.probes.len() == 3).expect("a session over the three probes");
-    let flow = manager.e2e_callflow(&session.e2e_session_id, Some(&remote_datasets)).unwrap().expect("its call flow");
+    // 2.67.52 (lot 2.67.52a) — contrat paginé : la liste des blocs, puis les
+    // events de chaque bloc page par page ; égal au rendu entier de 2.67.51.
+    let flow = manager.e2e_callflow_page(&session.e2e_session_id, Some(&remote_datasets), None, 0, 256).unwrap().expect("its call flow");
+    let reference = manager.e2e_callflow_reference_2_67_51(&session.e2e_session_id, Some(&remote_datasets)).unwrap().unwrap();
+    let block_events = |probe: &str| {
+        let mut events = Vec::new();
+        let mut cursor = 0usize;
+        loop {
+            let page = manager.e2e_callflow_page(&session.e2e_session_id, Some(&remote_datasets), Some(probe), cursor, 3).unwrap().expect("a page");
+            events.extend(page["events"].as_array().unwrap().iter().cloned());
+            match page["pagination"]["next_cursor"].as_str() {
+                Some(next) => cursor = next.parse().unwrap(),
+                None => break,
+            }
+        }
+        events
+    };
     assert_eq!(flow["interleaving"], serde_json::json!("unavailable_without_common_clock"));
     assert_eq!(flow["clock"]["common_clock"], serde_json::json!(false));
     let blocks = flow["blocks"].as_array().unwrap();
     let order: Vec<(&str, &str)> = blocks.iter().map(|block| (block["probe_id"].as_str().unwrap(), block["plane"].as_str().unwrap())).collect();
     assert_eq!(order, vec![("probe-n2", "access"), ("probe-n4", "core"), ("probe-n3", "user_plane")], "3 blocks, by plane, never by time");
-    let block_ids = |block: &serde_json::Value| block["callflow"]["events"].as_array().unwrap().iter().map(|event| event["event_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-    for block in blocks {
+    let reference_blocks = reference["blocks"].as_array().unwrap();
+    assert_eq!(reference_blocks.len(), blocks.len());
+    for (block, expected) in blocks.iter().zip(reference_blocks) {
+        let events = block_events(block["probe_id"].as_str().unwrap());
+        let mut header = expected["callflow"].clone();
+        let expected_events = header.as_object_mut().unwrap().remove("events").unwrap();
+        assert_eq!(block["callflow"], header, "block header = 2.67.51 render without its events");
+        assert_eq!(serde_json::Value::Array(events.clone()), expected_events, "pages = 2.67.51 events");
+        assert_eq!(block["total_events"], serde_json::json!(events.len()));
+        let ids: Vec<String> = events.iter().map(|event| event["event_id"].as_str().unwrap().to_owned()).collect();
         // Un bloc ne porte que les events de sa sonde.
-        let interfaces: std::collections::BTreeSet<&str> = block["callflow"]["events"].as_array().unwrap().iter().map(|event| event["interface"].as_str().unwrap()).collect();
+        let interfaces: std::collections::BTreeSet<&str> = events.iter().map(|event| event["interface"].as_str().unwrap()).collect();
         let expected = block["probe_id"].as_str().unwrap().trim_start_matches("probe-").to_ascii_uppercase();
         assert_eq!(interfaces, [expected.as_str()].into_iter().collect(), "no interleaving across blocks");
         // Les events du bloc sont ceux du call flow de sa session partielle.
         let members = block["members"].as_array().unwrap();
-        let ids = block_ids(block);
         let mut expected_ids: Vec<String> = Vec::new();
         for member in members {
             let (dataset, kind, id) = (member["dataset_id"].as_str().unwrap(), member["kind"].as_str().unwrap(), member["session_id"].as_str().unwrap());

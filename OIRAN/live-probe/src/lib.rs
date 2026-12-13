@@ -3202,6 +3202,18 @@ impl CaptureManager {
     /// 2.67.41 (lot 9) — correction d'identité à la lecture d'un call flow
     /// (masque des anciennes données), extraite de `callflow` pour servir aussi
     /// les blocs du call flow de bout en bout.
+    /// 0.9.25 (Analyzer 2.67.52a) — jetons de `relabel_callflow_identities`
+    /// accumulés event par event (unions d'ensembles : même résultat que sur
+    /// tous les arbres à la fois), puis appliqués à chaque event.
+    fn identity_relabel(&self, dataset_id: &str) -> IdentityRelabel {
+        let (tokens, temporary) = self.equipment_and_temporary_tokens(dataset_id);
+        IdentityRelabel {
+            tokens,
+            temporary,
+            equipment_and_number: (BTreeSet::new(), BTreeSet::new(), BTreeSet::new()),
+        }
+    }
+
     fn relabel_callflow_identities(&self, dataset_id: &str, flow: &mut CallFlow) {
         // 2.21.154 — l'IMEISV masqué est servi sous son nom d'équipement,
         // pas sous `subscriber_pseudonym` (correction à la lecture) : jetons
@@ -3222,6 +3234,258 @@ impl CaptureManager {
         }
     }
 
+    /// 0.9.25 (Analyzer 2.67.52a, cœur OIRAN-POLARIS #14 7664280396) — call
+    /// flow de bout en bout PAGINÉ par bloc. Sans `probe_id` : les blocs sans
+    /// leurs events (en-tête du call flow, membres, `total_events`), les liens.
+    /// Avec `probe_id` : une page des events de ce bloc. Mêmes blocs, même
+    /// ordre, mêmes events qu'`e2e_callflow` (2.67.51) : la page est la tranche
+    /// `[cursor, cursor + limit)` de ses events. Les events ne sont jamais
+    /// tenus tous ensemble : clés de tri en mémoire, events relus à leur
+    /// position dans les fragments (même lecture que `dataset_events_by_id`).
+    pub fn e2e_callflow_page(
+        &self,
+        e2e_session_id: &str,
+        dataset_ids: Option<&[String]>,
+        probe_id: Option<&str>,
+        cursor: usize,
+        limit: usize,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let report = self.e2e_sessions(dataset_ids)?;
+        let Some(session) = report.sessions.iter().find(|session| session.e2e_session_id == e2e_session_id) else {
+            return Ok(None);
+        };
+        let datasets: BTreeMap<String, LiveDataset> = self.datasets().into_iter().map(|dataset| (dataset.dataset_id.clone(), dataset)).collect();
+        let mut by_probe: BTreeMap<&str, Vec<&correlation_engine::e2e::PartialSessionRef>> = BTreeMap::new();
+        for member in &session.members {
+            by_probe.entry(member.probe_id.as_str()).or_default().push(member);
+        }
+        if let Some(wanted_probe) = probe_id {
+            if !by_probe.contains_key(wanted_probe) {
+                return Ok(None);
+            }
+        }
+        let mut blocks = Vec::new();
+        for (block_probe, members) in by_probe {
+            let selected = probe_id.is_none_or(|wanted| wanted == block_probe);
+            let plan = if selected { Some(self.e2e_block_plan(&datasets, &members)?) } else { None };
+            blocks.push((block_probe, members, plan));
+        }
+        // Ordre des blocs : plan puis sonde, comme 2.67.51 (le plan de chaque
+        // bloc vient de ses events ; un bloc non demandé n'a pas besoin d'être
+        // ordonné).
+        let block_order = blocks.iter().map(|(probe, _, plan)| (plan.as_ref().map_or(3, |plan| plan.plane), probe.to_string())).collect::<Vec<_>>();
+        let mut order: Vec<usize> = (0..blocks.len()).collect();
+        order.sort_by(|a, b| block_order[*a].cmp(&block_order[*b]));
+        let plane_name = |rank: u8| ["access", "core", "user_plane", "other"][usize::from(rank.min(3))];
+        if let Some(wanted_probe) = probe_id {
+            let (block_probe, members, plan) = blocks.into_iter().find(|(probe, _, _)| *probe == wanted_probe).unwrap();
+            let plan = plan.unwrap();
+            let total = plan.entries.len();
+            let start = cursor.min(total);
+            let end = start.saturating_add(limit).min(total);
+            let relabel = self.e2e_block_relabel(&members, &plan)?;
+            let mut buffer = Vec::new();
+            let mut served = |entry: &E2eBlockEntry| -> Result<serde_json::Value, String> {
+                let event = read_e2e_block_event(&plan.paths, entry, &mut buffer)?;
+                let mut event = callflow_schema::SessionCallFlowHead::session_event(&event);
+                relabel.apply(&mut event.decoded_ie_tree, &self.pseudonym_key);
+                serde_json::to_value(event).map_err(|error| error.to_string())
+            };
+            let mut events = Vec::with_capacity(end - start);
+            for entry in &plan.entries[start..end] {
+                events.push(served(entry)?);
+            }
+            // Events hors page des mêmes groupes (capture, paquet) que la
+            // page : l'API rattache le NAS enfant sous son parent sur le
+            // groupe entier, comme sur le rendu entier de 2.67.51.
+            let groups: BTreeSet<&(String, u64)> = plan.entries[start..end].iter().filter_map(|entry| entry.group.as_ref()).collect();
+            let mut group_context = Vec::new();
+            for (index, entry) in plan.entries.iter().enumerate() {
+                if (start..end).contains(&index) {
+                    continue;
+                }
+                if entry.group.as_ref().is_some_and(|group| groups.contains(group)) {
+                    group_context.push(serde_json::json!({"index": index, "event": served(entry)?}));
+                }
+            }
+            return Ok(Some(serde_json::json!({
+                "e2e_session_id": e2e_session_id,
+                "probe_id": block_probe,
+                "plane": plane_name(plan.plane),
+                "members": members.into_iter().cloned().collect::<Vec<_>>(),
+                "events": events,
+                "group_context": group_context,
+                "pagination": {
+                    "limit": limit,
+                    "cursor": cursor.to_string(),
+                    "next_cursor": (end < total).then(|| end.to_string()),
+                    "returned_events": end - start,
+                    "total_events": total,
+                },
+            })));
+        }
+        let mut served = Vec::new();
+        let mut buffer = Vec::new();
+        for index in order {
+            let (block_probe, members, plan) = &blocks[index];
+            let plan = plan.as_ref().unwrap();
+            let mut head = callflow_schema::SessionCallFlowHead::default();
+            for entry in &plan.entries {
+                head.observe(&read_e2e_block_event(&plan.paths, entry, &mut buffer)?);
+            }
+            let flow = head.finish(&format!("{e2e_session_id}:{block_probe}"));
+            let mut header = serde_json::to_value(&flow).map_err(|error| error.to_string())?;
+            if let Some(object) = header.as_object_mut() {
+                object.remove("events");
+            }
+            served.push((block_probe.to_string(), plan.plane, members.iter().map(|member| (*member).clone()).collect::<Vec<_>>(), header, plan.entries.len()));
+        }
+        let block_of: BTreeMap<String, usize> = served.iter().enumerate().map(|(index, block)| (block.0.clone(), index)).collect();
+        let links: Vec<serde_json::Value> = session
+            .links
+            .iter()
+            .filter_map(|link| {
+                let between: BTreeSet<usize> = link.members.iter().filter_map(|member| block_of.get(&member.probe_id).copied()).collect();
+                (between.len() >= 2).then(|| serde_json::json!({
+                    "key_type": link.key_type,
+                    "level": link.level,
+                    "key_digest": link.key_digest,
+                    "blocks": between.iter().map(|index| served[*index].0.clone()).collect::<Vec<_>>(),
+                }))
+            })
+            .collect();
+        Ok(Some(serde_json::json!({
+            "e2e_session_id": e2e_session_id,
+            "interleaving": "unavailable_without_common_clock",
+            "clock": {
+                "common_clock": false,
+                "gap": "OPEN: no common clock (PTP) between probes; events are never compared by time across blocks",
+            },
+            "block_order": "plane then probe_id (access, core, user plane); never time",
+            "blocks": served.iter().map(|(probe_id, plane, members, header, total)| serde_json::json!({
+                "probe_id": probe_id,
+                "plane": plane_name(*plane),
+                "members": members,
+                "callflow": header,
+                "total_events": total,
+            })).collect::<Vec<_>>(),
+            "links": links,
+            "subscriber_pseudonyms": session.subscriber_pseudonyms,
+        })))
+    }
+
+    /// 0.9.25 — plan d'un bloc : les events de ses membres (mêmes sources
+    /// qu'`e2e_callflow` 2.67.51), réduits à leur clé de tri canonique et à
+    /// leur position, triés (tri stable) et dédoublonnés comme avant.
+    fn e2e_block_plan(
+        &self,
+        datasets: &BTreeMap<String, LiveDataset>,
+        members: &[&correlation_engine::e2e::PartialSessionRef],
+    ) -> Result<E2eBlockPlan, String> {
+        let mut wanted: BTreeMap<&str, HashSet<String>> = BTreeMap::new();
+        for member in members {
+            let Some(dataset) = datasets.get(&member.dataset_id) else { continue };
+            let ids = wanted.entry(member.dataset_id.as_str()).or_default();
+            let published = if member.kind == "pdu_session" {
+                // Identifiants du call flow publié, lus en flux (2.67.51 :
+                // `callflow()` entier).
+                self.callflow_file_path(&member.dataset_id, &member.session_id)
+                    .and_then(|path| fs::File::open(path).ok())
+                    .and_then(|file| {
+                        let mut published = Vec::new();
+                        callflow_schema::stream_callflow(BufReader::with_capacity(STREAM_CHUNK_BYTES, file), |event| published.push(event.event_id))
+                            .ok()
+                            .map(|_| published)
+                    })
+            } else {
+                None
+            };
+            match published {
+                Some(published) => ids.extend(published),
+                None => {
+                    if let Some(discovery) = dataset.discovery.as_ref() {
+                        ids.extend(e2e_member_event_ids(discovery, member).iter().cloned());
+                    }
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        let mut entries = Vec::new();
+        for (dataset_id, ids) in &wanted {
+            let Some(dataset) = datasets.get(*dataset_id) else { continue };
+            let directory = self.dataset_root_for(&dataset.dataset_id, &dataset.capture_id);
+            let files: Vec<PathBuf> = if dataset.event_shards.is_empty() {
+                vec![directory.join("oiran_events.jsonl")]
+            } else {
+                dataset.event_shards.iter().map(|shard| directory.join(&shard.path)).collect()
+            };
+            for path in files {
+                let path_index = paths.len();
+                let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, fs::File::open(&path).map_err(display_error)?);
+                paths.push(path);
+                let mut line = String::new();
+                let mut offset = 0u64;
+                loop {
+                    line.clear();
+                    let read = reader.read_line(&mut line).map_err(display_error)?;
+                    if read == 0 {
+                        break;
+                    }
+                    let start = offset;
+                    offset += read as u64;
+                    let content = line.strip_suffix('\n').unwrap_or(&line);
+                    let content = content.strip_suffix('\r').unwrap_or(content);
+                    let id = content.split("\"event_id\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_default();
+                    if !ids.contains(id) {
+                        continue;
+                    }
+                    for event in session_engine::load_jsonl(content.as_bytes())? {
+                        let key = session_engine::canonical_sort_key(&event);
+                        entries.push(E2eBlockEntry {
+                            key: (
+                                key.0.to_owned(),
+                                key.1,
+                                key.2.to_owned(),
+                                key.3.to_owned(),
+                                key.4,
+                                key.5,
+                                (key.6 .0, key.6 .1, key.6 .2.to_owned()),
+                            ),
+                            group: event.packet_references.first().map(|packet| (event.capture_id.clone(), packet.packet_number)),
+                            plane: e2e_plane_rank(&event.interface),
+                            path: path_index,
+                            offset: start,
+                            length: content.len(),
+                        });
+                    }
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        entries.dedup_by(|a, b| a.key.6 .2 == b.key.6 .2);
+        let plane = entries.iter().map(|entry| entry.plane).min().unwrap_or(3);
+        Ok(E2eBlockPlan { paths, entries, plane })
+    }
+
+    /// 0.9.25 — jetons de réécriture d'identité d'un bloc, sur tous ses events
+    /// (le jeu du premier membre, comme 2.67.51).
+    fn e2e_block_relabel(
+        &self,
+        members: &[&correlation_engine::e2e::PartialSessionRef],
+        plan: &E2eBlockPlan,
+    ) -> Result<IdentityRelabel, String> {
+        let mut relabel = match members.first() {
+            Some(member) => self.identity_relabel(&member.dataset_id),
+            None => return Ok(IdentityRelabel::none()),
+        };
+        let mut buffer = Vec::new();
+        for entry in &plan.entries {
+            let event = read_e2e_block_event(&plan.paths, entry, &mut buffer)?;
+            relabel.collect(&callflow_schema::SessionCallFlowHead::session_event(&event).decoded_ie_tree);
+        }
+        Ok(relabel)
+    }
+
     /// 2.67.41 (lot 9, cœur OIRAN-POLARIS #14 7650904307) — call flow de bout
     /// en bout EN BLOCS PAR SONDE.
     ///
@@ -3240,7 +3504,10 @@ impl CaptureManager {
     /// * Liens entre blocs : les liens du lot 8 (type, niveau, empreinte) dont
     ///   les membres sont dans au moins deux blocs.
     /// `dataset_ids` : même portée que `e2e_sessions` (tous les jeux : `None`).
-    pub fn e2e_callflow(&self, e2e_session_id: &str, dataset_ids: Option<&[String]>) -> Result<Option<serde_json::Value>, String> {
+    /// 0.9.25 — rendu entier de 2.67.51, gardé comme référence de la garde
+    /// d'égalité d'`e2e_callflow_page`.
+    #[doc(hidden)]
+    pub fn e2e_callflow_reference_2_67_51(&self, e2e_session_id: &str, dataset_ids: Option<&[String]>) -> Result<Option<serde_json::Value>, String> {
         let report = self.e2e_sessions(dataset_ids)?;
         let Some(session) = report.sessions.iter().find(|session| session.e2e_session_id == e2e_session_id) else {
             return Ok(None);
@@ -11941,6 +12208,75 @@ pub fn e2e_plane_rank(interface: &str) -> u8 {
         "SBI" | "N4" | "S11" | "S6a" | "S5-C" | "Sxa" | "Sxb" | "Gx" | "Rx" => 1,
         "N3" | "S1-U" | "N6" | "N9" | "S5-U" => 2,
         _ => 3,
+    }
+}
+
+/// 0.9.25 (Analyzer 2.67.52a) — event d'un bloc de bout en bout : clé de tri
+/// canonique (`session_engine::canonical_sort_key`, possédée), plan, position
+/// de sa ligne dans un fragment.
+struct E2eBlockEntry {
+    key: (String, bool, String, String, u64, u64, (bool, u32, String)),
+    /// Groupe de rattachement NAS de l'API (`attach_nas_children`) :
+    /// (`capture_id`, premier `packet_number`).
+    group: Option<(String, u64)>,
+    plane: u8,
+    path: usize,
+    offset: u64,
+    length: usize,
+}
+
+struct E2eBlockPlan {
+    paths: Vec<PathBuf>,
+    entries: Vec<E2eBlockEntry>,
+    plane: u8,
+}
+
+/// Relit l'event d'une entrée comme `dataset_events_by_id` (`load_jsonl` de la
+/// ligne seule).
+fn read_e2e_block_event(paths: &[PathBuf], entry: &E2eBlockEntry, buffer: &mut Vec<u8>) -> Result<EventRecord, String> {
+    use std::os::unix::fs::FileExt;
+    let file = fs::File::open(&paths[entry.path]).map_err(display_error)?;
+    buffer.resize(entry.length, 0);
+    file.read_exact_at(buffer, entry.offset).map_err(display_error)?;
+    let events = session_engine::load_jsonl(buffer.as_slice())?;
+    events
+        .into_iter()
+        .find(|event| event.event_id == entry.key.6 .2)
+        .ok_or_else(|| "E2E_BLOCK_EVENT_MOVED".to_string())
+}
+
+/// 0.9.25 — réécriture d'identité d'un call flow, en deux temps : jetons
+/// accumulés sur tous les arbres d'IE (`collect`), puis appliqués à chaque
+/// event (`apply`) dans l'ordre de `relabel_callflow_identities`.
+struct IdentityRelabel {
+    tokens: BTreeSet<String>,
+    temporary: BTreeSet<String>,
+    equipment_and_number: callflow_schema::NonSubscriberTokens,
+}
+
+impl IdentityRelabel {
+    fn none() -> Self {
+        IdentityRelabel {
+            tokens: BTreeSet::new(),
+            temporary: BTreeSet::new(),
+            equipment_and_number: (BTreeSet::new(), BTreeSet::new(), BTreeSet::new()),
+        }
+    }
+
+    fn collect(&mut self, tree: &serde_json::Value) {
+        self.tokens.extend(callflow_schema::masked_imeisv_tokens(std::iter::once(tree)));
+        self.temporary.extend(callflow_schema::s_tmsi_tokens(std::iter::once(tree)));
+        let (equipment, number, other) = callflow_schema::equipment_and_number_tokens(std::iter::once(tree));
+        self.equipment_and_number.0.extend(equipment);
+        self.equipment_and_number.1.extend(number);
+        self.equipment_and_number.2.extend(other);
+    }
+
+    fn apply(&self, tree: &mut serde_json::Value, key: &PseudonymKey) {
+        callflow_schema::relabel_equipment_and_number(tree, &self.equipment_and_number);
+        callflow_schema::relabel_masked_imeisv(tree, &self.tokens);
+        callflow_schema::relabel_subscriber_tokens(tree, &self.temporary, callflow_schema::S_TMSI_PSEUDONYM);
+        event_schema::mask_clear_ue_addresses(tree, key);
     }
 }
 
