@@ -1305,6 +1305,13 @@ impl CompactJsonlIndex {
             *map.get(&key)?
         };
         let mut file = std::fs::File::open(&self.path).ok()?;
+        self.read_line_at(&mut file, offset, event_id)
+    }
+
+    /// 2.67.58 — la ligne à `offset` dans un fichier déjà ouvert, vérifiée
+    /// contre `event_id` (même règle et même compteur de collisions que
+    /// `get_raw_value`).
+    fn read_line_at(&self, file: &mut std::fs::File, offset: u64, event_id: &str) -> Option<Value> {
         file.seek(SeekFrom::Start(offset)).ok()?;
         let mut reader = BufReader::new(file);
         let mut line = String::new();
@@ -1343,9 +1350,73 @@ pub struct CompactJsonlIndexRegistry {
 pub struct DatasetIndexes {
     pub flat: Option<Arc<CompactJsonlIndex>>,
     pub shards: Vec<Arc<CompactJsonlIndex>>,
+    /// 2.67.58 (cœur OIRAN-POLARIS #14 7671777579) — annuaire hachage →
+    /// candidats (shard, offset), dans l'ordre des shards, construit une fois
+    /// quand tous les shards sont prêts. Un shard est immuable (identité
+    /// SHA-256 du manifeste) : son index prêt ne change plus.
+    shard_directory: std::sync::OnceLock<ShardDirectory>,
+    /// 2.67.58 — fichiers de shard gardés ouverts, bornés.
+    open_files: Mutex<HashMap<usize, std::fs::File>>,
 }
 
+#[derive(Default)]
+struct ShardDirectory {
+    /// Premier candidat de chaque hachage.
+    first: HashMap<u64, (u32, u64)>,
+    /// Candidats suivants (même hachage dans d'autres shards), dans l'ordre.
+    more: HashMap<u64, Vec<(u32, u64)>>,
+}
+
+/// Fichiers de shard ouverts en même temps, au plus.
+const OPEN_SHARD_FILES: usize = 256;
+
 impl DatasetIndexes {
+    pub fn new(flat: Option<Arc<CompactJsonlIndex>>, shards: Vec<Arc<CompactJsonlIndex>>) -> Self {
+        Self { flat, shards, shard_directory: std::sync::OnceLock::new(), open_files: Mutex::new(HashMap::new()) }
+    }
+
+    fn directory(&self) -> Option<&ShardDirectory> {
+        if self.shards.is_empty() {
+            return None;
+        }
+        if let Some(directory) = self.shard_directory.get() {
+            return Some(directory);
+        }
+        if !self.shards.iter().all(|index| index.is_ready()) {
+            return None;
+        }
+        Some(self.shard_directory.get_or_init(|| {
+            let mut directory = ShardDirectory::default();
+            for (position, shard) in self.shards.iter().enumerate() {
+                let Ok(map) = shard.by_hash.lock() else { continue };
+                for (hash, offset) in map.iter() {
+                    match directory.first.entry(*hash) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert((position as u32, *offset));
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {
+                            directory.more.entry(*hash).or_default().push((position as u32, *offset));
+                        }
+                    }
+                }
+            }
+            directory
+        }))
+    }
+
+    fn read_shard_line(&self, position: usize, offset: u64, event_id: &str) -> Option<Value> {
+        let shard = self.shards.get(position)?;
+        let mut files = self.open_files.lock().ok()?;
+        if !files.contains_key(&position) {
+            if files.len() >= OPEN_SHARD_FILES {
+                files.clear();
+            }
+            files.insert(position, std::fs::File::open(shard.path()).ok()?);
+        }
+        let file = files.get_mut(&position)?;
+        shard.read_line_at(file, offset, event_id)
+    }
+
     pub fn all_ready(&self) -> bool {
         let flat_ready = self.flat.as_ref().map(|idx| idx.is_ready()).unwrap_or(true);
         let shards_ready = self.shards.iter().all(|idx| idx.is_ready());
@@ -1360,12 +1431,36 @@ impl DatasetIndexes {
                 return Some(value);
             }
         }
+        // 2.67.58 — par l'annuaire : les seuls shards dont l'index porte ce
+        // hachage, dans le même ordre ; une collision passe au suivant, comme
+        // la boucle sur tous les shards.
+        if let Some(directory) = self.directory() {
+            let hash = hash_event_id(event_id);
+            let Some(first) = directory.first.get(&hash) else { return None };
+            for (position, offset) in std::iter::once(first).chain(directory.more.get(&hash).into_iter().flatten()) {
+                if let Some(value) = self.read_shard_line(*position as usize, *offset, event_id) {
+                    return Some(value);
+                }
+            }
+            return None;
+        }
         for shard in &self.shards {
             if let Some(value) = shard.get_raw_value(event_id) {
                 return Some(value);
             }
         }
         None
+    }
+
+    /// Lecture d'avant 2.67.58 (chaque shard essayé), référence de la garde.
+    #[cfg(test)]
+    pub fn lookup_every_shard(&self, event_id: &str) -> Option<Value> {
+        if let Some(flat) = &self.flat {
+            if let Some(value) = flat.get_raw_value(event_id) {
+                return Some(value);
+            }
+        }
+        self.shards.iter().find_map(|shard| shard.get_raw_value(event_id))
     }
 
     pub fn total_entries(&self) -> u64 {
@@ -1493,7 +1588,7 @@ impl CompactJsonlIndexRegistry {
                 shards.push(index);
             }
         }
-        let bundle = Arc::new(DatasetIndexes { flat, shards });
+        let bundle = Arc::new(DatasetIndexes::new(flat, shards));
         let mut guard = self.tracked.lock().unwrap();
         match guard.get(&key) {
             Some(existing) if covers(existing) => existing.clone(),
@@ -2954,6 +3049,57 @@ fn find_named_value<'a>(item: &'a Value, needle: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+
+    /// 2.67.58 (cœur OIRAN-POLARIS #14 7671777579) — l'annuaire des shards
+    /// rend exactement ce que rendait l'essai de chaque shard : sur 300
+    /// shards (au-delà des 256 fichiers ouverts), pour chaque `event_id`, un
+    /// identifiant en double dans deux shards (le premier shard gagne), en
+    /// double dans un même shard (la dernière ligne, comme l'index du shard)
+    /// et des identifiants absents.
+    #[test]
+    fn shard_directory_returns_what_every_shard_lookup_returned_2_67_58() {
+        let dir = std::env::temp_dir().join(format!("rtp-shard-directory-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shards = Vec::new();
+        let mut ids = Vec::new();
+        for shard in 0..300usize {
+            let mut lines = String::new();
+            for slot in 0..5usize {
+                let id = format!("evt-{shard:04}-{slot}");
+                lines.push_str(&format!("{{\"event_id\":\"{id}\",\"shard\":{shard},\"slot\":{slot}}}\n"));
+                ids.push(id);
+            }
+            // Le même identifiant dans les shards 10 et 250 : le premier gagne.
+            if shard == 10 || shard == 250 {
+                lines.push_str(&format!("{{\"event_id\":\"evt-shared\",\"shard\":{shard}}}\n"));
+            }
+            // Deux lignes du même identifiant dans le shard 42 : la dernière.
+            if shard == 42 {
+                lines.push_str("{\"event_id\":\"evt-twice\",\"copy\":1}\n{\"event_id\":\"evt-twice\",\"copy\":2}\n");
+            }
+            let path = dir.join(format!("shard-{shard:05}.jsonl"));
+            std::fs::write(&path, lines).unwrap();
+            let index = CompactJsonlIndex::new(path);
+            index.build_initial().unwrap();
+            shards.push(Arc::new(index));
+        }
+        ids.extend(["evt-shared", "evt-twice", "evt-absent", ""].map(str::to_owned));
+        let bundle = DatasetIndexes::new(None, shards);
+        let mut compared = 0usize;
+        // Deux tours : le second relit des fichiers déjà ouverts ou évincés.
+        for _ in 0..2 {
+            for id in &ids {
+                assert_eq!(bundle.lookup(id), bundle.lookup_every_shard(id), "{id}");
+                compared += 1;
+            }
+        }
+        assert!(bundle.shard_directory.get().is_some(), "the directory serves the lookups");
+        assert_eq!(bundle.lookup("evt-shared").unwrap()["shard"], 10);
+        assert_eq!(bundle.lookup("evt-twice").unwrap()["copy"], 2);
+        assert_eq!(bundle.lookup("evt-absent"), None);
+        assert_eq!(compared, 2 * (300 * 5 + 4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     /// 2.46.0 (decoder-nas 0.4.5 ; CLAUDE2 OIRAN-POLARIS #13 7429207322) —
     /// à la lecture, le type EMM 0x4e est un Service Reject, sauf le Service
     /// Request court (IE « EPS Service Request body »), qui garde son nom ;
@@ -3110,7 +3256,7 @@ mod tests {
         let wanted: HashSet<String> = events.iter().filter_map(|event| event["event_id"].as_str().map(str::to_owned)).collect();
         let index = CompactJsonlIndex::new(jsonl_path.clone());
         index.build_initial().unwrap();
-        let bundle = DatasetIndexes { flat: Some(Arc::new(index)), shards: Vec::new() };
+        let bundle = DatasetIndexes::new(Some(Arc::new(index)), Vec::new());
         let map = lab_endpoint_map();
 
         let table_counters = Arc::new(PatchCounters::new());

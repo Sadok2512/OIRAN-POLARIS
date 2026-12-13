@@ -4165,24 +4165,31 @@ pub fn discover_sessions_with_progress(
     for event_id in &opened_before_capture {
         event_context.remove(event_id);
     }
-    let assigned: HashSet<_> = event_context.keys().cloned().collect();
+    // 0.5.67 (cœur OIRAN-POLARIS #14 7670286011) — mêmes ensembles, sans
+    // recherche linéaire : les events PFCP et GTP-U sont indexés une fois
+    // (avant : `Vec::contains` sur chaque session PFCP et chaque tunnel pour
+    // chaque event, 139 à 271 s au lab), et le contexte est lu directement
+    // (`contains_key`) au lieu d'un clone de toutes ses clés.
     let mut background_event_ids = Vec::new();
     let mut unmatched_event_ids = Vec::new();
-    for event in events.iter() {
-        if assigned.contains(&event.event_id)
-            || pfcp_sessions
-                .iter()
-                .any(|session| session.event_ids.contains(&event.event_id))
-            || gtpu_tunnels
-                .iter()
-                .any(|tunnel| tunnel.event_ids.contains(&event.event_id))
-        {
-            continue;
-        }
-        if is_background(event) {
-            background_event_ids.push(event.event_id.clone());
-        } else {
-            unmatched_event_ids.push(event.event_id.clone());
+    {
+        let in_user_plane_sessions: HashSet<&str> = pfcp_sessions
+            .iter()
+            .flat_map(|session| session.event_ids.iter())
+            .chain(gtpu_tunnels.iter().flat_map(|tunnel| tunnel.event_ids.iter()))
+            .map(String::as_str)
+            .collect();
+        for event in events.iter() {
+            if event_context.contains_key(&event.event_id)
+                || in_user_plane_sessions.contains(event.event_id.as_str())
+            {
+                continue;
+            }
+            if is_background(event) {
+                background_event_ids.push(event.event_id.clone());
+            } else {
+                unmatched_event_ids.push(event.event_id.clone());
+            }
         }
     }
     progress("accounted");

@@ -216,13 +216,15 @@ impl JourneyIndexBuilder {
         // Ceux d'un call flow compacté arrivent déjà renommés par la
         // lecture (`CaptureManager::callflow`).
         // 2.67.54 — jetons accumulés event par event (unions), arbre compact.
+        // 2.67.58 (cœur OIRAN-POLARIS #14 7670988686) — UNE lecture de l'arbre
+        // compact par event (avant : cinq `value()`, chacune un parse JSON
+        // complet). Les jetons exclus sont retirés de l'union à la fin : la
+        // différence d'ensembles se distribue sur l'union, résultat identique.
         let mut excluded = BTreeSet::new();
         for event in &flow.events {
             let tree = event.decoded_ie_tree.value();
             excluded.extend(callflow_schema::masked_imeisv_tokens(std::iter::once(&tree)));
             excluded.extend(callflow_schema::s_tmsi_tokens(std::iter::once(&tree)));
-        }
-        for event in &flow.events {
             // 2.21.155 (ordre cœur #9 7102937368) — un message SIP porte
             // l'identité du PAIR (`From` de l'appelant, dans la session de
             // l'appelé aussi) : il n'apporte aucune identité à la session.
@@ -232,20 +234,19 @@ impl JourneyIndexBuilder {
                 continue;
             }
             let mut in_event = BTreeSet::new();
-            values_named(&event.decoded_ie_tree.value(), SUBSCRIBER_NAMES, &mut in_event);
-            in_event.retain(|token| !excluded.contains(token));
+            values_named(&tree, SUBSCRIBER_NAMES, &mut in_event);
             // 2.21.156 (REFUS ANR1 #10 7105482150, ordre cœur #9
             // 7105668821) — la présence de deux identités dans un même
             // message n'est PAS une preuve : seule la paire typée AVP 1 +
             // AVP 701 d'un message Diameter réunit. En 2.21.155, toute
             // cooccurrence hors SIP réunissait, et une session portant deux
             // abonnés réels était attribuée à l'un d'eux.
-            if let Some(pair) = session_engine::diameter_subscriber_alias_pair(&event.protocol, &event.decoded_ie_tree.value()) {
+            if let Some(pair) = session_engine::diameter_subscriber_alias_pair(&event.protocol, &tree) {
                 self.alias_pairs.insert(pair);
             }
             node.subscribers.extend(in_event);
             let mut temporary = BTreeSet::new();
-            values_named(&event.decoded_ie_tree.value(), TEMPORARY_NAMES, &mut temporary);
+            values_named(&tree, TEMPORARY_NAMES, &mut temporary);
             let reference = event_ref(flow, event);
             for value in temporary {
                 if is_assignment(&event.message_name) {
@@ -261,6 +262,7 @@ impl JourneyIndexBuilder {
                 }
             }
         }
+        node.subscribers.retain(|token| !excluded.contains(token));
         self.nodes
             .insert((dataset_id.to_owned(), flow.session_id.clone()), node);
     }
@@ -380,20 +382,25 @@ impl JourneyIndex {
                     .extend(node.subscribers.iter().cloned());
             }
         }
+        // 2.67.58 (cœur OIRAN-POLARIS #14 7670988686) — sessions par
+        // identité temporaire, indexées une fois (avant : toutes les sessions
+        // parcourues pour chaque identité temporaire). Mêmes insertions.
+        let mut sessions_by_temporary: BTreeMap<&String, BTreeSet<&SessionKey>> = BTreeMap::new();
+        for (session_id, node) in &self.nodes {
+            for temporary in node.presentations.keys().chain(node.assignments.keys()) {
+                sessions_by_temporary.entry(temporary).or_default().insert(session_id);
+            }
+        }
         for (temporary, subscribers) in assignments {
             if subscribers.len() != 1 {
                 continue;
             }
             let subscriber = subscribers.into_iter().next().expect("one subscriber");
-            for (session_id, node) in &self.nodes {
-                if node.presentations.contains_key(&temporary)
-                    || node.assignments.contains_key(&temporary)
-                {
-                    self.sessions_by_subscriber
-                        .entry(subscriber.clone())
-                        .or_default()
-                        .insert(session_id.clone());
-                }
+            for session_id in sessions_by_temporary.get(&temporary).into_iter().flatten() {
+                self.sessions_by_subscriber
+                    .entry(subscriber.clone())
+                    .or_default()
+                    .insert((*session_id).clone());
             }
         }
     }
