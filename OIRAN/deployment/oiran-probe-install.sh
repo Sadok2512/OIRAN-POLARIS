@@ -4,6 +4,13 @@
 #
 #   oiran-probe-install.sh install <oiran-probe-VERSION.tar> [--pubkey PEM] [--root R]
 #   oiran-probe-install.sh rollback [--root R]
+#   oiran-probe-install.sh enroll --bundle <oiran-probe-ID-enroll.tar> [--root R]
+#
+# 2.67.57 (R1, cœur OIRAN-POLARIS #14 7670286011) — `--bundle` installe le
+# paquet d'enrôlement téléchargé depuis l'API (`ca.pem`, `probe.pem`,
+# `probe.key`, `deployment.key`, rien d'autre) dans
+# R/var/lib/oiran-probe/enroll (0700, fichiers 0600), puis EFFACE le fichier
+# téléchargé. Accepté aussi avec `install`. Un paquet refusé n'installe rien.
 #
 # * Vérifie la SHA-256 (`<tar>.sha256`) puis la signature ed25519
 #   (`<tar>.sig`, `openssl pkeyutl -verify -rawin`) avec la clé publique du
@@ -24,7 +31,7 @@
 set -eu
 
 usage() {
-    echo "usage: $0 install <package.tar> [--pubkey PEM] [--root R] | rollback [--root R]" >&2
+    echo "usage: $0 install <package.tar> [--pubkey PEM] [--bundle TAR] [--root R] | enroll --bundle TAR [--root R] | rollback [--root R]" >&2
     exit 2
 }
 
@@ -44,10 +51,12 @@ if [ "$command" = install ]; then
 fi
 root=""
 pubkey=""
+bundle=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --root) [ $# -ge 2 ] || usage; root=${2%/}; shift 2 ;;
         --pubkey) [ $# -ge 2 ] || usage; pubkey=$2; shift 2 ;;
+        --bundle) [ $# -ge 2 ] || usage; bundle=$2; shift 2 ;;
         *) usage ;;
     esac
 done
@@ -90,8 +99,34 @@ switch_current() {
     fi
 }
 
+install_bundle() {
+    # Paquet d'enrôlement : exactement les quatre noms attendus, puis
+    # effacement du fichier téléchargé.
+    [ -f "$bundle" ] || refuse "bundle $bundle missing"
+    names=$(tar -tf "$bundle" 2>/dev/null | sort | tr '\n' ' ') || refuse "BUNDLE_INVALID" 3
+    [ "$names" = "ca.pem deployment.key probe.key probe.pem " ] || refuse "BUNDLE_INVALID" 3
+    enroll="$root/var/lib/oiran-probe/enroll"
+    mkdir -p "$enroll"
+    chmod 700 "$enroll"
+    bstaging=$(umask 077 && mktemp -d "$enroll/.staging.XXXXXX")
+    (umask 077 && tar -xf "$bundle" -C "$bstaging")
+    for name in ca.pem probe.pem probe.key deployment.key; do
+        chmod 600 "$bstaging/$name"
+        mv -f "$bstaging/$name" "$enroll/$name"
+    done
+    rmdir "$bstaging"
+    rm -f -- "$bundle"
+    echo "oiran-probe-install: enrollment bundle installed, downloaded file erased"
+}
+
 case "$command" in
+enroll)
+    [ -n "$bundle" ] || usage
+    install_bundle
+    restart_service
+    ;;
 install)
+    [ -z "$bundle" ] || install_bundle
     [ -f "$package" ] || refuse "package $package missing"
     [ -f "$package.sha256" ] || refuse "checksum $package.sha256 missing"
     [ -f "$package.sig" ] || refuse "signature $package.sig missing"

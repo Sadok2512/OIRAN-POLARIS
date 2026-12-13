@@ -180,3 +180,47 @@ fn no_remote_session_in_the_installation_tools_p() {
         }
     }
 }
+
+/// 2.67.57 (R1, cœur OIRAN-POLARIS #14 7670286011) — `enroll --bundle` :
+/// le paquet d'enrôlement téléchargé est installé dans
+/// R/var/lib/oiran-probe/enroll (0700, fichiers 0600), puis le fichier
+/// téléchargé est effacé ; un paquet avec un autre nom n'installe rien et
+/// reste en place ; aucune clé sur la sortie.
+#[test]
+fn enrollment_bundle_is_installed_then_erased_2_67_57() {
+    let bench = Bench::new("enroll");
+    let content = bench.work.join("bundle-content");
+    std::fs::create_dir_all(&content).unwrap();
+    let names = ["ca.pem", "probe.pem", "probe.key", "deployment.key"];
+    for name in names {
+        std::fs::write(content.join(name), format!("content of {name}")).unwrap();
+    }
+    let tar = |out: &Path, entries: &[&str]| {
+        let status = Command::new("tar").arg("-cf").arg(out).arg("-C").arg(&content).args(entries).status().unwrap();
+        assert!(status.success());
+    };
+    // Un nom de trop : refusé, rien d'installé, le fichier reste.
+    std::fs::write(content.join("extra"), "x").unwrap();
+    let foreign = bench.work.join("foreign-enroll.tar");
+    tar(&foreign, &["ca.pem", "probe.pem", "probe.key", "deployment.key", "extra"]);
+    let (code, output) = bench.script(&["enroll", "--bundle", foreign.to_str().unwrap()]);
+    assert_eq!(code, 3, "{output}");
+    assert!(output.contains("BUNDLE_INVALID"), "{output}");
+    assert!(foreign.is_file(), "a refused bundle is kept");
+    let enroll = bench.root.join("var/lib/oiran-probe/enroll");
+    assert!(!enroll.join("probe.key").exists());
+
+    let bundle = bench.work.join("oiran-probe-probe-a-enroll.tar");
+    tar(&bundle, &names);
+    let (code, output) = bench.script(&["enroll", "--bundle", bundle.to_str().unwrap()]);
+    assert_eq!(code, 0, "{output}");
+    assert!(!output.contains("content of"), "no bundle content on the output: {output}");
+    assert!(!bundle.exists(), "the downloaded bundle is erased after installation");
+    assert_eq!(std::fs::metadata(&enroll).unwrap().permissions().mode() & 0o777, 0o700);
+    for name in names {
+        let path = enroll.join(name);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("content of {name}"));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "{name}");
+    }
+    assert_eq!(std::fs::read_dir(&enroll).unwrap().count(), 4, "no staging left");
+}

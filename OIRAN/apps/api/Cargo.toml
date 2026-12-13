@@ -1,6 +1,6 @@
 [package]
 name = "oiran-api"
-version = "2.67.56"
+version = "2.67.57"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,8 @@ callflow-renderer = { path = "../../callflow-renderer" }
 dataset-registry = { path = "../../dataset-registry" }
 disk-safety = { path = "../../disk-safety" }
 event-schema = { path = "../../event-schema" }
+# 2.67.57 (R1) — `POST /probes/{id}/enroll` signe avec `oiran_ingest::enroll`.
+oiran-ingest = { path = "../../oiran-ingest" }
 live-probe = { path = "../../live-probe" }
 oiran-decode = { path = "../../oiran-decode" }
 decoder-s1ap = { path = "../../decoder-s1ap" }

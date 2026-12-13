@@ -30,6 +30,7 @@ mod route_metrics;
 mod live_trace;
 mod n3_epoch_index;
 mod polaris_config;
+mod probe_enroll;
 mod probe_registry;
 mod read_time_patch;
 mod cleartext_display;
@@ -135,6 +136,8 @@ struct Inner {
     /// 2.66.5-b2.1 — répertoire de l'instantané (hors racine de capture).
     generation_snapshot_dir: PathBuf,
     probe_registry: ProbeRegistry,
+    /// 2.67.57 (R1) — enrôlement des sondes, liens à usage unique.
+    probe_enroll: probe_enroll::EnrollDesk,
     /// 2.41.0 — persistance des Dashboards.
     dashboards: dashboards::DashboardStore,
     /// 2.58.0 — définitions des KPI utilisateur (`user_kpis.json`, à côté du
@@ -371,6 +374,10 @@ pub struct ApiConfig {
     pub callflow_html: PathBuf,
     pub capture_root: PathBuf,
     pub probe_registry_path: PathBuf,
+    /// 2.67.57 (R1) — répertoire de l'AC du déploiement (`oiran-enroll
+    /// init`), `OIRAN_PROBE_ENROLL_DIR`. Absent : `POST /probes/{id}/enroll`
+    /// répond 503 `PROBE_ENROLL_NOT_CONFIGURED`.
+    pub probe_enroll_dir: Option<PathBuf>,
     /// 2.41.0 — magasin des Dashboards (`OIRAN_DASHBOARD_STORE_PATH`, par
     /// défaut `/var/lib/oiran/dashboards/dashboards.json` : hors du répertoire
     /// de release, il survit à une pose).
@@ -445,6 +452,9 @@ impl ApiConfig {
             probe_registry_path: std::env::var_os("OIRAN_PROBE_REGISTRY_PATH")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| workspace.join("runtime/probe-registry.json")),
+            probe_enroll_dir: std::env::var_os("OIRAN_PROBE_ENROLL_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
             dashboard_store_path: std::env::var_os("OIRAN_DASHBOARD_STORE_PATH")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_DASHBOARD_STORE_PATH)),
@@ -819,6 +829,7 @@ impl AppState {
         let html_export = config.callflow_html.canonicalize().map_err(io_error)?;
         let capture_root = config.capture_root;
         let probe_registry = ProbeRegistry::load_for_probe(config.probe_registry_path, capture_manager.probe_identity())?;
+        let probe_enroll = probe_enroll_desk(config.probe_enroll_dir.clone(), config.pseudonym_key_path.clone(), &workspace)?;
         let user_kpis = user_kpis::UserKpiStore::load(
             config.dashboard_store_path.with_file_name("user_kpis.json"),
         );
@@ -1090,6 +1101,7 @@ impl AppState {
                 generation_snapshot: config.generation_snapshot,
                 generation_snapshot_dir: config.generation_snapshot_dir.clone(),
                 probe_registry,
+                probe_enroll,
                 dashboards,
                 user_kpis,
                 saved_queries,
@@ -1192,6 +1204,7 @@ impl AppState {
             return Err("probe registry path escapes the allowlist".into());
         }
         let probe_registry = ProbeRegistry::load_for_probe(config.probe_registry_path, capture_manager.probe_identity())?;
+        let probe_enroll = probe_enroll_desk(config.probe_enroll_dir.clone(), config.pseudonym_key_path.clone(), &workspace)?;
         let user_kpis = user_kpis::UserKpiStore::load(
             config.dashboard_store_path.with_file_name("user_kpis.json"),
         );
@@ -1253,6 +1266,7 @@ impl AppState {
                 generation_snapshot: config.generation_snapshot,
                 generation_snapshot_dir: config.generation_snapshot_dir.clone(),
                 probe_registry,
+                probe_enroll,
                 dashboards,
                 user_kpis,
                 saved_queries,
@@ -1488,6 +1502,8 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/dashboards/:id", get(dashboards_get).put(dashboards_update).delete(dashboards_delete))
         .route("/probes/:id", get(probe))
         .route("/probes/:id/interfaces", get(probe_interfaces))
+        .route("/probes/:id/enroll", post(enroll_probe_route))
+        .route("/probes/:id/enroll/bundle", get(probe_enroll_bundle))
         .route("/interfaces", get(interfaces))
         .route("/metrics", get(metrics))
         .route("/storage/safety", get(storage_safety))
@@ -4360,6 +4376,105 @@ async fn create_probe(
             "PROBE_REGISTRY_WRITE_FAILED",
             "probe registry could not be updated",
         ),
+    }
+}
+
+/// 2.67.57 (R1) — le répertoire de l'AC reste dans la liste autorisée du
+/// registre (workspace ou `/var/lib/oiran`).
+fn probe_enroll_desk(
+    dir: Option<PathBuf>,
+    pseudonym_key_path: Option<PathBuf>,
+    workspace: &FsPath,
+) -> Result<probe_enroll::EnrollDesk, String> {
+    if let Some(dir) = &dir {
+        if !dir.starts_with(workspace) && !dir.starts_with("/var/lib/oiran") && !cfg!(test) {
+            return Err("probe enroll directory escapes the allowlist".into());
+        }
+    }
+    Ok(probe_enroll::EnrollDesk::new(
+        dir,
+        pseudonym_key_path.unwrap_or_else(event_schema::PseudonymKey::resolve_default_path),
+    ))
+}
+
+/// 2.67.57 (R1, cœur #14 7661201386) — `POST /probes/{id}/enroll` : signe le
+/// certificat de la sonde et rend un lien de téléchargement à usage unique
+/// (15 min) et la commande d'installation. Aucun secret dans la réponse.
+async fn enroll_probe_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    if state.inner.probe_registry.get(&id).is_none() {
+        return api_error(StatusCode::NOT_FOUND, "PROBE_NOT_FOUND", "unknown probe id");
+    }
+    let desk_state = state.clone();
+    let probe_id = id.clone();
+    let issued = match tokio::task::spawn_blocking(move || desk_state.inner.probe_enroll.issue(&probe_id)).await {
+        Ok(issued) => issued,
+        Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "PROBE_ENROLL_FAILED", "enrollment task failed"),
+    };
+    match issued {
+        Ok(issued) => (
+            StatusCode::CREATED,
+            ok(json!({
+                "probe_id": id,
+                "certificate_sha256": issued.certificate_sha256,
+                "bundle_url": format!("/api/v1/probes/{id}/enroll/bundle?token={}", issued.token),
+                "expires_in_seconds": issued.expires_in.as_secs(),
+                "single_use": true,
+                "install_command": probe_enroll::install_command(&id),
+            })),
+        )
+            .into_response(),
+        Err(probe_enroll::IssueError::NotConfigured) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PROBE_ENROLL_NOT_CONFIGURED",
+            "OIRAN_PROBE_ENROLL_DIR is not set",
+        ),
+        Err(probe_enroll::IssueError::Refused(code)) => match code.as_str() {
+            "PROBE_ALREADY_ENROLLED" => api_error(StatusCode::CONFLICT, "PROBE_ALREADY_ENROLLED", "a certificate was already issued for this probe"),
+            "PROBE_ID_INVALID" => api_error(StatusCode::UNPROCESSABLE_ENTITY, "PROBE_ID_INVALID", "probe id is not a valid certificate name"),
+            "CA_MISSING" | "ISSUED_REGISTER_INVALID" => api_error(StatusCode::SERVICE_UNAVAILABLE, "PROBE_ENROLL_NOT_CONFIGURED", "deployment CA is missing or invalid"),
+            _ => api_error(StatusCode::INTERNAL_SERVER_ERROR, "PROBE_ENROLL_FAILED", "probe enrollment failed"),
+        },
+        Err(probe_enroll::IssueError::Storage) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "PROBE_ENROLL_FAILED", "probe enrollment storage failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct EnrollBundleQuery {
+    token: String,
+}
+
+/// 2.67.57 (R1) — `GET /probes/{id}/enroll/bundle?token=` : sert le paquet
+/// une fois puis l'efface ; second usage 404, lien expiré 410.
+async fn probe_enroll_bundle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<EnrollBundleQuery>,
+) -> Response {
+    if let Err(response) = require_operator(&state, &headers) {
+        return response;
+    }
+    match state.inner.probe_enroll.take(&id, &query.token) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/x-tar".to_owned()),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"oiran-probe-{id}-enroll.tar\"")),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(probe_enroll::TakeError::Unknown) => api_error(StatusCode::NOT_FOUND, "ENROLL_LINK_UNKNOWN", "unknown or already used enrollment link"),
+        Err(probe_enroll::TakeError::Expired) => api_error(StatusCode::GONE, "ENROLL_LINK_EXPIRED", "enrollment link expired"),
+        Err(probe_enroll::TakeError::Storage) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "PROBE_ENROLL_FAILED", "enrollment bundle could not be read"),
     }
 }
 
@@ -17206,6 +17321,8 @@ mod tests {
     fn test_config(root: &FsPath, label: &str) -> ApiConfig {
         let mut config = ApiConfig::from_workspace(root);
         config.probe_registry_path = temporary_directory(label).join("probe-registry.json");
+        // 2.67.57 — jamais l'AC de l'hôte (`OIRAN_PROBE_ENROLL_DIR`).
+        config.probe_enroll_dir = None;
         config.dashboard_store_path =
             temporary_directory(&format!("{label}-dashboards")).join("dashboards.json");
         let evidence = temporary_directory(&format!("{label}-lte-evidence"));
@@ -25332,6 +25449,150 @@ mod tests {
             .header(CSRF_HEADER, csrf)
             .body(Body::from(serde_json::to_vec(&payload).unwrap()))
             .unwrap()
+    }
+
+    fn operator_post(path: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::AUTHORIZATION, "Bearer test-operator-token")
+            .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// Entrées (nom, contenu) d'une archive tar ustar.
+    fn tar_entries(archive: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut entries = Vec::new();
+        let mut at = 0;
+        while at + 512 <= archive.len() && archive[at] != 0 {
+            let header = &archive[at..at + 512];
+            let name = String::from_utf8_lossy(&header[..100]).trim_end_matches('\0').to_owned();
+            let size_text = String::from_utf8_lossy(&header[124..136]).trim_matches(|c: char| c == '\0' || c == ' ').to_owned();
+            let size = usize::from_str_radix(&size_text, 8).unwrap();
+            entries.push((name, archive[at + 512..at + 512 + size].to_vec()));
+            at += 512 + size.div_ceil(512) * 512;
+        }
+        entries
+    }
+
+    /// 2.67.57 (R1, cœur OIRAN-POLARIS #14 7661201386) — enrôlement d'une
+    /// sonde par le vrai routeur : `POST /probes/{id}/enroll` (Operator +
+    /// CSRF) signe le certificat et rend un lien à usage unique de 15 min et
+    /// la commande d'installation, sans aucun secret ; le premier
+    /// téléchargement sert le paquet (AC, certificat, clé de la sonde, clé de
+    /// pseudonymisation du déploiement) puis l'efface ; le second répond 404 ;
+    /// un lien d'une autre sonde n'est pas consommé ; un lien expiré répond
+    /// 410 et efface son paquet ; sans AC configurée, 503.
+    #[tokio::test]
+    async fn probe_enrollment_link_is_single_use_and_carries_no_secret_2_67_57() {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let base = temporary_directory("enroll-2-67-57");
+        let ca = base.join("ca");
+        oiran_ingest::enroll::init(&ca, "central.oiran.test").unwrap();
+        let key = base.join("pseudonym.key");
+        let key_bytes = [0x5au8; 32];
+        fs::write(&key, key_bytes).unwrap();
+        fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let mut config = test_config(root, "enroll-2-67-57");
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        config.pseudonym_key_path = Some(key.clone());
+        config.probe_enroll_dir = Some(ca.clone());
+        let state = AppState::load(config).unwrap();
+        let app = || router(state.clone(), None);
+        let created = app().oneshot(create_probe_request(probe_payload("probe-enroll-a"))).await.unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = app().oneshot(create_probe_request(probe_payload("probe-enroll-b"))).await.unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        // Sans preuve CSRF : 403 ; sonde inconnue : 404.
+        let mut no_csrf = operator_post("/api/v1/probes/probe-enroll-a/enroll");
+        no_csrf.headers_mut().remove(CSRF_HEADER);
+        assert_eq!(app().oneshot(no_csrf).await.unwrap().status(), StatusCode::FORBIDDEN);
+        let unknown = app().oneshot(operator_post("/api/v1/probes/probe-absent/enroll")).await.unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        let enrolled = app().oneshot(operator_post("/api/v1/probes/probe-enroll-a/enroll")).await.unwrap();
+        assert_eq!(enrolled.status(), StatusCode::CREATED);
+        let enrolled = json_body(enrolled).await;
+        let data = &enrolled["data"];
+        assert_eq!(data["expires_in_seconds"], 900);
+        assert_eq!(data["single_use"], true);
+        let url = data["bundle_url"].as_str().unwrap().to_owned();
+        assert!(url.starts_with("/api/v1/probes/probe-enroll-a/enroll/bundle?token="), "{url}");
+        let install = data["install_command"].as_str().unwrap();
+        assert!(install.contains("oiran-probe-probe-enroll-a-enroll.tar"), "{install}");
+        // Aucun secret dans la réponse : ni PEM, ni la clé de pseudonymisation.
+        let served = enrolled.to_string();
+        assert!(!served.contains("PRIVATE KEY") && !served.contains("BEGIN"), "{served}");
+        assert!(!served.contains(&key_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()), "pseudonym key in the answer");
+        let pending = ca.join("pending");
+        assert_eq!(fs::read_dir(&pending).unwrap().count(), 1, "one bundle waiting");
+
+        // Second enrôlement de la même sonde : 409.
+        let again = app().oneshot(operator_post("/api/v1/probes/probe-enroll-a/enroll")).await.unwrap();
+        assert_eq!(again.status(), StatusCode::CONFLICT);
+
+        // Le lien sous une autre sonde n'est pas consommé.
+        let token = url.rsplit_once("token=").unwrap().1.to_owned();
+        // Cœur 7670286011 : hors la réponse d'enrôlement qui porte le lien,
+        // le jeton n'apparaît dans aucune réponse, erreurs comprises (l'API n'a pas de journal d'accès ; ces handlers
+        // n'écrivent rien au journal).
+        let mut answers: Vec<String> = Vec::new();
+        let wrong = app()
+            .oneshot(operator_get(&format!("/api/v1/probes/probe-enroll-b/enroll/bundle?token={token}")))
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+        answers.push(json_body(wrong).await.to_string());
+        // Sans bearer : 403.
+        let anonymous = app()
+            .oneshot(Request::builder().uri(&url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::FORBIDDEN);
+        answers.push(json_body(anonymous).await.to_string());
+
+        let bundle = app().oneshot(operator_get(&url)).await.unwrap();
+        assert_eq!(bundle.status(), StatusCode::OK);
+        assert_eq!(bundle.headers()[header::CACHE_CONTROL], "no-store");
+        answers.push(format!("{:?}", bundle.headers()));
+        let bytes = axum::body::to_bytes(bundle.into_body(), usize::MAX).await.unwrap();
+        let entries = tar_entries(&bytes);
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["ca.pem", "probe.pem", "probe.key", "deployment.key"]);
+        assert_eq!(entries[3].1, key_bytes, "the deployment pseudonym key");
+        assert_eq!(fs::read_dir(&pending).unwrap().count(), 0, "bundle erased after download");
+        let second = app().oneshot(operator_get(&url)).await.unwrap();
+        assert_eq!(second.status(), StatusCode::NOT_FOUND);
+        answers.push(json_body(second).await.to_string());
+
+        // Lien expiré, par le routeur : 410, paquet effacé.
+        let enrolled_b = json_body(app().oneshot(operator_post("/api/v1/probes/probe-enroll-b/enroll")).await.unwrap()).await;
+        let url_b = enrolled_b["data"]["bundle_url"].as_str().unwrap().to_owned();
+        let token_b = url_b.rsplit_once("token=").unwrap().1.to_owned();
+        assert_eq!(fs::read_dir(&pending).unwrap().count(), 1);
+        state.inner.probe_enroll.expire_all();
+        let expired = app().oneshot(operator_get(&url_b)).await.unwrap();
+        assert_eq!(expired.status(), StatusCode::GONE);
+        answers.push(json_body(expired).await.to_string());
+        assert_eq!(fs::read_dir(&pending).unwrap().count(), 0, "expired bundle erased");
+        let leaked: usize = answers
+            .iter()
+            .map(|answer| answer.matches(token.as_str()).count() + answer.matches(token_b.as_str()).count())
+            .sum();
+        assert_eq!(leaked, 0, "token in an answer");
+
+        // Sans AC configurée : 503.
+        let unconfigured = operator_state();
+        let listed = json_body(router(unconfigured.clone(), None).oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        let local = listed["data"][0]["probe_id"].as_str().unwrap().to_owned();
+        let refused = router(unconfigured, None)
+            .oneshot(operator_post(&format!("/api/v1/probes/{local}/enroll")))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// 2.38.7 (cœur OIRAN-POLARIS #13 7413790524 §1 ; CLAUDE1 7411372426) —
