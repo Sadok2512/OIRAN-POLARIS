@@ -171,7 +171,48 @@ pub fn decode_with_offset(
     decode_at(payload, source_offset, 0, pseudonym_key)
 }
 
+/// 0.10.1 (Analyzer 2.67.52-0, cœur OIRAN-POLARIS #14 7664948242) — toute
+/// adresse de terminal portée par un arbre d'IE décodé, NAS en clair ou
+/// déchiffré par clé de session, est pseudonymisée au décodage : l'adresse de
+/// l'IE « PDU address » (TS 24.501 §9.11.4.10) prend le pseudonyme d'adresse
+/// d'UE (`event_schema::pseudonym_ip_octets`, même clé, même domaine que
+/// l'UE IP Address PFCP), jamais l'adresse en clair.
 fn decode_at(
+    payload: &[u8],
+    source_offset: usize,
+    depth: u8,
+    pseudonym_key: &PseudonymKey,
+) -> NasMessage {
+    let mut message = decode_at_inner(payload, source_offset, depth, pseudonym_key);
+    pseudonymize_pdu_addresses(&mut message, pseudonym_key);
+    message
+}
+
+fn pseudonymize_pdu_addresses(message: &mut NasMessage, pseudonym_key: &PseudonymKey) {
+    for ie in &mut message.information_elements {
+        if ie.name != "PDU address" {
+            continue;
+        }
+        if let Some(value) = ie.value.as_mut() {
+            *value = value
+                .split(',')
+                .map(|field| match field.split_once('=') {
+                    Some(("address", address)) => match event_schema::pseudonym_ip_text(pseudonym_key, address) {
+                        Some(pseudonym) => format!("address={pseudonym}"),
+                        None => field.to_owned(),
+                    },
+                    _ => field.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+    }
+    for inner in &mut message.inner {
+        pseudonymize_pdu_addresses(inner, pseudonym_key);
+    }
+}
+
+fn decode_at_inner(
     payload: &[u8],
     source_offset: usize,
     depth: u8,
@@ -2511,6 +2552,57 @@ mod tests {
     /// test vector, NAS COUNT 0x0105, downlink. Deciphered with the right
     /// context; « Protected » without a context, with a wrong overflow or a
     /// wrong direction.
+    /// 0.10.1 (Analyzer 2.67.52-0, cœur OIRAN-POLARIS #14 7664948242) —
+    /// capture fabriquée : un DL NAS Transport chiffré (NEA2, K_NASenc dérivée
+    /// du vecteur K_AMF srsRAN, COUNT 0x0105, descendant) porte un PDU Session
+    /// Establishment Accept dont la « PDU address » est une adresse IPv4 de
+    /// documentation. Déchiffré par clé de session comme en clair, l'IE porte
+    /// le pseudonyme d'adresse d'UE (domaine `pfcp-ue-ip`, même clé), jamais
+    /// l'adresse.
+    #[test]
+    fn deciphered_pdu_address_is_pseudonymized_0_10_1() {
+        let address = [192u8, 0, 2, 10];
+        let mut accept = vec![0x2e, 0x05, 0x01, 0xc2, 0x11, 0x00, 0x00, 0x06, 0x06, 0x00, 0x01, 0x06, 0x00, 0x01, 0x29, 0x05, 0x01];
+        accept.extend(address);
+        let mut plain = vec![0x7e, 0x00, 0x68, 0x01];
+        plain.extend((accept.len() as u16).to_be_bytes());
+        plain.extend(&accept);
+        let pseudonym_key = test_key();
+        let expected = event_schema::pseudonym_ip_octets(&pseudonym_key, &address).unwrap();
+        let clear = "192.0.2.10";
+        let check = |message: &NasMessage, path: &str| {
+            fn all(message: &NasMessage, out: &mut Vec<String>) {
+                for ie in &message.information_elements {
+                    out.push(format!("{}={}", ie.name, ie.value.clone().unwrap_or_default()));
+                }
+                for inner in &message.inner {
+                    all(inner, out);
+                }
+            }
+            let mut values = Vec::new();
+            all(message, &mut values);
+            let pdu = values.iter().find(|value| value.starts_with("PDU address=")).unwrap_or_else(|| panic!("{path}: {values:?}"));
+            assert_eq!(pdu, &format!("PDU address=type=1,address={expected}"), "{path}");
+            assert!(values.iter().all(|value| !value.contains(clear)), "{path}: {values:?}");
+        };
+        // NAS en clair (DL NAS Transport non chiffré).
+        check(&crate::decode(&plain, &pseudonym_key), "plain");
+        // NAS chiffré puis déchiffré par clé de session.
+        let mut k_amf = [0u8; 32];
+        k_amf.copy_from_slice(&hex("7d861852b42a86b596fe22c8f50b9b895a1e21716b61b8d122785e25bafc0d07"));
+        let k_amf = nas_crypto::SessionKey::from_bytes(k_amf);
+        let cipher = NasCipher::from_identity(2).unwrap();
+        let key = nas_crypto::k_nas_enc_5g(&k_amf, cipher);
+        let mut ciphered = plain.clone();
+        nas_decipher(cipher, &key, 0x0105, 0, 1, &mut ciphered);
+        let mut payload = hex("7e021122334405");
+        payload.extend(&ciphered);
+        let context = NasCipherContext { cipher, key: &key, overflow: 1, bearer: 0, direction: 1 };
+        let deciphered = decode_deciphered(&payload, &context, &pseudonym_key);
+        assert_eq!(deciphered.message_name, "DL NAS Transport", "{:?}", deciphered.errors);
+        check(&deciphered, "deciphered");
+    }
+
     #[test]
     fn decode_deciphered_reads_a_fabricated_capture_0_5_0() {
         let mut k_amf = [0u8; 32];

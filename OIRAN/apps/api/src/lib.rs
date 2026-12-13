@@ -38447,6 +38447,42 @@ mod tests {
         assert!(callflow_summary_from_reader(&b"{\"events\":"[..]).is_none());
     }
 
+    /// 2.67.52-0 (cœur OIRAN-POLARIS #14 7664948242) — par le vrai routeur :
+    /// une « PDU address » publiée en clair (NAS 5GSM en clair ou déchiffré
+    /// par clé de session, décodeur d'avant 0.10.1) n'est servie par aucune
+    /// route d'events de session ; elle l'est sous le pseudonyme d'adresse
+    /// d'UE (même clé, même domaine), égal à celui que pose le décodeur.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pdu_address_is_never_served_in_clear_2_67_52_0() {
+        let (state, dataset, _root, _expected) = import_synthetic_fixture_2_66_3("5g-registration-only");
+        let session = dataset.session_ids[0].clone();
+        let path = state.inner.capture_manager.callflow_file_path(&dataset.dataset_id, &session).unwrap();
+        let mut flow: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let clear = "198.51.100.77";
+        let target = flow["events"].as_array_mut().unwrap().iter_mut().find(|event| event["protocol"].as_str().is_some_and(|protocol| protocol.starts_with("NAS"))).unwrap();
+        target["decoded_ie_tree"].as_array_mut().unwrap().push(json!({
+            "name": "PDU address", "value": format!("type=1,address={clear}"), "status": "PARTIAL",
+            "fields": [{"name": "type", "value": "1"}, {"name": "address", "value": clear}],
+        }));
+        fs::write(&path, serde_json::to_vec_pretty(&flow).unwrap()).unwrap();
+        let key = state.inner.capture_manager.pseudonym_key();
+        let pseudonym = event_schema::pseudonym_ip_octets(&key, &[198, 51, 100, 77]).unwrap();
+        let app = router(state.clone(), None);
+        let mut served = 0usize;
+        for route in [
+            format!("/api/v1/sessions/{session}/callflow?limit=256&dataset_id={}", dataset.dataset_id),
+            format!("/api/v1/sessions/{session}/events?dataset_id={}&page_size=500", dataset.dataset_id),
+        ] {
+            let response = app.clone().oneshot(req(&route, true)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{route}");
+            let body = String::from_utf8(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+            assert!(!body.contains(clear), "{route}: terminal address served in clear");
+            assert!(body.contains(&pseudonym), "{route}: served under its pseudonym");
+            served += 1;
+        }
+        assert_eq!(served, 2);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_callflow_route_is_byte_identical_without_whole_flow_2_67_51() {
         // 2.67.51 (cœur OIRAN-POLARIS #14 7661020732) — `GET /sessions/:id/callflow`

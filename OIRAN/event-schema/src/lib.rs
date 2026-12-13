@@ -1464,6 +1464,12 @@ pub fn pseudonym_ip_text(key: &PseudonymKey, text: &str) -> Option<String> {
 /// - une chaîne `champ=valeur,…` (valeur d'IE : PAA GTPv2-C, UE IP Address
 ///   PFCP) : chaque champ d'adresse d'UE dont la valeur est une adresse IP.
 /// Rend le nombre de valeurs masquées. Un pseudonyme déjà posé ne change pas.
+///
+/// 1.28.0 (Analyzer 2.67.52-0, cœur OIRAN-POLARIS #14 7664948242) — aussi
+/// l'IE NAS « PDU address » (TS 24.501 §9.11.4.10), dont le champ `address`
+/// est l'adresse du terminal : dans sa valeur `type=…,address=…` et dans ses
+/// `fields` `{name: "address", value}`. Avant decoder-nas 0.10.1, un NAS 5GSM
+/// en clair ou déchiffré par clé de session la publiait en clair.
 pub fn mask_clear_ue_addresses(value: &mut serde_json::Value, key: &PseudonymKey) -> usize {
     fn is_ue_address_name(name: &str) -> bool {
         let name = name.strip_prefix("bearer_").unwrap_or(name);
@@ -1486,9 +1492,48 @@ pub fn mask_clear_ue_addresses(value: &mut serde_json::Value, key: &PseudonymKey
             .collect();
         (masked > 0).then(|| (fields.join(","), masked))
     }
+    fn mask_pdu_address(map: &mut serde_json::Map<String, serde_json::Value>, key: &PseudonymKey) -> usize {
+        let mut masked = 0;
+        if let Some(serde_json::Value::String(text)) = map.get_mut("value") {
+            let mut changed = 0;
+            let fields: Vec<String> = text
+                .split(',')
+                .map(|field| match field.split_once('=') {
+                    Some((name, address)) if name.trim() == "address" => match pseudonym_ip_text(key, address.trim()) {
+                        Some(pseudonym) => {
+                            changed += 1;
+                            format!("{name}={pseudonym}")
+                        }
+                        None => field.to_owned(),
+                    },
+                    _ => field.to_owned(),
+                })
+                .collect();
+            if changed > 0 {
+                *text = fields.join(",");
+                masked += changed;
+            }
+        }
+        if let Some(serde_json::Value::Array(fields)) = map.get_mut("fields") {
+            for field in fields {
+                let Some(field) = field.as_object_mut() else { continue };
+                if field.get("name").and_then(serde_json::Value::as_str) != Some("address") {
+                    continue;
+                }
+                if let Some(pseudonym) = field.get("value").and_then(serde_json::Value::as_str).and_then(|text| pseudonym_ip_text(key, text)) {
+                    field.insert("value".into(), serde_json::Value::String(pseudonym));
+                    masked += 1;
+                }
+            }
+        }
+        masked
+    }
     match value {
         serde_json::Value::Object(map) => {
             let mut masked = 0;
+            if map.get("name").and_then(serde_json::Value::as_str) == Some("PDU address") {
+                masked += mask_pdu_address(map, key);
+            }
             let named = map.get("name").and_then(serde_json::Value::as_str).is_some_and(is_ue_address_name);
             if named {
                 if let Some(pseudonym) = map.get("value").and_then(serde_json::Value::as_str).and_then(|text| pseudonym_ip_text(key, text)) {
@@ -2705,6 +2750,27 @@ mod ue_ip_pseudonym_tests {
     /// 2.21.125 — une adresse donne le même pseudonyme quelle que soit sa
     /// présentation (octets, texte, IPv4 projetée en IPv6), et deux
     /// adresses différentes donnent deux pseudonymes.
+    /// 1.28.0 (Analyzer 2.67.52-0) — l'adresse d'une IE « PDU address » est
+    /// masquée à la lecture, dans sa valeur et dans ses `fields` ; un
+    /// pseudonyme déjà posé et un `address` d'une autre IE ne changent pas.
+    #[test]
+    fn pdu_address_is_masked_on_read_1_28_0() {
+        let key = PseudonymKey::from_bytes([0x44; 32]);
+        let pseudonym = pseudonym_ip_text(&key, "192.0.2.10").unwrap();
+        let mut tree = serde_json::json!([
+            {"name": "PDU address", "value": "type=1,address=192.0.2.10", "fields": [{"name": "type", "value": "1"}, {"name": "address", "value": "192.0.2.10"}]},
+            {"name": "PDU address", "value": format!("type=1,address={pseudonym}")},
+            {"name": "UL NGU UP TNL Information", "value": "address=192.0.2.20"},
+        ]);
+        assert_eq!(mask_clear_ue_addresses(&mut tree, &key), 2);
+        assert_eq!(tree[0]["value"], serde_json::json!(format!("type=1,address={pseudonym}")));
+        assert_eq!(tree[0]["fields"][1]["value"], serde_json::json!(pseudonym));
+        assert_eq!(tree[0]["fields"][0]["value"], serde_json::json!("1"));
+        assert_eq!(tree[1]["value"], serde_json::json!(format!("type=1,address={pseudonym}")));
+        assert_eq!(tree[2]["value"], serde_json::json!("address=192.0.2.20"), "not a terminal address");
+        assert_eq!(mask_clear_ue_addresses(&mut tree, &key), 0, "idempotent");
+    }
+
     #[test]
     fn one_address_one_pseudonym_whatever_its_presentation_2_21_125() {
         let key = PseudonymKey::from_bytes([7; 32]);

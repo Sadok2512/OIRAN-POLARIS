@@ -3479,9 +3479,15 @@ impl LiveTraceRegistry {
                 // (`event_schema::pseudonym_ip_text`, octets de
                 // l'adresse) ; rangé dans `ue_ip_keys`, plus dans les clés
                 // génériques : rattachement par la règle explicite.
-                if let Some(pseudonym) =
+                // 2.67.52-0 (cœur OIRAN-POLARIS #14 7664948242) — depuis
+                // decoder-nas 0.10.1, la « PDU address » porte déjà le
+                // pseudonyme d'adresse d'UE (même domaine) : il sert de clé
+                // tel quel ; une adresse en clair (ancien décodeur) est
+                // pseudonymisée comme avant.
+                let already = ip.starts_with("psn-").then(|| ip.to_owned());
+                if let Some(pseudonym) = already.or_else(|| {
                     pseudonym_key().and_then(|key| event_schema::pseudonym_ip_text(key, ip))
-                {
+                }) {
                     let owners = state.ue_ip_keys.entry(pseudonym.clone()).or_default();
                     if let Some(session) = &ev_pdu_session {
                         owners.insert(format!("pdu:{session}"));
@@ -12345,6 +12351,31 @@ mod tests {
             .contains(&("10.100.0.1".into(), "0xd4a6".into())));
         assert!(t.seids.contains("0x0000000000001001"));
         assert!(t.ue_ips.contains("10.45.0.7"));
+        drop(traces);
+        // 2.67.52-0 (cœur OIRAN-POLARIS #14 7664948242) — depuis decoder-nas
+        // 0.10.1, la « PDU address » porte déjà le pseudonyme d'adresse d'UE :
+        // la trace le prend tel quel comme clé d'adresse d'UE (aucune
+        // adresse en clair n'est plus nécessaire au rattachement).
+        let pseudonym = "psn-0123456789abcdef0123456789abcdef";
+        let value = format!("type=1,address={pseudonym}");
+        let e_nas_psn = ev(
+            "N2",
+            Protocol::Ngap,
+            "PDU Session Establishment Accept",
+            6,
+            vec![("subscriber_pseudonym", "psn-sub-xyz")],
+            vec![("PDU address", value.as_str())],
+        );
+        let r = LiveTraceRegistry::new();
+        r.traces.lock().unwrap().insert(
+            "t".into(),
+            state(u64::MAX, false, vec!["psn-sub-xyz".into()]),
+        );
+        r.route_normalized(&e_nas_psn);
+        let traces = r.traces.lock().unwrap();
+        let t = &traces["t"];
+        assert!(t.ue_ip_keys.contains_key(pseudonym), "pseudonymized PDU address used as the UE address key");
+        assert!(t.exposed_keys.contains(pseudonym));
     }
 
     /// 2.21.90 défaut 1 — `canonical_digits` strippe les préfixes TS
