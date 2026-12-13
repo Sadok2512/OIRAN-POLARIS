@@ -426,6 +426,44 @@ fn link(partials: Vec<Partial>) -> E2eReport {
 mod tests {
     use super::*;
 
+    /// 0.10.1 (Analyzer 2.67.55, cœur OIRAN-POLARIS #14 7668404875) — la
+    /// lecture allégée d'une ligne (`session_engine::parse_event_for_keys`) donne
+    /// les mêmes clés (`event_keys` et `lte_event_keys`) que la lecture entière
+    /// (`load_jsonl`), sur chaque ligne du jeu de référence (PFCP, tunnels,
+    /// NGAP, NAS) ; une ligne sans champ obligatoire est refusée par les deux.
+    #[test]
+    fn light_key_parse_gives_the_same_keys_as_the_full_parse_2_67_55() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let text = std::fs::read_to_string(&fixture).unwrap();
+        let mut with_keys = 0usize;
+        let mut lines = 0usize;
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            lines += 1;
+            let full = session_engine::load_jsonl(line.as_bytes()).unwrap().remove(0);
+            let light = session_engine::parse_event_for_keys(line).unwrap();
+            assert_eq!(light.event_id, full.event_id);
+            assert_eq!(light.interface, full.interface);
+            assert_eq!(light.probe_id, full.probe_id);
+            for lte in [false, true] {
+                let keys = |event: &EventRecord| {
+                    let mut keys = BTreeSet::new();
+                    if lte { lte_event_keys(event, &mut keys) } else { event_keys(event, &mut keys) }
+                    keys
+                };
+                let (expected, served) = (keys(&full), keys(&light));
+                assert_eq!(served, expected, "{} lte={lte}", full.event_id);
+                with_keys += usize::from(!expected.is_empty());
+            }
+        }
+        assert!(lines > 50 && with_keys > 20, "{lines} lines, {with_keys} with keys");
+        let mut broken: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        broken.as_object_mut().unwrap().remove("capture_point_id");
+        let broken = broken.to_string();
+        assert!(session_engine::parse_event_for_keys(&broken).is_err());
+        assert!(session_engine::load_jsonl(broken.as_bytes()).is_err());
+    }
+
     /// 0.10.0 (Analyzer 2.67.51) — l'index rend, pour chaque event, exactement
     /// `event_keys` et `lte_event_keys` (toutes les clés, internées) ; un
     /// identifiant réinséré garde ses dernières clés ; un identifiant absent

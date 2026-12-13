@@ -7445,6 +7445,16 @@ fn prewarm_session_filter_caches_locked(state: &AppState, trigger: &str) {
     trace_session_filter_prewarm_rss(trigger, "after_journey_index");
     let list_rows = prewarm_live_list_row_cache_locked(state);
     trace_session_filter_prewarm_rss(trigger, "after_list_rows");
+    // 2.67.55 (cœur OIRAN-POLARIS #14 7668404875 point 2) — rapport de bout en
+    // bout calculé ici, une fois par publication (`OIRAN_E2E_PREWARM=0` le
+    // laisse au premier appel) : `GET /e2e-sessions` le sert ensuite depuis
+    // la mémoire.
+    if std::env::var("OIRAN_E2E_PREWARM").as_deref() != Ok("0") {
+        if let Err(error) = state.inner.capture_manager.e2e_sessions(None) {
+            eprintln!("{}", json!({"event": "E2E_PREWARM_FAILED", "error": error}));
+        }
+        trace_session_filter_prewarm_rss(trigger, "after_e2e_report");
+    }
     let ready = list_rows.deferred == 0 && list_rows.missing == 0;
     if let Ok(mut readiness) = state.inner.session_filter_cache_readiness.lock() {
         readiness.ready_generation = ready.then(|| journey_signature(state));
@@ -36950,6 +36960,8 @@ mod tests {
                     "after_filter_index",
                     "after_journey_index",
                     "after_list_rows",
+                    // 2.67.55 — rapport de bout en bout calculé au préchauffage.
+                    "after_e2e_report",
                     "after_generation_swap",
                     "after_catalog",
                     "after_packet_index",

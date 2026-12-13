@@ -1672,6 +1672,13 @@ pub struct CaptureManager {
     /// mutuellement → 503 parasite, FAIL gate ANR2 2.21.26). La publication
     /// le prend en bloquant ; l'API le prend en `try` (503 si occupé).
     heavy_memory_gate: Arc<std::sync::RwLock<()>>,
+    /// 0.9.27 (Analyzer 2.67.55, cœur OIRAN-POLARIS #14 7668404875 point 2) —
+    /// dernier rapport de bout en bout, avec la génération des jeux dont il
+    /// vient (`E2eGeneration`) : servi tant que la génération ne change pas.
+    e2e_report_cache: Arc<Mutex<Option<(E2eGeneration, Arc<correlation_engine::e2e::E2eReport>)>>>,
+    /// 0.9.27 (point 3) — plans de bloc, en-têtes et jetons d'identité des
+    /// call flows de bout en bout récents, LRU bornée en octets.
+    e2e_block_cache: Arc<Mutex<E2eBlockCache>>,
     /// 0.6.44 (OIRAN 2.21.168, ordre cœur #9 7136123546) — nombre de prises
     /// d'écriture (publications) en attente ou en cours d'acquisition. Le
     /// `RwLock` standard ne dit pas qu'un écrivain attend : ce compteur le
@@ -2231,6 +2238,8 @@ impl CaptureManager {
             #[cfg(not(test))]
             shard_inventory_running: Arc::new(AtomicBool::new(false)),
             heavy_memory_gate: Arc::new(std::sync::RwLock::new(())),
+            e2e_report_cache: Arc::new(Mutex::new(None)),
+            e2e_block_cache: Arc::new(Mutex::new(E2eBlockCache::new(e2e_block_cache_budget()))),
             heavy_memory_write_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             last_publication_finished_epoch_ms: Arc::new(AtomicU64::new(0)),
             last_publication_cycle_start: Arc::new(Mutex::new(None)),
@@ -3264,10 +3273,34 @@ impl CaptureManager {
                 return Ok(None);
             }
         }
+        // 0.9.27 (cœur 7668404875 point 3) — plan, en-tête et jetons d'un
+        // bloc en cache pour la génération des jeux ; recalculés sinon.
+        let generation = self.e2e_generation(dataset_ids);
         let mut blocks = Vec::new();
         for (block_probe, members) in by_probe {
             let selected = probe_id.is_none_or(|wanted| wanted == block_probe);
-            let plan = if selected { Some(self.e2e_block_plan(&datasets, &members)?) } else { None };
+            let plan = if selected {
+                let key = (e2e_session_id.to_owned(), block_probe.to_owned());
+                let cached = self.e2e_block_cache.lock().unwrap().get(&key, &generation);
+                Some(match cached {
+                    Some(block) => block,
+                    None => {
+                        #[cfg(test)]
+                        E2E_BLOCK_PLANS.with(|count| count.set(count.get() + 1));
+                        let block = Arc::new(E2eCachedBlock {
+                            plan: self.e2e_block_plan(&datasets, &members)?,
+                            header: Mutex::new(None),
+                            relabel: Mutex::new(None),
+                        });
+                        if self.e2e_generation(dataset_ids) == generation {
+                            self.e2e_block_cache.lock().unwrap().put(key, generation.clone(), Arc::clone(&block));
+                        }
+                        block
+                    }
+                })
+            } else {
+                None
+            };
             blocks.push((block_probe, members, plan));
         }
         // Ordre des blocs : plan puis sonde, comme 2.67.51 (le plan de chaque
@@ -3283,7 +3316,15 @@ impl CaptureManager {
             let total = plan.entries.len();
             let start = cursor.min(total);
             let end = start.saturating_add(limit).min(total);
-            let relabel = self.e2e_block_relabel(&members, &plan)?;
+            let cached_relabel = plan.relabel.lock().unwrap().clone();
+            let relabel = match cached_relabel {
+                Some(relabel) => relabel,
+                None => {
+                    let relabel = Arc::new(self.e2e_block_relabel(&members, &plan.plan)?);
+                    *plan.relabel.lock().unwrap() = Some(Arc::clone(&relabel));
+                    relabel
+                }
+            };
             let mut buffer = Vec::new();
             let mut served = |entry: &E2eBlockEntry| -> Result<serde_json::Value, String> {
                 let event = read_e2e_block_event(&plan.paths, entry, &mut buffer)?;
@@ -3329,15 +3370,23 @@ impl CaptureManager {
         for index in order {
             let (block_probe, members, plan) = &blocks[index];
             let plan = plan.as_ref().unwrap();
-            let mut head = callflow_schema::SessionCallFlowHead::default();
-            for entry in &plan.entries {
-                head.observe(&read_e2e_block_event(&plan.paths, entry, &mut buffer)?);
-            }
-            let flow = head.finish(&format!("{e2e_session_id}:{block_probe}"));
-            let mut header = serde_json::to_value(&flow).map_err(|error| error.to_string())?;
-            if let Some(object) = header.as_object_mut() {
-                object.remove("events");
-            }
+            let cached_header = plan.header.lock().unwrap().clone();
+            let header = match cached_header {
+                Some(header) => header,
+                None => {
+                    let mut head = callflow_schema::SessionCallFlowHead::default();
+                    for entry in &plan.entries {
+                        head.observe(&read_e2e_block_event(&plan.paths, entry, &mut buffer)?);
+                    }
+                    let flow = head.finish(&format!("{e2e_session_id}:{block_probe}"));
+                    let mut header = serde_json::to_value(&flow).map_err(|error| error.to_string())?;
+                    if let Some(object) = header.as_object_mut() {
+                        object.remove("events");
+                    }
+                    *plan.header.lock().unwrap() = Some(header.clone());
+                    header
+                }
+            };
             served.push((block_probe.to_string(), plan.plane, members.iter().map(|member| (*member).clone()).collect::<Vec<_>>(), header, plan.entries.len()));
         }
         let block_of: BTreeMap<String, usize> = served.iter().enumerate().map(|(index, block)| (block.0.clone(), index)).collect();
@@ -3720,7 +3769,83 @@ impl CaptureManager {
     /// `dataset_ids`) : la découverte de chaque jeu, et ses events lus en flux,
     /// ne gardant que ceux des sessions partielles et des interfaces LTE
     /// (mémoire bornée à ces events, jamais le jeu entier).
+    /// 0.9.27 (Analyzer 2.67.55, cœur 7668404875 point 2) — génération des
+    /// jeux que lit `e2e_sessions` : identifiant, numéro de commit, nombres
+    /// d'events, de sessions et de fragments, et identité de la découverte
+    /// en mémoire, pour chaque jeu non synthétique. Une publication change au
+    /// moins l'un d'eux. Y entre aussi l'état des fichiers de fragments lus
+    /// (taille et date de modification de chacun) : un fragment réécrit hors
+    /// publication invalide le cache comme une publication.
+    fn e2e_generation(&self, dataset_ids: Option<&[String]>) -> E2eGeneration {
+        let mut datasets: Vec<(String, u64, usize, usize, usize, usize, u64)> = self
+            .datasets()
+            .into_iter()
+            .filter(|dataset| !dataset.synthetic)
+            .filter(|dataset| dataset_ids.is_none_or(|ids| ids.contains(&dataset.dataset_id)))
+            .map(|dataset| {
+                (
+                    dataset.dataset_id.clone(),
+                    self.dataset_commit_seq(&dataset.dataset_id),
+                    dataset.event_count,
+                    dataset.session_ids.len(),
+                    dataset.checksums.len(),
+                    dataset.discovery.as_ref().map_or(0, |discovery| Arc::as_ptr(discovery) as usize),
+                    self.e2e_shard_files_signature(&dataset),
+                )
+            })
+            .collect();
+        datasets.sort();
+        E2eGeneration { filter: dataset_ids.map(<[String]>::to_vec), datasets }
+    }
+
+    /// 0.9.27 — empreinte des fichiers d'events d'un jeu (chemin, taille,
+    /// date de modification en ns), mêmes chemins que `e2e_sessions`.
+    fn e2e_shard_files_signature(&self, dataset: &LiveDataset) -> u64 {
+        let directory = self.dataset_root_for(&dataset.dataset_id, &dataset.capture_id);
+        let paths: Vec<PathBuf> = if dataset.event_shards.is_empty() {
+            vec![directory.join("oiran_events.jsonl")]
+        } else {
+            dataset.event_shards.iter().map(|shard| directory.join(&shard.path)).collect()
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for path in paths {
+            use std::hash::Hash;
+            path.hash(&mut hasher);
+            if let Ok(metadata) = fs::metadata(&path) {
+                metadata.len().hash(&mut hasher);
+                metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos())
+                    .hash(&mut hasher);
+            }
+        }
+        std::hash::Hasher::finish(&hasher)
+    }
+
+    /// 0.9.27 — rapport de bout en bout, en cache par génération des jeux :
+    /// calculé au premier appel d'une génération (ou au préchauffage), servi
+    /// ensuite depuis la mémoire ; jamais celui d'une génération précédente.
     pub fn e2e_sessions(&self, dataset_ids: Option<&[String]>) -> Result<correlation_engine::e2e::E2eReport, String> {
+        let generation = self.e2e_generation(dataset_ids);
+        if let Some((cached, report)) = self.e2e_report_cache.lock().unwrap().as_ref() {
+            if *cached == generation {
+                return Ok((**report).clone());
+            }
+        }
+        let report = self.e2e_sessions_computed(dataset_ids)?;
+        // La génération est relue après le calcul : une publication pendant
+        // le calcul ne laisse pas en cache un rapport d'avant elle.
+        if self.e2e_generation(dataset_ids) == generation {
+            *self.e2e_report_cache.lock().unwrap() = Some((generation, Arc::new(report.clone())));
+        }
+        Ok(report)
+    }
+
+    fn e2e_sessions_computed(&self, dataset_ids: Option<&[String]>) -> Result<correlation_engine::e2e::E2eReport, String> {
+        #[cfg(test)]
+        E2E_COMPUTATIONS.with(|count| count.set(count.get() + 1));
         const LTE_INTERFACES: [&str; 6] = ["S1-MME", "S11", "S6a", "S5-C", "S1-U", "S5-U"];
         let datasets: Vec<LiveDataset> = self
             .datasets()
@@ -3728,6 +3853,13 @@ impl CaptureManager {
             .filter(|dataset| !dataset.synthetic)
             .filter(|dataset| dataset_ids.is_none_or(|ids| ids.contains(&dataset.dataset_id)))
             .collect();
+        // 0.9.27 (Analyzer 2.67.55, cœur OIRAN-POLARIS #14 7666448288) —
+        // répartition du temps d'une requête, journalisée : lecture des
+        // fragments (lignes lues et filtrées), analyse des lignes voulues
+        // (`load_jsonl`), calcul des clés, découverte LTE, rapprochement.
+        let started = Instant::now();
+        let (mut read_ns, mut parse_ns, mut keys_ns, mut lte_ns) = (0u128, 0u128, 0u128, 0u128);
+        let (mut lines_read, mut lines_parsed) = (0u64, 0u64);
         let mut loaded = Vec::new();
         for dataset in &datasets {
             let Some(discovery) = dataset.discovery.clone() else { continue };
@@ -3754,19 +3886,38 @@ impl CaptureManager {
             let mut first_probe_id: Option<String> = None;
             for path in paths {
                 let reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, fs::File::open(&path).map_err(display_error)?);
-                for line in reader.lines() {
+                let mut lines = reader.lines();
+                loop {
+                    let read_started = Instant::now();
+                    let Some(line) = lines.next() else { break };
                     let line = line.map_err(display_error)?;
+                    lines_read += 1;
                     let id = line.split("\"event_id\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_default();
                     let lte = LTE_INTERFACES.iter().any(|interface| line.contains(&format!("\"interface\":\"{interface}\"")));
+                    read_ns += read_started.elapsed().as_nanos();
                     if !wanted.contains(id) && !lte {
                         continue;
                     }
-                    for event in session_engine::load_jsonl(line.as_bytes())? {
+                    let parse_started = Instant::now();
+                    // 0.9.27 (Analyzer 2.67.55, cœur 7668404875 point 1) — une
+                    // ligne voulue hors LTE n'est lue que pour ses clés
+                    // (`parse_event_for_keys`) ; une ligne LTE reste lue en
+                    // entier pour `discover_lte_sessions`. Une ligne refusée par
+                    // la lecture allégée est relue par `load_jsonl`, qui décide.
+                    let parsed = match (lte, session_engine::parse_event_for_keys(&line)) {
+                        (false, Ok(event)) => vec![event],
+                        _ => session_engine::load_jsonl(line.as_bytes())?,
+                    };
+                    parse_ns += parse_started.elapsed().as_nanos();
+                    lines_parsed += 1;
+                    for event in parsed {
                         if wanted.contains(event.event_id.as_str()) {
                             if first_probe_id.is_none() {
                                 first_probe_id = event.probe_id.clone();
                             }
+                            let keys_started = Instant::now();
                             keys.insert(&event);
+                            keys_ns += keys_started.elapsed().as_nanos();
                         }
                         if LTE_INTERFACES.contains(&event.interface.as_str()) {
                             lte_events.push(event);
@@ -3774,7 +3925,9 @@ impl CaptureManager {
                     }
                 }
             }
+            let lte_started = Instant::now();
             let lte_sessions = session_engine::discover_lte_sessions(&lte_events);
+            lte_ns += lte_started.elapsed().as_nanos();
             for event in &lte_events {
                 if first_probe_id.is_none() {
                     first_probe_id = event.probe_id.clone();
@@ -3795,7 +3948,26 @@ impl CaptureManager {
                 lte_sessions,
             })
             .collect();
-        Ok(correlation_engine::e2e::correlate_e2e(&inputs))
+        let correlate_started = Instant::now();
+        let report = correlation_engine::e2e::correlate_e2e(&inputs);
+        let ms = |ns: u128| ns / 1_000_000;
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event": "E2E_SESSIONS_TIMING",
+                "datasets": inputs.len(),
+                "lines_read": lines_read,
+                "lines_parsed": lines_parsed,
+                "read_ms": ms(read_ns),
+                "parse_ms": ms(parse_ns),
+                "keys_ms": ms(keys_ns),
+                "lte_ms": ms(lte_ns),
+                "correlate_ms": correlate_started.elapsed().as_millis(),
+                "total_ms": started.elapsed().as_millis(),
+                "sessions": report.sessions.len(),
+            })
+        );
+        Ok(report)
     }
 
     /// 0.9.24 — `e2e_sessions` de 2.67.50 (events complets chargés), gardé
@@ -12223,6 +12395,119 @@ struct E2eBlockEntry {
     path: usize,
     offset: u64,
     length: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 0.9.27 — tests : rapports de bout en bout calculés (hors cache).
+    static E2E_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 0.9.27 — tests : plans de bloc calculés (hors cache).
+    static E2E_BLOCK_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 0.9.27 — génération des jeux lus par le rapport de bout en bout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct E2eGeneration {
+    filter: Option<Vec<String>>,
+    datasets: Vec<(String, u64, usize, usize, usize, usize, u64)>,
+}
+
+/// 0.9.27 (cœur 7668404875 point 3) — borne en octets du cache des blocs
+/// de bout en bout (`OIRAN_E2E_BLOCK_CACHE_BYTES`, 64 Mio par défaut).
+fn e2e_block_cache_budget() -> usize {
+    std::env::var("OIRAN_E2E_BLOCK_CACHE_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(64 * 1024 * 1024)
+}
+
+/// Un bloc en cache : son plan, et, calculés à la demande, son en-tête et
+/// ses jetons d'identité.
+struct E2eCachedBlock {
+    plan: E2eBlockPlan,
+    header: Mutex<Option<serde_json::Value>>,
+    relabel: Mutex<Option<Arc<IdentityRelabel>>>,
+}
+
+impl E2eCachedBlock {
+    /// Taille estimée : textes des clés de tri, positions, chemins.
+    fn bytes(&self) -> usize {
+        let entries: usize = self
+            .plan
+            .entries
+            .iter()
+            .map(|entry| {
+                std::mem::size_of::<E2eBlockEntry>()
+                    + entry.key.0.len()
+                    + entry.key.2.len()
+                    + entry.key.3.len()
+                    + entry.key.6 .2.len()
+                    + entry.group.as_ref().map_or(0, |group| group.0.len())
+            })
+            .sum();
+        entries + self.plan.paths.iter().map(|path| path.as_os_str().len()).sum::<usize>()
+    }
+}
+
+impl std::ops::Deref for E2eCachedBlock {
+    type Target = E2eBlockPlan;
+    fn deref(&self) -> &E2eBlockPlan {
+        &self.plan
+    }
+}
+
+/// LRU des blocs, bornée en octets ; clé : (session e2e, sonde, génération).
+struct E2eBlockCache {
+    budget: usize,
+    used: usize,
+    order: VecDeque<(String, String, E2eGeneration)>,
+    blocks: HashMap<(String, String), (E2eGeneration, Arc<E2eCachedBlock>, usize)>,
+}
+
+impl E2eBlockCache {
+    fn new(budget: usize) -> Self {
+        E2eBlockCache { budget, used: 0, order: VecDeque::new(), blocks: HashMap::new() }
+    }
+
+    fn get(&mut self, key: &(String, String), generation: &E2eGeneration) -> Option<Arc<E2eCachedBlock>> {
+        match self.blocks.get(key) {
+            Some((cached, block, _)) if cached == generation => {
+                let block = Arc::clone(block);
+                self.order.retain(|(session, probe, _)| (session, probe) != (&key.0, &key.1));
+                self.order.push_back((key.0.clone(), key.1.clone(), generation.clone()));
+                Some(block)
+            }
+            Some(_) => {
+                // Génération précédente : retirée, jamais servie.
+                if let Some((_, _, bytes)) = self.blocks.remove(key) {
+                    self.used -= bytes;
+                }
+                self.order.retain(|(session, probe, _)| (session, probe) != (&key.0, &key.1));
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn put(&mut self, key: (String, String), generation: E2eGeneration, block: Arc<E2eCachedBlock>) {
+        let bytes = block.bytes();
+        if bytes > self.budget {
+            return;
+        }
+        if let Some((_, _, old)) = self.blocks.remove(&key) {
+            self.used -= old;
+            self.order.retain(|(session, probe, _)| (session, probe) != (&key.0, &key.1));
+        }
+        while self.used + bytes > self.budget {
+            let Some((session, probe, _)) = self.order.pop_front() else { break };
+            if let Some((_, _, evicted)) = self.blocks.remove(&(session, probe)) {
+                self.used -= evicted;
+            }
+        }
+        self.used += bytes;
+        self.order.push_back((key.0.clone(), key.1.clone(), generation.clone()));
+        self.blocks.insert(key, (generation, block, bytes));
+    }
 }
 
 struct E2eBlockPlan {
@@ -30145,6 +30430,132 @@ Content-Length: 0\r\n\
     /// paquet a une provenance SCTP la garde là seulement ; un event sans SCTP
     /// la porte au niveau du paquet. `ring_position` rend la même position
     /// dans les deux cas.
+    /// 2.67.55 (cœur OIRAN-POLARIS #14 7668404875) — le rapport de bout en
+    /// bout et les blocs du call flow de bout en bout sont servis depuis le
+    /// cache dans une même génération des jeux (aucun nouveau calcul), et
+    /// recalculés après une nouvelle publication : publier (N2), appeler,
+    /// republier (N3 et N4 ajoutés), rappeler → la réponse change, et elle est
+    /// celle d'un calcul sans cache. Jamais la réponse d'une génération
+    /// précédente.
+    #[test]
+    fn e2e_cache_serves_one_generation_and_never_a_previous_one_2_67_55() {
+        let root = std::env::temp_dir().join(format!("oiran-e2e-cache-{}-{}", std::process::id(), epoch_ms()));
+        let source = root.join("source");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let place = |planes: &[&str]| {
+            let mut closures = String::new();
+            for plane in ["N2", "N3", "N4"] {
+                let low = plane.to_ascii_lowercase();
+                closures.push_str(&format!("{{\"timestamp\":\"2026-11-06T00:00:00Z\",\"interface\":\"br-oiran-{low}\",\"plane\":\"{low}\",\"exit_code\":0,\"packets_captured\":0,\"packets_dropped\":0}}\n"));
+            }
+            for plane in planes {
+                let low = plane.to_ascii_lowercase();
+                fs::create_dir_all(source.join(plane)).unwrap();
+                fs::copy(fixture.join(format!("{plane}.pcapng")), source.join(plane).join(format!("{low}_20261212T000000Z_00001_20261212000001.pcapng"))).unwrap();
+            }
+            fs::write(source.join("capture-rotation.jsonl"), closures).unwrap();
+        };
+        let wait_segments = |manager: &CaptureManager, wanted: usize| {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !manager.dataset(CONTINUOUS_DATASET_ID).is_some_and(|dataset| dataset.checksums.len() >= wanted) {
+                assert!(Instant::now() < deadline, "continuous publication of {wanted} segments");
+                thread::sleep(Duration::from_millis(100));
+            }
+            // La publication est finie quand le préchauffage peut entrer.
+            drop(manager.heavy_memory_enter());
+        };
+        fs::create_dir_all(&source).unwrap();
+        place(&["N2"]);
+        let manager = CaptureManager::with_pseudonym_key_path(root.join("mgr"), false, root.join(".oiran-pseudonym.key")).unwrap();
+        let mut config = ContinuousImportConfig::bounded(source.clone());
+        config.scan_interval = Duration::from_millis(200);
+        config.stable_age = Duration::from_millis(200);
+        manager.start_continuous_import(config).unwrap();
+        wait_segments(&manager, 1);
+        let computations = || E2E_COMPUTATIONS.with(std::cell::Cell::get);
+        let plans = || E2E_BLOCK_PLANS.with(std::cell::Cell::get);
+        let before = computations();
+        let first = manager.e2e_sessions(None).unwrap();
+        let again = manager.e2e_sessions(None).unwrap();
+        assert_eq!(serde_json::to_string(&again).unwrap(), serde_json::to_string(&first).unwrap());
+        assert_eq!(computations() - before, 1, "one computation, then the cache");
+        let session = first.sessions.iter().max_by_key(|session| session.members.len()).expect("a session").e2e_session_id.clone();
+        let probe = first.sessions.iter().find(|candidate| candidate.e2e_session_id == session).unwrap().members[0].probe_id.clone();
+        let plans_before = plans();
+        let page = manager.e2e_callflow_page(&session, None, Some(&probe), 0, 2).unwrap().unwrap();
+        let page_again = manager.e2e_callflow_page(&session, None, Some(&probe), 0, 2).unwrap().unwrap();
+        assert_eq!(page_again, page);
+        let list = manager.e2e_callflow_page(&session, None, None, 0, 2).unwrap().unwrap();
+        assert_eq!(manager.e2e_callflow_page(&session, None, None, 0, 2).unwrap().unwrap(), list);
+        assert_eq!(plans() - plans_before, 1, "one block plan, then the cache");
+        // Un fragment réécrit hors publication (même contenu, date changée)
+        // invalide aussi le cache.
+        let (directory, shards) = manager.dataset_events_source(CONTINUOUS_DATASET_ID).unwrap();
+        let shard = directory.join(&shards[0].path);
+        let content = fs::read(&shard).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&shard, &content).unwrap();
+        let rewritten = manager.e2e_sessions(None).unwrap();
+        assert_eq!(serde_json::to_string(&rewritten).unwrap(), serde_json::to_string(&first).unwrap());
+        assert_eq!(computations() - before, 2, "recomputed after a shard rewrite");
+        let page_after_rewrite = manager.e2e_callflow_page(&session, None, Some(&probe), 0, 2).unwrap().unwrap();
+        assert_eq!(page_after_rewrite, page);
+        assert_eq!(plans() - plans_before, 2, "block plan recomputed after a shard rewrite");
+        // Nouvelle publication : N3 et N4 rejoignent l'anneau.
+        place(&["N2", "N3", "N4"]);
+        wait_segments(&manager, 3);
+        manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        let second = manager.e2e_sessions(None).unwrap();
+        assert_eq!(computations() - before, 3, "recomputed after the publication");
+        assert_ne!(serde_json::to_string(&second).unwrap(), serde_json::to_string(&first).unwrap(), "the report follows the new generation");
+        assert_eq!(serde_json::to_string(&second).unwrap(), serde_json::to_string(&manager.e2e_sessions_computed(None).unwrap()).unwrap());
+        assert!(second.sessions.iter().any(|session| session.members.len() >= 4), "PDU, PFCP and tunnels joined");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 2.67.55 — la LRU des blocs est bornée en octets : le plus ancien sort,
+    /// un bloc plus grand que la borne n'entre pas, un bloc d'une autre
+    /// génération n'est jamais rendu (et sort).
+    #[test]
+    fn e2e_block_cache_is_bounded_in_bytes_2_67_55() {
+        let block = |events: usize| {
+            Arc::new(E2eCachedBlock {
+                plan: E2eBlockPlan {
+                    paths: vec![PathBuf::from("shard")],
+                    entries: (0..events)
+                        .map(|index| E2eBlockEntry {
+                            key: (String::new(), false, "capture".into(), String::new(), 0, index as u64, (false, 0, format!("evt-{index:016x}"))),
+                            group: None,
+                            plane: 0,
+                            path: 0,
+                            offset: 0,
+                            length: 0,
+                        })
+                        .collect(),
+                    plane: 0,
+                },
+                header: Mutex::new(None),
+                relabel: Mutex::new(None),
+            })
+        };
+        let generation = |seq: u64| E2eGeneration { filter: None, datasets: vec![("dataset".into(), seq, 1, 1, 1, 0, 0)] };
+        let unit = block(10).bytes();
+        let mut cache = E2eBlockCache::new(unit * 2 + unit / 2);
+        let key = |name: &str| (name.to_owned(), "probe".to_owned());
+        cache.put(key("a"), generation(1), block(10));
+        cache.put(key("b"), generation(1), block(10));
+        assert!(cache.get(&key("a"), &generation(1)).is_some(), "a, then b is the oldest");
+        cache.put(key("c"), generation(1), block(10));
+        assert!(cache.get(&key("b"), &generation(1)).is_none(), "oldest evicted");
+        assert!(cache.get(&key("a"), &generation(1)).is_some() && cache.get(&key("c"), &generation(1)).is_some());
+        assert!(cache.used <= cache.budget);
+        cache.put(key("huge"), generation(1), block(100));
+        assert!(cache.get(&key("huge"), &generation(1)).is_none(), "larger than the bound: not kept");
+        assert!(cache.get(&key("a"), &generation(2)).is_none(), "another generation is never served");
+        assert!(cache.get(&key("a"), &generation(1)).is_none(), "and it left the cache");
+        assert!(cache.used <= cache.budget);
+    }
+
     /// 2.67.51 (cœur OIRAN-POLARIS #14 7663457239) — le rapport de bout en
     /// bout calculé sur les seules clés des events, lues en flux, est identique
     /// à celui de 2.67.50 (events complets chargés), sur une vraie publication

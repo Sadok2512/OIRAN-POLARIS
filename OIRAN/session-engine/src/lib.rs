@@ -3035,6 +3035,137 @@ pub fn load_jsonl_slim<R: BufRead>(reader: R) -> Result<Vec<EventRecord>, String
     Ok(events)
 }
 
+/// 0.5.66 (Analyzer 2.67.55, cœur OIRAN-POLARIS #14 7668404875) — lecture
+/// ALLÉGÉE d'une ligne d'event pour les clés de bout en bout
+/// (`correlation_engine::e2e::EventKeyIndex`) : seuls les champs que lisent
+/// `event_keys` / `lte_event_keys` sont tenus (identifiant, capture, point de
+/// capture, interface, protocole, identifiants de session, nom et valeur de
+/// chaque IE, références paquet, sonde) ; les autres champs obligatoires de
+/// `parse_event` sont exigés avec le même type mais non gardés. Les champs
+/// non lus de l'event rendu sont vides. Une ligne que cette lecture refuse
+/// est relue par `load_jsonl` (l'appelant), qui décide comme avant.
+pub fn parse_event_for_keys(line: &str) -> Result<EventRecord, String> {
+    #[derive(Deserialize)]
+    struct Timestamp {
+        #[allow(dead_code)]
+        seconds: i64,
+        #[allow(dead_code)]
+        nanoseconds: u64,
+        #[allow(dead_code)]
+        raw_ticks: u64,
+    }
+    /// Une IE : seuls `name` et `value` sont gardés, tels quels ; une IE qui
+    /// n'est pas un objet n'en garde aucun (`Value::get` rendrait `None`).
+    struct NameValue(serde_json::Map<String, Value>);
+    impl<'de> Deserialize<'de> for NameValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = NameValue;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("an information element")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<NameValue, A::Error> {
+                    let mut kept = serde_json::Map::new();
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if key == "name" || key == "value" {
+                            kept.insert(key.into_owned(), map.next_value::<Value>()?);
+                        } else {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(NameValue(kept))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<NameValue, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(NameValue(serde_json::Map::new()))
+                }
+                fn visit_str<E>(self, _: &str) -> Result<NameValue, E> { Ok(NameValue(serde_json::Map::new())) }
+                fn visit_bool<E>(self, _: bool) -> Result<NameValue, E> { Ok(NameValue(serde_json::Map::new())) }
+                fn visit_i64<E>(self, _: i64) -> Result<NameValue, E> { Ok(NameValue(serde_json::Map::new())) }
+                fn visit_u64<E>(self, _: u64) -> Result<NameValue, E> { Ok(NameValue(serde_json::Map::new())) }
+                fn visit_f64<E>(self, _: f64) -> Result<NameValue, E> { Ok(NameValue(serde_json::Map::new())) }
+                fn visit_unit<E>(self) -> Result<NameValue, E> { Ok(NameValue(serde_json::Map::new())) }
+            }
+            deserializer.deserialize_any(Visitor)
+        }
+    }
+    #[derive(Deserialize)]
+    struct KeyFields {
+        event_id: String,
+        capture_id: String,
+        capture_point_id: String,
+        interface: String,
+        protocol: String,
+        #[allow(dead_code)]
+        message_name: String,
+        #[allow(dead_code)]
+        direction: String,
+        #[allow(dead_code)]
+        decoding_status: String,
+        #[allow(dead_code)]
+        decoder_name: String,
+        #[allow(dead_code)]
+        decoder_version: String,
+        #[allow(dead_code)]
+        raw_payload_reference: String,
+        #[allow(dead_code)]
+        timestamp: Timestamp,
+        #[allow(dead_code)]
+        source_endpoint: serde::de::IgnoredAny,
+        #[allow(dead_code)]
+        destination_endpoint: serde::de::IgnoredAny,
+        #[serde(default)]
+        session_identifiers: Option<Vec<Value>>,
+        #[serde(default)]
+        information_elements: Option<Vec<NameValue>>,
+        packet_references: Vec<PacketRef>,
+        #[serde(default)]
+        probe_id: Option<Value>,
+    }
+    let fields: KeyFields = serde_json::from_str(line).map_err(|error| error.to_string())?;
+    let identifiers = fields
+        .session_identifiers
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|x| Some((x.get("name")?.as_str()?.to_owned(), x.get("value")?.as_str()?.to_owned())))
+        .collect();
+    Ok(EventRecord {
+        event_id: fields.event_id,
+        stable_event_key: String::new(),
+        parent_event_id: None,
+        capture_id: fields.capture_id,
+        capture_point_id: fields.capture_point_id,
+        timestamp: String::new(),
+        timestamp_ns: 0,
+        raw_ticks: 0,
+        interface: fields.interface,
+        protocol: fields.protocol,
+        message_name: String::new(),
+        source_address: String::new(),
+        destination_address: String::new(),
+        source_participant: String::new(),
+        destination_participant: String::new(),
+        direction: String::new(),
+        identifiers,
+        information_elements: match fields.information_elements {
+            Some(items) => Value::Array(items.into_iter().map(|item| Value::Object(item.0)).collect()),
+            None => Value::Array(Vec::new()),
+        },
+        decoding_status: String::new(),
+        decoder_name: String::new(),
+        decoder_version: String::new(),
+        raw_payload_reference: String::new(),
+        packet_references: fields.packet_references,
+        errors: Vec::new(),
+        source_json: Value::Null,
+        probe_id: fields.probe_id.as_ref().and_then(Value::as_str).map(str::to_owned),
+        probe_type: None,
+        physical_link: None,
+        timestamp_source: None,
+    })
+}
+
 /// 0.5.65 (Analyzer 2.67.49) — public : relecture d'un event complet par position.
 pub fn parse_event(v: Value) -> Result<EventRecord, String> {
     // 2.21.148 / session-engine 0.5.28 — les deux sous-arbres les plus
