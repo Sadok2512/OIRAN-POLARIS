@@ -330,12 +330,15 @@ pub(crate) fn served_event_tree(
 ) -> std::borrow::Cow<'_, Value> {
     // 2.38.8 (audit CLAUDE1 OIRAN-POLARIS #13 7413853596) — la copie n'a lieu
     // que si l'arbre porte au moins une IE qu'un correctif relit.
+    // 2.67.54 (cœur OIRAN-POLARIS #14 7666147065, option A) — l'arbre est
+    // tenu compact : il est relu (copie possédée) à chaque lecture, corrigé
+    // seulement si son décodeur et ses IE l'exigent (même règle qu'avant).
+    let mut tree = event.decoded_ie_tree.value();
     if !needs_legacy_patch(&event.decoder_name, &event.decoder_version)
-        || !tree_has_reread_target(&event.decoder_name, &event.decoded_ie_tree)
+        || !tree_has_reread_target(&event.decoder_name, &tree)
     {
-        return std::borrow::Cow::Borrowed(&event.decoded_ie_tree);
+        return std::borrow::Cow::Owned(tree);
     }
-    let mut tree = event.decoded_ie_tree.clone();
     patch_legacy_trees(
         Some(event.decoder_name.as_str()),
         Some(event.decoder_version.as_str()),
@@ -348,7 +351,7 @@ pub(crate) fn served_event_tree(
 /// niveau que `patch_legacy_trees` relit ? Balayage sans allocation, avec les
 /// mêmes critères que les correctifs : AMBR NGAP (id 110 ou 130, sans
 /// `fields`) ; S1AP `Cause`, `RRC-Establishment-Cause`, `RelativeMMECapacity`.
-fn tree_has_reread_target(decoder_name: &str, tree: &Value) -> bool {
+pub(crate) fn tree_has_reread_target(decoder_name: &str, tree: &Value) -> bool {
     let Some(items) = tree.as_array() else {
         return false;
     };

@@ -288,7 +288,7 @@ fn signalling_attributes(
             out.push(("cause", text));
         }
     }
-    for item in event.decoded_ie_tree.as_array().into_iter().flatten() {
+    for item in event.decoded_ie_tree.value().as_array().cloned().unwrap_or_default() {
         let Some(text) = item.get("value").and_then(Value::as_str) else {
             continue;
         };
@@ -312,7 +312,7 @@ const EVENT_DIMENSIONS: &str = "_event_dimensions";
 
 fn event_cell(event: &callflow_schema::CallFlowEvent) -> Option<String> {
     let mut cells = BTreeSet::new();
-    for ie in event.decoded_ie_tree.as_array().into_iter().flatten() {
+    for ie in event.decoded_ie_tree.value().as_array().cloned().unwrap_or_default() {
         if ie["name"] != "UserLocationInformation" {
             continue;
         }

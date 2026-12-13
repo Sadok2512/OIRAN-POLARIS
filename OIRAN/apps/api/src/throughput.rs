@@ -474,7 +474,8 @@ pub(crate) fn resolve_session_id_for_event(
     // `source=session_identifiers` (voir `callflow-schema::decoded_tree_with_identifiers`).
     for (session_id, flow) in state.inner.flows.iter() {
         for cf_event in flow.events.iter() {
-            let Some(tree) = cf_event.decoded_ie_tree.as_array() else {
+            let tree_value = cf_event.decoded_ie_tree.value();
+            let Some(tree) = tree_value.as_array() else {
                 continue;
             };
             for node in tree {

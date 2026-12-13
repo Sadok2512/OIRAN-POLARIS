@@ -2057,7 +2057,7 @@ mod tests {
             source_participant: "gNB".into(),
             destination_participant: "AMF".into(),
             direction: "RAN_TO_CORE".into(),
-            decoded_ie_tree,
+            decoded_ie_tree: decoded_ie_tree.into(),
             decoding_status: "DECODED".into(),
             semantic_status: "NORMAL".into(),
             association: Association::Session,

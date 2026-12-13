@@ -688,15 +688,15 @@ impl ProcedureLedger {
 /// 0 et sortent de tous les dénominateurs de TRP-002 à TRP-011.
 fn transport_record(event: &CallFlowEvent, at: i128) -> Option<TransportRecord> {
     let number =
-        |name: &str| ie_value(event, name).and_then(|value| value.trim().parse::<i128>().ok());
+        |name: &str| ie_value(event, name).as_deref().and_then(|value| value.trim().parse::<i128>().ok());
     let count = |name: &str| {
         number(name)
             .and_then(|value| u64::try_from(value).ok())
             .unwrap_or(0)
     };
-    let tcp = ie_value(event, "tcp_rst").is_some();
-    let dns = ie_value(event, "dns_queries").is_some();
-    let protocol = match (ie_value(event, "l4"), ie_value(event, "server_port")) {
+    let tcp = ie_value(event, "tcp_rst").as_deref().is_some();
+    let dns = ie_value(event, "dns_queries").as_deref().is_some();
+    let protocol = match (ie_value(event, "l4").as_deref(), ie_value(event, "server_port").as_deref()) {
         (Some("tcp"), _) => Some(FlowProtocol::Tcp),
         (Some("udp"), Some("443")) => Some(FlowProtocol::Quic),
         (Some("udp"), _) => Some(FlowProtocol::Udp),
@@ -717,9 +717,9 @@ fn transport_record(event: &CallFlowEvent, at: i128) -> Option<TransportRecord> 
         active_ns,
         app: protocol.map(|_| {
             AppClass::of(
-                ie_value(event, "app_category"),
-                ie_value(event, "app_category_source"),
-                ie_value(event, "traffic_category"),
+                ie_value(event, "app_category").as_deref(),
+                ie_value(event, "app_category_source").as_deref(),
+                ie_value(event, "traffic_category").as_deref(),
             )
         }),
         at_ns: at,
@@ -738,8 +738,8 @@ fn transport_record(event: &CallFlowEvent, at: i128) -> Option<TransportRecord> 
         dns_ok: count("dns_ok"),
         dns_answered: count("dns_answered"),
         dns_response_time_ns: number("dns_response_time_ns").unwrap_or(0),
-        method: ie_value(event, "classification_method").and_then(FlowMethod::parse),
-        confidence: ie_value(event, "classification_confidence").and_then(FlowConfidence::parse),
+        method: ie_value(event, "classification_method").as_deref().and_then(FlowMethod::parse),
+        confidence: ie_value(event, "classification_confidence").as_deref().and_then(FlowConfidence::parse),
         technology: None,
     })
 }
@@ -767,14 +767,19 @@ fn has_part(event: &CallFlowEvent, name: &str) -> bool {
     event.message_name.split(" · ").any(|part| part == name)
 }
 
-fn tree_items(event: &CallFlowEvent) -> impl Iterator<Item = &Value> {
-    event.decoded_ie_tree.as_array().into_iter().flatten()
+/// 2.67.54 — les IE de premier niveau de l'arbre (relu par l'accesseur de
+/// l'arbre compact) ; vide si l'arbre n'est pas une liste.
+fn tree_items(event: &CallFlowEvent) -> std::vec::IntoIter<Value> {
+    match event.decoded_ie_tree.value() {
+        Value::Array(items) => items.into_iter(),
+        _ => Vec::new().into_iter(),
+    }
 }
 
-fn ie_value<'a>(event: &'a CallFlowEvent, name: &str) -> Option<&'a str> {
+fn ie_value(event: &CallFlowEvent, name: &str) -> Option<String> {
     tree_items(event)
         .find(|ie| ie["name"] == name)
-        .and_then(|ie| ie["value"].as_str())
+        .and_then(|ie| ie["value"].as_str().map(str::to_owned))
 }
 
 fn has_ie_id(event: &CallFlowEvent, id: u64) -> bool {
@@ -855,7 +860,9 @@ fn is_eps_service_reject(event: &CallFlowEvent) -> bool {
 fn ims_erab_count(event: &CallFlowEvent, ie_id: u64) -> u64 {
     tree_items(event)
         .filter(|ie| ie["id"].as_u64() == Some(ie_id))
-        .filter_map(|ie| ie["value"].as_str())
+        .filter_map(|ie| ie["value"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>()
+        .iter()
         .flat_map(|value| value.split(';'))
         .filter(|item| {
             item.split(',')
@@ -866,7 +873,7 @@ fn ims_erab_count(event: &CallFlowEvent, ie_id: u64) -> u64 {
 
 /// 2.46.0 — l'issue d'une réponse GTPv2-C (`cause_value=<n>`).
 fn gtpv2_outcome(event: &CallFlowEvent) -> Outcome {
-    let cause = ie_value(event, "Cause")
+    let cause = ie_value(event, "Cause").as_deref()
         .and_then(|value| value.trim().strip_prefix("cause_value="))
         .and_then(|value| value.parse::<u16>().ok());
     match cause {
@@ -880,7 +887,7 @@ fn gtpv2_outcome(event: &CallFlowEvent) -> Outcome {
 /// Q.850 de l'IE `Reason` (`decoder-sip` 0.3.2) dans la table, sinon aucune ;
 /// sans `Reason`, normale.
 fn bye_class(event: &CallFlowEvent) -> Option<crate::release_class::ReleaseClass> {
-    match ie_value(event, "Reason") {
+    match ie_value(event, "Reason").as_deref() {
         None => Some(crate::release_class::ReleaseClass::Normal),
         Some(value) => value
             .split(',')
@@ -965,14 +972,14 @@ fn registration_is_initial(event: &CallFlowEvent) -> bool {
             _ => false,
         }
     }
-    walk(&event.decoded_ie_tree)
+    walk(&event.decoded_ie_tree.value())
 }
 
 /// 2.44.0 — l'issue d'une réponse PFCP : cause 1 à 63 acceptée (TS 29.244
 /// §8.2.1, Table 8.2.1-1), 64 et plus refusée ; sans cause lisible, la
 /// tentative reste en attente (hors dénominateur).
 fn pfcp_outcome(event: &CallFlowEvent) -> Outcome {
-    let cause = ie_value(event, "Cause")
+    let cause = ie_value(event, "Cause").as_deref()
         .map(str::trim)
         .map(|value| value.strip_prefix("cause=").unwrap_or(value))
         .and_then(|value| value.parse::<u16>().ok());
@@ -987,7 +994,7 @@ fn pfcp_outcome(event: &CallFlowEvent) -> Outcome {
 fn sip_transaction(event: &CallFlowEvent) -> Option<(String, String, String)> {
     let cseq = ie_value(event, "CSeq")?;
     let (number, method) = cseq.trim().split_once(' ')?;
-    let call_id = ie_value(event, "sip_call_id").unwrap_or("").to_owned();
+    let call_id = ie_value(event, "sip_call_id").as_deref().unwrap_or("").to_owned();
     Some((call_id, number.to_owned(), method.trim().to_owned()))
 }
 
@@ -1793,9 +1800,9 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                 if has_part(event, "SecondaryRATDataUsageReport") && first_time(event, "secondary-rat") {
                     let value = tree_items(event)
                         .find(|ie| ie["id"].as_u64() == Some(142))
-                        .and_then(|ie| ie["value"].as_str())
-                        .unwrap_or("");
-                    for (rat, ul_octets, dl_octets) in secondary_rat_items(value) {
+                        .and_then(|ie| ie["value"].as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    for (rat, ul_octets, dl_octets) in secondary_rat_items(&value) {
                         ledger.ngap_quality.push(NgapQualityRecord {
                             at_ns: at,
                             kind: NgapQualityKind::SecondaryRat,
@@ -1808,7 +1815,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             }
             // NR-011 : repli EPS demandé par le gNB (Cause de premier niveau).
             if nr
-                && ie_value(event, "Cause") == Some(EPS_FALLBACK_CAUSE)
+                && ie_value(event, "Cause").as_deref() == Some(EPS_FALLBACK_CAUSE)
                 && first_time(event, "eps-fallback")
             {
                 ledger.eps_fallbacks.push(at);
@@ -1885,7 +1892,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
                         ledger.attempts[attempt].ended_ns = Some(at);
                         ledger.attempts[attempt].end_class = class;
                         if let Some(class) = class {
-                            let cause = ie_value(event, "Reason").unwrap_or("BYE").to_owned();
+                            let cause = ie_value(event, "Reason").as_deref().unwrap_or("BYE").to_owned();
                             ledger.releases.push(voice_end(at, class, cause));
                         }
                     }

@@ -5967,8 +5967,8 @@ async fn stop_capture(
 /// `ie_tree` (pas de second analyseur).
 fn last_nr_cell_id(events: &[callflow_schema::CallFlowEvent]) -> Option<String> {
     events.iter().rev().find_map(|event| {
-        event
-            .decoded_ie_tree
+        let tree = event.decoded_ie_tree.value();
+        tree
             .as_array()?
             .iter()
             .rev()
@@ -6020,9 +6020,9 @@ pub(crate) fn session_traffic(events: &[callflow_schema::CallFlowEvent]) -> Opti
         if event.protocol != "N6-FLOW" {
             continue;
         }
+        let tree = event.decoded_ie_tree.value();
         let field = |name: &str| {
-            event
-                .decoded_ie_tree
+            tree
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -6167,8 +6167,8 @@ fn add_session_xdr(summary: &mut Value, events: &[callflow_schema::CallFlowEvent
 /// vue (même découpage que `last_nr_cell_id`).
 fn last_uli_field(events: &[callflow_schema::CallFlowEvent], key: &str) -> Option<String> {
     events.iter().rev().find_map(|event| {
-        event
-            .decoded_ie_tree
+        let tree = event.decoded_ie_tree.value();
+        tree
             .as_array()?
             .iter()
             .rev()
@@ -6189,8 +6189,8 @@ fn last_uli_field(events: &[callflow_schema::CallFlowEvent], key: &str) -> Optio
 /// 2.38.0 — la dernière valeur non vide d'une IE de nom donné.
 fn last_ie_value(events: &[callflow_schema::CallFlowEvent], names: &[&str]) -> Option<String> {
     events.iter().rev().find_map(|event| {
-        event
-            .decoded_ie_tree
+        let tree = event.decoded_ie_tree.value();
+        tree
             .as_array()?
             .iter()
             .rev()
@@ -6239,10 +6239,9 @@ fn named_ie_fields(
 ) -> Vec<Vec<(String, String)>> {
     events
         .iter()
-        .flat_map(|event| event.decoded_ie_tree.as_array().into_iter().flatten())
+        .flat_map(|event| event.decoded_ie_tree.value().as_array().cloned().unwrap_or_default())
         .filter(|ie| ie["name"].as_str().is_some_and(|name| names.contains(&name)))
-        .filter_map(|ie| ie["value"].as_str())
-        .filter_map(ie_tree::parse_fields)
+        .filter_map(|ie| ie["value"].as_str().and_then(ie_tree::parse_fields))
         .map(|fields| {
             fields
                 .iter()
@@ -6289,9 +6288,8 @@ fn last_matching_field(
     events
         .iter()
         .rev()
-        .flat_map(|event| event.decoded_ie_tree.as_array().into_iter().flatten().rev())
-        .filter_map(|ie| ie["value"].as_str())
-        .filter_map(ie_tree::parse_fields)
+        .flat_map(|event| event.decoded_ie_tree.value().as_array().cloned().unwrap_or_default().into_iter().rev())
+        .filter_map(|ie| ie["value"].as_str().and_then(ie_tree::parse_fields))
         .find_map(|fields| {
             fields.iter().rev().find_map(|field| {
                 let name = field["name"].as_str()?;
@@ -10350,7 +10348,7 @@ fn sessions_filter_blocking(
                         event.message_name.to_ascii_lowercase().contains(needle)
                             || event
                                 .decoded_ie_tree
-                                .to_string()
+                                .as_json()
                                 .to_ascii_lowercase()
                                 .contains(needle)
                     });
@@ -10362,7 +10360,7 @@ fn sessions_filter_blocking(
                 // decoded_ie_tree, même sémantique que live_trace).
                 if let Some(pseudo) = search_pseudonym.as_ref().filter(|_| !search_decided_by_index) {
                     let hit = events_ref.iter().any(|event| {
-                        event.decoded_ie_tree.to_string().contains(pseudo)
+                        event.decoded_ie_tree.as_json().to_string().contains(pseudo)
                     });
                     if !hit {
                         continue;
@@ -11834,10 +11832,19 @@ impl SessionOwner {
         // des jeux de référence et LTE : servies sous leur pseudonyme.
         let key = state.inner.capture_manager.pseudonym_key();
         // 2.67.26 (lot 3c-1) — MEI et MSISDN publiés sous `subscriber_pseudonym`.
-        let equipment_and_number = callflow_schema::equipment_and_number_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree));
+        // 2.67.54 — jetons accumulés event par event (unions), arbre compact.
+        let mut equipment_and_number = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for event in &flow.events {
+            let (equipment, number, other) = callflow_schema::equipment_and_number_tokens(std::iter::once(&event.decoded_ie_tree.value()));
+            equipment_and_number.0.extend(equipment);
+            equipment_and_number.1.extend(number);
+            equipment_and_number.2.extend(other);
+        }
         for event in &mut flow.events {
-            event_schema::mask_clear_ue_addresses(&mut event.decoded_ie_tree, key.as_ref());
-            callflow_schema::relabel_equipment_and_number(&mut event.decoded_ie_tree, &equipment_and_number);
+            event.decoded_ie_tree.modify(|tree| {
+                event_schema::mask_clear_ue_addresses(tree, key.as_ref());
+                callflow_schema::relabel_equipment_and_number(tree, &equipment_and_number);
+            });
         }
         Some(flow)
     }
@@ -12287,7 +12294,7 @@ fn tshark_identities(
 ) -> Result<Vec<IdentityObservation>, String> {
     let mut by_file = BTreeMap::<PathBuf, BTreeMap<u64, PacketIdentityEvidence>>::new();
     for event in identity_events(flow) {
-        let pseudonym = decoded_pseudonym(&event.decoded_ie_tree);
+        let pseudonym = decoded_pseudonym(&event.decoded_ie_tree.value());
         for reference in &event.packet_references {
             let source = resolve_source_path(state, &reference.source_file);
             if !source.is_file() {
@@ -13345,7 +13352,8 @@ fn sbi_identity_from_events(
         .iter()
         .filter(|event| event.protocol.to_ascii_uppercase().starts_with("SBI"))
         .find_map(|event| {
-            let items = event.decoded_ie_tree.as_array()?;
+            let tree = event.decoded_ie_tree.value();
+            let items = tree.as_array()?;
             let value = items.iter().find_map(|item| {
                 (item["name"] == name)
                     .then(|| item["value"].as_str().map(str::to_owned))
@@ -13441,7 +13449,8 @@ fn identity_bundle(
             .iter()
             .filter(|event| event.protocol.to_ascii_uppercase().starts_with("SBI"))
             .find_map(|event| {
-                let items = event.decoded_ie_tree.as_array()?;
+                let tree = event.decoded_ie_tree.value();
+                let items = tree.as_array()?;
                 let value = items.iter().find_map(|item| {
                     (item["name"] == name)
                         .then(|| item["value"].as_str().map(str::to_owned))
@@ -20988,6 +20997,7 @@ mod tests {
             let event = flow.events.first_mut().unwrap();
             let mut tree = event
                 .decoded_ie_tree
+                .value()
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
@@ -20997,7 +21007,7 @@ mod tests {
             tree.push(
                 json!({"name": "amf_ue_ngap_id", "value": "2", "source": "session_identifiers"}),
             );
-            event.decoded_ie_tree = Value::Array(tree);
+            event.decoded_ie_tree = (Value::Array(tree)).into();
             event.event_id.clone()
         };
         let flat = |tree: &Value| {
@@ -21120,7 +21130,7 @@ mod tests {
             child.event_id = format!("{}-nas", parent.event_id);
             child.protocol = "NAS-5GMM".into();
             child.message_name = "Registration Request".into();
-            child.decoded_ie_tree = json!([{"name": "5GS registration type", "value": "initial"}]);
+            child.decoded_ie_tree = (json!([{"name": "5GS registration type", "value": "initial"}])).into();
             flow.events.push(child.clone());
             inner.flow_paths.remove("5g-UE-A-pdu-1");
             inner
@@ -28037,7 +28047,7 @@ mod tests {
         let mut sessions_by_token: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for flow in flows.values() {
             for event in &flow.events {
-                let text = event.decoded_ie_tree.to_string().to_ascii_lowercase();
+                let text = event.decoded_ie_tree.as_json().to_string().to_ascii_lowercase();
                 let mut at = 0;
                 while let Some(found) = text[at..].find("psn-") {
                     let start = at + found;
@@ -29896,10 +29906,10 @@ mod tests {
             event.interface = "N2".into();
             event.protocol = "NGAP".into();
             event.message_name = "GuardMessageA1".into();
-            event.decoded_ie_tree = json!([
+            event.decoded_ie_tree = (json!([
                 {"name": "NeutralLeaf", "value": address, "status": "DECODED"},
                 {"name": "NeutralCount", "value": "7", "status": "DECODED"},
-            ]);
+            ])).into();
             flow.events.push(event);
             session_id.clone()
         };
@@ -36459,7 +36469,7 @@ mod tests {
             event.timestamp_ns = at_ns.to_string();
             event.semantic_status = status.into();
             event.procedure_group = group.into();
-            event.decoded_ie_tree = tree;
+            event.decoded_ie_tree = (tree).into();
             event
         };
         let uli = "plmn=001-01,nr_cell_id=0x000000010,tai_plmn=001-01,tac=0x0000c8";
@@ -36555,13 +36565,13 @@ mod tests {
         assert_eq!(last_nr_cell_id(&events).as_deref(), Some("0x000000010"));
         // Une seconde cellule, plus récente : elle gagne.
         let mut later = events.last().unwrap().clone();
-        later.decoded_ie_tree = json!([{"name": "UserLocationInformation",
-            "value": "plmn=001-01,nr_cell_id=0x000000020,tai_plmn=001-01,tac=0x0000c8"}]);
+        later.decoded_ie_tree = (json!([{"name": "UserLocationInformation",
+            "value": "plmn=001-01,nr_cell_id=0x000000020,tai_plmn=001-01,tac=0x0000c8"}])).into();
         events.push(later);
         assert_eq!(last_nr_cell_id(&events).as_deref(), Some("0x000000020"));
         // Aucune ULI : aucune cellule.
         for event in events.iter_mut() {
-            event.decoded_ie_tree = json!([]);
+            event.decoded_ie_tree = (json!([])).into();
         }
         assert_eq!(last_nr_cell_id(&events), None);
     }
@@ -36577,7 +36587,7 @@ mod tests {
         assert_eq!(summary["cell_scope"], "last_seen");
         let mut bare = flow;
         for event in bare.events.iter_mut() {
-            event.decoded_ie_tree = json!([]);
+            event.decoded_ie_tree = (json!([])).into();
         }
         let summary = session_summary(&fixture, &bare);
         assert!(summary.get("cell").is_none());
@@ -36600,7 +36610,7 @@ mod tests {
         let mut event = template.clone();
         event.protocol = protocol.into();
         event.message_name = message.into();
-        event.decoded_ie_tree = ies;
+        event.decoded_ie_tree = (ies).into();
         event
     }
 
@@ -36700,7 +36710,7 @@ mod tests {
         let mut bare = json!({});
         let mut empty = flow.events.clone();
         for event in empty.iter_mut() {
-            event.decoded_ie_tree = json!([]);
+            event.decoded_ie_tree = (json!([])).into();
             event.protocol = "PFCP".into();
             event.message_name = "PFCP Heartbeat".into();
         }
@@ -38299,7 +38309,7 @@ mod tests {
             for event in flow.events.iter().filter(|event| event.protocol == "NGAP") {
                 *names.entry(event.message_name.clone()).or_default() += 1;
                 if event.message_name == "SecondaryRATDataUsageReport" {
-                    volumes.push(event.decoded_ie_tree.to_string());
+                    volumes.push(event.decoded_ie_tree.as_json().to_string());
                 }
             }
         }
@@ -38399,10 +38409,10 @@ mod tests {
             let x2: Vec<_> = flow.events.iter().filter(|event| event.protocol == "X2AP").collect();
             for event in &x2 {
                 assert_ne!(event.message_name, "UnknownX2APProcedure");
-                let tree = event.decoded_ie_tree.to_string();
+                let tree = event.decoded_ie_tree.as_json().to_string();
                 if event.message_name == "HandoverRequest" {
                     // KeNB* : l'IE 14, si elle est publiée, l'est retenue.
-                    if let Some(context) = event.decoded_ie_tree.as_array().unwrap().iter().find(|ie| ie["id"] == 14) {
+                    if let Some(context) = event.decoded_ie_tree.value().as_array().unwrap().iter().find(|ie| ie["id"] == 14).cloned() {
                         assert_eq!(context["value"], event_schema::KEY_MATERIAL_WITHHELD_IE_VALUE, "{tree}");
                         assert!(context["raw_sha256"].is_null(), "{tree}");
                     }
@@ -38459,7 +38469,7 @@ mod tests {
             let x2: Vec<_> = flow.events.iter().filter(|event| event.protocol == "X2AP").collect();
             for event in &x2 {
                 assert_ne!(event.message_name, "UnknownX2APProcedure");
-                if let Some(key) = event.decoded_ie_tree.as_array().unwrap().iter().find(|ie| ie["id"] == 203) {
+                if let Some(key) = event.decoded_ie_tree.value().as_array().unwrap().iter().find(|ie| ie["id"] == 203).cloned() {
                     assert_eq!(key["value"], event_schema::KEY_MATERIAL_WITHHELD_IE_VALUE, "{key}");
                     assert!(key["raw_sha256"].is_null(), "{key}");
                 }
@@ -38736,7 +38746,7 @@ mod tests {
             let xn: Vec<_> = flow.events.iter().filter(|event| event.protocol == "XnAP").collect();
             for event in &xn {
                 assert_ne!(event.message_name, "UnknownXnAPProcedure");
-                if let Some(context) = event.decoded_ie_tree.as_array().unwrap().iter().find(|ie| ie["id"] == 83) {
+                if let Some(context) = event.decoded_ie_tree.value().as_array().unwrap().iter().find(|ie| ie["id"] == 83).cloned() {
                     assert_eq!(context["value"], event_schema::KEY_MATERIAL_WITHHELD_IE_VALUE, "{context}");
                     assert!(context["raw_sha256"].is_null(), "{context}");
                 }
@@ -39923,7 +39933,7 @@ mod tests {
                 assert_eq!(cause["label"], expected);
             }
         }
-        let tree = ie_tree::structured_tree(&release.decoded_ie_tree);
+        let tree = ie_tree::structured_tree(&release.decoded_ie_tree.value());
         let cause = tree.as_array().unwrap().iter().find(|item| item["name"] == "Cause").unwrap();
         assert_eq!(cause["value"], value, "IE value unchanged");
         assert_eq!(cause["label"], expected);

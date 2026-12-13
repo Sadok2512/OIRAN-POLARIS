@@ -606,8 +606,8 @@ impl SessionFilterIndex {
             for cause in causes {
                 entry.causes.insert(cause);
             }
-            collect_pseudonyms(&event.decoded_ie_tree, &mut entry.pseudonyms);
-            collect_pseudonym_tokens(&event.decoded_ie_tree, &mut entry.pseudonym_tokens);
+            collect_pseudonyms(&event.decoded_ie_tree.value(), &mut entry.pseudonyms);
+            collect_pseudonym_tokens(&event.decoded_ie_tree.value(), &mut entry.pseudonym_tokens);
         }
         // 2.58.0-r2, revu en 2.58.1-r2 (CLAUDE1 #14 7455022239 §2) — index
         // borné : une session hors borne garde ses lignes les plus récentes
@@ -965,7 +965,7 @@ pub(crate) fn extract_event_causes(
     extract_causes_with(
         event.interface.as_str(),
         event.protocol.as_str(),
-        &event.decoded_ie_tree,
+        &event.decoded_ie_tree.value(),
         event.semantic_status.as_str(),
         Some((event.decoder_name.as_str(), event.decoder_version.as_str())),
     )
@@ -1342,7 +1342,7 @@ mod tests {
             source_participant: "gNB".into(),
             destination_participant: "AMF".into(),
             direction: "RAN_TO_CORE".into(),
-            decoded_ie_tree: ies,
+            decoded_ie_tree: (ies).into(),
             decoding_status: "DECODED".into(),
             semantic_status: semantic_status.into(),
             association: Association::Session,
@@ -2170,7 +2170,7 @@ mod tests {
             assert_eq!(clean.step, None, "{protocol}");
         }
         event.decoder_version = "0.3.3".into();
-        event.decoded_ie_tree = serde_json::json!([{"id": 2, "name": "Cause", "value": "cause_category=transport,cause_aper=0x1004"}]);
+        event.decoded_ie_tree = (serde_json::json!([{"id": 2, "name": "Cause", "value": "cause_category=transport,cause_aper=0x1004"}])).into();
         assert_eq!(
             super::session_failure(std::slice::from_ref(&event))
                 .causes
@@ -2377,9 +2377,9 @@ mod tests {
         s1ap.decoder_version = "0.3.2".into();
         let mut recent = s1ap.clone();
         recent.decoder_version = "0.3.3".into();
-        recent.decoded_ie_tree = serde_json::json!([
+        recent.decoded_ie_tree = (serde_json::json!([
             {"id": 2, "name": "Cause", "value": "cause_category=nas,cause_aper=0x22"}
-        ]);
+        ])).into();
         for item in [&ngap, &s1ap, &recent] {
             let oracle = super::extract_causes(
                 item.interface.as_str(),
@@ -2415,18 +2415,28 @@ mod tests {
         );
         plain.decoder_name = "decoder-ngap".into();
         plain.decoder_version = "0.6.0".into();
-        assert!(matches!(crate::ie_tree::served_event_tree(&plain), std::borrow::Cow::Borrowed(_)));
+        // 2.67.54 (option A) — l'arbre compact est relu à chaque lecture : la
+        // garde porte désormais sur le contenu (inchangé sans IE à relire,
+        // corrigé sinon), plus sur l'absence de copie.
+        let rereads = |event: &callflow_schema::CallFlowEvent| {
+            crate::ie_tree::needs_legacy_patch(&event.decoder_name, &event.decoder_version)
+                && crate::ie_tree::tree_has_reread_target(&event.decoder_name, &event.decoded_ie_tree.value())
+        };
+        assert!(!rereads(&plain));
+        assert_eq!(*crate::ie_tree::served_event_tree(&plain), plain.decoded_ie_tree.value());
         let mut s1ap = plain.clone();
         s1ap.decoder_name = "decoder-s1ap".into();
         s1ap.decoder_version = "0.3.2".into();
-        s1ap.decoded_ie_tree = serde_json::json!([{"id": 8, "name": "ENB-UE-S1AP-ID", "value": "enb_ue_s1ap_id=1"}]);
-        assert!(matches!(crate::ie_tree::served_event_tree(&s1ap), std::borrow::Cow::Borrowed(_)));
+        s1ap.decoded_ie_tree = (serde_json::json!([{"id": 8, "name": "ENB-UE-S1AP-ID", "value": "enb_ue_s1ap_id=1"}])).into();
+        assert!(!rereads(&s1ap));
+        assert_eq!(*crate::ie_tree::served_event_tree(&s1ap), s1ap.decoded_ie_tree.value());
         let mut ambr = plain.clone();
-        ambr.decoded_ie_tree = serde_json::json!([{"id": 110, "name": "UEAggregateMaximumBitRate", "length": 6, "value": "ue_ambr_dl=1,ue_ambr_ul=2"}]);
-        assert!(matches!(crate::ie_tree::served_event_tree(&ambr), std::borrow::Cow::Owned(_)));
+        ambr.decoded_ie_tree = (serde_json::json!([{"id": 110, "name": "UEAggregateMaximumBitRate", "length": 6, "value": "ue_ambr_dl=1,ue_ambr_ul=2"}])).into();
+        assert!(rereads(&ambr), "legacy AMBR re-read");
         let mut cause = s1ap.clone();
-        cause.decoded_ie_tree = serde_json::json!([{"id": 2, "name": "Cause", "value": "cause_category=radio_network,cause_aper=0x1004"}]);
-        assert!(matches!(crate::ie_tree::served_event_tree(&cause), std::borrow::Cow::Owned(_)));
+        cause.decoded_ie_tree = (serde_json::json!([{"id": 2, "name": "Cause", "value": "cause_category=radio_network,cause_aper=0x1004"}])).into();
+        assert!(rereads(&cause), "legacy S1AP cause re-read");
+        assert_ne!(*crate::ie_tree::served_event_tree(&cause), cause.decoded_ie_tree.value(), "legacy S1AP cause patched");
     }
 
     /// 2.39.0 (cœur OIRAN-POLARIS #13 7414599129 §2) — la ligne de session sert

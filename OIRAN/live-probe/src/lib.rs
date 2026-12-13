@@ -3218,19 +3218,19 @@ impl CaptureManager {
         // 2.21.154 — l'IMEISV masqué est servi sous son nom d'équipement,
         // pas sous `subscriber_pseudonym` (correction à la lecture) : jetons
         // relevés par la publication, plus ceux d'une IE 34 encore présente.
-        let (mut tokens, mut temporary) = self.equipment_and_temporary_tokens(dataset_id);
-        tokens.extend(callflow_schema::masked_imeisv_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree)));
-        temporary.extend(callflow_schema::s_tmsi_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree)));
         // 2.67.26 (lot 3c-1) — MEI et MSISDN publiés sous `subscriber_pseudonym`.
-        let equipment_and_number = callflow_schema::equipment_and_number_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree));
+        // 2.21.155 — la 5G-S-TMSI sous son nom d'identité temporaire.
+        // 2.67.25 (lot 3a.1) — adresse d'UE publiée en clair avant 2.67.23 :
+        // servie sous son pseudonyme (fichier inchangé).
+        // 0.9.26 (Analyzer 2.67.54) — mêmes jetons (unions accumulées event par
+        // event) et même application, dans le même ordre, par `IdentityRelabel`
+        // sur l'arbre compact.
+        let mut relabel = self.identity_relabel(dataset_id);
+        for event in &flow.events {
+            relabel.collect(&event.decoded_ie_tree.value());
+        }
         for event in &mut flow.events {
-            callflow_schema::relabel_equipment_and_number(&mut event.decoded_ie_tree, &equipment_and_number);
-            callflow_schema::relabel_masked_imeisv(&mut event.decoded_ie_tree, &tokens);
-            // 2.21.155 — la 5G-S-TMSI sous son nom d'identité temporaire.
-            callflow_schema::relabel_subscriber_tokens(&mut event.decoded_ie_tree, &temporary, callflow_schema::S_TMSI_PSEUDONYM);
-            // 2.67.25 (lot 3a.1) — adresse d'UE publiée en clair avant
-            // 2.67.23 : servie sous son pseudonyme (fichier inchangé).
-            event_schema::mask_clear_ue_addresses(&mut event.decoded_ie_tree, &self.pseudonym_key);
+            event.decoded_ie_tree.modify(|tree| relabel.apply(tree, &self.pseudonym_key));
         }
     }
 
@@ -3288,7 +3288,7 @@ impl CaptureManager {
             let mut served = |entry: &E2eBlockEntry| -> Result<serde_json::Value, String> {
                 let event = read_e2e_block_event(&plan.paths, entry, &mut buffer)?;
                 let mut event = callflow_schema::SessionCallFlowHead::session_event(&event);
-                relabel.apply(&mut event.decoded_ie_tree, &self.pseudonym_key);
+                event.decoded_ie_tree.modify(|tree| relabel.apply(tree, &self.pseudonym_key));
                 serde_json::to_value(event).map_err(|error| error.to_string())
             };
             let mut events = Vec::with_capacity(end - start);
@@ -3481,7 +3481,7 @@ impl CaptureManager {
         let mut buffer = Vec::new();
         for entry in &plan.entries {
             let event = read_e2e_block_event(&plan.paths, entry, &mut buffer)?;
-            relabel.collect(&callflow_schema::SessionCallFlowHead::session_event(&event).decoded_ie_tree);
+            relabel.collect(&callflow_schema::SessionCallFlowHead::session_event(&event).decoded_ie_tree.value());
         }
         Ok(relabel)
     }
@@ -26832,7 +26832,7 @@ Content-Length: 0\r\n\
         ).unwrap()).unwrap();
         let represented: u64 = flow.events.iter()
             .filter(|event| event.capture_id == capture && event.message_name == "G-PDU")
-            .flat_map(|event| event.decoded_ie_tree.as_array().into_iter().flatten())
+            .flat_map(|event| event.decoded_ie_tree.value().as_array().cloned().unwrap_or_default())
             .filter(|ie| ie["name"] == "aggregate_packet_count")
             .map(|ie| ie["value"].as_str().unwrap().parse::<u64>().unwrap())
             .sum();

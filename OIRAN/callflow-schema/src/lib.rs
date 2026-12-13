@@ -16,6 +16,71 @@ pub struct Participant {
     pub addresses: Vec<String>,
 }
 
+/// callflow-schema 1.12.0 (Analyzer 2.67.54, cœur OIRAN-POLARIS #14
+/// 7666147065, option A) — l'arbre d'IE d'un event de call flow, tenu en JSON
+/// compact (`Box<RawValue>`, à peu près sa taille sur disque) au lieu d'un
+/// `serde_json::Value` (78 % de la mémoire d'un `CallFlow`, mesure 7665819860).
+/// Le contenu n'est accessible QUE par cet accesseur : `value` en rend l'arbre
+/// (relu à la demande), `modify` le modifie. La forme sérialisée est celle de
+/// l'arbre (`Value`), donc les call flows écrits et servis ne changent pas à
+/// l'octet ; l'aller-retour `Value` → JSON compact → `Value` est exact.
+#[derive(Clone, Debug)]
+pub struct CompactTree(Box<serde_json::value::RawValue>);
+
+impl CompactTree {
+    pub fn from_value(value: &Value) -> Self {
+        CompactTree(serde_json::value::to_raw_value(value).expect("an IE tree serializes"))
+    }
+
+    /// L'arbre, relu à la demande.
+    pub fn value(&self) -> Value {
+        serde_json::from_str(self.0.get()).expect("a compact IE tree parses")
+    }
+
+    /// Modifie l'arbre (relu, modifié, recompacté) ; rend le résultat de `edit`.
+    pub fn modify<R>(&mut self, edit: impl FnOnce(&mut Value) -> R) -> R {
+        let mut value = self.value();
+        let result = edit(&mut value);
+        *self = CompactTree::from_value(&value);
+        result
+    }
+
+    /// Le JSON compact de l'arbre.
+    pub fn as_json(&self) -> &str {
+        self.0.get()
+    }
+}
+
+impl Default for CompactTree {
+    fn default() -> Self {
+        CompactTree::from_value(&Value::Null)
+    }
+}
+
+impl PartialEq for CompactTree {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl From<Value> for CompactTree {
+    fn from(value: Value) -> Self {
+        CompactTree::from_value(&value)
+    }
+}
+
+impl Serialize for CompactTree {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.value().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactTree {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(CompactTree::from_value(&Value::deserialize(deserializer)?))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallFlowEvent {
     pub event_id: String,
@@ -35,7 +100,9 @@ pub struct CallFlowEvent {
     pub source_participant: String,
     pub destination_participant: String,
     pub direction: String,
-    pub decoded_ie_tree: Value,
+    /// 1.12.0 (Analyzer 2.67.54) — arbre d'IE COMPACT : lu par
+    /// `CompactTree::value`, modifié par `CompactTree::modify`.
+    pub decoded_ie_tree: CompactTree,
     pub decoding_status: String,
     pub semantic_status: String,
     pub association: Association,
@@ -269,13 +336,22 @@ pub fn relabel_equipment_and_number(value: &mut Value, tokens: &NonSubscriberTok
 /// hérite de l'identifiant sans porter l'IE 34, est couvert par son
 /// parent présent dans le même call flow).
 pub fn relabel_masked_imeisv_in_flow(flow: &mut CallFlow) -> usize {
-    let tokens = masked_imeisv_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree));
-    let temporary = s_tmsi_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree));
+    // 1.12.0 — jetons accumulés event par event (unions), arbres relus un
+    // par un : aucun moment où tous les arbres sont tenus en `Value`.
+    let mut tokens = BTreeSet::new();
+    let mut temporary = BTreeSet::new();
+    for event in &flow.events {
+        let tree = event.decoded_ie_tree.value();
+        tokens.extend(masked_imeisv_tokens(std::iter::once(&tree)));
+        temporary.extend(s_tmsi_tokens(std::iter::once(&tree)));
+    }
     flow.events
         .iter_mut()
         .map(|event| {
-            relabel_masked_imeisv(&mut event.decoded_ie_tree, &tokens)
-                + relabel_subscriber_tokens(&mut event.decoded_ie_tree, &temporary, S_TMSI_PSEUDONYM)
+            event.decoded_ie_tree.modify(|tree| {
+                relabel_masked_imeisv(tree, &tokens)
+                    + relabel_subscriber_tokens(tree, &temporary, S_TMSI_PSEUDONYM)
+            })
         })
         .sum()
 }
@@ -631,7 +707,7 @@ fn callflow_event(event: &EventRecord, association: Association) -> CallFlowEven
         source_participant: event.source_participant.clone(),
         destination_participant: event.destination_participant.clone(),
         direction: event.direction.clone(),
-        decoded_ie_tree: decoded_tree_with_identifiers(event),
+        decoded_ie_tree: decoded_tree_with_identifiers(event).into(),
         decoding_status: event.decoding_status.clone(),
         semantic_status: semantic_status(
             &event.message_name,
@@ -1315,7 +1391,7 @@ pub fn build_lte_callflow(
             source_participant: event.source_participant.clone(),
             destination_participant: event.destination_participant.clone(),
             direction: event.direction.clone(),
-            decoded_ie_tree: decoded_tree_with_identifiers(event),
+            decoded_ie_tree: decoded_tree_with_identifiers(event).into(),
             decoding_status: event.decoding_status.clone(),
             semantic_status: semantic_status(
                 &event.message_name,
@@ -1546,6 +1622,58 @@ mod tests {
             assert_eq!(serde_json::to_vec_pretty(&flow).unwrap(), serde_json::to_vec_pretty(&expected).unwrap());
             assert_eq!(serde_json::to_vec(&flow).unwrap(), serde_json::to_vec(&expected).unwrap());
         }
+    }
+
+    /// 1.12.0 (Analyzer 2.67.54, cœur OIRAN-POLARIS #14 7666147065) — aucun
+    /// lecteur ne touche l'arbre d'IE d'un `CallFlowEvent` sans passer par son
+    /// accesseur : dans tout le dépôt, `.decoded_ie_tree` (champ, pas clé JSON)
+    /// n'est suivi que de `.value()`, `.modify(`, `.as_json()`, `.clone()`,
+    /// d'une affectation ou d'une construction. Le contenu de `CompactTree`
+    /// est privé : le compilateur refuse tout autre chemin, ce test refuse un
+    /// contournement textuel (et compte les accès, pour qu'il ne passe pas à
+    /// vide).
+    #[test]
+    fn ie_tree_is_read_only_through_its_accessor_2_67_54() {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+                if path.is_dir() {
+                    if !matches!(name, "target" | "node_modules" | ".git" | "runtime") {
+                        files(&path, out);
+                    }
+                } else if name.ends_with(".rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let mut sources = Vec::new();
+        files(&root, &mut sources);
+        let allowed = [".value()", ".modify(", ".as_json()", ".clone()", "=", ",", ")", ";", ":"];
+        let mut accesses = 0usize;
+        let mut offending = Vec::new();
+        for path in sources {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(".decoded_ie_tree") {
+                let after = rest[at + ".decoded_ie_tree".len()..].trim_start();
+                // Texte (commentaire, chaîne) et JavaScript du gabarit HTML de
+                // `callflow-renderer` (longueur de l'arbre lue en JS) : pas Rust.
+                let in_text = after.starts_with(['`', '"']);
+                let in_template = path.ends_with("callflow-renderer/src/lib.rs") && after.starts_with(".length");
+                let is_field = !in_text && !in_template && !after.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+                if is_field {
+                    accesses += 1;
+                    if !allowed.iter().any(|token| after.starts_with(token)) {
+                        offending.push(format!("{}: {}", path.display(), after.chars().take(40).collect::<String>()));
+                    }
+                }
+                rest = &rest[at + 1..];
+            }
+        }
+        assert!(accesses > 50, "accesses scanned: {accesses}");
+        assert!(offending.is_empty(), "IE tree touched outside its accessor: {offending:#?}");
     }
 
     /// 1.11.0 (Analyzer 2.67.52a) — en-tête et events construits event par
@@ -1997,7 +2125,7 @@ mod tests {
             source_participant: "gNB".into(),
             destination_participant: "AMF".into(),
             direction: "RAN_TO_CORE".into(),
-            decoded_ie_tree: serde_json::json!([]),
+            decoded_ie_tree: serde_json::json!([]).into(),
             decoding_status: "DECODED".into(),
             semantic_status: "NORMAL".into(),
             association: Association::Session,
@@ -2039,7 +2167,7 @@ mod tests {
             source_participant: "gNB".into(),
             destination_participant: "AMF".into(),
             direction: "RAN_TO_CORE".into(),
-            decoded_ie_tree: serde_json::json!([]),
+            decoded_ie_tree: serde_json::json!([]).into(),
             decoding_status: "DECODED".into(),
             semantic_status: "NORMAL".into(),
             association: Association::Session,

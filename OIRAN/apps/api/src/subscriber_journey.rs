@@ -215,8 +215,13 @@ impl JourneyIndexBuilder {
         // temporaire), quand leur IE NGAP est encore dans le call flow.
         // Ceux d'un call flow compacté arrivent déjà renommés par la
         // lecture (`CaptureManager::callflow`).
-        let mut excluded = callflow_schema::masked_imeisv_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree));
-        excluded.extend(callflow_schema::s_tmsi_tokens(flow.events.iter().map(|event| &event.decoded_ie_tree)));
+        // 2.67.54 — jetons accumulés event par event (unions), arbre compact.
+        let mut excluded = BTreeSet::new();
+        for event in &flow.events {
+            let tree = event.decoded_ie_tree.value();
+            excluded.extend(callflow_schema::masked_imeisv_tokens(std::iter::once(&tree)));
+            excluded.extend(callflow_schema::s_tmsi_tokens(std::iter::once(&tree)));
+        }
         for event in &flow.events {
             // 2.21.155 (ordre cœur #9 7102937368) — un message SIP porte
             // l'identité du PAIR (`From` de l'appelant, dans la session de
@@ -227,7 +232,7 @@ impl JourneyIndexBuilder {
                 continue;
             }
             let mut in_event = BTreeSet::new();
-            values_named(&event.decoded_ie_tree, SUBSCRIBER_NAMES, &mut in_event);
+            values_named(&event.decoded_ie_tree.value(), SUBSCRIBER_NAMES, &mut in_event);
             in_event.retain(|token| !excluded.contains(token));
             // 2.21.156 (REFUS ANR1 #10 7105482150, ordre cœur #9
             // 7105668821) — la présence de deux identités dans un même
@@ -235,12 +240,12 @@ impl JourneyIndexBuilder {
             // AVP 701 d'un message Diameter réunit. En 2.21.155, toute
             // cooccurrence hors SIP réunissait, et une session portant deux
             // abonnés réels était attribuée à l'un d'eux.
-            if let Some(pair) = session_engine::diameter_subscriber_alias_pair(&event.protocol, &event.decoded_ie_tree) {
+            if let Some(pair) = session_engine::diameter_subscriber_alias_pair(&event.protocol, &event.decoded_ie_tree.value()) {
                 self.alias_pairs.insert(pair);
             }
             node.subscribers.extend(in_event);
             let mut temporary = BTreeSet::new();
-            values_named(&event.decoded_ie_tree, TEMPORARY_NAMES, &mut temporary);
+            values_named(&event.decoded_ie_tree.value(), TEMPORARY_NAMES, &mut temporary);
             let reference = event_ref(flow, event);
             for value in temporary {
                 if is_assignment(&event.message_name) {
@@ -668,7 +673,7 @@ mod tests {
                 source_participant: String::new(),
                 destination_participant: String::new(),
                 direction: String::new(),
-                decoded_ie_tree: Value::Array(ies),
+                decoded_ie_tree: (Value::Array(ies)).into(),
                 decoding_status: "DECODED".into(),
                 semantic_status: "SUCCESS".into(),
                 association: Association::Session,
@@ -847,7 +852,7 @@ mod masked_imeisv_journey_tests_2_21_154 {
             let mut flow = template.clone();
             flow.session_id = session.into();
             for event in &mut flow.events {
-                strip(&mut event.decoded_ie_tree);
+                event.decoded_ie_tree.modify(strip);
             }
             let event = flow.events.iter_mut().find(|e| e.protocol == "NGAP").unwrap();
             let mut tree = vec![
@@ -857,7 +862,7 @@ mod masked_imeisv_journey_tests_2_21_154 {
             if let Some(imsi) = imsi {
                 tree.push(serde_json::json!({"name": "subscriber_pseudonym", "value": imsi, "source": "session_identifiers"}));
             }
-            event.decoded_ie_tree = Value::Array(tree);
+            event.decoded_ie_tree = (Value::Array(tree)).into();
             flow
         };
         // Deux UE, seul l'IMEISV en commun.
@@ -901,7 +906,7 @@ mod journey_identity_tests_2_21_155 {
             }
         }
         for event in &mut flow.events {
-            strip(&mut event.decoded_ie_tree);
+            event.decoded_ie_tree.modify(strip);
         }
         flow
     }
@@ -913,7 +918,7 @@ mod journey_identity_tests_2_21_155 {
         flow.session_id = session.into();
         for (event, (protocol, tree)) in flow.events.iter_mut().zip(trees) {
             event.protocol = (*protocol).into();
-            event.decoded_ie_tree = tree.clone();
+            event.decoded_ie_tree = (tree.clone()).into();
         }
         flow
     }
