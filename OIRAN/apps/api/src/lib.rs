@@ -8764,17 +8764,83 @@ async fn e2e_sessions(State(state): State<AppState>, headers: HeaderMap) -> Resp
 /// sonde, jamais entrelacés ni comparés par l'heure. Mêmes règles que
 /// `/e2e-sessions` : Operator, pool bloquant, verrou mémoire, `sanitize_value`
 /// (seul le pseudonyme IMSI/SUPI) après le masque à la lecture des call flows.
-async fn e2e_session_callflow(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+/// 2.67.52 — désinfecte les events d'une page de bloc avec les events hors
+/// page de leurs groupes (capture, paquet), rangés dans l'ordre du bloc :
+/// `attach_nas_children` voit le groupe entier, comme sur le rendu entier.
+/// Seuls les events de la page restent, déjà désinfectés ; le reste de la
+/// réponse est désinfecté ensuite sans eux.
+fn serve_e2e_page_events(value: &mut Value, cursor: usize) -> bool {
+    let Some(object) = value.as_object_mut() else { return false };
+    let Some(Value::Array(context)) = object.remove("group_context") else { return false };
+    let Some(Value::Array(page)) = object.remove("events") else { return false };
+    let page_len = page.len();
+    let mut combined: Vec<(usize, bool, Value)> = page
+        .into_iter()
+        .enumerate()
+        .map(|(offset, event)| (cursor + offset, true, event))
+        .collect();
+    for mut item in context {
+        let index = item["index"].as_u64().unwrap_or(u64::MAX) as usize;
+        combined.push((index, false, item["event"].take()));
+    }
+    combined.sort_by_key(|(index, _, _)| *index);
+    let mut holder = json!({"events": combined.iter().map(|(_, _, event)| event.clone()).collect::<Vec<_>>()});
+    sanitize_value(&mut holder);
+    let sanitized = holder["events"].as_array().cloned().unwrap_or_default();
+    let mut events = Vec::with_capacity(page_len);
+    for ((_, in_page, _), event) in combined.iter().zip(sanitized) {
+        if *in_page {
+            events.push(event);
+        }
+    }
+    let mut rest = Value::Object(std::mem::take(object));
+    sanitize_value(&mut rest);
+    if let Value::Object(mut rest) = rest {
+        rest.insert("events".into(), Value::Array(events));
+        *object = rest;
+    }
+    true
+}
+
+/// 2.67.52 (lot 2.67.52a, cœur OIRAN-POLARIS #14 7664280396) — pagination
+/// par bloc de `GET /e2e-sessions/{id}/callflow`.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct E2eCallflowQuery {
+    probe_id: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+async fn e2e_session_callflow(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<E2eCallflowQuery>,
+    headers: HeaderMap,
+) -> Response {
     if let Err(response) = require_operator(&state, &headers) {
         return response;
+    }
+    let limit = query.limit.unwrap_or(DEFAULT_CALLFLOW_PAGE_EVENTS);
+    if !(1..=MAX_CALLFLOW_PAGE_EVENTS).contains(&limit) {
+        return callflow_read_error("CALLFLOW_LIMIT_INVALID");
+    }
+    let cursor = match query.cursor.as_deref().map(str::parse::<usize>) {
+        None => 0,
+        Some(Ok(cursor)) => cursor,
+        Some(Err(_)) => return callflow_read_error("CALLFLOW_CURSOR_INVALID"),
+    };
+    if query.cursor.is_some() && query.probe_id.is_none() {
+        return callflow_read_error("CALLFLOW_CURSOR_INVALID");
     }
     tokio::task::spawn_blocking(move || {
         let Some(_heavy_memory_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
             return heavy_work_in_progress();
         };
-        match state.inner.capture_manager.e2e_callflow(&id, None) {
+        match state.inner.capture_manager.e2e_callflow_page(&id, None, query.probe_id.as_deref(), cursor, limit) {
             Ok(Some(mut value)) => {
-                sanitize_value(&mut value);
+                if !serve_e2e_page_events(&mut value, cursor) {
+                    sanitize_value(&mut value);
+                }
                 Json(json!({"data": value, "meta": {"api_version": API_VERSION}})).into_response()
             }
             Ok(None) => api_error(StatusCode::NOT_FOUND, "E2E_SESSION_NOT_FOUND", "unknown end-to-end session"),
@@ -30924,13 +30990,60 @@ mod tests {
         let blocks = flow_value["data"]["blocks"].as_array().unwrap();
         assert_eq!(blocks.len(), 1, "one probe, one block");
         assert_eq!(blocks[0]["plane"], json!("access"));
-        let served = blocks[0]["callflow"]["events"].as_array().unwrap();
-        let interfaces: std::collections::BTreeSet<&str> = served.iter().filter_map(|event| event["interface"].as_str()).collect();
-        assert_eq!(interfaces, ["N2", "N3", "N4"].into_iter().collect(), "the single probe block carries its three planes");
-        let lower = flow.to_ascii_lowercase();
+        // 2.67.52 (lot 2.67.52a, cœur OIRAN-POLARIS #14 7664280396) — les blocs
+        // viennent sans leurs events ; chaque bloc se lit par pages
+        // (`?probe_id=&limit=&cursor=`). Garde d'égalité : en-tête = bloc du
+        // rendu entier de 2.67.51 sans ses events, et pages concaténées = ses
+        // events, dans l'ordre, après la même désinfection.
+        assert!(blocks[0]["callflow"].get("events").is_none(), "no events in the block list");
+        let mut reference = state.inner.capture_manager.e2e_callflow_reference_2_67_51(&id, None).unwrap().unwrap();
+        sanitize_value(&mut reference);
+        let reference_blocks = reference["blocks"].as_array().unwrap();
+        assert_eq!(reference_blocks.len(), blocks.len());
+        let mut lower = flow.to_ascii_lowercase();
+        for (block, expected) in blocks.iter().zip(reference_blocks) {
+            assert_eq!(block["probe_id"], expected["probe_id"]);
+            assert_eq!(block["plane"], expected["plane"]);
+            assert_eq!(block["members"], expected["members"]);
+            let mut header = expected["callflow"].clone();
+            let expected_events = header.as_object_mut().unwrap().remove("events").unwrap();
+            assert_eq!(serde_json::to_string(&block["callflow"]).unwrap(), serde_json::to_string(&header).unwrap());
+            assert_eq!(block["total_events"], json!(expected_events.as_array().unwrap().len()));
+            let probe = block["probe_id"].as_str().unwrap();
+            let mut paged = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0usize;
+            loop {
+                let path = match &cursor {
+                    Some(cursor) => format!("/api/v1/e2e-sessions/{id}/callflow?probe_id={probe}&limit=2&cursor={cursor}"),
+                    None => format!("/api/v1/e2e-sessions/{id}/callflow?probe_id={probe}&limit=2"),
+                };
+                let (status, page) = read(app.clone().oneshot(get(&path, true)).await.unwrap()).await;
+                assert_eq!(status, StatusCode::OK, "{page}");
+                lower.push_str(&page.to_ascii_lowercase());
+                let page: Value = serde_json::from_str(&page).unwrap();
+                assert_eq!(page["data"]["members"], expected["members"]);
+                paged.extend(page["data"]["events"].as_array().unwrap().iter().cloned());
+                pages += 1;
+                match page["data"]["pagination"]["next_cursor"].as_str() {
+                    Some(next) => cursor = Some(next.to_owned()),
+                    None => break,
+                }
+            }
+            assert!(pages > 1, "several pages");
+            assert_eq!(serde_json::to_string(&Value::Array(paged.clone())).unwrap(), serde_json::to_string(&expected_events).unwrap());
+            let interfaces: std::collections::BTreeSet<&str> = paged.iter().filter_map(|event| event["interface"].as_str()).collect();
+            assert_eq!(interfaces, ["N2", "N3", "N4"].into_iter().collect(), "the single probe block carries its three planes");
+        }
         for marker in ["msisdn", "imei", "guti", "tmsi", "suci"] {
             assert!(!lower.contains(marker), "{marker} never served");
         }
+        let (status, _) = read(app.clone().oneshot(get(&format!("/api/v1/e2e-sessions/{id}/callflow?probe_id=probe-absent"), true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unknown probe");
+        let (status, _) = read(app.clone().oneshot(get(&format!("/api/v1/e2e-sessions/{id}/callflow?limit=257&probe_id=x"), true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = read(app.clone().oneshot(get(&format!("/api/v1/e2e-sessions/{id}/callflow?cursor=2"), true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a cursor needs a probe");
         let (status, _) = read(app.clone().oneshot(get("/api/v1/e2e-sessions/e2e-0000000000000000/callflow", true)).await.unwrap()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = read(app.clone().oneshot(get(&format!("/api/v1/e2e-sessions/{id}/callflow"), false)).await.unwrap()).await;

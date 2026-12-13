@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "callflow-schema"
-version = "1.10.0"
+version = "1.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -658,7 +658,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "live-probe"
-version = "0.9.24"
+version = "0.9.25"
 dependencies = [
  "callflow-renderer",
  "callflow-schema",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.51"
+version = "2.67.52"
 dependencies = [
  "axum",
  "callflow-renderer",

@@ -1182,6 +1182,61 @@ pub fn validate_callflow_reader<R: std::io::Read>(reader: R) -> Result<usize, se
     Ok(count)
 }
 
+/// callflow-schema 1.11.0 (Analyzer 2.67.52a, cœur OIRAN-POLARIS #14
+/// 7664280396) — en-tête d'un call flow dont tous les events sont
+/// `Association::Session` (bloc d'un call flow de bout en bout), construit en
+/// observant les events un par un, dans l'ordre du call flow. `finish` rend
+/// exactement `build_callflow(&reconstruction, vec![])` SANS ses events, pour
+/// une reconstruction de ces events où chaque identifiant est `Session` et
+/// sans doublon déclaré ; `session_event` rend chacun de ses events.
+#[derive(Default)]
+pub struct SessionCallFlowHead {
+    aggregates: Aggregates,
+    ids: BTreeSet<String>,
+    unresolved_fields: usize,
+    events: usize,
+}
+
+impl SessionCallFlowHead {
+    pub fn observe(&mut self, event: &EventRecord) {
+        self.aggregates.observe(event, Association::Session);
+        self.unresolved_fields += unresolved_in(event);
+        self.events += 1;
+        self.ids.insert(event.event_id.clone());
+    }
+
+    pub fn finish(self, session_id: &str) -> CallFlow {
+        let association: BTreeMap<String, Association> =
+            self.ids.into_iter().map(|id| (id, Association::Session)).collect();
+        let head = self
+            .aggregates
+            .finish(&association, session_id, self.events, 0, Vec::new());
+        CallFlow {
+            callflow_id: head.callflow_id,
+            session_id: head.session_id,
+            technology: head.technology,
+            start_timestamp: head.start_timestamp,
+            end_timestamp: head.end_timestamp,
+            participants: head.participants,
+            interfaces: head.interfaces,
+            procedures: head.procedures,
+            events: Vec::new(),
+            correlation_edges: head.correlation_edges,
+            correlation_status: head.correlation_status,
+            decoder_versions: head.decoder_versions,
+            schema_version: head.schema_version,
+            capture_references: head.capture_references,
+            accounting: head.accounting,
+            unresolved_fields: self.unresolved_fields,
+        }
+    }
+
+    /// L'event du call flow pour `event` (association `Session`).
+    pub fn session_event(event: &EventRecord) -> CallFlowEvent {
+        callflow_event(event, Association::Session)
+    }
+}
+
 /// 2.67.49 — event allégé pour la passe de plan : `source_json` et, hors
 /// PFCP, `information_elements` retirés (seuls les tunnels PFCP lisent les IE
 /// dans `reconstruct`).
@@ -1491,6 +1546,37 @@ mod tests {
             assert_eq!(serde_json::to_vec_pretty(&flow).unwrap(), serde_json::to_vec_pretty(&expected).unwrap());
             assert_eq!(serde_json::to_vec(&flow).unwrap(), serde_json::to_vec(&expected).unwrap());
         }
+    }
+
+    /// 1.11.0 (Analyzer 2.67.52a) — en-tête et events construits event par
+    /// event = `build_callflow` d'une reconstruction tout `Session`, à l'octet ;
+    /// identifiant répété compris.
+    #[test]
+    fn session_head_matches_build_callflow_2_67_52a() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let mut events = session_engine::load_path(&fixture).unwrap();
+        events[2].timestamp.clear();
+        let repeated = events[4].clone();
+        events.push(repeated);
+        let reconstruction = Reconstruction {
+            session_id: "e2e-x:probe".into(),
+            ue: UeContext { pseudonym: String::new(), amf_ue_ngap_id: None, ran_ue_ngap_id: None, pdu_session_id: None, state: String::new() },
+            pfcp: PfcpSession { smf_f_seid: None, upf_f_seid: None, pdr_ids: Vec::new(), far_ids: Vec::new(), qer_ids: Vec::new(), state: String::new() },
+            tunnels: Vec::new(),
+            association: events.iter().map(|event| (event.event_id.clone(), Association::Session)).collect(),
+            events: events.clone(),
+            duplicate_event_ids: Vec::new(),
+        };
+        let expected = build_callflow(&reconstruction, Vec::new());
+        assert!(expected.unresolved_fields > 0);
+        let mut head = SessionCallFlowHead::default();
+        for event in &events {
+            head.observe(event);
+        }
+        let mut built = head.finish("e2e-x:probe");
+        built.events = events.iter().map(SessionCallFlowHead::session_event).collect();
+        assert_eq!(serde_json::to_vec(&built).unwrap(), serde_json::to_vec(&expected).unwrap());
     }
 
     /// 1.10.0 (Analyzer 2.67.51, cœur OIRAN-POLARIS #14 7661020732) — la lecture
