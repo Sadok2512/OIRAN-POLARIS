@@ -138,6 +138,8 @@ struct Inner {
     probe_registry: ProbeRegistry,
     /// 2.67.57 (R1) — enrôlement des sondes, liens à usage unique.
     probe_enroll: probe_enroll::EnrollDesk,
+    /// 2.67.59 (R1 point 2) — racine d'`oiran-ingest`, lecture seule.
+    ingest_root: Option<PathBuf>,
     /// 2.41.0 — persistance des Dashboards.
     dashboards: dashboards::DashboardStore,
     /// 2.58.0 — définitions des KPI utilisateur (`user_kpis.json`, à côté du
@@ -378,6 +380,10 @@ pub struct ApiConfig {
     /// init`), `OIRAN_PROBE_ENROLL_DIR`. Absent : `POST /probes/{id}/enroll`
     /// répond 503 `PROBE_ENROLL_NOT_CONFIGURED`.
     pub probe_enroll_dir: Option<PathBuf>,
+    /// 2.67.59 (R1 point 2) — racine de réception d'`oiran-ingest`
+    /// (`OIRAN_INGEST_ROOT`, lecture seule) : `GET /probes` y lit
+    /// `<probe_id>/status.json`. Absente : `ingest` vaut `null`.
+    pub ingest_root: Option<PathBuf>,
     /// 2.41.0 — magasin des Dashboards (`OIRAN_DASHBOARD_STORE_PATH`, par
     /// défaut `/var/lib/oiran/dashboards/dashboards.json` : hors du répertoire
     /// de release, il survit à une pose).
@@ -453,6 +459,9 @@ impl ApiConfig {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| workspace.join("runtime/probe-registry.json")),
             probe_enroll_dir: std::env::var_os("OIRAN_PROBE_ENROLL_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            ingest_root: std::env::var_os("OIRAN_INGEST_ROOT")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
             dashboard_store_path: std::env::var_os("OIRAN_DASHBOARD_STORE_PATH")
@@ -830,6 +839,7 @@ impl AppState {
         let capture_root = config.capture_root;
         let probe_registry = ProbeRegistry::load_for_probe(config.probe_registry_path, capture_manager.probe_identity())?;
         let probe_enroll = probe_enroll_desk(config.probe_enroll_dir.clone(), config.pseudonym_key_path.clone(), &workspace)?;
+        let ingest_root = ingest_root_allowed(config.ingest_root.clone(), &workspace)?;
         let user_kpis = user_kpis::UserKpiStore::load(
             config.dashboard_store_path.with_file_name("user_kpis.json"),
         );
@@ -1102,6 +1112,7 @@ impl AppState {
                 generation_snapshot_dir: config.generation_snapshot_dir.clone(),
                 probe_registry,
                 probe_enroll,
+                ingest_root,
                 dashboards,
                 user_kpis,
                 saved_queries,
@@ -1205,6 +1216,7 @@ impl AppState {
         }
         let probe_registry = ProbeRegistry::load_for_probe(config.probe_registry_path, capture_manager.probe_identity())?;
         let probe_enroll = probe_enroll_desk(config.probe_enroll_dir.clone(), config.pseudonym_key_path.clone(), &workspace)?;
+        let ingest_root = ingest_root_allowed(config.ingest_root.clone(), &workspace)?;
         let user_kpis = user_kpis::UserKpiStore::load(
             config.dashboard_store_path.with_file_name("user_kpis.json"),
         );
@@ -1267,6 +1279,7 @@ impl AppState {
                 generation_snapshot_dir: config.generation_snapshot_dir.clone(),
                 probe_registry,
                 probe_enroll,
+                ingest_root,
                 dashboards,
                 user_kpis,
                 saved_queries,
@@ -3737,8 +3750,14 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         "cpu_usage_percent":Value::Null,"memory_usage_bytes":Value::Null,"disk_usage_percent":Value::Null,
         "historical_packet_count":if local {Some(packets)} else {None},"distributed":!local,"telemetry_status":lifecycle,
         "capture_control_available":local && state.inner.capture_manager.execution_enabled(),
-        "live_sessions_available":local && state.inner.capture_manager.datasets().iter().any(|dataset|!dataset.session_ids.is_empty())
+        "live_sessions_available":local && state.inner.capture_manager.datasets().iter().any(|dataset|!dataset.session_ids.is_empty()),
+        // 2.67.59 (R1 point 2) — réception par `oiran-ingest` (sonde distante).
+        "ingest":ingest_status(state, &record.probe_id, epoch_ms_now())
     })
+}
+
+fn epoch_ms_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as u64).unwrap_or(0)
 }
 
 /// 2.38.7 (cœur OIRAN-POLARIS #13 7413790524 §1 ; CLAUDE1 7411372426) — les
@@ -4377,6 +4396,55 @@ async fn create_probe(
             "probe registry could not be updated",
         ),
     }
+}
+
+/// 2.67.59 (R1 point 2) — la racine de réception reste dans la liste
+/// autorisée : workspace ou `/var/lib/oiran-ingest`.
+fn ingest_root_allowed(root: Option<PathBuf>, workspace: &FsPath) -> Result<Option<PathBuf>, String> {
+    if let Some(root) = &root {
+        if !root.starts_with(workspace) && !root.starts_with("/var/lib/oiran-ingest") && !cfg!(test) {
+            return Err("ingest root escapes the allowlist".into());
+        }
+    }
+    Ok(root)
+}
+
+/// Sans segment depuis ce délai, la sonde est hors ligne (cœur 7661201386).
+const INGEST_OFFLINE_AFTER_MS: u64 = 120_000;
+
+/// 2.67.59 (R1 point 2, cœur OIRAN-POLARIS #14 7661201386) — état de
+/// réception d'une sonde, lu dans `<OIRAN_INGEST_ROOT>/<probe_id>/status.json`
+/// (écrit par `oiran-ingest` 0.3.0) : segments reçus, dernier segment (heure,
+/// `run`, `seq`), dernier refus (code HTTP, code, heure), et
+/// `ONLINE` / `OFFLINE` (aucun segment depuis 2 min) / `NEVER_RECEIVED`.
+fn ingest_status(state: &AppState, probe_id: &str, now_ms: u64) -> Value {
+    let Some(root) = &state.inner.ingest_root else {
+        return Value::Null;
+    };
+    if !oiran_ingest::valid_probe_id(probe_id) {
+        return Value::Null;
+    }
+    let status: Value = fs::read(oiran_ingest::status_path(root, probe_id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .filter(Value::is_object)
+        .unwrap_or(Value::Null);
+    let last_segment_ms = status["last_segment"]["received_at_ms"].as_u64();
+    let online = last_segment_ms.is_some_and(|at| now_ms.saturating_sub(at) <= INGEST_OFFLINE_AFTER_MS);
+    let label = match (last_segment_ms, online) {
+        (None, _) => "NEVER_RECEIVED",
+        (Some(_), true) => "ONLINE",
+        (Some(_), false) => "OFFLINE",
+    };
+    json!({
+        "state": label,
+        "online": online,
+        "offline_after_seconds": INGEST_OFFLINE_AFTER_MS / 1000,
+        "segments_received": status["segments_received"].as_u64().unwrap_or(0),
+        "last_segment": status["last_segment"].clone(),
+        "last_refusal": status["last_refusal"].clone(),
+        "last_contact_ms": status["last_contact_ms"].clone(),
+    })
 }
 
 /// 2.67.57 (R1) — le répertoire de l'AC reste dans la liste autorisée du
@@ -17323,6 +17391,8 @@ mod tests {
         config.probe_registry_path = temporary_directory(label).join("probe-registry.json");
         // 2.67.57 — jamais l'AC de l'hôte (`OIRAN_PROBE_ENROLL_DIR`).
         config.probe_enroll_dir = None;
+        // 2.67.59 — jamais la réception de l'hôte (`OIRAN_INGEST_ROOT`).
+        config.ingest_root = None;
         config.dashboard_store_path =
             temporary_directory(&format!("{label}-dashboards")).join("dashboards.json");
         let evidence = temporary_directory(&format!("{label}-lte-evidence"));
@@ -25592,6 +25662,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn enroll_state_2_67_59(label: &str) -> (AppState, PathBuf, PathBuf) {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let base = temporary_directory(label);
+        let ca = base.join("ca");
+        oiran_ingest::enroll::init(&ca, "central.oiran.test").unwrap();
+        let key = base.join("pseudonym.key");
+        fs::write(&key, [0x5au8; 32]).unwrap();
+        fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let mut config = test_config(root, label);
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        config.pseudonym_key_path = Some(key);
+        config.probe_enroll_dir = Some(ca.clone());
+        config.ingest_root = Some(base.join("received"));
+        (AppState::load(config).unwrap(), base, ca)
+    }
+
+    /// 2.67.59 (R1 point 2, cœur OIRAN-POLARIS #14 7670988686) — un lien qui
+    /// expire SANS téléchargement libère l'inscription de son certificat dans
+    /// `issued.json` (le paquet est effacé, aucun certificat n'a quitté le
+    /// central) : réenrôler répond 201, par la réponse 410 comme par le
+    /// balayage de l'enrôlement suivant. Un paquet téléchargé garde son
+    /// inscription : 409.
+    #[tokio::test]
+    async fn an_expired_unused_link_releases_the_enrollment_2_67_59() {
+        let (state, base, ca) = enroll_state_2_67_59("enroll-release-2-67-59");
+        let app = || router(state.clone(), None);
+        for probe in ["probe-rel-a", "probe-rel-b", "probe-rel-c"] {
+            assert_eq!(app().oneshot(create_probe_request(probe_payload(probe))).await.unwrap().status(), StatusCode::CREATED);
+        }
+        let issued = |probe: &str| -> usize {
+            let register: Vec<Value> = serde_json::from_str(&fs::read_to_string(ca.join("issued.json")).unwrap()).unwrap();
+            register.iter().filter(|entry| entry["probe_id"] == probe).count()
+        };
+        // (a) expiré, présenté : 410, inscription libérée, réenrôlement 201.
+        let first = json_body(app().oneshot(operator_post("/api/v1/probes/probe-rel-a/enroll")).await.unwrap()).await;
+        let url = first["data"]["bundle_url"].as_str().unwrap().to_owned();
+        assert_eq!(issued("probe-rel-a"), 1);
+        state.inner.probe_enroll.expire_all();
+        assert_eq!(app().oneshot(operator_get(&url)).await.unwrap().status(), StatusCode::GONE);
+        assert_eq!(issued("probe-rel-a"), 0, "released");
+        let again = app().oneshot(operator_post("/api/v1/probes/probe-rel-a/enroll")).await.unwrap();
+        assert_eq!(again.status(), StatusCode::CREATED);
+        let again = json_body(again).await;
+        assert_ne!(again["data"]["certificate_sha256"], first["data"]["certificate_sha256"], "a new certificate");
+        assert_eq!(issued("probe-rel-a"), 1);
+        // (b) expiré, jamais présenté : le balayage de l'enrôlement suivant libère.
+        assert_eq!(app().oneshot(operator_post("/api/v1/probes/probe-rel-b/enroll")).await.unwrap().status(), StatusCode::CREATED);
+        state.inner.probe_enroll.expire_all();
+        assert_eq!(app().oneshot(operator_post("/api/v1/probes/probe-rel-b/enroll")).await.unwrap().status(), StatusCode::CREATED);
+        assert_eq!(issued("probe-rel-b"), 1);
+        // (c) téléchargé : livré, l'inscription reste ; 409.
+        let delivered = json_body(app().oneshot(operator_post("/api/v1/probes/probe-rel-c/enroll")).await.unwrap()).await;
+        let url = delivered["data"]["bundle_url"].as_str().unwrap().to_owned();
+        assert_eq!(app().oneshot(operator_get(&url)).await.unwrap().status(), StatusCode::OK);
+        state.inner.probe_enroll.expire_all();
+        state.inner.probe_enroll.sweep();
+        assert_eq!(issued("probe-rel-c"), 1, "a delivered certificate is never released");
+        assert_eq!(app().oneshot(operator_post("/api/v1/probes/probe-rel-c/enroll")).await.unwrap().status(), StatusCode::CONFLICT);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 2.67.59 (R1 point 2, cœur OIRAN-POLARIS #14 7661201386) — `GET
+    /// /probes` porte l'état de réception écrit par `oiran-ingest` 0.3.0
+    /// (`<OIRAN_INGEST_ROOT>/<probe>/status.json`) : segments reçus, dernier
+    /// segment, dernier refus, et `ONLINE` (segment depuis moins de 2 min),
+    /// `OFFLINE` (plus ancien), `NEVER_RECEIVED` (aucun état) ; sans racine
+    /// configurée, `ingest` vaut `null`.
+    #[tokio::test]
+    async fn probes_carry_their_ingest_status_2_67_59() {
+        let (state, base, _) = enroll_state_2_67_59("ingest-status-2-67-59");
+        let app = || router(state.clone(), None);
+        for probe in ["probe-st-on", "probe-st-off", "probe-st-never"] {
+            assert_eq!(app().oneshot(create_probe_request(probe_payload(probe))).await.unwrap().status(), StatusCode::CREATED);
+        }
+        let received = base.join("received");
+        let now = epoch_ms_now();
+        let write = |probe: &str, at: u64| {
+            let path = oiran_ingest::status_path(&received, probe);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, json!({
+                "probe_id": probe, "segments_received": 7, "last_contact_ms": at,
+                "last_segment": {"run": "run1", "seq": 7, "received_at_ms": at},
+                "last_refusal": {"status": 422, "code": "SEGMENT_SHA256_OR_SIZE_MISMATCH", "at_ms": at, "run": "run1", "seq": 8},
+            }).to_string()).unwrap();
+        };
+        write("probe-st-on", now - 30_000);
+        write("probe-st-off", now - 121_000);
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        let ingest = |probe: &str| listed["data"].as_array().unwrap().iter().find(|entry| entry["probe_id"] == probe).unwrap()["ingest"].clone();
+        let on = ingest("probe-st-on");
+        assert_eq!((on["state"].as_str(), on["online"].as_bool()), (Some("ONLINE"), Some(true)));
+        assert_eq!(on["segments_received"], 7);
+        assert_eq!(on["last_segment"]["seq"], 7);
+        assert_eq!(on["last_refusal"]["status"], 422);
+        assert_eq!(on["last_refusal"]["code"], "SEGMENT_SHA256_OR_SIZE_MISMATCH");
+        assert_eq!(on["offline_after_seconds"], 120);
+        let off = ingest("probe-st-off");
+        assert_eq!((off["state"].as_str(), off["online"].as_bool()), (Some("OFFLINE"), Some(false)));
+        let never = ingest("probe-st-never");
+        assert_eq!((never["state"].as_str(), never["segments_received"].as_u64()), (Some("NEVER_RECEIVED"), Some(0)));
+        // Même état par `GET /probes/{id}`.
+        let one = json_body(app().oneshot(operator_get("/api/v1/probes/probe-st-on")).await.unwrap()).await;
+        assert_eq!(one["data"]["ingest"]["state"], "ONLINE");
+        // Sans racine de réception : `null`.
+        let plain = operator_state();
+        let listed = json_body(router(plain, None).oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        assert!(listed["data"][0]["ingest"].is_null());
         let _ = fs::remove_dir_all(&base);
     }
 

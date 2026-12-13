@@ -22,6 +22,9 @@ struct Pending {
     probe_id: String,
     bundle: PathBuf,
     expires: Instant,
+    /// 2.67.59 — empreinte du certificat du paquet : libérée dans
+    /// `issued.json` si le lien expire sans téléchargement.
+    certificate_sha256: String,
 }
 
 pub struct EnrollDesk {
@@ -72,7 +75,12 @@ impl EnrollDesk {
         let certificate_sha256 = report["certificate_sha256"].as_str().unwrap_or_default().to_owned();
         self.pending.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
             key,
-            Pending { probe_id: probe_id.to_owned(), bundle, expires: Instant::now() + self.ttl },
+            Pending {
+                probe_id: probe_id.to_owned(),
+                bundle,
+                expires: Instant::now() + self.ttl,
+                certificate_sha256: certificate_sha256.clone(),
+            },
         );
         Ok(Issued { token, certificate_sha256, expires_in: self.ttl })
     }
@@ -89,7 +97,7 @@ impl EnrollDesk {
             }
         };
         if Instant::now() >= pending.expires {
-            let _ = std::fs::remove_file(&pending.bundle);
+            self.expire(&pending);
             return Err(TakeError::Expired);
         }
         let mut bytes = Vec::new();
@@ -102,15 +110,27 @@ impl EnrollDesk {
     /// Efface les paquets dont le lien a expiré.
     pub fn sweep(&self) {
         let now = Instant::now();
-        let mut map = self.pending.lock().unwrap_or_else(|poison| poison.into_inner());
-        map.retain(|_, entry| {
-            if now >= entry.expires {
-                let _ = std::fs::remove_file(&entry.bundle);
-                false
-            } else {
-                true
+        let expired: Vec<Pending> = {
+            let mut map = self.pending.lock().unwrap_or_else(|poison| poison.into_inner());
+            let keys: Vec<String> = map.iter().filter(|(_, entry)| now >= entry.expires).map(|(key, _)| key.clone()).collect();
+            keys.iter().filter_map(|key| map.remove(key)).collect()
+        };
+        for pending in &expired {
+            self.expire(pending);
+        }
+    }
+
+    /// 2.67.59 (cœur OIRAN-POLARIS #14 7670988686) — un lien expiré sans
+    /// téléchargement : le paquet est effacé, aucun certificat n'a quitté le
+    /// central, son inscription dans `issued.json` est libérée (réenrôlement
+    /// possible). La révocation d'une sonde installée reste en R4.
+    fn expire(&self, pending: &Pending) {
+        let _ = std::fs::remove_file(&pending.bundle);
+        if let Some(dir) = &self.dir {
+            if let Err(code) = oiran_ingest::enroll::release_undelivered(dir, &pending.probe_id, &pending.certificate_sha256) {
+                eprintln!("{}", serde_json::json!({"event": "PROBE_ENROLL_RELEASE_FAILED", "probe_id": pending.probe_id, "code": code}));
             }
-        });
+        }
     }
 
     /// Expire tous les liens (garde de la réponse 410 par le routeur).

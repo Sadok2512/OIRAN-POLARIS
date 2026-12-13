@@ -55,6 +55,46 @@ struct IngestState {
     config: Arc<IngestConfig>,
     /// Sérialise la publication d'un segment (vérifier puis renommer).
     commit: Arc<tokio::sync::Mutex<()>>,
+    /// 0.3.0 — sérialise l'écriture de `<racine>/<probe_id>/status.json`.
+    status: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// 0.3.0 (R1 point 2, cœur OIRAN-POLARIS #14 7661201386) — état de réception
+/// d'une sonde, lu par l'API (`GET /probes`) : segments reçus, dernier
+/// segment, dernier refus. Écrit de façon atomique après chaque réponse.
+pub fn status_path(root: &Path, probe_id: &str) -> PathBuf {
+    root.join(probe_id).join("status.json")
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as u64).unwrap_or(0)
+}
+
+async fn record_status(state: &IngestState, probe_id: &str, run: &str, seq: u64, status: StatusCode, code: Option<String>) {
+    let _guard = state.status.lock().await;
+    let path = status_path(&state.config.root, probe_id);
+    let mut value: serde_json::Value = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({"probe_id": probe_id, "segments_received": 0}));
+    let at = now_ms();
+    value["last_contact_ms"] = at.into();
+    if status == StatusCode::CREATED {
+        let received = value["segments_received"].as_u64().unwrap_or(0) + 1;
+        value["segments_received"] = received.into();
+        value["last_segment"] = serde_json::json!({"run": run, "seq": seq, "received_at_ms": at});
+    } else if !status.is_success() {
+        value["last_refusal"] = serde_json::json!({"status": status.as_u16(), "code": code, "at_ms": at, "run": run, "seq": seq});
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temporary = path.with_extension("json.part");
+    let written = std::fs::write(&temporary, value.to_string()).and_then(|()| std::fs::rename(&temporary, &path));
+    if let Err(error) = written {
+        eprintln!("{}", serde_json::json!({"event": "ingest_status_write_failed", "error": error.to_string()}));
+    }
 }
 
 pub fn valid_probe_id(id: &str) -> bool {
@@ -98,6 +138,34 @@ async fn receive_segment(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let response = receive_segment_inner(&state, &peer, &probe_id, &run, seq, &headers, body).await;
+    // 0.3.0 — l'état de la sonde suit chaque réponse. Une clé invalide (400
+    // `INVALID_SEGMENT_KEY`) n'a pas de répertoire de sonde sûr : non
+    // enregistrée. Un 403 est enregistré sous la sonde nommée dans l'URL
+    // (une sonde enrôlée, mTLS, qui se présente sous un autre identifiant).
+    if !valid_probe_id(&probe_id) || !valid_run(&run) {
+        return response;
+    }
+    let status = response.status();
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
+    let code = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| value["code"].as_str().map(str::to_owned));
+    record_status(&state, &probe_id, &run, seq, status, code).await;
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+async fn receive_segment_inner(
+    state: &IngestState,
+    peer: &PeerCertificate,
+    probe_id: &str,
+    run: &str,
+    seq: u64,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    let (probe_id, run) = (probe_id.to_owned(), run.to_owned());
     if !valid_probe_id(&probe_id) || !valid_run(&run) {
         return refuse(StatusCode::BAD_REQUEST, "INVALID_SEGMENT_KEY");
     }
@@ -227,7 +295,11 @@ async fn stream_to_file(body: Body, temporary: &Path, max: u64) -> Result<(Strin
 }
 
 pub fn router(config: IngestConfig) -> Router {
-    let state = IngestState { config: Arc::new(config), commit: Arc::new(tokio::sync::Mutex::new(())) };
+    let state = IngestState {
+        config: Arc::new(config),
+        commit: Arc::new(tokio::sync::Mutex::new(())),
+        status: Arc::new(tokio::sync::Mutex::new(())),
+    };
     Router::new()
         .route("/v1/probes/:probe_id/segments/:run/:seq", put(receive_segment))
         .with_state(state)

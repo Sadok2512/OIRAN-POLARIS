@@ -211,6 +211,27 @@ pub fn enroll_probe(directory: &Path, probe_id: &str, pseudonym_key: &Path, bund
     Ok(serde_json::json!({"probe_id": probe_id, "bundle": PathBuf::from(bundle), "certificate_sha256": fingerprint}))
 }
 
+/// 0.3.0 (R1 point 2, cœur OIRAN-POLARIS #14 7670988686) — libère
+/// l'inscription d'un certificat qui n'a jamais quitté le central : son
+/// paquet a expiré sans être téléchargé, puis a été effacé. Seule l'entrée
+/// de CE certificat (même `probe_id` et même empreinte) est retirée : un
+/// réenrôlement postérieur n'est jamais touché. Rend `true` si une entrée a
+/// été retirée.
+pub fn release_undelivered(directory: &Path, probe_id: &str, certificate_sha256: &str) -> Result<bool, String> {
+    let issued_path = directory.join("issued.json");
+    let mut issued: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&issued_path).map_err(|_| "CA_MISSING".to_owned())?).map_err(|_| "ISSUED_REGISTER_INVALID".to_owned())?;
+    let before = issued.len();
+    issued.retain(|entry| !(entry["probe_id"] == probe_id && entry["certificate_sha256"] == certificate_sha256));
+    if issued.len() == before {
+        return Ok(false);
+    }
+    let temporary = issued_path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&temporary);
+    write_public(&temporary, &serde_json::Value::from(issued).to_string())?;
+    std::fs::rename(&temporary, &issued_path).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

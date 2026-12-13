@@ -152,7 +152,14 @@ fn files_under(root: &Path) -> Vec<String> {
             if path.is_dir() {
                 pending.push(path);
             } else {
-                found.push(path.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                let relative = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                // 0.3.0 — l'état de réception de la sonde (`<probe>/status.json`)
+                // n'est pas un fichier de segment ; il est gardé à part
+                // (`ingest_status_follows_every_answer_r1_2`).
+                if relative.split('/').count() == 2 && relative.ends_with("/status.json") {
+                    continue;
+                }
+                found.push(relative);
             }
         }
     }

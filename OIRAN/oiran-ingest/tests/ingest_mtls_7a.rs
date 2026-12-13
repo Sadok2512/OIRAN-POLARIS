@@ -153,7 +153,14 @@ fn files_under(root: &Path) -> Vec<String> {
             if path.is_dir() {
                 pending.push(path);
             } else {
-                found.push(path.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                let relative = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                // 0.3.0 — l'état de réception de la sonde (`<probe>/status.json`)
+                // n'est pas un fichier de segment ; il est gardé à part
+                // (`ingest_status_follows_every_answer_r1_2`).
+                if relative.split('/').count() == 2 && relative.ends_with("/status.json") {
+                    continue;
+                }
+                found.push(relative);
             }
         }
     }
@@ -275,4 +282,61 @@ fn the_ingest_unit_is_generic_7a() {
     for name in ["OIRAN_INGEST_BIND", "OIRAN_INGEST_CA", "OIRAN_INGEST_CERT", "OIRAN_INGEST_KEY"] {
         assert!(example.lines().any(|line| line.starts_with(&format!("{name}=REPLACE_WITH_"))), "{name} left to fill");
     }
+}
+
+/// 0.3.0 (R1 point 2, cœur OIRAN-POLARIS #14 7661201386) — l'état de
+/// réception de la sonde (`<racine>/<probe>/status.json`) suit chaque réponse
+/// du vrai serveur mTLS : 201 compte le segment et le note comme dernier
+/// segment ; 200 (déjà reçu) ne recompte pas ; 409, 422 et 403 deviennent le
+/// dernier refus (code HTTP et code d'erreur) sans toucher au compte ; une
+/// clé invalide n'écrit rien ; aucun fichier temporaire ne reste.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_status_follows_every_answer_r1_2() {
+    let central = start_central("status").await;
+    let (certificate, key) = leaf(&central.ca, "probe-a", ExtendedKeyUsagePurpose::ClientAuth);
+    let config = || client_config(&central.ca, Some((&certificate, &key)));
+    let status = |probe: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(oiran_ingest::status_path(&central.root, probe)).unwrap()).unwrap()
+    };
+    let (body, sha) = segment();
+    assert_eq!(put_segment(&central, config(), "probe-a", "run1", 1, &sha, &body, None).await.unwrap().0, 201);
+    let first = status("probe-a");
+    assert_eq!(first["segments_received"], 1);
+    assert_eq!(first["last_segment"]["run"], "run1");
+    assert_eq!(first["last_segment"]["seq"], 1);
+    assert!(first["last_segment"]["received_at_ms"].as_u64().unwrap() > 0);
+    assert!(first["last_refusal"].is_null());
+    // Déjà reçu : pas recompté.
+    assert_eq!(put_segment(&central, config(), "probe-a", "run1", 1, &sha, &body, None).await.unwrap().0, 200);
+    assert_eq!(status("probe-a")["segments_received"], 1);
+    // 409 : même clé, autre contenu.
+    let mut other = body.clone();
+    other[0] = b' ';
+    assert_eq!(put_segment(&central, config(), "probe-a", "run1", 1, &event_schema::sha256_hex(&other), &other, None).await.unwrap().0, 409);
+    let refused = status("probe-a");
+    assert_eq!(refused["last_refusal"]["status"], 409);
+    assert_eq!(refused["last_refusal"]["code"], "SEGMENT_ALREADY_RECEIVED_WITH_ANOTHER_SHA256");
+    assert_eq!(refused["segments_received"], 1);
+    assert_eq!(refused["last_segment"]["seq"], 1, "the last segment stays");
+    // 422 : somme fausse.
+    let wrong = event_schema::sha256_hex(b"another segment");
+    assert_eq!(put_segment(&central, config(), "probe-a", "run1", 2, &wrong, &body, None).await.unwrap().0, 422);
+    assert_eq!(status("probe-a")["last_refusal"]["code"], "SEGMENT_SHA256_OR_SIZE_MISMATCH");
+    assert_eq!(status("probe-a")["last_refusal"]["seq"], 2);
+    // Un deuxième segment accepté.
+    assert_eq!(put_segment(&central, config(), "probe-a", "run1", 2, &sha, &body, None).await.unwrap().0, 201);
+    assert_eq!(status("probe-a")["segments_received"], 2);
+    assert_eq!(status("probe-a")["last_segment"]["seq"], 2);
+    // 403 : la sonde se présente sous un autre identifiant ; noté sous celui-ci.
+    assert_eq!(put_segment(&central, config(), "probe-b", "run1", 1, &sha, &body, None).await.unwrap().0, 403);
+    let other_probe = status("probe-b");
+    assert_eq!(other_probe["last_refusal"]["status"], 403);
+    assert_eq!(other_probe["last_refusal"]["code"], "PROBE_ID_NOT_CERTIFICATE");
+    assert_eq!(other_probe["segments_received"], 0);
+    // Clé invalide : aucun état écrit.
+    let _ = put_segment(&central, config(), "Probe_A", "run1", 1, &sha, &body, None).await;
+    assert!(!central.root.join("Probe_A").exists());
+    // Aucun fichier temporaire d'état.
+    let leftovers: Vec<String> = std::fs::read_dir(central.root.join("probe-a")).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.ends_with(".part")).collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
