@@ -93,6 +93,8 @@ async fn run() -> Result<(), String> {
     let state =
         AppState::load(ApiConfig::from_workspace(&workspace).with_default_polaris_config())?;
     install_session_filter_cache_prewarm(&state);
+    // 2.67.61 — imports des sondes distantes (sans OIRAN_INGEST_ROOT : rien).
+    oiran_api::install_remote_probe_import(&state);
     let dist = workspace.join("apps/web/dist");
     let frontend = dist.is_dir().then_some(dist);
     warm_health_snapshot(&state);

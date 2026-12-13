@@ -1,6 +1,6 @@
 [package]
 name = "oiran-api"
-version = "2.67.60"
+version = "2.67.61"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -42,6 +42,9 @@ libc = "0.2"
 csv = "1.3"
 
 [dev-dependencies]
+# 2.67.61 — garde de bout en bout : vraie sonde (décodage, spool, envoi mTLS).
+oiran-probe = { path = "../../oiran-probe" }
+rustls = { version = "=0.23.19", default-features = false, features = ["ring", "std", "tls12"] }
 capture-helper = { path = "../../capture-helper" }
 http-body-util = "=0.1.2"
 tower = { version = "=0.5.2", features = ["util"] }

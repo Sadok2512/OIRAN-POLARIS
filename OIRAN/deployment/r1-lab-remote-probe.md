@@ -1,7 +1,7 @@
 # R1 — test d'une sonde distante au lab (runbook)
 
-Documentation (cœur OIRAN-POLARIS #14 7674448383), pour le binaire 2.67.60. Exécuté par LAB1, mot pour mot,
-sous LAB_LOCK, **après** la pose de 2.67.60 ordonnée par le cœur. Aucune
+Cœur OIRAN-POLARIS #14 7674448383 et 7674692034, pour le binaire **2.67.61**. Exécuté par LAB1, mot pour mot,
+sous LAB_LOCK, **après** la pose de 2.67.61 ordonnée par le cœur. Aucune
 adresse ni clé dans ce fichier : chaque valeur propre au lab est une variable
 posée à l'étape 0. Aucun geste Open5GS, gNB ou UE. Rien sous `/opt`, rien
 dans les releases ni les rollbacks, aucun accès à `/var/lib/oiran/captures`.
@@ -18,19 +18,23 @@ dans les releases ni les rollbacks, aucun accès à `/var/lib/oiran/captures`.
   PFCP, GTP-U), copiés sous des noms d'anneau. Aucun pcap n'est capturé.
   `tools/synthetic-pcap` (branche `tools/synthetic-pcap-0.7.19-handover-xnap`)
   pourrait servir de seconde source ; il n'est pas nécessaire ici.
-- **Écart connu, déclaré :** `oiran-api` 2.67.60 n'importe pas les segments
-  reçus par `oiran-ingest`. `live-probe` sait le faire
-  (`CaptureManager::start_remote_import_for_probe`, lot 7d), mais l'API ne
-  l'appelle pas. Résultat attendu de l'étape 4.6 : **0 session** pour la
-  sonde de test. Conséquence utile : les events de la sonde de test ne
-  rejoignent aucun jeu de l'Analyzer, et aucun pseudonyme ne se mêle à ceux
-  de la sonde principale.
+- **Import des sondes distantes (2.67.61) :** quand `OIRAN_INGEST_ROOT` est
+  configuré, l'API parcourt cette racine au démarrage puis toutes les
+  `OIRAN_REMOTE_PROBE_SCAN_SECONDS` (30 s par défaut). Pour chaque sonde du
+  registre qui a un `status.json`, elle démarre son import : un jeu par sonde,
+  publié par le chemin de publication continue. Le jeu de la sonde principale
+  n'est pas touché.
+- **Même UE vu par les deux sondes** (ici, le même jeu de référence que la
+  sonde principale, avec la même clé de déploiement) : aucune session de bout
+  en bout de plus. Chaque session e2e concernée devient une session **à deux
+  sondes**, où chaque sonde apporte ses sessions partielles une seule fois
+  (garde `a_remote_probe_enrolled_from_the_app_feeds_its_end_to_end_sessions_2_67_61`).
 
 ## 0. Variables et sauvegarde (LAB1)
 
 ```sh
 # Valeurs du lab, jamais écrites dans le dépôt ni dans #14 :
-BUILD=<arbre de 2.67.60 déjà compilé pour la pose>          # contient OIRAN/
+BUILD=<arbre de 2.67.61 déjà compilé pour la pose>          # contient OIRAN/
 API=<URL locale de l'API, schéma compris, sans / final>
 TOKEN_FILE=<fichier du jeton Operator, lu, jamais affiché>
 INGEST_LISTEN=<adresse de boucle locale>:<port libre non privilégié>
@@ -126,7 +130,7 @@ systemctl daemon-reload
 
 Le redémarrage d'`oiran-api` suit **la règle de bascule de la pose**
 (`pending ≤ 5`, aucune publication en cours, `MemAvailable ≥ 8 Gio`) : ce
-drop-in est posé avant la bascule de 2.67.60, ou appliqué par un
+drop-in est posé avant la bascule de 2.67.61, ou appliqué par un
 redémarrage sous les mêmes règles. Attendu après le démarrage :
 `GET /health` sain, et `systemctl show oiran-api -p Environment` porte les deux
 variables. Les deux chemins sont dans la liste autorisée de l'API
@@ -236,7 +240,8 @@ avec leur `.sha256`, et `/var/lib/oiran-ingest/received/lab-r1-test/status.json`
 curl -sS -H "Authorization: Bearer $TOKEN" "$API/api/v1/probes/$PROBE" | jq '.data | {ingest, e2e_sessions_url}'
 ```
 
-Attendu : `ingest.state = "ONLINE"`, `ingest.online = true`,
+Attendu (en moins de 30 s pour l'import, plus la publication) :
+`ingest.state = "ONLINE"`, `ingest.online = true`, `ingest.import.state = "RUNNING"`,
 `ingest.segments_received ≥ 1` (un segment de spool par fichier de l'anneau,
 donc 3), `ingest.last_segment` avec `run` et `seq`, `ingest.last_refusal = null`,
 `e2e_sessions_url = "/api/v1/e2e-sessions?probe_id=lab-r1-test"`.
@@ -251,10 +256,13 @@ curl -sS -H "Authorization: Bearer $TOKEN" "$API/api/v1/e2e-sessions?probe_id=$P
 curl -sS -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" "$API/api/v1/e2e-sessions?probe_id=Bad_Name"
 ```
 
-Attendu avec 2.67.60 : 200, `n = 0`, `meta.probe_id = "lab-r1-test"`,
-`meta.matching = 0` (écart connu, voir plus haut), puis **422** pour le nom
-invalide. Les sessions de la sonde principale ne changent pas :
-`GET /e2e-sessions` sans paramètre donne le même `meta.total` qu'avant le test.
+Attendu avec 2.67.61 : 200, **`n > 0`**, `meta.probe_id = "lab-r1-test"`,
+`meta.matching = n`, chaque ligne ayant `"lab-r1-test"` dans `probes`, puis
+**422** pour le nom invalide. Le jeu de référence étant aussi un trafic que la
+sonde principale a pu voir, une ligne peut porter les deux sondes. Si le lab
+n'a jamais vu ce trafic, les lignes ne portent que `lab-r1-test`. Avant de
+rendre le verdict, relever `GET /e2e-sessions` sans paramètre (`meta.total`,
+avant et après) et le nombre de lignes à deux sondes.
 
 ## 5. Retour arrière
 
@@ -288,26 +296,43 @@ userdel oiran-r1-probe; userdel oiran-r1-ingest
 df -B1 /
 ```
 
-Attendu : `lsof` ne liste rien aux deux passes. Le registre des sondes de
-l'API garde l'entrée `lab-r1-test` (il n'existe pas de route de retrait) : le
-remettre dans son état d'avant demande de restaurer
-`$T/backup/probe-registry.json` (somme à vérifier) **avec** un redémarrage
-d'`oiran-api` sous la règle de bascule. Le cœur décide s'il le faut. Sans
-restauration, l'entrée reste, et son `ingest` vaut `null` une fois le drop-in
-retiré.
+Attendu : `lsof` ne liste rien aux deux passes.
+
+**Retrait de la sonde du registre**, avant de retirer le drop-in, et au moins
+2 min après son dernier segment :
+
+```sh
+curl -sS -X DELETE -H "Authorization: Bearer $TOKEN" -H "x-csrf-token: $CSRF" "$API/api/v1/probes/$PROBE"
+```
+
+Attendu : 200 `{"removed":"lab-r1-test","import_stopped":true}`. Tant que la
+sonde est `ONLINE` : 409 `PROBE_ONLINE`. La sonde principale ne se retire
+jamais : 409 `PROBE_IS_LOCAL`. Le jeu déjà publié par l'import de la sonde de
+test reste sur disque, sous la racine de capture (`continuous-lab-r1-test`).
+Son retrait suit la règle de suppression du lab, sur ordre du cœur.
+La copie `$T/backup/probe-registry.json` n'est restaurée qu'en cas d'échec de
+la route.
 Enfin, retirer `$T` (`/var/lib/oiran-r1-test`) par la même méthode, une fois
 la copie du registre devenue inutile.
 
 ## 6. Garde-fous
 
-- Ni l'import continu existant, ni `/var/lib/oiran/captures`, ni la sonde
-  principale ne sont touchés. Ce test ne crée que les chemins listés à
-  l'étape 5 (plus `$T`).
+- Ni l'import continu existant ni la sonde principale ne sont touchés. **Une
+  exception, à connaître** : l'import de la sonde de test crée son propre
+  répertoire de jeu sous la racine de capture de l'API, soit
+  `/var/lib/oiran/captures/continuous-lab-r1-test`, à côté du jeu principal,
+  sans le lire ni l'écrire. C'est le seul ajout sous `/var/lib/oiran/captures`.
+  Rien d'autre n'y est créé ni modifié.
+- Mémoire : l'import de la sonde de test publie son petit jeu (3 segments) dans
+  le processus d'`oiran-api`, possiblement pendant une publication du jeu
+  principal. La règle hôte (`MemAvailable`) s'applique pendant tout le test.
+  Ce test ne crée que les chemins listés à l'étape 5, plus `$T` et ce
+  répertoire de jeu.
 - Aucune capture : la source est le jeu de référence du dépôt.
 - La sonde de test pseudonymise avec la clé du paquet d'enrôlement (la clé du
-  déploiement). Avec 2.67.60, ses events ne sont importés dans aucun jeu de
-  l'Analyzer (écart déclaré plus haut) : aucun mélange avec la sonde
-  principale.
+  déploiement). Ses events vont dans **son propre jeu** : le jeu et les
+  empreintes de la sonde principale ne changent pas (garde 2.67.61). Les deux
+  sondes ne se rejoignent qu'au niveau des sessions de bout en bout.
 - Le jeton Operator est lu dans `$TOKEN_FILE` et n'est jamais affiché. Le lien
   du paquet n'est ni journalisé ni posté. `ca.key` reste dans
   `/var/lib/oiran/probe-enroll`.

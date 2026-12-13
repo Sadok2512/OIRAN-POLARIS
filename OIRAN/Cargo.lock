@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.60"
+version = "2.67.61"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -790,6 +790,8 @@ dependencies = [
  "live-probe",
  "oiran-decode",
  "oiran-ingest",
+ "oiran-probe",
+ "rustls",
  "serde",
  "serde_json",
  "session-engine",

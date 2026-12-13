@@ -74,6 +74,14 @@ pub struct ProbeRegistry {
     document: RwLock<RegistryDocument>,
 }
 
+/// 2.67.61 — refus de `ProbeRegistry::remove`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoveError {
+    NotFound,
+    Local,
+    Storage,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreateError {
     Duplicate,
@@ -135,6 +143,24 @@ impl ProbeRegistry {
                 .find(|probe| probe.probe_id == probe_id)
                 .cloned()
         })
+    }
+
+    /// 2.67.61 (cœur OIRAN-POLARIS #14 7674692034) — retire une sonde du
+    /// registre (écriture atomique, comme `create`). La sonde locale ne se
+    /// retire jamais.
+    pub fn remove(&self, probe_id: &str) -> Result<ProbeRecord, RemoveError> {
+        if probe_id == self.local_id {
+            return Err(RemoveError::Local);
+        }
+        let mut document = self.document.write().map_err(|_| RemoveError::Storage)?;
+        let Some(position) = document.probes.iter().position(|probe| probe.probe_id == probe_id) else {
+            return Err(RemoveError::NotFound);
+        };
+        let mut next = document.clone();
+        let record = next.probes.remove(position);
+        write_atomic(&self.path, &next).map_err(|_| RemoveError::Storage)?;
+        *document = next;
+        Ok(record)
     }
 
     pub fn create(&self, input: ProbeInput) -> Result<ProbeRecord, CreateError> {
