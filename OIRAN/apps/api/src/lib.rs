@@ -3752,7 +3752,9 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         "capture_control_available":local && state.inner.capture_manager.execution_enabled(),
         "live_sessions_available":local && state.inner.capture_manager.datasets().iter().any(|dataset|!dataset.session_ids.is_empty()),
         // 2.67.59 (R1 point 2) — réception par `oiran-ingest` (sonde distante).
-        "ingest":ingest_status(state, &record.probe_id, epoch_ms_now())
+        "ingest":ingest_status(state, &record.probe_id, epoch_ms_now()),
+        // 2.67.60 (R1 point 3) — ses sessions de bout en bout.
+        "e2e_sessions_url":format!("/api/v1/e2e-sessions?probe_id={}", record.probe_id)
     })
 }
 
@@ -8905,18 +8907,43 @@ fn e2e_report_blocking(state: &AppState) -> Result<correlation_engine::e2e::E2eR
     })
 }
 
-async fn e2e_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct E2eSessionsQuery {
+    probe_id: Option<String>,
+}
+
+/// 2.67.60 (R1 point 3, cœur OIRAN-POLARIS #14 7661201386) — les sessions de
+/// bout en bout dont `probe_id` est l'une des sondes (`E2eSession::probes`),
+/// dans l'ordre du rapport ; sans filtre, toutes.
+fn e2e_sessions_of_probe<'a>(
+    sessions: &'a [correlation_engine::e2e::E2eSession],
+    probe_id: Option<&'a str>,
+) -> impl Iterator<Item = &'a correlation_engine::e2e::E2eSession> + 'a {
+    sessions
+        .iter()
+        .filter(move |session| probe_id.is_none_or(|probe| session.probes.iter().any(|member| member == probe)))
+}
+
+async fn e2e_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<E2eSessionsQuery>,
+) -> Response {
     if let Err(response) = require_operator(&state, &headers) {
         return response;
+    }
+    // 2.67.60 — `?probe_id=` : même règle de nom qu'une sonde enrôlée.
+    if let Some(probe) = &query.probe_id {
+        if !oiran_ingest::valid_probe_id(probe) {
+            return api_error(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_PROBE_ID", "probe_id is not a valid probe name");
+        }
     }
     tokio::task::spawn_blocking(move || {
         let report = match e2e_report_blocking(&state) {
             Ok(report) => report,
             Err(response) => return response,
         };
-        let rows: Vec<Value> = report
-            .sessions
-            .iter()
+        let rows: Vec<Value> = e2e_sessions_of_probe(&report.sessions, query.probe_id.as_deref())
             .map(|session| {
                 let mut kinds = BTreeMap::<&str, usize>::new();
                 for member in &session.members {
@@ -8932,11 +8959,15 @@ async fn e2e_sessions(State(state): State<AppState>, headers: HeaderMap) -> Resp
                 })
             })
             .collect();
+        let matching = rows.len();
         let mut value = json!({
             "data": rows,
             "meta": {
                 "rule_version": report.rule_version,
                 "total": report.sessions.len(),
+                // 2.67.60 — filtre par sonde : nombre de sessions servies.
+                "probe_id": query.probe_id,
+                "matching": matching,
                 "partial_sessions": report.partial_sessions,
                 "ambiguous_keys": report.ambiguous_keys,
                 "redundant_keys": report.redundant_keys,
@@ -31563,6 +31594,51 @@ mod tests {
         let (status, refusal) = read(app.clone().oneshot(get("/api/v1/e2e-sessions", false)).await.unwrap()).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(refusal.contains("OPERATOR_REQUIRED"));
+        // 2.67.60 (R1 point 3) — `?probe_id=` : la sonde de la session sert la
+        // même ligne ; une sonde absente, aucune ; un nom invalide, 422.
+        let probe = session["probes"][0].as_str().unwrap().to_owned();
+        let (status, filtered) = read(app.clone().oneshot(get(&format!("/api/v1/e2e-sessions?probe_id={probe}"), true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        let filtered: Value = serde_json::from_str(&filtered).unwrap();
+        assert!(filtered["data"].as_array().unwrap().iter().any(|row| row["e2e_session_id"] == session["e2e_session_id"]));
+        assert!(filtered["data"].as_array().unwrap().iter().all(|row| row["probes"].as_array().unwrap().iter().any(|member| member == probe.as_str())));
+        assert_eq!(filtered["meta"]["probe_id"], json!(probe));
+        assert_eq!(filtered["meta"]["matching"], json!(filtered["data"].as_array().unwrap().len()));
+        assert_eq!(filtered["meta"]["total"], value["meta"]["total"]);
+        let (status, none) = read(app.clone().oneshot(get("/api/v1/e2e-sessions?probe_id=probe-absent", true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        let none: Value = serde_json::from_str(&none).unwrap();
+        assert_eq!((none["data"].as_array().unwrap().len(), none["meta"]["matching"].as_u64()), (0, Some(0)));
+        let (status, _) = read(app.clone().oneshot(get("/api/v1/e2e-sessions?probe_id=Probe_X", true)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Chaque sonde de `GET /probes` porte le lien de ses sessions.
+        let (_, probes) = read(app.clone().oneshot(get("/api/v1/probes", true)).await.unwrap()).await;
+        let probes: Value = serde_json::from_str(&probes).unwrap();
+        for entry in probes["data"].as_array().unwrap() {
+            assert_eq!(entry["e2e_sessions_url"], json!(format!("/api/v1/e2e-sessions?probe_id={}", entry["probe_id"].as_str().unwrap())));
+        }
+    }
+
+    /// 2.67.60 (R1 point 3, cœur OIRAN-POLARIS #14 7661201386) — le filtre par
+    /// sonde garde, dans l'ordre du rapport, les sessions dont la sonde est
+    /// l'un des membres (plusieurs sondes par session) ; sans filtre, toutes.
+    #[test]
+    fn e2e_sessions_are_filtered_by_member_probe_2_67_60() {
+        let session = |id: &str, probes: &[&str]| correlation_engine::e2e::E2eSession {
+            e2e_session_id: id.to_owned(),
+            members: Vec::new(),
+            subscriber_contexts: Vec::new(),
+            links: Vec::new(),
+            subscriber_pseudonyms: Vec::new(),
+            probes: probes.iter().map(|probe| (*probe).to_owned()).collect(),
+        };
+        let sessions = vec![session("e2e-1", &["probe-a", "probe-b"]), session("e2e-2", &["probe-b"]), session("e2e-3", &["probe-c"])];
+        let ids = |probe: Option<&str>| e2e_sessions_of_probe(&sessions, probe).map(|session| session.e2e_session_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(Some("probe-b")), ["e2e-1", "e2e-2"]);
+        assert_eq!(ids(Some("probe-a")), ["e2e-1"]);
+        assert_eq!(ids(Some("probe-c")), ["e2e-3"]);
+        assert!(ids(Some("probe-d")).is_empty());
+        assert_eq!(ids(None), ["e2e-1", "e2e-2", "e2e-3"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

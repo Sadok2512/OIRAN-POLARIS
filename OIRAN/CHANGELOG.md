@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.67.60 — R1 point 3 : sessions de bout en bout d'une sonde (`/e2e-sessions?probe_id=`) et lien depuis chaque sonde (cœur OIRAN-POLARIS #14 7661201386, 7673549537)
+
+- **`GET /api/v1/e2e-sessions?probe_id=<id>`** serves, in report order, the end-to-end sessions of which this probe is a member (`E2eSession::probes`); `meta.probe_id` and `meta.matching` (rows served) are added, `meta.total` stays the report total. An unknown probe gives an empty list (200); a name that is not a valid probe id (same rule as enrollment and `oiran-ingest`) gives 422 `INVALID_PROBE_ID`. Without the parameter, the answer is unchanged.
+- **`GET /probes` / `GET /probes/{id}`:** each probe carries `e2e_sessions_url` (`/api/v1/e2e-sessions?probe_id=<id>`).
+- **Guards:** `e2e_sessions_are_filtered_by_member_probe_2_67_60` (three sessions over three probes, one session with two probes: membership filter in report order, unknown probe, no filter); `e2e_sessions_are_served_read_only_with_only_the_subscriber_pseudonym_2_67_40` extended (additive assertions only, real router after a real continuous publication: the session's probe serves it and only sessions it belongs to, `probe-absent` → 0 rows, `Probe_X` → 422, `e2e_sessions_url` on every probe).
+
 ## oiran-api 2.67.59 / oiran-ingest 0.3.0 — R1 point 2 : état de réception des sondes dans `GET /probes` ; un lien expiré inutilisé libère l'enrôlement (cœur OIRAN-POLARIS #14 7661201386, 7670988686, 7672597684)
 
 - **oiran-ingest 0.3.0:** after every answer, `<root>/<probe_id>/status.json` (`oiran_ingest::status_path`) is rewritten atomically (write then rename, under its own lock): `segments_received` (201 only), `last_segment` (`run`, `seq`, `received_at_ms`), `last_refusal` (HTTP status, error code, `at_ms`, `run`, `seq`) and `last_contact_ms`. An already received segment (200) is not counted again. A 403 is recorded under the probe named in the URL (an enrolled probe, mTLS, presenting another id); an invalid key (400 `INVALID_SEGMENT_KEY`) writes nothing. The Analyzer's remote import lists only directories under a probe: the file is not a run.
