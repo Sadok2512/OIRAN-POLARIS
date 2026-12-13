@@ -39,8 +39,10 @@ pub const E2E_RULE_VERSION: &str = "e2e-keys-1";
 pub struct DatasetInput<'a> {
     pub probe_id: &'a str,
     pub dataset_id: &'a str,
-    /// Events des sessions partielles (au moins) ; les autres sont ignorés.
-    pub events: &'a [EventRecord],
+    /// Clés des events des sessions partielles (au moins) ; les autres sont
+    /// ignorés. 2.67.51 (cœur OIRAN-POLARIS #14 7663457239) — seules les clés
+    /// sont gardées, plus les `EventRecord` complets.
+    pub keys: &'a EventKeyIndex,
     pub discovery: &'a DiscoveryResult,
     pub lte_sessions: &'a [LteSession],
 }
@@ -102,7 +104,7 @@ pub struct E2eReport {
     pub partial_sessions: usize,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Key {
     key_type: &'static str,
     value: String,
@@ -175,6 +177,69 @@ fn lte_event_keys(event: &EventRecord, keys: &mut BTreeSet<Key>) {
     }
 }
 
+/// 2.67.51 (cœur OIRAN-POLARIS #14 7663457239) — les clés de chaque event
+/// (`event_keys` et `lte_event_keys`), par identifiant d'event, internées :
+/// tout ce que `correlate_e2e` lit des events. Un identifiant inséré deux fois
+/// garde ses dernières clés, comme la table `event_id → event` d'avant.
+#[derive(Default)]
+pub struct EventKeyIndex {
+    table: Vec<Key>,
+    lookup: std::collections::HashMap<Key, u32>,
+    by_event: std::collections::HashMap<String, (Box<[u32]>, Box<[u32]>)>,
+}
+
+impl EventKeyIndex {
+    pub fn from_events(events: &[EventRecord]) -> Self {
+        let mut index = Self::default();
+        for event in events {
+            index.insert(event);
+        }
+        index
+    }
+
+    pub fn insert(&mut self, event: &EventRecord) {
+        let mut plain = BTreeSet::new();
+        event_keys(event, &mut plain);
+        let mut lte = BTreeSet::new();
+        lte_event_keys(event, &mut lte);
+        let plain = self.intern(plain);
+        let lte = self.intern(lte);
+        self.by_event.insert(event.event_id.clone(), (plain, lte));
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_event.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_event.is_empty()
+    }
+
+    fn intern(&mut self, keys: BTreeSet<Key>) -> Box<[u32]> {
+        keys.into_iter()
+            .map(|key| match self.lookup.get(&key) {
+                Some(index) => *index,
+                None => {
+                    let index = self.table.len() as u32;
+                    self.table.push(key.clone());
+                    self.lookup.insert(key, index);
+                    index
+                }
+            })
+            .collect()
+    }
+
+    fn keys_into(&self, event_id: &str, lte: bool, keys: &mut BTreeSet<Key>) -> bool {
+        let Some((plain, lte_keys)) = self.by_event.get(event_id) else {
+            return false;
+        };
+        for index in if lte { lte_keys } else { plain }.iter() {
+            keys.insert(self.table[*index as usize].clone());
+        }
+        true
+    }
+}
+
 struct Partial {
     reference: PartialSessionRef,
     keys: BTreeSet<Key>,
@@ -183,7 +248,6 @@ struct Partial {
 }
 
 fn partials(input: &DatasetInput<'_>) -> Vec<Partial> {
-    let by_id: BTreeMap<&str, &EventRecord> = input.events.iter().map(|event| (event.event_id.as_str(), event)).collect();
     let reference = |kind: &str, id: &str| PartialSessionRef {
         probe_id: input.probe_id.to_owned(),
         dataset_id: input.dataset_id.to_owned(),
@@ -192,8 +256,8 @@ fn partials(input: &DatasetInput<'_>) -> Vec<Partial> {
     };
     let keys_of = |ids: &[String], lte: bool| {
         let mut keys = BTreeSet::new();
-        for event in ids.iter().filter_map(|id| by_id.get(id.as_str())) {
-            if lte { lte_event_keys(event, &mut keys) } else { event_keys(event, &mut keys) }
+        for id in ids {
+            input.keys.keys_into(id, lte, &mut keys);
         }
         keys
     };
@@ -361,6 +425,44 @@ fn link(partials: Vec<Partial>) -> E2eReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.10.0 (Analyzer 2.67.51) — l'index rend, pour chaque event, exactement
+    /// `event_keys` et `lte_event_keys` (toutes les clés, internées) ; un
+    /// identifiant réinséré garde ses dernières clés ; un identifiant absent
+    /// n'ajoute rien.
+    #[test]
+    fn key_index_returns_every_key_of_each_event_2_67_51() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let events = session_engine::load_path(&fixture).unwrap();
+        let index = EventKeyIndex::from_events(&events);
+        let mut with_several = 0usize;
+        for event in &events {
+            for lte in [false, true] {
+                let mut expected = BTreeSet::new();
+                if lte { lte_event_keys(event, &mut expected) } else { event_keys(event, &mut expected) }
+                let mut served = BTreeSet::new();
+                assert!(index.keys_into(&event.event_id, lte, &mut served));
+                assert_eq!(served, expected, "{} lte={lte}", event.event_id);
+                with_several += usize::from(expected.len() >= 2);
+            }
+        }
+        assert!(with_several > 0, "events with several keys");
+        assert_eq!(index.len(), events.len());
+        // Réinsertion : les dernières clés gagnent.
+        let mut index = EventKeyIndex::default();
+        let mut first = events.iter().find(|event| { let mut keys = BTreeSet::new(); event_keys(event, &mut keys); !keys.is_empty() }).unwrap().clone();
+        index.insert(&first);
+        first.identifiers.clear();
+        first.information_elements = serde_json::Value::Null;
+        let mut emptied = BTreeSet::new();
+        event_keys(&first, &mut emptied);
+        index.insert(&first);
+        let mut served = BTreeSet::new();
+        index.keys_into(&first.event_id, false, &mut served);
+        assert_eq!(served, emptied);
+        assert!(!index.keys_into("evt-absent", false, &mut served));
+    }
 
     fn partial(probe: &str, kind: &str, id: &str, keys: &[(&'static str, &str)]) -> Partial {
         Partial {

@@ -3475,6 +3475,87 @@ impl CaptureManager {
             } else {
                 dataset.event_shards.iter().map(|shard| directory.join(&shard.path)).collect()
             };
+            // 0.9.24 (Analyzer 2.67.51, cœur OIRAN-POLARIS #14 7663457239) —
+            // les clés de chaque event voulu sont calculées pendant la lecture
+            // et seules elles sont gardées (`EventKeyIndex`), au lieu des
+            // `EventRecord` complets de presque tout le jeu continu. Les events
+            // LTE restent complets pour `discover_lte_sessions`. Même ordre
+            // d'insertion qu'avant (events voulus, puis events LTE), donc mêmes
+            // clés pour un identifiant répété.
+            let mut keys = correlation_engine::e2e::EventKeyIndex::default();
+            let mut lte_events = Vec::new();
+            let mut first_probe_id: Option<String> = None;
+            for path in paths {
+                let reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, fs::File::open(&path).map_err(display_error)?);
+                for line in reader.lines() {
+                    let line = line.map_err(display_error)?;
+                    let id = line.split("\"event_id\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_default();
+                    let lte = LTE_INTERFACES.iter().any(|interface| line.contains(&format!("\"interface\":\"{interface}\"")));
+                    if !wanted.contains(id) && !lte {
+                        continue;
+                    }
+                    for event in session_engine::load_jsonl(line.as_bytes())? {
+                        if wanted.contains(event.event_id.as_str()) {
+                            if first_probe_id.is_none() {
+                                first_probe_id = event.probe_id.clone();
+                            }
+                            keys.insert(&event);
+                        }
+                        if LTE_INTERFACES.contains(&event.interface.as_str()) {
+                            lte_events.push(event);
+                        }
+                    }
+                }
+            }
+            let lte_sessions = session_engine::discover_lte_sessions(&lte_events);
+            for event in &lte_events {
+                if first_probe_id.is_none() {
+                    first_probe_id = event.probe_id.clone();
+                }
+                keys.insert(event);
+            }
+            drop(lte_events);
+            let probe_id = first_probe_id.unwrap_or_else(|| dataset.dataset_id.clone());
+            loaded.push((probe_id, dataset.dataset_id.clone(), keys, discovery, lte_sessions));
+        }
+        let inputs: Vec<correlation_engine::e2e::DatasetInput<'_>> = loaded
+            .iter()
+            .map(|(probe_id, dataset_id, keys, discovery, lte_sessions)| correlation_engine::e2e::DatasetInput {
+                probe_id,
+                dataset_id,
+                keys,
+                discovery,
+                lte_sessions,
+            })
+            .collect();
+        Ok(correlation_engine::e2e::correlate_e2e(&inputs))
+    }
+
+    /// 0.9.24 — `e2e_sessions` de 2.67.50 (events complets chargés), gardé
+    /// comme référence de la garde d'égalité.
+    #[cfg(test)]
+    pub fn e2e_sessions_reference_2_67_50(&self, dataset_ids: Option<&[String]>) -> Result<correlation_engine::e2e::E2eReport, String> {
+        const LTE_INTERFACES: [&str; 6] = ["S1-MME", "S11", "S6a", "S5-C", "S1-U", "S5-U"];
+        let datasets: Vec<LiveDataset> = self
+            .datasets()
+            .into_iter()
+            .filter(|dataset| !dataset.synthetic)
+            .filter(|dataset| dataset_ids.is_none_or(|ids| ids.contains(&dataset.dataset_id)))
+            .collect();
+        let mut loaded = Vec::new();
+        for dataset in &datasets {
+            let Some(discovery) = dataset.discovery.clone() else { continue };
+            let mut wanted: HashSet<&str> = HashSet::new();
+            wanted.extend(discovery.ue_contexts.iter().flat_map(|context| context.event_ids.iter().map(String::as_str)));
+            wanted.extend(discovery.pdu_sessions.iter().flat_map(|session| session.event_ids.iter().map(String::as_str)));
+            wanted.extend(discovery.pfcp_sessions.iter().flat_map(|session| session.event_ids.iter().map(String::as_str)));
+            wanted.extend(discovery.gtpu_tunnels.iter().flat_map(|tunnel| tunnel.event_ids.iter().map(String::as_str)));
+            let directory = self.dataset_root_for(&dataset.dataset_id, &dataset.capture_id);
+            let paths: Vec<PathBuf> = if dataset.event_shards.is_empty() {
+                vec![directory.join("oiran_events.jsonl")]
+            } else {
+                dataset.event_shards.iter().map(|shard| directory.join(&shard.path)).collect()
+            };
             let (mut events, mut lte_events) = (Vec::new(), Vec::new());
             for path in paths {
                 let reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, fs::File::open(&path).map_err(display_error)?);
@@ -3498,14 +3579,15 @@ impl CaptureManager {
             let lte_sessions = session_engine::discover_lte_sessions(&lte_events);
             events.extend(lte_events);
             let probe_id = events.iter().find_map(|event| event.probe_id.clone()).unwrap_or_else(|| dataset.dataset_id.clone());
-            loaded.push((probe_id, dataset.dataset_id.clone(), events, discovery, lte_sessions));
+            let keys = correlation_engine::e2e::EventKeyIndex::from_events(&events);
+            loaded.push((probe_id, dataset.dataset_id.clone(), keys, discovery, lte_sessions));
         }
         let inputs: Vec<correlation_engine::e2e::DatasetInput<'_>> = loaded
             .iter()
-            .map(|(probe_id, dataset_id, events, discovery, lte_sessions)| correlation_engine::e2e::DatasetInput {
+            .map(|(probe_id, dataset_id, keys, discovery, lte_sessions)| correlation_engine::e2e::DatasetInput {
                 probe_id,
                 dataset_id,
-                events,
+                keys,
                 discovery,
                 lte_sessions,
             })
@@ -29727,6 +29809,44 @@ Content-Length: 0\r\n\
     /// paquet a une provenance SCTP la garde là seulement ; un event sans SCTP
     /// la porte au niveau du paquet. `ring_position` rend la même position
     /// dans les deux cas.
+    /// 2.67.51 (cœur OIRAN-POLARIS #14 7663457239) — le rapport de bout en
+    /// bout calculé sur les seules clés des events, lues en flux, est identique
+    /// à celui de 2.67.50 (events complets chargés), sur une vraie publication
+    /// continue de l'anneau de référence N2+N3+N4 : session PDU, session PFCP
+    /// et tunnels réunis par leurs clés.
+    #[test]
+    fn e2e_report_from_streamed_keys_is_identical_2_67_51() {
+        let root = std::env::temp_dir().join(format!("oiran-e2e-keys-{}-{}", std::process::id(), epoch_ms()));
+        let source = root.join("source");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let mut closures = String::new();
+        for plane in ["N2", "N3", "N4"] {
+            let low = plane.to_ascii_lowercase();
+            fs::create_dir_all(source.join(plane)).unwrap();
+            fs::copy(fixture.join(format!("{plane}.pcapng")), source.join(plane).join(format!("{low}_20261212T000000Z_00001_20261212000001.pcapng"))).unwrap();
+            closures.push_str(&format!("{{\"timestamp\":\"2026-11-06T00:00:00Z\",\"interface\":\"br-oiran-{low}\",\"plane\":\"{low}\",\"exit_code\":0,\"packets_captured\":0,\"packets_dropped\":0}}\n"));
+        }
+        fs::write(source.join("capture-rotation.jsonl"), closures).unwrap();
+        let manager = CaptureManager::with_pseudonym_key_path(root.join("mgr"), false, root.join(".oiran-pseudonym.key")).unwrap();
+        let mut config = ContinuousImportConfig::bounded(source.clone());
+        config.scan_interval = Duration::from_millis(200);
+        config.stable_age = Duration::from_millis(200);
+        manager.start_continuous_import(config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !manager.dataset(CONTINUOUS_DATASET_ID).is_some_and(|dataset| dataset.checksums.len() >= 3) {
+            assert!(Instant::now() < deadline, "continuous publication");
+            thread::sleep(Duration::from_millis(100));
+        }
+        manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        let streamed = manager.e2e_sessions(None).unwrap();
+        let reference = manager.e2e_sessions_reference_2_67_50(None).unwrap();
+        assert_eq!(serde_json::to_string(&streamed).unwrap(), serde_json::to_string(&reference).unwrap());
+        let kinds: BTreeSet<&str> = streamed.sessions.iter().flat_map(|session| session.members.iter().map(|member| member.kind.as_str())).collect();
+        assert!(kinds.contains("pdu_session") && kinds.contains("pfcp_session") && kinds.contains("gtpu_tunnel"), "{kinds:?}");
+        assert!(streamed.sessions.iter().any(|session| session.members.len() >= 4), "PDU, PFCP and tunnels joined");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// 2.67.49 (cœur OIRAN-POLARIS #14 7659934403) — le call flow écrit en
     /// deux passes depuis le fichier de travail (passe légère, puis relecture
     /// event par event) est identique, à l'octet, JSON et HTML, à celui de

@@ -924,56 +924,262 @@ impl<F: FnMut(usize) -> Result<EventRecord, String>> Serialize for StreamedCallF
     }
 }
 
+/// callflow-schema 1.10.0 (Analyzer 2.67.51, cœur OIRAN-POLARIS #14
+/// 7661020732) — lit un call flow persisté en flux : chaque event est
+/// désérialisé en `CallFlowEvent` et passé à `on_event`, puis relâché ; rend
+/// l'en-tête (le `CallFlow` sans ses events). Accepte et refuse exactement ce
+/// que `#[derive(Deserialize)] CallFlow` accepte et refuse : champ manquant ou
+/// en double refusé, champ inconnu ignoré, forme tableau acceptée ; données
+/// après le document refusées. Une erreur peut survenir après des appels à
+/// `on_event` : l'appelant jette alors ce qu'il a observé.
+pub fn stream_callflow<R: std::io::Read>(
+    reader: R,
+    mut on_event: impl FnMut(CallFlowEvent),
+) -> Result<CallFlow, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let head = serde::de::DeserializeSeed::deserialize(
+        CallFlowStreamSeed { on_event: &mut on_event },
+        &mut deserializer,
+    )?;
+    deserializer.end()?;
+    Ok(head)
+}
+
+const CALLFLOW_FIELDS: &[&str] = &["callflow_id", "session_id", "technology", "start_timestamp", "end_timestamp", "participants", "interfaces", "procedures", "events", "correlation_edges", "correlation_status", "decoder_versions", "schema_version", "capture_references", "accounting", "unresolved_fields"];
+
+struct CallFlowStreamSeed<'a> {
+    on_event: &'a mut dyn FnMut(CallFlowEvent),
+}
+
+struct EventsSeed<'a>(&'a mut dyn FnMut(CallFlowEvent));
+
+impl<'de> serde::de::DeserializeSeed<'de> for EventsSeed<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for EventsSeed<'_> {
+    type Value = ();
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a sequence")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(event) = seq.next_element::<CallFlowEvent>()? {
+            (self.0)(event);
+        }
+        Ok(())
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for CallFlowStreamSeed<'_> {
+    type Value = CallFlow;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<CallFlow, D::Error> {
+        deserializer.deserialize_struct("CallFlow", CALLFLOW_FIELDS, self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for CallFlowStreamSeed<'_> {
+    type Value = CallFlow;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("struct CallFlow")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<CallFlow, A::Error> {
+        use serde::de::Error;
+        let mut callflow_id: Option<String> = None;
+        let mut session_id: Option<String> = None;
+        let mut technology: Option<String> = None;
+        let mut start_timestamp: Option<String> = None;
+        let mut end_timestamp: Option<String> = None;
+        let mut participants: Option<Vec<Participant>> = None;
+        let mut interfaces: Option<Vec<String>> = None;
+        let mut procedures: Option<Vec<Procedure>> = None;
+        let mut correlation_edges: Option<Vec<CorrelationEdge>> = None;
+        let mut correlation_status: Option<BTreeMap<String, String>> = None;
+        let mut decoder_versions: Option<BTreeMap<String, String>> = None;
+        let mut schema_version: Option<String> = None;
+        let mut capture_references: Option<Vec<String>> = None;
+        let mut accounting: Option<EventAccounting> = None;
+        let mut unresolved_fields: Option<usize> = None;
+        let mut events_seen = false;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                    "callflow_id" => {
+                        if callflow_id.is_some() {
+                            return Err(A::Error::duplicate_field("callflow_id"));
+                        }
+                        callflow_id = Some(map.next_value()?);
+                    }
+                    "session_id" => {
+                        if session_id.is_some() {
+                            return Err(A::Error::duplicate_field("session_id"));
+                        }
+                        session_id = Some(map.next_value()?);
+                    }
+                    "technology" => {
+                        if technology.is_some() {
+                            return Err(A::Error::duplicate_field("technology"));
+                        }
+                        technology = Some(map.next_value()?);
+                    }
+                    "start_timestamp" => {
+                        if start_timestamp.is_some() {
+                            return Err(A::Error::duplicate_field("start_timestamp"));
+                        }
+                        start_timestamp = Some(map.next_value()?);
+                    }
+                    "end_timestamp" => {
+                        if end_timestamp.is_some() {
+                            return Err(A::Error::duplicate_field("end_timestamp"));
+                        }
+                        end_timestamp = Some(map.next_value()?);
+                    }
+                    "participants" => {
+                        if participants.is_some() {
+                            return Err(A::Error::duplicate_field("participants"));
+                        }
+                        participants = Some(map.next_value()?);
+                    }
+                    "interfaces" => {
+                        if interfaces.is_some() {
+                            return Err(A::Error::duplicate_field("interfaces"));
+                        }
+                        interfaces = Some(map.next_value()?);
+                    }
+                    "procedures" => {
+                        if procedures.is_some() {
+                            return Err(A::Error::duplicate_field("procedures"));
+                        }
+                        procedures = Some(map.next_value()?);
+                    }
+                    "events" => {
+                        if events_seen {
+                            return Err(A::Error::duplicate_field("events"));
+                        }
+                        events_seen = true;
+                        map.next_value_seed(EventsSeed(&mut *self.on_event))?;
+                    }
+                    "correlation_edges" => {
+                        if correlation_edges.is_some() {
+                            return Err(A::Error::duplicate_field("correlation_edges"));
+                        }
+                        correlation_edges = Some(map.next_value()?);
+                    }
+                    "correlation_status" => {
+                        if correlation_status.is_some() {
+                            return Err(A::Error::duplicate_field("correlation_status"));
+                        }
+                        correlation_status = Some(map.next_value()?);
+                    }
+                    "decoder_versions" => {
+                        if decoder_versions.is_some() {
+                            return Err(A::Error::duplicate_field("decoder_versions"));
+                        }
+                        decoder_versions = Some(map.next_value()?);
+                    }
+                    "schema_version" => {
+                        if schema_version.is_some() {
+                            return Err(A::Error::duplicate_field("schema_version"));
+                        }
+                        schema_version = Some(map.next_value()?);
+                    }
+                    "capture_references" => {
+                        if capture_references.is_some() {
+                            return Err(A::Error::duplicate_field("capture_references"));
+                        }
+                        capture_references = Some(map.next_value()?);
+                    }
+                    "accounting" => {
+                        if accounting.is_some() {
+                            return Err(A::Error::duplicate_field("accounting"));
+                        }
+                        accounting = Some(map.next_value()?);
+                    }
+                    "unresolved_fields" => {
+                        if unresolved_fields.is_some() {
+                            return Err(A::Error::duplicate_field("unresolved_fields"));
+                        }
+                        unresolved_fields = Some(map.next_value()?);
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+        }
+        if !events_seen {
+            return Err(A::Error::missing_field("events"));
+        }
+        Ok(CallFlow {
+            callflow_id: callflow_id.ok_or_else(|| A::Error::missing_field("callflow_id"))?,
+            session_id: session_id.ok_or_else(|| A::Error::missing_field("session_id"))?,
+            technology: technology.ok_or_else(|| A::Error::missing_field("technology"))?,
+            start_timestamp: start_timestamp.ok_or_else(|| A::Error::missing_field("start_timestamp"))?,
+            end_timestamp: end_timestamp.ok_or_else(|| A::Error::missing_field("end_timestamp"))?,
+            participants: participants.ok_or_else(|| A::Error::missing_field("participants"))?,
+            interfaces: interfaces.ok_or_else(|| A::Error::missing_field("interfaces"))?,
+            procedures: procedures.ok_or_else(|| A::Error::missing_field("procedures"))?,
+            events: Vec::new(),
+            correlation_edges: correlation_edges.ok_or_else(|| A::Error::missing_field("correlation_edges"))?,
+            correlation_status: correlation_status.ok_or_else(|| A::Error::missing_field("correlation_status"))?,
+            decoder_versions: decoder_versions.ok_or_else(|| A::Error::missing_field("decoder_versions"))?,
+            schema_version: schema_version.ok_or_else(|| A::Error::missing_field("schema_version"))?,
+            capture_references: capture_references.ok_or_else(|| A::Error::missing_field("capture_references"))?,
+            accounting: accounting.ok_or_else(|| A::Error::missing_field("accounting"))?,
+            unresolved_fields: unresolved_fields.ok_or_else(|| A::Error::missing_field("unresolved_fields"))?,
+        })
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<CallFlow, A::Error> {
+        use serde::de::Error;
+        let callflow_id: String = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+        let session_id: String = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?;
+        let technology: String = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(2, &self))?;
+        let start_timestamp: String = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(3, &self))?;
+        let end_timestamp: String = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(4, &self))?;
+        let participants: Vec<Participant> = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(5, &self))?;
+        let interfaces: Vec<String> = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(6, &self))?;
+        let procedures: Vec<Procedure> = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(7, &self))?;
+        seq.next_element_seed(EventsSeed(&mut *self.on_event))?.ok_or_else(|| A::Error::invalid_length(8, &self))?;
+        let correlation_edges: Vec<CorrelationEdge> = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(9, &self))?;
+        let correlation_status: BTreeMap<String, String> = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(10, &self))?;
+        let decoder_versions: BTreeMap<String, String> = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(11, &self))?;
+        let schema_version: String = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(12, &self))?;
+        let capture_references: Vec<String> = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(13, &self))?;
+        let accounting: EventAccounting = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(14, &self))?;
+        let unresolved_fields: usize = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(15, &self))?;
+        Ok(CallFlow {
+            callflow_id,
+            session_id,
+            technology,
+            start_timestamp,
+            end_timestamp,
+            participants,
+            interfaces,
+            procedures,
+            events: Vec::new(),
+            correlation_edges,
+            correlation_status,
+            decoder_versions,
+            schema_version,
+            capture_references,
+            accounting,
+            unresolved_fields,
+        })
+    }
+}
+
 /// callflow-schema 1.9.0 (Analyzer 2.67.49, cœur 7659934403) — valide un
 /// call flow persisté comme `serde_json::from_slice::<CallFlow>` (mêmes
 /// champs, mêmes types, chaque event désérialisé en `CallFlowEvent`), mais en
 /// lecture en flux : chaque event est relâché dès qu'il est validé, le
 /// document n'est jamais tenu entier en mémoire. Rend le nombre d'events.
 pub fn validate_callflow_reader<R: std::io::Read>(reader: R) -> Result<usize, serde_json::Error> {
-    #[derive(Deserialize)]
-    #[allow(dead_code)]
-    struct CallFlowValidation {
-        callflow_id: String,
-        session_id: String,
-        technology: String,
-        start_timestamp: String,
-        end_timestamp: String,
-        participants: Vec<Participant>,
-        interfaces: Vec<String>,
-        procedures: Vec<Procedure>,
-        events: ValidatedEvents,
-        correlation_edges: Vec<CorrelationEdge>,
-        correlation_status: BTreeMap<String, String>,
-        decoder_versions: BTreeMap<String, String>,
-        schema_version: String,
-        capture_references: Vec<String>,
-        accounting: EventAccounting,
-        unresolved_fields: usize,
-    }
-    struct ValidatedEvents(usize);
-    impl<'de> Deserialize<'de> for ValidatedEvents {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct Visitor;
-            impl<'de> serde::de::Visitor<'de> for Visitor {
-                type Value = ValidatedEvents;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("a sequence")
-                }
-                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ValidatedEvents, A::Error> {
-                    let mut count = 0usize;
-                    while seq.next_element::<CallFlowEvent>()?.is_some() {
-                        count += 1;
-                    }
-                    Ok(ValidatedEvents(count))
-                }
-            }
-            deserializer.deserialize_seq(Visitor)
-        }
-    }
-    let mut deserializer = serde_json::Deserializer::from_reader(reader);
-    let validated = CallFlowValidation::deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(validated.events.0)
+    // 1.10.0 (Analyzer 2.67.51) — même lecture que `stream_callflow`.
+    let mut count = 0usize;
+    stream_callflow(reader, |_| count += 1)?;
+    Ok(count)
 }
 
 /// 2.67.49 — event allégé pour la passe de plan : `source_json` et, hors
@@ -1287,6 +1493,33 @@ mod tests {
         }
     }
 
+    /// 1.10.0 (Analyzer 2.67.51, cœur OIRAN-POLARIS #14 7661020732) — la lecture
+    /// en flux rend le même call flow que `from_slice::<CallFlow>` : mêmes
+    /// events, dans l'ordre, et même en-tête ; forme tableau comprise.
+    #[test]
+    fn streamed_read_matches_from_slice_2_67_51() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let events = session_engine::load_path(&fixture).unwrap();
+        let flow = build_callflow(&session_engine::reconstruct(events, session_engine::ReconstructionHints::default()), Vec::new());
+        assert!(flow.events.len() > 10);
+        let pretty = serde_json::to_vec_pretty(&flow).unwrap();
+        let mut value = serde_json::to_value(&flow).unwrap();
+        let fields: Vec<Value> = CALLFLOW_FIELDS.iter().map(|name| value[*name].take()).collect();
+        let positional = serde_json::to_vec(&Value::Array(fields)).unwrap();
+        for bytes in [pretty, positional] {
+            let reference = serde_json::from_slice::<CallFlow>(&bytes).unwrap();
+            let mut streamed_events = Vec::new();
+            let mut head = stream_callflow(bytes.as_slice(), |event| streamed_events.push(event)).unwrap();
+            head.events = streamed_events;
+            assert_eq!(serde_json::to_vec(&head).unwrap(), serde_json::to_vec(&reference).unwrap());
+        }
+        let mut duplicate = serde_json::to_value(&flow).unwrap().to_string();
+        duplicate.insert_str(1, "\"technology\":\"x\",");
+        assert!(serde_json::from_slice::<CallFlow>(duplicate.as_bytes()).is_err());
+        assert!(stream_callflow(duplicate.as_bytes(), |_| ()).is_err());
+    }
+
     /// 1.9.0 (Analyzer 2.67.49) — la validation en flux accepte et refuse
     /// exactement ce que `from_slice::<CallFlow>` accepte et refuse.
     #[test]
@@ -1323,6 +1556,11 @@ mod tests {
             verdicts.push(cases[index].len() > 0 && serde_json::from_slice::<CallFlow>(case.as_bytes()).is_ok());
         }
         assert_eq!(verdicts, vec![true, true, false, false, true, false, false, false, false]);
+        // Événements en double : refusés des deux côtés.
+        let mut twice = serde_json::to_value(&flow).unwrap().to_string();
+        twice.insert_str(1, "\"events\":[],");
+        assert!(serde_json::from_slice::<CallFlow>(twice.as_bytes()).is_err());
+        assert!(validate_callflow_reader(twice.as_bytes()).is_err());
     }
 
     /// 1.8.0 (Analyzer 2.67.48, cœur OIRAN-POLARIS #14 7658739155) — le call

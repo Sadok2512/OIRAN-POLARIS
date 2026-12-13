@@ -13731,9 +13731,7 @@ fn session_events_blocking(state: &AppState, id: &str, query: &ListQuery) -> Res
     let events = match &owner.source {
         SessionSource::Reference => flow_value_for(state, id)
             .and_then(|flow| flow["events"].as_array().cloned()),
-        SessionSource::Live(_) => owner.flow(state, id)
-            .and_then(|flow| serde_json::to_value(flow.events).ok())
-            .and_then(|events| events.as_array().cloned()),
+        SessionSource::Live(_) => owner.flow(state, id).and_then(|flow| events_into_values(flow.events)),
         SessionSource::Lte(manifest, _) => match state.inner.lte_evidence_store.callflow_page_in_dataset(
             &manifest.dataset_id, id, None, MAX_CALLFLOW_PAGE_EVENTS,
         ) {
@@ -14008,6 +14006,90 @@ fn project_callflow_sbi_sources(
     }
 }
 
+/// 2.67.51 (cœur OIRAN-POLARIS #14 7661020732) — même résultat que
+/// `to_value(events).ok()` puis `as_array().cloned()` (la valeur de chaque
+/// event, ou `None` si une conversion échoue), mais chaque `CallFlowEvent` est
+/// relâché dès sa conversion et le tableau n'est pas recopié : au plus une
+/// copie entière des events à la fois, au lieu de trois.
+fn events_into_values(events: Vec<callflow_schema::CallFlowEvent>) -> Option<Vec<Value>> {
+    let mut values = Vec::with_capacity(events.len());
+    for event in events {
+        values.push(serde_json::to_value(event).ok()?);
+    }
+    Some(values)
+}
+
+/// 2.67.51 — résumé d'un call flow live lu en flux : nombre d'events,
+/// présence d'un event PFCP, et bornes servies comme
+/// `read_time_patch::served_session_bounds(persisted, persisted)` (events
+/// `SESSION` horodatés ; premier event à égalité ; heure affichée, sinon
+/// reconstruite). `None` si le fichier manque ou ne se lit pas, comme
+/// `CaptureManager::callflow`.
+struct LiveCallflowSummary {
+    has_pfcp: bool,
+    bounds: Option<(String, String)>,
+}
+
+#[cfg(test)]
+static STREAMED_CALLFLOW_SUMMARY_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static STREAMED_CALLFLOW_SUMMARY_USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn live_callflow_summary(state: &AppState, dataset_id: &str, session_id: &str) -> Option<LiveCallflowSummary> {
+    #[cfg(test)]
+    if STREAMED_CALLFLOW_SUMMARY_DISABLED.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    let path = state.inner.capture_manager.callflow_file_path(dataset_id, session_id)?;
+    let file = fs::File::open(path).ok()?;
+    let summary = callflow_summary_from_reader(std::io::BufReader::with_capacity(1 << 20, file))?;
+    #[cfg(test)]
+    if !summary.has_pfcp {
+        STREAMED_CALLFLOW_SUMMARY_USED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    Some(summary)
+}
+
+fn callflow_summary_from_reader<R: std::io::Read>(reader: R) -> Option<LiveCallflowSummary> {
+    let mut has_pfcp = false;
+    let mut start: Option<(i128, String)> = None;
+    let mut end: Option<(i128, String)> = None;
+    callflow_schema::stream_callflow(reader, |event| {
+        if event.protocol == "PFCP" {
+            has_pfcp = true;
+        }
+        if event.association != Association::Session {
+            return;
+        }
+        let Ok(timestamp_ns) = event.timestamp_ns.trim().parse::<i128>() else {
+            return;
+        };
+        let display = || {
+            if event.timestamp.is_empty() {
+                format!(
+                    "{}.{:09}Z",
+                    timestamp_ns.div_euclid(1_000_000_000),
+                    timestamp_ns.rem_euclid(1_000_000_000)
+                )
+            } else {
+                event.timestamp.clone()
+            }
+        };
+        if start.as_ref().map_or(true, |(earliest, _)| timestamp_ns < *earliest) {
+            start = Some((timestamp_ns, display()));
+        }
+        if end.as_ref().map_or(true, |(latest, _)| timestamp_ns > *latest) {
+            end = Some((timestamp_ns, display()));
+        }
+    })
+    .ok()?;
+    let bounds = match (start, end) {
+        (Some((_, start)), Some((_, end))) => Some((start, end)),
+        _ => None,
+    };
+    Some(LiveCallflowSummary { has_pfcp, bounds })
+}
+
 fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_CALLFLOW_PAGE_EVENTS);
     if !(1..=MAX_CALLFLOW_PAGE_EVENTS).contains(&limit) {
@@ -14048,10 +14130,24 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
                 Ok(sources) => sources,
                 Err(error) => return pfcp_index_unavailable("callflow", "reference_manifest", &error),
             };
-            let persisted = match &owner.source {
-                SessionSource::Reference => load_persisted_callflow_events(state, id),
-                _ => owner.flow(state,id).and_then(|flow| serde_json::to_value(flow.events).ok())
-                    .and_then(|events| events.as_array().cloned()).unwrap_or_default(),
+            // 2.67.51 (cœur OIRAN-POLARIS #14 7661020732) — session live SANS
+            // event PFCP : aucune clé PFCP, donc aucun frère (retour immédiat
+            // de `reconcile_pfcp_siblings_for_shards`), compteurs nuls, et
+            // bornes servies = bornes des events SESSION. Elles sont calculées
+            // en un passage sur le fichier lu en flux, sans `CallFlow` entier
+            // ni copies `persisted` / `served`. Avec PFCP : chemin inchangé.
+            let streamed = match &owner.source {
+                SessionSource::Live(dataset) => live_callflow_summary(state, &dataset.dataset_id, id)
+                    .filter(|summary| !summary.has_pfcp),
+                _ => None,
+            };
+            let persisted = if streamed.is_some() {
+                Vec::new()
+            } else {
+                match &owner.source {
+                    SessionSource::Reference => load_persisted_callflow_events(state, id),
+                    _ => owner.flow(state,id).and_then(|flow| events_into_values(flow.events)).unwrap_or_default(),
+                }
             };
             let session_keys = if sources.is_some() {
                 read_time_patch::collect_pfcp_session_keys(
@@ -14126,6 +14222,9 @@ fn session_callflow_blocking(state: &AppState, id: &str, query: &CallflowQuery) 
                     value["start_timestamp"] = json!(start);
                     value["end_timestamp"] = json!(end);
                 }
+            } else if let Some((start, end)) = streamed.as_ref().and_then(|summary| summary.bounds.clone()) {
+                value["start_timestamp"] = json!(start);
+                value["end_timestamp"] = json!(end);
             }
             let session_sibling_count = counts.added;
             if session_sibling_count > 0 {
@@ -16058,8 +16157,7 @@ fn find_inserted_pfcp_sibling(
                 SessionSource::Reference => load_persisted_callflow_events(state, &session),
                 _ => owner
                     .flow(state, &session)
-                    .and_then(|flow| serde_json::to_value(flow.events).ok())
-                    .and_then(|events| events.as_array().cloned())
+                    .and_then(|flow| events_into_values(flow.events))
                     .unwrap_or_default(),
             };
             if persisted.is_empty()
@@ -38290,6 +38388,124 @@ mod tests {
         let (success, failure) = (addition["success"].as_u64().unwrap(), addition["failure"].as_u64().unwrap());
         assert_eq!((point["numerator"].as_u64(), point["denominator"].as_u64()), (Some(success), Some(success + failure)), "{point}");
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// 2.67.51 — le résumé lu en flux = `served_session_bounds(persisted,
+    /// persisted)` et la présence d'un event PFCP, sur des events construits
+    /// pour départager : égalités au minimum et au maximum (le premier gagne,
+    /// avec une heure affichée différente), event non `SESSION` plus ancien et
+    /// plus récent, heure affichée vide (reconstruite), `timestamp_ns` entouré
+    /// d'espaces, `timestamp_ns` illisible ; avec et sans event PFCP.
+    #[test]
+    fn streamed_callflow_summary_matches_served_bounds_2_67_51() {
+        let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let events = session_engine::load_path(&fixture).unwrap();
+        let mut flow = callflow_schema::build_callflow(&session_engine::reconstruct(events, session_engine::ReconstructionHints::default()), Vec::new());
+        let template = flow.events.iter().find(|event| event.protocol != "PFCP").unwrap().clone();
+        let event = |id: &str, ns: &str, shown: &str, association: Association| {
+            let mut event = template.clone();
+            event.event_id = id.into();
+            event.timestamp_ns = ns.into();
+            event.timestamp = shown.into();
+            event.association = association;
+            event
+        };
+        let base = vec![
+            event("evt-bg-early", "100", "early background", Association::Background),
+            event("evt-min-a", "200", "min first", Association::Session),
+            event("evt-min-b", " 200 ", "min second", Association::Session),
+            event("evt-mid", "300", "", Association::Session),
+            event("evt-bad", "not-a-number", "bad", Association::Session),
+            event("evt-max-a", "400", "max first", Association::Session),
+            event("evt-max-b", "400", "max second", Association::Session),
+            event("evt-unmatched-late", "900", "late unmatched", Association::Unmatched),
+            event("evt-max-shown-empty", "400", "", Association::Session),
+        ];
+        let pfcp = flow.events.iter().find(|event| event.protocol == "PFCP").unwrap().clone();
+        for with_pfcp in [false, true] {
+            let mut events = base.clone();
+            if with_pfcp {
+                let mut pfcp = pfcp.clone();
+                pfcp.association = Association::Background;
+                events.insert(4, pfcp);
+            }
+            flow.events = events;
+            let values = events_into_values(flow.events.clone()).unwrap();
+            let expected = read_time_patch::served_session_bounds(&values, &values);
+            let summary = callflow_summary_from_reader(serde_json::to_vec_pretty(&flow).unwrap().as_slice()).unwrap();
+            assert_eq!(summary.bounds, expected, "with_pfcp={with_pfcp}");
+            assert_eq!(expected, Some(("min first".to_owned(), "max first".to_owned())));
+            assert_eq!(summary.has_pfcp, with_pfcp);
+        }
+        // Événement « SESSION » sans heure affichée au minimum : reconstruite.
+        flow.events = vec![event("evt-only", "1500000000", "", Association::Session)];
+        let values = events_into_values(flow.events.clone()).unwrap();
+        let summary = callflow_summary_from_reader(serde_json::to_vec(&flow).unwrap().as_slice()).unwrap();
+        assert_eq!(summary.bounds, read_time_patch::served_session_bounds(&values, &values));
+        assert_eq!(summary.bounds.unwrap().0, "1.500000000Z");
+        // Fichier illisible : `None`, comme `CaptureManager::callflow`.
+        assert!(callflow_summary_from_reader(&b"{\"events\":"[..]).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_callflow_route_is_byte_identical_without_whole_flow_2_67_51() {
+        // 2.67.51 (cœur OIRAN-POLARIS #14 7661020732) — `GET /sessions/:id/callflow`
+        // rend les mêmes octets avec le résumé lu en flux (sessions sans PFCP)
+        // et sans lui (chemin 2.67.50 : `CallFlow` entier, `persisted`,
+        // `served`), première page et page suivante, pour chaque session de
+        // deux jeux publiés : l'un sans PFCP, l'autre avec.
+        let mut fast_sessions = 0usize;
+        let mut pfcp_sessions = 0usize;
+        for scenario in ["5g-registration-only", "n6-app-mix"] {
+            let (state, dataset, _root, _expected) = import_synthetic_fixture_2_66_3(scenario);
+            for session in &dataset.session_ids {
+                let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
+                // `events_into_values` = `to_value(events)` + `as_array().cloned()`.
+                assert_eq!(
+                    events_into_values(flow.events.clone()),
+                    serde_json::to_value(flow.events.clone()).ok().and_then(|events| events.as_array().cloned()),
+                    "{session}"
+                );
+                if flow.events.iter().any(|event| event.protocol == "PFCP") {
+                    pfcp_sessions += 1;
+                } else {
+                    fast_sessions += 1;
+                }
+                let get = |path: String| {
+                    let state = state.clone();
+                    async move {
+                        let response = router(state, None).oneshot(req(&path, true)).await.unwrap();
+                        let status = response.status();
+                        (status, json_body(response).await)
+                    }
+                };
+                let first = format!("/api/v1/sessions/{session}/callflow?limit=2&dataset_id={}", dataset.dataset_id);
+                let before_used = STREAMED_CALLFLOW_SUMMARY_USED.load(std::sync::atomic::Ordering::SeqCst);
+                let streamed = get(first.clone()).await;
+                if !flow.events.iter().any(|event| event.protocol == "PFCP") {
+                    assert!(STREAMED_CALLFLOW_SUMMARY_USED.load(std::sync::atomic::Ordering::SeqCst) > before_used, "{session}: fast path taken");
+                }
+                STREAMED_CALLFLOW_SUMMARY_DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+                let whole = get(first).await;
+                STREAMED_CALLFLOW_SUMMARY_DISABLED.store(false, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(streamed.0, StatusCode::OK, "{session}");
+                assert_eq!(serde_json::to_string(&streamed.1).unwrap(), serde_json::to_string(&whole.1).unwrap(), "{session}");
+                assert!(streamed.1["data"]["start_timestamp"].as_str().is_some_and(|start| !start.is_empty()), "{session}");
+                if let Some(next) = streamed.1["data"]["pagination"]["next_cursor"].as_str() {
+                    let cursor: String = next
+                        .bytes()
+                        .map(|byte| if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) { (byte as char).to_string() } else { format!("%{byte:02X}") })
+                        .collect();
+                    let second = format!("/api/v1/sessions/{session}/callflow?limit=2&dataset_id={}&cursor={cursor}", dataset.dataset_id);
+                    let streamed = get(second.clone()).await;
+                    STREAMED_CALLFLOW_SUMMARY_DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let whole = get(second).await;
+                    STREAMED_CALLFLOW_SUMMARY_DISABLED.store(false, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(serde_json::to_string(&streamed.1).unwrap(), serde_json::to_string(&whole.1).unwrap(), "{session} page 2");
+                }
+            }
+        }
+        assert!(fast_sessions > 0 && pfcp_sessions > 0, "{fast_sessions} / {pfcp_sessions}");
     }
 
     /// 2.67.19 (lot Xn-1, cœur OIRAN-POLARIS #14 7637524716) —
