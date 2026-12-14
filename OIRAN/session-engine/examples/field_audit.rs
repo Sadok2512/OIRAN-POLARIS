@@ -33,7 +33,7 @@ fn tight_event(event: &session_engine::EventRecord, keep_ie: bool) -> session_en
     copy.packet_references = event.packet_references.iter().cloned().collect();
     copy.errors = event.errors.iter().cloned().collect();
     copy.information_elements = if keep_ie { tight(&event.information_elements.value()) } else { Value::Null }.into();
-    copy.source_json = tight(&event.source_json);
+    copy.source_json = event.source_json.clone();
     copy
 }
 

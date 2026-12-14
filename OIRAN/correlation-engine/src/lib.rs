@@ -1352,21 +1352,13 @@ pub fn correlate_sbi_routing(events: &[EventRecord]) -> Vec<CorrelationEdge> {
         .filter(|event| protocol_is(event, "SBI-HTTP2"))
         .collect::<Vec<_>>();
     for first in &sbi {
-        let Some(first_meta) = first.source_json.get("sbi") else {
+        let Some(first_meta) = first.source_json.sbi() else {
             continue;
         };
-        let Some(uri) = first_meta
-            .get("request_uri")
-            .and_then(serde_json::Value::as_str)
-        else {
+        let Some(uri) = first_meta.request_uri else {
             continue;
         };
-        let method = first_meta
-            .get("http_method")
-            .and_then(serde_json::Value::as_str);
-        let operation = first_meta
-            .get("operation")
-            .and_then(serde_json::Value::as_str);
+        let method = first_meta.http_method;
         if first.destination_participant != "SCP" {
             continue;
         }
@@ -1374,13 +1366,8 @@ pub fn correlate_sbi_routing(events: &[EventRecord]) -> Vec<CorrelationEdge> {
             .iter()
             .copied()
             .filter(|second| {
-                let Some(meta) = second.source_json.get("sbi") else {
-                    return false;
-                };
-                second.source_participant == "SCP"
-                    && meta.get("request_uri").and_then(serde_json::Value::as_str) == Some(uri)
-                    && meta.get("http_method").and_then(serde_json::Value::as_str) == method
-                    && meta.get("operation").and_then(serde_json::Value::as_str) == operation
+                // Même URI, même méthode, même opération.
+                second.source_participant == "SCP" && second.source_json.sbi() == Some(first_meta)
             })
             .collect::<Vec<_>>();
         if candidates.len() != 1 {
@@ -1811,7 +1798,7 @@ mod tests {
                 original_length: 1,
             }],
             errors: vec![],
-            source_json: json!({}),
+            source_json: json!({}).into(),
             probe_id: None,
             probe_type: None,
             physical_link: None,
@@ -2057,7 +2044,7 @@ mod tests {
             json!([]),
         );
         incoming.destination_participant = "SCP".into();
-        incoming.source_json = json!({"sbi":{"request_uri":"/nsmf-pdusession/v1/sm-contexts/4/modify","http_method":"POST","operation":"UpdateSMContext"}});
+        incoming.source_json = json!({"sbi":{"request_uri":"/nsmf-pdusession/v1/sm-contexts/4/modify","http_method":"POST","operation":"UpdateSMContext"}}).into();
         let mut forwarded = e(
             "s2",
             "SBI",

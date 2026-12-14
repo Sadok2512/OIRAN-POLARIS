@@ -53,8 +53,7 @@ fn wire_key(event: &EventRecord) -> Option<(WireKey<'_>, u64)> {
     let (stream, parsed_index) = rotation(original_name)?;
     let rotation = association.rotation_index.filter(|&index| index == parsed_index)?;
     let port = |index: usize| {
-        let port =
-            u16::try_from(event.source_json.get("sctp_ports")?.get(index)?.as_u64()?).ok()?;
+        let port = event.source_json.sctp_port(index)?;
         (port != 0).then_some(port)
     };
     if event.protocol != "NGAP" || event.interface != "N2" || association.verification_tag == 0 {

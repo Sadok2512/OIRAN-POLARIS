@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.67.64 / session-engine 0.5.69 — `source_json` des events en champs typés (cœur OIRAN-POLARIS #14 7699655790)
+
+- **`EventRecord::source_json`** is a `SourceFacts`: typed fields (interned `procedure`, SCTP ports, the three SBI fields read by discovery and correlation, schema version) instead of a JSON tree. As a tree it cost one whole node (632 bytes) per event, for `{"procedure": null}` on almost every NGAP, PFCP and GTP-U event. The fields fit in the 32 bytes of the former `Value`, and an event outside SBI allocates nothing. A source of any other shape is kept as a tree: the conversion is exact both ways, and so is the serialized form.
+- Readers adapted without change of result in session-engine, correlation-engine 0.10.3, callflow-schema 1.12.2 and live-probe 0.9.30. The field audit no longer has `source_json_sbi`.
+- As with every version change of these crates, the first publication rebuilds every call flow once.
+- **Guards:** `the_facts_read_like_the_source_json_2_67_64` (21 shapes, every accessor against the tree, size), `publication_representatives_are_byte_identical_2_67_62` unchanged (38 data sets against 2.67.61), `the_field_audit_counts_the_real_heap_2_67_62` extended.
+
 ## oiran-api 2.67.63 / oiran-probe 0.4.3 — la sonde distante déchiffre le NAS d'un segment à l'autre (cœur OIRAN-POLARIS #14 7698459158, 7699655790)
 
 - **One NAS scope per probe decoder** (`ProbeDecoder`, `oiran_decode::nas_service_scope`), common to its planes and segments, as for a continuous worker of the Analyzer: the K_SEAF read in an SBI segment deciphers the NAS of an N2 segment, and a UE context survives a rotation. Until 0.4.2 each segment had its own scope, purged at the end of its decoding: a K_SEAF never served another file. The keys stay in the memory of the probe process.

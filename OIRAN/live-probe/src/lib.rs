@@ -4213,7 +4213,7 @@ impl CaptureManager {
         )?;
         let schema_versions = events
             .iter()
-            .filter_map(|event| event.source_json["schema_version"].as_str())
+            .filter_map(|event| event.source_json.schema_version())
             .collect::<BTreeSet<_>>();
         let compatible_decoders = BTreeMap::from([
             ("decoder-ngap", "0.3.0"),
@@ -18198,7 +18198,7 @@ mod tests {
 
         let mut schema_fixture = compact_fixture.clone();
         for event in &mut schema_fixture {
-            event.source_json["schema_version"] = Value::String("1.5.0".into());
+            event.source_json.modify(|source| source["schema_version"] = Value::String("1.5.0".into()));
         }
         assert_eq!(
             semantic_outputs(schema_fixture, legacy.source_event_count),
@@ -18218,7 +18218,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut schema_synthetic = compact_synthetic.clone();
         for event in &mut schema_synthetic {
-            event.source_json["schema_version"] = Value::String("1.5.0".into());
+            event.source_json.modify(|source| source["schema_version"] = Value::String("1.5.0".into()));
         }
         assert_eq!(
             semantic_outputs(schema_synthetic, 64),

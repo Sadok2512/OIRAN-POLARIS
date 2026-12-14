@@ -1365,10 +1365,7 @@ fn classify_event(
     event: &EventRecord,
     binding: &LteCaptureBinding,
 ) -> Result<EventKind, LteEvidenceError> {
-    let schema_version = event
-        .source_json
-        .get("schema_version")
-        .and_then(Value::as_str);
+    let schema_version = event.source_json.schema_version();
     let is_plane_binding = event.decoder_name == binding.decoder_name
         && event.decoder_version == binding.decoder_version
         && schema_version == Some(binding.event_schema_version.as_str());
@@ -2205,7 +2202,7 @@ mod tests {
                 original_length: 128,
             }],
             errors: vec![],
-            source_json: json!({"schema_version":"1.5.0"}),
+            source_json: json!({"schema_version":"1.5.0"}).into(),
             probe_id: None,
             probe_type: None,
             physical_link: None,

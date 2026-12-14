@@ -12,6 +12,8 @@ mod ie_tree;
 pub use ie_tree::{IeItem, IeTree};
 mod sctp_continuity;
 pub use sctp_continuity::SctpContinuityLink;
+mod source_facts;
+pub use source_facts::{SbiSource, SourceFacts};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -71,7 +73,8 @@ pub struct EventRecord {
     pub raw_payload_reference: String,
     pub packet_references: Vec<PacketRef>,
     pub errors: Vec<String>,
-    pub source_json: Value,
+    /// 0.5.69 (Analyzer 2.67.64) — champs typés, voir `SourceFacts`.
+    pub source_json: SourceFacts,
     /// 2.20.0 — modèle multi-sonde PRO 400G. Les 4 champs ci-dessous
     /// sont OPTIONNELS : absent du JSONL → `None`, emission JSONL
     /// skip quand `None` (`skip_serializing_if`). La sortie reste
@@ -165,7 +168,7 @@ fn json_object_node_bytes(entries: usize) -> usize {
 /// guessed. 0.5.68 (Analyzer 2.67.62) — un objet JSON compte ses NŒUDS d'arbre
 /// B entiers (11 cases, même pour 3 clés), et non ses seules entrées : l'ancien
 /// compte rendait la moitié du tas réel (mesure 7679817908). La provenance SCTP
-/// partagée est comptée une fois par allocation. `source_json_sbi` is an informational subset of `source_json`.
+/// partagée est comptée une fois par allocation.
 pub fn publication_projection_field_bytes(events: &[EventRecord]) -> BTreeMap<&'static str, usize> {
     fn add(map: &mut BTreeMap<&'static str, usize>, key: &'static str, value: usize) {
         let current = map.entry(key).or_default();
@@ -262,10 +265,7 @@ pub fn publication_projection_field_bytes(events: &[EventRecord]) -> BTreeMap<&'
             event.errors.capacity() * std::mem::size_of::<String>()
                 + event.errors.iter().map(String::capacity).sum::<usize>(),
         );
-        add(&mut bytes, "source_json", value_bytes(&event.source_json));
-        if let Some(sbi) = event.source_json.get("sbi") {
-            add(&mut bytes, "source_json_sbi", value_bytes(sbi));
-        }
+        add(&mut bytes, "source_json", event.source_json.heap_bytes(value_bytes));
         for (key, value) in [
             ("probe_id", event.probe_id.as_ref()),
             ("probe_type", event.probe_type.as_ref()),
@@ -2218,7 +2218,7 @@ fn retained_heap_bytes(record: &SpilledRepresentative) -> usize {
     }
     bytes
         .saturating_add(information_elements.heap_bytes(json_heap_bytes, allocation_bytes))
-        .saturating_add(json_heap_bytes(source_json))
+        .saturating_add(allocation_bytes(source_json.heap_bytes(json_heap_bytes)))
 }
 
 /// 2.21.151 — pour le test du plafond : un allocateur qui compte, par
@@ -2853,9 +2853,7 @@ fn compact_publication_event(event: &mut EventRecord) {
     // whereas retaining one copy per representative keeps a JSON object node,
     // key and value alive for the whole publication. Procedure and SBI stay:
     // both are consumed by downstream discovery/correlation.
-    if let Some(source) = event.source_json.as_object_mut() {
-        source.remove("schema_version");
-    }
+    event.source_json.remove_schema_version();
 }
 
 /// 0.5.43 (Analyzer 2.66.3, cœur OIRAN-POLARIS #14 7585466302 §2) — les
@@ -3210,7 +3208,7 @@ pub fn parse_event_for_keys(line: &str) -> Result<EventRecord, String> {
         raw_payload_reference: String::new(),
         packet_references: fields.packet_references,
         errors: Vec::new(),
-        source_json: Value::Null,
+        source_json: Value::Null.into(),
         probe_id: fields.probe_id.as_ref().and_then(Value::as_str).map(str::to_owned),
         probe_type: None,
         physical_link: None,
@@ -3381,7 +3379,7 @@ pub fn parse_event(v: Value) -> Result<EventRecord, String> {
         raw_payload_reference: string(&["raw_payload_reference"])?,
         packet_references,
         errors,
-        source_json: Value::Object(compact_source),
+        source_json: Value::Object(compact_source).into(),
         probe_id: opt_string(&["probe_id"]),
         probe_type: opt_string(&["probe_type"]),
         physical_link: opt_string(&["physical_link"]),
@@ -4333,11 +4331,7 @@ pub fn discover_sessions_with_progress(
 /// Aucune identité en clair n'est lue (l'URI stockée est déjà
 /// pseudonymisée). Appliqué à la publication : couvre le stock existant.
 fn sbi_uri_subscriber_pseudonym(event: &EventRecord) -> Option<String> {
-    let uri = event
-        .source_json
-        .get("sbi")
-        .and_then(|sbi| sbi.get("request_uri"))
-        .and_then(Value::as_str)?;
+    let uri = event.source_json.sbi()?.request_uri?;
     let path = uri.split('?').next().unwrap_or(uri);
     let mut found: Option<&str> = None;
     for segment in path.split('/') {
@@ -4888,11 +4882,7 @@ fn discover_procedures(
             continue;
         }
         let kind = if protocol_starts_with(event, "NAS-5G") {
-            event
-                .source_json
-                .get("procedure")
-                .and_then(Value::as_str)
-                .unwrap_or("OTHER_NAS")
+            event.source_json.procedure().unwrap_or("OTHER_NAS")
         } else if event.message_name.contains("PDU") {
             "PDU_SESSION"
         } else if event.message_name.contains("Context") {
@@ -5471,13 +5461,13 @@ mod tests {
             "schema_version": "1.5.0",
             "procedure": "REGISTRATION",
             "sbi": {"operation": "CreateSMContext"}
-        });
+        }).into();
 
         compact_publication_event(&mut record);
 
-        assert!(record.source_json.get("schema_version").is_none());
-        assert_eq!(record.source_json["procedure"], "REGISTRATION");
-        assert_eq!(record.source_json["sbi"]["operation"], "CreateSMContext");
+        assert!(record.source_json.schema_version().is_none());
+        assert_eq!(record.source_json.procedure(), Some("REGISTRATION"));
+        assert_eq!(record.source_json.sbi().unwrap().operation, Some("CreateSMContext"));
     }
 
     #[test]
@@ -5525,8 +5515,8 @@ mod tests {
         let compact = parse_event(already_compact).expect("compact SBI event parses");
 
         assert_eq!(full.source_json, compact.source_json);
-        assert_eq!(full.source_json["sbi"].as_object().unwrap().len(), 3);
-        assert!(full.source_json["sbi"].get("tcp_connection_id").is_none());
+        assert_eq!(full.source_json.to_value()["sbi"].as_object().unwrap().len(), 3);
+        assert!(full.source_json.to_value()["sbi"].get("tcp_connection_id").is_none());
     }
 
     #[test]
@@ -6002,7 +5992,7 @@ mod tests {
             event.capture_id = if second { "aaa-behind" } else { "zzz-ahead" }.into();
             event.source_address = "192.0.2.1".into();
             event.destination_address = "192.0.2.2".into();
-            event.source_json = serde_json::json!({"sctp_ports": [38412, 34829]});
+            event.source_json = serde_json::json!({"sctp_ports": [38412, 34829]}).into();
             let reference = &mut event.packet_references[0];
             reference.source_file = if second {
                 "n2_20261119T231700Z_00020_20261120181703.pcapng"
@@ -6147,7 +6137,7 @@ mod tests {
                 "tsn" => association.first_tsn = Some(1),
                 "tag" => association.verification_tag += 1,
                 "direction" => std::mem::swap(&mut event.source_address, &mut event.destination_address),
-                "port" => event.source_json["sctp_ports"][0] = serde_json::json!(38413),
+                "port" => event.source_json.modify(|source| source["sctp_ports"][0] = serde_json::json!(38413)),
                 "generation" => association.association_generation += 1,
                 "rotation" => association.rotation_index = Some(22),
                 "missing" => association.first_tsn = None,
@@ -6675,7 +6665,7 @@ mod tests {
             99,
         );
         child.parent_event_id = Some(parent.event_id.clone());
-        child.source_json["procedure"] = Value::String("PDU_SESSION_ESTABLISHMENT".into());
+        child.source_json.modify(|source| source["procedure"] = Value::String("PDU_SESSION_ESTABLISHMENT".into()));
         let unrelated = event(
             "parent-b",
             "NGAP",
@@ -8548,12 +8538,12 @@ mod tests {
         sbi.source_json = serde_json::json!({"sbi": {
             "request_uri": format!("/nudm-uecm/v1/subscriber-{psn}/registrations/smf-registrations/1"),
             "http_method": "PUT"
-        }});
+        }}).into();
         let mut bad = sbi.clone();
         bad.event_id = "evt-sbi-bad".into();
         bad.source_json = serde_json::json!({"sbi": {
             "request_uri": "/nudm-uecm/v1/subscriber-psn-XYZ/registrations/smf-registrations/1"
-        }});
+        }}).into();
         let events = vec![nas, ics, setup, resp, sbi, bad];
         let discovery = discover_sessions(&mut events.clone());
         let session = discovery
@@ -9083,7 +9073,7 @@ mod tests {
             .unwrap();
             // Sans les arbres JSON, la provenance pèse plus que la tolérance.
             event.information_elements = Value::Null.into();
-            event.source_json = Value::Null;
+            event.source_json = Value::Null.into();
             let packet = event.packet_references[0].clone();
             event.packet_references.push(packet);
             for packet in &mut event.packet_references {
@@ -9103,6 +9093,8 @@ mod tests {
         let held_at_merge = test_alloc::merge_start();
         assert!(held_at_merge > 0 && held_at_merge < 16 * 1024, "{held_at_merge} bytes held when the merge starts");
         assert!(!compact.is_empty() && compact.iter().all(|event| event.information_elements.is_compact()));
+        // 2.67.64 — hors SBI, le JSON source d'un représentant n'alloue rien.
+        assert!(compact.iter().filter(|event| !protocol_is(event, "SBI-HTTP2")).all(|event| event.source_json.heap_bytes(|_| 1) == 0));
         let trees: Vec<EventRecord> = load()
             .into_iter()
             .map(|mut event| {
@@ -9198,7 +9190,7 @@ mod tests {
                 let mut event = base[(index * 7919) % base.len()].clone();
                 event.event_id = format!("evt-{index:016x}");
                 event.information_elements = Value::Array(Vec::new()).into();
-                event.source_json = Value::Null;
+                event.source_json = Value::Null.into();
                 events.push(event);
             }
             let before = vm_hwm_0_5_42();

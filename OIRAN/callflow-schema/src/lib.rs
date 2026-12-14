@@ -1313,7 +1313,7 @@ impl SessionCallFlowHead {
 /// PFCP, `information_elements` retirés (seuls les tunnels PFCP lisent les IE
 /// dans `reconstruct`).
 pub fn light_event(mut event: EventRecord) -> EventRecord {
-    event.source_json = Value::Null;
+    event.source_json = Value::Null.into();
     if !event.protocol.eq_ignore_ascii_case("PFCP") {
         event.information_elements = Value::Null.into();
     }
@@ -1823,7 +1823,7 @@ mod tests {
                 original_length: 64,
             }],
             errors: vec![],
-            source_json: serde_json::json!({}),
+            source_json: serde_json::json!({}).into(),
             probe_id: None,
             probe_type: None,
             physical_link: None,
