@@ -39980,6 +39980,130 @@ mod tests {
         assert_eq!(actual, expected, "discovery digests:\n{table}");
     }
 
+    /// Valeurs de référence de `publication_representatives_are_byte_identical_2_67_62`,
+    /// produites par `af97822e` (2.67.61, IE en arbre).
+    const REPRESENTATIVE_DIGESTS_2_67_61: &[(&str, &str)] = &[
+        ("reference", "a1287ea2f68d14a959c896eedbcf84982834b66ff33c39636411e4b742c97935"),
+        ("LAB_TESTBED__5gc-e2e.events.jsonl", "690079253025e0737ec0192619ff86f2ae36949ba154fc8713095e33097d3202"),
+        ("LAB_TESTBED__5gc-registration.events.jsonl", "2e3ef7693e76334ee8acfd9e81d0668de17a510d767dae4b10806ab4cc307714"),
+        ("LAB_TESTBED__ki-mismatch.events.jsonl", "44aeff42cf9f7fde00aa482f677146e5caf12a2e9e9da5055622b778696d50bf"),
+        ("LAB_TESTBED__multi-imsi.events.jsonl", "f6bcf6fb57706d7e3d83fb49e632bea6433a24badffeb7a06f65135ecaccfcba"),
+        ("LAB_TESTBED__supi-not-provisioned.events.jsonl", "3d32a5f31619feb060dc0b86827ff78c7aecf6d2ab982614a89370ee8e2459e8"),
+        ("LAB_TESTBED__unknown-dnn.events.jsonl", "692f8160d3d68001b770bce66ec2e664b59cb6e5867c36da9fbe410c7517a28d"),
+        ("LAB_TESTBED__userplane.events.jsonl", "a50fc8a00ab646831f5b8fd7d19ef081f85a729f30a59975c07102e15d5df9d0"),
+        ("OIRAN_A__N2.events.jsonl", "be31348f798bd4c9a5fddfb84d5dfae8b6e43e20f3ca1cd9505b58ef591874ad"),
+        ("OIRAN_A__N3.events.jsonl", "ed02d741b65cc8ba7a280e9282a91b857b3e9ebca080c70d95393dcc075685c3"),
+        ("OIRAN_A__N4.events.jsonl", "e044e5a388cfb458ae954c789d62c97282bcf9c55828b6455256e9e5f9a91eea"),
+        ("OIRAN_B__N2.events.jsonl", "ae805b19d1b8c8787467a2059071296cfa9a17c42843d575efa833f65212e28d"),
+        ("OIRAN_B__N3.events.jsonl", "ae805b19d1b8c8787467a2059071296cfa9a17c42843d575efa833f65212e28d"),
+        ("OIRAN_B__N4.events.jsonl", "54c3163033e19bbb214064cc254b4903a01598eee20318e033fb20af394a785f"),
+        ("4g-app-mix", "415d3734fe81128394176f8c58c4d8e1ea25ed30dd541a2e6479ee4953e0cbba"),
+        ("4g-attach-ho-detach", "bfe67e2d08cafbf4da310cefb8af8d6c5cdb1c4e5d3a883ecb87f571972e96c1"),
+        ("4g-attach-reject-after-service-request", "5a2c2908cdae21ac2ee5ceeea52cd95d7dddc2a80675e0d7f491bf0a65607d71"),
+        ("4g-create-session-crossed", "55303015a9475f6f5ab3b0a05b220f39daf96ce934cadb82cf5a6e2ee4b3c73c"),
+        ("4g-endc-sgnb", "c86473a385213da6a13f99899189ea296f816090651cb91f4356deafc27f1cdf"),
+        ("4g-endc-sgnb-teid-ambiguous", "13bd60c36f1af043af1e5d930ad3a2cd8cdf8784656e8a41c5ee4b74f86ff87d"),
+        ("4g-erab-setup-failure", "bf1bf5308d469124ee5254dfe05023957e55c1d819bbb06f23e86a2da4cb7c1f"),
+        ("4g-handover-x2ap", "03f944356085b953af0922a2a915125c67e5e9e7ffc8db9c33ecbc48aac93e26"),
+        ("4g-mme-id-reuse", "a708fa429933ca5f89a59c5785163f4db24bf348ed20ad41380747610700c5b7"),
+        ("4g-x2-path-switch", "20c12c563bb6fb1214fd77cebdf9d1365dc67d9368d07bef0451b773e4384a70"),
+        ("5g-amf-id-reuse", "396c787365302775711eee6d28a414781dcd56dfc628a806ea179a3d89539624"),
+        ("5g-errors-quality", "b2fe4024c87f4494983bb3f8585c4f9d47255e91e49012d526147ad352b264af"),
+        ("5g-handover-n2-full", "e0a38fdfa4db8d0b6c493d90a03452b6b32bddba5fa9b452acad2f412e2d95be"),
+        ("5g-handover-xnap", "b9cbeb7c8c398bf4198cbaeeba7ab9a0c9ff632b7153f6cbe9a30ba24f4c51c9"),
+        ("5g-ics-before-registration-reject", "b4eff3394612b31bf1f558e36f8858dacf4d5e4fe3de2f014a8e35ff63aa8525"),
+        ("5g-node-messages", "60e1a8192029808e2a6280f712165c5b65c04d728c049576215c010e9b9622ba"),
+        ("5g-paging", "696dfc40e29003c04c988e8764a3f727db49e913df51fe16305d698ec0aef970"),
+        ("5g-pdu-modify", "17b7119197515ad0ecb85296bab782c7a7c54a19ae070c9a13e32e1c1859dea4"),
+        ("5g-pdu-release-second", "73873b0b1991a622ed8313993e4cbfba3b4a681008590208a13fd2498ee50829"),
+        ("5g-registration-only", "e35f64e99c9096ae4ee9232a6fbad2a128a8637ca0eef3c740c6ef2034342bf1"),
+        ("5g-service-request", "72ff461a940c64a28be1a0225bd860199414feb053c262798a74a8d80401d9e8"),
+        ("5g-timestamps-inverted", "f52d242f57818c57380f2bfd833a17c500751ee4022ff052ad0895c9d98d2fde"),
+        ("5g-ue-context", "9f61a4a91c8471425b4bcec3569150b0768b8d87e2341d8fa60a4a35163218b2"),
+        ("n6-app-mix", "6ea4d293e906557a4e0ad9d7c1b97dd233c57ce569c97cdcf4b0f69fde7c0b3f"),
+    ];
+
+    /// 2.67.62 (cœur OIRAN-POLARIS #14 7680136886) — les IE des représentants
+    /// de publication sont en JSON compact : tout ce que la publication en tire
+    /// reste identique à l'octet. Les 38 jeux de
+    /// `discover_accounting_is_byte_identical_2_67_58` passent ici par le
+    /// VRAI chargement de la publication (passages sur disque, fusion), puis
+    /// une empreinte couvre les représentants, la découverte 5G et LTE, les
+    /// arêtes de corrélation et le call flow construit sur eux.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publication_representatives_are_byte_identical_2_67_62() {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let root = temporary_directory("representatives-2-67-62");
+        let mut spilled_runs = 0usize;
+        let mut digest = |name: &str, events: Vec<String>| {
+            let input = root.join(format!("{name}.jsonl"));
+            fs::write(&input, events.join("\n")).unwrap();
+            let cap = 64 * 1024;
+            spilled_runs += usize::from(fs::metadata(&input).unwrap().len() > 4 * cap);
+            let index = session_engine::load_paths_spilling_representatives_slim_above(&[input], &root.join("staging"), cap as usize, Some(0), |_, _| {}).unwrap();
+            let mut events = index.events;
+            assert!(events.iter().all(|event| event.information_elements.is_compact()), "{name}");
+            let mut bytes = serde_json::to_vec(&events).unwrap();
+            bytes.extend(serde_json::to_vec(&session_engine::discover_sessions(&mut events)).unwrap());
+            bytes.extend(serde_json::to_vec(&session_engine::discover_lte_sessions(&events)).unwrap());
+            let mut edges = correlation_engine::correlate_cross_interface_evidence(&events);
+            edges.extend(correlation_engine::correlate_lte_evidence(&events));
+            edges.extend(correlation_engine::correlate_sbi_routing(&events));
+            bytes.extend(serde_json::to_vec(&edges).unwrap());
+            let mut flow = callflow_schema::build_callflow_owned(session_engine::reconstruct(events, session_engine::ReconstructionHints { ue_pseudonym: None, uplink_teid: None, downlink_teid: None }), edges);
+            // Le numéro de version de la crate change à chaque lot, pas le contenu.
+            flow.schema_version.clear();
+            bytes.extend(serde_json::to_vec(&flow).unwrap());
+            sha256_hex(&bytes)
+        };
+        let lines = |path: &FsPath| fs::read_to_string(path).unwrap().lines().filter(|line| !line.trim().is_empty()).map(str::to_owned).collect::<Vec<_>>();
+        let mut actual: Vec<(String, String)> = Vec::new();
+        actual.push(("reference".into(), digest("reference", lines(&workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl")))));
+        let mut raw: Vec<PathBuf> = fs::read_dir(workspace.join("benchmarks/S5_2_NATIVE_NAS/raw"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().ends_with(".events.jsonl"))
+            .collect();
+        raw.sort();
+        for path in &raw {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let sha = digest(&name, lines(path));
+            actual.push((name, sha));
+        }
+        let key_dir = temporary_directory("representatives-2-67-62-key");
+        let key = key_dir.join("pseudonym.key");
+        fs::write(&key, [0x2au8; 32]).unwrap();
+        fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let mut scenarios: Vec<String> = fs::read_dir(FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        scenarios.sort();
+        for scenario in &scenarios {
+            let (_, events) = import_synthetic_fixture_with_key_2_67_29(scenario, &key, &format!("representatives-2-67-62-{scenario}"));
+            // Le répertoire d'import est temporaire : seul le nom du fichier compte.
+            let events = events
+                .into_iter()
+                .map(|mut event| {
+                    for packet in event["packet_references"].as_array_mut().into_iter().flatten() {
+                        let name = packet["source_file"].as_str().unwrap().rsplit('/').next().unwrap().to_owned();
+                        packet["source_file"] = json!(format!("/scenario/{name}"));
+                    }
+                    event.to_string()
+                })
+                .collect();
+            let sha = digest(scenario, events);
+            actual.push((scenario.clone(), sha));
+        }
+        assert_eq!(actual.len(), 38);
+        assert!(spilled_runs > 0, "no data set is large enough to need several runs");
+        let _ = fs::remove_dir_all(&key_dir);
+        let _ = fs::remove_dir_all(&root);
+        let table: String = actual.iter().map(|(name, sha)| format!("        ({name:?}, {sha:?}),\n")).collect();
+        let expected: Vec<(String, String)> = REPRESENTATIVE_DIGESTS_2_67_61.iter().map(|(name, sha)| ((*name).to_owned(), (*sha).to_owned())).collect();
+        assert_eq!(actual, expected, "representative digests:\n{table}");
+    }
+
     /// Valeurs de référence de `journey_index_is_byte_identical_2_67_58`,
     /// produites par l'index des parcours d'avant le lot (`0ae581f1`).
     const JOURNEY_DIGESTS_2_67_57: &[(&str, &str)] = &[

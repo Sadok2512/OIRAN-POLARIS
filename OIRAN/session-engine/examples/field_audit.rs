@@ -32,7 +32,7 @@ fn tight_event(event: &session_engine::EventRecord, keep_ie: bool) -> session_en
     copy.identifiers = event.identifiers.iter().map(|(a, b)| (a.as_str().to_owned(), b.as_str().to_owned())).collect();
     copy.packet_references = event.packet_references.iter().cloned().collect();
     copy.errors = event.errors.iter().cloned().collect();
-    copy.information_elements = if keep_ie { tight(&event.information_elements) } else { Value::Null };
+    copy.information_elements = if keep_ie { tight(&event.information_elements.value()) } else { Value::Null }.into();
     copy.source_json = tight(&event.source_json);
     copy
 }
@@ -83,7 +83,7 @@ fn main() {
     }
     #[allow(unreachable_code)]
     let base = status_kb("VmRSS:");
-    let objects: usize = index.events.iter().map(|event| count_objects(&event.information_elements)).sum();
+    let objects: usize = index.events.iter().map(|event| count_objects(&event.information_elements.value())).sum();
     let events = index.events;
     let baseline = trimmed_rss_kb();
     println!("variant=baseline_trimmed rss_kb={baseline} per_event={} (before trim {base}) ie_objects_per_event={:.1}", (baseline.saturating_sub(before) as usize * 1024) / n, objects as f64 / n as f64);
@@ -93,13 +93,13 @@ fn main() {
     println!("variant=tight rss_kb={tight_rss} per_event={}", (tight_rss.saturating_sub(before) as usize * 1024) / n);
     let slim: Vec<_> = tight_all.iter().map(|event| {
         let mut copy = tight_event(event, true);
-        if let Some(items) = copy.information_elements.as_array_mut() {
+        copy.information_elements.modify(|tree| if let Some(items) = tree.as_array_mut() {
             for item in items.iter_mut() {
                 if let Some(map) = item.as_object_mut() {
                     map.retain(|key, _| key == "id" || key == "name" || key == "value");
                 }
             }
-        }
+        });
         tight_event(&copy, true)
     }).collect();
     drop(tight_all);

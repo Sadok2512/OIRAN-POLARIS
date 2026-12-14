@@ -5,6 +5,7 @@ pub mod e2e;
 
 use callflow_schema::CorrelationEdge;
 use serde::Deserialize;
+use std::borrow::Cow;
 use session_engine::{
     component, discover_lte_sessions, Association, DiscoveryResult, EventRecord, Reconstruction,
 };
@@ -218,7 +219,7 @@ pub fn correlate_cross_interface_evidence_scoped(
         let pfcp_dnn =
             ie_component(pfcp, "network_instance").or_else(|| ie_component(pfcp, "apn_dnn"));
         if sbi_dnn.is_some()
-            && sbi_dnn == pfcp_dnn.as_deref()
+            && sbi_dnn.as_deref() == pfcp_dnn.as_deref()
             && capture_scope(sbi, scopes) == capture_scope(pfcp, scopes)
         {
             let sm_context = sbi_contexts
@@ -231,7 +232,7 @@ pub fn correlate_cross_interface_evidence_scoped(
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
-            let mut identifiers = vec![format!("dnn={}", sbi_dnn.unwrap_or("unknown"))];
+            let mut identifiers = vec![format!("dnn={}", sbi_dnn.as_deref().unwrap_or("unknown"))];
             if let Some(reference) = sm_context {
                 identifiers.push(format!("sm_context_reference={reference}"));
             }
@@ -811,12 +812,9 @@ fn ims_edges_from_events(events: &[EventRecord], scopes: &CaptureScopes) -> Vec<
 /// deux orthographes (`five_qi=1`, `fiveqi=1`) pour robustesse
 /// cross-version decoder-ngap.
 fn ngap_event_has_5qi_1(event: &EventRecord) -> bool {
-    let Some(items) = event.information_elements.as_array() else {
-        return false;
-    };
-    items.iter().any(|ie| {
-        let name = ie.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let value = ie.get("value").and_then(|v| v.as_str()).unwrap_or("");
+    event.information_elements.items().iter().any(|ie| {
+        let name = ie.name.as_deref().unwrap_or("");
+        let value = ie.value.as_deref().unwrap_or("");
         let hit = |s: &str| {
             s.contains("five_qi=1")
                 || s.contains("fiveqi=1")
@@ -1220,11 +1218,10 @@ fn directional_tunnel_components(value: &str) -> Vec<(String, String)> {
 fn tunnel_keys(event: &EventRecord, scopes: &CaptureScopes) -> Vec<TunnelCorrelationKey> {
     let mut keys: Vec<TunnelCorrelationKey> = event
         .information_elements
-        .as_array()
-        .into_iter()
-        .flatten()
+        .items()
+        .iter()
         .flat_map(|ie| {
-            let Some(value) = ie.get("value").and_then(serde_json::Value::as_str) else {
+            let Some(value) = ie.value.as_deref() else {
                 return Vec::new();
             };
             let mut components = [("tunnel_endpoint_ip", "gtp_teid"), ("ipv4", "teid")]
@@ -1281,16 +1278,12 @@ fn tunnel_keys(event: &EventRecord, scopes: &CaptureScopes) -> Vec<TunnelCorrela
     keys
 }
 
-fn ie_value<'a>(event: &'a EventRecord, name: &str) -> Option<&'a str> {
+fn ie_value<'a>(event: &'a EventRecord, name: &str) -> Option<Cow<'a, str>> {
     event
         .information_elements
-        .as_array()?
-        .iter()
-        .find_map(|ie| {
-            (ie.get("name")?.as_str()? == name)
-                .then(|| ie.get("value")?.as_str())
-                .flatten()
-        })
+        .items()
+        .into_iter()
+        .find_map(|ie| (ie.name.as_deref() == Some(name)).then_some(ie.value).flatten())
 }
 
 /// 0.6.13 — pseudonymes d'adresse IP d'UE portés par un event PFCP, sous
@@ -1305,18 +1298,16 @@ fn pfcp_ue_ip_pseudonyms(event: &EventRecord) -> BTreeSet<String> {
             out.insert(value.to_owned());
         }
         if let Some(value) = ie_value(event, name) {
-            out.insert(value.to_owned());
+            out.insert(value.into_owned());
         }
     }
-    if let Some(ies) = event.information_elements.as_array() {
-        for ie in ies {
-            let Some(value) = ie.get("value").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            for name in ["ue_ip", "ue_ipv6"] {
-                if let Some(found) = component(value, name) {
-                    out.insert(found);
-                }
+    for ie in event.information_elements.items() {
+        let Some(value) = ie.value.as_deref() else {
+            continue;
+        };
+        for name in ["ue_ip", "ue_ipv6"] {
+            if let Some(found) = component(value, name) {
+                out.insert(found);
             }
         }
     }
@@ -1335,8 +1326,8 @@ fn sip_ue_ip_candidates(event: &EventRecord) -> Vec<(&'static str, String)> {
         "packet_destination_ip_pseudonym",
     ] {
         if let Some(value) = ie_value(event, field) {
-            if !value.is_empty() && !out.iter().any(|(_, known)| known == value) {
-                out.push((field, value.to_owned()));
+            if !value.is_empty() && !out.iter().any(|(_, known)| *known == value) {
+                out.push((field, value.into_owned()));
             }
         }
     }
@@ -1346,9 +1337,9 @@ fn sip_ue_ip_candidates(event: &EventRecord) -> Vec<(&'static str, String)> {
 fn ie_component(event: &EventRecord, name: &str) -> Option<String> {
     event
         .information_elements
-        .as_array()?
+        .items()
         .iter()
-        .find_map(|ie| component(ie.get("value")?.as_str()?, name))
+        .find_map(|ie| component(ie.value.as_deref()?, name))
 }
 
 /// Correlates two independently observed HTTP/2 hops through an SCP.  This
@@ -1627,7 +1618,7 @@ fn correlate_n3_downlink_companions(
     for tunnel in &discovery.gtpu_tunnels {
         for event in tunnel.event_ids.iter().filter_map(|id| by_id.get(id.as_str()).copied()) {
             if event.interface != "N3" || event.message_name != "G-PDU"
-                || ie_value(event, "aggregate_duplex_consistent") != Some("true")
+                || ie_value(event, "aggregate_duplex_consistent").as_deref() != Some("true")
             {
                 continue;
             }
@@ -1701,10 +1692,10 @@ fn unique_pfcp_teid<'a>(r: &'a Reconstruction, teid: &str, endpoint: &str) -> Ma
 fn pfcp_teid_endpoint(event: &EventRecord, teid: &str) -> Option<String> {
     event
         .information_elements
-        .as_array()?
+        .items()
         .iter()
         .find_map(|ie| {
-            let value = ie.get("value")?.as_str()?;
+            let value = ie.value.as_deref()?;
             (component(value, "teid").as_deref() == Some(teid))
                 .then(|| component(value, "ipv4"))
                 .flatten()
@@ -1803,7 +1794,7 @@ mod tests {
                 .iter()
                 .map(|(a, b)| ((*a).into(), (*b).into()))
                 .collect(),
-            information_elements: ie,
+            information_elements: ie.into(),
             decoding_status: "DECODED".into(),
             decoder_name: "d".into(),
             decoder_version: "1".into(),
@@ -3829,7 +3820,7 @@ mod tests {
                 },
                 direction: Direction::RanToCore,
                 session_identifiers: identifiers,
-                information_elements: ies,
+                information_elements: ies.into(),
                 decoder_name: "test".into(),
                 decoder_version: "0".into(),
                 schema_version: NormalizedEvent::SCHEMA_VERSION,

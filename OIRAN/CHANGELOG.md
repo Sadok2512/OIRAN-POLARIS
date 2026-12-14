@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.67.62 / session-engine 0.5.68 — IE des représentants de publication en JSON compact, audit mémoire qui compte les nœuds réels (cœur OIRAN-POLARIS #14 7680136886)
+
+- **`EventRecord::information_elements`** is an `IeTree` (session-engine): a `serde_json` tree while an event is read and edited, compact JSON (`Box<RawValue>`) once it is a publication representative. Content is read through `items()` (id, name, value, status of each top-level element, no tree built) or `value()`; an empty list allocates nothing. Readers adapted without change of result in session-engine, correlation-engine 0.10.2, callflow-schema 1.12.1 and live-probe 0.9.29.
+- **Representative loading:** the read buffer is freed before the merge of the runs (it kept its capacity during the whole merge).
+- **Field audit** (`publication_projection_field_bytes`, `OIRAN_PUBLICATION_FIELD_AUDIT=1`): a JSON object counts its whole B-tree nodes (11 slots, even for 3 keys) and the SCTP provenance is counted; the audit returned about half of the real heap.
+- **Effect depends on the event mix:** representatives rich in IEs shrink (repository data sets), NAS transport messages do not (no IE left after compaction; their memory is `source_json`, unchanged in this lot).
+- **Published call flows:** identical except `schema_version` (the callflow-schema version); as with every version change of these crates, the first publication rebuilds every call flow once.
+- **Guards:** `publication_representatives_are_byte_identical_2_67_62` (38 data sets through the real representative loading: representatives, 5G and LTE discovery, correlation edges, call flow, compared with 2.67.61), `the_field_audit_counts_the_real_heap_2_67_62` (audit within 3 % of the allocated bytes, gain, buffer freed before the merge), `both_forms_read_the_same_2_67_62`.
+
 ## oiran-api 2.67.61 — import des sondes distantes, `DELETE /probes/{id}`, runbook à jour (cœur OIRAN-POLARIS #14 7674692034)
 
 - **Remote probe import:** with `OIRAN_INGEST_ROOT` set, the API scans that root at startup and every `OIRAN_REMOTE_PROBE_SCAN_SECONDS` (default 30 s; `install_remote_probe_import`, called by `main`): every probe of the registry with a `<probe_id>/status.json` gets its import started once (`CaptureManager::start_remote_import_for_probe`, lot 7d: one dataset per probe, continuous publication path, 64 MiB segments as `oiran-ingest`). A probe enrolled after startup is taken at the next scan, without restart (periodic scan chosen as the simplest). Refusals of `start_remote_import_for_probe` (local, vTAP or declared ring probe) are kept and logged once (`REMOTE_PROBE_IMPORT_REFUSED`).

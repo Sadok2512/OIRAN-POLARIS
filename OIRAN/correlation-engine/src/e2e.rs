@@ -492,7 +492,7 @@ mod tests {
         let mut first = events.iter().find(|event| { let mut keys = BTreeSet::new(); event_keys(event, &mut keys); !keys.is_empty() }).unwrap().clone();
         index.insert(&first);
         first.identifiers.clear();
-        first.information_elements = serde_json::Value::Null;
+        first.information_elements = serde_json::Value::Null.into();
         let mut emptied = BTreeSet::new();
         event_keys(&first, &mut emptied);
         index.insert(&first);

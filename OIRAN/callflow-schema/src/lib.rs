@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use session_engine::{
-    Association, EventRecord, LteSession, PacketRef, PfcpSession, Reconstruction, UeContext,
+    Association, EventRecord, IeTree, LteSession, PacketRef, PfcpSession, Reconstruction, UeContext,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,7 +128,7 @@ pub struct CallFlowEvent {
 }
 
 fn decoded_tree_with_identifiers(event: &EventRecord) -> Value {
-    let mut tree = event.information_elements.clone();
+    let mut tree = event.information_elements.value().into_owned();
     let identifiers = event.identifiers.iter().map(|(name, value)| {
         serde_json::json!({"name":name,"value":value,"source":"session_identifiers"})
     });
@@ -674,14 +674,10 @@ fn association_for(association_of: &BTreeMap<String, Association>, event: &Event
 fn unresolved_in(event: &EventRecord) -> usize {
     event
         .information_elements
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter(|ie| ie.get("status").and_then(Value::as_str) != Some("DECODED"))
-                .count()
-        })
-        .unwrap_or(0)
+        .items()
+        .iter()
+        .filter(|ie| ie.status.as_deref() != Some("DECODED"))
+        .count()
 }
 
 fn callflow_timestamp(event: &EventRecord) -> String {
@@ -1319,7 +1315,7 @@ impl SessionCallFlowHead {
 pub fn light_event(mut event: EventRecord) -> EventRecord {
     event.source_json = Value::Null;
     if !event.protocol.eq_ignore_ascii_case("PFCP") {
-        event.information_elements = Value::Null;
+        event.information_elements = Value::Null.into();
     }
     event
 }
@@ -1563,22 +1559,16 @@ fn procedure_group(protocol: &str, name: &str) -> String {
     }
 }
 
-fn semantic_status(name: &str, decoding: &str, information_elements: &Value) -> String {
+fn semantic_status(name: &str, decoding: &str, information_elements: &IeTree) -> String {
     if decoding != "DECODED" {
         "PARTIAL".into()
     } else if name.contains("Reject") || name.contains("Failure") {
         "FAILURE".into()
     } else if information_elements
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|ie| {
-            ie.get("name")
-                .and_then(Value::as_str)
-                .map(|n| n.ends_with("Cause") || n == "Cause")
-                .unwrap_or(false)
-        })
-        .filter_map(|ie| ie.get("value").and_then(Value::as_str))
+        .items()
+        .iter()
+        .filter(|ie| ie.name.as_deref().is_some_and(|name| name.ends_with("Cause")))
+        .filter_map(|ie| ie.value.as_deref())
         .any(|value| value.starts_with("cause=") && value != "cause=1")
     {
         "FAILURE".into()
@@ -1785,7 +1775,7 @@ mod tests {
         let events: Vec<EventRecord> = (0..40)
             .map(|index| {
                 let mut event = lte_event(&format!("evt-{index:016x}"), if index % 3 == 0 { "N2" } else { "N4" }, if index % 3 == 0 { "NGAP" } else { "PFCP" }, &format!("message {index}"), 1_000 + index as i128 * 7);
-                event.information_elements = serde_json::json!([{"name": "ie", "value": index.to_string(), "status": if index % 5 == 0 { "PARTIAL" } else { "DECODED" }}]);
+                event.information_elements = serde_json::json!([{"name": "ie", "value": index.to_string(), "status": if index % 5 == 0 { "PARTIAL" } else { "DECODED" }}]).into();
                 event
             })
             .collect();
@@ -1816,7 +1806,7 @@ mod tests {
             destination_participant: "MME".into(),
             direction: "RAN_TO_CORE".into(),
             identifiers: vec![],
-            information_elements: serde_json::json!([]),
+            information_elements: serde_json::json!([]).into(),
             decoding_status: "DECODED".into(),
             decoder_name: format!("decoder-{}", protocol.to_ascii_lowercase()),
             decoder_version: "test".into(),
@@ -1881,18 +1871,18 @@ mod tests {
     #[test]
     fn partial_decode_is_not_colored_success() {
         assert_eq!(
-            semantic_status("Response", "PARTIAL", &serde_json::json!([])),
+            semantic_status("Response", "PARTIAL", &serde_json::json!([]).into()),
             "PARTIAL"
         );
         assert_eq!(
-            semantic_status("Response", "DECODED", &serde_json::json!([])),
+            semantic_status("Response", "DECODED", &serde_json::json!([]).into()),
             "SUCCESS"
         );
         assert_eq!(
             semantic_status(
                 "Response",
                 "DECODED",
-                &serde_json::json!([{"name":"Cause","value":"cause=64"}])
+                &serde_json::json!([{"name":"Cause","value":"cause=64"}]).into()
             ),
             "FAILURE"
         );

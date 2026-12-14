@@ -16656,15 +16656,10 @@ fn continuous_activity(
     for event in fresh {
         let aggregate_packet_count = event
             .information_elements
-            .as_array()
-            .and_then(|items| {
-                items.iter().find(|item| {
-                    item.get("name").and_then(serde_json::Value::as_str)
-                        == Some("aggregate_packet_count")
-                })
-            })
-            .and_then(|item| item.get("value"))
-            .and_then(serde_json::Value::as_str)
+            .items()
+            .into_iter()
+            .find(|item| item.name.as_deref() == Some("aggregate_packet_count"))
+            .and_then(|item| item.value)
             .and_then(|value| value.parse::<u64>().ok());
         packet_count = packet_count
             .saturating_add(aggregate_packet_count.unwrap_or(event.packet_references.len() as u64));
@@ -19229,15 +19224,10 @@ mod tests {
         assert_eq!(n3[0].first_identifier("teid"), Some("0x0000f68d"));
         let aggregate_count = n3[0]
             .information_elements
-            .as_array()
-            .and_then(|items| {
-                items.iter().find(|item| {
-                    item.get("name").and_then(serde_json::Value::as_str)
-                        == Some("aggregate_packet_count")
-                })
-            })
-            .and_then(|item| item.get("value"))
-            .and_then(serde_json::Value::as_str)
+            .items()
+            .into_iter()
+            .find(|item| item.name.as_deref() == Some("aggregate_packet_count"))
+            .and_then(|item| item.value)
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap();
         assert!(aggregate_count > 8_000);

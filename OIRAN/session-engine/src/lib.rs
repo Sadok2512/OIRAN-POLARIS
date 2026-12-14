@@ -8,6 +8,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod ie_tree;
+pub use ie_tree::{IeItem, IeTree};
 mod sctp_continuity;
 pub use sctp_continuity::SctpContinuityLink;
 
@@ -60,7 +62,9 @@ pub struct EventRecord {
     pub destination_participant: String,
     pub direction: String,
     pub identifiers: Vec<(String, String)>,
-    pub information_elements: Value,
+    /// 0.5.68 (Analyzer 2.67.62) — voir `IeTree` : arbre, ou JSON compact pour
+    /// un représentant de publication.
+    pub information_elements: IeTree,
     pub decoding_status: String,
     pub decoder_name: String,
     pub decoder_version: String,
@@ -145,10 +149,23 @@ impl EventRecord {
     }
 }
 
+/// 0.5.68 — octets demandés pour les nœuds d'un objet `serde_json` (arbre B de
+/// la bibliothèque standard : 11 clés, 11 valeurs, lien au parent et deux
+/// compteurs par nœud). Exact jusqu'à 11 entrées ; au-delà, le moins de nœuds
+/// possible (minorant).
+fn json_object_node_bytes(entries: usize) -> usize {
+    const SLOTS: usize = 11;
+    const NODE: usize = SLOTS * std::mem::size_of::<(String, Value)>() + 2 * std::mem::size_of::<usize>();
+    entries.div_ceil(SLOTS) * NODE
+}
+
 /// Breakdown used by the publication RSS harness. Every value is a retained
 /// byte lower bound derived from `size_of` for inline/vector storage plus the
 /// owned capacities reachable from the named field. Allocator metadata is not
-/// guessed. `source_json_sbi` is an informational subset of `source_json`.
+/// guessed. 0.5.68 (Analyzer 2.67.62) — un objet JSON compte ses NŒUDS d'arbre
+/// B entiers (11 cases, même pour 3 clés), et non ses seules entrées : l'ancien
+/// compte rendait la moitié du tas réel (mesure 7679817908). La provenance SCTP
+/// partagée est comptée une fois par allocation. `source_json_sbi` is an informational subset of `source_json`.
 pub fn publication_projection_field_bytes(events: &[EventRecord]) -> BTreeMap<&'static str, usize> {
     fn add(map: &mut BTreeMap<&'static str, usize>, key: &'static str, value: usize) {
         let current = map.entry(key).or_default();
@@ -163,7 +180,7 @@ pub fn publication_projection_field_bytes(events: &[EventRecord]) -> BTreeMap<&'
                     + values.iter().map(value_bytes).sum::<usize>()
             }
             Value::Object(values) => {
-                values.len() * std::mem::size_of::<(String, Value)>()
+                json_object_node_bytes(values.len())
                     + values
                         .iter()
                         .map(|(key, value)| key.capacity() + value_bytes(value))
@@ -172,6 +189,7 @@ pub fn publication_projection_field_bytes(events: &[EventRecord]) -> BTreeMap<&'
         }
     }
     let mut bytes = BTreeMap::new();
+    let mut shared = HashSet::new();
     add(
         &mut bytes,
         "event_record_inline",
@@ -217,7 +235,7 @@ pub fn publication_projection_field_bytes(events: &[EventRecord]) -> BTreeMap<&'
         add(
             &mut bytes,
             "information_elements",
-            value_bytes(&event.information_elements),
+            event.information_elements.heap_bytes(value_bytes, |text| text),
         );
         add(
             &mut bytes,
@@ -226,6 +244,17 @@ pub fn publication_projection_field_bytes(events: &[EventRecord]) -> BTreeMap<&'
         );
         for packet in &event.packet_references {
             add(&mut bytes, "packet_reference_paths", packet.source_file.capacity());
+            if let Some(association) = &packet.sctp_association {
+                if shared.insert(std::sync::Arc::as_ptr(association)) {
+                    add(
+                        &mut bytes,
+                        "packet_reference_sctp",
+                        std::mem::size_of::<event_schema::SctpAssociationProvenance>()
+                            + 2 * std::mem::size_of::<usize>()
+                            + association.association_id.capacity(),
+                    );
+                }
+            }
         }
         add(
             &mut bytes,
@@ -2023,7 +2052,10 @@ pub fn diameter_subscriber_alias_pair(protocol: &str, information_elements: &Val
 
 /// 0.5.34 — relève la paire typée d'un event avant sa compaction.
 pub fn collect_subscriber_alias_pairs(event: &EventRecord, out: &mut BTreeSet<(String, String)>) {
-    if let Some(pair) = diameter_subscriber_alias_pair(&event.protocol, &event.information_elements) {
+    if !protocol_is(event, "DIAMETER") {
+        return;
+    }
+    if let Some(pair) = diameter_subscriber_alias_pair(&event.protocol, &event.information_elements.value()) {
         out.insert(pair);
     }
 }
@@ -2038,11 +2070,11 @@ fn collect_ngap_ie_tokens(event: &EventRecord, ie_id: u64, out: &mut BTreeSet<St
     if !protocol_is(event, "NGAP") {
         return;
     }
-    for item in event.information_elements.as_array().into_iter().flatten() {
-        if item.get("id").and_then(Value::as_u64) != Some(ie_id) {
+    for item in event.information_elements.items() {
+        if item.id != Some(ie_id) {
             continue;
         }
-        for field in item.get("value").and_then(Value::as_str).unwrap_or("").split(',') {
+        for field in item.value.as_deref().unwrap_or("").split(',') {
             let candidate = field.split_once('=').map(|(_, value)| value).unwrap_or(field).trim();
             if candidate.starts_with("psn-") {
                 out.insert(candidate.to_owned());
@@ -2185,7 +2217,7 @@ fn retained_heap_bytes(record: &SpilledRepresentative) -> usize {
         bytes = bytes.saturating_add(text(error));
     }
     bytes
-        .saturating_add(json_heap_bytes(information_elements))
+        .saturating_add(information_elements.heap_bytes(json_heap_bytes, allocation_bytes))
         .saturating_add(json_heap_bytes(source_json))
 }
 
@@ -2201,6 +2233,7 @@ mod test_alloc {
         static LIVE: Cell<isize> = const { Cell::new(0) };
         static BASELINE: Cell<isize> = const { Cell::new(0) };
         static MAX_RUN_BUFFER: Cell<isize> = const { Cell::new(0) };
+        static MERGE_START: Cell<isize> = const { Cell::new(0) };
     }
 
     fn add(delta: isize) {
@@ -2233,6 +2266,11 @@ mod test_alloc {
     #[global_allocator]
     static ALLOCATOR: Counting = Counting;
 
+    /// Les octets demandés et encore vivants de ce fil.
+    pub fn live() -> isize {
+        LIVE.with(Cell::get)
+    }
+
     /// Début de la passe : les octets vivants du fil à cet instant.
     pub fn start_run_buffer() {
         BASELINE.with(|baseline| baseline.set(LIVE.with(Cell::get)));
@@ -2242,6 +2280,15 @@ mod test_alloc {
     pub fn note_run_buffer() {
         let held = LIVE.with(Cell::get) - BASELINE.with(Cell::get);
         MAX_RUN_BUFFER.with(|max| max.set(max.get().max(held)));
+    }
+
+    /// Avant la fusion : octets vivants depuis le début de la passe.
+    pub fn note_merge_start() {
+        MERGE_START.with(|held| held.set(LIVE.with(Cell::get) - BASELINE.with(Cell::get)));
+    }
+
+    pub fn merge_start() -> usize {
+        MERGE_START.with(Cell::get).max(0) as usize
     }
 
     pub fn reset_max_run_buffer() {
@@ -2425,7 +2472,13 @@ fn load_paths_spilling_representatives_inner(
             let record = SpilledRepresentative {
                 key: publication_semantic_key(&event),
                 ordinal,
-                event,
+                event: {
+                    // 0.5.68 — en JSON compact dès la sortie de l'édition : le
+                    // tampon du passage, le passage écrit et les représentants
+                    // relus n'ont plus d'arbre d'IE.
+                    event.information_elements.compact();
+                    event
+                },
             };
             if slim_above.is_some() {
                 distinct_keys.insert(key_fingerprint(&record.key));
@@ -2477,6 +2530,12 @@ fn load_paths_spilling_representatives_inner(
         let path = flush_representative_run(&staging_dir, run_paths.len(), &mut records)?;
         run_paths.push(path);
     }
+    // 0.5.68 (Analyzer 2.67.62) — `flush` vide le tableau mais garde sa
+    // capacité : elle restait vivante pendant toute la fusion (24 Mio mesurés
+    // au banc avec des représentants compacts, plus nombreux par passage).
+    drop(records);
+    #[cfg(test)]
+    test_alloc::note_merge_start();
 
     let mut readers = run_paths
         .iter()
@@ -2726,7 +2785,7 @@ fn compact_publication_event(event: &mut EventRecord) {
     event.identifiers.sort();
     if protocol_is_any(event, &["PFCP", "NGAP"]) {
         let protocol = event.protocol.clone();
-        if let Some(items) = event.information_elements.as_array_mut() {
+        event.information_elements.modify(|tree| if let Some(items) = tree.as_array_mut() {
             items.retain(|item| {
                 // 0.5.43 — les IE lues par le registre restent aussi.
                 if is_ledger_ie(&protocol, item) {
@@ -2757,25 +2816,25 @@ fn compact_publication_event(event: &mut EventRecord) {
                 .iter()
                 .any(|needle| name.contains(needle) || value.contains(needle))
             });
-        }
+        });
     } else if event.interface == "N3" && protocol_is(event, "GTP-U") && event.message_name == "G-PDU" {
-        if let Some(items) = event.information_elements.as_array_mut() {
+        event.information_elements.modify(|tree| if let Some(items) = tree.as_array_mut() {
             items.retain(|item| matches!(
                 item.get("name").and_then(Value::as_str),
                 Some("aggregate_duplex_consistent" | "aggregate_packet_count" |
                      "aggregate_wire_bytes" | "aggregate_first_seen_ns" | "aggregate_last_seen_ns")
             ));
-        }
+        });
     } else if protocol_is(event, "N6-FLOW") {
         // 0.5.43 — un event N6-FLOW n'a que des comptes, des durées et sa
         // classification (aucun domaine) : tout est lu par le registre.
     } else if is_ledger_protocol(event) {
         let protocol = event.protocol.clone();
-        if let Some(items) = event.information_elements.as_array_mut() {
+        event.information_elements.modify(|tree| if let Some(items) = tree.as_array_mut() {
             items.retain(|item| is_ledger_ie(&protocol, item));
-        }
+        });
     } else {
-        event.information_elements = Value::Array(Vec::new());
+        event.information_elements = Value::Array(Vec::new()).into();
     }
     if event.packet_references.len() > 2 {
         let last = event.packet_references.last().cloned();
@@ -2901,10 +2960,9 @@ fn publication_semantic_key(event: &EventRecord) -> String {
         .join("|");
     let tunnel_material = event
         .information_elements
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.get("value").and_then(Value::as_str))
+        .items()
+        .iter()
+        .filter_map(|item| item.value.as_deref())
         .flat_map(|value| value.split(','))
         .filter_map(|part| {
             let (name, value) = part.split_once('=')?;
@@ -3025,7 +3083,7 @@ pub fn load_jsonl_slim<R: BufRead>(reader: R) -> Result<Vec<EventRecord>, String
         let mut event =
             parse_event(value).map_err(|e| format!("line {}: {e}", line_no + 1))?;
         if !protocol_is_any(&event, &["PFCP", "NGAP"]) {
-            event.information_elements = Value::Array(Vec::new());
+            event.information_elements = Value::Array(Vec::new()).into();
         }
         events.push(event);
     }
@@ -3151,7 +3209,8 @@ pub fn parse_event_for_keys(line: &str) -> Result<EventRecord, String> {
         information_elements: match fields.information_elements {
             Some(items) => Value::Array(items.into_iter().map(|item| Value::Object(item.0)).collect()),
             None => Value::Array(Vec::new()),
-        },
+        }
+        .into(),
         decoding_status: String::new(),
         decoder_name: String::new(),
         decoder_version: String::new(),
@@ -3322,7 +3381,7 @@ pub fn parse_event(v: Value) -> Result<EventRecord, String> {
         destination_participant,
         direction: string(&["direction"])?,
         identifiers,
-        information_elements: owned_information_elements.unwrap_or(Value::Array(Vec::new())),
+        information_elements: owned_information_elements.unwrap_or(Value::Array(Vec::new())).into(),
         decoding_status: string(&["decoding_status"])?,
         decoder_name: string(&["decoder_name"])?,
         decoder_version: string(&["decoder_version"])?,
@@ -3522,16 +3581,9 @@ pub fn slim_representatives_for_disk_path(events: &mut [EventRecord]) {
 /// runtime (`runtime_pdu_callflow`) des phases 07-08 recopient les IE des
 /// représentants dans le JSON publié.
 pub fn slim_representative(event: &mut EventRecord) {
-    if let Some(items) = event.information_elements.as_array_mut() {
-        for item in items.iter_mut() {
-            if let Some(map) = item.as_object() {
-                let rebuilt: serde_json::Map<String, Value> =
-                    map.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
-                *item = Value::Object(rebuilt);
-            }
-        }
-        items.shrink_to_fit();
-    }
+    // 0.5.68 (Analyzer 2.67.62) — les IE passent en JSON compact, contenu
+    // identique (jusque-là : chaque objet reconstruit au plus juste).
+    event.information_elements.compact();
     event.identifiers.shrink_to_fit();
     event.packet_references.shrink_to_fit();
     event.errors.shrink_to_fit();
@@ -4468,18 +4520,16 @@ fn attach_sbi_to_sessions(
             // .value` du N2/NAS, extraire les mêmes paires
             // directional (préfixe commun + suffix
             // tunnel_ip_ul/gtp_teid_ul), et indexer.
-            if let Some(ies) = event.information_elements.as_array() {
-                for ie in ies {
-                    let Some(value) = ie.get("value").and_then(serde_json::Value::as_str) else {
-                        continue;
-                    };
-                    let parsed: BTreeMap<&str, &str> = value
-                        .split(',')
-                        .filter_map(|pair| pair.split_once('='))
-                        .map(|(k, v)| (k.trim(), v.trim()))
-                        .collect();
-                    index_tunnel_names(&parsed, idx, &mut tunnel_idx);
-                }
+            for ie in event.information_elements.items() {
+                let Some(value) = ie.value.as_deref() else {
+                    continue;
+                };
+                let parsed: BTreeMap<&str, &str> = value
+                    .split(',')
+                    .filter_map(|pair| pair.split_once('='))
+                    .map(|(k, v)| (k.trim(), v.trim()))
+                    .collect();
+                index_tunnel_names(&parsed, idx, &mut tunnel_idx);
             }
 
             // 2.17.1 (ANR1 #10 E2E-5G) — fix SBI continuous perdu.
@@ -5350,15 +5400,13 @@ fn stable_id(prefix: &str, value: &str) -> String {
 fn collect_pfcp_tunnels(events: &[EventRecord]) -> Vec<(String, Option<String>)> {
     let mut result = BTreeSet::new();
     for e in events.iter().filter(|e| protocol_is(e, "PFCP")) {
-        if let Some(items) = e.information_elements.as_array() {
-            for item in items {
-                let Some(value) = item.get("value").and_then(Value::as_str) else {
-                    continue;
-                };
-                let teid = component(value, "teid");
-                if let Some(teid) = teid {
-                    result.insert((teid, component(value, "ipv4")));
-                }
+        for item in e.information_elements.items() {
+            let Some(value) = item.value.as_deref() else {
+                continue;
+            };
+            let teid = component(value, "teid");
+            if let Some(teid) = teid {
+                result.insert((teid, component(value, "ipv4")));
             }
         }
     }
@@ -5548,6 +5596,7 @@ mod tests {
         assert!(representative.raw_payload_reference.is_empty());
         assert!(representative
             .information_elements
+            .value()
             .as_array()
             .unwrap()
             .iter()
@@ -6238,7 +6287,7 @@ mod tests {
                     "value": ie_value,
                     "length": ie_value.len() as u64,
                 }
-            ]);
+            ]).into();
             e
         }
 
@@ -6976,7 +7025,7 @@ mod tests {
             pfcp.destination_participant = "UPF".into();
             pfcp.information_elements = serde_json::json!([
                 {"name":"F-TEID","value":format!("teid={teid},ipv4={gnb_n3}")}
-            ]);
+            ]).into();
             events.push(pfcp);
 
             let mut gtpu = event(
@@ -7119,10 +7168,11 @@ mod tests {
     fn compaction_keeps_the_ies_read_by_the_ledger_0_5_43() {
         let with = |protocol: &str, ies: Value| {
             let mut record = event("e", protocol, "m", &[], 1);
-            record.information_elements = ies;
+            record.information_elements = ies.into();
             compact_publication_event(&mut record);
             record
                 .information_elements
+                .value()
                 .as_array()
                 .unwrap()
                 .iter()
@@ -9008,6 +9058,54 @@ mod tests {
         load_path(&source).expect("certified events")
     }
 
+    /// 2.67.62 (cœur OIRAN-POLARIS #14 7680136886) — l'audit mémoire compte les
+    /// nœuds réels : comparé aux octets que l'allocateur a réellement donnés,
+    /// il en rend au moins 97 % et jamais plus, pour des IE en arbre (events
+    /// complets) comme pour des représentants en JSON compact. L'ancien compte
+    /// rendait la moitié du tas.
+    /// Garde aussi le gain du lot : un représentant compact tient au plus les
+    /// deux tiers du tas du même représentant en arbre (mesuré : 0,61).
+    #[test]
+    fn the_field_audit_counts_the_real_heap_2_67_62() {
+        let held = |events: Vec<EventRecord>| {
+            let mut events = events;
+            events.shrink_to_fit();
+            let audit = publication_projection_field_bytes(&events).values().sum::<usize>();
+            let before = test_alloc::live();
+            drop(events);
+            (audit, (before - test_alloc::live()) as usize)
+        };
+        let check = |name: &str, (audit, real): (usize, usize)| {
+            assert!(audit <= real && audit * 100 >= real * 97, "{name}: audit {audit} real {real}");
+            real
+        };
+        check("full events", held(certified_events_0_5_42()));
+
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl");
+        let staging = std::env::temp_dir().join(format!("oiran-audit-2-67-62-{}", std::process::id()));
+        let load = || load_paths_spilling_representatives_with_progress(&[source.clone()], &staging, 1 << 20, |_, _| {}).unwrap().events;
+        let compact = load();
+        // Le tampon de lecture est rendu avant la fusion, capacité comprise.
+        let held_at_merge = test_alloc::merge_start();
+        assert!(held_at_merge > 0 && held_at_merge < 16 * 1024, "{held_at_merge} bytes held when the merge starts");
+        assert!(!compact.is_empty() && compact.iter().all(|event| event.information_elements.is_compact()));
+        let trees: Vec<EventRecord> = load()
+            .into_iter()
+            .map(|mut event| {
+                event.information_elements = event.information_elements.value().into_owned().into();
+                event
+            })
+            .collect();
+        let _ = fs::remove_dir_all(&staging);
+        let compact = check("compact representatives", held(compact));
+        let trees = check("the same representatives as trees", held(trees));
+        println!("representatives compact={compact} trees={trees}");
+        assert!(compact * 3 <= trees * 2, "compact {compact} trees {trees}");
+    }
+
     /// Le tri par permutation d'indices rend EXACTEMENT l'ordre de l'ancien
     /// `sort_by` stable, égalités de clé comprises (doublons de clé portant un
     /// autre `message_name`), quel que soit l'ordre de départ.
@@ -9088,7 +9186,7 @@ mod tests {
             for index in 0..200_000usize {
                 let mut event = base[(index * 7919) % base.len()].clone();
                 event.event_id = format!("evt-{index:016x}");
-                event.information_elements = Value::Array(Vec::new());
+                event.information_elements = Value::Array(Vec::new()).into();
                 event.source_json = Value::Null;
                 events.push(event);
             }
@@ -9179,13 +9277,13 @@ mod tests {
                 item(1, "F-TEID", "teid=0x1,ipv4=192.0.2.1"),
                 item(2, "aggregate_packet_count", "7"),
                 {"id": 3, "name": "nested", "value": {"inner": [1, 2, 3]}, "length": 3, "status": "DECODED"},
-            ]);
+            ]).into();
             events.push(event);
         }
         let mut items = 0;
         for event in &mut events {
             compact_publication_event(event);
-            items += event.information_elements.as_array().map_or(0, Vec::len);
+            items += event.information_elements.value().as_array().map_or(0, Vec::len);
         }
         let before: Vec<Value> = events.iter().map(|event| serde_json::to_value(event).unwrap()).collect();
         slim_representatives_for_disk_path(&mut events);

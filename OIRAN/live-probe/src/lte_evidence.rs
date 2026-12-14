@@ -2188,7 +2188,7 @@ mod tests {
                 "RAN_TO_CORE".into()
             },
             identifiers,
-            information_elements: json!([]),
+            information_elements: json!([]).into(),
             decoding_status: "DECODED".into(),
             decoder_name: decoder.into(),
             decoder_version: "test-1".into(),
@@ -3150,7 +3150,7 @@ mod tests {
                 "raw_sha256": null,
                 "status": "DECODED"
             }
-        ]);
+        ]).into();
         let bytes = jsonl_bytes(&[ics]).unwrap();
         fs::write(bundle.join(&binding.normalized_events_file), &bytes).unwrap();
         request.capture_bindings[binding_index].normalized_events_sha256 = sha256_hex(&bytes);
@@ -3217,7 +3217,7 @@ mod tests {
             rogue.decoder_name = binding.decoder_name.clone();
             rogue.decoder_version = binding.decoder_version.clone();
             rogue.message_name = "InitialContextSetupRequest".into();
-            rogue.information_elements = leak.clone();
+            rogue.information_elements = leak.clone().into();
             let bytes = jsonl_bytes(&[rogue]).unwrap();
             fs::write(bundle.join(&binding.normalized_events_file), &bytes).unwrap();
             request.capture_bindings[binding_index].normalized_events_sha256 =
