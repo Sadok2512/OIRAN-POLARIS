@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.67.63 / oiran-probe 0.4.3 — la sonde distante déchiffre le NAS d'un segment à l'autre (cœur OIRAN-POLARIS #14 7698459158, 7699655790)
+
+- **One NAS scope per probe decoder** (`ProbeDecoder`, `oiran_decode::nas_service_scope`), common to its planes and segments, as for a continuous worker of the Analyzer: the K_SEAF read in an SBI segment deciphers the NAS of an N2 segment, and a UE context survives a rotation. Until 0.4.2 each segment had its own scope, purged at the end of its decoding: a K_SEAF never served another file. The keys stay in the memory of the probe process.
+- **Order:** at equal `(run, seq)`, the planes that carry the NAS keys (SBI, S6a) are decoded first (`ring_files`); N2 came before SBI.
+- **Limits:** a probe restart loses the keys; an N2 segment closed and decoded before the SBI segment of the same `seq` exists is still decoded without its key.
+- **Guard** `a_k_seaf_read_on_sbi_deciphers_the_n2_of_other_segments_2_67_63`: the real binary on a ring with SBI and N2 in different files and an N2 rotation; both ciphered messages are read, and neither the key (text or bytes) nor the subscriber identity appears in the journal, the spool or the state files.
+
 ## oiran-api 2.67.62 / session-engine 0.5.68 — IE des représentants de publication en JSON compact, audit mémoire qui compte les nœuds réels (cœur OIRAN-POLARIS #14 7680136886)
 
 - **`EventRecord::information_elements`** is an `IeTree` (session-engine): a `serde_json` tree while an event is read and edited, compact JSON (`Box<RawValue>`) once it is a publication representative (read back from its run without building a tree). Content is read through `items()` (id, name, value, status of each top-level element, no tree built) or `value()`; an empty list allocates nothing. Readers adapted without change of result in session-engine, correlation-engine 0.10.2, callflow-schema 1.12.1 and live-probe 0.9.29.

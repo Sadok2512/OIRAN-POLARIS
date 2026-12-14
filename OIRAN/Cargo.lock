@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.62"
+version = "2.67.63"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-probe"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "disk-safety",
  "event-schema",

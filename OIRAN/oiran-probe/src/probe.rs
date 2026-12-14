@@ -174,7 +174,15 @@ pub struct RingFile {
     pub seq: u64,
 }
 
-/// Les segments de l'anneau sous `dir`, rangés par `(run, seq)` ; un nom non
+/// 0.4.3 (Analyzer 2.67.63, cœur OIRAN-POLARIS #14 7699655790) — les plans où
+/// se lisent les clés de session du NAS (K_SEAF sur le SBI, K_ASME sur le S6a),
+/// décodés avant les autres comme par la publication continue du central.
+fn carries_nas_keys(interface: &str) -> bool {
+    matches!(interface, "SBI" | "S6a")
+}
+
+/// Les segments de l'anneau sous `dir`, rangés par `(run, seq)`, puis les plans
+/// qui portent les clés NAS d'abord (`carries_nas_keys`) ; un nom non
 /// reconnu ou un plan inconnu est ignoré (jamais décodé à l'aveugle).
 pub fn ring_files(dir: &Path) -> Result<Vec<RingFile>, String> {
     let mut files = Vec::new();
@@ -186,7 +194,10 @@ pub fn ring_files(dir: &Path) -> Result<Vec<RingFile>, String> {
         let Some(interface) = crate::segment::canonical_interface_for_plane(plane) else { continue };
         files.push(RingFile { path, interface, run, seq });
     }
-    files.sort_by(|left, right| (&left.run, left.seq, left.interface).cmp(&(&right.run, right.seq, right.interface)));
+    files.sort_by(|left, right| {
+        (&left.run, left.seq, !carries_nas_keys(left.interface), left.interface)
+            .cmp(&(&right.run, right.seq, !carries_nas_keys(right.interface), right.interface))
+    });
     Ok(files)
 }
 
@@ -196,10 +207,27 @@ pub fn ring_files(dir: &Path) -> Result<Vec<RingFile>, String> {
 /// interface SBI passe au segment suivant seulement s'il est CONTIGU dans
 /// l'anneau (même run, `seq` + 1) ; sinon, ou après un échec de décodage, elle
 /// est remise à zéro. Les autres plans décodent sans report.
-#[derive(Default)]
+///
+/// 0.4.3 (Analyzer 2.67.63, cœur OIRAN-POLARIS #14 7699655790) — une portée NAS
+/// par décodeur (`oiran_decode::nas_service_scope`), commune à ses plans et à
+/// ses segments, comme celle d'un worker continu du central : la K_SEAF lue
+/// dans un segment SBI sert au NAS d'un segment N2, et le contexte d'un UE
+/// survit à une rotation. Jusque-là chaque segment avait sa portée, purgée à la
+/// fin de son décodage. Les clés restent en mémoire de ce processus : un
+/// redémarrage de la sonde les perd.
 pub struct ProbeDecoder {
     carries: HashMap<String, SbiCarryContext>,
     last_positions: HashMap<String, (String, u64)>,
+    nas_scope: String,
+}
+
+impl Default for ProbeDecoder {
+    fn default() -> Self {
+        // Deux décodeurs d'un même processus ne partagent jamais de contexte.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { carries: HashMap::new(), last_positions: HashMap::new(), nas_scope: format!("probe-ring-{number}") }
+    }
 }
 
 impl ProbeDecoder {
@@ -211,6 +239,7 @@ impl ProbeDecoder {
         key: &PseudonymKey,
         sink: impl FnMut(String) -> Result<(), String>,
     ) -> Result<ProbeSegmentReport, String> {
+        let _nas_scope = oiran_decode::nas_service_scope(&self.nas_scope);
         let name = file.path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
         let segment = ProbeSegment {
             path: &file.path,
