@@ -2472,13 +2472,7 @@ fn load_paths_spilling_representatives_inner(
             let record = SpilledRepresentative {
                 key: publication_semantic_key(&event),
                 ordinal,
-                event: {
-                    // 0.5.68 — en JSON compact dès la sortie de l'édition : le
-                    // tampon du passage, le passage écrit et les représentants
-                    // relus n'ont plus d'arbre d'IE.
-                    event.information_elements.compact();
-                    event
-                },
+                event,
             };
             if slim_above.is_some() {
                 distinct_keys.insert(key_fingerprint(&record.key));
@@ -2531,8 +2525,7 @@ fn load_paths_spilling_representatives_inner(
         run_paths.push(path);
     }
     // 0.5.68 (Analyzer 2.67.62) — `flush` vide le tableau mais garde sa
-    // capacité : elle restait vivante pendant toute la fusion (24 Mio mesurés
-    // au banc avec des représentants compacts, plus nombreux par passage).
+    // capacité : elle restait vivante pendant toute la fusion.
     drop(records);
     #[cfg(test)]
     test_alloc::note_merge_start();
@@ -9080,6 +9073,24 @@ mod tests {
             real
         };
         check("full events", held(certified_events_0_5_42()));
+        // Une provenance SCTP par event, partagée par ses paquets : comptée une
+        // fois par allocation.
+        let mut with_sctp = certified_events_0_5_42();
+        for (index, event) in with_sctp.iter_mut().enumerate() {
+            let association: std::sync::Arc<event_schema::SctpAssociationProvenance> = serde_json::from_value(serde_json::json!({
+                "association_id": format!("sctp-fixture-{index}"), "association_generation": 1, "verification_tag": 9,
+            }))
+            .unwrap();
+            // Sans les arbres JSON, la provenance pèse plus que la tolérance.
+            event.information_elements = Value::Null.into();
+            event.source_json = Value::Null;
+            let packet = event.packet_references[0].clone();
+            event.packet_references.push(packet);
+            for packet in &mut event.packet_references {
+                packet.sctp_association = Some(association.clone());
+            }
+        }
+        check("events with a SCTP provenance", held(with_sctp));
 
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
