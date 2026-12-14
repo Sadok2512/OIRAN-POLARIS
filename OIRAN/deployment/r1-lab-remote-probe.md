@@ -225,10 +225,22 @@ for p in N2 N3 N4; do
   chown oiran-r1-probe:oiran-r1-probe "$R/.$l.tmp"
   mv "$R/.$l.tmp" "$R/${l}_20261213T000000Z_00001_20261213000001.pcapng"
 done
+# NAS chiffré : K_SEAF dans le fichier SBI, messages dans le fichier N2, même seq.
+# Le SBI d'abord, pour qu'un passage de la sonde entre les deux ne voie jamais le N2 seul.
+for p in SBI N2; do
+  l=$(echo $p | tr A-Z a-z)
+  cp "$BUILD/OIRAN/oiran-probe/tests/fixtures/nas_scope/$p.pcap" "$R/.$l.tmp"
+  chown oiran-r1-probe:oiran-r1-probe "$R/.$l.tmp"
+  mv "$R/.$l.tmp" "$R/${l}_20261213T000000Z_00002_20261213000002.pcapng"
+done
 journalctl -u oiran-r1-probe --since -2min | grep -E 'PROBE_SEGMENT_SPOOLED|PROBE_SEND|PROBE_STOPPED'
 ```
 
-Attendu : `active` (`--check` passe en `ExecStartPre`), puis trois
+Les deux fichiers `nas_scope` (2.67.63) sont fabriqués : adresses de
+documentation (RFC 5737), identité et K_SEAF du vecteur de test public de
+srsRAN. Aucune donnée du lab.
+
+Attendu : `active` (`--check` passe en `ExecStartPre`), puis cinq
 `PROBE_SEGMENT_SPOOLED` dans les 10 s. Aucun `PROBE_SEND_STOPPED` ni
 `PROBE_STOPPED`. Un `PROBE_SEND_RETRY` isolé, suivi d'un succès, est accepté.
 Côté central : `/var/lib/oiran-ingest/received/lab-r1-test/<run>/seg-*.jsonl`
@@ -243,7 +255,7 @@ curl -sS -H "Authorization: Bearer $TOKEN" "$API/api/v1/probes/$PROBE" | jq '.da
 Attendu (en moins de 30 s pour l'import, plus la publication) :
 `ingest.state = "ONLINE"`, `ingest.online = true`, `ingest.import.state = "RUNNING"`,
 `ingest.segments_received ≥ 1` (un segment de spool par fichier de l'anneau,
-donc 3), `ingest.last_segment` avec `run` et `seq`, `ingest.last_refusal = null`,
+donc 5), `ingest.last_segment` avec `run` et `seq`, `ingest.last_refusal = null`,
 `e2e_sessions_url = "/api/v1/e2e-sessions?probe_id=lab-r1-test"`.
 Au-delà de 2 min sans nouveau segment : `state = "OFFLINE"`, ce qui est
 attendu. Pour revoir `ONLINE`, il suffit de déposer un fichier d'anneau de plus
@@ -258,7 +270,18 @@ curl -sS -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" "$AP
 
 Attendu avec 2.67.61 : 200, **`n > 0`**, `meta.probe_id = "lab-r1-test"`,
 `meta.matching = n`, chaque ligne ayant `"lab-r1-test"` dans `probes`, puis
-**422** pour le nom invalide. Le jeu de référence étant aussi un trafic que la
+**422** pour le nom invalide.
+
+**NAS déchiffré par la sonde de test (2.67.63).** Le message chiffré du fichier
+N2 `seq` 2 n'est lisible qu'avec la K_SEAF du fichier SBI :
+
+```sh
+cat /var/lib/oiran-ingest/received/$PROBE/*/seg-*.jsonl | grep -c 'Configuration Update Command'
+```
+
+Attendu : **1** (0 avec une sonde 2.67.62 ou antérieure). Ne poster que ce compte.
+
+Le jeu de référence étant aussi un trafic que la
 sonde principale a pu voir, une ligne peut porter les deux sondes. Si le lab
 n'a jamais vu ce trafic, les lignes ne portent que `lab-r1-test`. Avant de
 rendre le verdict, relever `GET /e2e-sessions` sans paramètre (`meta.total`,
@@ -325,7 +348,7 @@ la copie du registre devenue inutile.
   `/var/lib/oiran/captures/continuous-lab-r1-test`, à côté du jeu principal,
   sans le lire ni l'écrire. C'est le seul ajout sous `/var/lib/oiran/captures`.
   Rien d'autre n'y est créé ni modifié.
-- Mémoire : l'import de la sonde de test publie son petit jeu (3 segments) dans
+- Mémoire : l'import de la sonde de test publie son petit jeu (5 segments) dans
   le processus d'`oiran-api`, possiblement pendant une publication du jeu
   principal. La règle hôte (`MemAvailable`) s'applique pendant tout le test.
   Ce test ne crée que les chemins listés à l'étape 5, plus `$T` et ce

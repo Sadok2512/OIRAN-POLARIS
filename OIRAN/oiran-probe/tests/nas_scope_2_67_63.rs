@@ -156,6 +156,16 @@ fn a_k_seaf_read_on_sbi_deciphers_the_n2_of_other_segments_2_67_63() {
         ],
     );
     pcap(&source.join(ring_name("n2", 2)), &[n2_packet(true, 4, &CIPHERED)]);
+    // 2.67.64 (cœur #14 7702503281) — les fichiers que le runbook R1 dépose
+    // dans l'anneau de la sonde de test sont ceux de cette garde.
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let runbook = fs::read_to_string(repository.join("deployment/r1-lab-remote-probe.md")).unwrap();
+    for plane in ["SBI", "N2"] {
+        let fixture = format!("oiran-probe/tests/fixtures/nas_scope/{plane}.pcap");
+        let committed = fs::read(repository.join(&fixture)).unwrap_or_default();
+        assert!(committed == fs::read(source.join(ring_name(&plane.to_ascii_lowercase(), 1))).unwrap(), "{fixture}");
+    }
+    assert!(runbook.contains("oiran-probe/tests/fixtures/nas_scope"), "the R1 runbook feeds these files");
     let key = root.join("deployment.key");
     fs::write(&key, [0x42u8; 32]).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();

@@ -2057,6 +2057,13 @@ mod tests {
         forwarded.source_participant = "SCP".into();
         forwarded.destination_participant = "SMF".into();
         forwarded.source_json = incoming.source_json.clone();
+        // 2.67.64 — la même URI avec une autre méthode ou une autre opération
+        // n'est pas le message relayé.
+        for (field, value) in [("http_method", "GET"), ("operation", "ReleaseSMContext")] {
+            let mut other = forwarded.clone();
+            other.source_json.modify(|source| source["sbi"][field] = json!(value));
+            assert!(correlate_sbi_routing(&[incoming.clone(), other]).is_empty(), "{field}");
+        }
         let edges = correlate_sbi_routing(&[incoming, forwarded]);
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].confidence, "EXACT");
