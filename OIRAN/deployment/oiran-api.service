@@ -18,6 +18,12 @@ Environment=OIRAN_CAPTURE_HELPER_SOCKET=/run/oiran/capture-helper.sock
 Environment=OIRAN_CAPTURE_HELPER_UID=995
 Environment=OIRAN_CAPTURE_ROOT=/var/lib/oiran/captures
 ExecStart=/opt/oiran/bin/oiran-api
+# 2.67.65 — contextes NAS gardés en mémoire pendant `systemctl restart`
+# (memfd dans le dépôt de systemd ; rien n'est confié si la machine a du swap).
+NotifyAccess=main
+FileDescriptorStoreMax=1
+MemorySwapMax=0
+LimitMEMLOCK=64M
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

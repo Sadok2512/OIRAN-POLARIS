@@ -90,6 +90,17 @@ async fn run() -> Result<(), String> {
         return Err("S4 permits loopback binding only".into());
     }
     let workspace = PathBuf::from(workspace);
+    // 2.67.65 — avant tout décodage.
+    oiran_api::nas_handoff::resume_at_startup();
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        terminate.recv().await;
+        // Sortie immédiate, comme sans ce gestionnaire : les connexions
+        // ouvertes ne retardent pas la bascule.
+        let _ = tokio::task::spawn_blocking(oiran_api::nas_handoff::hand_over_before_exit).await;
+        std::process::exit(0);
+    });
     let state =
         AppState::load(ApiConfig::from_workspace(&workspace).with_default_polaris_config())?;
     install_session_filter_cache_prewarm(&state);

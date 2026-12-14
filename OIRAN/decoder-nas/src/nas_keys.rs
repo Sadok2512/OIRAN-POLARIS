@@ -14,6 +14,9 @@
 //!   be derived. The deciphered payload is kept only when it is a valid plain
 //!   NAS message. Integrity is not verified (NIA not implemented).
 //!
+//! 0.11.0 — the contexts of the continuous flows can be handed to the next
+//! process through memory (`handoff`).
+//!
 //! Nothing here is written to disk, logged, formatted or served. The types
 //! that hold a key or a SUPI derive nothing and are wiped on `Drop`.
 //! `nas_keys_never_reach_an_output_0_7_0` guards this file's shape.
@@ -30,6 +33,8 @@ use event_schema::{DecodeStatus, PseudonymKey};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+pub mod handoff;
 
 const VAULT_CAPACITY: usize = 4096;
 const VAULT_TTL: Duration = Duration::from_secs(12 * 3600);
@@ -134,6 +139,19 @@ impl Drop for ScopeGuard {
 /// The scope of a probe's continuous flow, for the current thread.
 pub fn service_scope(scope: &str) -> ScopeGuard {
     let previous = SERVICE_SCOPE.with(|cell| cell.borrow_mut().replace(scope.to_owned()));
+    ScopeGuard {
+        service: true,
+        purge: None,
+        previous,
+    }
+}
+
+/// 0.11.0 (Analyzer 2.67.65) — leaves the service scope of the current thread
+/// until the guard drops: a decoding whose events are thrown away (the checks
+/// of a segment at its ingestion) neither reads nor moves the contexts of the
+/// flow, which follow the published decoding only.
+pub fn outside_service_scope() -> ScopeGuard {
+    let previous = SERVICE_SCOPE.with(|cell| cell.borrow_mut().take());
     ScopeGuard {
         service: true,
         purge: None,
@@ -1151,13 +1169,182 @@ mod tests {
         }
     }
 
+    /// 0.11.0 — one flow, handed to the next process and taken back there
+    /// (the tables are emptied in between): the next ciphered message is
+    /// deciphered, with the COUNT where it was. K_NASenc is not in the bytes.
+    /// An unknown version, a wrong length or checksum, a truncated or foreign
+    /// content installs nothing. Entries past 12 h are left out, and ages keep
+    /// running across two handoffs.
+    #[test]
+    fn contexts_are_handed_to_the_next_process_0_11_0() {
+        use super::handoff::{begin_publication, commit_publication, export_scopes, resume};
+        let key = PseudonymKey::from_bytes([0x2b; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        let scope = "continuous-handoff-0.11.0";
+        // The other tests of this process have their own continuous flows.
+        let export = || export_scopes(|name| name == scope);
+        let ue = Some("10.0.0.1|0.11.0");
+        let _service = service_scope(scope);
+        let message = || decode_tracked(ue, true, &ciphered_cuc(1), 0, &key).message_name;
+        store_k_seaf(&subscriber, &k_seaf(), SUPI);
+        store_k_asme(&[7; 16], &[9; 32]);
+        decode_tracked(ue, false, &registration_request(), 0, &key);
+        decode_tracked(ue, true, &AUTHENTICATION_REQUEST, 0, &key);
+        decode_tracked(ue, true, &SECURITY_MODE_COMMAND, 0, &key);
+        assert_eq!(message(), "Configuration Update Command");
+        {
+            // A scope that is not a continuous flow stays here.
+            let _other = service_scope("live-trace-0.11.0");
+            store_k_seaf(&subscriber, &k_seaf(), SUPI);
+        }
+        let k_nas_enc = k_nas_enc_5g_boxed(
+            &k_amf_from_k_seaf(&SessionKey::from_bytes(k_seaf()), std::str::from_utf8(SUPI).unwrap(), &[0, 0]),
+            NasCipher::Nea2,
+        );
+        let (bytes, counts) = export().unwrap();
+        let bytes = bytes.as_slice().to_vec();
+        assert_eq!((counts.k_seaf, counts.k_asme, counts.ue_contexts), (1, 1, 1));
+        assert!(bytes.windows(32).any(|window| window == k_seaf()));
+        assert!(!bytes.windows(16).any(|window| window == k_nas_enc.test_bytes()), "K_NASenc is never handed over");
+        assert!(!bytes.windows(10).any(|window| window == b"live-trace"));
+
+        let altered = |at: usize, value: u8| {
+            let mut bytes = bytes.clone();
+            bytes[at] ^= value;
+            bytes
+        };
+        purge_scope_of(scope);
+        for (reason, bad) in [
+            ("format_unknown", altered(0, 1)),
+            ("version_unknown", altered(8, 2)),
+            ("length_mismatch", altered(12, 1)),
+            ("checksum_mismatch", altered(20, 1)),
+            ("checksum_mismatch", altered(bytes.len() - 1, 1)),
+            ("length_mismatch", bytes[..bytes.len() - 1].to_vec()),
+            ("truncated", bytes[..30].to_vec()),
+            ("format_unknown", Vec::new()),
+        ] {
+            assert_eq!(resume(&bad), Err(reason));
+            assert!(export().is_none(), "{reason}: nothing taken");
+        }
+        assert_eq!(message(), "Protected 5GMM message");
+        purge_scope_of(scope);
+
+        // Taken back by the next process.
+        let resumed = resume(&bytes).unwrap();
+        assert_eq!((resumed.k_seaf, resumed.k_asme, resumed.ue_contexts, resumed.expired), (1, 1, 1, 0));
+        assert_eq!(message(), "Configuration Update Command");
+
+        // 13 hours in between: the keys are past their 12 h, the UE context
+        // is not past its 24 h. Then 25 hours: nothing is left.
+        let later = |hours: u64| {
+            let mut bytes = bytes.clone();
+            let at = 52 + 4 + 4 + scope.len();
+            let taken = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) - hours * 3_600_000;
+            bytes[at..at + 8].copy_from_slice(&taken.to_le_bytes());
+            let digest = event_schema::sha256_hex(&bytes[52..]);
+            for index in 0..32 {
+                bytes[20 + index] = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap();
+            }
+            bytes
+        };
+        purge_scope_of(scope);
+        let resumed = resume(&later(13)).unwrap();
+        assert_eq!((resumed.entries(), resumed.ue_contexts, resumed.expired), (1, 1, 2));
+        assert_eq!(resumed.max_age_seconds / 3600, 13);
+        // Handed over again: 13 h of age stay 13 h.
+        let (again, _) = export().unwrap();
+        purge_scope_of(scope);
+        assert_eq!(resume(again.as_slice()).unwrap().max_age_seconds / 3600, 13);
+        purge_scope_of(scope);
+        assert_eq!(resume(&later(25)).unwrap().entries(), 0);
+        purge_scope_of(scope);
+
+        // During a publication, the export gives the contexts of the last
+        // published state; after its commit, the current ones.
+        assert!(resume(&bytes).is_ok());
+        begin_publication(scope);
+        store_k_asme(&[8; 16], &[9; 32]);
+        let during = export().unwrap().1;
+        assert_eq!(during.k_asme, 1, "the new key belongs to an unpublished segment");
+        begin_publication(scope);
+        store_k_asme(&[6; 16], &[9; 32]);
+        let failed: Result<(), &str> = commit_publication(scope, || Err("disk"));
+        assert!(failed.is_err());
+        begin_publication(scope);
+        assert_eq!(export().unwrap().1.k_asme, 2, "a failed commit keeps the published state");
+        begin_publication(scope);
+        store_k_asme(&[5; 16], &[9; 32]);
+        commit_publication(scope, || Ok::<_, ()>(())).unwrap();
+        assert_eq!(export().unwrap().1.k_asme, 4);
+        purge_scope_of(scope);
+    }
+
+    /// 0.11.0 (Analyzer 2.67.65) — a segment checked twice at its ingestion,
+    /// then decoded for the publication: the checks leave the COUNT of the UE
+    /// where it was, so every ciphered message is deciphered, however many
+    /// messages the UE has in a segment.
+    #[test]
+    fn ingestion_checks_leave_the_flow_contexts_untouched_0_11_0() {
+        let key = PseudonymKey::from_bytes([0x5b; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        let k_nas_enc = k_nas_enc_5g_boxed(
+            &k_amf_from_k_seaf(&SessionKey::from_bytes(k_seaf()), std::str::from_utf8(SUPI).unwrap(), &[0, 0]),
+            NasCipher::Nea2,
+        );
+        let pdu = |count: u32| {
+            let mut plain = [0x7e, 0x00, 0x54];
+            crate::nas_crypto::nas_decipher(NasCipher::Nea2, &k_nas_enc, count, 1, 1, &mut plain);
+            let mut pdu = vec![0x7e, 0x02, 0x11, 0x22, 0x33, 0x44, count as u8];
+            pdu.extend(plain);
+            pdu
+        };
+        let ue = Some("10.0.0.1|checks-0.11.0");
+        for per_segment in [50u32, 100, 200, 255, 1000] {
+            let scope = ["continuous-checks-0.11.0-", &per_segment.to_string()].concat();
+            let _service = service_scope(&scope);
+            store_k_seaf(&subscriber, &k_seaf(), SUPI);
+            decode_tracked(ue, false, &registration_request(), 0, &key);
+            decode_tracked(ue, true, &AUTHENTICATION_REQUEST, 0, &key);
+            decode_tracked(ue, true, &SECURITY_MODE_COMMAND, 0, &key);
+            let segment = |number: u32| {
+                let messages = (0..per_segment).map(|index| pdu(1 + number * per_segment + index));
+                messages.filter(|pdu| decode_tracked(ue, true, pdu, 0, &key).message_name == "Configuration Update Command").count()
+            };
+            let mut deciphered = 0;
+            for number in 0..10 {
+                for check in ["checks-0.11.0-source", "checks-0.11.0-copy"] {
+                    let _outside = outside_service_scope();
+                    let _check = capture_scope(check);
+                    assert_eq!(segment(number), 0, "a check has no key");
+                }
+                deciphered += segment(number);
+            }
+            println!("messages_per_segment={per_segment} deciphered={deciphered}");
+            assert_eq!(deciphered, 10 * per_segment as usize);
+            purge_scope_of(&scope);
+        }
+    }
+
     /// Sadok 7435550412 — the production part of this file has no output,
     /// file or formatting call, and the types holding a key or a SUPI derive
-    /// nothing and implement nothing but `Drop`.
+    /// nothing and implement nothing but `Drop`. 0.11.0 — and `handoff.rs`,
+    /// whose only derived type is `HandoffCounts` (counters).
     #[test]
     fn nas_keys_never_reach_an_output_0_7_0() {
-        let source = include_str!("nas_keys.rs");
-        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let handoff = include_str!("nas_keys/handoff.rs");
+        let counters = "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\npub struct HandoffCounts {\n    pub k_seaf: usize,\n    pub k_asme: usize,\n    pub ue_contexts: usize,";
+        assert_eq!(handoff.matches(counters).count(), 1);
+        for holder in ["pub struct SecretBytes", "struct Section", "struct Writer", "struct Reader"] {
+            let before = handoff[..handoff.find(holder).unwrap()].trim_end().lines().last().unwrap();
+            assert!(!before.trim_start().starts_with("#["), "{holder} carries an attribute");
+        }
+        for source in [include_str!("nas_keys.rs"), &handoff.replace(counters, "#[cfg(test)]").replacen("#[cfg(test)]", "", 1)] {
+            no_output(source.split("#[cfg(test)]").next().unwrap());
+        }
+    }
+
+    fn no_output(production: &str) {
         let lines: Vec<&str> = production.lines().collect();
         for (index, line) in lines.iter().enumerate() {
             if line.trim_start().starts_with("//") {

@@ -260,6 +260,16 @@ pub fn nas_service_scope(scope: &str) -> decoder_nas::nas_keys::ScopeGuard {
     decoder_nas::nas_keys::service_scope(scope)
 }
 
+/// 0.26.0 (Analyzer 2.67.65) — leaves that scope, for a decoding whose events
+/// are thrown away (the checks of a segment at its ingestion).
+pub fn nas_outside_service_scope() -> decoder_nas::nas_keys::ScopeGuard {
+    decoder_nas::nas_keys::outside_service_scope()
+}
+
+/// 0.26.0 (Analyzer 2.67.65) — the NAS contexts of the continuous flows,
+/// handed to the next process through memory.
+pub use decoder_nas::nas_keys::handoff as nas_handoff;
+
 pub fn decode_capture(config: &DecodeConfig) -> Result<DecodeOutput, String> {
     // Single-shot decode: generate one key, used only for this call. No way
     // to correlate against another decode_capture() invocation — exactly what

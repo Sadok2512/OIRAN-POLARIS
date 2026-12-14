@@ -5830,7 +5830,12 @@ impl CaptureManager {
                     );
                     continue;
                 }
-                if let Err(error) = decode_capture_streaming(
+                // 0.9.31 (Analyzer 2.67.65) — contrôle du segment : ses events
+                // sont jetés, il ne fait pas avancer les contextes NAS du flux.
+                // Compté dans le flux, il décalait le NAS COUNT d'un UE de plus
+                // de 127 messages par segment, qui n'était plus déchiffré.
+                let nas_checks = oiran_decode::nas_outside_service_scope();
+                let checked = decode_capture_streaming(
                     &DecodeConfig {
                         probe_id: String::new(),
                         input: candidate.path.clone(),
@@ -5849,7 +5854,9 @@ impl CaptureManager {
                     },
                     &pseudonym_key,
                     |_| Ok(()),
-                ) {
+                );
+                drop(nas_checks);
+                if let Err(error) = checked {
                     self.update(&worker.capture_id, |job| {
                         bump_failure(&mut job.metrics, "CONTINUOUS_SEGMENT_NOT_FINALIZED");
                         job.error = Some(format!("CONTINUOUS_SEGMENT_NOT_FINALIZED: {error}"));
@@ -6000,7 +6007,12 @@ impl CaptureManager {
                     )?;
                     continue;
                 }
-                if let Err(error) = decode_capture_streaming(
+                // 0.9.31 (Analyzer 2.67.65) — contrôle du segment : ses events
+                // sont jetés, il ne fait pas avancer les contextes NAS du flux.
+                // Compté dans le flux, il décalait le NAS COUNT d'un UE de plus
+                // de 127 messages par segment, qui n'était plus déchiffré.
+                let nas_checks = oiran_decode::nas_outside_service_scope();
+                let checked = decode_capture_streaming(
                     &DecodeConfig {
                         probe_id: String::new(),
                         input: destination.clone(),
@@ -6021,7 +6033,9 @@ impl CaptureManager {
                     },
                     &pseudonym_key,
                     |_| Ok(()),
-                ) {
+                );
+                drop(nas_checks);
+                if let Err(error) = checked {
                     let _ = fs::remove_file(&destination);
                     self.update(&worker.capture_id, |job| {
                         bump_failure(&mut job.metrics, "CONTINUOUS_SEGMENT_NOT_FINALIZED");
@@ -6234,6 +6248,9 @@ impl CaptureManager {
                     &state_path,
                     &serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?,
                 )?;
+                // 0.9.31 (Analyzer 2.67.65) — les contextes NAS d'avant cette
+                // publication, transmis au processus suivant si elle n'aboutit pas.
+                oiran_decode::nas_handoff::begin_publication(&worker.capture_id);
                 let publication_result = self.process_continuous_capture_selected_at(
                     &worker,
                     &base,
@@ -6297,7 +6314,9 @@ impl CaptureManager {
                         // Publication is the commit point. If persisting the
                         // marker fails, the checksum remains unseen and the
                         // next scan safely retries the segment.
-                        persist_published_checksums(&state_path, &mut state, &pending_publication)?;
+                        oiran_decode::nas_handoff::commit_publication(&worker.capture_id, || {
+                            persist_published_checksums(&state_path, &mut state, &pending_publication)
+                        })?;
                         // Never walk the base recursively here: a retired
                         // overlay tree may still be undergoing asynchronous
                         // whiteout deletion. Count the three owned surfaces

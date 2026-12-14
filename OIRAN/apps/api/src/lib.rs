@@ -28,6 +28,7 @@ mod kpi_series;
 mod procedure_kpis;
 mod route_metrics;
 mod live_trace;
+pub mod nas_handoff;
 mod n3_epoch_index;
 mod polaris_config;
 mod probe_enroll;

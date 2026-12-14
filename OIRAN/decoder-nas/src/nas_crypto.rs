@@ -32,6 +32,12 @@ impl SessionKey {
         key.0.copy_from_slice(bytes);
         key
     }
+
+    /// 0.11.0 — writes the key into the buffer handed to the next process
+    /// (`nas_keys::handoff`, its only caller; guarded below).
+    pub(crate) fn hand_over_to(&self, out: &mut impl FnMut(&[u8])) {
+        out(&self.0)
+    }
 }
 
 impl Drop for SessionKey {
@@ -642,6 +648,12 @@ const ZUC_EK_D: [u32; 16] = [
 mod tests {
     use super::*;
 
+    impl NasEncKey {
+        pub(crate) fn test_bytes(&self) -> [u8; 16] {
+            self.0
+        }
+    }
+
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len())
             .step_by(2)
@@ -869,6 +881,11 @@ mod tests {
     /// API yet (the SBI → NAS wiring lot must extend this guard).
     #[test]
     fn session_keys_never_reach_an_output_0_5_0() {
+        // 0.11.0 — the one way a stored key leaves its box is the in-memory
+        // handoff, which stores K_SEAF and K_ASME only.
+        assert_eq!(include_str!("nas_crypto.rs").split("#[cfg(test)]").next().unwrap().matches("fn hand_over_to").count(), 1);
+        assert_eq!(include_str!("nas_keys.rs").split("#[cfg(test)]").next().unwrap().matches("hand_over_to").count(), 0);
+        assert_eq!(include_str!("nas_keys/handoff.rs").matches(".hand_over_to(").count(), 2);
         let source = include_str!("nas_crypto.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
         let lines: Vec<&str> = production.lines().collect();
