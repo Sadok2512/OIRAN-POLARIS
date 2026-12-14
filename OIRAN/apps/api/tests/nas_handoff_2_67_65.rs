@@ -289,7 +289,9 @@ fn a_stop_during_a_publication_hands_over_the_published_state_2_67_65() {
     until("first commit", &journal, || service.journaled("CONTINUOUS_CYCLE").iter().any(|cycle| cycle["publication_completed"] == true));
     service.feed("N2", 2, &long_segment(&n2));
     until("second publication", &journal, || phase(&service, "before-incremental-decode") == 2);
-    std::thread::sleep(Duration::from_millis(500));
+    // Le décodage a commencé : des events du segment sont déjà écrits.
+    let staging = service.root.join("workspace/captures/continuous-lab-import/.dataset-next");
+    until("second decoding", &journal, || files(&staging).iter().any(|path| fs::metadata(path).is_ok_and(|file| file.len() > 0)));
     assert!(service.terminate().is_some());
     assert_eq!(phase(&service, "manifest-swap-complete"), 1, "stopped before the second data set is published");
     let stored = &service.journaled("NAS_KEYS_HANDOFF_STORED")[0];

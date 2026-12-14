@@ -1182,7 +1182,7 @@ mod tests {
         let subscriber = pseudonym_subscriber_digits(&key, SUPI);
         let scope = "continuous-handoff-0.11.0";
         // The other tests of this process have their own continuous flows.
-        let export = || export_scopes(|name| name == scope);
+        let export = || export_scopes(|name| name == scope || name == "live-trace-0.11.0");
         let ue = Some("10.0.0.1|0.11.0");
         let _service = service_scope(scope);
         let message = || decode_tracked(ue, true, &ciphered_cuc(1), 0, &key).message_name;
