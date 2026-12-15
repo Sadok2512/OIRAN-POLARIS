@@ -375,6 +375,12 @@ pub struct DiscoveredPduSession {
     /// dans le schéma (lecture des données publiées) mais n'est plus remplie.
     #[serde(default)]
     pub sbi_time_window_event_ids: Vec<String>,
+    /// 0.5.70 (Analyzer 2.67.67, cœur OIRAN-POLARIS #16 7738527956, A) —
+    /// session d'un contexte UE ouvert AVANT la capture (aucun
+    /// `InitialUEMessage` dans l'anneau) : état `OBSERVED`. Absent (faux) des
+    /// sessions ordinaires, qui gardent leurs octets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opened_before_capture: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -4077,6 +4083,11 @@ pub fn discover_sessions_with_progress(
     let mut signalling_sessions = Vec::new();
     let mut opened_before_capture: Vec<String> = Vec::new();
     let mut procedures = Vec::new();
+    // 0.5.70 (Analyzer 2.67.67, cœur #16 7738527956, A) — identités NGAP
+    // (association, RAN-UE-NGAP-ID, AMF-UE-NGAP-ID) déjà prises par une
+    // session observée : la première de chaque identité, en ordre des
+    // contextes, a la clé de l'identité seule (`observed_session_key`).
+    let mut observed_identities: HashSet<String> = HashSet::new();
     for context in &contexts {
         let mut pdu_events: BTreeMap<String, Vec<&EventRecord>> = BTreeMap::new();
         let mut context_only = Vec::new();
@@ -4094,8 +4105,45 @@ pub fn discover_sessions_with_progress(
         let opened_in_capture = context_only.iter().any(|event| {
             protocol_is(event, "NGAP") && event.message_name.split(" · ").any(|part| part == "InitialUEMessage")
         });
-        if pdu_events.is_empty() && !opened_in_capture {
+        // 0.5.70 (A) — règle (b) renversée : un contexte sans PDU ni
+        // ouverture devient une session `OBSERVED`, `opened_before_capture`,
+        // s'il a au moins un message ni d'arrière-plan ni de libération
+        // (`Release`). Sinon (fin de contexte seule) : règle (b), non rattaché.
+        let observed = pdu_events.is_empty()
+            && !opened_in_capture
+            && context_only.iter().any(|event| !is_background(event) && !event.message_name.contains("Release"));
+        if pdu_events.is_empty() && !opened_in_capture && !observed {
             opened_before_capture.extend(context_only.iter().map(|event| event.event_id.clone()));
+        }
+        if observed {
+            let mut related = context_only.clone();
+            related.sort_by(|a, b| canonical_sort_key(a).cmp(&canonical_sort_key(b)));
+            let released = related.iter().find(|event| {
+                event.message_name.contains("UEContextReleaseComplete")
+                    || event.message_name.contains("UEContextReleaseCommand")
+            });
+            let mut interfaces = related
+                .iter()
+                .map(|event| event.interface.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            interfaces.sort();
+            signalling_sessions.push(DiscoveredPduSession {
+                session_id: observed_session_key(context, &related, &mut observed_identities),
+                ue_context_id: context.context_id.clone(),
+                pdu_session_id: String::new(),
+                dnn: None,
+                snssai: None,
+                state: if released.is_some() { "RELEASED" } else { "OBSERVED" }.into(),
+                establishment_timestamp_ns: related[0].timestamp_ns,
+                release_timestamp_ns: released.map(|event| event.timestamp_ns),
+                interfaces,
+                correlation_status: "SIGNALLING_ONLY".into(),
+                event_ids: related.iter().map(|event| event.event_id.clone()).collect(),
+                sbi_time_window_event_ids: Vec::new(),
+                opened_before_capture: true,
+            });
         }
         if pdu_events.is_empty() && opened_in_capture && context_only.iter().any(|event| !is_background(event)) {
             let mut related = context_only.clone();
@@ -4124,6 +4172,7 @@ pub fn discover_sessions_with_progress(
                 correlation_status: "SIGNALLING_ONLY".into(),
                 event_ids: related.iter().map(|event| event.event_id.clone()).collect(),
                 sbi_time_window_event_ids: Vec::new(),
+                opened_before_capture: false,
             });
         }
         for (pdu_id, mut related) in pdu_events {
@@ -4170,6 +4219,7 @@ pub fn discover_sessions_with_progress(
                 correlation_status: "UNKNOWN".into(),
                 event_ids: related.iter().map(|event| event.event_id.clone()).collect(),
                 sbi_time_window_event_ids: Vec::new(),
+                opened_before_capture: false,
             };
             procedures.extend(discover_procedures(context, Some(&session), &related));
             pdu_sessions.push(session);
@@ -4199,8 +4249,19 @@ pub fn discover_sessions_with_progress(
     // La règle est fail-closed : un SBI qui n'a ni (pseudonyme,
     // pduSessionId) ni (TEID, IP) reste non rattaché et compte en
     // `unmatched`. Aucun critère temporel n'est utilisé.
-    let sbi_counters = attach_sbi_to_sessions(&events, &mut pdu_sessions, &mut event_context);
+    let sbi_counted = !pdu_sessions.is_empty();
+    let mut sbi_counters = attach_sbi_to_sessions(&events, &mut pdu_sessions, &mut event_context);
     progress("sbi-attached");
+    // 0.5.70 (Analyzer 2.67.67, cœur #16 7738527956, B) — SBI restés sans
+    // session : une session `SBI_ONLY` par (pseudonyme, pduSessionId).
+    let (sbi_only_sessions, sbi_only_events) =
+        sbi_only_sessions(&events, &mut event_context, &sbi_counters.ambiguous_with_candidates);
+    // Ces events étaient comptés ambigus par le rattachement (ils ont un
+    // pseudonyme) quand il a tourné : ils passent à `sbi_attached_sbi_only`,
+    // la somme des compteurs SBI reste le nombre de SBI.
+    if sbi_counted {
+        sbi_counters.unattached_ambiguous -= sbi_only_events;
+    }
 
     // 0.5.48 (option (b)) — les events d'un contexte sans PDU ni ouverture
     // ne sont plus « rattachés » : ils sont comptés non rattachés (ou
@@ -4272,6 +4333,7 @@ pub fn discover_sessions_with_progress(
         sbi_counters.unattached_ambiguous,
     );
     event_accounting.insert("sbi_unattached_no_key".into(), sbi_counters.unattached_no_key);
+    event_accounting.insert("sbi_attached_sbi_only".into(), sbi_only_events);
     event_accounting.insert(
         "duplicate_observations".into(),
         duplicate_observations.len(),
@@ -4282,6 +4344,7 @@ pub fn discover_sessions_with_progress(
     // comme avant ; les sessions de signalisation s'ajoutent ensuite.
     let sctp_continuity_links = sctp_continuity::links(&pdu_sessions, &event_by_id);
     pdu_sessions.extend(signalling_sessions);
+    pdu_sessions.extend(sbi_only_sessions);
     pdu_sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
     procedures.sort_by(|a, b| a.procedure_id.cmp(&b.procedure_id));
     DiscoveryResult {
@@ -4300,6 +4363,119 @@ pub fn discover_sessions_with_progress(
         duplicate_observations,
         event_accounting,
     }
+}
+
+/// 0.5.70 (Analyzer 2.67.67, cœur OIRAN-POLARIS #16 7738527956, A) — clé
+/// stable d'une session observée (contexte ouvert avant la capture). Elle ne
+/// dépend ni du rang du contexte dans l'anneau (`context_id` en dépend), ni
+/// de son premier message vu (ses plus anciens messages sortent justement de
+/// l'anneau) : identité NGAP (association, RAN-UE-NGAP-ID, AMF-UE-NGAP-ID)
+/// seule pour la première session observée de cette identité ; pour une
+/// suivante de la même identité dans la même découverte (cas rare : même
+/// identité réutilisée sans ouverture), l'identifiant de son premier event
+/// NGAP s'y ajoute.
+fn observed_session_key(
+    context: &DiscoveredUeContext,
+    related: &[&EventRecord],
+    taken: &mut HashSet<String>,
+) -> String {
+    let identity = format!(
+        "{}|{}|{}",
+        context.association_id,
+        context.ran_ue_ngap_id.as_deref().unwrap_or("unknown"),
+        context.amf_ue_ngap_id.as_deref().unwrap_or("unknown")
+    );
+    if taken.insert(identity.clone()) {
+        return stable_id("5g-observed", &identity);
+    }
+    let first_ngap = related
+        .iter()
+        .find(|event| protocol_is(event, "NGAP"))
+        .map_or("", |event| event.event_id.as_str());
+    stable_id("5g-observed", &format!("{identity}|{first_ngap}"))
+}
+
+/// 0.5.70 (Analyzer 2.67.67, cœur OIRAN-POLARIS #16 7738527956, B) — SBI
+/// restés sans session après `attach_sbi_to_sessions` : une session
+/// `SBI_ONLY` par clé exacte (pseudonyme IMSI/SUPI, pduSessionId). Les SBI
+/// du même pseudonyme sans pduSessionId (`GetSmData`, `SubscribeDataChange`)
+/// rejoignent les sessions `SBI_ONLY` de ce pseudonyme (lien abonné, comme
+/// 2.18.7) ; sans session de ce pseudonyme, ils restent non rattachés. Un
+/// SBI ambigu par candidats (plusieurs sessions PDU de contextes différents)
+/// n'est jamais repris : B ne sert que les SBI sans aucune session. Aucun
+/// contexte UE (`ue_context_id` vide), aucun lien par le temps. Rend aussi le
+/// nombre d'events rattachés.
+fn sbi_only_sessions(
+    events: &[EventRecord],
+    event_context: &mut BTreeMap<String, String>,
+    ambiguous_with_candidates: &HashSet<String>,
+) -> (Vec<DiscoveredPduSession>, usize) {
+    let mut sbi_events = events
+        .iter()
+        .filter(|event| {
+            protocol_is(event, "SBI-HTTP2")
+                && !event_context.contains_key(&event.event_id)
+                && !ambiguous_with_candidates.contains(&event.event_id)
+        })
+        .collect::<Vec<_>>();
+    sbi_events.sort_by(|left, right| canonical_sort_key(left).cmp(&canonical_sort_key(right)));
+    let pseudo_of = |event: &EventRecord| {
+        event
+            .first_identifier("subscriber_pseudonym")
+            .map(str::to_owned)
+            .or_else(|| sbi_uri_subscriber_pseudonym(event))
+    };
+    let mut groups: BTreeMap<(String, String), Vec<&EventRecord>> = BTreeMap::new();
+    let mut subscriber_only: Vec<(String, &EventRecord)> = Vec::new();
+    for event in sbi_events {
+        let Some(pseudo) = pseudo_of(event) else { continue };
+        match event.first_identifier("pdu_session_id") {
+            Some(pdu) => groups.entry((pseudo, pdu.to_owned())).or_default().push(event),
+            None => subscriber_only.push((pseudo, event)),
+        }
+    }
+    for (pseudo, event) in subscriber_only {
+        for ((group_pseudo, _), members) in groups.range_mut((pseudo.clone(), String::new())..) {
+            if *group_pseudo != pseudo {
+                break;
+            }
+            members.push(event);
+        }
+    }
+    let mut attached: BTreeSet<&str> = BTreeSet::new();
+    let mut sessions = Vec::new();
+    for ((pseudo, pdu), mut members) in groups {
+        members.sort_by(|left, right| canonical_sort_key(left).cmp(&canonical_sort_key(right)));
+        members.dedup_by(|left, right| left.event_id == right.event_id);
+        let session_id = stable_id("sbi-only", &format!("{pseudo}|{pdu}"));
+        let released = members.iter().find(|event| event.message_name.contains("Release"));
+        let interfaces = members
+            .iter()
+            .map(|event| event.interface.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        for event in &members {
+            attached.insert(event.event_id.as_str());
+            event_context.entry(event.event_id.clone()).or_insert_with(|| session_id.clone());
+        }
+        sessions.push(DiscoveredPduSession {
+            session_id,
+            ue_context_id: String::new(),
+            pdu_session_id: pdu,
+            dnn: None,
+            snssai: None,
+            state: if released.is_some() { "RELEASED" } else { "OBSERVED" }.into(),
+            establishment_timestamp_ns: members[0].timestamp_ns,
+            release_timestamp_ns: released.map(|event| event.timestamp_ns),
+            interfaces,
+            correlation_status: "SBI_ONLY".into(),
+            event_ids: members.iter().map(|event| event.event_id.clone()).collect(),
+            sbi_time_window_event_ids: Vec::new(),
+            opened_before_capture: false,
+        });
+    }
+    (sessions, attached.len())
 }
 
 /// 2.9.9 (#9 comment 6725858177) : règle de rattachement SBI →
@@ -4363,6 +4539,10 @@ struct SbiAttachCounters {
     /// jamais rattachables, désormais comptés pour que la somme des quatre
     /// compteurs égale le nombre total de SBI (comparaison entre versions).
     unattached_no_key: usize,
+    /// 0.5.70 (2.67.67, B) — SBI laissés non rattachés parce que PLUSIEURS
+    /// sessions candidates de contextes différents existaient (ambigus par
+    /// candidats) : jamais repris par `sbi_only_sessions`.
+    ambiguous_with_candidates: HashSet<String>,
 }
 
 /// 2.21.49 — marge autour de la vie d'une session pour le rattachement
@@ -4641,6 +4821,9 @@ fn attach_sbi_to_sessions(
                     method_same_context = true;
                     inside.into_iter().collect()
                 } else {
+                    if !inside.is_empty() {
+                        counters.ambiguous_with_candidates.insert(event.event_id.clone());
+                    }
                     if pseudo.is_some() || pdu_id.is_some() || had_tunnel_key {
                         counters.unattached_ambiguous += 1;
                     } else {
@@ -6400,8 +6583,16 @@ mod tests {
 
         let events = vec![n2_request, n2_response, sbi_create, sbi_n1n2, sbi_outsider];
         let discovery = discover_sessions(&mut events.clone());
-        assert_eq!(discovery.pdu_sessions.len(), 1, "une seule PDU session");
-        let session = &discovery.pdu_sessions[0];
+        // 2.67.67 (B) — le SBI d'un autre abonné, sans aucune session
+        // candidate, forme sa propre session `SBI_ONLY` : jamais rattaché à
+        // la session N2.
+        let (sbi_only, n2_sessions): (Vec<_>, Vec<_>) =
+            discovery.pdu_sessions.iter().partition(|session| session.correlation_status == "SBI_ONLY");
+        assert_eq!(n2_sessions.len(), 1, "une seule PDU session");
+        assert_eq!(sbi_only.len(), 1);
+        assert_eq!(sbi_only[0].event_ids, vec!["evt-sbi-outsider".to_owned()]);
+        assert!(sbi_only[0].ue_context_id.is_empty());
+        let session = n2_sessions[0];
         assert_eq!(session.pdu_session_id, "1");
         // Les deux SBI valides sont rattachés via respectivement
         // (pseudo, pduSessionId) et (TEID, IP).
@@ -6419,9 +6610,8 @@ mod tests {
             "SBI avec TEID ≠ et pseudo différent ne doit PAS être rattaché"
         );
         assert!(
-            discovery.unmatched_event_ids.contains(&"evt-sbi-outsider".to_string())
-                || discovery.background_event_ids.contains(&"evt-sbi-outsider".to_string()),
-            "SBI outsider doit tomber en unmatched/background"
+            !discovery.unmatched_event_ids.contains(&"evt-sbi-outsider".to_string()),
+            "2.67.67 : SBI outsider dans sa session SBI_ONLY"
         );
         // Prouve la règle : aucun critère temporel. Le SBI
         // outsider a le TS le plus élevé, pourtant il n'est PAS
@@ -6626,6 +6816,10 @@ mod tests {
     /// signalisation (clé stable) ; un contexte sans PDU NI ouverture (fin
     /// d'un contexte ouvert avant la capture) ne devient pas une session :
     /// ses events sont non rattachés, raison `CONTEXT_OPENED_BEFORE_CAPTURE`.
+    /// 2.67.67 (cœur #16 7738527956) — garde complétée, règle (b) renversée
+    /// sous seuil : ce contexte-ci n'a que des libérations, il reste non
+    /// rattaché ; un contexte sans ouverture avec un autre message devient
+    /// une session observée (`contexts_opened_before_the_capture_…_2_67_67`).
     #[test]
     fn only_contexts_opened_in_the_capture_become_signalling_sessions_0_5_48() {
         let build = || {
@@ -6647,6 +6841,158 @@ mod tests {
         // Clé stable : même découverte, même identifiant.
         assert_eq!(discover_sessions(&mut build()).pdu_sessions[0].session_id, signalling[0].session_id);
     }
+
+    /// 2.67.67 (cœur OIRAN-POLARIS #16 7738527956, A) — un UE attaché avant
+    /// la capture : son contexte n'a pas d'`InitialUEMessage` dans l'anneau,
+    /// seulement des transports NAS (et leurs NAS enfants, chiffrés ici). Il
+    /// devient une session `OBSERVED`, `opened_before_capture`, avec tous ses
+    /// events ; plus aucun n'est non rattaché. Seuil : un contexte sans
+    /// ouverture qui n'a que des libérations ou des messages d'arrière-plan
+    /// reste sous la règle (b). Une session ordinaire ne porte pas le champ.
+    #[test]
+    fn contexts_opened_before_the_capture_become_observed_sessions_2_67_67() {
+        let mut nas = event("tail-nas", "NAS-5GMM", "Security protected NAS message", &[], 3);
+        nas.parent_event_id = Some("tail-dl".into());
+        let build = || {
+            vec![
+                event("open-a", "NGAP", "InitialUEMessage", &[("ran_ue_ngap_id", "21")], 1),
+                event("tail-dl", "NGAP", "DownlinkNASTransport", &[("ran_ue_ngap_id", "3"), ("amf_ue_ngap_id", "103")], 2),
+                nas.clone(),
+                event("tail-ul", "NGAP", "UplinkNASTransport", &[("ran_ue_ngap_id", "3"), ("amf_ue_ngap_id", "103")], 4),
+                event("tail-rel", "NGAP", "UEContextReleaseCommand", &[("ran_ue_ngap_id", "3"), ("amf_ue_ngap_id", "103")], 5),
+                event("end-a", "NGAP", "UEContextReleaseCommand", &[("ran_ue_ngap_id", "9"), ("amf_ue_ngap_id", "109")], 6),
+                event("end-b", "NGAP", "UEContextReleaseComplete", &[("ran_ue_ngap_id", "9"), ("amf_ue_ngap_id", "109")], 7),
+            ]
+        };
+        let result = discover_sessions(&mut build());
+        let observed: Vec<_> = result.pdu_sessions.iter().filter(|session| session.opened_before_capture).collect();
+        assert_eq!(observed.len(), 1, "{:?}", result.pdu_sessions);
+        let session = observed[0];
+        assert!(session.session_id.starts_with("5g-observed-"));
+        assert_eq!(session.state, "RELEASED", "released by its UEContextReleaseCommand");
+        assert_eq!(session.correlation_status, "SIGNALLING_ONLY");
+        assert!(session.pdu_session_id.is_empty());
+        assert_eq!(session.event_ids, vec!["tail-dl", "tail-nas", "tail-ul", "tail-rel"]);
+        for id in ["tail-dl", "tail-nas", "tail-ul", "tail-rel"] {
+            assert!(!result.unmatched_event_ids.iter().any(|unmatched| unmatched == id), "{id} attached");
+        }
+        // Seuil : la fin de contexte seule (libérations) reste règle (b).
+        assert_eq!(result.context_opened_before_capture_event_ids, vec!["end-a".to_owned(), "end-b".to_owned()]);
+        assert_eq!(result.event_accounting["unmatched_context_opened_before_capture"], 2);
+        // Sans libération : état `OBSERVED`.
+        let mut without_release = build();
+        without_release.retain(|event| event.event_id != "tail-rel");
+        let again = discover_sessions(&mut without_release);
+        let session = again.pdu_sessions.iter().find(|session| session.opened_before_capture).unwrap();
+        assert_eq!(session.state, "OBSERVED");
+        // La session ordinaire ne porte pas le champ ; l'observée le porte.
+        let signalling = result.pdu_sessions.iter().find(|session| session.session_id.starts_with("5g-signalling-")).unwrap();
+        assert!(!serde_json::to_string(signalling).unwrap().contains("opened_before_capture"));
+        assert!(serde_json::to_string(observed[0]).unwrap().contains("\"opened_before_capture\":true"));
+    }
+
+    /// 2.67.67 (A, préalable du cœur) — l'identifiant d'une session observée
+    /// ne dépend pas du rang dans l'anneau : un contexte plus ancien de la
+    /// même identité NGAP sort de l'anneau (son `context_id` de rang change),
+    /// puis les plus anciens messages de la session elle-même sortent : même
+    /// identifiant à chaque fois. Une seconde session observée de la même
+    /// identité, dans la même découverte, a un autre identifiant.
+    #[test]
+    fn the_observed_session_id_survives_ring_rotation_2_67_67() {
+        let ids = &[("ran_ue_ngap_id", "3"), ("amf_ue_ngap_id", "103")];
+        let ring = vec![
+            // Mêmes identifiants des deux côtés : même identité de rang.
+            event("old-open", "NGAP", "InitialUEMessage", ids, 1),
+            event("old-dl", "NGAP", "DownlinkNASTransport", ids, 2),
+            event("old-rel", "NGAP", "UEContextReleaseComplete", ids, 3),
+            event("t-ul-1", "NGAP", "UplinkNASTransport", ids, 4),
+            event("t-dl-1", "NGAP", "DownlinkNASTransport", ids, 5),
+            event("t-ul-2", "NGAP", "UplinkNASTransport", ids, 6),
+            event("t-dl-2", "NGAP", "DownlinkNASTransport", ids, 7),
+        ];
+        let observed = |events: &[EventRecord]| {
+            let result = discover_sessions(&mut events.to_vec());
+            let sessions: Vec<_> = result.pdu_sessions.iter().filter(|session| session.opened_before_capture).cloned().collect();
+            assert_eq!(sessions.len(), 1, "{:?}", result.pdu_sessions);
+            sessions[0].clone()
+        };
+        let full = observed(&ring);
+        assert_eq!(full.event_ids.len(), 4);
+        // L'ancien contexte sort de l'anneau : le rang du contexte change…
+        let rotated = observed(&ring[3..]);
+        assert_ne!(rotated.ue_context_id, full.ue_context_id, "the rank-based context id moves");
+        // …pas l'identifiant de la session.
+        assert_eq!(rotated.session_id, full.session_id);
+        // Les deux plus anciens messages de la session sortent à leur tour.
+        let shorter = observed(&ring[5..]);
+        assert_eq!(shorter.session_id, full.session_id);
+        assert_eq!(shorter.event_ids, vec!["t-ul-2", "t-dl-2"]);
+        // Seconde session observée de la même identité : autre identifiant.
+        let mut twice = ring[3..].to_vec();
+        twice.push(event("t-rel", "NGAP", "UEContextReleaseComplete", ids, 8));
+        twice.push(event("u-ul", "NGAP", "UplinkNASTransport", ids, 9));
+        let result = discover_sessions(&mut twice);
+        let mut keys: Vec<_> = result.pdu_sessions.iter().filter(|session| session.opened_before_capture).map(|session| session.session_id.clone()).collect();
+        assert_eq!(keys.len(), 2, "{:?}", result.pdu_sessions);
+        assert!(keys.contains(&full.session_id), "the first keeps the identity key");
+        keys.dedup();
+        assert_eq!(keys.len(), 2);
+    }
+
+    /// 2.67.67 (cœur OIRAN-POLARIS #16 7738527956, B) — SBI sans aucune
+    /// session PDU : une session `SBI_ONLY` par (pseudonyme, pduSessionId),
+    /// identifiant stable ; `GetSmData` et `SubscribeDataChange` du même
+    /// pseudonyme (sans PDU) rejoignent ses sessions ; un pseudonyme sans
+    /// session `SBI_ONLY` reste non rattaché. Jamais de lien par le temps ni
+    /// vers une session observée (A) ou PDU d'un autre abonné. Les compteurs
+    /// SBI somment au nombre de SBI.
+    #[test]
+    fn sbi_without_any_session_forms_sbi_only_sessions_2_67_67() {
+        let p = "psn-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let build = || {
+            vec![
+                // Session PDU d'un autre abonné (le rattachement tourne).
+                event("n2-req", "NGAP", "PDUSessionResourceSetupRequest", &[("ran_ue_ngap_id", "4"), ("amf_ue_ngap_id", "73"), ("pdu_session_id", "1"), ("subscriber_pseudonym", "psn-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr")], 1),
+                // Contexte observé (A), sans pseudonyme.
+                event("a-ul", "NGAP", "UplinkNASTransport", &[("ran_ue_ngap_id", "5"), ("amf_ue_ngap_id", "75")], 2),
+                event("sbi-get", "SBI-HTTP2", "GetSmData", &[("subscriber_pseudonym", p)], 3),
+                event("sbi-create-1", "SBI-HTTP2", "CreateSMContext", &[("subscriber_pseudonym", p), ("pdu_session_id", "1")], 4),
+                event("sbi-sub", "SBI-HTTP2", "SubscribeDataChange", &[("subscriber_pseudonym", p)], 5),
+                event("sbi-create-2", "SBI-HTTP2", "CreateSMContext", &[("subscriber_pseudonym", p), ("pdu_session_id", "2")], 6),
+                event("sbi-release-2", "SBI-HTTP2", "ReleaseSMContext", &[("subscriber_pseudonym", p), ("pdu_session_id", "2")], 7),
+                event("sbi-lonely", "SBI-HTTP2", "GetSmData", &[("subscriber_pseudonym", "psn-qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")], 8),
+            ]
+        };
+        let result = discover_sessions(&mut build());
+        let only: Vec<_> = result.pdu_sessions.iter().filter(|session| session.correlation_status == "SBI_ONLY").collect();
+        assert_eq!(only.len(), 2, "{:?}", result.pdu_sessions);
+        let by_pdu = |pdu: &str| only.iter().find(|session| session.pdu_session_id == pdu).unwrap();
+        assert_eq!(by_pdu("1").event_ids, vec!["sbi-get", "sbi-create-1", "sbi-sub"]);
+        assert_eq!(by_pdu("2").event_ids, vec!["sbi-get", "sbi-sub", "sbi-create-2", "sbi-release-2"]);
+        assert_eq!(by_pdu("1").state, "OBSERVED");
+        assert_eq!(by_pdu("2").state, "RELEASED");
+        assert_eq!(by_pdu("1").session_id, stable_id("sbi-only", &format!("{p}|1")), "stable key");
+        assert!(only.iter().all(|session| session.ue_context_id.is_empty() && !session.opened_before_capture));
+        // Aucun lien par le temps : ni vers la session observée, ni vers la
+        // session PDU de l'autre abonné.
+        let observed = result.pdu_sessions.iter().find(|session| session.opened_before_capture).unwrap();
+        assert_eq!(observed.event_ids, vec!["a-ul"]);
+        let n2 = result.pdu_sessions.iter().find(|session| session.pdu_session_id == "1" && session.correlation_status != "SBI_ONLY").unwrap();
+        assert!(!n2.event_ids.iter().any(|id| id.starts_with("sbi-")));
+        // Pseudonyme sans session SBI_ONLY : non rattaché.
+        assert!(result.unmatched_event_ids.contains(&"sbi-lonely".to_owned()));
+        let accounting = &result.event_accounting;
+        assert_eq!(accounting["sbi_attached_sbi_only"], 5);
+        let counted: usize = ["sbi_attached_exact_key", "sbi_attached_same_context", "sbi_unattached_ambiguous", "sbi_unattached_no_key", "sbi_attached_sbi_only"]
+            .iter()
+            .map(|key| accounting[*key])
+            .sum();
+        assert_eq!(counted, 6, "the SBI counters sum to the SBI count");
+        // Même découverte, mêmes identifiants.
+        let again = discover_sessions(&mut build());
+        assert_eq!(again.pdu_sessions.iter().map(|session| &session.session_id).collect::<Vec<_>>(), result.pdu_sessions.iter().map(|session| &session.session_id).collect::<Vec<_>>());
+    }
+
 
     #[test]
     fn nas_child_inherits_exact_parent_context_without_time_correlation() {
@@ -7880,6 +8226,7 @@ mod tests {
             correlation_status: "OPEN".into(),
             event_ids: vec!["evt-n2-pdu".into()],
             sbi_time_window_event_ids: Vec::new(),
+            opened_before_capture: false,
         }];
         let mut event_context: BTreeMap<String, String> = BTreeMap::new();
         event_context.insert("evt-nas-reg".into(), "ue-ctx-201".into());
@@ -7951,6 +8298,7 @@ mod tests {
             correlation_status: "OPEN".into(),
             event_ids: vec!["evt-n3-gtpu-ul".into()],
             sbi_time_window_event_ids: Vec::new(),
+            opened_before_capture: false,
         }];
         let mut event_context: BTreeMap<String, String> = BTreeMap::new();
         event_context.insert("evt-n3-gtpu-ul".into(), "ue-ctx-orphan".into());
@@ -8034,6 +8382,7 @@ mod tests {
             // sbi_other n'est PAS dans event_ids.
             event_ids: vec!["evt-sbi-a-sm-ctx".into()],
             sbi_time_window_event_ids: Vec::new(),
+            opened_before_capture: false,
         };
         let events = vec![sbi_full.clone(), sbi_other.clone()];
         let summary = collect_sbi_identities_for_session(&session, &events);
@@ -8075,6 +8424,7 @@ mod tests {
             correlation_status: "OPEN".into(),
             event_ids: vec!["evt-n2-only".into()],
             sbi_time_window_event_ids: Vec::new(),
+            opened_before_capture: false,
         };
         let summary = collect_sbi_identities_for_session(&session, &[n2]);
         assert!(summary.msisdn_pseudonym.is_none());

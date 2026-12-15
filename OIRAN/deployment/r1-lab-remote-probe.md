@@ -323,6 +323,29 @@ Attendu avec 2.67.61 : 200, **`n > 0`**, `meta.probe_id = "lab-r1-test"`,
 `meta.matching = n`, chaque ligne ayant `"lab-r1-test"` dans `probes`, puis
 **422** pour le nom invalide.
 
+**Si `matching = 0` (2.67.67, cœur #16 7739594979)** : relever, après la
+publication de la sonde et `SESSIONS_FILTER_PREWARM_READY`, ces compteurs
+(lecture seule, sans identité) :
+
+```sh
+# 1. Jeux lus et sessions du dernier calcul e2e
+journalctl -u oiran-api --since "<heure de la publication>" --grep E2E_SESSIONS_TIMING -o cat | tail -1
+# 2. Jeu de la sonde : sessions publiées, découverte présente
+M=/var/lib/oiran/captures/continuous-lab-r1-test/dataset/dataset_manifest.json
+jq '{sessions: (.session_ids|length), discovery: (.discovery != null)}' "$M"
+# 3. Noms de sonde portés par les events reçus
+cat /var/lib/oiran-ingest/received/$PROBE/*/seg-*.jsonl | grep -o '"probe_id":"[^"]*"' | sort | uniq -c
+# 4. Noms de sonde dans le rapport
+curl -sS -H "Authorization: Bearer $TOKEN" "$API/api/v1/e2e-sessions" | jq '[.data[].probes[]] | group_by(.) | map({(.[0]): length}) | add'
+```
+
+Attendu : `datasets` = 2 ; `sessions > 0` et `discovery: true` ; tous les
+events en `"probe_id":"lab-r1-test"` ; `lab-r1-test` parmi les noms de sonde.
+Un jeu sauté (1) ou vide (2) désigne l'import ou la publication du jeu
+distant ; un autre nom (3, 4) désigne le nommage des events (le nom d'une
+sonde est celui du premier event lu de son jeu, à défaut l'identifiant du
+jeu). Poster ces compteurs seulement.
+
 **NAS déchiffré par la sonde de test (2.67.63).** Le message chiffré du fichier
 N2 `seq` 2 n'est lisible qu'avec la K_SEAF du fichier SBI :
 
