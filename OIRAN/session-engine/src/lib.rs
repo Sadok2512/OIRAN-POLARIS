@@ -4365,6 +4365,76 @@ pub fn discover_sessions_with_progress(
     }
 }
 
+/// 2.67.67 (cœur OIRAN-POLARIS #16 7738527956) — découverte de 2.67.67
+/// rendue à sa forme de 2.67.66, pour les gardes d'identité : les sessions
+/// observées (A) et `SBI_ONLY` (B) sont retirées, leurs events reviennent
+/// en arrière-plan ou non rattachés (raison `CONTEXT_OPENED_BEFORE_CAPTURE`
+/// pour A), dans l'ordre de la découverte, et les compteurs reviennent
+/// (`sbi_attached_sbi_only` retiré, rendu à `sbi_unattached_ambiguous`
+/// quand le rattachement SBI tournait). Rend aussi le nombre de sessions
+/// A et B retirées. Si l'empreinte du résultat est celle de 2.67.57/61,
+/// 2.67.67 n'a rien changé d'autre que ces sessions.
+#[doc(hidden)]
+pub fn discovery_as_of_2_67_66(
+    mut discovery: DiscoveryResult,
+    events: &[EventRecord],
+) -> (DiscoveryResult, usize, usize) {
+    let by_id: std::collections::HashMap<&str, &EventRecord> = events.iter().map(|event| (event.event_id.as_str(), event)).collect();
+    let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut discovery.pdu_sessions)
+        .into_iter()
+        .partition(|session| session.opened_before_capture || session.correlation_status == "SBI_ONLY");
+    discovery.pdu_sessions = kept;
+    let observed = removed.iter().filter(|session| session.opened_before_capture).count();
+    let sbi_only = removed.len() - observed;
+    let mut background: HashSet<String> = discovery.background_event_ids.iter().cloned().collect();
+    let mut unmatched: HashSet<String> = discovery.unmatched_event_ids.iter().cloned().collect();
+    let mut tail: HashSet<String> = discovery.context_opened_before_capture_event_ids.iter().cloned().collect();
+    let mut tail_contexts: HashSet<String> = HashSet::new();
+    let (mut moved_background, mut moved_unmatched, mut moved_tail) = (0usize, 0usize, 0usize);
+    let mut sbi_only_events: HashSet<&str> = HashSet::new();
+    for session in &removed {
+        if session.opened_before_capture {
+            tail_contexts.insert(session.ue_context_id.clone());
+        }
+        for id in &session.event_ids {
+            if !session.opened_before_capture && !sbi_only_events.insert(id.as_str()) {
+                continue;
+            }
+            if is_background(by_id[id.as_str()]) {
+                moved_background += usize::from(background.insert(id.clone()));
+            } else {
+                moved_unmatched += usize::from(unmatched.insert(id.clone()));
+                if session.opened_before_capture {
+                    moved_tail += usize::from(tail.insert(id.clone()));
+                }
+            }
+        }
+    }
+    discovery.background_event_ids = events.iter().filter(|event| background.contains(&event.event_id)).map(|event| event.event_id.clone()).collect();
+    discovery.unmatched_event_ids = events.iter().filter(|event| unmatched.contains(&event.event_id)).map(|event| event.event_id.clone()).collect();
+    // Ordre de 2.67.66 : contextes dans leur ordre de création (premier
+    // event dans la découverte), puis leurs events dans l'ordre du contexte.
+    let position: std::collections::HashMap<&str, usize> = events.iter().enumerate().map(|(index, event)| (event.event_id.as_str(), index)).collect();
+    let mut contexts: Vec<&DiscoveredUeContext> = discovery
+        .ue_contexts
+        .iter()
+        .filter(|context| tail_contexts.contains(&context.context_id) || context.event_ids.iter().any(|id| tail.contains(id)))
+        .collect();
+    contexts.sort_by_key(|context| context.event_ids.first().and_then(|id| position.get(id.as_str()).copied()).unwrap_or(usize::MAX));
+    discovery.context_opened_before_capture_event_ids =
+        contexts.iter().flat_map(|context| context.event_ids.iter()).filter(|id| tail.contains(*id)).cloned().collect();
+    let accounting = &mut discovery.event_accounting;
+    let sbi_only_attached = accounting.remove("sbi_attached_sbi_only").unwrap_or(0);
+    *accounting.get_mut("session_events").unwrap() -= moved_background + moved_unmatched;
+    *accounting.get_mut("background_events").unwrap() += moved_background;
+    *accounting.get_mut("unmatched_events").unwrap() += moved_unmatched;
+    *accounting.get_mut("unmatched_context_opened_before_capture").unwrap() += moved_tail;
+    if discovery.pdu_sessions.iter().any(|session| !session.pdu_session_id.is_empty()) {
+        *accounting.get_mut("sbi_unattached_ambiguous").unwrap() += sbi_only_attached;
+    }
+    (discovery, observed, sbi_only)
+}
+
 /// 0.5.70 (Analyzer 2.67.67, cœur OIRAN-POLARIS #16 7738527956, A) — clé
 /// stable d'une session observée (contexte ouvert avant la capture). Elle ne
 /// dépend ni du rang du contexte dans l'anneau (`context_id` en dépend), ni
@@ -6842,6 +6912,91 @@ mod tests {
         assert_eq!(discover_sessions(&mut build()).pdu_sessions[0].session_id, signalling[0].session_id);
     }
 
+    /// Jeux d'events tels qu'un anneau tourné les verrait (2.67.67) : le jeu
+    /// de référence et les 13 jeux S5_2 sans leurs `InitialUEMessage` ni leurs
+    /// `PDUSessionResource*` (UE attachés avant la capture), plus trois SBI
+    /// fabriqués (pseudonyme factice, adresses RFC 5737) d'un abonné sans
+    /// session PDU.
+    fn ring_cut_datasets_2_67_67() -> Vec<(String, Vec<String>)> {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let mut paths = vec![workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl")];
+        let mut raw: Vec<std::path::PathBuf> = std::fs::read_dir(workspace.join("benchmarks/S5_2_NATIVE_NAS/raw"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().ends_with(".events.jsonl"))
+            .collect();
+        raw.sort();
+        paths.extend(raw);
+        let sbi = |id: &str, name: &str, pdu: Option<&str>, packet: u64| {
+            let pdu = pdu.map_or(String::new(), |pdu| format!(r#",{{"name":"pdu_session_id","value":"{pdu}","pseudonymized":false}}"#));
+            format!(r#"{{"event_id":"{id}","parent_event_id":null,"capture_id":"sha256:ringcut","capture_point_id":"SBI","timestamp":{{"seconds":9,"nanoseconds":{packet},"raw_ticks":{packet},"resolution_base":10,"resolution_exponent":9,"display":"9.000000{packet:03}Z"}},"interface":"SBI","protocol":"SBI-HTTP2","message_name":"{name}","source_endpoint":{{"address":"192.0.2.1","network_function":"AMF"}},"destination_endpoint":{{"address":"192.0.2.2","network_function":"SMF"}},"direction":"CORE_TO_CORE","session_identifiers":[{{"name":"subscriber_pseudonym","value":"psn-00000000000000000000000000ring","pseudonymized":true}}{pdu}],"information_elements":[],"decoding_status":"DECODED","decoder_name":"decoder-sbi","decoder_version":"0","raw_payload_reference":"sha256:x","packet_references":[{{"source_file":"ringcut","packet_number":{packet},"byte_offset":0,"interface_id":0,"captured_length":1,"original_length":1}}],"errors":[]}}"#)
+        };
+        paths
+            .iter()
+            .map(|path| {
+                let mut lines: Vec<String> = std::fs::read_to_string(path)
+                    .unwrap()
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .filter(|line| {
+                        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                        let name = value["message_name"].as_str().unwrap_or("");
+                        !(value["protocol"] == "NGAP" && (name.contains("InitialUEMessage") || name.contains("PDUSessionResource")))
+                    })
+                    .map(str::to_owned)
+                    .collect();
+                lines.push(sbi("evt-ringcut-sbi-1", "GetSmData", None, 1));
+                lines.push(sbi("evt-ringcut-sbi-2", "CreateSMContext", Some("5"), 2));
+                lines.push(sbi("evt-ringcut-sbi-3", "SubscribeDataChange", None, 3));
+                (path.file_name().unwrap().to_string_lossy().into_owned(), lines)
+            })
+            .collect()
+    }
+
+    /// Empreintes de la découverte de ces jeux par 2.67.66 (`020a2f29`).
+    const RING_CUT_DIGESTS_2_67_66: &[(&str, &str)] = &[
+        ("oiran_events.jsonl", "be16f4266a0f3bd79ae677d98a58850fad6e4f7e6468756683683614e5dab1d1"),
+        ("LAB_TESTBED__5gc-e2e.events.jsonl", "b68fe68442223db5373b2fd45771272aeb78fbef7f93a289fe68ab48a007adbd"),
+        ("LAB_TESTBED__5gc-registration.events.jsonl", "726c672602912ccce10689bf88ec87eb7bc2e19d0ab558156c9e6bf4d1fb486f"),
+        ("LAB_TESTBED__ki-mismatch.events.jsonl", "596051fc6d01f84048da9e6397d3296bf4f385ff9786a1e1930648d887ebc564"),
+        ("LAB_TESTBED__multi-imsi.events.jsonl", "75f7101ef546582be279705aefe46eb1399b01ad37ca82c06bc9507382e44de5"),
+        ("LAB_TESTBED__supi-not-provisioned.events.jsonl", "acbb95281c75b0de9b725a75fb8de1f7b7592c6a695eb49c60d9d094a71b71c8"),
+        ("LAB_TESTBED__unknown-dnn.events.jsonl", "dce19e6d00d5de817d66b03ee04870f3832be8d05dafde0d45347b4845191a1c"),
+        ("LAB_TESTBED__userplane.events.jsonl", "585b55a10db56bf67815cb677f947fff6fc3a5e997d11b0a17e519fc2ec2a610"),
+        ("OIRAN_A__N2.events.jsonl", "196b0826eb001c8be12323ef47108fc030c7cf2cc54b01b843aaa49e38e0bc22"),
+        ("OIRAN_A__N3.events.jsonl", "f26627e356fe456cb50eb4b1f0367236a9b3a726f990302d3f00fe9f782476cb"),
+        ("OIRAN_A__N4.events.jsonl", "6a2499d34d09392170bfe2ae0af3c0c78386242af06f9c8a4aa6a44d24a47fc1"),
+        ("OIRAN_B__N2.events.jsonl", "181ea880728472a6d9ba761f7b965e640d03bba32d847b9ab04638b567b4b2a4"),
+        ("OIRAN_B__N3.events.jsonl", "181ea880728472a6d9ba761f7b965e640d03bba32d847b9ab04638b567b4b2a4"),
+        ("OIRAN_B__N4.events.jsonl", "418fe0ad544e260a5ff7ea8857d6b9e654a225dd79db727f6399af6b1e7d1a9a"),
+    ];
+
+    /// 2.67.67 (cœur OIRAN-POLARIS #16 7738527956) — sur 14 jeux coupés comme
+    /// par un anneau tourné (`ring_cut_datasets_2_67_67`), la découverte de
+    /// 2.67.67 rendue à sa forme de 2.67.66 (`discovery_as_of_2_67_66` : sessions
+    /// observées et `SBI_ONLY` retirées, events et compteurs rendus) est
+    /// identique à l'octet à celle de 2.67.66 : rien d'autre ne change. Les
+    /// jeux produisent bien des sessions A et B.
+    #[test]
+    fn ring_cut_discovery_differs_only_by_observed_and_sbi_only_sessions_2_67_67() {
+        let (mut observed, mut sbi_only) = (0usize, 0usize);
+        let mut actual = Vec::new();
+        for (name, lines) in ring_cut_datasets_2_67_67() {
+            let mut records = load_jsonl(std::io::Cursor::new(lines.join("\n"))).unwrap();
+            let discovery = discover_sessions(&mut records);
+            assert!(discovery.unmatched_event_ids.iter().all(|id| !discovery.pdu_sessions.iter().any(|session| session.event_ids.contains(id))));
+            let (before, a, b) = discovery_as_of_2_67_66(discovery, &records);
+            observed += a;
+            sbi_only += b;
+            actual.push((name, event_schema::sha256_hex(&serde_json::to_vec(&before).unwrap())));
+        }
+        let expected: Vec<(String, String)> = RING_CUT_DIGESTS_2_67_66.iter().map(|(name, sha)| ((*name).to_owned(), (*sha).to_owned())).collect();
+        assert_eq!(actual, expected);
+        eprintln!("RING_CUT_2_67_67 observed={observed} sbi_only={sbi_only}");
+        assert_eq!(observed, 13, "observed sessions");
+        assert_eq!(sbi_only, 14, "one SBI_ONLY session per data set");
+    }
+
     /// 2.67.67 (cœur OIRAN-POLARIS #16 7738527956, A) — un UE attaché avant
     /// la capture : son contexte n'a pas d'`InitialUEMessage` dans l'anneau,
     /// seulement des transports NAS (et leurs NAS enfants, chiffrés ici). Il
@@ -6862,6 +7017,9 @@ mod tests {
                 event("tail-rel", "NGAP", "UEContextReleaseCommand", &[("ran_ue_ngap_id", "3"), ("amf_ue_ngap_id", "103")], 5),
                 event("end-a", "NGAP", "UEContextReleaseCommand", &[("ran_ue_ngap_id", "9"), ("amf_ue_ngap_id", "109")], 6),
                 event("end-b", "NGAP", "UEContextReleaseComplete", &[("ran_ue_ngap_id", "9"), ("amf_ue_ngap_id", "109")], 7),
+                // Seuil : un contexte sans ouverture fait du seul message
+                // d'arrière-plan (NG Reset d'une connexion UE) reste hors session.
+                event("bg-reset", "NGAP", "NGReset", &[("ran_ue_ngap_id", "7"), ("amf_ue_ngap_id", "107")], 8),
             ]
         };
         let result = discover_sessions(&mut build());
@@ -6879,6 +7037,7 @@ mod tests {
         // Seuil : la fin de contexte seule (libérations) reste règle (b).
         assert_eq!(result.context_opened_before_capture_event_ids, vec!["end-a".to_owned(), "end-b".to_owned()]);
         assert_eq!(result.event_accounting["unmatched_context_opened_before_capture"], 2);
+        assert!(result.background_event_ids.contains(&"bg-reset".to_owned()));
         // Sans libération : état `OBSERVED`.
         let mut without_release = build();
         without_release.retain(|event| event.event_id != "tail-rel");

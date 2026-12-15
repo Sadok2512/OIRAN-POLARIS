@@ -40115,9 +40115,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn discover_accounting_is_byte_identical_2_67_58() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        // 2.67.67 — la découverte est rendue à sa forme de 2.67.66
+        // (`session_engine::discovery_as_of_2_67_66`) : seules les sessions A et B diffèrent.
+        let added = std::cell::RefCell::new(Vec::<(usize, usize)>::new());
         let digest = |events: Vec<String>| {
             let mut records = session_engine::load_jsonl(std::io::Cursor::new(events.join("\n"))).unwrap();
             let discovery = session_engine::discover_sessions(&mut records);
+            let (discovery, observed, sbi_only) = session_engine::discovery_as_of_2_67_66(discovery, &records);
+            added.borrow_mut().push((observed, sbi_only));
             sha256_hex(&serde_json::to_vec(&discovery).unwrap())
         };
         let lines = |path: &FsPath| fs::read_to_string(path).unwrap().lines().filter(|line| !line.trim().is_empty()).map(str::to_owned).collect::<Vec<_>>();
@@ -40150,6 +40155,9 @@ mod tests {
         let _ = fs::remove_dir_all(&key_dir);
         let table: String = actual.iter().map(|(name, sha)| format!("        ({name:?}, {sha:?}),\n")).collect();
         let expected: Vec<(String, String)> = DISCOVERY_DIGESTS_2_67_57.iter().map(|(name, sha)| ((*name).to_owned(), (*sha).to_owned())).collect();
+        let added = added.into_inner();
+        let changed: Vec<(&str, usize, usize)> = actual.iter().zip(&added).filter(|(_, (a, b))| a + b > 0).map(|((name, _), (a, b))| (name.as_str(), *a, *b)).collect();
+        eprintln!("DISCOVERY_2_67_67_ADDED {changed:?}");
         assert_eq!(actual, expected, "discovery digests:\n{table}");
     }
 
@@ -40217,7 +40225,9 @@ mod tests {
             let mut events = index.events;
             assert!(events.iter().all(|event| event.information_elements.is_compact()), "{name}");
             let mut bytes = serde_json::to_vec(&events).unwrap();
-            bytes.extend(serde_json::to_vec(&session_engine::discover_sessions(&mut events)).unwrap());
+            // 2.67.67 — découverte rendue à sa forme de 2.67.66.
+            let discovery = session_engine::discover_sessions(&mut events);
+            bytes.extend(serde_json::to_vec(&session_engine::discovery_as_of_2_67_66(discovery, &events).0).unwrap());
             bytes.extend(serde_json::to_vec(&session_engine::discover_lte_sessions(&events)).unwrap());
             let mut edges = correlation_engine::correlate_cross_interface_evidence(&events);
             edges.extend(correlation_engine::correlate_lte_evidence(&events));

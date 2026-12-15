@@ -30652,6 +30652,65 @@ Content-Length: 0\r\n\
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// 2.67.67 (cœur OIRAN-POLARIS #16 7738527956) — par la vraie
+    /// publication : le jeu de référence vu par un anneau tourné (sans son
+    /// `InitialUEMessage` ni ses `PDUSessionResource*`) publie la session
+    /// observée de l'UE (`5g-observed-…`) avec son call flow, qui porte ses
+    /// transports NAS ; 2.67.66 n'en publiait aucune pour ce contexte.
+    #[test]
+    fn an_observed_session_is_published_with_its_callflow_2_67_67() {
+        let root = std::env::temp_dir().join(format!("oiran-observed-{}-{}", std::process::id(), epoch_ms()));
+        let source = root.join("source");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        fs::create_dir_all(source.join("N2")).unwrap();
+        fs::copy(fixture.join("N2.pcapng"), source.join("N2").join("n2_20261212T000000Z_00001_20261212000001.pcapng")).unwrap();
+        fs::write(source.join("capture-rotation.jsonl"), "{\"timestamp\":\"2026-11-06T00:00:00Z\",\"interface\":\"br-oiran-n2\",\"plane\":\"n2\",\"exit_code\":0,\"packets_captured\":0,\"packets_dropped\":0}\n").unwrap();
+        let manager = CaptureManager::with_pseudonym_key_path(root.join("mgr"), false, root.join(".oiran-pseudonym.key")).unwrap();
+        let mut config = ContinuousImportConfig::bounded(source.clone());
+        config.scan_interval = Duration::from_millis(200);
+        config.stable_age = Duration::from_millis(200);
+        manager.start_continuous_import(config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !manager.dataset(CONTINUOUS_DATASET_ID).is_some_and(|dataset| !dataset.checksums.is_empty()) {
+            assert!(Instant::now() < deadline, "continuous publication");
+            thread::sleep(Duration::from_millis(100));
+        }
+        manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        let cut: Vec<String> = fs::read_to_string(fixture.join("oiran_events.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                let name = value["message_name"].as_str().unwrap_or("");
+                !(value["protocol"] == "NGAP" && (name.contains("InitialUEMessage") || name.contains("PDUSessionResource")))
+            })
+            .map(str::to_owned)
+            .collect();
+        let dataset_dir = root.join("observed-dataset");
+        prepare_dataset_directory(&dataset_dir).unwrap();
+        let events_path = dataset_dir.join("oiran_events.jsonl");
+        fs::write(&events_path, cut.join("\n") + "\n").unwrap();
+        let paths = vec![events_path.clone()];
+        let published = manager
+            .publish_events_to_dataset_dir(
+                CONTINUOUS_CAPTURE_ID, "dataset-observed".into(), &dataset_dir, "observed-dataset".into(), None,
+                BTreeMap::new(), BTreeMap::new(), Vec::new(), Some(&paths), Vec::new(), 0, None, Vec::new(), false, None,
+            )
+            .unwrap();
+        let observed: Vec<&String> = published.session_ids.iter().filter(|id| id.starts_with("5g-observed-")).collect();
+        assert_eq!(observed.len(), 1, "{:?}", published.session_ids);
+        let flow: serde_json::Value = serde_json::from_slice(&fs::read(dataset_dir.join("callflows").join(format!("{}.json", observed[0]))).unwrap()).unwrap();
+        let names: Vec<&str> = flow["events"].as_array().unwrap().iter().filter_map(|event| event["message_name"].as_str()).collect();
+        assert!(names.iter().any(|name| name.contains("NASTransport")), "{names:?}");
+        assert!(!names.iter().any(|name| name.contains("InitialUEMessage")));
+        let discovery = published.discovery.as_ref().unwrap();
+        let session = discovery.pdu_sessions.iter().find(|session| &session.session_id == observed[0]).unwrap();
+        assert!(session.opened_before_capture);
+        assert!(discovery.context_opened_before_capture_event_ids.iter().all(|id| !session.event_ids.contains(id)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// 2.67.66 (cœur OIRAN-POLARIS #14 7707768491) — ce que sert l'API verrou
     /// mémoire pris, sans aucun calcul (`E2E_COMPUTATIONS` inchangé) :
     /// rien en cache → `None` (503) ; génération servie → le rapport partagé
