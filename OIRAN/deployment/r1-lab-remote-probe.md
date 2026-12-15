@@ -101,6 +101,7 @@ sed -e 's|^ExecStart=.*|ExecStart=/var/lib/oiran-r1-test/bin/oiran-ingest|' \
     -e 's|^User=.*|User=oiran-r1-ingest|' -e 's|^Group=.*|Group=oiran-r1-ingest|' \
     -e 's|^EnvironmentFile=.*|EnvironmentFile=/etc/oiran/r1-ingest.env|' \
     -e 's|^Description=.*|Description=OIRAN R1 lab test ingest (HTTPS mTLS)|' \
+    -e 's|^UMask=.*|UMask=0027|' \
     "$BUILD/OIRAN/deployment/oiran-ingest.service" > /etc/systemd/system/oiran-r1-ingest.service
 chown -R oiran-r1-ingest:oiran-r1-ingest /var/lib/oiran-ingest
 systemctl daemon-reload
@@ -110,9 +111,33 @@ systemctl is-active oiran-r1-ingest.service
 
 Attendu : `active`. L'unité reprend le modèle `deployment/oiran-ingest.service`
 (StateDirectory `oiran-ingest`, `ProtectSystem=strict`, mTLS obligatoire) ;
-seuls le binaire, l'utilisateur et le fichier d'environnement changent.
-**Lecture par l'API :** `oiran-api` tourne en `root` (`deployment/oiran-api.service`) :
-il lit `/var/lib/oiran-ingest/received` sans droit à ajouter.
+seuls le binaire, l'utilisateur, le fichier d'environnement et le masque
+changent.
+
+**Lecture par l'API (2.67.66, cœur #16 7737165733).** `oiran-api` tourne en
+`root` **sans aucune capacité** (`CapabilityBoundingSet=` vide dans
+`deployment/oiran-api.service`) : il ne lit que ce que les modes lui ouvrent.
+Le modèle d'ingest écrit en `UMask=0077` (fichiers 0600, répertoires 0700) :
+l'API ne pourrait rien lire. D'où, pour le test seulement :
+
+- l'ingest de test écrit en `UMask=0027` (ci-dessus) : fichiers 0640,
+  répertoires 0750, groupe `oiran-r1-ingest` ; **aucune écriture** pour le
+  groupe ;
+- `oiran-api` reçoit le groupe `oiran-r1-ingest` en groupe supplémentaire
+  (drop-in de l'étape 2). Ce n'est pas une capacité ; rien d'autre ne change
+  dans son unité ;
+- ni `chgrp` ni ACL : `StateDirectory` remet `oiran-r1-ingest:oiran-r1-ingest`
+  et le mode 0750 sur `/var/lib/oiran-ingest` à chaque démarrage, ce qui
+  déferait un `chgrp` du haut de l'arborescence, et `setfacl` n'est pas
+  installé au lab ;
+- fichiers déjà reçus sous l'ancien masque (relance sur une racine existante) :
+
+```sh
+chmod -R g+rX /var/lib/oiran-ingest/received
+```
+
+`tls/` reste 0750 et `central.key` 0600 : l'API ne lit pas la clé du central.
+La vérification se fait après le redémarrage d'`oiran-api` (fin de l'étape 2).
 
 ## 2. Configuration d'`oiran-api` (drop-in, 0640)
 
@@ -123,6 +148,7 @@ cat > /etc/systemd/system/oiran-api.service.d/r1-remote-probe.conf <<'EOF'
 Environment=OIRAN_PROBE_ENROLL_DIR=/var/lib/oiran/probe-enroll
 Environment=OIRAN_INGEST_ROOT=/var/lib/oiran-ingest/received
 ReadWritePaths=/var/lib/oiran/probe-enroll
+SupplementaryGroups=oiran-r1-ingest
 EOF
 chmod 0640 /etc/systemd/system/oiran-api.service.d/r1-remote-probe.conf
 systemctl daemon-reload
@@ -135,6 +161,31 @@ redémarrage sous les mêmes règles. Attendu après le démarrage :
 `GET /health` sain, et `systemctl show oiran-api -p Environment` porte les deux
 variables. Les deux chemins sont dans la liste autorisée de l'API
 (`/var/lib/oiran`, `/var/lib/oiran-ingest`) ; sinon l'API refuse de démarrer.
+
+**Vérification des droits de lecture** (après le redémarrage, et de nouveau
+après le premier segment reçu à l'étape 4) :
+
+```sh
+PID=$(systemctl show -p MainPID --value oiran-api)
+G=$(getent group oiran-r1-ingest | cut -d: -f3)
+grep -E '^(Uid|Gid|Groups|CapEff)' /proc/$PID/status
+namei -l /var/lib/oiran-ingest/received
+F=$(find /var/lib/oiran-ingest/received -name 'seg-*.jsonl' | head -1)
+[ -n "$F" ] && namei -l "$F"
+setpriv --reuid=0 --regid=0 --groups="$G" --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+  sh -c 'R=/var/lib/oiran-ingest/received
+         find "$R" -type d ! \( -readable -executable \) -print 2>&1 | sed "s|^|TRAVERSAL KO |"
+         find "$R" -type f ! -readable -print 2>&1 | sed "s|^|NON LISIBLE |"
+         find "$R" -writable -print 2>&1 | sed "s|^|ECRIVABLE |"
+         test -r /var/lib/oiran-ingest/tls/central.key && echo "CLE LISIBLE"
+         echo fin'
+```
+
+Attendu : `Groups` contient `$G`, `CapEff` à 0 ; `namei` montre chaque
+répertoire en `rwxr-x---` et le segment en `rw-r-----`, groupe
+`oiran-r1-ingest` ; la commande `setpriv` (même identité que l'API, sans
+capacité) n'affiche que `fin`. Toute ligne `NON LISIBLE`, `ECRIVABLE`,
+`TRAVERSAL KO` ou `CLE LISIBLE` arrête le test.
 
 ## 3. Deuxième sonde, isolée
 
@@ -335,7 +386,12 @@ userdel oiran-r1-probe; userdel oiran-r1-ingest
 df -B1 /
 ```
 
-Attendu : `lsof` ne liste rien aux deux passes.
+Attendu : `lsof` ne liste rien aux deux passes. L'ordre compte : le drop-in
+d'`oiran-api` (qui nomme le groupe `oiran-r1-ingest`) est retiré, et
+`daemon-reload` fait, **avant** `userdel oiran-r1-ingest` ; une unité qui nomme
+un groupe absent ne démarre plus. Le processus d'`oiran-api` en service garde
+ce groupe jusqu'à son prochain redémarrage, sans effet : la racine n'existe
+plus.
 
 Enfin, retirer `$T` (`/var/lib/oiran-r1-test`) par la même méthode, une fois
 la copie du registre devenue inutile.
