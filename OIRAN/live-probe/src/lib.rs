@@ -1675,7 +1675,10 @@ pub struct CaptureManager {
     /// 0.9.27 (Analyzer 2.67.55, cœur OIRAN-POLARIS #14 7668404875 point 2) —
     /// dernier rapport de bout en bout, avec la génération des jeux dont il
     /// vient (`E2eGeneration`) : servi tant que la génération ne change pas.
-    e2e_report_cache: Arc<Mutex<Option<(E2eGeneration, Arc<correlation_engine::e2e::E2eReport>)>>>,
+    /// 0.9.32 (Analyzer 2.67.66, cœur #14 7707768491) — avec l'heure du
+    /// calcul, servie avec `stale` quand le rapport est d'une génération
+    /// précédente et que le verrou mémoire est pris.
+    e2e_report_cache: Arc<Mutex<Option<E2eCacheEntry>>>,
     /// 0.9.27 (point 3) — plans de bloc, en-têtes et jetons d'identité des
     /// call flows de bout en bout récents, LRU bornée en octets.
     e2e_block_cache: Arc<Mutex<E2eBlockCache>>,
@@ -3259,7 +3262,7 @@ impl CaptureManager {
         cursor: usize,
         limit: usize,
     ) -> Result<Option<serde_json::Value>, String> {
-        let report = self.e2e_sessions(dataset_ids)?;
+        let report = self.e2e_sessions_shared(dataset_ids)?;
         let Some(session) = report.sessions.iter().find(|session| session.e2e_session_id == e2e_session_id) else {
             return Ok(None);
         };
@@ -3828,19 +3831,55 @@ impl CaptureManager {
     /// calculé au premier appel d'une génération (ou au préchauffage), servi
     /// ensuite depuis la mémoire ; jamais celui d'une génération précédente.
     pub fn e2e_sessions(&self, dataset_ids: Option<&[String]>) -> Result<correlation_engine::e2e::E2eReport, String> {
+        self.e2e_sessions_shared(dataset_ids).map(|report| (*report).clone())
+    }
+
+    /// 0.9.32 (Analyzer 2.67.66) — `e2e_sessions` sans recopie : le rapport
+    /// partagé du cache, tel quel. Mêmes règles : jamais celui d'une
+    /// génération précédente.
+    pub fn e2e_sessions_shared(&self, dataset_ids: Option<&[String]>) -> Result<Arc<correlation_engine::e2e::E2eReport>, String> {
         let generation = self.e2e_generation(dataset_ids);
-        if let Some((cached, report)) = self.e2e_report_cache.lock().unwrap().as_ref() {
-            if *cached == generation {
-                return Ok((**report).clone());
+        if let Some(entry) = self.e2e_report_cache.lock().unwrap().as_ref() {
+            if entry.generation == generation {
+                return Ok(entry.report.clone());
             }
         }
-        let report = self.e2e_sessions_computed(dataset_ids)?;
+        let report = Arc::new(self.e2e_sessions_computed(dataset_ids)?);
         // La génération est relue après le calcul : une publication pendant
         // le calcul ne laisse pas en cache un rapport d'avant elle.
         if self.e2e_generation(dataset_ids) == generation {
-            *self.e2e_report_cache.lock().unwrap() = Some((generation, Arc::new(report.clone())));
+            *self.e2e_report_cache.lock().unwrap() =
+                Some(E2eCacheEntry { generation, report: report.clone(), computed_at: SystemTime::now() });
         }
         Ok(report)
+    }
+
+    /// 0.9.32 (Analyzer 2.67.66, cœur OIRAN-POLARIS #14 7707768491) — ce que
+    /// sert l'API quand le verrou mémoire est pris (publication, préchauffage),
+    /// sans aucun calcul ni lecture d'events :
+    /// - rapport en cache de la génération servie : lui, `stale: false` ;
+    /// - rapport d'une génération précédente, même portée, dont tous les jeux
+    ///   existent encore : lui, `stale: true`, avec l'heure de son calcul ;
+    /// - rien en cache, autre portée, ou un jeu du rapport retiré : `None`
+    ///   (l'API répond 503).
+    ///
+    /// Réservé au verrou pris : l'appel normal passe par `e2e_sessions`, qui ne
+    /// sert jamais une génération précédente.
+    pub fn e2e_sessions_while_heavy_work(&self, dataset_ids: Option<&[String]>) -> Option<E2eServedReport> {
+        let generation = self.e2e_generation(dataset_ids);
+        let cache = self.e2e_report_cache.lock().unwrap();
+        let entry = cache.as_ref()?;
+        if entry.generation == generation {
+            return Some(E2eServedReport { report: entry.report.clone(), stale: false, computed_at: entry.computed_at });
+        }
+        if entry.generation.filter != generation.filter {
+            return None;
+        }
+        let present: BTreeSet<&str> = generation.datasets.iter().map(|dataset| dataset.0.as_str()).collect();
+        if !entry.generation.datasets.iter().all(|dataset| present.contains(dataset.0.as_str())) {
+            return None;
+        }
+        Some(E2eServedReport { report: entry.report.clone(), stale: true, computed_at: entry.computed_at })
     }
 
     fn e2e_sessions_computed(&self, dataset_ids: Option<&[String]>) -> Result<correlation_engine::e2e::E2eReport, String> {
@@ -12429,6 +12468,24 @@ thread_local! {
 struct E2eGeneration {
     filter: Option<Vec<String>>,
     datasets: Vec<(String, u64, usize, usize, usize, usize, u64)>,
+}
+
+/// 0.9.32 (Analyzer 2.67.66) — rapport de bout en bout en cache : sa
+/// génération et l'heure de son calcul.
+struct E2eCacheEntry {
+    generation: E2eGeneration,
+    report: Arc<correlation_engine::e2e::E2eReport>,
+    computed_at: SystemTime,
+}
+
+/// 0.9.32 (Analyzer 2.67.66, cœur #14 7707768491) — rapport servi verrou
+/// mémoire pris (`CaptureManager::e2e_sessions_while_heavy_work`) : `stale`
+/// s'il vient d'une génération précédente, avec l'heure de son calcul.
+#[derive(Clone, Debug)]
+pub struct E2eServedReport {
+    pub report: Arc<correlation_engine::e2e::E2eReport>,
+    pub stale: bool,
+    pub computed_at: SystemTime,
 }
 
 /// 0.9.27 (cœur 7668404875 point 3) — borne en octets du cache des blocs
@@ -30515,6 +30572,10 @@ Content-Length: 0\r\n\
     /// republier (N3 et N4 ajoutés), rappeler → la réponse change, et elle est
     /// celle d'un calcul sans cache. Jamais la réponse d'une génération
     /// précédente.
+    /// 2.67.66 (cœur #14 7707768491) — règle de l'appel normal
+    /// (`e2e_sessions`, verrou libre), inchangée. Verrou pris seulement, une
+    /// génération précédente peut être servie, marquée `stale` :
+    /// `e2e_cache_while_heavy_work_serves_stale_only_marked_2_67_66`.
     #[test]
     fn e2e_cache_serves_one_generation_and_never_a_previous_one_2_67_55() {
         let root = std::env::temp_dir().join(format!("oiran-e2e-cache-{}-{}", std::process::id(), epoch_ms()));
@@ -30588,6 +30649,79 @@ Content-Length: 0\r\n\
         assert_ne!(serde_json::to_string(&second).unwrap(), serde_json::to_string(&first).unwrap(), "the report follows the new generation");
         assert_eq!(serde_json::to_string(&second).unwrap(), serde_json::to_string(&manager.e2e_sessions_computed(None).unwrap()).unwrap());
         assert!(second.sessions.iter().any(|session| session.members.len() >= 4), "PDU, PFCP and tunnels joined");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 2.67.66 (cœur OIRAN-POLARIS #14 7707768491) — ce que sert l'API verrou
+    /// mémoire pris, sans aucun calcul (`E2E_COMPUTATIONS` inchangé) :
+    /// rien en cache → `None` (503) ; génération servie → le rapport partagé
+    /// lui-même, sans `stale` ; génération précédente (fragment réécrit) →
+    /// le même rapport, `stale`, avec l'heure de son calcul ; autre portée ou
+    /// jeu du rapport retiré → `None`. L'appel normal, lui, recalcule.
+    #[test]
+    fn e2e_cache_while_heavy_work_serves_stale_only_marked_2_67_66() {
+        let root = std::env::temp_dir().join(format!("oiran-e2e-stale-{}-{}", std::process::id(), epoch_ms()));
+        let source = root.join("source");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        fs::create_dir_all(source.join("N2")).unwrap();
+        fs::copy(fixture.join("N2.pcapng"), source.join("N2").join("n2_20261212T000000Z_00001_20261212000001.pcapng")).unwrap();
+        let mut closures = String::new();
+        for low in ["n2", "n3", "n4"] {
+            closures.push_str(&format!("{{\"timestamp\":\"2026-11-06T00:00:00Z\",\"interface\":\"br-oiran-{low}\",\"plane\":\"{low}\",\"exit_code\":0,\"packets_captured\":0,\"packets_dropped\":0}}\n"));
+        }
+        fs::write(source.join("capture-rotation.jsonl"), closures).unwrap();
+        let manager = CaptureManager::with_pseudonym_key_path(root.join("mgr"), false, root.join(".oiran-pseudonym.key")).unwrap();
+        let mut config = ContinuousImportConfig::bounded(source.clone());
+        config.scan_interval = Duration::from_millis(200);
+        config.stable_age = Duration::from_millis(200);
+        manager.start_continuous_import(config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !manager.dataset(CONTINUOUS_DATASET_ID).is_some_and(|dataset| !dataset.checksums.is_empty()) {
+            assert!(Instant::now() < deadline, "continuous publication");
+            thread::sleep(Duration::from_millis(100));
+        }
+        drop(manager.heavy_memory_enter());
+        manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        let computations = || E2E_COMPUTATIONS.with(std::cell::Cell::get);
+        let before = computations();
+        // Rien en cache (après un redémarrage) : 503, et aucun calcul.
+        assert!(manager.e2e_sessions_while_heavy_work(None).is_none(), "nothing cached: 503");
+        assert_eq!(computations(), before, "never computed under the lock");
+        let computed_from = SystemTime::now();
+        let first = manager.e2e_sessions_shared(None).unwrap();
+        let computed_to = SystemTime::now();
+        assert_eq!(computations() - before, 1);
+        // Génération servie : le rapport partagé lui-même, sans `stale`.
+        let current = manager.e2e_sessions_while_heavy_work(None).expect("cached report of the served generation");
+        assert!(!current.stale);
+        assert!(Arc::ptr_eq(&current.report, &first), "the shared report, not a copy");
+        assert!(current.computed_at >= computed_from && current.computed_at <= computed_to, "time of the computation");
+        // Génération précédente : un fragment réécrit hors publication.
+        let (directory, shards) = manager.dataset_events_source(CONTINUOUS_DATASET_ID).unwrap();
+        let shard = directory.join(&shards[0].path);
+        let content = fs::read(&shard).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&shard, &content).unwrap();
+        let stale = manager.e2e_sessions_while_heavy_work(None).expect("previous generation served while the lock is held");
+        assert!(stale.stale, "a previous generation is always marked stale");
+        assert!(Arc::ptr_eq(&stale.report, &first));
+        assert_eq!(stale.computed_at, current.computed_at, "time of its own computation");
+        // Autre portée que celle du rapport : rien.
+        assert!(manager.e2e_sessions_while_heavy_work(Some(&[CONTINUOUS_DATASET_ID.to_owned()])).is_none(), "another scope: 503");
+        assert_eq!(computations() - before, 1, "nothing computed under the lock");
+        // L'appel normal ne sert jamais la génération précédente : il recalcule.
+        let normal = manager.e2e_sessions_shared(None).unwrap();
+        assert_eq!(computations() - before, 2, "the normal call recomputes");
+        assert!(!Arc::ptr_eq(&normal, &first));
+        let fresh = manager.e2e_sessions_while_heavy_work(None).unwrap();
+        assert!(!fresh.stale && Arc::ptr_eq(&fresh.report, &normal), "no more stale after the computation");
+        // Jeu du rapport retiré entre-temps : 503, jamais ses sessions.
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&shard, &content).unwrap();
+        assert!(manager.e2e_sessions_while_heavy_work(None).is_some_and(|served| served.stale));
+        manager.datasets.lock().unwrap().remove(CONTINUOUS_DATASET_ID);
+        assert!(manager.e2e_sessions_while_heavy_work(None).is_none(), "a dataset of the report was removed: 503");
+        assert_eq!(computations() - before, 2);
         let _ = fs::remove_dir_all(&root);
     }
 

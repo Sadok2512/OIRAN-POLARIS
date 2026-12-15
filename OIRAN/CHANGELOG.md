@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.67.66 / live-probe 0.9.32 — `/e2e-sessions` servi depuis le cache pendant les calculs lourds (cœur OIRAN-POLARIS #14 7707768491)
+
+- **While the memory lock is held** (publication, prewarm), `GET /e2e-sessions`, `?probe_id=` and `/e2e-sessions/{id}` no longer answer 503 when a report is cached. The report of the served generation is served as is (same bytes as with the lock free). A report of a previous generation is served with `meta.stale: true` and `meta.computed_at` (UTC, to the second). Nothing is computed and no event is read under the lock (`CaptureManager::e2e_sessions_while_heavy_work`).
+- **Still 503:** nothing cached (after a restart), another scope than the cached report, or a data set of the cached report no longer present. `/e2e-sessions/{id}/callflow` stays 503 under the lock.
+- **Normal call unchanged:** with the lock free, `e2e_sessions` never serves a previous generation (guard 2.67.55 kept, its comment completed). The shared report is served without a copy (`e2e_sessions_shared`); no extra report is kept in memory.
+- **No current code path removes a non-synthetic data set** from the registry: the "removed data set" case is guarded for the future only.
+- As with every version change of live-probe, the first publication rebuilds every call flow once.
+- **Guards:** `e2e_cache_while_heavy_work_serves_stale_only_marked_2_67_66` (live-probe, computation counter), `e2e_sessions_are_served_from_the_cache_while_heavy_work_2_67_66` (real router), `utc_timestamp_is_rfc3339_utc_2_67_66`.
+
 ## oiran-api 2.67.65 / decoder-nas 0.11.0 — les contextes NAS survivent à `systemctl restart`, en mémoire seulement (cœur OIRAN-POLARIS #14 7699707754, 7700151361 ; accord de Sadok)
 
 - **SIGTERM:** the API writes the NAS contexts of its `continuous-*` flows to a `memfd` (anonymous memory, no path, sealed against growth, locked when the unit allows it) and hands it to the systemd descriptor store (`FDSTORE=1`, then `BARRIER=1`); it exits at once, open connections are not drained (as before: SIGTERM killed it). The next process takes it at startup, before any decoding, then zeroes it, truncates it, closes it and removes it from the store.

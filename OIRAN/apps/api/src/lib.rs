@@ -9062,14 +9062,57 @@ fn cached_live_list_row_base_with(
 /// passés par `sanitize_value` ; les clés ne sont servies que par leur
 /// empreinte. Aucune identité en clair : ces routes ne sont pas des routes
 /// d'écran de `cleartext_display`.
-fn e2e_report_blocking(state: &AppState) -> Result<correlation_engine::e2e::E2eReport, Response> {
+///
+/// 2.67.66 (cœur OIRAN-POLARIS #14 7707768491) — verrou pris, le rapport en
+/// cache est servi sans calcul (`e2e_sessions_while_heavy_work`) : celui de la
+/// génération servie tel quel ; celui d'une génération précédente avec
+/// `meta.stale: true` et `meta.computed_at` (`stale_meta`) ; rien en cache ou
+/// un jeu du rapport retiré : 503 comme avant. Verrou libre : inchangé.
+fn e2e_report_blocking(state: &AppState) -> Result<E2eServed, Response> {
     let Some(_heavy_memory_gate) = state.inner.capture_manager.heavy_memory_try_enter() else {
-        return Err(heavy_work_in_progress());
+        return match state.inner.capture_manager.e2e_sessions_while_heavy_work(None) {
+            Some(served) => Ok(E2eServed {
+                report: served.report,
+                stale_computed_at: served.stale.then(|| utc_timestamp(served.computed_at)),
+            }),
+            None => Err(heavy_work_in_progress()),
+        };
     };
-    state.inner.capture_manager.e2e_sessions(None).map_err(|error| {
-        eprintln!("{}", json!({"event": "E2E_SESSIONS_FAILED", "error": error}));
-        api_error(StatusCode::INTERNAL_SERVER_ERROR, "E2E_SESSIONS_FAILED", "end-to-end sessions could not be computed")
-    })
+    state
+        .inner
+        .capture_manager
+        .e2e_sessions_shared(None)
+        .map(|report| E2eServed { report, stale_computed_at: None })
+        .map_err(|error| {
+            eprintln!("{}", json!({"event": "E2E_SESSIONS_FAILED", "error": error}));
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "E2E_SESSIONS_FAILED", "end-to-end sessions could not be computed")
+        })
+}
+
+/// 2.67.66 — rapport servi par `e2e_report_blocking` ; `stale_computed_at`
+/// n'est présent que pour un rapport d'une génération précédente.
+struct E2eServed {
+    report: Arc<correlation_engine::e2e::E2eReport>,
+    stale_computed_at: Option<String>,
+}
+
+impl E2eServed {
+    /// Ajoute `stale: true` et `computed_at` à `meta`, seulement pour un
+    /// rapport d'une génération précédente : sinon `meta` reste à l'octet.
+    fn stale_meta(&self, value: &mut Value) {
+        if let (Some(computed_at), Some(meta)) = (&self.stale_computed_at, value["meta"].as_object_mut()) {
+            meta.insert("stale".into(), Value::Bool(true));
+            meta.insert("computed_at".into(), Value::String(computed_at.clone()));
+        }
+    }
+}
+
+/// 2.67.66 — `YYYY-MM-DDTHH:MM:SSZ` d'une heure système (UTC, à la seconde).
+fn utc_timestamp(time: std::time::SystemTime) -> String {
+    let seconds = time.duration_since(std::time::UNIX_EPOCH).map_or(0, |duration| duration.as_secs()) as i64;
+    let (year, month, day) = kpi_series::civil_from_days(seconds.div_euclid(86_400));
+    let in_day = seconds.rem_euclid(86_400);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", in_day / 3_600, in_day % 3_600 / 60, in_day % 60)
 }
 
 #[derive(Deserialize, Default)]
@@ -9104,10 +9147,11 @@ async fn e2e_sessions(
         }
     }
     tokio::task::spawn_blocking(move || {
-        let report = match e2e_report_blocking(&state) {
-            Ok(report) => report,
+        let served = match e2e_report_blocking(&state) {
+            Ok(served) => served,
             Err(response) => return response,
         };
+        let report = &served.report;
         let rows: Vec<Value> = e2e_sessions_of_probe(&report.sessions, query.probe_id.as_deref())
             .map(|session| {
                 let mut kinds = BTreeMap::<&str, usize>::new();
@@ -9138,6 +9182,7 @@ async fn e2e_sessions(
                 "redundant_keys": report.redundant_keys,
             },
         });
+        served.stale_meta(&mut value);
         sanitize_value(&mut value);
         Json(value).into_response()
     })
@@ -9246,14 +9291,16 @@ async fn e2e_session(State(state): State<AppState>, Path(id): Path<String>, head
         return response;
     }
     tokio::task::spawn_blocking(move || {
-        let report = match e2e_report_blocking(&state) {
-            Ok(report) => report,
+        let served = match e2e_report_blocking(&state) {
+            Ok(served) => served,
             Err(response) => return response,
         };
+        let report = &served.report;
         let Some(session) = report.sessions.iter().find(|session| session.e2e_session_id == id) else {
             return api_error(StatusCode::NOT_FOUND, "E2E_SESSION_NOT_FOUND", "unknown end-to-end session");
         };
         let mut value = json!({"data": session, "meta": {"rule_version": report.rule_version, "ambiguous_keys": report.ambiguous_keys, "redundant_keys": report.redundant_keys}});
+        served.stale_meta(&mut value);
         sanitize_value(&mut value);
         Json(value).into_response()
     })
@@ -31827,6 +31874,131 @@ mod tests {
             assert!(note_of(id).contains("sans clé de session"), "{id} declares ciphered NAS without key");
         }
         assert!(note_of("NR-004").contains("indépendant du contenu NAS"));
+    }
+
+    /// 2.67.66 — heure servie dans `meta.computed_at` : UTC à la seconde.
+    #[test]
+    fn utc_timestamp_is_rfc3339_utc_2_67_66() {
+        let at = |seconds: u64| utc_timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+        assert_eq!(at(0), "1970-01-01T00:00:00Z");
+        assert_eq!(at(1_797_267_601), "2026-12-14T17:00:01Z");
+        assert_eq!(at(951_825_599), "2000-02-29T11:59:59Z");
+    }
+
+    /// 2.67.66 (cœur OIRAN-POLARIS #14 7707768491) — `/e2e-sessions`,
+    /// `?probe_id=` et `/e2e-sessions/{id}` sur le vrai routeur, verrou
+    /// mémoire pris (comme pendant une publication ou le préchauffage) :
+    /// 1. rien en cache (démarrage) : 503 `HEAVY_WORK_IN_PROGRESS` ;
+    /// 2. rapport de la génération servie : les mêmes octets que verrou libre ;
+    /// 3. rapport d'une génération précédente (fragment réécrit) : 200,
+    ///    `meta.stale: true`, `meta.computed_at`, et sinon la même réponse ;
+    /// `/callflow` reste en 503 ; verrou rendu : plus de `stale`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_sessions_are_served_from_the_cache_while_heavy_work_2_67_66() {
+        use live_probe::{ContinuousImportConfig, CONTINUOUS_CAPTURE_ID};
+        use std::io::Write as _;
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let label = "e2e-stale-2-67-66";
+        let base = AutoRemoveDir::new(temporary_directory(label));
+        let capture_root = base.as_pathbuf().join("captures");
+        let source = base.as_pathbuf().join("source");
+        fs::create_dir_all(&capture_root).unwrap();
+        for plane in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(plane)).unwrap();
+            fs::copy(workspace.join(format!("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/{plane}.pcapng")), source.join(format!("{plane}/segment-0001.pcapng"))).unwrap();
+            let lower = plane.to_ascii_lowercase();
+            let mut closures = fs::OpenOptions::new().create(true).append(true).open(source.join("capture-rotation.jsonl")).unwrap();
+            writeln!(closures, r#"{{"timestamp":"2026-11-06T00:00:00Z","interface":"br-oiran-{lower}","plane":"{lower}","exit_code":0,"packets_captured":0,"packets_dropped":0}}"#).unwrap();
+        }
+        let mut config = test_config(workspace, label);
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let manager = CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, capture_root.join(".oiran-pseudonym.key")).unwrap();
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        let app = router(state.clone(), None);
+        let get = |path: &str| Request::builder().uri(path).header(header::AUTHORIZATION, "Bearer test-operator-token").body(Body::empty()).unwrap();
+        let read = |response: Response| async move {
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        };
+        // 1. Rien en cache : 503, comme avant.
+        {
+            let _held = state.inner.capture_manager.heavy_memory_enter();
+            let (status, body) = read(app.clone().oneshot(get("/api/v1/e2e-sessions")).await.unwrap()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["code"], "HEAVY_WORK_IN_PROGRESS");
+        }
+        state.inner.capture_manager.start_continuous_import(ContinuousImportConfig {
+            scan_interval: std::time::Duration::from_millis(200),
+            stable_age: std::time::Duration::from_millis(200),
+            max_owned_bytes: 128 * 1024 * 1024,
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segments: 8,
+            ..ContinuousImportConfig::bounded(source.clone())
+        }).unwrap();
+        let waiting = state.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| waiting.inner.capture_manager.dataset(live_probe::CONTINUOUS_DATASET_ID).is_some_and(|dataset| dataset.checksums.len() >= 3));
+            drop(waiting.inner.capture_manager.heavy_memory_enter());
+        })
+        .await
+        .unwrap();
+        state.inner.capture_manager.stop(CONTINUOUS_CAPTURE_ID, "operator").ok();
+        // Verrou libre : la réponse de référence.
+        let (status, list) = read(app.clone().oneshot(get("/api/v1/e2e-sessions")).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let list_value: Value = serde_json::from_str(&list).unwrap();
+        assert!(list_value["meta"].get("stale").is_none() && list_value["meta"].get("computed_at").is_none(), "no stale on the normal call");
+        let session = list_value["data"].as_array().unwrap().iter().find(|row| row["members"] == json!(4)).unwrap_or_else(|| panic!("{list}"));
+        let id = session["e2e_session_id"].as_str().unwrap().to_owned();
+        let probe = session["probes"][0].as_str().unwrap().to_owned();
+        let paths = ["/api/v1/e2e-sessions".to_owned(), format!("/api/v1/e2e-sessions?probe_id={probe}"), format!("/api/v1/e2e-sessions/{id}")];
+        let mut normal = Vec::new();
+        for path in &paths {
+            let (status, body) = read(app.clone().oneshot(get(path)).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            normal.push(body);
+        }
+        // 2. Verrou pris, génération servie : les mêmes octets.
+        {
+            let _held = state.inner.capture_manager.heavy_memory_enter();
+            for (path, expected) in paths.iter().zip(&normal) {
+                let (status, body) = read(app.clone().oneshot(get(path)).await.unwrap()).await;
+                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+                assert_eq!(&body, expected, "{path}: byte-identical to the normal answer");
+            }
+            let (status, body) = read(app.clone().oneshot(get(&format!("/api/v1/e2e-sessions/{id}/callflow"))).await.unwrap()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "callflow stays 503 under the lock: {body}");
+        }
+        // 3. Génération précédente : un fragment réécrit hors publication.
+        let (directory, shards) = state.inner.capture_manager.dataset_events_source(live_probe::CONTINUOUS_DATASET_ID).unwrap();
+        let shard = directory.join(&shards[0].path);
+        let content = fs::read(&shard).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&shard, &content).unwrap();
+        {
+            let _held = state.inner.capture_manager.heavy_memory_enter();
+            for (path, expected) in paths.iter().zip(&normal) {
+                let (status, body) = read(app.clone().oneshot(get(path)).await.unwrap()).await;
+                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+                let mut value: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(value["meta"]["stale"], json!(true), "{path}: always marked stale");
+                let computed_at = value["meta"]["computed_at"].as_str().unwrap_or_else(|| panic!("{path}: computed_at")).to_owned();
+                assert!(computed_at.len() == 20 && computed_at.ends_with('Z') && computed_at.as_bytes()[10] == b'T', "{computed_at}");
+                let meta = value["meta"].as_object_mut().unwrap();
+                meta.remove("stale");
+                meta.remove("computed_at");
+                assert_eq!(value, serde_json::from_str::<Value>(expected).unwrap(), "{path}: otherwise the cached answer");
+            }
+        }
+        // Verrou rendu : recalcul, plus de `stale`.
+        for (path, expected) in paths.iter().zip(&normal) {
+            let (status, body) = read(app.clone().oneshot(get(path)).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(&body, expected, "{path}: no more stale after the computation");
+        }
     }
 
     /// 2.67.40 (lot 8b, cœur OIRAN-POLARIS #14 7650072381) — `GET
