@@ -14796,12 +14796,33 @@ struct IncrementalRetentionOutcome {
 ///    les lignes périmées vont dans UN segment d'archive (ou nulle part si
 ///    l'archive est désactivée, option 2.21.155) ; un shard entièrement
 ///    périmé sort de la liste ; un shard partiellement périmé est remplacé
-///    par un `shard-retained-<sha16>` de ses seules lignes retenues, dont
+///    par un `shard-retained-<sha16>` (0.9.34 : `-<n>` si ce nom est pris
+///    dans la liste) de ses seules lignes retenues, dont
 ///    `sha256`, `event_count` et `capture_ends` sont calculés PENDANT
 ///    l'écriture ;
 /// 5. chaque shard traité doit rendre exactement le nombre d'événements
 ///    déclaré par le manifeste. Les remplacements et le manifeste d'archive
 ///    sont préparés uniquement après validation de tous ces comptes.
+/// 0.9.34 (Analyzer 2.67.67-a, cœur OIRAN-POLARIS #16 7754164385, point 1) —
+/// le nom d'un shard retenu, libre dans la liste du jeu. Avant, le nom ne
+/// dépendait que du contenu (`…retained-<sha16>.jsonl`) : deux shards dont la
+/// rétention gardait les mêmes lignes (le même event SBI horodaté 0 de deux
+/// runs d'un même anneau) prenaient le même nom ; la publication suivante,
+/// qui relie chaque shard de la liste, échouait sur
+/// `CONTINUOUS_SHARD_REFERENCE … File exists`, à chaque cycle. Le nom reste
+/// `<prefix><sha16>.jsonl` s'il est libre, sinon `<prefix><sha16>-<n>.jsonl`
+/// avec le plus petit `n ≥ 2` libre.
+fn unique_retained_shard_name(prefix: &str, sha16: &str, taken: &mut BTreeSet<String>) -> String {
+    let mut name = format!("{prefix}{sha16}.jsonl");
+    let mut suffix = 2u64;
+    while taken.contains(&name) {
+        name = format!("{prefix}{sha16}-{suffix}.jsonl");
+        suffix += 1;
+    }
+    taken.insert(name.clone());
+    name
+}
+
 fn apply_incremental_retention(
     dataset_dir: &Path,
     shards: &mut Vec<EventShard>,
@@ -14877,6 +14898,9 @@ fn apply_incremental_retention(
     let mut kept = Vec::with_capacity(shards.len());
     let mut temporaries = Vec::new();
     let mut replacements = Vec::new();
+    // 0.9.34 (2.67.67-a) — chaque chemin de la liste, déjà pris : il a son
+    // lien dans le jeu en préparation (`CONTINUOUS_SHARD_REFERENCE`).
+    let mut taken_names: BTreeSet<String> = shards.iter().map(|shard| shard.path.clone()).collect();
     let result = (|| -> Result<(), String> {
         for (index, shard) in shards.iter().enumerate() {
             if !shard.capture_ends.keys().any(|cid| stale.contains(cid)) {
@@ -14953,11 +14977,14 @@ fn apply_incremental_retention(
             }
             let sha = retained_hash.finish_hex();
             // X4c-3c — un fragment joint le reste.
-            let name = if is_joined(shard) {
-                format!("{JOINED_SHARD_PREFIX}retained-{}.jsonl", &sha[..16])
+            let prefix = if is_joined(shard) {
+                format!("{JOINED_SHARD_PREFIX}retained-")
             } else {
-                format!("event-shards/shard-retained-{}.jsonl", &sha[..16])
+                "event-shards/shard-retained-".to_owned()
             };
+            // 0.9.34 (2.67.67-a) — un nom libre dans la liste : deux shards
+            // aux lignes retenues identiques ne partagent plus un fichier.
+            let name = unique_retained_shard_name(&prefix, &sha[..16], &mut taken_names);
             replacements.push((tmp, dataset_dir.join(&name)));
             outcome.shards_rewritten += 1;
             outcome.bytes_rewritten += retained_bytes;
@@ -33893,6 +33920,66 @@ Content-Length: 0\r\n\
         for shard in &shards {
             assert_eq!(sha256_hex_file(&root.join(&shard.path)).unwrap(), shard.sha256);
         }
+    }
+
+    /// 0.9.34 (Analyzer 2.67.67-a, cœur OIRAN-POLARIS #16 7754164385, point 1)
+    /// — trois runs d'un même anneau au lab : chaque shard garde, après
+    /// rétention, la même ligne (le SBI horodaté 0). Le shard retenu d'une
+    /// publication précédente est déjà dans la liste sous le nom de ce
+    /// contenu ; les deux nouveaux shards retenus, de même contenu, prennent
+    /// chacun un nom libre. Avant, les trois partageaient
+    /// `shard-retained-<sha16>.jsonl` et la publication suivante échouait sur
+    /// `CONTINUOUS_SHARD_REFERENCE … File exists`.
+    #[test]
+    fn identical_retained_shards_get_distinct_names_2_67_67a() {
+        let root = temporary_root("retention-identical-retained");
+        let archive_root = root.join("archive");
+        fs::create_dir_all(root.join("event-shards")).unwrap();
+        let zero = archive_test_line("evt-sbi-zero", "sha256:sbi", 0, 9);
+        let zero_sha = sha256_hex(format!("{zero}\n").as_bytes());
+        let previous = format!("event-shards/shard-retained-{}.jsonl", &zero_sha[..16]);
+        let mut shards = Vec::new();
+        for (path, lines) in [
+            (previous.clone(), vec![zero.clone()]),
+            ("event-shards/shard-00000000000000000001-a.jsonl".to_owned(), vec![archive_test_line("evt-old-1", "sha256:old-1", 100, 1), zero.clone()]),
+            ("event-shards/shard-00000000000000000002-b.jsonl".to_owned(), vec![archive_test_line("evt-old-2", "sha256:old-2", 100, 2), zero.clone()]),
+        ] {
+            write_jsonl(&root.join(&path), &lines);
+            let bytes = fs::read(root.join(&path)).unwrap();
+            let mut capture_ends = BTreeMap::from([("sha256:sbi".to_owned(), 0)]);
+            if lines.len() == 2 {
+                capture_ends.insert(if path.contains("-a.") { "sha256:old-1" } else { "sha256:old-2" }.to_owned(), 100);
+            }
+            shards.push(EventShard { path, sha256: sha256_hex(&bytes), bytes: bytes.len() as u64, event_count: lines.len(), capture_ends });
+        }
+        TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(Some(true)));
+        let result = apply_incremental_retention(&root, &mut shards, &archive_root, 200);
+        TEST_RETENTION_ARCHIVE.with(|enabled| enabled.set(None));
+        let outcome = result.unwrap();
+        assert_eq!((outcome.events_archived, outcome.shards_rewritten), (2, 2));
+        let paths = shards.iter().map(|shard| shard.path.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            vec![previous.clone(), previous.replace(".jsonl", "-2.jsonl"), previous.replace(".jsonl", "-3.jsonl")],
+            "un nom libre par shard retenu"
+        );
+        for shard in &shards {
+            assert_eq!(shard.event_count, 1);
+            assert_eq!(shard.sha256, zero_sha);
+            assert_eq!(sha256_hex_file(&root.join(&shard.path)).unwrap(), shard.sha256);
+        }
+        // La publication suivante relie chaque shard de la liste : aucun
+        // chemin pris deux fois.
+        let next = root.join("next");
+        for shard in &shards {
+            let target = next.join(&shard.path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(root.join(&shard.path), &target).unwrap();
+        }
+        let mut taken = BTreeSet::from(["p/x-a.jsonl".to_owned(), "p/x-a-2.jsonl".to_owned()]);
+        assert_eq!(unique_retained_shard_name("p/x-", "a", &mut taken), "p/x-a-3.jsonl");
+        assert_eq!(unique_retained_shard_name("p/x-", "b", &mut taken), "p/x-b.jsonl");
+        assert!(taken.contains("p/x-a-3.jsonl") && taken.contains("p/x-b.jsonl"));
     }
 
     /// X2b-4d (P6-bis, ordre #10 7325873514) — la rétention n'archive ni ne

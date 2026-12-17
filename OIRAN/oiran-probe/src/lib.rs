@@ -11,6 +11,8 @@ pub mod package;
 pub mod probe;
 pub mod probe_send;
 pub mod probe_spool;
+// 0.4.5 (Analyzer 2.67.67-a) — redatation d'un anneau de test.
+pub mod redate;
 pub mod segment;
 
 pub use segment::*;

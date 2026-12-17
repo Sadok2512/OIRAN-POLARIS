@@ -18,6 +18,13 @@ dans les releases ni les rollbacks, aucun accès à `/var/lib/oiran/captures`.
   PFCP, GTP-U), copiés sous des noms d'anneau. Aucun pcap n'est capturé.
   `tools/synthetic-pcap` (branche `tools/synthetic-pcap-0.7.19-handover-xnap`)
   pourrait servir de seconde source ; il n'est pas nécessaire ici.
+- **Rétention du jeu (2.67.67-a, relevés LAB1 7814493672) :** quand
+  `OIRAN_DATASET_RETENTION_DAYS` est posé pour `oiran-api`, chaque publication
+  archive les captures dont le DERNIER PAQUET est plus vieux que la fenêtre.
+  Les pcaps de ce test sont datés (24/10/2026 et 20/11/2026) : tels quels, le
+  jeu de la sonde ne garde que l'event SBI horodaté 0 de chaque run, sans
+  session. L'étape 4.4 les redate donc d'abord (`oiran-probe redate`, un appel
+  par ensemble : un seul décalage, écarts conservés).
 - **Import des sondes distantes (2.67.61) :** quand `OIRAN_INGEST_ROOT` est
   configuré, l'API parcourt cette racine au démarrage puis toutes les
   `OIRAN_REMOTE_PROBE_SCAN_SECONDS` (30 s par défaut). Pour chaque sonde du
@@ -270,9 +277,15 @@ Attendu :
 systemctl start oiran-r1-probe.service
 systemctl is-active oiran-r1-probe.service
 R=/var/lib/oiran-r1-probe/ring
+# 2.67.67-a : chaque ensemble est redaté (dernier paquet à maintenant, écarts
+# conservés) AVANT d'entrer dans l'anneau ; sinon la rétention du jeu
+# l'archive dans la publication même qui l'ingère (voir « État du code »).
 for p in N2 N3 N4; do
   l=$(echo $p | tr A-Z a-z)
   cp "$BUILD/OIRAN/datasets/OIRAN_5G_PDU_SESSION_DATA_V1/$p.pcapng" "$R/.$l.tmp"
+done
+"$T/bin/oiran-probe" redate "$R/.n2.tmp" "$R/.n3.tmp" "$R/.n4.tmp"
+for l in n2 n3 n4; do
   chown oiran-r1-probe:oiran-r1-probe "$R/.$l.tmp"
   mv "$R/.$l.tmp" "$R/${l}_20261213T000000Z_00001_20261213000001.pcapng"
 done
@@ -281,6 +294,9 @@ done
 for p in SBI N2; do
   l=$(echo $p | tr A-Z a-z)
   cp "$BUILD/OIRAN/oiran-probe/tests/fixtures/nas_scope/$p.pcap" "$R/.$l.tmp"
+done
+"$T/bin/oiran-probe" redate "$R/.sbi.tmp" "$R/.n2.tmp"
+for l in sbi n2; do
   chown oiran-r1-probe:oiran-r1-probe "$R/.$l.tmp"
   mv "$R/.$l.tmp" "$R/${l}_20261213T000000Z_00002_20261213000002.pcapng"
 done
@@ -290,6 +306,10 @@ journalctl -u oiran-r1-probe --since -2min | grep -E 'PROBE_SEGMENT_SPOOLED|PROB
 Les deux fichiers `nas_scope` (2.67.63) sont fabriqués : adresses de
 documentation (RFC 5737), identité et K_SEAF du vecteur de test public de
 srsRAN. Aucune donnée du lab.
+
+Chaque `redate` écrit une ligne `{"event":"PROBE_REDATE","files":…,"packets":…,"latest_before_s":…,"shift_s":…,"now_s":…}`
+et rend 0 ; `shift_s > 0`. Un fichier illisible fait échouer l'appel sans rien
+écrire : ne pas continuer.
 
 Attendu : `active` (`--check` passe en `ExecStartPre`), puis cinq
 `PROBE_SEGMENT_SPOOLED` dans les 10 s. Aucun `PROBE_SEND_STOPPED` ni

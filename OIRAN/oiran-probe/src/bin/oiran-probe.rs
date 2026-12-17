@@ -5,6 +5,7 @@
 //!
 //! `oiran-probe --source DIR --spool DIR --probe-id ID --key FICHIER
 //!  [--max-segment-bytes N] [--once] [--check]`
+//! `oiran-probe redate FICHIER...` (0.4.5) : redatation d'un anneau de test.
 //!
 //! 0.9.15 (Analyzer 2.67.32, lot 6b) — chaque option a sa variable
 //! d'environnement (`OIRAN_PROBE_SOURCE`, `OIRAN_PROBE_SPOOL`,
@@ -271,7 +272,29 @@ fn run_once(arguments: &Arguments, key: &PseudonymKey, decoder: &mut ProbeDecode
     Ok(ingested)
 }
 
+/// 0.4.5 (Analyzer 2.67.67-a, cœur OIRAN-POLARIS #16 7754164385) —
+/// `oiran-probe redate FICHIER...` : redate ensemble les captures d'un anneau
+/// de test, le dernier paquet de l'ensemble à maintenant (`oiran_probe::redate`).
+/// Une ligne JSON sans chemin ; 0 ou 1.
+fn redate(paths: Vec<String>) -> ExitCode {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0);
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    match oiran_probe::redate::redate_files(&paths, now) {
+        Ok(report) => {
+            println!("{}", serde_json::json!({"event": "PROBE_REDATE", "files": report.files, "packets": report.packets, "latest_before_s": report.latest_before_s, "shift_s": report.shift_s, "now_s": now}));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("oiran-probe: redate: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("redate") {
+        return redate(std::env::args().skip(2).collect());
+    }
     let arguments = match parse() {
         Ok(arguments) => arguments,
         Err(error) => {
