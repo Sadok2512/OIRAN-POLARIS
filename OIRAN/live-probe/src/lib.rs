@@ -21018,6 +21018,81 @@ mod tests {
         );
     }
 
+    /// 0.9.33 (Analyzer 2.67.67a, cœur OIRAN-POLARIS #16 7756631733) — un pcap
+    /// vTAP SBI de battements NRF (`oiran-probe/tests/fixtures/nrf_heartbeat`)
+    /// est publié agrégé par le chemin vTAP (qui ne passe pas par
+    /// `decode_segment_stamped`) : 60 battements bruts → 5 représentants et
+    /// les 2 PATCH changés tels quels ; la gestion des NF est en arrière-plan,
+    /// aucune n'est non rattachée.
+    #[test]
+    fn vtap_nrf_heartbeats_are_published_aggregated_and_background_2_67_67a() {
+        if skip_if_disk_too_full("vtap_nrf_heartbeats_are_published_aggregated_and_background_2_67_67a") {
+            return;
+        }
+        let source = temporary_root("nrf-2667a-source");
+        let vtap_dir = temporary_root("nrf-2667a-vtap");
+        let root = temporary_root("nrf-2667a-root");
+        for interface in ["N2", "N3", "N4"] {
+            fs::create_dir_all(source.join(interface)).unwrap();
+        }
+        let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join(".oiran-pseudonym.key")).unwrap();
+        manager
+            .start_continuous_import(ContinuousImportConfig {
+                source_root: source.to_path_buf(),
+                scan_interval: Duration::from_millis(200),
+                stable_age: Duration::from_millis(200),
+                max_owned_bytes: 128 * 1024 * 1024,
+                max_segment_bytes: 64 * 1024 * 1024,
+                max_segments: 1,
+                native_segment_seconds: None,
+                historical_n2_bootstrap: None,
+                runtime_pdu_evidence: None,
+                vtap_out_dirs: vec![vtap_dir.to_path_buf()],
+            })
+            .unwrap();
+        let vtap_pcap = vtap_dir.join("vtap_SBI_20261201T120000Z.pcap");
+        fs::write(
+            crate::capture_source::append_vtap_manifest_suffix(&vtap_pcap),
+            br#"{"schema":"polaris.vtap.manifest.v1","probe_id":"oiran-vtap-lab-01","probe_type":"vtap","interface":"SBI","timestamp_source":"ebpf_monotonic","pcap":"vtap_SBI_20261201T120000Z.pcap","counters":{},"connections":[],"open_items":[]}"#,
+        )
+        .unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("oiran-probe/tests/fixtures/nrf_heartbeat/SBI.pcap");
+        fs::copy(fixture, &vtap_pcap).unwrap();
+        let vtap_checksum = sha256_hex_file(&vtap_pcap).unwrap();
+        wait_for(|| manager.dataset(CONTINUOUS_DATASET_ID).is_some_and(|dataset| dataset.checksums.values().any(|c| c == &vtap_checksum)));
+        manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        wait_for(|| manager.get(CONTINUOUS_CAPTURE_ID).is_some_and(|job| !job.state.active()));
+        let dataset = manager.dataset(CONTINUOUS_DATASET_ID).unwrap();
+        let (directory, shards) = manager.dataset_events_source(CONTINUOUS_DATASET_ID).unwrap();
+        let mut names = BTreeMap::<String, usize>::new();
+        let mut occurrences = 0u64;
+        for shard in &shards {
+            for line in fs::read_to_string(directory.join(&shard.path)).unwrap().lines() {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                let name = value["message_name"].as_str().unwrap().to_owned();
+                let count = || {
+                    value["information_elements"].as_array().unwrap().iter()
+                        .find(|element| element["name"] == "aggregate_message_count")
+                        .and_then(|element| element["value"].as_str()?.parse::<u64>().ok())
+                        .unwrap()
+                };
+                occurrences += match name.as_str() {
+                    "UpdateNFInstance" => 1,
+                    "UpdateNFInstance (aggregated)" => count(),
+                    _ => 0,
+                };
+                *names.entry(name).or_default() += 1;
+            }
+        }
+        assert_eq!(occurrences, 60, "{names:?}");
+        assert_eq!(names.get("UpdateNFInstance (aggregated)"), Some(&5), "{names:?}");
+        assert_eq!(names.get("UpdateNFInstance"), Some(&2), "{names:?}");
+        assert_eq!(names.get("RegisterNFInstance"), Some(&3), "{names:?}");
+        let discovery = dataset.discovery.as_ref().unwrap();
+        assert_eq!(discovery.event_accounting["background_events"], 10, "{:?}", discovery.event_accounting);
+        assert_eq!(discovery.event_accounting["unmatched_events"], 0, "{:?}", discovery.event_accounting);
+    }
+
     /// 0.6.11 (essai 7 FAIL lab, ANR2 #10 6953258407) — reproduit le lab :
     /// le seul segment dumpcap candidat est tronqué (rejeté à la
     /// pré-validation `CONTINUOUS_SEGMENT_NOT_FINALIZED`), donc aucun nouveau

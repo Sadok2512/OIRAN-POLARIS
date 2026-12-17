@@ -40105,6 +40105,57 @@ mod tests {
         ("n6-app-mix", "d49e16a85c0ae9d6f6ca7d9919ea9aae29c1a41f35b1c57e45f027fe0f6a03fd"),
     ];
 
+    /// Découverte du jeu de référence et des battements NRF de
+    /// `oiran-probe/tests/fixtures/nrf_heartbeat/SBI.pcap` (décodés sans
+    /// agrégation : 3 `RegisterNFInstance`, 60 `UpdateNFInstance`).
+    fn nrf_reference_discovery_2_67_67a() -> (Vec<session_engine::EventRecord>, session_engine::DiscoveryResult) {
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let pcap = workspace.join("oiran-probe/tests/fixtures/nrf_heartbeat/SBI.pcap");
+        let mut lines: Vec<String> = fs::read_to_string(workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/oiran_events.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        let config = oiran_decode::DecodeConfig {
+            probe_id: "oiran-vprobe-test".into(),
+            input: pcap.clone(),
+            capture_id: format!("sha256:{}", sha256_hex(&fs::read(&pcap).unwrap())),
+            interface: "SBI".into(),
+            endpoints: HashMap::new(),
+            stable_source_file: "SBI.pcap".into(),
+        };
+        let stamp = oiran_probe::vprobe_stamp_for(Some("oiran-vprobe-test"));
+        oiran_decode::decode_capture_streaming(&config, &event_schema::PseudonymKey::from_bytes([0x5a; 32]), |event| {
+            lines.push(oiran_probe::stamped_event_line(&event, &stamp)?);
+            Ok(())
+        })
+        .unwrap();
+        let mut records = session_engine::load_jsonl(std::io::Cursor::new(lines.join("\n"))).unwrap();
+        let discovery = session_engine::discover_sessions(&mut records);
+        (records, discovery)
+    }
+
+    /// 2.67.67-a (cœur OIRAN-POLARIS #16 7756631733) — sur le jeu de
+    /// référence plus 63 events de gestion NRF réellement décodés, la
+    /// découverte de 2.67.67-a, rendue à sa forme 2.67.67 par
+    /// `session_engine::discovery_as_of_2_67_67` (seul le classement des NF
+    /// revient), est identique à l'octet à celle de `6e6a7473` (2.67.67,
+    /// empreinte calculée par ce code-là). Les 63 events sont tous reclassés.
+    #[test]
+    fn nf_management_reclassification_is_the_only_discovery_change_2_67_67a() {
+        let (records, discovery) = nrf_reference_discovery_2_67_67a();
+        assert_eq!(discovery.event_accounting["background_events"], 24 + 63);
+        assert_eq!(discovery.event_accounting["unmatched_events"], 65 - 63);
+        assert_eq!(discovery.event_accounting["sbi_unattached_no_key"], 63, "les compteurs SBI ne bougent pas");
+        let (discovery, moved) = session_engine::discovery_as_of_2_67_67(discovery, &records);
+        assert_eq!(moved, 63);
+        assert_eq!(
+            sha256_hex(&serde_json::to_vec(&discovery).unwrap()),
+            "9ab5988ebaca295526adb3a2de45cbc767d9922dc49a4dd1d945fcf789c103ec"
+        );
+    }
+
     /// 2.67.58 (cœur OIRAN-POLARIS #14 7670286011) — la phase
     /// `03-discover-accounted` indexe les events PFCP et GTP-U une fois et lit
     /// le contexte directement : la découverte doit rester identique à
