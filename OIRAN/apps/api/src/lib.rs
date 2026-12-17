@@ -40117,10 +40117,16 @@ mod tests {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         // 2.67.67 — la découverte est rendue à sa forme de 2.67.66
         // (`session_engine::discovery_as_of_2_67_66`) : seules les sessions A et B diffèrent.
+        // 2.67.67-a — et d'abord à sa forme de 2.67.67
+        // (`session_engine::discovery_as_of_2_67_67`) : seul le classement des
+        // events de gestion des NF (NRF, Device-Watchdog) diffère.
         let added = std::cell::RefCell::new(Vec::<(usize, usize)>::new());
+        let reclassified = std::cell::RefCell::new(Vec::<usize>::new());
         let digest = |events: Vec<String>| {
             let mut records = session_engine::load_jsonl(std::io::Cursor::new(events.join("\n"))).unwrap();
             let discovery = session_engine::discover_sessions(&mut records);
+            let (discovery, moved) = session_engine::discovery_as_of_2_67_67(discovery, &records);
+            reclassified.borrow_mut().push(moved);
             let (discovery, observed, sbi_only) = session_engine::discovery_as_of_2_67_66(discovery, &records);
             added.borrow_mut().push((observed, sbi_only));
             sha256_hex(&serde_json::to_vec(&discovery).unwrap())
@@ -40158,6 +40164,9 @@ mod tests {
         let added = added.into_inner();
         let changed: Vec<(&str, usize, usize)> = actual.iter().zip(&added).filter(|(_, (a, b))| a + b > 0).map(|((name, _), (a, b))| (name.as_str(), *a, *b)).collect();
         eprintln!("DISCOVERY_2_67_67_ADDED {changed:?}");
+        let reclassified = reclassified.into_inner();
+        let moved: Vec<(&str, usize)> = actual.iter().zip(&reclassified).filter(|(_, n)| **n > 0).map(|((name, _), n)| (name.as_str(), *n)).collect();
+        eprintln!("DISCOVERY_2_67_67A_RECLASSIFIED {moved:?}");
         assert_eq!(actual, expected, "discovery digests:\n{table}");
     }
 
@@ -40225,8 +40234,10 @@ mod tests {
             let mut events = index.events;
             assert!(events.iter().all(|event| event.information_elements.is_compact()), "{name}");
             let mut bytes = serde_json::to_vec(&events).unwrap();
-            // 2.67.67 — découverte rendue à sa forme de 2.67.66.
+            // 2.67.67 — découverte rendue à sa forme de 2.67.66 ; 2.67.67-a —
+            // d'abord à sa forme de 2.67.67 (classement NRF).
             let discovery = session_engine::discover_sessions(&mut events);
+            let discovery = session_engine::discovery_as_of_2_67_67(discovery, &events).0;
             bytes.extend(serde_json::to_vec(&session_engine::discovery_as_of_2_67_66(discovery, &events).0).unwrap());
             bytes.extend(serde_json::to_vec(&session_engine::discover_lte_sessions(&events)).unwrap());
             let mut edges = correlation_engine::correlate_cross_interface_evidence(&events);

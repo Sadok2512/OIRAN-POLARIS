@@ -9269,6 +9269,7 @@ impl CaptureManager {
                 let capture_hash = format!("sha256:{checksum}");
                 let mut n3_aggregator = N3FlowAggregator::default();
                 let mut keepalive_aggregator = KeepaliveAggregator::default();
+                let mut nrf_aggregator = oiran_probe::nrf_heartbeat::NrfHeartbeatAggregator::default();
                 let mut individual_events = 0usize;
                 let spool_mark = decoded_spool_mark(&mut decoded_spool)?;
                 let decode_outcome = decode_capture_streaming(
@@ -9292,13 +9293,18 @@ impl CaptureManager {
                             None => return Ok(()),
                             Some(event) => event,
                         };
-                        individual_events = individual_events.saturating_add(1);
-                        stamped_event_line(&event, &probe_stamp).and_then(|line| {
+                        // 0.9.33 (Analyzer 2.67.67a) — battements NRF agrégés
+                        // par suite de contenu identique, comme dans
+                        // `decode_segment_stamped`.
+                        for event in nrf_aggregator.observe(event) {
+                            individual_events = individual_events.saturating_add(1);
+                            let line = stamped_event_line(&event, &probe_stamp)?;
                             decoded_spool
                                 .write_all(line.as_bytes())
                                 .and_then(|_| decoded_spool.write_all(b"\n"))
-                                .map_err(display_error)
-                        })
+                                .map_err(display_error)?;
+                        }
+                        Ok(())
                     },
                 );
                 let mut report = match decode_outcome {
@@ -9321,7 +9327,8 @@ impl CaptureManager {
                         continue;
                     }
                 };
-                let keepalive_aggregates = keepalive_aggregator.finish();
+                let mut keepalive_aggregates = keepalive_aggregator.finish();
+                keepalive_aggregates.extend(nrf_aggregator.finish());
                 let _ = n3_aggregator.finish(); // pas de GTP-U sur SBI
                 report.events = individual_events.saturating_add(keepalive_aggregates.len());
                 for event in keepalive_aggregates {

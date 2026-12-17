@@ -4400,7 +4400,7 @@ pub fn discovery_as_of_2_67_66(
             if !session.opened_before_capture && !sbi_only_events.insert(id.as_str()) {
                 continue;
             }
-            if is_background(by_id[id.as_str()]) {
+            if is_background_as_of_2_67_67(by_id[id.as_str()]) {
                 moved_background += usize::from(background.insert(id.clone()));
             } else {
                 moved_unmatched += usize::from(unmatched.insert(id.clone()));
@@ -4433,6 +4433,41 @@ pub fn discovery_as_of_2_67_66(
         *accounting.get_mut("sbi_unattached_ambiguous").unwrap() += sbi_only_attached;
     }
     (discovery, observed, sbi_only)
+}
+
+/// 0.5.71 (Analyzer 2.67.67a, cœur OIRAN-POLARIS #16 7756631733) — rend à
+/// une découverte 2.67.67a sa forme 2.67.67 : les events de gestion des
+/// fonctions réseau classés arrière-plan par 0.5.71
+/// (`is_network_function_management`), et qui ne l'étaient pas avant,
+/// retournent aux non rattachés, dans l'ordre des events, avec leurs
+/// compteurs. Rend aussi leur nombre. Pour les gardes d'identité : seul ce
+/// classement doit bouger. Composer avec `discovery_as_of_2_67_66` pour la
+/// forme 2.67.66.
+#[doc(hidden)]
+pub fn discovery_as_of_2_67_67(
+    mut discovery: DiscoveryResult,
+    events: &[EventRecord],
+) -> (DiscoveryResult, usize) {
+    let reclassified: HashSet<&str> = events
+        .iter()
+        .filter(|event| is_network_function_management(event) && !is_background_as_of_2_67_67(event))
+        .map(|event| event.event_id.as_str())
+        .collect();
+    let (moved, background): (Vec<String>, Vec<String>) = std::mem::take(&mut discovery.background_event_ids)
+        .into_iter()
+        .partition(|id| reclassified.contains(id.as_str()));
+    discovery.background_event_ids = background;
+    let mut unmatched: HashSet<String> = discovery.unmatched_event_ids.iter().cloned().collect();
+    unmatched.extend(moved.iter().cloned());
+    discovery.unmatched_event_ids = events
+        .iter()
+        .filter(|event| unmatched.contains(&event.event_id))
+        .map(|event| event.event_id.clone())
+        .collect();
+    let accounting = &mut discovery.event_accounting;
+    *accounting.get_mut("background_events").unwrap() -= moved.len();
+    *accounting.get_mut("unmatched_events").unwrap() += moved.len();
+    (discovery, moved.len())
 }
 
 /// 0.5.70 (Analyzer 2.67.67, cœur OIRAN-POLARIS #16 7738527956, A) — clé
@@ -5473,6 +5508,39 @@ fn endpoint_scope(event: &EventRecord) -> String {
 /// mises à jour de configuration) : la forme « NG Setup » ne correspondait à
 /// aucun message publié, et chaque NGSetup rendait la publication `PARTIAL`.
 fn is_background(event: &EventRecord) -> bool {
+    is_background_as_of_2_67_67(event) || is_network_function_management(event)
+}
+
+/// 0.5.71 (Analyzer 2.67.67a, cœur OIRAN-POLARIS #16 7756631733) — gestion
+/// des fonctions réseau, jamais d'un UE : Nnrf_NFManagement (enregistrement,
+/// battement `UpdateNFInstance`, retrait, lecture, abonnements et
+/// notifications NFStatus) et Diameter `Device-Watchdog`, sous leur nom
+/// décodé ou agrégé (`… (aggregated)`). Classée arrière-plan au lieu de non
+/// rattachée ; aucune donnée retirée, seul le classement change.
+const NF_MANAGEMENT_SBI_OPERATIONS: &[&str] = &[
+    "UpdateNFInstance",
+    "RegisterNFInstance",
+    "DeregisterNFInstance",
+    "GetNFInstance",
+    "NFStatusSubscribe",
+    "NFStatusUnsubscribe",
+    "NFStatusNotify",
+    "NFStatusUpdate",
+];
+
+fn is_network_function_management(event: &EventRecord) -> bool {
+    let name = event.message_name.as_str();
+    let named = |operation: &str| {
+        name.strip_prefix(operation)
+            .is_some_and(|rest| rest.is_empty() || rest == " (aggregated)")
+    };
+    (protocol_is(event, "SBI-HTTP2") && NF_MANAGEMENT_SBI_OPERATIONS.iter().any(|operation| named(operation)))
+        || (protocol_is(event, "DIAMETER") && name.starts_with("Device-Watchdog"))
+}
+
+/// Classement d'arrière-plan de 2.67.67 (session-engine 0.5.70), pour
+/// `discovery_as_of_2_67_67` et le seuil des sessions observées.
+fn is_background_as_of_2_67_67(event: &EventRecord) -> bool {
     const NODE_PROCEDURES: &[&str] = &[
         "NGSetup",
         "S1Setup",
@@ -7152,6 +7220,86 @@ mod tests {
         assert_eq!(again.pdu_sessions.iter().map(|session| &session.session_id).collect::<Vec<_>>(), result.pdu_sessions.iter().map(|session| &session.session_id).collect::<Vec<_>>());
     }
 
+
+    /// 0.5.71 (Analyzer 2.67.67a, cœur OIRAN-POLARIS #16 7756631733) — la
+    /// gestion des fonctions réseau (Nnrf_NFManagement, Diameter
+    /// `Device-Watchdog`), sous son nom décodé ou agrégé, est de
+    /// l'arrière-plan ; rien d'autre ne l'est devenu.
+    #[test]
+    fn network_function_management_is_background_2_67_67a() {
+        for name in [
+            "UpdateNFInstance",
+            "RegisterNFInstance",
+            "DeregisterNFInstance",
+            "GetNFInstance",
+            "NFStatusSubscribe",
+            "NFStatusUnsubscribe",
+            "NFStatusNotify",
+            "NFStatusUpdate",
+        ] {
+            for name in [name.to_owned(), format!("{name} (aggregated)")] {
+                let event = event("e", "SBI-HTTP2", &name, &[], 1);
+                assert!(is_background(&event) && !is_background_as_of_2_67_67(&event), "{name}");
+            }
+        }
+        for name in ["Device-Watchdog-Request", "Device-Watchdog-Answer", "Device-Watchdog (aggregated)"] {
+            let event = event("e", "DIAMETER", name, &[], 1);
+            assert!(is_background(&event) && !is_background_as_of_2_67_67(&event), "{name}");
+        }
+        for (protocol, name) in [
+            ("SBI-HTTP2", "CreateSMContext"),
+            ("SBI-HTTP2", "SMContextOperation"),
+            ("SBI-HTTP2", "GenerateAuthData"),
+            ("SBI-HTTP2", "UpdateNFInstances"),
+            ("SBI-HTTP2", "NFStatusNotifyX"),
+            ("SBI-HTTP2", "UnsupportedSbiOperation [conn=1/stream=3]"),
+            ("SBI-HTTP2", "Device-Watchdog-Request"),
+            ("NGAP", "UpdateNFInstance"),
+            ("DIAMETER", "Capabilities-Exchange-Request"),
+            ("DIAMETER", "Update-Location-Request"),
+        ] {
+            assert!(!is_background(&event("e", protocol, name, &[], 1)), "{protocol} {name}");
+        }
+    }
+
+    /// 0.5.71 — sur une découverte avec sessions (PDU, observée, SBI_ONLY),
+    /// le reclassement ne fait que déplacer les events NRF et Device-Watchdog
+    /// des non rattachés à l'arrière-plan : `discovery_as_of_2_67_67` rend
+    /// EXACTEMENT la découverte des mêmes events quand ces noms ne sont pas
+    /// reconnus (forme 2.67.67).
+    #[test]
+    fn only_the_classification_of_nf_management_moves_2_67_67a() {
+        let p = "psn-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let build = |rename: bool| {
+            let name = |name: &str| if rename { format!("AsOf2_67_67 {name}") } else { name.to_owned() };
+            vec![
+                event("n2-req", "NGAP", "PDUSessionResourceSetupRequest", &[("ran_ue_ngap_id", "4"), ("amf_ue_ngap_id", "73"), ("pdu_session_id", "1"), ("subscriber_pseudonym", "psn-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr")], 1),
+                event("nrf-register", "SBI-HTTP2", &name("RegisterNFInstance"), &[], 2),
+                event("a-ul", "NGAP", "UplinkNASTransport", &[("ran_ue_ngap_id", "5"), ("amf_ue_ngap_id", "75")], 3),
+                event("nrf-beat", "SBI-HTTP2", &name("UpdateNFInstance (aggregated)"), &[], 4),
+                event("sbi-create-1", "SBI-HTTP2", "CreateSMContext", &[("subscriber_pseudonym", p), ("pdu_session_id", "1")], 5),
+                event("nrf-beat-raw", "SBI-HTTP2", &name("UpdateNFInstance"), &[], 6),
+                event("dwr", "DIAMETER", &name("Device-Watchdog (aggregated)"), &[], 7),
+                event("sbi-lonely", "SBI-HTTP2", "GetSmData", &[("subscriber_pseudonym", "psn-qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")], 8),
+                event("nrf-notify", "SBI-HTTP2", &name("NFStatusNotify"), &[], 9),
+                event("pfcp-hb", "PFCP", "PFCP Heartbeat Request", &[], 10),
+            ]
+        };
+        let now = discover_sessions(&mut build(false));
+        let before = discover_sessions(&mut build(true));
+        let moved = ["nrf-register", "nrf-beat", "nrf-beat-raw", "dwr", "nrf-notify"];
+        for id in moved {
+            assert!(now.background_event_ids.iter().any(|value| value == id), "{id}");
+            assert!(before.unmatched_event_ids.iter().any(|value| value == id), "{id}");
+        }
+        assert_eq!(now.event_accounting["background_events"], before.event_accounting["background_events"] + moved.len());
+        assert_eq!(now.event_accounting["unmatched_events"] + moved.len(), before.event_accounting["unmatched_events"]);
+        assert!(now.pdu_sessions.iter().any(|session| session.opened_before_capture));
+        assert!(now.pdu_sessions.iter().any(|session| session.correlation_status == "SBI_ONLY"));
+        let (restored, reclassified) = discovery_as_of_2_67_67(now, &build(false));
+        assert_eq!(reclassified, moved.len());
+        assert_eq!(serde_json::to_string(&restored).unwrap(), serde_json::to_string(&before).unwrap());
+    }
 
     #[test]
     fn nas_child_inherits_exact_parent_context_without_time_correlation() {

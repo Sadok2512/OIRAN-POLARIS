@@ -18,6 +18,7 @@ use event_schema::{NormalizedEvent, ProbeStamp, Protocol, PseudonymKey};
 use oiran_decode::{decode_capture_streaming_with_sbi_carry, DecodeConfig, DecodeReport, SbiCarryContext};
 
 use crate::n3_aggregate::N3FlowAggregator;
+use crate::nrf_heartbeat::{NrfHeartbeatAggregator, NRF_HEARTBEAT_AGGREGATED};
 use crate::{sha256_hex_file, stamped_event_line, KeepaliveAggregator};
 
 /// Un segment à décoder par la sonde.
@@ -82,6 +83,7 @@ pub fn decode_segment_stamped(
 ) -> Result<(DecodeReport, SegmentCounts), String> {
     let mut keepalive = KeepaliveAggregator::default();
     let mut gtpu = N3FlowAggregator::default();
+    let mut nrf = NrfHeartbeatAggregator::default();
     let mut counts = SegmentCounts::default();
     let mut report = decode_capture_streaming_with_sbi_carry(segment.config, key, sbi_carry, |mut event: NormalizedEvent| {
         if let Some((name, rotation)) = segment.original_segment {
@@ -109,16 +111,35 @@ pub fn decode_segment_stamped(
         if segment.aggregate_gtpu && event.protocol == Protocol::Gtpu {
             return gtpu.observe(event);
         }
-        counts.individual_events += 1;
-        sink(stamped_event_line(&event, segment.stamp)?)
+        // 0.4.4 (Analyzer 2.67.67a) — battements NRF, par suite de contenu
+        // identique (`nrf_heartbeat`).
+        for event in nrf.observe(event) {
+            count_nrf_output(&event, &mut counts);
+            sink(stamped_event_line(&event, segment.stamp)?)?;
+        }
+        Ok(())
     })?;
     let gtpu_aggregates = if segment.aggregate_gtpu { gtpu.finish() } else { Vec::new() };
     for event in gtpu_aggregates.into_iter().chain(keepalive.finish()) {
         counts.aggregates += 1;
         sink(stamped_event_line(&event, segment.stamp)?)?;
     }
+    for event in nrf.finish() {
+        count_nrf_output(&event, &mut counts);
+        sink(stamped_event_line(&event, segment.stamp)?)?;
+    }
     report.events = counts.individual_events + counts.aggregates;
     Ok((report, counts))
+}
+
+/// Un représentant de battements NRF compte comme agrégat ; un event rendu
+/// tel quel par l'agrégateur, comme individuel.
+fn count_nrf_output(event: &NormalizedEvent, counts: &mut SegmentCounts) {
+    if event.message_name == NRF_HEARTBEAT_AGGREGATED {
+        counts.aggregates += 1;
+    } else {
+        counts.individual_events += 1;
+    }
 }
 
 /// Décode `segment` et remet chaque ligne JSONL tamponnée à `sink`.

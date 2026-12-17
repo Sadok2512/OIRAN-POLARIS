@@ -5,6 +5,7 @@
 //! d'anneau, carte des endpoints, empreinte d'un fichier.
 
 pub mod n3_aggregate;
+pub mod nrf_heartbeat;
 // 0.4.0 (lot P) — paquet versionné et signé.
 pub mod package;
 pub mod probe;
