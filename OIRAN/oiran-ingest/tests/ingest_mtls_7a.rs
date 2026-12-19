@@ -340,3 +340,50 @@ async fn ingest_status_follows_every_answer_r1_2() {
     let leftovers: Vec<String> = std::fs::read_dir(central.root.join("probe-a")).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.ends_with(".part")).collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+/// 0.4.0 (Analyzer 2.67.69, point i, cœur #16 7874168274) — battement par la
+/// liaison mTLS : `PUT /v1/probes/{id}/heartbeat` sans corps.
+async fn put_heartbeat(central: &Central, config: rustls::ClientConfig, probe_id: &str) -> Option<u16> {
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let tcp = tokio::net::TcpStream::connect(central.address).await.ok()?;
+    let mut tls = connector.connect(ServerName::try_from(CENTRAL_NAME).unwrap(), tcp).await.ok()?;
+    let head = format!("PUT /v1/probes/{probe_id}/heartbeat HTTP/1.1\r\nhost: {CENTRAL_NAME}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    tls.write_all(head.as_bytes()).await.ok()?;
+    tls.flush().await.ok()?;
+    Some(read_head(&mut tls).await?.0)
+}
+
+/// 0.4.0 — un battement accepté pose `last_heartbeat_ms` sans compter de
+/// segment ; une sonde qui se présente sous un autre identifiant est refusée
+/// (403) et le refus est noté (`kind` = `heartbeat`) sans battement ; un
+/// certificat d'une autre AC n'atteint pas la route (rien d'écrit).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_heartbeat_updates_the_probe_status_without_a_segment_2_67_69() {
+    let central = start_central("heartbeat").await;
+    let (certificate, key) = leaf(&central.ca, "probe-a", ExtendedKeyUsagePurpose::ClientAuth);
+    let config = || client_config(&central.ca, Some((&certificate, &key)));
+    let status = |probe: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(oiran_ingest::status_path(&central.root, probe)).unwrap()).unwrap()
+    };
+    assert_eq!(put_heartbeat(&central, config(), "probe-a").await, Some(200));
+    let first = status("probe-a");
+    let at = first["last_heartbeat_ms"].as_u64().expect("heartbeat recorded");
+    assert!(at > 0);
+    assert_eq!(first["segments_received"], 0);
+    assert!(first["last_segment"].is_null() && first["last_refusal"].is_null());
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(put_heartbeat(&central, config(), "probe-a").await, Some(200));
+    assert!(status("probe-a")["last_heartbeat_ms"].as_u64().unwrap() > at, "each heartbeat moves the mark");
+    // Sous un autre identifiant : refusé, noté, sans battement.
+    assert_eq!(put_heartbeat(&central, config(), "probe-b").await, Some(403));
+    let other = status("probe-b");
+    assert_eq!(other["last_refusal"]["status"], 403);
+    assert_eq!(other["last_refusal"]["code"], "PROBE_ID_NOT_CERTIFICATE");
+    assert_eq!(other["last_refusal"]["kind"], "heartbeat");
+    assert!(other["last_heartbeat_ms"].is_null());
+    // Certificat d'une autre AC : poignée refusée, rien d'écrit.
+    let stranger = authority("another CA");
+    let (foreign, foreign_key) = leaf(&stranger, "probe-c", ExtendedKeyUsagePurpose::ClientAuth);
+    assert_ne!(put_heartbeat(&central, client_config(&central.ca, Some((&foreign, &foreign_key))), "probe-c").await, Some(200));
+    assert!(!oiran_ingest::status_path(&central.root, "probe-c").exists());
+}

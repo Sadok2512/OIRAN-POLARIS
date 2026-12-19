@@ -238,3 +238,36 @@ async fn a_certificate_naming_another_probe_stops_the_sending_7b() {
     assert_eq!(read_ack(&bench.spool.join(PROBE)).unwrap(), None);
     assert_eq!(files_under(&bench.received), Vec::<String>::new());
 }
+
+/// 0.5.0 / 0.4.0 (Analyzer 2.67.69, point i, cœur #16 7874168274) — le
+/// battement de la vraie sonde (`send_heartbeat`) vers le vrai central mTLS :
+/// accusé et `last_heartbeat_ms` posé sans segment ; certificat qui nomme une
+/// autre sonde → refus durable et `last_refusal` (`kind` = `heartbeat`) ;
+/// certificat d'une autre AC → réessai, rien d'écrit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_probe_heartbeat_reaches_the_central_and_a_refusal_is_recorded_2_67_69() {
+    use oiran_probe::probe_send::{send_heartbeat, SendOutcome};
+    let bench = bench("heartbeat", 0).await;
+    let status = |probe: &str| -> Option<serde_json::Value> {
+        std::fs::read(oiran_ingest::status_path(&bench.received, probe)).ok().map(|bytes| serde_json::from_slice(&bytes).unwrap())
+    };
+    let beat = |central: Central, probe: &'static str| tokio::task::spawn_blocking(move || send_heartbeat(&central, probe));
+    let own = probe_identity(&bench, &bench.ca, PROBE);
+    assert_eq!(beat(central_for(&bench, bench.central, &own), PROBE).await.unwrap(), SendOutcome::Acknowledged(200));
+    let recorded = status(PROBE).expect("status written");
+    assert!(recorded["last_heartbeat_ms"].as_u64().is_some_and(|at| at > 0), "{recorded}");
+    assert_eq!(recorded["segments_received"], 0);
+    assert_eq!(files_under(&bench.received), Vec::<String>::new(), "no segment file");
+    // Certificat de probe-b présenté sous probe-c : refus durable, noté.
+    let other = probe_identity(&bench, &bench.ca, "probe-b");
+    let refused = beat(central_for(&bench, bench.central, &other), "probe-c").await.unwrap();
+    assert!(matches!(&refused, SendOutcome::Fatal(reason) if reason.contains("CENTRAL_HTTP_403")), "{refused:?}");
+    let noted = status("probe-c").expect("refusal recorded");
+    assert_eq!((noted["last_refusal"]["status"].as_u64(), noted["last_refusal"]["kind"].as_str()), (Some(403), Some("heartbeat")));
+    assert!(noted["last_heartbeat_ms"].is_null());
+    // Autre AC : la poignée échoue, réessai au prochain battement, rien d'écrit.
+    let foreign = authority("foreign CA");
+    let stranger = probe_identity(&bench, &foreign, "probe-d");
+    assert!(matches!(beat(central_for(&bench, bench.central, &stranger), "probe-d").await.unwrap(), SendOutcome::Retry(_)));
+    assert!(status("probe-d").is_none());
+}

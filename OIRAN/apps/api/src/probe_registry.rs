@@ -74,6 +74,23 @@ pub struct ProbeRegistry {
     document: RwLock<RegistryDocument>,
 }
 
+/// 2.67.69 (point f, cœur #16 7864874324) — corps de `PATCH /probes/{id}` :
+/// les interfaces seulement (tout autre champ est refusé).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InterfacesPatch {
+    pub interfaces: Vec<RegisteredInterface>,
+}
+
+/// 2.67.69 — refus de `ProbeRegistry::update_interfaces`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpdateError {
+    NotFound,
+    Local,
+    Invalid,
+    Storage,
+}
+
 /// 2.67.61 — refus de `ProbeRegistry::remove`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RemoveError {
@@ -163,6 +180,36 @@ impl ProbeRegistry {
         Ok(record)
     }
 
+    /// 2.67.69 (point f) — remplace les interfaces (rôle, filtre) d'une sonde
+    /// distribuée, avec la même validation qu'à la création ; rien d'autre ne
+    /// change. La sonde locale garde les interfaces de sa machine.
+    pub fn update_interfaces(&self, probe_id: &str, interfaces: Vec<RegisteredInterface>) -> Result<ProbeRecord, UpdateError> {
+        if probe_id == self.local_id {
+            return Err(UpdateError::Local);
+        }
+        let mut document = self.document.write().map_err(|_| UpdateError::Storage)?;
+        let Some(position) = document.probes.iter().position(|probe| probe.probe_id == probe_id) else {
+            return Err(UpdateError::NotFound);
+        };
+        let mut next = document.clone();
+        let record = &mut next.probes[position];
+        record.interfaces = interfaces;
+        validate_input(&ProbeInput {
+            probe_id: record.probe_id.clone(),
+            probe_type: record.probe_type.clone(),
+            name: record.name.clone(),
+            host: record.host.clone(),
+            mgmt_ip: record.mgmt_ip.clone(),
+            site: record.site.clone(),
+            interfaces: record.interfaces.clone(),
+        })
+        .map_err(|_| UpdateError::Invalid)?;
+        let record = record.clone();
+        write_atomic(&self.path, &next).map_err(|_| UpdateError::Storage)?;
+        *document = next;
+        Ok(record)
+    }
+
     pub fn create(&self, input: ProbeInput) -> Result<ProbeRecord, CreateError> {
         validate_input(&input).map_err(|_| CreateError::Invalid)?;
         let mut document = self.document.write().map_err(|_| CreateError::Storage)?;
@@ -227,7 +274,8 @@ pub fn validate_input(input: &ProbeInput) -> Result<(), String> {
         {
             return Err("interface is invalid".into());
         }
-        if !matches!(interface.role.as_str(), "N2" | "N3" | "N4" | "S1" | "N6") {
+        // 2.67.69 (point f) — SBI admis ; NAS reste porté par N2 (pas de N1).
+        if !matches!(interface.role.as_str(), "N2" | "N3" | "N4" | "S1" | "N6" | "SBI") {
             return Err("interface role is invalid".into());
         }
         if interface.bpf_filter.trim().is_empty()

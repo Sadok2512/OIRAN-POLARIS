@@ -14,6 +14,8 @@
 //!   rien réécrire ; la même clé avec une autre somme renvoie 409.
 //! * Stockage par sonde : `<racine>/<probe_id>/<run>/seg-XXXXXXXX.jsonl` +
 //!   `.sha256`. L'ingestion dans les jeux de l'Analyzer n'est pas dans 7a.
+//! * 0.4.0 (Analyzer 2.67.69, point i) — `PUT /v1/probes/{probe_id}/heartbeat`
+//!   (battement, sans corps) : `last_heartbeat_ms` dans `status.json`.
 
 pub mod enroll;
 
@@ -71,6 +73,33 @@ fn now_ms() -> u64 {
 }
 
 async fn record_status(state: &IngestState, probe_id: &str, run: &str, seq: u64, status: StatusCode, code: Option<String>) {
+    update_status(state, probe_id, |value, at| {
+        if status == StatusCode::CREATED {
+            let received = value["segments_received"].as_u64().unwrap_or(0) + 1;
+            value["segments_received"] = received.into();
+            value["last_segment"] = serde_json::json!({"run": run, "seq": seq, "received_at_ms": at});
+        } else if !status.is_success() {
+            value["last_refusal"] = serde_json::json!({"status": status.as_u16(), "code": code, "at_ms": at, "run": run, "seq": seq});
+        }
+    })
+    .await;
+}
+
+/// 0.4.0 (Analyzer 2.67.69, point i, cœur #16 7874168274) — battement : seul
+/// `last_heartbeat_ms` change (aucun segment, aucun compte) ; un refus devient
+/// `last_refusal` avec `"kind": "heartbeat"`.
+async fn record_heartbeat(state: &IngestState, probe_id: &str, status: StatusCode, code: Option<&str>) {
+    update_status(state, probe_id, |value, at| {
+        if status.is_success() {
+            value["last_heartbeat_ms"] = at.into();
+        } else {
+            value["last_refusal"] = serde_json::json!({"status": status.as_u16(), "code": code, "at_ms": at, "kind": "heartbeat"});
+        }
+    })
+    .await;
+}
+
+async fn update_status(state: &IngestState, probe_id: &str, change: impl FnOnce(&mut serde_json::Value, u64)) {
     let _guard = state.status.lock().await;
     let path = status_path(&state.config.root, probe_id);
     let mut value: serde_json::Value = std::fs::read(&path)
@@ -80,13 +109,7 @@ async fn record_status(state: &IngestState, probe_id: &str, run: &str, seq: u64,
         .unwrap_or_else(|| serde_json::json!({"probe_id": probe_id, "segments_received": 0}));
     let at = now_ms();
     value["last_contact_ms"] = at.into();
-    if status == StatusCode::CREATED {
-        let received = value["segments_received"].as_u64().unwrap_or(0) + 1;
-        value["segments_received"] = received.into();
-        value["last_segment"] = serde_json::json!({"run": run, "seq": seq, "received_at_ms": at});
-    } else if !status.is_success() {
-        value["last_refusal"] = serde_json::json!({"status": status.as_u16(), "code": code, "at_ms": at, "run": run, "seq": seq});
-    }
+    change(&mut value, at);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -125,6 +148,22 @@ fn reply(status: StatusCode, body: serde_json::Value) -> Response {
 
 fn refuse(status: StatusCode, code: &str) -> Response {
     reply(status, serde_json::json!({ "status": "refused", "code": code }))
+}
+
+/// 0.4.0 (point i) — `PUT /v1/probes/{probe_id}/heartbeat`, sans corps, par
+/// la même liaison mTLS que les segments : le `probe_id` doit être celui du
+/// certificat. 200 et `last_heartbeat_ms` ; 403 noté comme dernier refus ; un
+/// identifiant invalide (400) n'écrit rien.
+async fn receive_heartbeat(State(state): State<IngestState>, Extension(peer): Extension<PeerCertificate>, UrlPath(probe_id): UrlPath<String>) -> Response {
+    if !valid_probe_id(&probe_id) {
+        return refuse(StatusCode::BAD_REQUEST, "INVALID_PROBE_ID");
+    }
+    if !certificate_names_probe(&peer.0, &probe_id) {
+        record_heartbeat(&state, &probe_id, StatusCode::FORBIDDEN, Some("PROBE_ID_NOT_CERTIFICATE")).await;
+        return refuse(StatusCode::FORBIDDEN, "PROBE_ID_NOT_CERTIFICATE");
+    }
+    record_heartbeat(&state, &probe_id, StatusCode::OK, None).await;
+    reply(StatusCode::OK, serde_json::json!({"status": "heartbeat", "probe_id": probe_id}))
 }
 
 pub fn segment_path(root: &Path, probe_id: &str, run: &str, seq: u64) -> PathBuf {
@@ -302,6 +341,7 @@ pub fn router(config: IngestConfig) -> Router {
     };
     Router::new()
         .route("/v1/probes/:probe_id/segments/:run/:seq", put(receive_segment))
+        .route("/v1/probes/:probe_id/heartbeat", put(receive_heartbeat))
         .with_state(state)
 }
 

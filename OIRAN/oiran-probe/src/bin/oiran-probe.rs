@@ -6,6 +6,9 @@
 //! `oiran-probe --source DIR --spool DIR --probe-id ID --key FICHIER
 //!  [--max-segment-bytes N] [--once] [--check]`
 //! `oiran-probe redate FICHIER...` (0.4.5) : redatation d'un anneau de test.
+//! 0.5.0 (Analyzer 2.67.69) — `--heartbeat-seconds N` /
+//! `OIRAN_PROBE_HEARTBEAT_SECONDS` (5 à 3 600, 30 par défaut) : battement vers
+//! le central quand `OIRAN_PROBE_CENTRAL` est posé.
 //!
 //! 0.9.15 (Analyzer 2.67.32, lot 6b) — chaque option a sa variable
 //! d'environnement (`OIRAN_PROBE_SOURCE`, `OIRAN_PROBE_SPOOL`,
@@ -24,7 +27,7 @@ use std::process::ExitCode;
 
 use event_schema::PseudonymKey;
 use oiran_probe::probe::{ring_files, ProbeDecoder};
-use oiran_probe::probe_send::{client_tls_config, drain_once, Backoff, Central};
+use oiran_probe::probe_send::{client_tls_config, drain_once, send_heartbeat, Backoff, Central, SendOutcome};
 use oiran_probe::probe_spool::{disk_safety_gate, retention_gate, ProbeSpool, DEFAULT_SPOOL_MAX_BYTES};
 
 struct Arguments {
@@ -37,6 +40,8 @@ struct Arguments {
     spool_max_bytes: Option<u64>,
     once: bool,
     check: bool,
+    /// 0.5.0 (Analyzer 2.67.69, point i) — période du battement vers le central.
+    heartbeat: std::time::Duration,
     /// 2.67.35 (lot 7b) — envoi au central, optionnel : sans
     /// `OIRAN_PROBE_CENTRAL`, la sonde garde son spool local (6a/6b).
     central: Option<CentralSettings>,
@@ -75,6 +80,7 @@ fn parse() -> Result<Arguments, String> {
         }),
         None => None,
     };
+    let mut heartbeat_text = env("OIRAN_PROBE_HEARTBEAT_SECONDS");
     let (mut once, mut check) = (false, false);
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -85,6 +91,7 @@ fn parse() -> Result<Arguments, String> {
             "--probe-id" => probe_id = Some(value()?),
             "--key" => key = Some(PathBuf::from(value()?)),
             "--max-segment-bytes" => max_segment_bytes = value()?.parse().map_err(|_| "--max-segment-bytes: integer")?,
+            "--heartbeat-seconds" => heartbeat_text = Some(value()?),
             "--once" => once = true,
             "--check" => check = true,
             other => return Err(format!("unknown argument {other}")),
@@ -100,6 +107,7 @@ fn parse() -> Result<Arguments, String> {
         once,
         check,
         central,
+        heartbeat: oiran_probe::probe_send::heartbeat_period(heartbeat_text.as_deref())?,
     })
 }
 
@@ -231,6 +239,28 @@ fn spawn_sender(central: Central, spool: PathBuf, probe_id: String, stop: std::s
     })
 }
 
+/// 0.5.0 (Analyzer 2.67.69, point i, cœur #16 7874168274) — fil de battement :
+/// un `PUT …/heartbeat` par période, sans charge de capture, tant que la sonde
+/// tourne. Journal au changement d'état seulement (premier accusé, échec,
+/// refus), jamais d'adresse.
+fn spawn_heartbeat(central: Central, probe_id: String, period: std::time::Duration, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut last: Option<&'static str> = None;
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let (state, reason) = match send_heartbeat(&central, &probe_id) {
+                SendOutcome::Acknowledged(_) => ("PROBE_HEARTBEAT_ACKNOWLEDGED", None),
+                SendOutcome::Retry(reason) => ("PROBE_HEARTBEAT_RETRY", Some(reason)),
+                SendOutcome::Fatal(reason) => ("PROBE_HEARTBEAT_REFUSED", Some(reason)),
+            };
+            if last != Some(state) {
+                eprintln!("{}", serde_json::json!({"event": state, "reason": reason, "period_seconds": period.as_secs()}));
+                last = Some(state);
+            }
+            sleep_unless(&stop, period);
+        }
+    })
+}
+
 struct DrainFailure;
 
 impl DrainFailure {
@@ -345,7 +375,11 @@ fn main() -> ExitCode {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let capture_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sender = match arguments.central.as_ref().map(central) {
-        Some(Ok(central)) => Some(spawn_sender(central, arguments.spool.clone(), arguments.probe_id.clone(), stop.clone(), capture_done.clone())),
+        Some(Ok(central)) => {
+            // 0.5.0 (point i) — battement, même liaison mTLS, fil à part.
+            let _heartbeat = spawn_heartbeat(central.clone(), arguments.probe_id.clone(), arguments.heartbeat, stop.clone());
+            Some(spawn_sender(central, arguments.spool.clone(), arguments.probe_id.clone(), stop.clone(), capture_done.clone()))
+        }
         Some(Err(error)) => {
             eprintln!("oiran-probe: central: {error}");
             return ExitCode::FAILURE;

@@ -71,7 +71,7 @@ use live_probe::{
     CaptureState, ContinuousImportConfig, DEFAULT_CALLFLOW_PAGE_EVENTS, DEFAULT_CONTINUOUS_MAX_SEGMENT_BYTES,
     MAX_CALLFLOW_PAGE_EVENTS,
 };
-use probe_registry::{CreateError as ProbeCreateError, ProbeInput, ProbeRecord, ProbeRegistry, RemoveError as ProbeRemoveError};
+use probe_registry::{CreateError as ProbeCreateError, InterfacesPatch, ProbeInput, ProbeRecord, ProbeRegistry, RemoveError as ProbeRemoveError, UpdateError as ProbeUpdateError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -1523,7 +1523,7 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
         .route("/probes", get(probes).post(create_probe))
         .route("/dashboards", get(dashboards_list).post(dashboards_create))
         .route("/dashboards/:id", get(dashboards_get).put(dashboards_update).delete(dashboards_delete))
-        .route("/probes/:id", get(probe).delete(delete_probe))
+        .route("/probes/:id", get(probe).delete(delete_probe).patch(patch_probe_interfaces))
         .route("/probes/:id/interfaces", get(probe_interfaces))
         .route("/probes/:id/enroll", post(enroll_probe_route))
         .route("/probes/:id/enroll/bundle", get(probe_enroll_bundle))
@@ -3716,13 +3716,22 @@ fn probe_online_status(state: &AppState, record: &ProbeRecord) -> (bool, Option<
     let measured = local
         .then(|| measured_local_heartbeat_epoch_s(state))
         .flatten();
-    let last_heartbeat_epoch_s = record.last_heartbeat_epoch_s.max(measured);
+    // 2.67.69 (point i, cœur #16 7874168274) — sonde distante : battement et
+    // segments reçus par `oiran-ingest` (`remote_liveness`).
+    let remote = (!local)
+        .then(|| read_ingest_status(state, &record.probe_id))
+        .flatten()
+        .map(|status| remote_liveness(&status, epoch_ms_now()));
+    let last_heartbeat_epoch_s = record
+        .last_heartbeat_epoch_s
+        .max(measured)
+        .max(remote.and_then(|(_, _, _, heartbeat_ms)| heartbeat_ms).map(|ms| ms / 1_000));
     let online = probe_is_reachable(
         local,
         active_capture,
         last_heartbeat_epoch_s,
         epoch_seconds(),
-    );
+    ) || remote.is_some_and(|(_, _, online, _)| online);
     (online, last_heartbeat_epoch_s)
 }
 
@@ -3743,6 +3752,7 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         .unwrap_or_default();
     // 2.45.0 — la porte est dans `probe_online_status`, partagée avec `/metrics`.
     let (online, last_heartbeat_epoch_s) = probe_online_status(state, record);
+    let ingest = ingest_status(state, &record.probe_id, epoch_ms_now());
     let lifecycle = if last_heartbeat_epoch_s.is_none() && !online {
         "PENDING"
     } else if online {
@@ -3754,7 +3764,8 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         "probe_id":record.probe_id,"name":record.name,"host":record.host,"mgmt_ip":record.mgmt_ip,"site":record.site,
         "probe_type":record.probe_type,"version":PLATFORM_VERSION,"health":lifecycle,"online":online,
         "api_state":if online {"API_CONNECTED"} else {"API_DISCONNECTED"},"probe_state":format!("PROBE_{lifecycle}"),
-        "connected_interfaces":discovered.iter().filter(|item|item.available).map(|item|item.interface.clone()).collect::<Vec<_>>(),
+        // 2.67.69 (point f) — sonde distribuée : les rôles de son registre.
+        "connected_interfaces":if local {discovered.iter().filter(|item|item.available).map(|item|item.interface.clone()).collect::<Vec<_>>()} else {record.interfaces.iter().map(|item|item.role.clone()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>()},
         "capture_state":active.map(|job|format!("{:?}",job.state).to_ascii_uppercase()).unwrap_or_else(||"IDLE".into()),"last_heartbeat_epoch_s":last_heartbeat_epoch_s,
         "packet_rate_pps":active.map(|job|job.metrics.packets_per_second),"decode_rate_eps":active.map(|job|job.metrics.decode_events_per_second),"packet_drops":active.and_then(|job|job.metrics.packet_drops),
         "cpu_usage_percent":Value::Null,"memory_usage_bytes":Value::Null,"disk_usage_percent":Value::Null,
@@ -3762,7 +3773,11 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         "capture_control_available":local && state.inner.capture_manager.execution_enabled(),
         "live_sessions_available":local && state.inner.capture_manager.datasets().iter().any(|dataset|!dataset.session_ids.is_empty()),
         // 2.67.59 (R1 point 2) — réception par `oiran-ingest` (sonde distante).
-        "ingest":ingest_status(state, &record.probe_id, epoch_ms_now()),
+        "ingest":ingest,
+        // 2.67.69 (point i) — état et raison de la sonde distante
+        // (`ONLINE`, `ONLINE_IDLE`, `OFFLINE`, `NEVER_RECEIVED`) ; `null` en local.
+        "online_state":if local {Value::Null} else {ingest["state"].clone()},
+        "online_reason":if local {Value::Null} else {ingest["reason"].clone()},
         // 2.67.60 (R1 point 3) — ses sessions de bout en bout.
         "e2e_sessions_url":format!("/api/v1/e2e-sessions?probe_id={}", record.probe_id)
     })
@@ -4410,6 +4425,28 @@ async fn create_probe(
     }
 }
 
+/// 2.67.69 (point f, cœur #16 7864874324) — `PATCH /probes/{id}` (Operator
+/// + CSRF), corps `{"interfaces": [...]}` seulement : remplace les interfaces
+/// d'une sonde distribuée (rôles N2, N3, N4, S1, N6, SBI). 404 inconnue, 409
+/// locale, 422 invalide (ou champ autre que `interfaces`).
+async fn patch_probe_interfaces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(patch): Json<InterfacesPatch>,
+) -> Response {
+    if let Err(response) = require_operator_csrf(&state, &headers) {
+        return response;
+    }
+    match state.inner.probe_registry.update_interfaces(&id, patch.interfaces) {
+        Ok(record) => ok(probe_value(&state, &record)).into_response(),
+        Err(ProbeUpdateError::NotFound) => api_error(StatusCode::NOT_FOUND, "PROBE_NOT_FOUND", "unknown probe id"),
+        Err(ProbeUpdateError::Local) => api_error(StatusCode::CONFLICT, "PROBE_IS_LOCAL", "the local probe keeps the interfaces of its host"),
+        Err(ProbeUpdateError::Invalid) => api_error(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_PROBE_INTERFACES", "interfaces failed validation"),
+        Err(ProbeUpdateError::Storage) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "PROBE_REGISTRY_WRITE_FAILED", "probe registry could not be updated"),
+    }
+}
+
 /// 2.67.61 (cœur OIRAN-POLARIS #14 7674692034) — `DELETE /probes/{id}`
 /// (Operator + CSRF) : refusé (409 `PROBE_ONLINE`) tant que la sonde est
 /// `ONLINE` côté réception, et pour la sonde locale (409 `PROBE_IS_LOCAL`).
@@ -4431,7 +4468,7 @@ async fn delete_probe(
         return api_error(StatusCode::CONFLICT, "PROBE_IS_LOCAL", "the local probe cannot be removed");
     }
     if ingest_status(&state, &id, epoch_ms_now())["online"] == Value::Bool(true) {
-        return api_error(StatusCode::CONFLICT, "PROBE_ONLINE", "the probe sent a segment less than 2 minutes ago");
+        return api_error(StatusCode::CONFLICT, "PROBE_ONLINE", "the probe sent a segment less than 2 minutes ago or a heartbeat less than 90 seconds ago");
     }
     // Le registre d'abord, sous la porte des imports : un balayage ne peut
     // pas redémarrer l'import entre l'arrêt et le retrait.
@@ -4574,37 +4611,68 @@ fn spawn_remote_probe_scan(state: &AppState, period: std::time::Duration) {
 /// Sans segment depuis ce délai, la sonde est hors ligne (cœur 7661201386).
 const INGEST_OFFLINE_AFTER_MS: u64 = 120_000;
 
+/// 2.67.69 (point i, cœur #16 7874168274) — un battement de `oiran-ingest`
+/// 0.4.0 plus récent que ce délai tient la sonde distante en ligne.
+const REMOTE_HEARTBEAT_ONLINE_MS: u64 = 90_000;
+
+/// 2.67.69 (point i) — liveness d'une sonde distante, lue dans le
+/// `status.json` de l'ingest : (état, raison, en ligne, dernier battement en
+/// ms). Segment depuis moins de 2 min → `ONLINE` ; sinon battement depuis
+/// moins de 90 s → `ONLINE_IDLE` ; sinon `OFFLINE` (ou `NEVER_RECEIVED` sans
+/// segment ni battement). Aucune décision par un autre signal.
+fn remote_liveness(status: &Value, now_ms: u64) -> (&'static str, &'static str, bool, Option<u64>) {
+    let last_segment_ms = status["last_segment"]["received_at_ms"].as_u64();
+    let last_heartbeat_ms = status["last_heartbeat_ms"].as_u64();
+    let fresh = |at: Option<u64>, window: u64| at.is_some_and(|at| now_ms.saturating_sub(at) <= window);
+    let segment_recent = fresh(last_segment_ms, INGEST_OFFLINE_AFTER_MS);
+    let heartbeat_recent = fresh(last_heartbeat_ms, REMOTE_HEARTBEAT_ONLINE_MS);
+    let (state, reason) = match (segment_recent, heartbeat_recent, last_segment_ms.is_some() || last_heartbeat_ms.is_some()) {
+        (true, true, _) => ("ONLINE", "HEARTBEAT_AND_RECENT_SEGMENT"),
+        (true, false, _) => ("ONLINE", "RECENT_SEGMENT_WITHOUT_HEARTBEAT"),
+        (false, true, _) => ("ONLINE_IDLE", "HEARTBEAT_WITHOUT_RECENT_SEGMENT"),
+        (false, false, false) => ("NEVER_RECEIVED", "NO_HEARTBEAT_NO_SEGMENT"),
+        (false, false, true) if last_heartbeat_ms.is_some() => ("OFFLINE", "HEARTBEAT_LOST"),
+        (false, false, true) => ("OFFLINE", "SEGMENT_EXPIRED_WITHOUT_HEARTBEAT"),
+    };
+    (state, reason, segment_recent || heartbeat_recent, last_heartbeat_ms)
+}
+
+fn read_ingest_status(state: &AppState, probe_id: &str) -> Option<Value> {
+    let root = state.inner.ingest_root.as_ref()?;
+    if !oiran_ingest::valid_probe_id(probe_id) {
+        return None;
+    }
+    Some(
+        fs::read(oiran_ingest::status_path(root, probe_id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .filter(Value::is_object)
+            .unwrap_or(Value::Null),
+    )
+}
+
 /// 2.67.59 (R1 point 2, cœur OIRAN-POLARIS #14 7661201386) — état de
 /// réception d'une sonde, lu dans `<OIRAN_INGEST_ROOT>/<probe_id>/status.json`
 /// (écrit par `oiran-ingest` 0.3.0) : segments reçus, dernier segment (heure,
 /// `run`, `seq`), dernier refus (code HTTP, code, heure), et
 /// `ONLINE` / `OFFLINE` (aucun segment depuis 2 min) / `NEVER_RECEIVED`.
 fn ingest_status(state: &AppState, probe_id: &str, now_ms: u64) -> Value {
-    let Some(root) = &state.inner.ingest_root else {
+    // Sans racine de réception ou avec un identifiant invalide : `null`.
+    let Some(status) = read_ingest_status(state, probe_id) else {
         return Value::Null;
     };
-    if !oiran_ingest::valid_probe_id(probe_id) {
-        return Value::Null;
-    }
-    let status: Value = fs::read(oiran_ingest::status_path(root, probe_id))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(Value::is_object)
-        .unwrap_or(Value::Null);
-    let last_segment_ms = status["last_segment"]["received_at_ms"].as_u64();
-    let online = last_segment_ms.is_some_and(|at| now_ms.saturating_sub(at) <= INGEST_OFFLINE_AFTER_MS);
-    let label = match (last_segment_ms, online) {
-        (None, _) => "NEVER_RECEIVED",
-        (Some(_), true) => "ONLINE",
-        (Some(_), false) => "OFFLINE",
-    };
+    // 2.67.69 (point i) — battement de l'ingest 0.4.0 : `ONLINE_IDLE`.
+    let (label, reason, online, last_heartbeat_ms) = remote_liveness(&status, now_ms);
     // 2.67.61 — import distant de la sonde (jeu de l'Analyzer).
     let import = state.inner.remote_imports.lock().ok().and_then(|imports| imports.get(probe_id).cloned()).unwrap_or_default();
     let job = import.capture_id.as_deref().and_then(|capture_id| state.inner.capture_manager.get(capture_id));
     let import_state = remote_import_state(&import, job.map(|job| job.state));
     json!({
         "state": label,
+        "reason": reason,
         "online": online,
+        "last_heartbeat_ms": last_heartbeat_ms,
+        "heartbeat_online_window_seconds": REMOTE_HEARTBEAT_ONLINE_MS / 1000,
         "import": {"state": import_state, "capture_id": import.capture_id, "refusal": import.refusal},
         "offline_after_seconds": INGEST_OFFLINE_AFTER_MS / 1000,
         "segments_received": status["segments_received"].as_u64().unwrap_or(0),
@@ -4805,6 +4873,8 @@ fn protocol_for_role(role: &str) -> &'static str {
         "N4" => "PFCP / UDP",
         "S1" => "S1AP / SCTP",
         "N6" => "IP",
+        // 2.67.69 (point f) — rôle SBI admis au registre.
+        "SBI" => "HTTP/2 SBI / TCP",
         _ => "UNKNOWN",
     }
 }
@@ -26019,6 +26089,112 @@ mod tests {
         let plain = operator_state();
         let listed = json_body(router(plain, None).oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
         assert!(listed["data"][0]["ingest"].is_null());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 2.67.69 (point f, cœur #16 7864874324) — topologie d'une sonde
+    /// distribuée : `connected_interfaces` porte les rôles de son registre ;
+    /// `PATCH /probes/{id}` remplace ses interfaces (SBI admis, N1 refusé), et
+    /// rien d'autre : un autre champ est refusé, la sonde locale aussi, sans
+    /// CSRF aussi.
+    #[tokio::test]
+    async fn a_distributed_probe_serves_its_registry_roles_and_patches_only_interfaces_2_67_69() {
+        let (state, base, _) = enroll_state_2_67_59("topology-2-67-69");
+        let app = || router(state.clone(), None);
+        assert_eq!(app().oneshot(create_probe_request(probe_payload("probe-topo"))).await.unwrap().status(), StatusCode::CREATED);
+        let roles = |listed: &Value| listed["data"].as_array().unwrap().iter().find(|entry| entry["probe_id"] == "probe-topo").unwrap()["connected_interfaces"].clone();
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        assert_eq!(roles(&listed), json!(["N2"]));
+        let patch = |id: &str, body: Value, csrf: bool| {
+            let mut request = Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/probes/{id}"))
+                .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                .header(header::CONTENT_TYPE, "application/json");
+            if csrf {
+                request = request.header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"));
+            }
+            request.body(Body::from(body.to_string())).unwrap()
+        };
+        let interfaces = json!({"interfaces": [
+            {"interface": "ring-n2", "role": "N2", "bpf_filter": "sctp port 38412"},
+            {"interface": "ring-sbi", "role": "SBI", "bpf_filter": "tcp port 7777"},
+        ]});
+        assert_eq!(app().oneshot(patch("probe-topo", interfaces.clone(), false)).await.unwrap().status(), StatusCode::FORBIDDEN);
+        let patched = app().oneshot(patch("probe-topo", interfaces.clone(), true)).await.unwrap();
+        assert_eq!(patched.status(), StatusCode::OK);
+        assert_eq!(json_body(patched).await["data"]["connected_interfaces"], json!(["N2", "SBI"]));
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        assert_eq!(roles(&listed), json!(["N2", "SBI"]));
+        let detail = json_body(app().oneshot(operator_get("/api/v1/probes/probe-topo")).await.unwrap()).await;
+        assert_eq!((detail["data"]["name"].as_str(), detail["data"]["site"].as_str()), (Some("Lab probe"), Some("lab-a")), "nothing else changes");
+        // N1 refusé (NAS reste porté par N2).
+        let n1 = json!({"interfaces": [{"interface": "ring-n1", "role": "N1", "bpf_filter": "sctp"}]});
+        assert_eq!(app().oneshot(patch("probe-topo", n1, true)).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // Un autre champ que `interfaces` : refusé, rien ne change.
+        let other = json!({"interfaces": interfaces["interfaces"].clone(), "name": "renamed"});
+        assert!(app().oneshot(patch("probe-topo", other, true)).await.unwrap().status().is_client_error());
+        let detail = json_body(app().oneshot(operator_get("/api/v1/probes/probe-topo")).await.unwrap()).await;
+        assert_eq!(detail["data"]["name"], "Lab probe");
+        // Inconnue : 404 ; locale : 409.
+        assert_eq!(app().oneshot(patch("probe-absent", interfaces.clone(), true)).await.unwrap().status(), StatusCode::NOT_FOUND);
+        let local = state.inner.capture_manager.probe_identity().local_id().to_owned();
+        assert_eq!(app().oneshot(patch(&local, interfaces, true)).await.unwrap().status(), StatusCode::CONFLICT);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 2.67.69 (point i, cœur #16 7874168274) — battement de sonde distante
+    /// (`last_heartbeat_ms` écrit par `oiran-ingest` 0.4.0) : sonde
+    /// silencieuse (battement récent, aucun segment récent) → `ONLINE_IDLE`,
+    /// en ligne ; sonde arrêtée (battement de plus de 90 s) → `OFFLINE`
+    /// `HEARTBEAT_LOST` ; battement et segment récents → `ONLINE` ; refus de
+    /// certificat → `last_refusal` servi ; chaque état avec sa raison, au
+    /// niveau `ingest` et au niveau de la sonde.
+    #[tokio::test]
+    async fn a_remote_heartbeat_gives_online_idle_and_offline_with_reasons_2_67_69() {
+        let (state, base, _) = enroll_state_2_67_59("heartbeat-2-67-69");
+        let app = || router(state.clone(), None);
+        for probe in ["probe-hb-idle", "probe-hb-lost", "probe-hb-on", "probe-hb-refused"] {
+            assert_eq!(app().oneshot(create_probe_request(probe_payload(probe))).await.unwrap().status(), StatusCode::CREATED);
+        }
+        let received = base.join("received");
+        let now = epoch_ms_now();
+        let write = |probe: &str, status: Value| {
+            let path = oiran_ingest::status_path(&received, probe);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, status.to_string()).unwrap();
+        };
+        let old_segment = json!({"run": "run1", "seq": 3, "received_at_ms": now - 600_000});
+        write("probe-hb-idle", json!({"probe_id": "probe-hb-idle", "segments_received": 3, "last_segment": old_segment, "last_heartbeat_ms": now - 30_000}));
+        write("probe-hb-lost", json!({"probe_id": "probe-hb-lost", "segments_received": 3, "last_segment": old_segment, "last_heartbeat_ms": now - 91_000}));
+        write("probe-hb-on", json!({"probe_id": "probe-hb-on", "segments_received": 4, "last_segment": {"run": "run1", "seq": 4, "received_at_ms": now - 10_000}, "last_heartbeat_ms": now - 10_000}));
+        write("probe-hb-refused", json!({"probe_id": "probe-hb-refused", "segments_received": 0, "last_refusal": {"status": 403, "code": "PROBE_ID_NOT_CERTIFICATE", "at_ms": now - 5_000, "kind": "heartbeat"}}));
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        let probe = |id: &str| listed["data"].as_array().unwrap().iter().find(|entry| entry["probe_id"] == id).unwrap().clone();
+        let view = |id: &str| {
+            let entry = probe(id);
+            (entry["ingest"]["state"].as_str().map(str::to_owned), entry["ingest"]["reason"].as_str().map(str::to_owned), entry["ingest"]["online"].as_bool(), entry["online"].as_bool(), entry["online_state"].as_str().map(str::to_owned), entry["online_reason"].as_str().map(str::to_owned))
+        };
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(view("probe-hb-idle"), (some("ONLINE_IDLE"), some("HEARTBEAT_WITHOUT_RECENT_SEGMENT"), Some(true), Some(true), some("ONLINE_IDLE"), some("HEARTBEAT_WITHOUT_RECENT_SEGMENT")));
+        assert_eq!(probe("probe-hb-idle")["health"], "ONLINE");
+        assert_eq!(probe("probe-hb-idle")["last_heartbeat_epoch_s"], json!((now - 30_000) / 1_000));
+        assert_eq!(view("probe-hb-lost"), (some("OFFLINE"), some("HEARTBEAT_LOST"), Some(false), Some(false), some("OFFLINE"), some("HEARTBEAT_LOST")));
+        assert_eq!(view("probe-hb-on"), (some("ONLINE"), some("HEARTBEAT_AND_RECENT_SEGMENT"), Some(true), Some(true), some("ONLINE"), some("HEARTBEAT_AND_RECENT_SEGMENT")));
+        assert_eq!(view("probe-hb-refused"), (some("NEVER_RECEIVED"), some("NO_HEARTBEAT_NO_SEGMENT"), Some(false), Some(false), some("NEVER_RECEIVED"), some("NO_HEARTBEAT_NO_SEGMENT")));
+        assert_eq!(probe("probe-hb-refused")["ingest"]["last_refusal"]["code"], "PROBE_ID_NOT_CERTIFICATE");
+        assert_eq!(probe("probe-hb-refused")["ingest"]["last_refusal"]["kind"], "heartbeat");
+        assert_eq!(probe("probe-hb-idle")["ingest"]["heartbeat_online_window_seconds"], 90);
+        // Une sonde silencieuse mais vivante ne se retire pas (409).
+        let delete = Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/probes/probe-hb-idle")
+            .header(header::AUTHORIZATION, "Bearer test-operator-token")
+            .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"))
+            .body(Body::empty())
+            .unwrap();
+        let refused = app().oneshot(delete).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
         let _ = fs::remove_dir_all(&base);
     }
 
