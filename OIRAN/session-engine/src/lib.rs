@@ -3148,11 +3148,16 @@ pub fn parse_event_for_keys(line: &str) -> Result<EventRecord, String> {
     #[derive(Deserialize)]
     struct KeyFields {
         event_id: String,
+        /// 0.5.72 (Analyzer 2.67.69, point h) — ordre dans le paquet et
+        /// nature d'ouverture / fermeture, lus par le moteur e2e.
+        #[serde(default)]
+        stable_event_key: String,
+        #[serde(default)]
+        parent_event_id: Option<String>,
         capture_id: String,
         capture_point_id: String,
         interface: String,
         protocol: String,
-        #[allow(dead_code)]
         message_name: String,
         #[allow(dead_code)]
         direction: String,
@@ -3187,8 +3192,8 @@ pub fn parse_event_for_keys(line: &str) -> Result<EventRecord, String> {
         .collect();
     Ok(EventRecord {
         event_id: fields.event_id,
-        stable_event_key: String::new(),
-        parent_event_id: None,
+        stable_event_key: fields.stable_event_key,
+        parent_event_id: fields.parent_event_id,
         capture_id: fields.capture_id,
         capture_point_id: fields.capture_point_id,
         timestamp: String::new(),
@@ -3196,7 +3201,7 @@ pub fn parse_event_for_keys(line: &str) -> Result<EventRecord, String> {
         raw_ticks: 0,
         interface: fields.interface,
         protocol: fields.protocol,
-        message_name: String::new(),
+        message_name: fields.message_name,
         source_address: String::new(),
         destination_address: String::new(),
         source_participant: String::new(),

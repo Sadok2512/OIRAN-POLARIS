@@ -9180,6 +9180,10 @@ async fn e2e_sessions(
                 "partial_sessions": report.partial_sessions,
                 "ambiguous_keys": report.ambiguous_keys,
                 "redundant_keys": report.redundant_keys,
+                // 2.67.69 (point h) — clés réutilisées séparées par cycle de
+                // vie, et exclusions par raison.
+                "lifecycle_split_keys": report.lifecycle_split_keys,
+                "exclusion_reasons": report.exclusion_reasons,
             },
         });
         served.stale_meta(&mut value);
@@ -9299,7 +9303,7 @@ async fn e2e_session(State(state): State<AppState>, Path(id): Path<String>, head
         let Some(session) = report.sessions.iter().find(|session| session.e2e_session_id == id) else {
             return api_error(StatusCode::NOT_FOUND, "E2E_SESSION_NOT_FOUND", "unknown end-to-end session");
         };
-        let mut value = json!({"data": session, "meta": {"rule_version": report.rule_version, "ambiguous_keys": report.ambiguous_keys, "redundant_keys": report.redundant_keys}});
+        let mut value = json!({"data": session, "meta": {"rule_version": report.rule_version, "ambiguous_keys": report.ambiguous_keys, "redundant_keys": report.redundant_keys, "lifecycle_split_keys": report.lifecycle_split_keys, "exclusion_reasons": report.exclusion_reasons}});
         served.stale_meta(&mut value);
         sanitize_value(&mut value);
         Json(value).into_response()
@@ -32066,6 +32070,9 @@ mod tests {
         assert_eq!(session["member_kinds"], json!({"gtpu_tunnel": 2, "pdu_session": 1, "pfcp_session": 1}));
         assert_eq!(value["meta"]["ambiguous_keys"], json!({}));
         assert_eq!(value["meta"]["redundant_keys"], json!({"ue_ip": 1}), "the UE address pseudonym of both tunnels: redundant");
+        // 2.67.69 (point h) — servis, vides sur le jeu de référence (aucune clé réutilisée).
+        assert_eq!((&value["meta"]["lifecycle_split_keys"], &value["meta"]["exclusion_reasons"]), (&json!({}), &json!({})));
+        assert_eq!(value["meta"]["rule_version"], "e2e-keys-2");
         let pseudonyms = session["subscriber_pseudonyms"].as_array().unwrap();
         assert_eq!(pseudonyms.len(), 1);
         assert!(pseudonyms[0].as_str().unwrap().starts_with("psn-"), "the IMSI/SUPI pseudonym only");

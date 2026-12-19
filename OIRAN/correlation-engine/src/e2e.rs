@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use session_engine::{DiscoveryResult, EventRecord, LteSession};
 
-pub const E2E_RULE_VERSION: &str = "e2e-keys-1";
+pub const E2E_RULE_VERSION: &str = "e2e-keys-2";
 
 /// Un jeu publié, vu par le raccord.
 pub struct DatasetInput<'a> {
@@ -101,7 +101,66 @@ pub struct E2eReport {
     /// redondance, pas une ambiguïté. Elles ne lient rien d'elles-mêmes.
     #[serde(default)]
     pub redundant_keys: BTreeMap<String, usize>,
+    /// 0.11.0 (Analyzer 2.67.69, point h, cœur #16 7873096852) — clés de
+    /// session réutilisées (`f_teid`, `seid`, `teid`) par des sessions
+    /// successives d'une même sonde, séparées par leur cycle de vie
+    /// (ouverture … fermeture dans l'ordre `(probe_id, capture_id, seq)` d'une
+    /// même capture), par type.
+    #[serde(default)]
+    pub lifecycle_split_keys: BTreeMap<String, usize>,
+    /// 0.11.0 — exclusions d'une clé réutilisée, par type puis par raison :
+    /// `open_without_close`, `overlapping_lifecycle`, `different_capture`,
+    /// `unplaced`, `spans_occupations` (la sonde ne la rend pas unique) et
+    /// `not_unique_across_captures` (la sonde la sépare, mais l'appariement
+    /// avec une autre capture n'est pas unique des deux côtés).
+    #[serde(default)]
+    pub exclusion_reasons: BTreeMap<String, BTreeMap<String, usize>>,
     pub partial_sessions: usize,
+}
+
+/// 0.11.0 — types de clé désambiguïsés par le cycle de vie. `sm_context_reference`
+/// n'est pas encore une clé du raccord (point SMF de 2.67.68, déclaré).
+const LIFECYCLE_KEY_TYPES: [&str; 3] = ["f_teid", "seid", "teid"];
+
+/// 0.11.0 — rôle d'un event dans le cycle de vie d'une clé de session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Life {
+    #[default]
+    Other,
+    Open,
+    Close,
+}
+
+/// 0.11.0 — ouverture : PFCP Session Establishment, NGAP PDUSessionResourceSetup
+/// et InitialContextSetup, S1AP E-RABSetup, GTPv2 Create Session, SBI
+/// CreateSMContext ; fermeture : PFCP Session Deletion, NGAP
+/// PDUSessionResourceRelease et UEContextRelease, S1AP E-RABRelease, GTPv2
+/// Delete Session, SBI ReleaseSMContext. Lu sur le nom du message (avant
+/// « · » ou « [ »), sans la casse ; jamais sur `ts`.
+fn life_of(message_name: &str) -> Life {
+    let head = message_name.split(['·', '[']).next().unwrap_or_default().trim().to_ascii_lowercase().replace(['-', '_'], "");
+    const OPEN: [&str; 6] = ["session establishment", "pdusessionresourcesetup", "initialcontextsetup", "erabsetup", "create session", "createsmcontext"];
+    const CLOSE: [&str; 6] = ["session deletion", "pdusessionresourcerelease", "uecontextrelease", "erabrelease", "delete session", "releasesmcontext"];
+    if CLOSE.iter().any(|needle| head.contains(needle)) {
+        Life::Close
+    } else if OPEN.iter().any(|needle| head.contains(needle)) {
+        Life::Open
+    } else {
+        Life::Other
+    }
+}
+
+/// 0.11.0 — position d'un event dans sa portée d'ordre
+/// (`session_engine::canonical_sort_key`) : run de l'anneau (chiffres), seq
+/// du segment, paquet, enfant, ordinal d'émission. Comparable SEULEMENT dans
+/// la même portée.
+type Pos = (u64, u64, u64, bool, u32);
+
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    scope: u32,
+    pos: Pos,
+    life: Life,
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -186,6 +245,10 @@ pub struct EventKeyIndex {
     table: Vec<Key>,
     lookup: std::collections::HashMap<Key, u32>,
     by_event: std::collections::HashMap<String, (Box<[u32]>, Box<[u32]>)>,
+    /// 0.11.0 — portée d'ordre et position de chaque event (internées).
+    scopes: Vec<String>,
+    scope_lookup: std::collections::HashMap<String, u32>,
+    places: std::collections::HashMap<String, Place>,
 }
 
 impl EventKeyIndex {
@@ -205,6 +268,25 @@ impl EventKeyIndex {
         let plain = self.intern(plain);
         let lte = self.intern(lte);
         self.by_event.insert(event.event_id.clone(), (plain, lte));
+        let key = session_engine::canonical_sort_key(event);
+        let scope_name = format!("{}\u{1f}{}\u{1f}{}", key.0, key.1, key.2);
+        let scope = match self.scope_lookup.get(&scope_name) {
+            Some(scope) => *scope,
+            None => {
+                let scope = self.scopes.len() as u32;
+                self.scopes.push(scope_name.clone());
+                self.scope_lookup.insert(scope_name, scope);
+                scope
+            }
+        };
+        let run = key.3.bytes().filter(u8::is_ascii_digit).fold(0u64, |run, digit| run.saturating_mul(10).saturating_add(u64::from(digit - b'0')));
+        let place = Place { scope, pos: (run, key.4, key.5, (key.6).0, (key.6).1), life: life_of(&event.message_name) };
+        self.places.insert(event.event_id.clone(), place);
+    }
+
+    fn place(&self, event_id: &str) -> Option<(&str, Pos, Life)> {
+        let place = self.places.get(event_id)?;
+        Some((self.scopes[place.scope as usize].as_str(), place.pos, place.life))
     }
 
     pub fn len(&self) -> usize {
@@ -245,6 +327,61 @@ struct Partial {
     keys: BTreeSet<Key>,
     /// Contexte UE de la découverte du même jeu (sessions PDU).
     ue_context: Option<String>,
+    /// 0.11.0 — occupation de chaque clé réutilisable (`LIFECYCLE_KEY_TYPES`)
+    /// par cette session partielle.
+    occupations: BTreeMap<Key, Occupation>,
+}
+
+/// 0.11.0 — intervalle pendant lequel une session partielle tient une clé :
+/// du premier event qui la porte jusqu'à la première fermeture de la session
+/// qui suit le dernier event qui la porte, dans UNE portée d'ordre.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Occupation {
+    Placed { scope: String, start: Pos, end: Option<Pos> },
+    /// Events de la clé dans plusieurs portées (captures) de la sonde.
+    Scattered,
+    /// Aucune position connue.
+    Unplaced,
+}
+
+fn occupations_of(index: &EventKeyIndex, ids: &[String], keys: &BTreeSet<Key>, lte: bool) -> BTreeMap<Key, Occupation> {
+    let wanted: Vec<&Key> = keys.iter().filter(|key| LIFECYCLE_KEY_TYPES.contains(&key.key_type)).collect();
+    if wanted.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut carriers: BTreeMap<&Key, Vec<(&str, Pos)>> = BTreeMap::new();
+    let mut closes: Vec<(&str, Pos)> = Vec::new();
+    for id in ids {
+        let Some((scope, pos, life)) = index.place(id) else { continue };
+        if life == Life::Close {
+            closes.push((scope, pos));
+        }
+        let mut event_keys = BTreeSet::new();
+        index.keys_into(id, lte, &mut event_keys);
+        for key in wanted.iter().copied().filter(|key| event_keys.contains(*key)) {
+            carriers.entry(key).or_default().push((scope, pos));
+        }
+    }
+    wanted
+        .into_iter()
+        .map(|key| {
+            let occupation = match carriers.get(key) {
+                None => Occupation::Unplaced,
+                Some(places) => {
+                    let scope = places[0].0;
+                    if places.iter().any(|(other, _)| *other != scope) {
+                        Occupation::Scattered
+                    } else {
+                        let start = places.iter().map(|(_, pos)| *pos).min().expect("non-empty");
+                        let last = places.iter().map(|(_, pos)| *pos).max().expect("non-empty");
+                        let end = closes.iter().filter(|(other, pos)| *other == scope && *pos >= last).map(|(_, pos)| *pos).min();
+                        Occupation::Placed { scope: scope.to_owned(), start, end }
+                    }
+                }
+            };
+            (key.clone(), occupation)
+        })
+        .collect()
 }
 
 fn partials(input: &DatasetInput<'_>) -> Vec<Partial> {
@@ -261,30 +398,126 @@ fn partials(input: &DatasetInput<'_>) -> Vec<Partial> {
         }
         keys
     };
+    let occupations = |ids: &[String], keys: &BTreeSet<Key>, lte: bool| occupations_of(input.keys, ids, keys, lte);
     let mut out = Vec::new();
     for context in &input.discovery.ue_contexts {
         let keys = keys_of(&context.event_ids, false).into_iter().filter(|key| key.key_type == "subscriber").collect();
-        out.push(Partial { reference: reference("ue_context", &context.context_id), keys, ue_context: None });
+        out.push(Partial { reference: reference("ue_context", &context.context_id), keys, ue_context: None, occupations: BTreeMap::new() });
     }
     for session in &input.discovery.pdu_sessions {
-        out.push(Partial { reference: reference("pdu_session", &session.session_id), keys: keys_of(&session.event_ids, false), ue_context: Some(session.ue_context_id.clone()) });
+        let keys = keys_of(&session.event_ids, false);
+        let occupations = occupations(&session.event_ids, &keys, false);
+        out.push(Partial { reference: reference("pdu_session", &session.session_id), keys, ue_context: Some(session.ue_context_id.clone()), occupations });
     }
     for session in &input.discovery.pfcp_sessions {
-        out.push(Partial { reference: reference("pfcp_session", &session.pfcp_session_id), keys: keys_of(&session.event_ids, false), ue_context: None });
+        let keys = keys_of(&session.event_ids, false);
+        let occupations = occupations(&session.event_ids, &keys, false);
+        out.push(Partial { reference: reference("pfcp_session", &session.pfcp_session_id), keys, ue_context: None, occupations });
     }
     for tunnel in &input.discovery.gtpu_tunnels {
         let mut keys = keys_of(&tunnel.event_ids, false);
         // Le tunnel lui-même : terminus (destination) et TEID.
         keys.retain(|key| key.key_type != "f_teid");
+        let mut occupations = occupations(&tunnel.event_ids, &keys, false);
         if let Some(teid) = event_schema::normalize_teid_hex(&tunnel.teid) {
-            keys.insert(Key { key_type: "f_teid", value: format!("{}|{teid}", host(&tunnel.destination_endpoint)) });
+            let key = Key { key_type: "f_teid", value: format!("{}|{teid}", host(&tunnel.destination_endpoint)) };
+            // 0.11.0 — un tunnel porte sa clé sur chacun de ses paquets.
+            let mut places: Vec<(&str, Pos)> = tunnel.event_ids.iter().filter_map(|id| input.keys.place(id)).map(|(scope, pos, _)| (scope, pos)).collect();
+            places.sort();
+            let occupation = match places.first() {
+                None => Occupation::Unplaced,
+                Some((scope, _)) if places.iter().any(|(other, _)| other != scope) => Occupation::Scattered,
+                Some((scope, start)) => Occupation::Placed { scope: (*scope).to_owned(), start: *start, end: None },
+            };
+            occupations.insert(key.clone(), occupation);
+            keys.insert(key);
         }
-        out.push(Partial { reference: reference("gtpu_tunnel", &tunnel.tunnel_id), keys, ue_context: None });
+        out.push(Partial { reference: reference("gtpu_tunnel", &tunnel.tunnel_id), keys, ue_context: None, occupations });
     }
     for session in input.lte_sessions {
-        out.push(Partial { reference: reference("lte_session", &session.session_id), keys: keys_of(&session.event_ids, true), ue_context: None });
+        let keys = keys_of(&session.event_ids, true);
+        let occupations = occupations(&session.event_ids, &keys, true);
+        out.push(Partial { reference: reference("lte_session", &session.session_id), keys, ue_context: None, occupations });
     }
     out
+}
+
+/// 0.11.0 — ce qu'une sonde fait d'une clé réutilisable.
+enum ProbeHold {
+    /// Une seule occupation : au plus une session partielle par genre.
+    Unique(Vec<usize>),
+    /// Sessions successives d'une même capture, séparées par ouverture …
+    /// fermeture : un groupe (même sonde, même capture) par occupation.
+    Successive(Vec<Vec<usize>>),
+    /// La sonde ne rend pas la clé unique : raison de l'exclusion.
+    Excluded(&'static str),
+}
+
+fn probe_hold(partials: &[Partial], key: &Key, indices: &[usize]) -> ProbeHold {
+    let mut per_kind = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for &index in indices {
+        per_kind.entry(partials[index].reference.kind.as_str()).or_default().insert(partials[index].reference.session_id.as_str());
+    }
+    if per_kind.values().all(|sessions| sessions.len() <= 1) {
+        return ProbeHold::Unique(indices.to_vec());
+    }
+    // Intervalles de chaque session partielle, dans une même portée.
+    let mut intervals: Vec<(Pos, Option<Pos>, usize)> = Vec::new();
+    let mut scope: Option<&str> = None;
+    for &index in indices {
+        match partials[index].occupations.get(key) {
+            Some(Occupation::Placed { scope: own, start, end }) => {
+                if scope.is_some_and(|scope| scope != own.as_str()) {
+                    return ProbeHold::Excluded("different_capture");
+                }
+                scope = Some(own.as_str());
+                intervals.push((*start, *end, index));
+            }
+            Some(Occupation::Scattered) => return ProbeHold::Excluded("different_capture"),
+            Some(Occupation::Unplaced) | None => return ProbeHold::Excluded("unplaced"),
+        }
+    }
+    // Dans chaque genre, les sessions se succèdent : la précédente est
+    // fermée strictement avant l'ouverture de la suivante.
+    for kind in per_kind.keys() {
+        let mut own: Vec<&(Pos, Option<Pos>, usize)> = intervals.iter().filter(|(_, _, index)| partials[*index].reference.kind == *kind).collect();
+        own.sort();
+        for pair in own.windows(2) {
+            match pair[0].1 {
+                None => return ProbeHold::Excluded("open_without_close"),
+                Some(end) if end >= pair[1].0 => return ProbeHold::Excluded("overlapping_lifecycle"),
+                Some(_) => {}
+            }
+        }
+    }
+    // Groupes : sessions partielles dont les intervalles se recouvrent.
+    intervals.sort();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut reach: Option<Option<Pos>> = None;
+    for (start, end, index) in intervals {
+        let joins = match reach {
+            Some(None) => true,
+            Some(Some(limit)) => start <= limit,
+            None => false,
+        };
+        if joins {
+            groups.last_mut().expect("group").push(index);
+            reach = Some(match (reach.flatten(), end) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            });
+        } else {
+            groups.push(vec![index]);
+            reach = Some(end);
+        }
+    }
+    for group in &groups {
+        let mut seen = BTreeSet::new();
+        if group.iter().any(|&index| !seen.insert(partials[index].reference.kind.as_str())) {
+            return ProbeHold::Excluded("spans_occupations");
+        }
+    }
+    ProbeHold::Successive(groups)
 }
 
 fn find(parent: &mut [usize], mut node: usize) -> usize {
@@ -312,6 +545,10 @@ fn link(partials: Vec<Partial>) -> E2eReport {
     // même sonde.
     let mut multiple: Vec<(&Key, Vec<usize>)> = Vec::new();
     let mut usable: Vec<(&Key, Vec<usize>)> = Vec::new();
+    // 0.11.0 (point h) — groupes liés par une clé réutilisable désambiguïsée.
+    let mut lifecycle_groups: Vec<(&Key, Vec<usize>)> = Vec::new();
+    let mut lifecycle_split_keys = BTreeMap::<String, usize>::new();
+    let mut exclusion_reasons = BTreeMap::<String, BTreeMap<String, usize>>::new();
     for (key, indices) in holders {
         let mut per_probe_kind = BTreeMap::<(&str, &str), BTreeSet<&str>>::new();
         for &index in &indices {
@@ -319,6 +556,48 @@ fn link(partials: Vec<Partial>) -> E2eReport {
             per_probe_kind.entry((reference.probe_id.as_str(), reference.kind.as_str())).or_default().insert(reference.session_id.as_str());
         }
         if per_probe_kind.values().any(|sessions| sessions.len() > 1) {
+            if LIFECYCLE_KEY_TYPES.contains(&key.key_type) {
+                // Par sonde : une occupation unique, des occupations
+                // successives d'une même capture, ou une exclusion.
+                let mut per_probe = BTreeMap::<&str, Vec<usize>>::new();
+                for &index in &indices {
+                    per_probe.entry(partials[index].reference.probe_id.as_str()).or_default().push(index);
+                }
+                let probes = per_probe.len();
+                let mut unique: Vec<usize> = Vec::new();
+                let mut reasons: BTreeSet<&'static str> = BTreeSet::new();
+                let mut split = false;
+                for (_, own) in per_probe {
+                    match probe_hold(&partials, key, &own) {
+                        ProbeHold::Unique(own) => unique.extend(own),
+                        ProbeHold::Successive(groups) => {
+                            split = true;
+                            if probes > 1 {
+                                reasons.insert("not_unique_across_captures");
+                            }
+                            lifecycle_groups.extend(groups.into_iter().map(|group| (key, group)));
+                        }
+                        ProbeHold::Excluded(reason) => {
+                            reasons.insert(reason);
+                        }
+                    }
+                }
+                // Entre captures : seulement les sondes dont l'occupation est
+                // unique (appariement unique des deux côtés).
+                if unique.len() >= 2 {
+                    lifecycle_groups.push((key, unique));
+                }
+                if split {
+                    *lifecycle_split_keys.entry(key.key_type.to_owned()).or_insert(0) += 1;
+                }
+                for reason in &reasons {
+                    *exclusion_reasons.entry(key.key_type.to_owned()).or_default().entry((*reason).to_owned()).or_insert(0) += 1;
+                }
+                if !reasons.is_empty() {
+                    multiple.push((key, indices));
+                }
+                continue;
+            }
             multiple.push((key, indices));
             continue;
         }
@@ -333,6 +612,19 @@ fn link(partials: Vec<Partial>) -> E2eReport {
             continue;
         }
         let members: Vec<usize> = indices.iter().copied().filter(|&index| is_session(index)).collect();
+        if members.len() < 2 {
+            continue;
+        }
+        for pair in members.windows(2) {
+            let (a, b) = (find(&mut parent, pair[0]), find(&mut parent, pair[1]));
+            if a != b {
+                parent[a] = b;
+            }
+        }
+        links.push((members, (*key).clone()));
+    }
+    for (key, group) in &lifecycle_groups {
+        let members: Vec<usize> = group.iter().copied().filter(|&index| is_session(index)).collect();
         if members.len() < 2 {
             continue;
         }
@@ -419,7 +711,7 @@ fn link(partials: Vec<Partial>) -> E2eReport {
         });
     }
     sessions.sort_by(|a, b| a.e2e_session_id.cmp(&b.e2e_session_id));
-    E2eReport { rule_version: E2E_RULE_VERSION.into(), sessions, ambiguous_keys, redundant_keys, partial_sessions: partials.len() }
+    E2eReport { rule_version: E2E_RULE_VERSION.into(), sessions, ambiguous_keys, redundant_keys, lifecycle_split_keys, exclusion_reasons, partial_sessions: partials.len() }
 }
 
 #[cfg(test)]
@@ -507,6 +799,7 @@ mod tests {
             reference: PartialSessionRef { probe_id: probe.into(), dataset_id: format!("dataset-{probe}"), session_id: id.into(), kind: kind.into() },
             keys: keys.iter().map(|(key_type, value)| Key { key_type, value: (*value).into() }).collect(),
             ue_context: None,
+            occupations: BTreeMap::new(),
         }
     }
 
@@ -569,6 +862,254 @@ mod tests {
             assert!(session.links.iter().all(|link| link.level == LinkLevel::Subscriber && link.key_type == "subscriber"));
             assert_eq!(session.subscriber_pseudonyms, vec!["psn-imsi"]);
         }
+    }
+
+    // ---- 0.11.0 (Analyzer 2.67.69, point h, cœur #16 7873096852) ----
+
+    /// Session partielle avec son occupation de chaque clé, dans `scope`, du
+    /// paquet `start` à la fermeture `end`.
+    fn partial_at(probe: &str, kind: &str, id: &str, keys: &[(&'static str, &str)], scope: &str, start: u64, end: Option<u64>) -> Partial {
+        let mut partial = partial(probe, kind, id, keys);
+        let pos = |packet: u64| (0u64, 0u64, packet, false, 0u32);
+        for key in partial.keys.clone() {
+            partial.occupations.insert(key, Occupation::Placed { scope: scope.into(), start: pos(start), end: end.map(pos) });
+        }
+        partial
+    }
+
+    /// Une ligne d'event PFCP minimale, lue par la vraie lecture allégée.
+    /// `ts` vaut 0 partout : aucune décision ne peut venir du temps.
+    fn pfcp_line(probe: &str, capture: &str, id: &str, packet: u64, message: &str, seid: &str, ue: &str) -> String {
+        format!(
+            r#"{{"event_id":"{id}","parent_event_id":null,"capture_id":"{capture}","capture_point_id":"N4","timestamp":{{"seconds":0,"nanoseconds":0,"raw_ticks":0}},"interface":"N4","protocol":"PFCP","message_name":"{message}","source_endpoint":{{}},"destination_endpoint":{{}},"direction":"CORE_TO_CORE","session_identifiers":[{{"name":"seid","value":"{seid}"}},{{"name":"ue_ip","value":"{ue}"}}],"information_elements":[],"decoding_status":"DECODED","decoder_name":"decoder-pfcp","decoder_version":"0","raw_payload_reference":"sha256:x","packet_references":[{{"source_file":"f","packet_number":{packet},"byte_offset":0,"interface_id":0,"captured_length":1,"original_length":1}}],"probe_id":"{probe}","errors":[]}}"#
+        )
+    }
+
+    /// Un jeu : (identifiant de session PFCP, events `(paquet, message, seid, ue)`).
+    fn pfcp_dataset(probe: &str, capture: &str, sessions: &[(&str, &[(u64, &str, &str, &str)])]) -> (EventKeyIndex, DiscoveryResult) {
+        let mut index = EventKeyIndex::default();
+        let mut discovered = Vec::new();
+        for (session, events) in sessions {
+            let mut ids = Vec::new();
+            for (packet, message, seid, ue) in events.iter() {
+                let id = format!("{probe}-{session}-{packet}");
+                index.insert(&session_engine::parse_event_for_keys(&pfcp_line(probe, capture, &id, *packet, message, seid, ue)).unwrap());
+                ids.push(id);
+            }
+            discovered.push(serde_json::json!({"pfcp_session_id": session, "smf_endpoint": "smf", "upf_endpoint": "upf", "seids": [], "pdr_ids": [], "far_ids": [], "tunnel_ids": [], "state": "x", "first_timestamp_ns": 0, "last_timestamp_ns": 0, "event_ids": ids}));
+        }
+        let discovery = serde_json::from_value(serde_json::json!({"ue_contexts": [], "pdu_sessions": [], "pfcp_sessions": discovered, "gtpu_tunnels": [], "procedures": [], "background_event_ids": [], "unmatched_event_ids": [], "duplicate_observations": [], "event_accounting": {}})).unwrap();
+        (index, discovery)
+    }
+
+    const EST: &str = "PFCP Session Establishment Request";
+    const EST_R: &str = "PFCP Session Establishment Response";
+    const DEL: &str = "PFCP Session Deletion Request";
+    const DEL_R: &str = "PFCP Session Deletion Response";
+
+    fn correlate(datasets: &[(&str, &(EventKeyIndex, DiscoveryResult))]) -> E2eReport {
+        let inputs: Vec<DatasetInput<'_>> = datasets
+            .iter()
+            .map(|(probe, (keys, discovery))| DatasetInput { probe_id: probe, dataset_id: probe, keys, discovery, lte_sessions: &[] })
+            .collect();
+        correlate_e2e(&inputs)
+    }
+
+    /// Fixture r184 : la même clé `seid` réutilisée par deux sessions
+    /// successives sur une sonde, et une 2ᵉ sonde qui voit les deux. Chaque
+    /// session de la 2ᵉ sonde est reliée à la bonne (par l'IP de l'UE), aucune
+    /// union fautive par la clé réutilisée, qui est séparée par cycle de vie et
+    /// comptée `not_unique_across_captures`.
+    #[test]
+    fn a_reused_key_splits_by_lifecycle_and_never_merges_two_sessions_2_67_69() {
+        let a = pfcp_dataset("probe-a", "sha256:ca", &[
+            ("s1", &[(1, EST, "0x10", "psn-u1"), (2, EST_R, "0x10", "psn-u1"), (3, DEL, "0x10", "psn-u1"), (4, DEL_R, "0x10", "psn-u1")]),
+            ("s2", &[(5, EST, "0x10", "psn-u2"), (6, EST_R, "0x10", "psn-u2"), (7, DEL, "0x10", "psn-u2"), (8, DEL_R, "0x10", "psn-u2")]),
+        ]);
+        let b = pfcp_dataset("probe-b", "sha256:cb", &[
+            ("t1", &[(11, EST, "0x10", "psn-u1"), (12, DEL_R, "0x10", "psn-u1")]),
+            ("t2", &[(13, EST, "0x10", "psn-u2"), (14, DEL_R, "0x10", "psn-u2")]),
+        ]);
+        let report = correlate(&[("probe-a", &a), ("probe-b", &b)]);
+        assert_eq!(groups(&report), vec![vec!["probe-a/s1", "probe-b/t1"], vec!["probe-a/s2", "probe-b/t2"]]);
+        assert_eq!(report.lifecycle_split_keys, BTreeMap::from([("seid".to_owned(), 1)]));
+        assert_eq!(report.exclusion_reasons, BTreeMap::from([("seid".to_owned(), BTreeMap::from([("not_unique_across_captures".to_owned(), 1)]))]));
+        for session in &report.sessions {
+            assert!(session.links.iter().all(|link| link.key_type == "ue_ip"), "no link by the reused seid: {:?}", session.links);
+        }
+    }
+
+    /// Forme du rejeu r183 : la sonde A porte la clé dans deux sessions
+    /// ouvertes sans fermeture (rejeu du même pcap) ; RAN (vierge) et B la
+    /// portent une fois chacune. RAN et B sont reliées (appariement unique des
+    /// deux côtés), A reste exclue, avec sa raison.
+    #[test]
+    fn unique_holders_link_across_captures_while_an_ambiguous_probe_stays_out_2_67_69() {
+        let a = pfcp_dataset("probe-a", "sha256:ca", &[
+            ("old", &[(1, EST, "0x10", "psn-a1"), (2, EST_R, "0x10", "psn-a1")]),
+            ("new", &[(5, EST, "0x10", "psn-a2"), (6, EST_R, "0x10", "psn-a2")]),
+        ]);
+        let ran = pfcp_dataset("probe-ran", "sha256:cr", &[("r1", &[(1, EST, "0x10", "psn-r1"), (2, EST_R, "0x10", "psn-r1")])]);
+        let b = pfcp_dataset("probe-b", "sha256:cb", &[("b1", &[(1, EST, "0x10", "psn-b1"), (2, DEL_R, "0x10", "psn-b1")])]);
+        let report = correlate(&[("probe-a", &a), ("probe-ran", &ran), ("probe-b", &b)]);
+        assert_eq!(groups(&report), vec![vec!["probe-a/new"], vec!["probe-a/old"], vec!["probe-b/b1", "probe-ran/r1"]]);
+        let linked = report.sessions.iter().find(|session| session.members.len() == 2).unwrap();
+        assert_eq!(linked.links.iter().map(|link| link.key_type.as_str()).collect::<Vec<_>>(), vec!["seid"]);
+        assert_eq!(report.exclusion_reasons, BTreeMap::from([("seid".to_owned(), BTreeMap::from([("open_without_close".to_owned(), 1)]))]));
+        assert_eq!(report.ambiguous_keys, BTreeMap::from([("seid".to_owned(), 1)]));
+    }
+
+    /// Jamais de lien par l'ordre ou le temps entre captures : la 2ᵉ sonde ne
+    /// voit qu'une session pour une clé que la 1ʳᵉ a portée deux fois de suite ;
+    /// rien ne dit laquelle, rien n'est relié.
+    #[test]
+    fn a_single_holder_is_not_paired_with_one_of_several_successive_sessions_2_67_69() {
+        let a = pfcp_dataset("probe-a", "sha256:ca", &[
+            ("s1", &[(1, EST, "0x10", "psn-u1"), (2, DEL_R, "0x10", "psn-u1")]),
+            ("s2", &[(3, EST, "0x10", "psn-u2"), (4, DEL_R, "0x10", "psn-u2")]),
+        ]);
+        let b = pfcp_dataset("probe-b", "sha256:cb", &[("t", &[(1, EST, "0x10", "psn-x"), (2, DEL_R, "0x10", "psn-x")])]);
+        let report = correlate(&[("probe-a", &a), ("probe-b", &b)]);
+        assert_eq!(groups(&report), vec![vec!["probe-a/s1"], vec!["probe-a/s2"], vec!["probe-b/t"]]);
+        assert_eq!(report.exclusion_reasons["seid"]["not_unique_across_captures"], 1);
+    }
+
+    /// Dans une même capture, une clé réutilisée appartient à la session dont
+    /// l'intervalle ouverture … fermeture contient ses events ; dans une autre
+    /// capture de la même sonde, ou sur des intervalles qui se recouvrent,
+    /// elle est exclue avec sa raison.
+    #[test]
+    fn within_one_capture_the_key_belongs_to_the_open_interval_2_67_69() {
+        let k = [("seid", "0x10")];
+        let report = link(vec![
+            partial_at("probe-x", "pdu_session", "s1", &k, "c", 1, Some(4)),
+            partial_at("probe-x", "pdu_session", "s2", &k, "c", 5, Some(8)),
+            partial_at("probe-x", "pfcp_session", "p1", &k, "c", 2, Some(3)),
+            partial_at("probe-x", "pfcp_session", "p2", &k, "c", 6, Some(7)),
+        ]);
+        assert_eq!(groups(&report), vec![vec!["probe-x/p1", "probe-x/s1"], vec!["probe-x/p2", "probe-x/s2"]]);
+        assert!(report.exclusion_reasons.is_empty() && report.ambiguous_keys.is_empty(), "{:?}", report.exclusion_reasons);
+        // p2 dans une autre capture : rien n'est comparable, rien n'est relié.
+        let report = link(vec![
+            partial_at("probe-x", "pdu_session", "s1", &k, "c", 1, Some(4)),
+            partial_at("probe-x", "pdu_session", "s2", &k, "c", 5, Some(8)),
+            partial_at("probe-x", "pfcp_session", "p1", &k, "c", 2, Some(3)),
+            partial_at("probe-x", "pfcp_session", "p2", &k, "other", 6, Some(7)),
+        ]);
+        assert_eq!(report.sessions.len(), 4);
+        assert_eq!(report.exclusion_reasons["seid"], BTreeMap::from([("different_capture".to_owned(), 1)]));
+        // Intervalles qui se recouvrent : exclusion.
+        let report = link(vec![
+            partial_at("probe-x", "pdu_session", "s1", &k, "c", 1, Some(6)),
+            partial_at("probe-x", "pdu_session", "s2", &k, "c", 5, Some(8)),
+        ]);
+        assert_eq!(report.sessions.len(), 2);
+        assert_eq!(report.exclusion_reasons["seid"], BTreeMap::from([("overlapping_lifecycle".to_owned(), 1)]));
+    }
+
+    /// Une ligne d'event NGAP avec deux F-TEID (identifiants de tunnel) ;
+    /// extrémités en chaînes neutres, `ts` à 0.
+    fn ngap_line(probe: &str, capture: &str, id: &str, packet: u64, message: &str, tunnels: &[(&str, &str)]) -> String {
+        let identifiers: Vec<String> = tunnels.iter().map(|(endpoint, teid)| format!(r#"{{"name":"tunnel_endpoint_ip","value":"{endpoint}"}},{{"name":"gtp_teid","value":"{teid}"}}"#)).collect();
+        format!(
+            r#"{{"event_id":"{id}","parent_event_id":null,"capture_id":"{capture}","capture_point_id":"N2","timestamp":{{"seconds":0,"nanoseconds":0,"raw_ticks":0}},"interface":"N2","protocol":"NGAP","message_name":"{message}","source_endpoint":{{}},"destination_endpoint":{{}},"direction":"RAN_TO_CORE","session_identifiers":[{}],"information_elements":[],"decoding_status":"DECODED","decoder_name":"decoder-ngap","decoder_version":"0","raw_payload_reference":"sha256:x","packet_references":[{{"source_file":"f","packet_number":{packet},"byte_offset":0,"interface_id":0,"captured_length":1,"original_length":1}}],"probe_id":"{probe}","errors":[]}}"#,
+            identifiers.join(",")
+        )
+    }
+
+    /// Fixture r187 (synthétique : les anneaux du lab ne sont pas sur le
+    /// banc) — les mêmes TEID dans deux sessions pdu_session successives d'une
+    /// sonde N2 (une seule capture : Setup … Release, puis Setup … Release),
+    /// et une 2ᵉ sonde qui porte le N4 (deux sessions PFCP successives, mêmes
+    /// TEID, SEID distincts). La sonde N2 sépare les deux sessions par cycle
+    /// de vie ; entre les deux sondes, chaque TEID a deux occupations de chaque
+    /// côté : aucun appariement n'est unique, rien n'est relié par le TEID,
+    /// aucune union fautive, exclusion comptée.
+    #[test]
+    fn reused_teids_in_successive_pdu_sessions_never_merge_across_probes_2_67_69() {
+        let (up, down) = (("upf-n3", "0x1"), ("gnb-n3", "0x2"));
+        let mut n2 = EventKeyIndex::default();
+        let mut pdu = Vec::new();
+        for (session, base) in [("s1", 0u64), ("s2", 4)] {
+            let mut ids = Vec::new();
+            for (offset, message, tunnels) in [
+                (1, "PDUSessionResourceSetupRequest", vec![up]),
+                (2, "PDUSessionResourceSetupResponse", vec![down]),
+                (3, "PDUSessionResourceReleaseCommand", vec![]),
+                (4, "PDUSessionResourceReleaseResponse", vec![]),
+            ] {
+                let id = format!("n2-{session}-{offset}");
+                n2.insert(&session_engine::parse_event_for_keys(&ngap_line("probe-n2", "sha256:c2", &id, base + offset, message, &tunnels)).unwrap());
+                ids.push(id);
+            }
+            pdu.push(serde_json::json!({"session_id": session, "ue_context_id": format!("ctx-{session}"), "pdu_session_id": "1", "dnn": null, "snssai": null, "state": "RELEASED", "establishment_timestamp_ns": 0, "release_timestamp_ns": null, "interfaces": ["N2"], "correlation_status": "x", "event_ids": ids}));
+        }
+        let n2_discovery: DiscoveryResult = serde_json::from_value(serde_json::json!({"ue_contexts": [], "pdu_sessions": pdu, "pfcp_sessions": [], "gtpu_tunnels": [], "procedures": [], "background_event_ids": [], "unmatched_event_ids": [], "duplicate_observations": [], "event_accounting": {}})).unwrap();
+        // N4 : F-TEID par identifiants de tunnel, SEID propre à chaque session.
+        let mut n4 = EventKeyIndex::default();
+        let mut pfcp = Vec::new();
+        for (session, base, seid) in [("p1", 0u64, "0x10"), ("p2", 4, "0x20")] {
+            let mut ids = Vec::new();
+            for (offset, message, tunnel) in [(1, EST, up), (2, "PFCP Session Modification Request", down), (3, DEL, up), (4, DEL_R, up)] {
+                let id = format!("n4-{session}-{offset}");
+                let line = pfcp_line("probe-n4", "sha256:c4", &id, base + offset, message, seid, "psn-none")
+                    .replace(r#"{"name":"ue_ip","value":"psn-none"}"#, &format!(r#"{{"name":"tunnel_endpoint_ip","value":"{}"}},{{"name":"gtp_teid","value":"{}"}}"#, tunnel.0, tunnel.1));
+                n4.insert(&session_engine::parse_event_for_keys(&line).unwrap());
+                ids.push(id);
+            }
+            pfcp.push(serde_json::json!({"pfcp_session_id": session, "smf_endpoint": "smf", "upf_endpoint": "upf", "seids": [], "pdr_ids": [], "far_ids": [], "tunnel_ids": [], "state": "x", "first_timestamp_ns": 0, "last_timestamp_ns": 0, "event_ids": ids}));
+        }
+        let n4_discovery: DiscoveryResult = serde_json::from_value(serde_json::json!({"ue_contexts": [], "pdu_sessions": [], "pfcp_sessions": pfcp, "gtpu_tunnels": [], "procedures": [], "background_event_ids": [], "unmatched_event_ids": [], "duplicate_observations": [], "event_accounting": {}})).unwrap();
+        let n2_set = (n2, n2_discovery);
+        let n4_set = (n4, n4_discovery);
+        let report = correlate(&[("probe-n2", &n2_set), ("probe-n4", &n4_set)]);
+        assert_eq!(groups(&report), vec![vec!["probe-n2/s1"], vec!["probe-n2/s2"], vec!["probe-n4/p1"], vec!["probe-n4/p2"]], "no union by a reused TEID");
+        assert_eq!(report.lifecycle_split_keys, BTreeMap::from([("f_teid".to_owned(), 2)]), "both TEIDs split by lifecycle on each probe");
+        assert_eq!(report.exclusion_reasons, BTreeMap::from([("f_teid".to_owned(), BTreeMap::from([("not_unique_across_captures".to_owned(), 2)]))]));
+        // La 2ᵉ sonde ne voit que la 2ᵉ session : toujours rien de relié (la
+        // sonde N2 en porte deux, l'appariement n'est pas unique).
+        let mut n4_second = EventKeyIndex::default();
+        let mut ids = Vec::new();
+        for (offset, message, tunnel) in [(1, EST, up), (2, "PFCP Session Modification Request", down)] {
+            let id = format!("n4b-{offset}");
+            let line = pfcp_line("probe-n4", "sha256:c4", &id, offset, message, "0x20", "psn-none")
+                .replace(r#"{"name":"ue_ip","value":"psn-none"}"#, &format!(r#"{{"name":"tunnel_endpoint_ip","value":"{}"}},{{"name":"gtp_teid","value":"{}"}}"#, tunnel.0, tunnel.1));
+            n4_second.insert(&session_engine::parse_event_for_keys(&line).unwrap());
+            ids.push(id);
+        }
+        let single: DiscoveryResult = serde_json::from_value(serde_json::json!({"ue_contexts": [], "pdu_sessions": [], "pfcp_sessions": [{"pfcp_session_id": "p2", "smf_endpoint": "smf", "upf_endpoint": "upf", "seids": [], "pdr_ids": [], "far_ids": [], "tunnel_ids": [], "state": "x", "first_timestamp_ns": 0, "last_timestamp_ns": 0, "event_ids": ids}], "gtpu_tunnels": [], "procedures": [], "background_event_ids": [], "unmatched_event_ids": [], "duplicate_observations": [], "event_accounting": {}})).unwrap();
+        let n4_single = (n4_second, single);
+        let report = correlate(&[("probe-n2", &n2_set), ("probe-n4", &n4_single)]);
+        assert_eq!(groups(&report), vec![vec!["probe-n2/s1"], vec!["probe-n2/s2"], vec!["probe-n4/p2"]]);
+        // Une sonde RAN vierge (une session) et le même N4 seul : reliées
+        // par le TEID (unique des deux côtés), la sonde N2 à deux sessions
+        // reste à part.
+        let mut ran = EventKeyIndex::default();
+        let mut ids = Vec::new();
+        for (offset, message, tunnels) in [(1, "PDUSessionResourceSetupRequest", vec![up]), (2, "PDUSessionResourceSetupResponse", vec![down])] {
+            let id = format!("ran-{offset}");
+            ran.insert(&session_engine::parse_event_for_keys(&ngap_line("probe-ran", "sha256:cr", &id, offset, message, &tunnels)).unwrap());
+            ids.push(id);
+        }
+        let ran_discovery: DiscoveryResult = serde_json::from_value(serde_json::json!({"ue_contexts": [], "pdu_sessions": [{"session_id": "r1", "ue_context_id": "ctx-r1", "pdu_session_id": "1", "dnn": null, "snssai": null, "state": "ACTIVE", "establishment_timestamp_ns": 0, "release_timestamp_ns": null, "interfaces": ["N2"], "correlation_status": "x", "event_ids": ids}], "pfcp_sessions": [], "gtpu_tunnels": [], "procedures": [], "background_event_ids": [], "unmatched_event_ids": [], "duplicate_observations": [], "event_accounting": {}})).unwrap();
+        let ran_set = (ran, ran_discovery);
+        let report = correlate(&[("probe-n2", &n2_set), ("probe-n4", &n4_single), ("probe-ran", &ran_set)]);
+        assert_eq!(groups(&report), vec![vec!["probe-n2/s1"], vec!["probe-n2/s2"], vec!["probe-n4/p2", "probe-ran/r1"]]);
+        let linked = report.sessions.iter().find(|session| session.members.len() == 2).unwrap();
+        assert!(linked.links.iter().any(|link| link.key_type == "f_teid"), "RAN and N4 linked by the TEID");
+    }
+
+    #[test]
+    fn lifecycle_roles_come_from_the_message_name_2_67_69() {
+        assert_eq!(life_of("PFCP Session Establishment Request"), Life::Open);
+        assert_eq!(life_of("pDUSessionResourceSetupRequest · NAS chiffré"), Life::Open);
+        assert_eq!(life_of("CreateSMContext"), Life::Open);
+        assert_eq!(life_of("PFCP Session Deletion Response"), Life::Close);
+        assert_eq!(life_of("PDUSessionResourceReleaseCommand"), Life::Close);
+        assert_eq!(life_of("UEContextReleaseComplete"), Life::Close);
+        assert_eq!(life_of("ReleaseSMContext"), Life::Close);
+        assert_eq!(life_of("PFCP Session Modification Request"), Life::Other);
+        assert_eq!(life_of("PFCP Heartbeat Request [aggregated]"), Life::Other);
     }
 
     #[test]
