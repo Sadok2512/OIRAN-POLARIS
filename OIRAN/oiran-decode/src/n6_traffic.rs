@@ -645,6 +645,12 @@ struct FlowState {
     /// descendant). Vide sur N6. Publiés comme identifiant `teid` : la session
     /// LTE de l'UE rattache le flux par sa règle S1-U.
     tunnel_teids: Vec<u32>,
+    /// 0.27.0 (Analyzer 2.67.69, point g, cœur #16 7864874324) — les couples
+    /// exacts (extrémité de destination du G-PDU, TEID) qui portaient ce flux
+    /// sur N3 (au plus 2 : montant et descendant). Vide ailleurs. Publiés en
+    /// IE `gtpu_tunnel` (`tunnel_endpoint_ip=…,gtp_teid=0x…`) : la découverte
+    /// rattache le flux au tunnel qui porte le même couple.
+    tunnel_endpoints: Vec<(String, u32)>,
     /// 0.15.0 — un segment TCP a été lu avec son en-tête.
     tcp_seen: bool,
 }
@@ -805,6 +811,7 @@ impl TrafficFlowAggregator {
                     transport: TransportQuality::default(),
                     tcp_seen: false,
                     tunnel_teids: Vec::new(),
+                    tunnel_endpoints: Vec::new(),
                 },
             );
             opened = true;
@@ -891,6 +898,38 @@ impl TrafficFlowAggregator {
                 state.tunnel_teids.push(teid);
             }
         }
+    }
+
+    /// 0.27.0 (point g) — note le couple exact (extrémité, TEID) du G-PDU N3
+    /// sur son flux, déjà ouvert par `observe_with` avec les mêmes adresses et
+    /// ports, dans l'un ou l'autre sens. Au plus 2 couples par flux. Rien si
+    /// le flux n'existe pas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_tunnel_endpoint(
+        &mut self,
+        l4: L4,
+        source_ip: &str,
+        source_port: u16,
+        destination_ip: &str,
+        destination_port: u16,
+        endpoint: &str,
+        teid: u32,
+    ) {
+        let forward = FlowKey { ue_ip: source_ip.to_owned(), ue_port: source_port, server_ip: destination_ip.to_owned(), server_port: destination_port, l4 };
+        let backward = FlowKey { ue_ip: destination_ip.to_owned(), ue_port: destination_port, server_ip: source_ip.to_owned(), server_port: source_port, l4 };
+        let key = if self.flows.contains_key(&forward) { forward } else { backward };
+        if let Some(state) = self.flows.get_mut(&key) {
+            let pair = (endpoint.to_owned(), teid);
+            if state.tunnel_endpoints.len() < 2 && !state.tunnel_endpoints.contains(&pair) {
+                state.tunnel_endpoints.push(pair);
+            }
+        }
+    }
+
+    /// 0.27.0 — nombre de flux ouverts (chacun garde au plus l'ordinal de son
+    /// paquet d'ouverture dans une session incrémentale).
+    pub fn flow_count(&self) -> usize {
+        self.flows.len()
     }
 
     /// Paquets ignorés faute d'orientation sûre (ni pool UE, ni port serveur
@@ -995,6 +1034,10 @@ impl TrafficFlowAggregator {
                     "dns_response_time_ns",
                     quality.dns_response_time_ns.to_string(),
                 ));
+            }
+            // 0.27.0 (point g) — couple exact du tunnel N3, jamais la charge.
+            for (endpoint, teid) in &state.tunnel_endpoints {
+                ies.push(ie("gtpu_tunnel", format!("tunnel_endpoint_ip={endpoint},gtp_teid=0x{teid:08x}")));
             }
             if let Some(found) = classification {
                 ies.push(ie("app_category", published_category(found.category).into()));

@@ -2649,6 +2649,9 @@ impl LiveTraceRegistry {
             .collect();
         let is_sip = event.protocol.as_str() == "SIP";
         let is_rtp = event.protocol.as_str() == "RTP";
+        // 2.67.69 (point g (a)) — un flux agrégé (RTP ou trafic) est émis par
+        // révisions : jamais un message d'historique, révision remplaçante.
+        let is_flow_revision = is_rtp || event.protocol.as_str() == "N6-FLOW";
         let ends_sip_dialog = is_sip
             && event.message_name.starts_with('2')
             && ev_ies
@@ -3757,7 +3760,7 @@ impl LiveTraceRegistry {
                         .interfaces
                         .iter()
                         .any(|item| trace_interface_matches(item, &event.interface));
-                if !is_gpdu_data && !is_rtp && shown_interface {
+                if !is_gpdu_data && !is_flow_revision && shown_interface {
                     let packet = event
                         .packet_references
                         .first()
@@ -3822,7 +3825,7 @@ impl LiveTraceRegistry {
                 // révision au contenu inchangé n'est pas réémise ; une
                 // révision nouvelle porte `revision` croissant et
                 // REMPLACE la précédente dans le tampon de la trace.
-                let flow_revision: Option<u64> = if is_rtp && !event.stable_event_key.is_empty() {
+                let flow_revision: Option<u64> = if is_flow_revision && !event.stable_event_key.is_empty() {
                     match state.rtp_flow_revisions.get(&event.stable_event_key) {
                         Some((_, last_event_id)) if last_event_id == &event.event_id => continue,
                         Some((revision, _)) => Some(revision + 1),
@@ -4175,6 +4178,13 @@ fn snapshot_rtp_flows_if_due(
     open.rtp_dirty = false;
     let mut flows = Vec::new();
     let _ = oiran_decode::snapshot_rtp_flows(config, &open.session, |event| {
+        flows.push(event);
+        Ok(())
+    });
+    // 2.67.69 (point g (a), cœur #16 7877725350) — les flux de trafic du
+    // tunnel (N3, S1-U) et de N6 sortent aussi pendant le segment, par la
+    // même révision (`stable_event_key` fixe) ; la clôture émet la dernière.
+    let _ = oiran_decode::snapshot_traffic_flows(config, &open.session, |event| {
         flows.push(event);
         Ok(())
     });
@@ -10043,9 +10053,15 @@ mod tests {
             events.extend(outcome.events);
         }
         assert_eq!(decoded, bytes.len() as u64, "chaque octet décodé une seule fois");
+        // 2.67.69 (point g) — les flux de trafic N3 (agrégats, `N6-FLOW`) sortent
+        // par instantanés pendant le segment et à sa clôture, comme RTP : les
+        // passes rendent tous les autres events ; passes + clôture = décodage
+        // intégral. Aucun flux RTP ici.
+        let closed = close_reader_session(&mut sessions, &config);
+        assert!(!closed.is_empty() && closed.iter().all(|event| event.protocol.as_str() == "N6-FLOW"), "la clôture rend les flux de trafic, aucun RTP");
+        events.extend(closed);
         sort_by_capture_order(&mut events);
         assert_eq!(ids(&events), full_event_ids(&path, &key));
-        assert!(close_reader_session(&mut sessions, &config).is_empty(), "pas de flux RTP ici");
         assert!(sessions.is_empty(), "session oubliée à la clôture");
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -10822,7 +10838,8 @@ mod tests {
         resets += usize::from(replaced.reset);
         assert_eq!(replaced.bytes_decoded, larger.len() as u64, "relu depuis 0");
         sort_by_capture_order(&mut replaced.events);
-        assert_eq!(ids(&replaced.events), full_event_ids(&path, &key));
+        // 2.67.69 (point g) — hors flux de trafic, rendus à la clôture.
+        assert_eq!(ids(&replaced.events), full_event_ids(&path, &key).into_iter().filter(|id| !id.contains("|N6-FLOW|")).collect::<Vec<_>>());
         let again = decode_increment(&mut sessions, &config, &key, larger.len() as u64);
         resets += usize::from(again.reset);
         assert_eq!(resets, 1, "resume_resets = 1 pour un remplacement");
@@ -10849,7 +10866,8 @@ mod tests {
         assert!(replaced.reset, "contenu consommé modifié → remise à zéro");
         assert_eq!(replaced.bytes_decoded, rewritten.len() as u64);
         sort_by_capture_order(&mut replaced.events);
-        assert_eq!(ids(&replaced.events), full_event_ids(&path, &key));
+        // 2.67.69 (point g) — hors flux de trafic, rendus à la clôture.
+        assert_eq!(ids(&replaced.events), full_event_ids(&path, &key).into_iter().filter(|id| !id.contains("|N6-FLOW|")).collect::<Vec<_>>());
 
         // (3) fichier tronqué sous l'offset consommé.
         fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();

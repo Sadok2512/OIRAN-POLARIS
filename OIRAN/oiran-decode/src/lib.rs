@@ -555,6 +555,34 @@ where
     Ok(event_count)
 }
 
+/// 0.27.0 (Analyzer 2.67.69, point g (a), cœur #16 7877725350) — instantané
+/// des flux de TRAFIC en cours d'une session incrémentale (N3, S1-U, N6) :
+/// un event par flux, tel que la clôture l'émettrait si le fichier
+/// s'arrêtait ici (mêmes ordinaux : ceux que les flux RTP prennent d'abord à
+/// la clôture sont pris de même). La session n'est pas modifiée. Un
+/// instantané pris quand tout le fichier est lu est identique, event pour
+/// event, aux flux de trafic que [`finish_incremental`] émet.
+pub fn snapshot_traffic_flows<F>(
+    config: &DecodeConfig,
+    session: &DecodeSession,
+    mut sink: F,
+) -> Result<usize, String>
+where
+    F: FnMut(NormalizedEvent) -> Result<(), String>,
+{
+    let state = &session.state;
+    let mut sink = keyed_sink(state.key_id.clone(), config.probe_id.clone(), sink);
+    let mut ordinals = state.retained_ordinals.clone();
+    if state.retain_current_packet {
+        ordinals.extend(state.key_ordinals.iter().map(|(key, value)| (key.clone(), *value)));
+    }
+    let mut ignored = 0usize;
+    emit_rtp_flow_events(config, state.rtp_aggregator.clone(), &mut ordinals, &mut |_: NormalizedEvent| Ok::<(), String>(()), &mut ignored)?;
+    let mut event_count = 0usize;
+    emit_traffic_flow_events(config, state.traffic.clone(), &mut ordinals, &mut sink, &mut event_count)?;
+    Ok(event_count)
+}
+
 /// Émet un event par flux RTP agrégé et vide l'agrégateur.
 fn emit_rtp_flows<F>(
     config: &DecodeConfig,
@@ -581,6 +609,20 @@ where
     F: FnMut(NormalizedEvent) -> Result<(), String>,
 {
     let aggregator = std::mem::take(&mut state.traffic);
+    emit_traffic_flow_events(config, aggregator, &mut state.key_ordinals, sink, event_count)
+}
+
+/// 0.27.0 — corps de `emit_traffic_flows`, partagé avec l'instantané.
+fn emit_traffic_flow_events<F>(
+    config: &DecodeConfig,
+    aggregator: n6_traffic::TrafficFlowAggregator,
+    key_ordinals: &mut HashMap<String, u32>,
+    sink: &mut F,
+    event_count: &mut usize,
+) -> Result<(), String>
+where
+    F: FnMut(NormalizedEvent) -> Result<(), String>,
+{
     for mut event in aggregator.finish(&config.capture_id, &config.interface, VERSION) {
         if !config.stable_source_file.is_empty() {
             if let Some(packet) = event.packet_references.first() {
@@ -590,8 +632,7 @@ where
                     packet.packet_number,
                     packet.byte_offset,
                 );
-                let ordinal = *state
-                    .key_ordinals
+                let ordinal = *key_ordinals
                     .entry(lookup)
                     .and_modify(|v| *v = v.saturating_add(1))
                     .or_insert(0);
@@ -793,9 +834,12 @@ where
                     // 0.18.0 (Analyzer 2.67.2, Ordre 11 cœur 7617382611) — le
                     // paquet IP porté par un G-PDU S1-U nourrit l'agrégateur
                     // de flux, tel quel (classification de la 2.67.0-a).
-                    if matches!(route, UdpRoute::S1uGtpu)
+                    // 0.27.0 (Analyzer 2.67.69, point g) — N3 aussi : même
+                    // classifieur, flux rattaché par le couple exact
+                    // (extrémité de destination, TEID).
+                    if matches!(route, UdpRoute::S1uGtpu | UdpRoute::N3Gtpu)
                         && !media
-                        && observe_s1u_gpdu(&mut state.traffic, &packet, &view, config, pseudonym_key)
+                        && observe_s1u_gpdu(&mut state.traffic, &packet, &view, config, pseudonym_key, matches!(route, UdpRoute::N3Gtpu))
                         && incremental
                     {
                         state.retain_current_packet = true;
@@ -1501,6 +1545,7 @@ fn observe_s1u_gpdu(
     view: &TransportView,
     config: &DecodeConfig,
     pseudonym_key: &PseudonymKey,
+    n3: bool,
 ) -> bool {
     let gtpu = packet_payload_slice(packet, view);
     let Ok(header) = decoder_gtpu::parse(gtpu) else {
@@ -1564,7 +1609,14 @@ fn observe_s1u_gpdu(
         pseudonym_key,
         decoder_gtpu::is_ue_address,
     );
-    traffic.note_tunnel_teid(l4, &source_ip, source_port, &destination_ip, destination_port, header.teid);
+    if n3 {
+        // 0.27.0 (point g) — extrémité de destination du G-PDU, normalisée
+        // comme les clés de tunnel ; le TEID S1-U (`teid`) reste propre à LTE.
+        let endpoint = event_schema::normalize_ip(&view.destination_ip);
+        traffic.note_tunnel_endpoint(l4, &source_ip, source_port, &destination_ip, destination_port, &endpoint, header.teid);
+    } else {
+        traffic.note_tunnel_teid(l4, &source_ip, source_port, &destination_ip, destination_port, header.teid);
+    }
     opened
 }
 
@@ -1692,7 +1744,7 @@ impl PacketDecoder {
         ) else {
             return Ok(());
         };
-        let (decoded, rtp_flow, _media) = routed_udp_events(
+        let (decoded, rtp_flow, media) = routed_udp_events(
             packet,
             &view,
             &self.config,
@@ -1714,6 +1766,15 @@ impl PacketDecoder {
             &mut self.events,
             &mut sink_error,
         );
+        // 0.27.0 (Analyzer 2.67.69, point g (a)) — comme `decode_core` : le
+        // paquet IP d'un G-PDU S1-U ou N3 nourrit l'agrégateur de trafic ; le
+        // paquet qui ouvre un flux garde ses ordinaux pour la clôture.
+        if matches!(route, UdpRoute::S1uGtpu | UdpRoute::N3Gtpu)
+            && !media
+            && observe_s1u_gpdu(&mut self.state.traffic, packet, &view, &self.config, pseudonym_key, matches!(route, UdpRoute::N3Gtpu))
+        {
+            self.state.retain_current_packet = true;
+        }
         sink_error.map_or(Ok(()), Err)
     }
 
@@ -1772,6 +1833,10 @@ impl PacketDecoder {
             &mut self.state.retained_ordinals,
         );
         emit_rtp_flows(&self.config, &mut self.state, &mut sink, &mut self.events)?;
+        // 0.27.0 (Analyzer 2.67.69, point g (a)) — les flux de trafic aussi,
+        // comme la fin du décodage de fichier et `finish_incremental` (la
+        // parité X1b manquait déjà pour S1-U, sans garde qui l'exerce).
+        emit_traffic_flows(&self.config, &mut self.state, &mut sink, &mut self.events)?;
         Ok(self.events)
     }
 }
@@ -2922,11 +2987,15 @@ Content-Length: 0\r\n\
                     .unwrap();
             }
         };
+        // 2.67.69 (point g) — `finish` rend aussi les flux de trafic du tunnel
+        // (les paquets de données) : seuls les flux RTP sont comptés ici.
         let rtp = |decoder: PacketDecoder| {
             let mut captures = Vec::new();
             decoder
                 .finish(|event| {
-                    captures.push(event.capture_id);
+                    if event.protocol == event_schema::Protocol::Rtp {
+                        captures.push(event.capture_id);
+                    }
                     Ok(())
                 })
                 .unwrap();
@@ -3096,6 +3165,8 @@ Content-Length: 0\r\n\
                         // 0.12.0 (lot B2) — un instantané pris à chaque
                         // découpage ne change rien à la suite.
                         snapshot_rtp_flows(&config, &session, |_| Ok(())).unwrap();
+                        // 2.67.69 (point g) — de même pour les flux de trafic.
+                        snapshot_traffic_flows(&config, &session, |_| Ok(())).unwrap();
                     }
                     assert_eq!(session.consumed_bytes(), bytes.len() as u64);
                     // 0.12.0 (lot B2) — l'instantané pris quand tout le
@@ -3107,10 +3178,20 @@ Content-Length: 0\r\n\
                         Ok(())
                     })
                     .unwrap();
+                    // 2.67.69 (point g) — la clôture émet aussi les flux de
+                    // trafic (N3 depuis 0.27.0) : l'instantané final les rend.
+                    snapshot_traffic_flows(&config, &session, |event| {
+                        last_snapshot.push(event.to_json());
+                        Ok(())
+                    })
+                    .unwrap();
                     let already = incremental.len();
+                    // 2.67.69 (point g) — un ordinal gardé par flux ouvert :
+                    // 2 flux RTP au plus, plus un par flux de trafic (N3
+                    // depuis 0.27.0, comme N6 et S1-U).
                     assert!(
-                        session.state.retained_ordinals.len() <= 2,
-                        "au plus un ordinal gardé par flux RTP"
+                        session.state.retained_ordinals.len() <= 2 + session.state.traffic.flow_count(),
+                        "au plus un ordinal gardé par flux (RTP ou trafic)"
                     );
                     finish_incremental(&config, &mut session, |event| {
                         incremental.push(event.to_json());
@@ -3881,14 +3962,19 @@ Content-Length: 0\r\n\
         for event in &events_a {
             assert_eq!(event.interface, "N3", "N3 event interface drifted");
             assert!(
+                // 2.67.69 (point g, oiran-decode 0.27.0) — les flux de
+                // trafic du tunnel N3 (`TrafficFlow`) s'ajoutent ; les events
+                // GTP-U ne changent pas (même interface, mêmes IDs).
                 matches!(
                     event.protocol,
-                    event_schema::Protocol::Gtpu | event_schema::Protocol::Unknown
+                    event_schema::Protocol::Gtpu | event_schema::Protocol::Unknown | event_schema::Protocol::TrafficFlow
                 ),
                 "N3 event protocol unexpected: {:?}",
                 event.protocol
             );
         }
+        let flows = events_a.iter().filter(|event| event.protocol == event_schema::Protocol::TrafficFlow).count();
+        eprintln!("N3_REFERENCE_EVENTS total={} gtpu={} traffic_flows={flows}", events_a.len(), events_a.len() - flows);
     }
 
     /// 2.11.1 (devmat) : identique pour S1-U — on utilise le fixture
@@ -4520,6 +4606,124 @@ Content-Length: 0\r\n\
             file.extend_from_slice(&frame);
         }
         std::fs::write(path, file).unwrap();
+    }
+
+    /// 0.27.0 (Analyzer 2.67.69, point g, cœur #16 7864874324) — un flux
+    /// utilisateur porté par des G-PDU N3 passe par le même classifieur que
+    /// S1-U : un event `N6-FLOW` de l'interface N3 avec `traffic_category` et
+    /// `app_category`, et le couple exact (extrémité de destination, TEID)
+    /// en IE `gtpu_tunnel`, égal à celui de l'event GTP-U. Aucune charge
+    /// utile dans l'event. Sur S1-U, rien ne change (TEID en `teid`, pas
+    /// d'IE `gtpu_tunnel`).
+    #[test]
+    fn n3_user_traffic_is_classified_with_its_exact_tunnel_2_67_69() {
+        let ue = [10, 45, 0, 7];
+        let server = [10, 0, 0, 9];
+        let marker = b"payload-marker-2-67-69".to_vec();
+        let inner: Vec<_> = (0..3).map(|_| (ue, 50_000u16, server, 443u16, marker.clone())).collect();
+        let path = std::env::temp_dir().join(format!("oiran-n3-flow-{}-{:?}.pcap", std::process::id(), std::thread::current().id()));
+        gpdu_pcap(&path, &inner);
+        let key = PseudonymKey::from_bytes([9; 32]);
+        let decode = |plane: &str| {
+            let config = DecodeConfig {
+                probe_id: String::new(),
+                input: path.clone(),
+                capture_id: format!("sha256:{}", "f".repeat(64)),
+                interface: plane.into(),
+                endpoints: HashMap::new(),
+                stable_source_file: String::new(),
+            };
+            let mut events = Vec::new();
+            decode_capture_streaming(&config, &key, |event| {
+                events.push(event);
+                Ok(())
+            })
+            .unwrap();
+            events
+        };
+        let ie = |event: &NormalizedEvent, name: &str| event.information_elements.iter().filter(|item| item.name == name).filter_map(|item| item.value.clone()).collect::<Vec<_>>();
+        let events = decode("N3");
+        let flows: Vec<&NormalizedEvent> = events.iter().filter(|event| event.protocol == event_schema::Protocol::TrafficFlow).collect();
+        assert_eq!(flows.len(), 1, "one N3 flow");
+        let flow = flows[0];
+        assert_eq!(flow.interface, "N3");
+        assert_eq!(ie(flow, "traffic_category").len(), 1);
+        assert_eq!(ie(flow, "app_category").len(), 1);
+        let gpdu = events.iter().find(|event| event.protocol != event_schema::Protocol::TrafficFlow && event.session_identifiers.iter().any(|item| item.name == "tunnel_endpoint_ip")).expect("G-PDU event");
+        let endpoint = gpdu.session_identifiers.iter().find(|item| item.name == "tunnel_endpoint_ip").unwrap().value.clone();
+        assert_eq!(ie(flow, "gtpu_tunnel"), vec![format!("tunnel_endpoint_ip={},gtp_teid=0x0000002a", event_schema::normalize_ip(&endpoint))]);
+        assert!(!flow.session_identifiers.iter().any(|item| item.name == "teid"), "the S1-U teid stays LTE-only");
+        let text = format!("{events:?}");
+        assert!(!text.contains("payload-marker"), "no payload in any event");
+        // S1-U : inchangé.
+        let lte = decode("S1-U");
+        let flow = lte.iter().find(|event| event.protocol == event_schema::Protocol::TrafficFlow).expect("S1-U flow");
+        assert!(ie(flow, "gtpu_tunnel").is_empty());
+        assert!(flow.session_identifiers.iter().any(|item| item.name == "teid"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 0.27.0 (Analyzer 2.67.69, point g (a), cœur #16 7877725350) — flux de
+    /// trafic dans le tunnel, sur N3 ET S1-U (la garde S1-U manquait) : pour
+    /// tout découpage, décodage incrémental + clôture = décodage intégral,
+    /// event pour event ; un instantané pris quand tout est lu rend les mêmes
+    /// flux que la clôture ; chaque flux ne garde que l'ordinal de son paquet
+    /// d'ouverture.
+    #[test]
+    fn tunnel_traffic_flows_are_the_same_incremental_or_full_on_n3_and_s1u_2_67_69() {
+        let ue = [10, 45, 0, 7];
+        let inner: Vec<_> = (0..12u16).map(|n| (ue, 50_000 + (n % 3), [10, 0, 0, 9], 443u16, vec![0x5a; 40 + n as usize])).collect();
+        let path = std::env::temp_dir().join(format!("oiran-incr-flows-{}-{:?}.pcap", std::process::id(), std::thread::current().id()));
+        gpdu_pcap(&path, &inner);
+        let bytes = std::fs::read(&path).unwrap();
+        let key = PseudonymKey::from_bytes([3; 32]);
+        for plane in ["N3", "S1-U"] {
+            let config = DecodeConfig {
+                probe_id: String::new(),
+                input: path.clone(),
+                capture_id: format!("sha256:{}", "c".repeat(64)),
+                interface: plane.into(),
+                endpoints: HashMap::new(),
+                stable_source_file: "n3_00001_20261120.pcapng".into(),
+            };
+            std::fs::write(&path, &bytes).unwrap();
+            let mut full = Vec::new();
+            decode_capture_streaming(&config, &key, |event| {
+                full.push(event.to_json());
+                Ok(())
+            })
+            .unwrap();
+            let flows_in = |events: &[String]| events.iter().filter(|line| line.contains("\"protocol\":\"N6-FLOW\"")).cloned().collect::<Vec<_>>();
+            assert_eq!(flows_in(&full).len(), 3, "{plane}: three flows");
+            for seed in 0..6u64 {
+                let mut session = DecodeSession::new();
+                let mut incremental = Vec::new();
+                for cut in seeded_cuts(bytes.len(), seed, 97) {
+                    std::fs::write(&path, &bytes[..cut]).unwrap();
+                    decode_capture_incremental(&config, &key, &mut session, |event| {
+                        incremental.push(event.to_json());
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert!(session.state.retained_ordinals.len() <= session.state.traffic.flow_count(), "{plane}: one ordinal per opened flow");
+                }
+                let mut snapshot = Vec::new();
+                snapshot_traffic_flows(&config, &session, |event| {
+                    snapshot.push(event.to_json());
+                    Ok(())
+                })
+                .unwrap();
+                let before_close = incremental.len();
+                finish_incremental(&config, &mut session, |event| {
+                    incremental.push(event.to_json());
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(incremental, full, "{plane} seed {seed}: incremental + close = full");
+                assert_eq!(snapshot, flows_in(&incremental[before_close..]), "{plane} seed {seed}: last snapshot = close");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// 2.21.110 (ordre #9 7049845272) — un appel porté dans le tunnel

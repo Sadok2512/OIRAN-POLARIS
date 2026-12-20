@@ -30053,6 +30053,12 @@ Content-Length: 0\r\n\
                 if edge.target_interface != "N3" && edge.source_interface != "N3" {
                     continue;
                 }
+                // 2.67.69 (point g) — une arête N3 ↔ N3 (flux de trafic du tunnel
+                // vers son G-PDU représentant, `n3-flow-gtpu-tunnel-exact-pair`)
+                // n'est pas une arête du contrôle vers N3.
+                if edge.target_interface == "N3" && edge.source_interface == "N3" {
+                    continue;
+                }
                 let mut keys = edge.matching_identifiers;
                 keys.retain(|key| {
                     let keyed = ["endpoint_ip=", "teid=", "capture_scope="];
@@ -30126,7 +30132,7 @@ Content-Length: 0\r\n\
         let hundred = run("x4c3d2-hundred", 100, true);
         assert_eq!(hundred, (sessions, edges, quiet, joining));
         let (_, alone, _, _) = run("x4c3d2-unpaired", 1, false);
-        assert!(wanted.is_disjoint(&alone));
+        assert!(wanted.is_disjoint(&alone), "{:?}", wanted.intersection(&alone).collect::<Vec<_>>());
     }
 
     /// X4c-3d-2 (F1) — un paquet joint n'a qu'un propriétaire, le jeu de
@@ -30655,7 +30661,14 @@ Content-Length: 0\r\n\
         let session = &dataset.session_ids[0];
         assert!(session.starts_with("5g-session-"), "a PDU session, not a signalling context: {session}");
         let flow = manager.callflow(&dataset.dataset_id, session).unwrap();
-        assert_eq!(flow.events.len(), 26, "its registration and its PDU session");
+        // 2.67.69 (point g) — + 5 : les flux de trafic N3 de l'UE (`N6-FLOW` sur
+        // N3 ; `N3.pcapng` en donne 5), rattachés au tunnel de leur session par
+        // le couple exact (extrémité, TEID) et l'arête
+        // `n3-flow-gtpu-tunnel-exact-pair` ; les 26 events d'avant sont là.
+        assert_eq!(flow.events.len(), 31, "its registration, its PDU session and its 5 N3 flows");
+        let flows: Vec<_> = flow.events.iter().filter(|event| event.protocol == "N6-FLOW").collect();
+        assert_eq!(flows.len(), 5, "five N3 traffic flows");
+        assert!(flows.iter().all(|event| event.interface == "N3"));
         let names: BTreeSet<&str> = flow.events.iter().map(|event| event.message_name.as_str()).collect();
         for expected in [
             "InitialUEMessage",

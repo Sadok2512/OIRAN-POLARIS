@@ -1549,10 +1549,14 @@ pub fn correlate_discovered_tunnels(
         // deterministic representative here: the G-PDU with the
         // smallest canonical key `(capture_id, packet_number,
         // event_id)` — never a timestamp.
+        // 0.11.1 (Analyzer 2.67.69, point g) — un tunnel porte aussi ses flux
+        // de trafic N3 (`N6-FLOW`, session-engine 0.5.73) : le représentant et
+        // `gtpu_frame_count` ne comptent que les G-PDU.
         let mut tunnel_gtpu_events: Vec<&EventRecord> = tunnel
             .event_ids
             .iter()
             .filter_map(|id| by_id.get(id.as_str()).copied())
+            .filter(|event| protocol_is(event, "GTP-U"))
             .collect();
         tunnel_gtpu_events.sort_by(|a, b| {
             (
@@ -1587,12 +1591,47 @@ pub fn correlate_discovered_tunnels(
         correlation.rule_version = DISCOVERY_RULE_VERSION.into();
         edges.push(correlation);
     }
+    edges.extend(correlate_n3_flows_to_their_tunnel(&by_id, discovery));
     edges.extend(correlate_n3_downlink_companions(&by_id, discovery));
     edges.sort_by(|left, right| left.edge_id.cmp(&right.edge_id));
     edges
 }
 
 /// An ambiguous receiving TEID can be reused by historical PFCP sessions.
+/// 0.11.1 (Analyzer 2.67.69, point g, cœur #16 7877725350) — un flux de
+/// trafic N3 (`N6-FLOW` de l'interface N3) rattaché à un tunnel par la
+/// découverte (`attach_n3_flows_to_tunnels`, couple exact extrémité + TEID)
+/// rejoint la session du tunnel par une arête vers le G-PDU représentant du
+/// tunnel (le plus petit `(capture_id, paquet, event_id)`), justifiée par ce
+/// couple. Aucun critère de temps.
+fn correlate_n3_flows_to_their_tunnel(by_id: &BTreeMap<&str, &EventRecord>, discovery: &DiscoveryResult) -> Vec<CorrelationEdge> {
+    let mut edges = Vec::new();
+    for tunnel in &discovery.gtpu_tunnels {
+        let events: Vec<&EventRecord> = tunnel.event_ids.iter().filter_map(|id| by_id.get(id.as_str()).copied()).collect();
+        let Some(representative) = events
+            .iter()
+            .copied()
+            .filter(|event| protocol_is(event, "GTP-U"))
+            .min_by(|a, b| (a.capture_id.as_str(), a.packet_number(), a.event_id.as_str()).cmp(&(b.capture_id.as_str(), b.packet_number(), b.event_id.as_str())))
+        else {
+            continue;
+        };
+        for flow in events.iter().copied().filter(|event| event.interface == "N3" && protocol_is(event, "N6-FLOW")) {
+            let mut correlation = edge(
+                representative,
+                flow,
+                vec![format!("teid={}", tunnel.teid), format!("endpoint_ip={}", event_schema::normalize_ip(&tunnel.destination_endpoint))],
+                "n3-flow-gtpu-tunnel-exact-pair",
+                "EXACT",
+                "The N3 traffic flow was carried by this GTP-U tunnel: same destination endpoint and TEID",
+            );
+            correlation.rule_version = DISCOVERY_RULE_VERSION.into();
+            edges.push(correlation);
+        }
+    }
+    edges
+}
+
 /// Use a unique opposite-direction observation in the same segment only
 /// when the UL's uniquely identified PFCP session also owns the DL key.
 fn correlate_n3_downlink_companions(

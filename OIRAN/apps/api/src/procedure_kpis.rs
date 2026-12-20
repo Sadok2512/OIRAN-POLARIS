@@ -1100,6 +1100,10 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
         .collect();
     order.sort();
     let mut ledger = ProcedureLedger::default();
+    // 2.67.69 (point g) — préséance N6 : une session qui a des flux N6 ne
+    // compte pas ses flux du tunnel N3 (mêmes flux vus deux fois) ; sans flux
+    // N6 (sonde N3 seule), les flux N3 comptent. Ils restent dans le call flow.
+    let session_has_n6_flows = events.iter().any(|event| event.protocol == "N6-FLOW" && event.interface != "N3");
     // Tentatives NAS ouvertes (Registration, Service Request) : la NGAP ICS
     // Response ferme la plus récente (relecture CLAUDE1 7415986198 §1).
     // 2.66.2 (écart 2) — chaque tentative ouverte garde sa clé UE ; (écart 3)
@@ -1822,7 +1826,7 @@ pub(crate) fn build_ledger(events: &[CallFlowEvent]) -> ProcedureLedger {
             }
         }
         // --- N6 (2.47.0) ------------------------------------------------------
-        if protocol == "N6-FLOW" {
+        if protocol == "N6-FLOW" && !(session_has_n6_flows && event.interface == "N3") {
             if let Some(record) = transport_record(event, at) {
                 ledger.transport.push(record);
             }
@@ -2116,6 +2120,27 @@ pub(crate) mod tests {
             .is_none());
     }
     use serde_json::json;
+
+    /// 2.67.69 (point g) — préséance N6 : une session qui porte les mêmes
+    /// flux sur N6 et dans le tunnel N3 ne les compte qu'une fois (N6) ; une
+    /// session sans flux N6 compte ses flux N3. Les events restent servis.
+    #[test]
+    fn n3_flows_count_only_without_n6_flows_in_the_session_2_67_69() {
+        let flow = |packet: u64, interface: &str| {
+            let mut event = ev(SECOND + packet as i128, packet, "N6-FLOW", "Traffic flow", json!([
+                {"name": "l4", "value": "tcp"}, {"name": "server_port", "value": "443"},
+                {"name": "ul_bytes", "value": "10"}, {"name": "dl_bytes", "value": "20"}, {"name": "tcp_rst", "value": "0"},
+            ]));
+            event.interface = interface.into();
+            event
+        };
+        let both = build_ledger(&[flow(1, "N6"), flow(2, "N3"), flow(3, "N6"), flow(4, "N3")]);
+        assert_eq!(both.transport.len(), 2, "N6 and N3: the N6 flows only");
+        let n3_only = build_ledger(&[flow(1, "N3"), flow(2, "N3")]);
+        assert_eq!(n3_only.transport.len(), 2, "an N3-only session counts its N3 flows");
+        let n6_only = build_ledger(&[flow(1, "N6")]);
+        assert_eq!(n6_only.transport.len(), 1);
+    }
 
     pub(crate) const SECOND: i128 = 1_000_000_000;
 

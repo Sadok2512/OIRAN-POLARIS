@@ -4234,7 +4234,10 @@ pub fn discover_sessions_with_progress(
     progress("pdu-sessions");
     let pfcp_sessions = discover_pfcp_sessions(&events);
     progress("pfcp-sessions");
-    let gtpu_tunnels = discover_gtpu_tunnels(&events, &pfcp_sessions);
+    let mut gtpu_tunnels = discover_gtpu_tunnels(&events, &pfcp_sessions);
+    // 0.5.73 (Analyzer 2.67.69, point g) — flux N3 classés, rattachés au
+    // tunnel qui porte le même couple exact (extrémité, TEID).
+    let n3_flow_counters = attach_n3_flows_to_tunnels(&events, &mut gtpu_tunnels);
     progress("gtpu-tunnels");
 
     // 2.9.9 (#9 comment 6725858177) : attachment SBI à la session.
@@ -4343,6 +4346,12 @@ pub fn discover_sessions_with_progress(
         "duplicate_observations".into(),
         duplicate_observations.len(),
     );
+    // 0.5.73 (point g) — publiés seulement s'il y a des flux N3 : les jeux
+    // sans flux N3 gardent leur comptabilité à l'octet.
+    if n3_flow_counters.0 + n3_flow_counters.1 > 0 {
+        event_accounting.insert("n3_flows_attached_exact_tunnel".into(), n3_flow_counters.0);
+        event_accounting.insert("n3_flows_unattached_no_unique_tunnel".into(), n3_flow_counters.1);
+    }
 
     contexts.sort_by(|a, b| a.context_id.cmp(&b.context_id));
     // 0.5.48 — liens de continuité SCTP calculés sur les sessions PDU seules,
@@ -5424,6 +5433,48 @@ fn pfcp_endpoints(event: &EventRecord) -> (String, String) {
     }
 }
 
+/// 0.5.73 (Analyzer 2.67.69, point g, cœur #16 7864874324) — un flux
+/// `N6-FLOW` de l'interface N3 (`oiran-decode` 0.27.0) porte ses couples
+/// exacts (extrémité de destination, TEID) en IE `gtpu_tunnel`. Chaque couple
+/// rattache le flux au tunnel GTP-U unique de même destination et même TEID
+/// (normalisés) ; un couple sans tunnel, ou porté par plusieurs tunnels, ne
+/// rattache rien. Aucun critère de temps. Rend (flux rattachés, non rattachés).
+fn attach_n3_flows_to_tunnels(events: &[EventRecord], tunnels: &mut [DiscoveredGtpuTunnel]) -> (usize, usize) {
+    let mut index: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (position, tunnel) in tunnels.iter().enumerate() {
+        if let Some(teid) = event_schema::normalize_teid_hex(&tunnel.teid) {
+            index.entry((event_schema::normalize_ip(&tunnel.destination_endpoint), teid)).or_default().push(position);
+        }
+    }
+    let (mut attached, mut unattached) = (0usize, 0usize);
+    for event in events.iter().filter(|event| event.interface == "N3" && protocol_is(event, "N6-FLOW")) {
+        let mut owners = BTreeSet::new();
+        for item in event.information_elements.items() {
+            if item.name.as_deref() != Some("gtpu_tunnel") {
+                continue;
+            }
+            let Some(value) = item.value.as_deref() else { continue };
+            let parts: BTreeMap<&str, &str> = value.split(',').filter_map(|part| part.split_once('=')).map(|(k, v)| (k.trim(), v.trim())).collect();
+            let (Some(endpoint), Some(teid)) = (parts.get("tunnel_endpoint_ip"), parts.get("gtp_teid").and_then(|teid| event_schema::normalize_teid_hex(teid))) else { continue };
+            if let Some([only]) = index.get(&(event_schema::normalize_ip(endpoint), teid)).map(Vec::as_slice) {
+                owners.insert(*only);
+            }
+        }
+        if owners.is_empty() {
+            unattached += 1;
+            continue;
+        }
+        attached += 1;
+        for owner in owners {
+            let ids = &mut tunnels[owner].event_ids;
+            if !ids.contains(&event.event_id) {
+                ids.push(event.event_id.clone());
+            }
+        }
+    }
+    (attached, unattached)
+}
+
 fn discover_gtpu_tunnels(
     events: &[EventRecord],
     pfcp_sessions: &[DiscoveredPfcpSession],
@@ -6079,6 +6130,58 @@ mod tests {
             .map(|(a, b)| ((*a).into(), (*b).into()))
             .collect();
         e
+    }
+
+    /// 0.5.73 (Analyzer 2.67.69, point g, cœur #16 7864874324) — un flux N3
+    /// classé se rattache au tunnel unique qui porte le même couple exact
+    /// (extrémité de destination, TEID), forme normalisée comprise ; un
+    /// couple porté par deux tunnels (TEID réutilisé), un TEID seul, une
+    /// autre extrémité ou un flux S1-U ne rattachent rien. Comptes publiés.
+    #[test]
+    fn n3_flows_attach_to_the_tunnel_of_their_exact_pair_2_67_69() {
+        let tunnel = |id: &str, source: &str, destination: &str, teid: &str| DiscoveredGtpuTunnel {
+            tunnel_id: id.into(),
+            teid: teid.into(),
+            source_endpoint: source.into(),
+            destination_endpoint: destination.into(),
+            direction: "UPLINK".into(),
+            related_pfcp_session: None,
+            first_timestamp_ns: 0,
+            last_timestamp_ns: 0,
+            packet_count: 1,
+            byte_count: 1,
+            event_ids: vec![format!("{id}-gpdu")],
+        };
+        let flow = |id: &str, interface: &str, pairs: &[&str], packet: u64| {
+            let mut flow = event(id, "N6-FLOW", "Traffic flow", &[("ue_ip", "psn-ue")], packet);
+            flow.interface = interface.into();
+            let items: Vec<serde_json::Value> = pairs.iter().map(|pair| serde_json::json!({"name": "gtpu_tunnel", "value": pair})).chain(std::iter::once(serde_json::json!({"name": "app_category", "value": "Web"}))).collect();
+            flow.information_elements = serde_json::Value::Array(items).into();
+            flow
+        };
+        let mut tunnels = vec![
+            tunnel("t-up", "ran-a", "core-a", "0x2a"),
+            tunnel("t-down", "core-a", "ran-a", "0x2b"),
+            tunnel("t-reused-1", "ran-b", "core-b", "0x7"),
+            tunnel("t-reused-2", "ran-c", "core-b", "0x7"),
+        ];
+        let events = vec![
+            flow("f-exact", "N3", &["tunnel_endpoint_ip=core-a,gtp_teid=0x0000002a", "tunnel_endpoint_ip=ran-a,gtp_teid=0x0000002b"], 1),
+            flow("f-reused", "N3", &["tunnel_endpoint_ip=core-b,gtp_teid=0x00000007"], 2),
+            flow("f-other-endpoint", "N3", &["tunnel_endpoint_ip=core-x,gtp_teid=0x0000002a"], 3),
+            flow("f-teid-only", "N3", &["gtp_teid=0x0000002a"], 4),
+            flow("f-lte", "S1-U", &["tunnel_endpoint_ip=core-a,gtp_teid=0x0000002a"], 5),
+        ];
+        let counts = attach_n3_flows_to_tunnels(&events, &mut tunnels);
+        assert_eq!(counts, (1, 3), "1 attached, 3 N3 flows without a unique tunnel; the S1-U flow is not an N3 flow");
+        let ids = |position: usize| tunnels[position].event_ids.clone();
+        assert_eq!(ids(0), vec!["t-up-gpdu", "f-exact"]);
+        assert_eq!(ids(1), vec!["t-down-gpdu", "f-exact"], "uplink and downlink pairs of one flow");
+        assert_eq!((ids(2).len(), ids(3).len()), (1, 1), "a reused pair attaches nothing");
+        assert_eq!(tunnels[0].packet_count, 1, "the flow is not a tunnel packet");
+        // Par la découverte : comptes publiés seulement avec des flux N3.
+        let mut plain = vec![event("p", "PFCP", "PFCP Heartbeat Request", &[], 1)];
+        assert!(!discover_sessions(&mut plain).event_accounting.contains_key("n3_flows_attached_exact_tunnel"));
     }
 
     /// 0.5.63 (Analyzer 2.67.33, lot 6a.2, cœur OIRAN-POLARIS #14 7647296075)

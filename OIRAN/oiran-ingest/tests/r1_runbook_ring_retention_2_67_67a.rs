@@ -29,9 +29,10 @@ fn the_redated_r1_ring_survives_the_lab_retention_over_successive_runs_2_67_67a(
     }
     let redated = r1_successive_runs(3, true);
     let summary = |runs: &[RunPublication]| runs.iter().map(|run| (run.segments, run.events, run.sessions)).collect::<Vec<_>>();
-    assert_eq!(summary(&redated), vec![(5, 42, 2), (10, 84, 2), (15, 126, 2)], "{redated:?}");
+    // 2.67.69 (point g) — + 5 events par run : les flux du tunnel N3.
+    assert_eq!(summary(&redated), vec![(5, 47, 2), (10, 94, 2), (15, 141, 2)], "{redated:?}");
     for run in &redated {
         assert_eq!(run.kept.len(), run.events);
-        assert_eq!(run.kept.iter().filter(|(_, seconds)| *seconds == 0).count(), run.events / 42, "seul le SBI non décodé est à 0");
+        assert_eq!(run.kept.iter().filter(|(_, seconds)| *seconds == 0).count(), run.events / 47, "seul le SBI non décodé est à 0");
     }
 }

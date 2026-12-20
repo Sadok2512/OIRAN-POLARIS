@@ -15,8 +15,11 @@ fn the_r1_runbook_ring_publishes_its_sessions_2_67_67() {
     assert_eq!(three_files, 1, "{summary}");
     let (one_run, summary) = r1_import(1, None);
     assert_eq!(one_run, 2, "{summary}");
-    assert!(summary.contains("events=42"), "{summary}");
+    // 2.67.69 (point g) — + 5 par run : les flux de trafic du tunnel N3 de
+    // l'anneau, tous rattachés à leur tunnel (`n3_flows_attached_exact_tunnel`).
+    assert!(summary.contains("events=47"), "{summary}");
+    assert!(summary.contains("\"n3_flows_attached_exact_tunnel\": 5") && summary.contains("\"n3_flows_unattached_no_unique_tunnel\": 0"), "{summary}");
     let (three_runs, summary) = r1_import(3, None);
     assert_eq!(three_runs, 2, "{summary}");
-    assert!(summary.contains("segments=15 events=126"), "{summary}");
+    assert!(summary.contains("segments=15 events=141"), "{summary}");
 }

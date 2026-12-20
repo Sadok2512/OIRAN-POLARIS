@@ -38215,6 +38215,7 @@ mod tests {
         let _ = &expected;
         // Les flux N6 publiés par le décodeur (events du dataset).
         let mut published = BTreeSet::new();
+        let mut published_n3 = BTreeSet::new();
         let mut pending = vec![root.join("datasets")];
         while let Some(dir) = pending.pop() {
             for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -38224,8 +38225,12 @@ mod tests {
                 } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
                     for line in fs::read_to_string(&path).unwrap().lines() {
                         let event: Value = serde_json::from_str(line).unwrap();
-                        if event["protocol"] == "N6-FLOW" {
+                        // 2.67.69 (point g) — les flux du tunnel N3 sont aussi des
+                        // `N6-FLOW` (interface N3) : cette garde porte sur N6.
+                        if event["protocol"] == "N6-FLOW" && event["interface"] == "N6" {
                             published.insert(event["event_id"].as_str().unwrap().to_owned());
+                        } else if event["protocol"] == "N6-FLOW" {
+                            published_n3.insert(event["event_id"].as_str().unwrap().to_owned());
                         }
                     }
                 }
@@ -38234,12 +38239,17 @@ mod tests {
         let tracked = published.len();
         assert!(tracked >= 10, "N6 flows published: {tracked}");
         let mut flows = BTreeSet::new();
+        let mut n3_in_sessions = BTreeSet::new();
         let mut edges = BTreeSet::new();
         for session in &dataset.session_ids {
             let flow = state.inner.capture_manager.callflow(&dataset.dataset_id, session).unwrap();
             for event in flow.events.iter().filter(|event| event.protocol == "N6-FLOW") {
                 assert!(event.event_id.starts_with("evt-"), "{:?}", event.event_id);
-                flows.insert(event.event_id.clone());
+                if event.interface == "N6" {
+                    flows.insert(event.event_id.clone());
+                } else {
+                    n3_in_sessions.insert(event.event_id.clone());
+                }
             }
             for edge in flow.correlation_edges.iter().filter(|edge| edge.rule_id == "n6-flow-pfcp-ue-ip-pseudonym-match") {
                 // L'extrémité N6 de l'arête (l'autre est le PFCP).
@@ -38250,6 +38260,13 @@ mod tests {
         assert_eq!(flows.len(), tracked, "N6 flows in the session");
         assert_eq!(flows, published, "the very flows the decoder published");
         assert_eq!(edges, flows, "one n6-flow-pfcp edge per flow");
+        // 2.67.69 (point g) — les 18 flux du tunnel N3 (mêmes flux que N6, vus
+        // dans le tunnel) sont rattachés à leur tunnel et entrent dans la
+        // session par `n3-flow-gtpu-tunnel-exact-pair`.
+        assert_eq!(published_n3.len(), 18, "N3 flows published");
+        assert_eq!(n3_in_sessions, published_n3, "every N3 flow joins the session through its tunnel");
+        let attached = dataset.discovery.as_ref().and_then(|discovery| discovery.event_accounting.get("n3_flows_attached_exact_tunnel").copied());
+        assert_eq!(attached, Some(18));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -38925,6 +38942,9 @@ mod tests {
         let mut seen_events = BTreeSet::new();
         // (l4, server_port, app_category, method, confidence, classe KPI)
         let mut seen: Vec<(String, String, String, String, String, String)> = Vec::new();
+        // 2.67.69 (point g) — les flux du tunnel N3 (mêmes flux vus dans le
+        // tunnel), à part : ils doivent porter les mêmes classes.
+        let mut seen_n3: Vec<(String, String, String, String, String, String)> = Vec::new();
         for file in files {
             for line in fs::read_to_string(&file).unwrap().lines() {
                 let event: Value = serde_json::from_str(line).unwrap();
@@ -38946,7 +38966,8 @@ mod tests {
                     field("app_category_source").as_deref(),
                     field("traffic_category").as_deref(),
                 );
-                seen.push((
+                let target = if event["interface"] == "N3" { &mut seen_n3 } else { &mut seen };
+                target.push((
                     field("l4").unwrap_or_default(),
                     field("server_port").unwrap_or_default(),
                     field("app_category").unwrap_or_default(),
@@ -38959,6 +38980,10 @@ mod tests {
         let wanted = expected["classification"]["flows"].as_array().unwrap();
         assert_eq!(wanted.len(), 18, "fixture flows");
         assert_eq!(seen.len(), wanted.len(), "published N6 flows: {seen:?}");
+        let (mut n6_sorted, mut n3_sorted) = (seen.clone(), seen_n3.clone());
+        n6_sorted.sort();
+        n3_sorted.sort();
+        assert_eq!(n3_sorted, n6_sorted, "the N3 flows carry the very classes of the N6 flows");
         for flow in wanted {
             let target = &flow["target_2_67_0"];
             let category = target["category"].as_str().unwrap();
@@ -40346,6 +40371,22 @@ mod tests {
     /// référence, les 13 jeux d'events S5_2 et les 24 scénarios fictifs
     /// importés par la vraie chaîne avec une clé de pseudonyme fixe, comparé
     /// aux valeurs produites par 2.67.57.
+    /// 2.67.69 (point g, cœur #16 7877725350) — retire les flux de trafic du
+    /// tunnel N3 (`N6-FLOW` d'interface N3, oiran-decode 0.27.0) : les gardes
+    /// d'empreintes comparent le reste à leurs valeurs figées et impriment le
+    /// nombre de flux retirés par jeu.
+    fn without_n3_flows_2_67_69(events: Vec<String>, removed: &mut usize) -> Vec<String> {
+        events
+            .into_iter()
+            .filter(|line| {
+                let value: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+                let n3_flow = value["protocol"] == "N6-FLOW" && value["interface"] == "N3";
+                *removed += usize::from(n3_flow);
+                !n3_flow
+            })
+            .collect()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn discover_accounting_is_byte_identical_2_67_58() {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
@@ -40356,7 +40397,11 @@ mod tests {
         // events de gestion des NF (NRF, Device-Watchdog) diffère.
         let added = std::cell::RefCell::new(Vec::<(usize, usize)>::new());
         let reclassified = std::cell::RefCell::new(Vec::<usize>::new());
+        let n3_flows = std::cell::RefCell::new(Vec::<usize>::new());
         let digest = |events: Vec<String>| {
+            let mut removed = 0usize;
+            let events = without_n3_flows_2_67_69(events, &mut removed);
+            n3_flows.borrow_mut().push(removed);
             let mut records = session_engine::load_jsonl(std::io::Cursor::new(events.join("\n"))).unwrap();
             let discovery = session_engine::discover_sessions(&mut records);
             let (discovery, moved) = session_engine::discovery_as_of_2_67_67(discovery, &records);
@@ -40401,6 +40446,9 @@ mod tests {
         let reclassified = reclassified.into_inner();
         let moved: Vec<(&str, usize)> = actual.iter().zip(&reclassified).filter(|(_, n)| **n > 0).map(|((name, _), n)| (name.as_str(), *n)).collect();
         eprintln!("DISCOVERY_2_67_67A_RECLASSIFIED {moved:?}");
+        let n3_flows = n3_flows.into_inner();
+        let removed: Vec<(&str, usize)> = actual.iter().zip(&n3_flows).filter(|(_, n)| **n > 0).map(|((name, _), n)| (name.as_str(), *n)).collect();
+        eprintln!("DISCOVERY_2_67_69_N3_FLOWS_REMOVED {removed:?}");
         assert_eq!(actual, expected, "discovery digests:\n{table}");
     }
 
@@ -40459,7 +40507,14 @@ mod tests {
         let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let root = temporary_directory("representatives-2-67-62");
         let mut spilled_runs = 0usize;
+        let mut n3_flows_removed: Vec<(String, usize)> = Vec::new();
         let mut digest = |name: &str, events: Vec<String>| {
+            // 2.67.69 (point g) — sans les flux du tunnel N3, comptés.
+            let mut removed = 0usize;
+            let events = without_n3_flows_2_67_69(events, &mut removed);
+            if removed > 0 {
+                n3_flows_removed.push((name.to_owned(), removed));
+            }
             let input = root.join(format!("{name}.jsonl"));
             fs::write(&input, events.join("\n")).unwrap();
             let cap = 64 * 1024;
@@ -40524,6 +40579,7 @@ mod tests {
             actual.push((scenario.clone(), sha));
         }
         assert_eq!(actual.len(), 38);
+        eprintln!("REPRESENTATIVES_2_67_69_N3_FLOWS_REMOVED {n3_flows_removed:?}");
         assert!(spilled_runs > 0, "no data set is large enough to need several runs");
         let _ = fs::remove_dir_all(&key_dir);
         let _ = fs::remove_dir_all(&root);
