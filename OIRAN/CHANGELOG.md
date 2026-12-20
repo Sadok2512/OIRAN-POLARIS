@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.69-e / oiran-decode 0.27.1 / live-probe 0.9.36 — every cited packet stays in its epoch file (cœur OIRAN-POLARIS #16 7892829704)
+
+- **Cause:** the inline N3 epoch keeps the first and last packet of each GTP-U tunnel (`keep_flow_packet`, `keep_instead` releases the previous last packet) plus the packets cited by RTP, SIP and keepalive events. A traffic flow (`N6-FLOW` on N3, from 0.27.0) cites the first packet of its inner flow. When that packet was in the middle of its tunnel, it was released, and the event served a packet that was absent from the sparse PCAPNG. X4c with the reference capture: 2 of the 5 cited packets were present.
+- **Fix:** `PacketDecoder::retains_current_packet()` (oiran-decode 0.27.1) says that the packet just decoded will be cited at the close (it opens an RTP or traffic flow). `n3_inline` keeps it (live-probe 0.9.36). Nothing changes in the events.
+- **Guards:** `a_traffic_flow_opened_mid_tunnel_keeps_its_cited_packet_x4c` (a second inner flow opens on packet 2 of a 4-packet tunnel; its cited packet is kept). `unpaired_epoch_provenance_x4c` now checks every packet cited by every served N3 event against the `epb_packetid` of its file (`paquet cité absent`), and requires the 5 flow packets byte for byte (before: at least 1). Measured with `cargo test --locked -p live-probe -- x4c --nocapture`: `retained=5 cited=11`.
+- **The 2 N4 to N3 discovery edges without a paired PFCP rule are accepted by r204.** They come from the rule `n4-n3-discovered-teid-endpoint`, an exact key (endpoint + TEID) that never matches by time.
+- **Open:** a packet that the epoch's cap refuses (`max_kept_packets`, counted in `refused_kept`) stays cited without being in the file. It is counted, not kept. The inline lane also routes an N3 G-PDU that `classify` accepts (inner protocol other than UDP, known direction, `n3_inline.rs` `observe`) straight to the tunnel aggregator, without `decode`. Such a packet does not feed the traffic classifier, so inline N3 epochs give no traffic flow for inner TCP or ESP with a known direction, whereas file decoding gives one. This is established by reading the code (`oiran-decode/src/lib.rs` `classify` returns `None` only for inner UDP or an unknown direction), not measured.
+
 ## oiran-api 2.67.69-e / live-probe 0.9.35 — X4c provenance (r198, r202)
 
 - The X4c bench calls `bench.join` even with empty capture scopes. The local control shards contain no N3. The joined shard is a byte-for-byte copy of the N3 worker publication. Removing the reference capture while keeping the synthetic additions removes the traffic flows.

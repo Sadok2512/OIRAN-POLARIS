@@ -1786,6 +1786,13 @@ impl PacketDecoder {
         self
     }
 
+    /// 0.27.1 (Analyzer 2.67.69-e, cœur #16 7892829704) — le dernier paquet
+    /// décodé sera cité à la clôture (il ouvre un flux RTP ou de trafic) : la
+    /// voie en ligne doit le garder dans le fichier de l'époque.
+    pub fn retains_current_packet(&self) -> bool {
+        self.state.retain_current_packet
+    }
+
     /// X2b-4c — flux RTP dont l'événement citera un paquet déjà décodé.
     pub fn rtp_flow_references(&self) -> u64 {
         self.state.rtp_aggregator.referenced_flows()

@@ -658,7 +658,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "live-probe"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "callflow-renderer",
  "callflow-schema",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",

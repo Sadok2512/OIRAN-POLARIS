@@ -27605,6 +27605,35 @@ Content-Length: 0\r\n\
         references.all(|packet| epoch.packets.contains(packet.packet_number))
     }
 
+    /// 2.67.69-e (cœur #16 7892829704) — un flux de trafic qui s'ouvre au
+    /// milieu d'un tunnel cite son premier paquet : ce paquet n'est ni le
+    /// premier ni le dernier du tunnel, il doit pourtant rester dans l'époque.
+    #[test]
+    fn a_traffic_flow_opened_mid_tunnel_keeps_its_cited_packet_x4c() {
+        let second = 1_000_000_000_i128;
+        let start = 1_795_200_000 * second;
+        let (ue, server) = ([10, 47, 0, 2], [10, 77, 24, 40]);
+        let first = || x2b4c_udp((ue, 41_000), (server, 7_000), &[0x11; 64]);
+        let middle = x2b4c_udp((ue, 42_000), (server, 7_001), &[0x22; 64]);
+        let mut inline = x2b4c_inline(crate::n3_inline::InlineN3Limits::default());
+        for (at, frame) in [(50, first()), (51, middle), (52, first()), (53, first())] {
+            x2b4c_feed(&mut inline, &frame, start + at * second);
+        }
+        let epochs = inline.close_all().into_iter().map(Result::unwrap).collect::<Vec<_>>();
+        assert_eq!(epochs.len(), 1);
+        let epoch = &epochs[0];
+        let flows = epoch.events.iter().filter(|event| event.protocol == Protocol::TrafficFlow);
+        let cited = flows.flat_map(|event| event.packet_references.iter().map(|p| p.packet_number));
+        assert_eq!(cited.collect::<BTreeSet<_>>(), BTreeSet::from([1, 2]));
+        for event in &epoch.events {
+            for packet in &event.packet_references {
+                assert!(epoch.packets.contains(packet.packet_number),
+                    "paquet cité absent : {:?} n°{}", event.protocol, packet.packet_number);
+            }
+        }
+        assert!(x2b4c_cited_packets_are_kept(epoch));
+    }
+
     /// X2b-4c (ordre #10 7325548285) — une époque donne les événements que
     /// l'import tire de la même capture, et garde tous les paquets cités.
     #[test]
@@ -30208,12 +30237,19 @@ Content-Length: 0\r\n\
             let input = capture_pcap::read_capture(reference.join("N3.pcapng"), "sha256:n3").unwrap();
             let mut packets = BTreeSet::new();
             let mut retained = 0;
+            let mut cited = 0;
             for e in &n3 {
                 assert!(e.capture_id == *epoch);
                 assert!(!e.packet_references.is_empty());
                 for packet in &e.packet_references {
                     let file = Path::new(&packet.source_file);
                     assert!(file.is_file() && file.starts_with(&bench.n3.source.pcap_dir));
+                    // 2.67.69-e (cœur #16 7892829704) — tout paquet cité par un
+                    // événement servi reste dans le fichier de son époque.
+                    let kept = crate::n3_epoch_file::tests::packet_ids(&fs::read(file).unwrap());
+                    assert!(kept.contains(&packet.packet_number),
+                        "paquet cité absent : {} n°{}", e.protocol, packet.packet_number);
+                    cited += 1;
                     if e.protocol == "N6-FLOW" {
                         // N6-FLOW est aussi le nom sérialisé de TrafficFlow sur N3.
                         let capture = capture_pcap::read_capture(file, epoch).unwrap();
@@ -30235,7 +30271,7 @@ Content-Length: 0\r\n\
             if fixture {
                 assert_eq!((gpdu, flows), (3, 5));
                 assert_eq!(packets, (0..5).collect());
-                assert!(retained > 0);
+                assert_eq!(retained, 5, "les 5 paquets cités par les flux, octet pour octet");
             } else {
                 assert_eq!(flows, 0, "les ajouts synthétiques ne sont pas la source des flux");
             }
@@ -30251,7 +30287,7 @@ Content-Length: 0\r\n\
             if fixture {
                 assert!(in_calls > 0, "aucun événement N3 servi");
             }
-            eprintln!("X4c fixture={fixture} local_n3={local} joined={} gpdu={gpdu} flows={flows} retained={retained} in_calls={in_calls} discovered={discovered}", copies.len());
+            eprintln!("X4c fixture={fixture} local_n3={local} joined={} gpdu={gpdu} flows={flows} retained={retained} cited={cited} in_calls={in_calls} discovered={discovered}", copies.len());
         }
     }
 

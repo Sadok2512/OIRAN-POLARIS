@@ -351,8 +351,9 @@ impl Epoch {
                 decoded.push(event);
                 Ok(())
             })?;
-        // Premier paquet d'un flux RTP : son événement, à la clôture, le cite.
-        if self.decoder.rtp_flow_references() > references {
+        // Premier paquet d'un flux RTP ou d'un flux de trafic : son événement,
+        // à la clôture, le cite (2.67.69-e, cœur #16 7892829704).
+        if self.decoder.rtp_flow_references() > references || self.decoder.retains_current_packet() {
             self.packets.keep(number, source, interface_id);
         }
         for event in decoded {
