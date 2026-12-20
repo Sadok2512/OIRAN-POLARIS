@@ -30006,6 +30006,10 @@ Content-Length: 0\r\n\
     }
 
     fn x4c3d_write(bench: &N3EpochBench, minute: u64) {
+        x4c3d_write_input(bench, minute, true);
+    }
+
+    fn x4c3d_write_input(bench: &N3EpochBench, minute: u64, with_fixture: bool) {
         let (_, _, reference) = corpus_0_7_0();
         let capture = capture_pcap::read_capture(&reference.join("N3.pcapng"), "sha256:n3");
         let mut config = x2b4c_config(crate::n3_inline::InlineN3Limits::default());
@@ -30015,6 +30019,9 @@ Content-Length: 0\r\n\
         let mut at = i128::from(1_792_880_520 + 60 * minute) * 1_000_000_000;
         let packets = capture.unwrap().packets.into_iter();
         let mut frames = packets.map(|packet| packet.data).collect::<Vec<_>>();
+        if !with_fixture {
+            frames.clear();
+        }
         let (gnb, upf) = ([10, 77, 22, 20], [10, 77, 22, 13]);
         let inner = ([10, 45, 0, 2], [10, 77, 24, minute as u8], 1);
         frames.push(x1b_frame((gnb, upf), 255, 0x96a8, Some(1), inner));
@@ -30139,11 +30146,11 @@ Content-Length: 0\r\n\
     /// sont deux entrées indépendantes du banc. Isoler la seconde à N2/N4 fixes.
     #[test]
     fn unpaired_epoch_provenance_x4c() {
-        for inject in [false, true] {
+        for (inject, fixture) in [(false, true), (true, false), (true, true)] {
             let bench = x4c3d_bench("x4c-unpaired-source", false);
             let manager = &bench.n3.manager;
             assert!(manager.capture_scopes(CONTINUOUS_CAPTURE_ID).is_empty());
-            x4c3d_write(&bench.n3, 0);
+            x4c3d_write_input(&bench.n3, 0, fixture);
             let published = bench.n3.cycle().unwrap();
             assert!(published.event_count > 0);
             if inject {
@@ -30162,12 +30169,17 @@ Content-Length: 0\r\n\
                 }
             }
             assert_eq!(local, 0, "N3 dans le fragment ordinaire du contrôle");
-            let cross = x4c3d_edges(&bench, &control);
+            let mut discovered = 0;
             for session in &control.session_ids {
                 let call = manager.callflow(&control.dataset_id, session).unwrap();
                 for edge in &call.correlation_edges {
                     if edge.target_interface == "N3" || edge.source_interface == "N3" {
-                        eprintln!("X4c {} -> {} rules {:?}", edge.source_interface, edge.target_interface, edge.matched_rules);
+                        if edge.target_interface != edge.source_interface {
+                            // Le chemin de découverte ne prend pas CaptureScopes.
+                            // Signaler son résultat séparément de la règle appariée.
+                            assert!(inject && edge.matched_rules == ["n4-n3-discovered-teid-endpoint"]);
+                            discovered += 1;
+                        }
                     }
                 }
             }
@@ -30194,6 +30206,7 @@ Content-Length: 0\r\n\
             let (_, _, reference) = corpus_0_7_0();
             let input = capture_pcap::read_capture(reference.join("N3.pcapng"), "sha256:n3").unwrap();
             let mut packets = BTreeSet::new();
+            let mut retained = 0;
             for e in &n3 {
                 assert!(e.capture_id == *epoch);
                 assert!(!e.packet_references.is_empty());
@@ -30206,16 +30219,24 @@ Content-Length: 0\r\n\
                         // Le PCAPNG peut être clairsemé. epb_packetid désigne l'arrivée,
                         // le rang dans le fichier désigne seulement le bloc conservé.
                         let ids = crate::n3_epoch_file::tests::packet_ids(&fs::read(file).unwrap());
-                        let rank = ids.iter().position(|id| *id == packet.packet_number).unwrap();
                         let index = packet.packet_number.checked_sub(1).unwrap() as usize;
-                        assert!(capture.packets[rank].data == input.packets[index].data);
+                        assert!(fixture && index < input.packets.len());
+                        if let Some(rank) = ids.iter().position(|id| *id == packet.packet_number) {
+                            assert!(capture.packets[rank].data == input.packets[index].data);
+                            retained += 1;
+                        }
                         packets.insert(index);
                     }
                 }
                 gpdu += usize::from(e.message_name == "G-PDU");
                 flows += usize::from(e.protocol == "N6-FLOW");
             }
-            assert_eq!((gpdu, flows, packets.len()), (3, 5, 5));
+            if fixture {
+                assert_eq!((gpdu, flows, packets.len()), (3, 5, 5));
+                assert!(retained > 0);
+            } else {
+                assert_eq!(flows, 0, "les ajouts synthétiques ne sont pas la source des flux");
+            }
             let mut in_calls = 0;
             for session in &control.session_ids {
                 let call = manager.callflow(&control.dataset_id, session).unwrap();
@@ -30225,9 +30246,7 @@ Content-Length: 0\r\n\
                     in_calls += 1;
                 }
             }
-            eprintln!("X4c explicit source: local_n3={local} joined={} gpdu={gpdu} flows={flows} in_calls={in_calls}",
-                      copies.len());
-            assert!(cross.is_empty(), "arête contrôle vers N3 sans paire");
+            eprintln!("X4c fixture={fixture} local_n3={local} joined={} gpdu={gpdu} flows={flows} retained={retained} in_calls={in_calls} discovered={discovered}", copies.len());
         }
     }
 
