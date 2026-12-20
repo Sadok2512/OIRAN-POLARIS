@@ -27,7 +27,7 @@ jobs:
       - name: Source proof
         run: |
           cargo test --locked -p live-probe -j 2 unpaired_epoch_provenance_x4c -- --nocapture > "$RUNNER_TEMP/proof" 2>&1 || {
-            grep -E '^error|^ *--> |^X4c |panicked at|^assertion|^test result:' "$RUNNER_TEMP/proof" | head -30
+            grep -E '^error|^X4c |panicked at|^assertion|^test result:' "$RUNNER_TEMP/proof" | tail -30
             exit 1
           }
           grep -E '^X4c |^test result:' "$RUNNER_TEMP/proof"
