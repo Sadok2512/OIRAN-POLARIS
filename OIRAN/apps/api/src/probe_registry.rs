@@ -20,6 +20,159 @@ pub struct RegisteredInterface {
     pub bpf_filter: String,
 }
 
+/// 2.67.70-a (C0, cœur #16 7894435280, 7894482963) — rôle d'une sonde sur
+/// son site : deux nodes fixes (`CONTROL`, `SESSION`), les autres
+/// `ADDITIONAL`. Une même sonde peut tenir les deux rôles fixes (mode
+/// combiné) ; `ADDITIONAL` ne se combine pas.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum NodeRole {
+    Control,
+    Session,
+    Additional,
+}
+
+impl NodeRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Control => "CONTROL",
+            Self::Session => "SESSION",
+            Self::Additional => "ADDITIONAL",
+        }
+    }
+
+    /// Rôles d'interface admis par ce rôle de sonde (r206). `SBI` générique
+    /// (un pont qui porte tous les NF) reste au `CONTROL` tant que le vTAP par
+    /// conteneur (C1) n'existe pas (r208) ; `S1` générique en `ADDITIONAL`.
+    pub fn admits(self, interface_role: &str) -> bool {
+        match self {
+            Self::Control => matches!(interface_role, "N2" | "SBI-AMF" | "SBI-AUSF" | "SBI-UDM" | "S1-MME" | "SBI"),
+            Self::Session => matches!(interface_role, "N4" | "SBI-SMF" | "SBI-PCF" | "S11"),
+            Self::Additional => matches!(interface_role, "N3" | "N6" | "N9" | "S1-U" | "S5-C" | "S5-U" | "S1"),
+        }
+    }
+}
+
+/// Rôles d'interface du registre.
+pub const INTERFACE_ROLES: &[&str] = &[
+    "N2", "N3", "N4", "N6", "N9", "S1", "S1-MME", "S1-U", "S11", "S5-C", "S5-U", "SBI", "SBI-AMF", "SBI-AUSF",
+    "SBI-UDM", "SBI-SMF", "SBI-PCF",
+];
+
+/// Refus d'un rôle de sonde, avec sa raison.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoleError {
+    /// Rôle absent à la création ou après un PATCH d'une sonde distante
+    /// (r209 : facultatif à la lecture seulement).
+    Required,
+    /// Combinaison refusée (vide, double, `ADDITIONAL` avec un autre).
+    InvalidCombination,
+    /// Interface hors du rôle de sa sonde (422).
+    OutsideRole { interface: String, role: String },
+    /// Le site a déjà ce rôle fixe (409).
+    AlreadyHeld { node_role: NodeRole, site: String, holder: String },
+}
+
+impl RoleError {
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Required => {
+                "node_role is required: [CONTROL], [SESSION], [CONTROL, SESSION] or [ADDITIONAL]".into()
+            }
+            Self::InvalidCombination => {
+                "node_role must be [CONTROL], [SESSION], [CONTROL, SESSION] or [ADDITIONAL]".into()
+            }
+            Self::OutsideRole { interface, role } => {
+                format!("interface {interface} with role {role} is not admitted by the node_role of this probe")
+            }
+            Self::AlreadyHeld { node_role, site, holder } => {
+                format!("site {site} already has its {} node: {holder}", node_role.as_str())
+            }
+        }
+    }
+}
+
+/// Rôles normalisés (triés) ; `None` si la combinaison est refusée.
+pub fn normalized_node_role(roles: &[NodeRole]) -> Option<Vec<NodeRole>> {
+    let mut sorted = roles.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    if sorted.len() != roles.len() || sorted.is_empty() {
+        return None;
+    }
+    match sorted.as_slice() {
+        [NodeRole::Control] | [NodeRole::Session] | [NodeRole::Additional] => Some(sorted),
+        [NodeRole::Control, NodeRole::Session] => Some(sorted),
+        _ => None,
+    }
+}
+
+/// Interfaces d'une sonde admises par son rôle (union en mode combiné).
+pub fn check_interfaces_for_role(roles: &[NodeRole], interfaces: &[RegisteredInterface]) -> Result<(), RoleError> {
+    for interface in interfaces {
+        if !roles.iter().any(|role| role.admits(&interface.role)) {
+            return Err(RoleError::OutsideRole {
+                interface: interface.interface.clone(),
+                role: interface.role.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Un seul `CONTROL` et un seul `SESSION` par site : `probe` contre les
+/// autres sondes de `probes`.
+fn check_unique_fixed_roles(probes: &[ProbeRecord], probe: &ProbeRecord) -> Result<(), RoleError> {
+    let Some(roles) = probe.node_role.as_ref() else {
+        return Ok(());
+    };
+    for fixed in [NodeRole::Control, NodeRole::Session] {
+        if !roles.contains(&fixed) {
+            continue;
+        }
+        let holder = probes.iter().find(|other| {
+            other.probe_id != probe.probe_id
+                && other.site == probe.site
+                && other.node_role.as_ref().is_some_and(|roles| roles.contains(&fixed))
+        });
+        if let Some(holder) = holder {
+            return Err(RoleError::AlreadyHeld {
+                node_role: fixed,
+                site: probe.site.clone(),
+                holder: holder.probe_id.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn control_probes_of(probes: &[ProbeRecord], local_id: &str) -> BTreeSet<String> {
+    let control = probes.iter().filter(|probe| probe.holds(NodeRole::Control) || local_control_until_split(probes, probe, local_id));
+    control.map(|probe| probe.probe_id.clone()).collect()
+}
+
+/// 2.67.70-a (C0, DEV #16 7895035470) — la sonde locale sans rôle porte N2
+/// et le SBI du lab jusqu'au découpage (r209) : son worker garde les clés
+/// tant qu'elle porte N2 et qu'aucune sonde de son site ne tient `CONTROL`.
+pub fn local_control_until_split(probes: &[ProbeRecord], probe: &ProbeRecord, local_id: &str) -> bool {
+    probe.probe_id == local_id
+        && probe.node_role.is_none()
+        && probe.interfaces.iter().any(|interface| interface.role == "N2")
+        && !probes.iter().any(|other| other.site == probe.site && other.holds(NodeRole::Control))
+}
+
+/// Le rôle de `probe` : combinaison, interfaces, unicité sur son site.
+pub fn check_node_role(probes: &[ProbeRecord], probe: &ProbeRecord) -> Result<(), RoleError> {
+    let Some(roles) = probe.node_role.as_ref() else {
+        return Ok(());
+    };
+    if normalized_node_role(roles).as_deref() != Some(roles.as_slice()) {
+        return Err(RoleError::InvalidCombination);
+    }
+    check_interfaces_for_role(roles, &probe.interfaces)?;
+    check_unique_fixed_roles(probes, probe)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeInput {
@@ -30,6 +183,10 @@ pub struct ProbeInput {
     pub mgmt_ip: String,
     pub site: String,
     pub interfaces: Vec<RegisteredInterface>,
+    /// 2.67.70-a (C0) — obligatoire à la création (r209) ; `Option` pour
+    /// répondre 422 `NODE_ROLE_REQUIRED` plutôt qu'une erreur de schéma.
+    #[serde(default)]
+    pub node_role: Option<Vec<NodeRole>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -44,6 +201,16 @@ pub struct ProbeRecord {
     pub interfaces: Vec<RegisteredInterface>,
     #[serde(default)]
     pub last_heartbeat_epoch_s: Option<u64>,
+    /// 2.67.70-a (C0) — rôles normalisés ; absent dans les registres d'avant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_role: Option<Vec<NodeRole>>,
+}
+
+impl ProbeRecord {
+    /// La sonde tient le rôle `role` (déclaré).
+    pub fn holds(&self, role: NodeRole) -> bool {
+        self.node_role.as_ref().is_some_and(|roles| roles.contains(&role))
+    }
 }
 
 impl From<ProbeInput> for ProbeRecord {
@@ -57,6 +224,7 @@ impl From<ProbeInput> for ProbeRecord {
             site: value.site,
             interfaces: value.interfaces,
             last_heartbeat_epoch_s: None,
+            node_role: value.node_role.map(|roles| normalized_node_role(&roles).unwrap_or(roles)),
         }
     }
 }
@@ -75,11 +243,19 @@ pub struct ProbeRegistry {
 }
 
 /// 2.67.69 (point f, cœur #16 7864874324) — corps de `PATCH /probes/{id}` :
-/// les interfaces seulement (tout autre champ est refusé).
+/// les interfaces et, depuis 2.67.70-a (C0), le rôle (tout autre champ est
+/// refusé ; au moins l'un des deux).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct InterfacesPatch {
-    pub interfaces: Vec<RegisteredInterface>,
+    #[serde(default)]
+    pub interfaces: Option<Vec<RegisteredInterface>>,
+    #[serde(default)]
+    pub node_role: Option<Vec<NodeRole>>,
+    /// 2.67.70-a (C0, cœur #16 7896008997) — changement de site : l'unicité
+    /// des rôles fixes est jugée sur le site cible.
+    #[serde(default)]
+    pub site: Option<String>,
 }
 
 /// 2.67.69 — refus de `ProbeRegistry::update_interfaces`.
@@ -88,6 +264,7 @@ pub enum UpdateError {
     NotFound,
     Local,
     Invalid,
+    Role(RoleError),
     Storage,
 }
 
@@ -99,10 +276,12 @@ pub enum RemoveError {
     Storage,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreateError {
     Duplicate,
     Invalid,
+    /// 2.67.70-a (C0) — rôle refusé (409 si déjà tenu, 422 sinon).
+    Role(RoleError),
     /// P15 — la sonde empêcherait le prochain démarrage (`check_local_id`).
     LocalIdMismatch,
     Storage,
@@ -145,6 +324,31 @@ impl ProbeRegistry {
         })
     }
 
+    /// 2.67.70-a (C0) — sondes `CONTROL` d'un registre sur disque, lues avant
+    /// le démarrage des workers ; aucun registre : aucune.
+    pub fn control_probes_in(path: &Path, local_id: &str) -> Result<BTreeSet<String>, String> {
+        let probes = if path.exists() {
+            let bytes = fs::read(path).map_err(|error| error.to_string())?;
+            let document: RegistryDocument = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            validate_document(&document)?;
+            document.probes
+        } else {
+            // Le registre naîtra avec la sonde locale (`load_for_probe`).
+            vec![initial_local_probe(local_id)]
+        };
+        Ok(control_probes_of(&probes, local_id))
+    }
+
+    /// Fichier du registre.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 2.67.70-a (C0) — sondes `CONTROL` du registre.
+    pub fn control_probes(&self) -> BTreeSet<String> {
+        control_probes_of(&self.list(), &self.local_id)
+    }
+
     pub fn list(&self) -> Vec<ProbeRecord> {
         self.document
             .read()
@@ -183,9 +387,12 @@ impl ProbeRegistry {
     /// 2.67.69 (point f) — remplace les interfaces (rôle, filtre) d'une sonde
     /// distribuée, avec la même validation qu'à la création ; rien d'autre ne
     /// change. La sonde locale garde les interfaces de sa machine.
-    pub fn update_interfaces(&self, probe_id: &str, interfaces: Vec<RegisteredInterface>) -> Result<ProbeRecord, UpdateError> {
+    pub fn update_interfaces(&self, probe_id: &str, patch: InterfacesPatch) -> Result<ProbeRecord, UpdateError> {
         if probe_id == self.local_id {
             return Err(UpdateError::Local);
+        }
+        if patch.interfaces.is_none() && patch.node_role.is_none() && patch.site.is_none() {
+            return Err(UpdateError::Invalid);
         }
         let mut document = self.document.write().map_err(|_| UpdateError::Storage)?;
         let Some(position) = document.probes.iter().position(|probe| probe.probe_id == probe_id) else {
@@ -193,7 +400,15 @@ impl ProbeRegistry {
         };
         let mut next = document.clone();
         let record = &mut next.probes[position];
-        record.interfaces = interfaces;
+        if let Some(interfaces) = patch.interfaces {
+            record.interfaces = interfaces;
+        }
+        if let Some(roles) = patch.node_role {
+            record.node_role = Some(normalized_node_role(&roles).unwrap_or(roles));
+        }
+        if let Some(site) = patch.site {
+            record.site = site;
+        }
         validate_input(&ProbeInput {
             probe_id: record.probe_id.clone(),
             probe_type: record.probe_type.clone(),
@@ -202,9 +417,14 @@ impl ProbeRegistry {
             mgmt_ip: record.mgmt_ip.clone(),
             site: record.site.clone(),
             interfaces: record.interfaces.clone(),
+            node_role: None,
         })
         .map_err(|_| UpdateError::Invalid)?;
         let record = record.clone();
+        if record.node_role.is_none() {
+            return Err(UpdateError::Role(RoleError::Required));
+        }
+        check_node_role(&next.probes, &record).map_err(UpdateError::Role)?;
         write_atomic(&self.path, &next).map_err(|_| UpdateError::Storage)?;
         *document = next;
         Ok(record)
@@ -221,6 +441,10 @@ impl ProbeRegistry {
             return Err(CreateError::Duplicate);
         }
         let record = ProbeRecord::from(input);
+        if record.node_role.is_none() {
+            return Err(CreateError::Role(RoleError::Required));
+        }
+        check_node_role(&document.probes, &record).map_err(CreateError::Role)?;
         // P15 — sans configuration aussi : elle empêcherait la première
         // déclaration. Seule la nouvelle sonde est jugée ici.
         if claims_local_id(&record, &self.local_id) {
@@ -275,7 +499,8 @@ pub fn validate_input(input: &ProbeInput) -> Result<(), String> {
             return Err("interface is invalid".into());
         }
         // 2.67.69 (point f) — SBI admis ; NAS reste porté par N2 (pas de N1).
-        if !matches!(interface.role.as_str(), "N2" | "N3" | "N4" | "S1" | "N6" | "SBI") {
+        // 2.67.70-a (C0) — rôles d'interface par NF et par plan (r206).
+        if !INTERFACE_ROLES.contains(&interface.role.as_str()) {
             return Err("interface role is invalid".into());
         }
         if interface.bpf_filter.trim().is_empty()
@@ -311,10 +536,12 @@ fn validate_document(document: &RegistryDocument) -> Result<(), String> {
             mgmt_ip: probe.mgmt_ip.clone(),
             site: probe.site.clone(),
             interfaces: probe.interfaces.clone(),
+            node_role: None,
         })?;
         if !unique.insert(probe.probe_id.as_str()) {
             return Err("duplicate probe id in registry".into());
         }
+        check_node_role(&document.probes, probe).map_err(|error| error.reason())?;
     }
     Ok(())
 }
@@ -360,6 +587,7 @@ fn initial_local_probe(local_id: &str) -> ProbeRecord {
             },
         ],
         last_heartbeat_epoch_s: None,
+        node_role: None,
     }
 }
 
@@ -414,12 +642,50 @@ mod tests {
             host: host.into(),
             mgmt_ip: mgmt_ip.into(),
             site: "lab".into(),
+            // 2.67.70-a (C0) — rôle obligatoire à la création : une sonde
+            // additionnelle N3, que l'unicité par site ne limite pas.
             interfaces: vec![RegisteredInterface {
                 interface: "eth0".into(),
-                role: "N2".into(),
-                bpf_filter: "sctp".into(),
+                role: "N3".into(),
+                bpf_filter: "udp port 2152".into(),
             }],
+            node_role: Some(vec![NodeRole::Additional]),
         }
+    }
+
+    /// 2.67.70-a (C0, r209) — un registre d'avant C0 se recharge : ses sondes
+    /// restent sans rôle. Un PATCH d'une sonde distante doit lui en donner un
+    /// (422 `Required` sinon), et rien n'est écrit sur un refus.
+    #[test]
+    fn a_registry_without_roles_reloads_and_a_patch_must_give_one_c0() {
+        let identity = live_probe::ProbeIdentity::default();
+        let root = std::env::temp_dir().join(format!("oiran-c0-legacy-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("probes.json");
+        let mut legacy = serde_json::to_value(RegistryDocument {
+            schema_version: REGISTRY_SCHEMA_VERSION.into(),
+            probes: vec![initial_local_probe(identity.local_id()), ProbeRecord::from(input("probe-old", "probe-host", "::2"))],
+        })
+        .unwrap();
+        // Un registre d'avant C0 : aucun champ `node_role`.
+        for probe in legacy["probes"].as_array_mut().unwrap() {
+            probe.as_object_mut().unwrap().remove("node_role");
+        }
+        assert!(!legacy.to_string().contains("node_role"));
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let registry = ProbeRegistry::load_for_probe(path.clone(), &identity).unwrap();
+        assert!(registry.list().iter().all(|probe| probe.node_role.is_none()));
+        assert_eq!(ProbeRegistry::control_probes_in(&path, identity.local_id()).unwrap(), BTreeSet::from([identity.local_id().to_string()]));
+        let before = fs::read(&path).unwrap();
+        let interfaces = input("probe-old", "probe-host", "::2").interfaces;
+        let only_interfaces = InterfacesPatch { interfaces: Some(interfaces.clone()), node_role: None, site: None };
+        assert_eq!(registry.update_interfaces("probe-old", only_interfaces), Err(UpdateError::Role(RoleError::Required)));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let with_role = InterfacesPatch { interfaces: None, node_role: Some(vec![NodeRole::Additional]), site: None };
+        let patched = registry.update_interfaces("probe-old", with_role).unwrap();
+        assert_eq!(patched.node_role, Some(vec![NodeRole::Additional]));
+        assert_eq!(ProbeRegistry::control_probes_in(&path, identity.local_id()).unwrap(), BTreeSet::from([identity.local_id().to_string()]));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// P15 (ordre #10 7325548285) — une sonde qui empêcherait le prochain

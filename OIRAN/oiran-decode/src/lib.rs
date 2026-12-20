@@ -260,6 +260,23 @@ pub fn nas_service_scope(scope: &str) -> decoder_nas::nas_keys::ScopeGuard {
     decoder_nas::nas_keys::service_scope(scope)
 }
 
+/// 0.28.0 (Analyzer 2.67.70-a, C0) — the key admission of the probe worker
+/// running on this thread (CONTROL or not).
+pub fn nas_worker_key_admission(admitted: bool) -> decoder_nas::nas_keys::AdmissionGuard {
+    decoder_nas::nas_keys::worker_key_admission(admitted)
+}
+
+/// 0.28.0 (C0) — drops the UE contexts and keys of the scope of a worker that
+/// is not CONTROL, at its start; each key dropped counts as a refusal.
+pub fn nas_refuse_scope_keys(scope: &str) -> usize {
+    decoder_nas::nas_keys::refuse_scope_keys(scope)
+}
+
+/// 0.28.0 — key stores and reads refused outside the CONTROL path.
+pub fn nas_refused_key_access() -> u64 {
+    decoder_nas::nas_keys::refused_key_access()
+}
+
 /// 0.26.0 (Analyzer 2.67.65) — leaves that scope, for a decoding whose events
 /// are thrown away (the checks of a segment at its ingestion).
 pub fn nas_outside_service_scope() -> decoder_nas::nas_keys::ScopeGuard {
@@ -1488,6 +1505,13 @@ fn routed_udp_events(
         UdpRoute::ImsSip => (&SipDecoder, "IMS"),
     };
     let mut decoded = Vec::new();
+    // 0.28.0 (Analyzer 2.67.70-a, C0, r207) — PFCP and GTPv2-C are the
+    // SESSION path: no key is stored or read while they are decoded.
+    let _session = matches!(
+        route,
+        UdpRoute::N4Pfcp | UdpRoute::SxabPfcp | UdpRoute::S11Gtpv2c | UdpRoute::S5cGtpv2c
+    )
+    .then(decoder_nas::nas_keys::session_path);
     decode_udp(
         decoder,
         packet,
@@ -4622,6 +4646,38 @@ Content-Length: 0\r\n\
     /// en IE `gtpu_tunnel`, égal à celui de l'event GTP-U. Aucune charge
     /// utile dans l'event. Sur S1-U, rien ne change (TEID en `teid`, pas
     /// d'IE `gtpu_tunnel`).
+    /// 0.28.0 (Analyzer 2.67.70-a, C0, cœur #16 7894482963) — PFCP passe par
+    /// le chemin SESSION (aucune clé stockée ni lue), paquet par paquet ;
+    /// GTP-U non.
+    #[test]
+    fn pfcp_is_decoded_on_the_session_path_and_gtpu_is_not_c0() {
+        let datasets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../datasets/OIRAN_5G_PDU_SESSION_DATA_V1");
+        let key = PseudonymKey::from_bytes([9; 32]);
+        let entries = |plane: &str| {
+            let config = DecodeConfig {
+                probe_id: String::new(),
+                input: datasets.join(format!("{plane}.pcapng")),
+                capture_id: format!("sha256:{}", "e".repeat(64)),
+                interface: plane.into(),
+                endpoints: HashMap::new(),
+                stable_source_file: String::new(),
+            };
+            let before = decoder_nas::nas_keys::session_path_entries();
+            let mut pfcp = 0;
+            decode_capture_streaming(&config, &key, |event| {
+                pfcp += usize::from(event.protocol == event_schema::Protocol::Pfcp);
+                Ok(())
+            })
+            .unwrap();
+            assert!(decoder_nas::nas_keys::keys_allowed(), "{plane}: the SESSION path ends with each packet");
+            (decoder_nas::nas_keys::session_path_entries() - before, pfcp)
+        };
+        let (n4, pfcp) = entries("N4");
+        assert!(pfcp > 0);
+        assert!(n4 >= pfcp as u64, "every PFCP packet decoded on the SESSION path: {n4} < {pfcp}");
+        assert_eq!(entries("N3").0, 0, "GTP-U is not the SESSION path");
+    }
+
     #[test]
     fn n3_user_traffic_is_classified_with_its_exact_tunnel_2_67_69() {
         let ue = [10, 45, 0, 7];

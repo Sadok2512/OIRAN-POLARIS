@@ -1707,6 +1707,10 @@ pub struct CaptureManager {
     synthetic_in_progress: Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// 0.9.2 — lecture-modification-écriture de `registry.json` sérialisée.
     synthetic_registry_lock: Arc<Mutex<()>>,
+    /// 0.10.0 (Analyzer 2.67.70-a, C0, cœur #16 7894435280) — sondes CONTROL
+    /// du registre, posées par l'API avant les workers ; `None` : aucun
+    /// registre (imports de fichiers, tests), rien ne change.
+    control_probes: Arc<std::sync::RwLock<Option<BTreeSet<String>>>>,
     #[cfg(test)]
     after_quarantine_insert: Option<Arc<dyn Fn() + Send + Sync>>,
     // 2.7.6: per-deployment HMAC-SHA256 secret. Loaded once from a root-only
@@ -2250,6 +2254,7 @@ impl CaptureManager {
             synthetic_root: Arc::new(Mutex::new(None)),
             synthetic_in_progress: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             synthetic_registry_lock: Arc::new(Mutex::new(())),
+            control_probes: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(test)]
             after_quarantine_insert: None,
             pseudonym_key: Arc::new(pseudonym_key),
@@ -2315,6 +2320,19 @@ impl CaptureManager {
 
     pub fn probe_identity(&self) -> &ProbeIdentity {
         &self.probe_identity
+    }
+
+    /// 0.10.0 (C0) — les sondes CONTROL : seul leur worker charge et lit des
+    /// clés. Pris en compte au démarrage de chaque worker.
+    pub fn set_control_probes(&self, probes: BTreeSet<String>) {
+        *self.control_probes.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(probes);
+    }
+
+    /// 0.10.0 (C0) — admission des clés du worker de `probe_id` ; `None`
+    /// sans registre.
+    pub fn keys_admitted(&self, probe_id: &str) -> Option<bool> {
+        let probes = self.control_probes.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        probes.as_ref().map(|probes| probes.contains(probe_id))
     }
 
     pub fn start_continuous_import(
@@ -4911,6 +4929,14 @@ impl CaptureManager {
         // 2.58.1-r5 (CLAUDE1 OIRAN-POLARIS #14 7455841816) — portée NAS du
         // flux continu de la sonde : commune aux interfaces et aux segments.
         let _nas_scope = oiran_decode::nas_service_scope(&worker.capture_id);
+        // 2.67.70-a (C0, cœur #16 7894435280) — clés dans le seul worker
+        // CONTROL : ailleurs rien n'est stocké ni lu, et ce qu'un handoff
+        // aurait repris dans sa portée est purgé.
+        let admitted = self.keys_admitted(&worker.probe_id);
+        let _keys = admitted.map(oiran_decode::nas_worker_key_admission);
+        if admitted == Some(false) {
+            oiran_decode::nas_refuse_scope_keys(&worker.capture_id);
+        }
         // M3d-2f-i — quarantaine de CE worker, résolue une fois (les sites
         // de la boucle sont aussi dans des fermetures de filtre).
         let quarantine_state = self.worker_state(worker)?;
@@ -8623,6 +8649,11 @@ impl CaptureManager {
         let _nas_scope = continuous_worker
             .as_ref()
             .map(|worker| oiran_decode::nas_service_scope(&worker.capture_id));
+        // 2.67.70-a (C0) — même admission des clés que son worker.
+        let _keys = continuous_worker
+            .as_ref()
+            .and_then(|worker| self.keys_admitted(&worker.probe_id))
+            .map(oiran_decode::nas_worker_key_admission);
         let publication_started_epoch_ms = publication.as_ref().map(|context| context.started_epoch_ms);
         // 2.7.6 (adjusted): the per-deployment key is owned by the manager
         // and shared across every capture processed by this binary — so a

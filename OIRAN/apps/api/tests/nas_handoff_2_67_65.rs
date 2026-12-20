@@ -380,3 +380,72 @@ fn a_ue_stays_deciphered_across_a_restart_2_67_65() {
     assert!(checked > 5);
     let _ = fs::remove_dir_all(&service.root);
 }
+
+/// 2.67.70-a (C0, cœur OIRAN-POLARIS #16 7894435280, 7895088339) — le worker
+/// de la sonde locale garde les clés jusqu'au découpage (les gardes ci-dessus
+/// le prouvent) ; dès qu'une sonde de son site tient CONTROL, il n'en charge ni
+/// n'en lit plus : le même anneau reste chiffré.
+#[test]
+fn a_local_probe_without_control_rights_deciphers_nothing_c0() {
+    let mut service = Service::new("not-control");
+    let registry = service.root.join("workspace/runtime/probe-registry.json");
+    let local = serde_json::json!({
+        "probe_id": "lab-a", "probe_type": "virtual", "name": "OIRAN Local Rust vProbe", "host": "localhost",
+        "mgmt_ip": "127.0.0.1", "site": "local-lab",
+        "interfaces": [{"interface": "br-oiran-n2", "role": "N2", "bpf_filter": "sctp and port 38412"}],
+    });
+    let control = serde_json::json!({
+        "probe_id": "lab-control", "probe_type": "virtual", "name": "Control", "host": "control-host",
+        "mgmt_ip": "192.0.2.10", "site": "local-lab", "node_role": ["CONTROL"],
+        "interfaces": [{"interface": "ring-n2", "role": "N2", "bpf_filter": "sctp"}],
+    });
+    let document = serde_json::json!({"schema_version": "1.0", "probes": [local, control]});
+    fs::write(&registry, document.to_string()).unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
+    service.feed("SBI", 1, &fixture("SBI"));
+    service.feed("N2", 1, &fixture("N2"));
+    service.start(None);
+    let journal = service.journal.clone();
+    until("first publication", &journal, || service.published("NAS chiffré") == 1);
+    assert_eq!(service.published(DECIPHERED), 0, "no key in a worker that is not CONTROL");
+    drop(service.terminate());
+    let _ = fs::remove_dir_all(&service.root);
+}
+
+/// 2.67.70-a (C0, cœur OIRAN-POLARIS #16 7894842005 point 3) — la reprise
+/// du handoff memfd est refusée hors CONTROL : un UE authentifié sous la
+/// sonde locale (admise), puis un CONTROL déclaré sur son site avant le
+/// redémarrage, la clé reprise est jetée au démarrage du worker et le
+/// message suivant reste chiffré.
+#[test]
+fn a_handed_over_key_is_dropped_in_a_worker_that_is_no_longer_control_c0() {
+    if has_swap() {
+        return;
+    }
+    let mut service = Service::new("handoff-not-control");
+    let n2 = fixture("N2");
+    service.feed("SBI", 1, &fixture("SBI"));
+    service.feed("N2", 1, &n2);
+    service.start(None);
+    let journal = service.journal.clone();
+    until("first publication", &journal, || service.published(DECIPHERED) == 1);
+    until("first commit", &journal, || service.journaled("CONTINUOUS_CYCLE").iter().any(|cycle| cycle["publication_completed"] == true));
+    let stored = service.terminate().expect("the contexts are stored before the exit");
+    // Le registre écrit par le premier processus, plus un CONTROL sur le site
+    // de la sonde locale.
+    let registry = service.root.join("workspace/runtime/probe-registry.json");
+    let mut document: serde_json::Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    let site = document["probes"][0]["site"].clone();
+    document["probes"].as_array_mut().unwrap().push(serde_json::json!({
+        "probe_id": "lab-control", "probe_type": "virtual", "name": "Control", "host": "control-host",
+        "mgmt_ip": "192.0.2.10", "site": site, "node_role": ["CONTROL"],
+        "interfaces": [{"interface": "ring-n2", "role": "N2", "bpf_filter": "sctp"}],
+    }));
+    fs::write(&registry, document.to_string()).unwrap();
+    service.feed("N2", 2, &last_packet(&n2, 60));
+    service.start(Some(stored));
+    until("second publication", &journal, || service.published("NAS chiffré") == 1);
+    assert_eq!(service.published(DECIPHERED), 1, "the key handed over is not used outside CONTROL");
+    drop(service.terminate());
+    let _ = fs::remove_dir_all(&service.root);
+}

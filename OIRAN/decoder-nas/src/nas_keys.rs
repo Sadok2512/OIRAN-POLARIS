@@ -200,6 +200,98 @@ fn current_scope() -> String {
         .unwrap_or_default()
 }
 
+/// 0.12.0 (Analyzer 2.67.70-a, C0, cœur OIRAN-POLARIS #16 7894435280,
+/// 7894482963) — the keys are loaded and read in the CONTROL worker only.
+/// - `worker_key_admission(false)`: the worker of a probe that is not
+///   CONTROL; no K_SEAF / K_ASME is stored, none is read.
+/// - `session_path()`: the SESSION path of any worker (PFCP, GTPv2-C, SBI
+///   `nsmf` / `npcf`), even on a combined CONTROL + SESSION probe: same refusal.
+/// Outside a worker (file import, tests) nothing changes. Each refusal is
+/// counted (`refused_key_access`), never logged.
+thread_local! {
+    static WORKER_ADMITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SESSION_PATH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SESSION_PATH_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+static REFUSED_KEY_ACCESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Restores the previous admission of the thread when dropped.
+pub struct AdmissionGuard {
+    previous: Option<bool>,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        WORKER_ADMITS.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// The admission of the probe worker running on this thread.
+pub fn worker_key_admission(admitted: bool) -> AdmissionGuard {
+    let previous = WORKER_ADMITS.with(|cell| cell.replace(Some(admitted)));
+    AdmissionGuard { previous }
+}
+
+/// Leaves the SESSION path when dropped.
+pub struct SessionPathGuard(());
+
+impl Drop for SessionPathGuard {
+    fn drop(&mut self) {
+        SESSION_PATH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+    }
+}
+
+/// Decoding on the SESSION path until the guard drops.
+pub fn session_path() -> SessionPathGuard {
+    SESSION_PATH.with(|cell| cell.set(cell.get() + 1));
+    SESSION_PATH_ENTRIES.with(|cell| cell.set(cell.get() + 1));
+    SessionPathGuard(())
+}
+
+/// Entries on the SESSION path on this thread, since it started: shows that a
+/// decoding went through it.
+pub fn session_path_entries() -> u64 {
+    SESSION_PATH_ENTRIES.with(std::cell::Cell::get)
+}
+
+/// Keys may be stored and read on this thread now.
+pub fn keys_allowed() -> bool {
+    WORKER_ADMITS.with(std::cell::Cell::get) != Some(false) && SESSION_PATH.with(std::cell::Cell::get) == 0
+}
+
+fn refuse_key_access() {
+    REFUSED_KEY_ACCESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The keys and UE contexts of the scope of a worker that is not CONTROL,
+/// dropped when it starts (what a memfd handoff restored there). Each key
+/// dropped counts as a refusal; returns that number.
+pub fn refuse_scope_keys(scope: &str) -> usize {
+    let mut keys = 0;
+    lock(vault()).retain(|key, _| {
+        let drop = in_scope(scope, key);
+        keys += usize::from(drop);
+        !drop
+    });
+    lock(asme_vault()).retain(|(owner, _), _| {
+        let drop = owner == scope;
+        keys += usize::from(drop);
+        !drop
+    });
+    lock(ues()).retain(|key, _| !in_scope(scope, key));
+    REFUSED_KEY_ACCESS.fetch_add(keys as u64, std::sync::atomic::Ordering::Relaxed);
+    keys
+}
+
+/// Stores and reads of a key refused outside the CONTROL path, since start.
+pub fn refused_key_access() -> u64 {
+    REFUSED_KEY_ACCESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Refusal of a key read outside the CONTROL path (an error of the message).
+pub const KEYS_NOT_ADMITTED: &str = "NAS keys are not admitted on this path: CONTROL worker only";
+
 /// `scope` + separator + `key`: the key of a UE context or a K_SEAF.
 fn scoped(scope: &str, key: &str) -> String {
     let mut out = String::with_capacity(scope.len() + 1 + key.len());
@@ -237,6 +329,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// decimal IMSI digits of the SUPI. The caller wipes its own buffers after
 /// the call; nothing is returned.
 pub fn store_k_seaf(subscriber_pseudonym: &str, k_seaf: &[u8; 32], supi_digits: &[u8]) {
+    if !keys_allowed() {
+        refuse_key_access();
+        return;
+    }
     if supi_digits.is_empty() || !supi_digits.iter().all(u8::is_ascii_digit) {
         return;
     }
@@ -287,6 +383,10 @@ fn asme_vault() -> &'static Mutex<HashMap<(String, [u8; 16]), AsmeEntry>> {
 /// Stores the K_ASME of one E-UTRAN vector under its RAND. The caller wipes
 /// its own buffers after the call; nothing is returned.
 pub fn store_k_asme(rand: &[u8; 16], k_asme: &[u8; 32]) {
+    if !keys_allowed() {
+        refuse_key_access();
+        return;
+    }
     let entry = AsmeEntry {
         k_asme: SessionKey::boxed_from(k_asme),
         stored: Instant::now(),
@@ -572,6 +672,11 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
     let Some(cipher) = state.cipher else {
         return Err("no Security Mode Command seen for this UE: NAS ciphering algorithm unknown");
     };
+    if !keys_allowed() {
+        refuse_key_access();
+        state.key = None;
+        return Err(KEYS_NOT_ADMITTED);
+    }
     if state.key.is_some() {
         return Ok(());
     }
@@ -804,6 +909,100 @@ mod tests {
                 .iter()
                 .any(|value| value.name == "nas_ciphering" && value.value == "deciphered"));
         }
+    }
+
+    /// 0.12.0 (Analyzer 2.67.70-a, C0, cœur #16 7894435280, 7894482963) —
+    /// the keys are stored and read in the CONTROL worker only: a worker that
+    /// is not CONTROL stores none and reads none, and neither does the SESSION
+    /// path of a combined CONTROL + SESSION worker. Each refusal is counted.
+    #[test]
+    fn keys_are_loaded_and_read_only_on_the_control_path_c0() {
+        let key = PseudonymKey::from_bytes([0x3c; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        let flow = |ue: &str| {
+            decode_tracked(Some(ue), false, &registration_request(), 0, &key);
+            decode_tracked(Some(ue), true, &AUTHENTICATION_REQUEST, 0, &key);
+            decode_tracked(Some(ue), true, &SECURITY_MODE_COMMAND, 0, &key);
+            decode_tracked(Some(ue), true, &ciphered_cuc(1), 0, &key)
+        };
+        let deciphered = |message: &NasMessage| message.message_name == "Configuration Update Command";
+        // Worker not CONTROL: the K_SEAF is not stored, nothing deciphers.
+        {
+            let _scope = service_scope("continuous-c0-session");
+            let _admission = worker_key_admission(false);
+            let before = refused_key_access();
+            store_k_seaf(&subscriber, &k_seaf(), SUPI);
+            assert!(lock(vault()).keys().all(|name| !in_scope("continuous-c0-session", name)));
+            let message = flow("10.0.0.1|c0-session");
+            assert!(!deciphered(&message));
+            assert!(message.errors.iter().any(|error| error == KEYS_NOT_ADMITTED));
+            assert!(refused_key_access() >= before + 2);
+        }
+        // CONTROL worker: stored and deciphered.
+        {
+            let _scope = service_scope("continuous-c0-control");
+            let _admission = worker_key_admission(true);
+            store_k_seaf(&subscriber, &k_seaf(), SUPI);
+            assert!(deciphered(&flow("10.0.0.1|c0-control")));
+            // Combined probe, SESSION path: nothing stored, nothing read, even
+            // though this worker is CONTROL and holds the key.
+            let session = session_path();
+            let before = refused_key_access();
+            store_k_asme(&[0x11; 16], &k_seaf());
+            assert!(lock(asme_vault()).keys().all(|(scope, rand)| scope != "continuous-c0-control" || rand != &[0x11; 16]));
+            let message = flow("10.0.0.1|c0-control-session");
+            assert!(!deciphered(&message));
+            assert!(refused_key_access() >= before + 2);
+            drop(session);
+            assert!(keys_allowed());
+            assert!(deciphered(&flow("10.0.0.1|c0-control-after")));
+        }
+        // Outside a worker (file import): unchanged.
+        assert!(keys_allowed());
+        purge_scope_of("continuous-c0-control");
+        purge_scope_of("continuous-c0-session");
+    }
+
+    /// 0.12.0 (C0, cœur #16 7894842005) — the key of a file import stays in
+    /// the scope of that import: a continuous scope never sees it, while the
+    /// import runs or after it. And what a handoff restored in the scope of a
+    /// worker that is not CONTROL is dropped at its start, each key counted.
+    #[test]
+    fn a_file_import_key_is_never_visible_in_a_continuous_scope_c0() {
+        let key = PseudonymKey::from_bytes([0x4d; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        let flow = |ue: &str| {
+            decode_tracked(Some(ue), false, &registration_request(), 0, &key);
+            decode_tracked(Some(ue), true, &AUTHENTICATION_REQUEST, 0, &key);
+            decode_tracked(Some(ue), true, &SECURITY_MODE_COMMAND, 0, &key);
+            decode_tracked(Some(ue), true, &ciphered_cuc(1), 0, &key).message_name
+        };
+        let import = decoding_scope("c0-file-import");
+        store_k_seaf(&subscriber, &k_seaf(), SUPI);
+        assert_eq!(flow("10.0.0.1|c0-import"), "Configuration Update Command", "the import deciphers its own NAS");
+        {
+            let _continuous = service_scope("continuous-c0-file");
+            let _admission = worker_key_admission(true);
+            assert_eq!(flow("10.0.0.1|c0-continuous-during"), "Protected 5GMM message");
+        }
+        drop(import);
+        purge_scope_of("c0-file-import");
+        {
+            let _continuous = service_scope("continuous-c0-file");
+            let _admission = worker_key_admission(true);
+            assert_eq!(flow("10.0.0.1|c0-continuous-after"), "Protected 5GMM message");
+        }
+        // Handoff restored into a non-CONTROL scope: dropped and counted.
+        {
+            let _restored = service_scope("continuous-c0-restored");
+            store_k_seaf(&subscriber, &k_seaf(), SUPI);
+            store_k_asme(&[0x22; 16], &k_seaf());
+        }
+        let before = refused_key_access();
+        assert_eq!(refuse_scope_keys("continuous-c0-restored"), 2);
+        assert!(refused_key_access() >= before + 2);
+        assert!(lock(vault()).keys().all(|name| !in_scope("continuous-c0-restored", name)));
+        purge_scope_of("continuous-c0-file");
     }
 
     /// 0.7.0 — without the K_SEAF of the subscriber, or without a Security

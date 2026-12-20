@@ -920,6 +920,12 @@ fn build_event(
 ) -> NormalizedEvent {
     let method = header(&state.request.headers, ":method");
     let raw_path = header(&state.request.headers, ":path");
+    // 0.6.0 (Analyzer 2.67.70-a, C0, r207) — SMF and PCF services are the
+    // SESSION path: no key is stored or read while they are decoded.
+    let _session = raw_path
+        .as_deref()
+        .filter(|path| path.starts_with("/nsmf-") || path.starts_with("/npcf-"))
+        .map(|_| decoder_nas::nas_keys::session_path());
     let path = raw_path.as_deref().map(|value| sanitize_uri(value, pseudonym_key));
     let status: Option<u16> =
         header(&state.response.headers, ":status").and_then(|value| value.parse().ok());
@@ -2934,6 +2940,62 @@ mod tests {
             id.name == "subscriber_pseudonym" && id.value == expected && id.pseudonymized
         ));
         assert!(!wire.contains(fixture_supi));
+    }
+
+    /// 0.6.0 (Analyzer 2.67.70-a, C0, cœur #16 7894482963, 7894842005) —
+    /// chemin SESSION : une réponse SMF ou PCF qui porterait une K_SEAF ne
+    /// la fait jamais entrer dans le coffre, même dans le worker CONTROL d'une
+    /// sonde combinée. La même réponse sur l'AUSF la stocke et déchiffre.
+    #[test]
+    fn no_key_is_stored_on_the_session_path_of_a_combined_probe_c0() {
+        let key = PseudonymKey::from_bytes([0x3c; 32]);
+        let k_seaf = "6c50bfa5f32a89ade1ee6c707de6dcfea0790afb6d14f9e55943aeda58334548";
+        let body = format!(r#"{{"authResult":"AUTHENTICATION_SUCCESS","supi":"imsi-901700000021309","kseaf":"{k_seaf}"}}"#);
+        let exchange = |path: &str| {
+            let client = TcpEndpoint { address: "amf-a".into(), port: 53001 };
+            let server = TcpEndpoint { address: "nf-b".into(), port: 7777 };
+            let mut request = PREFACE.to_vec();
+            let headers = Encoder::new().encode([(b":method".as_slice(), b"PUT".as_slice()), (b":path".as_slice(), path.as_bytes())]);
+            request.extend(frame(1, 5, 1, &headers));
+            let mut response = Vec::new();
+            let answer = Encoder::new().encode([(b":status".as_slice(), b"200".as_slice()), (b"content-type".as_slice(), b"application/json".as_slice())]);
+            response.extend(frame(1, 4, 1, &answer));
+            response.extend(frame(0, 1, 1, body.as_bytes()));
+            ReassembledConnection {
+                key: TcpConnectionKey::new(client.clone(), server.clone()).0,
+                directions: [direction(client.clone(), server.clone(), request, 1), direction(server, client, response, 2)],
+            }
+        };
+        let deciphers = |ue: &str| {
+            let ue = Some(ue);
+            let suci = [0x01, 0x09, 0xf1, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x31, 0x90];
+            let mut registration = vec![0x7e, 0x00, 0x41, 0x79, 0x00, suci.len() as u8];
+            registration.extend(suci);
+            decoder_nas::nas_keys::decode_tracked(ue, false, &registration, 0, &key);
+            decoder_nas::nas_keys::decode_tracked(ue, true, &[0x7e, 0x00, 0x56, 0x00, 0x02, 0x00, 0x00], 0, &key);
+            let command = [0x7e, 0x03, 0x11, 0x22, 0x33, 0x44, 0x00, 0x7e, 0x00, 0x5d, 0x22, 0x00, 0x02, 0xf0, 0xf0];
+            decoder_nas::nas_keys::decode_tracked(ue, true, &command, 0, &key);
+            let message = decoder_nas::nas_keys::decode_tracked(ue, true, &[0x7e, 0x02, 0x11, 0x22, 0x33, 0x44, 0x01, 0x6c, 0x76, 0x26], 0, &key);
+            message.message_name == "Configuration Update Command"
+        };
+        let _admission = decoder_nas::nas_keys::worker_key_admission(true);
+        for (scope, path, stored) in [
+            ("continuous-c0-sbi-smf", "/nsmf-pdusession/v1/sm-contexts/7", false),
+            ("continuous-c0-sbi-pcf", "/npcf-smpolicycontrol/v1/sm-policies/3", false),
+            ("continuous-c0-sbi-ausf", "/nausf-auth/v1/ue-authentications/1/5g-aka-confirmation", true),
+        ] {
+            let _scope = decoder_nas::nas_keys::service_scope(scope);
+            let before = decoder_nas::nas_keys::refused_key_access();
+            let (events, _) = decode_connections(&[exchange(path)], "fixture", "SBI", &HashMap::new(), &key);
+            assert_eq!(events.len(), 1, "{path}");
+            assert!(!events[0].to_json().contains(k_seaf));
+            assert_eq!(deciphers(&format!("10.0.0.2|{scope}")), stored, "{path}");
+            if !stored {
+                assert!(decoder_nas::nas_keys::refused_key_access() > before, "{path}: refusal counted");
+            }
+            assert!(decoder_nas::nas_keys::keys_allowed(), "the SESSION path ends with its exchange");
+            decoder_nas::nas_keys::purge_scope_of(scope);
+        }
     }
 
     /// 2.67.69 (2.67.68 point SBI ts=0) — un flux dont seule la réponse est

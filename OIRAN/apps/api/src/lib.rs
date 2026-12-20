@@ -728,6 +728,10 @@ impl AppState {
                 .clone()
                 .unwrap_or_else(event_schema::PseudonymKey::resolve_default_path),
         )?.with_probe_identity(probe_identity);
+        // 2.67.70-a (C0, cœur #16 7894435280) — clés dans le seul worker
+        // CONTROL : l'ensemble est posé avant le démarrage des workers.
+        let local_id = capture_manager.probe_identity().local_id().to_owned();
+        capture_manager.set_control_probes(ProbeRegistry::control_probes_in(&config.probe_registry_path, &local_id)?);
         // 2.62.0 — jeux fictifs : seulement si la racine existe (créée par le
         // déploiement, `ReadWritePaths`).
         if config.synthetic_root.is_dir() {
@@ -3779,8 +3783,39 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         "online_state":if local {Value::Null} else {ingest["state"].clone()},
         "online_reason":if local {Value::Null} else {ingest["reason"].clone()},
         // 2.67.60 (R1 point 3) — ses sessions de bout en bout.
-        "e2e_sessions_url":format!("/api/v1/e2e-sessions?probe_id={}", record.probe_id)
+        "e2e_sessions_url":format!("/api/v1/e2e-sessions?probe_id={}", record.probe_id),
+        // 2.67.70-a (C0) — rôle sur le site ; `null` avec sa raison s'il
+        // n'est pas déclaré (la sonde locale porte N2, N3 et N4 ensemble).
+        "node_role":record.node_role.as_ref().map(|roles|roles.iter().map(|role|role.as_str()).collect::<Vec<_>>()),
+        "node_role_reason":if record.node_role.is_some() {Value::Null} else if local {json!("LOCAL_PROBE_MIXED_INTERFACES")} else {json!("NODE_ROLE_NOT_DECLARED")},
+        "keys_admitted":state.inner.capture_manager.keys_admitted(&record.probe_id) == Some(true),
+        "keys_reason":if local && record.node_role.is_none() && state.inner.capture_manager.keys_admitted(&record.probe_id) == Some(true) {json!("LOCAL_PROBE_CONTROL_UNTIL_SPLIT")} else {Value::Null}
     })
+}
+
+/// 2.67.70-a (C0, cœur #16 7894435280, 7894482963) — état du socle de chaque
+/// site : sa node `CONTROL` et sa node `SESSION`, présentes et en ligne ou
+/// non. En mode combiné, la même sonde tient les deux.
+fn probe_foundation(state: &AppState, records: &[ProbeRecord]) -> Value {
+    let sites = records.iter().map(|record| record.site.clone()).collect::<BTreeSet<_>>();
+    let node = |site: &str, role: probe_registry::NodeRole| {
+        match records.iter().find(|record| record.site == site && record.holds(role)) {
+            Some(record) => {
+                let online = probe_online_status(state, record).0;
+                json!({"probe_id":record.probe_id,"present":true,"online":online,
+                    "state":if online {"PRESENT_ONLINE"} else {"PRESENT_OFFLINE"}})
+            }
+            None => json!({"probe_id":Value::Null,"present":false,"online":false,"state":"MISSING"}),
+        }
+    };
+    let sites = sites.iter().map(|site| {
+        let control = node(site, probe_registry::NodeRole::Control);
+        let session = node(site, probe_registry::NodeRole::Session);
+        let combined = control["probe_id"].is_string() && control["probe_id"] == session["probe_id"];
+        let complete = control["online"] == true && session["online"] == true;
+        json!({"site":site,"control":control,"session":session,"combined":combined,"complete_online":complete})
+    });
+    Value::Array(sites.collect())
 }
 
 fn epoch_ms_now() -> u64 {
@@ -3795,14 +3830,16 @@ async fn probes(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(response) = require_operator(&state, &headers) {
         return response;
     }
-    ok(json!(state
-        .inner
-        .probe_registry
-        .list()
+    let records = state.inner.probe_registry.list();
+    let Json(mut body) = ok(json!(records
         .iter()
         .map(|record| probe_value(&state, record))
-        .collect::<Vec<_>>()))
-    .into_response()
+        .collect::<Vec<_>>()));
+    // 2.67.70-a (C0) — l'état du socle à côté de la liste.
+    let mut foundation = probe_foundation(&state, &records);
+    sanitize_value(&mut foundation);
+    body["foundation"] = foundation;
+    Json(body).into_response()
 }
 
 /// 2.41.0 — le magasin des Dashboards, sous la même liste autorisée que le
@@ -4401,7 +4438,11 @@ async fn create_probe(
         return response;
     }
     match state.inner.probe_registry.create(input) {
-        Ok(record) => (StatusCode::CREATED, ok(probe_value(&state, &record))).into_response(),
+        Ok(record) => {
+            // 2.67.70-a (C0) — pris en compte au prochain démarrage du worker.
+            state.inner.capture_manager.set_control_probes(state.inner.probe_registry.control_probes());
+            (StatusCode::CREATED, ok(probe_value(&state, &record))).into_response()
+        }
         Err(ProbeCreateError::Duplicate) => api_error(
             StatusCode::CONFLICT,
             "PROBE_ALREADY_EXISTS",
@@ -4412,6 +4453,7 @@ async fn create_probe(
             "INVALID_PROBE_SCHEMA",
             "probe payload failed validation",
         ),
+        Err(ProbeCreateError::Role(error)) => node_role_error(&error),
         Err(ProbeCreateError::LocalIdMismatch) => api_error(
             StatusCode::CONFLICT,
             "PROBE_REGISTRY_LOCAL_ID_MISMATCH",
@@ -4426,9 +4468,10 @@ async fn create_probe(
 }
 
 /// 2.67.69 (point f, cœur #16 7864874324) — `PATCH /probes/{id}` (Operator
-/// + CSRF), corps `{"interfaces": [...]}` seulement : remplace les interfaces
-/// d'une sonde distribuée (rôles N2, N3, N4, S1, N6, SBI). 404 inconnue, 409
-/// locale, 422 invalide (ou champ autre que `interfaces`).
+/// + CSRF) : remplace les interfaces d'une sonde distribuée. 404 inconnue, 409
+/// locale, 422 invalide (ou champ inconnu). 2.67.70-a (C0) — aussi `node_role`
+/// et `site` (r213) : 409 si le site cible a déjà ce rôle fixe, 422 si une
+/// interface sort du rôle ou si la sonde resterait sans rôle.
 async fn patch_probe_interfaces(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4438,13 +4481,30 @@ async fn patch_probe_interfaces(
     if let Err(response) = require_operator_csrf(&state, &headers) {
         return response;
     }
-    match state.inner.probe_registry.update_interfaces(&id, patch.interfaces) {
-        Ok(record) => ok(probe_value(&state, &record)).into_response(),
+    match state.inner.probe_registry.update_interfaces(&id, patch) {
+        Ok(record) => {
+            // 2.67.70-a (C0) — pris en compte au prochain démarrage du worker.
+            state.inner.capture_manager.set_control_probes(state.inner.probe_registry.control_probes());
+            ok(probe_value(&state, &record)).into_response()
+        }
+        Err(ProbeUpdateError::Role(error)) => node_role_error(&error),
         Err(ProbeUpdateError::NotFound) => api_error(StatusCode::NOT_FOUND, "PROBE_NOT_FOUND", "unknown probe id"),
         Err(ProbeUpdateError::Local) => api_error(StatusCode::CONFLICT, "PROBE_IS_LOCAL", "the local probe keeps the interfaces of its host"),
         Err(ProbeUpdateError::Invalid) => api_error(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_PROBE_INTERFACES", "interfaces failed validation"),
         Err(ProbeUpdateError::Storage) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "PROBE_REGISTRY_WRITE_FAILED", "probe registry could not be updated"),
     }
+}
+
+/// 2.67.70-a (C0, cœur #16 7894435280) — refus d'un rôle de sonde : 409
+/// quand le site a déjà ce rôle fixe, 422 sinon ; toujours avec sa raison.
+fn node_role_error(error: &probe_registry::RoleError) -> Response {
+    let (status, code) = match error {
+        probe_registry::RoleError::AlreadyHeld { .. } => (StatusCode::CONFLICT, "NODE_ROLE_ALREADY_HELD"),
+        probe_registry::RoleError::OutsideRole { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "INTERFACE_OUTSIDE_NODE_ROLE"),
+        probe_registry::RoleError::InvalidCombination => (StatusCode::UNPROCESSABLE_ENTITY, "INVALID_NODE_ROLE"),
+        probe_registry::RoleError::Required => (StatusCode::UNPROCESSABLE_ENTITY, "NODE_ROLE_REQUIRED"),
+    };
+    api_error(status, code, &error.reason())
 }
 
 /// 2.67.61 (cœur OIRAN-POLARIS #14 7674692034) — `DELETE /probes/{id}`
@@ -4475,6 +4535,7 @@ async fn delete_probe(
     let _gate = state.inner.remote_imports_gate.lock().unwrap_or_else(|poison| poison.into_inner());
     match state.inner.probe_registry.remove(&id) {
         Ok(record) => {
+            state.inner.capture_manager.set_control_probes(state.inner.probe_registry.control_probes());
             let running = state.inner.remote_imports.lock().ok().and_then(|mut imports| imports.remove(&id)).and_then(|import| import.capture_id);
             let import_stopped = running.is_some_and(|capture_id| match state.inner.capture_manager.stop(&capture_id, "operator") {
                 Ok(_) => true,
@@ -25817,7 +25878,10 @@ mod tests {
             "name": "Lab probe",
             "host": "probe-host",
             "mgmt_ip": "192.0.2.10",
-            "site": "lab-a",
+            // 2.67.70-a (C0) — rôle obligatoire ; un site par sonde, pour
+            // qu'aucun test ne bute sur l'unicité du CONTROL de son site.
+            "site": format!("site-{probe_id}"),
+            "node_role": ["CONTROL"],
             "interfaces": [{
                 "interface": "eth0",
                 "role": "N2",
@@ -26127,7 +26191,7 @@ mod tests {
         let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
         assert_eq!(roles(&listed), json!(["N2", "SBI"]));
         let detail = json_body(app().oneshot(operator_get("/api/v1/probes/probe-topo")).await.unwrap()).await;
-        assert_eq!((detail["data"]["name"].as_str(), detail["data"]["site"].as_str()), (Some("Lab probe"), Some("lab-a")), "nothing else changes");
+        assert_eq!((detail["data"]["name"].as_str(), detail["data"]["site"].as_str()), (Some("Lab probe"), Some("site-probe-topo")), "nothing else changes");
         // N1 refusé (NAS reste porté par N2).
         let n1 = json!({"interfaces": [{"interface": "ring-n1", "role": "N1", "bpf_filter": "sctp"}]});
         assert_eq!(app().oneshot(patch("probe-topo", n1, true)).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -26140,6 +26204,161 @@ mod tests {
         assert_eq!(app().oneshot(patch("probe-absent", interfaces.clone(), true)).await.unwrap().status(), StatusCode::NOT_FOUND);
         let local = state.inner.capture_manager.probe_identity().local_id().to_owned();
         assert_eq!(app().oneshot(patch(&local, interfaces, true)).await.unwrap().status(), StatusCode::CONFLICT);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 2.67.70-a (C0, cœur #16 7894435280, 7894482963) — rôles de sonde :
+    /// un seul `CONTROL` et un seul `SESSION` par site (409 avec sa raison),
+    /// mode combiné sur une même sonde, interfaces admises par rôle (422),
+    /// `node_role` et l'état du socle dans `GET /probes`, l'ensemble des
+    /// sondes à clés suivi par le gestionnaire de captures.
+    #[tokio::test]
+    async fn node_roles_hold_one_control_and_one_session_per_site_c0() {
+        let (state, base, _) = enroll_state_2_67_59("node-roles-c0");
+        let app = || router(state.clone(), None);
+        let with = |id: &str, site: &str, roles: Value, interfaces: Value| {
+            let mut payload = probe_payload(id);
+            payload["site"] = json!(site);
+            payload["node_role"] = roles;
+            payload["interfaces"] = interfaces;
+            payload
+        };
+        let iface = |name: &str, role: &str| json!({"interface": name, "role": role, "bpf_filter": "ip"});
+        let create = |payload: Value| async { let response = app().oneshot(create_probe_request(payload)).await.unwrap(); let status = response.status(); (status, json_body(response).await) };
+        // Socle vide : les deux nodes fixes manquent.
+        let (status, _) = create(with("probe-add", "site-a", json!(["ADDITIONAL"]), json!([iface("ring-n3", "N3")]))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        let site = |listed: &Value, name: &str| listed["foundation"].as_array().unwrap().iter().find(|entry| entry["site"] == name).cloned().unwrap();
+        assert_eq!(site(&listed, "site-a")["control"]["state"], "MISSING");
+        assert_eq!(site(&listed, "site-a")["session"]["state"], "MISSING");
+        // Interface hors de son rôle : 422 avec sa raison.
+        for (roles, interfaces) in [
+            (json!(["ADDITIONAL"]), json!([iface("ring-n2", "N2")])),
+            (json!(["CONTROL"]), json!([iface("ring-n4", "N4")])),
+            (json!(["SESSION"]), json!([iface("ring-sbi", "SBI")])),
+            (json!(["SESSION"]), json!([iface("ring-amf", "SBI-AMF")])),
+            (json!(["CONTROL"]), json!([iface("ring-n3", "N3")])),
+        ] {
+            let (status, body) = create(with("probe-bad", "site-a", roles.clone(), interfaces)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{roles}");
+            assert_eq!(body["error"]["code"], "INTERFACE_OUTSIDE_NODE_ROLE");
+            assert!(body["error"]["message"].as_str().unwrap().contains("not admitted"));
+        }
+        for roles in [json!([]), json!(["ADDITIONAL", "CONTROL"]), json!(["CONTROL", "CONTROL"])] {
+            let (status, body) = create(with("probe-bad", "site-a", roles.clone(), json!([iface("ring-n2", "N2")]))).await;
+            assert_eq!((status, body["error"]["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("INVALID_NODE_ROLE")), "{roles}");
+        }
+        // Le CONTROL et le SESSION du site.
+        let control = with("probe-ctrl", "site-a", json!(["CONTROL"]), json!([iface("ring-n2", "N2"), iface("ring-amf", "SBI-AMF"), iface("ring-ausf", "SBI-AUSF"), iface("ring-udm", "SBI-UDM")]));
+        assert_eq!(create(control).await.0, StatusCode::CREATED);
+        let session = with("probe-sess", "site-a", json!(["SESSION"]), json!([iface("ring-n4", "N4"), iface("ring-smf", "SBI-SMF"), iface("ring-pcf", "SBI-PCF")]));
+        assert_eq!(create(session).await.0, StatusCode::CREATED);
+        // Un deuxième de chaque : 409 avec sa raison ; combiné aussi.
+        for (id, roles, interfaces, holder) in [
+            ("probe-ctrl-2", json!(["CONTROL"]), json!([iface("ring-n2", "N2")]), "probe-ctrl"),
+            ("probe-sess-2", json!(["SESSION"]), json!([iface("ring-n4", "N4")]), "probe-sess"),
+            ("probe-both", json!(["SESSION", "CONTROL"]), json!([iface("ring-n2", "N2")]), "probe-ctrl"),
+        ] {
+            let (status, body) = create(with(id, "site-a", roles, interfaces)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{id}");
+            assert_eq!(body["error"]["code"], "NODE_ROLE_ALREADY_HELD");
+            assert!(body["error"]["message"].as_str().unwrap().contains(holder), "{id}");
+        }
+        // Un autre site a les siens ; mode combiné, normalisé.
+        let both = with("probe-both", "site-b", json!(["SESSION", "CONTROL"]), json!([iface("ring-n2", "N2"), iface("ring-n4", "N4"), iface("ring-sbi", "SBI")]));
+        let (status, body) = create(both).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["data"]["node_role"], json!(["CONTROL", "SESSION"]));
+        assert_eq!(body["data"]["keys_admitted"], true);
+        let (status, _) = create(with("probe-both-2", "site-b", json!(["CONTROL", "SESSION"]), json!([iface("ring-n2", "N2")]))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = create(with("probe-both-n3", "site-c", json!(["SESSION", "CONTROL"]), json!([iface("ring-n3", "N3")]))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // GET /probes : rôle de chaque sonde, sans rôle déclaré avec sa raison.
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        let probe = |id: &str| listed["data"].as_array().unwrap().iter().find(|entry| entry["probe_id"] == id).cloned().unwrap();
+        assert_eq!(probe("probe-ctrl")["node_role"], json!(["CONTROL"]));
+        assert_eq!(probe("probe-sess")["node_role"], json!(["SESSION"]));
+        assert_eq!(probe("probe-sess")["keys_admitted"], false);
+        assert_eq!(probe("probe-add")["node_role"], json!(["ADDITIONAL"]));
+        let local = state.inner.capture_manager.probe_identity().local_id().to_owned();
+        assert_eq!(probe(&local)["node_role"], Value::Null);
+        assert_eq!(probe(&local)["node_role_reason"], "LOCAL_PROBE_MIXED_INTERFACES");
+        // Exception servie (DEV 7895035470) : N2, aucun CONTROL sur son site.
+        assert_eq!((probe(&local)["keys_admitted"].clone(), probe(&local)["keys_reason"].clone()), (json!(true), json!("LOCAL_PROBE_CONTROL_UNTIL_SPLIT")));
+        let a = site(&listed, "site-a");
+        assert_eq!((a["control"]["probe_id"].clone(), a["session"]["probe_id"].clone(), a["combined"].clone()), (json!("probe-ctrl"), json!("probe-sess"), json!(false)));
+        assert_eq!(a["control"]["state"], "PRESENT_OFFLINE");
+        assert_eq!(a["complete_online"], false);
+        let b = site(&listed, "site-b");
+        assert_eq!((b["control"]["probe_id"].clone(), b["session"]["probe_id"].clone(), b["combined"].clone()), (json!("probe-both"), json!("probe-both"), json!(true)));
+        // Rôle obligatoire à la création (r209) : 422 avec sa raison.
+        let mut without = probe_payload("probe-legacy");
+        without.as_object_mut().unwrap().remove("node_role");
+        let (status, body) = create(without).await;
+        assert_eq!((status, body["error"]["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("NODE_ROLE_REQUIRED")));
+        let mut legacy = probe_payload("probe-legacy");
+        legacy["node_role"] = json!(["ADDITIONAL"]);
+        legacy["interfaces"] = json!([iface("ring-n6", "N6")]);
+        assert_eq!(create(legacy).await.0, StatusCode::CREATED);
+        // Sondes à clés suivies par le gestionnaire : les CONTROL seulement.
+        let manager = &state.inner.capture_manager;
+        assert_eq!((manager.keys_admitted("probe-ctrl"), manager.keys_admitted("probe-both")), (Some(true), Some(true)));
+        for id in ["probe-sess", "probe-add", "probe-legacy"] {
+            assert_eq!(manager.keys_admitted(id), Some(false), "{id}");
+        }
+        assert_eq!(manager.keys_admitted(&local), Some(true), "local, until the split");
+        // PATCH du rôle : mêmes règles ; libérer le CONTROL du site b le rend
+        // disponible, et la sonde perd ses clés.
+        let patch = |id: &str, body: Value| {
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/probes/{id}"))
+                .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"))
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let response = app().oneshot(patch("probe-add", json!({"node_role": ["CONTROL"], "interfaces": [iface("ring-n2", "N2")]}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response = app().oneshot(patch("probe-both", json!({"node_role": ["SESSION"]}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "N2 and SBI stay outside SESSION");
+        let response = app().oneshot(patch("probe-both", json!({"node_role": ["SESSION"], "interfaces": [iface("ring-n4", "N4")]}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(manager.keys_admitted("probe-both"), Some(false));
+        let mut legacy_b = probe_payload("probe-ctrl-b");
+        legacy_b["site"] = json!("site-b");
+        legacy_b["node_role"] = json!(["CONTROL"]);
+        assert_eq!(create(legacy_b).await.0, StatusCode::CREATED);
+        assert_eq!(manager.keys_admitted("probe-ctrl-b"), Some(true));
+        // Changement de site (r213) : vers un site qui a déjà son CONTROL,
+        // 409 et rien ne change ; vers un site libre, accepté, et le socle suit.
+        let response = app().oneshot(patch("probe-ctrl-b", json!({"site": "site-a"}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(response).await["error"]["code"], "NODE_ROLE_ALREADY_HELD");
+        let response = app().oneshot(patch("probe-ctrl-b", json!({"site": "lab-test"}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["data"]["site"], "lab-test");
+        let moved = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        assert_eq!(site(&moved, "lab-test")["control"]["probe_id"], "probe-ctrl-b");
+        assert_eq!(site(&moved, "site-b")["control"]["state"], "MISSING");
+        let response = app().oneshot(patch("probe-ctrl-b", json!({"site": "bad\nsite"}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // Rechargé depuis le disque : mêmes rôles, et l'ensemble des sondes à
+        // clés relu avant les workers.
+        let path = state.inner.probe_registry.path().to_path_buf();
+        let wanted = BTreeSet::from(["probe-ctrl".to_string(), "probe-ctrl-b".to_string(), local.clone()]);
+        assert_eq!(ProbeRegistry::control_probes_in(&path, &local).unwrap(), wanted);
+        // Un CONTROL sur le site de la sonde locale lui retire les clés.
+        let site_local = probe(&local)["site"].as_str().unwrap().to_owned();
+        let mut on_local_site = probe_payload("probe-ctrl-local");
+        on_local_site["site"] = json!(site_local);
+        assert_eq!(create(on_local_site).await.0, StatusCode::CREATED);
+        assert_eq!((manager.keys_admitted(&local), manager.keys_admitted("probe-ctrl-local")), (Some(false), Some(true)));
+        let detail = json_body(app().oneshot(operator_get(&format!("/api/v1/probes/{local}"))).await.unwrap()).await;
+        assert_eq!((detail["data"]["keys_admitted"].clone(), detail["data"]["keys_reason"].clone()), (json!(false), Value::Null));
         let _ = fs::remove_dir_all(&base);
     }
 
