@@ -30162,7 +30162,15 @@ Content-Length: 0\r\n\
                 }
             }
             assert_eq!(local, 0, "N3 dans le fragment ordinaire du contrôle");
-            assert!(x4c3d_edges(&bench, &control).is_empty(), "arête contrôle vers N3 sans paire");
+            let cross = x4c3d_edges(&bench, &control);
+            for session in &control.session_ids {
+                let call = manager.callflow(&control.dataset_id, session).unwrap();
+                for edge in &call.correlation_edges {
+                    if edge.target_interface == "N3" || edge.source_interface == "N3" {
+                        eprintln!("X4c {} -> {} rules {:?}", edge.source_interface, edge.target_interface, edge.matched_rules);
+                    }
+                }
+            }
             let joined = x4c3_joined(&control);
             assert_eq!(copies.len(), usize::from(inject));
             assert_eq!(joined.len(), copies.len());
@@ -30219,6 +30227,7 @@ Content-Length: 0\r\n\
             }
             eprintln!("X4c explicit source: local_n3={local} joined={} gpdu={gpdu} flows={flows} in_calls={in_calls}",
                       copies.len());
+            assert!(cross.is_empty(), "arête contrôle vers N3 sans paire");
         }
     }
 
