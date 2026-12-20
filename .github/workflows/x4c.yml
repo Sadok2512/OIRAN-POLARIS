@@ -25,6 +25,7 @@ jobs:
           cd oiran-probe/tests/fixtures/nrf_heartbeat
           python3 -I generate.py SBI.pcap
       - name: Source proof
+        id: proof
         run: |
           cargo test --locked -p live-probe -j 2 unpaired_epoch_provenance_x4c -- --nocapture > "$RUNNER_TEMP/proof" 2>&1 || {
             grep -E '^error|^X4c |panicked at|^assertion|^test result:' "$RUNNER_TEMP/proof" | tail -30
@@ -35,9 +36,11 @@ jobs:
         run: |
           rc=0
           cargo test --locked --workspace --no-fail-fast -j 2 > "$RUNNER_TEMP/full" 2>&1 || rc=$?
-          grep -E '^error|^ *--> |^test .* FAILED$|^test result:|panicked at' "$RUNNER_TEMP/full" | tail -100
+          grep -E '^error|^test .* FAILED$|^test result:|panicked at' "$RUNNER_TEMP/full"
+          awk '/^test result:/ {p+=$4; f+=$6; i+=$8} END {print "workspace passed",p,"failed",f,"ignored",i}' "$RUNNER_TEMP/full"
           exit "$rc"
       - name: vtap
+        if: cancelled() == false
         run: |
           cd vtap
           rc=0
@@ -45,4 +48,5 @@ jobs:
           grep -E '^error|^test .* FAILED$|^test result:' "$RUNNER_TEMP/vtap"
           exit "$rc"
       - name: Negative controls
+        if: cancelled() == false && steps.proof.outcome == 'success'
         run: python3 scripts/x4c_mutations.py

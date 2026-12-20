@@ -30139,6 +30139,7 @@ Content-Length: 0\r\n\
         let hundred = run("x4c3d2-hundred", 100, true);
         assert_eq!(hundred, (sessions, edges, quiet, joining));
         let (_, alone, _, _) = run("x4c3d2-unpaired", 1, false);
+        // Disjonction des clés seulement. Voir unpaired_epoch_provenance_x4c pour la découverte.
         assert!(wanted.is_disjoint(&alone), "{:?}", wanted.intersection(&alone).collect::<Vec<_>>());
     }
 
@@ -30232,7 +30233,8 @@ Content-Length: 0\r\n\
                 flows += usize::from(e.protocol == "N6-FLOW");
             }
             if fixture {
-                assert_eq!((gpdu, flows, packets.len()), (3, 5, 5));
+                assert_eq!((gpdu, flows), (3, 5));
+                assert_eq!(packets, (0..5).collect());
                 assert!(retained > 0);
             } else {
                 assert_eq!(flows, 0, "les ajouts synthétiques ne sont pas la source des flux");
@@ -30245,6 +30247,9 @@ Content-Length: 0\r\n\
                         && source.capture_id == e.capture_id && source.packet_references == e.packet_references));
                     in_calls += 1;
                 }
+            }
+            if fixture {
+                assert!(in_calls > 0, "aucun événement N3 servi");
             }
             eprintln!("X4c fixture={fixture} local_n3={local} joined={} gpdu={gpdu} flows={flows} retained={retained} in_calls={in_calls} discovered={discovered}", copies.len());
         }
