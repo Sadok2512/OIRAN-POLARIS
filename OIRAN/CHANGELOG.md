@@ -1,5 +1,16 @@
 # Changelog
 
+## oiran-api 2.67.70-c — C3 subscriber trace across the three nodes by exact key (cœur OIRAN-POLARIS #16 7894377314)
+
+- **`GET /api/v1/live/traces/{id}/e2e`** (Operator): the trace across the nodes. The end-to-end sessions of the trace are those whose subscriber pseudonym is **exactly** one of the trace's. A trace opened by IMSI holds the pseudonym derived from it and those of the identity vault. No other key is used, never the time, and a session of another subscriber on the same probes does not match.
+  - Each session is served as one block per probe. Blocks are ordered by role (CONTROL, SESSION, ADDITIONAL, then probes without a role), then by `probe_id`. Each block links its call flow, `/api/v1/e2e-sessions/{id}/callflow?probe_id=…`, which is in `(probe_id, capture_id, seq)` order inside the block (2.67.41).
+  - `resolved_by_control` names the probe of the session that is admitted to the keys (the CONTROL node, or the local probe until the split). Otherwise `unresolved_reason` is `NO_CONTROL_NODE_IN_SESSION`.
+  - The chain from N2 to PFCP, SBI and N3 is the existing end-to-end union on exact keys (`f_teid`, `seid`, `teid`, `ue_ip`, `subscriber`, rule `e2e-keys-2`), with ambiguous keys refused. No new link rule.
+- **The IMSI is never served:** the response carries pseudonyms only, and the trace keeps the digits of the request in `MatchKeys`, which is never serialized. As before, a clear identity is accepted only in the request, under Operator and CSRF (`POST /live/traces`).
+- **Guards (oiran-api):**
+  - `a_trace_takes_the_e2e_sessions_of_its_exact_pseudonym_in_blocks_by_role_c3`: exact pseudonym, another subscriber on the same probes, block order, resolution with and without a CONTROL node.
+  - `a_live_trace_serves_its_e2e_sessions_with_pseudonyms_only_c3`: an IMSI trace serves no IMSI, gives 401 or 403 without a token, and 404 for an unknown trace.
+
 ## oiran-api 2.67.70-b / live-probe 0.11.0 / oiran-decode 0.29.0 / decoder-nas 0.13.0 — C2 NAS deciphered in the CONTROL worker (cœur OIRAN-POLARIS #16 7894377314, 7894842005)
 
 - **Source of the keys (r209):** the CONTROL worker reads the K_SEAF in the SBI capture in clear text (`br-oiran-sbi`, pcap), in the same worker as N2. That was already the case on the lab's local probe. No vTAP is used for now: C1 comes after C3.

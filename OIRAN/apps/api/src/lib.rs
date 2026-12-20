@@ -1543,6 +1543,8 @@ pub fn router(state: AppState, frontend_dist: Option<PathBuf>) -> Router {
             axum::routing::delete(live_trace::remove),
         )
         .route("/live/traces/:id/markers", post(live_trace::marker))
+        // 2.67.70-c (C3) — la trace sur les trois nodes, par clé exacte.
+        .route("/live/traces/:id/e2e", get(live_trace::e2e_for_trace))
         .route("/live/traces/:id/stream", get(live_trace::stream))
         .route("/live/traces/:id/callflow", get(live_trace::callflow))
         // 2.21.78 (ordre #9 7013448739) — débit live par session,
@@ -32680,6 +32682,74 @@ mod tests {
         for entry in probes["data"].as_array().unwrap() {
             assert_eq!(entry["e2e_sessions_url"], json!(format!("/api/v1/e2e-sessions?probe_id={}", entry["probe_id"].as_str().unwrap())));
         }
+    }
+
+    /// 2.67.70-c (C3, cœur OIRAN-POLARIS #16 7894377314) — une trace prend les
+    /// sessions de bout en bout dont un pseudonyme d'abonné est exactement le
+    /// sien (une session d'un autre abonné qui partage ses sondes : non), les
+    /// sert en blocs par sonde ordonnés par rôle puis sonde, et dit si la node
+    /// CONTROL la résout.
+    #[test]
+    fn a_trace_takes_the_e2e_sessions_of_its_exact_pseudonym_in_blocks_by_role_c3() {
+        use correlation_engine::e2e::{E2eSession, PartialSessionRef};
+        let member = |probe: &str, kind: &str| PartialSessionRef { probe_id: probe.into(), dataset_id: format!("d-{probe}"), session_id: format!("s-{probe}"), kind: kind.into() };
+        let session = |id: &str, pseudonym: &str, probes: &[&str]| E2eSession {
+            e2e_session_id: id.into(),
+            members: probes.iter().map(|probe| member(probe, "pdu_session")).collect(),
+            subscriber_contexts: Vec::new(),
+            links: Vec::new(),
+            subscriber_pseudonyms: vec![pseudonym.into()],
+            probes: probes.iter().map(|probe| (*probe).to_owned()).collect(),
+        };
+        let sessions = vec![
+            session("e2e-mine", "psn-mine", &["probe-user", "probe-sess", "probe-ctrl"]),
+            session("e2e-other", "psn-other", &["probe-user", "probe-sess", "probe-ctrl"]),
+            session("e2e-mine-no-control", "psn-mine", &["probe-user", "probe-sess"]),
+        ];
+        let role_of = |probe: &str| live_trace::TraceProbeRole {
+            node_role: match probe {
+                "probe-ctrl" => Some(vec!["CONTROL"]),
+                "probe-sess" => Some(vec!["SESSION"]),
+                _ => Some(vec!["ADDITIONAL"]),
+            },
+            keys_admitted: probe == "probe-ctrl",
+        };
+        let rows = live_trace::trace_e2e_rows(&sessions, &HashSet::from(["psn-mine".to_string()]), &role_of);
+        let ids: Vec<&str> = rows.iter().map(|row| row["e2e_session_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["e2e-mine", "e2e-mine-no-control"], "exact pseudonym only");
+        let order: Vec<&str> = rows[0]["blocks"].as_array().unwrap().iter().map(|block| block["probe_id"].as_str().unwrap()).collect();
+        assert_eq!(order, ["probe-ctrl", "probe-sess", "probe-user"], "CONTROL, SESSION, ADDITIONAL");
+        assert_eq!(rows[0]["resolved_by_control"], "probe-ctrl");
+        assert_eq!(rows[0]["blocks"][0]["callflow"], "/api/v1/e2e-sessions/e2e-mine/callflow?probe_id=probe-ctrl");
+        assert_eq!((rows[1]["resolved_by_control"].clone(), rows[1]["unresolved_reason"].clone()), (Value::Null, json!("NO_CONTROL_NODE_IN_SESSION")));
+        assert!(live_trace::trace_e2e_rows(&sessions, &HashSet::from(["psn-nobody".to_string()]), &role_of).is_empty());
+    }
+
+    /// 2.67.70-c (C3) — `GET /live/traces/:id/e2e` : Operator, trace inconnue
+    /// 404 ; une trace ouverte par IMSI ne sert que son pseudonyme, jamais
+    /// l'IMSI saisi.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_trace_serves_its_e2e_sessions_with_pseudonyms_only_c3() {
+        let state = operator_state();
+        let app = router(state.clone(), None);
+        let imsi = "208930000000777";
+        let request = json!({"key_type":"imsi","value":format!("imsi-{imsi}"),"duration_s":60,"interfaces":[]});
+        let created = json_body(app.clone().oneshot(live_trace_request_2_21_139("/api/v1/live/traces", "POST", request)).await.unwrap()).await;
+        let trace_id = created["data"]["trace_id"].as_str().unwrap().to_owned();
+        let uri = format!("/api/v1/live/traces/{trace_id}/e2e");
+        let anonymous = app.clone().oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert!(anonymous.status() == StatusCode::UNAUTHORIZED || anonymous.status() == StatusCode::FORBIDDEN);
+        let response = app.clone().oneshot(operator_get(&uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!text.contains(imsi), "the IMSI of the request is never served");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        let pseudonyms = body["data"]["subscriber_pseudonyms"].as_array().unwrap();
+        assert!(!pseudonyms.is_empty() && pseudonyms.iter().all(|value| value.as_str().unwrap().starts_with("psn-")));
+        assert!(body["data"]["e2e_sessions"].is_array());
+        let unknown = app.clone().oneshot(operator_get("/api/v1/live/traces/trace-0000000000000000/e2e")).await.unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     }
 
     /// 2.67.60 (R1 point 3, cœur OIRAN-POLARIS #14 7661201386) — le filtre par

@@ -5681,6 +5681,116 @@ pub(crate) async fn sessions_for_trace(
     })
 }
 
+/// 2.67.70-c (C3, cœur OIRAN-POLARIS #16 7894377314) — rôle d'une sonde pour
+/// la trace de bout en bout : `node_role` déclaré (ou `null`) et admission
+/// aux clés (le CONTROL, ou la sonde locale jusqu'au découpage).
+pub(crate) struct TraceProbeRole {
+    pub node_role: Option<Vec<&'static str>>,
+    pub keys_admitted: bool,
+}
+
+/// Rang d'un bloc : CONTROL, puis SESSION, puis ADDITIONAL, puis sans rôle ;
+/// à rang égal, l'identifiant de sonde. Jamais l'heure.
+fn trace_block_rank(role: &TraceProbeRole) -> u8 {
+    match role.node_role.as_deref() {
+        _ if role.keys_admitted => 0,
+        Some(roles) if roles.contains(&"CONTROL") => 0,
+        Some(roles) if roles.contains(&"SESSION") => 1,
+        Some(roles) if roles.contains(&"ADDITIONAL") => 2,
+        _ => 3,
+    }
+}
+
+/// 2.67.70-c (C3) — sessions de bout en bout d'une trace : celles dont un
+/// pseudonyme d'abonné est EXACTEMENT un pseudonyme de la trace (aucune autre
+/// clé, aucune heure). La session est résolue par la node CONTROL si l'une de
+/// ses sondes est admise aux clés ; sinon `NO_CONTROL_NODE_IN_SESSION`. Un
+/// bloc par sonde, ordonné par rôle puis sonde, avec le lien de son call flow
+/// (ordre `(probe_id, capture_id, seq)` dans le bloc). Seuls des pseudonymes.
+pub(crate) fn trace_e2e_rows(
+    sessions: &[correlation_engine::e2e::E2eSession],
+    pseudonyms: &HashSet<String>,
+    role_of: &dyn Fn(&str) -> TraceProbeRole,
+) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for session in sessions {
+        let matched: Vec<&String> = session.subscriber_pseudonyms.iter().filter(|pseudonym| pseudonyms.contains(*pseudonym)).collect();
+        if matched.is_empty() {
+            continue;
+        }
+        let mut blocks: Vec<(u8, &String, TraceProbeRole)> = session.probes.iter().map(|probe| {
+            let role = role_of(probe);
+            (trace_block_rank(&role), probe, role)
+        }).collect();
+        blocks.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+        let control = blocks.iter().find(|(_, _, role)| role.keys_admitted).map(|(_, probe, _)| (*probe).clone());
+        let id = &session.e2e_session_id;
+        let blocks: Vec<Value> = blocks.iter().map(|(_, probe, role)| json!({
+            "probe_id": probe,
+            "node_role": role.node_role,
+            "keys_admitted": role.keys_admitted,
+            "members": session.members.iter().filter(|member| &member.probe_id == *probe).count(),
+            "callflow": format!("/api/v1/e2e-sessions/{id}/callflow?probe_id={probe}"),
+        })).collect();
+        rows.push(json!({
+            "e2e_session_id": id,
+            "subscriber_pseudonyms": matched,
+            "resolved_by_control": control,
+            "unresolved_reason": if control.is_none() { json!("NO_CONTROL_NODE_IN_SESSION") } else { Value::Null },
+            "blocks": blocks,
+            "block_order": "node_role, then probe_id; inside a block (probe_id, capture_id, seq)",
+        }));
+    }
+    rows
+}
+
+/// 2.67.70-c (C3) — `GET /live/traces/:id/e2e` (Operator) : la trace sur les
+/// trois nodes par clé exacte. L'IMSI de la demande n'est jamais servi : la
+/// trace ne garde que des pseudonymes (et des chiffres de rapprochement
+/// jamais sérialisés, `MatchKeys`).
+pub(crate) async fn e2e_for_trace(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = crate::require_operator(&state, &headers) {
+        return response;
+    }
+    let pseudonyms = {
+        let traces = state.inner.live_traces.traces.lock().unwrap();
+        let Some(trace) = traces.get(&id) else {
+            return api_error(StatusCode::NOT_FOUND, "LIVE_TRACE_NOT_FOUND", "trace not found");
+        };
+        trace.trace.subscriber_pseudonyms.iter().cloned().collect::<HashSet<String>>()
+    };
+    tokio::task::spawn_blocking(move || {
+        let served = match crate::e2e_report_blocking(&state) {
+            Ok(served) => served,
+            Err(response) => return response,
+        };
+        let role_of = |probe: &str| TraceProbeRole {
+            node_role: state.inner.probe_registry.get(probe).and_then(|record| record.node_role).map(|roles| roles.iter().map(|role| role.as_str()).collect()),
+            keys_admitted: state.inner.capture_manager.keys_admitted(probe) == Some(true),
+        };
+        let rows = trace_e2e_rows(&served.report.sessions, &pseudonyms, &role_of);
+        let unresolved = rows.iter().filter(|row| row["resolved_by_control"].is_null()).count();
+        let mut value = json!({
+            "data": {
+                "trace_id": id,
+                "subscriber_pseudonyms": pseudonyms.iter().collect::<BTreeSet<_>>(),
+                "e2e_sessions": rows,
+                "unresolved_sessions": unresolved,
+            },
+            "meta": {"api_version": API_VERSION, "rule_version": served.report.rule_version},
+        });
+        served.stale_meta(&mut value);
+        crate::sanitize_value(&mut value);
+        Json(value).into_response()
+    })
+    .await
+    .unwrap_or_else(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "LIVE_TRACE_E2E_FAILED", "trace end-to-end handler panicked"))
+}
+
 fn correlate_sessions_by_pseudonyms(state: &AppState, pseudos: &HashSet<String>) -> Result<Vec<Value>, Response> {
     let mut seen = HashSet::new();
     let mut matches: Vec<Value> = Vec::new();
