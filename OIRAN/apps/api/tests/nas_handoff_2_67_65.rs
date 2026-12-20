@@ -90,6 +90,8 @@ impl Service {
             .env("OIRAN_DERIVED_IMPORT_ROOT", workspace.join("runtime/derived"))
             .env("OIRAN_CONTINUOUS_IMPORT_ENABLED", "1")
             .env("OIRAN_CONTINUOUS_IMPORT_SOURCE", &self.source)
+            // 2.67.70-d (C1) — répertoire vTAP du worker local, s'il existe.
+            .env("OIRAN_VTAP_OUT_DIRS", self.root.join("vtap"))
             .stdin(Stdio::null())
             .stdout(journal.try_clone().unwrap())
             .stderr(journal);
@@ -448,4 +450,90 @@ fn a_handed_over_key_is_dropped_in_a_worker_that_is_no_longer_control_c0() {
     assert_eq!(service.published(DECIPHERED), 1, "the key handed over is not used outside CONTROL");
     drop(service.terminate());
     let _ = fs::remove_dir_all(&service.root);
+}
+
+/// Events publiés d'une interface, une fois par event.
+fn published_on(service: &Service, interface: &str) -> usize {
+    let shards = service.root.join("workspace/captures/continuous-lab-import/dataset/event-shards");
+    let mut seen = std::collections::BTreeSet::new();
+    for path in files(&shards) {
+        for line in fs::read_to_string(&path).unwrap_or_default().lines() {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+            if event["interface"] == interface {
+                seen.insert(event["event_id"].to_string());
+            }
+        }
+    }
+    seen.len()
+}
+
+/// NAS publiés qui portent le refus de clé hors CONTROL (C0).
+fn refused_nas(service: &Service) -> usize {
+    let shards = service.root.join("workspace/captures/continuous-lab-import/dataset/event-shards");
+    let mut seen = std::collections::BTreeSet::new();
+    for path in files(&shards) {
+        for line in fs::read_to_string(&path).unwrap_or_default().lines() {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+            let refused = event["errors"].as_array().is_some_and(|errors| errors.iter().any(|error| error.as_str().is_some_and(|text| text.contains("CONTROL worker only"))));
+            if event["protocol"] == "NAS-5GMM" && refused {
+                seen.insert(event["event_id"].to_string());
+            }
+        }
+    }
+    seen.len()
+}
+
+/// 2.67.70-d (C1, cœur OIRAN-POLARIS #16 7896020639) — rejeu vTAP de bout
+/// en bout : le SBI de la fixture déposé en `vtap_SBI_*.pcap` + manifeste dans
+/// le répertoire vTAP du worker, puis le N2. Worker CONTROL (la sonde locale
+/// admise) : K_SEAF lue sur ce SBI, NAS déchiffré dans le même worker.
+/// Worker non CONTROL (un CONTROL tient son site) : rien n'est déchiffré et
+/// le refus est porté par le NAS publié.
+fn vtap_replay(label: &str, control_elsewhere: bool) -> (usize, usize, usize) {
+    let mut service = Service::new(label);
+    fs::write(
+        service.root.join("polaris.toml"),
+        format!("[[probes]]\nid = \"lab-a\"\nlocal = true\nengine = \"pcap_rotating\"\ninherit_vtap = true\nsource_root = {:?}\n", service.source),
+    )
+    .unwrap();
+    if control_elsewhere {
+        let registry = service.root.join("workspace/runtime/probe-registry.json");
+        let local = serde_json::json!({
+            "probe_id": "lab-a", "probe_type": "virtual", "name": "OIRAN Local Rust vProbe", "host": "localhost",
+            "mgmt_ip": "127.0.0.1", "site": "local-lab",
+            "interfaces": [{"interface": "br-oiran-n2", "role": "N2", "bpf_filter": "sctp and port 38412"}],
+        });
+        let control = serde_json::json!({
+            "probe_id": "lab-control", "probe_type": "virtual", "name": "Control", "host": "control-host",
+            "mgmt_ip": "192.0.2.10", "site": "local-lab", "node_role": ["CONTROL"],
+            "interfaces": [{"interface": "ring-n2", "role": "N2", "bpf_filter": "sctp"}],
+        });
+        fs::write(&registry, serde_json::json!({"schema_version": "1.0", "probes": [local, control]}).to_string()).unwrap();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let vtap = service.root.join("vtap");
+    fs::create_dir_all(&vtap).unwrap();
+    let pcap = vtap.join("vtap_SBI_20261212T000000Z.pcap");
+    fs::write(&pcap, fixture("SBI")).unwrap();
+    let manifest = serde_json::json!({
+        "schema": "polaris.vtap.manifest.v1", "probe_id": "lab-a", "probe_type": "vtap", "interface": "SBI",
+        "timestamp_source": "ebpf_monotonic", "pcap": "vtap_SBI_20261212T000000Z.pcap", "counters": {}, "connections": [], "open_items": [],
+    });
+    fs::write(vtap.join("vtap_SBI_20261212T000000Z.pcap.vtap.json"), manifest.to_string()).unwrap();
+    service.start(None);
+    let journal = service.journal.clone();
+    // L'authentification d'abord (le SBI vTAP), puis le NAS chiffré.
+    until("vTAP SBI published", &journal, || published_on(&service, "SBI") > 0);
+    service.feed("N2", 1, &fixture("N2"));
+    until("N2 published", &journal, || service.published(DECIPHERED) + service.published("NAS chiffré") == 1);
+    let outcome = (service.published(DECIPHERED), service.published("NAS chiffré"), refused_nas(&service));
+    drop(service.terminate());
+    let _ = fs::remove_dir_all(&service.root);
+    outcome
+}
+
+#[test]
+fn a_vtap_replay_deciphers_n2_in_the_control_worker_only_c1() {
+    assert_eq!(vtap_replay("vtap-control", false), (1, 0, 0), "CONTROL: the K_SEAF of the vTAP SBI deciphers N2");
+    assert_eq!(vtap_replay("vtap-not-control", true), (0, 1, 1), "not CONTROL: nothing deciphered, the refusal is carried");
 }

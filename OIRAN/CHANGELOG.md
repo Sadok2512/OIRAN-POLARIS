@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.67.70-d / polaris-vtap 2.22.0 — C1 vTAP: no silent agent, end-to-end replay in the CONTROL worker (cœur OIRAN-POLARIS #16 7894842005, 7896020639)
+
+- **Nothing is rewired (r214):** `VtapSource` has been in the continuous import since 2.21.6 (`vtap_dirs`, `inherit_vtap`, `start_vtap_import_for_probe`), with its mandatory manifest.
+- **`VTAP_NO_TLS_TRAFFIC` (polaris-vtap 2.22.0, `silence::TlsSilenceWatch`):** this covers an agent that is attached (libssl mapped, uprobes in place) but reads no TLS byte from a target for N minutes. N is `--no-traffic-minutes`, default 5, minimum 1. The agent logs `{"event":"VTAP_NO_TLS_TRAFFIC","libssl_targets":…,"silent_seconds":…,"window_seconds":…}` once per silence, and every file closed during the silence carries the reason in the `open_items` of its manifest. The first byte read lifts the silence. This is the lab case of r209: libssl is mapped while the SBI runs in clear HTTP. Before, the agent stayed silent: `VTAP_NO_TARGET` only covers an absent libssl.
+- **End-to-end vTAP replay (oiran-api, real binary):** `a_vtap_replay_deciphers_n2_in_the_control_worker_only_c1`. The fixture SBI is written as `vtap_SBI_*.pcap` plus its `.vtap.json` into the vTAP directory of the local worker (`inherit_vtap`, `OIRAN_VTAP_OUT_DIRS`), then N2 follows.
+  - In the CONTROL worker: the K_SEAF read on this SBI deciphers N2 (1 deciphered, 0 ciphered).
+  - In a worker that is not CONTROL (a `CONTROL` holds its site): 0 deciphered, 1 ciphered, and the published NAS carries the refusal `KEYS_NOT_ADMITTED`. The worker's `nas` counters also count it (`NOT_ADMITTED`, 2.67.70-b).
+- **Guards:** `an_attached_agent_that_reads_no_tls_byte_says_why_c1` (polaris-vtap: silence for the window, reason once per silence, carried by the manifest, lifted by one byte, raised again) and the end-to-end replay above.
+
 ## oiran-api 2.67.70-c — C3 subscriber trace across the three nodes by exact key (cœur OIRAN-POLARIS #16 7894377314)
 
 - **`GET /api/v1/live/traces/{id}/e2e`** (Operator): the trace across the nodes. The end-to-end sessions of the trace are those whose subscriber pseudonym is **exactly** one of the trace's. A trace opened by IMSI holds the pseudonym derived from it and those of the identity vault. No other key is used, never the time, and a session of another subscriber on the same probes does not match.

@@ -7,6 +7,7 @@
 //! usage: polaris-vtap [--out-dir DIR] [--rotate-seconds N] [--comm-prefix P]
 //!                     [--server-port PORT]... [--libssl PATH]... [--probe-id ID]
 //!                     [--proc-root DIR] [--duration-seconds N]
+//!                     [--no-traffic-minutes N]
 //!
 //! Requiert root (CAP_BPF + CAP_PERFMON + CAP_SYS_PTRACE pour /proc/<pid>/fd).
 //! Logs JSON sur stderr, aucune identité ni charge utile journalisée.
@@ -23,6 +24,7 @@ use aya::Ebpf;
 use polaris_vtap::conn::ProcResolver;
 use polaris_vtap::pcap::{FileManifest, RotatingWriter};
 use polaris_vtap::record::TlsRecord;
+use polaris_vtap::silence::{self, TlsSilenceWatch};
 use polaris_vtap::synth::{Synthesizer, DEFAULT_SERVER_PORTS};
 use serde_json::json;
 
@@ -43,6 +45,8 @@ struct Args {
     probe_id: String,
     proc_root: PathBuf,
     duration: Option<Duration>,
+    /// 2.22.0 (C1) — silence TLS au-delà duquel `VTAP_NO_TLS_TRAFFIC`.
+    no_traffic: Duration,
 }
 
 fn log(value: serde_json::Value) {
@@ -70,6 +74,7 @@ fn parse_args() -> Result<Args, String> {
         probe_id: "lab-vtap".into(),
         proc_root: PathBuf::from("/proc"),
         duration: None,
+        no_traffic: silence::DEFAULT_WINDOW,
     };
     let mut i = 0;
     while i < raw.len() {
@@ -84,6 +89,7 @@ fn parse_args() -> Result<Args, String> {
             "--probe-id" => a.probe_id = v.clone(),
             "--proc-root" => a.proc_root = v.into(),
             "--duration-seconds" => a.duration = Some(Duration::from_secs(num(v)?)),
+            "--no-traffic-minutes" => a.no_traffic = Duration::from_secs(num(v)?.max(1) * 60),
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
@@ -277,6 +283,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("out dir: {e}"))?;
     writer.open(&utc_stamp()).map_err(|e| e.to_string())?;
     let started = Instant::now();
+    let mut silence = TlsSilenceWatch::new(args.no_traffic, started);
     let mut file_started = Instant::now();
     let mut last_alive = Instant::now();
     let mut bpf_base = read_stats(&stats);
@@ -298,6 +305,8 @@ fn run() -> Result<(), String> {
                 synth.counters.filtered_records += 1;
                 continue;
             }
+            // 2.22.0 (C1) — octets TLS lus par une cible, résolus ou non.
+            silence.observe(record.data.len(), Instant::now());
             let tuple = match resolver.resolve(record.tgid, record.fd) {
                 Ok(t) => t,
                 Err(e) => {
@@ -321,7 +330,8 @@ fn run() -> Result<(), String> {
             if delta[0] > 0 {
                 *synth.counters.unresolved.entry("bpf_ringbuf_full".into()).or_default() += delta[0];
             }
-            let items = polaris_vtap::open_items(&synth);
+            let mut items = polaris_vtap::open_items(&synth);
+            items.extend(silence::open_item(&silence, Instant::now(), targets.len()));
             let closed = writer
                 .close(|path| {
                     serde_json::to_string_pretty(&FileManifest {
@@ -352,6 +362,15 @@ fn run() -> Result<(), String> {
             }
             writer.open(&utc_stamp()).map_err(|e| e.to_string())?;
             file_started = Instant::now();
+        }
+        if let Some(silent_seconds) = silence.check(Instant::now()) {
+            // 2.22.0 (C1) — accroché, mais aucun octet TLS : jamais muet.
+            log(json!({
+                "event": silence::NO_TLS_TRAFFIC,
+                "libssl_targets": targets.len(),
+                "silent_seconds": silent_seconds,
+                "window_seconds": args.no_traffic.as_secs(),
+            }));
         }
         if last_alive.elapsed() >= Duration::from_secs(60) {
             // 2.21.5 — battement de vie : prouve que l'agent tourne et

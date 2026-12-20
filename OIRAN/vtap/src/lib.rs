@@ -20,6 +20,7 @@
 pub mod conn;
 pub mod pcap;
 pub mod record;
+pub mod silence;
 pub mod synth;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
