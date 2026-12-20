@@ -2328,6 +2328,22 @@ impl CaptureManager {
         *self.control_probes.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(probes);
     }
 
+    /// 0.11.0 (Analyzer 2.67.70-b, C2) — devenir des NAS protégés décodés
+    /// par le worker de `probe_id` (sa portée NAS), depuis le démarrage.
+    pub fn nas_counters(&self, probe_id: &str) -> oiran_decode::nas_counters::NasCounters {
+        oiran_decode::nas_counters::of(&self.nas_scope_of(probe_id))
+    }
+
+    /// 0.11.0 (C2) — portée NAS du worker de `probe_id` : son `capture_id`.
+    pub fn nas_scope_of(&self, probe_id: &str) -> String {
+        let local = self.local_continuous_worker();
+        if probe_id == local.probe_id {
+            local.capture_id
+        } else {
+            ContinuousWorkerId::for_probe(&self.root, probe_id).capture_id
+        }
+    }
+
     /// 0.10.0 (C0) — admission des clés du worker de `probe_id` ; `None`
     /// sans registre.
     pub fn keys_admitted(&self, probe_id: &str) -> Option<bool> {

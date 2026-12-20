@@ -432,6 +432,8 @@ fn parse(payload: &[u8]) -> Option<Parsed> {
                         bearer: (bearer != NONE).then_some(bearer),
                         eps,
                         rand: has_rand.then_some(rand),
+                        auth_ngksi: None,
+                        command_ngksi: None,
                         uplink,
                         downlink,
                         seen,

@@ -3789,7 +3789,23 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         "node_role":record.node_role.as_ref().map(|roles|roles.iter().map(|role|role.as_str()).collect::<Vec<_>>()),
         "node_role_reason":if record.node_role.is_some() {Value::Null} else if local {json!("LOCAL_PROBE_MIXED_INTERFACES")} else {json!("NODE_ROLE_NOT_DECLARED")},
         "keys_admitted":state.inner.capture_manager.keys_admitted(&record.probe_id) == Some(true),
+        // 2.67.70-b (C2, cœur #16 7894377314) — NAS protégés de son worker
+        // depuis le démarrage : comptes seuls, jamais une identité ni une clé.
+        "nas":nas_counters_value(&state.inner.capture_manager.nas_counters(&record.probe_id)),
         "keys_reason":if local && record.node_role.is_none() && state.inner.capture_manager.keys_admitted(&record.probe_id) == Some(true) {json!("LOCAL_PROBE_CONTROL_UNTIL_SPLIT")} else {Value::Null}
+    })
+}
+
+/// 2.67.70-b (C2) — `nas` d'une sonde : déchiffrés, chiffrés faute de clé
+/// (et pourquoi), déchiffrement en échec, porteur sans UE.
+fn nas_counters_value(counters: &oiran_decode::nas_counters::NasCounters) -> Value {
+    json!({
+        "nas_deciphered":counters.deciphered,
+        "nas_ciphered_no_key":counters.ciphered_no_key(),
+        "nas_ciphered_no_key_reasons":{"NO_AUTH_SEEN":counters.no_auth_seen,"KEY_EXPIRED":counters.key_expired,"NGKSI_MISMATCH":counters.ngksi_mismatch,"NOT_ADMITTED":counters.not_admitted},
+        "nas_decipher_failed":counters.decipher_failed,
+        "nas_no_ue":counters.no_ue,
+        "since":"process_start"
     })
 }
 
@@ -26204,6 +26220,38 @@ mod tests {
         assert_eq!(app().oneshot(patch("probe-absent", interfaces.clone(), true)).await.unwrap().status(), StatusCode::NOT_FOUND);
         let local = state.inner.capture_manager.probe_identity().local_id().to_owned();
         assert_eq!(app().oneshot(patch(&local, interfaces, true)).await.unwrap().status(), StatusCode::CONFLICT);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 2.67.70-b (C2, cœur #16 7894377314) — chaque sonde sert le devenir des
+    /// NAS protégés de son worker (sa portée NAS), raisons comprises ; une
+    /// autre portée n'y compte pas.
+    #[tokio::test]
+    async fn probes_serve_the_nas_outcomes_of_their_worker_c2() {
+        use oiran_decode::nas_counters::{count, Outcome};
+        let (state, base, _) = enroll_state_2_67_59("nas-counters-c2");
+        let app = || router(state.clone(), None);
+        assert_eq!(app().oneshot(create_probe_request(probe_payload("probe-nas"))).await.unwrap().status(), StatusCode::CREATED);
+        let nas = |listed: &Value, id: &str| listed["data"].as_array().unwrap().iter().find(|entry| entry["probe_id"] == id).unwrap()["nas"].clone();
+        let before = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        let scope = state.inner.capture_manager.nas_scope_of("probe-nas");
+        for outcome in [Outcome::Deciphered, Outcome::Deciphered, Outcome::NgksiMismatch, Outcome::KeyExpired, Outcome::NoAuthSeen, Outcome::NotAdmitted, Outcome::DecipherFailed, Outcome::NoUe] {
+            count(&scope, outcome);
+        }
+        count("continuous-c2-other-probe", Outcome::Deciphered);
+        let after = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        let (was, now) = (nas(&before, "probe-nas"), nas(&after, "probe-nas"));
+        let delta = |path: &[&str]| {
+            let read = |value: &Value| path.iter().fold(value.clone(), |value, key| value[*key].clone()).as_u64().unwrap();
+            read(&now) - read(&was)
+        };
+        assert_eq!(delta(&["nas_deciphered"]), 2);
+        assert_eq!(delta(&["nas_ciphered_no_key"]), 4);
+        for reason in ["NO_AUTH_SEEN", "KEY_EXPIRED", "NGKSI_MISMATCH", "NOT_ADMITTED"] {
+            assert_eq!(delta(&["nas_ciphered_no_key_reasons", reason]), 1, "{reason}");
+        }
+        assert_eq!((delta(&["nas_decipher_failed"]), delta(&["nas_no_ue"])), (1, 1));
+        assert_eq!(now["since"], "process_start");
         let _ = fs::remove_dir_all(&base);
     }
 

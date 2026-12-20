@@ -467,6 +467,43 @@ const NO_SEQUENCE: &str =
 const NO_CONTEXT: &str =
     "not deciphered: the UE NAS security context has no ciphering algorithm or key";
 const NO_PLAIN: &str = "deciphering with the UE NAS security context did not yield a valid plain NAS message: NAS COUNT, BEARER or direction mismatch";
+/// 0.13.0 (C2) — the key held for this subscriber is older than the vault
+/// keeps one.
+pub const KEY_EXPIRED: &str = "not deciphered: the K_SEAF (or K_ASME) held for this UE has expired";
+/// 0.13.0 (C2) — exact match of the key and the UE: the ngKSI of the Security
+/// Mode Command must be the one of the Authentication Request.
+pub const NGKSI_MISMATCH: &str =
+    "not deciphered: the ngKSI of the Security Mode Command is not the one of the Authentication Request";
+
+/// 0.13.0 (C2) — the counter of a refusal of `ensure_key`.
+fn no_key_outcome(missing: &str) -> crate::nas_counters::Outcome {
+    use crate::nas_counters::Outcome;
+    if missing == KEYS_NOT_ADMITTED {
+        Outcome::NotAdmitted
+    } else if missing == KEY_EXPIRED {
+        Outcome::KeyExpired
+    } else if missing == NGKSI_MISMATCH {
+        Outcome::NgksiMismatch
+    } else {
+        Outcome::NoAuthSeen
+    }
+}
+
+/// 0.13.0 (C2) — how long a K_SEAF or K_ASME is held. A thread may shorten it
+/// (tests only call `shorten_vault_ttl`; no `cfg(test)` here, so that the
+/// output guard keeps reading this whole file).
+fn vault_ttl() -> Duration {
+    VAULT_TTL_OVERRIDE.with(std::cell::Cell::get).unwrap_or(VAULT_TTL)
+}
+
+thread_local! {
+    static VAULT_TTL_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Shortens the key lifetime seen by this thread (expiry guards).
+pub fn shorten_vault_ttl(ttl: Option<Duration>) {
+    VAULT_TTL_OVERRIDE.with(|cell| cell.set(ttl));
+}
 
 /// A protected 5GMM or EMM message whose inner message is unread.
 fn is_ciphered(message: &NasMessage, payload: &[u8]) -> bool {
@@ -489,6 +526,10 @@ struct UeSecurity {
     // 0.8.0 — EPS: the UE speaks EMM; its K_ASME is the one of this RAND.
     eps: bool,
     rand: Option<[u8; 16]>,
+    // 0.13.0 (C2) — ngKSI of the Authentication Request and of the Security
+    // Mode Command (not handed over: learnt again at the next of each).
+    auth_ngksi: Option<u8>,
+    command_ngksi: Option<u8>,
     uplink: Count,
     downlink: Count,
     seen: Instant,
@@ -506,6 +547,8 @@ impl UeSecurity {
             bearer: None,
             eps: false,
             rand: None,
+            auth_ngksi: None,
+            command_ngksi: None,
             uplink: Count::default(),
             downlink: Count::default(),
             seen: Instant::now(),
@@ -528,6 +571,8 @@ fn inherited_context(from: &UeSecurity) -> UeSecurity {
         bearer: from.bearer,
         eps: from.eps,
         rand: from.rand,
+        auth_ngksi: from.auth_ngksi,
+        command_ngksi: from.command_ngksi,
         uplink: count(&from.uplink),
         downlink: count(&from.downlink),
         seen: Instant::now(),
@@ -592,6 +637,12 @@ fn learn(
         match plain[2] {
             // Authentication Request: ngKSI, then ABBA (LV), TS 24.501 §8.2.1.
             0x56 if plain.len() >= 5 => {
+                // 0.13.0 (C2) — ngKSI: the low half of the octet after the
+                // message type (TSC and key set identifier).
+                if state.auth_ngksi != Some(plain[3] & 0x0f) {
+                    state.auth_ngksi = Some(plain[3] & 0x0f);
+                    state.key = None;
+                }
                 let length = usize::from(plain[4]);
                 if let Some(abba) = plain.get(5..5 + length) {
                     if abba.len() >= 2 && state.abba != abba {
@@ -604,6 +655,8 @@ fn learn(
             // ciphering in the high nibble, TS 24.501 §8.2.25.
             0x5d if plain.len() >= 4 => {
                 state.cipher = NasCipher::from_identity(plain[3] >> 4);
+                // 0.13.0 (C2) — ngKSI after the selected algorithms.
+                state.command_ngksi = plain.get(4).map(|octet| octet & 0x0f);
                 state.key = None;
             }
             _ => {}
@@ -693,12 +746,20 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
         let Some(entry) = entry else {
             return Err("no K_ASME read in an S6a AIA for this RAND");
         };
+        if entry.stored.elapsed() >= vault_ttl() {
+            return Err(KEY_EXPIRED);
+        }
         state.key = Some(k_nas_enc_eps_boxed(&entry.k_asme, cipher));
         return Ok(());
     }
     let Some(subscriber) = state.subscriber.as_deref() else {
         return Err("no SUCI (null scheme) seen for this UE: its K_SEAF cannot be found");
     };
+    if let (Some(authenticated), Some(commanded)) = (state.auth_ngksi, state.command_ngksi) {
+        if authenticated != commanded {
+            return Err(NGKSI_MISMATCH);
+        }
+    }
     let vault = lock(vault());
     let entry = vault
         .get(&scoped(&current_scope(), subscriber))
@@ -706,6 +767,9 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
     let Some(entry) = entry else {
         return Err("no K_SEAF read on the SBI for this subscriber");
     };
+    if entry.stored.elapsed() >= vault_ttl() {
+        return Err(KEY_EXPIRED);
+    }
     let Ok(supi) = std::str::from_utf8(&entry.supi.0) else {
         return Err("SUPI of the stored K_SEAF is not decimal");
     };
@@ -730,6 +794,7 @@ pub fn decode_tracked(
     let Some(ue) = ue else {
         if is_ciphered(&message, payload) {
             message.errors.push(NO_UE.into());
+            crate::nas_counters::count(&current_scope(), crate::nas_counters::Outcome::NoUe);
         }
         return message;
     };
@@ -764,16 +829,20 @@ pub fn decode_tracked(
     if !is_ciphered(&message, payload) {
         return message;
     }
+    let scope = current_scope();
     let Some(overflow) = overflow else {
         message.errors.push(NO_SEQUENCE.into());
+        crate::nas_counters::count(&scope, crate::nas_counters::Outcome::DecipherFailed);
         return message;
     };
     if let Err(missing) = ensure_key(state) {
         message.errors.push(missing.into());
+        crate::nas_counters::count(&scope, no_key_outcome(missing));
         return message;
     }
     let (Some(cipher), Some(key)) = (state.cipher, state.key.as_deref()) else {
         message.errors.push(NO_CONTEXT.into());
+        crate::nas_counters::count(&scope, crate::nas_counters::Outcome::DecipherFailed);
         return message;
     };
     // BEARER: the NAS connection identifier of 3GPP access. Open5GS and
@@ -820,11 +889,13 @@ pub fn decode_tracked(
                     };
                     count.overflow = candidate;
                 }
+                crate::nas_counters::count(&scope, crate::nas_counters::Outcome::Deciphered);
                 return deciphered;
             }
         }
     }
     message.errors.push(NO_PLAIN.into());
+    crate::nas_counters::count(&scope, crate::nas_counters::Outcome::DecipherFailed);
     message
 }
 
@@ -1003,6 +1074,73 @@ mod tests {
         assert!(refused_key_access() >= before + 2);
         assert!(lock(vault()).keys().all(|name| !in_scope("continuous-c0-restored", name)));
         purge_scope_of("continuous-c0-file");
+    }
+
+    /// 0.13.0 (Analyzer 2.67.70-b, C2, cœur #16 7894377314) — the key and the
+    /// UE match by exact identifiers: the ngKSI of the Security Mode Command
+    /// must be the one of the Authentication Request (NGKSI_MISMATCH), an
+    /// expired K_SEAF deciphers nothing (KEY_EXPIRED), and every protected
+    /// message is counted in its scope with its reason. Never a plain message
+    /// without a key (false positive).
+    #[test]
+    fn nas_is_deciphered_only_with_its_exact_key_and_every_outcome_is_counted_c2() {
+        use crate::nas_counters::{of, NasCounters};
+        let key = PseudonymKey::from_bytes([0x71; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        let mut command_ngksi_1 = SECURITY_MODE_COMMAND;
+        command_ngksi_1[11] = 0x01;
+        let flow = |ue: &str, command: &[u8], ciphered: &[u8]| {
+            decode_tracked(Some(ue), false, &registration_request(), 0, &key);
+            decode_tracked(Some(ue), true, &AUTHENTICATION_REQUEST, 0, &key);
+            decode_tracked(Some(ue), true, command, 0, &key);
+            decode_tracked(Some(ue), true, ciphered, 0, &key)
+        };
+        let deciphered = |message: &NasMessage| message.message_name == "Configuration Update Command";
+        let scope = "continuous-c2-counters";
+        let _scope = service_scope(scope);
+        let _admission = worker_key_admission(true);
+        // No authentication seen: nothing deciphered, NO_AUTH_SEEN.
+        let message = flow("10.0.0.3|c2-none", &SECURITY_MODE_COMMAND, &ciphered_cuc(1));
+        assert!(!deciphered(&message) && message.identifiers.iter().all(|value| value.value != "deciphered"), "false positive without a key");
+        assert_eq!(of(scope), NasCounters { no_auth_seen: 1, ..NasCounters::default() });
+        store_k_seaf(&subscriber, &k_seaf(), SUPI);
+        // ngKSI of the command differs from the one of the authentication.
+        let message = flow("10.0.0.3|c2-ngksi", &command_ngksi_1, &ciphered_cuc(1));
+        assert!(!deciphered(&message));
+        assert!(message.errors.iter().any(|error| error == NGKSI_MISMATCH));
+        assert_eq!(of(scope).ngksi_mismatch, 1);
+        // Exact match: deciphered and counted.
+        assert!(deciphered(&flow("10.0.0.3|c2-exact", &SECURITY_MODE_COMMAND, &ciphered_cuc(1))));
+        assert_eq!(of(scope).deciphered, 1);
+        // A context held, no plain NAS out of it: DecipherFailed.
+        let mut broken = ciphered_cuc(1);
+        let last = broken.len() - 1;
+        broken[last] ^= 0xa5;
+        broken[last - 1] ^= 0x5a;
+        let message = flow("10.0.0.3|c2-broken", &SECURITY_MODE_COMMAND, &broken);
+        if !deciphered(&message) && message.errors.iter().any(|error| error == NO_PLAIN) {
+            assert_eq!(of(scope).decipher_failed, 1);
+        }
+        // Expired key: KEY_EXPIRED, never deciphered.
+        shorten_vault_ttl(Some(Duration::ZERO));
+        let message = flow("10.0.0.3|c2-expired", &SECURITY_MODE_COMMAND, &ciphered_cuc(1));
+        shorten_vault_ttl(None);
+        assert!(!deciphered(&message));
+        assert!(message.errors.iter().any(|error| error == KEY_EXPIRED));
+        assert_eq!(of(scope).key_expired, 1);
+        // No UE identifier.
+        decode_tracked(None, true, &ciphered_cuc(1), 0, &key);
+        assert_eq!(of(scope).no_ue, 1);
+        // Not CONTROL: NOT_ADMITTED.
+        {
+            let _refused = worker_key_admission(false);
+            assert!(!deciphered(&flow("10.0.0.3|c2-refused", &SECURITY_MODE_COMMAND, &ciphered_cuc(1))));
+        }
+        assert_eq!(of(scope).not_admitted, 1);
+        assert_eq!(of(scope).ciphered_no_key(), 4);
+        // Another scope counts nothing of these.
+        assert_eq!(of("continuous-c2-elsewhere"), NasCounters::default());
+        purge_scope_of(scope);
     }
 
     /// 0.7.0 — without the K_SEAF of the subscriber, or without a Security

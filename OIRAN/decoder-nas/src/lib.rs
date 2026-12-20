@@ -7,6 +7,7 @@ use event_schema::{
     TEMPORARY_IDENTITY_PSEUDO_DOMAIN,
 };
 
+pub mod nas_counters;
 pub mod nas_crypto;
 pub mod nas_keys;
 

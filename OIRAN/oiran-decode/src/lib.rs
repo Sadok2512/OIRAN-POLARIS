@@ -272,6 +272,9 @@ pub fn nas_refuse_scope_keys(scope: &str) -> usize {
     decoder_nas::nas_keys::refuse_scope_keys(scope)
 }
 
+/// 0.29.0 (Analyzer 2.67.70-b, C2) — protected NAS outcomes per NAS scope.
+pub use decoder_nas::nas_counters;
+
 /// 0.28.0 — key stores and reads refused outside the CONTROL path.
 pub fn nas_refused_key_access() -> u64 {
     decoder_nas::nas_keys::refused_key_access()

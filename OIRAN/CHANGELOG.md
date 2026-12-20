@@ -1,5 +1,29 @@
 # Changelog
 
+## oiran-api 2.67.70-b / live-probe 0.11.0 / oiran-decode 0.29.0 / decoder-nas 0.13.0 — C2 NAS deciphered in the CONTROL worker (cœur OIRAN-POLARIS #16 7894377314, 7894842005)
+
+- **Source of the keys (r209):** the CONTROL worker reads the K_SEAF in the SBI capture in clear text (`br-oiran-sbi`, pcap), in the same worker as N2. That was already the case on the lab's local probe. No vTAP is used for now: C1 comes after C3.
+- **Exact match between key and UE (decoder-nas 0.13.0):**
+  - Already in place: the K_SEAF is held per subscriber pseudonym (SUPI), and the UE context per gNB address and RAN UE NGAP ID. The ABBA of the Authentication Request goes into K_AMF.
+  - New: the ngKSI of the Security Mode Command must be the ngKSI of the Authentication Request. Otherwise nothing is deciphered, with the error `NGKSI_MISMATCH`.
+  - A K_SEAF or K_ASME older than the vault's lifetime (12 h) deciphers nothing, with the error `KEY_EXPIRED`. Before, it was still used until the next store purged it.
+  - Never matched by time.
+- **Counters (decoder-nas `nas_counters`, live-probe `CaptureManager::nas_counters`):** every protected NAS message decoded in a scope is counted under exactly one outcome.
+  - `deciphered`.
+  - Ciphered for want of a key, with its reason:
+    - `NO_AUTH_SEEN`: no SUCI, no K_SEAF read on the SBI, no RAND or K_ASME, or no Security Mode Command;
+    - `KEY_EXPIRED`;
+    - `NGKSI_MISMATCH`;
+    - `NOT_ADMITTED`: not the CONTROL path (C0).
+  - `decipher_failed`: no plain NAS out of a held context, or an unreadable sequence number.
+  - `no_ue`: the carrier gives no UE identifier.
+
+  Counts only, since the process started, per decoding (a segment decoded twice counts twice).
+- **API (oiran-api 2.67.70-b):** each probe in `GET /probes` carries `nas`: `nas_deciphered`, `nas_ciphered_no_key`, `nas_ciphered_no_key_reasons` (`NO_AUTH_SEEN`, `KEY_EXPIRED`, `NGKSI_MISMATCH`, `NOT_ADMITTED`), `nas_decipher_failed`, `nas_no_ue`, and `since: "process_start"`. The counts are read from its worker's NAS scope.
+- **Keys in memory only:** unchanged since 2.67.65. The memfd handoff stays closed when the machine has swap or when that cannot be known (`apps/api/src/nas_handoff.rs`). K_NASenc is derived again after a handoff, and K, OPc and XRES are never opened. The two ngKSI are not handed over; they are learnt again at the next Authentication Request and the next Security Mode Command.
+- **Guards:** `nas_is_deciphered_only_with_its_exact_key_and_every_outcome_is_counted_c2` (decoder-nas: no key gives no plain message, ngKSI mismatch, exact match, expired key, no UE, not admitted, another scope untouched) and `probes_serve_the_nas_outcomes_of_their_worker_c2` (oiran-api).
+- The lifetime override `shorten_vault_ttl` is a thread-local value, not a `cfg(test)` branch. The output guard `nas_keys_never_reach_an_output_0_7_0` reads the production code only up to the first `#[cfg(test)]`, so such a branch would have shortened what it reads.
+
 ## oiran-api 2.67.70-a / live-probe 0.10.0 / oiran-decode 0.28.0 / decoder-nas 0.12.0 / decoder-sbi 0.6.0 — C0 probe roles (cœur OIRAN-POLARIS #16 7894435280, 7894482963)
 
 - **Registry (oiran-api):** new field `node_role` on a probe: `CONTROL`, `SESSION`, `ADDITIONAL`, or `[CONTROL, SESSION]` (combined mode, served sorted). `ADDITIONAL` does not combine. An empty or doubled role gives 422 `INVALID_NODE_ROLE`. The role is required when a probe is created, and a PATCH of a remote probe must leave it with one (r209). A missing role gives 422 `NODE_ROLE_REQUIRED`.
