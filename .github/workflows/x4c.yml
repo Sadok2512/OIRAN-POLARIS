@@ -32,6 +32,13 @@ jobs:
             exit 1
           }
           grep -E '^X4c |^test result:' "$RUNNER_TEMP/proof"
+      - name: Packet dissection dependency
+        run: |
+          if ! command -v tshark >/dev/null; then
+            sudo apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark
+          fi
+          tshark --version | head -1
       - name: Full workspace
         run: |
           rc=0
