@@ -19,6 +19,13 @@
 //! * Un PATCH partiel ou en erreur de décodage n'est jamais agrégé.
 //! * Au-delà de `MAX_NRF_HEARTBEAT_RUNS` NF ouvertes dans un segment, les
 //!   suivants sortent tels quels (jamais d'erreur, jamais de perte).
+//! * 0.5.1 (Analyzer 2.67.69, 2.67.68 point NRF, cœur #16 7822781963) — un
+//!   `UpdateNFInstance` qui sort simple porte sa raison en IE
+//!   `aggregation_skipped_reason` : `CHANGED_FROM_PREVIOUS` (son contenu
+//!   diffère du PATCH précédent de la NF : PATCH modifié), `CHANGED_BEFORE_NEXT`
+//!   (premier de la NF dans le segment, le suivant diffère),
+//!   `ONLY_ONE_IN_SEGMENT`, `NOT_AGGREGATABLE` (partiel ou en erreur),
+//!   `NF_RUN_CEILING`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -46,6 +53,8 @@ struct NfKey {
 }
 
 struct Run {
+    /// 0.5.1 — ouverte par un PATCH dont le contenu diffère du précédent.
+    after_change: bool,
     content: String,
     first: NormalizedEvent,
     count: u64,
@@ -108,9 +117,16 @@ fn ie(name: &str, value: String) -> InformationElement {
     }
 }
 
+/// 0.5.1 — un battement qui sort simple, avec sa raison.
+fn skipped(mut event: NormalizedEvent, reason: &str) -> NormalizedEvent {
+    event.information_elements.push(ie("aggregation_skipped_reason", reason.into()));
+    event
+}
+
 impl Run {
-    fn open(event: NormalizedEvent, content: String) -> Self {
+    fn open(event: NormalizedEvent, content: String, after_change: bool) -> Self {
         Self {
+            after_change,
             content,
             last_packet: event.packet_references.last().cloned(),
             last_event_id: event.event_id.clone(),
@@ -121,9 +137,14 @@ impl Run {
 
     /// Une suite d'un seul battement sort telle quelle ; sinon son
     /// représentant.
-    fn close(self) -> NormalizedEvent {
+    fn close(self, closed_by_change: bool) -> NormalizedEvent {
         if self.count == 1 {
-            return self.first;
+            let reason = match (self.after_change, closed_by_change) {
+                (true, _) => "CHANGED_FROM_PREVIOUS",
+                (false, true) => "CHANGED_BEFORE_NEXT",
+                (false, false) => "ONLY_ONE_IN_SEGMENT",
+            };
+            return skipped(self.first, reason);
         }
         let mut event = self.first;
         let first_event_id = event.event_id.clone();
@@ -174,6 +195,9 @@ impl NrfHeartbeatAggregator {
     /// agrégeable.
     pub fn observe(&mut self, event: NormalizedEvent) -> Vec<NormalizedEvent> {
         if !aggregatable(&event) {
+            if event.protocol == Protocol::SbiHttp2 && event.message_name == NRF_HEARTBEAT_OPERATION {
+                return vec![skipped(event, "NOT_AGGREGATABLE")];
+            }
             return vec![event];
         }
         let key = NfKey {
@@ -197,13 +221,13 @@ impl NrfHeartbeatAggregator {
                 Vec::new()
             }
             Some(run) => {
-                let closed = std::mem::replace(run, Run::open(event, content));
-                vec![closed.close()]
+                let closed = std::mem::replace(run, Run::open(event, content, true));
+                vec![closed.close(true)]
             }
-            None if open >= MAX_NRF_HEARTBEAT_RUNS => vec![event],
+            None if open >= MAX_NRF_HEARTBEAT_RUNS => vec![skipped(event, "NF_RUN_CEILING")],
             None => {
                 self.order.push(key.clone());
-                self.runs.insert(key, Run::open(event, content));
+                self.runs.insert(key, Run::open(event, content, false));
                 Vec::new()
             }
         }
@@ -214,7 +238,7 @@ impl NrfHeartbeatAggregator {
         self.order
             .iter()
             .filter_map(|key| self.runs.remove(key))
-            .map(Run::close)
+            .map(|run| run.close(false))
             .collect()
     }
 }

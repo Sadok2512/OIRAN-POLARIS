@@ -965,14 +965,19 @@ fn build_event(
             pseudonymized: true,
         });
     }
-    if let Some(path) = path.as_deref() {
-        if let Some(context) = sm_context(path) {
-            identifiers.push(NamedValue {
-                name: "sm_context_reference".into(),
-                value: context,
-                pseudonymized: false,
-            });
-        }
+    // 2.67.69 (2.67.68 point SMF, cœur #16 7820552037) — le POST de
+    // `CreateSMContext` ne porte pas encore la référence : elle est dans le
+    // `Location` de sa réponse 201 (TS 29.502). Lue seulement sur un 201.
+    let created_context = (status == Some(201))
+        .then(|| header(&state.response.headers, "location"))
+        .flatten()
+        .and_then(|location| sm_context(&location));
+    if let Some(context) = path.as_deref().and_then(sm_context).or(created_context) {
+        identifiers.push(NamedValue {
+            name: "sm_context_reference".into(),
+            value: context,
+            pseudonymized: false,
+        });
     }
     let mut ies = Vec::new();
     if let Some(value) = method.as_deref() {
@@ -1170,9 +1175,14 @@ fn build_event(
             status: DecodeStatus::Decoded,
         });
     }
+    // 2.67.69 (2.67.68 point SBI ts=0, cœur #16 7820552037) — un flux dont
+    // la requête n'est pas dans la capture (réponse seule) prenait 0 : il
+    // prend l'heure de sa réponse. 0 seulement si aucune trame n'a d'heure.
     let timestamp = state
         .request
         .timestamp
+        .clone()
+        .or_else(|| state.response.timestamp.clone())
         .unwrap_or(event_schema::ExactTimestamp {
             seconds: 0,
             nanoseconds: 0,
@@ -2924,6 +2934,133 @@ mod tests {
             id.name == "subscriber_pseudonym" && id.value == expected && id.pseudonymized
         ));
         assert!(!wire.contains(fixture_supi));
+    }
+
+    /// 2.67.69 (2.67.68 point SBI ts=0) — un flux dont seule la réponse est
+    /// dans la capture : avant, l'event sortait `UnsupportedSbiOperation`
+    /// daté à 0 ; il porte maintenant l'heure de sa réponse.
+    #[test]
+    fn a_response_without_its_request_keeps_the_response_time_2_67_68() {
+        let key = test_key();
+        let client = TcpEndpoint { address: "amf-a".into(), port: 52001 };
+        let server = TcpEndpoint { address: "smf-a".into(), port: 7777 };
+        let response = Encoder::new().encode([(b":status".as_slice(), b"204".as_slice())]);
+        let connection = ReassembledConnection {
+            key: TcpConnectionKey::new(client.clone(), server.clone()).0,
+            directions: [direction(client.clone(), server.clone(), PREFACE.to_vec(), 1), direction(server, client, frame(1, 5, 1, &response), 2)],
+        };
+        let (events, _) = decode_connections(&[connection], "fixture", "SBI", &HashMap::new(), &key);
+        let [event] = events.as_slice() else { panic!("one SBI event, got {}", events.len()) };
+        assert!(event.message_name.starts_with("UnsupportedSbiOperation"), "{}", event.message_name);
+        assert_ne!((event.timestamp.seconds, event.timestamp.nanoseconds), (0, 0), "the response time, not 0");
+    }
+
+    /// 2.67.69 (2.67.68 point SMF, cœur #16 7820552037) — création →
+    /// opération → modification → libération d'un contexte SM, chacune sur
+    /// sa connexion, décodées puis découvertes : le 201 de `CreateSMContext`
+    /// donne `sm_context_reference` par son `Location` ; `SMContextOperation`,
+    /// `UpdateSMContext` et `ReleaseSMContext` de cette référence, sans
+    /// pseudonyme ni PDU, rejoignent la session de la création par clé
+    /// exacte. Après la libération, la même référence ne rattache plus rien ;
+    /// une référence jamais ouverte non plus.
+    #[test]
+    fn create_sm_context_location_links_its_operations_until_release_2_67_68() {
+        let key = test_key();
+        let fixture_supi = "imsi-001010000000001";
+        let expected = pseudonym_subscriber_text(&key, fixture_supi.as_bytes());
+        let mut connections = Vec::new();
+        let mut operation = |index: u64, method: &str, path: &str, body: Option<String>, status: &str, location: Option<&str>| {
+            let client = TcpEndpoint { address: "amf-a".into(), port: 51000 + index as u16 };
+            let server = TcpEndpoint { address: "smf-a".into(), port: 7777 };
+            let mut request = PREFACE.to_vec();
+            let mut fields = vec![(b":method".to_vec(), method.as_bytes().to_vec()), (b":path".to_vec(), path.as_bytes().to_vec())];
+            if body.is_some() {
+                fields.push((b"content-type".to_vec(), b"application/json".to_vec()));
+            }
+            let headers = Encoder::new().encode(fields.iter().map(|(name, value)| (name.as_slice(), value.as_slice())));
+            match &body {
+                Some(body) => {
+                    request.extend(frame(1, 4, 1, &headers));
+                    request.extend(frame(0, 1, 1, body.as_bytes()));
+                }
+                None => request.extend(frame(1, 5, 1, &headers)),
+            }
+            let mut answer = vec![(b":status".to_vec(), status.as_bytes().to_vec())];
+            if let Some(location) = location {
+                answer.push((b"location".to_vec(), location.as_bytes().to_vec()));
+            }
+            let response = Encoder::new().encode(answer.iter().map(|(name, value)| (name.as_slice(), value.as_slice())));
+            connections.push(ReassembledConnection {
+                key: TcpConnectionKey::new(client.clone(), server.clone()).0,
+                directions: [direction(client.clone(), server.clone(), request, 10 * index + 1), direction(server, client, frame(1, 5, 1, &response), 10 * index + 2)],
+            });
+        };
+        let create_body = serde_json::json!({"supi": fixture_supi, "pduSessionId": 1, "dnn": "internet"}).to_string();
+        operation(1, "POST", "/nsmf-pdusession/v1/sm-contexts", Some(create_body), "201", Some("http://smf.invalid/nsmf-pdusession/v1/sm-contexts/7"));
+        operation(2, "GET", "/nsmf-pdusession/v1/sm-contexts/7", None, "200", None);
+        operation(3, "POST", "/nsmf-pdusession/v1/sm-contexts/7/modify", None, "200", None);
+        operation(7, "POST", "/nsmf-pdusession/v1/sm-contexts/7/modify", None, "200", None);
+        operation(4, "POST", "/nsmf-pdusession/v1/sm-contexts/7/release", None, "204", None);
+        operation(5, "POST", "/nsmf-pdusession/v1/sm-contexts/7/modify", None, "200", None);
+        operation(6, "POST", "/nsmf-pdusession/v1/sm-contexts/9/modify", None, "200", None);
+        // Une 2ᵉ création (référence 8) jamais libérée dans cette capture, et
+        // une réponse 200 qui porterait un `Location` (pas un 201) : seule la
+        // 2ᵉ création donne une référence.
+        let second_body = serde_json::json!({"supi": fixture_supi, "pduSessionId": 1, "dnn": "internet"}).to_string();
+        operation(8, "POST", "/nsmf-pdusession/v1/sm-contexts", Some(second_body.clone()), "201", Some("http://smf.invalid/nsmf-pdusession/v1/sm-contexts/8"));
+        operation(9, "POST", "/nsmf-pdusession/v1/sm-contexts", Some(second_body), "200", Some("http://smf.invalid/nsmf-pdusession/v1/sm-contexts/11"));
+        operation(10, "POST", "/nsmf-pdusession/v1/sm-contexts/8/modify", None, "200", None);
+        // La même référence, entre la création et la libération, mais dans
+        // une autre capture : aucun ordre commun, rien de relié.
+        let elsewhere_eight = connections.pop().unwrap();
+        let elsewhere = connections.remove(3);
+        let (mut events, _) = decode_connections(&connections, "fixture", "SBI", &HashMap::new(), &key);
+        let (other, _) = decode_connections(&[elsewhere], "fixture-other", "SBI", &HashMap::new(), &key);
+        let other_capture = other[0].event_id.clone();
+        events.extend(other);
+        // La référence 8 reste ouverte dans « fixture » ; sa modification est
+        // dans une autre capture : aucun ordre commun, rien de relié.
+        let (eight, _) = decode_connections(&[elsewhere_eight], "fixture-other", "SBI", &HashMap::new(), &key);
+        let eight_elsewhere = eight[0].event_id.clone();
+        events.extend(eight);
+        let named = |name: &str| events.iter().filter(|event| event.message_name == name).collect::<Vec<_>>();
+        let reference = |event: &NormalizedEvent| event.session_identifiers.iter().find(|item| item.name == "sm_context_reference").map(|item| item.value.clone());
+        let creates = named("CreateSMContext");
+        assert_eq!(creates.iter().map(|event| reference(event)).collect::<Vec<_>>(), vec![Some("7".to_owned()), Some("8".to_owned()), None], "the reference comes from the Location of a 201 only");
+        let create = creates[0];
+        let [operation_event] = named("SMContextOperation")[..] else { panic!("one SMContextOperation") };
+        let [release] = named("ReleaseSMContext")[..] else { panic!("one ReleaseSMContext") };
+        let updates = named("UpdateSMContext");
+        assert_eq!(updates.len(), 5);
+        let mut lines: Vec<String> = events.iter().map(|event| event.to_json()).collect();
+        let mut n2: Value = serde_json::from_str(&create.to_json()).unwrap();
+        n2["event_id"] = Value::String("fixture-n2".into());
+        n2["interface"] = Value::String("N2".into());
+        n2["protocol"] = Value::String("NGAP".into());
+        n2["message_name"] = Value::String("PDUSessionResourceSetupRequest".into());
+        n2["session_identifiers"] = serde_json::json!([
+            {"name":"ran_ue_ngap_id","value":"1"},
+            {"name":"pdu_session_id","value":"1"},
+            {"name":"subscriber_pseudonym","value":expected,"pseudonymized":true}
+        ]);
+        lines.push(n2.to_string());
+        let mut records = session_engine::load_jsonl(format!("{}\n", lines.join("\n")).as_bytes()).unwrap();
+        let discovery = session_engine::discover_sessions(&mut records);
+        let [session] = discovery.pdu_sessions.as_slice() else { panic!("expected one PDU session: {:?}", discovery.pdu_sessions.len()) };
+        let inside = |event: &NormalizedEvent| session.event_ids.contains(&event.event_id);
+        assert!(inside(create), "creation attached by its pseudonym and PDU id");
+        assert!(inside(operation_event) && inside(release), "operation and release attached by the open reference");
+        let attached_updates: Vec<bool> = updates.iter().map(|event| inside(event)).collect();
+        assert_eq!(attached_updates.iter().filter(|inside| **inside).count(), 1, "only the modification between creation and release");
+        assert!(!session.event_ids.contains(&other_capture), "same reference in another capture: not linked");
+        assert!(!session.event_ids.contains(&eight_elsewhere), "an open reference does not reach another capture");
+        let of_seven: Vec<bool> = updates.iter().filter(|event| reference(event).as_deref() == Some("7") && event.event_id != other_capture).map(|event| inside(event)).collect();
+        assert!(updates.iter().any(|event| event.event_id == eight_elsewhere));
+        assert_eq!(of_seven.len(), 2);
+        assert_eq!(of_seven.iter().filter(|inside| **inside).count(), 1, "the modification after the release stays out");
+        let unknown = updates.iter().find(|event| reference(event).as_deref() == Some("9")).expect("modification of a reference never opened");
+        assert!(!inside(unknown));
+        assert!(!lines.join("").contains(fixture_supi));
     }
 
     #[test]

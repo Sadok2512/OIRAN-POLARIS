@@ -4861,10 +4861,23 @@ fn attach_sbi_to_sessions(
         .filter(|event| protocol_is(event, "SBI-HTTP2"))
         .collect::<Vec<_>>();
     sbi_events.sort_by(|left, right| canonical_sort_key(left).cmp(&canonical_sort_key(right)));
+    // 0.5.74 (Analyzer 2.67.69-d, 2.67.68 point SMF, cœur #16 7820552037) —
+    // référence de contexte SM ouverte : (portée d'ordre, référence) →
+    // session. Ouverte par le `CreateSMContext` (201, `Location`) rattaché à
+    // une seule session, fermée par son `ReleaseSMContext`, dans l'ordre
+    // canonique d'une même portée `(probe_id, capture_id | anneau)`. Entre ces
+    // deux bornes, une opération qui porte la même référence se rattache à
+    // cette session (clé exacte). Jamais par le temps, jamais entre portées.
+    let mut open_sm_contexts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    let sm_scope = |event: &EventRecord| {
+        let key = canonical_sort_key(event);
+        format!("{}\u{1f}{}\u{1f}{}", key.0, key.1, key.2)
+    };
     for event in sbi_events {
         if event_context.contains_key(&event.event_id) {
             continue;
         }
+        let sm_reference = event.first_identifier("sm_context_reference").map(|reference| (sm_scope(event), reference.to_owned()));
         let pdu_id = event.first_identifier("pdu_session_id").map(str::to_owned);
         let pseudo = event
             .first_identifier("subscriber_pseudonym")
@@ -4906,6 +4919,12 @@ fn attach_sbi_to_sessions(
                         _ => indices.clone(),
                     });
                 }
+            }
+        }
+        // 0.5.74 — la référence de contexte SM ouverte départage (clé exacte).
+        if key_candidates.as_ref().is_none_or(|set| set.len() != 1) {
+            if let Some(owner) = sm_reference.as_ref().and_then(|reference| open_sm_contexts.get(reference)) {
+                key_candidates = Some(BTreeSet::from([*owner]));
             }
         }
         let mut method_same_context = false;
@@ -4954,6 +4973,17 @@ fn attach_sbi_to_sessions(
         };
         if targets.is_empty() {
             continue;
+        }
+        if let (Some(reference), [owner]) = (sm_reference, targets.as_slice()) {
+            match event.message_name.as_str() {
+                "CreateSMContext" if !method_same_context => {
+                    open_sm_contexts.insert(reference, *owner);
+                }
+                "ReleaseSMContext" => {
+                    open_sm_contexts.remove(&reference);
+                }
+                _ => {}
+            }
         }
         if method_same_context {
             counters.by_same_context += 1;

@@ -20,12 +20,15 @@ use r1_ring_common::{r1_successive_runs, RunPublication};
 #[test]
 fn the_redated_r1_ring_survives_the_lab_retention_over_successive_runs_2_67_67a() {
     std::env::set_var("OIRAN_DATASET_RETENTION_DAYS", "7");
+    // 2.67.69 (2.67.68 point SBI ts=0) — le SBI sans requête porte l'heure
+    // de sa réponse (decoder-sbi 0.5.2) : il est archivé avec le reste de
+    // l'anneau daté ; plus rien ne reste (avant : 1, 2, 3 events, tous SBI à 0).
     let dated = r1_successive_runs(3, false);
     for (index, run) in dated.iter().enumerate() {
         assert_eq!(run.segments, 5 * (index + 1), "{run:?}");
-        assert_eq!(run.events, index + 1, "{run:?}");
+        assert_eq!(run.events, 0, "{run:?}");
         assert_eq!(run.sessions, 0, "{run:?}");
-        assert!(run.kept.iter().all(|(protocol, seconds)| protocol == "SBI-HTTP2" && *seconds == 0), "{run:?}");
+        assert!(run.kept.is_empty(), "{run:?}");
     }
     let redated = r1_successive_runs(3, true);
     let summary = |runs: &[RunPublication]| runs.iter().map(|run| (run.segments, run.events, run.sessions)).collect::<Vec<_>>();
@@ -33,6 +36,6 @@ fn the_redated_r1_ring_survives_the_lab_retention_over_successive_runs_2_67_67a(
     assert_eq!(summary(&redated), vec![(5, 47, 2), (10, 94, 2), (15, 141, 2)], "{redated:?}");
     for run in &redated {
         assert_eq!(run.kept.len(), run.events);
-        assert_eq!(run.kept.iter().filter(|(_, seconds)| *seconds == 0).count(), run.events / 47, "seul le SBI non décodé est à 0");
+        assert_eq!(run.kept.iter().filter(|(_, seconds)| *seconds == 0).count(), 0, "2.67.69 — aucun event à 0");
     }
 }

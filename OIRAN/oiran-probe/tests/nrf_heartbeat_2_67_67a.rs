@@ -169,11 +169,25 @@ fn nrf_heartbeats_are_aggregated_without_losing_a_changed_patch_2_67_67a() {
 
     // 3. Les PATCH changés et tout ce qui n'est pas un battement sortent à
     // l'octet comme sans agrégation.
+    // 0.5.1 (2.67.69) — les 2 PATCH changés portent en plus leur raison
+    // (`aggregation_skipped_reason` = `CHANGED_FROM_PREVIOUS`) ; sans elle, ils
+    // sont à l'octet ceux du décodage brut.
     let raw_set: std::collections::HashSet<&String> = raw.iter().collect();
     let untouched: Vec<&String> =
         probe.iter().filter(|line| event(line).message_name() != NRF_HEARTBEAT_AGGREGATED).collect();
     assert_eq!(untouched.len(), 5, "3 RegisterNFInstance + 2 PATCH changés");
-    assert!(untouched.iter().all(|line| raw_set.contains(line)));
+    let mut reasons = Vec::new();
+    for line in &untouched {
+        let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+        let elements = value["information_elements"].as_array_mut().unwrap();
+        if let Some(position) = elements.iter().position(|element| element["name"] == "aggregation_skipped_reason") {
+            reasons.push(elements.remove(position)["value"].as_str().unwrap().to_owned());
+        }
+        let restored = raw.iter().find(|raw_line| serde_json::from_str::<serde_json::Value>(raw_line).unwrap() == value);
+        assert!(restored.is_some(), "a simple event is the raw one plus its reason");
+    }
+    assert_eq!(reasons, vec!["CHANGED_FROM_PREVIOUS", "CHANGED_FROM_PREVIOUS"], "each changed PATCH says why it stays simple");
+    assert_eq!(untouched.iter().filter(|line| raw_set.contains(*line)).count(), 3, "the RegisterNFInstance lines are byte-identical");
     let suspended = probe_events
         .iter()
         .find(|event| event.source() == "192.0.2.12" && event.message_name() == NRF_HEARTBEAT_OPERATION)
@@ -229,7 +243,23 @@ fn partial_patches_and_the_run_ceiling_pass_through_2_67_67a() {
         out.extend(aggregator.observe(failed));
     }
     assert_eq!(out.len(), 6, "rendus aussitôt, tels quels");
+    let reason = |event: &event_schema::NormalizedEvent| event.information_elements.iter().find(|element| element.name == "aggregation_skipped_reason").and_then(|element| element.value.clone());
+    assert!(out.iter().all(|event| reason(event).as_deref() == Some("NOT_AGGREGATABLE")), "0.5.1 — partial or failed: NOT_AGGREGATABLE");
     assert!(aggregator.finish().is_empty());
+    // 0.5.1 — un seul battement d'une NF dans le segment ; puis un battement
+    // suivi d'un PATCH changé.
+    let mut aggregator = NrfHeartbeatAggregator::default();
+    assert!(aggregator.observe(beat.clone()).is_empty());
+    let alone = aggregator.finish();
+    assert_eq!(alone.iter().map(|event| reason(event)).collect::<Vec<_>>(), vec![Some("ONLY_ONE_IN_SEGMENT".to_owned())]);
+    let mut aggregator = NrfHeartbeatAggregator::default();
+    assert!(aggregator.observe(beat.clone()).is_empty());
+    let mut changed = beat.clone();
+    changed.event_id = "changed".into();
+    changed.raw_payload_reference = "sha256:another-body".into();
+    let closed = aggregator.observe(changed);
+    assert_eq!(closed.iter().map(|event| reason(event)).collect::<Vec<_>>(), vec![Some("CHANGED_BEFORE_NEXT".to_owned())]);
+    assert_eq!(aggregator.finish().iter().map(|event| reason(event)).collect::<Vec<_>>(), vec![Some("CHANGED_FROM_PREVIOUS".to_owned())]);
 
     let mut aggregator = NrfHeartbeatAggregator::default();
     let mut passed = 0;
@@ -240,5 +270,10 @@ fn partial_patches_and_the_run_ceiling_pass_through_2_67_67a() {
         passed += aggregator.observe(beat).len();
     }
     assert_eq!(passed, 1, "la NF de trop sort telle quelle");
+    // (sa raison : NF_RUN_CEILING, gardée par `observe` ; vérifiée ci-dessous)
+    let mut beat_over = beat.clone();
+    beat_over.source_endpoint.address = "nf-over".into();
+    let over = aggregator.observe(beat_over);
+    assert_eq!(over.iter().map(|event| reason(event)).collect::<Vec<_>>(), vec![Some("NF_RUN_CEILING".to_owned())]);
     assert_eq!(aggregator.finish().len(), MAX_NRF_HEARTBEAT_RUNS);
 }

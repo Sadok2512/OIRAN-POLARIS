@@ -8763,7 +8763,11 @@ mod tests {
         }
         // 2.49.0-r2 (banc ANR1 7440450855, paniques 7443728622) — 348 + 2 × 5 : les deux 5GSM
         // d'établissement de chaque abonné ; chacun n'a qu'un propriétaire.
-        assert_eq!(owner.len(), 358);
+        // 2.67.69 (2.67.68 point SMF) — + 1 par abonné : son UpdateSMContext,
+        // rattaché par la référence de contexte SM que donne désormais le
+        // `Location` du 201 de sa création (mesuré : SBI rattachés identiques
+        // nom par nom, plus 5 UpdateSMContext, 202 → 207).
+        assert_eq!(owner.len(), 363);
         let names: Vec<String> = (0..subs.len()).map(|k| format!("t{k}")).collect();
         // Renvoie, par trace : (rattachés, étrangers, manquants, pseudonymes
         // tiers exposés, oublis d'état périmé).
@@ -8845,7 +8849,8 @@ mod tests {
         // trois compteurs d'erreur restent à zéro.
         assert_eq!(
             result.iter().map(|r| (r.0, r.1, r.2, r.3)).collect::<Vec<_>>(),
-            [(74, 0, 0, 0), (72, 0, 0, 0), (71, 0, 0, 0), (73, 0, 0, 0), (68, 0, 0, 0)]
+            // 2.67.69 (2.67.68 point SMF) — + 1 par abonné : son UpdateSMContext.
+            [(75, 0, 0, 0), (73, 0, 0, 0), (72, 0, 0, 0), (74, 0, 0, 0), (69, 0, 0, 0)]
         );
 
         // Cas 2 et 3 — rejeu avec les abonnés décalés d'un rang.
@@ -8916,7 +8921,9 @@ mod tests {
             witness.iter().map(|r| r.0).collect::<Vec<_>>()
         );
         // 2.54.0-r2 (banc ANR1 #14 7444723760) — les mêmes comptes + 2, décalés d'un abonné.
-        assert_eq!(witness.iter().map(|r| r.0).collect::<Vec<_>>(), [68, 74, 72, 71, 73]);
+        // 2.67.69 (2.67.68 point SMF) — + 1 par abonné : son UpdateSMContext,
+        // rattaché par la référence du `Location` du 201 de sa création.
+        assert_eq!(witness.iter().map(|r| r.0).collect::<Vec<_>>(), [69, 75, 73, 72, 74]);
         // L'abonné dont l'ancien contexte UE est repris avant son propre
         // enregistrement voit son état périmé oublié.
         assert_eq!(seeded[0].4, 1);
@@ -10645,7 +10652,11 @@ mod tests {
         // les 5GSM PDU Session Establishment Request et Accept, désormais
         // décodés dans les UL / DL NAS Transport (NEA0) ; aucun event partagé
         // (garde ci-dessus).
-        assert_eq!(counts, vec![74, 72, 71, 73, 68], "comptes par abonné, stables");
+        // 2.67.69 (2.67.68 point SMF) — + 1 par abonné : son UpdateSMContext,
+        // rattaché par la référence de contexte SM que donne désormais le
+        // `Location` du 201 de sa création (mesuré : SBI rattachés identiques
+        // nom par nom, plus 5 UpdateSMContext, 202 → 207).
+        assert_eq!(counts, vec![75, 73, 72, 74, 69], "comptes par abonné, stables");
     }
 
     /// 2.21.130 (recette lab 2.21.114, ordre #9 7052731132) — un plan sans
@@ -13374,7 +13385,11 @@ mod tests {
         totals.sort_unstable();
         // 2.49.0-r2 (banc ANR1 7440450855, paniques 7443728622) — + 2 par trace : les deux 5GSM
         // d'établissement, sans pseudonyme d'un autre abonné (garde ci-dessus).
-        assert_eq!(totals, vec![68, 71, 72, 73, 74], "les cinq traces de la capture réelle");
+        // 2.67.69 (2.67.68 point SMF) — + 1 par abonné : son UpdateSMContext,
+        // rattaché par la référence de contexte SM que donne désormais le
+        // `Location` du 201 de sa création (mesuré : SBI rattachés identiques
+        // nom par nom, plus 5 UpdateSMContext, 202 → 207).
+        assert_eq!(totals, vec![69, 72, 73, 74, 75], "les cinq traces de la capture réelle");
     }
 
     /// 2.21.142 — voix : REGISTER, INVITE, réponses, flux RTP et BYE
