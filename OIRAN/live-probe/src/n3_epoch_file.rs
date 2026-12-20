@@ -337,7 +337,7 @@ pub fn epoch_capture_packet(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use capture_pcap::{read_capture_bytes, CaptureFormat};
     use std::os::unix::fs::PermissionsExt;
@@ -355,7 +355,7 @@ mod tests {
     }
 
     /// Les numéros écrits dans les options `epb_packetid`, dans l'ordre.
-    fn packet_ids(file: &[u8]) -> Vec<u64> {
+    pub(crate) fn packet_ids(file: &[u8]) -> Vec<u64> {
         let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
         let mut ids = Vec::new();
         let mut at = 0;

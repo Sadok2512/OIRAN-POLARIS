@@ -30195,8 +30195,12 @@ Content-Length: 0\r\n\
                     if e.protocol == "N6-FLOW" {
                         // N6-FLOW est aussi le nom sérialisé de TrafficFlow sur N3.
                         let capture = capture_pcap::read_capture(file, epoch).unwrap();
+                        // Le PCAPNG peut être clairsemé. epb_packetid désigne l'arrivée,
+                        // le rang dans le fichier désigne seulement le bloc conservé.
+                        let ids = crate::n3_epoch_file::tests::packet_ids(&fs::read(file).unwrap());
+                        let rank = ids.iter().position(|id| *id == packet.packet_number).unwrap();
                         let index = packet.packet_number.checked_sub(1).unwrap() as usize;
-                        assert!(capture.packets[index].data == input.packets[index].data);
+                        assert!(capture.packets[rank].data == input.packets[index].data);
                         packets.insert(index);
                     }
                 }
