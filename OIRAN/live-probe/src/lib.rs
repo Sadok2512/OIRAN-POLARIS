@@ -30135,6 +30135,89 @@ Content-Length: 0\r\n\
         assert!(wanted.is_disjoint(&alone), "{:?}", wanted.intersection(&alone).collect::<Vec<_>>());
     }
 
+    /// X4c sans appariement : la table des portées et la copie des époques
+    /// sont deux entrées indépendantes du banc. Isoler la seconde à N2/N4 fixes.
+    #[test]
+    fn unpaired_epoch_provenance_x4c() {
+        for inject in [false, true] {
+            let bench = x4c3d_bench("x4c-unpaired-source", false);
+            let manager = &bench.n3.manager;
+            assert!(manager.capture_scopes(CONTINUOUS_CAPTURE_ID).is_empty());
+            x4c3d_write(&bench.n3, 0);
+            let published = bench.n3.cycle().unwrap();
+            assert!(published.event_count > 0);
+            if inject {
+                bench.join(200, 1_000_000);
+            }
+            let control = x4c3d_first_cycle(&bench, false);
+            let dir = bench.local.join("dataset");
+            let mut local = 0;
+            let mut copies = Vec::new();
+            for shard in &control.event_shards {
+                let path = dir.join(&shard.path);
+                if is_joined(shard) {
+                    copies.push(path);
+                } else {
+                    local += load_path(&path).unwrap().iter().filter(|e| e.interface == "N3").count();
+                }
+            }
+            assert_eq!(local, 0, "N3 dans le fragment ordinaire du contrôle");
+            assert!(x4c3d_edges(&bench, &control).is_empty(), "arête contrôle vers N3 sans paire");
+            let joined = x4c3_joined(&control);
+            assert_eq!(copies.len(), usize::from(inject));
+            assert_eq!(joined.len(), copies.len());
+            if !inject {
+                assert_eq!(control.joined_event_count(), 0);
+                assert!(load_dataset_events(&dir).unwrap().iter().all(|e| e.interface != "N3"));
+                eprintln!("X4c no source: local_n3={local} joined=0");
+                continue;
+            }
+
+            // Même fichier d'époque publié par le worker N3, jusqu'au dernier octet.
+            let name = &joined[0];
+            let epoch = &control.checksums[&format!("joined:{name}")];
+            assert_eq!(published.checksums.get(name), Some(epoch));
+            let original = bench.n3.source.events_dir.join(name);
+            assert!(fs::read(original).unwrap() == fs::read(&copies[0]).unwrap());
+            let rows = load_path(&copies[0]).unwrap();
+            let n3: Vec<_> = rows.iter().filter(|e| e.interface == "N3").collect();
+            let mut gpdu = 0;
+            let mut flows = 0;
+            let (_, _, reference) = corpus_0_7_0();
+            let input = capture_pcap::read_capture(reference.join("N3.pcapng"), "sha256:n3").unwrap();
+            let mut packets = BTreeSet::new();
+            for e in &n3 {
+                assert!(e.capture_id == *epoch);
+                assert!(!e.packet_references.is_empty());
+                for packet in &e.packet_references {
+                    let file = Path::new(&packet.source_file);
+                    assert!(file.is_file() && file.starts_with(&bench.n3.source.pcap_dir));
+                    if e.protocol == "N6-FLOW" {
+                        // N6-FLOW est aussi le nom sérialisé de TrafficFlow sur N3.
+                        let capture = capture_pcap::read_capture(file, epoch).unwrap();
+                        let index = packet.packet_number.checked_sub(1).unwrap() as usize;
+                        assert!(capture.packets[index].data == input.packets[index].data);
+                        packets.insert(index);
+                    }
+                }
+                gpdu += usize::from(e.message_name == "G-PDU");
+                flows += usize::from(e.protocol == "N6-FLOW");
+            }
+            assert_eq!((gpdu, flows, packets.len()), (3, 5, 5));
+            let mut in_calls = 0;
+            for session in &control.session_ids {
+                let call = manager.callflow(&control.dataset_id, session).unwrap();
+                for e in call.events.iter().filter(|e| e.interface == "N3") {
+                    assert!(n3.iter().any(|source| source.event_id == e.event_id
+                        && source.capture_id == e.capture_id && source.packet_references == e.packet_references));
+                    in_calls += 1;
+                }
+            }
+            eprintln!("X4c explicit source: local_n3={local} joined={} gpdu={gpdu} flows={flows} in_calls={in_calls}",
+                      copies.len());
+        }
+    }
+
     /// X4c-3d-2 (F1) — un paquet joint n'a qu'un propriétaire, le jeu de
     /// contrôle, et ses références désignent le fichier de son époque, présent :
     /// ce que les routes de paquets lisent.

@@ -1,0 +1,51 @@
+name: X4c offline regression
+on:
+  push:
+    branches: [dev/x4c-provenance]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+      RUST_TEST_THREADS: 2
+    defaults:
+      run:
+        working-directory: OIRAN
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Synthetic heartbeat fixture
+        run: |
+          cd oiran-probe/tests/fixtures/nrf_heartbeat
+          python3 -I generate.py SBI.pcap
+      - name: Source proof
+        run: |
+          cargo test --locked -p live-probe -j 2 unpaired_epoch_provenance_x4c -- --nocapture > "$RUNNER_TEMP/proof" 2>&1 || {
+            grep -E '^error|^ *--> |^X4c |panicked at|^assertion|^test result:' "$RUNNER_TEMP/proof" | head -30
+            exit 1
+          }
+          grep -E '^X4c |^test result:' "$RUNNER_TEMP/proof"
+      - name: Full workspace
+        if: always()
+        run: |
+          rc=0
+          cargo test --locked --workspace --no-fail-fast -j 2 > "$RUNNER_TEMP/full" 2>&1 || rc=$?
+          grep -E '^error|^ *--> |^test .* FAILED$|^test result:|panicked at' "$RUNNER_TEMP/full" | tail -100
+          exit "$rc"
+      - name: vtap
+        if: always()
+        run: |
+          cd vtap
+          rc=0
+          cargo test --locked -j 2 > "$RUNNER_TEMP/vtap" 2>&1 || rc=$?
+          grep -E '^error|^test .* FAILED$|^test result:' "$RUNNER_TEMP/vtap"
+          exit "$rc"
+      - name: Negative controls
+        if: always()
+        run: python3 scripts/x4c_mutations.py
