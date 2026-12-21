@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.67.70-i — one bridge under two roles, protocol of every role (DEV OIRAN-POLARIS #16 7905435590, LAB1 7905410181)
+
+- **Gap:** `validate_input` refused two entries on the same bridge, which blocked `lab-session` with S11 and S5-C on `br-oiran-s11` (two outputs, distinct filters, r212). Uniqueness now holds on the pair (`interface`, `role`): a bridge may carry two distinct roles, and the same role twice on a bridge is still refused (422).
+- **`protocol_for_role`** now covers the whole vocabulary: S1-MME → S1AP / SCTP; S1-U, S5-U and N9 → GTP-U / UDP; S11 and S5-C → GTPv2-C / UDP; S6a → Diameter / SCTP; Sxab → PFCP / UDP; SBI-* → HTTP/2 SBI / TCP. Before, `/probes/{id}/interfaces` served these roles as `UNKNOWN`.
+- **Declared:** on the local probe, matching a host interface to a registry role takes the first role declared for a bridge. This is display only.
+- **Guard:** `one_bridge_carries_two_roles_and_every_role_has_its_protocol_i`. `lab-session` with N4, S11 and S5-C on one bridge, Sxab and SBI-SMF is accepted; S11 twice on one bridge gives 422; the protocol of each role is checked, and no role of `INTERFACE_ROLES` is `UNKNOWN`.
+
 ## oiran-api 2.67.70-h — a role can be cleared on the local probe, the return of a split (DEV OIRAN-POLARIS #16 7903672023, LAB1 7903349532)
 
 - **Gap:** `InterfacesPatch.node_role` could not express a role that is absent, because `null` and a missing field were the same. With the rule « role required at PATCH » (r209), no request could bring the local probe back to its state before a split.

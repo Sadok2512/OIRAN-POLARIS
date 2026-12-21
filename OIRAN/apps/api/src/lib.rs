@@ -4988,10 +4988,16 @@ fn protocol_for_role(role: &str) -> &'static str {
         "N2" => "NGAP / SCTP",
         "N3" => "GTP-U / UDP",
         "N4" => "PFCP / UDP",
-        "S1" => "S1AP / SCTP",
+        "S1" | "S1-MME" => "S1AP / SCTP",
         "N6" => "IP",
         // 2.67.69 (point f) — rôle SBI admis au registre.
         "SBI" => "HTTP/2 SBI / TCP",
+        // 2.67.70-i — tout le vocabulaire de C0 et de f.
+        "S1-U" | "S5-U" | "N9" => "GTP-U / UDP",
+        "S11" | "S5-C" => "GTPv2-C / UDP",
+        "S6a" => "Diameter / SCTP",
+        "Sxab" => "PFCP / UDP",
+        "SBI-AMF" | "SBI-AUSF" | "SBI-UDM" | "SBI-SMF" | "SBI-PCF" => "HTTP/2 SBI / TCP",
         _ => "UNKNOWN",
     }
 }
@@ -26263,6 +26269,44 @@ mod tests {
         let local = state.inner.capture_manager.probe_identity().local_id().to_owned();
         assert_eq!(app().oneshot(patch(&local, interfaces, true)).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(app().oneshot(patch(&local, json!({"site": "elsewhere"}), true)).await.unwrap().status(), StatusCode::CONFLICT);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 2.67.70-i (DEV #16 7905435590) — un même pont sous deux rôles distincts
+    /// (S11 et S5-C sur `br-oiran-s11`, filtres distincts) est admis ; le même
+    /// rôle deux fois sur un pont reste refusé ; chaque rôle du vocabulaire a
+    /// son protocole.
+    #[tokio::test]
+    async fn one_bridge_carries_two_roles_and_every_role_has_its_protocol_i() {
+        let (state, base, _) = enroll_state_2_67_59("bridge-roles-i");
+        let app = || router(state.clone(), None);
+        let iface = |name: &str, role: &str, filter: &str| json!({"interface": name, "role": role, "bpf_filter": filter});
+        let mut session = probe_payload("lab-session");
+        session["site"] = json!("local-lab");
+        session["node_role"] = json!(["SESSION"]);
+        session["interfaces"] = json!([
+            iface("br-oiran-n4", "N4", "udp port 8805"),
+            iface("br-oiran-s11", "S11", "udp port 2123 and less 256"),
+            iface("br-oiran-s11", "S5-C", "udp port 2123 and greater 255"),
+            iface("br-oiran-sxab", "Sxab", "udp port 8805"),
+            iface("br-oiran-sbi", "SBI-SMF", "tcp"),
+        ]);
+        assert_eq!(app().oneshot(create_probe_request(session.clone())).await.unwrap().status(), StatusCode::CREATED);
+        session["probe_id"] = json!("lab-session-twice");
+        session["site"] = json!("other-site");
+        session["interfaces"] = json!([iface("br-oiran-s11", "S11", "udp"), iface("br-oiran-s11", "S11", "udp port 2123")]);
+        let refused = app().oneshot(create_probe_request(session)).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes/lab-session/interfaces")).await.unwrap()).await;
+        let protocols: BTreeMap<String, String> = listed["data"].as_array().unwrap().iter()
+            .map(|item| (item["role"].as_str().unwrap().to_owned(), item["protocol"].as_str().unwrap().to_owned())).collect();
+        assert_eq!(protocols["S11"], "GTPv2-C / UDP");
+        assert_eq!(protocols["S5-C"], "GTPv2-C / UDP");
+        assert_eq!(protocols["Sxab"], "PFCP / UDP");
+        assert_eq!(protocols["SBI-SMF"], "HTTP/2 SBI / TCP");
+        for role in probe_registry::INTERFACE_ROLES {
+            assert_ne!(protocol_for_role(role), "UNKNOWN", "{role}");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 

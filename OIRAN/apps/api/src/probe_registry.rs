@@ -536,7 +536,10 @@ pub fn validate_input(input: &ProbeInput) -> Result<(), String> {
         {
             return Err("bpf_filter is invalid".into());
         }
-        if !unique_interfaces.insert(interface.interface.as_str()) {
+        // 2.67.70-i (DEV #16 7905435590) — un même pont sous deux rôles
+        // distincts (S11 et S5-C sur br-oiran-s11) ; le même rôle deux fois
+        // sur un pont reste refusé.
+        if !unique_interfaces.insert((interface.interface.as_str(), interface.role.as_str())) {
             return Err("duplicate interface".into());
         }
     }
