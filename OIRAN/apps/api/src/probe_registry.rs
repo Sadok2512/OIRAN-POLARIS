@@ -252,12 +252,24 @@ pub struct ProbeRegistry {
 pub struct InterfacesPatch {
     #[serde(default)]
     pub interfaces: Option<Vec<RegisteredInterface>>,
-    #[serde(default)]
-    pub node_role: Option<Vec<NodeRole>>,
+    /// 2.67.70-h (DEV #16 7903672023) — absent : rôle inchangé ; `null` :
+    /// rôle effacé (sonde locale seulement, retour d'un découpage) ; liste :
+    /// rôle posé.
+    #[serde(default, deserialize_with = "present_or_null")]
+    pub node_role: Option<Option<Vec<NodeRole>>>,
     /// 2.67.70-a (C0, cœur #16 7896008997) — changement de site : l'unicité
     /// des rôles fixes est jugée sur le site cible.
     #[serde(default)]
     pub site: Option<String>,
+}
+
+/// Un champ présent, `null` compris : `Some(None)` pour `null`.
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// 2.67.69 — refus de `ProbeRegistry::update_interfaces`.
@@ -408,9 +420,19 @@ impl ProbeRegistry {
         if let Some(interfaces) = patch.interfaces {
             record.interfaces = interfaces;
         }
-        if let Some(roles) = patch.node_role {
-            record.node_role = Some(normalized_node_role(&roles).unwrap_or(roles));
-        }
+        let cleared = match patch.node_role {
+            Some(Some(roles)) => {
+                record.node_role = Some(normalized_node_role(&roles).unwrap_or(roles));
+                false
+            }
+            // 2.67.70-h — `null` efface le rôle de la sonde locale seulement.
+            Some(None) if probe_id == self.local_id => {
+                record.node_role = None;
+                true
+            }
+            Some(None) => return Err(UpdateError::Role(RoleError::Required)),
+            None => false,
+        };
         if let Some(site) = patch.site {
             record.site = site;
         }
@@ -426,7 +448,7 @@ impl ProbeRegistry {
         })
         .map_err(|_| UpdateError::Invalid)?;
         let record = record.clone();
-        if record.node_role.is_none() {
+        if record.node_role.is_none() && !cleared {
             return Err(UpdateError::Role(RoleError::Required));
         }
         check_node_role(&next.probes, &record).map_err(UpdateError::Role)?;
@@ -684,9 +706,11 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let interfaces = input("probe-old", "probe-host", "::2").interfaces;
         let only_interfaces = InterfacesPatch { interfaces: Some(interfaces.clone()), node_role: None, site: None };
+        let remote_null = InterfacesPatch { interfaces: None, node_role: Some(None), site: None };
+        assert_eq!(registry.update_interfaces("probe-old", remote_null), Err(UpdateError::Role(RoleError::Required)), "null on a remote probe");
         assert_eq!(registry.update_interfaces("probe-old", only_interfaces), Err(UpdateError::Role(RoleError::Required)));
         assert_eq!(fs::read(&path).unwrap(), before);
-        let with_role = InterfacesPatch { interfaces: None, node_role: Some(vec![NodeRole::Additional]), site: None };
+        let with_role = InterfacesPatch { interfaces: None, node_role: Some(Some(vec![NodeRole::Additional])), site: None };
         let patched = registry.update_interfaces("probe-old", with_role).unwrap();
         assert_eq!(patched.node_role, Some(vec![NodeRole::Additional]));
         assert_eq!(ProbeRegistry::control_probes_in(&path, identity.local_id()).unwrap(), BTreeSet::from([identity.local_id().to_string()]));

@@ -3790,6 +3790,9 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         // 2.67.70-g — sonde à répertoire : l'état et la raison de son worker.
         "online_state":if local {Value::Null} else if let Some((state, _, _, _)) = directory {json!(state)} else {ingest["state"].clone()},
         "online_reason":if local {Value::Null} else if let Some((_, reason, _, _)) = directory {json!(reason)} else {ingest["reason"].clone()},
+        // 2.67.70-h — interfaces du registre (rôle, pont, filtre), pour poser
+        // et rendre un rôle (aller et retour d'un découpage).
+        "registry_interfaces":record.interfaces,
         "directory_worker":directory.map(|(state, reason, online, last)| json!({"state":state,"reason":reason,"online":online,"last_integrated_epoch_ms":last})),
         // 2.67.60 (R1 point 3) — ses sessions de bout en bout.
         "e2e_sessions_url":format!("/api/v1/e2e-sessions?probe_id={}", record.probe_id),
@@ -26382,7 +26385,19 @@ mod tests {
         assert_eq!(body["data"]["node_role"], json!(["CONTROL"]));
         assert_eq!((body["data"]["keys_admitted"].clone(), body["data"]["keys_reason"].clone(), body["data"]["node_role_reason"].clone()), (json!(true), Value::Null, Value::Null), "the exception falls");
         assert_eq!(state.inner.capture_manager.keys_admitted(&local), Some(true));
-        // Son site ne change pas ; un second CONTROL sur son site : 409.
+        // 2.67.70-h — retour : `null` + les interfaces initiales rend l'état
+        // d'avant (rôle absent, exception r211 rétablie) ; puis de nouveau CONTROL.
+        assert_eq!(before["data"]["registry_interfaces"].as_array().map(Vec::len), Some(3), "N2, N3, N4 of the initial local probe");
+        let initial = json!({"node_role": null, "interfaces": before["data"]["registry_interfaces"].clone()});
+        let response = app().oneshot(patch(&local, initial)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let back = json_body(app().oneshot(operator_get(&format!("/api/v1/probes/{local}"))).await.unwrap()).await;
+        for field in ["node_role", "node_role_reason", "keys_admitted", "keys_reason", "registry_interfaces", "site"] {
+            assert_eq!(back["data"][field], before["data"][field], "{field} restored");
+        }
+        let control = json!({"node_role": ["CONTROL"], "interfaces": [iface("br-oiran-n2", "N2"), iface("br-oiran-sbi", "SBI"), iface("br-oiran-s1m", "S1-MME"), iface("br-oiran-s6a", "S6a")]});
+        assert_eq!(app().oneshot(patch(&local, control)).await.unwrap().status(), StatusCode::OK);
+        // Son site ne change pas ; un second CONTROL sur son site : 409.        // Son site ne change pas ; un second CONTROL sur son site : 409.
         assert_eq!(app().oneshot(patch(&local, json!({"site": "elsewhere"}))).await.unwrap().status(), StatusCode::CONFLICT);
         let mut second = probe_payload("probe-second-control");
         second["site"] = json!(site);

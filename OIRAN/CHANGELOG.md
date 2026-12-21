@@ -1,5 +1,14 @@
 # Changelog
 
+## oiran-api 2.67.70-h — a role can be cleared on the local probe, the return of a split (DEV OIRAN-POLARIS #16 7903672023, LAB1 7903349532)
+
+- **Gap:** `InterfacesPatch.node_role` could not express a role that is absent, because `null` and a missing field were the same. With the rule « role required at PATCH » (r209), no request could bring the local probe back to its state before a split.
+- **`PATCH /probes/{local}` with `{"node_role": null, "interfaces": [...]}`:** on the local probe only, it clears the role and sets the given interfaces, for example N2, N3 and N4 of `initial_local_probe`. The r211 exception then comes back by itself (`LOCAL_PROBE_CONTROL_UNTIL_SPLIT`, while the probe carries N2 and no CONTROL holds its site). On a remote probe, `node_role: null` stays 422 `NODE_ROLE_REQUIRED`. A missing field keeps the current role.
+- **`GET /probes`:** each probe now carries `registry_interfaces` (role, bridge, filter of its registry). These are the objects to send back for the return.
+- **Guards:**
+  - `the_local_probe_receives_its_role_by_patch_and_the_r209_table_holds_f` now does the round trip: CONTROL, then `null` with the 3 initial interfaces, which restores `node_role`, `node_role_reason`, `keys_admitted`, `keys_reason`, `registry_interfaces` and `site` exactly, then CONTROL again.
+  - `a_registry_without_roles_reloads_and_a_patch_must_give_one_c0`: `null` on a remote probe gives `Required`.
+
 ## oiran-api 2.67.70-g / live-probe 0.12.0 — presence of a directory probe through its worker (cœur OIRAN-POLARIS #16 7901658636)
 
 - **Gap (LAB1 7900913113, DEV 7900999037):** a non-local probe fed by a directory worker (`source_root` in `polaris.toml`, local=false: `lab-session`, `lab-usager`) had no `oiran-ingest` status. It stayed `NEVER_RECEIVED` and `online: false`, so the `foundation` of its site could never be complete.
