@@ -25,6 +25,9 @@ pub enum Outcome {
     DecipherFailed,
     /// The carrier gives no UE identifier.
     NoUe,
+    /// 0.13.1 (C2, cœur #16 7897938119) — a key restored in the scope of a
+    /// worker that is not CONTROL (memfd handoff), dropped when it starts.
+    HandoffKeyDropped,
 }
 
 /// Counts of one scope.
@@ -37,6 +40,7 @@ pub struct NasCounters {
     pub not_admitted: u64,
     pub decipher_failed: u64,
     pub no_ue: u64,
+    pub handoff_keys_dropped: u64,
 }
 
 impl NasCounters {
@@ -53,6 +57,11 @@ fn counters() -> &'static Mutex<HashMap<String, NasCounters>> {
 
 /// Counts one outcome in `scope`.
 pub fn count(scope: &str, outcome: Outcome) {
+    count_n(scope, outcome, 1);
+}
+
+/// Counts `n` times one outcome in `scope`.
+pub fn count_n(scope: &str, outcome: Outcome, n: u64) {
     let mut all = counters().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let entry = all.entry(scope.to_owned()).or_default();
     let slot = match outcome {
@@ -63,8 +72,9 @@ pub fn count(scope: &str, outcome: Outcome) {
         Outcome::NotAdmitted => &mut entry.not_admitted,
         Outcome::DecipherFailed => &mut entry.decipher_failed,
         Outcome::NoUe => &mut entry.no_ue,
+        Outcome::HandoffKeyDropped => &mut entry.handoff_keys_dropped,
     };
-    *slot = slot.saturating_add(1);
+    *slot = slot.saturating_add(n);
 }
 
 /// Counts of `scope` since the process started.

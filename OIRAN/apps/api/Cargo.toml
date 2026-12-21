@@ -1,6 +1,6 @@
 [package]
 name = "oiran-api"
-version = "2.67.70-d"
+version = "2.67.70-e"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

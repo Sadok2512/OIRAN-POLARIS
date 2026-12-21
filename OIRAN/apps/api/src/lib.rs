@@ -3807,6 +3807,7 @@ fn nas_counters_value(counters: &oiran_decode::nas_counters::NasCounters) -> Val
         "nas_ciphered_no_key_reasons":{"NO_AUTH_SEEN":counters.no_auth_seen,"KEY_EXPIRED":counters.key_expired,"NGKSI_MISMATCH":counters.ngksi_mismatch,"NOT_ADMITTED":counters.not_admitted},
         "nas_decipher_failed":counters.decipher_failed,
         "nas_no_ue":counters.no_ue,
+        "nas_handoff_keys_dropped":counters.handoff_keys_dropped,
         "since":"process_start"
     })
 }
@@ -26237,7 +26238,7 @@ mod tests {
         let nas = |listed: &Value, id: &str| listed["data"].as_array().unwrap().iter().find(|entry| entry["probe_id"] == id).unwrap()["nas"].clone();
         let before = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
         let scope = state.inner.capture_manager.nas_scope_of("probe-nas");
-        for outcome in [Outcome::Deciphered, Outcome::Deciphered, Outcome::NgksiMismatch, Outcome::KeyExpired, Outcome::NoAuthSeen, Outcome::NotAdmitted, Outcome::DecipherFailed, Outcome::NoUe] {
+        for outcome in [Outcome::Deciphered, Outcome::Deciphered, Outcome::NgksiMismatch, Outcome::KeyExpired, Outcome::NoAuthSeen, Outcome::NotAdmitted, Outcome::DecipherFailed, Outcome::NoUe, Outcome::HandoffKeyDropped] {
             count(&scope, outcome);
         }
         count("continuous-c2-other-probe", Outcome::Deciphered);
@@ -26252,7 +26253,7 @@ mod tests {
         for reason in ["NO_AUTH_SEEN", "KEY_EXPIRED", "NGKSI_MISMATCH", "NOT_ADMITTED"] {
             assert_eq!(delta(&["nas_ciphered_no_key_reasons", reason]), 1, "{reason}");
         }
-        assert_eq!((delta(&["nas_decipher_failed"]), delta(&["nas_no_ue"])), (1, 1));
+        assert_eq!((delta(&["nas_decipher_failed"]), delta(&["nas_no_ue"]), delta(&["nas_handoff_keys_dropped"])), (1, 1, 1));
         assert_eq!(now["since"], "process_start");
         let _ = fs::remove_dir_all(&base);
     }
@@ -32702,25 +32703,26 @@ mod tests {
             probes: probes.iter().map(|probe| (*probe).to_owned()).collect(),
         };
         let sessions = vec![
-            session("e2e-mine", "psn-mine", &["probe-user", "probe-sess", "probe-ctrl"]),
-            session("e2e-other", "psn-other", &["probe-user", "probe-sess", "probe-ctrl"]),
-            session("e2e-mine-no-control", "psn-mine", &["probe-user", "probe-sess"]),
+            // Ordre alphabétique inverse de l'ordre des rôles (MC M32).
+            session("e2e-mine", "psn-mine", &["a-user", "b-sess", "c-ctrl"]),
+            session("e2e-other", "psn-other", &["a-user", "b-sess", "c-ctrl"]),
+            session("e2e-mine-no-control", "psn-mine", &["a-user", "b-sess"]),
         ];
         let role_of = |probe: &str| live_trace::TraceProbeRole {
             node_role: match probe {
-                "probe-ctrl" => Some(vec!["CONTROL"]),
-                "probe-sess" => Some(vec!["SESSION"]),
+                "c-ctrl" => Some(vec!["CONTROL"]),
+                "b-sess" => Some(vec!["SESSION"]),
                 _ => Some(vec!["ADDITIONAL"]),
             },
-            keys_admitted: probe == "probe-ctrl",
+            keys_admitted: probe == "c-ctrl",
         };
         let rows = live_trace::trace_e2e_rows(&sessions, &HashSet::from(["psn-mine".to_string()]), &role_of);
         let ids: Vec<&str> = rows.iter().map(|row| row["e2e_session_id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["e2e-mine", "e2e-mine-no-control"], "exact pseudonym only");
         let order: Vec<&str> = rows[0]["blocks"].as_array().unwrap().iter().map(|block| block["probe_id"].as_str().unwrap()).collect();
-        assert_eq!(order, ["probe-ctrl", "probe-sess", "probe-user"], "CONTROL, SESSION, ADDITIONAL");
-        assert_eq!(rows[0]["resolved_by_control"], "probe-ctrl");
-        assert_eq!(rows[0]["blocks"][0]["callflow"], "/api/v1/e2e-sessions/e2e-mine/callflow?probe_id=probe-ctrl");
+        assert_eq!(order, ["c-ctrl", "b-sess", "a-user"], "CONTROL, SESSION, ADDITIONAL, not the probe name");
+        assert_eq!(rows[0]["resolved_by_control"], "c-ctrl");
+        assert_eq!(rows[0]["blocks"][0]["callflow"], "/api/v1/e2e-sessions/e2e-mine/callflow?probe_id=c-ctrl");
         assert_eq!((rows[1]["resolved_by_control"].clone(), rows[1]["unresolved_reason"].clone()), (Value::Null, json!("NO_CONTROL_NODE_IN_SESSION")));
         assert!(live_trace::trace_e2e_rows(&sessions, &HashSet::from(["psn-nobody".to_string()]), &role_of).is_empty());
     }

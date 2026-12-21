@@ -448,6 +448,13 @@ fn a_handed_over_key_is_dropped_in_a_worker_that_is_no_longer_control_c0() {
     service.start(Some(stored));
     until("second publication", &journal, || service.published("NAS chiffré") == 1);
     assert_eq!(service.published(DECIPHERED), 1, "the key handed over is not used outside CONTROL");
+    // 2.67.70-e (C2, cœur #16 7897938119) — la purge elle-même : la clé reprise
+    // est jetée au démarrage du worker et comptée.
+    let resumed = &service.journaled("NAS_KEYS_HANDOFF_RESUMED")[0];
+    assert_eq!(resumed["k_seaf"].as_u64(), Some(1), "{resumed}");
+    let dropped = service.journaled("NAS_KEYS_DROPPED_NOT_CONTROL");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!((dropped[0]["capture_id"].as_str(), dropped[0]["keys"].as_u64()), (Some("continuous-lab-import"), Some(1)));
     drop(service.terminate());
     let _ = fs::remove_dir_all(&service.root);
 }

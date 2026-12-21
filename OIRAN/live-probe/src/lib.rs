@@ -4951,7 +4951,16 @@ impl CaptureManager {
         let admitted = self.keys_admitted(&worker.probe_id);
         let _keys = admitted.map(oiran_decode::nas_worker_key_admission);
         if admitted == Some(false) {
-            oiran_decode::nas_refuse_scope_keys(&worker.capture_id);
+            // 0.11.1 (C2, cœur #16 7897938119) — clés reprises puis jetées :
+            // comptées dans sa portée (servies par `GET /probes`) et
+            // journalisées en nombre seul.
+            let dropped = oiran_decode::nas_refuse_scope_keys(&worker.capture_id);
+            if dropped > 0 {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event": "NAS_KEYS_DROPPED_NOT_CONTROL", "capture_id": worker.capture_id, "keys": dropped})
+                );
+            }
         }
         // M3d-2f-i — quarantaine de CE worker, résolue une fois (les sites
         // de la boucle sont aussi dans des fermetures de filtre).

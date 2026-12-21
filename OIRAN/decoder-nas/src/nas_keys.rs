@@ -281,6 +281,8 @@ pub fn refuse_scope_keys(scope: &str) -> usize {
     });
     lock(ues()).retain(|key, _| !in_scope(scope, key));
     REFUSED_KEY_ACCESS.fetch_add(keys as u64, std::sync::atomic::Ordering::Relaxed);
+    // 0.13.1 (C2, cœur #16 7897938119) — counted in that scope, and served.
+    crate::nas_counters::count_n(scope, crate::nas_counters::Outcome::HandoffKeyDropped, keys as u64);
     keys
 }
 
@@ -1072,6 +1074,9 @@ mod tests {
         let before = refused_key_access();
         assert_eq!(refuse_scope_keys("continuous-c0-restored"), 2);
         assert!(refused_key_access() >= before + 2);
+        // 0.13.1 (C2) — counted in that scope, nowhere else.
+        assert_eq!(crate::nas_counters::of("continuous-c0-restored").handoff_keys_dropped, 2);
+        assert_eq!(crate::nas_counters::of("continuous-c0-file").handoff_keys_dropped, 0);
         assert!(lock(vault()).keys().all(|name| !in_scope("continuous-c0-restored", name)));
         purge_scope_of("continuous-c0-file");
     }

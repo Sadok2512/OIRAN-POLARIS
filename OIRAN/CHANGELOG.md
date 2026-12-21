@@ -1,5 +1,12 @@
 # Changelog
 
+## oiran-api 2.67.70-e / live-probe 0.11.1 / decoder-nas 0.13.1 — C0 gap MC7 closed in the C2 lot, C3 guard completed (cœur OIRAN-POLARIS #16 7897938119)
+
+- **The handoff purge itself is now observed.** When a worker that is not CONTROL starts, the keys a memfd handoff restored into its scope are dropped (`refuse_scope_keys`, C0). They are now counted in that scope (`nas_counters`, outcome `HandoffKeyDropped`) and served in `GET /probes` as `nas.nas_handoff_keys_dropped`. They are also logged, as a count only: `{"event":"NAS_KEYS_DROPPED_NOT_CONTROL","capture_id":…,"keys":…}`.
+  - The end-to-end guard `a_handed_over_key_is_dropped_in_a_worker_that_is_no_longer_control_c0` now requires `NAS_KEYS_HANDOFF_RESUMED` with `k_seaf = 1`, then exactly one `NAS_KEYS_DROPPED_NOT_CONTROL` with `keys = 1` for `continuous-lab-import`.
+  - `a_file_import_key_is_never_visible_in_a_continuous_scope_c0` counts the 2 dropped keys in their scope only. `probes_serve_the_nas_outcomes_of_their_worker_c2` serves the counter.
+- **C3 guard completed:** `a_trace_takes_the_e2e_sessions_of_its_exact_pseudonym_in_blocks_by_role_c3` now names its probes so that alphabetical order is the reverse of role order. With the earlier names, the mutation « blocks ordered by probe name only » survived.
+
 ## oiran-api 2.67.70-d / polaris-vtap 2.22.0 — C1 vTAP: no silent agent, end-to-end replay in the CONTROL worker (cœur OIRAN-POLARIS #16 7894842005, 7896020639)
 
 - **Nothing is rewired (r214):** `VtapSource` has been in the continuous import since 2.21.6 (`vtap_dirs`, `inherit_vtap`, `start_vtap_import_for_probe`), with its mandatory manifest.
