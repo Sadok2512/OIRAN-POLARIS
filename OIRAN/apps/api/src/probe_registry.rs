@@ -46,17 +46,19 @@ impl NodeRole {
     /// conteneur (C1) n'existe pas (r208) ; `S1` générique en `ADDITIONAL`.
     pub fn admits(self, interface_role: &str) -> bool {
         match self {
-            Self::Control => matches!(interface_role, "N2" | "SBI-AMF" | "SBI-AUSF" | "SBI-UDM" | "S1-MME" | "SBI"),
-            Self::Session => matches!(interface_role, "N4" | "SBI-SMF" | "SBI-PCF" | "S11"),
-            Self::Additional => matches!(interface_role, "N3" | "N6" | "N9" | "S1-U" | "S5-C" | "S5-U" | "S1"),
+            // 2.67.70-f (DEV #16 7898950255) — table de r209 : S6a au
+            // CONTROL, S5-C et Sxab à la SESSION.
+            Self::Control => matches!(interface_role, "N2" | "SBI-AMF" | "SBI-AUSF" | "SBI-UDM" | "S1-MME" | "S6a" | "SBI"),
+            Self::Session => matches!(interface_role, "N4" | "SBI-SMF" | "SBI-PCF" | "S11" | "S5-C" | "Sxab"),
+            Self::Additional => matches!(interface_role, "N3" | "N6" | "N9" | "S1-U" | "S5-U" | "S1"),
         }
     }
 }
 
 /// Rôles d'interface du registre.
 pub const INTERFACE_ROLES: &[&str] = &[
-    "N2", "N3", "N4", "N6", "N9", "S1", "S1-MME", "S1-U", "S11", "S5-C", "S5-U", "SBI", "SBI-AMF", "SBI-AUSF",
-    "SBI-UDM", "SBI-SMF", "SBI-PCF",
+    "N2", "N3", "N4", "N6", "N9", "S1", "S1-MME", "S1-U", "S11", "S5-C", "S5-U", "S6a", "Sxab", "SBI", "SBI-AMF",
+    "SBI-AUSF", "SBI-UDM", "SBI-SMF", "SBI-PCF",
 ];
 
 /// Refus d'un rôle de sonde, avec sa raison.
@@ -388,7 +390,10 @@ impl ProbeRegistry {
     /// distribuée, avec la même validation qu'à la création ; rien d'autre ne
     /// change. La sonde locale garde les interfaces de sa machine.
     pub fn update_interfaces(&self, probe_id: &str, patch: InterfacesPatch) -> Result<ProbeRecord, UpdateError> {
-        if probe_id == self.local_id {
+        // 2.67.70-f (DEV #16 7898950255, r217) — la sonde locale reçoit son
+        // rôle et ses interfaces de registre par PATCH, mêmes règles ; son
+        // site ne change pas.
+        if probe_id == self.local_id && patch.site.is_some() {
             return Err(UpdateError::Local);
         }
         if patch.interfaces.is_none() && patch.node_role.is_none() && patch.site.is_none() {

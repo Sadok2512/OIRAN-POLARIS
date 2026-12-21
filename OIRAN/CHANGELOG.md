@@ -1,5 +1,16 @@
 # Changelog
 
+## oiran-api 2.67.70-f — the local probe receives its role, vocabulary of r209 (DEV OIRAN-POLARIS #16 7898950255, cœur r217 7898721422)
+
+- **Local probe:** `PATCH /probes/{local}` now accepts `node_role` and `interfaces`, under the same rules as a remote probe (role required, interfaces admitted by the role, one CONTROL and one SESSION per site). Its `site` never changes: 409 `PROBE_IS_LOCAL`. This gives the lab's local vProbe its role CONTROL with N2, SBI, S1-MME and S6a for the split of r217. Once it has a role, the r211 exception (`LOCAL_PROBE_CONTROL_UNTIL_SPLIT`) falls by itself, and the normal rule applies. Before, every PATCH of the local probe gave 409 (`apps/api/src/probe_registry.rs`, `update_interfaces`).
+- **Vocabulary aligned on the r209 table:**
+  - `S6a` is new and goes to CONTROL;
+  - `Sxab` is new and goes to SESSION;
+  - `S5-C` moves from ADDITIONAL to SESSION.
+  - ADDITIONAL keeps N3, N6, N9, S1-U, S5-U and the generic S1.
+- **Guards:** `the_local_probe_receives_its_role_by_patch_and_the_r209_table_holds_f`. The local probe becomes CONTROL with N2, SBI, S1-MME and S6a, and the exception falls. A site change gives 409, a second CONTROL on its site gives 409, an interface outside the role gives 422. `lab-session` with N4, S11, S5-C, Sxab and SBI-SMF is accepted, `lab-usager` with N3, S1-U, S5-U and N6 is accepted, S5-C in ADDITIONAL gives 422, and the site's `foundation` is complete.
+- **Guard migrated:** `a_distributed_probe_serves_its_registry_roles_and_patches_only_interfaces_2_67_69`. Before, an interfaces-only PATCH of the local probe gave 409. It now gives 422 (role required), and a `site` PATCH of the local probe gives 409.
+
 ## oiran-api 2.67.70-e / live-probe 0.11.1 / decoder-nas 0.13.1 — C0 gap MC7 closed in the C2 lot, C3 guard completed (cœur OIRAN-POLARIS #16 7897938119)
 
 - **The handoff purge itself is now observed.** When a worker that is not CONTROL starts, the keys a memfd handoff restored into its scope are dropped (`refuse_scope_keys`, C0). They are now counted in that scope (`nas_counters`, outcome `HandoffKeyDropped`) and served in `GET /probes` as `nas.nas_handoff_keys_dropped`. They are also logged, as a count only: `{"event":"NAS_KEYS_DROPPED_NOT_CONTROL","capture_id":…,"keys":…}`.

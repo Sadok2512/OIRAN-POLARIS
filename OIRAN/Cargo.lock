@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.70-e"
+version = "2.67.70-f"
 dependencies = [
  "axum",
  "callflow-renderer",

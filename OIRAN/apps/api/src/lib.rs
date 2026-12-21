@@ -4508,7 +4508,7 @@ async fn patch_probe_interfaces(
         }
         Err(ProbeUpdateError::Role(error)) => node_role_error(&error),
         Err(ProbeUpdateError::NotFound) => api_error(StatusCode::NOT_FOUND, "PROBE_NOT_FOUND", "unknown probe id"),
-        Err(ProbeUpdateError::Local) => api_error(StatusCode::CONFLICT, "PROBE_IS_LOCAL", "the local probe keeps the interfaces of its host"),
+        Err(ProbeUpdateError::Local) => api_error(StatusCode::CONFLICT, "PROBE_IS_LOCAL", "the local probe keeps its site"),
         Err(ProbeUpdateError::Invalid) => api_error(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_PROBE_INTERFACES", "interfaces failed validation"),
         Err(ProbeUpdateError::Storage) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "PROBE_REGISTRY_WRITE_FAILED", "probe registry could not be updated"),
     }
@@ -26221,8 +26221,69 @@ mod tests {
         assert_eq!(detail["data"]["name"], "Lab probe");
         // Inconnue : 404 ; locale : 409.
         assert_eq!(app().oneshot(patch("probe-absent", interfaces.clone(), true)).await.unwrap().status(), StatusCode::NOT_FOUND);
+        // 2.67.70-f — la sonde locale accepte rôle et interfaces (r217) ; sans
+        // rôle, 422 ; son site, jamais (409).
         let local = state.inner.capture_manager.probe_identity().local_id().to_owned();
-        assert_eq!(app().oneshot(patch(&local, interfaces, true)).await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(app().oneshot(patch(&local, interfaces, true)).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(app().oneshot(patch(&local, json!({"site": "elsewhere"}), true)).await.unwrap().status(), StatusCode::CONFLICT);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 2.67.70-f (DEV #16 7898950255, cœur r217) — la vProbe locale reçoit son
+    /// rôle CONTROL et ses interfaces (N2, SBI, S1-MME, S6a) par PATCH ; son
+    /// site ne change pas ; l'exception de la sonde locale tombe d'elle-même.
+    /// Vocabulaire de r209 : S6a au CONTROL, S5-C et Sxab à la SESSION.
+    #[tokio::test]
+    async fn the_local_probe_receives_its_role_by_patch_and_the_r209_table_holds_f() {
+        let (state, base, _) = enroll_state_2_67_59("local-role-f");
+        let app = || router(state.clone(), None);
+        let local = state.inner.capture_manager.probe_identity().local_id().to_owned();
+        let iface = |name: &str, role: &str| json!({"interface": name, "role": role, "bpf_filter": "ip"});
+        let patch = |id: &str, body: Value| {
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/probes/{id}"))
+                .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"))
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let before = json_body(app().oneshot(operator_get(&format!("/api/v1/probes/{local}"))).await.unwrap()).await;
+        assert_eq!(before["data"]["keys_reason"], "LOCAL_PROBE_CONTROL_UNTIL_SPLIT");
+        let site = before["data"]["site"].as_str().unwrap().to_owned();
+        let control = json!({"node_role": ["CONTROL"], "interfaces": [iface("br-oiran-n2", "N2"), iface("br-oiran-sbi", "SBI"), iface("br-oiran-s1m", "S1-MME"), iface("br-oiran-s6a", "S6a")]});
+        let response = app().oneshot(patch(&local, control)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["data"]["node_role"], json!(["CONTROL"]));
+        assert_eq!((body["data"]["keys_admitted"].clone(), body["data"]["keys_reason"].clone(), body["data"]["node_role_reason"].clone()), (json!(true), Value::Null, Value::Null), "the exception falls");
+        assert_eq!(state.inner.capture_manager.keys_admitted(&local), Some(true));
+        // Son site ne change pas ; un second CONTROL sur son site : 409.
+        assert_eq!(app().oneshot(patch(&local, json!({"site": "elsewhere"}))).await.unwrap().status(), StatusCode::CONFLICT);
+        let mut second = probe_payload("probe-second-control");
+        second["site"] = json!(site);
+        assert_eq!(app().oneshot(create_probe_request(second)).await.unwrap().status(), StatusCode::CONFLICT);
+        // Une interface hors rôle sur la sonde locale : 422.
+        let outside = json!({"node_role": ["CONTROL"], "interfaces": [iface("br-oiran-n3", "N3")]});
+        assert_eq!(app().oneshot(patch(&local, outside)).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // Table de r209 : SESSION avec N4, S11, S5-C et Sxab ; S5-C hors ADDITIONAL.
+        let mut session = probe_payload("lab-session");
+        session["site"] = json!(site);
+        session["node_role"] = json!(["SESSION"]);
+        session["interfaces"] = json!([iface("ring-n4", "N4"), iface("ring-s11", "S11"), iface("ring-s5c", "S5-C"), iface("ring-sxab", "Sxab"), iface("ring-smf", "SBI-SMF")]);
+        assert_eq!(app().oneshot(create_probe_request(session)).await.unwrap().status(), StatusCode::CREATED);
+        let mut user = probe_payload("lab-usager");
+        user["site"] = json!(site);
+        user["node_role"] = json!(["ADDITIONAL"]);
+        user["interfaces"] = json!([iface("ring-n3", "N3"), iface("ring-s1u", "S1-U"), iface("ring-s5u", "S5-U"), iface("ring-n6", "N6")]);
+        assert_eq!(app().oneshot(create_probe_request(user.clone())).await.unwrap().status(), StatusCode::CREATED);
+        user["probe_id"] = json!("lab-usager-s5c");
+        user["interfaces"] = json!([iface("ring-s5c", "S5-C")]);
+        assert_eq!(app().oneshot(create_probe_request(user)).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        let foundation = listed["foundation"].as_array().unwrap().iter().find(|entry| entry["site"] == site.as_str()).cloned().unwrap();
+        assert_eq!((foundation["control"]["probe_id"].clone(), foundation["session"]["probe_id"].clone()), (json!(local), json!("lab-session")));
         let _ = fs::remove_dir_all(&base);
     }
 
