@@ -2334,6 +2334,31 @@ impl CaptureManager {
         oiran_decode::nas_counters::of(&self.nas_scope_of(probe_id))
     }
 
+    /// 0.12.0 (Analyzer 2.67.70-g, cœur #16 7901658636) — état du worker de
+    /// répertoire d'une sonde non locale qui déclare une `source_root` :
+    /// worker en marche ou non, en échec ou non, et heure du dernier segment
+    /// INTÉGRÉ (`imported_epoch_ms` des segments durables de son
+    /// `import_state.json`), jamais l'heure de modification d'un fichier.
+    /// `None` pour la sonde locale ou sans `source_root`.
+    pub fn directory_worker_status(&self, probe_id: &str) -> Option<DirectoryWorkerStatus> {
+        if probe_id == self.probe_identity.local_id() {
+            return None;
+        }
+        self.probe_identity.source_root(probe_id)?;
+        let worker = ContinuousWorkerId::for_probe(&self.root, probe_id);
+        let job = self.get(&worker.capture_id);
+        let running = job.as_ref().is_some_and(|job| job.state.active());
+        let failed = job.as_ref().is_some_and(|job| job.state == CaptureState::Failed);
+        let last_integrated_epoch_ms = fs::read(worker.base.join("import_state.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ContinuousImportState>(&bytes).ok())
+            .and_then(|state| {
+                let durable = state.segments.iter().filter(|(checksum, _)| state.seen_checksums.contains(*checksum));
+                durable.map(|(_, segment)| segment.imported_epoch_ms).max()
+            });
+        Some(DirectoryWorkerStatus { running, failed, last_integrated_epoch_ms })
+    }
+
     /// 0.11.0 (C2) — portée NAS du worker de `probe_id` : son `capture_id`.
     pub fn nas_scope_of(&self, probe_id: &str) -> String {
         let local = self.local_continuous_worker();
@@ -15762,6 +15787,14 @@ fn advise_open_file_range_no_longer_needed(file: &fs::File, offset: u64, len: u6
     }
 }
 
+/// 0.12.0 (Analyzer 2.67.70-g) — voir `CaptureManager::directory_worker_status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryWorkerStatus {
+    pub running: bool,
+    pub failed: bool,
+    pub last_integrated_epoch_ms: Option<u64>,
+}
+
 /// M3d-1a-i (ordre #10 7309609075 §5) — identité d'un worker continu. Un seul
 /// worker existe aujourd'hui, le worker LOCAL : `local()` rend exactement les
 /// constantes historiques, la base `root/continuous-lab-import` et la sonde
@@ -18208,6 +18241,50 @@ mod tests {
 
     /// M3d-1a-i — le worker local est exactement l'identité historique :
     /// constantes, base `root/continuous-lab-import`, sonde locale du registre.
+    /// 0.12.0 (Analyzer 2.67.70-g, cœur #16 7901658636) — l'état du worker
+    /// de répertoire : son job, et l'heure du dernier segment INTÉGRÉ (durable)
+    /// lue dans `import_state.json` ; ni un segment non durable, ni l'heure de
+    /// modification du fichier. Aucun état pour la sonde locale ni pour une
+    /// sonde sans `source_root`.
+    #[test]
+    fn a_directory_worker_reports_its_job_and_its_last_integrated_segment_g() {
+        let root = temporary_root("g-directory-worker");
+        let source = temporary_root("g-directory-source");
+        fs::create_dir_all(source.join("N4")).unwrap();
+        let identity = ProbeIdentity::configured(Some(("lab-a".into(), true)), BTreeSet::from(["lab-session".to_string()]), BTreeMap::new())
+            .with_source_roots(BTreeMap::from([("lab-session".to_string(), source.to_path_buf())]));
+        let manager = CaptureManager::with_pseudonym_key_path(root.to_path_buf(), false, root.join(".oiran-pseudonym.key"))
+            .unwrap()
+            .with_probe_identity(identity);
+        assert_eq!(manager.directory_worker_status("lab-a"), None, "local probe");
+        assert_eq!(manager.directory_worker_status("lab-other"), None, "no source_root");
+        let idle = manager.directory_worker_status("lab-session").unwrap();
+        assert_eq!((idle.running, idle.failed, idle.last_integrated_epoch_ms), (false, false, None));
+        let config = ContinuousImportConfig {
+            scan_interval: Duration::from_millis(200),
+            stable_age: Duration::from_millis(200),
+            ..ContinuousImportConfig::bounded(source.to_path_buf())
+        };
+        manager.start_continuous_import_for_probe("lab-session", config).unwrap();
+        assert!(manager.directory_worker_status("lab-session").unwrap().running);
+        manager.stop("continuous-lab-session", "operator").unwrap();
+        wait_for(|| manager.get("continuous-lab-session").is_some_and(|job| !job.state.active()));
+        assert!(!manager.directory_worker_status("lab-session").unwrap().running);
+        // Un segment durable intégré il y a 10 min, un non durable à l'instant ;
+        // le fichier vient d'être écrit (heure de modification : maintenant).
+        let old = epoch_ms() - 600_000;
+        let state = serde_json::json!({
+            "segments": {
+                "cs-durable": {"interface": "N4", "owned_file": "a", "size_bytes": 1, "packets": 1, "imported_epoch_ms": old},
+                "cs-pending": {"interface": "N4", "owned_file": "b", "size_bytes": 1, "packets": 1, "imported_epoch_ms": epoch_ms()}
+            },
+            "seen_checksums": ["cs-durable"]
+        });
+        let base = ContinuousWorkerId::for_probe(&root, "lab-session").base;
+        fs::write(base.join("import_state.json"), state.to_string()).unwrap();
+        assert_eq!(manager.directory_worker_status("lab-session").unwrap().last_integrated_epoch_ms, Some(old));
+    }
+
     #[test]
     fn local_continuous_worker_is_the_historical_identity_m3d1a() {
         let root = temporary_root("m3d1a-local-worker");

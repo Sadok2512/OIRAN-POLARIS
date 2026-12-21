@@ -3732,6 +3732,10 @@ fn probe_online_status(state: &AppState, record: &ProbeRecord) -> (bool, Option<
         .last_heartbeat_epoch_s
         .max(measured)
         .max(remote.and_then(|(_, _, _, heartbeat_ms)| heartbeat_ms).map(|ms| ms / 1_000));
+    // 2.67.70-g — une sonde à répertoire : la porte de son worker, seule.
+    if let Some((_, _, online, _)) = (!local).then(|| directory_presence(state, &record.probe_id)).flatten() {
+        return (online, last_heartbeat_epoch_s);
+    }
     let online = probe_is_reachable(
         local,
         active_capture,
@@ -3759,6 +3763,7 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
     // 2.45.0 — la porte est dans `probe_online_status`, partagée avec `/metrics`.
     let (online, last_heartbeat_epoch_s) = probe_online_status(state, record);
     let ingest = ingest_status(state, &record.probe_id, epoch_ms_now());
+    let directory = (!local).then(|| directory_presence(state, &record.probe_id)).flatten();
     let lifecycle = if last_heartbeat_epoch_s.is_none() && !online {
         "PENDING"
     } else if online {
@@ -3782,8 +3787,10 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         "ingest":ingest,
         // 2.67.69 (point i) — état et raison de la sonde distante
         // (`ONLINE`, `ONLINE_IDLE`, `OFFLINE`, `NEVER_RECEIVED`) ; `null` en local.
-        "online_state":if local {Value::Null} else {ingest["state"].clone()},
-        "online_reason":if local {Value::Null} else {ingest["reason"].clone()},
+        // 2.67.70-g — sonde à répertoire : l'état et la raison de son worker.
+        "online_state":if local {Value::Null} else if let Some((state, _, _, _)) = directory {json!(state)} else {ingest["state"].clone()},
+        "online_reason":if local {Value::Null} else if let Some((_, reason, _, _)) = directory {json!(reason)} else {ingest["reason"].clone()},
+        "directory_worker":directory.map(|(state, reason, online, last)| json!({"state":state,"reason":reason,"online":online,"last_integrated_epoch_ms":last})),
         // 2.67.60 (R1 point 3) — ses sessions de bout en bout.
         "e2e_sessions_url":format!("/api/v1/e2e-sessions?probe_id={}", record.probe_id),
         // 2.67.70-a (C0) — rôle sur le site ; `null` avec sa raison s'il
@@ -4546,7 +4553,9 @@ async fn delete_probe(
     if id == state.inner.capture_manager.probe_identity().local_id() {
         return api_error(StatusCode::CONFLICT, "PROBE_IS_LOCAL", "the local probe cannot be removed");
     }
-    if ingest_status(&state, &id, epoch_ms_now())["online"] == Value::Bool(true) {
+    if ingest_status(&state, &id, epoch_ms_now())["online"] == Value::Bool(true)
+        || directory_presence(&state, &id).is_some_and(|(_, _, online, _)| online)
+    {
         return api_error(StatusCode::CONFLICT, "PROBE_ONLINE", "the probe sent a segment less than 2 minutes ago or a heartbeat less than 90 seconds ago");
     }
     // Le registre d'abord, sous la porte des imports : un balayage ne peut
@@ -4715,6 +4724,31 @@ fn remote_liveness(status: &Value, now_ms: u64) -> (&'static str, &'static str, 
         (false, false, true) => ("OFFLINE", "SEGMENT_EXPIRED_WITHOUT_HEARTBEAT"),
     };
     (state, reason, segment_recent || heartbeat_recent, last_heartbeat_ms)
+}
+
+/// 2.67.70-g (cœur OIRAN-POLARIS #16 7901658636) — présence d'une sonde à
+/// répertoire (`source_root`, local=false) par son worker : `ONLINE` si un
+/// segment a été INTÉGRÉ il y a moins de 2 min, `ONLINE_IDLE` si le worker
+/// tourne sans segment récent, `OFFLINE` s'il est arrêté ou en échec. Rend
+/// (état, raison, en ligne, dernier segment intégré).
+fn directory_liveness(status: live_probe::DirectoryWorkerStatus, now_ms: u64) -> (&'static str, &'static str, bool, Option<u64>) {
+    let last = status.last_integrated_epoch_ms;
+    let recent = last.is_some_and(|at| now_ms.saturating_sub(at) <= INGEST_OFFLINE_AFTER_MS);
+    let (state, reason, online) = if status.failed {
+        ("OFFLINE", "DIRECTORY_WORKER_FAILED", false)
+    } else if !status.running {
+        ("OFFLINE", "DIRECTORY_WORKER_STOPPED", false)
+    } else if recent {
+        ("ONLINE", "DIRECTORY_WORKER_RECENT_SEGMENT", true)
+    } else {
+        ("ONLINE_IDLE", "DIRECTORY_WORKER_RUNNING_IDLE", true)
+    };
+    (state, reason, online, last)
+}
+
+/// 2.67.70-g — la présence d'une sonde à répertoire, `None` sinon.
+fn directory_presence(state: &AppState, probe_id: &str) -> Option<(&'static str, &'static str, bool, Option<u64>)> {
+    state.inner.capture_manager.directory_worker_status(probe_id).map(|status| directory_liveness(status, epoch_ms_now()))
 }
 
 fn read_ingest_status(state: &AppState, probe_id: &str) -> Option<Value> {
@@ -26227,6 +26261,95 @@ mod tests {
         assert_eq!(app().oneshot(patch(&local, interfaces, true)).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(app().oneshot(patch(&local, json!({"site": "elsewhere"}), true)).await.unwrap().status(), StatusCode::CONFLICT);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 2.67.70-g (cœur #16 7901658636) — états d'une sonde à répertoire, par
+    /// son worker et l'heure de son dernier segment INTÉGRÉ.
+    #[test]
+    fn a_directory_probe_is_online_by_its_worker_and_its_last_integrated_segment_g() {
+        use live_probe::DirectoryWorkerStatus as S;
+        let now = 1_800_000_000_000;
+        let status = |running, failed, last: Option<u64>| S { running, failed, last_integrated_epoch_ms: last };
+        assert_eq!(directory_liveness(status(true, false, Some(now - 119_000)), now), ("ONLINE", "DIRECTORY_WORKER_RECENT_SEGMENT", true, Some(now - 119_000)));
+        assert_eq!(directory_liveness(status(true, false, Some(now - 121_000)), now).0, "ONLINE_IDLE");
+        assert_eq!(directory_liveness(status(true, false, None), now), ("ONLINE_IDLE", "DIRECTORY_WORKER_RUNNING_IDLE", true, None));
+        assert_eq!(directory_liveness(status(false, false, Some(now)), now), ("OFFLINE", "DIRECTORY_WORKER_STOPPED", false, Some(now)));
+        assert_eq!(directory_liveness(status(false, true, Some(now)), now), ("OFFLINE", "DIRECTORY_WORKER_FAILED", false, Some(now)));
+    }
+
+    /// 2.67.70-g — de bout en bout dans l'API : une sonde locale à répertoire
+    /// (`source_root`, local=false) inscrite SESSION est `ONLINE_IDLE` tant
+    /// que son worker tourne, sans aucun statut d'ingestion ; le socle de son
+    /// site la voit en ligne ; arrêtée, `OFFLINE` et supprimable ; en ligne,
+    /// DELETE répond 409. Une sonde ingest sans statut reste `NEVER_RECEIVED`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_directory_probe_is_present_through_the_api_gate_g() {
+        use live_probe::{ContinuousImportConfig, ProbeIdentity};
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let label = "directory-presence-g";
+        let base = AutoRemoveDir::new(temporary_directory(label));
+        let capture_root = base.as_pathbuf().join("captures");
+        let source = base.as_pathbuf().join("session-source");
+        fs::create_dir_all(&capture_root).unwrap();
+        for plane in ["N4"] {
+            fs::create_dir_all(source.join(plane)).unwrap();
+        }
+        let mut config = test_config(workspace, label);
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        config.ingest_root = Some(base.as_pathbuf().join("received"));
+        let identity = ProbeIdentity::configured(Some(("lab-a".into(), true)), BTreeSet::from(["lab-session".to_string(), "lab-ingest".to_string()]), BTreeMap::new())
+            .with_source_roots(BTreeMap::from([("lab-session".to_string(), source.clone())]));
+        let manager = CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, capture_root.join(".oiran-pseudonym.key")).unwrap().with_probe_identity(identity);
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        let app = || router(state.clone(), None);
+        let mut session = probe_payload("lab-session");
+        session["site"] = json!("local-lab");
+        session["node_role"] = json!(["SESSION"]);
+        session["interfaces"] = json!([{"interface": "br-oiran-n4", "role": "N4", "bpf_filter": "udp port 8805"}]);
+        assert_eq!(app().oneshot(create_probe_request(session)).await.unwrap().status(), StatusCode::CREATED);
+        let mut ingest = probe_payload("lab-ingest");
+        ingest["node_role"] = json!(["ADDITIONAL"]);
+        ingest["interfaces"] = json!([{"interface": "eth0", "role": "N3", "bpf_filter": "udp port 2152"}]);
+        assert_eq!(app().oneshot(create_probe_request(ingest)).await.unwrap().status(), StatusCode::CREATED);
+        let probe = |listed: &Value, id: &str| listed["data"].as_array().unwrap().iter().find(|entry| entry["probe_id"] == id).cloned().unwrap();
+        let foundation = |listed: &Value| listed["foundation"].as_array().unwrap().iter().find(|entry| entry["site"] == "local-lab").cloned().unwrap();
+        // Worker arrêté (jamais démarré) : OFFLINE.
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        assert_eq!((probe(&listed, "lab-session")["online_state"].clone(), probe(&listed, "lab-session")["online_reason"].clone()), (json!("OFFLINE"), json!("DIRECTORY_WORKER_STOPPED")));
+        assert_eq!(probe(&listed, "lab-ingest")["online_state"], "NEVER_RECEIVED", "an ingest probe is unchanged");
+        assert_eq!(probe(&listed, "lab-ingest")["directory_worker"], Value::Null);
+        // Worker en marche, sans segment : ONLINE_IDLE, en ligne, sans statut d'ingestion.
+        let worker = ContinuousImportConfig {
+            scan_interval: std::time::Duration::from_millis(200),
+            stable_age: std::time::Duration::from_millis(200),
+            ..ContinuousImportConfig::bounded(source.clone())
+        };
+        state.inner.capture_manager.start_continuous_import_for_probe("lab-session", worker).unwrap();
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        let entry = probe(&listed, "lab-session");
+        assert_eq!((entry["online_state"].clone(), entry["online_reason"].clone(), entry["online"].clone()), (json!("ONLINE_IDLE"), json!("DIRECTORY_WORKER_RUNNING_IDLE"), json!(true)));
+        assert_eq!(entry["directory_worker"]["state"], "ONLINE_IDLE");
+        assert_eq!(foundation(&listed)["session"]["state"], "PRESENT_ONLINE");
+        // En ligne : DELETE 409.
+        let delete = || Request::builder().method("DELETE").uri("/api/v1/probes/lab-session")
+            .header(header::AUTHORIZATION, "Bearer test-operator-token")
+            .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"))
+            .body(Body::empty()).unwrap();
+        let refused = app().oneshot(delete()).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(refused).await["error"]["code"], "PROBE_ONLINE");
+        // Arrêté : OFFLINE, hors socle en ligne, supprimable.
+        let capture_id = live_probe::ContinuousWorkerId::for_probe(&capture_root, "lab-session").capture_id;
+        state.inner.capture_manager.stop(&capture_id, "operator").unwrap();
+        let stopping = state.clone();
+        let id = capture_id.clone();
+        tokio::task::spawn_blocking(move || wait_2_21_164(|| stopping.inner.capture_manager.get(&id).is_some_and(|job| !job.state.active()))).await.unwrap();
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        assert_eq!(probe(&listed, "lab-session")["online_state"], "OFFLINE");
+        assert_eq!(foundation(&listed)["session"]["state"], "PRESENT_OFFLINE");
+        assert_eq!(app().oneshot(delete()).await.unwrap().status(), StatusCode::OK);
     }
 
     /// 2.67.70-f (DEV #16 7898950255, cœur r217) — la vProbe locale reçoit son

@@ -1,5 +1,19 @@
 # Changelog
 
+## oiran-api 2.67.70-g / live-probe 0.12.0 — presence of a directory probe through its worker (cœur OIRAN-POLARIS #16 7901658636)
+
+- **Gap (LAB1 7900913113, DEV 7900999037):** a non-local probe fed by a directory worker (`source_root` in `polaris.toml`, local=false: `lab-session`, `lab-usager`) had no `oiran-ingest` status. It stayed `NEVER_RECEIVED` and `online: false`, so the `foundation` of its site could never be complete.
+- **live-probe 0.12.0, `CaptureManager::directory_worker_status`:** for a non-local probe with a `source_root`, it gives whether its continuous worker runs, whether the worker failed, and the time of its last **integrated** segment. That time is the largest `imported_epoch_ms` among the durable segments (`seen_checksums`) of its `import_state.json`. It is never a file modification time, and never a segment that is not yet durable. It gives `None` for the local probe and for a probe without a `source_root`.
+- **oiran-api 2.67.70-g, `directory_liveness`:**
+  - `ONLINE` / `DIRECTORY_WORKER_RECENT_SEGMENT`: a segment integrated less than 2 min ago.
+  - `ONLINE_IDLE` / `DIRECTORY_WORKER_RUNNING_IDLE`: the worker runs without a recent segment.
+  - `OFFLINE` / `DIRECTORY_WORKER_STOPPED`, or `DIRECTORY_WORKER_FAILED`.
+  - For such a probe this is the only presence rule, shared by `GET /probes` (`online`, `online_state`, `online_reason`, new field `directory_worker`), `/metrics`, `foundation` and `DELETE` (409 `PROBE_ONLINE` while online). Ingest probes do not change.
+- **Guards:**
+  - `a_directory_probe_is_online_by_its_worker_and_its_last_integrated_segment_g`: the four states and the 2 min boundary.
+  - `a_directory_worker_reports_its_job_and_its_last_integrated_segment_g` (live-probe): job stopped, then running, then stopped; the durable segment from 10 min ago is chosen over a pending segment and over the modification time of a file just written.
+  - `a_directory_probe_is_present_through_the_api_gate_g`: `OFFLINE` before the worker starts, `ONLINE_IDLE` with no ingest status, site foundation `PRESENT_ONLINE`, DELETE 409, then after stopping `OFFLINE`, `PRESENT_OFFLINE` and DELETE 200. An ingest probe without status stays `NEVER_RECEIVED`.
+
 ## oiran-api 2.67.70-f — the local probe receives its role, vocabulary of r209 (DEV OIRAN-POLARIS #16 7898950255, cœur r217 7898721422)
 
 - **Local probe:** `PATCH /probes/{local}` now accepts `node_role` and `interfaces`, under the same rules as a remote probe (role required, interfaces admitted by the role, one CONTROL and one SESSION per site). Its `site` never changes: 409 `PROBE_IS_LOCAL`. This gives the lab's local vProbe its role CONTROL with N2, SBI, S1-MME and S6a for the split of r217. Once it has a role, the r211 exception (`LOCAL_PROBE_CONTROL_UNTIL_SPLIT`) falls by itself, and the normal rule applies. Before, every PATCH of the local probe gave 409 (`apps/api/src/probe_registry.rs`, `update_interfaces`).
