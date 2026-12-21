@@ -1038,6 +1038,29 @@ mod tests {
         }
     }
 
+    /// 2.67.70-e (C2, mutation « clé servie par l'API », cœur #16 7894377314)
+    /// — une K_SEAF (`kseaf`, `kSeaf`) dans un corps SBI qui n'est pas celui
+    /// d'un service d'authentification : le corps est refusé, et la garde la
+    /// nomme. Avant, retirer `kseaf` des trois listes ne faisait échouer
+    /// aucun test (les autres couches la refusaient sous un autre nom).
+    #[test]
+    fn a_k_seaf_is_refused_and_named_in_the_guard_c2() {
+        for member in ["kseaf", "kSeaf"] {
+            let body = packet(json!({"http2": {"http2.headers.status": "200"},
+            "json": {"json.object_tree": {"json.member_tree": [
+                {"json.key": "supi", "json.value.string": format!("imsi-{IMSI}")},
+                {"json.key": member, "json.value.string": "{}"}
+            ]}}}));
+            assert_eq!(
+                decoded_view(&body, &key()),
+                DecodeOutcome::Refused("SBI_AUTHENTICATION_BODY"),
+                "{member}"
+            );
+            assert!(guard_trips(&format!("json:{member}"), "x"), "{member}");
+        }
+        assert!(!guard_trips("json:seafinfo", "x"), "an ordinary name is not a key");
+    }
+
     /// P-0, reprise (CLAUDE1 7360795683 point 3) — règle de valeur : une
     /// chaîne hexadécimale de 32 ou 64 octets (avec ou sans `:`) dans un
     /// champ sortant fait échouer toute la réponse. Un pseudonyme
