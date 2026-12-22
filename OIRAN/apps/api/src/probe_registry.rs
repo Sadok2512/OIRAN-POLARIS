@@ -50,7 +50,9 @@ impl NodeRole {
             // CONTROL, S5-C et Sxab à la SESSION.
             Self::Control => matches!(interface_role, "N2" | "SBI-AMF" | "SBI-AUSF" | "SBI-UDM" | "S1-MME" | "S6a" | "SBI"),
             Self::Session => matches!(interface_role, "N4" | "SBI-SMF" | "SBI-PCF" | "S11" | "S5-C" | "Sxab"),
-            Self::Additional => matches!(interface_role, "N3" | "N6" | "N9" | "S1-U" | "S5-U" | "S1"),
+            // 2.67.70-j (cœur #16 7942131382, r253) — IMS (SIP + RTP sur le
+            // pont N6) à l'ADDITIONAL seulement.
+            Self::Additional => matches!(interface_role, "N3" | "N6" | "N9" | "S1-U" | "S5-U" | "S1" | "IMS"),
         }
     }
 }
@@ -58,7 +60,7 @@ impl NodeRole {
 /// Rôles d'interface du registre.
 pub const INTERFACE_ROLES: &[&str] = &[
     "N2", "N3", "N4", "N6", "N9", "S1", "S1-MME", "S1-U", "S11", "S5-C", "S5-U", "S6a", "Sxab", "SBI", "SBI-AMF",
-    "SBI-AUSF", "SBI-UDM", "SBI-SMF", "SBI-PCF",
+    "SBI-AUSF", "SBI-UDM", "SBI-SMF", "SBI-PCF", "IMS",
 ];
 
 /// Refus d'un rôle de sonde, avec sa raison.

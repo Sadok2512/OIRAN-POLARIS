@@ -4998,6 +4998,9 @@ fn protocol_for_role(role: &str) -> &'static str {
         "S6a" => "Diameter / SCTP",
         "Sxab" => "PFCP / UDP",
         "SBI-AMF" | "SBI-AUSF" | "SBI-UDM" | "SBI-SMF" | "SBI-PCF" => "HTTP/2 SBI / TCP",
+        // 2.67.70-j (cœur #16 7942131382, r253) — IMS : SIP sur UDP ou TCP,
+        // RTP négocié par SDP sur UDP.
+        "IMS" => "SIP / UDP + TCP, RTP / UDP",
         _ => "UNKNOWN",
     }
 }
@@ -26304,6 +26307,67 @@ mod tests {
         assert_eq!(protocols["S5-C"], "GTPv2-C / UDP");
         assert_eq!(protocols["Sxab"], "PFCP / UDP");
         assert_eq!(protocols["SBI-SMF"], "HTTP/2 SBI / TCP");
+        for role in probe_registry::INTERFACE_ROLES {
+            assert_ne!(protocol_for_role(role), "UNKNOWN", "{role}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 2.67.70-j (cœur #16 7942131382, r253) — `IMS` est un rôle d'interface
+    /// de l'ADDITIONAL seulement : PATCH de `lab-usager` avec IMS sur le pont
+    /// N6 accepté et servi en SIP/RTP, IMS refusé sous CONTROL, SESSION et le
+    /// mode combiné (422), aucun rôle UNKNOWN.
+    #[tokio::test]
+    async fn ims_is_an_additional_role_with_its_protocol_j() {
+        let (state, base, _) = enroll_state_2_67_59("ims-role-j");
+        let app = || router(state.clone(), None);
+        let iface = |name: &str, role: &str, filter: &str| json!({"interface": name, "role": role, "bpf_filter": filter});
+        let patch = |id: &str, body: Value| {
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/probes/{id}"))
+                .header(header::AUTHORIZATION, "Bearer test-operator-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(CSRF_HEADER, sha256_hex(b"oiran-csrf-v1:test-operator-token"))
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let mut usager = probe_payload("lab-usager");
+        usager["site"] = json!("local-lab");
+        usager["node_role"] = json!(["ADDITIONAL"]);
+        usager["interfaces"] = json!([iface("br-oiran-n3", "N3", "udp port 2152"), iface("br-oiran-n6", "N6", "udp")]);
+        assert_eq!(app().oneshot(create_probe_request(usager)).await.unwrap().status(), StatusCode::CREATED);
+        let with_ims = json!({"interfaces": [
+            iface("br-oiran-n3", "N3", "udp port 2152"),
+            iface("br-oiran-n6", "N6", "udp"),
+            iface("br-oiran-n6", "IMS", "udp port 5060"),
+        ]});
+        let patched = app().oneshot(patch("lab-usager", with_ims)).await.unwrap();
+        assert_eq!(patched.status(), StatusCode::OK);
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes/lab-usager/interfaces")).await.unwrap()).await;
+        let protocols: BTreeMap<String, String> = listed["data"].as_array().unwrap().iter()
+            .map(|item| (item["role"].as_str().unwrap().to_owned(), item["protocol"].as_str().unwrap().to_owned())).collect();
+        assert_eq!(protocols["IMS"], "SIP / UDP + TCP, RTP / UDP");
+        assert_eq!(protocols["N6"], "IP");
+        let detail = json_body(app().oneshot(operator_get("/api/v1/probes/lab-usager")).await.unwrap()).await;
+        assert_eq!(detail["data"]["node_role"], json!(["ADDITIONAL"]), "the role is kept");
+        for (probe_id, site, roles) in [
+            ("lab-control-ims", "site-c", json!(["CONTROL"])),
+            ("lab-session-ims", "site-s", json!(["SESSION"])),
+            ("lab-both-ims", "site-b", json!(["CONTROL", "SESSION"])),
+        ] {
+            let mut probe = probe_payload(probe_id);
+            probe["site"] = json!(site);
+            probe["node_role"] = roles;
+            probe["interfaces"] = json!([iface("br-oiran-n6", "IMS", "udp port 5060")]);
+            let refused = app().oneshot(create_probe_request(probe)).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY, "{probe_id}");
+        }
+        for role in [probe_registry::NodeRole::Control, probe_registry::NodeRole::Session] {
+            assert!(!role.admits("IMS"), "{role:?}");
+        }
+        assert!(probe_registry::NodeRole::Additional.admits("IMS"));
+        assert!(probe_registry::INTERFACE_ROLES.contains(&"IMS"));
         for role in probe_registry::INTERFACE_ROLES {
             assert_ne!(protocol_for_role(role), "UNKNOWN", "{role}");
         }

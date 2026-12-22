@@ -1,5 +1,16 @@
 # Changelog
 
+## oiran-api 2.67.70-j — IMS, an interface role of the ADDITIONAL node (cœur OIRAN-POLARIS #16 7942131382, r253; DEV 7940692784)
+
+- **Gap (DEV 7940692784):** `IMS` was not in `INTERFACE_ROLES`, and `ADDITIONAL` did not admit it. A `PATCH lab-usager` that declared the IMS capture got `interface role is invalid`, so the registry of USAGER could not show IMS once the IMS capture is redirected to `usager/ims` (r253, option a).
+- **`IMS`** is added to `INTERFACE_ROLES` and is admitted under `ADDITIONAL` only. Under `CONTROL`, `SESSION` and the combined mode it is refused (422, `OutsideRole`).
+- **`protocol_for_role("IMS")`** → `SIP / UDP + TCP, RTP / UDP`. Before, there was no protocol for this role.
+- **Unchanged:** the import of the directory worker. It already took the `ims` plane (`canonical_interface_for_plane`, `interface_has_decoder`). The registry stays separate from the import.
+- **Guard:** `ims_is_an_additional_role_with_its_protocol_j`.
+  - `lab-usager` (ADDITIONAL) is patched with N3, N6 and IMS on the N6 bridge: 200. IMS is served in SIP/RTP, and the role is kept.
+  - IMS under CONTROL, SESSION and CONTROL+SESSION: 422.
+  - No role of `INTERFACE_ROLES` is `UNKNOWN`.
+
 ## oiran-api 2.67.70-i — one bridge under two roles, protocol of every role (DEV OIRAN-POLARIS #16 7905435590, LAB1 7905410181)
 
 - **Gap:** `validate_input` refused two entries on the same bridge, which blocked `lab-session` with S11 and S5-C on `br-oiran-s11` (two outputs, distinct filters, r212). Uniqueness now holds on the pair (`interface`, `role`): a bridge may carry two distinct roles, and the same role twice on a bridge is still refused (422).
