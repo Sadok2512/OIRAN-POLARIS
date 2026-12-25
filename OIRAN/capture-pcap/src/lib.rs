@@ -1706,13 +1706,9 @@ fn parse_v6(
                     "fragmented IPv6 requires IP reassembly",
                 ))
             }
-            50 => {
-                return Err(err(
-                    CaptureErrorKind::UnsupportedPacket,
-                    at,
-                    "IPv6 ESP payload is encrypted and unsupported",
-                ))
-            }
+            // 0.4.0 (Analyzer 2.67.70-k, cœur OIRAN-POLARIS #16 r264) —
+            // l'ESP termine la chaîne comme en IPv4 : transport
+            // `Other(50)`, compté par le décodeur, plus une erreur.
             _ => break,
         };
         cursor = cursor.checked_add(extension_length).ok_or_else(|| {
@@ -1730,7 +1726,7 @@ fn parse_v6(
             ));
         }
     }
-    if matches!(next, 0 | 43 | 44 | 50 | 51 | 60) {
+    if matches!(next, 0 | 43 | 44 | 51 | 60) {
         return Err(err(
             CaptureErrorKind::UnsupportedPacket,
             at,
@@ -2045,6 +2041,39 @@ mod tests {
         assert_eq!(view.destination_ip, "10.0.0.2");
         assert_eq!(view.protocol, TransportProtocol::Udp);
         assert_eq!(view.source_port, Some(8805));
+    }
+    /// 0.4.0 (Analyzer 2.67.70-k, cœur OIRAN-POLARIS #16 r264) — l'ESP
+    /// IPv6, direct ou derrière un en-tête d'extension, rend un transport
+    /// `Other(50)` comme en IPv4 (avant : erreur `UnsupportedPacket`).
+    #[test]
+    fn ipv6_esp_is_a_transport_like_ipv4_k() {
+        let esp = |extension: bool| {
+            let body: Vec<u8> = if extension {
+                // Hop-by-hop de 8 octets, suivant = ESP.
+                let mut b = vec![50, 0, 0, 0, 0, 0, 0, 0];
+                b.extend_from_slice(&[0x5e; 16]);
+                b
+            } else {
+                vec![0x5e; 16]
+            };
+            let mut packet = vec![0_u8; 40];
+            packet[0] = 0x60;
+            packet[4..6].copy_from_slice(&(body.len() as u16).to_be_bytes());
+            packet[6] = if extension { 0 } else { 50 };
+            packet[7] = 64;
+            packet[23] = 1;
+            packet[39] = 2;
+            packet.extend_from_slice(&body);
+            packet
+        };
+        for extension in [false, true] {
+            let bytes = pcap_with(LINKTYPE_LINUX_SLL2, &sll2(0x86dd, &esp(extension)), 1, 0);
+            let capture = read_capture_bytes(&bytes, "esp-v6.pcap", "sha256:abc").unwrap();
+            let view = transport_view(&capture.packets[0]).unwrap();
+            assert_eq!(view.protocol, TransportProtocol::Other(50), "extension={extension}");
+            assert_eq!((view.source_port, view.destination_port), (None, None));
+            assert_eq!(view.payload_length, 16, "extension={extension}");
+        }
     }
     #[test]
     fn parses_sll2_ipv6() {

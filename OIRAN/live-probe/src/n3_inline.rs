@@ -144,6 +144,8 @@ pub struct EpochReport {
     pub dropped_events: u64,
     /// Paquets tronqués, ou sans transport lisible.
     pub transport_errors: u64,
+    /// 2.67.70-k (cœur #16 r264) — IPsec vu sur le plan, jamais déchiffré.
+    pub ipsec: oiran_decode::IpsecSeen,
 }
 
 /// Époque close, à publier.
@@ -424,6 +426,7 @@ impl Epoch {
             refused_rtp_packets: self.decoder.refused_rtp_flow_packets(),
             dropped_events: self.dropped_events,
             transport_errors: self.decoder.transport_errors() as u64,
+            ipsec: self.decoder.ipsec(),
         };
         let mut events = self.events;
         self.decoder.finish(|event| {

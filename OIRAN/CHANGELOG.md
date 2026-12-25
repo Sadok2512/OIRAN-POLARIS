@@ -1,5 +1,32 @@
 # Changelog
 
+## oiran-api 2.67.70-k / oiran-decode 0.30.0 / capture-pcap 0.4.0 / live-probe 0.13.0 — IPsec counted per plane, never deciphered (cœur OIRAN-POLARIS #16 r264, lot A; DEV 8062833159, 8063188144)
+
+- **Gap (DEV audit 8062833159):** ESP outside N6 was ignored with no trace and counted only in `packets`. IPv6 ESP was a transport error. IKE (UDP 500/4500) outside N6 was ignored. `decode_reports` had no IPsec field and no reason.
+- **`DecodeReport.ipsec` (oiran-decode 0.30.0):** on every plane, `esp`, `ike` and `esp_in_udp` are counted per packet, with `reason: "IPSEC_NO_KEY"` as soon as one count is not zero. Counting happens before the admission of the resumed decode.
+  - IKE: UDP 500, or UDP 4500 with the non-ESP marker or the 0xFF NAT-T keepalive (RFC 3948).
+  - ESP-in-UDP: UDP 4500 with a non-zero SPI.
+  - The field is absent when nothing is seen. Older reports reload with an empty count.
+  - Numbers only: no SPI, no sequence number, no payload byte.
+  - `PacketDecoder::ipsec()` and `n3_inline::EpochReport.ipsec` (live-probe 0.13.0) carry the same counts for the inline N3 decoder.
+- **IPv6 ESP (capture-pcap 0.4.0):** `transport_view` now returns `Other(50)`, as for IPv4, directly or behind an extension header. Before, it returned `UnsupportedPacket`, counted in `transport_errors`. On N6, IPv6 ESP now becomes a `Vpn` flow, like IPv4 ESP.
+- **Default filters:** `initial_local_probe` gives N2 and N3 `… or ip proto 50 or ip6 proto 50 or udp port 500 or udp port 4500` (`DEFAULT_N2_FILTER`, `DEFAULT_N3_FILTER`). This applies to a new registry only. A registry in service is reloaded unchanged.
+- **Not changed, signalled in 8063188144 for a decision of the cœur:**
+  - `live-probe::interface_specs`: the filters served for the local probe in service.
+  - The matching of the native helper, hard-coded in `capture-helper` (`packet_matches_interface`).
+  - SBI has no default in the registry. `POST /probes` requires the caller's filter.
+- **KPI labels:** APP-008 (`kpi_catalog`, `kpi_series`) no longer says « ESP non suivi ». ESP is a `Vpn` flow by protocol, with no port, since 2.67.0.
+- **Lot B (ESP decryption): not engaged.** No key path, no SA vault.
+- **Declared gaps:**
+  - `IPSEC_NOT_IN_NATIVE_HELPER_FILTER` (r265): neither the native helper nor the local probe in service lets ESP or IKE through.
+  - The counts of the inline N3 decoder (`EpochReport.ipsec`) are not published. This was already true of its other counters.
+  - Before k, 8 tests of `live-probe --lib` fail on 25/12 (archive, restore, stale shard). The same 8 fail on base `f5d62e0e`. Their retention of 60 days is counted from the current date, and the fixture `OIRAN_5G_PDU_SESSION_DATA_V1` is dated 24/10/2026. Since 23/12 at 22:22 UTC (24/10 22:22 + 60 days, `date -d`), it falls under the cutoff.
+- **Guards:**
+  - `ipsec_is_counted_per_plane_without_spi_k`: full decode on N2, N3, SBI and N6; resumed decode on N2, N3 and N6; the packet decoder of inline N3; no SPI or sequence in the report; absent when nothing is seen.
+  - `ipv6_esp_is_a_transport_like_ipv4_k`.
+  - `a_new_registry_lets_ipsec_through_n2_and_n3_an_old_one_keeps_its_filters_k`.
+  - `app_008_counts_esp_as_a_vpn_flow_k`.
+
 ## oiran-api 2.67.70-j — IMS, an interface role of the ADDITIONAL node (cœur OIRAN-POLARIS #16 7942131382, r253; DEV 7940692784)
 
 - **Gap (DEV 7940692784):** `IMS` was not in `INTERFACE_ROLES`, and `ADDITIONAL` did not admit it. A `PATCH lab-usager` that declared the IMS capture got `interface role is invalid`, so the registry of USAGER could not show IMS once the IMS capture is redirected to `usager/ims` (r253, option a).

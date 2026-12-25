@@ -593,6 +593,17 @@ fn claims_local_id(probe: &ProbeRecord, expected: &str) -> bool {
         && probe.probe_id != expected
 }
 
+/// 2.67.70-k (cœur #16 r264, lot A) — ESP (IPv4 et IPv6) et IKE (UDP 500 et
+/// 4500), ajoutés au filtre par défaut. Le compte se lit dans le `ipsec` de
+/// `decode_reports` ; rien n'est déchiffré.
+pub const IPSEC_FILTER_SUFFIX: &str = " or ip proto 50 or ip6 proto 50 or udp port 500 or udp port 4500";
+/// 2.67.70-k — filtre par défaut de N2, d'un registre neuf seulement.
+pub const DEFAULT_N2_FILTER: &str = "(sctp and port 38412) or ip proto 50 or ip6 proto 50 or udp port 500 or udp port 4500";
+/// 2.67.70-k — filtre par défaut de N3, d'un registre neuf seulement.
+pub const DEFAULT_N3_FILTER: &str = "(udp port 2152) or ip proto 50 or ip6 proto 50 or udp port 500 or udp port 4500";
+
+/// Sonde locale d'un registre NEUF (fichier absent). Un registre en service
+/// n'est jamais réécrit par ce défaut.
 fn initial_local_probe(local_id: &str) -> ProbeRecord {
     ProbeRecord {
         probe_id: local_id.into(),
@@ -605,12 +616,12 @@ fn initial_local_probe(local_id: &str) -> ProbeRecord {
             RegisteredInterface {
                 interface: "br-oiran-n2".into(),
                 role: "N2".into(),
-                bpf_filter: "sctp and port 38412".into(),
+                bpf_filter: DEFAULT_N2_FILTER.into(),
             },
             RegisteredInterface {
                 interface: "br-oiran-n3".into(),
                 role: "N3".into(),
-                bpf_filter: "udp port 2152".into(),
+                bpf_filter: DEFAULT_N3_FILTER.into(),
             },
             RegisteredInterface {
                 interface: "br-oiran-n4".into(),
@@ -683,6 +694,40 @@ mod tests {
             }],
             node_role: Some(vec![NodeRole::Additional]),
         }
+    }
+
+    /// 2.67.70-k (cœur #16 r264, lot A) — un registre NEUF donne à N2 et N3
+    /// de la sonde locale un filtre qui laisse passer ESP et IKE. Un
+    /// registre en service se recharge avec ses filtres, inchangés.
+    #[test]
+    fn a_new_registry_lets_ipsec_through_n2_and_n3_an_old_one_keeps_its_filters_k() {
+        let identity = live_probe::ProbeIdentity::default();
+        let root = std::env::temp_dir().join(format!("oiran-k-filters-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let filter = |registry: &ProbeRegistry, role: &str| {
+            let local = registry.get(identity.local_id()).unwrap();
+            local.interfaces.iter().find(|interface| interface.role == role).unwrap().bpf_filter.clone()
+        };
+        let fresh = ProbeRegistry::load_for_probe(root.join("new.json"), &identity).unwrap();
+        assert_eq!(filter(&fresh, "N2"), DEFAULT_N2_FILTER);
+        assert_eq!(filter(&fresh, "N3"), DEFAULT_N3_FILTER);
+        assert_eq!(filter(&fresh, "N4"), "udp port 8805", "N4 unchanged");
+        for default in [DEFAULT_N2_FILTER, DEFAULT_N3_FILTER] {
+            assert!(default.ends_with(IPSEC_FILTER_SUFFIX), "{default}");
+        }
+        // Registre en service : filtres d'avant k, relus tels quels.
+        let mut old = initial_local_probe(identity.local_id());
+        old.interfaces[0].bpf_filter = "sctp and port 38412".into();
+        old.interfaces[1].bpf_filter = "udp port 2152".into();
+        let path = root.join("old.json");
+        write_atomic(&path, &RegistryDocument { schema_version: REGISTRY_SCHEMA_VERSION.into(), probes: vec![old] }).unwrap();
+        let before = fs::read(&path).unwrap();
+        let reloaded = ProbeRegistry::load_for_probe(path.clone(), &identity).unwrap();
+        assert_eq!(filter(&reloaded, "N2"), "sctp and port 38412");
+        assert_eq!(filter(&reloaded, "N3"), "udp port 2152");
+        assert_eq!(fs::read(&path).unwrap(), before, "a registry in service is not rewritten");
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// 2.67.70-a (C0, r209) — un registre d'avant C0 se recharge : ses sondes

@@ -233,6 +233,88 @@ pub struct DecodeReport {
     /// (66 NGAP, 67 XnAP, 68 F1AP, 69 E1AP), par protocole.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub encrypted_signalling_seen: std::collections::BTreeMap<String, usize>,
+    /// 0.30.0 (Analyzer 2.67.70-k, cœur OIRAN-POLARIS #16 r264, lot A) —
+    /// IPsec vu sur le plan, jamais déchiffré : ESP, IKE et ESP dans UDP,
+    /// comptés par paquet. Absent quand rien n'est vu.
+    #[serde(default, skip_serializing_if = "IpsecSeen::is_empty")]
+    pub ipsec: IpsecSeen,
+}
+
+/// 0.30.0 (Analyzer 2.67.70-k, r264) — raison servie avec un compte IPsec :
+/// aucune clé de SA n'existe dans l'Analyzer, rien n'est déchiffré.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IpsecReason {
+    #[serde(rename = "IPSEC_NO_KEY")]
+    NoKey,
+}
+
+/// 0.30.0 (Analyzer 2.67.70-k, r264) — comptes IPsec d'un plan. Seuls des
+/// nombres de paquets : ni SPI, ni numéro de séquence, ni octet de charge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpsecSeen {
+    /// Paquets ESP (protocole IP 50), IPv4 et IPv6.
+    #[serde(default)]
+    pub esp: usize,
+    /// Messages IKE : UDP 500, ou UDP 4500 avec le marqueur non-ESP
+    /// (RFC 3948 §2.2), et les keepalives NAT-T d'un octet 0xFF (§2.3).
+    #[serde(default)]
+    pub ike: usize,
+    /// ESP encapsulé dans UDP 4500 (RFC 3948 §2.1 : SPI non nul en tête).
+    #[serde(default)]
+    pub esp_in_udp: usize,
+    /// `IPSEC_NO_KEY` dès qu'un compte n'est pas nul.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<IpsecReason>,
+}
+
+/// 0.30.0 — genre d'un paquet IPsec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpsecKind {
+    Esp,
+    Ike,
+    EspInUdp,
+}
+
+impl IpsecSeen {
+    pub fn is_empty(&self) -> bool {
+        self.esp == 0 && self.ike == 0 && self.esp_in_udp == 0
+    }
+
+    pub fn count(&mut self, kind: IpsecKind) {
+        match kind {
+            IpsecKind::Esp => self.esp += 1,
+            IpsecKind::Ike => self.ike += 1,
+            IpsecKind::EspInUdp => self.esp_in_udp += 1,
+        }
+        self.reason = Some(IpsecReason::NoKey);
+    }
+}
+
+/// 0.30.0 (Analyzer 2.67.70-k, r264) — genre IPsec d'un transport, lu sur le
+/// seul protocole, les ports et au plus les quatre premiers octets de la
+/// charge UDP 4500. Rien n'est gardé.
+pub fn ipsec_kind(view: &TransportView, udp_payload: &[u8]) -> Option<IpsecKind> {
+    match view.protocol {
+        TransportProtocol::Other(50) => Some(IpsecKind::Esp),
+        TransportProtocol::Udp => {
+            let has_port = |port| view.source_port == Some(port) || view.destination_port == Some(port);
+            if has_port(4500) {
+                // RFC 3948 : keepalive 0xFF, marqueur non-ESP (quatre zéros)
+                // devant l'IKE, sinon un SPI non nul devant l'ESP.
+                match udp_payload {
+                    [0xff] => Some(IpsecKind::Ike),
+                    [0, 0, 0, 0, ..] => Some(IpsecKind::Ike),
+                    [_, _, _, _, ..] => Some(IpsecKind::EspInUdp),
+                    _ => None,
+                }
+            } else if has_port(500) {
+                Some(IpsecKind::Ike)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// 0.25.0 — PPID SCTP « over DTLS over SCTP » (registre IANA « SCTP Payload
@@ -781,6 +863,8 @@ where
     let mut sink_error = None;
     let mut sbi_report = SbiDecodeReport::default();
     let mut diameter_tcp_connections = 0usize;
+    // 0.30.0 (2.67.70-k) — IPsec vu sur ce plan, de CET appel.
+    let mut ipsec = IpsecSeen::default();
 
     let mut on_packet = |packet: CapturePacket| {
         if sink_error.is_some() {
@@ -806,6 +890,12 @@ where
                 return;
             }
         };
+        // 0.30.0 (2.67.70-k, r264) — compté avant toute admission : sur
+        // tous les plans, reprise comprise. L'ESP du plan N6 reste aussi un
+        // flux Vpn plus bas.
+        if let Some(kind) = ipsec_kind(&view, packet_payload_slice(&packet, &view)) {
+            ipsec.count(kind);
+        }
         // Reprise : sur un plan UDP sans état (lot A), SCTP et TCP ne
         // produisent aucun event et leur réassemblage ne doit pas
         // accumuler d'état. Sur un plan SCTP (lot B1), seul le SCTP est
@@ -1112,6 +1202,7 @@ where
             sbi_transactions: 0,
             encrypted_signalling_seen: encrypted_signalling(&unrouted_ppids),
             sctp_unrouted_ppids: unrouted_ppids,
+            ipsec,
         });
     }
     let (sctp_errors, incomplete_sctp) =
@@ -1166,6 +1257,7 @@ where
         sbi_transactions: sbi_report.sbi_transactions,
         encrypted_signalling_seen: encrypted_signalling(&unrouted_ppids),
         sctp_unrouted_ppids: unrouted_ppids,
+        ipsec,
     })
 }
 
@@ -1676,6 +1768,8 @@ pub struct PacketDecoder {
     state: DecodeState,
     events: usize,
     transport_errors: usize,
+    /// 0.30.0 (2.67.70-k) — IPsec vu sur le plan GTP-U.
+    ipsec: IpsecSeen,
 }
 
 impl PacketDecoder {
@@ -1689,6 +1783,7 @@ impl PacketDecoder {
             state: DecodeState::new(),
             events: 0,
             transport_errors: 0,
+            ipsec: IpsecSeen::default(),
         })
     }
 
@@ -1700,6 +1795,11 @@ impl PacketDecoder {
     /// Paquets tronqués ou sans transport lisible.
     pub fn transport_errors(&self) -> usize {
         self.transport_errors
+    }
+
+    /// 0.30.0 (2.67.70-k) — IPsec vu, jamais déchiffré.
+    pub fn ipsec(&self) -> IpsecSeen {
+        self.ipsec
     }
 
     /// Classe un paquet GTP-U dont le décodage complet n'émettrait QUE son
@@ -1761,6 +1861,9 @@ impl PacketDecoder {
             self.transport_errors += 1;
             return Ok(());
         };
+        if let Some(kind) = ipsec_kind(&view, packet_payload_slice(packet, &view)) {
+            self.ipsec.count(kind);
+        }
         if !matches!(view.protocol, TransportProtocol::Udp) {
             return Ok(());
         }
@@ -3381,6 +3484,136 @@ Content-Length: 0\r\n\
             sctp_frame(&[sctp_data(3, 6, 3, &p[3]), sctp_data(3, 7, 4, &p[4])]),
         ];
         classic_pcap(&frames)
+    }
+
+    /// 0.30.0 (Analyzer 2.67.70-k, cœur OIRAN-POLARIS #16 r264, lot A) —
+    /// l'IPsec d'un plan est compté par genre, avec la raison
+    /// `IPSEC_NO_KEY` : ESP IPv4 et IPv6 (l'IPv6 n'est plus une erreur de
+    /// transport), IKE sur UDP 500, IKE et keepalive sur UDP 4500, ESP dans
+    /// UDP 4500. Le rapport publié ne porte que des nombres : ni SPI, ni
+    /// numéro de séquence, ni charge. Absent quand rien n'est vu.
+    #[test]
+    fn ipsec_is_counted_per_plane_without_spi_k() {
+        // SPI et séquence reconnaissables, cherchés ensuite dans le rapport.
+        let spi = 0x5eed_c0de_u32;
+        let sequence = 0x0b0b_0b0b_u32;
+        let mut esp_payload = Vec::new();
+        esp_payload.extend_from_slice(&spi.to_be_bytes());
+        esp_payload.extend_from_slice(&sequence.to_be_bytes());
+        esp_payload.extend_from_slice(&[0xa5; 24]);
+        let esp_v4 = {
+            let total = (20 + esp_payload.len()) as u16;
+            let mut f = vec![0u8; 12];
+            f.extend_from_slice(&[0x08, 0x00, 0x45, 0x00]);
+            f.extend_from_slice(&total.to_be_bytes());
+            f.extend_from_slice(&[0, 0, 0, 0, 64, 50, 0, 0]);
+            f.extend_from_slice(&[0, 0, 0, 1]);
+            f.extend_from_slice(&[0, 0, 0, 2]);
+            f.extend_from_slice(&esp_payload);
+            f
+        };
+        let esp_v6 = {
+            let mut f = vec![0u8; 12];
+            f.extend_from_slice(&[0x86, 0xdd, 0x60, 0, 0, 0]);
+            f.extend_from_slice(&(esp_payload.len() as u16).to_be_bytes());
+            f.extend_from_slice(&[50, 64]);
+            f.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            f.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            f.extend_from_slice(&esp_payload);
+            f
+        };
+        // Adresses neutres, sans préfixe réel.
+        let a = [0, 0, 0, 1];
+        let b = [0, 0, 0, 2];
+        let ike_500 = udp_frame(a, 500, b, 500, &[0x11; 28]);
+        let ike_4500 = udp_frame(a, 4500, b, 4500, &[0, 0, 0, 0, 0x22, 0x22, 0x22, 0x22]);
+        let keepalive = udp_frame(a, 4500, b, 4500, &[0xff]);
+        let esp_in_udp = udp_frame(a, 4500, b, 4500, &esp_payload);
+        let frames = vec![esp_v4, esp_v6, ike_500, ike_4500, keepalive, esp_in_udp];
+        let decode = |interface: &str, frames: &[Vec<u8>]| {
+            let path = std::env::temp_dir().join(format!("oiran-ipsec-k-{interface}-{}.pcap", std::process::id()));
+            std::fs::write(&path, classic_pcap(frames)).unwrap();
+            let config = DecodeConfig {
+                probe_id: String::new(),
+                input: path.clone(),
+                capture_id: format!("sha256:{}", "f".repeat(64)),
+                interface: interface.into(),
+                endpoints: HashMap::new(),
+                stable_source_file: "ipsec-k.pcap".into(),
+            };
+            let report = decode_capture_streaming(&config, &PseudonymKey::from_bytes([4; 32]), |_| Ok(())).unwrap();
+            std::fs::remove_file(path).unwrap();
+            report
+        };
+        // Reprise (live) : le compte précède l'admission, sur N2 (SCTP
+        // seul admis), N3 (UDP seul) et N6.
+        let resume = |interface: &str, frames: &[Vec<u8>]| {
+            let path = std::env::temp_dir().join(format!("oiran-ipsec-k-resume-{interface}-{}.pcap", std::process::id()));
+            std::fs::write(&path, classic_pcap(frames)).unwrap();
+            let config = DecodeConfig {
+                probe_id: String::new(),
+                input: path.clone(),
+                capture_id: format!("sha256:{}", "f".repeat(64)),
+                interface: interface.into(),
+                endpoints: HashMap::new(),
+                stable_source_file: "ipsec-k.pcap".into(),
+            };
+            let mut session = DecodeSession::new();
+            let key = PseudonymKey::from_bytes([4; 32]);
+            let report = decode_capture_incremental(&config, &key, &mut session, |_| Ok(())).unwrap();
+            // Décodeur paquet par paquet du N3 en ligne : mêmes comptes.
+            if interface == "N3" {
+                let mut packets = PacketDecoder::new(config.clone()).unwrap();
+                visit_capture(&path, &config.capture_id, |packet| packets.decode(&packet, &key, |_| Ok(())).unwrap()).unwrap();
+                assert_eq!((packets.ipsec(), packets.transport_errors()), (report.ipsec, 0), "packet decoder");
+            }
+            std::fs::remove_file(path).unwrap();
+            report
+        };
+        let expected = IpsecSeen { esp: 2, ike: 3, esp_in_udp: 1, reason: Some(IpsecReason::NoKey) };
+        for interface in ["N2", "N3", "N6"] {
+            let report = resume(interface, &frames);
+            assert_eq!((report.packets, report.ipsec, report.transport_errors), (6, expected, 0), "resume {interface}");
+        }
+        for interface in ["N2", "N3", "SBI", "N6"] {
+            let report = decode(interface, &frames);
+            assert_eq!(report.packets, 6, "{interface}");
+            assert_eq!(report.ipsec, expected, "{interface}");
+            assert_eq!(report.transport_errors, 0, "{interface}: IPv6 ESP is no longer a transport error");
+            let value = serde_json::to_value(&report).unwrap();
+            assert_eq!(
+                value["ipsec"],
+                serde_json::json!({"esp": 2, "ike": 3, "esp_in_udp": 1, "reason": "IPSEC_NO_KEY"}),
+                "{interface}"
+            );
+            // Ni SPI ni séquence, sous aucune forme, dans le rapport publié.
+            let text = serde_json::to_string(&report).unwrap();
+            for needle in [spi.to_string(), format!("{spi:x}"), format!("{spi:08X}"), sequence.to_string(), format!("{sequence:x}")] {
+                assert!(!text.contains(&needle), "{interface}: {needle} in {text}");
+            }
+        }
+        // Rien de vu : aucune clé `ipsec`, et l'ancien rapport se relit.
+        let clean = decode("N3", &[udp_frame(a, 2152, b, 2152, &[0x30, 0xff, 0, 0, 0, 0, 0, 1])]);
+        assert!(clean.ipsec.is_empty());
+        let mut value = serde_json::to_value(&clean).unwrap();
+        assert!(value.get("ipsec").is_none());
+        value.as_object_mut().unwrap().remove("ipsec");
+        let reread: DecodeReport = serde_json::from_value(value).unwrap();
+        assert_eq!(reread.ipsec, IpsecSeen::default());
+        // Un SPI nul sur 4500 est le marqueur IKE ; moins de 4 octets
+        // (hors keepalive) n'est rien.
+        let view = |payload_length| TransportView {
+            source_ip: String::new(),
+            destination_ip: String::new(),
+            protocol: TransportProtocol::Udp,
+            source_port: Some(4500),
+            destination_port: Some(40000),
+            payload_offset: 0,
+            payload_length,
+        };
+        assert_eq!(ipsec_kind(&view(3), &[1, 2, 3]), None);
+        assert_eq!(ipsec_kind(&view(4), &[0, 0, 0, 0]), Some(IpsecKind::Ike));
+        assert_eq!(ipsec_kind(&view(4), &[0, 0, 0, 1]), Some(IpsecKind::EspInUdp));
     }
 
     /// 0.25.0 (Analyzer 2.67.44, cœur OIRAN-POLARIS #14 7652207019) — un

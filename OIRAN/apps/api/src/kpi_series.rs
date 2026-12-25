@@ -515,7 +515,7 @@ fn procedure_kpi(kpi: &str) -> Option<ProcedureKpi> {
                     AppClass::Web => "SNI de la table « Web », SNI lu hors table (HTTPS générique) et HTTP en clair (TCP 80, 8080) ; rangé au début du flux",
                     AppClass::Unclassified => "TLS ou QUIC sans SNI lisible et ports hors heuristique ; rangé au début du flux",
                     AppClass::VoiceVideo => "SNI des domaines voix et visio OTT de la table version 2, STUN (cookie magique) puis SRTP du même port UE, ou port 3478 ; rangé au début du flux",
-                    AppClass::Vpn => "IKE (UDP 500, 4500), OpenVPN (1194), WireGuard (signature d'initiation ou UDP 51820) ; ESP (protocole IP 50) non suivi ; rangé au début du flux",
+                    AppClass::Vpn => "IKE (UDP 500, 4500), OpenVPN (1194), WireGuard (signature d'initiation ou UDP 51820), ESP (protocole IP 50, rangé par le protocole, sans port) ; rangé au début du flux",
                     _ => "catégorie lue dans le SNI TLS ou la requête DNS du flux par la table versionnée d'`oiran-decode` (`app_category_table_version`) ; rangé au début du flux",
                 }),
                 coverage: Some("n6-flows-linked-to-session"),
@@ -2167,6 +2167,23 @@ mod tests {
     /// par segment du nom, le succès sur l'`InitialContextSetupResponse` en
     /// clair ; une demande sans succès lisible reste en attente (hors
     /// dénominateur, contrat 7416051872 §4).
+    /// 2.67.70-k (cœur #16 r264, lot A) — APP-008 ne dit plus « ESP non
+    /// suivi » : depuis 2.67.0 l'ESP du plan N6 est un flux Vpn rangé par
+    /// le protocole, sans port. Le catalogue et la série disent la même chose.
+    #[test]
+    fn app_008_counts_esp_as_a_vpn_flow_k() {
+        let Some(ProcedureKpi { approximation: Some(series), .. }) = procedure_kpi("kpi.app.vpn") else {
+            panic!("kpi.app.vpn has an approximation");
+        };
+        let catalog = crate::kpi_catalog::catalog_json().to_string();
+        for text in [series, catalog.as_str()] {
+            assert!(!text.contains("non suivi"), "{text}");
+        }
+        let esp = "ESP (protocole IP 50, rangé par le protocole, sans port)";
+        assert!(series.contains(esp), "{series}");
+        assert!(catalog.contains(esp));
+    }
+
     #[test]
     fn procedure_kpis_read_composed_names_2_40_0() {
         use crate::procedure_kpis::tests::{ev, SECOND};
