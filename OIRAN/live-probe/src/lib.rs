@@ -14388,11 +14388,38 @@ fn retention_archive_enabled() -> bool {
 
 fn retention_cutoff_epoch_s() -> Option<u64> {
     let days = retention_days()?;
-    let now = SystemTime::now()
+    let now = retention_now_epoch_s();
+    Some(now.saturating_sub(days.saturating_mul(86_400)))
+}
+
+/// 2.67.70-l (cœur r266) — l'instant d'où la rétention compte sa fenêtre. En
+/// production : l'horloge système, comme avant. En test seulement :
+/// `TEST_RETENTION_NOW`, la date de référence que pose un test daté à partir
+/// de sa fixture, passe avant tout ; sinon `TEST_SYSTEM_CLOCK` simule la date
+/// système, pour prouver qu'un test daté n'en dépend pas.
+fn retention_now_epoch_s() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_RETENTION_NOW.with(|value| value.get()) {
+        return now;
+    }
+    #[cfg(test)]
+    if let Some(now) = TEST_SYSTEM_CLOCK.with(|value| value.get()) {
+        return now;
+    }
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs())
-        .unwrap_or(0);
-    Some(now.saturating_sub(days.saturating_mul(86_400)))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RETENTION_NOW: std::cell::Cell<Option<u64>> = const {
+        std::cell::Cell::new(None)
+    };
+    static TEST_SYSTEM_CLOCK: std::cell::Cell<Option<u64>> = const {
+        std::cell::Cell::new(None)
+    };
 }
 
 /// Captures hors fenêtre (fin non nulle et antérieure à `cutoff`) : celles que
@@ -35404,6 +35431,70 @@ Content-Length: 0\r\n\
         )
     }
 
+    /// 2.67.70-l (cœur r266) — date de référence d'un test de rétention
+    /// daté : la fin de capture la plus récente du jeu publié, lue dans les
+    /// `capture_ends` du manifeste (donc tirée des fixtures), plus un jour.
+    /// Jamais la date courante.
+    fn fixture_reference_now_l(dataset: &LiveDataset) -> u64 {
+        let newest = dataset
+            .event_shards
+            .iter()
+            .flat_map(|shard| shard.capture_ends.values().copied())
+            .max()
+            .expect("le manifeste porte la fin de ses captures");
+        newest + 86_400
+    }
+
+    /// Remet une horloge de test à `None` en sortie, panique comprise.
+    struct ClockReset(&'static std::thread::LocalKey<std::cell::Cell<Option<u64>>>);
+
+    impl Drop for ClockReset {
+        fn drop(&mut self) {
+            self.0.with(|value| value.set(None));
+        }
+    }
+
+    /// Pose la date de référence de la rétention le temps de `run`.
+    fn with_retention_reference_l<T>(now: u64, run: impl FnOnce() -> T) -> T {
+        TEST_RETENTION_NOW.with(|value| value.set(Some(now)));
+        let _reset = ClockReset(&TEST_RETENTION_NOW);
+        run()
+    }
+
+    /// 2.67.70-l (cœur r266, écart `TESTS_DATE_BOUND_RETENTION_60D`) — garde :
+    /// les 8 tests de rétention datés sont verts quelle que soit la date
+    /// système. Deux dates système simulées, tirées de la fixture récente :
+    /// l'une avant sa coupure (elle est dans la fenêtre de 60 jours), l'autre
+    /// après (elle en est sortie, comme sur le banc depuis le 23/12/2026).
+    #[test]
+    fn the_dated_retention_tests_ignore_the_system_date_l() {
+        let (_, _, one) = corpus_0_7_0();
+        let bench = RetentionBench0_7_0::new("retention-system-date-l");
+        bench.cycle(None, &[("N2.pcap-one.pcapng", one.join("N2.pcapng")), ("N4.pcap-one.pcapng", one.join("N4.pcapng"))]);
+        let newest = fixture_reference_now_l(&bench.manifest()) - 86_400;
+        let window = 60 * 86_400;
+        let simulated = [("avant la coupure", newest + 86_400), ("après la coupure", newest + window + 30 * 86_400)];
+        for (label, system_now) in simulated {
+            TEST_SYSTEM_CLOCK.with(|value| value.set(Some(system_now)));
+            let _reset = ClockReset(&TEST_SYSTEM_CLOCK);
+            // La simulation porte : sans date de référence, la coupure suit
+            // la date système simulée, et les deux dates encadrent la fixture.
+            TEST_RETENTION_DAYS.with(|value| value.set(Some(60)));
+            let cutoff = retention_cutoff_epoch_s();
+            TEST_RETENTION_DAYS.with(|value| value.set(None));
+            assert_eq!(cutoff, Some(system_now - window), "{label} : la coupure suit la date système simulée");
+            assert_eq!(newest >= system_now - window, label == "avant la coupure", "{label} : position de la fixture");
+            a_stale_capture_takes_only_its_shard_out_and_conserves_every_event_0_7_0();
+            archiving_keeps_the_remaining_sessions_and_repair_refuses_a_fragmented_dataset_2_21_146();
+            restoring_an_archive_into_a_fragmented_dataset_loses_nothing_2_21_147();
+            restore_into_fragments_fails_closed_2_21_147();
+            a_refused_restore_or_repair_has_modified_nothing_2_21_149();
+            restore_refuses_a_fragment_whose_bytes_differ_from_its_declared_hash_2_21_149();
+            old_orphan_callflow_generations_are_collected_and_recent_ones_kept_2_21_149();
+            a_reader_holding_the_previous_callflow_path_still_reads_it_after_a_commit_2_21_150();
+        }
+    }
+
     /// Identité d'un shard telle que `d8718cf` la connaît (sans le champ
     /// additif) : chemin, empreinte, taille, nombre d'events.
     fn shard_identity_0_7_0(shard: &EventShard) -> (String, String, u64, usize) {
@@ -35477,7 +35568,9 @@ Content-Length: 0\r\n\
         let mut lines_a: Vec<String> = fs::read_to_string(bench.shard_file(&shard_a)).unwrap().lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
         lines_a.sort();
         assert_eq!(lines_a.len(), after_a.event_count, "précondition : A porte ses events");
-        let after_c = bench.cycle(Some(60), &[("N3.pcap-one.pcapng", one.join("N3.pcapng"))]);
+        // 2.67.70-l — la fenêtre part de la date de référence de la fixture.
+        let reference = fixture_reference_now_l(&bench.manifest());
+        let after_c = with_retention_reference_l(reference, || bench.cycle(Some(60), &[("N3.pcap-one.pcapng", one.join("N3.pcapng"))]));
         assert!(after_c.event_shards.iter().all(|shard| shard.path != shard_a.path), "le shard de A sort");
         assert_eq!(after_c.event_shards[0], shard_b, "B repris tel quel");
         assert!(after_c.event_shards.iter().all(|shard| !shard.path.contains("shard-retained-")), "aucune réécriture : A est entièrement périmé, B ne l'est pas");
@@ -35618,9 +35711,13 @@ Content-Length: 0\r\n\
         assert_eq!(remaining.len(), 1);
         let flows_before = flow_shas_2_21_146(&dataset_dir);
         // Rétention posée (coupure entre août et octobre), un cycle.
-        TEST_RETENTION_DAYS.with(|value| value.set(Some(60)));
-        cycle(&[("N3.pcap-one.pcapng", one.join("N3.pcapng"))]);
-        TEST_RETENTION_DAYS.with(|value| value.set(None));
+        // 2.67.70-l — la fenêtre part de la date de référence de la fixture,
+        // jamais de l'horloge système.
+        with_retention_reference_l(fixture_reference_now_l(&before), || {
+            TEST_RETENTION_DAYS.with(|value| value.set(Some(60)));
+            cycle(&[("N3.pcap-one.pcapng", one.join("N3.pcapng"))]);
+            TEST_RETENTION_DAYS.with(|value| value.set(None));
+        });
         let archived = manifest();
         let segments: Vec<PathBuf> = fs::read_dir(base.join("archive")).unwrap().flatten().map(|entry| entry.path()).collect();
         assert_eq!(segments.len(), 1, "un segment d'archive");

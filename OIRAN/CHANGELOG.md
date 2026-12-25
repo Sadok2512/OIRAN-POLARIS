@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.67.70-l / live-probe 0.13.1 — the dated retention tests no longer read the system date (cœur OIRAN-POLARIS #16 r266, gap `TESTS_DATE_BOUND_RETENTION_60D`)
+
+- **Gap (declared in 2.67.70-k, r266):** 8 tests of `live-probe --lib` (archive, restore, stale shard) counted their 60-day retention from the current date. Their fixture `OIRAN_5G_PDU_SESSION_DATA_V1` is dated 24/10/2026, so they have failed since 23/12/2026 at 22:22 UTC, on any head.
+- **Test clock:** `retention_cutoff_epoch_s` now reads `retention_now_epoch_s`. In production it is the system clock, as before: the retention logic does not change. In tests only, `TEST_RETENTION_NOW`, the reference date a test sets, comes first; else `TEST_SYSTEM_CLOCK` simulates the system date.
+- **The 8 tests:** the cycle under retention runs with a reference date taken from the fixture: the newest capture end in the manifest's `capture_ends`, plus one day (`fixture_reference_now_l`). The cutoff falls between the August and October fixtures, as the tests assume.
+- **Guard:** `the_dated_retention_tests_ignore_the_system_date_l` runs the 8 tests under two simulated system dates, before and after the fixture's cutoff, and first checks that the simulated date does move the cutoff.
+- **Not changed:** the retention code path in production, the archive ids (still stamped with the system clock), and the other retention tests.
+
 ## oiran-api 2.67.70-k / oiran-decode 0.30.0 / capture-pcap 0.4.0 / live-probe 0.13.0 — IPsec counted per plane, never deciphered (cœur OIRAN-POLARIS #16 r264, lot A; DEV 8062833159, 8063188144)
 
 - **Gap (DEV audit 8062833159):** ESP outside N6 was ignored with no trace and counted only in `packets`. IPv6 ESP was a transport error. IKE (UDP 500/4500) outside N6 was ignored. `decode_reports` had no IPsec field and no reason.
