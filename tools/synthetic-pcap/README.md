@@ -85,8 +85,8 @@ Chaque scénario d'écart porte `expected.ledger` (issue juste) et `expected.led
 ## Oracle indépendant
 
 Si `tshark` est installé, le test `TsharkOracle` vérifie deux choses :
-- aucun paquet n'est malformé ;
-- les comptes de messages NGAP et NAS décodés par tshark **égalent** le manifeste.
+- aucun paquet n'est malformé, sauf dans les 5 conteneurs opaques remplis d'un octet `00` (0.8.1), au compte fixé par scénario et par graine (`PLACEHOLDER_BREAKS`). tshark n'y lit pas les IE qui suivent : écart ouvert `PLACEHOLDER_RRC_CONTAINERS` ;
+- les comptes de messages NGAP et NAS décodés par tshark, et les causes, **égalent** le manifeste, plus les NAS non annoncés déclarés par scénario (`nas_unannounced`, écart ouvert `NAS_MANIFEST_OMITS_RELEASE_ECHO`).
 
 Le décodage par les décodeurs OIRAN (Rust) se fait **sur Back100 uniquement**, par les tests des décodeurs, avant la 2.62.0. Rien ne va au lab avant la pose de la 2.62.0.
 

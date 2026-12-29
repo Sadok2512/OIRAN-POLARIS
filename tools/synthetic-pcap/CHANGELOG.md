@@ -1,5 +1,15 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.8.1 — oracle tshark réaligné sur les 6 scénarios antérieurs, contenu généré inchangé (cœur OIRAN-POLARIS #17 r289, arbitrage r290 V1)
+
+- **Oracle périmé, corrigé (A)** : la table d'isolement par interface reçoit `X2` et `Xn` (KeyError caché derrière l'échec précédent) ; l'oracle lit aussi les causes NGAP `misc` et `protocol` (`ngap.misc`, `ngap.protocol`, noms tirés de pycrate).
+- **Trames malformées dans un conteneur nommé (B1)** : une trame malformée n'est admise que si l'exception de tshark tombe dans l'un des 5 conteneurs opaques que le générateur remplit d'un seul octet `00` : `rRC-Context`, `TargeteNBtoSource-eNBTransparentContainer`, `MeNBtoSgNBContainer`, `SgNBtoMeNBContainer` et `nG-RAN-Cell`. Il faut aussi que la valeur soit exactement `00` et que tshark y ouvre le type interne attendu. Le compte est fixé par scénario, par graine et par interface (`PLACEHOLDER_BREAKS`), à la graine du test (7, 4 UE) comme à la génération par défaut (1, 10 UE). Toute autre trame malformée ou en erreur reste un écart (`HORS:…`).
+- **NAS non annoncé, exclusion déclarée (B2)** : `5g-errors-quality` : par UE, la PDU Session Release Command (cause 5GSM 36) dans un DownlinkNASTransport, puis son écho par NASNonDeliveryIndication (`nas_unannounced`). L'oracle compare tshark au manifeste augmenté de cette exclusion, clé par clé (`declared_gap`), et vérifie les deux porteurs. Tout autre NAS non annoncé, ou un compte en trop, reste rouge. Le manifeste ne change pas.
+- **Gardes** : `OracleGuards` (malformée hors conteneur nommé, valeur autre que `00`, erreur sans exception ; NAS non annoncé, compte en trop, exclusion hors de son scénario) ; `test_placeholder_breaks_at_the_default_generation`.
+- **Écarts ouverts** : `PLACEHOLDER_RRC_CONTAINERS` (tshark abandonne ces trames à l'exception, il ne lit pas les IE qui suivent ; l'enveloppe X2AP/XnAP reste contrôlée par pycrate dans `check.py`) ; `NAS_MANIFEST_OMITS_RELEASE_ECHO` (le manifeste de `5g-errors-quality` n'annonce pas ces NAS). La voie V2 (contenu corrigé, fixtures de l'Analyzer régénérées) est possible mais non engagée.
+- `TSHARK_ORACLE_STALE` (0.8.0) est fermé.
+- **Aucun pcap ne change** : le générateur n'est pas modifié. Seul `generator_version` du manifeste passe à 0.8.1.
+
 ## 0.8.0 — `5g-nas-ciphered-bench` : la preuve NAS et de bout en bout sur banc, avec les seuls jeux de test publics de 3GPP (cœur OIRAN-POLARIS #16 r286 ; Analyzer 2.67.70-n)
 
 - **Clés : jeu de test 1 de TS 35.208 seulement** (module `synthpcap/aka5g.py`). Milenage (TS 35.206) vérifié sur les 8 sorties publiées du jeu ; dérivations 5G de TS 33.501 annexe A (K_AUSF, RES*, HXRES*, K_SEAF, K_AMF, K_NASenc, K_NASint) ; 128-NEA2 et 128-NIA2 vérifiés sur les vecteurs de TS 33.401 annexe C. Aucune clé du lab, aucune clé tirée au hasard ; rien n'est lu d'un fichier de clés.

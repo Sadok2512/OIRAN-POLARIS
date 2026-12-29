@@ -703,6 +703,98 @@ def _ngap_nas_causes():
 NGAP_NAS_CAUSES = _ngap_nas_causes()
 
 
+
+def _ngap_causes(name):
+    from pycrate_asn1dir import NGAP
+    return list(getattr(NGAP.NGAP_IEs, name)._cont.keys())
+
+
+# 0.8.1 (cœur OIRAN-POLARIS #17 r290, A) — l'oracle ne lisait que `radioNetwork` et `nas`.
+NGAP_MISC_CAUSES = _ngap_causes('CauseMisc')
+NGAP_PROTOCOL_CAUSES = _ngap_causes('CauseProtocol')
+
+# 0.8.1 (r290, B1, écart ouvert `PLACEHOLDER_RRC_CONTAINERS`) — les 5 conteneurs opaques
+# que le générateur remplit d'un seul octet `00` : tshark y lève une exception et
+# abandonne la trame. Conteneur -> type interne que tshark y ouvre.
+PLACEHOLDER_CONTAINERS = {
+    'rRC-Context': 'HandoverPreparationInformation',
+    'TargeteNBtoSource-eNBTransparentContainer': 'HandoverCommand',
+    'MeNBtoSgNBContainer': 'CG-ConfigInfo',
+    'SgNBtoMeNBContainer': 'CG-Config',
+    'nG-RAN-Cell': 'LastVisitedNGRANCellInformation',
+}
+# Comptes attendus par (scénario, graine, UE) puis interface : graine du test (7, UES)
+# et génération par défaut de `generate.py` (1, 10). Aucune autre trame malformée.
+PLACEHOLDER_BREAKS = {
+    ('4g-handover-x2ap', 7, 4): {'X2': {'rRC-Context': 4, 'TargeteNBtoSource-eNBTransparentContainer': 2}},
+    ('4g-endc-sgnb', 7, 4): {'X2': {'MeNBtoSgNBContainer': 4, 'SgNBtoMeNBContainer': 2}},
+    ('4g-endc-sgnb-teid-ambiguous', 7, 4): {'X2': {'MeNBtoSgNBContainer': 1, 'SgNBtoMeNBContainer': 1}},
+    ('5g-handover-xnap', 7, 4): {'Xn': {'nG-RAN-Cell': 4}},
+    ('4g-handover-x2ap', 1, 10): {'X2': {'rRC-Context': 10, 'TargeteNBtoSource-eNBTransparentContainer': 5}},
+    ('4g-endc-sgnb', 1, 10): {'X2': {'MeNBtoSgNBContainer': 10, 'SgNBtoMeNBContainer': 5}},
+    ('4g-endc-sgnb-teid-ambiguous', 1, 10): {'X2': {'MeNBtoSgNBContainer': 1, 'SgNBtoMeNBContainer': 1}},
+    ('5g-handover-xnap', 1, 10): {'Xn': {'nG-RAN-Cell': 10}},
+}
+
+
+def placeholder_breaks(verbose):
+    """0.8.1 (r290, B1) — `tshark -V` des trames malformées ou en erreur -> compte par
+    conteneur nommé. Une trame n'est rangée sous un conteneur que si l'exception tombe
+    dans son sous-arbre (indentation), que sa valeur est exactement `00` et que tshark
+    y ouvre le type interne attendu ; sinon elle compte sous `HORS:<dernière ligne>`."""
+    counts = collections.Counter()
+    frames, current = [], None
+    for line in verbose.splitlines():
+        if line.startswith('Frame '):
+            current = []
+            frames.append(current)
+        elif current is not None:
+            current.append(line)
+    for lines in frames:
+        marks = [i for i, line in enumerate(lines) if line.startswith('[Malformed Packet')]
+        if len(marks) != 1:
+            counts['HORS:sans exception unique'] += 1
+            continue
+        body = [line for line in lines[:marks[0]] if line.strip()]
+        last = body[-1].strip() if body else ''
+        found, floor = None, None
+        for i in range(len(body) - 1, -1, -1):
+            indent = len(body[i]) - len(body[i].lstrip())
+            if floor is not None and indent >= floor:
+                continue  # pas un ancêtre de la ligne où tombe l'exception
+            floor = indent
+            name, _, value = body[i].strip().partition(': ')
+            if name in PLACEHOLDER_CONTAINERS:
+                if value == '00' and i + 1 < len(body) and body[i + 1].strip() == PLACEHOLDER_CONTAINERS[name]:
+                    found = name
+                break
+        counts[found or f'HORS:{last}'] += 1
+    return counts
+
+
+# 0.8.1 (r290, B2, écart ouvert `NAS_MANIFEST_OMITS_RELEASE_ECHO`) — NAS lus par tshark
+# que le manifeste n'annonce pas, déclarés et chiffrés par scénario (fonction du nombre
+# d'UE). 5g-errors-quality : par UE, la PDU Session Release Command (cause 5GSM 36) dans
+# un DownlinkNASTransport, puis son écho par NASNonDeliveryIndication.
+def nas_unannounced(scenario_id, ues):
+    if scenario_id == '5g-errors-quality':
+        return {'nas': {'DL NAS Transport': 2 * ues, 'PDU Session Release Command': 2 * ues},
+                'causes': {('5GSM', 'cause', 36): 2 * ues},
+                'release_carriers': {'DownlinkNASTransport': ues, 'NASNonDeliveryIndication': ues}}
+    return {'nas': {}, 'causes': {}, 'release_carriers': {}}
+
+
+def declared_gap(seen, announced, declared):
+    """Écart entre ce que lit tshark et manifeste + exclusion déclarée, clé par clé :
+    {clé: (lu, attendu)}. Vide seulement si tout est égal ; un NAS non annoncé ou un
+    compte en trop reste un écart."""
+    total = collections.Counter(announced)
+    total.update(declared)
+    keys = set(seen) | set(total)
+    return {key: (seen.get(key), total.get(key)) for key in keys
+            if key not in seen or key not in total or seen[key] != total[key]}
+
+
 class MmeIdReuse(unittest.TestCase):
     """0.7.6 — `4g-mme-id-reuse` (cœur 7599102717 §6), garde de la 2.66.6."""
 
@@ -892,6 +984,53 @@ class RtpImpaired(unittest.TestCase):
 
 
 @unittest.skipIf(shutil.which('tshark') is None, 'tshark absent : oracle indépendant non exécuté')
+class OracleGuards(unittest.TestCase):
+    """0.8.1 (cœur OIRAN-POLARIS #17 r290) — gardes de l'oracle tshark : une trame
+    malformée hors d'un conteneur nommé et un NAS non annoncé restent rouges."""
+
+    def test_a_malformed_frame_outside_a_named_container_stays_red(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            files, _ = generate.generate('4g-handover-x2ap', 7, UES)
+            path = os.path.join(tmp, 'X2.pcap')
+            with open(path, 'wb') as handle:
+                handle.write(files['X2'][1])
+            text = subprocess.run(['tshark', '-r', path, '-V', '-Y', 'frame.number == 1'], check=True,
+                                  capture_output=True, text=True).stdout
+            self.assertEqual(dict(placeholder_breaks(text)), {'rRC-Context': 1})
+            # Le conteneur ne porte plus le seul octet `00` : rouge.
+            changed = text.replace('rRC-Context: 00\n', 'rRC-Context: 0000\n')
+            self.assertNotEqual(changed, text)
+            self.assertEqual(list(placeholder_breaks(changed)), ['HORS:handoverPreparationInformation-r8'])
+            # L'exception tombe hors du sous-arbre du conteneur : rouge.
+            mark = text.index('[Malformed Packet')
+            outside = text[:mark] + '        sctp.chunk_length: 999\n' + text[mark:]
+            self.assertEqual(list(placeholder_breaks(outside)), ['HORS:sctp.chunk_length: 999'])
+            # Une erreur sans exception de dissection : rouge.
+            plain = '\n'.join(line for line in text.splitlines() if not line.startswith('[Malformed Packet'))
+            self.assertEqual(list(placeholder_breaks(plain)), ['HORS:sans exception unique'])
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_an_unannounced_nas_stays_red(self):
+        declared = nas_unannounced('5g-errors-quality', UES)
+        announced = {'DL NAS Transport': UES, 'Registration Request': UES}
+        seen = collections.Counter({'DL NAS Transport': 3 * UES, 'Registration Request': UES,
+                                    'PDU Session Release Command': 2 * UES})
+        self.assertEqual(declared_gap(seen, announced, declared['nas']), {})
+        # Un NAS que ni le manifeste ni l'exclusion n'annoncent.
+        extra = seen + collections.Counter({'Deregistration Request (UE originating)': 1})
+        self.assertEqual(declared_gap(extra, announced, declared['nas']),
+                         {'Deregistration Request (UE originating)': (1, None)})
+        # Un compte au-delà de l'exclusion chiffrée.
+        more = seen + collections.Counter({'PDU Session Release Command': 1})
+        self.assertEqual(declared_gap(more, announced, declared['nas']),
+                         {'PDU Session Release Command': (2 * UES + 1, 2 * UES)})
+        # L'exclusion ne vaut que pour son scénario.
+        other = nas_unannounced('5g-pdu-release-second', UES)
+        self.assertNotEqual(declared_gap(seen, announced, other['nas']), {})
+
+
 class TsharkOracle(unittest.TestCase):
     def _fields(self, path, *fields, display_filter=None):
         # 0.7.0 — NAS EPS lu en clair : sans cette préférence, tshark attend un ESM
@@ -953,14 +1092,17 @@ class TsharkOracle(unittest.TestCase):
                     pcaps, doc = _generated(scenario_id)
                     ngap, nas, causes, n6 = collections.Counter(), collections.Counter(), collections.Counter(), {}
                     sip, s1ap, gtpv2 = collections.Counter(), collections.Counter(), collections.Counter()
+                    release_carriers = collections.Counter()
+                    declared = nas_unannounced(scenario_id, UES)
                     for interface, pcap in pcaps.items():
                         path = os.path.join(tmp, f'{scenario_id}-{interface}.pcap')
                         with open(path, 'wb') as handle:
                             handle.write(pcap)
                         where = (scenario_id, interface)
-                        bad = self._fields(path, 'frame.number',
-                                           display_filter='_ws.malformed || _ws.expert.severity >= error')
-                        self.assertEqual(bad, [], where)
+                        # 0.8.1 (r290, B1) — une trame malformée n'est admise que dans un
+                        # conteneur nommé, au compte fixé ; toute autre reste un écart.
+                        self.assertEqual(dict(self._malformed(path)),
+                                         PLACEHOLDER_BREAKS.get((scenario_id, 7, UES), {}).get(interface, {}), where)
                         # Un fichier = une interface : ni GTP-U dans N2, ni NGAP dans N3.
                         other = {'N2': 'gtp || sip || s1ap || gtpv2 || pfcp', 'N3': 'ngap || sip || s1ap || gtpv2 || pfcp',
                                  'IMS': 'ngap || gtp || s1ap || gtpv2 || pfcp', 'S1-MME': 'ngap || gtp || sip || gtpv2 || pfcp',
@@ -969,7 +1111,10 @@ class TsharkOracle(unittest.TestCase):
                                  # 0.8.0 — S1-U (0.7.8) manquait : KeyError déjà en 0.7.19.
                                  'S1-U': 'ngap || sip || s1ap || gtpv2 || pfcp',
                                  # 0.8.0 — le SBI (h2c, TCP 7777) du banc NAS.
-                                 'SBI': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp'}[interface]
+                                 'SBI': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp',
+                                 # 0.8.1 (r290, A) — X2 et Xn manquaient : KeyError caché.
+                                 'X2': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp || xnap',
+                                 'Xn': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp || x2ap'}[interface]
                         self.assertEqual(self._fields(path, 'frame.number', display_filter=other), [], where)
                         ngap.update(row[0].split(',')[0]
                                     for row in self._fields(path, '_ws.col.Info', display_filter='ngap'))
@@ -984,6 +1129,13 @@ class TsharkOracle(unittest.TestCase):
                         for (value,) in self._fields(path, 'ngap.nas'):
                             for index in filter(None, value.split(',')):
                                 causes[('NGAP', 'nas', NGAP_NAS_CAUSES[int(index)])] += 1
+                        # 0.8.1 (r290, A) — causes NGAP `misc` et `protocol`.
+                        for kind, names in (('misc', NGAP_MISC_CAUSES), ('protocol', NGAP_PROTOCOL_CAUSES)):
+                            for (value,) in self._fields(path, f'ngap.{kind}'):
+                                for index in filter(None, value.split(',')):
+                                    causes[('NGAP', kind, names[int(index)])] += 1
+                        for (info,) in self._fields(path, '_ws.col.Info', display_filter='nas_5gs.sm.message_type == 0xd3'):
+                            release_carriers[info.split(',')[0]] += 1
                         for key, field in NAS_CAUSE_FIELDS.items():
                             for (value,) in self._fields(path, field):
                                 for code in filter(None, value.split(',')):
@@ -1021,9 +1173,12 @@ class TsharkOracle(unittest.TestCase):
                         visible = {'Registration Request', 'Authentication Request', 'Authentication Response',
                                    'Security Mode Command'}
                         expected_nas = {name: count for name, count in expected_nas.items() if name in visible}
-                    self.assertEqual(dict(nas), expected_nas, scenario_id)
+                    # 0.8.1 (r290, B2) — manifeste + exclusion déclarée, comparés exactement.
+                    self.assertEqual(declared_gap(nas, expected_nas, declared['nas']), {}, scenario_id)
+                    if declared['release_carriers']:
+                        self.assertEqual(dict(release_carriers), declared['release_carriers'], scenario_id)
                     expected = {(c['domain'], c['kind'], c['value']): c['count'] for c in doc['expected']['causes']}
-                    self.assertEqual(dict(causes), expected, scenario_id)
+                    self.assertEqual(declared_gap(causes, expected, declared['causes']), {}, scenario_id)
                     self.assertEqual(dict(s1ap), doc['expected']['s1ap_messages'], scenario_id)
                     self.assertEqual(dict(gtpv2), doc['expected']['gtpv2_messages'], scenario_id)
                     self.assertEqual({k: dict(v) for k, v in n6.items()}, doc['expected']['n6'], scenario_id)
@@ -1031,6 +1186,30 @@ class TsharkOracle(unittest.TestCase):
                     if 'tcp' in doc['expected']:
                         self.assertEqual(self._tcp_from_tshark(tmp, scenario_id, pcaps), doc['expected']['tcp']['tshark'],
                                          scenario_id)
+        finally:
+            shutil.rmtree(tmp)
+
+    def _malformed(self, path):
+        """0.8.1 (r290, B1) — trames malformées ou en erreur, rangées par conteneur nommé."""
+        cmd = ['tshark', '-o', 'nas-eps.dissect_plain:TRUE', '-r', path, '-V',
+               '-Y', '_ws.malformed || _ws.expert.severity >= error']
+        return placeholder_breaks(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout)
+
+    def test_placeholder_breaks_at_the_default_generation(self):
+        """0.8.1 (r290, B1) — mêmes conteneurs, compte fixé, à la génération par défaut
+        de `generate.py` (graine 1, 10 UE)."""
+        tmp = tempfile.mkdtemp()
+        try:
+            for (scenario_id, seed, ues), by_interface in PLACEHOLDER_BREAKS.items():
+                if (seed, ues) != (1, 10):
+                    continue
+                files, _ = generate.generate(scenario_id, seed, ues)
+                for interface, (_, pcap) in files.items():
+                    path = os.path.join(tmp, f'{scenario_id}-{interface}.pcap')
+                    with open(path, 'wb') as handle:
+                        handle.write(pcap)
+                    self.assertEqual(dict(self._malformed(path)), by_interface.get(interface, {}),
+                                     (scenario_id, interface))
         finally:
             shutil.rmtree(tmp)
 
