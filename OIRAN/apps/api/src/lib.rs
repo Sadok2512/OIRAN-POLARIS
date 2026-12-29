@@ -33241,9 +33241,36 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{callflow}");
             served.push(callflow);
         }
+        // Les sessions et les événements de la node CONTROL, là où les champs
+        // SBI et NAS décodés sont servis.
+        let control_dataset = ContinuousWorkerId::for_probe(&capture_root, "lab-ctrl").dataset_id;
+        let (status, control_sessions) = read(app().oneshot(operator_get(&format!("/api/v1/datasets/{control_dataset}/sessions"))).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{control_sessions}");
+        let listed_sessions: Value = serde_json::from_str(&control_sessions).unwrap();
+        let session_ids: Vec<String> = listed_sessions["data"].as_array().into_iter().flatten()
+            .filter_map(|row| row["session_id"].as_str().map(str::to_owned)).collect();
+        assert!(!session_ids.is_empty(), "{control_sessions}");
+        served.push(control_sessions);
+        for session in &session_ids {
+            for route in [
+                format!("/api/v1/sessions/{session}?dataset_id={control_dataset}"),
+                format!("/api/v1/sessions/{session}/events?dataset_id={control_dataset}&page_size=500"),
+                format!("/api/v1/sessions/{session}/identities?dataset_id={control_dataset}"),
+            ] {
+                let (status, body) = read(app().oneshot(operator_get(&route)).await.unwrap()).await;
+                assert_eq!(status, StatusCode::OK, "{route}: {body}");
+                served.push(body);
+            }
+        }
         // Fuites : motifs de r258 et valeur de K_SEAF, en minuscules et
         // majuscules (le journal est contrôlé par le processus parent).
         let leaks = |text: &str| leaks_of(&k_seaf, text);
+        let clear_identity = |text: &str| {
+            let bytes = text.as_bytes();
+            text.contains("imsi-")
+                || text.contains("suci-")
+                || (0..bytes.len().saturating_sub(14)).any(|start| bytes[start..start + 15].iter().all(u8::is_ascii_digit) && bytes[start..].starts_with(b"00101"))
+        };
         let mut stack = vec![capture_root.clone()];
         let mut files = 0;
         while let Some(directory) = stack.pop() {
@@ -33258,18 +33285,17 @@ mod tests {
                     continue;
                 } else if let Ok(bytes) = fs::read(&path) {
                     files += 1;
-                    let found = leaks(&String::from_utf8_lossy(&bytes));
+                    let text = String::from_utf8_lossy(&bytes);
+                    let found = leaks(&text);
                     assert!(found.is_empty(), "clé sur le disque de l'Analyzer : {} {found:?}", path.display());
+                    assert!(!clear_identity(&text), "identité en clair sur le disque de l'Analyzer : {}", path.display());
                 }
             }
         }
         assert!(files > 0);
         for body in &served {
             assert_eq!(leaks(body), Vec::<String>::new(), "clé servie par l'API : {body}");
-            assert!(!body.contains("imsi-") && !body.contains("suci-"), "identité servie en clair : {body}");
-            let bytes = body.as_bytes();
-            let imsi_like = (0..bytes.len().saturating_sub(14)).any(|start| bytes[start..start + 15].iter().all(u8::is_ascii_digit) && bytes[start..].starts_with(b"00101"));
-            assert!(!imsi_like, "IMSI servi : {body}");
+            assert!(!clear_identity(body), "IMSI, SUPI ou SUCI servi en clair : {body}");
         }
     }
 

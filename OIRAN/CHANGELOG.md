@@ -1,5 +1,11 @@
 # Changelog
 
+## oiran-api 2.67.70-n-r1 — the bench guard also reads the session and event routes of the CONTROL node and the Analyzer's disk for clear identities (mutation « IMSI servi » survived in 2.67.70-n)
+
+- In 2.67.70-n, the mutation « IMSI servi » (the SBI decoder serving `supi` in clear) stayed green: the guard read the e2e routes and the callflows, not the routes that serve decoded fields.
+- `nas_and_e2e_are_proven_on_the_bench_with_the_3gpp_test_set_n` now also reads `/datasets/{id}/sessions` of the CONTROL dataset and, for each session, `/sessions/{id}`, `/sessions/{id}/events` and `/sessions/{id}/identities`. It refuses `imsi-`, `suci-` or a 15-digit `00101…` run in any served body and in any file the Analyzer writes (the input `*.pcap` kept by the ring excepted).
+- Test only; no production change.
+
 ## oiran-api 2.67.70-n / live-probe 0.13.3 — NAS and end-to-end proof on the bench with the 3GPP test set; a segment vanishing before its hash is no longer filed TOO_LARGE (cœur OIRAN-POLARIS #16 r286, #17 r287)
 
 - **Bench proof (r286):** the guard `nas_and_e2e_are_proven_on_the_bench_with_the_3gpp_test_set_n` replays the capture `5g-nas-ciphered-bench` with the real continuous workers of three probes (r206):
