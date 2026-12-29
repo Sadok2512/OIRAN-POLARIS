@@ -13794,6 +13794,8 @@ fn source_segments(
         let (checksum, packets) = if let Some(entry) = cached_hit {
             (entry.checksum.clone(), entry.packets)
         } else {
+            #[cfg(test)]
+            test_vanish_before_hash(&candidate.path);
             match sha256_hex_file(&candidate.path) {
                 Ok(fresh) => {
                     let count = count_pcap_records(&candidate.path);
@@ -13810,6 +13812,20 @@ fn source_segments(
                     );
                     cache_mutated = true;
                     (fresh, count)
+                }
+                // 0.13.3 (2.67.70-n, cœur #17 r287) — le fichier a disparu
+                // entre sa lecture de métadonnées et son hachage : même
+                // chemin que la disparition avant lecture
+                // (`SOURCE_VANISHED_BEFORE_READ`), jamais `rejected`, que
+                // l'appelant classait `CONTINUOUS_SOURCE_SEGMENT_TOO_LARGE`.
+                Err(_)
+                    if matches!(
+                        fs::symlink_metadata(&candidate.path),
+                        Err(ref missing) if missing.kind() == std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    vanished_paths.push(candidate.path.clone());
+                    continue;
                 }
                 Err(error) => {
                     // 2.10.4 (devmat, revue 2.10.3 ANR2) : interdiction
@@ -18319,6 +18335,18 @@ const SOURCE_VANISHED_BEFORE_READ: &str = "SOURCE_VANISHED_BEFORE_READ";
 /// inscrit que des chemins de sa propre racine temporaire.
 #[cfg(test)]
 static TEST_VANISH_BEFORE_READ: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// 0.13.3 (2.67.70-n, cœur #17 r287) — même course, entre la lecture des
+/// métadonnées d'un segment et son hachage.
+#[cfg(test)]
+static TEST_VANISH_BEFORE_HASH: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+#[cfg(test)]
+fn test_vanish_before_hash(path: &Path) {
+    if TEST_VANISH_BEFORE_HASH.lock().unwrap().remove(path) {
+        fs::remove_file(path).unwrap();
+    }
+}
 
 #[cfg(test)]
 fn test_vanish_before_read(path: &Path) {
@@ -27950,6 +27978,12 @@ Content-Length: 0\r\n\
 
     /// X2b-4c — voie en ligne sur le plan N3, sans rôle déclaré.
     fn x2b4c_inline(limits: crate::n3_inline::InlineN3Limits) -> crate::n3_inline::InlineN3 {
+        // 0.13.3 (2.67.70-n, cœur #17 r288, écart `X4C_FAILS_ALONE`) — le
+        // flux de trafic ne s'ouvre que si l'adresse de l'UE est dans les
+        // pools UE (`decoder_gtpu::is_ue_address`), un réglage du processus
+        // vide par défaut. Seul, le test les lisait vides (20 échecs sur 20) ;
+        // dans la suite, un autre test les avait posés. Il les pose lui-même.
+        ensure_test_ue_pools();
         crate::n3_inline::InlineN3::new(x2b4c_config(limits)).unwrap()
     }
 
@@ -34343,6 +34377,36 @@ Content-Length: 0\r\n\
         let error = source_segments(&source, Duration::ZERO, false, 1 << 20, &mut cache)
             .expect_err("la racine absente reste une erreur");
         assert_eq!(error, "IO_NOT_FOUND: read_dir .: No such file or directory (os error 2)");
+    }
+
+    /// 0.13.3 (2.67.70-n, cœur #17 r287, écart `SHA_VANISH_FILED_TOO_LARGE`)
+    /// — un segment fermé qui disparaît entre sa lecture de métadonnées et
+    /// son hachage suit `SOURCE_VANISHED_BEFORE_READ` : compté parmi les
+    /// disparus, jamais versé dans `rejected` (que l'appelant enregistre
+    /// `CONTINUOUS_SOURCE_SEGMENT_TOO_LARGE`). Un échec de hachage d'un
+    /// fichier toujours présent garde son chemin.
+    #[test]
+    fn a_segment_vanishing_before_its_hash_is_vanished_not_too_large_n() {
+        let source = temporary_root("vanished-before-hash-n");
+        let n2 = source.join("N2");
+        fs::create_dir_all(&n2).unwrap();
+        let closed = n2.join("segment-0001.pcapng");
+        let active = n2.join("segment-0002.pcapng");
+        fs::write(&closed, vec![0u8; 64]).unwrap();
+        fs::write(&active, vec![0u8; 64]).unwrap();
+        TEST_VANISH_BEFORE_HASH.lock().unwrap().insert(closed.clone());
+        let mut cache = SourceSegmentsCache::new();
+        let discovery = source_segments(&source, Duration::ZERO, false, 1 << 20, &mut cache)
+            .expect("un segment disparu avant hachage ne fait pas échouer le scan");
+        assert!(!TEST_VANISH_BEFORE_HASH.lock().unwrap().contains(&closed), "le hachage du segment fermé a été tenté");
+        assert!(!closed.exists());
+        assert_eq!(discovery.vanished_paths, vec![closed.clone()]);
+        assert!(
+            discovery.rejected.iter().all(|rejected| rejected.path != closed),
+            "jamais `rejected` (classé TOO_LARGE par l'appelant) : {:?}",
+            discovery.rejected.iter().map(|rejected| rejected.path.clone()).collect::<Vec<_>>()
+        );
+        assert!(discovery.segments.iter().all(|segment| segment.path != closed));
     }
 
     /// 0.13.2 (r284 §2) — l'erreur servie porte le code, l'opération et le

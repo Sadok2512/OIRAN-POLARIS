@@ -1,0 +1,191 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": 1,
+    "causes": [],
+    "gtpu_packets": 8,
+    "gtpv2_messages": {},
+    "handover_count": {
+      "n2": 0,
+      "xn": 0
+    },
+    "n6": {
+      "icmp": {
+        "dl_bytes": 336,
+        "dl_packets": 4,
+        "ul_bytes": 336,
+        "ul_packets": 4
+      }
+    },
+    "nas_messages": {
+      "Authentication Request": 1,
+      "Authentication Response": 1,
+      "DL NAS Transport": 1,
+      "PDU Session Establishment Accept": 1,
+      "PDU Session Establishment Request": 1,
+      "Registration Accept": 1,
+      "Registration Complete": 1,
+      "Registration Request": 1,
+      "Security Mode Command": 1,
+      "Security Mode Complete": 1,
+      "UL NAS Transport": 1
+    },
+    "nas_security": {
+      "cipher": "128-NEA2",
+      "ciphered_5gmm": 5,
+      "expected_nas_ciphered_no_key": 0,
+      "expected_nas_deciphered": 5,
+      "integrity": "128-NIA2",
+      "integrity_only_5gmm": 1,
+      "keys": "TS 35.208 test set 1"
+    },
+    "ngap_messages": {
+      "DownlinkNASTransport": 2,
+      "InitialContextSetupRequest": 1,
+      "InitialContextSetupResponse": 1,
+      "InitialUEMessage": 1,
+      "NGSetupRequest": 1,
+      "NGSetupResponse": 1,
+      "PDUSessionResourceSetupRequest": 1,
+      "PDUSessionResourceSetupResponse": 1,
+      "UplinkNASTransport": 4
+    },
+    "pfcp_messages": {
+      "PFCP Session Establishment Request": 1,
+      "PFCP Session Establishment Response": 1
+    },
+    "procedure_groups": {
+      "PDU Session Resource Setup": [
+        "PDUSessionResourceSetupRequest",
+        "PDUSessionResourceSetupResponse"
+      ],
+      "PFCP Session": [
+        "PFCP Session Establishment Request",
+        "PFCP Session Establishment Response"
+      ],
+      "UE Registration and Context": [
+        "DownlinkNASTransport",
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse",
+        "InitialUEMessage",
+        "NGSetupRequest",
+        "NGSetupResponse",
+        "UplinkNASTransport"
+      ],
+      "User Plane": [
+        "G-PDU"
+      ]
+    },
+    "procedures": {
+      "authentication": 1,
+      "pdu_session_establishment": 1,
+      "registration": 1,
+      "security_mode": 1
+    },
+    "results": {
+      "failure": 0,
+      "success": 1
+    },
+    "s1ap_messages": {},
+    "sbi_messages": {
+      "5g-aka-confirmation": 1,
+      "ue-authentications": 1
+    },
+    "sbi_operations": {
+      "5g-aka-confirmation": 1,
+      "ue-authentications": 1
+    },
+    "setup_ms": {
+      "pdu_setup_ms": 120,
+      "registration_setup_ms": 50
+    },
+    "sip_messages": {},
+    "ue_count": 1
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "N2"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:00.300000Z",
+      "packet_count": 13,
+      "path": "N2.pcap",
+      "sha256": "fd6fbaf70a4f605769e7f87eeaa28f10528b0b93844a77bd3916c38f6677c399",
+      "size_bytes": 1914
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.350000Z",
+      "interfaces": [
+        "N3"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:03.362000Z",
+      "packet_count": 8,
+      "path": "N3.pcap",
+      "sha256": "92103132a41c70fb15a3009ede6f263882fdd2d16ee09e64d1760361751130d5",
+      "size_bytes": 1288
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.185000Z",
+      "interfaces": [
+        "N4"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:00.205000Z",
+      "packet_count": 2,
+      "path": "N4.pcap",
+      "sha256": "1d815da65d4f7d90e53793cc3acfe7eba44edc7036813c1dc281af6339f510b8",
+      "size_bytes": 318
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.350000Z",
+      "interfaces": [
+        "N6"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:03.362000Z",
+      "packet_count": 8,
+      "path": "N6.pcap",
+      "sha256": "2051d4b47dcde6c83573d34c3825e06ad116a6d0e751456b1d6a331763b6df4c",
+      "size_bytes": 936
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.102000Z",
+      "interfaces": [
+        "SBI"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:00.124000Z",
+      "packet_count": 10,
+      "path": "SBI.pcap",
+      "sha256": "a53a66f0b596241e7a5b93859e798bc42900477c18443a5311883ec332fa0b80",
+      "size_bytes": 1900
+    }
+  ],
+  "generator_version": "0.8.0",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "bench: 5G-AKA (TS 35.208 test set 1), 128-NEA2 / 128-NIA2, security headers 2, 3 and 4",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": null,
+    "mean_pdu_setup_ms": 120,
+    "mean_registration_setup_ms": 50,
+    "n6_dl_bytes": 336,
+    "n6_ul_bytes": 336,
+    "pdu_session_success_rate": 1.0,
+    "registration_success_rate": 1.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "5g-nas-ciphered-bench",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "5G_SA"
+}

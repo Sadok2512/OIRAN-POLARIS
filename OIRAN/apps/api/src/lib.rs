@@ -33041,6 +33041,238 @@ mod tests {
         assert!(live_trace::trace_e2e_rows(&sessions, &HashSet::from(["psn-nobody".to_string()]), &role_of).is_empty());
     }
 
+    /// 2.67.70-n (cœur OIRAN-POLARIS #16 r286) — preuve NAS et de bout en
+    /// bout sur banc. La capture `5g-nas-ciphered-bench` de
+    /// `tools/synthetic-pcap` 0.8.0 (jeu de test 1 de TS 35.208 seulement,
+    /// SUPI fictif) est rejouée par les VRAIS workers continus de trois
+    /// sondes (r206) : CONTROL (N2, SBI-AUSF, clés admises), SESSION (N4),
+    /// ADDITIONAL (N3, N6). Attendus :
+    /// - empreinte stable : chaque fichier rejoué a le SHA-256 du manifeste
+    ///   du générateur ;
+    /// - la K_SEAF n'entre que par la réponse SBI de confirmation, et chaque
+    ///   NAS chiffré de la session est déchiffré (`nas_deciphered` = attendu
+    ///   du manifeste, `nas_ciphered_no_key` = 0) ;
+    /// - `/live/traces/{id}/e2e` sur le pseudonyme : blocs CONTROL, SESSION
+    ///   puis ADDITIONAL, `resolved_by_control` = la sonde CONTROL ;
+    /// - aucune clé (motifs de r258 et valeur de K_SEAF) dans le journal,
+    ///   sur le disque de l'Analyzer ni dans l'API ; aucun IMSI servi.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nas_and_e2e_are_proven_on_the_bench_with_the_3gpp_test_set_n() {
+        use live_probe::{ContinuousImportConfig, ContinuousWorkerId, ProbeIdentity};
+        use std::io::Write as _;
+        // Le journal : le harnais de test capture `eprintln!`, fils de
+        // workers compris. Le test se relance donc lui-même dans un processus
+        // fils `--nocapture` et lit son vrai stderr, le journal du rejeu.
+        const CHILD: &str = "OIRAN_NAS_BENCH_N_CHILD";
+        let fixture_k_seaf = || {
+            let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bench/5g-nas-ciphered-bench");
+            let hex: String = fs::read_to_string(fixture.join("SBI.pcap.hex")).unwrap().split_whitespace().collect();
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap()).collect();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let at = text.find("\"kseaf\":\"").expect("la confirmation SBI porte K_SEAF") + 9;
+            text[at..at + 64].to_owned()
+        };
+        let leaks_of = |k_seaf: &str, text: &str| -> Vec<String> {
+            let lower = text.to_ascii_lowercase();
+            let mut found: Vec<String> = ["k_amf", "knasenc", "kseaf"].iter().filter(|pattern| lower.contains(*pattern)).map(|pattern| (*pattern).to_owned()).collect();
+            if lower.contains(&k_seaf.to_ascii_lowercase()) {
+                found.push("K_SEAF value".into());
+            }
+            found
+        };
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::nas_and_e2e_are_proven_on_the_bench_with_the_3gpp_test_set_n", "--nocapture", "--test-threads", "1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let journal = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success() && stdout.contains("1 passed"), "rejeu du banc en échec :\n{stdout}\n{journal}");
+            assert!(journal.contains("CONTINUOUS_CYCLE") && journal.contains("continuous-lab-ctrl"), "le journal du rejeu est capturé");
+            assert_eq!(leaks_of(&fixture_k_seaf(), &journal), Vec::<String>::new(), "clé dans le journal");
+            return;
+        }
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bench/5g-nas-ciphered-bench");
+        let label = "nas-bench-n";
+        let base = AutoRemoveDir::new(temporary_directory(label));
+        let capture_root = base.as_pathbuf().join("captures");
+        let sources = base.as_pathbuf().join("sources");
+        fs::create_dir_all(&capture_root).unwrap();
+        // Empreinte stable : le rejeu porte exactement les octets du générateur.
+        let manifest: Value = serde_json::from_str(&fs::read_to_string(fixture.join("5g-nas-ciphered-bench.expected.json")).unwrap()).unwrap();
+        let mut planes = BTreeMap::new();
+        for entry in manifest["files"].as_array().unwrap() {
+            let path = entry["path"].as_str().unwrap();
+            let hex: String = fs::read_to_string(fixture.join(format!("{path}.hex"))).unwrap().split_whitespace().collect();
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap()).collect();
+            assert_eq!(sha256_hex(&bytes), entry["sha256"].as_str().unwrap(), "{path}: empreinte du générateur");
+            planes.insert(path.trim_end_matches(".pcap").to_owned(), bytes);
+        }
+        assert_eq!(planes.keys().map(String::as_str).collect::<Vec<_>>(), ["N2", "N3", "N4", "N6", "SBI"]);
+        let expected_deciphered = manifest["expected"]["nas_security"]["expected_nas_deciphered"].as_u64().unwrap();
+        assert!(expected_deciphered > 0);
+        // La K_SEAF du jeu de test, telle que la réponse SBI la porte : la
+        // seule valeur de clé que le banc fournit à l'Analyzer.
+        let k_seaf = fixture_k_seaf();
+        assert!(k_seaf.len() == 64 && k_seaf.chars().all(|c| c.is_ascii_hexdigit()));
+        let probes: [(&str, &[&str]); 3] = [("lab-ctrl", &["SBI", "N2"]), ("lab-session", &["N4"]), ("lab-user", &["N3", "N6"])];
+        let mut roots = BTreeMap::new();
+        for (probe, owned) in probes {
+            let root = sources.join(probe);
+            for plane in owned {
+                fs::create_dir_all(root.join(plane)).unwrap();
+                fs::write(root.join(format!("{plane}/segment-0001.pcap")), &planes[*plane]).unwrap();
+                let lower = plane.to_ascii_lowercase();
+                let mut closures = fs::OpenOptions::new().create(true).append(true).open(root.join("capture-rotation.jsonl")).unwrap();
+                writeln!(closures, r#"{{"timestamp":"2026-11-06T00:00:00Z","interface":"br-oiran-{lower}","plane":"{lower}","exit_code":0,"packets_captured":0,"packets_dropped":0}}"#).unwrap();
+            }
+            roots.insert(probe.to_owned(), root);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let mut config = test_config(workspace, label);
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let declared = probes.iter().map(|(probe, _)| (*probe).to_owned()).collect::<BTreeSet<_>>();
+        let identity = ProbeIdentity::configured(Some(("lab-a".into(), true)), declared, BTreeMap::new()).with_source_roots(roots.clone());
+        let manager = CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, capture_root.join(".oiran-pseudonym.key")).unwrap().with_probe_identity(identity);
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        let app = || router(state.clone(), None);
+        let iface = |name: &str, role: &str, filter: &str| json!({"interface": name, "role": role, "bpf_filter": filter});
+        for (probe, role, interfaces) in [
+            ("lab-ctrl", "CONTROL", json!([iface("br-oiran-n2", "N2", "sctp port 38412"), iface("br-oiran-sbi", "SBI-AUSF", "tcp port 7777")])),
+            ("lab-session", "SESSION", json!([iface("br-oiran-n4", "N4", "udp port 8805")])),
+            ("lab-user", "ADDITIONAL", json!([iface("br-oiran-n3", "N3", "udp port 2152"), iface("br-oiran-n6", "N6", "ip")])),
+        ] {
+            let mut payload = probe_payload(probe);
+            payload["site"] = json!("bench-site");
+            payload["node_role"] = json!([role]);
+            payload["interfaces"] = interfaces;
+            let response = app().oneshot(create_probe_request(payload)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{probe}: {}", json_body(response).await);
+        }
+        assert_eq!(state.inner.capture_manager.keys_admitted("lab-ctrl"), Some(true), "les clés dans le seul worker CONTROL");
+        assert_eq!((state.inner.capture_manager.keys_admitted("lab-session"), state.inner.capture_manager.keys_admitted("lab-user")), (Some(false), Some(false)));
+        let mut capture_ids = Vec::new();
+        for (probe, owned) in probes {
+            let worker = ContinuousImportConfig {
+                scan_interval: std::time::Duration::from_millis(200),
+                stable_age: std::time::Duration::from_millis(200),
+                max_owned_bytes: 128 * 1024 * 1024,
+                max_segment_bytes: 64 * 1024 * 1024,
+                max_segments: 8,
+                ..ContinuousImportConfig::bounded(roots[probe].clone())
+            };
+            state.inner.capture_manager.start_continuous_import_for_probe(probe, worker).unwrap();
+            capture_ids.push((ContinuousWorkerId::for_probe(&capture_root, probe).capture_id, owned.len() as u64));
+        }
+        let waiting = state.clone();
+        let ids = capture_ids.clone();
+        let replayed = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            loop {
+                let done = ids.iter().all(|(id, segments)| {
+                    waiting.inner.capture_manager.get(id).is_some_and(|job| job.metrics.segments_ingested >= *segments && job.metrics.pending_segments == 0)
+                });
+                if done || std::time::Instant::now() >= deadline {
+                    return done;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+        .await
+        .unwrap();
+        for (id, _) in &capture_ids {
+            state.inner.capture_manager.stop(id, "operator").ok();
+        }
+        assert!(replayed, "les trois workers ont intégré leurs segments");
+        let mut served = Vec::new();
+        let read = |response: Response| async move {
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        };
+        // NAS : chaque NAS chiffré déchiffré dans la node CONTROL, aucun sans clé.
+        let (status, probes_body) = read(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: Value = serde_json::from_str(&probes_body).unwrap();
+        let nas = |id: &str| listed["data"].as_array().unwrap().iter().find(|entry| entry["probe_id"] == id).unwrap()["nas"].clone();
+        let control = nas("lab-ctrl");
+        assert_eq!(control["nas_deciphered"], json!(expected_deciphered), "{control}");
+        assert_eq!(control["nas_ciphered_no_key"], json!(0), "{control}");
+        assert_eq!(control["nas_decipher_failed"], json!(0), "{control}");
+        for other in ["lab-session", "lab-user"] {
+            assert_eq!(nas(other)["nas_deciphered"], json!(0), "{other}: aucune clé hors CONTROL");
+        }
+        served.push(probes_body);
+        // Bout en bout : la session sur les trois sondes, puis la trace sur le pseudonyme.
+        let (status, sessions_body) = read(app().oneshot(operator_get("/api/v1/e2e-sessions")).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{sessions_body}");
+        let sessions: Value = serde_json::from_str(&sessions_body).unwrap();
+        let session = sessions["data"].as_array().unwrap().iter()
+            .find(|row| ["lab-ctrl", "lab-session", "lab-user"].iter().all(|probe| row["probes"].as_array().unwrap().iter().any(|member| member == probe)))
+            .cloned()
+            .unwrap_or_else(|| panic!("aucune session sur les trois sondes : {sessions_body}"));
+        let id = session["e2e_session_id"].as_str().unwrap().to_owned();
+        let (status, detail_body) = read(app().oneshot(operator_get(&format!("/api/v1/e2e-sessions/{id}"))).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{detail_body}");
+        let pseudonym = serde_json::from_str::<Value>(&detail_body).unwrap()["data"]["subscriber_pseudonyms"][0].as_str()
+            .unwrap_or_else(|| panic!("pseudonyme d'abonné absent : {detail_body}")).to_owned();
+        served.push(sessions_body);
+        served.push(detail_body);
+        let request = json!({"key_type": "pseudonym", "value": pseudonym, "duration_s": 60, "interfaces": []});
+        let (status, created) = read(app().oneshot(live_trace_request_2_21_139("/api/v1/live/traces", "POST", request)).await.unwrap()).await;
+        assert!(status.is_success(), "{status} {created}");
+        let trace_id = serde_json::from_str::<Value>(&created).unwrap()["data"]["trace_id"].as_str().unwrap().to_owned();
+        served.push(created);
+        let (status, e2e_body) = read(app().oneshot(operator_get(&format!("/api/v1/live/traces/{trace_id}/e2e"))).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{e2e_body}");
+        let e2e: Value = serde_json::from_str(&e2e_body).unwrap();
+        let row = e2e["data"]["e2e_sessions"].as_array().unwrap().iter().find(|row| row["e2e_session_id"] == id.as_str()).cloned()
+            .unwrap_or_else(|| panic!("la session de bout en bout manque à la trace : {e2e_body}"));
+        let order: Vec<&str> = row["blocks"].as_array().unwrap().iter().map(|block| block["probe_id"].as_str().unwrap()).collect();
+        assert_eq!(order, ["lab-ctrl", "lab-session", "lab-user"], "CONTROL, puis SESSION, puis ADDITIONAL : {e2e_body}");
+        assert_eq!(row["resolved_by_control"], "lab-ctrl", "{e2e_body}");
+        served.push(e2e_body);
+        for block in row["blocks"].as_array().unwrap() {
+            let (status, callflow) = read(app().oneshot(operator_get(block["callflow"].as_str().unwrap())).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{callflow}");
+            served.push(callflow);
+        }
+        // Fuites : motifs de r258 et valeur de K_SEAF, en minuscules et
+        // majuscules (le journal est contrôlé par le processus parent).
+        let leaks = |text: &str| leaks_of(&k_seaf, text);
+        let mut stack = vec![capture_root.clone()];
+        let mut files = 0;
+        while let Some(directory) = stack.pop() {
+            for entry in fs::read_dir(&directory).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "pcap" || extension == "pcapng") {
+                    // Les segments sources gardés par l'anneau du worker : la
+                    // capture d'entrée elle-même (le SBI du lab porte K_SEAF de
+                    // la même façon), pas une écriture de l'Analyzer.
+                    continue;
+                } else if let Ok(bytes) = fs::read(&path) {
+                    files += 1;
+                    let found = leaks(&String::from_utf8_lossy(&bytes));
+                    assert!(found.is_empty(), "clé sur le disque de l'Analyzer : {} {found:?}", path.display());
+                }
+            }
+        }
+        assert!(files > 0);
+        for body in &served {
+            assert_eq!(leaks(body), Vec::<String>::new(), "clé servie par l'API : {body}");
+            assert!(!body.contains("imsi-") && !body.contains("suci-"), "identité servie en clair : {body}");
+            let bytes = body.as_bytes();
+            let imsi_like = (0..bytes.len().saturating_sub(14)).any(|start| bytes[start..start + 15].iter().all(u8::is_ascii_digit) && bytes[start..].starts_with(b"00101"));
+            assert!(!imsi_like, "IMSI servi : {body}");
+        }
+    }
+
     /// 2.67.70-c (C3) — `GET /live/traces/:id/e2e` : Operator, trace inconnue
     /// 404 ; une trace ouverte par IMSI ne sert que son pseudonyme, jamais
     /// l'IMSI saisi.

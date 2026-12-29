@@ -1,5 +1,25 @@
 # Changelog
 
+## oiran-api 2.67.70-n / live-probe 0.13.3 — NAS and end-to-end proof on the bench with the 3GPP test set; a segment vanishing before its hash is no longer filed TOO_LARGE (cœur OIRAN-POLARIS #16 r286, #17 r287)
+
+- **Bench proof (r286):** the guard `nas_and_e2e_are_proven_on_the_bench_with_the_3gpp_test_set_n` replays the capture `5g-nas-ciphered-bench` with the real continuous workers of three probes (r206):
+  - CONTROL takes N2 and SBI-AUSF, with keys admitted; SESSION takes N4; ADDITIONAL takes N3 and N6.
+  - The capture comes from `tools/synthetic-pcap` 0.8.0, seed 1, 1 UE (fixture `apps/api/tests/fixtures/bench/5g-nas-ciphered-bench`, hex).
+  - Keys: TS 35.208 test set 1 only. The SUPI is fictitious (test PLMN 001/01).
+  - Expected and checked:
+    - each replayed file has the SHA-256 of the generator manifest (stable fingerprint);
+    - `nas_deciphered` on CONTROL equals the manifest (5), with `nas_ciphered_no_key` and `nas_decipher_failed` at 0, and 0 deciphered elsewhere;
+    - one e2e session spans the three probes;
+    - `POST /live/traces` on its pseudonym, then `GET /live/traces/{id}/e2e`, gives the blocks CONTROL, SESSION, ADDITIONAL with `resolved_by_control` = the CONTROL probe;
+    - no key, neither the r258 patterns (`K_AMF`, `KNASenc`, `kseaf`, any case) nor the K_SEAF value, in the journal (the test reruns itself in a child process `--nocapture` and reads its real stderr), on the Analyzer's disk or in any API body read;
+    - no IMSI and no SUPI/SUCI text served.
+  - **The key path is the production one:** K_SEAF enters only through the SBI 5G-AKA confirmation response (`decoder-sbi` `capture_session_key`). No key file is read by the Analyzer.
+  - The fixture lives in `tests/fixtures/bench/`, outside `tests/fixtures/synthetic/`, whose 24 scenarios are pinned by the byte-identity guards (2.67.58, 2.67.62): their scope does not change.
+  - The disk scan skips the input segments kept by the worker's ring (`*.pcap`): the SBI capture itself carries K_SEAF, as on the lab.
+- **`SHA_VANISH_FILED_TOO_LARGE` (r287), live-probe 0.13.3:** in `source_segments`, a hash failure whose file no longer exists now takes the vanished path (`vanished_paths`, `SOURCE_VANISHED_BEFORE_READ`), never `rejected`, which the caller filed as `CONTINUOUS_SOURCE_SEGMENT_TOO_LARGE`. A hash failure on a file still present keeps its path. Guard: `a_segment_vanishing_before_its_hash_is_vanished_not_too_large_n`, with the test hook `TEST_VANISH_BEFORE_HASH`.
+- **`X4C_FAILS_ALONE` (r288), test patch only:** `a_traffic_flow_opened_mid_tunnel_keeps_its_cited_packet_x4c` failed 20 times out of 20 alone (`--test-threads 1 --exact`), on the head and on the base, and passed in the suite. Measured cause, in the test only: a traffic flow opens only when the UE address is in the UE pools (`decoder_gtpu::is_ue_address`), a process-wide setting that is empty by default; in production it comes from `OIRAN_UE_IP_POOLS`. Alone, the test read empty pools; in the suite, another test had set them. The helper `x2b4c_inline` now calls `ensure_test_ue_pools()` itself (same value for every test). Guard: 20 passes out of 20 alone, still green in the suite.
+- **No production code path changes for the bench:** the Analyzer is the same as `c873e38e` apart from the vanish fix.
+
 ## oiran-api 2.67.70-m / live-probe 0.13.2 — a source segment that vanishes no longer kills the continuous import; errors keep their io code; non-disk failures retry (cœur OIRAN-POLARIS #16 r284; LAB1 8176403245, DEV 8176720646)
 
 - **Defect (lab, 27/12 20:59:09 UTC):** the CONTROL continuous import went `CAPTURING → FAILED` with `reason=OTHER` and the bare text « No such file or directory (os error 2) ». It stayed failed for 35 h, until a restart of `oiran-api` (r284). The exact site is not identifiable from the log: the error named no object.
