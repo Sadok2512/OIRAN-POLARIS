@@ -16,6 +16,7 @@ mêmes contrôles qu'un NAS en clair. Le SBI (HTTP/2 clair, TCP 7777) est lu :
 trames entières, HPACK du générateur, JSON dont le SUPI est sous 00101,
 aucune clé longue terme (K, OP, OPc), aucune adresse hors RFC 5737.
 """
+import hashlib
 import json
 import re
 import struct
@@ -29,6 +30,8 @@ from .fiction import TEST_PLMN_BYTES, is_documentation_ip
 from .pcapw import SCTP_PPID_NGAP, SCTP_PPID_S1AP, SCTP_PPID_X2AP, SCTP_PPID_XNAP, UDP_PORT_GTPU, UDP_PORT_PFCP
 
 UDP_PORT_SIP = 5060
+# 0.9.0 — IKE du banc IPsec (RFC 7296).
+UDP_PORT_IKE = 500
 UDP_PORT_GTPV2 = 2123
 _S1AP_PDU = S1AP.S1AP_PDU_Descriptions.S1AP_PDU
 _X2AP_PDU = X2AP.X2AP_PDU_Descriptions.X2AP_PDU
@@ -554,65 +557,132 @@ def _check_sbi(payload: bytes, where: str, errors: list):
             errors.append(f'{where}: HTTP/2 frame type {kind} not covered')
 
 
+def _check_esp(body: bytes, where: str, errors: list, interface: str):
+    """0.9.0 — un paquet ESP du banc IPsec : déchiffré avec les SA publiques
+    du banc, son paquet intérieur passe les mêmes contrôles qu'un paquet en
+    clair. Un ICV faux n'est admis que s'il est la corruption déclarée du
+    banc (dernier octet inversé) ; un SPI sans SA, que s'il est celui du banc
+    et ne porte que son bourrage déterministe."""
+    from . import ipsec_bench as B
+    if len(body) < 8:
+        errors.append(f'{where}: ESP too short')
+        return
+    spi, seq = struct.unpack_from('!II', body, 0)
+    if spi == B.NO_SA_SPI:
+        filler = hashlib.sha256(b'synthpcap ipsec no-sa %d' % seq).digest() * 2
+        if body[8:] != filler:
+            errors.append(f'{where}: ESP without SA carries more than the bench filler')
+        return
+    sa = B.sa_by_spi(spi)
+    if sa is None:
+        errors.append(f'{where}: ESP SPI 0x{spi:08x} has no bench SA')
+        return
+    opened, good = B.open_esp(sa, body, verify=False)
+    if not good:
+        restored = body[:-1] + bytes([body[-1] ^ 0x01])
+        if not B.open_esp(sa, restored)[1]:
+            errors.append(f'{where}: ESP ICV wrong, and not the bench corruption')
+            return
+    inner, next_header = opened
+    if next_header != B.NEXT_HEADER_IPV4 or len(inner) < 20 or inner[0] >> 4 != 4:
+        errors.append(f'{where}: ESP payload is not an inner IPv4 packet')
+        return
+    _check_ip(inner, where + '/esp', errors, interface)
+
+
+def _check_ike(body: bytes, where: str, errors: list):
+    """0.9.0 — l'IKE du banc : un en-tête IKE_SA_INIT seul, sans charge."""
+    if len(body) != 28 or body[16] != 0 or body[17] != 0x20 or body[18] != 34 or struct.unpack_from('!I', body, 24)[0] != 28:
+        errors.append(f'{where}: IKE other than the bench IKE_SA_INIT header')
+
+
+def _check_ip(ip: bytes, where: str, errors: list, interface: str):
+    ihl = (ip[0] & 0x0F) * 4
+    for address in (_ip(ip[12:16]), _ip(ip[16:20])):
+        if not is_documentation_ip(address):
+            errors.append(f'{where}: IPv4 {address.split(".")[0]}.x.x.x outside RFC 5737')
+    proto, body = ip[9], ip[ihl:]
+    if interface == 'N6':
+        if proto not in N6_PROTOCOLS:
+            errors.append(f'{where}: N6 IP protocol {proto} not covered')
+        return
+    if proto == 132:
+        off = 12
+        while off + 16 <= len(body):
+            ctype, _flags, clen = struct.unpack_from('!BBH', body, off)
+            if ctype != 0:
+                errors.append(f'{where}: SCTP chunk type {ctype} not covered')
+                break
+            ppid, = struct.unpack_from('!I', body, off + 12)
+            if ppid == SCTP_PPID_NGAP:
+                _check_ngap(body[off + 16:off + clen], where, errors)
+            elif ppid == SCTP_PPID_S1AP:
+                _check_s1ap(body[off + 16:off + clen], where, errors)
+            elif ppid == SCTP_PPID_X2AP:
+                _check_x2ap(body[off + 16:off + clen], where, errors)
+            elif ppid == SCTP_PPID_XNAP:
+                _check_xnap(body[off + 16:off + clen], where, errors)
+            else:
+                errors.append(f'{where}: SCTP PPID {ppid} not covered')
+            off += clen + ((-clen) % 4)
+    elif proto == 6:
+        sport, dport = struct.unpack_from('!HH', body, 0)
+        if http2.TCP_PORT_SBI not in (sport, dport):
+            errors.append(f'{where}: TCP port {dport} not covered')
+            return
+        offset = (body[12] >> 4) * 4
+        if len(body) > offset:
+            _check_sbi(body[offset:], where, errors)
+    elif proto == 17:
+        _sport, dport = struct.unpack_from('!HH', body, 0)
+        if dport == UDP_PORT_GTPU:
+            _check_gtpu(body[8:], where, errors)
+        elif dport == UDP_PORT_GTPV2:
+            _check_gtpv2(body[8:], where, errors)
+        elif dport == UDP_PORT_SIP:
+            _check_sip(body[8:], where, errors)
+        elif UDP_PORT_PFCP in (_sport, dport):
+            _check_pfcp(body[8:], where, errors)
+        elif interface == 'IMS' and dport in RTP_MEDIA_PORTS:
+            _check_rtp(body[8:], where, errors)
+        elif dport == UDP_PORT_IKE and _sport == UDP_PORT_IKE:
+            _check_ike(body[8:], where, errors)
+        else:
+            errors.append(f'{where}: UDP port {dport} not covered')
+    elif proto == 50:
+        _check_esp(body, where, errors, interface)
+    else:
+        errors.append(f'{where}: IP protocol {proto} not covered')
+
+
 def check_pcap(data: bytes, interface: str = None) -> list:
-    errors = []
     _SEEN_IMSIS.clear()
+    return _check_frames(data, interface)
+
+
+def check_files(pcaps: dict, plane_of: dict) -> dict:
+    """0.9.0 — nom de fichier -> erreurs. Les fichiers d'un même plan
+    (`plane_of`, le N2 du banc IPsec coupé en deux) sont lus dans l'ordre de
+    leur première trame : les SUCI vus dans l'un servent au suivant, comme
+    dans un seul fichier."""
+    out = {}
+    planes = {}
+    for name, data in pcaps.items():
+        planes.setdefault(plane_of.get(name, name), []).append(name)
+    for plane, names in planes.items():
+        _SEEN_IMSIS.clear()
+        first = lambda name: struct.unpack_from('<II', pcaps[name], 24) if len(pcaps[name]) > 24 else (0, 0)
+        for name in sorted(names, key=first):
+            out[name] = _check_frames(pcaps[name], plane)
+    return out
+
+
+def _check_frames(data: bytes, interface: str) -> list:
+    errors = []
     for index, frame in iter_frames(data):
         where = f'frame {index}'
         if len(frame) < 34 or frame[12:14] != b'\x08\x00':
             errors.append(f'{where}: not Ethernet/IPv4')
             continue
-        ip = frame[14:]
-        ihl = (ip[0] & 0x0F) * 4
-        for address in (_ip(ip[12:16]), _ip(ip[16:20])):
-            if not is_documentation_ip(address):
-                errors.append(f'{where}: IPv4 {address.split(".")[0]}.x.x.x outside RFC 5737')
-        proto, body = ip[9], ip[ihl:]
-        if interface == 'N6':
-            if proto not in N6_PROTOCOLS:
-                errors.append(f'{where}: N6 IP protocol {proto} not covered')
-            continue
-        if proto == 132:
-            off = 12
-            while off + 16 <= len(body):
-                ctype, _flags, clen = struct.unpack_from('!BBH', body, off)
-                if ctype != 0:
-                    errors.append(f'{where}: SCTP chunk type {ctype} not covered')
-                    break
-                ppid, = struct.unpack_from('!I', body, off + 12)
-                if ppid == SCTP_PPID_NGAP:
-                    _check_ngap(body[off + 16:off + clen], where, errors)
-                elif ppid == SCTP_PPID_S1AP:
-                    _check_s1ap(body[off + 16:off + clen], where, errors)
-                elif ppid == SCTP_PPID_X2AP:
-                    _check_x2ap(body[off + 16:off + clen], where, errors)
-                elif ppid == SCTP_PPID_XNAP:
-                    _check_xnap(body[off + 16:off + clen], where, errors)
-                else:
-                    errors.append(f'{where}: SCTP PPID {ppid} not covered')
-                off += clen + ((-clen) % 4)
-        elif proto == 6:
-            sport, dport = struct.unpack_from('!HH', body, 0)
-            if http2.TCP_PORT_SBI not in (sport, dport):
-                errors.append(f'{where}: TCP port {dport} not covered')
-                continue
-            offset = (body[12] >> 4) * 4
-            if len(body) > offset:
-                _check_sbi(body[offset:], where, errors)
-        elif proto == 17:
-            _sport, dport = struct.unpack_from('!HH', body, 0)
-            if dport == UDP_PORT_GTPU:
-                _check_gtpu(body[8:], where, errors)
-            elif dport == UDP_PORT_GTPV2:
-                _check_gtpv2(body[8:], where, errors)
-            elif dport == UDP_PORT_SIP:
-                _check_sip(body[8:], where, errors)
-            elif UDP_PORT_PFCP in (_sport, dport):
-                _check_pfcp(body[8:], where, errors)
-            elif interface == 'IMS' and dport in RTP_MEDIA_PORTS:
-                _check_rtp(body[8:], where, errors)
-            else:
-                errors.append(f'{where}: UDP port {dport} not covered')
-        else:
-            errors.append(f'{where}: IP protocol {proto} not covered')
+        _check_ip(frame[14:], where, errors, interface)
     return errors

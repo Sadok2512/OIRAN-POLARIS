@@ -13,6 +13,7 @@ Outil **hors service**, sans lien avec `apps/api` (ordre du cœur, OIRAN-POLARIS
 | IMEI / IMEISV | absents |
 | K / OPc / clés | absents : NAS en clair (en-tête de sécurité 0), `SecurityKey` NGAP nulle |
 | Banc NAS (0.8.0) | `5g-nas-ciphered-bench` seul : NAS protégé (NEA2/NIA2) et K_SEAF dans la confirmation SBI, dérivés du **jeu de test 1 de TS 35.208** (public), jamais d'une clé du lab |
+| Banc IPsec (0.9.0) | `ipsec-esp-bench` seul : N2 sous ESP en mode tunnel, clés des **vecteurs publics** des RFC 3602, 2202 et 4868, de [GCM] (RFC 4106 §9) et de draft-mcgrew-gcm-test-01, jamais d'une clé du lab |
 | Noms de nœuds | `SYNTH-AMF-1`, `SYNTH-gNB-1`, `SYNTH-gNB-2` |
 
 `synthpcap/check.py` relit chaque pcap **avant écriture** et fait échouer la génération (code 2) dans les cas suivants :
@@ -61,6 +62,7 @@ Une même graine produit toujours le même SHA-256.
 | `5g-pdu-release-second` (0.7.0, écart 8) | PDU `internet` et PDU `ims` (5QI 5) ; Release Command de la seule PDU 2 (IE 79) | `releases` et `releases_with_defect` |
 | `4g-mme-id-reuse` (0.7.6, garde 2.66.6) | Deux abonnés successifs avec le même `mme_ue_s1ap_id`, autre `enb_ue_s1ap_id`, sans mobilité | `analyzer_sessions` = 2 par UE, `gap.sessions_with_defect` |
 | `5g-nas-ciphered-bench` (0.8.0) | `N2.pcap` (Registration, 5G-AKA, Security Mode, puis NAS chiffré NEA2), `SBI.pcap` (Nausf_UEAuthentication, confirmation portant SUPI et K_SEAF), `N4.pcap`, `N3.pcap`, `N6.pcap` | `nas_security` : NAS chiffrés, déchiffrements attendus |
+| `ipsec-esp-bench` (0.9.0) | Le banc NAS, dont le N2 passe sous ESP tunnel, une SA par sens : `N2-esp-gcm.pcap` (première moitié, AES-GCM-128 / -256), `N2-esp-cbc.pcap` (seconde moitié, AES-CBC + HMAC-SHA1-96 / HMAC-SHA-256-128), avec dans chacun deux ICV faux, un SPI sans SA, et IKE ou un rejeu ; `N3-esp.pcap` (le GTP-U sous ESP, pour la sonde ADDITIONAL) ; `N3`, `N4`, `N6`, `SBI` en clair, identiques au banc NAS | `ipsec.control` et `ipsec.additional` : comptes ESP attendus ; `ipsec.sas` : les SA publiques, et leur ligne au format de l'Analyzer ; `ipsec.files` : le plan de chaque fichier ESP |
 
 Les durées suivent la définition de l'API (`setup_ms`, de Request à Accept). Le manifeste est calculé par le même script, à partir du journal des messages réellement écrits : `expected.ngap_messages` et `expected.nas_messages`.
 

@@ -6,7 +6,7 @@ import hashlib
 
 from .scenarios import BASE_EPOCH_US
 
-GENERATOR_VERSION = '0.8.1'
+GENERATOR_VERSION = '0.9.0'
 SCHEMA_ID = 'urn:oiran:synthetic-scenario-manifest:1.0.0'
 
 
@@ -51,13 +51,16 @@ def build(scenario_id: str, seed: int, files: dict, trace, expected: dict) -> di
         'identities': {'plmn': '001/01', 'imsi_prefix': '00101', 'ip_ranges': [
             '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24'], 'imei_present': False,
             # 0.8.0 — le banc NAS (`5g-nas-ciphered-bench`) dit sa protection.
-            'nas_security': getattr(trace, 'nas_security', 'none (security header 0, null integrity)')},
+            'nas_security': getattr(trace, 'nas_security', 'none (security header 0, null integrity)'),
+            # 0.9.0 — le banc IPsec (`ipsec-esp-bench`) dit la sienne.
+            **({'ipsec': trace.ipsec} if getattr(trace, 'ipsec', None) else {})},
         'files': [{
             'path': name,
             'sha256': hashlib.sha256(pcap).hexdigest(),
             'size_bytes': len(pcap),
             'packet_count': len(trace.writers[interface].frames),
-            'interfaces': [interface],
+            # 0.9.0 — le plan du fichier : `N2-esp-gcm.pcap` porte du N2.
+            'interfaces': [getattr(trace, 'plane_of', {}).get(interface, interface)],
             'first_timestamp_utc': _iso(min(trace.writers[interface].frames)[0]),
             'last_timestamp_utc': _iso(max(trace.writers[interface].frames)[0]),
         } for interface, (name, pcap) in sorted(files.items())],

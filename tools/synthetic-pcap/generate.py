@@ -26,9 +26,11 @@ from synthpcap.scenarios import SCENARIOS  # noqa: E402
 def generate(scenario_id: str, seed: int, ues: int):
     trace, expected = SCENARIOS[scenario_id](seed, ues)
     files = {}
-    for interface, writer in sorted(trace.writers.items()):
-        pcap = writer.to_bytes()
-        errors = check.check_pcap(pcap, interface)
+    pcaps = {interface: writer.to_bytes() for interface, writer in sorted(trace.writers.items())}
+    # 0.9.0 — les fichiers d'un même plan (`plane_of`) sont contrôlés ensemble.
+    checked = check.check_files(pcaps, getattr(trace, 'plane_of', {}))
+    for interface, pcap in pcaps.items():
+        errors = checked[interface]
         if errors:
             raise SystemExit(f'{scenario_id}/{interface}: check failed:\n  ' + '\n  '.join(errors[:20]))
         files[interface] = (f'{interface}.pcap', pcap)

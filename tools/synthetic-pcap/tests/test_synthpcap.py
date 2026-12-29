@@ -12,7 +12,9 @@
 - oracle indépendant : si `tshark` est présent, les comptes de messages NGAP
   et NAS, les causes NGAP radioNetwork et les volumes N6 (paquets et octets
   IP internes, par catégorie et par sens) décodés par tshark égalent le
-  manifeste, sans paquet malformé.
+  manifeste, sans paquet malformé ;
+- 0.9.0 : banc IPsec (`IpsecEspBench`), tshark déchiffre l'ESP avec les SA
+  publiques du manifeste.
 """
 import collections
 import hashlib
@@ -88,16 +90,21 @@ class Reproducibility(unittest.TestCase):
     def test_manifest_sha256_and_packet_count_match_file(self):
         for scenario_id in SCENARIOS:
             pcaps, doc = _generated(scenario_id)
-            self.assertEqual(sorted(entry['interfaces'][0] for entry in doc['files']), sorted(pcaps))
+            # 0.9.0 — un fichier par nom (`N2-esp-gcm`), son plan dans `interfaces`.
+            name_of = lambda entry: entry['path'][:-len('.pcap')]
+            self.assertEqual(sorted(name_of(entry) for entry in doc['files']), sorted(pcaps))
             for entry in doc['files']:
-                interface = entry['interfaces'][0]
-                self.assertEqual(entry['path'], f'{interface}.pcap')
+                interface = name_of(entry)
+                self.assertEqual(entry['interfaces'], [_plane_of(doc).get(interface, interface)])
                 self.assertEqual(entry['sha256'], hashlib.sha256(pcaps[interface]).hexdigest())
                 self.assertEqual(entry['packet_count'], sum(1 for _ in iter_frames(pcaps[interface])))
             self.assertIs(doc['synthetic'], True)
-            counts = {entry['interfaces'][0]: entry['packet_count'] for entry in doc['files']}
+            counts = {name_of(entry): entry['packet_count'] for entry in doc['files']}
             expected = doc['expected']
-            self.assertEqual(sum(expected['ngap_messages'].values()), counts.get('N2', 0))
+            # 0.9.0 — le N2 du banc IPsec est sous ESP : ses messages NGAP sont
+            # les paquets déchiffrés (les autres sont IKE, ICV faux, sans SA, rejeu).
+            decrypted = expected.get('ipsec', {}).get('control', {}).get('esp_decrypted', 0)
+            self.assertEqual(sum(expected['ngap_messages'].values()), counts.get('N2', 0) + decrypted)
             # 0.8.0 — `gtpu_packets` compte aussi les G-PDU S1-U (`s1u_user_plane`,
             # depuis 0.7.8) : la garde ne lisait que N3 (échec déjà en 0.7.19).
             self.assertEqual(expected['gtpu_packets'], counts.get('N3', 0) + counts.get('S1-U', 0))
@@ -107,12 +114,18 @@ class Reproducibility(unittest.TestCase):
             self.assertEqual(sum(expected['gtpv2_messages'].values()), counts.get('S11', 0))
 
 
+def _plane_of(doc) -> dict:
+    """0.9.0 — fichier (sans `.pcap`) -> plan, pour les fichiers d'un plan découpé."""
+    return {name[:-len('.pcap')]: plane for name, plane in doc['expected'].get('ipsec', {}).get('files', {}).items()}
+
+
 class Checker(unittest.TestCase):
     def test_generated_pcaps_pass(self):
         for scenario_id in SCENARIOS:
-            pcaps, _ = _generated(scenario_id)
-            for interface, pcap in pcaps.items():
-                self.assertEqual(check.check_pcap(pcap, interface), [], (scenario_id, interface))
+            pcaps, doc = _generated(scenario_id)
+            # 0.9.0 — les fichiers d'un même plan sont contrôlés ensemble.
+            for interface, errors in check.check_files(pcaps, _plane_of(doc)).items():
+                self.assertEqual(errors, [], (scenario_id, interface))
 
     def test_outer_ip_outside_rfc5737_fails(self):
         mutated = _replace_frame_ip(_n2('5g-service-request'), 3, bytes([240, 0, 0, 1]))
@@ -1036,13 +1049,33 @@ class TsharkOracle(unittest.TestCase):
         # 0.7.0 — NAS EPS lu en clair : sans cette préférence, tshark attend un ESM
         # autonome protégé et lit le quartet EBI d'un ESM en clair comme un en-tête
         # de sécurité (TS 24.301 §9.3.1 : c'est l'EBI ; `decoder-nas` le lit ainsi).
-        cmd = ['tshark', '-o', 'nas-eps.dissect_plain:TRUE', '-r', path, '-T', 'fields']
+        cmd = ['tshark', '-o', 'nas-eps.dissect_plain:TRUE'] + self._esp_prefs() + ['-r', path, '-T', 'fields']
         for field in fields:
             cmd += ['-e', field]
         if display_filter:
             cmd += ['-Y', display_filter]
-        out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+        out = subprocess.run(cmd, check=True, capture_output=True, text=True, env=self._esp_env()).stdout
         return [line.split('\t') for line in out.splitlines()]
+
+    # 0.9.0 — banc IPsec : tshark déchiffre l'ESP avec les SA publiques du
+    # manifeste (table `esp_sa` dans un profil temporaire), ICV vérifié.
+    _esp_config = None
+
+    def _esp_prefs(self):
+        return ['-o', 'esp.enable_encryption_decode:TRUE', '-o', 'esp.enable_authentication_check:TRUE'] \
+            if self._esp_config else []
+
+    def _esp_env(self):
+        return dict(os.environ, XDG_CONFIG_HOME=self._esp_config) if self._esp_config else None
+
+    def _use_esp_sas(self, tmp, doc):
+        self._esp_config = None
+        sas = doc['expected'].get('ipsec', {}).get('sas')
+        if sas:
+            self._esp_config = os.path.join(tmp, 'xdg')
+            os.makedirs(os.path.join(self._esp_config, 'wireshark'), exist_ok=True)
+            with open(os.path.join(self._esp_config, 'wireshark', 'esp_sa'), 'w') as handle:
+                handle.write(esp_sa_table(sas))
 
     def test_tshark_reads_rtp_flows_as_the_manifest_says(self):
         """0.7.5 — tshark lit chaque flux RTP de `ims-rtp-impaired` (via le SDP) :
@@ -1090,6 +1123,8 @@ class TsharkOracle(unittest.TestCase):
                 # des scénarios suivants (le KeyError S1-U masquait tout depuis 0.7.8).
                 with self.subTest(scenario=scenario_id):
                     pcaps, doc = _generated(scenario_id)
+                    self._use_esp_sas(tmp, doc)
+                    planes = _plane_of(doc)
                     ngap, nas, causes, n6 = collections.Counter(), collections.Counter(), collections.Counter(), {}
                     sip, s1ap, gtpv2 = collections.Counter(), collections.Counter(), collections.Counter()
                     release_carriers = collections.Counter()
@@ -1114,7 +1149,7 @@ class TsharkOracle(unittest.TestCase):
                                  'SBI': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp',
                                  # 0.8.1 (r290, A) — X2 et Xn manquaient : KeyError caché.
                                  'X2': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp || xnap',
-                                 'Xn': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp || x2ap'}[interface]
+                                 'Xn': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp || x2ap'}[planes.get(interface, interface)]
                         self.assertEqual(self._fields(path, 'frame.number', display_filter=other), [], where)
                         ngap.update(row[0].split(',')[0]
                                     for row in self._fields(path, '_ws.col.Info', display_filter='ngap'))
@@ -1161,6 +1196,11 @@ class TsharkOracle(unittest.TestCase):
                         for method, status in self._fields(path, 'sip.Method', 'sip.Status-Code', display_filter='sip'):
                             sip[method or status] += 1
                         by_transport = 'classification' in doc['expected']
+                        # 0.9.0 — `N3-esp` est la copie sous ESP du N3 (pour la sonde
+                        # ADDITIONAL, qui ne déchiffre pas) : tshark la déchiffre, ses
+                        # volumes doubleraient ceux du N3. `IpsecEspBench` la contrôle.
+                        if planes.get(interface, interface) != interface:
+                            continue
                         for category, values in self._n6_from_tshark(path, by_transport).items():
                             entry = n6.setdefault(category, collections.Counter())
                             entry.update(values)
@@ -1187,13 +1227,15 @@ class TsharkOracle(unittest.TestCase):
                         self.assertEqual(self._tcp_from_tshark(tmp, scenario_id, pcaps), doc['expected']['tcp']['tshark'],
                                          scenario_id)
         finally:
+            self._esp_config = None
             shutil.rmtree(tmp)
 
     def _malformed(self, path):
         """0.8.1 (r290, B1) — trames malformées ou en erreur, rangées par conteneur nommé."""
-        cmd = ['tshark', '-o', 'nas-eps.dissect_plain:TRUE', '-r', path, '-V',
+        cmd = ['tshark', '-o', 'nas-eps.dissect_plain:TRUE'] + self._esp_prefs() + ['-r', path, '-V',
                '-Y', '_ws.malformed || _ws.expert.severity >= error']
-        return placeholder_breaks(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout)
+        return placeholder_breaks(subprocess.run(cmd, check=True, capture_output=True, text=True,
+                                                 env=self._esp_env()).stdout)
 
     def test_placeholder_breaks_at_the_default_generation(self):
         """0.8.1 (r290, B1) — mêmes conteneurs, compte fixé, à la génération par défaut
@@ -1392,6 +1434,128 @@ class NasCipheredBench(unittest.TestCase):
         self.assertTrue(any('long-term' in e for e in errors), errors)
         errors = check.check_pcap(sbi_pcap(b'{"x":"http://10.1.2.3:7777"}'), 'SBI')
         self.assertTrue(any('RFC 5737' in e for e in errors), errors)
+
+def esp_sa_table(sas) -> str:
+    """0.9.0 — la table `esp_sa` de tshark pour les SA du manifeste."""
+    enc = {'aes-gcm-128': 'AES-GCM with 16 octet ICV [RFC4106]', 'aes-gcm-256': 'AES-GCM with 16 octet ICV [RFC4106]',
+           'aes-cbc-128': 'AES-CBC [RFC3602]'}
+    auth = {'hmac-sha1-96': 'HMAC-SHA-1-96 [RFC2404]', 'hmac-sha256-128': 'HMAC-SHA-256-128 [RFC4868]'}
+    return ''.join('"IPv4","*","%s","0x%08x","%s","0x%s","%s","%s"\n' % (
+        sa['dst'], sa['spi'], enc[sa['enc']], sa['enc_key'], auth.get(sa.get('auth'), 'NULL'),
+        '0x' + sa['auth_key'] if sa.get('auth') else '') for sa in sas)
+
+
+class IpsecEspBench(unittest.TestCase):
+    """0.9.0 — `ipsec-esp-bench` (cœur OIRAN-POLARIS #17 r294 §4) : vecteurs
+    publics seulement, ESP vérifiable par le contrôle et par tshark."""
+
+    # Les vecteurs publics, recopiés de leur source (RFC 3602 §4 cas 1 et 2 ;
+    # [GCM] cas 3 ; draft-mcgrew-gcm-test-01 paquets 3 et 1 ; RFC 2202 cas 1 ;
+    # RFC 4868 AUTH256-1).
+    PUBLIC = {
+        0x1001: ('feffe9928665731c6d6a8f9467308308cafebabe', None),
+        0x1002: ('abbccddef00112233445566778899aababbccddef00112233445566778899aab11223344', None),
+        0x1003: ('06a9214036b8a15b512e03d534120006', '0b' * 20),
+        0x1004: ('c286696d887c9aa0611bbb3e2025a45a', '0b' * 32),
+        0x1005: ('4c80cdefbb5d10da906ac73c3613a634' '2e443b68', None),
+        0x1006: ('4c80cdefbb5d10da906ac73c3613a634' '2e443b68', None),
+    }
+
+    def test_keys_are_the_public_vectors_and_the_lines_are_the_analyzer_format(self):
+        _, doc = _generated('ipsec-esp-bench')
+        sas = doc['expected']['ipsec']['sas']
+        self.assertEqual({sa['spi']: (sa['enc_key'], sa.get('auth_key')) for sa in sas}, self.PUBLIC)
+        line = sas[2]['line']
+        self.assertEqual(line, 'spi=0x00001003 dst=192.0.2.10 mode=tunnel enc=aes-cbc-128 '
+                               'enc_key=06a9214036b8a15b512e03d534120006 auth=hmac-sha1-96 auth_key=' + '0b' * 20)
+        self.assertTrue(doc['identities']['ipsec'].startswith('bench: ESP tunnel (RFC 4303)'))
+
+    def test_counts_follow_the_written_packets(self):
+        pcaps, doc = _generated('ipsec-esp-bench')
+        ipsec = doc['expected']['ipsec']
+        self.assertEqual(set(pcaps), {'N2-esp-gcm', 'N2-esp-cbc', 'N3', 'N3-esp', 'N4', 'N6', 'SBI'})
+        frames = lambda name: [frame for _, frame in iter_frames(pcaps[name])]
+        n2 = frames('N2-esp-gcm') + frames('N2-esp-cbc')
+        esp = [frame[34:] for frame in n2 if frame[23] == 50]
+        control = ipsec['control']
+        self.assertEqual(len(esp), control['esp_seen'])
+        self.assertEqual(sum(1 for frame in n2 if frame[23] == 17), control['ike_seen'])
+        self.assertEqual(sum(1 for body in esp if body[:4] == struct.pack('!I', ipsec['no_sa_spi'])), control['esp_no_sa'])
+        heads = [body[:8] for body in esp if body[:4] != struct.pack('!I', ipsec['no_sa_spi'])]
+        self.assertEqual(len(heads) - len(set(heads)), control['esp_replay_dropped'])
+        self.assertEqual(control['esp_decrypted'], sum(doc['expected']['ngap_messages'].values()))
+        self.assertEqual(control['esp_seen'], control['esp_decrypted'] + control['esp_auth_failed']
+                         + control['esp_no_sa'] + control['esp_replay_dropped'])
+        self.assertEqual(ipsec['additional']['esp_seen'], len(frames('N3-esp')))
+        self.assertEqual(len(frames('N3-esp')), len(frames('N3')))
+
+    def test_checker_refuses_an_undeclared_corruption_an_unknown_spi_and_a_filler_change(self):
+        pcaps, doc = _generated('ipsec-esp-bench')
+        planes = _plane_of(doc)
+        def mutated(name, predicate, change):
+            data = bytearray(pcaps[name])
+            off = 24
+            for _, frame in iter_frames(pcaps[name]):
+                if predicate(frame):
+                    change(data, off + 16)
+                    return dict(pcaps, **{name: bytes(data)})
+                off += 16 + len(frame)
+            raise AssertionError('no frame')
+        esp_of = lambda spi: lambda frame: frame[23] == 50 and frame[34:38] == struct.pack('!I', spi)
+        def flip(at):
+            def change(data, start):
+                data[start + 34 + at] ^= 0x01
+            return change
+        def errors(files):
+            return [e for found in check.check_files(files, planes).values() for e in found]
+        self.assertEqual(errors(pcaps), [])
+        # Un octet du chiffré (et non le dernier de l'ICV) : ICV faux non déclaré.
+        found = errors(mutated('N2-esp-cbc', esp_of(0x1003), flip(30)))
+        self.assertTrue(any('not the bench corruption' in e for e in found), found)
+        found = errors(mutated('N2-esp-gcm', esp_of(0x1001), flip(3)))
+        self.assertTrue(any('has no bench SA' in e for e in found), found)
+        found = errors(mutated('N2-esp-gcm', esp_of(0xDEAD), flip(12)))
+        self.assertTrue(any('more than the bench filler' in e for e in found), found)
+        found = errors(mutated('N2-esp-gcm', lambda frame: frame[23] == 17, flip(8 + 18)))
+        self.assertTrue(any('IKE other than' in e for e in found), found)
+
+    def test_tshark_opens_every_esp_packet_with_the_public_sas(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            pcaps, doc = _generated('ipsec-esp-bench')
+            ipsec = doc['expected']['ipsec']
+            oracle = TsharkOracle()
+            oracle._use_esp_sas(tmp, doc)
+            good = bad = ike = no_sa = 0
+            ngap = collections.Counter()
+            seen = collections.Counter()
+            for name in ('N2-esp-gcm', 'N2-esp-cbc'):
+                path = os.path.join(tmp, f'{name}.pcap')
+                with open(path, 'wb') as handle:
+                    handle.write(pcaps[name])
+                for spi, seq, icv_good, icv_bad, isakmp in oracle._fields(
+                        path, 'esp.spi', 'esp.sequence', 'esp.icv_good', 'esp.icv_bad', 'isakmp.ispi'):
+                    ike += bool(isakmp)
+                    no_sa += spi == f'0x{ipsec["no_sa_spi"]:08x}'
+                    good += icv_good == '1'
+                    bad += icv_bad == '1'
+                    if icv_good == '1':
+                        seen[(spi, seq)] += 1
+                ngap.update(row[0].split(',')[0] for row in oracle._fields(path, '_ws.col.Info', display_filter='ngap && esp.icv_good == 1'))
+            control = ipsec['control']
+            self.assertEqual((ike, no_sa, bad), (control['ike_seen'], control['esp_no_sa'], control['esp_auth_failed']))
+            self.assertEqual(sum(count - 1 for count in seen.values()), control['esp_replay_dropped'])
+            self.assertEqual(good - control['esp_replay_dropped'], control['esp_decrypted'])
+            self.assertEqual(dict(ngap), doc['expected']['ngap_messages'])
+            path = os.path.join(tmp, 'N3-esp.pcap')
+            with open(path, 'wb') as handle:
+                handle.write(pcaps['N3-esp'])
+            rows = oracle._fields(path, 'esp.icv_good', 'gtp.teid')
+            self.assertEqual(len(rows), ipsec['additional']['esp_seen'])
+            self.assertTrue(all(icv == '1' and teid for icv, teid in rows), rows)
+        finally:
+            shutil.rmtree(tmp)
+
 
 if __name__ == '__main__':
     unittest.main()

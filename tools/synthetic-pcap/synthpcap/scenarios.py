@@ -871,3 +871,9 @@ SCENARIOS['5g-handover-xnap'] = handover_xnap
 from .nas_bench import nas_ciphered_bench  # noqa: E402
 
 SCENARIOS['5g-nas-ciphered-bench'] = nas_ciphered_bench
+
+# 0.9.0 — preuve du déchiffrement ESP sur banc : N2 sous ESP (GCM, CBC +
+# HMAC), vecteurs publics seulement (module `ipsec_bench`, cœur #17 r294).
+from .ipsec_bench import ipsec_esp_bench  # noqa: E402
+
+SCENARIOS['ipsec-esp-bench'] = ipsec_esp_bench

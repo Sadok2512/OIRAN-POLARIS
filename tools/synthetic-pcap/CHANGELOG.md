@@ -1,5 +1,21 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.9.0 — `ipsec-esp-bench` : la preuve du déchiffrement ESP sur banc, avec les seuls vecteurs publics (cœur OIRAN-POLARIS #17 r294 ; Analyzer 2.68.0)
+
+- **Scénario `ipsec-esp-bench`** (module `synthpcap/ipsec_bench.py`) : le banc NAS de la 0.8.0, dont le N2 passe sous ESP en mode tunnel (RFC 4303), une SA par sens.
+  - `N2-esp-gcm.pcap` : la première moitié des messages NGAP, AES-GCM-128 vers l'AMF, AES-GCM-256 vers le gNB (RFC 4106, ICV de 16 octets). Deux messages IKE (en-tête IKE_SA_INIT seul, UDP 500) au début.
+  - `N2-esp-cbc.pcap` : la seconde moitié, AES-CBC-128 avec HMAC-SHA1-96 vers l'AMF et HMAC-SHA-256-128 vers le gNB (RFC 3602, 2404, 4868). Un rejeu exact d'un paquet à la fin.
+  - Dans chacun : deux paquets à ICV faux (un par sens), au contenu intègre et au numéro de séquence neuf, et un paquet d'un SPI sans SA (`0x0000dead`, bourrage déterministe).
+  - `N3-esp.pcap` : le GTP-U du N3 sous ESP (AES-GCM-128), pour la sonde ADDITIONAL.
+  - `N3`, `N4`, `N6`, `SBI` : en clair, octet pour octet ceux de `5g-nas-ciphered-bench` (graine 1, 1 UE).
+- **Clés : vecteurs publics seulement.** AES-GCM-128 : cas 3 de [GCM], auquel renvoie le §9 de la RFC 4106. AES-GCM-256 et la clé du N3 : paquets 3 et 1 de draft-mcgrew-gcm-test-01 (la clé du N3 n'est pas nulle : l'Analyzer peut la chercher sur son disque). AES-CBC : cas 1 et 2 de la RFC 3602 §4. HMAC-SHA1-96 : cas 1 de la RFC 2202, à laquelle renvoie la RFC 2404 (qui n'a pas de vecteurs propres). HMAC-SHA-256-128 : AUTH256-1 de la RFC 4868. Les IV dérivent du numéro de séquence.
+- **Manifeste** : `expected.ipsec.control` (esp_seen 20, esp_decrypted 13, esp_auth_failed 4, esp_no_sa 2, esp_replay_dropped 1, ike_seen 2 à la graine 1, 1 UE), `expected.ipsec.additional` (tout l'ESP sans SA), `expected.ipsec.sas` (les SA et leur ligne au format de l'Analyzer), `expected.ipsec.files` (le plan de chaque fichier ESP), `identities.ipsec`.
+- **`check.py`** : un paquet ESP est déchiffré avec les SA du banc, et son paquet intérieur passe les mêmes contrôles qu'un paquet en clair. Un ICV faux n'est admis que s'il est la corruption déclarée (dernier octet inversé). Un SPI sans SA n'est admis que s'il est celui du banc et ne porte que son bourrage. L'IKE n'est admis que sous la forme de l'en-tête du banc. `check_files` contrôle ensemble les fichiers d'un même plan, dans l'ordre de leur première trame : le N2 coupé en deux garde ses SUCI. `generate.py` s'en sert.
+- **Oracle tshark** : pour ce scénario, tshark déchiffre l'ESP avec les mêmes SA (table `esp_sa` dans un profil temporaire), ICV vérifié. L'isolement par interface lit le plan des fichiers ESP. Les volumes N6 ne lisent pas `N3-esp`, copie sous ESP du N3, que `IpsecEspBench` contrôle à part.
+- **Schéma** : `scenario_id` admet le préfixe `ipsec`. Dans `files[]`, `interfaces` porte le plan du fichier (`N2` pour `N2-esp-gcm.pcap`) ; `test_manifest_sha256_and_packet_count_match_file` lit le fichier par son nom.
+- **Gardes** : `IpsecEspBench` (4 tests : clés égales aux vecteurs publics recopiés et ligne au format de l'Analyzer ; comptes égaux aux paquets écrits ; corruption non déclarée, SPI inconnu, bourrage changé et IKE altéré refusés par le contrôle ; tshark ouvre chaque paquet, compte les ICV faux, les SPI sans SA, l'IKE et le rejeu, et retrouve tous les messages NGAP du manifeste). `test_manifest_sha256_and_packet_count_match_file` compte les NGAP déchiffrés du N2 sous ESP.
+- **Aucun pcap existant ne change** : les autres scénarios sont identiques, seul `generator_version` passe à 0.9.0.
+
 ## 0.8.1 — oracle tshark réaligné sur les 6 scénarios antérieurs, contenu généré inchangé (cœur OIRAN-POLARIS #17 r289, arbitrage r290 V1)
 
 - **Oracle périmé, corrigé (A)** : la table d'isolement par interface reçoit `X2` et `Xn` (KeyError caché derrière l'échec précédent) ; l'oracle lit aussi les causes NGAP `misc` et `protocol` (`ngap.misc`, `ngap.protocol`, noms tirés de pycrate).

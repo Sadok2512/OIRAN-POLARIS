@@ -9,7 +9,7 @@
     "schema_version": {"const": "1.0.0"},
     "synthetic": {"const": true},
     "dataset_prefix": {"const": "SYNTH-"},
-    "scenario_id": {"type": "string", "pattern": "^(5g|4g|ims|n6|mix)-[a-z0-9-]+$"},
+    "scenario_id": {"type": "string", "pattern": "^(5g|4g|ims|n6|mix|ipsec)-[a-z0-9-]+$"},
     "seed": {"type": "integer"},
     "generator_version": {"type": "string"},
     "technology": {"enum": ["5G_SA", "LTE", "IMS", "N6", "MIX"]},
