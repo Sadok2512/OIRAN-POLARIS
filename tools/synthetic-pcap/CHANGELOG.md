@@ -1,5 +1,23 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.8.0 — `5g-nas-ciphered-bench` : la preuve NAS et de bout en bout sur banc, avec les seuls jeux de test publics de 3GPP (cœur OIRAN-POLARIS #16 r286 ; Analyzer 2.67.70-n)
+
+- **Clés : jeu de test 1 de TS 35.208 seulement** (module `synthpcap/aka5g.py`). Milenage (TS 35.206) vérifié sur les 8 sorties publiées du jeu ; dérivations 5G de TS 33.501 annexe A (K_AUSF, RES*, HXRES*, K_SEAF, K_AMF, K_NASenc, K_NASint) ; 128-NEA2 et 128-NIA2 vérifiés sur les vecteurs de TS 33.401 annexe C. Aucune clé du lab, aucune clé tirée au hasard ; rien n'est lu d'un fichier de clés.
+- **SBI** (module `synthpcap/http2.py`) : HTTP/2 clair (h2c, TCP 7777), poignée de main TCP avec sommes de contrôle, préface, SETTINGS, HEADERS (HPACK littéral sans indexation ni Huffman) et DATA.
+- **Scénario `5g-nas-ciphered-bench`** (module `synthpcap/nas_bench.py`), par UE :
+  - N2 : Registration Request (SUCI au schéma nul), Authentication Request et Response (5G-AKA), Security Mode Command (en-tête 3), Security Mode Complete (en-tête 4), puis Registration Accept, Registration Complete et la session PDU chiffrés en NEA2 (en-tête 2), MAC NIA2 juste ;
+  - SBI : Nausf_UEAuthentication, création (201, `5gAuthData`), puis confirmation 5G-AKA (200, `supi` et `kseaf`), comme sur le réseau réel ;
+  - N4 : PFCP Session Establishment ; N3 et N6 : échos ICMP.
+  - Manifeste : `expected.nas_security` (5 NAS chiffrés par UE, `expected_nas_deciphered`, `expected_nas_ciphered_no_key` = 0), `sbi_messages`, `identities.nas_security`.
+- **`nas5g.py`** : Authentication Request et Response, Security Mode Command et Complete.
+- **`check.py`** : un NAS 5GMM protégé n'est admis que s'il est vérifiable sur place (clés du jeu de test 1 pour un SUCI 001/01 vu plus tôt dans le fichier, MAC NIA2 juste, contenu déchiffré contrôlé comme un NAS en clair). Le SBI est lu : trames entières, HPACK du générateur, SUPI sous 00101, aucune clé longue terme ni intermédiaire (K, OP, OPc, CK, IK, K_AUSF, XRES), adresses RFC 5737. Schéma : interface `SBI`.
+- **Règle de fiction changée pour ce seul scénario** (r286) : NAS protégé et K_SEAF présents, dérivés du jeu de test public. Les autres scénarios restent en clair.
+- **Gardes** : `NasCipheredBench` (6 tests : jeu 1 de TS 35.208, vecteurs KDF/NEA2/NIA2, reproductibilité et contrôle, K_SEAF dans le SBI sans clé longue terme, MAC altéré ou abonné inconnu refusés, fiction SBI). L'oracle tshark lit le SBI et compte les NAS lisibles en clair du banc.
+- **Gardes réparées, en échec déjà en 0.7.19** : `test_manifest_sha256_and_packet_count_match_file` ignorait les G-PDU S1-U dans `gtpu_packets` ; `test_tshark_counts_equal_manifest` n'avait pas d'entrée `S1-U` (KeyError).
+- **Oracle tshark par scénario** (`subTest`) : un échec n'arrête plus le contrôle des scénarios suivants. Le `KeyError` S1-U l'arrêtait depuis 0.7.8. Le sens montant S1-U (vers le SGW-U) est reconnu.
+- **Écart ouvert, `TSHARK_ORACLE_STALE`** : l'oracle, enfin parcouru jusqu'au bout, échoue sur 6 scénarios antérieurs jamais contrôlés jusqu'ici : `5g-node-messages` (cause NGAP `misc` non lue), `5g-errors-quality` (comptes NAS), `4g-handover-x2ap`, `4g-endc-sgnb`, `4g-endc-sgnb-teid-ambiguous` et `5g-handover-xnap` (trames signalées par tshark). `5g-nas-ciphered-bench` y passe. Non corrigé dans ce lot.
+- **Aucun pcap existant ne change.**
+
 ## 0.7.19 — `5g-handover-xnap` : handover Xn vu sur Xn-C et par l'AMF (lot Xn-1 de l'Analyzer 2.67.19 ; cœur OIRAN-POLARIS #14 7637524716)
 
 - `synthpcap/ngap.py` : `path_switch_request` (code 25, IE 100 `SourceAMF-UE-NGAP-ID`) et `path_switch_request_acknowledge`.

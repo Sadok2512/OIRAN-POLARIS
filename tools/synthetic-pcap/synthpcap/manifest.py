@@ -6,7 +6,7 @@ import hashlib
 
 from .scenarios import BASE_EPOCH_US
 
-GENERATOR_VERSION = '0.7.19'
+GENERATOR_VERSION = '0.8.0'
 SCHEMA_ID = 'urn:oiran:synthetic-scenario-manifest:1.0.0'
 
 
@@ -50,7 +50,8 @@ def build(scenario_id: str, seed: int, files: dict, trace, expected: dict) -> di
                        else 'LTE' if trace.interfaces <= {'S1-MME', 'S11', 'S1-U'} else '5G_SA'),
         'identities': {'plmn': '001/01', 'imsi_prefix': '00101', 'ip_ranges': [
             '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24'], 'imei_present': False,
-            'nas_security': 'none (security header 0, null integrity)'},
+            # 0.8.0 — le banc NAS (`5g-nas-ciphered-bench`) dit sa protection.
+            'nas_security': getattr(trace, 'nas_security', 'none (security header 0, null integrity)')},
         'files': [{
             'path': name,
             'sha256': hashlib.sha256(pcap).hexdigest(),
@@ -72,7 +73,7 @@ def build(scenario_id: str, seed: int, files: dict, trace, expected: dict) -> di
             's1ap_messages': dict(sorted(trace.s1ap.items())),
             'gtpv2_messages': dict(sorted(trace.gtpv2.items())),
             'pfcp_messages': dict(sorted(trace.pfcp.items())),
-        }),
+        }, **({'sbi_messages': dict(sorted(trace.sbi.items()))} if getattr(trace, 'sbi', None) else {})),
         'kpi': kpi,
         'base_epoch_utc': _iso(BASE_EPOCH_US),
     }

@@ -7,9 +7,21 @@
 - une trame n'est pas d'un type que le contrôle sait lire entièrement
   (pas de trame non vérifiée) : NGAP indécodable, G-PDU dont le paquet
   interne n'est pas en IPv4, en-tête GTP-U ou extension malformés.
+
+0.8.0 (cœur OIRAN-POLARIS #16 r286) — un NAS 5GMM protégé (en-têtes 1 à 4)
+n'est admis que s'il est vérifiable ici même : ses clés se dérivent du jeu de
+test 1 de TS 35.208 et d'un SUCI 001/01 vu plus tôt dans le même fichier, son
+MAC 128-NIA2 est juste, et son contenu, déchiffré en 128-NEA2, passe les
+mêmes contrôles qu'un NAS en clair. Le SBI (HTTP/2 clair, TCP 7777) est lu :
+trames entières, HPACK du générateur, JSON dont le SUPI est sous 00101,
+aucune clé longue terme (K, OP, OPc), aucune adresse hors RFC 5737.
 """
+import json
 import re
 import struct
+
+from . import aka5g
+from . import http2
 
 from pycrate_asn1dir import NGAP, S1AP, X2AP, XnAP
 
@@ -57,6 +69,30 @@ def _walk(value, path=()):
             yield from _walk(item, path)
 
 
+# 0.8.0 — SUCI (IMSI 00101…) vus dans le fichier en cours de contrôle : les
+# seuls abonnés dont un NAS protégé peut être vérifié.
+_SEEN_IMSIS = []
+
+
+def _unprotect_bench_nas(nas: bytes):
+    """Le NAS en clair d'un NAS protégé du banc, ou None s'il n'est vérifiable
+    avec aucune clé du jeu de test 1 pour les SUCI vus (MAC 128-NIA2 faux)."""
+    if len(nas) < 8:
+        return None
+    header, mac, sequenced = nas[1] & 0x0F, nas[2:6], nas[6:]
+    count = sequenced[0]
+    for imsi in _SEEN_IMSIS:
+        vector = aka5g.authentication_vector(imsi)
+        for direction in (0, 1):
+            if aka5g.nia2(vector['k_nas_int'], count, aka5g.NAS_BEARER, direction, sequenced) != mac:
+                continue
+            body = sequenced[1:]
+            if header in (2, 4):
+                body = aka5g.nea2(vector['k_nas_enc'], count, aka5g.NAS_BEARER, direction, body)
+            return body
+    return None
+
+
 def _check_nas(nas: bytes, where: str, errors: list):
     """Identités et adresse UE dans un NAS 5GS en clair."""
     if len(nas) < 3:
@@ -64,7 +100,14 @@ def _check_nas(nas: bytes, where: str, errors: list):
         return
     epd, sec = nas[0], nas[1] & 0x0F
     if epd == 0x7E and sec != 0:
-        errors.append(f'{where}: protected NAS (security header {sec}) is not allowed')
+        plain = _unprotect_bench_nas(nas) if sec in (1, 2, 3, 4) else None
+        if plain is None:
+            errors.append(f'{where}: protected NAS (security header {sec}) is not allowed')
+            return
+        if plain[:2] != b'\x7e\x00':
+            errors.append(f'{where}: protected NAS does not hold a plain 5GMM message')
+            return
+        _check_nas(plain, where + '/protected', errors)
         return
     if epd == 0x7E:
         mt = nas[2]
@@ -75,6 +118,8 @@ def _check_nas(nas: bytes, where: str, errors: list):
             _check_nas(nas[6:6 + length], where + '/5GSM', errors)
         elif mt in (0x42, 0x43, 0x44, 0x4C, 0x4E, 0x46, 0x47, 0x48):
             pass  # GUTI / S-TMSI / cause / vide : aucune identité permanente
+        elif mt in (0x56, 0x57, 0x5D, 0x5E):
+            pass  # 0.8.0 — 5G-AKA et Security Mode : RAND, AUTN, RES*, algorithmes, aucune identité
         elif mt == 0x45:  # Deregistration Request (UE originating) : 5GS mobile identity
             _check_identity(nas[6:6 + struct.unpack_from('!H', nas, 4)[0]], where, errors)
         else:
@@ -100,6 +145,10 @@ def _check_identity(ident: bytes, where: str, errors: list):
             errors.append(f'{where}: SUCI outside test PLMN 001/01 (IMSI prefix 00101)')
         elif ident[6] & 0x0F != 0:
             errors.append(f'{where}: SUCI protection scheme is not null')
+        else:
+            imsi = '00101' + _bcd_digits(ident[8:])
+            if imsi not in _SEEN_IMSIS:
+                _SEEN_IMSIS.append(imsi)
     elif kind not in (0, 2, 4):
         errors.append(f'{where}: identity type {kind} not covered by the checker')
 
@@ -452,8 +501,62 @@ def _check_rtp(payload: bytes, where: str, errors: list):
         errors.append(f'{where}: RTP payload type {payload[1] & 0x7F} not announced by the SDP')
 
 
+_SBI_FORBIDDEN_FIELDS = {'k', 'op', 'opc', 'ki', 'xres', 'xresstar', 'ck', 'ik', 'kausf'}
+
+
+def _check_sbi_text(text: str, where: str, errors: list):
+    for match in _DIGITS_14.finditer(text.encode()):
+        if not match.group().startswith(b'00101'):
+            errors.append(f'{where}: SBI identity outside IMSI prefix 00101')
+    for match in _IPV4_TEXT.finditer(text.encode()):
+        if not is_documentation_ip(match.group().decode()):
+            errors.append(f'{where}: SBI address outside RFC 5737')
+
+
+def _check_sbi_json(value, where: str, errors: list):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key.lower() in _SBI_FORBIDDEN_FIELDS:
+                errors.append(f'{where}: SBI field {key} (long-term or intermediate key) is forbidden')
+            if key == 'supi' and not (isinstance(item, str) and re.fullmatch(r'imsi-00101\d{10}', item)):
+                errors.append(f'{where}: SBI SUPI outside IMSI prefix 00101')
+            _check_sbi_json(item, where, errors)
+    elif isinstance(value, list):
+        for item in value:
+            _check_sbi_json(item, where, errors)
+    elif isinstance(value, str):
+        _check_sbi_text(value, where, errors)
+
+
+def _check_sbi(payload: bytes, where: str, errors: list):
+    """0.8.0 — un segment TCP du SBI : trames HTTP/2 entières, HPACK du
+    générateur, corps JSON contrôlés."""
+    try:
+        frames = list(http2.iter_frames(payload))
+    except ValueError as exc:
+        errors.append(f'{where}: SBI {exc}')
+        return
+    for kind, _flags, _stream, body in frames:
+        if kind == http2.FRAME_HEADERS:
+            try:
+                headers = http2.hpack_decode_literal(body)
+            except (ValueError, IndexError, UnicodeDecodeError) as exc:
+                errors.append(f'{where}: SBI HPACK not readable ({exc})')
+                continue
+            for _name, value in headers:
+                _check_sbi_text(value, where, errors)
+        elif kind == http2.FRAME_DATA:
+            try:
+                _check_sbi_json(json.loads(body), where, errors)
+            except ValueError:
+                errors.append(f'{where}: SBI body is not JSON')
+        elif kind != http2.FRAME_SETTINGS:
+            errors.append(f'{where}: HTTP/2 frame type {kind} not covered')
+
+
 def check_pcap(data: bytes, interface: str = None) -> list:
     errors = []
+    _SEEN_IMSIS.clear()
     for index, frame in iter_frames(data):
         where = f'frame {index}'
         if len(frame) < 34 or frame[12:14] != b'\x08\x00':
@@ -488,6 +591,14 @@ def check_pcap(data: bytes, interface: str = None) -> list:
                 else:
                     errors.append(f'{where}: SCTP PPID {ppid} not covered')
                 off += clen + ((-clen) % 4)
+        elif proto == 6:
+            sport, dport = struct.unpack_from('!HH', body, 0)
+            if http2.TCP_PORT_SBI not in (sport, dport):
+                errors.append(f'{where}: TCP port {dport} not covered')
+                continue
+            offset = (body[12] >> 4) * 4
+            if len(body) > offset:
+                _check_sbi(body[offset:], where, errors)
         elif proto == 17:
             _sport, dport = struct.unpack_from('!HH', body, 0)
             if dport == UDP_PORT_GTPU:

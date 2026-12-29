@@ -98,7 +98,9 @@ class Reproducibility(unittest.TestCase):
             counts = {entry['interfaces'][0]: entry['packet_count'] for entry in doc['files']}
             expected = doc['expected']
             self.assertEqual(sum(expected['ngap_messages'].values()), counts.get('N2', 0))
-            self.assertEqual(expected['gtpu_packets'], counts.get('N3', 0))
+            # 0.8.0 — `gtpu_packets` compte aussi les G-PDU S1-U (`s1u_user_plane`,
+            # depuis 0.7.8) : la garde ne lisait que N3 (échec déjà en 0.7.19).
+            self.assertEqual(expected['gtpu_packets'], counts.get('N3', 0) + counts.get('S1-U', 0))
             # 0.7.5 — IMS porte le SIP et, pour `ims-rtp-impaired`, le média RTP.
             self.assertEqual(sum(expected['sip_messages'].values()) + expected.get('rtp_packets', 0), counts.get('IMS', 0))
             self.assertEqual(sum(expected['s1ap_messages'].values()), counts.get('S1-MME', 0))
@@ -658,7 +660,10 @@ NAS_MM_NAMES = {0x41: 'Registration Request', 0x42: 'Registration Accept', 0x43:
                 0x44: 'Registration Reject', 0x45: 'Deregistration Request', 0x46: 'Deregistration Accept',
                 0x47: 'Deregistration Request', 0x48: 'Deregistration Accept',
                 0x4C: 'Service Request', 0x4E: 'Service Accept', 0x67: 'UL NAS Transport',
-                0x68: 'DL NAS Transport'}
+                0x68: 'DL NAS Transport',
+                # 0.8.0 — 5G-AKA et Security Mode du banc NAS.
+                0x56: 'Authentication Request', 0x57: 'Authentication Response',
+                0x5D: 'Security Mode Command', 0x5E: 'Security Mode Complete'}
 NAS_SM_NAMES = {0xC1: 'PDU Session Establishment Request', 0xC2: 'PDU Session Establishment Accept',
                 0xC3: 'PDU Session Establishment Reject', 0xD3: 'PDU Session Release Command',
                 0xD4: 'PDU Session Release Complete'}
@@ -942,75 +947,90 @@ class TsharkOracle(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         try:
             for scenario_id in SCENARIOS:
-                pcaps, doc = _generated(scenario_id)
-                ngap, nas, causes, n6 = collections.Counter(), collections.Counter(), collections.Counter(), {}
-                sip, s1ap, gtpv2 = collections.Counter(), collections.Counter(), collections.Counter()
-                for interface, pcap in pcaps.items():
-                    path = os.path.join(tmp, f'{scenario_id}-{interface}.pcap')
-                    with open(path, 'wb') as handle:
-                        handle.write(pcap)
-                    where = (scenario_id, interface)
-                    bad = self._fields(path, 'frame.number',
-                                       display_filter='_ws.malformed || _ws.expert.severity >= error')
-                    self.assertEqual(bad, [], where)
-                    # Un fichier = une interface : ni GTP-U dans N2, ni NGAP dans N3.
-                    other = {'N2': 'gtp || sip || s1ap || gtpv2 || pfcp', 'N3': 'ngap || sip || s1ap || gtpv2 || pfcp',
-                             'IMS': 'ngap || gtp || s1ap || gtpv2 || pfcp', 'S1-MME': 'ngap || gtp || sip || gtpv2 || pfcp',
-                             'S11': 'ngap || gtp || sip || s1ap || pfcp', 'N4': 'ngap || gtp || sip || s1ap || gtpv2',
-                             'N6': 'ngap || gtp || s1ap || gtpv2 || pfcp'}[interface]
-                    self.assertEqual(self._fields(path, 'frame.number', display_filter=other), [], where)
-                    ngap.update(row[0].split(',')[0]
-                                for row in self._fields(path, '_ws.col.Info', display_filter='ngap'))
-                    for mm, sm in self._fields(path, 'nas_5gs.mm.message_type', 'nas_5gs.sm.message_type'):
-                        for value in filter(None, mm.split(',')):
-                            nas[NAS_MM_NAMES[int(value, 16)]] += 1
-                        for value in filter(None, sm.split(',')):
-                            nas[NAS_SM_NAMES[int(value, 16)]] += 1
-                    for (value,) in self._fields(path, 'ngap.radioNetwork'):
-                        for index in filter(None, value.split(',')):
-                            causes[('NGAP', 'radioNetwork', RADIO_NETWORK_CAUSES[int(index)])] += 1
-                    for (value,) in self._fields(path, 'ngap.nas'):
-                        for index in filter(None, value.split(',')):
-                            causes[('NGAP', 'nas', NGAP_NAS_CAUSES[int(index)])] += 1
-                    for key, field in NAS_CAUSE_FIELDS.items():
-                        for (value,) in self._fields(path, field):
-                            for code in filter(None, value.split(',')):
-                                causes[key + (int(code),)] += 1
-                    for kind in ('radioNetwork', 'nas'):
-                        for (value,) in self._fields(path, f's1ap.{kind}'):
+                # 0.8.0 — un sous-test par scénario : un échec n'arrête plus le contrôle
+                # des scénarios suivants (le KeyError S1-U masquait tout depuis 0.7.8).
+                with self.subTest(scenario=scenario_id):
+                    pcaps, doc = _generated(scenario_id)
+                    ngap, nas, causes, n6 = collections.Counter(), collections.Counter(), collections.Counter(), {}
+                    sip, s1ap, gtpv2 = collections.Counter(), collections.Counter(), collections.Counter()
+                    for interface, pcap in pcaps.items():
+                        path = os.path.join(tmp, f'{scenario_id}-{interface}.pcap')
+                        with open(path, 'wb') as handle:
+                            handle.write(pcap)
+                        where = (scenario_id, interface)
+                        bad = self._fields(path, 'frame.number',
+                                           display_filter='_ws.malformed || _ws.expert.severity >= error')
+                        self.assertEqual(bad, [], where)
+                        # Un fichier = une interface : ni GTP-U dans N2, ni NGAP dans N3.
+                        other = {'N2': 'gtp || sip || s1ap || gtpv2 || pfcp', 'N3': 'ngap || sip || s1ap || gtpv2 || pfcp',
+                                 'IMS': 'ngap || gtp || s1ap || gtpv2 || pfcp', 'S1-MME': 'ngap || gtp || sip || gtpv2 || pfcp',
+                                 'S11': 'ngap || gtp || sip || s1ap || pfcp', 'N4': 'ngap || gtp || sip || s1ap || gtpv2',
+                                 'N6': 'ngap || gtp || s1ap || gtpv2 || pfcp',
+                                 # 0.8.0 — S1-U (0.7.8) manquait : KeyError déjà en 0.7.19.
+                                 'S1-U': 'ngap || sip || s1ap || gtpv2 || pfcp',
+                                 # 0.8.0 — le SBI (h2c, TCP 7777) du banc NAS.
+                                 'SBI': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp'}[interface]
+                        self.assertEqual(self._fields(path, 'frame.number', display_filter=other), [], where)
+                        ngap.update(row[0].split(',')[0]
+                                    for row in self._fields(path, '_ws.col.Info', display_filter='ngap'))
+                        for mm, sm in self._fields(path, 'nas_5gs.mm.message_type', 'nas_5gs.sm.message_type'):
+                            for value in filter(None, mm.split(',')):
+                                nas[NAS_MM_NAMES[int(value, 16)]] += 1
+                            for value in filter(None, sm.split(',')):
+                                nas[NAS_SM_NAMES[int(value, 16)]] += 1
+                        for (value,) in self._fields(path, 'ngap.radioNetwork'):
                             for index in filter(None, value.split(',')):
-                                causes[('S1AP', kind, S1AP_CAUSES[kind][int(index)])] += 1
-                    s1ap.update(row[0].split(' ')[0].split(',')[0].split('[')[0]
-                                for row in self._fields(path, '_ws.col.Info', display_filter='s1ap'))
-                    # 0.7.0 — Service Request EPS en forme courte (en-tête 12) : sans type de message.
-                    for (value,) in self._fields(path, 'nas_eps.security_header_type'):
-                        for v in filter(None, value.split(',')):
-                            if int(v, 0) == 12:
-                                nas['EPS Service Request'] += 1
-                    for emm, esm in self._fields(path, 'nas_eps.nas_msg_emm_type', 'nas_eps.nas_msg_esm_type'):
-                        for value in filter(None, emm.split(',')):
-                            nas[EPS_EMM_NAMES[int(value, 16)]] += 1
-                        for value in filter(None, esm.split(',')):
-                            nas[EPS_ESM_NAMES[int(value, 16)]] += 1
-                    for (value,) in self._fields(path, 'gtpv2.message_type', display_filter='gtpv2'):
-                        gtpv2[GTPV2_NAMES[int(value)]] += 1
-                    for method, status in self._fields(path, 'sip.Method', 'sip.Status-Code', display_filter='sip'):
-                        sip[method or status] += 1
-                    by_transport = 'classification' in doc['expected']
-                    for category, values in self._n6_from_tshark(path, by_transport).items():
-                        entry = n6.setdefault(category, collections.Counter())
-                        entry.update(values)
-                self.assertEqual(dict(ngap), doc['expected']['ngap_messages'], scenario_id)
-                self.assertEqual(dict(nas), doc['expected']['nas_messages'], scenario_id)
-                expected = {(c['domain'], c['kind'], c['value']): c['count'] for c in doc['expected']['causes']}
-                self.assertEqual(dict(causes), expected, scenario_id)
-                self.assertEqual(dict(s1ap), doc['expected']['s1ap_messages'], scenario_id)
-                self.assertEqual(dict(gtpv2), doc['expected']['gtpv2_messages'], scenario_id)
-                self.assertEqual({k: dict(v) for k, v in n6.items()}, doc['expected']['n6'], scenario_id)
-                self.assertEqual(dict(sip), doc['expected']['sip_messages'], scenario_id)
-                if 'tcp' in doc['expected']:
-                    self.assertEqual(self._tcp_from_tshark(tmp, scenario_id, pcaps), doc['expected']['tcp']['tshark'],
-                                     scenario_id)
+                                causes[('NGAP', 'radioNetwork', RADIO_NETWORK_CAUSES[int(index)])] += 1
+                        for (value,) in self._fields(path, 'ngap.nas'):
+                            for index in filter(None, value.split(',')):
+                                causes[('NGAP', 'nas', NGAP_NAS_CAUSES[int(index)])] += 1
+                        for key, field in NAS_CAUSE_FIELDS.items():
+                            for (value,) in self._fields(path, field):
+                                for code in filter(None, value.split(',')):
+                                    causes[key + (int(code),)] += 1
+                        for kind in ('radioNetwork', 'nas'):
+                            for (value,) in self._fields(path, f's1ap.{kind}'):
+                                for index in filter(None, value.split(',')):
+                                    causes[('S1AP', kind, S1AP_CAUSES[kind][int(index)])] += 1
+                        s1ap.update(row[0].split(' ')[0].split(',')[0].split('[')[0]
+                                    for row in self._fields(path, '_ws.col.Info', display_filter='s1ap'))
+                        # 0.7.0 — Service Request EPS en forme courte (en-tête 12) : sans type de message.
+                        for (value,) in self._fields(path, 'nas_eps.security_header_type'):
+                            for v in filter(None, value.split(',')):
+                                if int(v, 0) == 12:
+                                    nas['EPS Service Request'] += 1
+                        for emm, esm in self._fields(path, 'nas_eps.nas_msg_emm_type', 'nas_eps.nas_msg_esm_type'):
+                            for value in filter(None, emm.split(',')):
+                                nas[EPS_EMM_NAMES[int(value, 16)]] += 1
+                            for value in filter(None, esm.split(',')):
+                                nas[EPS_ESM_NAMES[int(value, 16)]] += 1
+                        for (value,) in self._fields(path, 'gtpv2.message_type', display_filter='gtpv2'):
+                            gtpv2[GTPV2_NAMES[int(value)]] += 1
+                        for method, status in self._fields(path, 'sip.Method', 'sip.Status-Code', display_filter='sip'):
+                            sip[method or status] += 1
+                        by_transport = 'classification' in doc['expected']
+                        for category, values in self._n6_from_tshark(path, by_transport).items():
+                            entry = n6.setdefault(category, collections.Counter())
+                            entry.update(values)
+                    self.assertEqual(dict(ngap), doc['expected']['ngap_messages'], scenario_id)
+                    expected_nas = doc['expected']['nas_messages']
+                    if doc['identities']['nas_security'].startswith('bench'):
+                        # 0.8.0 — tshark ne lit que les NAS en clair et le Security
+                        # Mode Command (intégrité seule) ; les NAS chiffrés lui
+                        # restent opaques, l'Analyzer les compte (`nas_security`).
+                        visible = {'Registration Request', 'Authentication Request', 'Authentication Response',
+                                   'Security Mode Command'}
+                        expected_nas = {name: count for name, count in expected_nas.items() if name in visible}
+                    self.assertEqual(dict(nas), expected_nas, scenario_id)
+                    expected = {(c['domain'], c['kind'], c['value']): c['count'] for c in doc['expected']['causes']}
+                    self.assertEqual(dict(causes), expected, scenario_id)
+                    self.assertEqual(dict(s1ap), doc['expected']['s1ap_messages'], scenario_id)
+                    self.assertEqual(dict(gtpv2), doc['expected']['gtpv2_messages'], scenario_id)
+                    self.assertEqual({k: dict(v) for k, v in n6.items()}, doc['expected']['n6'], scenario_id)
+                    self.assertEqual(dict(sip), doc['expected']['sip_messages'], scenario_id)
+                    if 'tcp' in doc['expected']:
+                        self.assertEqual(self._tcp_from_tshark(tmp, scenario_id, pcaps), doc['expected']['tcp']['tshark'],
+                                         scenario_id)
         finally:
             shutil.rmtree(tmp)
 
@@ -1026,12 +1046,14 @@ class TsharkOracle(unittest.TestCase):
         """Volumes N6 relus par tshark : sens d'après l'IP externe (vers l'UPF
         = montant), catégorie d'après le protocole interne, octets = longueur
         de l'IP interne (dernière valeur de `ip.len`)."""
-        from synthpcap.fiction import UPF_N3_IP
+        from synthpcap.fiction import SGW_U_IP, UPF_N3_IP
+        # 0.8.0 — sur S1-U (0.7.8), le sens montant va au SGW-U, pas à l'UPF :
+        # caché jusqu'ici par l'absence d'entrée S1-U (KeyError).
         # 0.7.2 — `n6-app-mix` journalise par transport (tcp, udp).
         categories = {'17': 'udp', '6': 'tcp', '50': 'esp'} if by_transport else {'17': 'dns', '6': 'https', '1': 'icmp'}
         n6 = {}
         for outer_dst, lengths, protos in self._fields(path, 'ip.dst', 'ip.len', 'ip.proto', display_filter='gtp'):
-            way = 'ul' if outer_dst.split(',')[0] == UPF_N3_IP else 'dl'
+            way = 'ul' if outer_dst.split(',')[0] in (UPF_N3_IP, SGW_U_IP) else 'dl'
             category = categories[protos.split(',')[-1]]
             entry = n6.setdefault(category, {'ul_packets': 0, 'dl_packets': 0, 'ul_bytes': 0, 'dl_bytes': 0})
             entry[f'{way}_packets'] += 1
@@ -1106,6 +1128,91 @@ class HandoverXnap(unittest.TestCase):
         self.assertEqual(prep['success'] + prep['failure'], UES)
         self.assertEqual(expected['ngap_messages'].get('PathSwitchRequest', 0), prep['success'])
 
+
+
+class NasCipheredBench(unittest.TestCase):
+    """0.8.0 — `5g-nas-ciphered-bench` (cœur OIRAN-POLARIS #16 r286) : jeux de
+    test publics seulement, NAS protégé vérifiable, SBI porteur de K_SEAF."""
+
+    def test_milenage_matches_ts_35_208_test_set_1(self):
+        from synthpcap import aka5g as K
+        t = K.TEST_SET_1
+        self.assertEqual(K.opc_from_op(t['K'], t['OP']), t['OPc'])
+        outputs = K.milenage(t['K'], t['OPc'], t['RAND'], t['SQN'], t['AMF'])
+        for name in ('f1', 'f1*', 'f2', 'f3', 'f4', 'f5', 'f5*'):
+            self.assertEqual(outputs[name], t[name], name)
+
+    def test_kdf_nea2_nia2_match_published_vectors(self):
+        from synthpcap import aka5g as K
+        h = bytes.fromhex
+        # K_AMF : vecteurs srsRAN repris par `decoder-nas` (test_generate_k_amf).
+        self.assertEqual(K.kdf(h('6c50bfa5f32a89ade1ee6c707de6dcfea0790afb6d14f9e55943aeda58334548'), 0x6D,
+                               b'901700000021309', b'\x00\x00').hex(),
+                         '46237ef051d6a16a3927525fa65cc39544cdfd7990b946ad796530e6d787a0da')
+        # 128-NEA2, TS 33.401 annexe C.1 jeu 3 (253 bits) ; 128-NIA2, C.2 jeu 2.
+        out = K.nea2(h('d3c5d592327fb11c4035c6680af8c6d1'), 0x398A59B4, 0x15, 1,
+                     h('981ba6824c1bfb1ab485472029b71d808ce33e2cc3c0b5fc1f3de8a6dc66b1f0'))
+        expected = h('e9fed8a63d155304d71df20bf3e82214b20ed7dad2f233dc3c22d7bdeeed8e78')
+        self.assertEqual(out[:-1], expected[:-1])
+        self.assertEqual(out[-1] & 0xF8, expected[-1] & 0xF8)
+        self.assertEqual(K.nia2(h('d3c5d592327fb11c4035c6680af8c6d1'), 0x398A59B4, 0x1A, 1,
+                                h('484583d5afe082ae')).hex(), 'b93787e6')
+
+    def test_bench_is_reproducible_checked_and_counted(self):
+        first, doc = _generated('5g-nas-ciphered-bench')
+        second, _ = _generated('5g-nas-ciphered-bench')
+        self.assertEqual(_digests(first), _digests(second), 'même graine, même empreinte')
+        self.assertEqual(set(first), {'N2', 'N3', 'N4', 'N6', 'SBI'})
+        for interface, pcap in first.items():
+            self.assertEqual(check.check_pcap(pcap, interface), [], interface)
+        security = doc['expected']['nas_security']
+        self.assertEqual(security['ciphered_5gmm'], 5 * UES)
+        self.assertEqual(security['expected_nas_deciphered'], 5 * UES)
+        self.assertEqual(security['expected_nas_ciphered_no_key'], 0)
+        self.assertEqual(doc['expected']['sbi_messages'], {'5g-aka-confirmation': UES, 'ue-authentications': UES})
+        self.assertTrue(doc['identities']['nas_security'].startswith('bench: 5G-AKA (TS 35.208 test set 1)'))
+
+    def test_sbi_carries_k_seaf_of_the_test_set_and_no_long_term_key(self):
+        from synthpcap import aka5g as K
+        pcaps, _ = _generated('5g-nas-ciphered-bench')
+        sbi = pcaps['SBI']
+        vector = K.authentication_vector('0010100000000000')
+        self.assertIn(b'"kseaf":"', sbi)
+        t = K.TEST_SET_1
+        for secret in (t['K'], t['OP'], t['OPc']):
+            self.assertNotIn(secret.hex().encode(), sbi, 'aucune clé longue terme dans le SBI')
+        self.assertNotIn(vector['k_ausf'].hex().encode(), sbi)
+
+    def test_tampered_mac_or_unknown_subscriber_fails(self):
+        pcaps, _ = _generated('5g-nas-ciphered-bench')
+        n2 = bytearray(pcaps['N2'])
+        # Le premier NAS en en-tête 4 (Security Mode Complete) : un octet de
+        # MAC change, le contrôle ne le vérifie plus.
+        offset = bytes(n2).find(b'\x7e\x04')
+        self.assertGreater(offset, 0)
+        n2[offset + 2] ^= 0x01
+        errors = check.check_pcap(bytes(n2), 'N2')
+        self.assertTrue(any('protected NAS' in e for e in errors), errors)
+        # Sans le SUCI qui le précède, un NAS protégé n'est pas vérifiable.
+        protected = bytes(pcaps['N2'])[offset:offset + 9]
+        pdu = G.uplink_nas_transport(1, 1, protected, 0x10)
+        errors = check.check_pcap(_single_ngap_pcap(pdu))
+        self.assertTrue(any('protected NAS' in e for e in errors), errors)
+
+    def test_sbi_fiction_is_enforced(self):
+        from synthpcap import http2 as H
+        def sbi_pcap(body: bytes) -> bytes:
+            writer = PcapWriter()
+            flow = H.TcpFlow('192.0.2.10', 40000, '192.0.2.70', 7777, 1, 2)
+            flow.send(writer, 0, False, H.response(1, 200, body))
+            return writer.to_bytes()
+        self.assertEqual(check.check_pcap(sbi_pcap(b'{"supi":"imsi-001010000000001"}'), 'SBI'), [])
+        errors = check.check_pcap(sbi_pcap(b'{"supi":"imsi-208930000000001"}'), 'SBI')
+        self.assertTrue(any('SUPI outside' in e for e in errors), errors)
+        errors = check.check_pcap(sbi_pcap(b'{"opc":"00"}'), 'SBI')
+        self.assertTrue(any('long-term' in e for e in errors), errors)
+        errors = check.check_pcap(sbi_pcap(b'{"x":"http://10.1.2.3:7777"}'), 'SBI')
+        self.assertTrue(any('RFC 5737' in e for e in errors), errors)
 
 if __name__ == '__main__':
     unittest.main()

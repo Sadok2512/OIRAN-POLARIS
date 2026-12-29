@@ -865,3 +865,9 @@ SCENARIOS['4g-endc-sgnb-teid-ambiguous'] = endc_sgnb_teid_ambiguous
 from .handover_xnap import handover_xnap  # noqa: E402
 
 SCENARIOS['5g-handover-xnap'] = handover_xnap
+
+# 0.8.0 — preuve NAS et de bout en bout sur banc, NAS chiffré avec le jeu de
+# test 1 de TS 35.208 et K_SEAF lue sur le SBI (module `nas_bench`).
+from .nas_bench import nas_ciphered_bench  # noqa: E402
+
+SCENARIOS['5g-nas-ciphered-bench'] = nas_ciphered_bench

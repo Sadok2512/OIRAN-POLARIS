@@ -12,6 +12,7 @@ Outil **hors service**, sans lien avec `apps/api` (ordre du cœur, OIRAN-POLARIS
 | IPv4 | 192.0.2.0/24 pour la signalisation, 198.51.100.0/24 pour N3, 203.0.113.0/24 pour les UE et N6 (RFC 5737 uniquement) |
 | IMEI / IMEISV | absents |
 | K / OPc / clés | absents : NAS en clair (en-tête de sécurité 0), `SecurityKey` NGAP nulle |
+| Banc NAS (0.8.0) | `5g-nas-ciphered-bench` seul : NAS protégé (NEA2/NIA2) et K_SEAF dans la confirmation SBI, dérivés du **jeu de test 1 de TS 35.208** (public), jamais d'une clé du lab |
 | Noms de nœuds | `SYNTH-AMF-1`, `SYNTH-gNB-1`, `SYNTH-gNB-2` |
 
 `synthpcap/check.py` relit chaque pcap **avant écriture** et fait échouer la génération (code 2) dans les cas suivants :
@@ -59,6 +60,7 @@ Une même graine produit toujours le même SHA-256.
 | `5g-deregistration`, `4g-detach` (0.7.0, écart 7) | Deregistration et Detach, UE et réseau | témoin (corrigé en 2.64.0) |
 | `5g-pdu-release-second` (0.7.0, écart 8) | PDU `internet` et PDU `ims` (5QI 5) ; Release Command de la seule PDU 2 (IE 79) | `releases` et `releases_with_defect` |
 | `4g-mme-id-reuse` (0.7.6, garde 2.66.6) | Deux abonnés successifs avec le même `mme_ue_s1ap_id`, autre `enb_ue_s1ap_id`, sans mobilité | `analyzer_sessions` = 2 par UE, `gap.sessions_with_defect` |
+| `5g-nas-ciphered-bench` (0.8.0) | `N2.pcap` (Registration, 5G-AKA, Security Mode, puis NAS chiffré NEA2), `SBI.pcap` (Nausf_UEAuthentication, confirmation portant SUPI et K_SEAF), `N4.pcap`, `N3.pcap`, `N6.pcap` | `nas_security` : NAS chiffrés, déchiffrements attendus |
 
 Les durées suivent la définition de l'API (`setup_ms`, de Request à Accept). Le manifeste est calculé par le même script, à partir du journal des messages réellement écrits : `expected.ngap_messages` et `expected.nas_messages`.
 

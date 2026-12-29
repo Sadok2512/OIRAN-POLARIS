@@ -162,3 +162,27 @@ def ul_nas_transport_sm(sm: bytes, psi: int) -> bytes:
     """UL NAS Transport d'un message 5GSM sur une session existante (sans
     type de requête, S-NSSAI ni DNN)."""
     return _mm(0x67, bytes([0x01]) + _lve(None, sm) + bytes([0x12, psi]))
+
+
+# 0.8.0 (cœur OIRAN-POLARIS #16 r286) — authentification 5G-AKA et Security
+# Mode Command du banc NAS (TS 24.501 §8.2.1, §8.2.2, §8.2.25, §8.2.26). Ces
+# messages sont en clair ; la protection (intégrité, chiffrement) est posée
+# par `aka5g.NasSecurity.protect`.
+def authentication_request(ngksi: int, abba: bytes, rand: bytes, autn: bytes) -> bytes:
+    """ngKSI (demi-octet), ABBA (LV), RAND (IEI 0x21, TV 16), AUTN (IEI 0x20, TLV)."""
+    return _mm(0x56, bytes([ngksi & 0x0F]) + _lv(None, abba) + bytes([0x21]) + rand + _lv(0x20, autn))
+
+
+def authentication_response(res_star: bytes) -> bytes:
+    """Authentication response parameter (IEI 0x2D, TLV) : RES*."""
+    return _mm(0x57, _lv(0x2D, res_star))
+
+
+def security_mode_command(cipher: int, integrity: int, ngksi: int) -> bytes:
+    """Algorithmes choisis (chiffrement en demi-octet haut), ngKSI, puis
+    capacités de sécurité de l'UE rejouées (5G-EA0..3, 5G-IA0..3)."""
+    return _mm(0x5D, bytes([((cipher & 0x0F) << 4) | (integrity & 0x0F), ngksi & 0x0F]) + _lv(None, b'\xf0\xf0'))
+
+
+def security_mode_complete() -> bytes:
+    return _mm(0x5E, b'')
