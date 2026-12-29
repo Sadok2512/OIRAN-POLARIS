@@ -3,18 +3,28 @@
 
 Le banc NAS de la 0.8.0 (`5g-nas-ciphered-bench`), dont le N2 passe sous ESP
 en mode tunnel (RFC 4303), une SA par sens :
-* `N2-esp-gcm.pcap` : la première moitié des messages NGAP, AES-GCM-128
-  vers l'AMF et AES-GCM-256 vers le gNB (RFC 4106, ICV de 16 octets) ;
-* `N2-esp-cbc.pcap` : la seconde moitié, AES-CBC-128 avec HMAC-SHA1-96 vers
-  l'AMF et HMAC-SHA-256-128 vers le gNB (RFC 3602, 2404, 4868) ;
+* `N2-esp-gcm.pcap` : le NG Setup et les UE de la première moitié (indices
+  0 à `ues // 2 - 1`), AES-GCM-128 vers l'AMF et AES-GCM-256 vers le gNB
+  (RFC 4106, ICV de 16 octets) ;
+* `N2-esp-cbc.pcap` : les UE de la seconde moitié, AES-CBC-128 avec
+  HMAC-SHA1-96 vers l'AMF et HMAC-SHA-256-128 vers le gNB (RFC 3602, 2404,
+  4868) ;
+* 0.9.1 : une attache n'est jamais coupée entre les deux fichiers (l'e2e de
+  l'Analyzer perd le pseudonyme d'une attache coupée par un segment, écart
+  `E2E_PSEUDONYM_LOST_ACROSS_N2_SEGMENTS`) ;
 * dans chacun : deux paquets dont l'ICV est faux (un par sens, contenu
   intègre, numéro de séquence neuf : s'ils étaient décodés, un message NGAP
   de plus apparaîtrait), un paquet d'un SPI sans SA ; dans le premier, deux
   messages IKE (UDP 500) ; dans le second, un rejeu exact d'un paquet ;
 * `N3-esp.pcap` : le GTP-U du N3 sous ESP (AES-GCM-128), pour la sonde
   ADDITIONAL, où aucune SA n'est admise : tout y reste sans SA ;
-* `N3.pcap`, `N4.pcap`, `N6.pcap`, `SBI.pcap` : inchangés, en clair, pour
-  l'e2e CONTROL → SESSION → ADDITIONAL.
+* `SBI-1.pcap`, `SBI-2.pcap` : le SBI en clair, coupé au même instant que le
+  N2 (0.9.1), comme au lab où les plans de la node CONTROL tournent
+  ensemble : l'Analyzer ne déchiffre pas le NAS d'un N2 qui tombe dans un
+  segment ultérieur à celui du SBI qui porte sa clé (écart antérieur
+  `NAS_NO_AUTH_SEEN_WHEN_N2_AND_SBI_SEGMENTS_MISALIGNED`) ;
+* `N3.pcap`, `N4.pcap`, `N6.pcap` : inchangés, en clair, pour l'e2e CONTROL →
+  SESSION → ADDITIONAL.
 
 Clés : uniquement des vecteurs publics (`SAS`), jamais une clé du lab :
 * AES-GCM-128 : clé et sel du cas 3 de [GCM] (annexe B, à laquelle renvoie
@@ -36,6 +46,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from .fiction import AMF_IP, GNB_IPS, GNB_N3_IPS, UPF_N3_IP
 from .nas_bench import nas_ciphered_bench
 from .pcapw import PcapWriter, ethernet_frame, ipv4_packet, udp_datagram
+from .scenarios import BASE_EPOCH_US, UE_SPACING_MS
 
 IPSEC = 'bench: ESP tunnel (RFC 4303), AES-GCM-128/256 (RFC 4106), AES-CBC-128 + HMAC-SHA1-96 / HMAC-SHA-256-128 (RFC 3602, 2404, 4868); public test vectors only'
 NO_SA_SPI = 0x0000DEAD
@@ -182,7 +193,10 @@ class _EspWriter:
 def ipsec_esp_bench(seed: int, ues: int) -> tuple:
     trace, expected = nas_ciphered_bench(seed, ues)
     n2 = sorted(trace.writers.pop('N2').frames)
-    half = len(n2) // 2
+    # 0.9.1 — coupure entre deux UE : l'attache de l'UE `ues // 2` commence à
+    # 100 + i × UE_SPACING_MS (`nas_ciphered_bench`).
+    boundary_us = BASE_EPOCH_US + (100 + (ues // 2) * UE_SPACING_MS) * 1000
+    half = sum(1 for ts_us, _, _ in n2 if ts_us < boundary_us)
     by_spi = {sa['spi']: sa for sa in SAS}
     gcm = _EspWriter({AMF_IP: by_spi[0x1001], GNB_IPS[0]: by_spi[0x1002]})
     cbc = _EspWriter({AMF_IP: by_spi[0x1003], GNB_IPS[0]: by_spi[0x1004]})
@@ -208,10 +222,16 @@ def ipsec_esp_bench(seed: int, ues: int) -> tuple:
     n3 = _EspWriter({UPF_N3_IP: by_spi[0x1005], GNB_N3_IPS[0]: by_spi[0x1006]})
     for ts_us, _order, frame in sorted(trace.writers['N3'].frames):
         n3.protect(ts_us, frame)
+    # 0.9.1 — le SBI coupé au même instant que le N2.
+    sbi = sorted(trace.writers.pop('SBI').frames)
+    for name, frames in (('SBI-1', [f for f in sbi if f[0] < boundary_us]), ('SBI-2', [f for f in sbi if f[0] >= boundary_us])):
+        writer = PcapWriter()
+        writer.frames = [(ts_us, index, frame) for index, (ts_us, _order, frame) in enumerate(frames)]
+        trace.writers[name] = writer
     trace.writers['N2-esp-gcm'] = gcm.writer
     trace.writers['N2-esp-cbc'] = cbc.writer
     trace.writers['N3-esp'] = n3.writer
-    trace.plane_of = {'N2-esp-gcm': 'N2', 'N2-esp-cbc': 'N2', 'N3-esp': 'N3'}
+    trace.plane_of = {'N2-esp-gcm': 'N2', 'N2-esp-cbc': 'N2', 'N3-esp': 'N3', 'SBI-1': 'SBI', 'SBI-2': 'SBI'}
     trace.ipsec = IPSEC
     expected['ipsec'] = {
         # Ce que la node CONTROL doit compter (N2-esp-gcm puis N2-esp-cbc).
@@ -220,7 +240,10 @@ def ipsec_esp_bench(seed: int, ues: int) -> tuple:
         # La sonde ADDITIONAL n'a aucune SA : tout son ESP reste sans SA.
         'additional': {'esp_seen': n3.esp, 'esp_decrypted': 0, 'esp_auth_failed': 0, 'esp_no_sa': n3.esp,
                        'esp_replay_dropped': 0, 'esp_malformed': 0, 'ike_seen': 0},
-        'files': {'N2-esp-gcm.pcap': 'N2', 'N2-esp-cbc.pcap': 'N2', 'N3-esp.pcap': 'N3'},
+        'files': {'N2-esp-gcm.pcap': 'N2', 'N2-esp-cbc.pcap': 'N2', 'N3-esp.pcap': 'N3', 'SBI-1.pcap': 'SBI',
+                  'SBI-2.pcap': 'SBI'},
+        # 0.9.1 — l'ordre des segments de chaque plan de la node CONTROL.
+        'segments': {'N2': ['N2-esp-gcm.pcap', 'N2-esp-cbc.pcap'], 'SBI': ['SBI-1.pcap', 'SBI-2.pcap']},
         'no_sa_spi': NO_SA_SPI,
         'sas': [dict(sa, line=sa_line(sa)) for sa in SAS],
     }

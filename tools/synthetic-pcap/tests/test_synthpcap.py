@@ -1473,7 +1473,9 @@ class IpsecEspBench(unittest.TestCase):
     def test_counts_follow_the_written_packets(self):
         pcaps, doc = _generated('ipsec-esp-bench')
         ipsec = doc['expected']['ipsec']
-        self.assertEqual(set(pcaps), {'N2-esp-gcm', 'N2-esp-cbc', 'N3', 'N3-esp', 'N4', 'N6', 'SBI'})
+        self.assertEqual(set(pcaps), {'N2-esp-gcm', 'N2-esp-cbc', 'N3', 'N3-esp', 'N4', 'N6', 'SBI-1', 'SBI-2'})
+        # 0.9.1 — chaque segment SBI porte les UE de son segment N2.
+        self.assertEqual(ipsec['segments'], {'N2': ['N2-esp-gcm.pcap', 'N2-esp-cbc.pcap'], 'SBI': ['SBI-1.pcap', 'SBI-2.pcap']})
         frames = lambda name: [frame for _, frame in iter_frames(pcaps[name])]
         n2 = frames('N2-esp-gcm') + frames('N2-esp-cbc')
         esp = [frame[34:] for frame in n2 if frame[23] == 50]
@@ -1529,6 +1531,9 @@ class IpsecEspBench(unittest.TestCase):
             good = bad = ike = no_sa = 0
             ngap = collections.Counter()
             seen = collections.Counter()
+            # 0.9.1 — chaque fichier porte des attaches entières : UES // 2
+            # dans le premier, le reste dans le second.
+            whole = {'N2-esp-gcm': UES // 2, 'N2-esp-cbc': UES - UES // 2}
             for name in ('N2-esp-gcm', 'N2-esp-cbc'):
                 path = os.path.join(tmp, f'{name}.pcap')
                 with open(path, 'wb') as handle:
@@ -1541,7 +1546,11 @@ class IpsecEspBench(unittest.TestCase):
                     bad += icv_bad == '1'
                     if icv_good == '1':
                         seen[(spi, seq)] += 1
-                ngap.update(row[0].split(',')[0] for row in oracle._fields(path, '_ws.col.Info', display_filter='ngap && esp.icv_good == 1'))
+                in_file = collections.Counter(row[0].split(',')[0] for row in oracle._fields(
+                    path, '_ws.col.Info', display_filter='ngap && esp.icv_good == 1'))
+                for first, last in (('InitialUEMessage', 'PDUSessionResourceSetupResponse'),):
+                    self.assertEqual((in_file[first], in_file[last]), (whole[name], whole[name]), (name, dict(in_file)))
+                ngap.update(in_file)
             control = ipsec['control']
             self.assertEqual((ike, no_sa, bad), (control['ike_seen'], control['esp_no_sa'], control['esp_auth_failed']))
             self.assertEqual(sum(count - 1 for count in seen.values()), control['esp_replay_dropped'])

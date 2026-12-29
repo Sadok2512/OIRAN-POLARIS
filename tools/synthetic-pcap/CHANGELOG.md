@@ -1,5 +1,13 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.9.1 — `ipsec-esp-bench` : chaque capture ESP porte des attaches entières (cœur OIRAN-POLARIS #17 r295 ; Analyzer 2.68.0)
+
+- En 0.9.0, le N2 était coupé à la moitié de ses messages : à 1 UE, une attache passait d'un fichier à l'autre. L'Analyzer, rejouant chaque fichier comme un segment, perd alors le pseudonyme de la session e2e. Cet écart antérieur est mesuré sur le code en service, sans ESP (`E2E_PSEUDONYM_LOST_ACROSS_N2_SEGMENTS`, DEV 8202084105).
+- La coupure tombe maintenant entre deux UE : `N2-esp-gcm.pcap` porte le NG Setup et les UE 0 à `ues // 2 - 1`, `N2-esp-cbc.pcap` porte les autres. Le banc de l'Analyzer prend 2 UE (graine 1) : un par capture.
+- Le SBI est coupé au même instant (`SBI-1.pcap`, `SBI-2.pcap`), comme au lab où les plans de la node CONTROL tournent ensemble. Avec un seul segment SBI face à deux segments N2, l'Analyzer laisse le NAS de l'UE du second segment N2 en `NO_AUTH_SEEN`. Cet écart antérieur est mesuré sur le code en service, sans ESP (`NAS_NO_AUTH_SEEN_WHEN_N2_AND_SBI_SEGMENTS_MISALIGNED`). `expected.ipsec.segments` donne l'ordre des segments du N2 et du SBI.
+- Garde : dans `test_tshark_opens_every_esp_packet_with_the_public_sas`, chaque fichier porte autant d'InitialUEMessage que de PDUSessionResourceSetupResponse, soit le nombre d'UE attendu.
+- Les autres scénarios ne changent pas. Seul `generator_version` passe à 0.9.1.
+
 ## 0.9.0 — `ipsec-esp-bench` : la preuve du déchiffrement ESP sur banc, avec les seuls vecteurs publics (cœur OIRAN-POLARIS #17 r294 ; Analyzer 2.68.0)
 
 - **Scénario `ipsec-esp-bench`** (module `synthpcap/ipsec_bench.py`) : le banc NAS de la 0.8.0, dont le N2 passe sous ESP en mode tunnel (RFC 4303), une SA par sens.
