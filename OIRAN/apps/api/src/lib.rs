@@ -2681,17 +2681,20 @@ async fn health_response(state: &AppState, first_wait: std::time::Duration) -> J
         let items: Vec<Value> = workers
             .iter()
             .map(|(worker, vtap_only)| {
-                let job_state = state
-                    .inner
-                    .capture_manager
-                    .get(&worker.capture_id)
-                    .map(|job| job.state);
+                let job = state.inner.capture_manager.get(&worker.capture_id);
+                let job_state = job.as_ref().map(|job| job.state.clone());
+                // 2.67.70-m (cœur #16 r284 §3) — reprise automatique servie
+                // par worker : tentatives et heure de la prochaine.
+                let metrics = job.as_ref().map(|job| &job.metrics);
                 let mut item = json!({
                     "capture_id": worker.capture_id,
                     "probe_id": worker.probe_id,
                     "dataset_id": worker.dataset_id,
                     "state": job_state,
                     "vtap_only": vtap_only,
+                    "retry_attempts": metrics.map_or(0, |metrics| metrics.retry_attempts),
+                    "next_retry_at": metrics.and_then(|metrics| metrics.next_retry_at_epoch_ms),
+                    "vanished_source_segments": metrics.map_or(0, |metrics| metrics.vanished_source_segments),
                 });
                 // X2b-4 — worker d'époques N3 seulement.
                 if let Some(status) = state.inner.capture_manager.inline_n3_status(worker) {
@@ -2850,6 +2853,10 @@ fn continuous_import_health(state: &AppState, now_ms: u64) -> Value {
         "open_segments": job.metrics.open_segments,
         "owned_bytes_percent": job.metrics.owned_bytes_percent,
         "queue_occupancy_percent": job.metrics.queue_occupancy_percent,
+        // 2.67.70-m (cœur #16 r284 §1, §3).
+        "retry_attempts": job.metrics.retry_attempts,
+        "next_retry_at": job.metrics.next_retry_at_epoch_ms,
+        "vanished_source_segments": job.metrics.vanished_source_segments,
     })
 }
 
@@ -37426,6 +37433,68 @@ mod tests {
         assert!(generation["generation"].as_u64().is_some_and(|n| n >= 1), "{generation}");
         assert!(generation["age_ms"].as_u64().is_some_and(|age| age < 60_000), "{generation}");
         fs::remove_dir_all(source).ok();
+        fs::remove_dir_all(capture_root).ok();
+    }
+
+    /// 2.67.70-m (cœur #16 r284 §2, §3) — un import continu en échec sert,
+    /// dans `/health`, une erreur avec son code io, son opération et un
+    /// chemin relatif (jamais la racine source ni la racine de capture), et
+    /// sa reprise programmée (`retry_attempts`, `next_retry_at`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_serves_a_failed_import_with_a_relative_error_and_its_retry_m() {
+        use live_probe::CONTINUOUS_CAPTURE_ID;
+        let (state, capture_root, source) = health_2_21_164_state("health-retry-m", 0);
+        let waiting = state.clone();
+        let removed = source.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| {
+                waiting
+                    .inner
+                    .capture_manager
+                    .get(CONTINUOUS_CAPTURE_ID)
+                    .is_some_and(|job| job.metrics.last_ingested_epoch_ms.is_some())
+            });
+            fs::remove_dir_all(&removed).unwrap();
+            wait_2_21_164(|| {
+                waiting
+                    .inner
+                    .capture_manager
+                    .get(CONTINUOUS_CAPTURE_ID)
+                    .is_some_and(|job| job.metrics.retry_attempts >= 1)
+            });
+        })
+        .await
+        .unwrap();
+        let response = router(state.clone(), None).oneshot(req("/api/v1/health", false)).await.unwrap();
+        let body = json_body(response).await;
+        state.inner.capture_manager.stop(CONTINUOUS_CAPTURE_ID, "operator").ok();
+        let import = &body["data"]["continuous_import"];
+        assert_eq!(import["state"], "FAILED", "{import}");
+        let error = import["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("IO_NOT_FOUND: read_dir .: "), "{import}");
+        assert!(!error.contains(&source.display().to_string()), "racine source servie : {import}");
+        assert!(!error.contains(&capture_root.display().to_string()), "racine de capture servie : {import}");
+        assert!(!error.split_whitespace().any(|word| word.starts_with('/')), "{import}");
+        assert_eq!(import["retry_attempts"], 1, "{import}");
+        let next_retry_at = import["next_retry_at"].as_u64().expect("next_retry_at servi");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(next_retry_at > now, "reprise à venir (1 min en production) : {import}");
+        assert_eq!(import["vanished_source_segments"], 0, "{import}");
+        let stopped = state.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_2_21_164(|| {
+                stopped
+                    .inner
+                    .capture_manager
+                    .get(CONTINUOUS_CAPTURE_ID)
+                    .is_some_and(|job| job.state == live_probe::CaptureState::Completed)
+            })
+        })
+        .await
+        .unwrap();
         fs::remove_dir_all(capture_root).ok();
     }
 

@@ -1,5 +1,34 @@
 # Changelog
 
+## oiran-api 2.67.70-m / live-probe 0.13.2 — a source segment that vanishes no longer kills the continuous import; errors keep their io code; non-disk failures retry (cœur OIRAN-POLARIS #16 r284; LAB1 8176403245, DEV 8176720646)
+
+- **Defect (lab, 27/12 20:59:09 UTC):** the CONTROL continuous import went `CAPTURING → FAILED` with `reason=OTHER` and the bare text « No such file or directory (os error 2) ». It stayed failed for 35 h, until a restart of `oiran-api` (r284). The exact site is not identifiable from the log: the error named no object.
+- **Vanished source path (r284 §1):** a path listed by the source scan and gone before it is read is tolerated, for that path only. This covers a file at `symlink_metadata` in `source_segments`, and a sub-directory at `read_dir` in `collect_source_paths`. It is counted in `CaptureMetrics.vanished_source_segments` and logged as `CONTINUOUS_SOURCE_VANISHED` with the reason `SOURCE_VANISHED_BEFORE_READ`, by relative path. The cycle continues. A missing source root, and every other error, keep their class.
+- **Contextualised errors (r284 §2):**
+  - `display_error` keeps the io code: `IO_NOT_FOUND`, `IO_PERMISSION`, `IO_STORAGE_FULL`, … then the system text, unchanged. `os error 28` is still recognised as the disk class.
+  - The cycle's sites add the operation and the path relative to the source root, or to the worker base for its state: `IO_NOT_FOUND: read_dir .: …`.
+  - A last pass at the worker's output (`relativize_error_paths`) makes every path relative. A word that is still absolute is reduced to `…/<name>`.
+  - So the transition reason is no longer `OTHER` but `IO_NOT_FOUND`, etc.
+- **Automatic retry (r284 §3):**
+  - A worker failed by a non-disk error stays alive (`Failed` with no `ended_epoch_ms`) and retries after 1, 2, 4, 8, 16, then at most 30 min.
+  - `retry_attempts` and `next_retry_at` are served by `/health`, for the local import and for each worker, with `vanished_source_segments`.
+  - The count restarts after a run that lasted at least the maximum wait.
+  - Events: `CONTINUOUS_IMPORT_RETRY_SCHEDULED` (log) and `CONTINUOUS_IMPORT_RETRY` (audit). No tight loop: the stop flag is polled every second during the wait.
+- **Stop during a wait:** `stop` now accepts a continuous worker that is `Failed` and still awaiting its retry (disk or growing wait). Before, `stop` returned early on an inactive job. The supervisor then ends the job: `Completed`, `OPERATOR_REQUEST`.
+- **Guards (r284 §4):**
+  - `a_source_file_vanishing_before_read_keeps_the_worker_capturing_m`: the real worker, with a segment deleted between listing and read.
+  - `source_segments_tolerates_only_a_path_listed_then_vanished_m`.
+  - `an_enoent_on_the_worker_state_stays_an_error_m`.
+  - `supervise_continuous_import_retries_non_disk_errors_after_a_growing_wait_m`. It replaces `supervise_continuous_import_does_not_retry_non_disk_errors`, whose assertion r284 §3 reverses.
+  - `the_retry_wait_doubles_up_to_thirty_minutes_m`.
+  - `served_io_errors_carry_code_operation_and_relative_path_only_m`.
+  - `a_failed_worker_serves_a_relative_error_schedules_a_retry_and_stays_stoppable_m`.
+  - API: `health_serves_a_failed_import_with_a_relative_error_and_its_retry_m`.
+- **Not changed:**
+  - The disk class and its recovery.
+  - The hash failure path of `source_segments`: a file that vanishes after its `symlink_metadata` is still recorded in `rejected`, and the caller files `rejected` as `CONTINUOUS_SOURCE_SEGMENT_TOO_LARGE`. Declared, not coded.
+  - The other uses of `display_error` gain the code prefix only, with no operation or path.
+
 ## oiran-api 2.67.70-l / live-probe 0.13.1 — the dated retention tests no longer read the system date (cœur OIRAN-POLARIS #16 r266, gap `TESTS_DATE_BOUND_RETENTION_60D`)
 
 - **Gap (declared in 2.67.70-k, r266):** 8 tests of `live-probe --lib` (archive, restore, stale shard) counted their 60-day retention from the current date. Their fixture `OIRAN_5G_PDU_SESSION_DATA_V1` is dated 24/10/2026, so they have failed since 23/12/2026 at 22:22 UTC, on any head.

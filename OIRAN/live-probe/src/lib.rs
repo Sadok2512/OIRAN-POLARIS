@@ -122,6 +122,22 @@ const DISK_RECOVERY_POLL: Duration = Duration::from_millis(50);
 const DISK_RECOVERY_MAX_WAIT: Duration = Duration::from_secs(24 * 3600);
 #[cfg(test)]
 const DISK_RECOVERY_MAX_WAIT: Duration = Duration::from_secs(10);
+
+/// 0.13.2 (2.67.70-m, cœur #16 r284 §3) — unité de l'attente croissante
+/// du superviseur après une erreur hors classe disque : 1, 2, 4, 8, 16 puis
+/// 30 unités au plus (`non_disk_retry_delay`). Une minute en production,
+/// 40 ms sous `#[cfg(test)]` pour que les gardes mesurent l'attente.
+#[cfg(not(test))]
+const NON_DISK_RETRY_UNIT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const NON_DISK_RETRY_UNIT: Duration = Duration::from_millis(40);
+/// 0.13.2 — plafond de l'attente, en unités (30 min en production).
+const NON_DISK_RETRY_MAX_UNITS: u32 = 30;
+/// 0.13.2 — pas de sondage de l'arrêt pendant l'attente.
+#[cfg(not(test))]
+const NON_DISK_RETRY_POLL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const NON_DISK_RETRY_POLL: Duration = Duration::from_millis(5);
 /// Bounded read-chunk size for streaming file I/O; chosen so SHA-256 and pcap
 /// record counting operate on ≤ 1 MiB in memory regardless of input file size.
 const STREAM_CHUNK_BYTES: usize = 1 << 20;
@@ -856,6 +872,18 @@ pub struct CaptureMetrics {
     /// been observed for the plane.
     #[serde(default)]
     pub plane_counts: BTreeMap<String, u64>,
+    /// 0.13.2 (2.67.70-m, cœur #16 r284 §1) — fichiers ou répertoires de la
+    /// source listés puis disparus avant leur lecture
+    /// (`SOURCE_VANISHED_BEFORE_READ`). Cumul sur la vie du job.
+    #[serde(default)]
+    pub vanished_source_segments: u64,
+    /// 0.13.2 (r284 §3) — reprises du superviseur après une erreur hors
+    /// classe disque, depuis la dernière exécution saine du worker.
+    #[serde(default)]
+    pub retry_attempts: u64,
+    /// 0.13.2 (r284 §3) — heure de la prochaine reprise, `None` hors attente.
+    #[serde(default)]
+    pub next_retry_at_epoch_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3112,7 +3140,13 @@ impl CaptureManager {
         if job.owner != actor && actor != "administrator" {
             return Err("capture job is owned by another operator".into());
         }
-        if !job.state.active() {
+        // 0.13.2 (2.67.70-m, cœur #16 r284 §3) — un worker continu `Failed`
+        // sans `ended_epoch_ms` attend sa reprise (disque ou attente
+        // croissante) : il reste arrêtable, sinon il repartirait seul.
+        let awaiting_retry = job.state == CaptureState::Failed
+            && job.ended_epoch_ms.is_none()
+            && self.continuous_worker_for_capture(capture_id).is_some();
+        if !job.state.active() && !awaiting_retry {
             return Ok(job);
         }
         // M3d-2c-i — tout worker continu inscrit s'arrête par ce chemin.
@@ -4835,7 +4869,11 @@ impl CaptureManager {
 
     fn run_continuous_import(&self, worker: ContinuousWorkerId, config: ContinuousImportConfig) {
         self.supervise_worker_import(&worker, || {
-            self.run_continuous_import_inner(&worker, &config)
+            // 0.13.2 (r284 §2) — l'erreur servie (job, `/health`, audit,
+            // journal) ne porte jamais un chemin absolu.
+            self.run_continuous_import_inner(&worker, &config).map_err(|error| {
+                relativize_error_paths(&error, &[&config.source_root, &worker.base])
+            })
         });
     }
 
@@ -4869,26 +4907,71 @@ impl CaptureManager {
         self.supervise_worker_import(&self.local_continuous_worker(), inner)
     }
 
+    /// 0.13.2 (2.67.70-m, cœur #16 r284 §3) — pendant une attente du
+    /// superviseur (disque ou reprise croissante) : vrai si le worker est
+    /// sorti de la table ou arrêté. L'arrêt demandé par l'opérateur termine
+    /// le job (`Completed`, `OPERATOR_REQUEST`), même si une reprise l'avait
+    /// remis en `Failed` après `stop`.
+    fn supervised_worker_stopped(&self, worker: &ContinuousWorkerId) -> bool {
+        let operator_stop = match self.worker_state(worker) {
+            Ok(state) => state.stop.load(Ordering::SeqCst),
+            // M3d-2b — un worker sorti de la table s'arrête.
+            Err(_) => return true,
+        };
+        if operator_stop {
+            let _ = self.update(&worker.capture_id, |job| {
+                if matches!(job.state, CaptureState::Stopping | CaptureState::Failed) {
+                    job.state = CaptureState::Completed;
+                    job.stop_reason = Some("OPERATOR_REQUEST".into());
+                }
+                job.metrics.next_retry_at_epoch_ms = None;
+                job.ended_epoch_ms.get_or_insert_with(epoch_ms);
+            });
+        }
+        operator_stop
+    }
+
     /// M3d-2c-i — superviseur d'UN worker continu (contrat ci-dessus).
     fn supervise_worker_import<F>(&self, worker: &ContinuousWorkerId, mut inner: F)
     where
         F: FnMut() -> Result<(), String>,
     {
+        // 0.13.2 (2.67.70-m, cœur #16 r284 §3) — reprises consécutives après
+        // une erreur hors classe disque. Remis à zéro quand une exécution
+        // de l'inner a tenu au moins l'attente maximale.
+        let mut retry_attempts: u64 = 0;
         loop {
+            let run_started = Instant::now();
             match inner() {
                 Ok(()) => return,
                 Err(error) => {
                     let disk_class = error_indicates_disk_space(&error);
+                    if !disk_class
+                        && run_started.elapsed()
+                            >= NON_DISK_RETRY_UNIT.saturating_mul(NON_DISK_RETRY_MAX_UNITS)
+                    {
+                        retry_attempts = 0;
+                    }
+                    let retry = (!disk_class).then(|| {
+                        retry_attempts = retry_attempts.saturating_add(1);
+                        let delay = non_disk_retry_delay(retry_attempts, NON_DISK_RETRY_UNIT);
+                        let next_at = epoch_ms()
+                            .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
+                        (retry_attempts, delay, next_at)
+                    });
                     let _ = self.update(&worker.capture_id, |job| {
                         job.state = CaptureState::Failed;
                         job.error = Some(error.clone());
                         if disk_class {
                             job.stop_reason = Some("DISK_SAFETY_POLICY".into());
-                            // ended_epoch_ms NON écrit : le superviseur
-                            // garde le job vivant jusqu'à la reprise.
-                        } else {
-                            job.ended_epoch_ms = Some(epoch_ms());
                         }
+                        if let Some((attempts, _, next_at)) = retry {
+                            job.metrics.retry_attempts = attempts;
+                            job.metrics.next_retry_at_epoch_ms = Some(next_at);
+                        }
+                        // ended_epoch_ms NON écrit : le superviseur garde
+                        // le job vivant jusqu'à la reprise (disque ou
+                        // attente croissante).
                     });
                     let _ = self.audit(
                         "system",
@@ -4896,8 +4979,43 @@ impl CaptureManager {
                         &worker.capture_id,
                         &error,
                     );
-                    if !disk_class {
-                        return;
+                    if let Some((attempts, delay, next_at)) = retry {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "CONTINUOUS_IMPORT_RETRY_SCHEDULED",
+                                "capture_id": worker.capture_id,
+                                "reason": transition_reason_code(&error),
+                                "retry_attempts": attempts,
+                                "delay_ms": u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                                "next_retry_at_epoch_ms": next_at,
+                            })
+                        );
+                        let deadline = Instant::now() + delay;
+                        loop {
+                            if self.supervised_worker_stopped(worker) {
+                                return;
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            thread::sleep(NON_DISK_RETRY_POLL.min(deadline - now));
+                        }
+                        let _ = self.update(&worker.capture_id, |job| {
+                            job.state = CaptureState::Capturing;
+                            job.error = None;
+                            job.stop_reason = None;
+                            job.ended_epoch_ms = None;
+                            job.metrics.next_retry_at_epoch_ms = None;
+                        });
+                        let _ = self.audit(
+                            "system",
+                            "CONTINUOUS_IMPORT_RETRY",
+                            &worker.capture_id,
+                            &format!("retry_attempts={attempts}"),
+                        );
+                        continue;
                     }
                     eprintln!(
                         "{}",
@@ -4910,10 +5028,7 @@ impl CaptureManager {
                     let started = Instant::now();
                     loop {
                         // M3d-2b — un worker sorti de la table s'arrête.
-                        if self
-                            .worker_state(&worker)
-                            .map_or(true, |state| state.stop.load(Ordering::SeqCst))
-                        {
+                        if self.supervised_worker_stopped(worker) {
                             return;
                         }
                         thread::sleep(DISK_RECOVERY_POLL);
@@ -5005,7 +5120,10 @@ impl CaptureManager {
         let base = worker.base.clone();
         let state_path = base.join("import_state.json");
         let mut state = if state_path.is_file() {
-            serde_json::from_slice(&fs::read(&state_path).map_err(display_error)?)
+            serde_json::from_slice(
+                &fs::read(&state_path)
+                    .map_err(|error| io_context_error("read_state", &base, &state_path, error))?,
+            )
                 .map_err(|_| "CONTINUOUS_STATE_INVALID".to_string())?
         } else {
             ContinuousImportState::default()
@@ -5172,7 +5290,9 @@ impl CaptureManager {
             if !allowlisted_historical_n2_bootstrap(path) {
                 return Err("CONTINUOUS_BOOTSTRAP_NOT_ALLOWLISTED".into());
             }
-            let metadata = fs::metadata(path).map_err(display_error)?;
+            let metadata = fs::metadata(path).map_err(|error| {
+                io_context_error("bootstrap_metadata", &config.source_root, path, error)
+            })?;
             if metadata.len() > config.max_segment_bytes {
                 record_ingestion_failure_with_size(
                     &mut state.failed_ingestions,
@@ -5196,7 +5316,9 @@ impl CaptureManager {
                         checksum: checksum.clone(),
                         size_bytes: metadata.len(),
                         packets: count_pcap_records(path),
-                        modified: metadata.modified().map_err(display_error)?,
+                        modified: metadata.modified().map_err(|error| {
+                            io_context_error("bootstrap_modified", &config.source_root, path, error)
+                        })?,
                     };
                     let owned_file = format!("N2.pcap-bootstrap-{}.pcapng", &checksum[..16]);
                     copy_verified(&candidate, &base.join("pcap").join(&owned_file))?;
@@ -5482,6 +5604,31 @@ impl CaptureManager {
                 }
                 Err(error) => return Err(error),
             };
+            // 0.13.2 (2.67.70-m, cœur #16 r284 §1) — chemins listés puis
+            // disparus avant lecture : comptés, journalisés par chemin
+            // relatif à la racine source, et le cycle continue.
+            if !discovery.vanished_paths.is_empty() {
+                let vanished = discovery.vanished_paths.len() as u64;
+                self.update(&worker.capture_id, |job| {
+                    job.metrics.vanished_source_segments =
+                        job.metrics.vanished_source_segments.saturating_add(vanished);
+                })?;
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "CONTINUOUS_SOURCE_VANISHED",
+                        "capture_id": worker.capture_id,
+                        "reason": SOURCE_VANISHED_BEFORE_READ,
+                        "count": vanished,
+                        "paths": discovery
+                            .vanished_paths
+                            .iter()
+                            .take(16)
+                            .map(|path| relative_error_path(&config.source_root, path))
+                            .collect::<Vec<_>>(),
+                    })
+                );
+            }
             last_pending_finalization = discovery.pending_finalization;
             // 2.8.3 (#9 comment 6696366882): a KNOWN-ACTIVE segment
             // (lex-greatest filename per interface, no JSONL closure
@@ -6379,7 +6526,9 @@ impl CaptureManager {
                 // subsequently writes its in-memory checkpoint.
                 if self.probe_identity.is_configured() {
                     let checkpoint: ContinuousImportState = serde_json::from_slice(
-                        &fs::read(&state_path).map_err(display_error)?,
+                        &fs::read(&state_path).map_err(|error| {
+                            io_context_error("read_state", &base, &state_path, error)
+                        })?,
                     ).map_err(|error| error.to_string())?;
                     for failure in checkpoint.failed_ingestions {
                         if failure.error_code == VTAP_PROBE_NOT_DECLARED
@@ -13450,6 +13599,8 @@ struct SourceDiscovery {
     /// lifetime as `CONTINUOUS_PLANE_NOT_ALLOWLISTED`, never silently
     /// skipping it.
     unknown_plane_paths: Vec<PathBuf>,
+    /// 0.13.2 (r284 §1) — chemins listés puis disparus avant lecture.
+    vanished_paths: Vec<PathBuf>,
 }
 
 /// 2.8.1 (ANR2 perf 77.31% in `Sha256Hasher::compress`): per-worker
@@ -13483,7 +13634,8 @@ fn source_segments(
     // entries.
     let mut cache_mutated = false;
     let mut paths = Vec::new();
-    collect_source_paths(root, 0, &mut paths)?;
+    let mut vanished_paths = Vec::new();
+    collect_source_paths(root, root, 0, &mut paths, &mut vanished_paths)?;
     // 2.8.3 (#9 comment 6696366882): `all_discovered_paths` records
     // only paths the worker WILL consider — a known interface, not a
     // symlink, a real file, > 24 B. Files below these filters are
@@ -13495,7 +13647,18 @@ fn source_segments(
     let mut unknown_plane_paths: Vec<PathBuf> = Vec::new();
     let mut eligible: Vec<SourceCandidateMeta> = Vec::new();
     for path in paths {
-        let metadata = fs::symlink_metadata(&path).map_err(display_error)?;
+        // 0.13.2 (r284 §1) — listé puis disparu avant lecture : ce chemin
+        // seul est toléré et compté, le cycle continue.
+        #[cfg(test)]
+        test_vanish_before_read(&path);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                vanished_paths.push(path);
+                continue;
+            }
+            Err(error) => return Err(io_context_error("symlink_metadata", root, &path, error)),
+        };
         if native_only && !native_segment_source(root, &path) {
             continue;
         }
@@ -13524,7 +13687,9 @@ fn source_segments(
             continue;
         }
         all_discovered_paths.insert(path.clone());
-        let modified = metadata.modified().map_err(display_error)?;
+        let modified = metadata
+            .modified()
+            .map_err(|error| io_context_error("modified", root, &path, error))?;
         // 2.8.3 (#9 comment 6696366882): the stable_age gate is gone.
         // Dumpcap lifecycle, not wall-clock age, decides eligibility.
         // Short-lived segments would otherwise re-enter the eligible
@@ -13711,6 +13876,7 @@ fn source_segments(
         known_active_paths,
         plane_counts,
         unknown_plane_paths,
+        vanished_paths,
     })
 }
 
@@ -14249,7 +14415,7 @@ fn cleanup_native_capture(root: &Path, capture_id: &str) -> Result<(), String> {
 
 fn native_capture_ids(root: &Path) -> Result<Vec<String>, String> {
     let mut ids = fs::read_dir(root)
-        .map_err(display_error)?
+        .map_err(|error| io_context_error("read_dir", root, root, error))?
         .filter_map(Result::ok)
         .filter_map(|entry| {
             entry
@@ -14275,9 +14441,10 @@ fn native_capture_fully_ingested(
     }
     let directory = root.join(capture_id);
     let mut paths = Vec::new();
-    collect_source_paths(&directory, 0, &mut paths)?;
+    collect_source_paths(root, &directory, 0, &mut paths, &mut Vec::new())?;
     for path in paths {
-        let metadata = fs::symlink_metadata(&path).map_err(display_error)?;
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| io_context_error("symlink_metadata", root, &path, error))?;
         if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() <= 24 {
             continue;
         }
@@ -17116,18 +17283,31 @@ fn collect_watched_directories(directory: &Path, depth: u8, dirs: &mut Vec<PathB
     }
 }
 
+/// 0.13.2 (2.67.70-m, cœur #16 r284 §1) — un sous-répertoire listé puis
+/// disparu avant sa lecture (ENOENT, profondeur > 0) est versé dans
+/// `vanished` et le parcours continue. La racine absente, ou toute autre
+/// erreur, reste une erreur, contextualisée relativement à `root`.
 fn collect_source_paths(
+    root: &Path,
     directory: &Path,
     depth: u8,
     paths: &mut Vec<PathBuf>,
+    vanished: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     if depth > 3 {
         return Ok(());
     }
-    for entry in fs::read_dir(directory)
-        .map_err(display_error)?
-        .filter_map(Result::ok)
-    {
+    #[cfg(test)]
+    test_vanish_before_read(directory);
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if depth > 0 && error.kind() == std::io::ErrorKind::NotFound => {
+            vanished.push(directory.to_path_buf());
+            return Ok(());
+        }
+        Err(error) => return Err(io_context_error("read_dir", root, directory, error)),
+    };
+    for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
@@ -17136,7 +17316,7 @@ fn collect_source_paths(
             continue;
         }
         if metadata.is_dir() {
-            collect_source_paths(&path, depth + 1, paths)?;
+            collect_source_paths(root, &path, depth + 1, paths, vanished)?;
         } else if path
             .file_name()
             .and_then(|name| name.to_str())
@@ -18032,8 +18212,134 @@ fn epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 0.13.2 (2.67.70-m, cœur #16 r284 §2) — le texte d'une erreur io garde
+/// son code (`IO_NOT_FOUND: …`), que `transition_reason_code` reprend.
+/// Le texte du système suit, inchangé (`os error 28` reste lisible par
+/// `error_indicates_disk_space`).
 fn display_error(error: std::io::Error) -> String {
-    error.to_string()
+    format!("{}: {error}", io_error_code(&error))
+}
+
+/// 0.13.2 — code stable d'une erreur io.
+fn io_error_code(error: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    if error.raw_os_error() == Some(28) {
+        return "IO_STORAGE_FULL";
+    }
+    match error.kind() {
+        ErrorKind::NotFound => "IO_NOT_FOUND",
+        ErrorKind::PermissionDenied => "IO_PERMISSION",
+        ErrorKind::AlreadyExists => "IO_ALREADY_EXISTS",
+        ErrorKind::StorageFull => "IO_STORAGE_FULL",
+        ErrorKind::InvalidData => "IO_INVALID_DATA",
+        ErrorKind::InvalidInput => "IO_INVALID_INPUT",
+        ErrorKind::UnexpectedEof => "IO_UNEXPECTED_EOF",
+        ErrorKind::Interrupted => "IO_INTERRUPTED",
+        ErrorKind::TimedOut => "IO_TIMED_OUT",
+        ErrorKind::WouldBlock => "IO_WOULD_BLOCK",
+        ErrorKind::IsADirectory => "IO_IS_A_DIRECTORY",
+        ErrorKind::NotADirectory => "IO_NOT_A_DIRECTORY",
+        ErrorKind::DirectoryNotEmpty => "IO_DIRECTORY_NOT_EMPTY",
+        _ => "IO_OTHER",
+    }
+}
+
+/// 0.13.2 (r284 §2) — chemin servi dans une erreur : relatif à `root`,
+/// jamais absolu. Hors de `root`, seul le nom du fichier est gardé.
+fn relative_error_path(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(relative) if relative.as_os_str().is_empty() => ".".to_owned(),
+        Ok(relative) if relative.is_relative() => relative.display().to_string(),
+        _ => match path.file_name() {
+            Some(name) => format!("…/{}", name.to_string_lossy()),
+            None => "…".to_owned(),
+        },
+    }
+}
+
+/// 0.13.2 (r284 §2) — erreur io contextualisée :
+/// `IO_<CODE>: <opération> <chemin relatif>: <texte du système>`.
+fn io_context_error(
+    operation: &str,
+    root: &Path,
+    path: &Path,
+    error: std::io::Error,
+) -> String {
+    format!(
+        "{}: {operation} {}: {error}",
+        io_error_code(&error),
+        relative_error_path(root, path)
+    )
+}
+
+/// 0.13.2 (r284 §2) — filet de la sortie du worker : ce qui est sous une
+/// racine connue devient relatif à elle, puis tout mot qui reste
+/// absolu est réduit à `…/<nom>`. Le texte servi ne porte jamais un chemin
+/// absolu, même venu d'un site non contextualisé.
+fn relativize_error_paths(error: &str, roots: &[&Path]) -> String {
+    let mut text = error.to_owned();
+    let mut roots: Vec<String> = roots
+        .iter()
+        .map(|root| root.display().to_string().trim_end_matches('/').to_owned())
+        .filter(|root| root.len() > 1)
+        .collect();
+    roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
+    for root in &roots {
+        text = text.replace(&format!("{root}/"), "");
+    }
+    text.split(' ')
+        .map(|word| {
+            let start = word
+                .find(|character: char| !matches!(character, '"' | '\'' | '(' | '[' | '`'))
+                .unwrap_or(word.len());
+            let (prefix, rest) = word.split_at(start);
+            if !rest.starts_with('/') {
+                return word.to_owned();
+            }
+            let end = rest
+                .find(|character: char| matches!(character, ':' | ',' | ';' | ')' | ']' | '"' | '\'' | '`'))
+                .unwrap_or(rest.len());
+            let (absolute, suffix) = rest.split_at(end);
+            let name = Path::new(absolute)
+                .file_name()
+                .map(|name| format!("…/{}", name.to_string_lossy()))
+                .unwrap_or_else(|| "…".to_owned());
+            format!("{prefix}{name}{suffix}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 0.13.2 (r284 §1) — raison d'un chemin listé puis disparu avant lecture.
+const SOURCE_VANISHED_BEFORE_READ: &str = "SOURCE_VANISHED_BEFORE_READ";
+
+/// 0.13.2 (r284 §4) — chemins qu'un test fait disparaître entre leur
+/// listage et leur lecture : la course réelle, reproduite au point exact.
+/// Partagé entre fils (le worker tourne dans le sien) ; chaque test n'y
+/// inscrit que des chemins de sa propre racine temporaire.
+#[cfg(test)]
+static TEST_VANISH_BEFORE_READ: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+#[cfg(test)]
+fn test_vanish_before_read(path: &Path) {
+    if TEST_VANISH_BEFORE_READ.lock().unwrap().remove(path) {
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// 0.13.2 (r284 §3) — attente avant la reprise n° `attempt` (1, 2, 4, 8,
+/// 16, puis 30 unités au plus).
+fn non_disk_retry_delay(attempt: u64, unit: Duration) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(16) as u32;
+    let units = 1u32
+        .checked_shl(exponent)
+        .unwrap_or(u32::MAX)
+        .min(NON_DISK_RETRY_MAX_UNITS);
+    unit.saturating_mul(units)
 }
 
 /// 2.21.6 — répertoires où l'agent `polaris-vtap` dépose ses
@@ -33858,15 +34164,15 @@ Content-Length: 0\r\n\
         assert!(resumed.ended_epoch_ms.is_none());
     }
 
-    /// Non-régression : une erreur NON-disque ne déclenche PAS la
-    /// reprise auto. Le job doit passer `Failed` avec `ended_epoch_ms`
-    /// positionné et l'inner n'être appelé qu'une seule fois (sortie
-    /// immédiate du superviseur).
+    /// 0.13.2 (2.67.70-m, cœur #16 r284 §3) — remplace la garde pré-m
+    /// « une erreur non disque ne retente pas », contraire à l'ordre r284 :
+    /// une erreur hors classe disque met le worker en `Failed` vivant
+    /// (`ended_epoch_ms` absent), la reprise attend 1 puis 2 unités, les
+    /// tentatives et l'heure de la prochaine sont posées, puis effacées à la
+    /// reprise. Mutation « reprise sans attente » : écarts sous l'unité.
     #[test]
-    fn supervise_continuous_import_does_not_retry_non_disk_errors() {
-        use std::sync::atomic::AtomicUsize;
-
-        let root = temporary_root("supervise-non-disk-no-retry");
+    fn supervise_continuous_import_retries_non_disk_errors_after_a_growing_wait_m() {
+        let root = temporary_root("supervise-non-disk-retry-m");
         let manager = fresh_manager_for_restore(&root);
         let mut job = sample_capture_job(CONTINUOUS_CAPTURE_ID);
         job.state = CaptureState::Capturing;
@@ -33877,30 +34183,338 @@ Content-Length: 0\r\n\
             .unwrap()
             .insert(CONTINUOUS_CAPTURE_ID.to_string(), job);
 
-        let call_count = Arc::new(AtomicUsize::new(0));
-        let cc = call_count.clone();
-        manager.supervise_continuous_import(move || {
-            cc.fetch_add(1, Ordering::SeqCst);
-            // Erreur applicative non-disque : décodage.
-            Err("CONTINUOUS_SEGMENT_NOT_FINALIZED: invalid pcap header".to_string())
+        let calls = Arc::new(Mutex::new(Vec::<(Instant, u64)>::new()));
+        let recorded = calls.clone();
+        let supervisor = manager.clone();
+        let handle = thread::spawn(move || {
+            supervisor.supervise_continuous_import(move || {
+                let mut calls = recorded.lock().unwrap();
+                calls.push((Instant::now(), epoch_ms()));
+                if calls.len() < 3 {
+                    Err("CONTINUOUS_SEGMENT_NOT_FINALIZED: invalid pcap header".to_string())
+                } else {
+                    Ok(())
+                }
+            });
         });
 
-        assert_eq!(
-            call_count.load(Ordering::SeqCst),
-            1,
-            "une erreur non-disque ne doit PAS déclencher de retry (sinon un vrai bug boucle)"
-        );
-        let done = manager.get(CONTINUOUS_CAPTURE_ID).unwrap();
-        assert_eq!(done.state, CaptureState::Failed);
+        // Pendant la première attente : `Failed` vivant, tentative 1, heure
+        // de reprise au moins une unité après l'échec.
+        let observe_deadline = Instant::now() + Duration::from_secs(5);
+        let waiting = loop {
+            if let Some(job) = manager.get(CONTINUOUS_CAPTURE_ID) {
+                if job.state == CaptureState::Failed && job.metrics.retry_attempts == 1 {
+                    break job;
+                }
+            }
+            assert!(Instant::now() < observe_deadline, "aucune attente observée");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert!(waiting.ended_epoch_ms.is_none(), "le job reste vivant pendant l'attente");
+        assert_ne!(waiting.stop_reason.as_deref(), Some("DISK_SAFETY_POLICY"));
+        assert!(waiting.error.as_deref().is_some_and(|error| error.starts_with("CONTINUOUS_SEGMENT_NOT_FINALIZED")));
+        let first_failure_ms = calls.lock().unwrap()[0].1;
+        let unit_ms = NON_DISK_RETRY_UNIT.as_millis() as u64;
+        let next_at = waiting.metrics.next_retry_at_epoch_ms.expect("next_retry_at servi");
         assert!(
-            done.ended_epoch_ms.is_some(),
-            "erreur non-disque → ended_epoch_ms positionné (job terminé)"
+            next_at >= first_failure_ms + unit_ms,
+            "prochaine reprise {next_at} avant échec {first_failure_ms} + {unit_ms} ms"
         );
-        assert_ne!(
-            done.stop_reason.as_deref(),
-            Some("DISK_SAFETY_POLICY"),
-            "stop_reason doit refléter la vraie cause, pas DISK_SAFETY_POLICY"
+
+        handle.join().expect("superviseur rejoint");
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3, "deux reprises puis la sortie normale");
+        let first_gap = calls[1].0 - calls[0].0;
+        let second_gap = calls[2].0 - calls[1].0;
+        assert!(first_gap >= NON_DISK_RETRY_UNIT, "1re reprise après {first_gap:?}, attente non respectée");
+        assert!(
+            second_gap >= NON_DISK_RETRY_UNIT * 2,
+            "2e reprise après {second_gap:?}, attente non croissante"
         );
+        let resumed = manager.get(CONTINUOUS_CAPTURE_ID).unwrap();
+        assert_eq!(resumed.state, CaptureState::Capturing);
+        assert_eq!(resumed.metrics.retry_attempts, 2);
+        assert!(resumed.metrics.next_retry_at_epoch_ms.is_none());
+        assert!(resumed.error.is_none());
+        assert!(resumed.ended_epoch_ms.is_none());
+    }
+
+    /// 0.13.2 (r284 §3) — l'attente croît 1, 2, 4, 8, 16 puis 30 min au plus.
+    #[test]
+    fn the_retry_wait_doubles_up_to_thirty_minutes_m() {
+        let minute = Duration::from_secs(60);
+        let waits: Vec<u64> = (1..=8)
+            .map(|attempt| non_disk_retry_delay(attempt, minute).as_secs() / 60)
+            .collect();
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(non_disk_retry_delay(0, minute), minute);
+        assert_eq!(non_disk_retry_delay(u64::MAX, minute), minute * 30);
+        assert_eq!(NON_DISK_RETRY_MAX_UNITS, 30);
+    }
+
+    /// 0.13.2 (r284 §4) — un ENOENT sur l'état propre du worker reste une
+    /// erreur : le worker passe `Failed`, l'erreur garde son code, son
+    /// opération et son chemin relatif, et la transition journalisée porte
+    /// `IO_NOT_FOUND`, plus `OTHER`. Mutation « ENOENT toléré partout ».
+    #[test]
+    fn an_enoent_on_the_worker_state_stays_an_error_m() {
+        let root = temporary_root("worker-state-enoent-m");
+        let manager = fresh_manager_for_restore(&root);
+        let mut job = sample_capture_job(CONTINUOUS_CAPTURE_ID);
+        job.state = CaptureState::Capturing;
+        manager.persist_job(&job).unwrap();
+        manager
+            .jobs
+            .lock()
+            .unwrap()
+            .insert(CONTINUOUS_CAPTURE_ID.to_string(), job);
+        let base = root.join(CONTINUOUS_CAPTURE_ID);
+        fs::create_dir_all(&base).unwrap();
+        let state_path = base.join("import_state.json");
+        TEST_CAPTURE_STATE_TRANSITIONS.with(|lines| lines.borrow_mut().clear());
+        let observed = Arc::new(Mutex::new(Vec::<Option<CaptureJob>>::new()));
+        let seen = observed.clone();
+        let reader = manager.clone();
+        let mut calls = 0;
+        manager.supervise_continuous_import(|| {
+            calls += 1;
+            if calls == 1 {
+                fs::read(&state_path)
+                    .map(|_| ())
+                    .map_err(|error| io_context_error("read_state", &base, &state_path, error))
+            } else {
+                seen.lock().unwrap().push(reader.get(CONTINUOUS_CAPTURE_ID));
+                Ok(())
+            }
+        });
+        assert_eq!(calls, 2, "une reprise après l'erreur, pas de tolérance");
+        let transitions = TEST_CAPTURE_STATE_TRANSITIONS.with(|lines| lines.borrow().clone());
+        let failed: Vec<serde_json::Value> = transitions
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["to"] == "FAILED")
+            .collect();
+        assert_eq!(failed.len(), 1, "{transitions:?}");
+        assert_eq!(failed[0]["reason"], "IO_NOT_FOUND", "{transitions:?}");
+        let audit = fs::read_to_string(root.join("audit.jsonl")).unwrap_or_default();
+        let failure = audit
+            .lines()
+            .find(|line| line.contains("CONTINUOUS_IMPORT_FAILED"))
+            .expect("échec audité");
+        assert!(
+            failure.contains("IO_NOT_FOUND: read_state import_state.json: No such file or directory (os error 2)"),
+            "{failure}"
+        );
+        assert!(!failure.contains(&root.display().to_string()), "chemin absolu dans l'audit : {failure}");
+        let at_retry = observed.lock().unwrap()[0].clone().unwrap();
+        assert_eq!(at_retry.metrics.retry_attempts, 1);
+    }
+
+    /// 0.13.2 (r284 §1, §4) — `source_segments` tolère le seul chemin listé
+    /// puis disparu (fichier ou sous-répertoire), le compte et continue ; la
+    /// racine absente reste une erreur, contextualisée relativement.
+    #[test]
+    fn source_segments_tolerates_only_a_path_listed_then_vanished_m() {
+        let source = temporary_root("vanished-source-m");
+        let n2 = source.join("N2");
+        let n3 = source.join("N3");
+        fs::create_dir_all(&n2).unwrap();
+        fs::create_dir_all(&n3).unwrap();
+        let payload = vec![0u8; 64];
+        let vanished_file = n2.join("segment-0001.pcapng");
+        let kept_file = n2.join("segment-0002.pcapng");
+        fs::write(&vanished_file, &payload).unwrap();
+        fs::write(&kept_file, &payload).unwrap();
+        fs::write(n3.join("segment-0001.pcapng"), &payload).unwrap();
+        TEST_VANISH_BEFORE_READ
+            .lock()
+            .unwrap()
+            .extend([vanished_file.clone(), n3.clone()]);
+        let mut cache = SourceSegmentsCache::new();
+        let discovery = source_segments(&source, Duration::ZERO, false, 1 << 20, &mut cache)
+            .expect("un chemin disparu ne fait pas échouer le scan");
+        let mut vanished = discovery.vanished_paths.clone();
+        vanished.sort();
+        assert_eq!(vanished, vec![vanished_file.clone(), n3.clone()]);
+        assert!(!discovery.all_discovered_paths.contains(&vanished_file));
+        assert!(discovery.all_discovered_paths.contains(&kept_file));
+
+        TEST_VANISH_BEFORE_READ.lock().unwrap().insert(source.to_path_buf());
+        let error = source_segments(&source, Duration::ZERO, false, 1 << 20, &mut cache)
+            .expect_err("la racine absente reste une erreur");
+        assert_eq!(error, "IO_NOT_FOUND: read_dir .: No such file or directory (os error 2)");
+    }
+
+    /// 0.13.2 (r284 §2) — l'erreur servie porte le code, l'opération et le
+    /// chemin relatif ; aucun chemin absolu, même venu d'un site non
+    /// contextualisé. Mutation « chemin absolu dans l'erreur ».
+    #[test]
+    fn served_io_errors_carry_code_operation_and_relative_path_only_m() {
+        let root = Path::new("/srv/source-root");
+        let enoent = std::io::Error::from_raw_os_error(2);
+        let error = io_context_error("symlink_metadata", root, &root.join("N2/a.pcapng"), enoent);
+        assert_eq!(error, "IO_NOT_FOUND: symlink_metadata N2/a.pcapng: No such file or directory (os error 2)");
+        assert_eq!(transition_reason_code(&error), "IO_NOT_FOUND");
+        let outside = io_context_error(
+            "read_state",
+            root,
+            Path::new("/var/lib/elsewhere/import_state.json"),
+            std::io::Error::from_raw_os_error(13),
+        );
+        assert!(outside.starts_with("IO_PERMISSION: read_state …/import_state.json: "), "{outside}");
+        assert_eq!(relative_error_path(root, root), ".");
+
+        let enospc = display_error(std::io::Error::from_raw_os_error(28));
+        assert!(enospc.starts_with("IO_STORAGE_FULL: "), "{enospc}");
+        assert!(error_indicates_disk_space(&enospc), "la classe disque reste reconnue");
+        assert_eq!(transition_reason_code(&display_error(std::io::Error::from_raw_os_error(2))), "IO_NOT_FOUND");
+
+        let base = Path::new("/var/lib/oiran/captures/continuous-lab-import");
+        let raw = format!(
+            "create {}/.import_state.json.1.2.3.tmp: IO_NOT_FOUND: x, atomic output directory missing: /opt/other/dir (\"/home/user/k.json\")",
+            base.display()
+        );
+        let served = relativize_error_paths(&raw, &[root, base]);
+        assert_eq!(
+            served,
+            "create .import_state.json.1.2.3.tmp: IO_NOT_FOUND: x, atomic output directory missing: …/dir (\"…/k.json\")"
+        );
+        for word in served.split(|c: char| c.is_whitespace() || matches!(c, '"' | '(' | ')')) {
+            assert!(!word.starts_with('/'), "chemin absolu servi : {served}");
+        }
+    }
+
+    /// 0.13.2 (r284 §4) — de bout en bout, le vrai worker : un segment
+    /// listé puis supprimé avant sa lecture (la course du 27/12) ne met pas
+    /// le worker en `FAILED` ; il est compté et le worker reste `CAPTURING`.
+    #[test]
+    fn a_source_file_vanishing_before_read_keeps_the_worker_capturing_m() {
+        if skip_if_disk_too_full("a_source_file_vanishing_before_read_keeps_the_worker_capturing_m") {
+            return;
+        }
+        let root = temporary_root("vanish-worker-root-m");
+        let source = temporary_root("vanish-worker-source-m");
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let fixture = workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N2.pcapng");
+        fs::create_dir_all(source.join("N2")).unwrap();
+        fs::copy(&fixture, source.join("N2/segment-0001.pcapng")).unwrap();
+        write_rotation_closures(&source, "N2", 1);
+        thread::sleep(Duration::from_millis(250));
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        manager
+            .start_continuous_import(ContinuousImportConfig {
+                source_root: source.to_path_buf(),
+                scan_interval: Duration::from_millis(200),
+                stable_age: Duration::from_millis(200),
+                max_owned_bytes: 128 * 1024 * 1024,
+                max_segment_bytes: 64 * 1024 * 1024,
+                max_segments: 8,
+                native_segment_seconds: None,
+                historical_n2_bootstrap: None,
+                runtime_pdu_evidence: None,
+                vtap_out_dirs: Vec::new(),
+            })
+            .unwrap();
+        wait_for(|| {
+            manager
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| job.metrics.segments_ingested == 1)
+        });
+        let racing = source.join("N2/segment-0002.pcapng");
+        TEST_VANISH_BEFORE_READ.lock().unwrap().insert(racing.clone());
+        fs::copy(&fixture, &racing).unwrap();
+        wait_for(|| {
+            manager
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| job.metrics.vanished_source_segments >= 1)
+        });
+        assert!(!racing.exists(), "le segment a bien disparu entre listage et lecture");
+        thread::sleep(Duration::from_millis(300));
+        let job = manager.get(CONTINUOUS_CAPTURE_ID).unwrap();
+        assert_eq!(job.state, CaptureState::Capturing, "{:?}", job.error);
+        assert_eq!(job.metrics.retry_attempts, 0, "aucune reprise : le cycle a continué");
+        assert!(job.ended_epoch_ms.is_none());
+        assert!(!job.error.as_deref().is_some_and(|error| error.starts_with("IO_")), "{:?}", job.error);
+        manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        wait_for(|| {
+            manager
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| job.state == CaptureState::Completed)
+        });
+    }
+
+    /// 0.13.2 (r284 §2, §3) — de bout en bout : la racine source supprimée
+    /// sous le worker donne une erreur servie avec code, opération et chemin
+    /// relatif (jamais la racine absolue), une reprise programmée et servie,
+    /// et l'opérateur peut arrêter le worker pendant l'attente.
+    #[test]
+    fn a_failed_worker_serves_a_relative_error_schedules_a_retry_and_stays_stoppable_m() {
+        if skip_if_disk_too_full("a_failed_worker_serves_a_relative_error_schedules_a_retry_and_stays_stoppable_m") {
+            return;
+        }
+        let root = temporary_root("retry-worker-root-m");
+        let source = temporary_root("retry-worker-source-m");
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let fixture = workspace.join("datasets/OIRAN_5G_PDU_SESSION_DATA_V1/N2.pcapng");
+        fs::create_dir_all(source.join("N2")).unwrap();
+        fs::copy(&fixture, source.join("N2/segment-0001.pcapng")).unwrap();
+        write_rotation_closures(&source, "N2", 1);
+        thread::sleep(Duration::from_millis(250));
+        let manager = CaptureManager::with_pseudonym_key_path(
+            root.to_path_buf(),
+            false,
+            root.join(".oiran-pseudonym.key"),
+        )
+        .unwrap();
+        manager
+            .start_continuous_import(ContinuousImportConfig {
+                source_root: source.to_path_buf(),
+                scan_interval: Duration::from_millis(200),
+                stable_age: Duration::from_millis(200),
+                max_owned_bytes: 128 * 1024 * 1024,
+                max_segment_bytes: 64 * 1024 * 1024,
+                max_segments: 8,
+                native_segment_seconds: None,
+                historical_n2_bootstrap: None,
+                runtime_pdu_evidence: None,
+                vtap_out_dirs: Vec::new(),
+            })
+            .unwrap();
+        wait_for(|| {
+            manager
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| job.metrics.segments_ingested == 1)
+        });
+        fs::remove_dir_all(&source).unwrap();
+        wait_for(|| {
+            manager
+                .get(CONTINUOUS_CAPTURE_ID)
+                .is_some_and(|job| job.metrics.retry_attempts >= 1)
+        });
+        let failed = manager.get(CONTINUOUS_CAPTURE_ID).unwrap();
+        let error = failed.error.clone().unwrap_or_default();
+        assert!(error.starts_with("IO_NOT_FOUND: read_dir .: "), "{error}");
+        assert!(!error.contains(&source.display().to_string()), "racine absolue servie : {error}");
+        assert!(!error.contains(&root.display().to_string()), "base absolue servie : {error}");
+        assert!(
+            !error.split_whitespace().any(|word| word.starts_with('/')),
+            "chemin absolu servi : {error}"
+        );
+        assert_eq!(transition_reason_code(&error), "IO_NOT_FOUND");
+        assert!(failed.ended_epoch_ms.is_none(), "vivant pendant l'attente");
+        // L'attente peut être en cours ou la reprise en train d'échouer à
+        // nouveau ; dans les deux cas l'arrêt opérateur aboutit.
+        manager.stop(CONTINUOUS_CAPTURE_ID, "operator").unwrap();
+        wait_for(|| {
+            manager.get(CONTINUOUS_CAPTURE_ID).is_some_and(|job| {
+                job.state == CaptureState::Completed && job.metrics.next_retry_at_epoch_ms.is_none()
+            })
+        });
     }
 
     fn sample_capture_job(capture_id: &str) -> CaptureJob {
