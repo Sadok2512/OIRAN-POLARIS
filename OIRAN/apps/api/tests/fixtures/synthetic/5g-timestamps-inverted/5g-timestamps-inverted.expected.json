@@ -60,6 +60,7 @@
       "PDUSessionResourceSetupResponse": 1,
       "UplinkNASTransport": 2
     },
+    "pfcp_messages": {},
     "procedure_groups": {
       "PDU Session Resource Setup": [
         "PDUSessionResourceSetupRequest",

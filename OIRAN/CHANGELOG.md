@@ -1,5 +1,18 @@
 # Changelog
 
+## oiran-api 2.67.70-n-r2 — fixture manifests carry every field of the current synthetic-pcap; a guard requires it (cœur OIRAN-POLARIS #17 r291, `FIXTURE_MANIFEST_FIELDS_STALE`)
+
+- Added fields, at the value the current generator (synthetic-pcap 0.8.1) produces at each fixture's seed and UE count:
+  - `4g-handover-x2ap`: `handover_count.n2` and `handover_count.xn` (0);
+  - `4g-endc-sgnb`: `sgnb_addition_without_unique_context` (0);
+  - `pfcp_messages` (`{}`) in 4g-attach-reject-after-service-request, 4g-create-session-crossed, 4g-erab-setup-failure, 5g-ics-before-registration-reject, 5g-pdu-release-second and 5g-timestamps-inverted.
+- No pcap changes (sha256 identical).
+- New reference `apps/api/tests/fixtures/MANIFEST_FIELDS.json`: key paths per scenario, produced by synthetic-pcap 0.8.1 (`02ee899e`), with the command inside.
+- New guard `every_fixture_manifest_carries_every_field_of_the_current_generator_n_r2`: every fixture (synthetic and bench, 25) has a reference entry and carries every path; every reference entry has a fixture.
+- One named open exception: `5g-service-request`, whose pcap (generator 0.2.0) diverges from the current generator. An exception with nothing missing is red.
+- Open gap: `FIXTURE_PCAP_DIVERGES_FROM_GENERATOR` (5g-service-request, 5g-amf-id-reuse), no regeneration.
+- Test data and test only; no production change.
+
 ## oiran-api 2.67.70-n-r1 — the bench guard also reads the session and event routes of the CONTROL node and the Analyzer's disk for clear identities (mutation « IMSI servi » survived in 2.67.70-n)
 
 - In 2.67.70-n, the mutation « IMSI servi » (the SBI decoder serving `supi` in clear) stayed green: the guard read the e2e routes and the callflows, not the routes that serve decoded fields.

@@ -22,8 +22,10 @@
       "ModifyBearerResponse": 3
     },
     "handover_count": {
+      "n2": 0,
       "s1": 0,
-      "x2": 1
+      "x2": 1,
+      "xn": 0
     },
     "handover_x2ap": {
       "mme_ue_s1ap_ids": [

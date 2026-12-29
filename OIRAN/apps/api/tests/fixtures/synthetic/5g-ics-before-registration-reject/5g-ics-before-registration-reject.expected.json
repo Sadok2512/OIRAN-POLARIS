@@ -93,6 +93,7 @@
       "UEContextReleaseRequest": 1,
       "UplinkNASTransport": 2
     },
+    "pfcp_messages": {},
     "procedure_groups": {
       "Background / Lifecycle": [
         "UEContextReleaseCommand",

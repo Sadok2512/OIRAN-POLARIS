@@ -41657,6 +41657,64 @@ mod tests {
         assert_eq!(actual, expected, "journey digests:\n{table}");
     }
 
+    /// 2.67.70-n-r2 (cœur OIRAN-POLARIS #17 r291, `FIXTURE_MANIFEST_FIELDS_STALE`) —
+    /// un manifeste de fixture porte tous les champs que produit la version
+    /// courante de `tools/synthetic-pcap` pour ce scénario, à sa graine et à son
+    /// nombre d'UE. La référence `tests/fixtures/MANIFEST_FIELDS.json` est produite
+    /// par le générateur (version, tête et commande dedans). Chaque fixture y a son
+    /// entrée et chaque entrée a son fixture. Seule exception nommée, déclarée
+    /// ouverte : `5g-service-request` (générateur 0.2.0, pcap divergent). Une
+    /// exception devenue sans objet est rouge elle aussi.
+    #[test]
+    fn every_fixture_manifest_carries_every_field_of_the_current_generator_n_r2() {
+        const OPEN: &[(&str, &str)] = &[("5g-service-request", "FIXTURE_PCAP_DIVERGES_FROM_GENERATOR")];
+        fn paths(value: &Value, prefix: &str, out: &mut BTreeSet<String>) {
+            if let Value::Object(map) = value {
+                for (key, child) in map {
+                    let path = format!("{prefix}/{key}");
+                    paths(child, &path, out);
+                    out.insert(path);
+                }
+            }
+        }
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let reference: Value = serde_json::from_slice(&fs::read(root.join("MANIFEST_FIELDS.json")).unwrap()).unwrap();
+        assert!(reference["generator_version"].as_str().is_some_and(|version| !version.is_empty()));
+        let wanted = reference["scenarios"].as_object().unwrap();
+        let mut seen = BTreeSet::new();
+        let mut gaps = Vec::new();
+        for directory in ["synthetic", "bench"] {
+            for entry in fs::read_dir(root.join(directory)).unwrap() {
+                let scenario = entry.unwrap().file_name().to_string_lossy().into_owned();
+                let manifest: Value =
+                    serde_json::from_slice(&fs::read(root.join(directory).join(&scenario).join(format!("{scenario}.expected.json"))).unwrap())
+                        .unwrap();
+                let mut have = BTreeSet::new();
+                paths(&manifest, "", &mut have);
+                seen.insert(scenario.clone());
+                let Some(fields) = wanted.get(&scenario).and_then(Value::as_array) else {
+                    gaps.push(format!("{scenario}: absent de la référence"));
+                    continue;
+                };
+                let missing: Vec<&str> = fields.iter().filter_map(Value::as_str).filter(|path| !have.contains(*path)).collect();
+                let open = OPEN.iter().any(|(name, _)| *name == scenario);
+                if !missing.is_empty() && !open {
+                    gaps.push(format!("{scenario}: champs absents {missing:?}"));
+                }
+                if missing.is_empty() && open {
+                    gaps.push(format!("{scenario}: exception ouverte sans objet"));
+                }
+            }
+        }
+        for scenario in wanted.keys() {
+            if !seen.contains(scenario) {
+                gaps.push(format!("{scenario}: référence sans fixture"));
+            }
+        }
+        assert_eq!(seen.len(), 25);
+        assert_eq!(gaps, Vec::<String>::new());
+    }
+
     /// 2.67.29 (lot 4) — import d'une fixture du générateur par la vraie chaîne,
     /// avec la clé de pseudonyme lue dans `key_path` (une clé par déploiement).
     fn import_synthetic_fixture_with_key_2_67_29(scenario: &str, key_path: &FsPath, label: &str) -> (live_probe::LiveDataset, Vec<Value>) {

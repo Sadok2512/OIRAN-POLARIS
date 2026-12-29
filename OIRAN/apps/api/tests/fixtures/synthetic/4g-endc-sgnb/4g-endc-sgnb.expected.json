@@ -110,6 +110,7 @@
       "UplinkNASTransport": 4
     },
     "setup_ms": {},
+    "sgnb_addition_without_unique_context": 0,
     "sip_messages": {},
     "ue_count": 2,
     "x2ap_messages": {

@@ -82,6 +82,7 @@
       "PDN Connectivity Request": 3
     },
     "ngap_messages": {},
+    "pfcp_messages": {},
     "procedure_groups": {
       "E-RAB and Context": [
         "E-RABSetupRequest",
