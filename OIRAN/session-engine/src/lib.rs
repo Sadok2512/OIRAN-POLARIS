@@ -1934,6 +1934,7 @@ pub fn load_path_streaming_index(path: &std::path::Path) -> Result<StreamingEven
     let mut event_ids = BTreeSet::new();
     let mut representatives = BTreeMap::<String, EventRecord>::new();
     let mut source_event_count = 0usize;
+    let mut superseded = Vec::new();
     for (line_no, line) in reader.lines().enumerate() {
         let line = line.map_err(|e| format!("line {}: {e}", line_no + 1))?;
         if line.trim().is_empty() {
@@ -1946,11 +1947,13 @@ pub fn load_path_streaming_index(path: &std::path::Path) -> Result<StreamingEven
         if !event_ids.insert(event.event_id.clone()) {
             continue;
         }
+        collect_superseded(&event, &mut superseded);
         compact_publication_event(&mut event);
         let key = publication_semantic_key(&event);
         representatives.insert(key, event);
     }
     let mut events = representatives.into_values().collect::<Vec<_>>();
+    drop_superseded(&mut events, &superseded);
     deterministic_sort(&mut events);
     Ok(StreamingEventIndex {
         events,
@@ -2442,6 +2445,7 @@ fn load_paths_spilling_representatives_inner(
     let mut subscriber_alias_pairs = BTreeSet::<(String, String)>::new();
     let mut run_paths = Vec::<PathBuf>::new();
     let mut source_event_count = 0usize;
+    let mut superseded = Vec::new();
     let mut ordinal = 0u64;
     let mut distinct_keys: HashSet<u128> = HashSet::new();
     for path in paths {
@@ -2474,6 +2478,7 @@ fn load_paths_spilling_representatives_inner(
             collect_masked_imeisv_tokens(&event, &mut masked_imeisv_tokens);
             collect_s_tmsi_tokens(&event, &mut s_tmsi_tokens);
             collect_subscriber_alias_pairs(&event, &mut subscriber_alias_pairs);
+            collect_superseded(&event, &mut superseded);
             compact_publication_event(&mut event);
             let record = SpilledRepresentative {
                 key: publication_semantic_key(&event),
@@ -2585,6 +2590,7 @@ fn load_paths_spilling_representatives_inner(
         }
     }
     progress(source_event_count, events.len());
+    drop_superseded(&mut events, &superseded);
     deterministic_sort(&mut events);
     progress(source_event_count, events.len());
 
@@ -2660,6 +2666,7 @@ where
     let mut masked_imeisv_tokens = BTreeSet::<String>::new();
     let mut s_tmsi_tokens = BTreeSet::<String>::new();
     let mut subscriber_alias_pairs = BTreeSet::<(String, String)>::new();
+    let mut superseded = Vec::new();
     for path in paths {
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let reader = io::BufReader::new(file);
@@ -2677,6 +2684,7 @@ where
             collect_masked_imeisv_tokens(&event, &mut masked_imeisv_tokens);
             collect_s_tmsi_tokens(&event, &mut s_tmsi_tokens);
             collect_subscriber_alias_pairs(&event, &mut subscriber_alias_pairs);
+            collect_superseded(&event, &mut superseded);
             compact_publication_event(&mut event);
             let key = publication_semantic_key(&event);
             // A shard list is the logical concatenation of its immutable
@@ -2691,6 +2699,7 @@ where
     }
     progress(source_event_count, representatives.len());
     let mut events = representatives.into_values().collect::<Vec<_>>();
+    drop_superseded(&mut events, &superseded);
     deterministic_sort(&mut events);
     Ok(StreamingRepresentativesIndex {
         events,
@@ -3479,6 +3488,13 @@ pub fn ring_position(event: &EventRecord) -> Option<(&str, &str, u64)> {
 pub fn parse_ring_segment_name(name: &str) -> Option<(&str, &str, u64)> {
     let file = name.rsplit('/').next()?;
     let stem = file.strip_suffix(".pcapng").or_else(|| file.strip_suffix(".pcap"))?;
+    // 0.5.75 (Analyzer 2.68.1, cœur OIRAN-POLARIS #17 r297 point 1) — la
+    // forme dumpcap `{préfixe}_{NNNNN}_{AAAAMMJJHHMMSS}` (trois parts
+    // exactement, préfixe sans `_`) : anneau = préfixe, `run` vide,
+    // `seq` = `NNNNN`. Ordre par numéro de segment, jamais par horodatage.
+    if let Some(order) = parse_dumpcap_segment_stem(stem) {
+        return Some(order);
+    }
     let mut parts = stem.split('_');
     let (ring, run, seq, started) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
@@ -3491,6 +3507,18 @@ pub fn parse_ring_segment_name(name: &str) -> Option<(&str, &str, u64)> {
         return None;
     }
     Some((ring, run, seq.parse().ok()?))
+}
+
+/// 0.5.75 (Analyzer 2.68.1, r297) — `{préfixe}_{NNNNN}_{AAAAMMJJHHMMSS}`
+/// → `(préfixe, "", NNNNN)` ; `None` pour toute autre forme.
+fn parse_dumpcap_segment_stem(stem: &str) -> Option<(&str, &str, u64)> {
+    let mut parts = stem.split('_');
+    let (prefix, seq, started) = (parts.next()?, parts.next()?, parts.next()?);
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if parts.next().is_some() || prefix.is_empty() || !digits(seq) || started.len() != 14 || !digits(started) {
+        return None;
+    }
+    Some((prefix, "", seq.parse().ok()?))
 }
 
 /// 0.5.59 (lot B1) — `a` précède `b` SEULEMENT s'ils sont dans la même
@@ -3527,6 +3555,61 @@ pub fn emission_ordinal(stable_event_key: &str) -> u32 {
         .next()
         .and_then(|last| last.parse::<u32>().ok())
         .unwrap_or(u32::MAX)
+}
+
+/// 0.5.75 (Analyzer 2.68.1, cœur OIRAN-POLARIS #17 r297, r298) — un NAS qui a
+/// attendu sa K_SEAF est republié déchiffré ; son premier event nomme, par
+/// cet identifiant, les events de sa copie protégée publiée plus tôt. Les
+/// lecteurs ne servent jamais cette copie : tous passent par `hide_superseded`
+/// (événements) ou `superseded_ids_of` (valeurs JSON), jamais par une règle à
+/// eux.
+pub const SUPERSEDES_EVENT_ID: &str = "supersedes_event_id";
+
+/// 0.5.75 — les ID masqués, sous leurs deux formes : celle que porte
+/// l'identifiant (ID calculé par le décodeur) et la même portée par la sonde
+/// de l'event qui remplace (`event_schema::probe_scoped_event_id`), les deux
+/// copies venant de la même sonde.
+pub fn superseded_ids_of<'a>(pairs: impl IntoIterator<Item = (Option<&'a str>, &'a str)>) -> HashSet<String> {
+    let mut hidden = HashSet::new();
+    for (probe, id) in pairs {
+        hidden.insert(id.to_owned());
+        if let Some(probe) = probe.filter(|probe| !probe.is_empty()) {
+            hidden.insert(event_schema::probe_scoped_event_id(id, probe));
+        }
+    }
+    hidden
+}
+
+/// 0.5.75 — retire les copies protégées remplacées ; rend leur nombre.
+pub fn hide_superseded(events: &mut Vec<EventRecord>) -> usize {
+    let hidden = superseded_ids_of(events.iter().flat_map(|event| {
+        event.identifier_values(SUPERSEDES_EVENT_ID).into_iter().map(move |id| (event.probe_id.as_deref(), id))
+    }));
+    if hidden.is_empty() {
+        return 0;
+    }
+    let before = events.len();
+    events.retain(|event| !hidden.contains(&event.event_id));
+    before - events.len()
+}
+
+/// 0.5.75 — relevé, avant tout compactage, des copies qu'un event remplace
+/// (sonde de l'event, ID nommé) ; les représentants compactés n'ont plus cet
+/// identifiant.
+fn collect_superseded(event: &EventRecord, out: &mut Vec<(Option<String>, String)>) {
+    for id in event.identifier_values(SUPERSEDES_EVENT_ID) {
+        out.push((event.probe_id.clone(), id.to_owned()));
+    }
+}
+
+/// 0.5.75 — retire des représentants les copies relevées par
+/// `collect_superseded`.
+fn drop_superseded(events: &mut Vec<EventRecord>, pairs: &[(Option<String>, String)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let hidden = superseded_ids_of(pairs.iter().map(|(probe, id)| (probe.as_deref(), id.as_str())));
+    events.retain(|event| !hidden.contains(&event.event_id));
 }
 
 pub fn deterministic_sort(events: &mut [EventRecord]) {
@@ -3882,6 +3965,8 @@ pub fn discover_sessions_with_progress(
     events: &mut Vec<EventRecord>,
     progress: &mut dyn FnMut(&str),
 ) -> DiscoveryResult {
+    // 0.5.75 (2.68.1, r298) — jamais une copie protégée remplacée.
+    hide_superseded(events);
     deterministic_sort(events);
     progress("sorted");
     let duplicate_observations = duplicate_observation_keys(events);
@@ -6302,6 +6387,14 @@ mod tests {
         assert_eq!(scenario(("probe-1", "sha256:bbbb", first, 1), ("probe-2", "sha256:aaaa", second, 2)), 2, "two probes");
         assert_eq!(scenario(("probe-1", "sha256:bbbb", first, 7), ("probe-1", "sha256:aaaa", second, 2)), 2, "rotation_index differs from the name");
         assert_eq!(parse_ring_segment_name(first), Some(("n2", "20261211T230000Z", 1)));
+        // 0.5.75 (2.68.1, r297) — la forme dumpcap : préfixe, `run` vide, `seq`.
+        assert_eq!(parse_ring_segment_name("/vol/n2/n2_00042_20261229100000.pcapng"), Some(("n2", "", 42)));
+        let (dump_first, dump_second) = ("n2_00001_20261211230000.pcap", "n2_00002_20261211230500.pcap");
+        assert_eq!(scenario(("probe-1", "sha256:bbbb", dump_first, 1), ("probe-1", "sha256:aaaa", dump_second, 2)), 1, "dumpcap form: rotated files of one probe");
+        assert_eq!(scenario(("probe-1", "sha256:aaaa", dump_second, 2), ("probe-1", "sha256:bbbb", dump_first, 1)), 2, "dumpcap form: target segment before source segment");
+        for name in ["n2_x_00001_20261211230000.pcap", "n2_00001_2026121123000.pcap", "_00001_20261211230000.pcap", "n2_0000a_20261211230000.pcap"] {
+            assert_eq!(parse_ring_segment_name(name), None, "{name}");
+        }
         for name in ["N2.pcap-abcdef.pcapng", "n2_20261211T230000Z_00001.pcapng", "n2_2026121T230000Z_00001_20261211230000.pcapng", "n2_20261211T230000Z_x1_20261211230000.pcapng"] {
             assert_eq!(parse_ring_segment_name(name), None, "{name}");
         }

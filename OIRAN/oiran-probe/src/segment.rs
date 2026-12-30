@@ -369,6 +369,27 @@ pub fn parse_ring_filename(source_path: &str) -> Option<(String, u64)> {
     Some((run_id.to_string(), seq))
 }
 
+/// 0.6.0 (Analyzer 2.68.1, cœur OIRAN-POLARIS #17 r297 point 1) — rang
+/// d'ordre d'un segment : la forme anneau (`parse_ring_filename`), ou la forme
+/// dumpcap `{préfixe}_{NNNNN}_{AAAAMMJJHHMMSS}` (trois parts, préfixe sans
+/// `_`), avec un `run` vide. Sert à l'ordre des events (`rotation_index`),
+/// jamais au report HPACK, qui garde `parse_ring_filename`.
+pub fn parse_segment_order(source_path: &str) -> Option<(String, u64)> {
+    if let Some(ring) = parse_ring_filename(source_path) {
+        return Some(ring);
+    }
+    let file_name = Path::new(source_path).file_name().and_then(|value| value.to_str())?;
+    let stem = file_name.strip_suffix(".pcapng").or_else(|| file_name.strip_suffix(".pcap"))?;
+    let parts: Vec<&str> = stem.split('_').collect();
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    match parts.as_slice() {
+        [prefix, seq, started] if !prefix.is_empty() && digits(seq) && started.len() == 14 && digits(started) => {
+            Some((String::new(), seq.parse().ok()?))
+        }
+        _ => None,
+    }
+}
+
 /// 2.21.53 (ordre #9 6985951083) — un segment n'est admis dans le
 /// carry HPACK que si (i) le dernier segment traité pour cette
 /// interface portait **le même `run_id`** (sinon le process dumpcap
@@ -547,5 +568,24 @@ pub fn vprobe_stamp_for(probe_id: Option<&str>) -> ProbeStamp {
         probe_type: Some("vprobe".into()),
         physical_link: None,
         timestamp_source: Some("kernel".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0.6.0 (Analyzer 2.68.1, cœur OIRAN-POLARIS #17 r297 point 1) — rang
+    /// d'ordre : forme anneau, puis forme dumpcap à trois parts ; rien d'autre.
+    #[test]
+    fn segment_order_reads_the_ring_and_the_dumpcap_forms_2_68_1() {
+        assert_eq!(parse_segment_order("/vol/n2/n2_20261026T121214Z_00001_20261026121214.pcapng"), Some(("20261026T121214Z".into(), 1)));
+        assert_eq!(parse_segment_order("/vol/n2/n2_00042_20261229100000.pcapng"), Some((String::new(), 42)));
+        assert_eq!(parse_segment_order("sbi_00007_20261229100000.pcap"), Some((String::new(), 7)));
+        for name in ["segment-0001.pcap", "n2_x_00001_20261211230000.pcap", "n2_00001_2026121123000.pcap", "n2_0000a_20261211230000.pcapng", "n2_00001_20261211230000.txt"] {
+            assert_eq!(parse_segment_order(name), None, "{name}");
+        }
+        // Le report HPACK garde la forme anneau seule.
+        assert_eq!(parse_ring_filename("/vol/n2/n2_00042_20261229100000.pcapng"), None);
     }
 }

@@ -1436,6 +1436,15 @@ where
             &mut sbi_report,
         );
     }
+    // 0.32.0 (Analyzer 2.68.1, cœur #17 r297, voie b) — les NAS dont la
+    // K_SEAF est arrivée dans ce décodage (lue sur le SBI du worker) sont
+    // déchiffrés dans leur ordre d'arrivée et émis ici, refaits comme au
+    // décodage direct ; ils nomment leur copie protégée.
+    for released in decoder_nas::nas_keys::take_released(pseudonym_key) {
+        if let Some(events) = decoder_ngap::pending_events::events_for(released.ticket, &released.message, pseudonym_key) {
+            emit_events(events, config, &mut state.key_ordinals, &mut sink, &mut event_count, &mut sink_error);
+        }
+    }
     if let Some(error) = sink_error {
         return Err(error);
     }

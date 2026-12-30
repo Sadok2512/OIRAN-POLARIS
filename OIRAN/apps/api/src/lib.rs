@@ -3836,6 +3836,8 @@ fn nas_counters_value(counters: &oiran_decode::nas_counters::NasCounters) -> Val
         "nas_decipher_failed":counters.decipher_failed,
         "nas_no_ue":counters.no_ue,
         "nas_handoff_keys_dropped":counters.handoff_keys_dropped,
+        // 2.68.1 (cœur #17 r297, voie b) — NAS en attente de leur K_SEAF.
+        "nas_pending_key":counters.pending_key,
         "since":"process_start"
     })
 }
@@ -33312,6 +33314,231 @@ mod tests {
         }
     }
 
+    /// 2.68.1 (cœur OIRAN-POLARIS #17 r296, r297) — rejeu du banc de
+    /// segments par les vrais workers de trois sondes, avec les fichiers N2 et
+    /// SBI de la variante donnée, nommés au format anneau (`ring`) ou dumpcap.
+    /// Rend, pour la sonde CONTROL, son bloc `nas`, et les pseudonymes des
+    /// sessions e2e qui couvrent les trois sondes.
+    async fn segment_bench_replay_2_68_1(variant: &str, dumpcap_names: bool) -> (Value, Vec<String>, BTreeSet<String>, Vec<(String, String)>) {
+        use live_probe::{ContinuousImportConfig, ContinuousWorkerId, ProbeIdentity};
+        use std::io::Write as _;
+        let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bench/5g-nas-segment-bench");
+        let manifest: Value = serde_json::from_str(&fs::read_to_string(fixture.join("5g-nas-segment-bench.expected.json")).unwrap()).unwrap();
+        let mut files = BTreeMap::new();
+        for entry in manifest["files"].as_array().unwrap() {
+            let path = entry["path"].as_str().unwrap();
+            let hex: String = fs::read_to_string(fixture.join(format!("{path}.hex"))).unwrap().split_whitespace().collect();
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap()).collect();
+            assert_eq!(sha256_hex(&bytes), entry["sha256"].as_str().unwrap(), "{path}: empreinte du générateur");
+            files.insert(path.to_owned(), bytes);
+        }
+        let chosen = &manifest["expected"]["segments"]["variants"][variant];
+        let names = |plane: &str| -> Vec<String> { chosen[plane].as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()).collect() };
+        let tag = format!("{}{}", variant.to_ascii_lowercase(), if dumpcap_names { "d" } else { "" });
+        let (ctrl, sess, user) = (format!("seg-{tag}-ctrl"), format!("seg-{tag}-session"), format!("seg-{tag}-user"));
+        let layout: Vec<(String, &str, Vec<String>)> = vec![
+            (ctrl.clone(), "SBI", names("SBI")),
+            (ctrl.clone(), "N2", names("N2")),
+            (sess.clone(), "N4", vec!["N4.pcap".into()]),
+            (user.clone(), "N3", vec!["N3.pcap".into()]),
+            (user.clone(), "N6", vec!["N6.pcap".into()]),
+        ];
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let label = format!("segment-bench-{tag}");
+        let base = AutoRemoveDir::new(temporary_directory(&label));
+        let capture_root = base.as_pathbuf().join("captures");
+        let sources = base.as_pathbuf().join("sources");
+        fs::create_dir_all(&capture_root).unwrap();
+        let mut roots = BTreeMap::new();
+        let mut segments = BTreeMap::<String, u64>::new();
+        for (probe, plane, names) in &layout {
+            let root = sources.join(probe);
+            fs::create_dir_all(root.join(plane)).unwrap();
+            let lower = plane.to_ascii_lowercase();
+            for (index, name) in names.iter().enumerate() {
+                // Les noms du lab sont au format anneau (LAB1 8206712065) ; la
+                // forme dumpcap est reconnue aussi (r297 point 1).
+                let file = if dumpcap_names {
+                    format!("{lower}_{:05}_20261230000000.pcap", index + 1)
+                } else {
+                    format!("{lower}_20261230T000000Z_{:05}_20261230000000.pcap", index + 1)
+                };
+                fs::write(root.join(plane).join(file), &files[name]).unwrap();
+                let mut closures = fs::OpenOptions::new().create(true).append(true).open(root.join("capture-rotation.jsonl")).unwrap();
+                writeln!(closures, r#"{{"timestamp":"2026-11-06T00:00:00Z","interface":"br-oiran-{lower}","plane":"{lower}","exit_code":0,"packets_captured":0,"packets_dropped":0}}"#).unwrap();
+                *segments.entry(probe.clone()).or_default() += 1;
+            }
+            roots.insert(probe.clone(), root);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let mut config = test_config(workspace, &label);
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let probes = [ctrl.clone(), sess.clone(), user.clone()];
+        let declared = probes.iter().cloned().collect::<BTreeSet<_>>();
+        let identity = ProbeIdentity::configured(Some(("lab-a".into(), true)), declared, BTreeMap::new()).with_source_roots(roots.clone());
+        let manager = CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, capture_root.join(".oiran-pseudonym.key")).unwrap().with_probe_identity(identity);
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        let app = || router(state.clone(), None);
+        let iface = |name: &str, role: &str, filter: &str| json!({"interface": name, "role": role, "bpf_filter": filter});
+        for (probe, role, interfaces) in [
+            (&ctrl, "CONTROL", json!([iface("br-oiran-n2", "N2", "sctp port 38412"), iface("br-oiran-sbi", "SBI-AUSF", "tcp port 7777")])),
+            (&sess, "SESSION", json!([iface("br-oiran-n4", "N4", "udp port 8805")])),
+            (&user, "ADDITIONAL", json!([iface("br-oiran-n3", "N3", "udp port 2152"), iface("br-oiran-n6", "N6", "ip")])),
+        ] {
+            let mut payload = probe_payload(probe);
+            payload["site"] = json!(format!("site-{tag}"));
+            payload["node_role"] = json!([role]);
+            payload["interfaces"] = interfaces;
+            let response = app().oneshot(create_probe_request(payload)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{probe}: {}", json_body(response).await);
+        }
+        let mut capture_ids = Vec::new();
+        for probe in &probes {
+            let worker = ContinuousImportConfig {
+                scan_interval: std::time::Duration::from_millis(200),
+                stable_age: std::time::Duration::from_millis(200),
+                max_owned_bytes: 128 * 1024 * 1024,
+                max_segment_bytes: 64 * 1024 * 1024,
+                max_segments: 8,
+                ..ContinuousImportConfig::bounded(roots[probe].clone())
+            };
+            state.inner.capture_manager.start_continuous_import_for_probe(probe, worker).unwrap();
+            capture_ids.push((ContinuousWorkerId::for_probe(&capture_root, probe).capture_id, segments[probe]));
+        }
+        let waiting = state.clone();
+        let ids = capture_ids.clone();
+        let replayed = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            loop {
+                let done = ids.iter().all(|(id, segments)| {
+                    waiting.inner.capture_manager.get(id).is_some_and(|job| job.metrics.segments_ingested >= *segments && job.metrics.pending_segments == 0)
+                });
+                if done || std::time::Instant::now() >= deadline {
+                    return done;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+        .await
+        .unwrap();
+        for (id, _) in &capture_ids {
+            state.inner.capture_manager.stop(id, "operator").ok();
+        }
+        assert!(replayed, "{variant}: les trois workers ont intégré leurs segments");
+        let listed = json_body(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        let nas = listed["data"].as_array().unwrap().iter().find(|entry| entry["probe_id"] == ctrl.as_str()).unwrap()["nas"].clone();
+        let sessions = json_body(app().oneshot(operator_get("/api/v1/e2e-sessions")).await.unwrap()).await;
+        let mut pseudonyms = Vec::new();
+        for row in sessions["data"].as_array().unwrap() {
+            if probes.iter().all(|probe| row["probes"].as_array().unwrap().iter().any(|member| member == probe.as_str())) {
+                let id = row["e2e_session_id"].as_str().unwrap();
+                let detail = json_body(app().oneshot(operator_get(&format!("/api/v1/e2e-sessions/{id}"))).await.unwrap()).await;
+                pseudonyms.push(detail["data"]["subscriber_pseudonyms"][0].as_str().unwrap_or("").to_owned());
+            }
+        }
+        // 2.68.1 (r298) — les copies protégées remplacées par un NAS déchiffré
+        // plus tard, lues dans les fragments bruts du jeu CONTROL (sous leurs
+        // deux formes d'ID : brute et portée par la sonde) ...
+        let dataset = state.inner.capture_manager.datasets().into_iter()
+            .find(|dataset| dataset.dataset_id == ContinuousWorkerId::for_probe(&capture_root, &ctrl).dataset_id)
+            .expect("jeu CONTROL");
+        let raw = load_dataset_events(&ContinuousWorkerId::for_probe(&capture_root, &ctrl).base.join("dataset")).unwrap();
+        let mut superseded = BTreeSet::new();
+        for event in &raw {
+            for id in event.identifier_values(decoder_ngap::pending_events::SUPERSEDES) {
+                superseded.insert(id.to_owned());
+                if let Some(probe) = event.probe_id.as_deref().filter(|probe| !probe.is_empty()) {
+                    superseded.insert(event_schema::probe_scoped_event_id(id, probe));
+                }
+            }
+        }
+        // ... et ce que servent les lecteurs de la liste de r298 : sessions,
+        // événements, identités, procédures, callflows de session et e2e.
+        let mut served = Vec::new();
+        let control_dataset = dataset.dataset_id.clone();
+        let listed_sessions = json_body(app().oneshot(operator_get(&format!("/api/v1/datasets/{control_dataset}/sessions"))).await.unwrap()).await;
+        served.push(("datasets/sessions".to_owned(), listed_sessions.to_string()));
+        for row in listed_sessions["data"].as_array().into_iter().flatten() {
+            let Some(session) = row["session_id"].as_str() else { continue };
+            for (name, route) in [
+                ("session", format!("/api/v1/sessions/{session}?dataset_id={control_dataset}")),
+                ("events", format!("/api/v1/sessions/{session}/events?dataset_id={control_dataset}&page_size=500")),
+                ("procedures", format!("/api/v1/sessions/{session}/procedures?dataset_id={control_dataset}")),
+                ("identities", format!("/api/v1/sessions/{session}/identities?dataset_id={control_dataset}")),
+                ("callflow", format!("/api/v1/sessions/{session}/callflow?dataset_id={control_dataset}")),
+            ] {
+                let response = app().oneshot(operator_get(&route)).await.unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                served.push((name.to_owned(), String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+        for row in sessions["data"].as_array().unwrap() {
+            let id = row["e2e_session_id"].as_str().unwrap();
+            let response = app().oneshot(operator_get(&format!("/api/v1/e2e-sessions/{id}/callflow?probe_id={ctrl}"))).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            served.push(("e2e/callflow".to_owned(), String::from_utf8_lossy(&bytes).into_owned()));
+        }
+        (nas, pseudonyms, superseded, served)
+    }
+
+    /// 2.68.1 (cœur OIRAN-POLARIS #17 r296, r297) — l'état d'attache N2 et le
+    /// contexte d'authentification SBI survivent à une frontière de segment.
+    /// Banc `5g-nas-segment-bench` (synthetic-pcap 0.9.2, graine 1, 2 UE),
+    /// segments nommés comme au lab (format anneau) :
+    /// - A : N2 et SBI entiers ;
+    /// - B : N2 coupé entre les deux UE, SBI entier (le N2 de l'UE 1 peut
+    ///   passer avant la K_SEAF : ses NAS attendent leur clé en mémoire) ;
+    /// - C : N2 et SBI coupés au même instant ;
+    /// - B en forme dumpcap `{préfixe}_{NNNNN}_{AAAAMMJJHHMMSS}`.
+    /// Chaque variante donne le résultat de A : `nas_deciphered` = 10, aucun
+    /// NAS sans clé ni en attente, une session e2e par UE sur les trois
+    /// sondes, chacune avec son pseudonyme.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nas_and_e2e_survive_a_segment_boundary_on_the_bench_2_68_1() {
+        for (variant, dumpcap) in [("A", false), ("B", false), ("C", false), ("B", true)] {
+            let (nas, pseudonyms, superseded, served) = segment_bench_replay_2_68_1(variant, dumpcap).await;
+            // En B, le N2 de l'UE 1 passe avant sa K_SEAF : ses NAS ont
+            // attendu, puis ont été republiés. Leur copie protégée est dans
+            // les fragments, et aucun lecteur ne la sert (r298).
+            if variant == "B" {
+                assert!(!superseded.is_empty(), "{variant} (dumpcap {dumpcap}) : des NAS ont attendu leur clé");
+            }
+            // Un event servi porte son `event_id` ; le NAS republié peut, lui,
+            // nommer la copie dans son identifiant `supersedes_event_id`.
+            fn served_event_ids(value: &Value, out: &mut BTreeSet<String>) {
+                match value {
+                    Value::Object(map) => {
+                        for (key, child) in map {
+                            if key == "event_id" {
+                                if let Some(id) = child.as_str() {
+                                    out.insert(id.to_owned());
+                                }
+                            }
+                            served_event_ids(child, out);
+                        }
+                    }
+                    Value::Array(items) => items.iter().for_each(|item| served_event_ids(item, out)),
+                    _ => {}
+                }
+            }
+            let mut readers_with_events = 0;
+            for (reader, body) in &served {
+                let mut ids = BTreeSet::new();
+                served_event_ids(&serde_json::from_str::<Value>(body).unwrap_or(Value::Null), &mut ids);
+                readers_with_events += usize::from(!ids.is_empty());
+                let leaked: Vec<&String> = superseded.intersection(&ids).collect();
+                assert!(leaked.is_empty(), "{variant} (dumpcap {dumpcap}) : le lecteur {reader} sert une copie protégée remplacée {leaked:?}");
+            }
+            assert!(readers_with_events > 0, "{variant} (dumpcap {dumpcap}) : des lecteurs servent des events");
+            let outcome = (nas["nas_deciphered"].clone(), nas["nas_ciphered_no_key"].clone(), nas["nas_pending_key"].clone(), nas["nas_decipher_failed"].clone());
+            assert_eq!(outcome, (json!(10), json!(0), json!(0), json!(0)), "{variant} (dumpcap {dumpcap}) : {nas}");
+            assert_eq!(pseudonyms.len(), 2, "{variant} (dumpcap {dumpcap}) : une session e2e par UE sur les trois sondes");
+            assert!(pseudonyms.iter().all(|pseudonym| !pseudonym.is_empty()), "{variant} (dumpcap {dumpcap}) : {pseudonyms:?}");
+        }
+    }
+
     /// 2.68.0 (cœur OIRAN-POLARIS #17 r294 §2) — la prise des SA au démarrage
     /// ne lit aucun chemin de fichier et aucune variable d'environnement, hors
     /// les quatre de systemd qui nomment le descripteur (jamais son contenu).
@@ -42079,7 +42306,8 @@ mod tests {
             }
         }
         // 2.68.0 (r294) — 26 : le banc `ipsec-esp-bench` (synthetic-pcap 0.9.1).
-        assert_eq!(seen.len(), 26);
+        // 2.68.1 (r296) — 27 : le banc `5g-nas-segment-bench` (0.9.2).
+        assert_eq!(seen.len(), 27);
         assert_eq!(gaps, Vec::<String>::new());
     }
 

@@ -1,0 +1,283 @@
+{
+  "$schema": "urn:oiran:synthetic-scenario-manifest:1.0.0",
+  "base_epoch_utc": "2026-01-01T00:00:00.000000Z",
+  "dataset_prefix": "SYNTH-",
+  "expected": {
+    "analyzer_sessions": 2,
+    "causes": [],
+    "gtpu_packets": 16,
+    "gtpv2_messages": {},
+    "handover_count": {
+      "n2": 0,
+      "xn": 0
+    },
+    "n6": {
+      "icmp": {
+        "dl_bytes": 672,
+        "dl_packets": 8,
+        "ul_bytes": 672,
+        "ul_packets": 8
+      }
+    },
+    "nas_messages": {
+      "Authentication Request": 2,
+      "Authentication Response": 2,
+      "DL NAS Transport": 2,
+      "PDU Session Establishment Accept": 2,
+      "PDU Session Establishment Request": 2,
+      "Registration Accept": 2,
+      "Registration Complete": 2,
+      "Registration Request": 2,
+      "Security Mode Command": 2,
+      "Security Mode Complete": 2,
+      "UL NAS Transport": 2
+    },
+    "nas_security": {
+      "cipher": "128-NEA2",
+      "ciphered_5gmm": 10,
+      "expected_nas_ciphered_no_key": 0,
+      "expected_nas_deciphered": 10,
+      "integrity": "128-NIA2",
+      "integrity_only_5gmm": 2,
+      "keys": "TS 35.208 test set 1"
+    },
+    "ngap_messages": {
+      "DownlinkNASTransport": 4,
+      "InitialContextSetupRequest": 2,
+      "InitialContextSetupResponse": 2,
+      "InitialUEMessage": 2,
+      "NGSetupRequest": 1,
+      "NGSetupResponse": 1,
+      "PDUSessionResourceSetupRequest": 2,
+      "PDUSessionResourceSetupResponse": 2,
+      "UplinkNASTransport": 8
+    },
+    "pfcp_messages": {
+      "PFCP Session Establishment Request": 2,
+      "PFCP Session Establishment Response": 2
+    },
+    "procedure_groups": {
+      "PDU Session Resource Setup": [
+        "PDUSessionResourceSetupRequest",
+        "PDUSessionResourceSetupResponse"
+      ],
+      "PFCP Session": [
+        "PFCP Session Establishment Request",
+        "PFCP Session Establishment Response"
+      ],
+      "UE Registration and Context": [
+        "DownlinkNASTransport",
+        "InitialContextSetupRequest",
+        "InitialContextSetupResponse",
+        "InitialUEMessage",
+        "NGSetupRequest",
+        "NGSetupResponse",
+        "UplinkNASTransport"
+      ],
+      "User Plane": [
+        "G-PDU"
+      ]
+    },
+    "procedures": {
+      "authentication": 2,
+      "pdu_session_establishment": 2,
+      "registration": 2,
+      "security_mode": 2
+    },
+    "results": {
+      "failure": 0,
+      "success": 2
+    },
+    "s1ap_messages": {},
+    "sbi_messages": {
+      "5g-aka-confirmation": 2,
+      "ue-authentications": 2
+    },
+    "sbi_operations": {
+      "5g-aka-confirmation": 2,
+      "ue-authentications": 2
+    },
+    "segments": {
+      "boundary_ue": 1,
+      "copies": {
+        "N2-1.pcap": "N2",
+        "N2-2.pcap": "N2",
+        "SBI-1.pcap": "SBI",
+        "SBI-2.pcap": "SBI"
+      },
+      "cuts": {
+        "N2": [
+          "N2-1.pcap",
+          "N2-2.pcap"
+        ],
+        "SBI": [
+          "SBI-1.pcap",
+          "SBI-2.pcap"
+        ]
+      },
+      "variants": {
+        "A": {
+          "N2": [
+            "N2.pcap"
+          ],
+          "SBI": [
+            "SBI.pcap"
+          ]
+        },
+        "B": {
+          "N2": [
+            "N2-1.pcap",
+            "N2-2.pcap"
+          ],
+          "SBI": [
+            "SBI.pcap"
+          ]
+        },
+        "C": {
+          "N2": [
+            "N2-1.pcap",
+            "N2-2.pcap"
+          ],
+          "SBI": [
+            "SBI-1.pcap",
+            "SBI-2.pcap"
+          ]
+        }
+      }
+    },
+    "setup_ms": {
+      "pdu_setup_ms": 120,
+      "registration_setup_ms": 50
+    },
+    "sip_messages": {},
+    "ue_count": 2
+  },
+  "files": [
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "N2"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:01.300000Z",
+      "packet_count": 24,
+      "path": "N2.pcap",
+      "sha256": "a54624b45aacd019eca4d0b09de5b70cc192e2d8168ea71415e16c6be5ddbcff",
+      "size_bytes": 3532
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.000000Z",
+      "interfaces": [
+        "N2"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:00.300000Z",
+      "packet_count": 13,
+      "path": "N2-1.pcap",
+      "sha256": "fd6fbaf70a4f605769e7f87eeaa28f10528b0b93844a77bd3916c38f6677c399",
+      "size_bytes": 1914
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:01.100000Z",
+      "interfaces": [
+        "N2"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:01.300000Z",
+      "packet_count": 11,
+      "path": "N2-2.pcap",
+      "sha256": "8c66dc89555d012f0bd6d454103922ac25e27c4a1afe0acc15c26ad721579559",
+      "size_bytes": 1642
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.350000Z",
+      "interfaces": [
+        "N3"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:04.362000Z",
+      "packet_count": 16,
+      "path": "N3.pcap",
+      "sha256": "02a46fe433c7da9fbcd5e17b8843a346d1f7b9594c5492dc1c728528d2bb6bd5",
+      "size_bytes": 2552
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.185000Z",
+      "interfaces": [
+        "N4"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:01.205000Z",
+      "packet_count": 4,
+      "path": "N4.pcap",
+      "sha256": "a1f3a7122e313efc87f70686f9ac3711fb90689c6c0dd2eb2366393a9c95e71f",
+      "size_bytes": 612
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.350000Z",
+      "interfaces": [
+        "N6"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:04.362000Z",
+      "packet_count": 16,
+      "path": "N6.pcap",
+      "sha256": "5c5c65b1ed4cbc187fd4042c632613dad524a386e530ef00fe100641d799a6f5",
+      "size_bytes": 1848
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.102000Z",
+      "interfaces": [
+        "SBI"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:01.124000Z",
+      "packet_count": 20,
+      "path": "SBI.pcap",
+      "sha256": "7bb959215197a177d25d67dead8f52105682f9c6cd33beaa1a96e911787fd239",
+      "size_bytes": 3776
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:00.102000Z",
+      "interfaces": [
+        "SBI"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:00.124000Z",
+      "packet_count": 10,
+      "path": "SBI-1.pcap",
+      "sha256": "a53a66f0b596241e7a5b93859e798bc42900477c18443a5311883ec332fa0b80",
+      "size_bytes": 1900
+    },
+    {
+      "first_timestamp_utc": "2026-01-01T00:00:01.102000Z",
+      "interfaces": [
+        "SBI"
+      ],
+      "last_timestamp_utc": "2026-01-01T00:00:01.124000Z",
+      "packet_count": 10,
+      "path": "SBI-2.pcap",
+      "sha256": "2f751b87c1057837ec2ee6539da0a481f19c53235ab27c4e49ed4e3f46540514",
+      "size_bytes": 1900
+    }
+  ],
+  "generator_version": "0.9.2",
+  "identities": {
+    "imei_present": false,
+    "imsi_prefix": "00101",
+    "ip_ranges": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "203.0.113.0/24"
+    ],
+    "nas_security": "bench: 5G-AKA (TS 35.208 test set 1), 128-NEA2 / 128-NIA2, security headers 2, 3 and 4",
+    "plmn": "001/01"
+  },
+  "kpi": {
+    "handover_success_rate": null,
+    "mean_pdu_setup_ms": 120,
+    "mean_registration_setup_ms": 50,
+    "n6_dl_bytes": 672,
+    "n6_ul_bytes": 672,
+    "pdu_session_success_rate": 1.0,
+    "registration_success_rate": 1.0,
+    "service_request_success_rate": null
+  },
+  "scenario_id": "5g-nas-segment-bench",
+  "schema_version": "1.0.0",
+  "seed": 1,
+  "synthetic": true,
+  "technology": "5G_SA"
+}

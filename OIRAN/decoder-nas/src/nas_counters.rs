@@ -41,6 +41,9 @@ pub struct NasCounters {
     pub decipher_failed: u64,
     pub no_ue: u64,
     pub handoff_keys_dropped: u64,
+    /// 0.14.0 (Analyzer 2.68.1, cœur #17 r297, voie b) — messages that wait
+    /// for their K_SEAF in this scope now (in memory only); not a total.
+    pub pending_key: u64,
 }
 
 impl NasCounters {
@@ -80,5 +83,8 @@ pub fn count_n(scope: &str, outcome: Outcome, n: u64) {
 /// Counts of `scope` since the process started.
 pub fn of(scope: &str) -> NasCounters {
     let all = counters().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    all.get(scope).copied().unwrap_or_default()
+    let mut counts = all.get(scope).copied().unwrap_or_default();
+    drop(all);
+    counts.pending_key = crate::nas_keys::pending_count(scope);
+    counts
 }

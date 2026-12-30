@@ -311,6 +311,13 @@ fn in_scope(scope: &str, key: &str) -> bool {
 /// Drops every UE context, K_SEAF and K_ASME of a scope (boxed keys are
 /// wiped by their `Drop`).
 fn purge_scope(scope: &str) {
+    lock(pending()).retain(|entry| {
+        let keep = entry.scope != scope;
+        if !keep {
+            lock(dropped()).push(entry.ticket);
+        }
+        keep
+    });
     lock(ues()).retain(|key, _| !in_scope(scope, key));
     lock(vault()).retain(|key, _| !in_scope(scope, key));
     lock(asme_vault()).retain(|(owner, _), _| owner != scope);
@@ -364,6 +371,13 @@ pub fn store_k_seaf(subscriber_pseudonym: &str, k_seaf: &[u8; 32], supi_digits: 
     for (ue, state) in lock(ues()).iter_mut() {
         if in_scope(&scope, ue) && state.subscriber.as_deref() == Some(subscriber_pseudonym) {
             state.key = None;
+        }
+    }
+    // 0.14.0 (2.68.1, r297) — the messages of this subscriber that wait in
+    // this scope can be deciphered (`take_released`).
+    for entry in lock(pending()).iter_mut() {
+        if entry.scope == scope && entry.subscriber == subscriber_pseudonym {
+            entry.ready = true;
         }
     }
 }
@@ -767,7 +781,7 @@ fn ensure_key(state: &mut UeSecurity) -> Result<(), &'static str> {
         .get(&scoped(&current_scope(), subscriber))
         .or_else(|| read_through().and_then(|scope| vault.get(&scoped(&scope, subscriber))));
     let Some(entry) = entry else {
-        return Err("no K_SEAF read on the SBI for this subscriber");
+        return Err(NO_K_SEAF);
     };
     if entry.stored.elapsed() >= vault_ttl() {
         return Err(KEY_EXPIRED);
@@ -838,14 +852,52 @@ pub fn decode_tracked(
         return message;
     };
     if let Err(missing) = ensure_key(state) {
+        // 0.14.0 (Analyzer 2.68.1, cœur #17 r297, voie b) — only the K_SEAF
+        // is missing, in the worker's service scope: the message waits for
+        // it, in memory, and is deciphered when it arrives.
+        if missing == NO_K_SEAF && in_service_scope() {
+            let subscriber = state.subscriber.clone().unwrap_or_default();
+            park(&scope, ue, &subscriber, payload, source_offset, downlink, overflow);
+            // The protected copy is the one the direct path emits without a
+            // key (same event, same reason): the wait shows in the counters.
+            message.errors.push(missing.into());
+            return message;
+        }
         message.errors.push(missing.into());
         crate::nas_counters::count(&scope, no_key_outcome(missing));
         return message;
     }
+    match decipher_with_state(state, payload, source_offset, overflow, downlink, pseudonym_key) {
+        Some(deciphered) => {
+            crate::nas_counters::count(&scope, crate::nas_counters::Outcome::Deciphered);
+            deciphered
+        }
+        None if state.key.is_none() || state.cipher.is_none() => {
+            message.errors.push(NO_CONTEXT.into());
+            crate::nas_counters::count(&scope, crate::nas_counters::Outcome::DecipherFailed);
+            message
+        }
+        None => {
+            message.errors.push(NO_PLAIN.into());
+            crate::nas_counters::count(&scope, crate::nas_counters::Outcome::DecipherFailed);
+            message
+        }
+    }
+}
+
+/// The deciphering of one ciphered message with the UE's context, at the
+/// overflow observed when it was seen (0.14.0: shared by the direct path and
+/// the release of a waiting message). `None` without a key or a plain result.
+fn decipher_with_state(
+    state: &mut UeSecurity,
+    payload: &[u8],
+    source_offset: usize,
+    overflow: u16,
+    downlink: bool,
+    pseudonym_key: &PseudonymKey,
+) -> Option<NasMessage> {
     let (Some(cipher), Some(key)) = (state.cipher, state.key.as_deref()) else {
-        message.errors.push(NO_CONTEXT.into());
-        crate::nas_counters::count(&scope, crate::nas_counters::Outcome::DecipherFailed);
-        return message;
+        return None;
     };
     // BEARER: the NAS connection identifier of 3GPP access. Open5GS and
     // UERANSIM use 1, a strict reading of TS 33.501 §6.4.3.1 gives 0: both
@@ -891,14 +943,149 @@ pub fn decode_tracked(
                     };
                     count.overflow = candidate;
                 }
-                crate::nas_counters::count(&scope, crate::nas_counters::Outcome::Deciphered);
-                return deciphered;
+                return Some(deciphered);
             }
         }
     }
-    message.errors.push(NO_PLAIN.into());
-    crate::nas_counters::count(&scope, crate::nas_counters::Outcome::DecipherFailed);
-    message
+    None
+}
+
+/// 0.14.0 (Analyzer 2.68.1, cœur OIRAN-POLARIS #17 r297, voie b) — at most
+/// this many messages wait for their key in one scope; the oldest one leaves
+/// as `NO_AUTH_SEEN` when another arrives.
+pub const PENDING_CAPACITY: usize = 1024;
+
+const NO_K_SEAF: &str = "no K_SEAF read on the SBI for this subscriber";
+
+/// 0.14.0 — a ciphered message waiting for its subscriber's K_SEAF: the
+/// ciphered bytes and what its deciphering needs, in memory only. No
+/// `Debug`, `Clone` nor serde: it is never written, logged or handed over.
+struct Pending {
+    ticket: u64,
+    scope: String,
+    ue: String,
+    subscriber: String,
+    payload: Vec<u8>,
+    source_offset: usize,
+    downlink: bool,
+    overflow: u16,
+    ready: bool,
+}
+
+fn pending() -> &'static Mutex<std::collections::VecDeque<Pending>> {
+    static PENDING: OnceLock<Mutex<std::collections::VecDeque<Pending>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn dropped() -> &'static Mutex<Vec<u64>> {
+    static DROPPED: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+    DROPPED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+static NEXT_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    static PARKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn in_service_scope() -> bool {
+    SERVICE_SCOPE.with(|cell| cell.borrow().is_some())
+}
+
+/// Puts a message in wait, in arrival order; at the bound the oldest one of
+/// the scope leaves as `NO_AUTH_SEEN`.
+fn park(scope: &str, ue: &str, subscriber: &str, payload: &[u8], source_offset: usize, downlink: bool, overflow: u16) {
+    let mut all = lock(pending());
+    if all.iter().filter(|entry| entry.scope == scope).count() >= PENDING_CAPACITY {
+        if let Some(position) = all.iter().position(|entry| entry.scope == scope) {
+            if let Some(old) = all.remove(position) {
+                crate::nas_counters::count(scope, crate::nas_counters::Outcome::NoAuthSeen);
+                lock(dropped()).push(old.ticket);
+            }
+        }
+    }
+    let ticket = NEXT_TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    all.push_back(Pending {
+        ticket,
+        scope: scope.to_owned(),
+        ue: ue.to_owned(),
+        subscriber: subscriber.to_owned(),
+        payload: payload.to_vec(),
+        source_offset,
+        downlink,
+        overflow,
+        ready: false,
+    });
+    PARKED.with(|cell| cell.set(Some(ticket)));
+}
+
+/// 0.14.0 — the ticket of the message the last `decode_tracked` call on this
+/// thread put in wait, if any (the carrier keeps what rebuilds its event).
+pub fn take_parked_ticket() -> Option<u64> {
+    PARKED.with(std::cell::Cell::take)
+}
+
+/// 0.14.0 — tickets of waiting messages that left without being deciphered
+/// (bound, purge, no context): their carrier forgets them.
+pub fn take_dropped_tickets() -> Vec<u64> {
+    std::mem::take(&mut *lock(dropped()))
+}
+
+/// 0.14.0 — messages waiting in `scope` (deciphered or dropped ones excluded).
+pub fn pending_count(scope: &str) -> u64 {
+    lock(pending()).iter().filter(|entry| entry.scope == scope).count() as u64
+}
+
+/// 0.14.0 — a waiting message, deciphered now that its K_SEAF is known.
+pub struct Released {
+    pub ticket: u64,
+    pub message: NasMessage,
+}
+
+/// 0.14.0 — deciphers the messages of the current scope whose K_SEAF has
+/// arrived, in their arrival order (the order of the capture), never by
+/// time. Each counts as deciphered, or as failed and dropped.
+pub fn take_released(pseudonym_key: &PseudonymKey) -> Vec<Released> {
+    let scope = current_scope();
+    let ready: Vec<Pending> = {
+        let mut all = lock(pending());
+        let mut kept = std::collections::VecDeque::with_capacity(all.len());
+        let mut ready = Vec::new();
+        for entry in all.drain(..) {
+            if entry.ready && entry.scope == scope {
+                ready.push(entry);
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        *all = kept;
+        ready
+    };
+    let mut out = Vec::new();
+    for entry in ready {
+        let mut ues = lock(ues());
+        let Some(state) = ues.get_mut(&entry.ue) else {
+            crate::nas_counters::count(&scope, crate::nas_counters::Outcome::NoAuthSeen);
+            lock(dropped()).push(entry.ticket);
+            continue;
+        };
+        if let Err(missing) = ensure_key(state) {
+            crate::nas_counters::count(&scope, no_key_outcome(missing));
+            lock(dropped()).push(entry.ticket);
+            continue;
+        }
+        match decipher_with_state(state, &entry.payload, entry.source_offset, entry.overflow, entry.downlink, pseudonym_key) {
+            Some(message) => {
+                crate::nas_counters::count(&scope, crate::nas_counters::Outcome::Deciphered);
+                out.push(Released { ticket: entry.ticket, message });
+            }
+            None => {
+                crate::nas_counters::count(&scope, crate::nas_counters::Outcome::DecipherFailed);
+                lock(dropped()).push(entry.ticket);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1081,6 +1268,120 @@ mod tests {
         purge_scope_of("continuous-c0-file");
     }
 
+    /// 0.14.0 (Analyzer 2.68.1, cœur OIRAN-POLARIS #17 r297, voie b) — in
+    /// the worker's service scope, a ciphered message that only lacks its
+    /// K_SEAF waits for it (`nas_pending_key`), in arrival order, and is
+    /// deciphered when the key arrives; at the bound the oldest one leaves as
+    /// NO_AUTH_SEEN and its ticket is dropped. Outside a service scope (a
+    /// segment check, a file import) nothing waits: NO_AUTH_SEEN at once.
+    #[test]
+    fn waiting_nas_are_deciphered_when_their_key_arrives_and_leave_at_the_bound_2_68_1() {
+        use crate::nas_counters::of;
+        let key = PseudonymKey::from_bytes([0x72; 32]);
+        let subscriber = pseudonym_subscriber_digits(&key, SUPI);
+        let ue = "10.0.0.4|wait";
+        let prepare = || {
+            decode_tracked(Some(ue), false, &registration_request(), 0, &key);
+            decode_tracked(Some(ue), true, &AUTHENTICATION_REQUEST, 0, &key);
+            decode_tracked(Some(ue), true, &SECURITY_MODE_COMMAND, 0, &key);
+        };
+        {
+            let scope = "continuous-wait-2-68-1";
+            let _scope = service_scope(scope);
+            let _admission = worker_key_admission(true);
+            prepare();
+            let mut tickets = Vec::new();
+            for _ in 0..3 {
+                decode_tracked(Some(ue), true, &ciphered_cuc(1), 0, &key);
+                tickets.push(take_parked_ticket().expect("parked"));
+            }
+            assert!(tickets.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!((of(scope).pending_key, of(scope).no_auth_seen), (3, 0));
+            assert!(take_released(&key).is_empty(), "no key yet");
+            store_k_seaf(&subscriber, &k_seaf(), SUPI);
+            let released = take_released(&key);
+            assert_eq!(released.iter().map(|entry| entry.ticket).collect::<Vec<_>>(), tickets, "arrival order");
+            assert!(released.iter().all(|entry| entry.message.message_name == "Configuration Update Command"));
+            assert_eq!((of(scope).deciphered, of(scope).pending_key), (3, 0));
+            purge_scope_of(scope);
+        }
+        {
+            let scope = "continuous-bound-2-68-1";
+            let _scope = service_scope(scope);
+            let _admission = worker_key_admission(true);
+            prepare();
+            take_dropped_tickets();
+            let mut first = None;
+            for index in 0..=PENDING_CAPACITY {
+                decode_tracked(Some(ue), true, &ciphered_cuc(1), 0, &key);
+                let ticket = take_parked_ticket();
+                if index == 0 {
+                    first = ticket;
+                }
+            }
+            assert_eq!((of(scope).pending_key, of(scope).no_auth_seen), (PENDING_CAPACITY as u64, 1));
+            // Other tests run in parallel and may drop tickets of their own.
+            assert!(take_dropped_tickets().contains(&first.unwrap()), "the oldest leaves");
+            purge_scope_of(scope);
+            assert_eq!(of(scope).pending_key, 0);
+            assert!(take_dropped_tickets().len() >= PENDING_CAPACITY, "a purge drops every waiting message");
+        }
+        {
+            // Appariement exact : la K_SEAF d'un abonné ne libère que ses NAS,
+            // jamais ceux d'un autre abonné en attente au même moment.
+            let scope = "continuous-pairing-2-68-1";
+            let _scope = service_scope(scope);
+            let _admission = worker_key_admission(true);
+            let other_supi: &[u8] = b"901700000021308";
+            let mut other_request = registration_request();
+            let last = other_request.len() - 1;
+            other_request[last] = 0x80;
+            let other_ue = "10.0.0.4|wait-other";
+            prepare();
+            decode_tracked(Some(other_ue), false, &other_request, 0, &key);
+            decode_tracked(Some(other_ue), true, &AUTHENTICATION_REQUEST, 0, &key);
+            decode_tracked(Some(other_ue), true, &SECURITY_MODE_COMMAND, 0, &key);
+            decode_tracked(Some(ue), true, &ciphered_cuc(1), 0, &key);
+            let mine = take_parked_ticket().expect("parked");
+            decode_tracked(Some(other_ue), true, &ciphered_cuc(1), 0, &key);
+            let other = take_parked_ticket().expect("parked");
+            assert_ne!(pseudonym_subscriber_digits(&key, other_supi), subscriber);
+            store_k_seaf(&subscriber, &k_seaf(), SUPI);
+            let released: Vec<u64> = take_released(&key).iter().map(|entry| entry.ticket).collect();
+            assert_eq!(released, vec![mine], "only the NAS of the subscriber whose key arrived");
+            assert_eq!(of(scope).pending_key, 1, "the other subscriber still waits");
+            assert!(!released.contains(&other));
+            purge_scope_of(scope);
+        }
+        {
+            let scope = "sha256:capture-2-68-1";
+            let _scope = capture_scope(scope);
+            let _admission = worker_key_admission(true);
+            prepare();
+            let message = decode_tracked(Some(ue), true, &ciphered_cuc(1), 0, &key);
+            assert!(take_parked_ticket().is_none());
+            assert!(message.errors.iter().any(|error| error == NO_K_SEAF));
+            assert_eq!((of(scope).pending_key, of(scope).no_auth_seen), (0, 1));
+        }
+    }
+
+    /// 0.14.0 (Analyzer 2.68.1, cœur #17 r297) — a waiting NAS lives in memory
+    /// only: the code of this module writes no file and logs nothing,
+    /// `Pending` derives nothing that copies or prints it, and the memfd
+    /// handoff to the next process carries no waiting message.
+    #[test]
+    fn waiting_nas_are_never_written_logged_or_handed_over_2_68_1() {
+        let code = include_str!("nas_keys.rs").split("#[cfg(test)]").next().unwrap();
+        for word in ["std::fs", "fs::", "File::", "OpenOptions", "eprintln!", "println!", "dbg!"] {
+            assert!(!code.contains(word), "nas_keys.rs: {word}");
+        }
+        let lines: Vec<&str> = code.lines().collect();
+        let at = lines.iter().position(|line| line.starts_with("struct Pending")).expect("struct Pending");
+        assert!(lines[..at].iter().rev().take_while(|line| line.starts_with("///") || line.starts_with("#[")).all(|line| !line.starts_with("#[derive")), "Pending derives nothing");
+        let handoff = include_str!("nas_keys/handoff.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(!handoff.contains("pending") && !handoff.contains("Pending"), "the handoff carries no waiting message");
+    }
+
     /// 0.13.0 (Analyzer 2.67.70-b, C2, cœur #16 7894377314) — the key and the
     /// UE match by exact identifiers: the ngKSI of the Security Mode Command
     /// must be the one of the Authentication Request (NGKSI_MISMATCH), an
@@ -1104,11 +1405,18 @@ mod tests {
         let scope = "continuous-c2-counters";
         let _scope = service_scope(scope);
         let _admission = worker_key_admission(true);
-        // No authentication seen: nothing deciphered, NO_AUTH_SEEN.
+        // No K_SEAF yet: nothing deciphered. 0.14.0 (2.68.1, r297 voie b) —
+        // in the worker's service scope the message waits for its key.
         let message = flow("10.0.0.3|c2-none", &SECURITY_MODE_COMMAND, &ciphered_cuc(1));
         assert!(!deciphered(&message) && message.identifiers.iter().all(|value| value.value != "deciphered"), "false positive without a key");
-        assert_eq!(of(scope), NasCounters { no_auth_seen: 1, ..NasCounters::default() });
+        assert!(message.errors.iter().any(|error| error == NO_K_SEAF), "the protected copy is the direct path's");
+        assert_eq!(of(scope), NasCounters { pending_key: 1, ..NasCounters::default() });
         store_k_seaf(&subscriber, &k_seaf(), SUPI);
+        // The key arrives: the waiting message is deciphered.
+        let released = take_released(&key);
+        assert_eq!(released.len(), 1);
+        assert!(deciphered(&released[0].message));
+        assert_eq!(of(scope), NasCounters { deciphered: 1, ..NasCounters::default() });
         // ngKSI of the command differs from the one of the authentication.
         let message = flow("10.0.0.3|c2-ngksi", &command_ngksi_1, &ciphered_cuc(1));
         assert!(!deciphered(&message));
@@ -1116,7 +1424,7 @@ mod tests {
         assert_eq!(of(scope).ngksi_mismatch, 1);
         // Exact match: deciphered and counted.
         assert!(deciphered(&flow("10.0.0.3|c2-exact", &SECURITY_MODE_COMMAND, &ciphered_cuc(1))));
-        assert_eq!(of(scope).deciphered, 1);
+        assert_eq!(of(scope).deciphered, 2);
         // A context held, no plain NAS out of it: DecipherFailed.
         let mut broken = ciphered_cuc(1);
         let last = broken.len() - 1;
@@ -1142,7 +1450,9 @@ mod tests {
             assert!(!deciphered(&flow("10.0.0.3|c2-refused", &SECURITY_MODE_COMMAND, &ciphered_cuc(1))));
         }
         assert_eq!(of(scope).not_admitted, 1);
-        assert_eq!(of(scope).ciphered_no_key(), 4);
+        // 0.14.0 — NGKSI_MISMATCH, KEY_EXPIRED, NOT_ADMITTED; the message that
+        // waited for its K_SEAF was deciphered when the key arrived.
+        assert_eq!(of(scope).ciphered_no_key(), 3);
         // Another scope counts nothing of these.
         assert_eq!(of("continuous-c2-elsewhere"), NasCounters::default());
         purge_scope_of(scope);

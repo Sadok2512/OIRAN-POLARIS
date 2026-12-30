@@ -2156,16 +2156,19 @@ impl ProtocolDecoder for NgapDecoder {
                 }
                 let downlink = !matches!(pdu.procedure_code, 15 | 46);
                 let ue = nas_ue_key(input, &identifiers, downlink);
-                let nas_messages: Vec<decoder_nas::NasMessage> = nas_pdus
+                // 0.20.0 (Analyzer 2.68.1, r297) — with the ticket of a
+                // message put in wait for its K_SEAF, if any.
+                let nas_messages: Vec<(decoder_nas::NasMessage, Option<u64>)> = nas_pdus
                     .iter()
                     .map(|(nas, offset)| {
-                        decoder_nas::nas_keys::decode_tracked(
+                        let message = decoder_nas::nas_keys::decode_tracked(
                             ue.as_deref(),
                             downlink,
                             nas,
                             *offset,
                             input.pseudonym_key,
-                        )
+                        );
+                        (message, decoder_nas::nas_keys::take_parked_ticket())
                     })
                     .collect();
                 let mut event = NormalizedEvent {
@@ -2209,7 +2212,8 @@ impl ProtocolDecoder for NgapDecoder {
                 let parent_identifiers = event.session_identifiers.clone();
                 let parent_ngap_name = pdu.message_name.clone();
                 let mut output_events = vec![event];
-                for nas in &nas_messages {
+                for (nas, ticket) in &nas_messages {
+                    let first = output_events.len();
                     append_nas_events(
                         &mut output_events,
                         nas,
@@ -2219,6 +2223,22 @@ impl ProtocolDecoder for NgapDecoder {
                         pdu.procedure_code,
                         &parent_ngap_name,
                     );
+                    if let Some(ticket) = ticket {
+                        pending_events::keep(*ticket, pending_events::Context {
+                            parent_id: parent_id.clone(),
+                            parent_identifiers: parent_identifiers.clone(),
+                            capture_id: input.capture_id.to_owned(),
+                            packet_references: input.packet_references.to_vec(),
+                            timestamp: input.timestamp.clone(),
+                            interface: input.interface.to_owned(),
+                            source_endpoint: input.source_endpoint.clone(),
+                            destination_endpoint: input.destination_endpoint.clone(),
+                            raw_payload_reference: input.raw_payload_reference.to_owned(),
+                            ngap_procedure: pdu.procedure_code,
+                            parent_ngap_name: parent_ngap_name.clone(),
+                            protected_event_ids: output_events[first..].iter().map(|event| event.event_id.clone()).collect(),
+                        });
+                    }
                 }
                 DecoderOutput {
                     status,
@@ -2233,6 +2253,110 @@ impl ProtocolDecoder for NgapDecoder {
             },
         }
     }
+}
+
+/// 0.20.0 (Analyzer 2.68.1, cœur OIRAN-POLARIS #17 r297, voie b) — what
+/// rebuilds the NAS events of a message that waits for its K_SEAF
+/// (`decoder_nas::nas_keys`), in memory only, keyed by its ticket. When the
+/// message is deciphered, its events are rebuilt as the direct path would
+/// have built them, and name the events of its protected copy
+/// (`supersedes_event_id`), which readers then hide.
+pub mod pending_events {
+    use super::*;
+    use event_schema::{Endpoint, ExactTimestamp, PacketReference};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    /// At most this many contexts are kept (the waiting messages are bounded
+    /// by `decoder_nas::nas_keys::PENDING_CAPACITY` per scope).
+    pub const CAPACITY: usize = 8192;
+
+    pub struct Context {
+        pub parent_id: String,
+        pub parent_identifiers: Vec<NamedValue>,
+        pub capture_id: String,
+        pub packet_references: Vec<PacketReference>,
+        pub timestamp: ExactTimestamp,
+        pub interface: String,
+        pub source_endpoint: Endpoint,
+        pub destination_endpoint: Endpoint,
+        pub raw_payload_reference: String,
+        pub ngap_procedure: u8,
+        pub parent_ngap_name: String,
+        pub protected_event_ids: Vec<String>,
+    }
+
+    fn contexts() -> &'static Mutex<HashMap<u64, Context>> {
+        static CONTEXTS: OnceLock<Mutex<HashMap<u64, Context>>> = OnceLock::new();
+        CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn forget_dropped(map: &mut HashMap<u64, Context>) {
+        for ticket in decoder_nas::nas_keys::take_dropped_tickets() {
+            map.remove(&ticket);
+        }
+    }
+
+    pub fn keep(ticket: u64, context: Context) {
+        let mut map = contexts().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        forget_dropped(&mut map);
+        if map.len() >= CAPACITY {
+            if let Some(oldest) = map.keys().min().copied() {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(ticket, context);
+    }
+
+    /// Contexts held now.
+    pub fn len() -> usize {
+        contexts().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len()
+    }
+
+    /// The events of a deciphered message (`decoder_nas::nas_keys::Released`),
+    /// rebuilt from its kept context; `None` if the context is gone.
+    pub fn events_for(ticket: u64, message: &NasMessage, pseudonym_key: &PseudonymKey) -> Option<Vec<NormalizedEvent>> {
+        let context = {
+            let mut map = contexts().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            forget_dropped(&mut map);
+            map.remove(&ticket)?
+        };
+        let input = DecoderInput {
+            capture_id: &context.capture_id,
+            packet_references: &context.packet_references,
+            timestamp: &context.timestamp,
+            interface: &context.interface,
+            source_endpoint: context.source_endpoint.clone(),
+            destination_endpoint: context.destination_endpoint.clone(),
+            payload: &[],
+            raw_payload_reference: &context.raw_payload_reference,
+            pseudonym_key,
+        };
+        let mut events = Vec::new();
+        append_nas_events(
+            &mut events,
+            message,
+            &context.parent_id,
+            &context.parent_identifiers,
+            &input,
+            context.ngap_procedure,
+            &context.parent_ngap_name,
+        );
+        if let Some(first) = events.first_mut() {
+            for id in &context.protected_event_ids {
+                first.session_identifiers.push(NamedValue {
+                    name: SUPERSEDES.into(),
+                    value: id.clone(),
+                    pseudonymized: false,
+                });
+            }
+        }
+        Some(events)
+    }
+
+    /// The identifier a rebuilt event carries for each event of the protected
+    /// copy it replaces.
+    pub const SUPERSEDES: &str = "supersedes_event_id";
 }
 
 fn append_nas_events(
