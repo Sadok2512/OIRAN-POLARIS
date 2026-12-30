@@ -240,29 +240,59 @@ pub struct DecodeReport {
     pub ipsec: IpsecSeen,
 }
 
-/// 0.30.0 (Analyzer 2.67.70-k, r264) — raison servie avec un compte IPsec :
-/// aucune clé de SA n'existe dans l'Analyzer, rien n'est déchiffré.
+/// 0.30.0 (Analyzer 2.67.70-k, r264) — raison servie avec un compte IPsec.
+/// 0.31.0 (Analyzer 2.68.0, cœur #17 r294 §3) — `IPSEC_NO_SA` : de l'ESP
+/// sans SA ici (aucune SA, ou chemin qui n'est pas CONTROL) ;
+/// `IPSEC_NOT_PRESENT` : aucun ESP vu. `IPSEC_NO_KEY` n'est plus écrit, il
+/// reste lisible dans les rapports d'avant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpsecReason {
     #[serde(rename = "IPSEC_NO_KEY")]
     NoKey,
+    #[serde(rename = "IPSEC_NO_SA")]
+    NoSa,
+    #[serde(rename = "IPSEC_NOT_PRESENT")]
+    NotPresent,
 }
 
 /// 0.30.0 (Analyzer 2.67.70-k, r264) — comptes IPsec d'un plan. Seuls des
 /// nombres de paquets : ni SPI, ni numéro de séquence, ni octet de charge.
+/// 0.31.0 (Analyzer 2.68.0, r294 §3) — devenir de chaque ESP : déchiffré,
+/// sans SA, intégrité fausse, rejoué, mal formé. `esp_seen` compte tout ESP
+/// (protocole 50 et dans UDP 4500) ; les rapports d'avant (`esp`, `ike`) se
+/// relisent sous les nouveaux noms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpsecSeen {
-    /// Paquets ESP (protocole IP 50), IPv4 et IPv6.
-    #[serde(default)]
-    pub esp: usize,
+    /// Paquets ESP : protocole IP 50 (IPv4 et IPv6) et ESP dans UDP 4500.
+    #[serde(default, alias = "esp")]
+    pub esp_seen: usize,
     /// Messages IKE : UDP 500, ou UDP 4500 avec le marqueur non-ESP
     /// (RFC 3948 §2.2), et les keepalives NAT-T d'un octet 0xFF (§2.3).
-    #[serde(default)]
-    pub ike: usize,
-    /// ESP encapsulé dans UDP 4500 (RFC 3948 §2.1 : SPI non nul en tête).
+    #[serde(default, alias = "ike")]
+    pub ike_seen: usize,
+    /// Parmi `esp_seen`, l'ESP encapsulé dans UDP 4500 (RFC 3948 §2.1).
     #[serde(default)]
     pub esp_in_udp: usize,
-    /// `IPSEC_NO_KEY` dès qu'un compte n'est pas nul.
+    /// Intégrité vérifiée puis déchiffré : le paquet intérieur est décodé.
+    #[serde(default)]
+    pub esp_decrypted: usize,
+    /// Aucune SA pour (SPI, destination), ou SA non admises sur ce chemin.
+    #[serde(default)]
+    pub esp_no_sa: usize,
+    /// ICV (ou étiquette GCM) faux : jamais déchiffré, jamais décodé.
+    #[serde(default)]
+    pub esp_auth_failed: usize,
+    /// Hors fenêtre ou déjà reçu (RFC 4303 §3.4.3), dans ce décodage.
+    #[serde(default)]
+    pub esp_replay_dropped: usize,
+    /// Intègre, mais dont la forme n'est pas celle de l'ESP (bourrage,
+    /// en-tête suivant hors du mode de la SA).
+    #[serde(default)]
+    pub esp_malformed: usize,
+    /// Parmi `esp_no_sa`, l'ESP arrivé sur un chemin où les SA ne sont pas
+    /// admises (worker autre que CONTROL, ou hors worker).
+    #[serde(default)]
+    pub sa_refused_not_control: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<IpsecReason>,
 }
@@ -277,17 +307,124 @@ pub enum IpsecKind {
 
 impl IpsecSeen {
     pub fn is_empty(&self) -> bool {
-        self.esp == 0 && self.ike == 0 && self.esp_in_udp == 0
+        self.esp_seen == 0 && self.ike_seen == 0
     }
 
+    /// Compté sur un chemin qui ne déchiffre pas (décodeur GTP-U par
+    /// paquet) : tout ESP y reste sans SA.
     pub fn count(&mut self, kind: IpsecKind) {
         match kind {
-            IpsecKind::Esp => self.esp += 1,
-            IpsecKind::Ike => self.ike += 1,
-            IpsecKind::EspInUdp => self.esp_in_udp += 1,
+            IpsecKind::Esp => self.esp_seen += 1,
+            IpsecKind::Ike => self.ike_seen += 1,
+            IpsecKind::EspInUdp => {
+                self.esp_seen += 1;
+                self.esp_in_udp += 1;
+            }
         }
-        self.reason = Some(IpsecReason::NoKey);
+        if kind != IpsecKind::Ike {
+            self.esp_no_sa += 1;
+            self.sa_refused_not_control += 1;
+        }
+        self.settle_reason();
     }
+
+    /// `IPSEC_NO_SA` dès qu'un ESP est resté sans SA. Un rapport sans ESP ni
+    /// IKE n'a pas de champ `ipsec` : `IPSEC_NOT_PRESENT` est servi par les
+    /// compteurs de la sonde et de la capture.
+    fn settle_reason(&mut self) {
+        self.reason = (self.esp_no_sa > 0).then_some(IpsecReason::NoSa);
+    }
+
+    /// 0.31.0 — les mêmes comptes, pour les compteurs du worker.
+    pub fn as_counters(&self) -> ipsec_esp::Counters {
+        ipsec_esp::Counters {
+            esp_seen: self.esp_seen as u64,
+            esp_in_udp: self.esp_in_udp as u64,
+            esp_decrypted: self.esp_decrypted as u64,
+            esp_no_sa: self.esp_no_sa as u64,
+            esp_auth_failed: self.esp_auth_failed as u64,
+            esp_replay_dropped: self.esp_replay_dropped as u64,
+            esp_malformed: self.esp_malformed as u64,
+            ike_seen: self.ike_seen as u64,
+            sa_refused_not_control: self.sa_refused_not_control as u64,
+        }
+    }
+}
+
+/// 0.31.0 (Analyzer 2.68.0, r294 §3) — comptes IPsec d'un worker.
+pub use ipsec_esp::Counters as IpsecCounters;
+
+/// 0.31.0 (Analyzer 2.68.0, r294 §3) — compteurs IPsec du worker de `scope`
+/// depuis le démarrage (nombres seuls).
+pub fn ipsec_counters(scope: &str) -> ipsec_esp::Counters {
+    ipsec_esp::store::counters_of(scope)
+}
+
+/// 0.31.0 — compteurs IPsec de tous les workers depuis le démarrage.
+pub fn ipsec_counters_total() -> ipsec_esp::Counters {
+    ipsec_esp::store::counters_total()
+}
+
+/// 0.31.0 (Analyzer 2.68.0, r294 §2) — le worker de `scope` tourne sur ce
+/// fil ; seul le worker CONTROL (`admitted`) lit les SA.
+pub fn ipsec_worker(scope: &str, admitted: bool) -> ipsec_esp::store::WorkerGuard {
+    ipsec_esp::store::worker(scope, admitted)
+}
+
+/// 0.31.0 — résultat de la prise des SA au démarrage (nombres seuls).
+pub fn ipsec_load_state() -> ipsec_esp::store::LoadState {
+    ipsec_esp::store::load_state()
+}
+
+/// 0.31.0 (Analyzer 2.68.0, r294 §1) — devenir d'un paquet ESP.
+enum EspStage {
+    /// Déchiffré : le paquet intérieur, à décoder comme un paquet capturé.
+    Inner(CapturePacket),
+    /// Paquet factice authentique (en-tête suivant 59) : rien à décoder.
+    Dummy,
+    /// Laissé chiffré ; le paquet suit le chemin d'avant (flux Vpn du N6).
+    Refused(Option<ipsec_esp::Refusal>),
+}
+
+/// 0.31.0 — ouvre l'ESP de `packet` avec les SA du worker CONTROL. Hors de
+/// CONTROL, les SA ne sont pas lues (`Refused(None)`).
+fn open_esp(packet: &CapturePacket, view: &TransportView, windows: &mut ipsec_esp::ReplayWindows) -> EspStage {
+    let Ok(table) = ipsec_esp::store::table_for_this_worker() else {
+        return EspStage::Refused(None);
+    };
+    let (Ok(source), Ok(destination)) = (view.source_ip.parse(), view.destination_ip.parse()) else {
+        return EspStage::Refused(Some(ipsec_esp::Refusal::Malformed));
+    };
+    match table.open(windows, source, destination, packet_payload_slice(packet, view)) {
+        Ok(ipsec_esp::Opened::Packet(ip)) => EspStage::Inner(with_inner_ip(packet, ip)),
+        Ok(ipsec_esp::Opened::Dummy) => EspStage::Dummy,
+        Err(refusal) => EspStage::Refused(Some(refusal)),
+    }
+}
+
+/// 0.31.0 — le paquet intérieur sous l'en-tête de lien de la capture. Les
+/// métadonnées restent celles du paquet capturé : la référence d'un event
+/// cite le paquet ESP de la capture (probe_id, capture_id, seq).
+fn with_inner_ip(packet: &CapturePacket, ip: Vec<u8>) -> CapturePacket {
+    let ether_type: u16 = if ip.first().is_some_and(|byte| byte >> 4 == 6) { 0x86dd } else { 0x0800 };
+    let mut data = match packet.metadata.link_type {
+        capture_pcap::LINKTYPE_LINUX_SLL if packet.data.len() >= 14 => packet.data[..14].to_vec(),
+        capture_pcap::LINKTYPE_LINUX_SLL2 if packet.data.len() >= 20 => {
+            let mut header = packet.data[..20].to_vec();
+            header[..2].copy_from_slice(&ether_type.to_be_bytes());
+            header
+        }
+        _ => vec![0u8; 12],
+    };
+    if packet.metadata.link_type != capture_pcap::LINKTYPE_LINUX_SLL2 {
+        data.extend(ether_type.to_be_bytes());
+    }
+    data.extend(ip);
+    let mut metadata = packet.metadata.clone();
+    if !matches!(metadata.link_type, capture_pcap::LINKTYPE_LINUX_SLL | capture_pcap::LINKTYPE_LINUX_SLL2) {
+        metadata.link_type = capture_pcap::LINKTYPE_ETHERNET;
+    }
+    CapturePacket { metadata, data }
 }
 
 /// 0.30.0 (Analyzer 2.67.70-k, r264) — genre IPsec d'un transport, lu sur le
@@ -364,8 +501,21 @@ pub fn nas_refused_key_access() -> u64 {
 
 /// 0.26.0 (Analyzer 2.67.65) — leaves that scope, for a decoding whose events
 /// are thrown away (the checks of a segment at its ingestion).
-pub fn nas_outside_service_scope() -> decoder_nas::nas_keys::ScopeGuard {
-    decoder_nas::nas_keys::outside_service_scope()
+pub fn nas_outside_service_scope() -> OutsideServiceScope {
+    OutsideServiceScope {
+        _nas: decoder_nas::nas_keys::outside_service_scope(),
+        // 0.31.0 (Analyzer 2.68.0, r294 §3) — the IPsec counts of a segment
+        // check do not go to the worker either: each packet counts once, in
+        // the decoding that publishes it.
+        _ipsec: ipsec_esp::store::uncounted(),
+    }
+}
+
+/// 0.31.0 — the scope of a segment check: outside the probe's NAS service
+/// scope, and uncounted for the worker's IPsec counters.
+pub struct OutsideServiceScope {
+    _nas: decoder_nas::nas_keys::ScopeGuard,
+    _ipsec: ipsec_esp::store::UncountedGuard,
 }
 
 /// 0.26.0 (Analyzer 2.67.65) — the NAS contexts of the continuous flows,
@@ -469,6 +619,9 @@ struct DecodeState {
     /// 2.58.1-r5 — portée NAS unique de ce décodage (`decoder_nas::nas_keys`),
     /// purgée quand l'état est détruit.
     nas_scope: String,
+    /// 0.31.0 (Analyzer 2.68.0, r294) — fenêtres anti-rejeu ESP de ce
+    /// décodage, par SA, dans l'ordre de la capture.
+    esp_windows: ipsec_esp::ReplayWindows,
 }
 
 impl Drop for DecodeState {
@@ -489,6 +642,7 @@ impl DecodeState {
             retained_ordinals: HashMap::new(),
             rtp_flows_seen: std::collections::HashSet::new(),
             retain_current_packet: false,
+            esp_windows: ipsec_esp::ReplayWindows::default(),
             nas_scope: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 format!(
@@ -893,9 +1047,52 @@ where
         // 0.30.0 (2.67.70-k, r264) — compté avant toute admission : sur
         // tous les plans, reprise comprise. L'ESP du plan N6 reste aussi un
         // flux Vpn plus bas.
-        if let Some(kind) = ipsec_kind(&view, packet_payload_slice(&packet, &view)) {
-            ipsec.count(kind);
-        }
+        // 0.31.0 (Analyzer 2.68.0, cœur #17 r294 §1) — dans le worker
+        // CONTROL, l'ESP d'une SA connue est vérifié (intégrité d'abord),
+        // déchiffré, et son paquet intérieur repasse par le décodage normal
+        // ci-dessous. Un paquet en échec est compté, jamais décodé.
+        let (packet, view) = match ipsec_kind(&view, packet_payload_slice(&packet, &view)) {
+            None => (packet, view),
+            Some(IpsecKind::Ike) => {
+                ipsec.ike_seen += 1;
+                (packet, view)
+            }
+            Some(kind) => {
+                ipsec.esp_seen += 1;
+                ipsec.esp_in_udp += usize::from(kind == IpsecKind::EspInUdp);
+                match open_esp(&packet, &view, &mut state.esp_windows) {
+                    EspStage::Inner(inner) => {
+                        ipsec.esp_decrypted += 1;
+                        match transport_view(&inner) {
+                            Ok(inner_view) => (inner, inner_view),
+                            Err(_) => {
+                                transport_errors += 1;
+                                return;
+                            }
+                        }
+                    }
+                    EspStage::Dummy => {
+                        ipsec.esp_decrypted += 1;
+                        return;
+                    }
+                    EspStage::Refused(refusal) => {
+                        match refusal {
+                            None => {
+                                ipsec.esp_no_sa += 1;
+                                ipsec.sa_refused_not_control += 1;
+                            }
+                            Some(ipsec_esp::Refusal::NoSa) => ipsec.esp_no_sa += 1,
+                            Some(ipsec_esp::Refusal::AuthFailed) => ipsec.esp_auth_failed += 1,
+                            Some(ipsec_esp::Refusal::Replay) => ipsec.esp_replay_dropped += 1,
+                            Some(ipsec_esp::Refusal::Malformed) => ipsec.esp_malformed += 1,
+                        }
+                        // Laissé chiffré : seul le N6 en fait un flux Vpn,
+                        // comme avant ; ailleurs il n'est pas décodé.
+                        (packet, view)
+                    }
+                }
+            }
+        };
         // Reprise : sur un plan UDP sans état (lot A), SCTP et TCP ne
         // produisent aucun event et leur réassemblage ne doit pas
         // accumuler d'état. Sur un plan SCTP (lot B1), seul le SCTP est
@@ -1180,6 +1377,12 @@ where
         None => visit_capture(&config.input, &config.capture_id, &mut on_packet),
     };
     drop(on_packet);
+    // 0.31.0 (r294 §3) — la raison, et les comptes de CET appel ajoutés à
+    // ceux du worker qui décode (servis par `/health` et `GET /probes`).
+    ipsec.settle_reason();
+    if let Some(scope) = ipsec_esp::store::current_scope() {
+        ipsec_esp::store::count(&scope, &ipsec.as_counters());
+    }
     if let Some(error) = sink_error.take() {
         return Err(error);
     }
@@ -3486,6 +3689,125 @@ Content-Length: 0\r\n\
         classic_pcap(&frames)
     }
 
+    /// 0.31.0 — les SA du processus de test, posées une fois (le
+    /// processus n'en a qu'une table, comme en service). Clés publiques :
+    /// RFC 4106 / [GCM] cas 3 (AES-128 + sel), RFC 3602 cas 1, RFC 2202 cas 1.
+    fn install_test_sas_2_68_0() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let table = "spi=0x5001 dst=0.0.0.2 mode=tunnel enc=aes-gcm-128 enc_key=feffe9928665731c6d6a8f9467308308cafebabe\n\
+                         spi=0x5002 dst=0.0.0.2 mode=tunnel enc=aes-cbc-128 enc_key=06a9214036b8a15b512e03d534120006 auth=hmac-sha1-96 auth_key=0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\n";
+            let report = ipsec_esp::store::install(table.as_bytes()).unwrap();
+            assert_eq!((report.loaded, report.invalid, report.ambiguous), (2, 0, 0));
+        });
+    }
+
+    /// 0.31.0 (Analyzer 2.68.0, cœur OIRAN-POLARIS #17 r294 §1, §3) — dans le
+    /// worker CONTROL, l'ESP d'une SA connue (GCM, CBC + HMAC) est déchiffré
+    /// et son paquet intérieur décodé comme le même paquet en clair ; un ICV
+    /// faux, un SPI inconnu et un rejeu sont comptés et rien n'en sort. Hors
+    /// CONTROL, rien n'est lu avec une SA : tout reste sans SA. Les comptes
+    /// s'ajoutent à ceux du worker.
+    #[test]
+    fn control_worker_opens_esp_and_decodes_the_inner_packet_2_68_0() {
+        install_test_sas_2_68_0();
+        let (a, b) = ([0, 0, 0, 1], [0, 0, 0, 2]);
+        let inner_frame = udp_frame([0, 0, 0, 3], 2152, [0, 0, 0, 4], 2152, &[0x30, 0xff, 0, 0, 0, 0, 0, 1]);
+        let inner = inner_frame[14..].to_vec();
+        let gcm_key = hex_bytes("feffe9928665731c6d6a8f9467308308cafebabe");
+        let gcm = |seq| ipsec_esp::bench::seal_gcm(&gcm_key, 0x5001, seq, [seq as u8; 8], &inner, 4).unwrap();
+        let cbc = ipsec_esp::bench::seal_cbc_hmac(
+            &hex_bytes("06a9214036b8a15b512e03d534120006"),
+            &hex_bytes("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"),
+            false,
+            0x5002,
+            1,
+            [7; 16],
+            &inner,
+            4,
+        )
+        .unwrap();
+        let mut bad_icv = gcm(2);
+        *bad_icv.last_mut().unwrap() ^= 1;
+        let unknown = ipsec_esp::bench::seal_gcm(&gcm_key, 0x5999, 1, [1; 8], &inner, 4).unwrap();
+        let esp_frame = |esp: &[u8]| {
+            let total = (20 + esp.len()) as u16;
+            let mut f = vec![0u8; 12];
+            f.extend_from_slice(&[0x08, 0x00, 0x45, 0x00]);
+            f.extend_from_slice(&total.to_be_bytes());
+            f.extend_from_slice(&[0, 0, 0, 0, 64, 50, 0, 0]);
+            f.extend_from_slice(&a);
+            f.extend_from_slice(&b);
+            f.extend_from_slice(esp);
+            f
+        };
+        let frames = vec![esp_frame(&gcm(1)), esp_frame(&cbc), esp_frame(&bad_icv), esp_frame(&unknown), esp_frame(&gcm(1))];
+        let decode = |frames: &[Vec<u8>], incremental: bool| {
+            let path = std::env::temp_dir().join(format!("oiran-esp-2-68-0-{}-{incremental}-{}.pcap", frames.len(), std::process::id()));
+            std::fs::write(&path, classic_pcap(frames)).unwrap();
+            let config = DecodeConfig {
+                probe_id: String::new(),
+                input: path.clone(),
+                capture_id: format!("sha256:{}", "e".repeat(64)),
+                interface: "N3".into(),
+                endpoints: HashMap::new(),
+                stable_source_file: "esp-2-68-0.pcap".into(),
+            };
+            let key = PseudonymKey::from_bytes([5; 32]);
+            let mut names = Vec::new();
+            let report = if incremental {
+                decode_capture_incremental(&config, &key, &mut DecodeSession::new(), |event| {
+                    names.push(event.message_name.clone());
+                    Ok(())
+                })
+            } else {
+                decode_capture_streaming(&config, &key, |event| {
+                    names.push(event.message_name.clone());
+                    Ok(())
+                })
+            }
+            .unwrap();
+            std::fs::remove_file(path).unwrap();
+            (report, names)
+        };
+        let (_, clear) = decode(&[inner_frame.clone()], false);
+        assert!(!clear.is_empty(), "the clear packet gives events");
+        let scope = "continuous-esp-test-ctrl";
+        let before = ipsec_esp::store::counters_of(scope);
+        for incremental in [false, true] {
+            let _worker = ipsec_worker(scope, true);
+            let (report, names) = decode(&frames, incremental);
+            assert_eq!(names, [clear.clone(), clear.clone()].concat(), "GCM and CBC: the inner packet, as in clear ({incremental})");
+            assert_eq!(
+                report.ipsec,
+                IpsecSeen {
+                    esp_seen: 5,
+                    esp_decrypted: 2,
+                    esp_auth_failed: 1,
+                    esp_no_sa: 1,
+                    esp_replay_dropped: 1,
+                    reason: Some(IpsecReason::NoSa),
+                    ..IpsecSeen::default()
+                },
+                "{incremental}"
+            );
+        }
+        let after = ipsec_esp::store::counters_of(scope);
+        assert_eq!((after.esp_seen - before.esp_seen, after.esp_decrypted - before.esp_decrypted), (10, 4), "the worker counts");
+        // Hors CONTROL (worker SESSION ou ADDITIONAL) : aucune SA lue.
+        let _worker = ipsec_worker("continuous-esp-test-additional", false);
+        let (report, names) = decode(&frames, false);
+        assert!(names.is_empty(), "nothing decoded outside CONTROL");
+        assert_eq!(
+            report.ipsec,
+            IpsecSeen { esp_seen: 5, esp_no_sa: 5, sa_refused_not_control: 5, reason: Some(IpsecReason::NoSa), ..IpsecSeen::default() }
+        );
+    }
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        (0..text.len()).step_by(2).map(|index| u8::from_str_radix(&text[index..index + 2], 16).unwrap()).collect()
+    }
+
     /// 0.30.0 (Analyzer 2.67.70-k, cœur OIRAN-POLARIS #16 r264, lot A) —
     /// l'IPsec d'un plan est compté par genre, avec la raison
     /// `IPSEC_NO_KEY` : ESP IPv4 et IPv6 (l'IPv6 n'est plus une erreur de
@@ -3570,7 +3892,17 @@ Content-Length: 0\r\n\
             std::fs::remove_file(path).unwrap();
             report
         };
-        let expected = IpsecSeen { esp: 2, ike: 3, esp_in_udp: 1, reason: Some(IpsecReason::NoKey) };
+        // 0.31.0 (2.68.0) — hors du worker CONTROL, aucun ESP n'est lu
+        // avec une SA : tous sans SA, refusés hors CONTROL.
+        let expected = IpsecSeen {
+            esp_seen: 3,
+            ike_seen: 3,
+            esp_in_udp: 1,
+            esp_no_sa: 3,
+            sa_refused_not_control: 3,
+            reason: Some(IpsecReason::NoSa),
+            ..IpsecSeen::default()
+        };
         for interface in ["N2", "N3", "N6"] {
             let report = resume(interface, &frames);
             assert_eq!((report.packets, report.ipsec, report.transport_errors), (6, expected, 0), "resume {interface}");
@@ -3583,7 +3915,11 @@ Content-Length: 0\r\n\
             let value = serde_json::to_value(&report).unwrap();
             assert_eq!(
                 value["ipsec"],
-                serde_json::json!({"esp": 2, "ike": 3, "esp_in_udp": 1, "reason": "IPSEC_NO_KEY"}),
+                serde_json::json!({
+                    "esp_seen": 3, "ike_seen": 3, "esp_in_udp": 1, "esp_decrypted": 0, "esp_no_sa": 3,
+                    "esp_auth_failed": 0, "esp_replay_dropped": 0, "esp_malformed": 0,
+                    "sa_refused_not_control": 3, "reason": "IPSEC_NO_SA"
+                }),
                 "{interface}"
             );
             // Ni SPI ni séquence, sous aucune forme, dans le rapport publié.
@@ -3598,8 +3934,15 @@ Content-Length: 0\r\n\
         let mut value = serde_json::to_value(&clean).unwrap();
         assert!(value.get("ipsec").is_none());
         value.as_object_mut().unwrap().remove("ipsec");
-        let reread: DecodeReport = serde_json::from_value(value).unwrap();
+        let reread: DecodeReport = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(reread.ipsec, IpsecSeen::default());
+        // 0.31.0 — un rapport de la 0.30.0 se relit sous les nouveaux noms.
+        value["ipsec"] = serde_json::json!({"esp": 2, "ike": 3, "esp_in_udp": 1, "reason": "IPSEC_NO_KEY"});
+        let old: DecodeReport = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            old.ipsec,
+            IpsecSeen { esp_seen: 2, ike_seen: 3, esp_in_udp: 1, reason: Some(IpsecReason::NoKey), ..IpsecSeen::default() }
+        );
         // Un SPI nul sur 4500 est le marqueur IKE ; moins de 4 octets
         // (hors keepalive) n'est rien.
         let view = |payload_length| TransportView {

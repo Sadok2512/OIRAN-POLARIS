@@ -205,7 +205,7 @@ version = "0.3.0"
 
 [[package]]
 name = "capture-helper"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "disk-safety",
  "event-schema",
@@ -645,6 +645,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipsec-esp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -658,7 +665,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "live-probe"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "callflow-renderer",
  "callflow-schema",
@@ -765,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.67.70-n-r2"
+version = "2.68.0"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -786,6 +793,7 @@ dependencies = [
  "flate2",
  "http-body-util",
  "hyper-util",
+ "ipsec-esp",
  "libc",
  "live-probe",
  "oiran-decode",
@@ -815,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",
@@ -831,6 +839,7 @@ dependencies = [
  "decoder-x2ap",
  "decoder-xnap",
  "event-schema",
+ "ipsec-esp",
  "plugin-runtime",
  "serde",
  "serde_json",

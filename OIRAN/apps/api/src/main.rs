@@ -92,6 +92,8 @@ async fn run() -> Result<(), String> {
     let workspace = PathBuf::from(workspace);
     // 2.67.65 — avant tout décodage.
     oiran_api::nas_handoff::resume_at_startup();
+    // 2.68.0 (cœur #17 r294) — SA IPsec de l'opérateur, par memfd seulement.
+    oiran_api::ipsec_sa::take_at_startup();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
     tokio::spawn(async move {

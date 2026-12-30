@@ -102,7 +102,7 @@ fn take_memfd(fd: OwnedFd) -> Result<SecretBytes, &'static str> {
 }
 
 /// `sd_notify` avec descripteurs éventuels, sur la socket du gestionnaire.
-fn notify(socket: &str, state: &str, fds: &[RawFd]) -> io::Result<()> {
+pub(crate) fn notify(socket: &str, state: &str, fds: &[RawFd]) -> io::Result<()> {
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let path = socket.as_bytes();
@@ -207,11 +207,17 @@ pub fn hand_over_before_exit() {
 /// Le descripteur confié par le processus précédent, parmi ceux que systemd
 /// passe au démarrage (`LISTEN_FDS`, à partir de 3).
 fn inherited(pid: u32, listen_pid: Option<&str>, fds: Option<&str>, names: Option<&str>) -> Option<RawFd> {
+    inherited_named(FD_NAME, pid, listen_pid, fds, names)
+}
+
+/// 2.68.0 (cœur #17 r294) — le descripteur nommé `wanted` parmi ceux que
+/// systemd passe au démarrage ; sert aussi aux SA IPsec (`ipsec_sa`).
+pub(crate) fn inherited_named(wanted: &str, pid: u32, listen_pid: Option<&str>, fds: Option<&str>, names: Option<&str>) -> Option<RawFd> {
     if listen_pid?.parse() != Ok(pid) {
         return None;
     }
     let count: usize = fds?.parse().ok()?;
-    let index = names?.split(':').take(count).position(|name| name == FD_NAME)?;
+    let index = names?.split(':').take(count).position(|name| name == wanted)?;
     RawFd::try_from(index).ok()?.checked_add(3)
 }
 

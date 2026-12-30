@@ -1085,8 +1085,14 @@ fn packet_matches_interface(interface: InterfaceId, frame: &[u8]) -> bool {
     let source = u16::from_be_bytes([frame[transport], frame[transport + 1]]);
     let destination = u16::from_be_bytes([frame[transport + 2], frame[transport + 3]]);
     let port = |expected| source == expected || destination == expected;
+    // 0.2.0 (Analyzer 2.68.0, cœur OIRAN-POLARIS #17 r294 §3) — l'IPsec du
+    // N2 passe vers le worker CONTROL : ESP (protocole 50, sans port ; les
+    // octets lus comme ports sont le SPI) et IKE / ESP dans UDP (500, 4500).
+    // Ferme `IPSEC_NOT_IN_NATIVE_HELPER_FILTER`. Les autres plans sont
+    // inchangés : aucune SA n'entre hors CONTROL.
+    let ipsec = protocol == 50 || (protocol == 17 && (port(500) || port(4500)));
     match interface {
-        InterfaceId::N2 => protocol == 132 && port(38412),
+        InterfaceId::N2 => (protocol == 132 && port(38412)) || ipsec,
         InterfaceId::N3 => protocol == 17 && port(2152),
         InterfaceId::N4 => protocol == 17 && port(8805),
         InterfaceId::Sbi => protocol == 6 && port(7777),
@@ -1746,6 +1752,36 @@ mod tests {
             InterfaceId::N3,
             &ethernet_transport_frame(17, 49152, 53)
         ));
+    }
+
+    /// 0.2.0 (Analyzer 2.68.0, r294 §3) — ESP et IKE passent sur N2 (vers
+    /// CONTROL) et sur N2 seulement, en IPv4 comme en IPv6.
+    #[test]
+    fn ipsec_passes_on_n2_only_2_68_0() {
+        let ipv6 = |protocol: u8, source: u16, destination: u16| {
+            let mut frame = vec![0_u8; 14 + 40 + 8];
+            frame[12..14].copy_from_slice(&0x86dd_u16.to_be_bytes());
+            frame[14] = 0x60;
+            frame[20] = protocol;
+            frame[54..56].copy_from_slice(&source.to_be_bytes());
+            frame[56..58].copy_from_slice(&destination.to_be_bytes());
+            frame
+        };
+        let ipsec = [
+            ethernet_transport_frame(50, 0x0000, 0x5001),
+            ethernet_transport_frame(17, 500, 500),
+            ethernet_transport_frame(17, 4500, 49152),
+            ipv6(50, 0x0000, 0x5001),
+            ipv6(17, 49152, 4500),
+        ];
+        for frame in &ipsec {
+            assert!(packet_matches_interface(InterfaceId::N2, frame));
+            for other in [InterfaceId::N3, InterfaceId::N4, InterfaceId::Sbi, InterfaceId::Ims] {
+                assert!(!packet_matches_interface(other, frame), "{other:?}");
+            }
+        }
+        assert!(!packet_matches_interface(InterfaceId::N2, &ethernet_transport_frame(17, 49152, 501)));
+        assert!(!packet_matches_interface(InterfaceId::N2, &ethernet_transport_frame(51, 0, 0)), "AH is not ESP");
     }
 
     #[test]

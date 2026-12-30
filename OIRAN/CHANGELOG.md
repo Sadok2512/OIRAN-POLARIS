@@ -1,5 +1,43 @@
 # Changelog
 
+## oiran-api 2.68.0 / live-probe 0.14.0 / oiran-decode 0.31.0 / capture-helper 0.2.0 / ipsec-esp 0.1.0 — ESP decryption in the CONTROL worker only, SAs by memfd, counters served, bench proof with public vectors (cœur OIRAN-POLARIS #17 r294, arbitration r295, lot B)
+
+- **New crate `ipsec-esp` 0.1.0**: inbound ESP (RFC 4303) in pure Rust, no new dependency.
+  - Algorithms: AES-GCM-128/256 with a 16-byte ICV (RFC 4106), AES-CBC-128/192/256 (RFC 3602) with HMAC-SHA1-96 (RFC 2404) or HMAC-SHA-256-128 (RFC 4868), NULL (RFC 2410) with one of these HMACs. An SA without integrity is refused.
+  - Integrity is checked before anything is deciphered or used. A packet that fails is counted, never decoded.
+  - Anti-replay: a 64-packet window per SA (RFC 4303 §3.4.3), in capture order (probe_id, capture_id, seq), never by timestamp; one window set per decoding. No ESN (`IPSEC_ESN_UNSUPPORTED`).
+  - SA lookup by (SPI, destination), and by the source when the SA names one. Two SAs on the same (SPI, destination) are both refused and counted.
+  - Keys: the AES key schedule, raw keys, the GCM salt and every key-fed hash state are wiped on `Drop`. No key type implements `Debug`, `Clone`, `Copy` or serde, and no function returns a key. Source guards: no path, environment, file or log in the crate, and every key holder derives nothing and wipes on drop.
+  - Tested against FIPS-197 C.1–C.3, the [GCM] test cases 3, 4, 15 and 16 that RFC 4106 §9 refers to, the ESP packets of draft-mcgrew-gcm-test-01, RFC 3602 §4, the RFC 2202 cases that RFC 2404 refers to, RFC 4868 §2.7.2.1, and FIPS 180 examples.
+- **SAs by memfd only (r294 §2)**: at startup, `ipsec_sa::take_at_startup` takes the descriptor that systemd passes under the name `oiran-ipsec-sa` (`LISTEN_FDS` / `LISTEN_FDNAMES`: its number and name, never its content).
+  - It must be a memfd (`F_GET_SEALS`), sealed against seal, grow and shrink, and not write-sealed.
+  - It is read once, overwritten with zeroes, then removed from systemd's store.
+  - A refused descriptor is counted and never read (`not_a_memfd`, `not_sealed`, `write_sealed`, `empty`, `too_large`, `unreadable`).
+  - The log line holds numbers and a reason only (`IPSEC_SA_LOADED`, `IPSEC_SA_REFUSED`).
+  - A guard checks that `ipsec_sa.rs` reads no path and no variable besides `LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES` and `NOTIFY_SOCKET`.
+  - The operator's loader is not provided (`IPSEC_SA_LOADER_NOT_PROVIDED`).
+- **CONTROL only (r294 §1, §2)**: live-probe 0.14.0 marks each continuous worker (`oiran_decode::ipsec_worker`), and its publication too. Only the CONTROL worker (`keys_admitted`) reads the SAs. Anywhere else (SESSION, ADDITIONAL, a file import, no registry), the read is refused and counted (`sa_refused_not_control`), and the packet stays ciphered and counts as `esp_no_sa`.
+- **Decoding (oiran-decode 0.31.0)**: in `decode_core`, ESP (protocol 50, IPv4 and IPv6, and ESP in UDP 4500) is opened with the worker's SAs. The inner IP packet (tunnel mode, or the transport payload under a header rebuilt from the outer addresses) goes back through the normal decoding (NGAP, GTP-U, SBI…) under the capture's link header. Its packet references remain those of the captured ESP packet. A refused packet keeps its old path (Vpn flow on N6, ignored elsewhere).
+- **Counters (r294 §3)**:
+  - `DecodeReport.ipsec` holds `esp_seen`, `ike_seen`, `esp_in_udp`, `esp_decrypted`, `esp_no_sa`, `esp_auth_failed`, `esp_replay_dropped`, `esp_malformed`, `sa_refused_not_control` and `reason`. `IPSEC_NO_SA` is set when some ESP had no SA. Reports of 0.30.0 still read (`esp` and `ike` are aliases; `IPSEC_NO_KEY` stays readable). It holds numbers only.
+  - Served, with `IPSEC_NOT_PRESENT` when no ESP was seen:
+    - per probe, in `GET /probes` and `GET /probes/{id}` (`ipsec`);
+    - per worker and in total, in `/health` (`ipsec`, plus `ipsec.sa`: installed, loaded, invalid, ambiguous, refusal reason);
+    - per capture, in `GET /captures/{id}/metrics` (`ipsec`).
+  - A segment's checks before publication (`nas_outside_service_scope`) add nothing to the worker's counters: each packet counts once.
+- **Native filter (capture-helper 0.2.0)**: N2 passes ESP (protocol 50) and UDP 500/4500 towards CONTROL, in IPv4 and IPv6. The other planes are unchanged. This closes `IPSEC_NOT_IN_NATIVE_HELPER_FILTER`.
+- **Bench proof (r294 §4)**: `esp_is_deciphered_on_control_only_on_the_bench_2_68_0` replays `ipsec-esp-bench` (`tools/synthetic-pcap` 0.9.1, seed 1, 2 UE, public vectors only; fixture `tests/fixtures/bench/ipsec-esp-bench`, hex) with the real continuous workers of three probes.
+  - The SAs arrive as in service: the test reruns itself in a child process that inherits a sealed memfd as descriptor 3 with `LISTEN_FDS`/`LISTEN_FDNAMES` (`LISTEN_PID` set by `exec`). The child takes it through `take_at_startup`.
+  - CONTROL takes the two N2 ESP captures (GCM, then CBC+HMAC) and SBI, cut at the same instant. `esp_seen`, `esp_decrypted`, `esp_auth_failed`, `esp_no_sa`, `esp_replay_dropped` and `ike_seen` equal the manifest (31, 24, 4, 2, 1, 2).
+  - `nas_deciphered` equals the manifest (10), so the inner NGAP is decoded.
+  - The e2e is unchanged: one session per UE spans CONTROL, SESSION and ADDITIONAL, each with its pseudonym. The trace on a pseudonym gives the blocks CONTROL, SESSION, ADDITIONAL, `resolved_by_control`.
+  - ADDITIONAL: its N3 under ESP stays without SA (`esp_no_sa` = `esp_seen` = `sa_refused_not_control` = 16).
+  - SESSION: `IPSEC_NOT_PRESENT`.
+  - No key anywhere: neither the r258 patterns, nor `enc_key`, `auth_key`, nor any key's hex value (any case) appear in the journal, in the Analyzer's files or in any API body read; no raw key bytes appear in the Analyzer's files. No clear identity is served. The parent finds the memfd zeroed.
+- **Reference of fixture fields**: `tests/fixtures/MANIFEST_FIELDS.json` is regenerated by synthetic-pcap 0.9.1 (26 scenarios: `ipsec-esp-bench` added, no other change). The n-r2 guard expects 26 fixtures.
+- **Open gaps**: `IPSEC_N3_NOT_ON_CONTROL` (voie A, r295), `IPSEC_SA_LOADER_NOT_PROVIDED`, `IPSEC_ESN_UNSUPPORTED`, `IPSEC_NOT_PRESENT_ON_LAB` (LAB1 8199483530). Two older gaps were found on the bench and measured on `d845c76f` without ESP: `E2E_PSEUDONYM_LOST_ACROSS_N2_SEGMENTS` (DEV 8202084105) and `NAS_NO_AUTH_SEEN_WHEN_N2_AND_SBI_SEGMENTS_MISALIGNED` (DEV 8202601973). They are not fixed in this lot.
+- **capture-pcap unchanged**: no line changed, since IPv6 ESP has been a transport since 0.4.0 (2.67.70-k). So it gets no version.
+
 ## oiran-api 2.67.70-n-r2 — fixture manifests carry every field of the current synthetic-pcap; a guard requires it (cœur OIRAN-POLARIS #17 r291, `FIXTURE_MANIFEST_FIELDS_STALE`)
 
 - Added fields, at the value the current generator (synthetic-pcap 0.8.1) produces at each fixture's seed and UE count:

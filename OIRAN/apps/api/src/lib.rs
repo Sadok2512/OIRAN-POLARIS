@@ -29,6 +29,8 @@ mod procedure_kpis;
 mod route_metrics;
 mod live_trace;
 pub mod nas_handoff;
+/// 2.68.0 (cœur #17 r294) — SA IPsec remises par memfd, compteurs servis.
+pub mod ipsec_sa;
 mod n3_epoch_index;
 mod polaris_config;
 mod probe_enroll;
@@ -2672,6 +2674,11 @@ async fn health_response(state: &AppState, first_wait: std::time::Duration) -> J
         "count": count,
         "items": items,
     });
+    // 2.68.0 (cœur #17 r294 §3) — IPsec de tous les workers depuis le
+    // démarrage, et la prise des SA : nombres et raison seulement.
+    let mut ipsec = ipsec_sa::counters_value(&oiran_decode::ipsec_counters_total());
+    ipsec["sa"] = ipsec_sa::load_value();
+    data["ipsec"] = ipsec;
     // M3d-3b (ordre #10 7314905888 §2) — avec PLUS D'UN worker continu, la
     // liste des workers (capture, sonde, jeu, état du job, vTAP seul) : un
     // worker non local en défaut se voit ici, pas seulement à son job. Avec
@@ -2695,6 +2702,8 @@ async fn health_response(state: &AppState, first_wait: std::time::Duration) -> J
                     "retry_attempts": metrics.map_or(0, |metrics| metrics.retry_attempts),
                     "next_retry_at": metrics.and_then(|metrics| metrics.next_retry_at_epoch_ms),
                     "vanished_source_segments": metrics.map_or(0, |metrics| metrics.vanished_source_segments),
+                    // 2.68.0 (r294 §3) — IPsec de ce worker.
+                    "ipsec": ipsec_sa::counters_value(&oiran_decode::ipsec_counters(&worker.capture_id)),
                 });
                 // X2b-4 — worker d'époques N3 seulement.
                 if let Some(status) = state.inner.capture_manager.inline_n3_status(worker) {
@@ -3811,6 +3820,8 @@ fn probe_value(state: &AppState, record: &ProbeRecord) -> Value {
         // 2.67.70-b (C2, cœur #16 7894377314) — NAS protégés de son worker
         // depuis le démarrage : comptes seuls, jamais une identité ni une clé.
         "nas":nas_counters_value(&state.inner.capture_manager.nas_counters(&record.probe_id)),
+        // 2.68.0 (cœur #17 r294 §3) — IPsec de son worker depuis le démarrage.
+        "ipsec":ipsec_sa::counters_value(&state.inner.capture_manager.ipsec_counters(&record.probe_id)),
         "keys_reason":if local && record.node_role.is_none() && state.inner.capture_manager.keys_admitted(&record.probe_id) == Some(true) {json!("LOCAL_PROBE_CONTROL_UNTIL_SPLIT")} else {Value::Null}
     })
 }
@@ -6452,7 +6463,9 @@ async fn capture_metrics(State(state): State<AppState>, Path(id): Path<String>) 
         .capture_manager
         .get(&id)
         .map(|job| {
-            ok(json!({"capture_id":job.capture_id,"state":job.state,"metrics":job.metrics}))
+            // 2.68.0 (cœur #17 r294 §3) — IPsec de la capture (son worker).
+            let ipsec = ipsec_sa::counters_value(&oiran_decode::ipsec_counters(&job.capture_id));
+            ok(json!({"capture_id":job.capture_id,"state":job.state,"metrics":job.metrics,"ipsec":ipsec}))
                 .into_response()
         })
         .unwrap_or_else(|| {
@@ -33299,6 +33312,360 @@ mod tests {
         }
     }
 
+    /// 2.68.0 (cœur OIRAN-POLARIS #17 r294 §2) — la prise des SA au démarrage
+    /// ne lit aucun chemin de fichier et aucune variable d'environnement, hors
+    /// les quatre de systemd qui nomment le descripteur (jamais son contenu).
+    #[test]
+    fn ipsec_sa_intake_reads_no_path_and_no_variable_2_68_0() {
+        let source = include_str!("ipsec_sa.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        for word in ["std::fs", "fs::", "File::", "OpenOptions", "read_to_string", "PathBuf", "Path::", "env::var_os", "env::args"] {
+            assert!(!code.contains(word), "ipsec_sa.rs : {word}");
+        }
+        assert_eq!(code.matches("std::env::var(").count(), 1, "une seule lecture d'environnement");
+        let names: Vec<&str> = code
+            .match_indices("variable(\"")
+            .map(|(at, _)| {
+                let rest = &code[at + "variable(\"".len()..];
+                &rest[..rest.find('"').unwrap()]
+            })
+            .collect();
+        assert_eq!(names, ["LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "NOTIFY_SOCKET"]);
+        // La ligne de journal ne porte que des nombres et une raison.
+        let line = ipsec_sa::startup_log_line(Ok(ipsec_esp::LoadReport { loaded: 6, invalid: 1, ambiguous: 2 }), true);
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"event": "IPSEC_SA_LOADED", "loaded": 6, "invalid": 1, "ambiguous": 2, "removed_from_store": true}));
+    }
+
+    /// 2.68.0 (cœur OIRAN-POLARIS #17 r294 §4, lot B) — preuve du
+    /// déchiffrement ESP sur banc. La capture `ipsec-esp-bench` de
+    /// `tools/synthetic-pcap` 0.9.1 (vecteurs publics seulement) est rejouée
+    /// par les VRAIS workers continus de trois sondes : CONTROL (N2 sous ESP
+    /// en deux segments, GCM puis CBC + HMAC, et SBI coupé au même instant),
+    /// SESSION (N4), ADDITIONAL (N3 en clair puis N3 sous ESP, N6).
+    /// - Les SA arrivent comme en service : un memfd scellé hérité au
+    ///   démarrage sous le nom `oiran-ipsec-sa` (`LISTEN_FDS`), pris par
+    ///   `ipsec_sa::take_at_startup`. Le test se relance dans un processus fils
+    ///   qui hérite du memfd en descripteur 3 ; le parent garde une copie du
+    ///   descripteur et vérifie qu'il est remis à zéro.
+    /// - CONTROL : `esp_decrypted`, `esp_auth_failed`, `esp_no_sa`,
+    ///   `esp_replay_dropped` et `ike_seen` égaux au manifeste ; le NAS du N2
+    ///   déchiffré (`nas_deciphered` = manifeste), donc le NGAP intérieur
+    ///   décodé ; l'e2e CONTROL → SESSION → ADDITIONAL inchangé : une session
+    ///   par UE sur les trois sondes, avec son pseudonyme (2 UE, graine 1 :
+    ///   un UE entier par capture ESP, synthetic-pcap 0.9.1).
+    /// - ADDITIONAL : son ESP (N3) reste sans SA, refusé hors CONTROL.
+    /// - Aucune clé (motifs de r258, `enc_key`, `auth_key`, valeur hex de
+    ///   chaque clé en toute casse, octets bruts de chaque clé) dans le
+    ///   journal, sur le disque de l'Analyzer ni dans l'API ; aucune identité
+    ///   en clair servie.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn esp_is_deciphered_on_control_only_on_the_bench_2_68_0() {
+        use live_probe::{ContinuousImportConfig, ContinuousWorkerId, ProbeIdentity};
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        const CHILD: &str = "OIRAN_ESP_BENCH_2_68_0_CHILD";
+        let fixture = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bench/ipsec-esp-bench");
+        let manifest: Value = serde_json::from_str(&fs::read_to_string(fixture.join("ipsec-esp-bench.expected.json")).unwrap()).unwrap();
+        let ipsec = manifest["expected"]["ipsec"].clone();
+        let sas = ipsec["sas"].as_array().unwrap().clone();
+        let hex_bytes = |hex: &str| -> Vec<u8> { (0..hex.len()).step_by(2).map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap()).collect() };
+        // Les clés du banc : valeur hex et octets bruts (la clé AES sans son
+        // sel, la clé HMAC), cherchées partout où rien ne doit les porter.
+        let key_values: Vec<String> = sas.iter().flat_map(|sa| [sa["enc_key"].as_str(), sa["auth_key"].as_str()]).flatten().map(str::to_ascii_lowercase).collect();
+        let raw_keys: Vec<Vec<u8>> = sas.iter().flat_map(|sa| {
+            let enc = hex_bytes(sa["enc_key"].as_str().unwrap());
+            let aes = if sa["enc"].as_str().unwrap().starts_with("aes-gcm") { enc[..enc.len() - 4].to_vec() } else { enc };
+            [Some(aes), sa["auth_key"].as_str().map(hex_bytes)]
+        }).flatten().collect();
+        assert!(key_values.iter().all(|value| value.bytes().any(|digit| digit != b'0')), "aucune clé nulle : chaque valeur se cherche");
+        let leaks_of = |text: &str| -> Vec<String> {
+            let lower = text.to_ascii_lowercase();
+            let mut found: Vec<String> = ["k_amf", "knasenc", "kseaf", "enc_key", "auth_key"].iter().filter(|pattern| lower.contains(*pattern)).map(|pattern| (*pattern).to_owned()).collect();
+            found.extend(key_values.iter().filter(|value| lower.contains(value.as_str())).map(|value| format!("key value {}…", &value[..8])));
+            found
+        };
+        if std::env::var_os(CHILD).is_none() {
+            let content: String = sas.iter().map(|sa| format!("{}\n", sa["line"].as_str().unwrap())).collect();
+            let memfd = ipsec_esp::intake::sealed_memfd_for_bench(content.as_bytes()).unwrap();
+            let kept = memfd.try_clone().unwrap();
+            let raw = memfd.as_raw_fd();
+            let mut command = std::process::Command::new("sh");
+            command
+                .args(["-c", "LISTEN_PID=$$ exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::esp_is_deciphered_on_control_only_on_the_bench_2_68_0", "--nocapture", "--test-threads", "1"])
+                .env(CHILD, "1")
+                .env("LISTEN_FDS", "1")
+                .env("LISTEN_FDNAMES", ipsec_esp::FD_NAME)
+                .env_remove("NOTIFY_SOCKET");
+            // Comme systemd : le memfd en descripteur 3, ouvert à l'exec.
+            unsafe {
+                command.pre_exec(move || {
+                    let ok = if raw == 3 { libc::fcntl(3, libc::F_SETFD, 0) >= 0 } else { libc::dup2(raw, 3) == 3 };
+                    if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+                });
+            }
+            let output = command.output().unwrap();
+            drop(memfd);
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let journal = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success() && stdout.contains("1 passed"), "rejeu du banc ESP en échec :\n{stdout}\n{journal}");
+            assert!(journal.contains(r#""event":"IPSEC_SA_LOADED""#) && journal.contains(r#""loaded":6"#), "la prise des SA est journalisée en nombres :\n{journal}");
+            assert!(journal.contains("CONTINUOUS_CYCLE") && journal.contains("continuous-esp-ctrl"), "le journal du rejeu est capturé");
+            assert_eq!(leaks_of(&journal), Vec::<String>::new(), "clé dans le journal");
+            // Le memfd remis : lu une fois par le fils, puis remis à zéro.
+            let mut after = vec![0xa5u8; content.len()];
+            let read = unsafe { libc::pread(kept.as_raw_fd(), after.as_mut_ptr().cast(), after.len(), 0) };
+            assert_eq!(read, content.len() as isize);
+            assert!(after.iter().all(|byte| *byte == 0), "le memfd des SA est remis à zéro");
+            return;
+        }
+        // Processus fils : la prise au démarrage, par le chemin de service.
+        ipsec_sa::take_at_startup();
+        let load = oiran_decode::ipsec_load_state();
+        assert_eq!((load.installed, load.report.loaded, load.report.invalid, load.report.ambiguous, load.refused), (true, 6, 0, 0, None));
+        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let label = "esp-bench-2-68-0";
+        let base = AutoRemoveDir::new(temporary_directory(label));
+        let capture_root = base.as_pathbuf().join("captures");
+        let sources = base.as_pathbuf().join("sources");
+        fs::create_dir_all(&capture_root).unwrap();
+        let mut files = BTreeMap::new();
+        for entry in manifest["files"].as_array().unwrap() {
+            let path = entry["path"].as_str().unwrap();
+            let hex: String = fs::read_to_string(fixture.join(format!("{path}.hex"))).unwrap().split_whitespace().collect();
+            let bytes = hex_bytes(&hex);
+            assert_eq!(sha256_hex(&bytes), entry["sha256"].as_str().unwrap(), "{path}: empreinte du générateur");
+            files.insert(path.to_owned(), bytes);
+        }
+        assert_eq!(
+            files.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["N2-esp-cbc.pcap", "N2-esp-gcm.pcap", "N3-esp.pcap", "N3.pcap", "N4.pcap", "N6.pcap", "SBI-1.pcap", "SBI-2.pcap"]
+        );
+        // (sonde, plan, segments dans l'ordre de la capture). Le N2 et le SBI
+        // de la node CONTROL sont coupés au même instant (manifeste,
+        // `segments`), comme au lab où ils tournent ensemble.
+        let layout: [(&str, &str, &[&str]); 5] = [
+            ("esp-ctrl", "SBI", &["SBI-1.pcap", "SBI-2.pcap"]),
+            ("esp-ctrl", "N2", &["N2-esp-gcm.pcap", "N2-esp-cbc.pcap"]),
+            ("esp-session", "N4", &["N4.pcap"]),
+            ("esp-user", "N3", &["N3.pcap", "N3-esp.pcap"]),
+            ("esp-user", "N6", &["N6.pcap"]),
+        ];
+        assert_eq!(ipsec["segments"], json!({"N2": ["N2-esp-gcm.pcap", "N2-esp-cbc.pcap"], "SBI": ["SBI-1.pcap", "SBI-2.pcap"]}));
+        for (name, plane) in [("N2-esp-gcm.pcap", "N2"), ("N2-esp-cbc.pcap", "N2"), ("N3-esp.pcap", "N3"), ("SBI-1.pcap", "SBI"), ("SBI-2.pcap", "SBI")] {
+            assert_eq!(ipsec["files"][name], json!(plane), "{name}");
+        }
+        let mut roots = BTreeMap::new();
+        let mut segments = BTreeMap::<&str, u64>::new();
+        for (probe, plane, names) in layout {
+            let root = sources.join(probe);
+            fs::create_dir_all(root.join(plane)).unwrap();
+            for (index, name) in names.iter().enumerate() {
+                fs::write(root.join(format!("{plane}/segment-{:04}.pcap", index + 1)), &files[*name]).unwrap();
+                let lower = plane.to_ascii_lowercase();
+                let mut closures = fs::OpenOptions::new().create(true).append(true).open(root.join("capture-rotation.jsonl")).unwrap();
+                writeln!(closures, r#"{{"timestamp":"2026-11-06T00:00:00Z","interface":"br-oiran-{lower}","plane":"{lower}","exit_code":0,"packets_captured":0,"packets_dropped":0}}"#).unwrap();
+                *segments.entry(probe).or_default() += 1;
+            }
+            roots.insert(probe.to_owned(), root);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let mut config = test_config(workspace, label);
+        config.reference_dataset_enabled = false;
+        config.capture_root = capture_root.clone();
+        config.operator_token_sha256 = Some(sha256_hex(b"test-operator-token"));
+        let probes = ["esp-ctrl", "esp-session", "esp-user"];
+        let declared = probes.iter().map(|probe| (*probe).to_owned()).collect::<BTreeSet<_>>();
+        let identity = ProbeIdentity::configured(Some(("lab-a".into(), true)), declared, BTreeMap::new()).with_source_roots(roots.clone());
+        let manager = CaptureManager::with_pseudonym_key_path(capture_root.clone(), false, capture_root.join(".oiran-pseudonym.key")).unwrap().with_probe_identity(identity);
+        let state = AppState::load_with_capture_manager(config, manager).unwrap();
+        let app = || router(state.clone(), None);
+        let iface = |name: &str, role: &str, filter: &str| json!({"interface": name, "role": role, "bpf_filter": filter});
+        for (probe, role, interfaces) in [
+            ("esp-ctrl", "CONTROL", json!([iface("br-oiran-n2", "N2", "sctp port 38412 or ip proto 50 or udp port 500 or udp port 4500"), iface("br-oiran-sbi", "SBI-AUSF", "tcp port 7777")])),
+            ("esp-session", "SESSION", json!([iface("br-oiran-n4", "N4", "udp port 8805")])),
+            ("esp-user", "ADDITIONAL", json!([iface("br-oiran-n3", "N3", "udp port 2152 or ip proto 50"), iface("br-oiran-n6", "N6", "ip")])),
+        ] {
+            let mut payload = probe_payload(probe);
+            payload["site"] = json!("bench-site");
+            payload["node_role"] = json!([role]);
+            payload["interfaces"] = interfaces;
+            let response = app().oneshot(create_probe_request(payload)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{probe}: {}", json_body(response).await);
+        }
+        assert_eq!(state.inner.capture_manager.keys_admitted("esp-ctrl"), Some(true));
+        assert_eq!((state.inner.capture_manager.keys_admitted("esp-session"), state.inner.capture_manager.keys_admitted("esp-user")), (Some(false), Some(false)));
+        let mut capture_ids = Vec::new();
+        for probe in probes {
+            let worker = ContinuousImportConfig {
+                scan_interval: std::time::Duration::from_millis(200),
+                stable_age: std::time::Duration::from_millis(200),
+                max_owned_bytes: 128 * 1024 * 1024,
+                max_segment_bytes: 64 * 1024 * 1024,
+                max_segments: 8,
+                ..ContinuousImportConfig::bounded(roots[probe].clone())
+            };
+            state.inner.capture_manager.start_continuous_import_for_probe(probe, worker).unwrap();
+            capture_ids.push((ContinuousWorkerId::for_probe(&capture_root, probe).capture_id, segments[probe]));
+        }
+        let waiting = state.clone();
+        let ids = capture_ids.clone();
+        let replayed = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            loop {
+                let done = ids.iter().all(|(id, segments)| {
+                    waiting.inner.capture_manager.get(id).is_some_and(|job| job.metrics.segments_ingested >= *segments && job.metrics.pending_segments == 0)
+                });
+                if done || std::time::Instant::now() >= deadline {
+                    return done;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+        .await
+        .unwrap();
+        for (id, _) in &capture_ids {
+            state.inner.capture_manager.stop(id, "operator").ok();
+        }
+        assert!(replayed, "les trois workers ont intégré leurs segments");
+        let mut served = Vec::new();
+        let read = |response: Response| async move {
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        };
+        // Comptes ESP par sonde, égaux au manifeste.
+        let (status, probes_body) = read(app().oneshot(operator_get("/api/v1/probes")).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: Value = serde_json::from_str(&probes_body).unwrap();
+        let probe = |id: &str| listed["data"].as_array().unwrap().iter().find(|entry| entry["probe_id"] == id).unwrap().clone();
+        let counts = |value: &Value| -> Vec<(String, Value)> {
+            ["esp_seen", "esp_decrypted", "esp_auth_failed", "esp_no_sa", "esp_replay_dropped", "esp_malformed", "ike_seen"].iter().map(|key| ((*key).to_owned(), value[*key].clone())).collect()
+        };
+        let control = probe("esp-ctrl")["ipsec"].clone();
+        assert_eq!(counts(&control), counts(&ipsec["control"]), "CONTROL : {control}");
+        assert_eq!((control["sa_refused_not_control"].clone(), control["reason"].clone()), (json!(0), json!("IPSEC_NO_SA")), "{control}");
+        assert!(control["esp_decrypted"].as_u64().unwrap() > 0);
+        let user = probe("esp-user")["ipsec"].clone();
+        assert_eq!(counts(&user), counts(&ipsec["additional"]), "ADDITIONAL : {user}");
+        assert_eq!(user["sa_refused_not_control"], ipsec["additional"]["esp_seen"], "aucune SA lue hors CONTROL : {user}");
+        let session = probe("esp-session")["ipsec"].clone();
+        assert_eq!((session["esp_seen"].clone(), session["reason"].clone()), (json!(0), json!("IPSEC_NOT_PRESENT")), "{session}");
+        // Le NGAP intérieur est décodé : le NAS de la session est déchiffré.
+        let nas = probe("esp-ctrl")["nas"].clone();
+        let expected_deciphered = manifest["expected"]["nas_security"]["expected_nas_deciphered"].clone();
+        assert_eq!((nas["nas_deciphered"].clone(), nas["nas_ciphered_no_key"].clone()), (expected_deciphered, json!(0)), "{nas}");
+        served.push(probes_body);
+        // `/health` : la somme des workers, et la prise des SA.
+        let (status, health_body) = read(app().oneshot(operator_get("/api/v1/health")).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        let health: Value = serde_json::from_str(&health_body).unwrap();
+        let total = |key: &str| ipsec["control"][key].as_u64().unwrap() + ipsec["additional"][key].as_u64().unwrap();
+        assert_eq!(health["data"]["ipsec"]["esp_seen"], json!(total("esp_seen")), "{health_body}");
+        assert_eq!(health["data"]["ipsec"]["esp_decrypted"], json!(total("esp_decrypted")), "{health_body}");
+        assert_eq!(health["data"]["ipsec"]["sa"], json!({"installed": true, "loaded": 6, "invalid": 0, "ambiguous": 0, "refused_reason": null}), "{health_body}");
+        served.push(health_body);
+        // Les métriques de la capture CONTROL.
+        let control_capture = ContinuousWorkerId::for_probe(&capture_root, "esp-ctrl").capture_id;
+        let (status, metrics_body) = read(app().oneshot(operator_get(&format!("/api/v1/captures/{control_capture}/metrics"))).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{metrics_body}");
+        assert_eq!(serde_json::from_str::<Value>(&metrics_body).unwrap()["data"]["ipsec"]["esp_decrypted"], ipsec["control"]["esp_decrypted"], "{metrics_body}");
+        served.push(metrics_body);
+        // Bout en bout inchangé : la session sur les trois sondes, la trace.
+        let (status, sessions_body) = read(app().oneshot(operator_get("/api/v1/e2e-sessions")).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{sessions_body}");
+        let sessions: Value = serde_json::from_str(&sessions_body).unwrap();
+        // Une session e2e par UE (un UE par capture ESP), chacune sur les
+        // trois sondes et avec son pseudonyme.
+        let full: Vec<String> = sessions["data"].as_array().unwrap().iter()
+            .filter(|row| probes.iter().all(|probe| row["probes"].as_array().unwrap().iter().any(|member| member == probe)))
+            .map(|row| row["e2e_session_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(full.len() as u64, manifest["expected"]["ue_count"].as_u64().unwrap(), "une session sur les trois sondes par UE : {sessions_body}");
+        let mut pseudonyms = Vec::new();
+        for id in &full {
+            let (status, detail_body) = read(app().oneshot(operator_get(&format!("/api/v1/e2e-sessions/{id}"))).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{detail_body}");
+            pseudonyms.push(serde_json::from_str::<Value>(&detail_body).unwrap()["data"]["subscriber_pseudonyms"][0].as_str()
+                .unwrap_or_else(|| panic!("pseudonyme d'abonné absent : {detail_body}")).to_owned());
+            served.push(detail_body);
+        }
+        let (id, pseudonym) = (full[0].clone(), pseudonyms[0].clone());
+        served.push(sessions_body);
+        let request = json!({"key_type": "pseudonym", "value": pseudonym, "duration_s": 60, "interfaces": []});
+        let (status, created) = read(app().oneshot(live_trace_request_2_21_139("/api/v1/live/traces", "POST", request)).await.unwrap()).await;
+        assert!(status.is_success(), "{status} {created}");
+        let trace_id = serde_json::from_str::<Value>(&created).unwrap()["data"]["trace_id"].as_str().unwrap().to_owned();
+        served.push(created);
+        let (status, e2e_body) = read(app().oneshot(operator_get(&format!("/api/v1/live/traces/{trace_id}/e2e"))).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{e2e_body}");
+        let e2e: Value = serde_json::from_str(&e2e_body).unwrap();
+        let row = e2e["data"]["e2e_sessions"].as_array().unwrap().iter().find(|row| row["e2e_session_id"] == id.as_str()).cloned()
+            .unwrap_or_else(|| panic!("la session de bout en bout manque à la trace : {e2e_body}"));
+        let order: Vec<&str> = row["blocks"].as_array().unwrap().iter().map(|block| block["probe_id"].as_str().unwrap()).collect();
+        assert_eq!(order, ["esp-ctrl", "esp-session", "esp-user"], "CONTROL, puis SESSION, puis ADDITIONAL : {e2e_body}");
+        assert_eq!(row["resolved_by_control"], "esp-ctrl", "{e2e_body}");
+        served.push(e2e_body);
+        for block in row["blocks"].as_array().unwrap() {
+            let (status, callflow) = read(app().oneshot(operator_get(block["callflow"].as_str().unwrap())).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{callflow}");
+            served.push(callflow);
+        }
+        let control_dataset = ContinuousWorkerId::for_probe(&capture_root, "esp-ctrl").dataset_id;
+        let (status, control_sessions) = read(app().oneshot(operator_get(&format!("/api/v1/datasets/{control_dataset}/sessions"))).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{control_sessions}");
+        let listed_sessions: Value = serde_json::from_str(&control_sessions).unwrap();
+        let session_ids: Vec<String> = listed_sessions["data"].as_array().into_iter().flatten()
+            .filter_map(|row| row["session_id"].as_str().map(str::to_owned)).collect();
+        assert!(!session_ids.is_empty(), "{control_sessions}");
+        served.push(control_sessions);
+        for session in &session_ids {
+            for route in [
+                format!("/api/v1/sessions/{session}?dataset_id={control_dataset}"),
+                format!("/api/v1/sessions/{session}/events?dataset_id={control_dataset}&page_size=500"),
+            ] {
+                let (status, body) = read(app().oneshot(operator_get(&route)).await.unwrap()).await;
+                assert_eq!(status, StatusCode::OK, "{route}: {body}");
+                served.push(body);
+            }
+        }
+        // Fuites : aucune clé, sous aucune forme, ni identité en clair.
+        let clear_identity = |text: &str| {
+            let bytes = text.as_bytes();
+            text.contains("imsi-")
+                || text.contains("suci-")
+                || (0..bytes.len().saturating_sub(14)).any(|start| bytes[start..start + 15].iter().all(u8::is_ascii_digit) && bytes[start..].starts_with(b"00101"))
+        };
+        let mut stack = vec![capture_root.clone()];
+        let mut written = 0;
+        while let Some(directory) = stack.pop() {
+            for entry in fs::read_dir(&directory).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "pcap" || extension == "pcapng") {
+                    // Les segments d'entrée gardés par l'anneau du worker.
+                    continue;
+                } else if let Ok(bytes) = fs::read(&path) {
+                    written += 1;
+                    let text = String::from_utf8_lossy(&bytes);
+                    assert_eq!(leaks_of(&text), Vec::<String>::new(), "clé sur le disque de l'Analyzer : {}", path.display());
+                    for key in &raw_keys {
+                        assert!(!bytes.windows(key.len()).any(|window| window == key.as_slice()), "octets d'une clé sur le disque : {}", path.display());
+                    }
+                    assert!(!clear_identity(&text), "identité en clair sur le disque de l'Analyzer : {}", path.display());
+                }
+            }
+        }
+        assert!(written > 0);
+        for body in &served {
+            assert_eq!(leaks_of(body), Vec::<String>::new(), "clé servie par l'API : {body}");
+            assert!(!clear_identity(body), "identité servie en clair : {body}");
+        }
+    }
+
     /// 2.67.70-c (C3) — `GET /live/traces/:id/e2e` : Operator, trace inconnue
     /// 404 ; une trace ouverte par IMSI ne sert que son pseudonyme, jamais
     /// l'IMSI saisi.
@@ -41711,7 +42078,8 @@ mod tests {
                 gaps.push(format!("{scenario}: référence sans fixture"));
             }
         }
-        assert_eq!(seen.len(), 25);
+        // 2.68.0 (r294) — 26 : le banc `ipsec-esp-bench` (synthetic-pcap 0.9.1).
+        assert_eq!(seen.len(), 26);
         assert_eq!(gaps, Vec::<String>::new());
     }
 

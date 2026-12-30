@@ -253,6 +253,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipsec-esp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -299,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-decode"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "capture-pcap",
  "decoder-diameter",
@@ -315,6 +322,7 @@ dependencies = [
  "decoder-x2ap",
  "decoder-xnap",
  "event-schema",
+ "ipsec-esp",
  "plugin-runtime",
  "serde",
  "serde_json",

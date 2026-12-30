@@ -2362,6 +2362,13 @@ impl CaptureManager {
         oiran_decode::nas_counters::of(&self.nas_scope_of(probe_id))
     }
 
+    /// 0.14.0 (Analyzer 2.68.0, cœur #17 r294 §3) — devenir des paquets
+    /// IPsec décodés par le worker de `probe_id`, depuis le démarrage :
+    /// nombres seuls, jamais un SPI, une adresse ni une clé.
+    pub fn ipsec_counters(&self, probe_id: &str) -> oiran_decode::IpsecCounters {
+        oiran_decode::ipsec_counters(&self.nas_scope_of(probe_id))
+    }
+
     /// 0.12.0 (Analyzer 2.67.70-g, cœur #16 7901658636) — état du worker de
     /// répertoire d'une sonde non locale qui déclare une `source_root` :
     /// worker en marche ou non, en échec ou non, et heure du dernier segment
@@ -5090,6 +5097,9 @@ impl CaptureManager {
         // aurait repris dans sa portée est purgé.
         let admitted = self.keys_admitted(&worker.probe_id);
         let _keys = admitted.map(oiran_decode::nas_worker_key_admission);
+        // 0.14.0 (Analyzer 2.68.0, cœur #17 r294 §2) — les SA IPsec ne sont
+        // lues que par le worker CONTROL ; sans registre, aucune.
+        let _ipsec = oiran_decode::ipsec_worker(&worker.capture_id, admitted == Some(true));
         if admitted == Some(false) {
             // 0.11.1 (C2, cœur #16 7897938119) — clés reprises puis jetées :
             // comptées dans sa portée (servies par `GET /probes`) et
@@ -8853,6 +8863,11 @@ impl CaptureManager {
             .as_ref()
             .and_then(|worker| self.keys_admitted(&worker.probe_id))
             .map(oiran_decode::nas_worker_key_admission);
+        // 0.14.0 (Analyzer 2.68.0, r294 §2) — même admission des SA IPsec ;
+        // une capture ponctuelle n'en lit aucune.
+        let _ipsec = continuous_worker.as_ref().map(|worker| {
+            oiran_decode::ipsec_worker(&worker.capture_id, self.keys_admitted(&worker.probe_id) == Some(true))
+        });
         let publication_started_epoch_ms = publication.as_ref().map(|context| context.started_epoch_ms);
         // 2.7.6 (adjusted): the per-deployment key is owned by the manager
         // and shared across every capture processed by this binary — so a

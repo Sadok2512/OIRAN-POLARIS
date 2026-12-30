@@ -37,6 +37,7 @@ members = [
     "oiran-probe",
     "oiran-ingest",
     "capture-helper",
+    "ipsec-esp",
 ]
 
 [workspace.package]
