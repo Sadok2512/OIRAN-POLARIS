@@ -877,3 +877,9 @@ SCENARIOS['5g-nas-ciphered-bench'] = nas_ciphered_bench
 from .ipsec_bench import ipsec_esp_bench  # noqa: E402
 
 SCENARIOS['ipsec-esp-bench'] = ipsec_esp_bench
+
+# 0.9.2 — banc NAS avec copies du N2 et du SBI coupées entre deux UE
+# (module `segment_bench`, cœur #17 r296, r297 ; Analyzer 2.68.1).
+from .segment_bench import nas_segment_bench  # noqa: E402
+
+SCENARIOS['5g-nas-segment-bench'] = nas_segment_bench

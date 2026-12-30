@@ -1,5 +1,21 @@
 # Changelog — tools/synthetic-pcap
 
+## 0.9.2 — `5g-nas-segment-bench` : le banc NAS avec des copies du N2 et du SBI coupées entre deux UE (cœur OIRAN-POLARIS #17 r296, r297 ; Analyzer 2.68.1)
+
+- **Scénario `5g-nas-segment-bench`** (module `synthpcap/segment_bench.py`) : `N2.pcap`, `SBI.pcap`, `N3.pcap`, `N4.pcap` et `N6.pcap` sont ceux de `5g-nas-ciphered-bench` à graine et nombre d'UE égaux. Il y ajoute `N2-1.pcap` / `N2-2.pcap` et `SBI-1.pcap` / `SBI-2.pcap`, des copies du N2 et du SBI coupées au début de l'attache de l'UE `ues // 2`.
+- **Copies octet pour octet** : chaque copie est une suite de trames du fichier entier, et les deux copies mises bout à bout le redonnent.
+- **Manifeste** `expected.segments` :
+  - `copies` : le plan de chaque copie ;
+  - `cuts` : les deux moitiés de chaque plan ;
+  - `boundary_ue` ;
+  - `variants` : A (N2 et SBI entiers), B (N2 coupé, SBI entier), C (N2 et SBI coupés), ce que l'Analyzer rejoue.
+- **Clés** : jeu de test 1 de TS 35.208 seulement, comme le banc NAS.
+- **Oracle tshark** : une copie est contrôlée (isolement par plan), mais n'est ni comptée ni additionnée une seconde fois (`_copies`). Le compte des paquets par plan l'exclut aussi.
+- **Gardes** : `NasSegmentBench`, 2 tests :
+  - les copies redonnent le fichier entier, et le contrôle passe ;
+  - tshark trouve des attaches entières dans chaque copie N2.
+- Les autres scénarios ne changent pas : 63 pcap identiques à la 0.8.1, 71 identiques à la 0.9.1. Les 35 manifestes ne diffèrent que par `generator_version`.
+
 ## 0.9.1 — `ipsec-esp-bench` : chaque capture ESP porte des attaches entières (cœur OIRAN-POLARIS #17 r295 ; Analyzer 2.68.0)
 
 - En 0.9.0, le N2 était coupé à la moitié de ses messages : à 1 UE, une attache passait d'un fichier à l'autre. L'Analyzer, rejouant chaque fichier comme un segment, perd alors le pseudonyme de la session e2e. Cet écart antérieur est mesuré sur le code en service, sans ESP (`E2E_PSEUDONYM_LOST_ACROSS_N2_SEGMENTS`, DEV 8202084105).

@@ -99,7 +99,8 @@ class Reproducibility(unittest.TestCase):
                 self.assertEqual(entry['sha256'], hashlib.sha256(pcaps[interface]).hexdigest())
                 self.assertEqual(entry['packet_count'], sum(1 for _ in iter_frames(pcaps[interface])))
             self.assertIs(doc['synthetic'], True)
-            counts = {name_of(entry): entry['packet_count'] for entry in doc['files']}
+            counts = {name_of(entry): entry['packet_count'] for entry in doc['files']
+                      if entry['path'] not in _copies(doc)}
             expected = doc['expected']
             # 0.9.0 — le N2 du banc IPsec est sous ESP : ses messages NGAP sont
             # les paquets déchiffrés (les autres sont IKE, ICV faux, sans SA, rejeu).
@@ -115,8 +116,17 @@ class Reproducibility(unittest.TestCase):
 
 
 def _plane_of(doc) -> dict:
-    """0.9.0 — fichier (sans `.pcap`) -> plan, pour les fichiers d'un plan découpé."""
-    return {name[:-len('.pcap')]: plane for name, plane in doc['expected'].get('ipsec', {}).get('files', {}).items()}
+    """0.9.0 — fichier (sans `.pcap`) -> plan, pour les fichiers d'un plan découpé.
+    0.9.2 — et les copies coupées du banc de segments."""
+    files = dict(doc['expected'].get('ipsec', {}).get('files', {}))
+    files.update(_copies(doc))
+    return {name[:-len('.pcap')]: plane for name, plane in files.items()}
+
+
+def _copies(doc) -> dict:
+    """0.9.2 — fichiers qui ne sont que des copies coupées d'un autre : ni
+    comptés ni additionnés une seconde fois."""
+    return doc['expected'].get('segments', {}).get('copies', {})
 
 
 class Checker(unittest.TestCase):
@@ -1151,6 +1161,9 @@ class TsharkOracle(unittest.TestCase):
                                  'X2': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp || xnap',
                                  'Xn': 'ngap || gtp || sip || s1ap || gtpv2 || pfcp || x2ap'}[planes.get(interface, interface)]
                         self.assertEqual(self._fields(path, 'frame.number', display_filter=other), [], where)
+                        # 0.9.2 — une copie coupée n'est pas comptée une seconde fois.
+                        if f'{interface}.pcap' in _copies(doc):
+                            continue
                         ngap.update(row[0].split(',')[0]
                                     for row in self._fields(path, '_ws.col.Info', display_filter='ngap'))
                         for mm, sm in self._fields(path, 'nas_5gs.mm.message_type', 'nas_5gs.sm.message_type'):
@@ -1443,6 +1456,40 @@ def esp_sa_table(sas) -> str:
     return ''.join('"IPv4","*","%s","0x%08x","%s","0x%s","%s","%s"\n' % (
         sa['dst'], sa['spi'], enc[sa['enc']], sa['enc_key'], auth.get(sa.get('auth'), 'NULL'),
         '0x' + sa['auth_key'] if sa.get('auth') else '') for sa in sas)
+
+
+class NasSegmentBench(unittest.TestCase):
+    """0.9.2 — `5g-nas-segment-bench` (cœur OIRAN-POLARIS #17 r296, r297) :
+    copies coupées du N2 et du SBI, octet pour octet, entre deux UE."""
+
+    def test_copies_are_the_whole_files_cut_between_two_ues(self):
+        pcaps, doc = _generated('5g-nas-segment-bench')
+        segments = doc['expected']['segments']
+        frames = lambda name: [frame for _, frame in iter_frames(pcaps[name])]
+        for plane, (first, second) in segments['cuts'].items():
+            first, second = first[:-len('.pcap')], second[:-len('.pcap')]
+            self.assertEqual(frames(first) + frames(second), frames(plane), plane)
+            self.assertTrue(frames(first) and frames(second), plane)
+        # La coupure tombe entre deux attaches (contrôlé par tshark ci-dessous).
+        self.assertEqual(segments['boundary_ue'], UES // 2)
+        self.assertEqual(set(segments['variants']), {'A', 'B', 'C'})
+        self.assertEqual(segments['variants']['C'], {'N2': ['N2-1.pcap', 'N2-2.pcap'], 'SBI': ['SBI-1.pcap', 'SBI-2.pcap']})
+        for name, errors in check.check_files(pcaps, _plane_of(doc)).items():
+            self.assertEqual(errors, [], name)
+
+    def test_tshark_finds_whole_attaches_in_each_n2_copy(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            pcaps, _ = _generated('5g-nas-segment-bench')
+            oracle = TsharkOracle()
+            for name, ues in (('N2-1', UES // 2), ('N2-2', UES - UES // 2)):
+                path = os.path.join(tmp, f'{name}.pcap')
+                with open(path, 'wb') as handle:
+                    handle.write(pcaps[name])
+                info = collections.Counter(row[0].split(',')[0] for row in oracle._fields(path, '_ws.col.Info', display_filter='ngap'))
+                self.assertEqual((info['InitialUEMessage'], info['PDUSessionResourceSetupResponse']), (ues, ues), (name, dict(info)))
+        finally:
+            shutil.rmtree(tmp)
 
 
 class IpsecEspBench(unittest.TestCase):
