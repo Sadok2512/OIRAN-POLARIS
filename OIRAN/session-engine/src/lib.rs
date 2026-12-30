@@ -6247,6 +6247,27 @@ mod tests {
         e
     }
 
+    /// 0.5.76 (Analyzer 2.68.1-r1, cœur OIRAN-POLARIS #17 r298) — la
+    /// découverte ne rattache jamais une copie protégée remplacée : sous son
+    /// ID brut, ni sous l'ID porté par la sonde de l'event qui la remplace.
+    /// Elle sert aussi les chemins qui chargent les events complets, hors des
+    /// chargeurs de la publication (import, relecture d'un jeu).
+    #[test]
+    fn discovery_never_attaches_a_superseded_protected_copy_2_68_1() {
+        let ngap = event("e-ngap", "NGAP", "InitialUEMessage", &[("ran_ue_ngap_id", "1")], 1);
+        let protected = event("e-protected", "NAS-5GMM", "initialUEMessage · NAS chiffré", &[("ran_ue_ngap_id", "1")], 2);
+        let mut scoped_protected = event("raw-x", "NAS-5GMM", "uplinkNASTransport · NAS chiffré", &[("ran_ue_ngap_id", "1")], 3);
+        scoped_protected.event_id = event_schema::probe_scoped_event_id("raw-x", "probe-1");
+        let mut released = event("e-released", "NAS-5GMM", "initialUEMessage · Registration request", &[("ran_ue_ngap_id", "1"), (SUPERSEDES_EVENT_ID, "e-protected"), (SUPERSEDES_EVENT_ID, "raw-x")], 4);
+        released.probe_id = Some("probe-1".into());
+        let mut events = vec![ngap, protected, scoped_protected.clone(), released];
+        let discovery = discover_sessions(&mut events);
+        let text = serde_json::to_string(&discovery).unwrap();
+        assert!(!text.contains("\"e-protected\"") && !text.contains(&scoped_protected.event_id), "a superseded copy is never attached");
+        assert_eq!(events.len(), 2, "the input keeps neither copy");
+        assert!(events.iter().any(|event| event.event_id == "e-released"));
+    }
+
     /// 0.5.73 (Analyzer 2.67.69, point g, cœur #16 7864874324) — un flux N3
     /// classé se rattache au tunnel unique qui porte le même couple exact
     /// (extrémité de destination, TEID), forme normalisée comprise ; un

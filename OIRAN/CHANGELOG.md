@@ -1,5 +1,13 @@
 # Changelog
 
+## oiran-api 2.68.1-r1 / session-engine 0.5.76 / live-probe 0.15.1 — every kept read-time patch is proven by a red mutation (2.68.1 mutations)
+
+- In 2.68.1, two of the seven mutations stayed green:
+  - Removing the filter of the e2e block plan (`GET /e2e-sessions/{id}/callflow`) changed nothing. Its IDs come from the published callflows or from discovery, already without any superseded protected copy. The filter is removed (live-probe 0.15.1): one patch fewer, and the plan reads what the shared patch already hid.
+  - Removing `hide_superseded` from `discover_sessions` changed nothing on the bench, because publication's loaders hide the copies upstream. The call stays: `discover_sessions` also serves paths that load full events outside those loaders (file import, `live-probe` re-reads). It is now proven by `discovery_never_attaches_a_superseded_protected_copy_2_68_1` (session-engine 0.5.76): neither the raw ID nor the probe-scoped ID of a superseded copy is ever attached.
+- Readers of the r298 list now pass through `session_engine::superseded_ids_of` at two places only: publication's streaming loaders, and `discover_sessions`.
+- No other change from 2.68.1.
+
 ## oiran-api 2.68.1 / decoder-nas 0.14.0 / decoder-ngap 0.20.0 / oiran-decode 0.32.0 / session-engine 0.5.75 / live-probe 0.15.0 / oiran-probe 0.6.0 — attach state and SBI authentication context survive a segment boundary (cœur OIRAN-POLARIS #17 r296, r297, r298)
 
 - **Measured causes** (DEV 8206046190, on `4287231a`, without ESP):
@@ -22,7 +30,7 @@
 - **Protected copy hidden at read time (r298)**: published segments are not rewritten. Every reader of the list goes through `session_engine::superseded_ids_of`, which hides the named copies under their raw and probe-scoped IDs:
   - publication's streaming loaders (`collect_superseded` before compaction, `drop_superseded` after), which feed discovery, sessions, events, procedures, identities and session callflows;
   - `discover_sessions` itself (`hide_superseded`);
-  - the e2e block plan of `GET /e2e-sessions/{id}/callflow`.
+  - the e2e block plan of `GET /e2e-sessions/{id}/callflow` (removed in 2.68.1-r1: redundant, see above).
 - **Guard** `nas_and_e2e_survive_a_segment_boundary_on_the_bench_2_68_1`: `5g-nas-segment-bench` (synthetic-pcap 0.9.2, seed 1, 2 UE) is replayed by the real workers of three probes.
   - Variants: A (N2 and SBI whole), B (N2 cut between the two UEs, SBI whole), C (both cut), each with ring names, plus B with dumpcap names.
   - Each gives what A gives: `nas_deciphered` 10, `nas_ciphered_no_key`, `nas_pending_key` and `nas_decipher_failed` 0, and one e2e session per UE across the three probes, each with its pseudonym.

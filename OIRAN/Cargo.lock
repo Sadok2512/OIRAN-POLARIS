@@ -665,7 +665,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "live-probe"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "callflow-renderer",
  "callflow-schema",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "oiran-api"
-version = "2.68.1"
+version = "2.68.1-r1"
 dependencies = [
  "axum",
  "callflow-renderer",
@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "session-engine"
-version = "0.5.75"
+version = "0.5.76"
 dependencies = [
  "event-schema",
  "libc",

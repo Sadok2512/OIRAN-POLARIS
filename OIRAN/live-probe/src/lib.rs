@@ -3563,10 +3563,10 @@ impl CaptureManager {
         }
         let mut paths = Vec::new();
         let mut entries = Vec::new();
-        // 0.15.0 (Analyzer 2.68.1, cœur #17 r298) — l'ID de chaque entrée, et
-        // les copies protégées que nomme un NAS republié : jamais servies.
-        let mut entry_ids: Vec<String> = Vec::new();
-        let mut superseded: Vec<(Option<String>, String)> = Vec::new();
+        // 0.15.1 (Analyzer 2.68.1-r1) — les ID viennent des callflows publiés
+        // ou de la découverte, déjà sans copie protégée remplacée (chargeurs
+        // de la publication, `session_engine::superseded_ids_of`) : aucun
+        // filtre propre ici (la mutation qui le retirait survivait).
         for (dataset_id, ids) in &wanted {
             let Some(dataset) = datasets.get(*dataset_id) else { continue };
             let directory = self.dataset_root_for(&dataset.dataset_id, &dataset.capture_id);
@@ -3592,18 +3592,10 @@ impl CaptureManager {
                     let content = line.strip_suffix('\n').unwrap_or(&line);
                     let content = content.strip_suffix('\r').unwrap_or(content);
                     let id = content.split("\"event_id\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_default();
-                    if content.contains(session_engine::SUPERSEDES_EVENT_ID) {
-                        for event in session_engine::load_jsonl(content.as_bytes())? {
-                            for hidden in event.identifier_values(session_engine::SUPERSEDES_EVENT_ID) {
-                                superseded.push((event.probe_id.clone(), hidden.to_owned()));
-                            }
-                        }
-                    }
                     if !ids.contains(id) {
                         continue;
                     }
                     for event in session_engine::load_jsonl(content.as_bytes())? {
-                        entry_ids.push(event.event_id.clone());
                         let key = session_engine::canonical_sort_key(&event);
                         entries.push(E2eBlockEntry {
                             key: (
@@ -3624,11 +3616,6 @@ impl CaptureManager {
                     }
                 }
             }
-        }
-        let hidden = session_engine::superseded_ids_of(superseded.iter().map(|(probe, id)| (probe.as_deref(), id.as_str())));
-        if !hidden.is_empty() {
-            let mut kept = entry_ids.iter().map(|id| !hidden.contains(id));
-            entries.retain(|_| kept.next().unwrap_or(true));
         }
         entries.sort_by(|a, b| a.key.cmp(&b.key));
         entries.dedup_by(|a, b| a.key.6 .2 == b.key.6 .2);
